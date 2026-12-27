@@ -104,7 +104,9 @@ it (the output is on the epic):
 - RustFS refuses to load the role files as shipped: it rejects the condition
   keys `s3:if-none-match` and `s3:if-match`. The drill therefore loads each
   file with those two keys removed (four statements in `maintain.json`, three
-  in `query.json`) and without the KMS statement, and changes nothing else.
+  in `query.json`, four in `gateway.json`, two in `admin.json`) and without
+  its one KMS statement, and changes nothing else. The probe loaded the two
+  maintain files and the query file; the first task loads the other two.
   A row lists what was removed, by statement, and the drill fails if it had
   to remove anything else. Conditional writes are not what this drill
   tests.
@@ -139,7 +141,10 @@ upgrade the review describes.
 
 1. `preflight`: pins, versions, the policy probe of decision 2.
 2. `old`: v0.39.0 writes logs that will expire, logs that will not, and logs
-   that will expire under a legal hold (`ravel-cli hold set`).
+   that will expire under a legal hold (`ravel-cli hold set`). Every leg is
+   keyed from this phase on (`--tenant-hash-key-file`, the same file for both
+   builds): a store's scheme is fixed by its first write, and the phases that
+   activate families refuse an unkeyed store.
 3. `old-retention`: v0.39.0's own maintain loop under the old role, taken
    through the three steps. Rows: the tombstones are written; at step 3 the
    pass reports the denied LIST; expired objects deleted is 0. This is the
@@ -157,12 +162,15 @@ upgrade the review describes.
    - the alert expression read from the shipped rule file is firing
      (decision 5).
 5. `inert`: #5464's claim that the old role leaves the count index build
-   inert, which nothing pins end to end. The families are activated
-   (`ravel-cli compat activate`, under the admin role: `compaction-record` 3,
-   `rewrite-record` 2, then `didx` 1) and the server is restarted, because
-   the build decides at startup whether it can publish an index. Rows: the
-   active versions; compaction of an unexpired bucket completes; an index PUT
-   was attempted and refused; nothing exists under `cidx/`.
+   inert, which nothing pins end to end. Under the admin role,
+   `ravel-cli compat init` creates `sys/compat` and `ravel-cli compat
+   activate` activates `compaction-record` 3, `rewrite-record` 2, then
+   `didx` 1. The server is restarted, because the build decides at startup
+   whether it can publish an index. New unexpired logs are then written,
+   sealed and compacted: the buckets of phase 2 were compacted during phases
+   3 and 4, and a compacted bucket is not compacted again. Rows: the active
+   versions; compaction of the new buckets completes; an index PUT was
+   attempted and refused; nothing exists under `cidx/`.
 6. `access-returns`: the corrected policy replaces the old one on the same
    user. Rows: the tombstone and the marker are gone; the counter did not
    rise again.
@@ -178,15 +186,17 @@ remain.
 
 **The two legs with an index.** v0.39.0's server writes no `.cidx` object,
 and the old maintain role cannot write one. So these legs build the index
-after the upgrade, under the corrected policy, in buckets that are still
-unexpired:
+after the upgrade, under the corrected policy, in buckets written after the
+upgrade:
 
-1. `preflight`, then `old`: v0.39.0 writes logs that are unexpired at the
-   upgrade, on a keyed tenant (`--tenant-hash-key-file`, the same file for
-   both builds).
-2. `index-built`: the families are activated as in `inert` and the build
-   under test, with `--count-index-build`, seals and compacts those buckets.
-   Rows: the active versions, and the exact number of `.cidx` objects.
+1. `preflight`, then `old`: v0.39.0 writes logs and runs its maintain loop,
+   so the bucket has a v0.39.0 history as in the other legs.
+2. `index-built`: `sys/compat` is created and the families are activated as
+   in `inert`, and the server is restarted with `--count-index-build`. The
+   build under test then writes new unexpired logs, seals them and compacts
+   them. Logs that v0.39.0 compacted cannot carry an index, because a
+   compacted bucket is not compacted again. Rows: the active versions, and
+   the exact number of `.cidx` objects.
 3. Then the legs part:
    - `walk`: the old file is attached to the maintain user, and the clock is
      moved until those buckets expire and reach step 3. Rows as in
