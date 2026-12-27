@@ -3328,11 +3328,12 @@ pub struct SqlArgs {
 pub struct LogsSpeculativeArgs {
     /// How many objects a SQL `logs` scan that a `LIMIT` can end early holds
     /// open at once, of those it opens without a plan pass, until it has read
-    /// one to its end (ADR-5480 decisions 4 and 5). When the limit is not full
-    /// by then, every waiting partition starts. 0 turns the budget off: every
-    /// partition opens an object at the start. A scan with no `LIMIT` and an
-    /// `ORDER BY ts LIMIT` are not affected. Read at startup only. Meaningful
-    /// only in a build with the `sql` feature; inert otherwise.
+    /// one to its end (ADR-5480 decisions 4 and 5). Every waiting partition
+    /// then starts, unless the scan applies the limit itself and has filled
+    /// it. 0 turns the budget off: every partition opens an object at the
+    /// start. A scan with no `LIMIT` and an `ORDER BY ts LIMIT` are not
+    /// affected. Read at startup only. Meaningful only in a build with the
+    /// `sql` feature; inert otherwise.
     #[arg(
         long = "logs-speculative-open-requests",
         env = "RAVEL_LOGS_SPECULATIVE_OPEN_REQUESTS",

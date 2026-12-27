@@ -911,7 +911,13 @@ statement have one each, and a scan that is executed again starts a new one.
   the refusal lifts the budget and the refused partition queues behind them
   (`a_unit_refused_twice_while_others_wait_lifts_the_budget`). The lift also
   restores a fan-out that an earlier refusal had narrowed
-  (`a_narrowed_scan_reaches_full_width_after_the_lift`).
+  (`a_narrowed_scan_reaches_full_width_after_the_lift`). For 30 seconds after
+  the lift (`NARROWED_ADMISSION_WAIT`), a segment refused a second time goes
+  behind every partition the lift released that has not taken a turn yet, also
+  when a sibling holds one, and the fan-out narrows to those partitions plus the
+  siblings holding a turn
+  (`a_refused_partition_leaves_room_for_holding_and_starting_siblings`,
+  `a_refusal_does_not_wait_for_starting_partitions_past_their_deadline`).
 
 The shared row count decides admissions and the lift only. Each partition
 still stops at its own count, so the budget drops no row. A scan whose limit
@@ -1067,11 +1073,11 @@ again at their turns, and retries the refused open once, at once. It waits for
 no other partition to be polled: dropping a prefetch releases its bytes.
 The retry then meets one current open per partition, the sequential walk's own
 peak, and that peak can itself exceed the budget. A refused retry narrows the
-statement's fan-out when sibling partitions still hold current opens: from
-then on at most as many partitions as held one at that moment hold a current
-open at a time, and the refused partition waits at the front of a
-queue for the next turn, which comes when a sibling finishes its segment, then
-issues the open again. A sibling that finishes a segment while a partition
+statement's fan-out when sibling partitions still hold current opens: at most
+as many partitions as held one at that moment then hold a current open at a
+time, until the lift of a speculative budget ends the limit, and the refused
+partition waits at the front of a queue for the next turn, which comes when a
+sibling finishes its segment, then issues the open again. A sibling that finishes a segment while a partition
 waits queues behind it rather than opening its next segment first. Only the
 order and concurrency of the opens change; the rows are the unlimited run's
 (`an_open_refused_by_its_own_fan_out_waits_for_a_turn`). The wait is bounded
@@ -1081,14 +1087,22 @@ its refusal (`a_narrowed_wait_is_bounded`), and a sibling still waiting opens
 anyway. A waiting partition whose own wait has passed the bound keeps its place
 in the queue but no longer holds up the partitions behind it, so a sibling
 whose consumer keeps polling pays the bound once, not at each of its segments
-(`a_stale_narrowed_head_delays_a_sibling_once`). A refused retry with no sibling holding a current open fails the query
+(`a_stale_narrowed_head_delays_a_sibling_once`).
+Under a speculative budget, a refused retry that finds no sibling holding an
+open releases the partitions waiting for an admission. A refused partition goes
+behind released partitions that have yet to take a turn, not to the front
+("The speculative budget of a limited scan").
+Any other refused retry with no sibling holding a current open fails the query
 with the typed fetch memory error
 (`a_budget_below_one_open_still_returns_the_typed_refusal`), unless a sibling
 finished a segment since the retry was issued, in which case the open is
 issued once more at once. So within one
 statement a current open is reported refused only when the budget refused it
-while no other partition of the statement held a current open or a prefetch,
-or when its turn did not come within the bound. Across statements the budget
+while no other partition of the statement held a current open or a prefetch and
+none was waiting for an admission or for its first turn after the lift, or when
+its turn did not come within the bound. One case is not covered: a sibling that
+held the bytes, was refused too and stopped holding before this refusal was
+handled is not seen as having released them. Across statements the budget
 stays fail-fast: another statement's opens can hold the bytes, and that
 refusal is typed and reported like any contended reservation
 (`another_statements_prefetches_fail_an_open_fast_and_typed`). The scan counts

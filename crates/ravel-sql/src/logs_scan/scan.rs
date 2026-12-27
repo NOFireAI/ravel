@@ -1842,7 +1842,9 @@ impl LogScanStream {
     /// the statement held a current open or a prefetch and none was waiting
     /// for a speculative admission or, within its bound, for its first turn
     /// after the lift, or when its narrowed turn did not come within
-    /// [`NARROWED_ADMISSION_WAIT`]. Across
+    /// [`NARROWED_ADMISSION_WAIT`]. One case is not covered: a sibling that
+    /// held the bytes, was refused too and stopped holding before this
+    /// refusal was handled is not seen as a release. Across
     /// statements the budget stays fail-fast: another statement's opens can
     /// hold the bytes, and that refusal is typed and reported like any
     /// contended reservation.

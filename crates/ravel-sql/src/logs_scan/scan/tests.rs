@@ -440,10 +440,12 @@ async fn a_refusal_does_not_wait_for_starting_partitions_past_their_deadline() {
     assert!(matches!(turns.refuse(0), Narrowing::Alone));
 }
 
-/// A store whose data can be read only past a probe while `pressure` holds
-/// most of the fetch memory. The first GET of a second object ends that.
+/// A store under a scan of which `pressure` holds most of the fetch memory.
+/// The first GET of a second object ends that. No GET is served before
+/// `start` is closed.
 struct Relief {
     inner: Store,
+    start: tokio::sync::Semaphore,
     first: std::sync::Mutex<Option<String>>,
     pressure: std::sync::Mutex<Option<ravel_memory::Reservation>>,
 }
@@ -466,6 +468,8 @@ impl ObjectStoreBackend for Relief {
         if second {
             drop(self.pressure.lock().expect("pressure").take());
         }
+        // An error is the closed semaphore.
+        drop(self.start.acquire().await);
         tokio::task::yield_now().await;
         self.inner.get(key, range).await
     }
@@ -502,6 +506,7 @@ fn pressed(
     let memory = Arc::new(ravel_memory::MemoryBudget::new(limit));
     let relief = Arc::new(Relief {
         inner: Arc::clone(inner),
+        start: tokio::sync::Semaphore::new(0),
         first: std::sync::Mutex::default(),
         pressure: std::sync::Mutex::new(Some(memory.reserve(limit - room).expect("free"))),
     });
@@ -519,14 +524,17 @@ fn pressed(
     (plan, relief, memory)
 }
 
-/// 16 partitions on 4 workers, one admitted open and fetch memory for one to
-/// four opens, 200 times: every run returns every row once, inside a timeout
+/// 16 partitions on 4 workers, one admitted open and fetch memory for three
+/// to six opens, 200 times: every run returns every row once, inside a timeout
 /// below the 30 s bound of a refused wait, and gives all its memory back.
 ///
 /// Every run starts with the case the budget adds. The admitted open passes
 /// its probe and is refused, twice, while the other 15 partitions wait for an
 /// admission: a scan of one partition fails under that pressure. So a GET of a
 /// second object with the pressure still on follows a lift by refusal.
+///
+/// Fetch memory for one open is left out: there two retried opens can refuse
+/// each other, and the second to be refused finds no sibling left to wait for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusals_while_partitions_wait_complete_on_many_threads() {
     const PARTITIONS: usize = 16;
@@ -536,6 +544,7 @@ async fn refusals_while_partitions_wait_complete_on_many_threads() {
     let room = one / 2;
 
     let (plan, relief, _) = pressed(&store, &segments, 1, (4 * one, room));
+    relief.start.close();
     let alone = execute(&plan, 0).next().await.expect("an item");
     assert!(is_fetch_memory_refusal(&alone.expect_err("refused")));
     assert!(relief.first.lock().expect("first").is_some(), "a probe");
@@ -544,11 +553,19 @@ async fn refusals_while_partitions_wait_complete_on_many_threads() {
     let every = rows_of(&(0..40).collect::<Vec<_>>());
     let (mut by_refusal, mut narrowings) = (0, 0);
     for run in 0..200 {
-        let limit = one * (1 + run % 4);
+        let limit = one * (3 + run % 4);
         let (plan, relief, memory) = pressed(&store, &segments, PARTITIONS, (limit, room));
         let tasks: Vec<_> = (0..PARTITIONS)
             .map(|p| tokio::spawn(drain(execute(&plan, p))))
             .collect();
+        tokio::time::timeout(HANG, async {
+            while metric_total(plan.as_ref(), "speculative_waits") < PARTITIONS - 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every other partition waits for an admission");
+        relief.start.close();
         let mut rows = Vec::new();
         for task in tasks {
             rows.extend(task.await.unwrap_or_else(|e| panic!("run {run}: {e}")));
@@ -559,6 +576,6 @@ async fn refusals_while_partitions_wait_complete_on_many_threads() {
         by_refusal += usize::from(relief.pressure.lock().expect("pressure").is_none());
         narrowings += metric_total(plan.as_ref(), "fan_out_narrowings");
     }
-    assert!(by_refusal > 0, "no refusal lifted a budget");
+    assert_eq!(by_refusal, 200, "a refusal lifted every budget");
     assert!(narrowings > 0, "no open waited for a turn");
 }
