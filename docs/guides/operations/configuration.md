@@ -2310,9 +2310,9 @@ all the waiting partitions start at once.
   query with no `LIMIT`, to an `ORDER BY ts LIMIT`, or to a limit at or above
   the rows of the objects in the query's window.
 - It delays opens. It does not refuse a query or shorten its result.
-- When the scan needs no plan pass at all, it opens its smallest objects first,
-  at 0 requests too. So a `LIMIT` with no `ORDER BY` returns rows from those
-  objects first, and no flag changes that order.
+- A scan the budget applies to opens its smallest objects first when it needs no
+  plan pass at all (`fastPathScans` in `stats.pruning` counts such scans). It
+  does so at 0 requests too, and no flag changes that order.
 - When a filter runs above the scan, the scan cannot tell whether the limit is
   full, and the waiting partitions can start after the first object even when it
   is.
