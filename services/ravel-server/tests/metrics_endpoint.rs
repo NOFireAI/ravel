@@ -10,10 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ravel_commit::{keys, record};
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
+use ravel_object_store::instrument::{
+    InstrumentedStore, LATENCY_BUCKET_BOUNDS_MICROS, StoreErrorClass, StoreOp,
+};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
-    PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, list_all,
+    PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, StoreTask, list_all,
 };
 use ravel_proto::commit::v1::{CompactionPart, CompactionRecord, RetentionTombstone};
 use ravel_server::health_listener::{HEARTBEAT_INTERVAL, HealthListener, Heartbeat};
@@ -2897,4 +2900,225 @@ async fn arrival_counters_render_non_zero_values() {
     );
 
     server.shutdown().await;
+}
+
+/// Label pairs of one sample line and its value.
+type StoreSample = (Vec<(String, String)>, f64);
+
+/// Every sample of `name` on a scrape, its labels in the order rendered.
+fn store_samples(body: &str, name: &str) -> Vec<StoreSample> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix(name)?.strip_prefix('{'))
+        .map(|rest| {
+            let (labels, value) = rest.split_once("} ").expect("a label set and a value");
+            let labels = labels
+                .split(',')
+                .map(|pair| {
+                    let (key, value) = pair.split_once('=').expect("key=value");
+                    (key.to_string(), value.trim_matches('"').to_string())
+                })
+                .collect();
+            (labels, value.parse().expect("a numeric value"))
+        })
+        .collect()
+}
+
+/// `name` has one sample per operation, task and value of `split` (the label
+/// after `task`, `None` for no fourth label), and no other. Each split's sum
+/// over task is `total`, all of it under `unattributed`: the server tags no
+/// store handle until task L2b of epic #5559, which changes this expectation.
+fn assert_store_family(
+    body: &str,
+    name: &str,
+    split: impl Fn(StoreOp) -> Vec<Option<(&'static str, String)>>,
+    total: impl Fn(StoreOp, usize) -> f64,
+) {
+    let samples = store_samples(body, name);
+    let mut expected_samples = 0;
+    for op in StoreOp::ALL {
+        for (i, split) in split(op).into_iter().enumerate() {
+            let mut sum = 0.0;
+            for task in StoreTask::ALL {
+                let mut labels = vec![
+                    ("mode".to_string(), "all".to_string()),
+                    ("op".to_string(), op.name().to_string()),
+                    ("task".to_string(), task.name().to_string()),
+                ];
+                labels.extend(split.clone().map(|(key, value)| (key.to_string(), value)));
+                let values: Vec<f64> = samples
+                    .iter()
+                    .filter(|(got, _)| *got == labels)
+                    .map(|(_, value)| *value)
+                    .collect();
+                assert_eq!(values.len(), 1, "{name} {labels:?}:\n{body}");
+                if task != StoreTask::Unattributed {
+                    assert_eq!(values[0], 0.0, "{name} {labels:?}");
+                }
+                sum += values[0];
+                expected_samples += 1;
+            }
+            assert_eq!(sum, total(op, i), "{name} {} {split:?}", op.name());
+        }
+    }
+    assert_eq!(
+        samples.len(),
+        expected_samples,
+        "{name} has a series outside op, task and its split:\n{body}"
+    );
+}
+
+/// The object-store families on the scrape of a server that took a write and
+/// answered a query over the memory store (ADR-5559 decisions 1 and 2): every
+/// per-operation family has a series per task that sums to the store's own
+/// total, cancelled calls are rendered, and retries and wire bytes, which the
+/// memory store does not count, have no series.
+#[tokio::test]
+async fn store_families_split_every_total_by_task_after_a_write_and_a_query() {
+    let store = Arc::new(InstrumentedStore::new(MemoryStore::new()));
+    let metrics = store.metrics();
+    let running = ravel_server::start(
+        test_server_config(Mode::All, u64::MAX, false),
+        store.clone(),
+        store,
+        Arc::clone(&metrics),
+        None,
+    )
+    .await
+    .expect("server starts");
+    let base = format!("http://{}", running.http_addr);
+    let client = reqwest::Client::new();
+
+    let now_ns = admission_now_ns();
+    let written = client
+        .post(format!("{base}/v1/metrics"))
+        .header("x-ravel-ingest-mode", "strict")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/x-protobuf")
+        .body(export_request(1, now_ns).encode_to_vec())
+        .send()
+        .await
+        .expect("export request completes");
+    assert_eq!(written.status(), 200);
+    let time_s = (now_ns / 1_000_000_000 + 1).to_string();
+    let answered: serde_json::Value = client
+        .get(format!("{base}/api/v1/query"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .query(&[("query", "adm_series_0"), ("time", time_s.as_str())])
+        .send()
+        .await
+        .expect("query request completes")
+        .json()
+        .await
+        .expect("JSON body");
+    assert_eq!(
+        answered["data"]["result"].as_array().map(Vec::len),
+        Some(1),
+        "the query reads the written series: {answered}"
+    );
+
+    // Background loops share the store, so the scrape is compared with totals
+    // that read the same on both sides of it.
+    let mut settled = None;
+    for _ in 0..50 {
+        let before = metrics.snapshot();
+        let body = scrape(&running).await;
+        if metrics.snapshot() == before {
+            settled = Some((before, body));
+            break;
+        }
+    }
+    let (totals, body) = settled.expect("a scrape with no store call beside it");
+    running.shutdown().await.expect("graceful shutdown");
+    assert!(totals.put.calls > 0, "the write put objects: {totals:?}");
+    assert!(totals.get.calls > 0, "the query read objects: {totals:?}");
+
+    let whole = |_: StoreOp| vec![None];
+    assert_store_family(&body, "ravel_store_calls_total", whole, |op, _| {
+        totals.op(op).calls as f64
+    });
+    assert_store_family(&body, "ravel_store_ok_total", whole, |op, _| {
+        totals.op(op).ok as f64
+    });
+    assert_store_family(&body, "ravel_store_bytes_total", whole, |op, _| {
+        totals.op(op).bytes as f64
+    });
+    assert_store_family(
+        &body,
+        "ravel_store_errors_total",
+        |_| {
+            StoreErrorClass::ALL
+                .iter()
+                .map(|class| Some(("error_kind", class.name().to_string())))
+                .collect()
+        },
+        |op, i| totals.op(op).errors[i] as f64,
+    );
+    assert_store_family(
+        &body,
+        "ravel_store_latency_seconds_bucket",
+        |_| {
+            LATENCY_BUCKET_BOUNDS_MICROS
+                .iter()
+                .map(|bound| (*bound as f64 / 1e6).to_string())
+                .chain(["+Inf".to_string()])
+                .map(|le| Some(("le", le)))
+                .collect()
+        },
+        |op, i| {
+            let buckets = &totals.op(op).latency_micros_buckets;
+            buckets[..=i].iter().sum::<u64>() as f64
+        },
+    );
+    assert_store_family(
+        &body,
+        "ravel_store_latency_seconds_count",
+        whole,
+        |op, _| totals.op(op).calls as f64,
+    );
+    assert_store_family(&body, "ravel_store_latency_seconds_sum", whole, |op, _| {
+        totals.op(op).latency_nanos_total as f64 / 1e9
+    });
+    // The memory store sends no HTTP request, so each of these is a zero.
+    assert_store_family(
+        &body,
+        "ravel_store_attempts_total",
+        |op| {
+            let kinds: &[&str] = match op {
+                StoreOp::Get => &["whole", "range"],
+                StoreOp::Put => &[
+                    "whole",
+                    "multipart_create",
+                    "multipart_part",
+                    "multipart_complete",
+                    "multipart_abort",
+                ],
+                _ => &["whole"],
+            };
+            kinds
+                .iter()
+                .map(|kind| Some(("kind", kind.to_string())))
+                .collect()
+        },
+        |op, _| totals.op(op).attempts as f64,
+    );
+    assert_store_family(&body, "ravel_store_cancelled_total", whole, |op, _| {
+        totals
+            .billed
+            .op(op)
+            .cancelled
+            .counted()
+            .expect("an instrumented store counts cancelled calls") as f64
+    });
+
+    for name in [
+        "ravel_store_retries_total",
+        "ravel_store_wire_bytes_sent_total",
+        "ravel_store_wire_bytes_received_total",
+    ] {
+        assert!(
+            body.contains(&format!("# TYPE {name} counter\n")),
+            "{name} TYPE line:\n{body}"
+        );
+        assert_eq!(mode_only_samples(&body, name), Vec::<&str>::new(), "{name}");
+    }
 }

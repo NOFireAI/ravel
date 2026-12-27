@@ -5454,7 +5454,7 @@ mod fold_race {
         let snapshot = crate::metrics::MaintenanceSafetySnapshot::from_metrics(safety, 0);
         let body = crate::metrics::render(
             crate::config::Mode::Maintain,
-            &ravel_object_store::instrument::StoreMetricsSnapshot::default(),
+            &crate::metrics::StoreFamilySnapshot::default(),
             &[],
             &crate::metrics::CatalogCountersSnapshot::default(),
             None,

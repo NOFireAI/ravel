@@ -42,9 +42,10 @@
 //! by ADR-3541 decision 3 for the subject-drop counter, and `cause` added by
 //! issue #3653 for the provisioning read-failure counter, and `stage` added by
 //! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
-//! decision 2 for the acknowledgement counter). The keys come from
-//! sixty-five `Label` variants, sixty-eight in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and sixty-nine in a `flight-sql` build,
+//! decision 2 for the acknowledgement counter, and `task` added by ADR-5559
+//! decision 1 for the per-operation store families). The keys come from
+//! sixty-seven `Label` variants, seventy in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and seventy-one in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -55,7 +56,7 @@
 //! `Level` (log/tracing
 //! severity) and `ScrubLevel` (issue #1686, which part of the commit lineage
 //! -- `l0`/`l1`/`rewrite` -- a scrub target came from) both render `level`,
-//! `MergeMemoryKind`, `DeletedObjectKind` and, in a `sql` build, `DdlKind`
+//! `MergeMemoryKind`, `DeletedObjectKind`, `AttemptKind` and, in a `sql` build, `DdlKind`
 //! render `kind`, `AlertOutcome`, `IpcryptOutcome`, `HeadHoldOutcome`, `KeyIndexOutcome`,
 //! `PromqlOutcome` and,
 //! in a `sql` build,
@@ -113,11 +114,11 @@ use ravel_ingest::{
 use ravel_maintain::ScrubLevel;
 use ravel_maintain::UnreadableReason;
 use ravel_maintain::sweep::CatalogObjectKind;
-use ravel_object_store::StoreMetrics;
 use ravel_object_store::instrument::{
     ControlPlaneMetricsSnapshot, LATENCY_BUCKET_BOUNDS_MICROS, LATENCY_BUCKET_COUNT,
-    StoreErrorClass, StoreMetricsSnapshot, StoreOp,
+    OpMetricsSnapshot, StoreErrorClass, StoreOp,
 };
+use ravel_object_store::{AttemptKind, Count, OpBilledSnapshot, StoreMetrics, StoreTask};
 use ravel_query::http::MetadataCacheCounters;
 use ravel_types::accounting::{
     CostEstimate, QueryAccountingSnapshot, QueryCostRecorder, QueryWorkloadClass,
@@ -305,6 +306,14 @@ pub enum Label {
     Signal(Signal),
     Mode(Mode),
     Op(StoreOp),
+    /// Which part of the process issued a store call (ADR-5559 decision 1). A
+    /// closed enum owned by `ravel_object_store`, which also owns the spelling.
+    /// The only variant with the `task` key.
+    StoreTask(StoreTask),
+    /// What one billed store request asked for (ADR-5559 decision 2): `whole`,
+    /// `range`, or one of the four multipart requests. A closed enum owned by
+    /// `ravel_object_store`. Shares the `kind` key with `MergeMemoryKind`.
+    AttemptKind(AttemptKind),
     ErrorKind(StoreErrorClass),
     WorkloadClass(WorkloadClass),
     Level(Level),
@@ -831,6 +840,8 @@ impl Label {
             Label::Signal(_) => "signal",
             Label::Mode(_) => "mode",
             Label::Op(_) => "op",
+            Label::StoreTask(_) => "task",
+            Label::AttemptKind(_) => "kind",
             Label::ErrorKind(_) => "error_kind",
             Label::WorkloadClass(_) => "workload_class",
             Label::Level(_) => "level",
@@ -917,6 +928,8 @@ impl Label {
             Label::Signal(signal) => signal_name(*signal).to_string(),
             Label::Mode(mode) => mode_name(*mode).to_string(),
             Label::Op(op) => op.name().to_string(),
+            Label::StoreTask(task) => task.name().to_string(),
+            Label::AttemptKind(kind) => kind.name().to_string(),
             Label::ErrorKind(class) => class.name().to_string(),
             Label::WorkloadClass(class) => class.name().to_string(),
             Label::Level(level) => level.name().to_string(),
@@ -1203,106 +1216,239 @@ fn bucket_le(index: usize) -> String {
     }
 }
 
-fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreMetricsSnapshot) {
-    write_header(
-        out,
-        "ravel_store_calls_total",
-        "Completed object-store calls, by operation.",
-        "counter",
-    );
-    for op in StoreOp::ALL {
-        write_sample(
-            out,
-            "ravel_store_calls_total",
-            &[Label::Mode(mode), Label::Op(op)],
-            snapshot.op(op).calls,
-        );
+/// The counts of one store task and operation.
+#[derive(Debug, Clone)]
+pub struct StoreTaskOpSnapshot {
+    pub task: StoreTask,
+    pub op: StoreOp,
+    pub counts: OpMetricsSnapshot,
+    pub billed: OpBilledSnapshot,
+}
+
+/// What the `ravel_store_*` families render, apart from the control plane: one
+/// row per operation and task, and the two store-wide totals.
+#[derive(Debug, Clone)]
+pub struct StoreFamilySnapshot {
+    pub rows: Vec<StoreTaskOpSnapshot>,
+    pub get_unverified: u64,
+    pub list_unaddressable: u64,
+}
+
+impl StoreFamilySnapshot {
+    /// Every task and operation, those with no calls included.
+    pub fn of(metrics: &StoreMetrics) -> Self {
+        let tasks = StoreTask::ALL.map(|task| (task, metrics.task_snapshot(task)));
+        let rows = StoreOp::ALL
+            .iter()
+            .flat_map(|&op| {
+                tasks
+                    .iter()
+                    .map(move |(task, snapshot)| StoreTaskOpSnapshot {
+                        task: *task,
+                        op,
+                        counts: *snapshot.op(op),
+                        billed: snapshot.billed().op(op),
+                    })
+            })
+            .collect();
+        StoreFamilySnapshot {
+            rows,
+            get_unverified: metrics.get_unverified(),
+            list_unaddressable: metrics.list_unaddressable(),
+        }
     }
+}
+
+impl Default for StoreFamilySnapshot {
+    /// Every task and operation at zero, and no billed count recorded.
+    fn default() -> Self {
+        Self::of(&StoreMetrics::default())
+    }
+}
+
+/// The kinds a request of `op` can have, the `kind` values
+/// `ravel_store_attempts_total` renders for it.
+fn attempt_kinds(op: StoreOp) -> &'static [AttemptKind] {
+    match op {
+        StoreOp::Get => &[AttemptKind::Whole, AttemptKind::Range],
+        StoreOp::Put => &[
+            AttemptKind::Whole,
+            AttemptKind::MultipartCreate,
+            AttemptKind::MultipartPart,
+            AttemptKind::MultipartComplete,
+            AttemptKind::MultipartAbort,
+        ],
+        StoreOp::Head | StoreOp::List | StoreOp::ListDelimited | StoreOp::Delete => {
+            &[AttemptKind::Whole]
+        }
+    }
+}
+
+/// The attempts of `kind` in `row`. A store with no HTTP connector does not
+/// split its attempts by kind; [`StoreMetrics::record_attempt`], the one way it
+/// can record any, records them as `whole`.
+fn attempts_of_kind(row: &StoreTaskOpSnapshot, kind: AttemptKind) -> u64 {
+    match (row.billed.attempts(kind), kind) {
+        (Count::Counted(n), _) => n,
+        (Count::NotCounted, AttemptKind::Whole) => row.counts.attempts,
+        (Count::NotCounted, _) => 0,
+    }
+}
+
+/// One counter family with one sample per row, except the rows `value` has no
+/// figure for.
+fn write_store_counter(
+    out: &mut String,
+    mode: Mode,
+    snapshot: &StoreFamilySnapshot,
+    name: &str,
+    help: &str,
+    value: impl Fn(&StoreTaskOpSnapshot) -> Option<u64>,
+) {
+    write_header(out, name, help, "counter");
+    for row in &snapshot.rows {
+        if let Some(value) = value(row) {
+            write_sample(out, name, &store_labels(mode, row), value);
+        }
+    }
+}
+
+fn store_labels(mode: Mode, row: &StoreTaskOpSnapshot) -> [Label; 3] {
+    [
+        Label::Mode(mode),
+        Label::Op(row.op),
+        Label::StoreTask(row.task),
+    ]
+}
+
+fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnapshot) {
+    write_store_counter(
+        out,
+        mode,
+        snapshot,
+        "ravel_store_calls_total",
+        "Completed object-store calls, by operation and issuing task.",
+        |row| Some(row.counts.calls),
+    );
 
     write_header(
         out,
         "ravel_store_attempts_total",
-        "Billed HTTP requests, by operation (issue #928). >= \
-         ravel_store_calls_total when every store the call counter sees shares \
-         this metrics handle, which the server wires up: the base S3 store and \
-         every per-tenant KMS-routed store record attempts into one block. \
-         Retries are one reason it exceeds the call count and not the only one: \
-         a whole-object read and a multipart write each issue several HTTP \
-         requests per logical call, so the difference is not a retry count. Zero \
-         for a non-HTTP backend.",
+        "Billed HTTP requests, by operation, issuing task and request kind (issue \
+         #928), counted when each is sent. The kinds are whole and range for get; \
+         whole, multipart_create, multipart_part, multipart_complete and \
+         multipart_abort for put; whole for every other operation. The \
+         difference from ravel_store_calls_total is not a retry count, because a \
+         ranged read and a multipart write each issue several requests per call: \
+         read ravel_store_retries_total. Zero for a non-HTTP backend.",
         "counter",
     );
-    for op in StoreOp::ALL {
-        write_sample(
-            out,
-            "ravel_store_attempts_total",
-            &[Label::Mode(mode), Label::Op(op)],
-            snapshot.op(op).attempts,
-        );
-    }
-
-    write_header(
-        out,
-        "ravel_store_ok_total",
-        "Object-store calls that returned Ok, by operation.",
-        "counter",
-    );
-    for op in StoreOp::ALL {
-        write_sample(
-            out,
-            "ravel_store_ok_total",
-            &[Label::Mode(mode), Label::Op(op)],
-            snapshot.op(op).ok,
-        );
-    }
-
-    write_header(
-        out,
-        "ravel_store_errors_total",
-        "Object-store call failures, by operation and error kind.",
-        "counter",
-    );
-    for op in StoreOp::ALL {
-        let op_snapshot = snapshot.op(op);
-        for class in StoreErrorClass::ALL {
+    for row in &snapshot.rows {
+        for &kind in attempt_kinds(row.op) {
             write_sample(
                 out,
-                "ravel_store_errors_total",
-                &[Label::Mode(mode), Label::Op(op), Label::ErrorKind(class)],
-                op_snapshot.error_count(class),
+                "ravel_store_attempts_total",
+                &[
+                    Label::Mode(mode),
+                    Label::Op(row.op),
+                    Label::StoreTask(row.task),
+                    Label::AttemptKind(kind),
+                ],
+                attempts_of_kind(row, kind),
             );
         }
     }
 
+    for (name, help, count) in [
+        (
+            "ravel_store_retries_total",
+            "Billed HTTP requests that sent a request again after an earlier send of \
+             it failed, by operation and issuing task. Included in \
+             ravel_store_attempts_total. A series the store does not count is absent, \
+             not zero.",
+            (|billed| billed.retries) as fn(&OpBilledSnapshot) -> Count,
+        ),
+        (
+            "ravel_store_cancelled_total",
+            "Object-store calls dropped before they completed, by operation and \
+             issuing task. Not included in ravel_store_calls_total. A series the \
+             store does not count is absent, not zero.",
+            |billed| billed.cancelled,
+        ),
+        (
+            "ravel_store_wire_bytes_sent_total",
+            "Request body bytes, counted once per attempt that offered them, by \
+             operation and issuing task. Headers, TLS and framing are not counted. A \
+             series the store does not count is absent, not zero.",
+            |billed| billed.wire_bytes_sent,
+        ),
+        (
+            "ravel_store_wire_bytes_received_total",
+            "Response body bytes as read off the response, listing pages included, by \
+             operation and issuing task. Headers, TLS and framing are not counted. A \
+             series the store does not count is absent, not zero.",
+            |billed| billed.wire_bytes_received,
+        ),
+    ] {
+        write_store_counter(out, mode, snapshot, name, help, |row| {
+            count(&row.billed).counted()
+        });
+    }
+
+    write_store_counter(
+        out,
+        mode,
+        snapshot,
+        "ravel_store_ok_total",
+        "Object-store calls that returned Ok, by operation and issuing task.",
+        |row| Some(row.counts.ok),
+    );
+
     write_header(
         out,
-        "ravel_store_bytes_total",
-        "Bytes returned by a successful get or offered by a put, by operation.",
+        "ravel_store_errors_total",
+        "Object-store call failures, by operation, issuing task and error kind.",
         "counter",
     );
-    for op in StoreOp::ALL {
-        write_sample(
-            out,
-            "ravel_store_bytes_total",
-            &[Label::Mode(mode), Label::Op(op)],
-            snapshot.op(op).bytes,
-        );
+    for row in &snapshot.rows {
+        for class in StoreErrorClass::ALL {
+            write_sample(
+                out,
+                "ravel_store_errors_total",
+                &[
+                    Label::Mode(mode),
+                    Label::Op(row.op),
+                    Label::StoreTask(row.task),
+                    Label::ErrorKind(class),
+                ],
+                row.counts.error_count(class),
+            );
+        }
     }
+
+    write_store_counter(
+        out,
+        mode,
+        snapshot,
+        "ravel_store_bytes_total",
+        "Bytes returned by a successful get or offered by a put, by operation and issuing task.",
+        |row| Some(row.counts.bytes),
+    );
 
     write_header(
         out,
         "ravel_store_latency_seconds",
-        "Object-store call latency, by operation.",
+        "Object-store call latency, by operation and issuing task.",
         "histogram",
     );
-    for op in StoreOp::ALL {
-        let op_snapshot = snapshot.op(op);
-        let cumulative = cumulative_buckets(&op_snapshot.latency_micros_buckets);
+    for row in &snapshot.rows {
+        let labels = store_labels(mode, row);
+        let cumulative = cumulative_buckets(&row.counts.latency_micros_buckets);
         for (i, count) in cumulative.iter().enumerate() {
             write_histogram_bucket(
                 out,
                 "ravel_store_latency_seconds_bucket",
-                &[Label::Mode(mode), Label::Op(op)],
+                &labels,
                 &bucket_le(i),
                 *count,
             );
@@ -1310,20 +1456,20 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreMetricsSnap
         write_sample_f64(
             out,
             "ravel_store_latency_seconds_sum",
-            &[Label::Mode(mode), Label::Op(op)],
-            op_snapshot.latency_nanos_total as f64 / 1_000_000_000.0,
+            &labels,
+            row.counts.latency_nanos_total as f64 / 1_000_000_000.0,
         );
         // `_count` must equal the `+Inf` bucket, so it is read from the same
-        // cumulative array rather than from `op_snapshot.calls`. `snapshot()`
+        // cumulative array rather than from `counts.calls`. A task snapshot
         // is a scrape, not a consistent cut: `OpMetrics::record` increments
-        // `calls` before the latency bucket, and `snapshot()` loads the
+        // `calls` before the latency bucket, and the snapshot loads the
         // buckets before `calls`, so a scrape concurrent with a call would
         // otherwise report `_count` greater than `+Inf` and violate the
         // exposition format.
         write_sample(
             out,
             "ravel_store_latency_seconds_count",
-            &[Label::Mode(mode), Label::Op(op)],
+            &labels,
             cumulative[LATENCY_BUCKET_COUNT - 1],
         );
     }
@@ -11494,7 +11640,7 @@ fn render_sql_slice_tls_dial_family(out: &mut String, mode: Mode, dials: Option<
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     mode: Mode,
-    store: &StoreMetricsSnapshot,
+    store: &StoreFamilySnapshot,
     ingest: &[IngestPipelineSnapshot],
     catalog: &CatalogCountersSnapshot,
     maintain: Option<&MaintenanceDiscoverySnapshot>,
@@ -11989,7 +12135,7 @@ pub struct MetricsState {
 /// avoidance of one for the same underlying reason (probe cost and blast
 /// radius).
 async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse {
-    let store_snapshot = state.store_metrics.snapshot();
+    let store_snapshot = StoreFamilySnapshot::of(&state.store_metrics);
 
     let mut pipelines = Vec::new();
     if let Some(router) = &state.ingest_router {
@@ -12597,29 +12743,186 @@ mod tests {
     use std::collections::HashSet;
 
     use ravel_ingest::PendingAckBudget;
-    use ravel_object_store::instrument::{OpMetricsSnapshot, STORE_ERROR_CLASS_COUNT};
+    use ravel_object_store::instrument::STORE_ERROR_CLASS_COUNT;
 
     use super::*;
 
-    fn populated_store_snapshot() -> StoreMetricsSnapshot {
+    fn populated_store_snapshot() -> StoreFamilySnapshot {
         let mut errors = [0u64; STORE_ERROR_CLASS_COUNT];
         errors[StoreErrorClass::NotFound.index()] = 2;
         let mut latency_micros_buckets = [0u64; LATENCY_BUCKET_COUNT];
         latency_micros_buckets[0] = 3;
         latency_micros_buckets[2] = 4;
-        let get = OpMetricsSnapshot {
+        let mut snapshot = StoreFamilySnapshot::default();
+        let row = store_row(&mut snapshot, StoreTask::Scan, StoreOp::Get);
+        row.counts = OpMetricsSnapshot {
             calls: 7,
             ok: 5,
             errors,
             bytes: 4096,
-            // Above calls: the retry (billed) overhead #928 exposes.
+            // Above calls: the billed overhead #928 exposes.
             attempts: 9,
             latency_micros_buckets,
             latency_nanos_total: 900_000,
         };
-        StoreMetricsSnapshot {
-            get,
-            ..StoreMetricsSnapshot::default()
+        row.billed = OpBilledSnapshot {
+            attempts_by_kind: [3, 6, 0, 0, 0, 0].map(Count::Counted),
+            retries: Count::Counted(1),
+            cancelled: Count::Counted(8),
+            wire_bytes_sent: Count::Counted(11),
+            wire_bytes_received: Count::Counted(4200),
+        };
+        snapshot
+    }
+
+    fn store_row(
+        snapshot: &mut StoreFamilySnapshot,
+        task: StoreTask,
+        op: StoreOp,
+    ) -> &mut StoreTaskOpSnapshot {
+        snapshot
+            .rows
+            .iter_mut()
+            .find(|row| row.task == task && row.op == op)
+            .expect("a row per task and operation")
+    }
+
+    /// Every `ravel_store_*` line of one task and operation, histogram buckets
+    /// apart, exactly: each count under its own family, the retries and wire
+    /// bytes a store records, and only the two kinds a get can have.
+    #[test]
+    fn store_family_renders_the_exact_lines_of_one_task_and_op() {
+        let mut body = String::new();
+        render_store_family(&mut body, Mode::All, &populated_store_snapshot());
+        let scan_get: Vec<&str> = body
+            .lines()
+            .filter(|line| line.contains("op=\"get\",task=\"scan\""))
+            .filter(|line| !line.contains("_bucket{"))
+            .filter(|line| !line.contains("error_kind") || line.contains("not_found"))
+            .collect();
+        let labels = "mode=\"all\",op=\"get\",task=\"scan\"";
+        assert_eq!(
+            scan_get,
+            [
+                format!("ravel_store_calls_total{{{labels}}} 7"),
+                format!("ravel_store_attempts_total{{{labels},kind=\"whole\"}} 3"),
+                format!("ravel_store_attempts_total{{{labels},kind=\"range\"}} 6"),
+                format!("ravel_store_retries_total{{{labels}}} 1"),
+                format!("ravel_store_cancelled_total{{{labels}}} 8"),
+                format!("ravel_store_wire_bytes_sent_total{{{labels}}} 11"),
+                format!("ravel_store_wire_bytes_received_total{{{labels}}} 4200"),
+                format!("ravel_store_ok_total{{{labels}}} 5"),
+                format!("ravel_store_errors_total{{{labels},error_kind=\"not_found\"}} 2"),
+                format!("ravel_store_bytes_total{{{labels}}} 4096"),
+                format!("ravel_store_latency_seconds_sum{{{labels}}} 0.0009"),
+                format!("ravel_store_latency_seconds_count{{{labels}}} 7"),
+            ],
+            "{body}"
+        );
+    }
+
+    /// A count that reads [`Count::NotCounted`] has no sample, whatever the
+    /// other counts of its row and the same count of other rows read, and its
+    /// family says so in the HELP text.
+    #[test]
+    fn store_family_omits_a_count_the_store_does_not_record() {
+        let mut snapshot = populated_store_snapshot();
+        store_row(&mut snapshot, StoreTask::Scan, StoreOp::Get)
+            .billed
+            .retries = Count::NotCounted;
+        store_row(&mut snapshot, StoreTask::Fold, StoreOp::Put)
+            .billed
+            .retries = Count::Counted(0);
+        let mut body = String::new();
+        render_store_family(&mut body, Mode::All, &snapshot);
+        for (family, samples) in [
+            (
+                "ravel_store_retries_total",
+                vec!["ravel_store_retries_total{mode=\"all\",op=\"put\",task=\"fold\"} 0"],
+            ),
+            (
+                "ravel_store_cancelled_total",
+                vec!["ravel_store_cancelled_total{mode=\"all\",op=\"get\",task=\"scan\"} 8"],
+            ),
+            (
+                "ravel_store_wire_bytes_sent_total",
+                vec!["ravel_store_wire_bytes_sent_total{mode=\"all\",op=\"get\",task=\"scan\"} 11"],
+            ),
+            (
+                "ravel_store_wire_bytes_received_total",
+                vec![
+                    "ravel_store_wire_bytes_received_total{mode=\"all\",op=\"get\",task=\"scan\"} 4200",
+                ],
+            ),
+        ] {
+            assert_eq!(family_samples(&body, family), samples, "{family}");
+            let help = body
+                .lines()
+                .find(|line| line.starts_with(&format!("# HELP {family} ")))
+                .expect("a HELP line");
+            assert!(
+                help.ends_with("A series the store does not count is absent, not zero."),
+                "{help}"
+            );
+        }
+    }
+
+    /// The `kind` values rendered per operation are the ones it can have, for
+    /// every task, and they sum to the row's attempts whether or not the store
+    /// splits them by kind.
+    #[test]
+    fn store_attempts_render_the_kinds_each_op_can_have() {
+        let mut snapshot = populated_store_snapshot();
+        let put = store_row(&mut snapshot, StoreTask::Ingest, StoreOp::Put);
+        put.counts.attempts = 31;
+        put.billed.attempts_by_kind = [1, 0, 2, 4, 8, 16].map(Count::Counted);
+        // Attempts of a store with no HTTP connector: a total, no split.
+        store_row(&mut snapshot, StoreTask::Fold, StoreOp::Get)
+            .counts
+            .attempts = 5;
+        let mut body = String::new();
+        render_store_family(&mut body, Mode::All, &snapshot);
+        let samples = family_samples(&body, "ravel_store_attempts_total");
+
+        let multipart = [
+            "whole",
+            "multipart_create",
+            "multipart_part",
+            "multipart_complete",
+            "multipart_abort",
+        ];
+        let mut expected = 0;
+        for (op, kinds) in [
+            (StoreOp::Put, &multipart[..]),
+            (StoreOp::Get, &["whole", "range"][..]),
+            (StoreOp::Head, &["whole"][..]),
+            (StoreOp::List, &["whole"][..]),
+            (StoreOp::ListDelimited, &["whole"][..]),
+            (StoreOp::Delete, &["whole"][..]),
+        ] {
+            for task in StoreTask::ALL {
+                let prefix = format!(
+                    "ravel_store_attempts_total{{mode=\"all\",op=\"{}\",task=\"{}\",kind=\"",
+                    op.name(),
+                    task.name()
+                );
+                let (rendered, values): (Vec<&str>, Vec<u64>) = samples
+                    .iter()
+                    .filter_map(|line| line.strip_prefix(&prefix)?.split_once("\"} "))
+                    .map(|(kind, value)| (kind, value.parse::<u64>().expect("an integer")))
+                    .unzip();
+                assert_eq!(rendered, kinds, "{prefix}");
+                let attempts = store_row(&mut snapshot, task, op).counts.attempts;
+                assert_eq!(values.iter().sum::<u64>(), attempts, "{prefix}");
+                expected += kinds.len();
+            }
+        }
+        assert_eq!(samples.len(), expected, "no sample outside the sets above");
+        for (kind, value) in multipart.iter().zip([1, 2, 4, 8, 16]) {
+            let line = format!(
+                "ravel_store_attempts_total{{mode=\"all\",op=\"put\",task=\"ingest\",kind=\"{kind}\"}} {value}"
+            );
+            assert!(samples.contains(&line.as_str()), "missing {line}");
         }
     }
 
@@ -12752,7 +13055,7 @@ mod tests {
             metrics.record_get_unverified();
         }
         let mut body = String::new();
-        render_store_family(&mut body, Mode::All, &metrics.snapshot());
+        render_store_family(&mut body, Mode::All, &StoreFamilySnapshot::of(&metrics));
         assert_eq!(
             body.matches("# TYPE ravel_store_get_unverified_total counter\n")
                 .count(),
@@ -12773,7 +13076,7 @@ mod tests {
         metrics.record_list_unaddressable(3);
         metrics.record_get_unverified();
         let mut body = String::new();
-        render_store_family(&mut body, Mode::All, &metrics.snapshot());
+        render_store_family(&mut body, Mode::All, &StoreFamilySnapshot::of(&metrics));
         assert_eq!(
             body.matches("# TYPE ravel_store_list_unaddressable_total counter\n")
                 .count(),
@@ -12816,7 +13119,7 @@ mod tests {
         assert!(!body.contains("op=\""), "no op label:\n{body}");
 
         let mut store = String::new();
-        render_store_family(&mut store, Mode::Query, &StoreMetricsSnapshot::default());
+        render_store_family(&mut store, Mode::Query, &StoreFamilySnapshot::default());
         assert!(!store.contains("control_plane"), "{store}");
     }
 
@@ -12838,7 +13141,7 @@ mod tests {
 
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -12925,34 +13228,38 @@ mod tests {
         );
 
         assert!(
-            body.contains("ravel_store_calls_total{mode=\"all\",op=\"get\"} 7"),
+            body.contains("ravel_store_calls_total{mode=\"all\",op=\"get\",task=\"scan\"} 7"),
             "missing calls sample:\n{body}"
         );
         assert!(
-            body.contains("ravel_store_attempts_total{mode=\"all\",op=\"get\"} 9"),
+            body.contains(
+                "ravel_store_attempts_total{mode=\"all\",op=\"get\",task=\"scan\",kind=\"range\"} 6"
+            ),
             "missing attempts sample (billed requests incl. retries, #928):\n{body}"
         );
         assert!(
-            body.contains("ravel_store_ok_total{mode=\"all\",op=\"get\"} 5"),
+            body.contains("ravel_store_ok_total{mode=\"all\",op=\"get\",task=\"scan\"} 5"),
             "missing ok sample:\n{body}"
         );
         assert!(
             body.contains(
-                "ravel_store_errors_total{mode=\"all\",op=\"get\",error_kind=\"not_found\"} 2"
+                "ravel_store_errors_total{mode=\"all\",op=\"get\",task=\"scan\",error_kind=\"not_found\"} 2"
             ),
             "missing errors sample:\n{body}"
         );
         assert!(
-            body.contains("ravel_store_bytes_total{mode=\"all\",op=\"get\"} 4096"),
+            body.contains("ravel_store_bytes_total{mode=\"all\",op=\"get\",task=\"scan\"} 4096"),
             "missing bytes sample:\n{body}"
         );
         assert!(
-            body.contains("ravel_store_latency_seconds_count{mode=\"all\",op=\"get\"} 7"),
+            body.contains(
+                "ravel_store_latency_seconds_count{mode=\"all\",op=\"get\",task=\"scan\"} 7"
+            ),
             "missing histogram count sample:\n{body}"
         );
         assert!(
             body.contains(
-                "ravel_store_latency_seconds_bucket{mode=\"all\",op=\"get\",le=\"+Inf\"} 7"
+                "ravel_store_latency_seconds_bucket{mode=\"all\",op=\"get\",task=\"scan\",le=\"+Inf\"} 7"
             ),
             "overflow bucket must equal the count:\n{body}"
         );
@@ -12992,6 +13299,8 @@ mod tests {
             Label::Signal(Signal::Metrics),
             Label::Mode(Mode::All),
             Label::Op(StoreOp::Get),
+            Label::StoreTask(StoreTask::Scan),
+            Label::AttemptKind(AttemptKind::Range),
             Label::ErrorKind(StoreErrorClass::NotFound),
             Label::WorkloadClass(WorkloadClass::Interactive),
             Label::Level(Level::Info),
@@ -13067,6 +13376,8 @@ mod tests {
                 Label::Signal(_) => "signal",
                 Label::Mode(_) => "mode",
                 Label::Op(_) => "op",
+                Label::StoreTask(_) => "task",
+                Label::AttemptKind(_) => "kind",
                 Label::ErrorKind(_) => "error_kind",
                 Label::WorkloadClass(_) => "workload_class",
                 Label::Level(_) => "level",
@@ -13157,6 +13468,11 @@ mod tests {
                 "signal",
                 "mode",
                 "op",
+                // StoreTask (ADR-5559 decision 1) is the thirtieth key, for the
+                // per-operation store families only.
+                "task",
+                // AttemptKind (ADR-5559 decision 2) reuses the `kind` key.
+                "kind",
                 "error_kind",
                 "workload_class",
                 "level",
@@ -13300,18 +13616,18 @@ mod tests {
              `component`, ADR-0071's `class` (issue #1722), ADR-0873 decision 2's `carrier`, \
              ADR-1702 decision 11's `gate`/`site`/`worker`, ADR-1746's `family`, ADR-2993's \
              `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, \
-             issue #4819's `stage`, ADR-5479's `ack_mode`, and issue #1686's `level` reuse by `ScrubLevel`"
+             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, and issue #1686's `level` reuse by `ScrubLevel`"
         );
         assert_eq!(
             one_of_each.len(),
-            65,
-            "exactly 65 label variants every build has, 29 distinct keys (sql adds DdlKind, \
+            67,
+            "exactly 67 label variants every build has, 30 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
             keys.iter().collect::<HashSet<_>>().len(),
-            29,
-            "exactly 29 distinct keys"
+            30,
+            "exactly 30 distinct keys"
         );
     }
 
@@ -14297,7 +14613,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -14381,7 +14697,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -14632,7 +14948,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -14711,7 +15027,7 @@ mod tests {
         )];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -14781,7 +15097,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -14902,7 +15218,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -14987,7 +15303,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -15079,7 +15395,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -15295,7 +15611,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -15383,7 +15699,7 @@ mod tests {
         ];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -15476,7 +15792,7 @@ mod tests {
         )];
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -15539,7 +15855,7 @@ mod tests {
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &catalog,
             None,
@@ -15591,7 +15907,7 @@ mod tests {
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &catalog,
             None,
@@ -15668,7 +15984,7 @@ mod tests {
         let render_in = |mode| {
             render(
                 mode,
-                &StoreMetricsSnapshot::default(),
+                &StoreFamilySnapshot::default(),
                 &[],
                 &catalog,
                 None,
@@ -15817,7 +16133,7 @@ mod tests {
         };
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &catalog,
             None,
@@ -17534,7 +17850,7 @@ mod tests {
     fn catalog_fold_liveness_gauge_renders_zero_before_any_successful_fold() {
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -17753,7 +18069,7 @@ mod tests {
     fn render_with_can_fold(mode: Mode, can_fold: bool) -> String {
         render(
             mode,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -17791,7 +18107,7 @@ mod tests {
     fn zero_valued_snapshot_renders_valid_output_not_omitted() {
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -17826,7 +18142,9 @@ mod tests {
 
         assert!(!body.is_empty(), "a zero snapshot must still render text");
         assert!(
-            body.contains("ravel_store_calls_total{mode=\"maintain\",op=\"get\"} 0"),
+            body.contains(
+                "ravel_store_calls_total{mode=\"maintain\",op=\"get\",task=\"unattributed\"} 0"
+            ),
             "zero store counters must render, not be omitted:\n{body}"
         );
         assert!(
@@ -17839,7 +18157,7 @@ mod tests {
         );
         assert!(
             body.contains(
-                "ravel_store_latency_seconds_bucket{mode=\"maintain\",op=\"get\",le=\"+Inf\"} 0"
+                "ravel_store_latency_seconds_bucket{mode=\"maintain\",op=\"get\",task=\"unattributed\",le=\"+Inf\"} 0"
             ),
             "zero histogram must still render every bucket:\n{body}"
         );
@@ -17866,7 +18184,7 @@ mod tests {
         };
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             Some(&snapshot),
@@ -17927,7 +18245,7 @@ mod tests {
         ];
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -18017,7 +18335,7 @@ mod tests {
     fn render_includes_store_probe_family() {
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -18137,7 +18455,7 @@ mod tests {
         };
         let body = render(
             Mode::Query,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -18197,7 +18515,7 @@ mod tests {
     fn render_omits_durable_auth_family_when_absent() {
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -18494,7 +18812,7 @@ mod tests {
         };
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -18936,7 +19254,7 @@ mod tests {
         };
         let body = render(
             Mode::Query,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -19039,7 +19357,7 @@ mod tests {
         // Absent entirely when the process is not distributing.
         let off = render(
             Mode::Query,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -19595,7 +19913,7 @@ mod tests {
         };
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -19733,7 +20051,7 @@ mod tests {
     fn render_omits_scrub_family_when_absent() {
         let body = render(
             Mode::Query,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -19828,7 +20146,7 @@ mod tests {
         };
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -19898,7 +20216,7 @@ mod tests {
         };
         let body = render(
             Mode::All,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -19980,7 +20298,7 @@ mod tests {
         let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -20136,7 +20454,7 @@ mod tests {
         let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -20389,7 +20707,7 @@ mod tests {
         };
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -20493,7 +20811,7 @@ mod tests {
         let snapshot = MaintenanceSafetySnapshot::from_metrics(&safety, 0);
         let body = render(
             Mode::Maintain,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -21151,7 +21469,7 @@ mod tests {
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -21428,7 +21746,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -21476,7 +21794,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         // the catalog byte cache, so the whole family is absent.
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -22190,7 +22508,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -22280,7 +22598,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -22369,7 +22687,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         let hash = ravel_types::TenantId::new("skewed").hash().to_hex();
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -22452,7 +22770,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
         };
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -22570,7 +22888,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
     fn render_query_only(metrics: &QueryAccountingMetrics) -> String {
         render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -22830,7 +23148,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
     ) -> String {
         render(
             mode,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &[],
             &CatalogCountersSnapshot::default(),
             None,
@@ -23717,7 +24035,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
 
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
@@ -23845,7 +24163,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
 
         let body = render(
             Mode::Gateway,
-            &StoreMetricsSnapshot::default(),
+            &StoreFamilySnapshot::default(),
             &ingest,
             &CatalogCountersSnapshot::default(),
             None,
