@@ -3585,13 +3585,28 @@ retention pass failed before its first delete, so expired logs data stayed
 past its window. Any other error on that LIST, such as a timeout
 or a throttle, still fails the pass, and the next pass retries it.
 
-The refusal is reported in two places:
+The refusal is reported in four places:
 
 - One `WARN` line per pass for each tenant, signal and shard, starting `the
   store refused the LIST of a count-index prefix`. Its `prefix` field is the
   first prefix refused and its `site` field is `retention` or `sweep`.
 - `ravel_maintain_count_index_list_refused_total`, by `signal` and `site`, on
   `/metrics`. It rises by one for each such line.
+- The shipped alert `RavelMaintainCountIndexListRefused`, by `signal` and
+  `site`, severity warning. It fires when that counter increased in the last
+  30 minutes, so one refused pass is enough.
+- The panel "Refused count-index listings" in the Maintenance row of the
+  shipped dashboard, which plots the increase the alert reads.
+
+The alert means that the store refuses the maintain role the LIST. The usual
+cause is a role copied before the `t/*/l/cidx/*` grants were added. The alert's
+window is more than five times the longest pause between two passes at the
+default `--maintain-interval-secs` of 300 (330 s with jitter), so it stays
+firing while every pass is refused, unless a pass takes more than about 20
+minutes. If you raise the flag, widen the window to match. A logs shard with no
+recent and no expired hours is listed only by the full sweep, every
+`--maintain-interior-reverify` (6 h by default), so if only such shards are
+refused, the alert clears and fires again on that cadence.
 
 An access-denied answer can also come from a bad credential or an explicit
 deny in a bucket or organisation policy; the line's `error` field carries the
@@ -3602,7 +3617,9 @@ by one bucket per logs shard-hour that expires meanwhile.
 To fix it, give the maintain role list, read, write and delete on
 `t/*/l/cidx/*`, beside the `l1/` entries of
 [`deploy/iam/maintain.json`](../../../deploy/iam/maintain.json). No restart is
-needed: the next pass lists again, and the counter stops rising.
+needed: the next pass lists again, and the counter stops rising. The next
+retention pass over a held bucket finishes its sweep, and the alert clears
+once the last refusal is more than 30 minutes old.
 
 An index left behind while the LIST was refused is collected once the grant is
 in place:

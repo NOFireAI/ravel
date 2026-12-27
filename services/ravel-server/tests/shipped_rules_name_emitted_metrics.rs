@@ -15,7 +15,7 @@
 //! Both tests here read the rule file through [`parse_rule_file`], which
 //! builds its groups and rules as a structure and refuses any line it cannot
 //! account for, rather than matching strings in the raw text. A corruption
-//! that leaves the `- alert:` lines intact holds a string count at 31 while
+//! that leaves the `- alert:` lines intact holds a string count at 40 while
 //! Prometheus refuses the whole file and every alert in it goes dead, so the
 //! count has to come off a parse to mean anything.
 //!
@@ -93,19 +93,19 @@ const GUIDE_FILE: &str = concat!(
 /// no longer resolves) would otherwise leave every assertion below passing
 /// vacuously over an empty set. Adding a rule that names a new metric fails
 /// here until this number is updated.
-const EXPECTED_METRIC_NAMES: usize = 45;
+const EXPECTED_METRIC_NAMES: usize = 46;
 
 /// Groups and alert rules in the shipped file, counted off the parsed
 /// structure. Pinned for the same reason as the name count: a file that lost
 /// a group, or a group that lost a rule, must fail rather than shrink the
 /// scan. `deploy/README.md` states both figures.
 const EXPECTED_GROUPS: usize = 10;
-const EXPECTED_ALERTS: usize = 39;
+const EXPECTED_ALERTS: usize = 40;
 
 /// Rules transcribed from a troubleshooting-table row that states no
 /// duration, so they carry no `for:` and say so in an `as_documented`
 /// annotation. `deploy/README.md` states this figure too.
-const EXPECTED_ALERTS_WITHOUT_FOR: usize = 19;
+const EXPECTED_ALERTS_WITHOUT_FOR: usize = 20;
 
 /// Alerts whose `for:` value is checked against Prometheus's duration
 /// grammar: every alert that carries one at all. Pinned for the same reason
@@ -140,9 +140,9 @@ const DASHBOARD_FILE: &str = concat!(
 /// per-name assertion below iterating an empty set and passing while checking
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
-const EXPECTED_DASHBOARD_PANELS: usize = 37;
-const EXPECTED_DASHBOARD_TARGETS: usize = 120;
-const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 127;
+const EXPECTED_DASHBOARD_PANELS: usize = 38;
+const EXPECTED_DASHBOARD_TARGETS: usize = 121;
+const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 128;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
 ///
@@ -1338,6 +1338,89 @@ fn all_inputs_late_rule_window_spans_the_reverify_cadence() {
         "the window must hold the next count after a re-verify interval"
     );
     assert!(FOR_SECS <= interval_secs, "for: within one pass");
+}
+
+/// A maintenance pass adds one to the refusal counter for each tenant, signal
+/// and shard whose `cidx/` LIST the store refuses, so the rule compares the
+/// increase with zero and carries no `for:`: one refused pass fires it. Its
+/// window is more than five times the longest pause between two passes at the
+/// default `--maintain-interval-secs` (the interval plus 10% jitter), so a
+/// role that stays wrong keeps it firing. The retention upgrade drill reads
+/// the rule by this name.
+#[test]
+fn the_count_index_refusal_rule_fires_on_any_increase_of_the_counter() {
+    use clap::Parser;
+
+    const COUNTER: &str = "ravel_maintain_count_index_list_refused_total";
+    const MIN_PAUSES_IN_WINDOW: u64 = 5;
+
+    let groups = shipped_rule_groups();
+    let rules: Vec<&AlertRule> = groups
+        .iter()
+        .flat_map(|group| group.rules.iter())
+        .filter(|rule| rule.name == "RavelMaintainCountIndexListRefused")
+        .collect();
+    assert_eq!(
+        rules.len(),
+        1,
+        "exactly one RavelMaintainCountIndexListRefused"
+    );
+    let rule = rules[0];
+    assert_eq!(
+        metric_names(&rule.expr),
+        BTreeSet::from([COUNTER.to_string()]),
+        "the rule reads the refusal counter and no other metric"
+    );
+
+    let (increase, threshold) = rule
+        .expr
+        .trim()
+        .split_once(" > ")
+        .expect("the expression is a `>` comparison");
+    assert_eq!(threshold, "0", "one refused pass must fire the rule");
+    let inner = increase
+        .strip_prefix("sum by (signal, site) (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("{increase:?} must keep the signal and site labels"));
+    let window = inner
+        .strip_prefix(&format!("increase({COUNTER}["))
+        .and_then(|rest| rest.strip_suffix("])"))
+        .unwrap_or_else(|| panic!("{inner:?} must be an increase of the counter over a window"));
+    let window_secs = 60
+        * window
+            .strip_suffix('m')
+            .and_then(|minutes| minutes.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("the window {window:?} must be in whole minutes"));
+
+    let interval_secs = ravel_server::Cli::try_parse_from(["ravel-server"])
+        .expect("default flags parse")
+        .maintain_interval_secs;
+    let longest_pause_secs = interval_secs + interval_secs / 10;
+    assert!(
+        window_secs > MIN_PAUSES_IN_WINDOW * longest_pause_secs,
+        "the {window_secs} s window must be more than {MIN_PAUSES_IN_WINDOW} times the \
+         {longest_pause_secs} s pause between two passes"
+    );
+
+    assert_eq!(rule.fires_after, None, "one refused pass must fire");
+    assert_eq!(
+        rule.labels.get("severity").map(String::as_str),
+        Some("warning")
+    );
+    let summary = &rule.annotations["summary"];
+    assert!(summary.contains("{{ $labels.signal }}"));
+    assert!(summary.contains("{{ $labels.site }}"));
+    let description = &rule.annotations["description"];
+    for named in [
+        "s3:ListBucket",
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "t/*/l/cidx/*",
+        "deploy/iam/README.md",
+    ] {
+        assert!(description.contains(named), "the description names {named}");
+    }
 }
 
 /// The shipped dashboard is held to the same standard as the shipped rule
