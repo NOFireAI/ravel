@@ -1699,7 +1699,9 @@ pub struct LogsScanExec {
     /// directory reads are not awaited before the first open
     /// ([`fast_path_verdict_future`]), and the plan pass that a limit below
     /// the sub-bound segments' rows needs no plan of them
-    /// ([`skips_sub_bound_plans`]). Pinned by
+    /// ([`skips_sub_bound_plans`]). A hint below the rows of the relevant
+    /// segments also puts the scan under the speculative budget and deals its
+    /// whole segments smallest first ([`Self::limit_can_end_early`]). Pinned by
     /// `the_hint_does_not_truncate_a_scan_whose_filter_drops_most_rows` and
     /// `a_like_limit_scan_skips_the_verdict_and_a_topk_keeps_it` in
     /// `tests/logs_limit_hint.rs`, and by
