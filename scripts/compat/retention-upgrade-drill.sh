@@ -168,12 +168,13 @@
 #   (services/ravel-server/src/count_index_build.rs). In inert it is left at its
 #   default, which is on; in index-built the flag is given. A build that is off
 #   attempts no PUT, and then inert-index-puts-refused is 0 and fails.
-#   Refused PUT. No metric counts one. The signal is two WARN lines of
+#   Refused PUT. No metric names the index: ravel_store_errors_total counts one
+#   as it counts any refused PUT. The signal is two WARN lines of
 #   crates/ravel-maintain/src/publish.rs, one with the key and the store's error,
 #   one saying that the output is published without its index.
 #   Fold. Off in the index legs too. Compaction builds the index and names it in
 #   its own record, and retention finds it by a LIST, so neither needs a catalog
-#   HEAD; only queries read an index through HEAD, and the drill runs none. With
+#   HEAD. A query finds an index through HEAD, and the drill runs none. With
 #   the fold on, the index legs would need walk-fold's extra steps and would
 #   differ from walk in two things at once.
 #   Expiry. The index bucket is written after everything v0.39.0 wrote, so what
@@ -198,8 +199,8 @@
 #   tracks, and old-gateway-3, the one that waits for a maintain pass, gets its
 #   first write after the wait and is stopped at once, as are the gateways of the
 #   build under test; late_writes.rs (needs a certificate in sys/compat, and the
-#   drill certifies nothing), migrate.rs (an operator command), sweep.rs late_commit_buckets
-#   (needs an erasure request).
+#   drill certifies nothing), migrate.rs (an operator command), sweep.rs
+#   late_commit_buckets (needs an erasure request).
 #
 # Changed from a shipped deployment, and what the drill does not show for it:
 #   --disable-fold (every leg but walk-fold)  there is no catalog HEAD, so

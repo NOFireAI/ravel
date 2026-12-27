@@ -370,31 +370,43 @@ connection, a pushed-but-broken main).
   `the_old_fixture_differs_from_head_by_the_four_cidx_grants` fails on any
   other change to `deploy/iam/maintain.json` too; update the expected
   difference in the case then, not the pinned copy.
-- `scripts/compat/retention-upgrade-drill.sh <phase> --leg walk|corrected|walk-fold`:
-  the retention upgrade drill of ADR-5558 (issues #5570 and #5598), the three
-  legs without a count index. It exists because v0.39.0 deletes no expired logs
+- `scripts/compat/retention-upgrade-drill.sh <phase> --leg walk|corrected|walk-fold|walk-index|corrected-index`:
+  the retention upgrade drill of ADR-5558 (issues #5570, #5598 and #5590), in
+  five legs. It exists because v0.39.0 deletes no expired logs
   under the maintain role it shipped: the unit tests inject that denial, and
   this shows what a store does with the role files themselves. The `walk` leg takes v0.39.0
   through the three retention steps under the old role, which has to end with
   nothing deleted and the LIST denied, then runs the build under test under
-  the same role, then under the corrected one. The `corrected` leg runs the
-  build under test under the corrected role from its first pass. Those two run
-  with `--disable-fold`. The `walk-fold` leg is `walk` with the scheduled
+  the same role, then under the corrected one. Between those two, its phase
+  `inert` activates the count index under the old role: new logs are compacted,
+  the index PUT is refused and the output is published without an index. The
+  `corrected` leg runs the build under test under the corrected role from its
+  first pass. The `walk-index` and `corrected-index` legs build a count index
+  under the corrected role, in a bucket written after the upgrade, and then
+  expire it. In `walk-index` the old role comes back first, so the data goes and
+  the `.cidx` object stays until the corrected role returns; that leg is
+  constructed and stands for a role that lost the grants, not for the upgrade
+  path. In `corrected-index` nothing is refused and the index goes with its
+  bucket. Those four run with `--disable-fold`. The `walk-fold` leg is `walk` with the scheduled
   catalog fold on in both builds: its rows first require that the catalog HEAD
   v0.39.0 left names the objects that will expire, and its phase `head-blocked`
   shows the build under test deleting nothing of a bucket HEAD still names,
   and deleting it once its own fold has dropped the bucket and the
   pinned-query window has passed. HEAD is read with v0.39.0's
-  `ravel-cli catalog inspect --entries`. Phases:
-  `preflight`, `old`, then `old-retention`, `upgrade-refused`, `head-blocked`
-  (`walk-fold` only) and `access-returns` (`walk`, `walk-fold`) or
-  `corrected` (`corrected`), `verdict`, `all` and
-  `stop`; `figures` prints what the verdict wants and `plan` the steps, and
+  `ravel-cli catalog inspect --entries`. No leg covers a held bucket that HEAD
+  still names past its horizon, or a HEAD that names a bucket again after its
+  marker has aged. Phases: `preflight`, `old`, then by leg `old-retention`,
+  `upgrade-refused`, `inert`, `access-returns` (`walk`); `corrected`
+  (`corrected`); `old-retention`, `upgrade-refused`, `head-blocked`,
+  `access-returns` (`walk-fold`); `index-built`, `index-refused`,
+  `access-returns` (`walk-index`); `index-built`, `corrected`
+  (`corrected-index`); then `verdict`. `all` runs a leg whole and `stop` stops
+  what a phase left running; `figures` prints what the verdict wants and `plan` the steps, and
   both run nothing. Every figure is stated in the script from its fixture and
   compared for equality; a row that is missing, repeated or unexpected fails.
   The clock is moved with libfaketime through
-  `scripts/compat/drill-faketime-run.sh`, seven jumps a leg and nine in
-  `walk-fold`, and a `clock-*` row per jump compares the store's and each server's `Date` header with the
+  `scripts/compat/drill-faketime-run.sh`, seven jumps in `corrected`, eight in
+  `walk` and nine in the others, and a `clock-*` row per jump compares the store's and each server's `Date` header with the
   offset, 5 s apart at most. The drill starts its own RustFS on an empty
   directory from `DRILL_STORE_BIN` (required), a glibc build copied out of the
   image the workflow pins. Other variables: `DRILL_OLD`, `DRILL_NEW`,
@@ -408,8 +420,9 @@ connection, a pushed-but-broken main).
   which evaluates the expression of `RavelMaintainCountIndexListRefused` as
   read from the shipped rule file and refuses any expression that is not
   `sum by (labels) (increase(metric[window]))` compared with a number.
-  `.github/workflows/retention-upgrade-drill.yml` runs the three legs weekly
-  and on a pull request that touches its path filter;
+  `.github/workflows/retention-upgrade-drill.yml` runs the five legs weekly
+  and on a pull request that touches its path filter, in two jobs that each
+  build the server, the two index legs in the second;
   `scripts/compat/retention-upgrade-drill.test.sh` runs the cases in CI on
   canned runs, with no store.
 - `scripts/compat/drill-faketime-run.sh PROGRAM [ARGS]`: runs a program under

@@ -1,16 +1,18 @@
 name: retention-upgrade-drill
 
-# The retention upgrade drill (ADR-5558), in two jobs.
+# The retention upgrade drill (ADR-5558).
 #
 # policy-preflight (issue #5568, decision 2) runs drill_iam_preflight of
 # scripts/compat/drill-lib.sh against RustFS: one store user per role file of
 # deploy/iam, and a list of calls the store has to allow or deny as the files
 # say. No Ravel server runs in it.
 #
-# drill (issues #5570 and #5598, decision 3) runs scripts/compat/retention-upgrade-drill.sh,
-# its three legs without a count index: published v0.39.0, then the build of
+# drill (issues #5570, #5598 and #5590, decision 3) runs
+# scripts/compat/retention-upgrade-drill.sh: published v0.39.0, then the build of
 # this checkout, taken through retention under a moved clock. The script's
 # header has the phases, the clock and what differs from a shipped deployment.
+# Its five legs run in two jobs of one matrix, the three without a count index
+# built by a corrected role and the two with one.
 #
 # Not a required check.
 on:
@@ -19,6 +21,7 @@ on:
     paths:
       - .github/workflows/retention-upgrade-drill.yml
       - crates/ravel-maintain/src/count_index_gc.rs
+      - crates/ravel-maintain/src/reachability.rs
       - crates/ravel-maintain/src/retention.rs
       - crates/ravel-maintain/src/sweep.rs
       - deploy/iam/**
@@ -110,13 +113,24 @@ jobs:
           retention-days: 14
 
   drill:
+    # Two jobs, because the five legs in one would take about 36 min
+    # (predicted). Each builds the server itself: sharing one build would put
+    # both jobs behind a third that builds, uploads and is then downloaded from,
+    # and the build is the shorter part of a job.
+    name: drill (${{ matrix.legs }})
+    strategy:
+      # Each job reports on its own legs.
+      fail-fast: false
+      matrix:
+        legs: [no-index, index]
     runs-on: ubuntu-latest
-    # Measured: two runs with the walk and corrected legs took 15 min 37 s and
-    # 16 min 41 s, build included, and one run with the three legs took
-    # 22 min 28 s (52147400843). One run is not a p90: the figure below is
-    # that run with a margin, and the timeout keeps it under 0.7 of itself.
-    # Set a real p90 once the three-leg job has run ten times.
-    # budget: p90 25 min on 2026-12-27
+    # Measured, before the inert phase and with no index leg: two runs with the
+    # walk and corrected legs took 15 min 37 s and 16 min 41 s, build included,
+    # and one run with those and walk-fold took 22 min 28 s. Predicted from the
+    # server starts each leg adds: no-index 23 min 30 s, index 18 min 30 s. The
+    # figure below is the longer of the two with a margin, and the timeout keeps
+    # it under 0.7 of itself. Set a real p90 once each job has run ten times.
+    # budget: p90 27 min on 2026-12-27
     timeout-minutes: 40
     env:
       DRILL_OLD: ${{ github.workspace }}/retention-upgrade-old
@@ -165,28 +179,37 @@ jobs:
       - name: Build the server under test
         id: build
         run: cargo build --locked -p ravel-server --features sql
+      # A leg runs whether or not the one before it passed: each reports on its
+      # own.
       - name: Walk leg
+        if: ${{ !cancelled() && matrix.legs == 'no-index' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
         run: scripts/compat/retention-upgrade-drill.sh all --leg walk
       - name: Corrected leg
-        # Runs whether or not the walk leg passed: each reports on its own.
-        if: ${{ !cancelled() && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.legs == 'no-index' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
         run: scripts/compat/retention-upgrade-drill.sh all --leg corrected
       - name: Walk leg with the catalog fold on
-        if: ${{ !cancelled() && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.legs == 'no-index' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
         run: scripts/compat/retention-upgrade-drill.sh all --leg walk-fold
+      - name: Walk leg with a count index
+        if: ${{ !cancelled() && matrix.legs == 'index' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        run: scripts/compat/retention-upgrade-drill.sh all --leg walk-index
+      - name: Corrected leg with a count index
+        if: ${{ !cancelled() && matrix.legs == 'index' && steps.store.outcome == 'success' && steps.build.outcome == 'success' }}
+        run: scripts/compat/retention-upgrade-drill.sh all --leg corrected-index
       - name: Upload the rows and the logs
         # On every outcome: a green run is evidence too, and its rows can only
         # be checked against the servers' own log lines if those are kept.
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: retention-upgrade-drill
+          name: retention-upgrade-drill-${{ matrix.legs }}
           # Named one by one, so the users' secrets, the keys and the servers'
           # own directories stay on the runner.
           path: |
             retention-upgrade-run/*/*.log
             retention-upgrade-run/*/*.stop
             retention-upgrade-run/*/clock
+            retention-upgrade-run/*/compat
             retention-upgrade-run/*/head.*
             retention-upgrade-run/*/judged
             retention-upgrade-run/*/keys.*
