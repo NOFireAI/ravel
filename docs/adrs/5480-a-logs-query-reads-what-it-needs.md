@@ -369,6 +369,9 @@ starts. It reads decision 7's route fields and the per-phase GET counts.
   longer unplanned on that route when decision 6 is on).
 - **ADR-0904 decision 4, ADR-5060 decision 7, ADR-0102's plan barrier.**
   Unchanged.
+- **ADR-0102, the #5335 amendment.** Narrowed by the size order amendment
+  below: a fast-path scan that a limit can end early is dealt in ascending
+  object size.
 
 ## Task decomposition
 
@@ -587,6 +590,11 @@ It carries no correctness. A `LIMIT` with no `ORDER BY` may return any valid
 rows, and every segment is still visited if the limit does not fill. Which
 rows come back changes, as Consequences already says.
 
+**It narrows ADR-0102.** That ADR's #5335 amendment kept the snapshot order
+for a fast-path scan under a fetch limit or a limit hint, and said that object
+size orders a full drain's queue and nothing else. Its size order amendment,
+written with this one, says what changes there. The `j mod n` deal stays.
+
 **What it costs.** A source that is found only in large objects loses: its
 scan drains the small objects first and finds nothing in them. The replay
 ran each of the 17 sources as the match at 32 partitions, with 20 percent and
@@ -594,12 +602,12 @@ with 0.1 percent of the source's rows matching. In 28 of the 34 cases some
 object fills the limit; the table is over those. In the other six every
 object is read under either order.
 
-| Order and budget | Seconds, summed over 28 cases | Cases over 1.10 of today | Worst case | Source |
+| Order and budget | Seconds, summed over 28 cases | Cases over 1.10 of the snapshot order at the same budget | Worst case, the same comparison | Source |
 |---|---|---|---|---|
 | snapshot order, no budget | 23.8 | | | predicted: replay |
-| snapshot order, budget | 24.5 | 0 | 1.09 | predicted: replay |
+| snapshot order, budget (the shipped default) | 24.5 | | | predicted: replay |
 | size order, no budget | 10.5 | 4 | 1.53 | predicted: replay |
-| size order, budget | 11.0 | 4 | 1.56 | predicted: replay |
+| size order, budget (the default after this) | 11.0 | 5 | 1.57 | predicted: replay |
 
 The worst case is not a bound. A scan whose matches sit only in the last
 objects of the new order, and in the first of the old one, reads nearly
@@ -619,10 +627,10 @@ where R7 read 428.8 and 378.3. It ranks the rules; it does not set a band.
 
 **The budget stays on.** It missed its byte band, and in run R7 it slowed no
 statement past its time band. Q82 read 15 percent less with it at 32
-partitions and 23 percent less at 64. In the replay it matters once the size order is in only where a tenant
-has no small object: over the 262 objects above 25 MB, the size order reads
-828 MB alone and 55 MB with the budget. Run R9 checks that it still costs
-nothing beside the size order.
+partitions and 23 percent less at 64. Once the size order is in, the replay
+shows it matter only where a tenant has no small object: over the 262 objects
+above 25 MB, the size order reads 828 MB alone and 55 MB with the budget. Run
+R9 checks that it still costs nothing beside the size order.
 
 **Bands of run R9**, on medians of cold tries, counted at the interface. Four
 cells a statement: the old and the new order, each with the budget off and
@@ -632,7 +640,12 @@ on. The old order is a binary of the commit before the one that builds this.
 |---|---|---|---|---|
 | Q82 | 32 and 64 | at most 80 | at most 1.00 | predicted: 2 to 13 MB in the replay |
 | Q82's shape with a pattern that matches nothing | 32 | at most 1.02 of the old order | at most 1.10 | predicted: every object is read either way |
-| Q82's shape, matching only one source that no object of the first 32 holds | 32 | reported | at most 1.75 | predicted: 1.53 in the replay, for its worst source, `valkey-cart` |
+| Q82's shape, with the regular expression on `service.name`, matching every row of `valkey-cart` and no other | 32 | reported | at most 1.75 | predicted: 1.53 with the budget off and 1.57 with it on, in the replay at that match rate |
+
+`valkey-cart` is the replay's worst source at every rate tried. 21 objects hold
+enough of its rows to fill the limit, and none of them is among the first 32 in
+size order. The run confirms with the scan counters that the statement takes
+the fast path with a pushed fetch, as Q82 does.
 
 Q76 to Q81 and Q83 take the planned route, where nothing changes (`fastPathScans`
 is 0 in all their calls of run R7), so they are not run again.

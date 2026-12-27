@@ -1254,7 +1254,8 @@ partition does (issue #5335).
   largest-first order would read the most bytes before that stop. Under a
   confirmed TopK the visit order and the segment-span skip are chosen to
   tighten the threshold early. These scans keep the `j % n` deal over
-  their visit order, unchanged.
+  their visit order, unchanged. (The visit order of a scan that a limit can
+  end early is changed by the size order amendment below.)
 
 The assignment changes which partition opens a segment, not how. Each
 relevant segment has exactly one owner and is opened exactly once by the
@@ -1270,7 +1271,8 @@ early by a limit it did not take as a fetch or a hint now reads the
 largest objects first, before it stops. Partition 0 still records the
 rows outside the query window. The declared partition count and the
 conjuncts that decide whether a scan takes the fast path are unchanged;
-object size orders a full drain's queue and decides nothing else.
+object size orders a full drain's queue and decides nothing else. (It also
+orders some limited scans now: see the size order amendment below.)
 
 Before this change, the heaviest partition of the measured full scan was
 dealt 1.43 times the mean partition's bytes (issue #5335 comment
@@ -1322,3 +1324,20 @@ claims only while the queue holds more segments than partitions
 partitions on both read routes, that a full drain opens every segment once
 and issues the same GETs per object as the static deal
 (`a_full_drain_opens_every_segment_once_and_reads_what_the_static_deal_reads`).
+
+## Amendment (2026-12-27, #5491): the size order, a fast-path scan that a limit can end early is dealt smallest object first
+
+<!-- amendment-applies: sections="Amendment (2026-12-19, #5335): a full-drain fast-path scan takes whole segments from one queue, largest first" pointer="size order amendment" -->
+
+This is the size order amendment. It narrows one rule of the #5335
+amendment: that every fast-path scan with a fetch limit or a limit hint keeps
+its visit order. A scan whose limit is below the summed row counts of its
+relevant segments, and which has no confirmed TopK, visits them in ascending
+`object_size`, ties by snapshot index. The reason, the cost and the bands are
+in the size order amendment of ADR-5480.
+
+What stays: the `j % n` deal over that order, one owner and one open a
+segment, the largest-first queue of a full drain, the visit order of a
+confirmed TopK, and the snapshot order of a scan whose limit is at least the
+rows its segments hold. The code lands with issue #5491. Until then the
+snapshot order is what runs.
