@@ -2,7 +2,10 @@
 # Shared by the two compat drills, scripts/compat/released-binary-drill.sh and
 # scripts/compat/ack-upgrade-drill.sh, and by their case suites: the process
 # helpers both use, then the fence drill's decision logic, which reads files
-# and prints or returns, with no network and no state.
+# and prints or returns, with no network and no state. The drill_iam_* part at
+# the end is for the retention upgrade drill (ADR-5558 decision 2): it runs
+# each Ravel role as its own store user. The job in
+# .github/workflows/retention-upgrade-drill.yml calls it.
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() {
@@ -504,5 +507,234 @@ drill_warm_observation() {
   drill_check_figure "$report" warm_tail_s "$tail" 1000000000 || rc=1
   drill_check_figure "$report" warm_scrub_cursor_after_horizon 1 1000000 || rc=1
   drill_check_figure "$report" warm_graceful_stops "$#" "$#" || rc=1
+  return "$rc"
+}
+
+# --- one store user per role file (ADR-5558 decision 2) ----------------------
+#
+# Environment of drill_iam_user and drill_iam_preflight:
+#   DRILL_S3_ENDPOINT, DRILL_S3_ACCESS_KEY, DRILL_S3_SECRET_KEY
+#              the store and its root credential, never a shared store
+#   DRILL_MC   a MinIO client binary to run instead of DRILL_MC_IMAGE. It is
+#              not checked against a pin; the preflight prints that it was set.
+
+DRILL_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DRILL_MC_IMAGE=cgr.dev/chainguard/minio-client@sha256:6bca8665beeac562caf45207060372e49e24b60a94eded2107d78a10345852c3
+
+# deploy/iam/maintain.json at tag v0.39.0, before the t/*/l/cidx/* grants.
+DRILL_IAM_OLD_MAINTAIN="$DRILL_LIB_DIR/fixtures/iam-v0.39.0/maintain.json"
+DRILL_IAM_OLD_SHA256=7d147d8682a8e00e2d9532f9de618c7b1816c9e9807d9dd8157c3a74fc91a91c
+
+# "<store user> <role file>" of the preflight.
+DRILL_IAM_USERS="old-maintain $DRILL_IAM_OLD_MAINTAIN
+new-maintain $DRILL_LIB_DIR/../../deploy/iam/maintain.json
+query $DRILL_LIB_DIR/../../deploy/iam/query.json
+gateway $DRILL_LIB_DIR/../../deploy/iam/gateway.json
+admin $DRILL_LIB_DIR/../../deploy/iam/admin.json"
+
+# Every removal drill_iam.py may make, as "<store user>:<Sid>:<key or kms>".
+DRILL_IAM_REMOVALS="
+old-maintain:MaintainProvCreate:s3:if-none-match
+old-maintain:MaintainProvCas:s3:if-match
+old-maintain:MaintainEncCreate:s3:if-none-match
+old-maintain:MaintainEncCas:s3:if-match
+old-maintain:MaintainTenantKms:kms
+new-maintain:MaintainProvCreate:s3:if-none-match
+new-maintain:MaintainProvCas:s3:if-match
+new-maintain:MaintainEncCreate:s3:if-none-match
+new-maintain:MaintainEncCas:s3:if-match
+new-maintain:MaintainTenantKms:kms
+query:QueryManifestCreate:s3:if-none-match
+query:QueryEncCreate:s3:if-none-match
+query:QueryEncCas:s3:if-match
+query:QueryTenantKms:kms
+gateway:GatewayProvCreate:s3:if-none-match
+gateway:GatewayIpcryptMarkerCreate:s3:if-none-match
+gateway:GatewayEncCreate:s3:if-none-match
+gateway:GatewayEncCas:s3:if-match
+gateway:GatewayTenantKms:kms
+admin:AdminProvCreate:s3:if-none-match
+admin:AdminProvCas:s3:if-match
+admin:AdminTenantKms:kms"
+
+# The tenant hash the preflight writes under.
+DRILL_IAM_T=t/5558aaaa5558bbbb5558cccc5558dddd
+
+# The calls: "<row> <store user> <call> <key or prefix> <want>", "-" being the
+# whole bucket. Every list covers a key the root user wrote. The DELETE and the
+# root read after it come last, since a store that allows the DELETE would
+# spoil the reads.
+DRILL_IAM_CALLS="
+01-old-maintain-list-cidx old-maintain list $DRILL_IAM_T/l/cidx/ denied
+02-old-maintain-list-l0 old-maintain list $DRILL_IAM_T/l/l0/ allowed
+03-new-maintain-list-cidx new-maintain list $DRILL_IAM_T/l/cidx/ allowed
+04-old-maintain-get-cidx old-maintain get $DRILL_IAM_T/l/cidx/one.cidx denied
+05-new-maintain-get-cidx new-maintain get $DRILL_IAM_T/l/cidx/one.cidx allowed
+06-query-put-cidx query put $DRILL_IAM_T/l/cidx/by-query.cidx denied
+07-query-list-cidx query list $DRILL_IAM_T/l/cidx/ allowed
+08-new-maintain-put-cidx new-maintain put $DRILL_IAM_T/l/cidx/by-new.cidx allowed
+09-old-maintain-put-cidx old-maintain put $DRILL_IAM_T/l/cidx/by-old.cidx denied
+10-old-maintain-list-bucket old-maintain list - denied
+11-gateway-put-l0 gateway put $DRILL_IAM_T/l/l0/by-gateway allowed
+12-gateway-put-cidx gateway put $DRILL_IAM_T/l/cidx/by-gateway.cidx denied
+13-admin-list-cidx admin list $DRILL_IAM_T/l/cidx/ allowed
+14-admin-put-l0 admin put $DRILL_IAM_T/l/l0/by-admin denied
+15-old-maintain-delete-cidx old-maintain delete $DRILL_IAM_T/l/cidx/one.cidx denied
+16-root-get-cidx-after-delete root get $DRILL_IAM_T/l/cidx/one.cidx allowed"
+
+# The admin client with arguments $2.., against the alias "drill". File $1 is
+# readable to it under the same path.
+drill_iam_mc() {
+  local file=$1 scheme=${DRILL_S3_ENDPOINT%%://*} host=${DRILL_S3_ENDPOINT#*://}
+  shift
+  local -x MC_HOST_drill="$scheme://$DRILL_S3_ACCESS_KEY:$DRILL_S3_SECRET_KEY@${host%/}"
+  if [ -n "${DRILL_MC:-}" ]; then
+    "$DRILL_MC" "$@"
+  else
+    docker run --rm --network host -e MC_HOST_drill -v "$file:$file:ro" --entrypoint mc "$DRILL_MC_IMAGE" "$@"
+  fi
+}
+
+# Adapts role file $3 for bucket $4 into $1/$2.policy.json, and what was
+# removed into $1/$2.removed. $2 is the store user it is for.
+drill_iam_adapt() {
+  python3 "$DRILL_LIB_DIR/drill_iam.py" adapt "$3" "$4" "$1/$2.policy.json" > "$1/$2.removed"
+}
+
+# Creates store user $2 with a random secret, kept in $1/$2.secret, and
+# attaches role file $3 adapted for bucket $4. $1 is an absolute directory.
+# The client's output goes to $1/$2.admin.log.
+drill_iam_user() {
+  local dir=$1 user=$2 log=$1/$2.admin.log policy=$1/$2.policy.json
+  drill_iam_adapt "$dir" "$user" "$3" "$4" || return 1
+  # The client runs as another user in its image.
+  chmod 644 "$policy" || return 1
+  (umask 077 && openssl rand -hex 16 > "$dir/$user.secret") || return 1
+  {
+    drill_iam_mc "$policy" admin user add drill "$user" "$(cat "$dir/$user.secret")" \
+      && drill_iam_mc "$policy" admin policy create drill "$user" "$policy" \
+      && drill_iam_mc "$policy" admin policy attach drill "$user" --user "$user"
+  } > "$log" 2>&1
+}
+
+# drill_s3.py with arguments $3.. as store user $2 of directory $1, or as the
+# root user.
+drill_iam_s3() {
+  local dir=$1 user=$2 key=$DRILL_S3_ACCESS_KEY secret=$DRILL_S3_SECRET_KEY
+  shift 2
+  if [ "$user" != root ]; then
+    key=$user
+    secret=$(cat "$dir/$user.secret") || return 1
+  fi
+  S3_ENDPOINT=$DRILL_S3_ENDPOINT AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=$key AWS_SECRET_ACCESS_KEY=$secret \
+    python3 "$DRILL_LIB_DIR/drill_s3.py" "$@"
+}
+
+# Creates the empty bucket $2 and the two objects the calls read.
+drill_iam_seed() {
+  local dir=$1 bucket=$2 key got
+  drill_iam_s3 "$dir" root mb "$bucket" || return 1
+  got=$(drill_iam_s3 "$dir" root probe list "$bucket" "") || return 1
+  [ "$got" = empty ] || { echo "bucket $bucket is not empty ($got): name a fresh one"; return 1; }
+  for key in "$DRILL_IAM_T/l/cidx/one.cidx" "$DRILL_IAM_T/l/l0/seg1"; do
+    got=$(drill_iam_s3 "$dir" root probe put "$bucket" "$key") || return 1
+    [ "$got" = allowed ] || { echo "the root user could not write $key: $got"; return 1; }
+  done
+}
+
+# Issues every call of DRILL_IAM_CALLS on bucket $2 and prints
+# "<row> <outcome>", the outcome being what drill_s3.py probe printed.
+drill_iam_calls() {
+  local dir=$1 bucket=$2 name user call key want got
+  while read -r name user call key want; do
+    [ -n "$name" ] || continue
+    [ "$key" != - ] || key=""
+    got=$(drill_iam_s3 "$dir" "$user" probe "$call" "$bucket" "$key") || got="error the probe did not run"
+    echo "$name $got"
+  done <<< "$DRILL_IAM_CALLS"
+}
+
+# Verdict rows, "call-<row>", for the results of drill_iam_calls on stdin:
+# passes when the outcome is the one DRILL_IAM_CALLS wants.
+drill_iam_judge() {
+  local name got line code
+  while read -r name got; do
+    line=$(awk -v r="$name" '$1 == r' <<< "$DRILL_IAM_CALLS")
+    code=0
+    [ "$got" = "${line##* }" ] || code=1
+    row "$code" "call-$name" "got=${got// /_} want=${line##* } ($(cut -d' ' -f2-4 <<< "$line"))"
+  done
+}
+
+# Verdict rows, "removed-<user>:<Sid>:<key or kms>", for every line of the
+# $1/<user>.removed files: passes when DRILL_IAM_REMOVALS lists it.
+drill_iam_removed_rows() {
+  local dir=$1 user file sid what detail code
+  while read -r user file; do
+    while IFS=$'\t' read -r sid what detail; do
+      code=0
+      grep -qxF -- "$user:$sid:$detail" <<< "$DRILL_IAM_REMOVALS" || code=1
+      row "$code" "removed-$user:$sid:$detail" "$what of ${file##*/}"
+    done < "$dir/$user.removed"
+  done <<< "$DRILL_IAM_USERS"
+}
+
+# drill_rows_pass over verdict file $1 and the row names $2.., and in addition
+# no row that is not among them.
+drill_iam_rows_exact() {
+  local file=$1 rc=0 name
+  shift
+  drill_rows_pass "$file" "$@" || rc=1
+  while read -r name; do
+    echo "row $name is not an expected row"
+    rc=1
+  done < <(awk '$1 == "verdict" { print $2 }' "$file" | grep -vxF -f <(printf '%s\n' "$@"))
+  return "$rc"
+}
+
+# Proves that the store enforces the role files, before a drill starts a
+# server on it: creates the users of DRILL_IAM_USERS and bucket $2 on a fresh
+# store, issues DRILL_IAM_CALLS, and leaves the rows in $1/verdict. $1 is a
+# directory that does not exist yet. It writes to the bucket, so a drill names
+# another one for its own objects. Returns 1 when a file is not the pinned one,
+# a policy does not load, or a row is missing, repeated, unexpected or failed.
+drill_iam_preflight() {
+  local dir=$1 bucket=$2 line user file name rest code rc=0 removed=() loaded=() calls=()
+  : "${DRILL_S3_ENDPOINT:?set it to the store}" "${DRILL_S3_ACCESS_KEY:?}" "${DRILL_S3_SECRET_KEY:?}"
+  line=$(drill_check_pin "$DRILL_IAM_OLD_MAINTAIN" "$DRILL_IAM_OLD_SHA256") \
+    || { say "refused: v0.39.0 maintain role: $line"; return 1; }
+  mkdir -p "$(dirname "$dir")" && mkdir "$dir" && dir=$(cd "$dir" && pwd) \
+    || { say "refused: $dir is not a new directory"; return 1; }
+  say "v0.39.0 maintain role: $line"
+  if [ -n "${DRILL_MC:-}" ]; then say "admin client: UNPINNED $DRILL_MC"; else say "admin client: $DRILL_MC_IMAGE"; fi
+  while read -r user file; do
+    drill_iam_adapt "$dir" "$user" "$file" "$bucket" || return 1
+    loaded+=("loaded-$user")
+  done <<< "$DRILL_IAM_USERS"
+  while read -r name; do
+    [ -z "$name" ] || removed+=("removed-$name")
+  done <<< "$DRILL_IAM_REMOVALS"
+  while read -r name rest; do
+    [ -z "$name" ] || calls+=("call-$name")
+  done <<< "$DRILL_IAM_CALLS"
+
+  drill_iam_removed_rows "$dir" | tee "$dir/verdict"
+  drill_iam_rows_exact "$dir/verdict" "${removed[@]}" \
+    || { say "PREFLIGHT FAIL: the removals are not the expected ones"; return 1; }
+
+  # The client reads stdin, which here is the list of users.
+  while read -r user file; do
+    code=0
+    drill_iam_user "$dir" "$user" "$file" "$bucket" < /dev/null || code=1
+    row "$code" "loaded-$user" "${file##*/}: $(tail -n 1 "$dir/$user.admin.log" 2> /dev/null)"
+  done <<< "$DRILL_IAM_USERS" | tee -a "$dir/verdict"
+  drill_iam_rows_exact "$dir/verdict" "${removed[@]}" "${loaded[@]}" \
+    || { say "PREFLIGHT FAIL: a policy did not load (see $dir/*.admin.log)"; return 1; }
+
+  drill_iam_seed "$dir" "$bucket" || { say "PREFLIGHT FAIL: could not prepare bucket $bucket"; return 1; }
+  drill_iam_calls "$dir" "$bucket" > "$dir/calls"
+  drill_iam_judge < "$dir/calls" | tee -a "$dir/verdict"
+  drill_iam_rows_exact "$dir/verdict" "${removed[@]}" "${loaded[@]}" "${calls[@]}" || rc=1
+  if [ "$rc" -eq 0 ]; then say "PREFLIGHT PASS"; else say "PREFLIGHT FAIL"; fi
   return "$rc"
 }

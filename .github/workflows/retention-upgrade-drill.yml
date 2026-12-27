@@ -1,0 +1,95 @@
+name: retention-upgrade-drill
+
+# Role policy preflight of the retention upgrade drill (issue #5568, ADR-5558
+# decision 2).
+#
+# Runs drill_iam_preflight of scripts/compat/drill-lib.sh against RustFS: one
+# store user per role file of deploy/iam, and a list of calls the store has to
+# allow or deny as the files say. No Ravel server runs here.
+#
+# Not a required check.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/retention-upgrade-drill.yml
+      - deploy/iam/**
+      - scripts/compat/drill-lib.sh
+      - scripts/compat/drill_iam.py
+      - scripts/compat/fixtures/iam-v0.39.0/**
+  schedule:
+    # Weekly, Thursday 05:33 UTC. Off the :00/:30 marks, at a time no other
+    # scheduled workflow in this directory uses.
+    - cron: "33 5 * * 4"
+
+concurrency:
+  group: retention-upgrade-drill-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  policy-preflight:
+    runs-on: ubuntu-latest
+    # Predicted, not measured: two image pulls and a few dozen requests. Set a
+    # real p90 from the first green runs.
+    # budget: p90 10 min on 2026-12-27
+    timeout-minutes: 10
+    env:
+      DRILL_S3_ENDPOINT: http://127.0.0.1:9000
+      DRILL_S3_ACCESS_KEY: rustfsadmin
+      DRILL_S3_SECRET_KEY: rustfsadmin
+      DRILL_RUN: ${{ github.workspace }}/policy-preflight-run
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the preflight's own cases
+        run: bash scripts/compat/drill-iam.test.sh
+      - name: Start RustFS
+        run: |
+          # The image and digest antithesis/catalog-maintenance runs: the
+          # drill moves the store's clock, which only the glibc build follows
+          # (ADR-5558 decision 6).
+          docker run -d --name rustfs \
+            -p 127.0.0.1:9000:9000 \
+            -e RUSTFS_ACCESS_KEY=rustfsadmin \
+            -e RUSTFS_SECRET_KEY=rustfsadmin \
+            ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858 /data
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9000/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "RustFS did not become healthy in time"
+          docker logs rustfs || true
+          exit 1
+      - name: Role policy preflight
+        run: |
+          set -euo pipefail
+          . scripts/compat/drill-lib.sh
+          drill_iam_preflight "${DRILL_RUN}" policy-preflight
+      - name: Save the store's log
+        if: ${{ failure() || cancelled() }}
+        run: docker logs rustfs > policy-preflight-rustfs.log 2>&1 || true
+      - name: Stop RustFS
+        if: always()
+        run: docker rm -f rustfs || true
+      - name: Upload the rows and the store's log
+        # A job that runs out of time is cancelled, not failed.
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: retention-upgrade-policy-preflight
+          # Named one by one, so the users' secrets stay on the runner.
+          path: |
+            policy-preflight-run/verdict
+            policy-preflight-run/calls
+            policy-preflight-run/*.removed
+            policy-preflight-run/*.policy.json
+            policy-preflight-run/*.admin.log
+            policy-preflight-rustfs.log
+          if-no-files-found: warn
+          retention-days: 14
