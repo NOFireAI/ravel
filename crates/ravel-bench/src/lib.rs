@@ -64,6 +64,7 @@ pub mod profiling_symtab;
 pub mod promql_corpus;
 pub mod pushdown_crossover;
 pub mod query_latency;
+pub mod range_get_probe;
 #[cfg(feature = "parquet-baseline")]
 pub mod read_accounting;
 pub mod report;
