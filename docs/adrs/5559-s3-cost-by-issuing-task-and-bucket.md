@@ -342,7 +342,8 @@ Predicted crates in brackets. Tasks in one crate are separate waves.
   `for_task`, retries, cancelled calls, the `kind` of an attempt, wire
   bytes. [`ravel-object-store`,
   `ravel-types`]
-- **L2, wire the tags and export them** (medium, after L1). Ingest,
+- **L2, wire the tags and export them** (medium, after L1; it lands after
+  L4, which changes the reader that would stop on the new label). Ingest,
   compaction, maintenance, fold, query and control handles, the store probe
   and the lifecycle refresh among the last; `/metrics`; the
   reachability test: one write, one compaction, one retention pass and one
