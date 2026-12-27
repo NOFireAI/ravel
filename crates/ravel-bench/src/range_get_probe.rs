@@ -929,10 +929,12 @@ mod tests {
         );
     }
 
+    /// Rounds 1 and 3 run the cells in the same order, so a generator started
+    /// again each round would repeat round 1 there.
     #[test]
     fn the_seed_decides_the_plan_and_rounds_differ() {
         let objects = objects(&[1_000_000, 2_000_000]);
-        let mut config = config(&[Cell::Range(100), Cell::Range(200)], 50, 1, 2);
+        let mut config = config(&[Cell::Range(100), Cell::Range(200)], 50, 1, 3);
         let first = plan(&objects, &config).expect("plan");
         assert_eq!(first, plan(&objects, &config).expect("plan"));
         let reads = |round: usize, cell: usize| {
@@ -944,7 +946,9 @@ mod tests {
                 .expect("run")
         };
         for cell in 0..2 {
-            assert_ne!(reads(1, cell), reads(2, cell), "cell {cell}");
+            for (a, b) in [(1, 2), (1, 3), (2, 3)] {
+                assert_ne!(reads(a, cell), reads(b, cell), "cell {cell} {a} {b}");
+            }
         }
         config.seed += 1;
         assert_ne!(first, plan(&objects, &config).expect("plan"));
