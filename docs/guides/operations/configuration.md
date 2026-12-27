@@ -2290,6 +2290,33 @@ It is off by default until its effect is measured.
 The [query guide](../query.md) lists the response fields that show what a scan
 did, and the [query engine spec](../../query-engine.md) has the rule.
 
+### First opens of a query with a limit
+
+A SQL `logs` query with a `LIMIT` can often stop after one or two objects. So
+the scan opens a few objects first, and the rest of its partitions wait until
+one of them has been read to its end. If that object did not fill the limit,
+all the waiting partitions start at once.
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--logs-speculative-open-requests` | `RAVEL_LOGS_SPECULATIVE_OPEN_REQUESTS` | 8 | The objects a scan holds open at first. 0 turns the budget off, and every partition opens an object at the start. |
+| `--logs-speculative-open-bytes` | `RAVEL_LOGS_SPECULATIVE_OPEN_BYTES` | 67108864 (64 MiB) | The summed catalog sizes of those objects. A larger object is opened when the scan holds no other. |
+
+- The budget applies to each scan on its own, and does not follow
+  `--sql-partition-count`.
+- It covers objects the scan opens without a plan pass. It does not apply to a
+  query with no `LIMIT`, to an `ORDER BY ts LIMIT`, or to a limit at or above
+  the rows of the objects in the query's window.
+- It delays opens. It does not refuse a query or shorten its result.
+- When a filter runs above the scan, the scan cannot tell whether the limit is
+  full, and the waiting partitions can start after the first object even when it
+  is.
+- Both flags are read at startup. `ravel-cli` has neither and uses the defaults.
+
+`stats.pruning` in the SQL response reports `speculativeOpens`,
+`speculativeOpenBytes`, `speculativeWaits` and `speculativeBudgetLifted`. The
+[query engine spec](../../query-engine.md) defines them.
+
 ### Covering-read bound and precedence
 
 `--logs-max-fetch-run-bytes` caps the length of one covering request.

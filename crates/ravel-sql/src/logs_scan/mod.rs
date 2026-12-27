@@ -169,7 +169,9 @@
 //!     first rows, so which rows it returns must not depend on how fast its
 //!     siblings take segments; a limit hint and a TopK read their segments in
 //!     an order chosen to stop or skip early, and a TopK must not open a
-//!     segment before the threshold that could skip it is read.
+//!     segment before the threshold that could skip it is read. A limit below
+//!     the scan's rows paces the first opens ([`speculative`]); it leaves the
+//!     deal as it is.
 //!
 //!   The assignment changes which partition opens a segment, not how: every
 //!   relevant segment is still opened exactly once, through the read route
@@ -517,6 +519,7 @@ mod partition_topk;
 mod plan;
 mod row_filter;
 mod scan;
+mod speculative;
 mod threshold;
 mod wanted;
 
@@ -527,6 +530,11 @@ use plan::*;
 pub(crate) use row_filter::RowFilters;
 use row_filter::{BoundRowFilters, filter_batches};
 use scan::*;
+use speculative::{Admission, AdmissionRounds, AdmissionShare, AdmissionTicket};
+pub(crate) use speculative::{
+    METRIC_SPECULATIVE_BUDGET_LIFTED, METRIC_SPECULATIVE_OPEN_BYTES, METRIC_SPECULATIVE_OPENS,
+    METRIC_SPECULATIVE_WAITS, SpeculativeBudget,
+};
 use threshold::*;
 pub use wanted::WantedBytesStats;
 pub(crate) use wanted::{
@@ -1555,6 +1563,12 @@ pub struct LogsScanExec {
     /// partition, so a partition whose current open the fetch memory budget
     /// refuses can drop all of them, not only its own.
     prefetch_pool: Arc<PrefetchPool>,
+    /// The speculative budget each execution of this scan starts under when a
+    /// `LIMIT` can end it early (ADR-5480 decision 4), installed with
+    /// [`Self::with_speculative_budget`]. `None`, the default, bounds nothing.
+    speculative: Option<SpeculativeBudget>,
+    /// The [`Admission`] of each execution of this node.
+    admissions: Arc<AdmissionRounds>,
     /// Inclusive ts bounds for the fetch's [`LogQuery`].
     ts_min: i64,
     ts_max: i64,
@@ -2429,6 +2443,7 @@ impl LogsScanExec {
                 .with_topk(self.topk.clone())
                 .with_scan_executions(self.scan_executions.clone())
                 .with_scan_budget(self.budget.clone())
+                .with_speculative_budget(self.speculative)
                 .with_key_index_route(self.key_index_route.clone())
         })
     }
@@ -2479,6 +2494,7 @@ impl LogsScanExec {
                 .with_topk(self.topk.clone())
                 .with_scan_executions(self.scan_executions.clone())
                 .with_scan_budget(self.budget.clone())
+                .with_speculative_budget(self.speculative)
                 .with_key_index_route(self.key_index_route.clone())
         })
     }
@@ -2517,6 +2533,7 @@ impl LogsScanExec {
                 .with_topk(self.topk.clone())
                 .with_scan_executions(self.scan_executions.clone())
                 .with_scan_budget(self.budget.clone())
+                .with_speculative_budget(self.speculative)
                 .with_key_index_route(self.key_index_route.clone())
         })
     }
@@ -2564,6 +2581,13 @@ impl LogsScanExec {
     /// reproduces the pre-gate scan exactly.
     pub(crate) fn with_segment_timing(mut self, segment_timing: bool) -> Self {
         self.segment_timing = segment_timing;
+        self
+    }
+
+    /// Start each execution of this scan under `budget` when a `LIMIT` can end
+    /// it early ([`Self::admission`]). `None` bounds nothing.
+    pub(crate) fn with_speculative_budget(mut self, budget: Option<SpeculativeBudget>) -> Self {
+        self.speculative = budget;
         self
     }
 
@@ -2735,6 +2759,8 @@ impl LogsScanExec {
             routes: Arc::clone(&self.routes),
             units: Arc::clone(&self.units),
             prefetch_pool: Arc::clone(&self.prefetch_pool),
+            speculative: self.speculative,
+            admissions: Arc::clone(&self.admissions),
             ts_min: self.ts_min,
             ts_max: self.ts_max,
             content: Arc::clone(&self.content),
@@ -2926,6 +2952,8 @@ impl LogsScanExec {
             routes: Arc::new(RoutesCell::new()),
             units: Arc::new(UnitRounds::new(declared_partitions)),
             prefetch_pool: Arc::new(PrefetchPool::new(declared_partitions)),
+            speculative: None,
+            admissions: Arc::new(AdmissionRounds::new(declared_partitions)),
             ts_min,
             ts_max,
             content,
@@ -3491,6 +3519,29 @@ impl LogsScanExec {
     /// fetch, or its limit hint when it has no fetch.
     fn row_limit(&self) -> Option<usize> {
         self.fetch.or(self.limit_hint)
+    }
+
+    /// `partition`'s place in the speculative budget of its next execution
+    /// (ADR-5480 decision 4), or `None` for a scan it does not bind: one with
+    /// no budget installed, one under a confirmed TopK, and one whose limit is
+    /// absent or at least the summed [`SegmentRef::sample_count`] of its
+    /// relevant segments, which needs every read.
+    fn admission(&self, partition: usize) -> Option<AdmissionTicket> {
+        let budget = self.speculative?;
+        let limit = u64::try_from(self.row_limit()?).ok()?;
+        if self.active_topk().is_some() {
+            return None;
+        }
+        let rows = self
+            .segments
+            .iter()
+            .filter(|seg| LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max))
+            .fold(0u64, |rows, seg| rows.saturating_add(seg.sample_count));
+        (limit < rows).then(|| {
+            self.admissions.join(partition, || {
+                Admission::new(budget, self.fetch, &self.metrics)
+            })
+        })
     }
 
     /// Record what this scan carried and the route it took, once per scan
@@ -4324,6 +4375,9 @@ impl ExecutionPlan for LogsScanExec {
             retrying: false,
             retry_releases: 0,
             admission_deadline: None,
+            admission: self.admission(partition),
+            current_share: None,
+            next_unit: None,
             segments: Arc::clone(&self.segments),
             work,
             round,
@@ -4490,6 +4544,16 @@ struct LogScanStream {
     /// ([`NARROWED_ADMISSION_WAIT`]), armed when the wait begins and cleared
     /// on a turn.
     admission_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// This partition's place in its scan's speculative budget; `None` for a
+    /// scan the budget does not bind ([`LogsScanExec::admission`]) and once
+    /// the stream has ended.
+    admission: Option<AdmissionTicket>,
+    /// The current unit's admission, held from before its first open until
+    /// the unit ends. `None` for a unit the budget does not bind.
+    current_share: Option<AdmissionShare>,
+    /// The unit taken and not opened yet: it waits for its admission or, with
+    /// one, for its turn in the fan-out.
+    next_unit: Option<NextUnit>,
     /// Every segment in the snapshot, snapshot order, shared with the exec.
     /// Publication indexes this by segment position.
     segments: Arc<Vec<SegmentRef>>,

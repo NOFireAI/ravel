@@ -874,6 +874,50 @@ relevant segment the plan leaves unplanned, as for any planned scan with
 such a segment. For a statement moved this way the plan leaves every
 relevant segment at or under `plan_whole_object_bound()` unplanned.
 
+### The speculative budget of a limited scan
+
+A logs scan that a `LIMIT` can end early opens a few objects first, not one
+for each partition (ADR-5480 decisions 4 and 5, as its interface correction
+states them; `crates/ravel-sql/src/logs_scan/speculative.rs`). Until the budget
+is lifted, its partitions together hold at most 8 objects open (`--logs-speculative-open-requests`), of at
+most 64 MiB by their catalog sizes (`--logs-speculative-open-bytes`). An object
+larger than the byte figure is opened when the scan holds no other. At 0
+requests there is no budget and every partition opens an object at the start.
+The budget belongs to one execution of one scan: two limited scans of one
+statement have one each, and a scan that is executed again starts a new one.
+
+- **Which scans.** One that carries a pushed fetch or a limit hint below the
+  summed catalog row counts of all its segments relevant to the query window. A larger
+  limit needs every read. A full scan, an aggregate over one, and an
+  `ORDER BY ts LIMIT` whose TopK is confirmed are not bound
+  (`a_limit_at_or_above_the_scans_rows_is_not_bound`,
+  `a_full_scan_an_aggregate_and_a_topk_issue_the_same_reads`).
+- **Which opens.** A segment on the whole-segment fast path and a segment the
+  plan phase left unplanned, with the read-ahead opens of the fast path. A
+  segment takes one admission before its first open and keeps it, through any
+  reopen, until it is read to its end, its partition reaches the fetch, or its
+  stream fails or is dropped. A planned unit takes none.
+- **The lift.** The budget is lifted once and wholly, in the poll that finds
+  the first unit read to its end, a planned one included. With a pushed fetch
+  that needs the rows all partitions have emitted to be fewer than the fetch.
+  With a limit hint only, the scan cannot know how many of its rows the filter
+  above keeps, so the budget is lifted without a check. Every waiting
+  partition then starts, and no later open of the scan is bound
+  (`low_yield_expands_and_matches_oracle`).
+- **Order.** A partition takes its segment, then the admission, then its turn
+  in the fetch-memory fan-out, so one that waits for an admission holds no
+  turn and no reserved bytes. When a segment is refused fetch memory a second
+  time, no sibling holds a turn and partitions are waiting for an admission,
+  the refusal lifts the budget and the refused partition queues behind them
+  (`a_unit_refused_twice_while_others_wait_lifts_the_budget`). The lift also
+  restores a fan-out that an earlier refusal had narrowed
+  (`a_narrowed_scan_reaches_full_width_after_the_lift`).
+
+The shared row count decides admissions and the lift only. Each partition
+still stops at its own count, so the budget drops no row. A scan whose limit
+its first segment does not fill reads that one segment before the waiting
+partitions start.
+
 ### Which read shape each assigned segment takes
 
 The conjuncts above decide the ASSIGNMENT: no plan phase, one owner per
@@ -1521,7 +1565,10 @@ threshold skip applies to such a segment before the open, so a skipped one is
 not read. With a read cache wired, these segments are not striped across
 partitions. So a small `LIMIT` with a rare predicate, over fewer such segments
 than partitions, reads every one of them and decodes each on one partition
-(`a_rare_predicate_under_a_limit_opens_each_segment_once_unplanned`). When the
+(`a_rare_predicate_under_a_limit_opens_each_segment_once_unplanned`). Under such
+a limit the partitions open a few of them first and the rest once one has been
+read to its end without filling the limit ("The speculative budget of a limited
+scan", above). When the
 scan holds fewer such segments than target partitions and no such limit,
 every segment keeps the planned route described above, unless the scan is on
 the threshold route of ADR-5173 (the next paragraph): an unplanned segment
@@ -5728,6 +5775,16 @@ and block-level reported independently:
   counted in `fastPathScans` only.
 - `fastPathScans`: per statement, the logs scans on the whole-segment fast
   path, which has no plan pass and adds nothing to the four `subBound` fields.
+- `speculativeOpens`: per statement, the segments its limited logs scans
+  opened, or read ahead, under the speculative budget (ADR-5480 decision 4).
+  An open after the lift is not counted. A read-ahead that a fetch memory
+  refusal dropped before the lift counts again when it is admitted again.
+- `speculativeOpenBytes`: the catalog sizes of those segments, summed. It is
+  not a count of bytes read.
+- `speculativeWaits`: the segments a partition had to wait for an admission
+  for. A read-ahead the budget held back is not one.
+- `speculativeBudgetLifted`: the scan executions whose budget was lifted, 0 or
+  1 for each. All four are 0 for a scan the budget does not bind.
 - `blocksPredicateDropped`: scanned blocks whose rows the exact content
   predicate kept without evaluating any: every arm was a `ts` window or stream
   set the block's skip-index bounds proved true for all of its rows, or there
