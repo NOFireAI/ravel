@@ -281,6 +281,7 @@ mod tests {
                 strict_ack_latency_ms: latency(10.0, 100.0),
                 accepted_points: 4_000,
                 accepted_points_per_sec: 4_000.0,
+                time_to_last_ack_secs: Some(1.0),
                 write_amplification: 1.5,
             },
             query: QuerySection {
@@ -300,6 +301,8 @@ mod tests {
                 get_retry_overhead: None,
                 list_retry_overhead: None,
             },
+            requests_by_task: Default::default(),
+            verification: None,
             bytes: BytesSection {
                 written: 96_000,
                 read: 48_000,

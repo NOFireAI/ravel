@@ -15,6 +15,9 @@
 //! `git rev-parse HEAD` (overridable via `GITHUB_SHA`, which CI sets) and
 //! `rustc --version`. The library stays subprocess-free and deterministic for
 //! its test.
+//!
+//! Exits 1 and writes no report when an acknowledged commit token is not
+//! visible to either of the run's two visibility checks.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::PathBuf;
@@ -125,7 +128,13 @@ async fn main() {
         store_cost_profile: StoreCostProfile::reference(),
     };
 
-    let report = run(&config).await;
+    let report = match run(&config).await {
+        Ok(report) => report,
+        Err(missing) => {
+            eprintln!("bench_report: {missing}; no report written");
+            std::process::exit(1);
+        }
+    };
     let json = serde_json::to_string_pretty(&report).expect("serialize report");
 
     if let Some(parent) = args.out.parent()

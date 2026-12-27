@@ -31,8 +31,8 @@
 //! `FaultStore<MemoryStore>` and serves a tenant no earlier run used. The
 //! measured region is exactly the K requests: the process CPU clock and a
 //! `/metrics` scrape are read immediately before and after it. The scrape
-//! supplies four families off the real endpoint, each matched on its exact
-//! label set: `ravel_ingest_pending_ack_shed_total`,
+//! supplies four families off the real endpoint, each summed over the samples
+//! that carry the labels the lane names: `ravel_ingest_pending_ack_shed_total`,
 //! `ravel_ingest_concurrency_shed_total`, `ravel_ingest_pending_strict_acks`
 //! and `ravel_store_calls_total` (`op="put"`), the last counted by an
 //! `InstrumentedStore` sharing the server's `StoreMetrics`, as
@@ -715,20 +715,18 @@ fn parse_label_set(text: &str) -> Option<Vec<(String, String)>> {
     Some(pairs)
 }
 
-/// The value of the one sample of `family` whose label set is exactly
-/// `labels`, in any order. Absent, present more than once, or a label set
-/// that does not parse is an error, never a zero.
+/// The sum of the samples of `family` that carry every one of `labels`, in any
+/// order. A label that `labels` does not name is ignored, so a family split by
+/// a further label reads the same as before the split. No such sample, one
+/// label set present twice, or a label set that does not parse is an error,
+/// never a zero.
 pub fn sample_value(
     exposition: &str,
     family: &str,
     labels: &[(&str, &str)],
 ) -> anyhow::Result<u64> {
-    let mut want: Vec<(String, String)> = labels
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect();
-    want.sort();
-    let mut values = Vec::new();
+    let mut matched: Vec<Vec<(String, String)>> = Vec::new();
+    let mut sum = 0u64;
     for line in exposition.lines() {
         let Some(rest) = line
             .strip_prefix(family)
@@ -742,27 +740,30 @@ pub fn sample_value(
         let mut got = parse_label_set(label_text)
             .with_context(|| format!("{family} line `{line}` has a malformed label set"))?;
         got.sort();
-        if got == want {
-            values.push(value);
+        let named = labels.iter().all(|(name, value)| {
+            got.iter()
+                .any(|(got_name, got_value)| got_name == name && got_value == value)
+        });
+        if !named {
+            continue;
         }
-    }
-    match values.as_slice() {
-        [value] => {
-            let parsed: f64 = value
-                .trim()
-                .parse()
-                .with_context(|| format!("{family} sample `{value}`"))?;
-            if !(parsed >= 0.0 && parsed.fract() == 0.0) {
-                bail!("{family} sample {parsed} is not a count");
-            }
-            Ok(parsed as u64)
+        if matched.contains(&got) {
+            bail!("/metrics carries {family} twice with labels {got:?}");
         }
-        [] => bail!("/metrics carries no {family} sample with labels {labels:?}"),
-        many => bail!(
-            "/metrics carries {} {family} samples with labels {labels:?}",
-            many.len()
-        ),
+        matched.push(got);
+        let parsed: f64 = value
+            .trim()
+            .parse()
+            .with_context(|| format!("{family} sample `{value}`"))?;
+        if !(parsed >= 0.0 && parsed.fract() == 0.0) {
+            bail!("{family} sample {parsed} is not a count");
+        }
+        sum = sum.saturating_add(parsed as u64);
     }
+    if matched.is_empty() {
+        bail!("/metrics carries no {family} sample with labels {labels:?}");
+    }
+    Ok(sum)
 }
 
 const PENDING_ACK_SHED: &str = "ravel_ingest_pending_ack_shed_total";
@@ -1337,8 +1338,8 @@ mod tests {
     /// each arm's gate holds exactly the parked call, the parked request's
     /// wait stays inside the strict-ack deadline, and the PUT counter rises
     /// once the parked request is released. Every `/metrics` read goes
-    /// through `sample_value`, so each family the lane reads appears exactly
-    /// once with its exact label set on the real endpoint.
+    /// through `sample_value`, so each family the lane reads is on the real
+    /// endpoint under the labels it names, with no label set repeated.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn lane_counts_close_at_small_k() {
         let now_ns = crate::saturation_run::wall_now_ns();
@@ -1407,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_value_matches_the_exact_label_set_once() {
+    fn sample_value_sums_over_labels_it_is_not_given() {
         let body = "# HELP x\n\
                     ravel_x{mode=\"gateway\",op=\"put\"} 3\n\
                     ravel_x{mode=\"gateway\",op=\"get\"} 9\n\
@@ -1415,19 +1416,28 @@ mod tests {
                     ravel_x{mode=\"gateway\",op=\"put\",extra=\"1\"} 6\n\
                     ravel_xy{mode=\"gateway\"} 4\n";
         let put = [("mode", "gateway"), ("op", "put")];
-        assert_eq!(sample_value(body, "ravel_x", &put).unwrap(), 3);
+        assert_eq!(
+            sample_value(body, "ravel_x", &put).unwrap(),
+            3 + 6,
+            "the sample with a further label counts too"
+        );
         assert_eq!(
             sample_value(body, "ravel_x", &[("op", "put"), ("mode", "gateway")]).unwrap(),
-            3,
+            3 + 6,
             "label order does not matter"
         );
         assert_eq!(
             sample_value(body, "ravel_x", &[("mode", "gateway"), ("xop", "put")]).unwrap(),
             5
         );
+        assert_eq!(
+            sample_value(body, "ravel_x", &[("op", "put")]).unwrap(),
+            3 + 6,
+            "a subset of the labels sums every sample that carries it"
+        );
         assert!(
-            sample_value(body, "ravel_x", &[("op", "put")]).is_err(),
-            "a subset of the labels matches nothing"
+            sample_value(body, "ravel_x", &[("op", "delete")]).is_err(),
+            "no sample carries the label"
         );
         assert!(sample_value(body, "ravel_z", &[]).is_err(), "absent");
         assert_eq!(
@@ -1437,10 +1447,32 @@ mod tests {
         let twice = "ravel_x{mode=\"gateway\"} 1\nravel_x{mode=\"gateway\"} 2\n";
         assert!(
             sample_value(twice, "ravel_x", &[("mode", "gateway")]).is_err(),
-            "two samples"
+            "one label set twice"
         );
         let malformed = "ravel_x{mode=\"gateway} 1\n";
         assert!(sample_value(malformed, "ravel_x", &[("mode", "gateway")]).is_err());
+    }
+
+    /// The PUT figure is the same whether or not the server splits
+    /// `ravel_store_calls_total` by task.
+    #[test]
+    fn store_puts_read_the_same_with_and_without_a_task_label() {
+        let others = "ravel_ingest_pending_ack_shed_total{mode=\"gateway\"} 1\n\
+                      ravel_ingest_concurrency_shed_total{mode=\"gateway\"} 2\n\
+                      ravel_ingest_pending_strict_acks{mode=\"gateway\"} 3\n";
+        let whole = "ravel_store_calls_total{mode=\"gateway\",op=\"get\"} 40\n\
+                     ravel_store_calls_total{mode=\"gateway\",op=\"put\"} 12\n";
+        let by_task = "ravel_store_calls_total{mode=\"gateway\",op=\"get\",task=\"scan\"} 40\n\
+             ravel_store_calls_total{mode=\"gateway\",op=\"put\",task=\"ingest\"} 7\n\
+             ravel_store_calls_total{mode=\"gateway\",op=\"put\",task=\"control\"} 5\n\
+             ravel_store_calls_total{mode=\"gateway\",op=\"put\",task=\"unattributed\"} 0\n";
+        for store_calls in [whole, by_task] {
+            let counters = Counters::read(&format!("{others}{store_calls}")).unwrap();
+            assert_eq!(counters.store_puts, 12, "{store_calls}");
+            assert_eq!(counters.pending_ack_shed, 1);
+            assert_eq!(counters.concurrency_shed, 2);
+            assert_eq!(counters.pending_strict_acks, 3);
+        }
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub mod t13;
 pub mod token_census;
 pub mod token_census_tenant;
 pub mod value_shapes;
+pub mod visibility_check;
 #[cfg(feature = "walk-expiry")]
 pub mod walk_expiry;
 #[cfg(feature = "walk-expiry")]
