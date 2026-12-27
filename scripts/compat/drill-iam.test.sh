@@ -136,8 +136,7 @@ if [[ $DRILL_MC_IMAGE =~ @sha256:[0-9a-f]{64}$ ]]; then ok "the admin client ima
 
 # --- the preflight on canned results -----------------------------------------
 
-# What RustFS 1.0.0 answered on 2026-12-27 for rows 01 to 10 and 15; rows 11 to
-# 14 and 16 are what the role files say.
+# What RustFS 1.0.0 answered on 2026-12-27, all sixteen rows.
 cat > "$TMP/measured" << 'EOP'
 01-old-maintain-list-cidx denied
 02-old-maintain-list-l0 allowed
