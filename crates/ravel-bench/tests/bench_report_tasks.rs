@@ -196,7 +196,8 @@ async fn ingest_bench_leaves_nothing_unattributed() {
         flush_delay_policy: FlushDelayPolicy::Fixed,
         max_flush_lifetime: IngestConfig::default().max_flush_lifetime,
     })
-    .await;
+    .await
+    .expect("every token visible");
     assert_eq!(report.accepted_points, POINTS);
     assert_eq!(task_calls(&metrics, StoreTask::Unattributed), [0; 6]);
     assert_eq!(
@@ -225,7 +226,8 @@ async fn e2e_bench_leaves_only_the_query_catalog_unattributed() {
         query_count: 3,
         max_flush_lifetime: Duration::from_secs(3_600),
     })
-    .await;
+    .await
+    .expect("every token visible");
     assert_eq!(report.accepted_points, POINTS);
     let puts = metrics
         .task_snapshot(StoreTask::Ingest)

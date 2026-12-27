@@ -191,6 +191,13 @@ scheduled runs, or dispatch it five times), download each run's
 `scripts/test_bench_s3_compare.py` recomputes every min and max from `runs`
 and fails on a disagreement.
 
+The committed envelope predates the per-receipt visibility check of
+`bench_report`, whose requests its LIST figures leave out. It is to be recorded
+again from five runs that have the check. Until those five exist, the weekly
+job is expected to stay red, on PUT, GET, LIST and their three attempt counts;
+that is a prediction, and `scripts/bench-s3-compare.py` gives the figures
+behind it.
+
 ```sh
 scripts/bench/s3-envelope.py summarise --out bench/baselines/s3-envelope.json \
   --runs-on ubuntu-latest \

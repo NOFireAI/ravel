@@ -3,6 +3,9 @@
 //! `--store memory|s3` via `ravel_bench::harness`, then prints the report.
 //! The `s3` store reads `RAVEL_S3_*` env vars (`ravel_bench::harness::
 //! s3_config_from_env`), same convention as `ingest_bench`.
+//!
+//! Exits 1 and prints no report when a commit token of an acknowledged write
+//! cannot be resolved to its segment.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use clap::Parser;
@@ -50,7 +53,13 @@ async fn main() {
         query_count: args.query_count,
         max_flush_lifetime: ravel_ingest::IngestConfig::default().max_flush_lifetime,
     };
-    let report = run(&config).await;
+    let report = match run(&config).await {
+        Ok(report) => report,
+        Err(missing) => {
+            eprintln!("s3_e2e_bench: {missing}; no report printed");
+            std::process::exit(1);
+        }
+    };
 
     println!(
         "{}",
@@ -72,6 +81,12 @@ fn print_human_table(report: &Report) {
         report.accepted_points_per_sec
     );
     println!("  accepted points   : {}", report.accepted_points);
+    if let Some(secs) = report.time_to_last_ack_secs {
+        println!("  time to last ack s: {secs:.3}");
+    }
+    if let Some(secs) = report.after_last_ack_secs {
+        println!("  checks after it s : {secs:.3}");
+    }
     println!(
         "  ack latency ms    : p50={:.3} p95={:.3} p99={:.3} max={:.3} (n={})",
         report.ack_latency_ms.p50,
@@ -158,7 +173,7 @@ mod tests {
             max_flush_lifetime: Duration::ZERO,
         };
 
-        let report = run(&config).await;
+        let report = run(&config).await.expect("every token visible");
 
         assert_eq!(
             ravel_bench::format_abandoned_line(

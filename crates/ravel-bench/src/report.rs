@@ -67,8 +67,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::generator::{BatchSizeDistribution, WorkloadConfig, generate_batches};
 use crate::visibility_check::{
-    CountedCatalog, Granularity, MissingVisibility, ResolveRequests, VisibilityChecker,
-    require_visible,
+    AcceptedBatch, AckTiming, CountedCatalog, Granularity, MissingVisibility, ResolveRequests,
+    VisibilityChecker, require_visible,
 };
 
 /// Bytes on the wire per logical sample: `ts_ns: i64` + `value: f64`. Same
@@ -747,7 +747,7 @@ pub async fn run(config: &ReportRunConfig) -> Result<BenchReport, MissingVisibil
                 points: batch_len,
                 tokens: receipt.tokens.len() as u64,
                 acked_at,
-                checked_at: std::time::Instant::now(),
+                checked_at: Some(std::time::Instant::now()),
             };
             (latency_ns, Some(accepted))
         }));
@@ -764,14 +764,8 @@ pub async fn run(config: &ReportRunConfig) -> Result<BenchReport, MissingVisibil
         poller.abort();
         return Err(missing);
     }
-    let accepted_points: u64 = accepted.iter().map(|batch| batch.points).sum();
-    let last_ack = accepted.iter().map(|batch| batch.acked_at).max();
-    let last_check = accepted.iter().map(|batch| batch.checked_at).max();
-    let time_to_last_ack_secs = last_ack.map(|at| (at - wall_start).as_secs_f64());
-    let after_last_ack_secs = match (last_ack, last_check) {
-        (Some(acked), Some(checked)) => (checked - acked).as_secs_f64(),
-        _ => 0.0,
-    };
+    let timing = AckTiming::new(wall_start, &accepted);
+    let accepted_points = timing.accepted_points;
 
     router.flush_all().await;
     writes_done.store(true, Ordering::Release);
@@ -863,9 +857,8 @@ pub async fn run(config: &ReportRunConfig) -> Result<BenchReport, MissingVisibil
         ingest: IngestSection {
             strict_ack_latency_ms: latency_report(ack_latencies_ns),
             accepted_points,
-            accepted_points_per_sec: time_to_last_ack_secs
-                .map_or(0.0, |secs| accepted_points as f64 / secs.max(1e-9)),
-            time_to_last_ack_secs,
+            accepted_points_per_sec: timing.accepted_points_per_sec(),
+            time_to_last_ack_secs: timing.time_to_last_ack_secs,
             write_amplification,
         },
         query: QuerySection {
@@ -876,7 +869,7 @@ pub async fn run(config: &ReportRunConfig) -> Result<BenchReport, MissingVisibil
         s3_requests: request_counts,
         requests_by_task: requests_by_task(&metrics, attempts_wired),
         verification: Some(VerificationSection {
-            after_last_ack_secs,
+            after_last_ack_secs: timing.after_last_ack_secs.unwrap_or(0.0),
             receipts: accepted.len() as u64,
             tokens: accepted.iter().map(|batch| batch.tokens).sum(),
             per_token: per_token.requests(),
@@ -889,14 +882,6 @@ pub async fn run(config: &ReportRunConfig) -> Result<BenchReport, MissingVisibil
         },
         modeled_cost,
     })
-}
-
-/// A batch the router accepted, once both checks of its receipt are done.
-struct AcceptedBatch {
-    points: u64,
-    tokens: u64,
-    acked_at: std::time::Instant,
-    checked_at: std::time::Instant,
 }
 
 #[cfg(test)]

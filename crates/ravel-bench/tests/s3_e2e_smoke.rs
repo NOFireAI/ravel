@@ -34,7 +34,7 @@ fn small_config(store: Arc<dyn ravel_object_store::ObjectStoreBackend>, label: &
 #[tokio::test]
 async fn memory_smoke() {
     let config = small_config(Arc::new(MemoryStore::new()), "memory");
-    let report = run(&config).await;
+    let report = run(&config).await.expect("every token visible");
 
     // The report's flush counters sum to the estimate it reports. That the
     // printed breakdown carries every counter is pinned by the unit tests.
@@ -92,7 +92,7 @@ async fn rustfs_ingest_read_smoke() {
     let store = S3Store::new(config).expect("S3Store::new must succeed with a valid config");
 
     let e2e_config = small_config(Arc::new(store), "s3");
-    let report = run(&e2e_config).await;
+    let report = run(&e2e_config).await.expect("every token visible");
 
     assert!(
         report.accepted_points > 0,

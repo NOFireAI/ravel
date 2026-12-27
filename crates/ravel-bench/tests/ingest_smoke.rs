@@ -41,7 +41,7 @@ async fn depth_and_adaptive_policy_memory_smoke() {
     assert_eq!(args.flush_delay_policy, FlushDelayPolicy::Adaptive);
 
     let config = args.to_config();
-    let report = run(&config).await;
+    let report = run(&config).await.expect("every token visible");
 
     // The report's flush counters sum to the estimate it reports. That the
     // printed breakdown carries every counter is pinned by the unit tests.

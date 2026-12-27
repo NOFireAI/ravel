@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use ravel_catalog::{Catalog, CatalogConfig};
+use ravel_catalog::CatalogConfig;
 use ravel_ingest::{Clock, IngestConfig, IngestRouter, PendingAckBudget, SystemClock, WriteMode};
 use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask, list_all};
 use ravel_types::{Signal, TenantId, TimeRange};
@@ -26,6 +26,9 @@ use serde::Serialize;
 
 use crate::generator::{BatchSizeDistribution, WorkloadConfig};
 use crate::harness::{StoreKind, store_from_env};
+use crate::visibility_check::{
+    AcceptedBatch, AckTiming, Granularity, MissingVisibility, VisibilityChecker, require_visible,
+};
 
 /// Bytes on the wire per logical sample: `ts_ns: i64` + `value: f64`. Used as
 /// the denominator of write amplification (bytes stored / bytes ingested
@@ -265,7 +268,21 @@ impl Report {
 #[derive(Serialize)]
 pub struct Report {
     pub config: ReportConfig,
+    /// Accepted points over `time_to_last_ack_secs`, as in `bench_report`'s
+    /// `ingest` section.
     pub accepted_points_per_sec: f64,
+    /// From the start of dispatch to the last acknowledgement of an accepted
+    /// batch, the visibility checks after it excluded. Absent, and skipped in
+    /// JSON, when no batch was accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_to_last_ack_secs: Option<f64>,
+    /// From the last acknowledgement until the last per-token visibility
+    /// check finished, the same time `bench_report` gives under this name in
+    /// its `verification` section, where the per-receipt check adds to it.
+    /// Absent, and skipped in JSON, when no batch was accepted and in a
+    /// profiling run, which checks nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_last_ack_secs: Option<f64>,
     pub accepted_points: u64,
     pub ack_latency_ms: LatencyReport,
     pub flushes_by_size: u64,
@@ -458,7 +475,14 @@ pub struct VisibilityReport {
     pub max: f64,
 }
 
-pub async fn run(config: &IngestBenchConfig) -> Report {
+/// Runs one workload and returns its report. Fails when a commit token of an
+/// acknowledged write cannot be resolved to its segment; there is no report
+/// then. The listing poll behind `visibility_lag_ms` does not fail the run: a
+/// round that fails is printed, and a segment it never lists is counted in
+/// `unresolved_count`.
+///
+/// A run that writes a CPU profile checks nothing and so never fails this way.
+pub async fn run(config: &IngestBenchConfig) -> Result<Report, MissingVisibility> {
     let harness_store = config.store.for_task(StoreTask::Harness);
 
     let tenant = TenantId::new("bench-tenant");
@@ -483,8 +507,9 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
         Arc::clone(&clock),
         Arc::new(PendingAckBudget::new(0)),
     ));
-    let catalog = Arc::new(
-        Catalog::new(
+    let per_token = Arc::new(
+        VisibilityChecker::new(
+            Granularity::PerToken,
             Arc::clone(&harness_store),
             CatalogConfig {
                 shard_count: config.shards,
@@ -568,7 +593,7 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
 
     let poller = measure_harness.then(|| {
         tokio::spawn({
-            let catalog = Arc::clone(&catalog);
+            let per_token = Arc::clone(&per_token);
             let clock = Arc::clone(&clock);
             let pending = Arc::clone(&pending);
             let lags_ns = Arc::clone(&lags_ns);
@@ -581,7 +606,8 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
                         start_ns: run_start_ns,
                         end_ns: now_ns,
                     };
-                    match catalog
+                    match per_token
+                        .catalog()
                         .resolve(&tenant_hash, signal, listing_range, &[], now_ns)
                         .await
                     {
@@ -635,6 +661,7 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
         })
     });
 
+    let wall_start = std::time::Instant::now();
     let mut handles = Vec::with_capacity(batches.len());
     let mut next_dispatch = tokio::time::Instant::now();
     for batch in batches {
@@ -644,7 +671,7 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
         }
         let router = Arc::clone(&router);
         let clock = Arc::clone(&clock);
-        let catalog = Arc::clone(&catalog);
+        let per_token = Arc::clone(&per_token);
         let pending = Arc::clone(&pending);
         let tenant = tenant.clone();
         let batch_len = batch.len() as u64;
@@ -655,55 +682,59 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
                 .await;
             let latency_ns = start.elapsed().as_nanos() as u64;
             let ack_wall_ns = clock.now_ns();
-            if let (true, Ok(receipt)) = (measure_harness, &result) {
-                // Resolve this ack's exact segment (read-your-write min-token
-                // GET) right away, concurrently with every other in-flight
-                // batch, so the poller above can see it on its very next
-                // tick rather than only after the whole write phase ends.
-                // Skipped while profiling: this catalog resolve is the
-                // benchmark measuring visibility, not `IngestRouter::write`,
-                // and it otherwise dominates the flamegraph.
-                for token in &receipt.tokens {
-                    let exact_range = TimeRange {
-                        start_ns: ack_wall_ns,
-                        end_ns: ack_wall_ns,
-                    };
-                    match catalog
-                        .resolve(
-                            &tenant_hash,
-                            signal,
-                            exact_range,
-                            std::slice::from_ref(token),
-                            ack_wall_ns,
-                        )
-                        .await
-                    {
-                        Ok(snapshot) => {
-                            let mut pending = pending.lock().expect("pending lock");
-                            for seg in snapshot.segments {
-                                pending.entry(seg.data_object_key).or_insert(ack_wall_ns);
-                            }
-                        }
-                        Err(err) => eprintln!("visibility: min-token resolve failed: {err}"),
-                    }
+            let receipt = match result {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    eprintln!("write error: {err}");
+                    return (latency_ns, None);
                 }
+            };
+            let acked_at = start + Duration::from_nanos(latency_ns);
+            // Check this ack's tokens right away, concurrently with every other
+            // in-flight batch, so the poller above can see their segments on
+            // its very next tick rather than only after the write phase ends.
+            // Skipped while profiling: the check is the benchmark measuring
+            // visibility, not `IngestRouter::write`, and it otherwise
+            // dominates the flamegraph.
+            let mut checked_at = None;
+            if measure_harness {
+                let visible = per_token
+                    .check(&tenant_hash, signal, &receipt.tokens, ack_wall_ns)
+                    .await;
+                let mut pending = pending.lock().expect("pending lock");
+                for key in visible {
+                    pending.entry(key).or_insert(ack_wall_ns);
+                }
+                checked_at = Some(std::time::Instant::now());
             }
-            (batch_len, latency_ns, result)
+            let batch = AcceptedBatch {
+                points: batch_len,
+                tokens: receipt.tokens.len() as u64,
+                acked_at,
+                checked_at,
+            };
+            (latency_ns, Some(batch))
         }));
     }
 
-    let wall_start = std::time::Instant::now();
     let mut latencies_ns = Vec::with_capacity(handles.len());
-    let mut accepted_points: u64 = 0;
+    let mut accepted = Vec::with_capacity(handles.len());
     for handle in handles {
-        let (batch_len, latency_ns, result) = handle.await.expect("join write task");
+        let (latency_ns, batch) = handle.await.expect("join write task");
         latencies_ns.push(latency_ns);
-        match result {
-            Ok(_) => accepted_points += batch_len,
-            Err(err) => eprintln!("write error: {err}"),
-        }
+        accepted.extend(batch);
     }
-    let elapsed_secs = wall_start.elapsed().as_secs_f64().max(1e-9);
+    if let Err(missing) = require_visible(&[&per_token]) {
+        if let Some(poller) = poller {
+            poller.abort();
+        }
+        if let Some(sampler) = sampler {
+            sampler.abort();
+        }
+        return Err(missing);
+    }
+    let timing = AckTiming::new(wall_start, &accepted);
+    let accepted_points = timing.accepted_points;
 
     router.flush_all().await;
     writes_done.store(true, Ordering::Release);
@@ -766,7 +797,7 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
     };
     let estimated_put_count = FlushCounts::from_snapshot(&metrics).estimated_put_count();
 
-    Report {
+    Ok(Report {
         config: ReportConfig {
             store: config.store_label.clone(),
             shards: config.shards,
@@ -778,8 +809,10 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
             flush_delay_policy: config.flush_delay_policy.to_string(),
             max_flush_lifetime_secs: config.max_flush_lifetime.as_secs_f64(),
         },
-        accepted_points_per_sec: accepted_points as f64 / elapsed_secs,
+        accepted_points_per_sec: timing.accepted_points_per_sec(),
         accepted_points,
+        time_to_last_ack_secs: timing.time_to_last_ack_secs,
+        after_last_ack_secs: timing.after_last_ack_secs,
         ack_latency_ms: latency_stats(latencies_ns).into(),
         flushes_by_size: metrics.flushes_by_size,
         flushes_by_age: metrics.flushes_by_age,
@@ -800,7 +833,7 @@ pub async fn run(config: &IngestBenchConfig) -> Report {
         visibility_lag_ms: visibility,
         #[cfg(feature = "stage-timing")]
         stage_breakdown,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -883,7 +916,7 @@ mod tests {
             max_flush_lifetime: Duration::ZERO,
         };
 
-        let report = run(&config).await;
+        let report = run(&config).await.expect("every token visible");
 
         assert_eq!(
             report.abandoned_queue_deadline, 1,
