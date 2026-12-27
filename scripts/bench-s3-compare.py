@@ -3,22 +3,24 @@
 
 Usage:
   scripts/bench-s3-compare.py --envelope bench/baselines/s3-envelope.json \\
-      --report bench/reports/report-s3.json [--enforce]
+      --report bench/reports/report-s3.json
 
 Band reasoning: the five runs the envelope summarises were taken at the same
 load point on a shared hosted runner, and their latency figures disagree. As
 how far the envelope max sits above its min: strict-ack p50 by 40 percent,
 strict-ack p99 by 29 percent, warm p50 by 39 percent and cold p50 by 53
 percent. A latency figure therefore warns only past the envelope max plus 25
-percent. Request and byte counts are not timings, but they move between runs
+percent, and it is advisory: it is printed and annotated, and does not change
+the exit code (ADR-0070 decision 3, as amended on 2026-12-27). Request and byte counts are not timings, but they move between runs
 too: GET spans 47,205 to 78,279, by 66 percent, stepping up between the
 2026-09-21 and 2026-09-28 runs (one of the envelope's unexplained items), and
-bytes read by 10 percent. They warn past the max plus 10 percent, and so do
-the billed attempt counts (put_attempts, get_attempts, list_attempts), which
+bytes read by 10 percent. They have to lie between COUNT_LOWER_BAND_PCT below
+the envelope min and the max plus 10 percent, and so do the billed attempt
+counts (put_attempts, get_attempts, list_attempts), which
 S3 charges on and which a retry regression moves while the call counts stay
-put. PUTs,
-accepted points and matched series, identical across every run, must equal the
-envelope exactly.
+put. PUTs, accepted points and matched series, identical across every run, must
+equal the envelope exactly. An exact, count or byte figure that is outside its
+band, missing from the report, or present twice in it fails the comparison.
 
 This is a separate script from bench-compare.py, not a mode of it: that tool
 compares criterion point estimates with one symmetric threshold, while this one
@@ -26,8 +28,8 @@ reads a bench_report JSON, checks the environment before comparing anything,
 and applies a per-figure band against a range rather than a single number.
 
 Exit codes:
-  0  advisory mode (default), or --enforce with every figure inside its band
-  1  --enforce and at least one figure outside its band or missing
+  0  every exact, count and byte figure is present once and inside its band
+  1  at least one of them is outside its band, missing or present twice
   2  not a comparison: the environments differ, or an input is unreadable
 """
 
@@ -36,7 +38,18 @@ import json
 import sys
 
 LATENCY_BAND_PCT = 25.0
+# The two bounds of a count or byte figure, each measured from the same source:
+# the envelope's min and max over its five real-S3 runs of 2026-09-07 to
+# 2026-10-05. The upper bound is this far above the max.
 COUNT_BAND_PCT = 10.0
+# The lower bound is this far below the min. No band here is predicted: every
+# one rests on those runs. Their harness checked visibility per token only.
+# The per-receipt check is predicted to add 12,500 LISTs, which puts the LIST
+# figures above their upper bound until the envelope is recorded again.
+COUNT_LOWER_BAND_PCT = 10.0
+
+# The kinds whose figures decide the exit code.
+BLOCKING_KINDS = ("exact", "count")
 
 # (figure name, path in a bench_report JSON, path in an envelope `runs` entry,
 # band kind). The figure name is the report path, so a message naming the
@@ -73,11 +86,35 @@ FIGURES = (
 
 ENV_FIELDS = ("store_backend", "region", "shard_count", "max_flush_delay_ms")
 
-_BAND_PCT = {"latency": LATENCY_BAND_PCT, "count": COUNT_BAND_PCT}
-
 
 class NotAComparison(Exception):
     pass
+
+
+class _Object(dict):
+    """A JSON object that remembers which of its keys the text repeats."""
+
+    repeated = frozenset()
+
+
+def _object(pairs):
+    out = _Object(pairs)
+    if len(out) != len(pairs):
+        keys = [key for key, _value in pairs]
+        out.repeated = frozenset(key for key in keys if keys.count(key) > 1)
+    return out
+
+
+def _is_repeated(doc, path):
+    """Whether any object on `path` holds the path's next key more than once."""
+    cur = doc
+    for key in path:
+        if key in getattr(cur, "repeated", ()):
+            return True
+        if not isinstance(cur, dict) or key not in cur:
+            return False
+        cur = cur[key]
+    return False
 
 
 def _dig(doc, path):
@@ -137,40 +174,54 @@ def band(kind, lo, hi):
         if lo != hi:
             raise NotAComparison(f"an exact figure has a range in the envelope ({lo} to {hi})")
         return f"== {lo}", lambda v: v != lo
-    pct = _BAND_PCT[kind]
-    limit = hi * (1.0 + pct / 100.0)
-    return f"<= max +{pct:g}% ({limit:.6g})", lambda v: v > limit
+    if kind == "latency":
+        limit = hi * (1.0 + LATENCY_BAND_PCT / 100.0)
+        return f"<= max +{LATENCY_BAND_PCT:g}% ({limit:.6g})", lambda v: not v <= limit
+    lower = lo * (1.0 - COUNT_LOWER_BAND_PCT / 100.0)
+    upper = hi * (1.0 + COUNT_BAND_PCT / 100.0)
+    text = (f">= min -{COUNT_LOWER_BAND_PCT:g}% ({lower:.6g}) and "
+            f"<= max +{COUNT_BAND_PCT:g}% ({upper:.6g})")
+    # Zero is outside whatever the envelope holds: a run that issued no request
+    # of a counted kind did not do the work.
+    return text, lambda v: not (v > 0 and lower <= v <= upper)
 
 
 def compare(envelope_doc, report):
-    """Return (lines, warnings). Raises NotAComparison on an unusable pair."""
+    """Return (lines, blocking, advisory): the table, and the findings of the
+    exact, count and byte figures apart from those of the latency figures.
+    Raises NotAComparison on an unusable pair."""
     check_environment(envelope_doc.get("environment") or {}, report.get("environment"))
     stored = envelope_doc.get("envelope") or {}
     lines = []
-    warnings = []
+    blocking = []
+    advisory = []
     for name, rpath, _run_path, kind in FIGURES:
         bounds = stored.get(name)
         if not isinstance(bounds, dict) or "min" not in bounds or "max" not in bounds:
             raise NotAComparison(f"the envelope has no bounds for {name}")
         lo, hi = bounds["min"], bounds["max"]
         text, is_outside = band(kind, lo, hi)
+        findings = blocking if kind in BLOCKING_KINDS else advisory
         value = _number(_dig(report, rpath))
-        if value is None:
+        if _is_repeated(report, rpath):
+            lines.append(f"{name}: REPEATED band {text} envelope min {lo} max {hi}")
+            findings.append(f"{name} is in the report more than once")
+        elif value is None:
             lines.append(f"{name}: MISSING band {text} envelope min {lo} max {hi}")
-            warnings.append(f"{name} is missing from the report")
-            continue
-        outside = is_outside(value)
-        state = "OUTSIDE" if outside else "ok"
-        lines.append(f"{name}: {value} band {text} envelope min {lo} max {hi} {state}")
-        if outside:
-            warnings.append(f"{name} = {value} is outside its band {text} (envelope min {lo}, max {hi})")
-    return lines, warnings
+            findings.append(f"{name} is missing from the report")
+        elif is_outside(value):
+            lines.append(f"{name}: {value} band {text} envelope min {lo} max {hi} OUTSIDE")
+            findings.append(
+                f"{name} = {value} is outside its band {text} (envelope min {lo}, max {hi})")
+        else:
+            lines.append(f"{name}: {value} band {text} envelope min {lo} max {hi} ok")
+    return lines, blocking, advisory
 
 
 def _load(path):
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            return json.load(fh, object_pairs_hook=_object)
     except (OSError, ValueError) as exc:
         raise NotAComparison(f"could not read {path}: {exc}") from exc
 
@@ -179,27 +230,25 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="compare a real-S3 bench report to the committed envelope")
     ap.add_argument("--envelope", required=True)
     ap.add_argument("--report", required=True)
-    ap.add_argument("--enforce", action="store_true", help="exit 1 when a figure is outside its band")
     args = ap.parse_args(argv)
     try:
         envelope_doc = _load(args.envelope)
         report = _load(args.report)
-        lines, warnings = compare(envelope_doc, report)
+        lines, blocking, advisory = compare(envelope_doc, report)
     except NotAComparison as exc:
         print(f"bench-s3-compare: not a comparison: {exc}", file=sys.stderr)
         # On stdout too, as an annotation, so a refused pair is visible in the run.
-        print(f"::warning::bench-s3-compare: not a comparison: {exc}")
+        print(f"::error::bench-s3-compare: not a comparison: {exc}")
         return 2
-    mode = "enforcing" if args.enforce else "advisory"
-    print(f"bench-s3-compare ({mode}): {args.report} against {args.envelope}")
+    print(f"bench-s3-compare: {args.report} against {args.envelope}")
     for line in lines:
         print(line)
-    for w in warnings:
-        print(f"::warning::{w}")
-    print(f"{len(warnings)} of {len(FIGURES)} figures outside their band or missing")
-    if args.enforce and warnings:
-        return 1
-    return 0
+    for finding in blocking:
+        print(f"::error::{finding}")
+    for finding in advisory:
+        print(f"::warning::{finding}")
+    print(f"{len(blocking)} blocking and {len(advisory)} advisory findings over {len(FIGURES)} figures")
+    return 1 if blocking else 0
 
 
 if __name__ == "__main__":
