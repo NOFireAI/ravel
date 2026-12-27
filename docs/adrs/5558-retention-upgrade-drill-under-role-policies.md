@@ -92,11 +92,25 @@ If the store allows a call the file denies, the drill stops with a non-zero
 exit before the first write. A drill on a store that ignores policy would
 pass every leg and prove nothing.
 
-Which store: RustFS 1.0.0, if the preflight passes on it. Whether it
-enforces these documents is not known today; the first task finds out. If it
-does not, the drill uses MinIO pinned by digest, at the cost decision 6
-states. The choice is recorded in the script header with the preflight
-output that decided it.
+Which store: RustFS 1.0.0. A probe on 2026-12-27, against both the image the
+acknowledgement drill pins and the `1.0.0-glibc` image of decision 6, settled
+it (the output is on the epic):
+
+- A user with no policy is denied every call.
+- RustFS refuses to load the role files as shipped: it rejects the condition
+  keys `s3:if-none-match` and `s3:if-match`. The drill therefore loads each
+  file with those two keys removed (four statements in `maintain.json`, three
+  in `query.json`) and without the KMS statement, and changes nothing else.
+  A row lists what was removed, by statement, and the drill fails if it had
+  to remove anything else. Conditional writes are not what this drill
+  tests.
+- With that, the three rows above came out as stated, and so did seven
+  more: the old role can list `l0/` and cannot read, write or delete under
+  `cidx/` or list the whole bucket; the corrected role can read and write
+  there; the query role can list there.
+
+Users and policies are created through the store's admin interface, which
+needs a client; the first task pins one.
 
 ### 3. Four legs, and the old build's failure is shown first
 
@@ -196,20 +210,16 @@ one more than 900 s away from its own.
   preloaded; the acknowledgement drill's image is that default build, so this
   drill pins the other one.
 
-This holds only if RustFS enforces the role files (decision 2). MinIO is a
-static binary and cannot follow the jump. So the two unknowns settle
-together, in the first task:
+RustFS enforces the role files (decision 2), and the `1.0.0-glibc` image
+does too, so the clock is moved, a leg takes minutes, and the drill runs on
+pull requests (decision 7).
 
-- RustFS enforces policy: the clock is moved, a leg takes minutes, and the
-  drill runs on pull requests (decision 7).
-- It does not: the drill uses MinIO in real time, about three hours a leg,
-  on the weekly schedule only, and the pull-request trigger of decision 7 is
-  dropped.
-
-A second kill criterion on the moved clock: retention's HEAD and
+One kill criterion remains on the moved clock: retention's HEAD and
 unnamed-since gate compares against times the store stamps. If the jump makes
-that gate refuse or pass wrongly even with the store moved, the drill runs in
-real time, weekly.
+that gate refuse or pass wrongly even with the store moved, or the store does
+not follow the jump, the drill runs in real time on the same store: about
+three hours a leg, on the weekly schedule only, and the pull-request trigger
+of decision 7 is dropped.
 
 ### 7. Where it runs
 
@@ -266,8 +276,10 @@ the rest.
   preflight and the per-role users sit in `drill-lib.sh`, so the
   acknowledgement drill can adopt them later; this epic does not change it.
 - One new alert and panel ship to operators. The changelog names them.
-- A second pinned store image may enter the tree (MinIO), if RustFS does not
-  enforce policy.
+- A pinned client image for the store's admin interface enters the tree, and
+  the `1.0.0-glibc` store image gains a second user.
+- The drill's policies are the shipped files less two condition keys and the
+  KMS statement. Only AWS evaluates the files whole (decision 9).
 - The drill depends on libfaketime in the workflow image, with a stated way
   out.
 - Not covered: Object Lock and bucket versioning, the operator, and any
@@ -279,8 +291,9 @@ Predicted files in brackets. Tasks that share a file are one fleet task or
 separate waves.
 
 - **R1, store policy enforcement** (low). Per-role users from `deploy/iam`,
-  the preflight probe, the RustFS or MinIO decision. [`scripts/compat/drill-lib.sh`,
-  new `scripts/compat/drill_iam.py`, their `.test.sh`]
+  the adapted policy load, the preflight probe. [`scripts/compat/drill-lib.sh`,
+  new `scripts/compat/drill_iam.py`, their `.test.sh`, `ci.yml`,
+  `scripts/ci-prose-gate.tsv`]
 - **R2, alert and panel** (low). [`deploy/prometheus/ravel.rules.yaml`, the
   maintenance dashboard, `shipped_rules_name_emitted_metrics.rs`,
   `docs/guides/observability.md`, changelog]
