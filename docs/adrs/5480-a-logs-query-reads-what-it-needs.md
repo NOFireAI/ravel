@@ -1,6 +1,6 @@
 # ADR-5480: A logs query reads what it needs, not what object size and partition count dictate
 
-Status: Accepted (2026-12-25); partly implemented (decisions 3, 4, 5 and 7).
+Status: Accepted (2026-12-25); partly implemented (decisions 3, 4, 5 and 7, and the size order amendment).
 Decision 6 is withdrawn (block queue withdrawal amendment, 2026-12-27).
 Epic #5480. The number is the epic issue number. It changes no persistent
 format, no commit protocol and no object size.
@@ -625,6 +625,13 @@ everything where it read little. No order avoids that without knowing where
 the matches are, and the old order has the same case with the objects
 swapped. The replay is a model: it puts today's Q82 at 537 MB and 595 MB
 where R7 read 428.8 and 378.3. It ranks the rules; it does not set a band.
+
+The replay does not cover a second loss. A statement whose every row matches
+opens as many of the smallest objects as it takes to hold its limit, where one
+large object could have filled it. It shows where many objects hold only a few
+rows each, as a quiet tenant's uncompacted hours can. This tenant is not such a
+case: its smallest object has 3 rows and the next has 872. Every statement of
+run R9 filters its rows, so R9 does not measure this loss.
 
 **Rejected.**
 
