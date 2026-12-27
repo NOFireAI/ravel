@@ -23,6 +23,12 @@
 # still resolves an L0 object, starts a query server (./start) and requires
 # SELECT count(*) FROM logs to equal the rows load-paced wrote.
 #
+# The query server gets RAVEL_SB_SERVER_EXTRA_FLAGS without the maintain-only
+# flags --mode, --count-index-build and --maintain-key-file (each with its
+# value, as "--flag value" or "--flag=value"). Every other extra flag reaches
+# both servers. A maintain-only flag in the extra flags replaces the one
+# start-maintain would pass itself, because ravel-server refuses a repeat.
+#
 # Fails, stopping the server, as soon as its log carries a line
 # sb_server_log_failures matches (a count index not published, abandoned or
 # not confirmed present, a run abandoned past max_compaction_lifetime, or a
@@ -56,41 +62,66 @@ extra=()
 if [ -n "${RAVEL_SB_SERVER_EXTRA_FLAGS:-}" ]; then
   read -r -a extra <<<"$RAVEL_SB_SERVER_EXTRA_FLAGS"
 fi
+# query_extra is what ./start gets for the count check: extra without the
+# maintain-only flags and their values.
+query_extra=()
 modes=0
-want_value=0
+builds=0
+keys=0
+extra_key=""
+value_of=""
 for w in ${extra[@]+"${extra[@]}"}; do
-  if [ "$want_value" = 1 ]; then
-    want_value=0
-    case "$w" in
-      maintain | all) continue ;;
-      *) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '--mode $w': start-maintain runs the maintenance loop, so only --mode maintain or --mode all" ;;
-    esac
-  fi
+  taking="$value_of"
+  value_of=""
+  case "$taking" in
+    --mode)
+      case "$w" in
+        maintain | all) continue ;;
+        *) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '--mode $w': start-maintain runs the maintenance loop, so only --mode maintain or --mode all" ;;
+      esac
+      ;;
+    --maintain-key-file)
+      extra_key="$w"
+      continue
+      ;;
+    # Its value is optional, so a following flag is not one.
+    --count-index-build) [[ "$w" == -* ]] || continue ;;
+  esac
   case "$w" in
-    --mode) modes=$((modes + 1)); want_value=1 ;;
+    --mode) modes=$((modes + 1)); value_of="$w" ;;
     --mode=maintain | --mode=all) modes=$((modes + 1)) ;;
     --mode=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': start-maintain runs the maintenance loop, so only --mode maintain or --mode all" ;;
+    --count-index-build) builds=$((builds + 1)); value_of="$w" ;;
+    --count-index-build=*) builds=$((builds + 1)) ;;
+    --maintain-key-file) keys=$((keys + 1)); value_of="$w" ;;
+    --maintain-key-file=*) keys=$((keys + 1)); extra_key="${w#*=}" ;;
     --disable-maintenance | --disable-maintenance=*) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries '$w': without the maintenance loop the server compacts nothing and --count-index-build builds nothing" ;;
+    *) query_extra+=("$w") ;;
   esac
 done
-[ "$want_value" = 0 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS ends in '--mode' with no value"
+case "$value_of" in
+  --mode | --maintain-key-file) sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS ends in '$value_of' with no value" ;;
+esac
 [ "$modes" -le 1 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries $modes mode words"
+[ "$builds" -le 1 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries --count-index-build $builds times"
+[ "$keys" -le 1 ] || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries --maintain-key-file $keys times"
 
 flags=(--store s3 "${SB_TENANCY_ARGS[@]}" --shards "$RAVEL_SB_SHARDS"
-  --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT" --count-index-build)
+  --listen-http "127.0.0.1:$RAVEL_SB_HTTP_PORT")
+[ "$builds" = 1 ] || flags+=(--count-index-build)
 [ "$modes" = 1 ] || flags+=(--mode maintain)
 # --mode maintain requires --maintain-key-file (ADR-3130): the key signs this
 # process's maintain-worker registry record. RAVEL_SB_MAINTAIN_KEY_FILE names
 # one; without it, a one-process run shares the key with nobody, so
 # start-maintain writes a fresh key (one 64-hex-character line) into the state
-# directory. The flag is refused in the extra flags: the same variable reaches
-# the query server start-maintain starts for the count check, and a query
-# server refuses --maintain-key-file.
-case " ${extra[*]-} " in
-  *" --maintain-key-file "* | *" --maintain-key-file="*)
-    sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries --maintain-key-file, which the query server for the count check would refuse; set RAVEL_SB_MAINTAIN_KEY_FILE instead" ;;
-esac
-if [ -n "${RAVEL_SB_MAINTAIN_KEY_FILE:-}" ]; then
+# directory. A key file named in the extra flags is passed as written, and the
+# server runs from the state directory, so it must be an absolute path.
+if [ "$keys" = 1 ]; then
+  [ -z "${RAVEL_SB_MAINTAIN_KEY_FILE:-}" ] \
+    || sb_die "RAVEL_SB_SERVER_EXTRA_FLAGS carries --maintain-key-file and RAVEL_SB_MAINTAIN_KEY_FILE is set: give the key file once"
+  [[ "$extra_key" == /* ]] && [ -r "$extra_key" ] \
+    || sb_die "--maintain-key-file in RAVEL_SB_SERVER_EXTRA_FLAGS is not an absolute path of a readable file: $extra_key"
+elif [ -n "${RAVEL_SB_MAINTAIN_KEY_FILE:-}" ]; then
   mkey="$RAVEL_SB_MAINTAIN_KEY_FILE"
   [[ "$mkey" == /* ]] || mkey="$PWD/$mkey"
   [ -r "$mkey" ] || sb_die "RAVEL_SB_MAINTAIN_KEY_FILE is not a readable file: $mkey"
@@ -102,7 +133,7 @@ else
   fi
   [ "$(tr -d '\n' <"$mkey" | wc -c | tr -d ' ')" = 64 ] || sb_die "the maintain key file $mkey does not hold one 64-hex-character key"
 fi
-flags+=(--maintain-key-file "$mkey")
+[ "$keys" = 1 ] || flags+=(--maintain-key-file "$mkey")
 
 server_bin="$RAVEL_SB_SERVER_BIN"
 [[ "$server_bin" == /* ]] || server_bin="$PWD/$server_bin"
@@ -224,7 +255,7 @@ live_l0="$(jq -r '[.objects[] | select(.level == 0)] | length' "$state/maintain-
 [ "$live_l0" = 0 ] \
   || sb_die "after the fold the catalog still resolves $live_l0 L0 object(s), which every query scans; see $state/maintain-footprint.json"
 
-"$SB_HERE/start" >"$state/maintain-restart.out" 2>&1 \
+RAVEL_SB_SERVER_EXTRA_FLAGS="${query_extra[*]-}" "$SB_HERE/start" >"$state/maintain-restart.out" 2>&1 \
   || { tail -n 20 "$state/maintain-restart.out" >&2; sb_die "starting the query server for the count check failed"; }
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT

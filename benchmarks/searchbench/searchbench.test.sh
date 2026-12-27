@@ -1218,7 +1218,7 @@ cat >"$S3T/ravel-server" <<'FAKE'
 printf '%s\n' "$*" >>"$FAKE_DIR/server.argv"
 : >"$FAKE_DIR/tenancy-pinned"
 case " $* " in
-  *" --mode maintain "* | *" --mode all "*) cat "$FAKE_DIR/maintain-log.txt" ;;
+  *" --mode maintain "* | *" --mode all "* | *" --mode=maintain "* | *" --mode=all "*) cat "$FAKE_DIR/maintain-log.txt" ;;
 esac
 exec sleep 30
 FAKE
@@ -1517,13 +1517,62 @@ check "start-maintain: stamps.log records outputs_total and the published and sc
 check "start-maintain: checks the footprint for live L0 after the fold" \
   eq "$(grep -oE 'catalog fold|rlog footprint' "$S3T/cli.argv" | paste -sd'|' -)" "catalog fold|rlog footprint"
 s3t_stop
-# Catches: --maintain-key-file passed through the extra flags, which the count
-# check's query server would refuse hours into a run.
-s3t_sm_prep
-RAVEL_SB_SERVER_EXTRA_FLAGS="--maintain-key-file $S3T/key" s3t_sm_run
-check "start-maintain: refuses --maintain-key-file in the extra flags before starting a server" \
-  eval '[ "$RC" = 1 ] && grep -q "set RAVEL_SB_MAINTAIN_KEY_FILE instead" "$TMP/err" && [ ! -s "$S3T/server.argv" ]'
-s3t_stop
+# Issue #5425. sm_argv_case NAME EXTRA OWN QUERY_EXTRA: start-maintain with
+# RAVEL_SB_SERVER_EXTRA_FLAGS=EXTRA runs through its count check, and the whole
+# argv of both servers is compared. OWN is the maintain-only flags the adapter
+# adds itself, QUERY_EXTRA what the query server gets of EXTRA.
+# Catches: extra flags passed to ./start whole (it refuses the mode after the
+# compaction), a flag stripped with its value left behind, the flags stripped
+# from the maintain server too, an unrelated flag dropped, and a flag passed
+# twice, which ravel-server refuses.
+sm_argv_case() {
+  local name="$1" extra="$2" own="$3" query_extra="$4" common tries=0
+  s3t_sm_prep
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$extra" s3t_sm_run
+  # start can return before the launched fake server has written its argv.
+  while [ "$RC" = 0 ] && [ "$(wc -l <"$S3T/server.argv")" -lt 2 ] && [ "$tries" -lt 100 ]; do
+    tries=$((tries + 1))
+    sleep 0.1
+  done
+  s3t_stop
+  common="--store s3 --tenant-hash-key-file $S3T/key --shards 2"
+  check "start-maintain extra flags, $name: exits 0 with two servers launched" \
+    eq "$RC $(wc -l <"$S3T/server.argv" | tr -d ' ')" "0 2"
+  check "start-maintain extra flags, $name: the maintain server's argv" \
+    eq "$(sed -n 1p "$S3T/server.argv")" \
+    "$common --listen-http 127.0.0.1:$RAVEL_SB_HTTP_PORT${own:+ $own}${extra:+ $extra}"
+  check "start-maintain extra flags, $name: the query server's argv" \
+    eq "$(sed -n 2p "$S3T/server.argv")" \
+    "$common --tenant-token-file $S3T/state/tenant-tokens --listen-http 127.0.0.1:$RAVEL_SB_HTTP_PORT --cache-max-bytes 1073741824 --cache-admit tail --decoded-cache-max-bytes 0 --count-index-reads=false --mode query${query_extra:+ $query_extra}"
+}
+SM_KEY="--maintain-key-file $S3T/state/maintain.key"
+sm_argv_case "none" "" "--count-index-build --mode maintain $SM_KEY" ""
+sm_argv_case "--mode maintain and an unrelated flag" "--mode maintain --store-get-concurrency 4" \
+  "--count-index-build $SM_KEY" "--store-get-concurrency 4"
+sm_argv_case "every maintain-only flag as '--flag value'" \
+  "--store-get-concurrency 4 --mode all --count-index-build true --maintain-key-file $S3T/key --sql-partition-count 8" \
+  "" "--store-get-concurrency 4 --sql-partition-count 8"
+sm_argv_case "every maintain-only flag as '--flag=value'" \
+  "--mode=maintain --count-index-build=true --store-get-concurrency=4 --maintain-key-file=$S3T/key" \
+  "" "--store-get-concurrency=4"
+# Catches: the flag after a --count-index-build with no value taken as its value.
+sm_argv_case "--count-index-build with no value" "--count-index-build --store-get-concurrency 4" \
+  "--mode maintain $SM_KEY" "--store-get-concurrency 4"
+
+# sm_refuse_case NAME EXTRA MESSAGE: refused with MESSAGE, nothing launched.
+sm_refuse_case() {
+  s3t_sm_prep
+  RAVEL_SB_SERVER_EXTRA_FLAGS="$2" s3t_sm_run
+  check "start-maintain: refuses $1 in the extra flags and launches nothing" \
+    eval '[ "$RC" = 1 ] && grep -qF -- "'"$3"'" "$TMP/err" && [ ! -e "$S3T/server.argv" ]'
+  s3t_stop
+}
+sm_refuse_case "a relative --maintain-key-file" "--maintain-key-file key" "not an absolute path of a readable file: key"
+sm_refuse_case "a trailing --maintain-key-file" "--maintain-key-file" "ends in '--maintain-key-file' with no value"
+sm_refuse_case "two --maintain-key-file flags" "--maintain-key-file $S3T/key --maintain-key-file=$S3T/key" "--maintain-key-file 2 times"
+sm_refuse_case "two --count-index-build flags" "--count-index-build --count-index-build=true" "--count-index-build 2 times"
+RAVEL_SB_MAINTAIN_KEY_FILE="$S3T/key" \
+  sm_refuse_case "--maintain-key-file beside RAVEL_SB_MAINTAIN_KEY_FILE" "--maintain-key-file $S3T/key" "give the key file once"
 # Catches: RAVEL_SB_MAINTAIN_KEY_FILE ignored, or passed to the query server.
 s3t_sm_prep
 printf '%064d\n' 7 >"$S3T/mkey"
