@@ -2402,7 +2402,12 @@ this observes the loop, it does not alter it. A backend that issues no HTTP
 
 Beside them, each per operation, are the billed counts (ADR-5559 decision 2),
 read through `StoreMetricsSnapshot::billed` and `TaskMetricsSnapshot::billed`.
-`/metrics` does not render them.
+`ravel-server` renders them on `/metrics`: the kind of an attempt as a `kind`
+label on `ravel_store_attempts_total`, and the others as
+`ravel_store_retries_total`, `ravel_store_cancelled_total`,
+`ravel_store_wire_bytes_sent_total` and `ravel_store_wire_bytes_received_total`.
+In those four families a count that reads `NotCounted` has no series; it is
+never rendered as zero.
 
 - `attempts` by kind: `whole`, `range`, `multipart_create`, `multipart_part`,
   `multipart_complete` or `multipart_abort`, read off each request. The kinds
@@ -2468,8 +2473,11 @@ No existing count changes meaning. `StoreMetrics::snapshot` returns the
 per-operation totals as before, and each is the sum over task;
 `StoreMetrics::task_snapshot(task)` returns one task's share. The store-wide
 totals `get_unverified` and `list_unaddressable`, the bucket-protection
-control plane's block and the `get_latency` histograms have no task. `/metrics`
-renders the totals only.
+control plane's block and the `get_latency` histograms have no task. On
+`/metrics` the per-operation counters (`ravel_store_calls_total`,
+`ravel_store_attempts_total`, `ravel_store_ok_total`, `ravel_store_errors_total`
+and `ravel_store_bytes_total`) carry a `task` label, and
+`ravel_store_latency_seconds` is rendered summed over task.
 
 The tagged handle carries the tag across a `tokio::spawn`, and installs it in a
 task-local for the duration of each call, where `InstrumentedStore`, the
