@@ -107,6 +107,7 @@ use axum::routing::get;
 use ravel_catalog::{BudgetCatalogCharge, Catalog, SegmentLevel, SegmentRef};
 use ravel_ingest::Clock;
 use ravel_maintain::QueryAuditSink;
+use ravel_object_store::get_latency::{GetPhase, InGetPhase};
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_promql::{LabelMatcher, MatchOp, matches_series, plan_selectors};
 use ravel_query::erasure::ErasurePredicate;
@@ -665,7 +666,12 @@ async fn read_segment_exemplars(
     // `--store-get-concurrency` instead of escaping the bound uncounted.
     let _permit = state.get_limiter.acquire().await;
     accounting.record_s3_request(AccountedOp::Get);
-    let got = match state.store.get(data_object_key, GetRange::Full).await {
+    let got = match state
+        .store
+        .get(data_object_key, GetRange::Full)
+        .in_get_phase(GetPhase::Scan)
+        .await
+    {
         Ok(got) => got,
         Err(StoreError::NotFound) => return Err(CollectError::SnapshotStale),
         Err(source) => {

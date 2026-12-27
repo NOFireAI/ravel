@@ -483,8 +483,8 @@ async fn generated_lane_reports_get_latency_per_phase_per_bucket() {
     }
     // The logs fetcher's own per-run, per-phase GET counts, summed over every
     // run of every measured statement: each of those GETs is timed under the
-    // same phase. The catalog's commit-record reads carry no phase and are the
-    // `unattributed` row.
+    // same phase. That fetcher issues no `resolve` GET: the catalog does, and
+    // its reads are pinned below.
     let mut wire_requests = [0u64; 4];
     for entry in json["entries"].as_array().expect("entries") {
         for run in entry["per_run_accounting"].as_array().expect("runs") {
@@ -511,14 +511,34 @@ async fn generated_lane_reports_get_latency_per_phase_per_bucket() {
         "the statements read data: {wire_requests:?}"
     );
     assert_eq!(
-        timed[..4],
-        wire_requests,
-        "resolve, plan, probe, scan: timed GETs against the fetcher's counts"
+        timed[1..4],
+        wire_requests[1..4],
+        "plan, probe, scan: timed GETs against the fetcher's counts"
     );
-    assert!(
-        timed[4] > 0,
-        "the catalog resolve reads are unattributed: {timed:?}"
+
+    // `runs` is 1 and `warm_catalog` is off, so each of the 12 statements
+    // resolves once through a catalog of its own, and reads the commit record
+    // of each object: 60 records at 20 per object are 3 objects, 12 x 3 = 36.
+    let statements = json["entries"].as_array().expect("entries").len() as u64;
+    assert_eq!(statements, 12);
+    let objects = 60 / 20;
+    assert_eq!(
+        timed[0],
+        statements * objects,
+        "the commit-record reads of the catalog's resolves: {timed:?}"
     );
+    assert_eq!(
+        timed[4], 0,
+        "no GET of a measured statement is outside a read phase: {timed:?}"
+    );
+    // Nothing is folded, so each resolve's GET of the catalog HEAD finds no
+    // object. `typed_duration_threshold_count` asks for column statistics too,
+    // and that second GET of the HEAD is a plan read.
+    let failed: Vec<u64> = phases
+        .iter()
+        .map(|p| p["failed"]["count"].as_u64().expect("failed count"))
+        .collect();
+    assert_eq!(failed, [statements, 1, 0, 0, 0], "GETs of an absent HEAD");
 }
 
 /// Count how many times `key` appears as an object key anywhere in `v`.

@@ -173,8 +173,8 @@ use ravel_maintain::{
 };
 use ravel_maintain::{ScrubCursor, TailTally};
 use ravel_object_store::{
-    DrainStep, GetRange, MAX_LIST_PAGES, ObjectStoreBackend, PageToken, PutOptions, StoreError,
-    drain_pages,
+    DrainStep, ForTask, GetRange, MAX_LIST_PAGES, ObjectStoreBackend, PageToken, PutOptions,
+    StoreError, StoreTask, drain_pages,
 };
 use ravel_types::{Signal, TenantHash};
 use std::collections::VecDeque;
@@ -497,6 +497,7 @@ pub fn spawn(
     // Production OS-entropy jitter (ADR-0068 decision 2), the same default the
     // fold and maintenance loops use; the harness does not drive scrub.
     let rng: Arc<dyn ravel_commit::rng::RngSource> = Arc::new(ravel_commit::rng::SystemRng);
+    let control = store.for_task(StoreTask::Control);
     let handle = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -515,7 +516,7 @@ pub fn spawn(
             // the same handle as the heartbeat task (ADR-3130 decision 4).
             let now = clock.now_ns();
             let live_set = worker
-                .live_set(store.as_ref(), &membership, now)
+                .live_set(control.as_ref(), &membership, now)
                 .await
                 .unwrap_or_else(|err| {
                     tracing::warn!(

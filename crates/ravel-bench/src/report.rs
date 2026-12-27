@@ -38,8 +38,8 @@
 //! the same counters by it (ADR-5559 decision 5). The harness's own checks are
 //! `harness`. The pipeline it drives uses the tasks the product uses:
 //! `ingest` for the router, and the read phase in scope for the query engine.
-//! The query's catalog sets no read phase, so its calls count under
-//! `unattributed` until the server wires one (#5575).
+//! The query's catalog runs its resolve in the resolve phase, so its calls
+//! count under `resolve`.
 //!
 //! Each strict receipt is checked for visibility twice, once per token and once
 //! for the whole receipt, and `verification` gives the requests of each. The

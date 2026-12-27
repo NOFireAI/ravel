@@ -2893,7 +2893,15 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // first), so the result is discarded.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    ipcrypt::check_startup_marker(store.as_ref(), config.mode, &ipcrypt, &startup_retry).await?;
+    let stores = store::TaskStores::new(store, store_background);
+
+    ipcrypt::check_startup_marker(
+        stores.control.as_ref(),
+        config.mode,
+        &ipcrypt,
+        &startup_retry,
+    )
+    .await?;
 
     // The one `sys/compat` view this process holds (ADR-4233 decision 3), in
     // every mode, read once here before any writer starts and then every
@@ -2905,7 +2913,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let compat_clock: Arc<dyn ravel_catalog::compat::CompatClock> =
         Arc::new(compat::SystemCompatClock);
     let compat_view = compat::build_compat_view(
-        store_background.clone(),
+        stores.control_background.clone(),
         config.deployment_key.as_deref(),
         compat_clock.clone(),
     )?;
@@ -2989,7 +2997,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         Some(Arc::new(
             IngestRouter::new(
                 ingest_config,
-                store.clone(),
+                stores.ingest.clone(),
                 Signal::Metrics,
                 Arc::new(SystemClock),
                 pending_ack_budget.clone(),
@@ -3015,7 +3023,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // knob is added, so retuning it is a code change for now.
     let metadata_sink = ingest_router.as_ref().map(|router| {
         Arc::new(ravel_ingest::MetadataSink::new(
-            store.clone(),
+            stores.ingest.clone(),
             ravel_ingest::MetadataSinkConfig::default(),
             router.metrics_handle(),
         ))
@@ -3033,7 +3041,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // cache follows for its horizon and idle-eviction decisions.
     let metadata_cache = if matches!(config.mode, Mode::All | Mode::Query) {
         Some(Arc::new(ravel_query::http::MetadataCache::new(
-            store.clone(),
+            stores.query.clone(),
             ravel_query::http::MetadataCacheConfig::default(),
             // The cache's horizon/idle clock is `ravel_cache::Clock`, not the
             // ingest `Clock` this file's `SystemClock` implements.
@@ -3067,7 +3075,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         Some(Arc::new(
             LogIngestRouter::new_with_indexed_fields(
                 log_ingest_config,
-                store.clone(),
+                stores.ingest.clone(),
                 Arc::new(SystemClock),
                 indexed_fields,
                 pending_ack_budget.clone(),
@@ -3097,7 +3105,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         Some(Arc::new(
             SpanIngestRouter::new(
                 span_ingest_config,
-                store.clone(),
+                stores.ingest.clone(),
                 Arc::new(SystemClock),
                 pending_ack_budget.clone(),
             )
@@ -3120,7 +3128,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     };
     if let Some(role) = format_floor_role {
         ravel_ingest::warn_floors_above_writer(
-            store.as_ref(),
+            stores.control.as_ref(),
             &config.fold_tenants,
             role,
             format_floor_policy.write_below_floor(),
@@ -3136,7 +3144,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // shared across metrics, logs, spans, and remote-write alike.
     let recovery = config.deployment_key.as_ref().map(|key| {
         Arc::new(tenancy::RecoveryManifestWriter::new(
-            store.clone(),
+            stores.control.clone(),
             key.clone(),
         ))
     });
@@ -3150,7 +3158,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // same value the ingest routers and catalog above are built with.
     let provisioning_writer = if matches!(config.mode, Mode::All | Mode::Gateway) {
         Some(Arc::new(
-            provisioning::ProvisioningRecordWriter::new(store.clone(), config.shard_count)
+            provisioning::ProvisioningRecordWriter::new(stores.ingest.clone(), config.shard_count)
                 .with_compat_view(compat_view.clone())
                 .with_compat_refresh_wake(Arc::clone(&compat_refresh_wake))
                 // Every ingest router of this process keeps the default
@@ -3188,7 +3196,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         if durable_auth_enabled(config.mode, config.deployment_key.is_some()) {
             config.deployment_key.as_ref().map(|key| {
                 Arc::new(lifecycle_refresh::DurableAuthState::with_defaults(
-                    store.clone(),
+                    stores.control.clone(),
                     **key,
                     now_ns,
                 ))
@@ -3373,7 +3381,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                         spans,
                         config.tenant_resolver.clone(),
                         &admission,
-                        &store,
+                        &stores.ingest,
                         &recovery,
                         &provisioning_writer,
                         &ingest_concurrency,
@@ -3402,7 +3410,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         agents::AgentsRuntime::new(
             agents::AgentsSettings::from_server_config(&config),
             agents_readiness.clone(),
-            store.clone(),
+            stores.control.clone(),
         )
         .with_clock(config.query_budgets.agents.clock.clone())
         .with_projection(agents::ProjectionPlan::new(
@@ -3447,7 +3455,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             span_router,
             config.tenant_resolver.clone(),
             &admission,
-            &store,
+            &stores.ingest,
             &recovery,
             &provisioning_writer,
             &ingest_concurrency,
@@ -3486,7 +3494,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 span_router,
                 mtls.resolver.clone(),
                 &admission,
-                &store,
+                &stores.ingest,
                 &recovery,
                 &provisioning_writer,
                 &ingest_concurrency,
@@ -3523,8 +3531,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // Durable shard_count enforcement on the read path (ADR-0050 section 5).
     // The cache flags reach the catalog byte cache and the column-statistics
     // cache here, not only the fetcher cache.
-    let catalog =
-        query::build_catalog_for_server(store.clone(), &config, ingest_lag.catalog_window_ns)?;
+    let catalog = query::build_catalog_for_server(
+        stores.query.clone(),
+        &config,
+        ingest_lag.catalog_window_ns,
+    )?;
     // ADR-1702 decision 3: the catalog's resolve-path snapshot part, postings
     // and column-statistics decodes run on the read gate, not on the
     // resolving task. ADR-1170 (issue #3244 amendment): those decodes and the
@@ -3539,6 +3550,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // unlimited in practice, so it sets no bound either.
     let catalog = Arc::into_inner(catalog)
         .ok_or_else(|| anyhow::anyhow!("the freshly built catalog is already shared"))?
+        .with_fold_store(stores.catalog_fold.clone())
         .with_read_gate(cpu_gates.read.clone())
         .with_memory_budget(process_memory_budget.clone())
         .with_compat_policy(compat_view.clone());
@@ -3754,7 +3766,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             config.tenant_resolver.clone(),
             admission,
             catalog.clone(),
-            store.clone(),
+            stores.query.clone(),
             cache.clone(),
             Arc::new(SystemClock),
             metrics.clone(),
@@ -3959,7 +3971,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 // is written under the `sys/compat` policy (ADR-4233).
                 let audit_pipeline_handle =
                     Arc::new(ravel_maintain::AuditPipeline::spawn_with_compat(
-                        store.clone(),
+                        stores.control.clone(),
                         audit_config.clone(),
                         Arc::new(ravel_commit::rng::SystemRng),
                         compat_view.clone().map(|view| {
@@ -4040,7 +4052,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         );
         let app_state = query::build_app_state(
             catalog.clone(),
-            store.clone(),
+            stores.query.clone(),
             config.tenant_resolver.clone(),
             cache.clone(),
             engine_config,
@@ -4095,7 +4107,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             // Flight SQL surfaces resolve through the same cache.
             let declared_columns = Arc::new(declared_columns::TenantConfigDeclaredColumns::new(
                 config.typed_attr_columns.clone(),
-                store.clone(),
+                stores.query.clone(),
             ));
             if !config.typed_attr_columns.declares_nothing() {
                 tracing::info!(
@@ -4157,7 +4169,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             first_attempt_partitions.emit();
             let state = query::build_sql_state_with_parquet(
                 catalog.clone(),
-                store.clone(),
+                stores.query.clone(),
                 config.tenant_resolver.clone(),
                 cache.clone(),
                 engine_config,
@@ -4383,7 +4395,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 // an on-demand fold runs the identical LIST/GET/PUT sequence over
                 // the same objects, so it is the same deferred maintenance
                 // traffic and must not share the query hot path's bounds.
-                store: store_background.clone(),
+                store: stores.fold.clone(),
                 tenant_resolver: config.tenant_resolver.clone(),
                 clock: Arc::new(SystemClock),
                 folder_id: on_demand_folder_id,
@@ -4396,7 +4408,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             if let Some(mtls) = &config.mtls_listener {
                 let mtls_fold_state = fold_on_demand::OnDemandFoldState {
                     catalog: catalog.clone(),
-                    store: store_background.clone(),
+                    store: stores.fold.clone(),
                     tenant_resolver: mtls.resolver.clone(),
                     clock: Arc::new(SystemClock),
                     folder_id: on_demand_folder_id,
@@ -4458,7 +4470,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         let exemplars_state = exemplars::ExemplarsState::from_engine(
             &app_state.engine,
             catalog.clone(),
-            store.clone(),
+            stores.query.clone(),
             config.tenant_resolver.clone(),
             Arc::new(SystemClock),
             get_limiter.clone(),
@@ -4471,7 +4483,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             exemplars::ExemplarsState::from_engine(
                 &app_state.engine,
                 catalog.clone(),
-                store.clone(),
+                stores.query.clone(),
                 mtls.resolver.clone(),
                 Arc::new(SystemClock),
                 get_limiter.clone(),
@@ -4629,7 +4641,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         // Same `QueryEngine` (and, under the `sql` feature, the same
         // `SqlExecutor`) the routes just mounted serve from.
         alert_tasks = alerting::spawn(
-            store.clone(),
+            stores.control.clone(),
             alerting::AlertQueryEngines {
                 promql: app_state.engine.clone(),
                 #[cfg(feature = "sql")]
@@ -4670,7 +4682,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         // attached to the query paths above.
         if let Some(cache) = &cache {
             cache_warm::warm_cache(
-                store.clone(),
+                stores.query.clone(),
                 catalog.clone(),
                 cache.clone(),
                 &SystemClock,
@@ -4734,7 +4746,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         let fold_retention = Arc::new(config.maintain.retention.clone());
         fold::spawn(
             catalog.clone(),
-            store_background.clone(),
+            stores.fold.clone(),
             &config.fold_tenants,
             config.fold,
             fold_retention,
@@ -4769,7 +4781,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         maintain::spawn(
             // Background class (ADR-0070): compaction, retention sweep, and
             // audit retention all run under the maintenance handle.
-            store_background.clone(),
+            stores.maintenance.clone(),
             config.fold_tenants.clone(),
             config.maintain.clone(),
             config.gc,
@@ -4818,7 +4830,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             span_router,
             config.tenant_resolver.clone(),
             &admission,
-            &store,
+            &stores.ingest,
             &recovery,
             &provisioning_writer,
             &ingest_concurrency,
@@ -5221,7 +5233,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             let (hb_shutdown, hb_rx) = oneshot::channel::<()>();
             let handle = distrib::spawn_heartbeat(
                 workers,
-                store.clone(),
+                stores.control.clone(),
                 Arc::new(SystemClock),
                 distrib_live_workers.clone(),
                 hb_rx,
@@ -5295,7 +5307,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // obvious. Its first cycle sleeps a full (jittered) interval before the
     // first GET, so `/readyz` is 200 immediately on startup and only reflects a
     // real outage once the probe has observed one.
-    let store_probe_task = store_probe::spawn(store.clone(), config.store_probe_interval)?;
+    let store_probe_task = store_probe::spawn(stores.control.clone(), config.store_probe_interval)?;
 
     // Fleet-global admission reconciliation (ADR-0057): one task per process,
     // only in the ingest-serving modes (a query/maintain process runs no
@@ -5307,7 +5319,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let admission_reconcile_task = if matches!(config.mode, Mode::All | Mode::Gateway) {
         admission_reconcile::spawn(
             admission.clone(),
-            store.clone(),
+            stores.control.clone(),
             config.admission_reconcile_interval,
             reconcile_cycle_metrics.clone(),
         )?
@@ -5325,7 +5337,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let query_admission_reconcile_task = if matches!(config.mode, Mode::All | Mode::Query) {
         query_admission_reconcile::spawn(
             query_admission.clone(),
-            store.clone(),
+            stores.control.clone(),
             config.admission_reconcile_interval,
         )?
     } else {
@@ -5345,7 +5357,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         (Some(membership), Some(metrics)) => scrub::spawn(
             // Background class (ADR-0070): at-rest scrubbing is the same
             // deferred class as compaction/retention/sweep.
-            store_background.clone(),
+            stores.maintenance.clone(),
             // The server's own catalog, so a foreign snapshot part the scrub
             // reads is counted where `/metrics` renders it.
             catalog.clone(),
@@ -5390,7 +5402,12 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             u64::try_from(ravel_ingest::DEFAULT_LIFECYCLE_REFRESH_INTERVAL_NS)
                 .unwrap_or(60_000_000_000),
         );
-        lifecycle_refresh::spawn(durable_auth.clone(), store.clone(), limits, interval)
+        lifecycle_refresh::spawn(
+            durable_auth.clone(),
+            stores.control.clone(),
+            limits,
+            interval,
+        )
     };
 
     // The metric metadata flush loop (ADR-0085 decision 1), supervised exactly

@@ -11,9 +11,9 @@ use ravel_object_store::gcs::{GcsConfig, GcsStore};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::{S3AuthMode, S3Config, S3Store};
 use ravel_object_store::{
-    Capabilities, ClassedStore, DelimitedList, GetOutcome, GetRange, InstrumentedStore,
+    Capabilities, ClassedStore, DelimitedList, ForTask, GetOutcome, GetRange, InstrumentedStore,
     KmsRoutingStore, ListPage, MultipartUpload, ObjectMeta, ObjectStoreBackend, PageToken, Pin,
-    PinnedRead, PutOptions, PutOutcome, SchedulerConfig, StoreError, StoreMetrics,
+    PinnedRead, PutOptions, PutOutcome, SchedulerConfig, StoreError, StoreMetrics, StoreTask,
 };
 
 /// RAM cache single-entry cap (ADR-0046): comfortably larger than any one
@@ -287,6 +287,51 @@ pub struct BuiltStore {
     pub classed: Arc<ClassedStore>,
 }
 
+/// The handles [`crate::start`] gives its subsystems, each tagged with the task
+/// its calls count under (ADR-5559 decision 1). The tag is on the outside of
+/// the class handles, so every one of them still shares the one scheduler.
+///
+/// Built by consuming the two class handles: `start` has no untagged handle
+/// left to pass on.
+pub(crate) struct TaskStores {
+    /// The ingest pipelines: routers, metadata sink, provisioning records,
+    /// idempotency markers.
+    pub(crate) ingest: Arc<dyn ObjectStoreBackend>,
+    /// The read path. Each call takes the task of the read phase it is in.
+    pub(crate) query: Arc<dyn ObjectStoreBackend>,
+    /// Startup checks, the store probe, the lifecycle refresh, `sys/` records,
+    /// and what has no task of its own: the alert evaluator, the query audit
+    /// pipeline and the Ravel Agents store.
+    pub(crate) control: Arc<dyn ObjectStoreBackend>,
+    /// `control` in the background class, for the `sys/compat` view.
+    pub(crate) control_background: Arc<dyn ObjectStoreBackend>,
+    /// The calls of the server catalog's own folds.
+    pub(crate) catalog_fold: Arc<dyn ObjectStoreBackend>,
+    /// The scheduled and the on-demand fold's calls around the catalog's.
+    pub(crate) fold: Arc<dyn ObjectStoreBackend>,
+    /// The maintenance loop and the scrubber. The loop derives the handles of
+    /// its compactions and of its `sys/maintain/` heartbeats and memo snapshots
+    /// from this one.
+    pub(crate) maintenance: Arc<dyn ObjectStoreBackend>,
+}
+
+impl TaskStores {
+    pub(crate) fn new(
+        foreground: Arc<dyn ObjectStoreBackend>,
+        background: Arc<dyn ObjectStoreBackend>,
+    ) -> Self {
+        TaskStores {
+            ingest: foreground.for_task(StoreTask::Ingest),
+            query: foreground.for_query(),
+            control: foreground.for_task(StoreTask::Control),
+            control_background: background.for_task(StoreTask::Control),
+            catalog_fold: foreground.for_task(StoreTask::Fold),
+            fold: background.for_task(StoreTask::Fold),
+            maintenance: background.for_task(StoreTask::Maintenance),
+        }
+    }
+}
+
 /// Delegates every [`ObjectStoreBackend`] method to a shared handle. Exists
 /// only so the same [`KmsRoutingStore`] instance can be both the backend
 /// [`InstrumentedStore`] wraps for live traffic, and a handle `build_store`
@@ -365,6 +410,10 @@ impl ObjectStoreBackend for SharedKmsStore {
 
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.0.observed_store_time_ns()
+    }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        self.0.issuing_task()
     }
 }
 

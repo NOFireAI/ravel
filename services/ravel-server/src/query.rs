@@ -8,6 +8,8 @@ use std::time::Duration;
 use ravel_cache::CacheLimits;
 use ravel_catalog::{Catalog, CatalogConfig};
 use ravel_object_store::ObjectStoreBackend;
+#[cfg(feature = "sql")]
+use ravel_object_store::{ForTask, StoreTask};
 use ravel_query::http::{AppState, TenantResolver};
 use ravel_query::{EngineConfig, GetLimiter, QueryAdmissionController, QueryEngine, ReadCache};
 use ravel_types::accounting::{AccountedOp, CostEstimate, QueryAccountingSnapshot};
@@ -1876,7 +1878,9 @@ pub fn build_sql_state_with_parquet(
         Arc::new(stores) as Arc<dyn ravel_sql::ExternalStores>
     });
     let sources = ravel_sql::ParquetSources::new(
-        store.clone(),
+        // Manifests and grants, which the executor reads and writes outside
+        // any read phase.
+        store.for_task(StoreTask::Resolve),
         external,
         get_limiter.clone(),
         cache.clone(),
