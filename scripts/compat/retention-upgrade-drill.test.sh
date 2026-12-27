@@ -36,9 +36,8 @@ has() {
   if grep -qF -- "$2" "$1"; then ok "$3"; else bad "$3: no '$2' in: $(cat "$1")"; fi
 }
 
-bash "$DRILL" plan --leg walk > "$TMP/walk.steps"
-bash "$DRILL" plan --leg corrected > "$TMP/corrected.steps"
-bash "$DRILL" plan --leg walk-fold > "$TMP/walk-fold.steps"
+LEGS="walk corrected walk-fold walk-index corrected-index"
+for LEG in $LEGS; do bash "$DRILL" plan --leg "$LEG" > "$TMP/$LEG.steps"; done
 
 # Canned records of a passing run, changed by EDIT, python run with:
 #   keys    {listing name: set of keys}
@@ -48,9 +47,10 @@ bash "$DRILL" plan --leg walk-fold > "$TMP/walk-fold.steps"
 #   probe   what the store answered to the old role's LIST
 #   heads   {HEAD reading: {snapshot part: [data key]}, or None for no HEAD,
 #           or the lines themselves} (walk-fold)
+#   compat  {family: active version}, what `compat status --json` shows
 #   P, H    the hashes of the plain and the held tenant
 cat > "$TMP/canned.py" << 'EOP'
-import os, sys
+import json, os, sys
 leg, out, steps_file, edit = sys.argv[1:5]
 P, H = "ab" * 16, "cd" * 16
 steps = [s.split() for s in open(steps_file).read().splitlines()]
@@ -115,19 +115,63 @@ if leg == "walk-fold":
 elif leg == "walk":
     keys["phase-old-retention"] = set(keys["horizon"])
     keys["phase-upgrade-refused"] = AFTER | TOMBS | MARKS
-    keys["phase-access-returns"] = set(AFTER)
-else:
+
+
+def index_put(process):
+    """What came of the index of the output that maintain process compacts:
+    None when its build is off, else refused or published. From the steps, so
+    that a changed drill changes the run."""
+    at = next(i for i, s in enumerate(steps) if s[:2] == ["maintain-up", process])
+    if ["activate", "didx", "1"] not in steps[:at] or "--count-index-build=false" in steps[at]:
+        return None
+    return "published" if steps[at][2] == "new-maintain" else "refused"
+
+
+# A bucket the build under test compacts: two commits, a record, a part and the
+# key of its index.
+def bucket(hour, n):
+    commits = {key(P, "c/0001/%s/%s.cmt" % (hour, U % i)) for i in (n, n + 1)}
+    data = {key(P, "l0/0001/%s.0123456789abcdef.rseg" % (U % i)) for i in (n, n + 1)}
+    record = key(P, "c/0001/%s/l1.fedcba9876543210.cmt" % hour)
+    return commits | data, record, key(P, "l1/0001/%s/c.0000.d.rseg" % hour), key(
+        P, "cidx/0001/%s/fedcba9876543210.0011223344556677.cidx" % hour)
+
+
+if leg == "walk":
+    NL, NR, NP, NI = bucket("20270119T14", 6)
+    keys["phase-inert"] = keys["phase-upgrade-refused"] | NL | {NR, NP}
+    keys["phase-access-returns"] = AFTER | NL | {NR, NP}
+elif leg in ("walk-index", "corrected-index"):
+    # What v0.39.0 kept expires here with the rest; Z is kept instead.
+    NL, NR, NP, NI = bucket("20270117T00", 6)
+    Z, ZD = key(P, "c/0001/20270120T00/%s.cmt" % (U % 8)), key(P, "l0/0001/%s.0123456789abcdef.rseg" % (U % 8))
+    INDEX = {NI} if index_put("index-build") == "published" else set()
+    TOMBS |= {key(P, "c/0001/%s/retire.tmb" % h) for h in ("20270116T23", "20270117T00")}
+    MARKS |= {key(P, "maint/unn/0001/%s/retire.unn" % h) for h in ("20270116T23", "20270117T00")}
+    keys["phase-index-built"] = keys["phase-old"] | NL | {NR, NP} | INDEX
+    keys["expiry"] = keys["phase-index-built"] | TOMBS | {HT}
+    keys["kept"] = keys["expiry"] | {Z, ZD}
+    # The compaction's inputs are past their own window before the last step.
+    keys["horizon"] = (keys["kept"] | MARKS | {HM}) - NL
+    AFTER = {Z, ZD, HT, HM} | HELD
+    keys["phase-corrected"] = set(AFTER)
+    if leg == "walk-index":
+        del keys["phase-corrected"]
+        keys["phase-index-refused"] = AFTER | TOMBS | MARKS | INDEX
+        keys["phase-access-returns"] = set(AFTER)
+elif leg == "corrected":
     keys["phase-corrected"] = set(AFTER)
 
-clock, offset, last, jumps = [], 0, 0, {}
+clock, offset, jumps = [], 0, {}
 for s in steps:
     if s[0] == "jump":
         offset += int(s[2])
-        last = T0 + offset
-        jumps[s[1]] = last
+        jumps[s[1]] = T0 + offset
     elif s[0] == "proof":
         for process in ["store"] + s[2:]:
             clock.append([s[1], process, offset, offset])
+# The jump before the refused pass, or before the last one of corrected.
+last = jumps["window"]
 
 
 def line(level, msg, tenant, shard, rest):
@@ -135,9 +179,24 @@ def line(level, msg, tenant, shard, rest):
         level, msg, tenant, shard, rest)
 
 
-def done(tenant, shard, retired, blocked=0):
+def done(tenant, shard, retired, blocked=0, compacted=0):
     return line("INFO", "retention + compaction pass complete", tenant, shard,
-                "retired=%d compacted=0 blocked_by_pinned_window=%d unnamed_markers_written=0" % (retired, blocked))
+                "retired=%d compacted=%d blocked_by_pinned_window=%d unnamed_markers_written=0" % (retired, compacted, blocked))
+
+
+def index_lines(process):
+    """The lines of crates/ravel-maintain/src/publish.rs and, for a build that
+    is off, of services/ravel-server/src/count_index_build.rs."""
+    at = "signal=Logs shard=1 ingest_hour_bucket=499998"
+    return {
+        None: ["2027-01-19T00:00:00Z INFO ravel_server::count_index_build: count index build off: didx is not active"],
+        "refused": [
+            "2027-01-19T00:00:00Z WARN ravel_maintain::publish: count index PUT failed key=%s error=access denied: S3" % NI,
+            "2027-01-19T00:00:00Z WARN ravel_maintain::publish: count index not published; the compaction record is "
+            "published without it %s reason=put_failed" % at],
+        "published": ["2027-01-19T00:00:00Z INFO ravel_maintain::publish: count index published; the compaction record "
+                      "names it %s key=%s size=900 reput=false" % (at, NI)],
+    }[index_put(process)]
 
 
 def denied(tenant, shard):
@@ -184,6 +243,7 @@ elif leg == "walk":
     logs = {
         "old-window": [denied(P, 1), denied(H, 1), done(P, 0, 0)],
         "refused": [done(P, 0, 0), done(P, 1, 2), done(P, 2, 0), done(H, 1, 1)],
+        "inert": index_lines("inert") + [done(P, 0, 0), done(P, 1, 2, compacted=1), done(P, 2, 0), done(H, 1, 1), done(P, 1, 2)],
         "returns": [done(P, 1, 2), done(H, 1, 1)] + SWEPT,
     }
     scrapes = {
@@ -193,7 +253,17 @@ elif leg == "walk":
     }
 else:
     logs = {n: [done(P, 1, 2), done(H, 1, 1)] + SWEPT for n in ("expiry", "horizon", "window")}
+    if leg != "corrected":
+        logs = {n: [done(P, 1, 4), done(H, 1, 1)] + SWEPT for n in logs}
+        logs["index-build"] = index_lines("index-build") + [done(P, 1, 0, compacted=1), done(H, 1, 0)] + SWEPT
     scrapes = {n + ".after": [last, {"retention": 0, "sweep": 0, "gc": 0}] for n in logs}
+    if leg == "walk-index":
+        logs["returns"] = [done(P, 1, 4), done(H, 1, 1)] + SWEPT
+        scrapes["window.before"] = [last + 40, {"retention": 0, "sweep": 0, "gc": 0}]
+        scrapes["window.after"] = [last + 62, {"retention": 2, "sweep": 6, "gc": 0}]
+        scrapes["returns.after"] = [last + 90, {"retention": 0, "sweep": 0, "gc": 0}]
+compat = {"rseg": 9, "compaction-record": 1, "rewrite-record": 1}
+compat.update((s[1], int(s[2])) for s in steps if s[0] == "activate")
 stamps = ["stamp old_server pinned sha256=x", "stamp old_cli pinned sha256=y"]
 policy = ["verdict call-1 pass", "verdict call-2 pass"]
 
@@ -214,6 +284,9 @@ save("held.hash", [H])
 save("last-jump", [str(j) for j in jumps.values()])
 save("clock", [" ".join(map(str, c)) for c in clock])
 save("list-probe", [probe])
+if ["compat-status"] in steps:
+    save("compat", [json.dumps({"outcome": "status", "families": [
+        {"family": f, "active_write_version": v} for f, v in compat.items()]})])
 for name, listing in keys.items():
     save("keys." + name, [k + "\t2027-01-15T08:00:00.000Z\t10" for k in sorted(listing)])
 for name, parts in heads.items():
@@ -269,25 +342,31 @@ case_rows() {
 # --- the verdict -------------------------------------------------------------
 
 case_rows walk "" "a good run passes every row" ""
-has "$TMP/o" "DRILL PASS leg=walk rows=46" "walk has 46 rows"
+has "$TMP/o" "DRILL PASS leg=walk rows=59" "walk has 59 rows"
 case_rows corrected "" "a good run passes every row" ""
 has "$TMP/o" "DRILL PASS leg=corrected rows=32" "corrected has 32 rows"
 case_rows walk-fold "" "a good run passes every row" ""
 has "$TMP/o" "DRILL PASS leg=walk-fold rows=65" "walk-fold has 65 rows"
+case_rows walk-index "" "a good run passes every row" ""
+has "$TMP/o" "DRILL PASS leg=walk-index rows=51" "walk-index has 51 rows"
+case_rows corrected-index "" "a good run passes every row" ""
+has "$TMP/o" "DRILL PASS leg=corrected-index rows=41" "corrected-index has 41 rows"
 
 # The figures and the function that compares them, from the drill itself.
 eval "$(grep -E '^(SHARDS|[A-Z]+_WRITES|TENANTS|[A-Z]+_BUCKETS|ADMIN_CALLS|PHASES_[A-Z]+)=' "$DRILL")"
-eval "$(sed -n '/^stated_figures() {/,/^}/p; /^figure_rows() {/,/^}/p' "$DRILL")"
+eval "$(sed -n '/^refused_leg() {/,/^}/p; /^stated_figures() {/,/^}/p; /^figure_rows() {/,/^}/p' "$DRILL")"
 # every_figure NAME AWK: with every figure of the report changed by AWK, every
 # figure row fails.
 every_figure() {
   local n failed
-  for LEG in walk corrected walk-fold; do
+  for LEG in $LEGS; do
     # shellcheck disable=SC2034  # read by stated_figures
     case "$LEG" in
       walk) PHASES=$PHASES_WALK ;;
       corrected) PHASES=$PHASES_CORRECTED ;;
       walk-fold) PHASES=$PHASES_FOLD ;;
+      walk-index) PHASES=$PHASES_WALKINDEX ;;
+      corrected-index) PHASES=$PHASES_CORRECTEDINDEX ;;
     esac
     stated_figures | awk '{ print "figure " $0 }' | awk "$2" > "$TMP/report"
     n=$(stated_figures | wc -l)
@@ -299,6 +378,14 @@ every_figure "every figure one too high fails" '{ $3 += 1; print }'
 every_figure "every figure one too low fails" '{ $3 -= 1; print }'
 every_figure "every figure present twice fails" '{ print; print }'
 every_figure "every figure absent fails" '$2 == ""'
+
+# The inert phase is 13 of walk's rows, 46 without it: ten figures, its own
+# held-deleted row and two clock rows.
+# shellcheck disable=SC2034  # read by stated_figures
+LEG=walk PHASES=$PHASES_WALK
+n=$(stated_figures | grep -cE '^(inert-|active-|held-deleted-inert )' || true)
+c=$(grep -cE '^proof inert' "$TMP/walk.steps" || true)
+if [ "$n" -eq 11 ] && [ "$c" -eq 2 ]; then ok "walk: the inert phase adds 13 rows"; else bad "walk: the inert phase adds $n figures and $c clock rows"; fi
 
 rows_case() {
   if drill_iam_rows_exact "$TMP/v" one two > /dev/null; then bad "$1"; else ok "$1"; fi
@@ -348,6 +435,70 @@ case_rows walk "new-failed-passes" "access-returns: a sweep failed" "logs['retur
 case_rows walk "new-sweeps-complete" "access-returns: one shard's sweep never finished" "logs['returns'].remove(swept(P, 2))"
 case_rows corrected "new-failed-passes" "corrected: a sweep failed in the first of three passes" "logs['expiry'].append(sweep_failed(H, 0))"
 case_rows corrected "new-sweeps-complete" "corrected: one shard's sweep never finished" "logs['window'].remove(swept(H, 0))"
+
+# The other lines the maintain loop logs for work it left out.
+failure_case() {
+  case_rows walk "new-failed-passes" "a failure line of the maintain loop: $1" "logs['refused'].append('ERROR ravel_server::maintain: maintenance: $1; x')"
+}
+failure_case "tenant discovery failed"
+failure_case "legal hold refresh failed"
+failure_case "shard_count provisioning check failed"
+failure_case "shard-generation history read failed"
+failure_case "retention window read failed"
+failure_case "hour listing for a shard scanned elsewhere failed"
+failure_case "compaction conservation gate aborted a publish"
+failure_case "compaction claim renewal failed with a store error"
+failure_case "query-audit retention sweep failed"
+failure_case "query-audit compaction pass failed"
+failure_case "query-audit input-cleanup sweep failed"
+failure_case "loop task panicked"
+failure_case "loop task died outside the cycle guard"
+
+# --- inert -------------------------------------------------------------------
+
+case_rows walk "inert-index-objects" "inert: an index object exists under cidx/" "keys['phase-inert'].add(NI)"
+case_rows walk "inert-index-objects" "inert: another object exists under cidx/, of the held tenant" \
+  "keys['phase-inert'].add(NI.replace(P, H) + '.tmp')"
+case_rows walk "inert-index-puts-refused inert-unindexed-outputs" "inert: no index PUT was attempted" \
+  "logs['inert'] = [s for s in logs['inert'] if 'count index' not in s]"
+case_rows walk "inert-index-puts-refused" "inert: the PUT failed for another reason" \
+  "logs['inert'] = [s.replace('access denied', 'timeout') for s in logs['inert']]"
+case_rows walk "inert-unindexed-outputs" "inert: the index was abandoned before its PUT, and one PUT line is left" \
+  "logs['inert'] = [s.replace('reason=put_failed', 'reason=encode_budget') for s in logs['inert']]"
+case_rows walk "inert-index-puts-refused" "inert: a second PUT was refused" "logs['inert'].append(logs['inert'][0])"
+case_rows walk "inert-compacted inert-compaction-records inert-parts" "inert: compaction did not complete" \
+  "[keys[n].difference_update({NR, NP}) for n in ('phase-inert', 'phase-access-returns')]
+logs['inert'] = [s.replace('compacted=1', 'compacted=0') for s in logs['inert']]"
+case_rows walk "inert-parts" "inert: the compaction left no part" "keys['phase-inert'] -= {NP}"
+case_rows walk "active-didx" "inert: didx was not activated" "del compat['didx']"
+case_rows walk "active-compaction-record" "inert: compaction-record stopped at 2" "compat['compaction-record'] = 2"
+case_rows walk "held-deleted-inert" "inert: one held object deleted" "keys['phase-inert'] -= {HD}"
+case_rows walk "new-failed-passes" "inert: the refused PUT failed the pass" "logs['inert'].append(denied(P, 1))"
+
+# --- the index legs ----------------------------------------------------------
+
+case_rows walk-index "refused-index-objects" "a .cidx object was deleted under the old role" "keys['phase-index-refused'] -= {NI}"
+case_rows walk-index "end-index-objects" "a .cidx object is left after access returned" "keys['phase-access-returns'].add(NI)"
+ONE_MORE="[v.add(NI.replace('.0011', '.1111')) for n, v in keys.items() if NI in v]"
+case_rows walk-index "index-objects refused-index-objects" "one .cidx object too many" "$ONE_MORE"
+case_rows walk-index "index-objects refused-index-objects" "no .cidx object" "[v.discard(NI) for v in keys.values()]"
+case_rows walk-index "deleted-parts" "the indexed part stayed under the old role" "keys['phase-index-refused'].add(NP)"
+case_rows walk-index "refused-swept-partial refused-tombstones" "the index bucket's tombstone went in spite of the refusal" \
+  "keys['phase-index-refused'] -= {key(P, 'c/0001/20270117T00/retire.tmb')}"
+case_rows walk-index "alert refusals-retention refusals-sweep" "no refusal in the window pass" \
+  "scrapes['window.after'][1].update(retention=0, sweep=0)"
+case_rows walk-index "kept-deleted" "a log that had not expired is gone" "keys['phase-access-returns'] -= {Z}"
+case_rows walk-index "fixture-kept" "no log outlives the leg" "keys['kept'] -= {Z, ZD}"
+case_rows walk-index "end-markers end-tombstones" "the index bucket was not retired" \
+  "keys['phase-access-returns'] |= {key(P, 'c/0001/20270117T00/retire.tmb'), key(P, 'maint/unn/0001/20270117T00/retire.unn')}"
+case_rows walk-index "new-failed-passes" "a sweep failed while the index was built" "logs['index-build'].append(sweep_failed(P, 2))"
+case_rows corrected-index "refusals-sweep" "one refusal counted" "scrapes['horizon.after'][1].update(sweep=1)"
+case_rows corrected-index "refusals-retention" "one refusal counted by the process that built the index" \
+  "scrapes['index-build.after'][1].update(retention=1)"
+case_rows corrected-index "end-index-objects" "one .cidx object left" "keys['phase-corrected'].add(NI)"
+case_rows corrected-index "index-objects" "one .cidx object too many" "$ONE_MORE"
+case_rows corrected-index "held-deleted-corrected" "one held object deleted" "keys['phase-corrected'] -= {HC}"
+case_rows corrected-index "new-sweeps-complete" "one shard's sweep never finished" "logs['window'].remove(swept(H, 0))"
 
 # --- walk-fold: the catalog HEAD ---------------------------------------------
 
@@ -411,7 +562,7 @@ maintain_args() (
   python3() { :; }
   # shellcheck disable=SC2329
   start_server() { echo " $* "; }
-  maintain_up name bin user ${2:+"$2"}
+  maintain_up name bin user "${2:-}" "${@:3}"
 )
 # flags_case NAME WANT DENY LEG [INTERVAL]
 flags_case() {
@@ -423,7 +574,10 @@ flags_case() {
 flags_case "walk-fold: a maintain process folds" " --fold-interval-secs 10 " "--disable-fold" walk-fold 10
 flags_case "walk-fold: one with no interval folds at the default" " --retention-default 72h " "fold" walk-fold
 flags_case "walk: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" walk 10
+flags_case "walk-index: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" walk-index 10
+flags_case "corrected-index: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" corrected-index 10
 flags_case "corrected: a maintain process does not fold" " --disable-fold " "--fold-interval-secs" corrected 10
+flags_case "a further flag reaches the server, last" " --maintain-interval-secs 20 --count-index-build " "--fold-interval-secs" walk-index "" --count-index-build
 if grep -q -- '--disable-fold' "$TMP/walk-fold.steps"; then bad "walk-fold: a step has the fold off"; else ok "walk-fold: no step has the fold off"; fi
 
 # --- access-returns and corrected --------------------------------------------
@@ -481,7 +635,7 @@ case_rows walk "alert refusals-retention refusals-sweep" "alert: no refusal does
 
 # --- the step order ----------------------------------------------------------
 
-# mutated PYTHON: the plan of a copy of the drill whose source s PYTHON
+# mutated PYTHON [LEG]: the plan of a copy of the drill whose source s PYTHON
 # changed, in $TMP/moved.steps.
 mutated() {
   rm -rf "${TMP:?}/copy"
@@ -495,12 +649,19 @@ exec(sys.argv[2])
 assert s != before and line in before, "the edit changed nothing"
 open(sys.argv[1], "w").write(s)
 EOP
-  bash "$TMP/copy/scripts/compat/retention-upgrade-drill.sh" plan --leg walk > "$TMP/moved.steps"
+  bash "$TMP/copy/scripts/compat/retention-upgrade-drill.sh" plan --leg "${2:-walk}" > "$TMP/moved.steps"
 }
 mutated "s = s.replace(line, '').replace('  qualify\n', '  qualify\n' + line)"
 case_rows walk "admin-calls-after-jump" "steps: a user created after the first jump" "" "$TMP/moved.steps"
 mutated "s = s.replace(line, '')"
 case_rows walk "admin-calls" "steps: a user never created" "" "$TMP/moved.steps"
+
+mutated "s = s.replace('maintain_up inert \"\$NEW\" old-maintain', 'maintain_up inert \"\$NEW\" old-maintain \"\" --count-index-build=false')"
+case_rows walk "inert-index-puts-refused inert-unindexed-outputs" "steps: inert with the index build switched off" "" "$TMP/moved.steps"
+mutated "s = s.replace('  activate didx 1\n', '')"
+case_rows walk "active-didx inert-index-puts-refused inert-unindexed-outputs" "steps: inert with didx never activated" "" "$TMP/moved.steps"
+mutated "s = s.replace('maintain_up index-build \"\$NEW\" new-maintain', 'maintain_up index-build \"\$NEW\" old-maintain')" walk-index
+case_rows walk-index "index-objects refused-index-objects" "steps: the index built under the old role" "" "$TMP/moved.steps"
 
 # Every process that signs a request starts under the offset: the store, a
 # server, ravel-cli three times, the S3 helper and the writer.

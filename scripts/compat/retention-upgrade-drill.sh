@@ -13,8 +13,14 @@
 #              under the corrected role from its first pass
 #   walk-fold  walk with the scheduled catalog fold on in both builds, as a
 #              shipped maintain process runs it (issue #5598)
+#   walk-index the maintain role loses the count-index grants after an index was
+#              built (issue #5590). This leg is constructed: it stands for a role
+#              that lost the grants after an index existed, not for the upgrade
+#              path. Neither v0.39.0's server nor its maintain role can write one
+#   corrected-index
+#              the same index, and the role stays corrected (issue #5590)
 #
-# usage: retention-upgrade-drill.sh PHASE --leg walk|corrected|walk-fold
+# usage: retention-upgrade-drill.sh PHASE --leg LEG
 #   preflight        binary pins, versions, a store of this run's own, the role
 #                    policy preflight on its own bucket, one store user per role
 #   old              v0.39.0 writes logs that will expire, logs that will not,
@@ -22,18 +28,27 @@
 #   old-retention    (walk, walk-fold) v0.39.0, old role: tombstone, marker,
 #                    refused LIST
 #   upgrade-refused  (walk, walk-fold) the build under test, old role, one pass
+#   inert            (walk) sys/compat is created and the families of the count
+#                    index are activated; the build under test, still under the
+#                    old role, compacts new logs, and its index PUT is refused
 #   head-blocked     (walk-fold) the same build and role: a bucket the catalog
 #                    HEAD still names, before and after the fold drops it
-#   access-returns   (walk, walk-fold) the same build with the corrected
-#                    role's user
-#   corrected        (corrected) the build under test, corrected role
+#   index-built      (walk-index, corrected-index) the activations, then the
+#                    build under test under the corrected role compacts new logs
+#                    and publishes their index
+#   index-refused    (walk-index) the old role again: the three retention steps
+#                    over everything written so far, the index included
+#   access-returns   (walk, walk-fold, walk-index) the same build with the
+#                    corrected role's user
+#   corrected        (corrected, corrected-index) the build under test, corrected
+#                    role, the three retention steps
 #   verdict          one row per rule; exit 1 when any failed or is missing
 #   all              every phase of the leg in order
 #   stop             stop whatever a phase left running
 #   figures          print the figures the verdict will want; runs nothing
 #   plan             print the steps the phases take; runs nothing
 # The objects under the hold are counted after every phase, not in one of
-# their own. The count-index legs of ADR-5558 decision 3 are not here yet.
+# their own.
 #
 # Exit: 0 passed, 1 refused or failed, 64 bad usage. A process that would not
 # follow the moved clock is not started; a "faketime:" line says why.
@@ -72,8 +87,8 @@
 # does not move it. The store refuses a
 # signature 900 s off its own time, so every user and policy exists before the
 # first jump. curl on /readyz and the clock proof sign nothing and stay on the
-# real clock. Seven jumps, nine in walk-fold, H being the hour the first logs
-# land in:
+# real clock. Seven jumps in corrected, eight in walk, nine in the other legs, H
+# being the hour the first logs land in:
 #   align              to H:05, so that no write straddles an hour
 #   seal               past H's seal: v0.39.0 compacts the first logs
 #   superseded         past the protection horizon of that compaction's inputs
@@ -82,6 +97,10 @@
 #                      the three retention steps of ADR-5558 decision 3
 #   blocked, blocked-window
 #                      (walk-fold) steps 2 and 3 again, for hour H+2
+#   inert-seal         (walk) past the seal of the logs the inert phase writes
+#   index-hour, index-seal
+#                      (walk-index, corrected-index) to an hour of its own for
+#                      the logs that get an index, and past that hour's seal
 # The seal and superseded jumps are here because the superseded-input sweep
 # runs before the LIST the role refuses (sweep_shard_with_holds in
 # crates/ravel-maintain/src/sweep.rs), so v0.39.0 would delete inputs still
@@ -136,10 +155,32 @@
 # At the end every part that named an expired object is older than that, so
 # catalog-parts-left is 0. No row counts catalog/l/idx/. A logs fold whose
 # snapshot holds no entry writes a name-postings object there, 93 bytes; one
-# with entries abandons its postings build (issue #5603). Runs 52144396517
-# and 52147400843 of this leg each ended with two such objects, of the held
-# tenant's last two folds. They belong to no expired hour, and removing a
-# superseded one is the unreferenced-catalog sweep's work, not retention's.
+# with entries abandons its postings build (issue #5603). Such an object belongs
+# to no expired hour, and removing a superseded one is the unreferenced-catalog
+# sweep's work, not retention's.
+#
+# The count index (walk's inert phase, walk-index, corrected-index).
+#   Activation. v0.39.0's ravel-cli runs it, as store user admin: that release
+#   already writes compaction-record 3, rewrite-record 2 and didx 1 into
+#   sys/compat, and a second binary would add its build to every run. It runs
+#   while no server is up, so every server started later reads the result.
+#   Build. A server decides at startup whether it builds
+#   (services/ravel-server/src/count_index_build.rs). In inert it is left at its
+#   default, which is on; in index-built the flag is given. A build that is off
+#   attempts no PUT, and then inert-index-puts-refused is 0 and fails.
+#   Refused PUT. No metric names the index: ravel_store_errors_total counts one
+#   as it counts any refused PUT. The signal is two WARN lines of
+#   crates/ravel-maintain/src/publish.rs, one with the key and the store's error,
+#   one saying that the output is published without its index.
+#   Fold. Off in the index legs too. Compaction builds the index and names it in
+#   its own record, and retention finds it by a LIST, so neither needs a catalog
+#   HEAD. A query finds an index through HEAD, and the drill runs none. With
+#   the fold on, the index legs would need walk-fold's extra steps and would
+#   differ from walk in two things at once.
+#   Expiry. The index bucket is written after everything v0.39.0 wrote, so what
+#   is kept in the other legs expires here with it: four buckets of the plain
+#   tenant, hours H, H+2, H+39 and H+40. The log that has to outlive these legs
+#   is written after the first retention step.
 #
 # Rules on the path of these legs that read a store last_modified (they
 # hold only because the store is moved too; clock-* rows prove it was):
@@ -156,13 +197,14 @@
 # Not crossed: crates/ravel-ingest/src/reconcile.rs, the gateway's reconcile
 #   loop: reconcile_once lists only prefixes of tenants the process already
 #   tracks, and old-gateway-3, the one that waits for a maintain pass, gets its
-#   first write after the wait and is stopped at once; late_writes.rs (needs
-#   sys/compat), migrate.rs (an operator command), sweep.rs late_commit_buckets
-#   (needs an erasure request).
+#   first write after the wait and is stopped at once, as are the gateways of the
+#   build under test; late_writes.rs (needs a certificate in sys/compat, and the
+#   drill certifies nothing), migrate.rs (an operator command), sweep.rs
+#   late_commit_buckets (needs an erasure request).
 #
 # Changed from a shipped deployment, and what the drill does not show for it:
-#   --disable-fold (walk, corrected)  there is no catalog HEAD, so nothing
-#     about its delete blocker
+#   --disable-fold (every leg but walk-fold)  there is no catalog HEAD, so
+#     nothing about its delete blocker, nor about an index that HEAD names
 #   --fold-interval-secs 10 or 45 (walk-fold, some processes)  not how long a
 #     bucket stays blocked at the shipped 300 s; the order of fold and pass is
 #     arranged, not met by chance
@@ -175,6 +217,9 @@
 #     across a restart
 #   --tenant-token on the command line  nothing about token files or OIDC
 #   --listen-http, --listen-grpc on loopback  nothing about TLS or a proxy
+#   compat init and activate by v0.39.0's ravel-cli  nothing about those commands
+#     in the build under test
+# --count-index-build in index-built is the shipped default, given by name.
 # The store is RustFS over plain HTTP with static keys (RAVEL_S3_*), so nothing
 # about AWS or instance roles. The version probe of the preflight phase runs
 # --store memory and --tenant-hash-unkeyed; no row but the versions rests on it.
@@ -209,6 +254,15 @@ FOLD_JUMP_HORIZON_S=$((25 * 3600 + 600))                # H+98:30
 FOLD_JUMP_WINDOW_S=$((4830 + 300))                      # H+99:55
 FOLD_JUMP_BLOCKED_S=$((24 * 3600))                      # H+123:55; past the horizon of H+2's tombstone at H+123:35
 FOLD_JUMP_BLOCKED_WINDOW_S=$((4830 + 300))              # H+125:21; the kept logs expire at H+127:25
+# walk, after the window jump: the inert logs land in hour H+102, which seals at
+# H+104:05.
+INERT_JUMP_SEAL_S=$((2 * 3600 + 600))                   # H+104:10; the kept logs expire at H+111:25
+# walk-index and corrected-index, after superseded-window at H+39:25.
+INDEX_JUMP_HOUR_S=3600                                  # H+40:25; an hour with no other log in it
+INDEX_JUMP_SEAL_S=$((2 * 3600 + 600))                   # H+42:35; hour H+40 seals at H+42:05
+INDEX_JUMP_EXPIRY_S=$((70 * 3600))                      # H+112:35; the indexed logs expire at H+112:25
+# The horizon and window jumps are walk's: H+137:45 and H+139:10. The kept logs
+# are written at H+112:35 and expire at H+184:35.
 
 # The fixture. One stream, so one shard, per tenant.
 COMPACTED_WRITES=2    # the plain tenant, hour H: two commits, compacted into one part
@@ -220,6 +274,9 @@ EXPIRED_BUCKETS=2     # of the plain tenant: hours H and H+2
 HELD_BUCKETS=1
 FIRST_BUCKETS=1       # of EXPIRED_BUCKETS, walk-fold: hour H, retired first
 LATER_BUCKETS=1       # of EXPIRED_BUCKETS, walk-fold: hour H+2, a step later
+INERT_WRITES=2        # walk, the plain tenant, hour H+102: compacted into one part, no index
+INDEXED_WRITES=2      # the index legs, the plain tenant, hour H+40: compacted into one part with its index
+INDEXED_BUCKETS=1     # the index legs: hour H+40; one compaction output, so one .cidx object
 ADMIN_CALLS=5         # the policy preflight and four users
 
 OLD_VERSION=0.39.0
@@ -227,15 +284,21 @@ ALERT=RavelMaintainCountIndexListRefused
 PIN_SERVER_AMD64=54ecf5f47b69f77c3ed3268aedb46a071f7c4a87b709f172420c862a215fa621
 PIN_CLI_AMD64=d0674e70635918f9a4af23122a57e1d5588dbc67cbb0a0d405e8b4dc4d6f02d9
 
-PHASES_WALK="old old-retention upgrade-refused access-returns"
+PHASES_WALK="old old-retention upgrade-refused inert access-returns"
 PHASES_CORRECTED="old corrected"
 PHASES_FOLD="old old-retention upgrade-refused head-blocked access-returns"
+PHASES_WALKINDEX="old index-built index-refused access-returns"
+PHASES_CORRECTEDINDEX="old index-built corrected"
 
 # Which processes each clock-<step> row reads.
-CLOCK_COMMON="align:store,maintain,gateway seal:store,maintain,gateway superseded:store,maintain superseded-window:store,maintain,gateway expiry:store,maintain horizon:store,maintain window:store,maintain"
-CLOCK_WALK="$CLOCK_COMMON refused:store,maintain returns:store,maintain"
+CLOCK_OLD="align:store,maintain,gateway seal:store,maintain,gateway superseded:store,maintain superseded-window:store,maintain,gateway"
+CLOCK_STEPS="expiry:store,maintain horizon:store,maintain window:store,maintain"
+CLOCK_COMMON="$CLOCK_OLD $CLOCK_STEPS"
+CLOCK_WALK="$CLOCK_COMMON refused:store,maintain inert:store,gateway inert-seal:store,maintain returns:store,maintain"
 CLOCK_CORRECTED="$CLOCK_COMMON"
 CLOCK_FOLD="$CLOCK_COMMON refused:store,maintain blocked:store,maintain blocked-window:store,maintain returns:store,maintain"
+CLOCK_CORRECTEDINDEX="$CLOCK_OLD index-hour:store,gateway index-seal:store,maintain $CLOCK_STEPS kept:store,gateway"
+CLOCK_WALKINDEX="$CLOCK_CORRECTEDINDEX returns:store,maintain"
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HERE="$ROOT/scripts/compat"
@@ -260,17 +323,35 @@ case "$LEG" in
     JUMP_HORIZON_S=$FOLD_JUMP_HORIZON_S
     JUMP_WINDOW_S=$FOLD_JUMP_WINDOW_S
     ;;
+  walk-index) PHASES=$PHASES_WALKINDEX CLOCK=$CLOCK_WALKINDEX JUMP_EXPIRY_S=$INDEX_JUMP_EXPIRY_S ;;
+  corrected-index) PHASES=$PHASES_CORRECTEDINDEX CLOCK=$CLOCK_CORRECTEDINDEX JUMP_EXPIRY_S=$INDEX_JUMP_EXPIRY_S ;;
   *) usage ;;
 esac
 
+# Whether the leg has a pass of the build under test under the old role.
+refused_leg() {
+  case "$LEG" in
+    corrected | corrected-index) return 1 ;;
+  esac
+}
+
 # The figures the verdict wants, "<name> <value>", from the fixture above.
 stated_figures() {
-  local p
+  local p expired=$EXPIRED_BUCKETS commits=$LONE_WRITES compacted=1
+  case "$LEG" in
+    *-index)
+      # What the other legs keep expires too, and so does the index bucket, whose
+      # two compacted inputs are still there when the fixture is counted.
+      expired=$((EXPIRED_BUCKETS + KEPT_WRITES + INDEXED_BUCKETS))
+      commits=$((LONE_WRITES + KEPT_WRITES + INDEXED_WRITES))
+      compacted=$((1 + INDEXED_BUCKETS))
+      ;;
+  esac
   # What is left to expire, of the plain tenant.
-  echo "fixture-commit-records $LONE_WRITES"     # hour H's were compacted, and swept
-  echo "fixture-compaction-records 1"            # hour H
-  echo "fixture-data-objects $LONE_WRITES"
-  echo "fixture-parts 1"
+  echo "fixture-commit-records $commits"         # hour H's were compacted, and swept
+  echo "fixture-compaction-records $compacted"   # hour H, and hour H+40 in the index legs
+  echo "fixture-data-objects $commits"
+  echo "fixture-parts $compacted"
   echo "fixture-kept $((KEPT_WRITES * 2))"       # a commit record and a data object each
   echo "fixture-held $((HELD_WRITES * 2))"
   echo "admin-calls $ADMIN_CALLS"
@@ -281,33 +362,60 @@ stated_figures() {
     echo "head-names-expiring $((LONE_WRITES + 1))"  # a data object and a part
     echo "head-names-held $HELD_WRITES"
   fi
+  case "$LEG" in
+    walk | *-index)
+      echo "active-compaction-record 3"
+      echo "active-rewrite-record 2"
+      echo "active-didx 1"
+      ;;
+  esac
+  case "$LEG" in
+    walk)
+      # What the inert phase added: its logs, their compaction, and no index.
+      echo "inert-commit-records $INERT_WRITES"
+      echo "inert-compacted 1"
+      echo "inert-compaction-records 1"
+      echo "inert-parts 1"
+      echo "inert-index-puts-refused 1"            # one per compaction output
+      echo "inert-unindexed-outputs 1"
+      echo "inert-index-objects 0"
+      ;;
+    *-index)
+      echo "index-objects $INDEXED_BUCKETS"
+      echo "end-index-objects 0"
+      ;;
+  esac
   # A hold stops the deletes, not the tombstone or the marker.
-  echo "tombstones-written $((EXPIRED_BUCKETS + HELD_BUCKETS))"
+  echo "tombstones-written $((expired + HELD_BUCKETS))"
   if [ "$LEG" = walk-fold ]; then
     echo "markers-written $((FIRST_BUCKETS + HELD_BUCKETS))"
   else
-    echo "markers-written $((EXPIRED_BUCKETS + HELD_BUCKETS))"
+    echo "markers-written $((expired + HELD_BUCKETS))"
   fi
   for p in $PHASES; do echo "held-deleted-$p 0"; done
   echo "kept-deleted 0"
   # Everything of the fixture that expired and is not held.
-  echo "deleted-commit-records $LONE_WRITES"
-  echo "deleted-compaction-records 1"
-  echo "deleted-data-objects $LONE_WRITES"
-  echo "deleted-parts 1"
+  echo "deleted-commit-records $commits"
+  echo "deleted-compaction-records $compacted"
+  echo "deleted-data-objects $commits"
+  echo "deleted-parts $compacted"
   echo "new-failed-passes 0"
   # The last process of the build under test finished its sweep of every
   # tenant and shard, so a refusal count of 0 there is a count, not a gap.
   echo "new-sweeps-complete $((TENANTS * SHARDS))"
   echo "end-tombstones 0"
   echo "end-markers 0"
-  if [ "$LEG" != corrected ]; then
-    echo "old-denied-units $TENANTS"             # one shard per tenant has an expired bucket
-    echo "old-deleted 0"
-    echo "refused-tombstones $EXPIRED_BUCKETS"
-    echo "refused-markers $EXPIRED_BUCKETS"
-    if [ "$LEG" = walk ]; then
-      echo "refused-swept-partial $EXPIRED_BUCKETS"
+  if refused_leg; then
+    if [ "$LEG" = walk-index ]; then
+      echo "refused-index-objects $INDEXED_BUCKETS"
+    else
+      echo "old-denied-units $TENANTS"             # one shard per tenant has an expired bucket
+      echo "old-deleted 0"
+    fi
+    echo "refused-tombstones $expired"
+    echo "refused-markers $expired"
+    if [ "$LEG" != walk-fold ]; then
+      echo "refused-swept-partial $expired"
     else
       echo "upgrade-head-buckets $LATER_BUCKETS"   # v0.39.0's fold dropped hour H
       echo "refused-emptied $FIRST_BUCKETS"
@@ -345,8 +453,8 @@ row_names() {
   echo policy-preflight
   for item in $CLOCK; do echo "clock-${item%%:*}"; done
   stated_figures | cut -d' ' -f1
-  if [ "$LEG" != corrected ]; then
-    echo old-list-denied
+  if refused_leg; then
+    if [ "$LEG" != walk-index ]; then echo old-list-denied; fi
     echo alert
   fi
 }
@@ -537,12 +645,12 @@ fold_flags() {
 }
 
 # The maintain loop of binary $2 as store user $3, with fold interval $4 in
-# walk-fold. Its counters are scraped before its first pass, which starts
-# INTERVAL_S after it does.
+# walk-fold and the further flags $5... Its counters are scraped before its first
+# pass, which starts INTERVAL_S after it does.
 maintain_up() {
   local fold
   read -ra fold < <(fold_flags "${4:-}") || true
-  step maintain-up "$1" "$3" "${fold[@]}" || return 0
+  step maintain-up "$1" "$3" "${fold[@]}" "${@:5}" || return 0
   (
     umask 077
     openssl rand -hex 32 > "$D/$1.maintain-key"
@@ -551,7 +659,7 @@ maintain_up() {
     role_env "$3"
     start_server "$1" $((PORT + 2)) "$2" --mode maintain --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
       --maintain-key-file "$D/$1.maintain-key" "${fold[@]}" --retention-default "${RETENTION_H}h" \
-      --maintain-interval-secs "$INTERVAL_S"
+      --maintain-interval-secs "$INTERVAL_S" "${@:5}"
   ) || exit 1
   python3 "$JUDGE" scrape --url "$MAINTAIN_URL" --out "$D/scrape.$1.before" || die "could not scrape $1"
 }
@@ -586,11 +694,12 @@ server_down() {
   stop_server "$1"
 }
 
+# The gateway of v0.39.0, or of binary $2.
 gateway_up() {
   step gateway-up "$1" || return 0
   (
     role_env gateway
-    start_server "$1" "$PORT" "$OLD_SERVER" --mode gateway --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
+    start_server "$1" "$PORT" "${2:-$OLD_SERVER}" --mode gateway --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
       --tenant-token plain-token=plain --tenant-token held-token=held
   ) || exit 1
 }
@@ -625,13 +734,38 @@ name_tenant() {
   python3 "$JUDGE" tenant --keys "$D/keys.named-$1" --not "$other" > "$D/$1.hash" || die "no hash for tenant $1"
 }
 
-hold_logs() {
-  step hold || return 0
+# ravel-cli with the deployment key, its standard output in $1.
+keyed_cli() {
+  local out=$1
+  shift
   (
     role_env admin
-    "${CLOCKED[@]}" "$OLD_CLI" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" \
-      hold set --tenant held --scope "t/$(cat "$D/held.hash")/l/" --reason retention-upgrade-drill >> "$D/cli.log" 2>&1
-  ) || die "hold set failed (see $D/cli.log)"
+    "${CLOCKED[@]}" "$OLD_CLI" --store s3 --tenant-hash-key-file "$D/tenant-hash.key" "$@" >> "$out" 2>> "$D/cli.log"
+  ) || die "ravel-cli $1 $2 failed (see $D/cli.log)"
+}
+
+hold_logs() {
+  step hold || return 0
+  keyed_cli "$D/cli.log" hold set --tenant held --scope "t/$(cat "$D/held.hash")/l/" --reason retention-upgrade-drill
+}
+
+compat_init() {
+  step compat-init || return 0
+  keyed_cli "$D/cli.log" compat init --json
+}
+
+# Family $1 at version $2, which has to be the active one plus 1. Both
+# attestations hold: v0.39.0 is the oldest build here, and every role file grants
+# the read of sys/compat.
+activate() {
+  step activate "$1" "$2" || return 0
+  keyed_cli "$D/cli.log" compat activate --family "$1" --version "$2" --pre-baseline-processes-terminated \
+    --writer-roles-can-read-compat --activated-by retention-upgrade-drill --json
+}
+
+compat_status() {
+  step compat-status || return 0
+  keyed_cli "$D/compat" compat status --json
 }
 
 # walk-fold: what the logs HEAD of tenant $2 names now, as $D/head.$1.$2. One
@@ -662,6 +796,17 @@ probe_denied_list() {
 }
 
 # --- phases ------------------------------------------------------------------
+
+# In the order of docs/guides/operations/maintenance.md, "Activating the count
+# index". Whoever calls it starts its servers afterwards.
+activate_count_index() {
+  compat_init
+  activate compaction-record 2
+  activate compaction-record 3
+  activate rewrite-record 2
+  activate didx 1
+  compat_status
+}
 
 check_old_pins() {
   local allow=${DRILL_ALLOW_UNPINNED_OLD:-0} line
@@ -768,6 +913,15 @@ phase_old() {
   read_head old held
 }
 
+# The index legs: the logs that have to outlive the leg.
+keep_logs() {
+  gateway_up kept-gateway "$NEW"
+  clock_proof kept gateway
+  write_logs plain "$KEPT_WRITES"
+  server_down kept-gateway
+  snapshot kept
+}
+
 # The three retention steps with binary $1 as store user $2, the maintain
 # processes named $3<step>.
 retention_steps() {
@@ -778,6 +932,9 @@ retention_steps() {
   one_pass "${prefix}expiry"
   snapshot expiry
   read_head expiry plain
+  case "$LEG" in
+    *-index) keep_logs ;;
+  esac
 
   jump horizon "$JUMP_HORIZON_S"
   maintain_up "${prefix}horizon" "$bin" "$user" "$FOLD_FIRST_S"
@@ -805,6 +962,45 @@ phase_upgrade_refused() {
   one_pass refused
 }
 
+# The old role leaves the count index build inert: the output is published and its
+# index PUT refused. The write uses the build's own gateway, as after an upgrade.
+phase_inert() {
+  need "$D/keys.phase-upgrade-refused" upgrade-refused
+  activate_count_index
+  gateway_up inert-gateway "$NEW"
+  clock_proof inert gateway
+  write_logs plain "$INERT_WRITES"
+  server_down inert-gateway
+
+  jump inert-seal "$INERT_JUMP_SEAL_S"
+  maintain_up inert "$NEW" old-maintain
+  clock_proof inert-seal maintain
+  one_pass inert
+}
+
+# An index in a bucket written after the upgrade, under the corrected role.
+phase_index_built() {
+  need "$D/keys.phase-old" old
+  jump index-hour "$INDEX_JUMP_HOUR_S"
+  activate_count_index
+  gateway_up index-gateway "$NEW"
+  clock_proof index-hour gateway
+  write_logs plain "$INDEXED_WRITES"
+  server_down index-gateway
+
+  jump index-seal "$INDEX_JUMP_SEAL_S"
+  maintain_up index-build "$NEW" new-maintain "" --count-index-build
+  clock_proof index-seal maintain
+  one_pass index-build
+}
+
+# The role without the grants, from the first retention step of the index bucket
+# to the pass that is refused the LIST, which is the process named window.
+phase_index_refused() {
+  need "$D/keys.phase-index-built" index-built
+  retention_steps "$NEW" old-maintain ""
+}
+
 # Hour H+2, past its protection horizon and still named by HEAD: a pass before
 # the fold, the fold, a pass after it, and one past the pinned-query window.
 phase_head_blocked() {
@@ -826,11 +1022,11 @@ phase_head_blocked() {
 }
 
 phase_access_returns() {
-  if [ "$LEG" = walk-fold ]; then
-    need "$D/keys.phase-head-blocked" head-blocked
-  else
-    need "$D/keys.phase-upgrade-refused" upgrade-refused
-  fi
+  case "$LEG" in
+    walk) need "$D/keys.phase-inert" inert ;;
+    walk-fold) need "$D/keys.phase-head-blocked" head-blocked ;;
+    walk-index) need "$D/keys.phase-index-refused" index-refused ;;
+  esac
   maintain_up returns "$NEW" new-maintain "$FOLD_FIRST_S"
   clock_proof returns maintain
   one_pass returns
@@ -838,7 +1034,11 @@ phase_access_returns() {
 }
 
 phase_corrected() {
-  need "$D/keys.phase-old" old
+  if [ "$LEG" = corrected-index ]; then
+    need "$D/keys.phase-index-built" index-built
+  else
+    need "$D/keys.phase-old" old
+  fi
   retention_steps "$NEW" new-maintain ""
 }
 
@@ -848,7 +1048,10 @@ run_phase() {
     old) phase_old ;;
     old-retention) phase_old_retention ;;
     upgrade-refused) phase_upgrade_refused ;;
+    inert) phase_inert ;;
     head-blocked) phase_head_blocked ;;
+    index-built) phase_index_built ;;
+    index-refused) phase_index_refused ;;
     access-returns) phase_access_returns ;;
     corrected) phase_corrected ;;
   esac
@@ -866,15 +1069,16 @@ figure_rows() {
 }
 
 phase_verdict() {
-  local name code detail got c=0 bad rows
+  local name code detail got c=0 bad rows refused=refused
   need "$D/stamps" preflight
   need "$D/steps" preflight
   rm -f "$D/verdict" "$D/judged" "$D/report"
   python3 "$JUDGE" clocks --run "$D" --want "$CLOCK" --tolerance "$CLOCK_TOLERANCE_S" > "$D/judged" \
     || say "the clock was not judged"
   python3 "$JUDGE" measure --leg "$LEG" --run "$D" --phases "$PHASES" > "$D/report" || say "the run was not measured"
-  if [ "$LEG" != corrected ]; then
-    python3 "$JUDGE" alert --run "$D" --rules "$RULES" --name "$ALERT" --scrapes "refused.before refused.after" \
+  if refused_leg; then
+    if [ "$LEG" = walk-index ]; then refused=window; fi
+    python3 "$JUDGE" alert --run "$D" --rules "$RULES" --name "$ALERT" --scrapes "$refused.before $refused.after" \
       >> "$D/judged" || say "the alert was not evaluated"
   fi
   {
@@ -887,7 +1091,7 @@ phase_verdict() {
     while IFS=$'\t' read -r code name detail; do
       row "$code" "$name" "$detail"
     done < "$D/judged"
-    if [ "$LEG" != corrected ]; then
+    if refused_leg && [ "$LEG" != walk-index ]; then
       got=$(cat "$D/list-probe" 2> /dev/null) || got=missing
       c=0
       [ "$got" = denied ] || c=1
