@@ -165,7 +165,8 @@ upgrade the review describes.
    inert, which nothing pins end to end. Under the admin role,
    `ravel-cli compat init` creates `sys/compat` and `ravel-cli compat
    activate` activates `compaction-record` 3, `rewrite-record` 2, then
-   `didx` 1. The server is restarted, because the build decides at startup
+   `didx` 1 (one version at a time: see the 2026-12-27 correction below).
+   The server is restarted, because the build decides at startup
    whether it can publish an index. New unexpired logs are then written,
    sealed and compacted: the buckets of phase 2 were compacted during phases
    3 and 4, and a compacted bucket is not compacted again. Rows: the active
@@ -364,3 +365,21 @@ separate waves.
   role from the owner.
 
 R1, R2 and R5 are wave 1. R3 is wave 2. R4 is wave 3. R6 is last.
+
+## Correction (2026-12-27): a family is activated one version at a time
+
+<!-- amendment-applies: sections="3. Four legs, and the old build's failure is shown first" pointer="2026-12-27 correction" -->
+
+Decision 3 lists the activation in the `inert` phase as `compaction-record`
+3, `rewrite-record` 2, then `didx` 1, and the two legs with an index
+activate "as in `inert`". Right after `ravel-cli compat init`,
+`compaction-record` is at 1, and `ravel-cli compat activate` refuses a
+request for any version but the active one plus 1 (`VersionJump`). A drill
+that followed the list would stop there.
+
+The order is: `compaction-record` 2, then `compaction-record` 3, then
+`rewrite-record` 2, then `didx` 1, then the restart. That is the order
+`docs/guides/operations/maintenance.md` gives under "Activating the count
+index", and the test `didx_activate_refuses_before_record_versions` in
+`crates/ravel-maintain/src/compat_activate.rs` activates in it. Nothing else
+in decision 3 changes.
