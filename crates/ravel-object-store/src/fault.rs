@@ -64,7 +64,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
-    ObjectStoreBackend, PageToken, PutMode, PutOptions, PutOutcome, StoreError,
+    ObjectStoreBackend, PageToken, PutMode, PutOptions, PutOutcome, StoreError, StoreTask,
 };
 
 /// Operation kind used to match [`Rule`]s. `List` matches both `list()` and
@@ -1177,6 +1177,10 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for FaultStore<S> {
     /// sets it on the wrapped backend.
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.inner.observed_store_time_ns()
+    }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        self.inner.issuing_task()
     }
 }
 

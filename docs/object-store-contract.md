@@ -2397,6 +2397,39 @@ this observes the loop, it does not alter it. A backend that issues no HTTP
 (`MemoryStore`) leaves `attempts` at zero. `ravel-server` exports it as
 `ravel_store_attempts_total` beside `ravel_store_calls_total`.
 
+Each of these per-operation counts is kept per issuing task as well (ADR-5559
+decision 1): `calls`, `ok`, failures by class, `attempts`, `bytes` and the
+latency histogram with its total. The task is a `StoreTask`
+(`crates/ravel-object-store/src/store_task.rs`): `ingest`, `compaction`,
+`maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan`, `harness`, `control`
+or `unattributed`. It is a property of the store handle.
+`ForTask::for_task(task)` on a shared store returns a handle that forwards to
+that store, records into the same `StoreMetrics`, and counts its calls under
+`task`. `ForTask::for_query()` returns one whose calls each count under the
+`GetPhase` in scope when the call is issued, for every operation and not only
+for a GET. A call through a handle nobody tagged, or through a query handle
+outside any phase, counts under `unattributed`.
+
+No existing count changes meaning. `StoreMetrics::snapshot` returns the
+per-operation totals as before, and each is the sum over task;
+`StoreMetrics::task_snapshot(task)` returns one task's share. The store-wide
+totals `get_unverified` and `list_unaddressable`, the bucket-protection
+control plane's block and the `get_latency` histograms have no task. `/metrics`
+renders the totals only.
+
+The tagged handle carries the tag across a `tokio::spawn`, and installs it in a
+task-local for the duration of each call, where `InstrumentedStore`, the
+scheduled `ClassedStore` handles and the HTTP connector read it. So the tag
+belongs on the outside of the decorator chain, and a decorator that awaits the
+inner call in place keeps it with no code of its own; one that ran the inner
+call on another task would drop it to `unattributed`. When several handles in a
+chain are tagged, the outermost tag counts. For a decorator that wraps a tagged
+handle, `ObjectStoreBackend::issuing_task` reports the wrapped handle's task:
+`InstrumentedStore` and the scheduled handles count under it, and
+`KmsRoutingStore` runs a routed write under the task of its default store. The
+method defaults to `None`, so a decorator in another crate that does not forward
+it hides a tag further in from the layers outside it.
+
 The decorator also counts, store-wide, every unaddressable key and common
 prefix a successful listing skipped: `page.unaddressable` for `list` and
 `list_after`, and `unaddressable` plus `unaddressable_prefixes` for

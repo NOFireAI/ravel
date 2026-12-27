@@ -18,6 +18,7 @@ pub mod request_tally;
 pub mod s3;
 pub mod scheduling;
 pub mod scratch;
+pub mod store_task;
 
 use std::sync::Arc;
 
@@ -29,6 +30,7 @@ use bytes::Bytes;
 /// [`Capabilities`] pass through verbatim).
 pub use instrument::{
     InstrumentedStore, OpMetricsSnapshot, StoreMetrics, StoreMetricsSnapshot, StoreOp,
+    TaskMetricsSnapshot,
 };
 
 /// Per-tenant SSE-KMS key routing decorator (ADR-0062 decision 1a): routes
@@ -51,6 +53,11 @@ pub use scheduling::{ClassedStore, RequestClass, RequestScheduler, SchedulerConf
 /// Process-local, non-durable scratch backend over a local directory, the
 /// transient run store of ADR-3853 D2. Never a tenant's store.
 pub use scratch::ScratchStore;
+
+/// Which part of the process issued a store call (ADR-5559 decision 1): a
+/// handle taken with [`ForTask::for_task`] or [`ForTask::for_query`] counts its
+/// calls under a [`StoreTask`].
+pub use store_task::{ForTask, STORE_TASK_COUNT, StoreTask};
 
 /// Content identity: used only for equality assertions between reads of the
 /// same immutable object. Never used as a CAS precondition (that is
@@ -969,6 +976,18 @@ pub trait ObjectStoreBackend: Send + Sync + 'static {
     fn observed_store_time_ns(&self) -> Option<i64> {
         None
     }
+
+    /// The task a call issued through this handle now would count under
+    /// (ADR-5559 decision 1), or `None` when neither this handle nor one it
+    /// wraps is tagged ([`ForTask`]).
+    ///
+    /// Observability only. The default is `None`, so a backend need not
+    /// implement it. A decorator that forwards calls returns the wrapped
+    /// store's answer, so that a layer above it can count a call under the tag
+    /// of a handle further in.
+    fn issuing_task(&self) -> Option<StoreTask> {
+        None
+    }
 }
 
 /// A shared handle is itself a backend, forwarding every method to the pointee.
@@ -1053,6 +1072,10 @@ impl<T: ObjectStoreBackend + ?Sized> ObjectStoreBackend for Arc<T> {
 
     fn observed_store_time_ns(&self) -> Option<i64> {
         (**self).observed_store_time_ns()
+    }
+
+    fn issuing_task(&self) -> Option<StoreTask> {
+        (**self).issuing_task()
     }
 }
 
