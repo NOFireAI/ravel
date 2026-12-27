@@ -287,6 +287,12 @@ Supported:
    run the late-write pass (or run `ravel-cli compat verify`).
 4. B+1 to B+2: a rolling upgrade, which B+2 permits only on F's certificate.
 
+An upgrade from 0.39.0 or earlier also needs the `t/*/l/cidx/*` grants in
+the maintain and query roles. A role copied from an older template lacks
+them. [Checking a role that was copied before these
+grants](../deploy/iam/README.md#checking-a-role-that-was-copied-before-these-grants)
+lists the six grants and gives a command that answers for a deployed role.
+
 Refused:
 
 - B straight to B+2, and any store with `sys/tenancy` but no `sys/compat`:
