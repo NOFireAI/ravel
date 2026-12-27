@@ -20,7 +20,10 @@ check-ci-prose-gate.test.sh.
 A document counts as read when a listed file names it outside a comment line, or
 when it lies in a directory that a row lists. A name with a wildcard or a
 variable in its last part fails the check, unless the row lists it with a
-leading `!` because the script never opens such a file. The scan reads names, not
+leading `!` because the script never opens such a file. So does a variable in
+front of a name that several documents share, when one of them lies in a listed
+directory: the row says which one is meant with `NAME=DOCUMENT`, as in
+`$KIT/README.md=bench/kit/README.md`. The scan reads names, not
 behaviour: a document reached through a directory walk, with no `.md` in the
 script, has to be covered by listing the directory.
 
@@ -62,7 +65,9 @@ class CannotCheck(Exception):
 class Row:
     def __init__(self, step, documents, inputs, reason):
         self.step = step
-        self.documents = documents
+        # What a name stands for, from the entries NAME=DOCUMENT.
+        self.meant = dict(d.split("=", 1) for d in documents if "=" in d)
+        self.documents = [d.split("=", 1)[-1] for d in documents]
         self.inputs = inputs
         self.reason = reason
 
@@ -207,6 +212,8 @@ def mentions(path):
 
 def documents_named(name, docs, row):
     """The tracked documents a mention can mean, or None when it cannot say."""
+    if name in row.meant:
+        return [row.meant[name]]
     parts = name.split("/")
     if re.search(r"[${}*]", parts[-1]) or DOC.fullmatch(parts[-1]):
         return None
@@ -217,8 +224,9 @@ def documents_named(name, docs, row):
     if len(found) > 1:
         # A name several documents share: the one in the row's own directory,
         # else the one at the root, else any of them, so all have to be listed.
+        # A variable in front can point out of the row's directory.
         if any(row.has_beside_it(d) for d in found):
-            return []
+            return None if re.search(r"[${}*]", name) else []
         return [d for d in found if d == tail] or found
     return found
 
@@ -252,6 +260,7 @@ def check(rows, workflow, files):
                 if named is None and "!" + name not in row.documents:
                     findings.append(
                         f"{path}:{number}: `{name}` does not say which document it is; run {row.step} always,"
+                        f" list `{name}=DOCUMENT` to say which one it is,"
                         f" or list `!{name}` if the script never opens such a file"
                     )
                 for doc in named or []:
