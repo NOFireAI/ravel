@@ -168,6 +168,7 @@ use futures::stream::{FuturesUnordered, StreamExt as _};
 use ravel_catalog::{Catalog, SegmentRef};
 use ravel_ingest::Clock;
 use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::get_latency::{GetPhase, InGetPhase};
 use ravel_query::{
     DEFAULT_SUFFIX_LEN, DEFAULT_WHOLE_OBJECT_THRESHOLD, EngineConfig, LogQuery, LogSegmentFetcher,
     ReadCache, SegmentFetcher,
@@ -494,7 +495,10 @@ async fn warm_cache_inner(
 ) {
     let started = tokio::time::Instant::now();
     progress.begin(WarmStep::TenantDiscovery);
-    let tenants = match ravel_maintain::discover_tenants(store.as_ref()).await {
+    let tenants = match ravel_maintain::discover_tenants(store.as_ref())
+        .in_get_phase(GetPhase::Resolve)
+        .await
+    {
         Ok(tenants) => tenants,
         Err(err) => {
             tracing::warn!(error = %err, "cache warmup: tenant discovery failed; skipping warmup");

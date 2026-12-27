@@ -75,6 +75,7 @@ use ravel_catalog::{
 };
 use ravel_ingest::DEFAULT_LIFECYCLE_REFRESH_INTERVAL_NS;
 use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::get_latency::{GetPhase, InGetPhase};
 use ravel_sql::{DeclaredColumn, DeclaredColumnSource, DeclaredType, KeyIndexDeclaration};
 use ravel_types::TenantHash;
 
@@ -328,7 +329,10 @@ impl TenantConfigDeclaredColumns {
             }
         }
 
-        match read_config_values(self.store.as_ref(), tenant).await {
+        match read_config_values(self.store.as_ref(), tenant)
+            .in_get_phase(GetPhase::Plan)
+            .await
+        {
             Ok(config) => {
                 let key_index = config.as_ref().map(key_index_of).unwrap_or_default();
                 match config.and_then(|c| c.typed_attr_columns) {

@@ -244,6 +244,10 @@ impl ObjectStoreBackend for LastErrorStore {
     fn observed_store_time_ns(&self) -> Option<i64> {
         self.inner.observed_store_time_ns()
     }
+
+    fn issuing_task(&self) -> Option<ravel_object_store::StoreTask> {
+        self.inner.issuing_task()
+    }
 }
 
 /// The context startup attaches to a failed [`bootstrap`] in `mode`. A refused

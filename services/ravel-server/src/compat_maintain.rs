@@ -48,7 +48,7 @@ use ravel_maintain::{
     CompactorConfig, LateWriteReport, MigrateBudget, WorkerSet, background_migrate_unit, certify,
     late_write_pass,
 };
-use ravel_object_store::{ObjectStoreBackend, StoreError};
+use ravel_object_store::{ForTask, ObjectStoreBackend, StoreError, StoreTask};
 use ravel_types::{Signal, TenantHash};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -245,7 +245,8 @@ pub async fn run_tick(ctx: &CompatMaintainContext, live_set: &[Uuid]) -> CompatM
     let process_id = ctx.worker.process_id();
     let mut wrote = false;
 
-    match read_compat(ctx.store.as_ref(), &ctx.keys).await {
+    let control = ctx.store.for_task(StoreTask::Control);
+    match read_compat(control.as_ref(), &ctx.keys).await {
         Ok(Some((record, _))) => {
             for family in CERTIFIED_FAMILIES {
                 let Some(entry) = record.families.iter().find(|entry| entry.family == family)
