@@ -640,12 +640,18 @@ on. The old order is a binary of the commit before the one that builds this.
 |---|---|---|---|---|
 | Q82 | 32 and 64 | at most 80 | at most 1.00 | predicted: 2 to 13 MB in the replay |
 | Q82's shape with a pattern that matches nothing | 32 | at most 1.02 of the old order | at most 1.10 | predicted: every object is read either way |
-| Q82's shape, with the regular expression on `service.name`, matching every row of `valkey-cart` and no other | 32 | reported | at most 1.75 | predicted: 1.53 with the budget off and 1.57 with it on, in the replay at that match rate |
+| Q82's shape, with the regular expression on `service.name`, matching every row of `valkey-cart` and no other | 32 | reported | at most 1.75 | predicted: 1.53 with the budget off and 1.57 with it on, in a replay with every row of the source matching |
 
-`valkey-cart` is the replay's worst source at every rate tried. 21 objects hold
-enough of its rows to fill the limit, and none of them is among the first 32 in
-size order. The run confirms with the scan counters that the statement takes
-the fast path with a pushed fetch, as Q82 does.
+The third row's prediction is a further replay, beside the 34 cases above. With
+every row of a source matching, all 17 sources have an object that fills the
+limit, and `valkey-cart` is the worst of them, as it is at 20 percent. 21
+objects hold enough of its rows, and none of them is among the first 32 in size
+order. A regular expression on `service.name` is evaluated above the scan, so
+this scan carries a limit hint where Q82's carries a pushed fetch. It still
+takes the fast path and the size order. The run confirms both with the scan
+counters: `fastPathScans` 1 and `scansWithLimitHint` 1. The budget is then
+lifted at the first drained unit without a check, as the interface correction
+says for a hint.
 
 Q76 to Q81 and Q83 take the planned route, where nothing changes (`fastPathScans`
 is 0 in all their calls of run R7), so they are not run again.
