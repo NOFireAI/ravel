@@ -97,9 +97,11 @@ use tokio::task::JoinSet;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+use crate::billed::AttemptKind;
 use crate::instrument::{StoreMetrics, StoreOp};
 use crate::s3::checksum::{self, ObservedChecksum};
 use crate::s3::http_date::parse_imf_fixdate_ns;
+use crate::store_task::current_task;
 
 tokio::task_local! {
     /// The [`StoreOp`] the S3 adapter is currently executing, read by
@@ -196,7 +198,7 @@ impl Default for ObservedStoreTime {
 
 /// An [`HttpConnector`] that wraps the default [`ReqwestConnector`], counts
 /// every HTTP request the client it builds issues into a shared
-/// [`StoreMetrics`] via [`StoreMetrics::record_attempt`], records each GET
+/// [`StoreMetrics`], records each GET
 /// response's stored checksum into the [`observe_get`] slot in scope, and
 /// records every response's `Date` into the shared [`ObservedStoreTime`].
 #[derive(Debug)]
@@ -209,6 +211,7 @@ pub(crate) struct S3HttpConnector {
 
 impl S3HttpConnector {
     pub(crate) fn new(metrics: Arc<StoreMetrics>, store_time: Arc<ObservedStoreTime>) -> Self {
+        metrics.recorded_by_connector();
         S3HttpConnector {
             metrics,
             store_time,
@@ -317,7 +320,8 @@ impl HttpService for S3HttpService {
         // billed whether or not the response ever arrives. A request issued
         // outside any `scope` (e.g. a credential refresh) records nothing.
         if let Ok(op) = CURRENT_OP.try_with(|op| *op) {
-            self.metrics.record_attempt(op);
+            self.metrics
+                .record_request(current_task(), op, kind_of(&req));
             crate::request_tally::tally_request();
         }
         let response = self.inner.execute(req).await;
@@ -335,6 +339,36 @@ impl HttpService for S3HttpService {
             }
         }
         response
+    }
+}
+
+/// The value of `name` in the request's query, still percent-encoded; empty
+/// for a parameter without a value.
+fn query_param<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    req.uri().query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (key == name).then_some(value)
+    })
+}
+
+/// What `req` asks for, read off the request and not off the call it belongs
+/// to: one whole-object `get` sends requests of two kinds. Multipart requests
+/// are told by their query, the S3 form (`uploads`, `uploadId`), which GCS's
+/// XML API shares, or Azure's (`comp=block`, `comp=blocklist`).
+fn kind_of(req: &HttpRequest) -> AttemptKind {
+    let has = |name| query_param(req, name).is_some();
+    match req.method().as_str() {
+        "GET" if req.headers().contains_key("range") => AttemptKind::Range,
+        "POST" if has("uploads") => AttemptKind::MultipartCreate,
+        "POST" if has("uploadId") => AttemptKind::MultipartComplete,
+        "PUT" if has("uploadId") => AttemptKind::MultipartPart,
+        "DELETE" if has("uploadId") => AttemptKind::MultipartAbort,
+        "PUT" => match query_param(req, "comp") {
+            Some("block") => AttemptKind::MultipartPart,
+            Some("blocklist") => AttemptKind::MultipartComplete,
+            _ => AttemptKind::Whole,
+        },
+        _ => AttemptKind::Whole,
     }
 }
 

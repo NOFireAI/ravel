@@ -136,6 +136,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use crate::billed::{AttemptKind, BilledMetrics, BilledSnapshot, BilledTotals, Recorders};
 use crate::get_latency::{self, GetLatencyRecorder};
 use crate::store_task::{STORE_TASK_COUNT, StoreTask, current_task, task_through};
 use crate::{
@@ -377,20 +378,14 @@ pub struct OpMetrics {
     ok: AtomicU64,
     errors: [AtomicU64; STORE_ERROR_CLASS_COUNT],
     bytes: AtomicU64,
-    /// Billed HTTP requests, retries included. Recorded by the S3 adapter's
-    /// counting connector, never by this decorator; see the [module docs](self).
-    attempts: AtomicU64,
+    /// The billed counts. `attempts` is kept here only, by kind, and read as
+    /// the sum over kind.
+    billed: BilledMetrics,
     latency_micros_buckets: [AtomicU64; LATENCY_BUCKET_COUNT],
     latency_nanos_total: AtomicU64,
 }
 
 impl OpMetrics {
-    /// One billed HTTP request (an attempt, retries included). Separate from
-    /// [`record`](Self::record), which counts one completed logical call.
-    fn record_attempt(&self) {
-        self.attempts.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn record(&self, elapsed_nanos: u64, bytes: u64, err: Option<&StoreError>) {
         self.calls.fetch_add(1, Ordering::Relaxed);
         match err {
@@ -409,7 +404,10 @@ impl OpMetrics {
             .fetch_add(elapsed_nanos, Ordering::Relaxed);
     }
 
-    fn snapshot(&self) -> OpMetricsSnapshot {
+    /// Both halves of the block, `attempts` and its split by kind from one
+    /// read.
+    fn snapshot(&self) -> (OpMetricsSnapshot, BilledTotals) {
+        let billed = self.billed.totals();
         let mut errors = [0u64; STORE_ERROR_CLASS_COUNT];
         for (slot, counter) in errors.iter_mut().zip(self.errors.iter()) {
             *slot = counter.load(Ordering::Relaxed);
@@ -421,15 +419,16 @@ impl OpMetrics {
         {
             *slot = counter.load(Ordering::Relaxed);
         }
-        OpMetricsSnapshot {
+        let block = OpMetricsSnapshot {
             calls: self.calls.load(Ordering::Relaxed),
             ok: self.ok.load(Ordering::Relaxed),
             errors,
             bytes: self.bytes.load(Ordering::Relaxed),
-            attempts: self.attempts.load(Ordering::Relaxed),
+            attempts: billed.attempts(),
             latency_micros_buckets,
             latency_nanos_total: self.latency_nanos_total.load(Ordering::Relaxed),
-        }
+        };
+        (block, billed)
     }
 }
 
@@ -522,6 +521,9 @@ pub struct StoreMetrics {
     control_plane: ControlPlaneMetrics,
     /// Per-GET first-byte and total latency by size and phase.
     get_latency: GetLatencyRecorder,
+    /// Which layers record into this handle, so that a billed count nobody
+    /// records is told apart from a zero.
+    recorders: Recorders,
 }
 
 /// Counters for the bucket-protection control plane's read-only GETs
@@ -553,12 +555,25 @@ impl StoreMetrics {
     }
 
     /// One operation's counters summed over every task.
-    fn op_total(&self, op: StoreOp) -> OpMetricsSnapshot {
+    fn op_total(&self, op: StoreOp) -> (OpMetricsSnapshot, BilledTotals) {
         let mut total = OpMetricsSnapshot::default();
+        let mut billed_total = BilledTotals::default();
         for task in StoreTask::ALL {
-            total.add(&self.op(task, op).snapshot());
+            let (block, billed) = self.op(task, op).snapshot();
+            total.add(&block);
+            billed_total.add(&billed);
         }
-        total
+        (total, billed_total)
+    }
+
+    /// An HTTP connector records the requests of an adapter into this handle.
+    pub(crate) fn recorded_by_connector(&self) {
+        self.recorders.add_connector();
+    }
+
+    /// Record one HTTP request about to be sent.
+    pub(crate) fn record_request(&self, task: StoreTask, op: StoreOp, kind: AttemptKind) {
+        self.op(task, op).billed.record_attempt(kind);
     }
 
     /// Record one completed call issued by `task`. `bytes` is the payload length for `put`, the
@@ -574,18 +589,16 @@ impl StoreMetrics {
         self.op(task, op).record(elapsed_nanos, bytes, err);
     }
 
-    /// Record one billed HTTP request (an attempt, retries included) for `op`,
-    /// into the same per-op block [`snapshot`](Self::snapshot) reads as
-    /// `attempts`. This is the seam the S3 adapter's counting HTTP connector
-    /// ([`crate::s3`]) records through: it fires once per HTTP request it issues,
-    /// so `attempts` sees `object_store`'s internal retries that a completed
-    /// `calls` never does (issue #928). It touches no other counter, so a caller
-    /// that records attempts and a decorator that records completions never
-    /// contend on the same field. The attempt counts under the task of the
-    /// tagged handle whose call is being polled on this `tokio` task, or under
-    /// [`StoreTask::Unattributed`]. See the [module docs](self).
+    /// Record one billed HTTP request (an attempt) for `op`, of kind
+    /// [`AttemptKind::Whole`], into the same per-op block
+    /// [`snapshot`](Self::snapshot) reads as `attempts`. For a store outside
+    /// this crate that simulates requests; the adapters' HTTP connector
+    /// ([`crate::s3`]) records the kind it reads off each request. The attempt
+    /// counts under the task of the tagged handle whose call is being polled on
+    /// this `tokio` task, or under [`StoreTask::Unattributed`]. See the
+    /// [module docs](self).
     pub fn record_attempt(&self, op: StoreOp) {
-        self.op(current_task(), op).record_attempt();
+        self.record_request(current_task(), op, AttemptKind::Whole);
     }
 
     /// Record one full-object read served without verifying it against a
@@ -670,15 +683,19 @@ impl StoreMetrics {
     /// Each per-op block is the sum over every [`StoreTask`]; read one task's
     /// share with [`task_snapshot`](Self::task_snapshot).
     pub fn snapshot(&self) -> StoreMetricsSnapshot {
+        let recorders = self.recorders.present();
+        let totals = StoreOp::ALL.map(|op| self.op_total(op));
+        let op = |op: StoreOp| totals[op.index()].0;
         StoreMetricsSnapshot {
-            put: self.op_total(StoreOp::Put),
-            get: self.op_total(StoreOp::Get),
-            head: self.op_total(StoreOp::Head),
-            list: self.op_total(StoreOp::List),
-            list_delimited: self.op_total(StoreOp::ListDelimited),
-            delete: self.op_total(StoreOp::Delete),
+            put: op(StoreOp::Put),
+            get: op(StoreOp::Get),
+            head: op(StoreOp::Head),
+            list: op(StoreOp::List),
+            list_delimited: op(StoreOp::ListDelimited),
+            delete: op(StoreOp::Delete),
             get_unverified: self.get_unverified.load(Ordering::Relaxed),
             list_unaddressable: self.list_unaddressable.load(Ordering::Relaxed),
+            billed: BilledSnapshot::new(totals.map(|(_, billed)| billed), recorders),
         }
     }
 
@@ -687,8 +704,11 @@ impl StoreMetrics {
     /// it can differ from the sum over task by the calls that landed between
     /// the two reads.
     pub fn task_snapshot(&self, task: StoreTask) -> TaskMetricsSnapshot {
+        let recorders = self.recorders.present();
+        let blocks = StoreOp::ALL.map(|op| self.op(task, op).snapshot());
         TaskMetricsSnapshot {
-            ops: StoreOp::ALL.map(|op| self.op(task, op).snapshot()),
+            ops: blocks.map(|(block, _)| block),
+            billed: BilledSnapshot::new(blocks.map(|(_, billed)| billed), recorders),
         }
     }
 }
@@ -699,12 +719,18 @@ impl StoreMetrics {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TaskMetricsSnapshot {
     ops: [OpMetricsSnapshot; STORE_OP_COUNT],
+    billed: BilledSnapshot,
 }
 
 impl TaskMetricsSnapshot {
     /// One operation's block, for iterating [`StoreOp::ALL`] in an exporter.
     pub fn op(&self, op: StoreOp) -> &OpMetricsSnapshot {
         &self.ops[op.index()]
+    }
+
+    /// The task's billed counts ([`crate::billed`]).
+    pub fn billed(&self) -> &BilledSnapshot {
+        &self.billed
     }
 }
 
@@ -727,6 +753,9 @@ pub struct StoreMetricsSnapshot {
     /// left out of a page as unaddressable (ADR-2637). Store-wide, not per-op;
     /// see the [module docs](self).
     pub list_unaddressable: u64,
+    /// The billed counts of each operation ([`crate::billed`]), summed over
+    /// task.
+    pub billed: BilledSnapshot,
 }
 
 impl StoreMetricsSnapshot {
@@ -1725,6 +1754,7 @@ mod tests {
             delete,
             get_unverified: _,
             list_unaddressable: _,
+            billed: _,
         } = snap;
         for (op, total) in [
             (StoreOp::Put, put),

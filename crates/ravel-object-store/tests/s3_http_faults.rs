@@ -71,9 +71,9 @@ use ravel_object_store::s3::{
 };
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
-    ForTask, GetRange, InstrumentedStore, KmsRoutingStore, ListPage, ObjectStoreBackend, Pin,
-    PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp, StoreTask, is_addressable_key,
-    list_all_reporting,
+    ATTEMPT_KIND_COUNT, AttemptKind, ForTask, GetRange, InstrumentedStore, KmsRoutingStore,
+    ListPage, ObjectStoreBackend, Pin, PutOptions, RequestTally, StoreError, StoreMetrics, StoreOp,
+    StoreTask, is_addressable_key, list_all_reporting,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -6167,6 +6167,116 @@ async fn a_multipart_upload_through_put_multipart_adds_nothing_to_the_tally() {
         fake.object("tally/multipart").as_deref(),
         Some(&expected[..])
     );
+}
+
+// ---------------------------------------------------------------------------
+// The billed counts (ADR-5559 decision 2)
+// ---------------------------------------------------------------------------
+
+/// The attempts of `task` and `op` by kind, in [`AttemptKind::ALL`] order:
+/// whole, range, and multipart create, part, complete and abort.
+fn by_kind(metrics: &StoreMetrics, task: StoreTask, op: StoreOp) -> [u64; ATTEMPT_KIND_COUNT] {
+    let billed = metrics.task_snapshot(task).billed().op(op);
+    AttemptKind::ALL.map(|kind| {
+        billed
+            .attempts(kind)
+            .counted()
+            .expect("the S3 adapter records the kind")
+    })
+}
+
+/// A payload one byte above the threshold `put` switches to multipart at: two
+/// full parts and one of one byte.
+fn three_part_payload() -> Bytes {
+    assert_eq!(
+        (MULTIPART_THRESHOLD + 1).div_ceil(MULTIPART_PART_SIZE),
+        3,
+        "the tests' part counts are written against this"
+    );
+    Bytes::from(vec![5u8; MULTIPART_THRESHOLD + 1])
+}
+
+#[tokio::test]
+async fn multipart_create_part_and_complete_are_three_kinds_of_put_attempt() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = Arc::new(fake.store_with_metrics(Arc::clone(&metrics)));
+    let store = store.for_task(StoreTask::Compaction);
+
+    store
+        .put("kinds/large", three_part_payload(), PutOptions::default())
+        .await
+        .expect("multipart put");
+    store
+        .put(
+            "kinds/small",
+            Bytes::from_static(b"x"),
+            PutOptions::default(),
+        )
+        .await
+        .expect("single put");
+
+    assert_eq!(fake.count(Op::CreateMultipart), 1);
+    assert_eq!(fake.count(Op::UploadPart), 3);
+    assert_eq!(fake.count(Op::CompleteMultipart), 1);
+    assert_eq!(fake.count(Op::Put), 1);
+    assert_eq!(
+        by_kind(&metrics, StoreTask::Compaction, StoreOp::Put),
+        [1, 0, 1, 3, 1, 0]
+    );
+    assert_eq!(metrics.snapshot().put.attempts, 6);
+}
+
+#[tokio::test]
+async fn a_multipart_abort_is_its_own_kind() {
+    let fake = FakeS3::start().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = fake.store_with_metrics(Arc::clone(&metrics));
+    fake.script(Op::CompleteMultipart, [Fault::AccessDenied]);
+
+    store
+        .put("kinds/aborted", three_part_payload(), PutOptions::default())
+        .await
+        .expect_err("a refused complete fails the put");
+
+    let completes = fake.requests(Op::CompleteMultipart);
+    assert_eq!(completes.len(), 1);
+    assert_eq!(completes[0].fault, Some(Fault::AccessDenied));
+    assert_eq!(fake.count(Op::AbortMultipart), 1);
+    assert_eq!(
+        by_kind(&metrics, StoreTask::Unattributed, StoreOp::Put),
+        [0, 0, 1, 3, 1, 1]
+    );
+    assert_eq!(metrics.snapshot().put.attempts, 6);
+    assert_eq!(metrics.snapshot().delete.attempts, 0, "it keeps op put");
+}
+
+/// The kind is the request's: a range the caller asked for is one ranged GET,
+/// and a whole-object read split in six is one unranged GET and five ranged
+/// ones under the one call.
+#[tokio::test]
+async fn a_ranged_read_is_a_get_attempt_of_kind_range() {
+    let fake = FakeS3::start().await;
+    let (store, metrics, bound) = tallied_store(&fake);
+    let kinds = || by_kind(&metrics, StoreTask::Unattributed, StoreOp::Get);
+    fake.seed("kinds/split", &patterned(5 * bound + 123));
+
+    for range in [GetRange::Range(2, 9), GetRange::Suffix(4)] {
+        store.get("kinds/split", range).await.expect("ranged read");
+    }
+    assert_eq!(kinds(), [0, 2, 0, 0, 0, 0]);
+
+    store
+        .get("kinds/split", GetRange::Full)
+        .await
+        .expect("whole read");
+    assert_eq!(kinds(), [1, 7, 0, 0, 0, 0]);
+
+    // The endpoint logs a range as a pair, so the suffix read shows as none.
+    let ranged = |seen: &&Seen| seen.range.is_some();
+    let seen = gets_of(&fake, "kinds/split");
+    assert_eq!((seen.len(), seen.iter().filter(ranged).count()), (8, 6));
+    assert_eq!(metrics.snapshot().get.attempts, 8);
 }
 
 // ---------------------------------------------------------------------------
