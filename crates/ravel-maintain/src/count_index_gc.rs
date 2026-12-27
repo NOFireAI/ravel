@@ -356,7 +356,8 @@ pub(crate) async fn list_count_indexes(
 /// The ingest hour of a key listed under `shard_prefix` (a
 /// [`cidx_shard_prefix`]), or `None` when the rest of the key is not
 /// `<ingest_hour>/<16 hex>.<16 hex>.cidx`. A key that does not parse is never
-/// a delete candidate.
+/// a delete candidate of the unreferenced sweep; retention still deletes it
+/// when it retires the ingest hour the key sits under.
 pub fn parse_cidx_hour(shard_prefix: &str, key: &str) -> Option<u32> {
     let rest = key.strip_prefix(shard_prefix)?;
     let (hour, file) = rest.split_once('/')?;

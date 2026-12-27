@@ -3946,8 +3946,9 @@ struct IndexCustody {
     /// Listed under `cidx/`, parsed as a count-index key, and named by no
     /// live record.
     unreferenced: usize,
-    /// Listed under `cidx/` but not a count-index key: the sweep logs such a
-    /// key and never deletes it.
+    /// Listed under `cidx/` but not a count-index key: the unreferenced sweep
+    /// logs such a key and never deletes it. Retention removes one only when
+    /// it retires the ingest hour the key is under.
     unparseable: usize,
 }
 
@@ -4157,8 +4158,10 @@ const UNROUTED_WRITES_NOTE: &str = "control records: the provisioning records, l
 ///   indexes are built for logs only, so no other signal's `cidx/` prefix is
 ///   listed.
 /// - **key under `cidx/` that is not a count-index key** (NOT an anomaly):
-///   printed and counted on its own, never as unreferenced, because the sweep
-///   logs such a key and never deletes it.
+///   printed and counted on its own, never as unreferenced, because the
+///   unreferenced sweep logs such a key and never deletes it. Retention
+///   removes one only when it retires the ingest hour the key is under,
+///   whatever its name.
 /// - **recoverable-prior-version** (ANOMALY, versioning-aware mode only): on a
 ///   versioned bucket, a Ravel delete leaves a recoverable prior version that
 ///   the content-addressed walk above cannot see (ADR-0064 §7, S4-12). Its own
@@ -4578,7 +4581,8 @@ pub async fn verify_custody_to(
                     writeln!(
                         out,
                         "  NOT A COUNT INDEX KEY (cidx) {}: listed under {cidx_prefix}; the \
-                         sweep never deletes it (not an anomaly)",
+                         unreferenced sweep never deletes it, retention removes it only when \
+                         it retires that ingest hour (not an anomaly)",
                         meta.key
                     )?;
                 } else if !named_indexes.contains(&meta.key) {
@@ -4653,7 +4657,8 @@ pub async fn verify_custody_to(
     )?;
     writeln!(
         out,
-        "  keys under cidx/ that are not count index keys (the sweep never deletes them): {}",
+        "  keys under cidx/ that are not count index keys (the unreferenced sweep never deletes \
+         them; retention removes one only when it retires its ingest hour): {}",
         indexes.unparseable
     )?;
     writeln!(
@@ -7004,9 +7009,10 @@ mod tests {
     }
 
     /// A key under `cidx/` that does not parse as a count-index key is
-    /// printed and counted on its own line, not as unreferenced: the sweep
-    /// never deletes it, so counting it as something the sweep reclaims would
-    /// misreport. Neither is an anomaly.
+    /// printed and counted on its own line, not as unreferenced: the
+    /// unreferenced sweep never deletes it, so counting it as something that
+    /// sweep reclaims would misreport. Both lines say that retention removes
+    /// such a key only when it retires its ingest hour. Neither is an anomaly.
     #[tokio::test]
     async fn verify_custody_counts_unparseable_cidx_keys_apart() {
         let store = Arc::new(MemoryStore::new());
@@ -7039,13 +7045,18 @@ mod tests {
         result.unwrap_or_else(|err| panic!("a stray key is no anomaly: {err}\n{out}"));
         for stray in &strays {
             assert!(
-                out.contains(&format!("  NOT A COUNT INDEX KEY (cidx) {stray}: ")),
+                out.contains(&format!(
+                    "  NOT A COUNT INDEX KEY (cidx) {stray}: listed under {prefix}; the \
+                     unreferenced sweep never deletes it, retention removes it only when it \
+                     retires that ingest hour (not an anomaly)\n"
+                )),
                 "{out}"
             );
         }
         for line in [
             "  count indexes no live record names (unreferenced; the sweep reclaims them): 0\n",
-            "  keys under cidx/ that are not count index keys (the sweep never deletes them): 2\n",
+            "  keys under cidx/ that are not count index keys (the unreferenced sweep never \
+             deletes them; retention removes one only when it retires its ingest hour): 2\n",
             "  total anomalies: 0\n",
         ] {
             assert!(out.contains(line), "missing {line:?} in:\n{out}");
