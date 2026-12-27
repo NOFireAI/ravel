@@ -3744,11 +3744,13 @@ async fn store_calls_are_attributed_to_their_task() {
     )
     .await;
 
+    // Six hours back reaches the hours the fold sealed, whatever the minute.
+    let query = "last_over_time(adm_series_0[6h])";
     let time_s = (now_ns / 1_000_000_000 + 1).to_string();
     let answered: serde_json::Value = client
         .get(format!("{base}/api/v1/query"))
         .header("authorization", format!("Bearer {TOKEN}"))
-        .query(&[("query", "adm_series_0"), ("time", time_s.as_str())])
+        .query(&[("query", query), ("time", time_s.as_str())])
         .send()
         .await
         .expect("query request completes")

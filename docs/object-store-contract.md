@@ -2476,8 +2476,21 @@ totals `get_unverified` and `list_unaddressable`, the bucket-protection
 control plane's block and the `get_latency` histograms have no task. On
 `/metrics` the per-operation counters (`ravel_store_calls_total`,
 `ravel_store_attempts_total`, `ravel_store_ok_total`, `ravel_store_errors_total`
-and `ravel_store_bytes_total`) carry a `task` label, and
+and `ravel_store_bytes_total`) and the billed counts
+(`ravel_store_retries_total`, `ravel_store_cancelled_total`,
+`ravel_store_wire_bytes_sent_total` and
+`ravel_store_wire_bytes_received_total`) carry a `task` label, and
 `ravel_store_latency_seconds` is rendered summed over task.
+
+`ravel-server` tags its handles where it starts its subsystems (`TaskStores` in
+`services/ravel-server/src/store.rs`), on the outside of the two class handles
+of `ClassedStore`, so that one scheduler stays shared. Its read path uses a
+`for_query` handle, and `Catalog` runs a resolve, its LISTs included, in the
+`resolve` read phase. The calls of a fold go through a second handle, tagged
+`fold` (`Catalog::with_fold_store`), and those of a compaction through one
+tagged `compaction` (`CompactorConfig::compaction_store`). `unattributed` is
+expected to be zero in a server: a count there is a handle or a read that
+nobody named.
 
 The tagged handle carries the tag across a `tokio::spawn`, and installs it in a
 task-local for the duration of each call, where `InstrumentedStore`, the
@@ -2518,8 +2531,8 @@ spans from 4 KiB to 64 MiB, and above 64 MiB. A failed call is counted, with
 its total latency, in its phase's `failed` row and in no size bucket. The read
 phase comes from a `tokio` task-local the caller sets with
 `InGetPhase::in_get_phase`; `ravel-query`'s RSEG, RLOG and RSPAN fetchers set
-it around every GET they issue, and a GET issued outside any scope (the
-catalog's commit-record reads, for one) is counted as `unattributed`. One call
+it around every GET they issue, `Catalog` sets it around a resolve, and a GET
+issued outside any scope is counted as `unattributed`. One call
 is one request: a caller's retry is a second call in whatever phase is in
 scope, and a retry inside `object_store`'s own loop is part of the one call's
 latency (and one more `attempts`). Each histogram holds whole microseconds in
