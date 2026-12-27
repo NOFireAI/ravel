@@ -612,6 +612,10 @@ pub(crate) async fn maintain_bucket_observed(
         | RetentionOutcome::SweptPartial
         | RetentionOutcome::BlockedBySnapshot(_) => (None, None, None),
         RetentionOutcome::NoPolicy | RetentionOutcome::NotSealed | RetentionOutcome::NotExpired => {
+            let store = config
+                .compaction_store
+                .as_ref()
+                .map_or(store, |compaction| compaction.0.as_ref());
             match compact_bucket_claimed_with_acquisition(store, clock, config, bucket).await {
                 Ok((compaction, acquisition)) => (Some(compaction), acquisition, None),
                 // A compaction refused below the format floor took no claim

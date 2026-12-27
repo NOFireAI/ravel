@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use ravel_object_store::ObjectStoreBackend;
 use ravel_types::{TenantHash, TenantId};
 use uuid::Uuid;
 
@@ -2152,6 +2153,18 @@ impl ClaimParticipant {
     }
 }
 
+/// A handle to the store a pass is given, for its compactions alone, so an
+/// embedding process can count them under a store task of their own (ADR-5559
+/// decision 1). It must reach the same objects.
+#[derive(Clone)]
+pub struct CompactionStore(pub Arc<dyn ObjectStoreBackend>);
+
+impl std::fmt::Debug for CompactionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompactionStore")
+    }
+}
+
 /// Everything the compactor needs beyond the store and the clock.
 #[derive(Debug, Clone)]
 pub struct CompactorConfig {
@@ -2910,6 +2923,10 @@ pub struct CompactorConfig {
     /// every unit inline. Carried in the config so `..CompactorConfig::default()`
     /// call sites are unaffected.
     pub read_gate: MaintainReadGate,
+    /// The handle [`crate::scan::scan_and_maintain_with_memo`] compacts a
+    /// bucket through, in place of the one it was given, which its retention
+    /// keeps. `None` uses the given handle for both.
+    pub compaction_store: Option<CompactionStore>,
     /// Optional test-injectable ledger of the run's store requests and wire
     /// bytes, split by the phase that issued them (ADR-0996 task 996-8).
     /// `None` in `ravel-server`; a test or `ravel-cli` installs one and reads
@@ -3097,6 +3114,7 @@ impl Default for CompactorConfig {
             unit_request_report: false,
             format_floor: None,
             read_gate: MaintainReadGate::default(),
+            compaction_store: None,
             interior_reverify_ns: DEFAULT_INTERIOR_REVERIFY_NS,
             coordination: Coordination::On,
             claim_min_input_bytes: DEFAULT_CLAIM_MIN_INPUT_BYTES,

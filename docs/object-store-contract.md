@@ -2476,8 +2476,54 @@ totals `get_unverified` and `list_unaddressable`, the bucket-protection
 control plane's block and the `get_latency` histograms have no task. On
 `/metrics` the per-operation counters (`ravel_store_calls_total`,
 `ravel_store_attempts_total`, `ravel_store_ok_total`, `ravel_store_errors_total`
-and `ravel_store_bytes_total`) carry a `task` label, and
+and `ravel_store_bytes_total`) and the billed counts
+(`ravel_store_retries_total`, `ravel_store_cancelled_total`,
+`ravel_store_wire_bytes_sent_total` and
+`ravel_store_wire_bytes_received_total`) carry a `task` label, and
 `ravel_store_latency_seconds` is rendered summed over task.
+
+`ravel-server` tags its handles where it starts its subsystems (`TaskStores` in
+`services/ravel-server/src/store.rs`), on the outside of the two class handles
+of `ClassedStore`, so that one scheduler stays shared. Its read path uses a
+`for_query` handle, and `Catalog` runs a resolve, its LISTs included, in the
+`resolve` read phase. The calls of a fold go through a second handle, tagged
+`fold` (`Catalog::with_fold_store`), and those of a compaction through one
+tagged `compaction` (`CompactorConfig::compaction_store`). `unattributed` is
+expected to be zero in a server: a count there is a handle or a read that
+nobody named.
+
+Some calls count under a task whose name does not say so:
+
+- The Ravel Agents store, the query audit pipeline and the alert evaluator's
+  records count under `control`, although a tenant's request or rule can cause
+  them. No task of ADR-5559 fits them, and they are not on the ingest, query or
+  maintenance path that the cost ledger ranks.
+- The SQL Parquet path reads its table manifests and grants through one handle
+  with the fixed tag `resolve`, because it reads them outside any read phase.
+  DDL uses the same handle, so the manifest PUT of a statement, and the PUT and
+  the DELETE of the probe that refuses Ravel's own bucket as a table location,
+  count under `resolve` too.
+- The scrubber's reads count under `maintenance`, those of a snapshot's HEAD,
+  parts and postings included: `verify_seal_divergence` and
+  `load_covering_postings` read through the store they are passed, and the
+  catalog beside it only decodes. One read of the scrub loop is not: each cycle
+  it reads the maintain workers' live set under `control`.
+- The maintenance loop reads and writes its `sys/maintain/` heartbeats and memo
+  snapshots, and reads `sys/compat` at the start of a compatibility tick, under
+  `control`. The late-write pass and the certification of the same tick
+  (`run_family` in `services/ravel-server/src/compat_maintain.rs`) are an
+  exception: `late_write_pass` and `certify` in `ravel-maintain` take one store
+  for `sys/compat`, `sys/gc`, the certify cursor under `sys/maintain/certify/`
+  and the tenants' objects, so all of their calls count under `maintenance`. So do the
+  calls of the loop's reap of dead query workers under `sys/query/workers/`.
+
+The fold handle is chosen by a `tokio` task-local that is set while the fold is
+polled, so the choice holds only while the fold spawns nothing: a spawned task
+would issue its calls through the catalog's own handle. The test
+`the_catalog_spawns_no_task` in `services/ravel-server/tests/metrics_endpoint.rs`
+fails if a line of `ravel-catalog`'s non-test source names a spawn or a
+`JoinSet`. It reads the source text, so it does not see a spawn made through a
+helper of another crate.
 
 The tagged handle carries the tag across a `tokio::spawn`, and installs it in a
 task-local for the duration of each call, where `InstrumentedStore`, the
@@ -2518,11 +2564,11 @@ spans from 4 KiB to 64 MiB, and above 64 MiB. A failed call is counted, with
 its total latency, in its phase's `failed` row and in no size bucket. The read
 phase comes from a `tokio` task-local the caller sets with
 `InGetPhase::in_get_phase`; `ravel-query`'s RSEG, RLOG and RSPAN fetchers set
-it around every GET they issue, and a GET issued outside any scope (the
-catalog's commit-record reads, for one) is counted as `unattributed`. One call
-is one request: a caller's retry is a second call in whatever phase is in
-scope, and a retry inside `object_store`'s own loop is part of the one call's
-latency (and one more `attempts`). Each histogram holds whole microseconds in
+it around every GET they issue, `Catalog` sets it around a resolve, and a GET
+issued outside any scope is counted as `unattributed`. One call is one request:
+a caller's retry is a second call in whatever phase is in scope, and a retry
+inside `object_store`'s own loop is part of the one call's latency (and one more
+`attempts`). Each histogram holds whole microseconds in
 240 log-scale slots, eight per power of two up to about 71 minutes, so a
 reported quantile never understates the true one and, below that, overstates
 it by at most 12.5%; `max` is exact.

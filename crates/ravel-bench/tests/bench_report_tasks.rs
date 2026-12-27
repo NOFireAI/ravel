@@ -91,6 +91,20 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
     // Everything the three groups of checks sent is under `harness`, and
     // nothing else is.
     let gets = |group: &str| checks[group]["get_calls"].as_u64().unwrap();
+    // Each group resolves through a catalog of its own. A token costs one GET
+    // of its commit record, and a catalog reads the HEAD and the four commit
+    // records once, unless batches checked at the same time each read them
+    // before any has cached them: 16 + 5 to 16 + 4 x 5. The binary checks each
+    // batch in a task of its own, so how many find the cache cold is up to the
+    // scheduler and the figure cannot be exact. The poll names no token and its
+    // rounds follow each other, so its figure is.
+    let cold = FLUSHES + 1;
+    let tokens = BATCHES * TOKENS_PER_RECEIPT;
+    for group in ["per_token", "per_receipt"] {
+        let band = tokens + cold..=tokens + BATCHES * cold;
+        assert!(band.contains(&gets(group)), "{group}: {}", gets(group));
+    }
+    assert_eq!(gets("listing_poll"), cold);
     assert_eq!(calls(&report, "harness", "list"), 80 + 20 + poll_lists);
     assert_eq!(
         calls(&report, "harness", "get"),
@@ -101,19 +115,30 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
     // One data object and one commit record per flush.
     assert_eq!(calls(&report, "ingest", "put"), 2 * FLUSHES);
     assert_eq!(calls(&report, "ingest", "list"), 0);
+    // The provisioning record of the bench's one tenant.
+    assert_eq!(calls(&report, "ingest", "get"), 1);
+    // A build that evaluates the invariants looks for the data object of each
+    // commit and for the commit record of each acked token: 4 + 4 x 4. Any
+    // other build sends no HEAD. Which of the two this is depends on features of
+    // `ravel-invariant`, which this crate does not depend on, so the test
+    // accepts either figure and nothing between them.
+    let evidence = FLUSHES + BATCHES * TOKENS_PER_RECEIPT;
+    let ingest_heads = calls(&report, "ingest", "head");
+    assert!([0, evidence].contains(&ingest_heads), "{ingest_heads}");
     // Four queries read a footer from each of the four segments.
     assert_eq!(calls(&report, "plan", "get"), QUERIES * FLUSHES);
 
-    // The query catalog's own calls: `Catalog` sets no read phase, so a
-    // `for_query` handle cannot name them. Each query lists the resolve
-    // prefixes; the first also reads the four commit records and the catalog
-    // HEAD. #5575 is the task that brings both figures to zero.
+    // The query catalog's own calls, which run in the resolve phase. Each query
+    // lists the resolve prefixes; the first also reads the four commit records
+    // and the catalog HEAD.
     assert_eq!(
-        calls(&report, "unattributed", "list"),
+        calls(&report, "resolve", "list"),
         QUERIES * PREFIXES_PER_RESOLVE
     );
-    assert_eq!(calls(&report, "unattributed", "list"), 20);
-    assert_eq!(calls(&report, "unattributed", "get"), FLUSHES + 1);
+    assert_eq!(calls(&report, "resolve", "list"), 20);
+    assert_eq!(calls(&report, "resolve", "get"), FLUSHES + 1);
+    assert_eq!(calls(&report, "unattributed", "list"), 0);
+    assert_eq!(calls(&report, "unattributed", "get"), 0);
     assert_eq!(text.matches("\"unattributed\":").count(), 1);
 
     // Every task and op is in the file, the ones named above hold every call,
@@ -123,9 +148,10 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
         ("harness", "get"),
         ("ingest", "put"),
         ("ingest", "get"),
+        ("ingest", "head"),
         ("plan", "get"),
-        ("unattributed", "list"),
-        ("unattributed", "get"),
+        ("resolve", "list"),
+        ("resolve", "get"),
     ];
     let mut by_op = std::collections::HashMap::new();
     for task in StoreTask::ALL {
@@ -211,7 +237,7 @@ async fn ingest_bench_leaves_nothing_unattributed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_bench_leaves_only_the_query_catalog_unattributed() {
+async fn e2e_bench_counts_the_query_catalog_under_resolve() {
     let (store, metrics) = counted_store();
     let report = e2e::run(&E2eConfig {
         store,
@@ -235,14 +261,11 @@ async fn e2e_bench_leaves_only_the_query_catalog_unattributed() {
         .calls;
     assert_eq!(puts, report.estimated_put_count);
     let segments = puts / 2;
-    // The same calls as in `bench_report`: `Catalog` sets no read phase. #5575
-    // is the task that brings them to zero.
-    let unattributed = metrics.task_snapshot(StoreTask::Unattributed);
-    assert_eq!(
-        unattributed.op(StoreOp::List).calls,
-        3 * PREFIXES_PER_RESOLVE
-    );
-    assert_eq!(unattributed.op(StoreOp::Get).calls, segments + 1);
-    assert_eq!(unattributed.op(StoreOp::Put).calls, 0);
+    // The same calls as in `bench_report`, for three queries.
+    let resolve = metrics.task_snapshot(StoreTask::Resolve);
+    assert_eq!(resolve.op(StoreOp::List).calls, 3 * PREFIXES_PER_RESOLVE);
+    assert_eq!(resolve.op(StoreOp::Get).calls, segments + 1);
+    assert_eq!(resolve.op(StoreOp::Put).calls, 0);
+    assert_eq!(task_calls(&metrics, StoreTask::Unattributed), [0; 6]);
     assert_harness_lists(&metrics, BATCHES * TOKENS_PER_RECEIPT);
 }
