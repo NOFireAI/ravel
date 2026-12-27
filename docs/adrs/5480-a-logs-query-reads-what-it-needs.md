@@ -183,7 +183,8 @@ and in requests, one for each scan (see the interface correction below). The bud
 - It paces. It never refuses a statement and never truncates a result, so
   it is not one of ADR-5060 decision 7's budgets, which stay report-only.
 - (The statement this is for, its band, and the order of the tasks are
-  changed by the interface correction below.)
+  changed by the interface correction below. The budget alone missed that
+  band: see the size order amendment below.)
 - Starting values are 64 MiB and 8 requests in flight (predicted), set by
   `ravel-server` flags. Against 32 GET permits, the request figure binds
   small ranged reads and the byte figure binds whole-object opens: seven
@@ -204,7 +205,8 @@ check at 1, 16, 32 and 64 partitions.
 
 Expected, at 32 partitions, cold (predicted): Q82 at most 35 MB of wire,
 against 58 MB. (Both figures, and the doubling step, are replaced by the
-interface correction below.)
+interface correction below. Which objects are opened first is changed by the
+size order amendment below.)
 
 The plan barrier stays. Streaming the plan pass into the scan (issue
 #3081) would retire it for every shape and is a larger change.
@@ -513,6 +515,8 @@ the figures of decisions 4 and 5.
 | Q82's shape with a regular expression that matches nothing | 32 | at most 1.02 of the old figure | at most 1.10 | predicted: one unit more, over the units a partition that the readout states |
 | Q76 to Q81 and Q83 | 32 | at most the old figure | at most 1.05 | predicted: none has a first wave of large objects |
 
+(Run R7 missed the first two rows: see the size order amendment below.)
+
 The third row is the one that can sink the design. If it misses, the budget
 is lifted sooner, when the first unit has handed up a stated share of its
 blocks without filling the limit, before anything else is changed. A run at
@@ -537,3 +541,110 @@ The test must fail against a scan that doubles, against one that sizes its
 next opens by the yield, against one that keeps the budget, against one that
 compares the hint with its own row count, and against one that waits for the
 partition to be polled again.
+
+## Amendment (2026-12-27): the size order, a limited scan opens its smallest objects first (#5490, #5491)
+
+<!-- amendment-applies: sections="4. Speculative I/O has a budget of its own|5. An unordered LIMIT starts small and widens on low yield|Correction (2026-12-26): the interface correction, decisions 4 and 5 are for Q82 and land together (#5490, #5491)" pointer="size order amendment" -->
+
+This is the size order amendment. Run R7 measured the budget of decisions 4
+and 5 as built, on and off, with one binary.
+
+| Statement | Partitions | Interface MB, off to on | Band | Seconds, on over off | Source |
+|---|---|---|---|---|---|
+| Q82 | 32 | 428.8 to 362.8 | at most 80: missed | 0.946 | issue #5480, comment 8124659514 |
+| Q82 | 64 | 378.3 to 292.4 | at most 80: missed | 0.991 | same comment 8124659514 |
+| Q82's shape, matching nothing | 32 | 13,956 to 13,914 | at most 1.02 of off: met | 1.004 | same comment 8124659514 |
+| the same at one object a partition | 34 | 1,449.5 to 1,451.7 | reported | 0.982 | same comment 8124659514 |
+
+**Why it missed.** The budget holds back the first wave until one unit has
+been drained. In 37 of the 40 cold calls that unit was drained without
+filling the limit, the budget was lifted, and the scan opened at full width.
+The other three calls read 35 to 44 MB. The rows Q82 wants come from two of
+the tenant's 17 sources, and a compacted object holds the streams of one
+source or a few. By an inspection of all 395 objects, 190 hold enough matches
+to fill the limit and the others hold none. A small object is drained first,
+so it is the small objects without a match that lift the budget.
+
+Lifting it later does not help. In a replay over the 395 objects, a rule
+that waits until one or two objects' worth of rows has been drained leaves
+the median at 32 partitions between 116 and 576 MB.
+
+**The change is the order.** A scan the budget may bind, on the whole-segment
+fast path, takes its relevant segments in ascending `object_size`, ties by
+snapshot index, and deals them to its partitions as before: segment `j` in
+that order goes to partition `j mod n`. "May bind" is the interface
+correction's test: a fetch or a limit hint below the summed row counts of the
+relevant segments, and no confirmed TopK. The order applies whether or not
+the budget is switched on. Every other scan keeps its order. The catalog
+entry already carries the size, so nothing is read to decide it.
+
+An object that holds no match then costs a small read to rule out, where
+today it costs whatever object the snapshot order put there. The 32 smallest
+objects of this tenant are 42 MB together, and 10 of them can fill Q82's
+limit.
+
+It carries no correctness. A `LIMIT` with no `ORDER BY` may return any valid
+rows, and every segment is still visited if the limit does not fill. Which
+rows come back changes, as Consequences already says.
+
+**What it costs.** A source that is found only in large objects loses: its
+scan drains the small objects first and finds nothing in them. The replay
+ran each of the 17 sources as the match at 32 partitions, with 20 percent and
+with 0.1 percent of the source's rows matching. In 28 of the 34 cases some
+object fills the limit; the table is over those. In the other six every
+object is read under either order.
+
+| Order and budget | Seconds, summed over 28 cases | Cases over 1.10 of today | Worst case | Source |
+|---|---|---|---|---|
+| snapshot order, no budget | 23.8 | | | predicted: replay |
+| snapshot order, budget | 24.5 | 0 | 1.09 | predicted: replay |
+| size order, no budget | 10.5 | 4 | 1.53 | predicted: replay |
+| size order, budget | 11.0 | 4 | 1.56 | predicted: replay |
+
+The worst case is not a bound. A scan whose matches sit only in the last
+objects of the new order, and in the first of the old one, reads nearly
+everything where it read little. No order avoids that without knowing where
+the matches are, and the old order has the same case with the objects
+swapped. The replay is a model: it puts today's Q82 at 537 MB and 595 MB
+where R7 read 428.8 and 378.3. It ranks the rules; it does not set a band.
+
+**Rejected.**
+
+- *Alternate the smallest object left with the next in snapshot order.* It
+  was meant to bound the loss. In the replay its worst case is 1.88, and its
+  sum is 13.1 seconds.
+- *A lift that waits for more drained rows.* Above.
+- *Skip an object by its stream directory.* It would need the predicate to
+  name a stream label. Q82's does not.
+
+**The budget stays on.** It missed its byte band, and in run R7 it slowed no
+statement past its time band. Q82 read 15 percent less with it at 32
+partitions and 23 percent less at 64. In the replay it matters once the size order is in only where a tenant
+has no small object: over the 262 objects above 25 MB, the size order reads
+828 MB alone and 55 MB with the budget. Run R9 checks that it still costs
+nothing beside the size order.
+
+**Bands of run R9**, on medians of cold tries, counted at the interface. Four
+cells a statement: the old and the new order, each with the budget off and
+on. The old order is a binary of the commit before the one that builds this.
+
+| Statement | Partitions | Interface MB, new order | Seconds, new order over old, same budget | Source |
+|---|---|---|---|---|
+| Q82 | 32 and 64 | at most 80 | at most 1.00 | predicted: 2 to 13 MB in the replay |
+| Q82's shape with a pattern that matches nothing | 32 | at most 1.02 of the old order | at most 1.10 | predicted: every object is read either way |
+| Q82's shape, matching only one source that no object of the first 32 holds | 32 | reported | at most 1.75 | predicted: 1.53 in the replay, for its worst source, `valkey-cart` |
+
+Q76 to Q81 and Q83 take the planned route, where nothing changes (`fastPathScans`
+is 0 in all their calls of run R7), so they are not run again.
+
+If the third row misses, the size order is withdrawn. If Q82 misses its bytes,
+the readout says why before anything else changes.
+
+**Acceptance test.** Over segments whose sizes run against the snapshot
+order, a limited scan opens the smallest first, at a pushed fetch and at a
+limit hint, with the budget on and off. A full drain, a confirmed TopK and a
+scan whose limit is at least the rows its segments hold keep the order they
+have. The rows are checked against the oracle of decision 5. The test must
+fail against a scan that keeps the snapshot order, against one that sorts
+largest first, and against one that applies the new order to a scan with a
+confirmed TopK.
