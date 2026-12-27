@@ -4,7 +4,8 @@ Status: Accepted (2026-12-27); not implemented. Epic #5559. The number is the
 epic issue number. It changes no stored object. Decision 4 may add LIST and
 HEAD counts to `PhaseReport` in `ravel.queryfrag.v1`, the frozen wire schema
 of the read fan-out, under the additive rule for proto records. It adds a label to the
-`ravel_store_*` metric families and takes over workstream A of epic #996.
+`ravel_store_*` metric families, amends ADR-0070 decision 3 and takes over
+workstream A of epic #996.
 
 ## Context
 
@@ -89,7 +90,9 @@ flowchart TB
 
 A new `StoreTask` names who issued a call: `ingest`, `compaction`,
 `maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan`, `harness`,
-`control`, and `unattributed`. A subsystem gets its handle already tagged
+`control`, and `unattributed`. `control` is the process's own housekeeping
+that serves no tenant request: startup checks, the store probe, the lifecycle
+refresh and the `sys/` records. A subsystem gets its handle already tagged
 (`store.for_task(..)`), the way `RequestClass` is set per handle today. The
 query path keeps its task-local `GetPhase` and maps it onto the four query
 tasks.
@@ -106,39 +109,62 @@ it is present exactly once and zero.
 `StoreMetrics` (`crates/ravel-object-store/src/instrument.rs`) is the block
 every backend records calls into, and the S3 connector records each attempt
 into it before dispatch. It becomes the one place that counts for cost, by
-`task` and `op`. The first task lists, per backend (S3, GCS, Azure), which of
-the counts below it records today, and a backend that cannot supply one
-reports it as "not counted", not as zero.
+`task` and `op`.
 
-- `calls`: logical operations.
-- `attempts`: HTTP requests sent, which is what the provider bills.
-- `retries`: attempts caused by a retry, counted on their own. Range fan-out
-  stops being mistaken for retries.
-- `rejected`: attempts the store refused by kind, including a failed
-  precondition on a conditional write.
-- `bytes`: wire bytes, sent and received, named as such.
+The families that exist keep their meaning and gain the `task` label:
 
-`op` today is `put`, `get`, `head`, `list`, `list_delimited` and `delete`.
-It gains four values: `get_range`, `multipart_create`, `multipart_part` and
-`multipart_complete`. A LIST counts once per page, as now. The existing
-idempotency-probe counter stays, and the ledger reads it as its own line
-under task `ingest`.
+- `calls`: completed calls. A call cancelled by drop records nothing, as
+  today.
+- `ok`, and `errors` by class: as today. A failed precondition on a
+  conditional write is the `AlreadyExists` class, and the ledger reads
+  rejected requests from here.
+- `attempts`: HTTP requests sent, counted before dispatch. This is what the
+  provider bills and what the ledger prices.
+- `bytes`: payload bytes, as today: the data a `get` returned and the payload
+  a `put` offered.
 
-The `task` label is added to the existing `ravel_store_*` families. Two
-families that must agree would need reconciling, and reconciling is the work
-this epic removes. Sums over the new label equal the old series; a dashboard
-that matches a series exactly needs `sum by`. The changelog says so.
+For these, sums over `task` equal today's series. A dashboard that matches a
+series exactly needs `sum by`, and the changelog says so. `op` keeps its six
+values (`put`, `get`, `head`, `list`, `list_delimited`, `delete`) and their
+meaning, so a reader that selects `op="get"` still sees ranged reads. Two
+such readers exist: the fold check in `deploy/metricsbench/run.sh` and
+`get_counters` in `crates/ravel-bench/src/metrics_ingest.rs`.
 
-A call counts when it is issued. `record_s3_request`'s doc and its catalog
-callers are brought to that rule (#3976).
+What is new is counted beside them, in the same block. No count moves out of
+an existing series:
+
+- `attempts` gains a `kind` label: `whole`, `range`, `multipart_create`,
+  `multipart_part`, `multipart_complete`. Sums over `kind` equal the
+  `attempts` of that `op`.
+- `retries`: attempts caused by a retry, a family of its own. Today
+  `attempts - calls` is read as the retry count, and range fan-out and
+  multipart make that wrong.
+- Wire bytes sent and received, a family of its own, LIST responses
+  included. `bytes` is not redefined.
+
+The first task lists, per backend (S3, GCS, Azure), which of these it
+records, and a backend that cannot supply one reports it as "not counted",
+not as zero.
+
+A LIST counts once per page, as now. The idempotency-probe counter stays, and
+the ledger reads it as its own line under task `ingest`. The bucket-protection
+control plane keeps its own block, and the ledger reads that as its own line
+too.
+
+**When a request counts.** `attempts` count at issue. The per-query handle
+(`record_s3_request`) is brought to the same rule: fetchers count at issue
+today and the catalog after return (#3976). The ledger and decision 4's
+fixture reconcile on requests issued, and the fixture states which side sees
+a retry. `calls` stays a count of completions, so a call cancelled by drop
+has attempts and no call, and the ledger gives that difference its own line.
 
 ### 3. Ingest PUTs carry their flush trigger
 
-Flushes are counted today by what opened them: `/metrics` has one
-`ravel_ingest_flushes_by_*_total` family each for size, age, adaptive age,
-age floor and arrival, by signal, from the `FlushTrigger` enum, whose sixth
-value is `manual`. That is a count of flushes opened, including ones later
-abandoned. It is not a count of PUTs or of bytes.
+Flushes are counted today by what opened them, one family per
+`FlushTrigger` value, by signal: `ravel_ingest_flushes_by_*_total` for size,
+age, adaptive age, age floor and arrival, and
+`ravel_ingest_flushes_manual_total`. That is a count of flushes opened,
+including ones later abandoned. It is not a count of PUTs or of bytes.
 
 Data PUTs under task `ingest` are also counted, with their wire bytes, by
 `signal` and by the `FlushTrigger` of the flush that issued them. The three
@@ -195,8 +221,16 @@ visibility fails the run in both. A fall in LISTs from checking per receipt
 is a harness saving and is reported under `harness`, never as a customer
 saving.
 
-`bench-s3-compare.py` stops being advisory for any figure that has a band.
-A figure outside its band, missing, or present twice fails the job.
+`bench-s3-compare.py` has 17 figures: 3 exact, 7 request or byte counts and
+7 latency percentiles. The exact, count and byte figures become blocking: one
+outside its band, missing, or present twice fails the weekly job. A count
+band gets a lower bound as well as an upper one; today it is an upper limit
+only, so a LIST count that fell to zero would pass.
+
+The latency figures stay advisory. They are measured on a shared hosted
+runner, and ADR-0070 rejected a hard timing gate there. This amends ADR-0070
+decision 3, which the workflow cites for treating the whole comparison as
+advisory; the amendment is in that file.
 
 ### 6. A read-only inventory of the bucket
 
@@ -217,7 +251,7 @@ storage prices per GiB-month by storage class.
 A ledger command takes two `/metrics` scrapes (or a run's JSON), an
 inventory, and a price profile, and writes JSON and a Markdown summary:
 
-- per task and op: calls, attempts, retries, rejected, bytes, dollars;
+- per task and op: calls, attempts by kind, retries, errors by class, bytes, dollars;
 - dollars per billion committed rows, per 1,000 queries by workload class,
   and per retained GiB-month;
 - the profile it priced with, stamped in full.
@@ -263,9 +297,11 @@ them. Savings are ranked only after that run's residual is explained.
 - Every request the process sends to S3 is attributable to a task on
   `/metrics`. GCS and Azure get the task label on calls at once, and on
   attempts and retries where the backend records them.
-- `ravel_store_*` gains a label and four op values. Operators with
-  exact-match selectors adjust them once.
-- The weekly S3 bench can fail where it passed with figures out of band.
+- `ravel_store_*` gains the `task` label, a `kind` label on attempts, and
+  families for retries and wire bytes. No existing series changes meaning.
+  Operators with exact-match selectors adjust them once.
+- The weekly S3 bench can fail where it passed with count figures out of
+  band. Its latency figures stay advisory.
   The first run after the change is expected to: its bands are re-derived
   from the per-task split and pre-registered on the epic.
 - The inventory lists a whole bucket; on a large bucket that is itself LIST
@@ -288,10 +324,11 @@ them. Savings are ranked only after that run's residual is explained.
 Predicted crates in brackets. Tasks in one crate are separate waves.
 
 - **L1, the task tag and the billed counts** (medium). `StoreTask`,
-  `for_task`, retries, rejected, the op split. [`ravel-object-store`,
+  `for_task`, retries, the `kind` of an attempt, wire bytes. [`ravel-object-store`,
   `ravel-types`]
 - **L2, wire the tags and export them** (medium, after L1). Ingest,
-  compaction, maintenance, fold and query handles; `/metrics`; the
+  compaction, maintenance, fold, query and control handles, the store probe
+  and the lifecycle refresh among the last; `/metrics`; the
   reachability test: one write, one compaction, one retention pass and one
   query through the server, with `unattributed` at zero. [`ravel-server`;
   queues behind #5479, #5480 and #5329]

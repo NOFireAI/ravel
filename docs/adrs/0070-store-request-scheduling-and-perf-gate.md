@@ -102,6 +102,9 @@ mode, which for the first time bounds their in-flight store requests
   window shows acceptable false-positive rate, and only for regressions
   beyond 15% sustained across two consecutive runs of the same PR head.
 
+The weekly real-S3 comparison's exact, count and byte figures are a third,
+hard gate (see the 2026-12-27 amendment below).
+
 ### 4. One measurement panel closes the open loops
 
 A single local panel session (MinIO + toxiproxy, the ADR-0067 panel's
@@ -266,3 +269,24 @@ The `bench-compare` workflow's pinned knobs move to the recorded values, and
 the job stays disabled: decision 3 remains advisory, and nothing here adds a
 runner. A comparison against this baseline is meaningful only for a run on
 the same instance type at the same knobs, which `fresh-box.sh` provides.
+
+## Amendment (2026-12-27): the weekly real-S3 comparison fails on its counts (ADR-5559)
+
+<!-- amendment-applies: sections="3. The CI gate is two-tier: exact gates hard, timing gates advisory" pointer="2026-12-27 amendment" -->
+
+ADR-5559 decision 5 adds a third gate beside tiers A and B. The weekly
+`bench-s3` job compares its report against a committed envelope with
+`scripts/bench-s3-compare.py`, and until now the workflow treated the whole
+comparison as advisory under decision 3.
+
+Of its 17 figures, 3 are exact, 7 are request or byte counts and 7 are
+latency percentiles. The exact, count and byte figures now fail the job when
+one is outside its band, missing, or present twice, and a count band has a
+lower bound as well as an upper one. A request count on real S3 is not
+timing: it moves when the code issues different requests, and the run that
+prompted this had four such figures out of band and passed.
+
+The seven latency figures stay advisory, for the reason decision 3 and its
+rejected alternative give: they are measured on a shared hosted runner. Tier
+A stays MemoryStore only and tier B stays as the 2026-09-19 amendment left
+it. The job is weekly and gates no pull request.
