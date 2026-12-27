@@ -14,16 +14,30 @@
 //!
 //! # What is recorded
 //!
-//! One [`OpMetrics`] block per [`StoreOp`] (`put`, `get`, `head`, `list`,
-//! `list_delimited`, `delete`), all flat `AtomicU64`s in a single
-//! [`StoreMetrics`] shared through an `Arc`, snapshot-able with
-//! [`StoreMetrics::snapshot`]. This mirrors `ravel_ingest::metrics`:
+//! One [`OpMetrics`] block per [`StoreTask`] and [`StoreOp`] (`put`, `get`,
+//! `head`, `list`, `list_delimited`, `delete`), all flat `AtomicU64`s in a
+//! single [`StoreMetrics`] shared through an `Arc`. [`StoreMetrics::snapshot`]
+//! reads the per-op totals, [`StoreMetrics::task_snapshot`] one task's share.
+//! This mirrors `ravel_ingest::metrics`:
 //! process-global monotonic totals, with no per-tenant and no per-key
 //! dimension (a key is unbounded cardinality, and tenant identity is not
 //! visible at this layer).
 //!
 //! Counting conventions, because the totals are easy to misread:
 //!
+//! - The task (ADR-5559 decision 1) says who issued the call. It is the tag of
+//!   the store handle the call was made through ([`crate::store_task`]): a
+//!   handle taken with [`ForTask::for_task`](crate::ForTask::for_task) counts
+//!   under that task, one taken with
+//!   [`ForTask::for_query`](crate::ForTask::for_query) under the read phase in
+//!   scope when the call is issued, and a handle nobody tagged, or a query
+//!   handle outside any phase, under [`StoreTask::Unattributed`]. Every count in
+//!   an [`OpMetrics`] block has the task dimension: `calls`, `ok`, `errors`,
+//!   `attempts`, `bytes` and both latency figures. The task changes the meaning
+//!   of none of them: each per-op figure of [`StoreMetrics::snapshot`] is the
+//!   sum over task and counts what it counted before there was one.
+//!   `get_unverified`, `list_unaddressable`, the control-plane block and
+//!   [`StoreMetrics::get_latency`] have no task.
 //! - `calls` counts every completed call; `ok` counts the ones that returned
 //!   `Ok`. `calls - ok` equals the sum over `errors`, so an error class is
 //!   never double counted and no call is missed. A call cancelled by drop
