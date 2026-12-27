@@ -1,9 +1,9 @@
 # ADR-5480: A logs query reads what it needs, not what object size and partition count dictate
 
 Status: Accepted (2026-12-25); partly implemented (decisions 3, 4, 5 and 7).
+Decision 6 is withdrawn (block queue withdrawal amendment, 2026-12-27).
 Epic #5480. The number is the epic issue number. It changes no persistent
-format, no commit protocol and no object size. It authorizes ADR-5173's stage B
-for small objects, under the conditions that ADR set.
+format, no commit protocol and no object size.
 
 ## Context
 
@@ -90,6 +90,9 @@ flowchart TD
     D45 --> OBJ
     FS --> OBJ[per object: whole, or probe and ranges, by ADR-2677 as amended for #5466]
 ```
+
+(The "decision 6 on" branch is withdrawn: see the block queue withdrawal
+amendment below.)
 
 ### 1. The reader changes; the format and the commit do not
 
@@ -213,6 +216,9 @@ The plan barrier stays. Streaming the plan pass into the scan (issue
 
 ### 6. A time-ordered TopK takes blocks from a small object
 
+(Withdrawn before any of it was built: see the block queue withdrawal
+amendment below.)
+
 This authorizes part of ADR-5173's stage B: block entries for objects at
 or under the whole-object bound, which is the shape of an uncompacted L0
 object. Row-group units of larger objects stay as stage A left them.
@@ -328,7 +334,8 @@ starts. It reads decision 7's route fields and the per-phase GET counts.
   does not move full scans.
 - **Measure L0 block pruning before building decision 6.** This was the
   recommendation. The owner chose to build. The cost of being wrong is
-  bounded by "off by default" and by the bands.
+  bounded by "off by default" and by the bands. (Decision 6 is withdrawn: see
+  the block queue withdrawal amendment below.)
 - **A cap on a TopK's units in flight.** Decided against on 2026-12-25 in
   ADR-5173, on a five-point sweep.
 - **Larger L0 objects, or a new index section.** The format already has
@@ -346,7 +353,8 @@ starts. It reads decision 7's route fields and the per-phase GET counts.
   does today. SQL allows that. Guides that show such a statement's output
   need a check.
 - Decision 6 may land and prune little. Then it stays off, and issue #5355
-  records the measurement.
+  records the measurement. (It does not land, and there is no setting for
+  block units: see the block queue withdrawal amendment below.)
 - Every task here edits the logs scan planner in `ravel-sql`, so they land
   one at a time, and they share that queue with the task for issue #5466.
 
@@ -366,7 +374,8 @@ starts. It reads decision 7's route fields and the per-phase GET counts.
   ADR-0904 decision 3 and ADR-0996 decision 2 (a block-exact read is not
   priced by the request cost), ADR-5087 decision 1, and ADR-2677's
   threshold-route amendment of 2026-12-15 (a segment under the bound is no
-  longer unplanned on that route when decision 6 is on).
+  longer unplanned on that route when decision 6 is on). (None of these ADRs
+  changes: see the block queue withdrawal amendment below.)
 - **ADR-0904 decision 4, ADR-5060 decision 7, ADR-0102's plan barrier.**
   Unchanged.
 - **ADR-0102, the #5335 amendment.** Narrowed by the size order amendment
@@ -380,7 +389,8 @@ C4 and C5 are one task: see the interface correction below.
 Final ids and sub-issues are set after approval. The planner queue is the
 order below. The task for issue #5466 belongs to the session that opened
 PR #5477, and nothing here is dispatched into `ravel-sql` while it is in
-flight.
+flight. (C7 ends after its first step: see the block queue withdrawal
+amendment below.)
 
 | ID | Title | Crates | Acceptance test | Risk |
 |---|---|---|---|---|
@@ -667,3 +677,54 @@ have. The rows are checked against the oracle of decision 5. The test must
 fail against a scan that keeps the snapshot order, against one that sorts
 largest first, and against one that applies the new order to a scan with a
 confirmed TopK.
+
+## Amendment (2026-12-27): the block queue withdrawal, decision 6 is not built (#5355)
+
+<!-- amendment-applies: sections="Decision|6. A time-ordered TopK takes blocks from a small object|Rejected alternatives|Consequences|Changes to other ADRs|Task decomposition" pointer="block queue withdrawal amendment" -->
+
+This is the block queue withdrawal amendment. Decision 6 is withdrawn before
+any of it was built. A time-ordered TopK keeps reading an object at or under
+the whole-object bound with one whole read. No setting for block units is
+added, and the ADRs that decision 6 would have changed stay as they are.
+
+Decision 6 was chosen before two things were known.
+
+**The objects did not grow.** ADR-5200's decision 2 would have made uncompacted
+objects several times larger at high ingest rates, and it did not ship (client
+sweep amendment). The trigger still cuts an object at 8 MiB of uncompressed
+estimate, about 1 MB stored and 10,341 rows. A block holds 8,192 records, so
+such an object has one or two blocks. There is almost nothing inside it to
+skip. The large-object arm of issue #5355 came from a load with a larger target
+than the default.
+
+**A small range is not cheap.** Run R8 is the first step of task C7:
+
+| Figure | L0 set (median 3.0 MB) | L1 set (median 7.2 MB) | Source |
+|---|---|---|---|
+| wall per GET of 64 KiB, 32 permits | 0.998 ms | 0.856 ms | issue #5355, comment 8124716506 |
+| wall per MB of a whole read | 0.586 ms | 0.547 ms | computed from the same run: 1.625 ms at 2.77 MB, 3.923 ms at 7.17 MB |
+| one small GET is worth | 1.7 MB | 1.6 MB | computed from the two rows above |
+| object at which 5 small GETs cost one whole read | 8.5 MB | 7.8 MB | computed from the rows above |
+
+Expanding an object costs a tail read and then its first block. At one range a
+column that is five GETs for the eight TopK statements (estimated; the most a
+block can take is 12, and 13 with the tail). The largest uncompacted object of
+the two kept tenants is 5.8 MB, and a default one is about 1 MB. So a whole
+read is cheaper for both.
+
+R8 moved about 1.8 GB/s, above the instance's 7.5 Gbit/s baseline. At the
+baseline a byte costs about twice as much, and five GETs break even at 4 to 5
+MB (estimated). That is still well above a default object.
+
+It would also have been the epic's one task in which order carries
+correctness. That risk now has no gain to set against it.
+
+**What is left.** The small compacted objects read whole (2.76 GB in the
+table of decision 6) are near break-even at 7 MB. Reading only their wanted
+columns by range needs no block queue. That is issue #5599, with nothing to
+build until a deployment is measured where bytes are dear.
+
+**When to look again.** Both of these have to hold: an accepted decision makes
+default uncompacted objects larger than about 8 MB and more than one row group,
+and a run with bands written first shows a time-ordered TopK over them limited
+by bandwidth.

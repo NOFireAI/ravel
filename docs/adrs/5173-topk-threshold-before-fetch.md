@@ -757,6 +757,8 @@ how.
 
 ### Stage B: a queue of blocks and a block-exact read (deferred, not decided here)
 
+(Not started: see the open question 1 amendment below.)
+
 This is the first draft's design, kept as the next stage with the
 review's findings folded in. **Nothing in this section is decided, and no
 task below builds any of it.** It is decided, or dropped, by a later ADR
@@ -1744,7 +1746,7 @@ to the stage B decision.
    64 KiB one. The reference profile's 70 ms a request, one at a time,
    is the other end. If no tool issues such reads through that adapter,
    T6 says so and the measurement becomes the first task of the stage B
-   ADR.
+   ADR. (Answered: see the open question 1 amendment below.)
 2. **How far past the needed units does a 32-partition scan go?**
    Predicted at most `2 x P` = 64. Measurement: `thresholdUnitsFetched -
    thresholdUnitsDecoded` per statement at `--sql-partition-count` 1, 8
@@ -1854,3 +1856,29 @@ cores has more decode parallelism, and a 16-core run does not say whether
 partition amendment calls for a run on a second host size. That run
 measures Q68 to Q83 at 32 and at the host's derived count, and a cap is
 proposed again if they read more there without running faster.
+
+## Amendment (2026-12-27): open question 1 answered, and stage B is not started (#5355)
+
+<!-- amendment-applies: sections="Stage B: a queue of blocks and a block-exact read (deferred, not decided here)|Open questions" pointer="open question 1 amendment" -->
+
+This is the open question 1 amendment. Run R8 of epic #5480 timed ranged GETs
+through the server's adapter at 32 permits, three rounds of 2,000 a size, on an
+m8gd.4xlarge. Medians of wall time per GET:
+
+| Size | L0 set (median object 3.0 MB) | L1 set (median object 7.2 MB) | Source |
+|---|---|---|---|
+| 16 KiB | 0.914 ms | 0.769 ms | issue #5355, comment 8124716506 |
+| 64 KiB | 0.998 ms | 0.856 ms | issue #5355, comment 8124716506 |
+| 512 KiB | 1.110 ms | 0.961 ms | issue #5355, comment 8124716506 |
+| 3.4 MB | 1.879 ms | 1.906 ms | issue #5355, comment 8124716506 |
+
+The question predicted 2.3 ms for 3.4 MB and under 0.1 ms for 64 KiB if bytes
+were all that counted. They are not: a 64 KiB GET costs half of a 3.4 MB one,
+as much as 1.6 to 1.7 MB of a whole read.
+
+**Stage B is not started.** ADR-5480 had authorized it for objects at or under
+the whole-object bound and withdraws that (its block queue withdrawal
+amendment, which has the reasons and what would reopen it). For row-group
+units of larger objects the re-measure's recommendation stands: a block queue
+could shrink only their 2.45 GB of the 6.96 GB read (issue #5173, comment
+7757101863).
