@@ -1645,6 +1645,133 @@ token_census --fixture --s1c --term error --expect-rows error=4
 cell's geometry, read from its request ledger's `level2_workers`; the census
 host's derivation is not it.
 
+## range_get_probe
+
+Issue #5355 (ADR-5480 decision 6; ADR-5173, open question 1). It times ranged
+GETs of several sizes through the S3 adapter the server uses, to show what a
+small ranged GET costs next to a large one. It is report-only: no production
+path calls it, and it lists and reads through a store that refuses every write
+(`the_probe_store_refuses_a_put`). No run against real storage is recorded
+here yet.
+
+The sequence:
+
+1. List every `--prefix` (repeatable) to its last page. A prefix holding no
+   object is an error, and an object under two prefixes is listed once
+   (`the_listing_is_whole_and_each_key_is_listed_once`). The tool has no default
+   prefix: without `--prefix` or `--fixture` it refuses to run
+   (`range_get_probe_cli`).
+2. Plan every GET of the run from the listing and `--seed`. A cell is one entry
+   of `--sizes`: a range size in bytes, or `whole` for a GET of one whole
+   object. Each GET draws one of the cell's eligible objects, all equally likely
+   whatever their size, then a uniformly random offset at which the range lies
+   inside the object (`every_planned_range_lies_inside_its_object`). An object
+   smaller than the range is not eligible, and an empty object is not eligible
+   for `whole`. The same listing, options and seed give the same plan, and each
+   round draws its own objects and offsets
+   (`the_seed_decides_the_plan_and_rounds_differ`). A cell with no eligible
+   object refuses the run before any GET, naming the cell and the largest
+   object (`a_cell_with_no_eligible_object_is_refused_before_any_get`).
+3. Run the cells one after another, `--requests` GETs each. Odd rounds run them
+   in the order given and even rounds in reverse, so that drift does not land on
+   one size (`even_rounds_run_the_cells_in_reverse`). At most `--permits` GETs
+   are in flight, bounded by the server's permit type
+   (`ravel_query::GetLimiter`), and a permit is held until the GET's body has
+   arrived in full (`exactly_the_permitted_gets_are_in_flight`).
+4. Check the report against the plan (`range_get_probe::check`), print it, and
+   write it as JSON to `--out`.
+
+The adapter is `S3Store` with `S3HttpConfig::default()`. For reads that is the
+configuration of a server on its default flags: the server's own default turns
+an upload checksum on, which only a write carries. The probe has no option for a
+server that sets `--s3-request-stored-checksum` or `--s3-max-whole-read-bytes`
+to something else. The connection settings come from the `RAVEL_S3_*` environment
+(`ravel_bench::harness::s3_config_from_env`).
+
+### Figures
+
+Each figure is given per cell over all rounds (`all_rounds` in the JSON) and for
+each round. The printed lines are `figure <cell>.all.<figure> <value>` and
+`figure <cell>.round1.<figure> <value>`. Over all rounds, `wall_s` and every
+count but `eligible_objects` are sums over the rounds, and the latencies are
+quantiles over every round's GETs.
+
+| Figure | Unit | What it is |
+|---|---|---|
+| `requests_completed` | GETs | GETs that returned exactly the bytes asked for |
+| `eligible_objects` | objects | objects large enough for the cell; the same in every round |
+| `bytes_received` | bytes | body bytes of the completed GETs, without headers or bytes a retry sent again |
+| `wall_s` | seconds | the first GET's issue to the last body's end |
+| `wall_per_get_ms` | milliseconds | `wall_s` over `requests_completed`; not a latency |
+| `wall_per_gb_s` | seconds | `wall_s` per 10^9 bytes of `bytes_received` |
+| `latency_first_byte_ms_median`, `_p90`, `_p99` | milliseconds | one GET's issue to its response headers |
+| `latency_last_byte_ms_median`, `_p90`, `_p99` | milliseconds | one GET's issue to the end of its body |
+| `completed_calls` | calls | GET calls the store's own counter saw complete |
+| `http_attempts` | HTTP requests | requests sent for those calls, the client's retries included |
+
+`wall_per_get_ms` and the latencies answer different questions. At 32 permits
+the wall per GET is about a 32nd of the latency: 64 GETs of 10 ms each take
+20 ms of wall, 0.3125 ms a GET
+(`wall_per_get_is_not_the_latency_and_wall_is_not_their_sum`).
+
+A latency starts when the GET is issued, after its permit is granted, so it has
+no queueing for a permit in it. It includes any retry the S3 client makes
+inside the call. Each GET is timed on its own and kept with its cell and round;
+no figure is read from the store's shared latency histogram, whose size buckets
+would pool neighbouring cells and every round
+(`each_latency_figure_is_its_own_quantile_of_its_own_rounds`). Quantiles are
+nearest-rank (`quantiles_are_nearest_rank`).
+
+The run has no warm-up. The adapter lists through a client of its own, so the
+first cell of round 1 opens its connections inside its own figures, up to
+`--permits` of them. At 2,000 requests a p99 has 20 GETs above it, so that
+round's p99 can be the time to connect. Read that cell's p99 from the later
+rounds.
+
+The last byte of a `whole` GET includes the adapter's check of the body against
+the checksum the endpoint sends, if it sends one. A ranged GET has no such
+check.
+
+A retry raises `http_attempts` and not `requests_completed`
+(`a_retried_s3_get_is_one_completed_request_and_two_attempts`). A `whole` GET of
+an object above the adapter's whole-read cap (64 MiB by default) is several
+HTTP requests under one permit, so there `http_attempts` passes
+`completed_calls` with no retry.
+
+The top of the JSON gives `prefixes`, `objects`, `object_bytes` (their summed
+size), `unaddressable_keys` (listed keys that no read can address, left out of
+`objects`; a warning on stderr names the count too), `permits`, `requests` (per
+cell and round), `round_count` and `seed`, with `git` (the HEAD of the checkout
+it runs in), `arch` and `nproc`. A round also gives `position`, the cell's
+place in that round's order. The first printed line, `stamp`, holds the
+same settings and `planned_bytes`, the body bytes the whole run will read; it
+is printed before the first GET.
+
+### Running it
+
+```sh
+RAVEL_S3_BUCKET=<bucket> RAVEL_S3_REGION=<region> \
+RAVEL_S3_AUTH=instance-role \
+range_get_probe --store s3 --prefix 't/<hash>/l/l0/' \
+    --sizes 16384,65536,524288,3400000,whole \
+    --requests 2000 --permits 32 --rounds 3 --out range_get_probe.json
+range_get_probe --fixture --requests 40    # six objects in a memory store
+```
+
+The options shown on the first command are the defaults, apart from `--prefix`.
+Up to `--permits` bodies are in memory at once, so `whole` over a prefix of
+large objects needs `--permits` times their size, and more for an object above
+the whole-read cap, whose pieces are held beside the assembled body.
+
+Exit codes: 0 when every cell of every round completed exactly `--requests`
+GETs, each with exactly the bytes asked for, and each figure is reported once;
+1 otherwise or on any error, a usage error included. The first GET that fails,
+or returns another byte count, ends the run with an error naming its cell and
+round (`a_short_or_failed_get_ends_the_run_and_names_the_cell`,
+`a_failed_s3_get_exits_1_and_names_the_cell`). A run that fails its GETs or its
+check prints no figure and writes no report, and leaves an older file at
+`--out` as it was.
+
 ## Selective investigations (benchmarks/investigations)
 
 Issue #3699 (ADR-3692 decision 8, T1). Not a `ravel-bench` report: a box
