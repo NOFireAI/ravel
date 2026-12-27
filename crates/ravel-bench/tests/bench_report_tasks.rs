@@ -115,6 +115,11 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
     assert_eq!(calls(&report, "ingest", "list"), 0);
     // The provisioning record of the bench's one tenant.
     assert_eq!(calls(&report, "ingest", "get"), 1);
+    // A build that evaluates the invariants looks for the data object of each
+    // commit and for the commit record of each acked token: 4 + 4 x 4.
+    let evidence = FLUSHES + BATCHES * TOKENS_PER_RECEIPT;
+    let ingest_heads = calls(&report, "ingest", "head");
+    assert!([0, evidence].contains(&ingest_heads), "{ingest_heads}");
     // Four queries read a footer from each of the four segments.
     assert_eq!(calls(&report, "plan", "get"), QUERIES * FLUSHES);
 
@@ -138,6 +143,7 @@ fn bench_report_writes_the_exact_split_per_task_and_op() {
         ("harness", "get"),
         ("ingest", "put"),
         ("ingest", "get"),
+        ("ingest", "head"),
         ("plan", "get"),
         ("resolve", "list"),
         ("resolve", "get"),

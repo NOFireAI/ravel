@@ -3610,12 +3610,14 @@ async fn store_calls_are_attributed_to_their_task() {
             })
             .filter(|(_, _, calls)| *calls > 0)
             .collect();
+        let expected = Vec::from_iter(expected.iter().copied().filter(|(_, _, calls)| *calls > 0));
         assert_eq!(moved, expected, "{name}");
         seen = now;
     };
 
     const SIGNALS: u64 = 3;
     let inputs = u64::from(INPUTS);
+    let evaluates = u64::from(ravel_invariant::EVALUATES);
 
     store.until_parked("the first passes", 4, 1).await;
     stage(
@@ -3669,6 +3671,9 @@ async fn store_calls_are_attributed_to_their_task() {
         &[
             // The provisioning record, before and after it is written.
             ("ingest", "get", 2),
+            // A build that evaluates the invariants looks for the data object
+            // of the commit and for the commit record of the acked token.
+            ("ingest", "head", 2 * evaluates),
             // Whether the tenant already has data: its objects, its commits.
             ("ingest", "list_delimited", 2),
             // The provisioning record, the data object, the commit record.
@@ -3685,9 +3690,10 @@ async fn store_calls_are_attributed_to_their_task() {
     stage(
         "compaction and retention",
         &[
-            // Per input its commit record, its footer and its data, and the
-            // cursor of the query-audit shard.
-            ("compaction", "get", 3 * inputs + 1),
+            // Per input its commit record and the tail and the head of its
+            // object, and the cursor of the query-audit shard. A build that
+            // evaluates the invariants reads the compaction record back.
+            ("compaction", "get", 3 * inputs + 1 + evaluates),
             // The bucket, before the merge and before the publish.
             ("compaction", "list", 2),
             // The hours of the query-audit shard.
@@ -3731,8 +3737,9 @@ async fn store_calls_are_attributed_to_their_task() {
         &[
             // Per signal the tenant config twice, the HEAD twice and the
             // provisioning record; for logs the compaction record, the commit
-            // records of its inputs and its part.
-            ("fold", "get", 5 * SIGNALS + (1 + inputs + 1)),
+            // records of its inputs and its part. A build that evaluates the
+            // invariants reads each written HEAD back.
+            ("fold", "get", (5 + evaluates) * SIGNALS + (1 + inputs + 1)),
             // The two hours of logs.
             ("fold", "list", 2),
             // Per signal the tenants and the hours.
