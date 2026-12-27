@@ -1339,5 +1339,9 @@ in the size order amendment of ADR-5480.
 What stays: the `j % n` deal over that order, one owner and one open a
 segment, the largest-first queue of a full drain, the visit order of a
 confirmed TopK, and the snapshot order of a scan whose limit is at least the
-rows its segments hold. The code lands with issue #5491. Until then the
-snapshot order is what runs.
+rows its segments hold. `crates/ravel-sql/tests/logs_limit_route.rs` pins the
+order (`a_limited_scan_opens_its_smallest_objects_first`), the scans that keep
+theirs (`a_scan_no_limit_can_end_early_keeps_its_order`) and the rows
+(`a_size_ordered_scan_returns_rows_of_the_full_scan`), and
+`crates/ravel-sql/src/logs_scan/plan.rs` pins the ties and the deal
+(`size_order_deals_smallest_first_ties_by_snapshot_index`).

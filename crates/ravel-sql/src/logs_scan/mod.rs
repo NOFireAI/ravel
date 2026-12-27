@@ -163,15 +163,19 @@
 //!     or hint, a join whose build side is empty), so a dropped partition's
 //!     unread segments never change a completed answer.
 //!   - **Every other fast-path scan: the static deal.** With a pushed fetch, a
-//!     limit hint or a confirmed TopK, relevant segment `j` in visit order
-//!     ([`topk_visit_order`]) goes to partition `j % n`
-//!     ([`owned_whole_segments`]), as before. A fetch stops a partition at its
+//!     limit hint or a confirmed TopK, relevant segment `j` of an order goes
+//!     to partition `j % n` ([`owned_whole_segments`]), as before. A scan
+//!     that a limit can end early ([`LogsScanExec::limit_can_end_early`])
+//!     takes ascending `object_size`, ties by snapshot index
+//!     ([`size_order`]), so an object without a match is cheap to rule out
+//!     (ADR-5480's size order amendment). The others take their visit order
+//!     ([`topk_visit_order`]). A fetch stops a partition at its
 //!     first rows, so which rows it returns must not depend on how fast its
 //!     siblings take segments; a limit hint and a TopK read their segments in
 //!     an order chosen to stop or skip early, and a TopK must not open a
-//!     segment before the threshold that could skip it is read. A limit below
-//!     the scan's rows paces the first opens ([`speculative`]); it leaves the
-//!     deal as it is.
+//!     segment before the threshold that could skip it is read. A limit that
+//!     can end the scan early also paces the first opens ([`speculative`]),
+//!     which leaves the deal as it is.
 //!
 //!   The assignment changes which partition opens a segment, not how: every
 //!   relevant segment is still opened exactly once, through the read route
@@ -201,8 +205,9 @@
 //!   half of them turn out to read their object whole, every segment taken
 //!   after that is decided opens whole, with no probe.
 //!   Object size does not decide WHETHER a segment joins the fast
-//!   path (it orders a full drain's queue, nothing more): a segment at or
-//!   below the block-range threshold is read whole by both entries, on the same
+//!   path (it orders a full drain's queue and the deal of a scan a limit
+//!   can end early, nothing more): a segment at or below the block-range
+//!   threshold is read whole by both entries, on the same
 //!   `(0, object_size)` cache key, so it joins the assignment without changing
 //!   what is read (#739 -- as a query-wide conjunct the threshold let one small
 //!   tail object per `(shard, hour)` veto an entire 8,424-object snapshot).
@@ -1569,6 +1574,10 @@ pub struct LogsScanExec {
     speculative: Option<SpeculativeBudget>,
     /// The [`Admission`] of each execution of this node.
     admissions: Arc<AdmissionRounds>,
+    /// [`size_order`] of [`Self::segments`], sorted by the first partition
+    /// that needs it and read by the rest. Shared with this node's siblings,
+    /// which hold the same segments.
+    size_order: Arc<std::sync::OnceLock<Vec<usize>>>,
     /// Inclusive ts bounds for the fetch's [`LogQuery`].
     ts_min: i64,
     ts_max: i64,
@@ -2746,10 +2755,10 @@ impl LogsScanExec {
     /// every field of [`LogsScanExec`] is named here explicitly, so a field
     /// added to the struct later without a matching line here is a compile
     /// error, not a silently-dropped one. `counts`, `routes`, `units`,
-    /// `prefetch_pool`, `admissions` and `metrics` are shared with `self`
-    /// rather than rebuilt: the optimizer replaces `self` with the returned
-    /// plan, so `self` is never executed and nothing is double-counted or
-    /// double-planned.
+    /// `prefetch_pool`, `admissions`, `size_order` and `metrics` are shared
+    /// with `self` rather than rebuilt: the optimizer replaces `self` with the
+    /// returned plan, so `self` is never executed and nothing is
+    /// double-counted or double-planned.
     fn sibling(&self, fetch: Option<usize>, topk: Option<TopKThreshold>) -> Self {
         LogsScanExec {
             tenant_hash: self.tenant_hash,
@@ -2762,6 +2771,7 @@ impl LogsScanExec {
             prefetch_pool: Arc::clone(&self.prefetch_pool),
             speculative: self.speculative,
             admissions: Arc::clone(&self.admissions),
+            size_order: Arc::clone(&self.size_order),
             ts_min: self.ts_min,
             ts_max: self.ts_max,
             content: Arc::clone(&self.content),
@@ -2955,6 +2965,7 @@ impl LogsScanExec {
             prefetch_pool: Arc::new(PrefetchPool::new(declared_partitions)),
             speculative: None,
             admissions: Arc::new(AdmissionRounds::new(declared_partitions)),
+            size_order: Arc::default(),
             ts_min,
             ts_max,
             content,
@@ -3522,27 +3533,36 @@ impl LogsScanExec {
         self.fetch.or(self.limit_hint)
     }
 
-    /// `partition`'s place in the speculative budget of its next execution
-    /// (ADR-5480 decision 4), or `None` for a scan it does not bind: one with
-    /// no budget installed, one under a confirmed TopK, and one whose limit is
-    /// absent or at least the summed [`SegmentRef::sample_count`] of its
-    /// relevant segments, which needs every read.
-    fn admission(&self, partition: usize) -> Option<AdmissionTicket> {
-        let budget = self.speculative?;
-        let limit = u64::try_from(self.row_limit()?).ok()?;
+    /// Whether a limit can end this scan early (ADR-5480, interface
+    /// correction): it carries a pushed fetch or a limit hint below the summed
+    /// [`SegmentRef::sample_count`] of its relevant segments, and no confirmed
+    /// TopK. A larger limit needs every read. It decides which scans the
+    /// speculative budget binds ([`Self::admission`]) and which fast-path
+    /// scans are dealt smallest object first ([`size_order`]).
+    fn limit_can_end_early(&self) -> bool {
         if self.active_topk().is_some() {
-            return None;
+            return false;
         }
+        let Some(limit) = self.row_limit().and_then(|limit| u64::try_from(limit).ok()) else {
+            return false;
+        };
         let rows = self
             .segments
             .iter()
             .filter(|seg| LogSegmentFetcher::ts_range_relevant(seg, self.ts_min, self.ts_max))
             .fold(0u64, |rows, seg| rows.saturating_add(seg.sample_count));
-        (limit < rows).then(|| {
-            self.admissions.join(partition, || {
-                Admission::new(budget, self.fetch, &self.metrics)
-            })
-        })
+        limit < rows
+    }
+
+    /// `partition`'s place in the speculative budget of its next execution
+    /// (ADR-5480 decision 4), or `None` for a scan it does not bind: one with
+    /// no budget installed, and one no limit can end early. `ends_early` is
+    /// the answer of [`Self::limit_can_end_early`].
+    fn admission(&self, partition: usize, ends_early: bool) -> Option<AdmissionTicket> {
+        let budget = self.speculative.filter(|_| ends_early)?;
+        Some(self.admissions.join(partition, || {
+            Admission::new(budget, self.fetch, &self.metrics)
+        }))
     }
 
     /// Record what this scan carried and the route it took, once per scan
@@ -4170,6 +4190,7 @@ impl ExecutionPlan for LogsScanExec {
             .register(context.memory_pool());
 
         let fast_path = self.whole_segment_fast_path(&query);
+        let ends_early = self.limit_can_end_early();
         let fetcher = self
             .fetcher
             .clone()
@@ -4229,7 +4250,8 @@ impl ExecutionPlan for LogsScanExec {
                 // its first taker publishes largest object first
                 // ([`full_drain_units`]). The other shapes keep the
                 // static deal: they need a fixed per-partition order, or
-                // must not open a segment early.
+                // must not open a segment early. One a limit can end early
+                // is dealt smallest object first.
                 let full_drain = self.fetch.is_none()
                     && self.limit_hint.is_none()
                     && self.active_topk().is_none();
@@ -4237,10 +4259,16 @@ impl ExecutionPlan for LogsScanExec {
                     (VecDeque::new(), Some(self.units.join(partition)))
                 } else {
                     let n = self.target_partitions.max(1).min(relevant.max(1));
-                    let order = topk_visit_order(&self.segments, self.topk_direction());
+                    let visit;
+                    let order = if ends_early {
+                        self.size_order.get_or_init(|| size_order(&self.segments))
+                    } else {
+                        visit = topk_visit_order(&self.segments, self.topk_direction());
+                        &visit
+                    };
                     let work = owned_whole_segments(
                         &self.segments,
-                        &order,
+                        order,
                         self.ts_min,
                         self.ts_max,
                         partition,
@@ -4376,7 +4404,7 @@ impl ExecutionPlan for LogsScanExec {
             retrying: false,
             retry_releases: 0,
             admission_deadline: None,
-            admission: self.admission(partition),
+            admission: self.admission(partition, ends_early),
             current_share: None,
             next_unit: None,
             segments: Arc::clone(&self.segments),

@@ -824,7 +824,17 @@ in a single `GetRange::Full`. A scan with no pushed fetch, no limit hint and
 no confirmed TopK takes its segments from one shared queue, largest object
 first, each partition taking the next when it finishes one; any other scan on
 this path deals relevant segment `j` to partition `j % n` (ADR-0102, full
-drain amendment). That removes both probe classes the plan-then-stripe
+drain amendment). The deal is taken in one of three orders. A scan that a
+`LIMIT` can end early, one whose pushed fetch or limit hint is below the summed
+catalog row counts of its relevant segments and which has no confirmed TopK,
+takes ascending `object_size`, ties by snapshot index, so an object without a
+match is cheap to rule out (ADR-5480, size order amendment;
+`a_limited_scan_opens_its_smallest_objects_first`). A confirmed TopK takes its
+visit order, and a scan whose limit is at least those rows takes the snapshot
+order (`a_scan_no_limit_can_end_early_keeps_its_order`). A unit names its
+segment by the snapshot index in every order
+(`size_order_deals_smallest_first_ties_by_snapshot_index`). Assigning
+whole segments removes both probe classes the plan-then-stripe
 path pays above the block-range threshold (the plan-phase footer probe and the
 per-open scan-side re-probe), which on the 8424-object ClickBench tenant
 were a combined ~24,700 probes on top of the 8,424 whole-object reads for one
@@ -904,7 +914,14 @@ statement have one each, and a scan that is executed again starts a new one.
   above keeps, so the budget is lifted without a check. Every waiting
   partition then starts, and no later open of the scan is bound
   (`low_yield_expands_and_matches_oracle`).
-- **Order.** A partition takes its segment, then the admission, then its turn
+- **Which objects come first.** On the whole-segment fast path, the smallest:
+  the scans the budget may bind are the ones dealt in ascending `object_size`,
+  and they are at 0 requests too
+  (`a_limited_scan_opens_its_smallest_objects_first`). Which rows a `LIMIT`
+  without an `ORDER BY` returns depends on that order. A scan whose matches
+  sit only in large objects reads the small ones first and finds nothing in
+  them. A scan on the planned route keeps that route's order.
+- **Order of waits.** A partition takes its segment, then the admission, then its turn
   in the fetch-memory fan-out, so one that waits for an admission holds no
   turn and no reserved bytes. When a segment is refused fetch memory a second
   time, no sibling holds a turn and partitions are waiting for an admission,
@@ -1279,7 +1296,9 @@ partition:
   `a_pushed_fetch_and_a_confirmed_topk_do_not_alternate`).
   The predicate-free whole-segment fast path publishes no alternating
   units: it keeps its `j % n` deal under a fetch, a limit hint or a
-  confirmed TopK, and a full drain takes its segments from a largest-first
+  confirmed TopK (smallest object first when a limit can end the scan early,
+  in the TopK's visit order under a confirmed TopK, in snapshot order
+  otherwise), and a full drain takes its segments from a largest-first
   queue that is never reversed and counts nothing. Rows without an `ORDER BY` can come back in a different
   order from one execution to the next, and so can the rows of a statement
   whose answer depends on which rows the scan yields first, each set a
