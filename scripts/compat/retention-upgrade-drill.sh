@@ -87,6 +87,8 @@
 #     memo snapshots a starting maintain process reads
 #   crates/ravel-fleet/src/worker_set.rs mtime_stale: which maintain workers
 #     are alive
+#   crates/ravel-ingest/src/reconcile.rs: the gateway's reconcile loop, every
+#     10 s by default; the gateways of these legs live for less than that
 # Not crossed: late_writes.rs (needs sys/compat), migrate.rs (an operator
 # command), sweep.rs late_commit_buckets (needs an erasure request).
 #
@@ -179,6 +181,9 @@ stated_figures() {
   echo "deleted-data-objects $LONE_WRITES"
   echo "deleted-parts 1"
   echo "new-failed-passes 0"
+  # The last process of the build under test finished its sweep of every
+  # tenant and shard, so a refusal count of 0 there is a count, not a gap.
+  echo "new-sweeps-complete $((TENANTS * SHARDS))"
   echo "end-tombstones 0"
   echo "end-markers 0"
   if [ "$LEG" = walk ]; then

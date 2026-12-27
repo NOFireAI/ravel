@@ -407,7 +407,9 @@ of decisions 3 and 6 that cannot hold.
 - **The admin client is not under the offset.** Decision 6 lists it among the
   processes that are. It is a Go program, which reads the clock without libc,
   so a preloaded library does not move it. The drill makes
-  no admin call after the first jump, and a row counts them.
+  no admin call after the first jump. A row counts the admin steps the drill
+  itself records at or after that jump; it is the drill's own bookkeeping,
+  and it would not see a client call made outside those steps.
 - **The clock moves in the `old` phase as well.** Decision 6 moves it once per
   retention step. The fixture needs a compacted bucket, so that an L1 part
   expires, and the superseded-input sweep runs before the LIST the old role is
@@ -425,3 +427,12 @@ The store runs as a process of the drill, from the binary of the pinned
 has not moved yet. The legs with a count index attach the old file to the
 maintain user after a jump (`walk`, step 3), so they need the same
 arrangement.
+
+**What these two legs do not prove.** Decision 3 calls the `walk` leg
+without an index "the leg that follows a real upgrade". The drill runs every
+server with `--disable-fold`, so the bucket has no catalog HEAD, and a shipped
+maintain process folds by default. Retention's HEAD blocker therefore never
+applies in the drill. The two legs do not show that expired data leaves a
+bucket whose catalog HEAD still names it, that the fold clears that blocker
+after the upgrade, or that an unreadable HEAD is handled. A leg with the fold
+on is owed (#5590).

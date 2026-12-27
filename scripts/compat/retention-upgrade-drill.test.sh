@@ -107,12 +107,23 @@ def denied(tenant, shard):
     return line("WARN", "retention/compaction pass failed; retried next tick", tenant, shard, "error=access denied: List")
 
 
+def swept(tenant, shard):
+    return line("INFO", "sweep pass complete", tenant, shard, "deleted=0")
+
+
+def sweep_failed(tenant, shard):
+    return line("WARN", "sweep pass failed; retried next tick", tenant, shard, "error=access denied: List")
+
+
+SWEPT = [swept(t, s) for t in (P, H) for s in (0, 1, 2)]
+
+
 probe = "denied"
 if leg == "walk":
     logs = {
         "old-window": [denied(P, 1), denied(H, 1), done(P, 0, 0)],
         "refused": [done(P, 0, 0), done(P, 1, 2), done(P, 2, 0), done(H, 1, 1)],
-        "returns": [done(P, 1, 2), done(H, 1, 1)],
+        "returns": [done(P, 1, 2), done(H, 1, 1)] + SWEPT,
     }
     scrapes = {
         "refused.before": [last + 40, {"retention": 0, "sweep": 0, "gc": 0}],
@@ -120,7 +131,7 @@ if leg == "walk":
         "returns.after": [last + 90, {"retention": 0, "sweep": 0, "gc": 0}],
     }
 else:
-    logs = {n: [done(P, 1, 2), done(H, 1, 1)] for n in ("expiry", "horizon", "window")}
+    logs = {n: [done(P, 1, 2), done(H, 1, 1)] + SWEPT for n in ("expiry", "horizon", "window")}
     scrapes = {n + ".after": [last, {"retention": 0, "sweep": 0, "gc": 0}] for n in logs}
 stamps = ["stamp old_server pinned sha256=x", "stamp old_cli pinned sha256=y"]
 policy = ["verdict call-1 pass", "verdict call-2 pass"]
@@ -180,9 +191,9 @@ case_rows() {
 # --- the verdict -------------------------------------------------------------
 
 case_rows walk "" "a good run passes every row" ""
-has "$TMP/o" "DRILL PASS leg=walk rows=45" "walk has 45 rows"
+has "$TMP/o" "DRILL PASS leg=walk rows=46" "walk has 46 rows"
 case_rows corrected "" "a good run passes every row" ""
-has "$TMP/o" "DRILL PASS leg=corrected rows=31" "corrected has 31 rows"
+has "$TMP/o" "DRILL PASS leg=corrected rows=32" "corrected has 32 rows"
 
 # The figures and the function that compares them, from the drill itself.
 eval "$(grep -E '^(SHARDS|[A-Z]+_WRITES|TENANTS|[A-Z]+_BUCKETS|ADMIN_CALLS|PHASES_[A-Z]+)=' "$DRILL")"
@@ -249,6 +260,10 @@ case_rows walk "refused-swept-partial refused-tombstones" "upgrade-refused: a to
 case_rows walk "refused-markers" "upgrade-refused: a marker went in spite of the refusal" \
   "keys['phase-upgrade-refused'] -= {sorted(MARKS)[0]}"
 case_rows walk "new-failed-passes" "upgrade-refused: the pass failed as v0.39.0's does" "logs['refused'].append(denied(P, 2))"
+case_rows walk "new-failed-passes" "access-returns: a sweep failed" "logs['returns'].append(sweep_failed(P, 2))"
+case_rows walk "new-sweeps-complete" "access-returns: one shard's sweep never finished" "logs['returns'].remove(swept(P, 2))"
+case_rows corrected "new-failed-passes" "corrected: a sweep failed in the first of three passes" "logs['expiry'].append(sweep_failed(H, 0))"
+case_rows corrected "new-sweeps-complete" "corrected: one shard's sweep never finished" "logs['window'].remove(swept(H, 0))"
 
 # --- access-returns and corrected --------------------------------------------
 
