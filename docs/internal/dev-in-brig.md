@@ -176,7 +176,9 @@ The script fetches the prompt into a mode 0600 file, then fetches the commit
 and the base branch at depth 200, doubling the depth up to 3200 until
 `git merge-base` succeeds. Before it starts `claude -p` on the prompt, it
 drops `FLEET_SESSION_TOKEN`, `FLEET_PROMPT_URL` and the git credential helper
-and replaces its own shell, so the agent has no git credential. The agent
+and replaces its own shell, so the agent has no git credential. The new shell
+also checks out the commit and runs `rustc --version` and `cargo --version`,
+because a commit can point both at programs of its own. The agent
 still holds `ANTHROPIC_AUTH_TOKEN`, which it needs to call the model. The
 exit code is claude's.
 

@@ -147,33 +147,39 @@ while :; do
   depth=$((depth * 2))
 done
 
-git checkout -q --detach "$FLEET_COMMIT_SHA"
-
-# A commit can pin a toolchain the image lacks, and this sandbox cannot
-# download one. The review still runs, from the diff and the files.
-for tool in rustc cargo; do
-  "$tool" --version ||
-    echo "brig-review: $tool does not run here, so the review cannot build or test" >&2
-done
-git --version
-echo "merge base: $merge_base"
-
 # The fetches are done. The agent reads untrusted text and runs commands, so
 # it gets neither the session token nor the git helper. unset alone is not
 # enough: a child can read its parent's original environment from
 # /proc/<pid>/environ. So this shell is replaced, with exec, by a new one
-# that never held them, and that one starts the agent and removes the
-# temporary directory. The agent still holds ANTHROPIC_AUTH_TOKEN, which it
+# that never held them. The agent still holds ANTHROPIC_AUTH_TOKEN, which it
 # needs to call the model.
+#
+# The new shell also does everything that touches the commit's files. The
+# commit is untrusted: its rust-toolchain.toml can point rustc and cargo at
+# programs of its own, and a checkout runs the filters git is configured
+# with. So the work tree stays empty while the token is around.
 unset FLEET_SESSION_TOKEN FLEET_PROMPT_URL
 unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 \
   GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2
 
 # shellcheck disable=SC2016 # the new shell expands these itself
 exec sh -c '
+  set -e
+  trap "cd / && rm -rf \"\$0\"" EXIT
+  git checkout -q --detach "$FLEET_COMMIT_SHA"
+
+  # A commit can pin a toolchain the image lacks, and this sandbox cannot
+  # download one. The review still runs, from the diff and the files.
+  for tool in rustc cargo; do
+    "$tool" --version ||
+      echo "brig-review: $tool does not run here, so the review cannot build or test" >&2
+  done
+  git --version
+  echo "merge base: $1"
+  shift
+
   rc=0
   claude -p --output-format stream-json --verbose --dangerously-skip-permissions \
     "$@" <"$0/prompt.md" || rc=$?
-  cd / && rm -rf "$0"
   exit "$rc"
-' "$tmp" "$@"
+' "$tmp" "$merge_base" "$@"
