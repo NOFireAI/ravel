@@ -1146,9 +1146,8 @@ impl ColumnarPartBuilder {
 /// The parts of ravel-logseg's RLOG parity support
 /// (`crates/ravel-logseg/tests/support/parity.rs`) these tests use, copied
 /// rather than included: that file names ravel-logseg's `stage-timing`
-/// feature, which this crate does not have, so including it warns here and
-/// fails to compile in a build that turns that feature on. A change to either
-/// copy is made to both.
+/// feature, which a build can turn on without this crate's own, and including
+/// it then fails to compile. A change to either copy is made to both.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod parity {

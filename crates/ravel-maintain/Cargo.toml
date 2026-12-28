@@ -23,6 +23,15 @@ format-drill = [
 antithesis = ["ravel-invariant/antithesis"]
 antithesis-mutants = ["ravel-invariant/antithesis-mutants"]
 
+# Issue #5389: splits the thread CPU of a count-index read-back of a
+# probe-closed part into decoding the part and tokenizing it
+# (`CountIndexReport::read_back_cpu`), at two clock reads per block and two
+# per part. Off by default: without it the read-back reads no clock.
+# ravel-bench's `stage-timing` turns it on for the token census.
+# ravel-logseg's feature of the same name gives the thread CPU clock
+# (`stage_cpu::thread_cpu_ns`).
+stage-timing = ["ravel-logseg/stage-timing"]
+
 [dependencies]
 # ADR-4326 assertion and mutant macros; with no feature on they expand to
 # nothing.

@@ -32,7 +32,9 @@
 //!
 //! `--s1c` runs S1c (issue #5263, ADR-5255 decision 11) instead, over the same
 //! served outputs: `ravel_bench::token_census::s1c` describes it. It prints a
-//! stamp, an `s1c_stamp` line, an `s1c_output` line per output, its figures,
+//! stamp, an `s1c_stamp` line, an `s1c_output` line per output, the builders
+//! and (with the `stage-timing` feature) the CPU split of each index-on run,
+//! its figures,
 //! bands, a `ci_decide` line per gated row and an `s1c_decide` line. It is
 //! report-only: exit 0 whatever the decision, 1 on an error or a figure
 //! missing or printed twice.
@@ -209,6 +211,24 @@ struct Args {
     /// warning line says so.
     #[arg(long, requires = "s1c", value_parser = clap::value_parser!(u64).range(1..))]
     level2_workers: Option<u64>,
+    /// With --scatter-route or --cell S1, run every unit as the server does
+    /// with ingest idle and that unit alone, on the core share of all of
+    /// --server-host-cores, and set its scatter range workers, each with an
+    /// equal share of the builder budget: a count up to that share (a higher
+    /// one is refused), or max for the count the route derives at that share,
+    /// which memory and the unit's ranges can lower. max is not the cap on the
+    /// route's spill workers, physical cores plus one. Without this flag the
+    /// route derives them from the grant of a server that is ingesting. A
+    /// two-level output runs the count as its W2. The s1c_builder_run lines
+    /// print each run's workers, encode tasks and core share.
+    #[arg(
+        long,
+        requires = "s1c",
+        value_name = "N|max",
+        value_parser = s1c::parse_range_workers,
+        conflicts_with = "level2_workers"
+    )]
+    range_workers: Option<s1c::RangeWorkers>,
     /// With --s1c, the route every output should take: single, two-level,
     /// scatter (only with the scatter route on) or any. An output on another
     /// route makes the cell between, never STOP, and is listed. With the
@@ -907,6 +927,9 @@ async fn run_s1c(
     if scatter_route {
         geometry = geometry.with_scatter_route()?;
     }
+    if let Some(workers) = args.range_workers {
+        geometry = geometry.with_range_workers(workers)?;
+    }
     geometry.seed_input_rows =
         usize::try_from(args.input_rows).map_err(|_| "--input-rows past usize")?;
     let expect_route = args.expect_route.unwrap_or(s1c::ExpectRoute::Any);
@@ -1005,6 +1028,9 @@ async fn run_s1c(
         println!("{}", o.line());
         println!("{}", o.settings_line());
     }
+    for line in cell.builder_lines() {
+        println!("{line}");
+    }
     let figs = s1c::s1c_figures(&cell, &tokens, &expect_rows);
     for f in &figs {
         println!("{}", s1c::s1c_figure_line(&figs, f));
@@ -1023,6 +1049,7 @@ async fn run_s1c(
         expect_route,
         route_mismatches: cell.route_mismatches(expect_route),
         level2_workers: geometry.level2_workers,
+        range_workers: geometry.range_worker_pin()?,
         order_offenders: cell.order_offenders(),
         not_built: cell.not_built(),
         scatter_route,

@@ -415,7 +415,7 @@ else
     # The crates that DECLARE stage-timing, and whose own cfg-gated tests the
     # ravel-bench lane below cannot reach.
     case "${c}" in
-      ravel-bench | ravel-ingest | ravel-logseg) want_stage_timing=1 ;;
+      ravel-bench | ravel-ingest | ravel-logseg | ravel-maintain) want_stage_timing=1 ;;
     esac
     case "${c}" in
       ravel-cli) want_cli_sql_explain=1 ;;
@@ -524,16 +524,16 @@ run_feature_lanes() {
   fi
 
   # stage-timing tests in the crates that declare the feature. The ravel-bench
-  # lane above enables ravel-logseg/stage-timing and ravel-ingest/stage-timing
-  # transitively, so it type-checks their production code, but a `-p
-  # ravel-bench` selection builds both as library dependencies and cargo never
-  # compiles a dependency's `#[cfg(test)]` module. Every `#[cfg(feature =
-  # "stage-timing")]` test in those two crates was therefore unreachable from
-  # any lane. This runs them. Not extended to services/ravel-cli: its
+  # lane above enables ravel-logseg/stage-timing, ravel-ingest/stage-timing and
+  # ravel-maintain/stage-timing transitively, so it type-checks their
+  # production code, but a `-p ravel-bench` selection builds all three as
+  # library dependencies and cargo never compiles a dependency's
+  # `#[cfg(test)]` module. Their unit tests run with the feature on here and in
+  # no other lane. Not extended to services/ravel-cli: its
   # stage-timing test is broken on main under issue #1522, and a lane running
   # it would be red for an unrelated reason.
   if [[ ${want_stage_timing} -eq 1 ]]; then
-    run_feature_lane stage-timing -p ravel-logseg -p ravel-ingest
+    run_feature_lane stage-timing -p ravel-logseg -p ravel-ingest -p ravel-maintain
   fi
 
   # ADR-4326 assertion sites and mutant switches: each crate's tests with every

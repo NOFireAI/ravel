@@ -193,6 +193,8 @@ struct ReportInner {
     published_encodes: AtomicU64,
     outputs: Mutex<Vec<CountIndexResult>>,
     publications: Mutex<Vec<CountIndexPublication>>,
+    #[cfg(feature = "stage-timing")]
+    read_back_cpu: Mutex<ReadBackCpu>,
     #[cfg(test)]
     part_probes: Mutex<Vec<PartProbes>>,
     /// Hands each read-back a corrupted copy of the probe's bytes; the bytes
@@ -237,6 +239,23 @@ struct ReportInner {
     clock_at_encode_charge: Mutex<Option<(crate::clock::FixedClock, i64)>>,
 }
 
+/// What the read-backs of probe-closed parts cost, summed over every worker
+/// of the outputs a report covers, in each read-back thread's own CPU time.
+#[cfg(feature = "stage-timing")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadBackCpu {
+    /// Published parts a stored-target probe closed on a sink that builds an
+    /// index, read back or not: one whose builder had abandoned the index is
+    /// counted and not read back.
+    pub probe_closed_parts: u64,
+    /// Opening each part, reserving and decoding its blocks.
+    pub read_back_ns: u64,
+    /// Tokenizing the decoded bodies and staging each row's tokens in the
+    /// builder. The two alternate row by row, and a clock read per row would
+    /// cost a visible part of what it measures, so they are one figure.
+    pub tokenize_ns: u64,
+}
+
 impl CountIndexReport {
     pub fn new() -> Self {
         Self::default()
@@ -260,6 +279,12 @@ impl CountIndexReport {
     /// closed by a probe reuses the probe's bytes and is not encoded again.
     pub fn count_index_published_encodes(&self) -> u64 {
         self.inner.published_encodes.load(Ordering::Relaxed)
+    }
+
+    /// The CPU of every read-back so far, and the probe-closed parts.
+    #[cfg(feature = "stage-timing")]
+    pub fn read_back_cpu(&self) -> ReadBackCpu {
+        *lock(&self.inner.read_back_cpu)
     }
 
     pub(crate) fn note_published_encode(&self) {
@@ -649,6 +674,10 @@ impl CountIndexWorker {
     /// probe's bytes by [`stage_object`]. No writer memo is reserved: no
     /// encode runs with it.
     pub(crate) fn stage_read_back(&self) -> Option<StagingSlot> {
+        #[cfg(feature = "stage-timing")]
+        if let Some(report) = &self.report {
+            lock(&report.inner.read_back_cpu).probe_closed_parts += 1;
+        }
         self.open_staging(0)
     }
 
@@ -676,6 +705,8 @@ impl CountIndexWorker {
             buffers_charged: 0,
             buffers_refused: false,
             error: None,
+            #[cfg(feature = "stage-timing")]
+            report: self.report.clone(),
             #[cfg(test)]
             fault,
         })))
@@ -951,11 +982,70 @@ pub(crate) fn stage_object(
 ) -> std::result::Result<ReadBackOutcome, LogSegError> {
     let mut staging = lock(slot);
     let mut charge = WorkerCharge(Arc::clone(&staging.worker));
-    let read = read_back_into(object, &mut *staging, &mut charge);
+    let mut clock = ReadBackClock::start();
+    let read = read_back_into(object, &mut *staging, &mut charge, &mut clock);
+    clock.lap_read_back();
+    #[cfg(feature = "stage-timing")]
+    if let Some(report) = &staging.report {
+        clock.add_to(report);
+    }
     if read.is_err() {
         staging.discard();
     }
     read
+}
+
+/// Splits one read-back's thread CPU between decoding and tokenizing, a lap
+/// at a time. Without `stage-timing` it holds nothing and reads no clock.
+struct ReadBackClock {
+    #[cfg(feature = "stage-timing")]
+    last_ns: u64,
+    #[cfg(feature = "stage-timing")]
+    read_back_ns: u64,
+    #[cfg(feature = "stage-timing")]
+    tokenize_ns: u64,
+}
+
+impl ReadBackClock {
+    fn start() -> Self {
+        ReadBackClock {
+            #[cfg(feature = "stage-timing")]
+            last_ns: ravel_logseg::stage_cpu::thread_cpu_ns(),
+            #[cfg(feature = "stage-timing")]
+            read_back_ns: 0,
+            #[cfg(feature = "stage-timing")]
+            tokenize_ns: 0,
+        }
+    }
+
+    #[cfg(feature = "stage-timing")]
+    fn lap(&mut self) -> u64 {
+        let now = ravel_logseg::stage_cpu::thread_cpu_ns();
+        now.saturating_sub(std::mem::replace(&mut self.last_ns, now))
+    }
+
+    /// Ends a lap spent reading the part back.
+    fn lap_read_back(&mut self) {
+        #[cfg(feature = "stage-timing")]
+        {
+            self.read_back_ns += self.lap();
+        }
+    }
+
+    /// Ends a lap spent tokenizing a block's bodies and staging their counts.
+    fn lap_tokenize(&mut self) {
+        #[cfg(feature = "stage-timing")]
+        {
+            self.tokenize_ns += self.lap();
+        }
+    }
+
+    #[cfg(feature = "stage-timing")]
+    fn add_to(&self, report: &CountIndexReport) {
+        let mut sum = lock(&report.inner.read_back_cpu);
+        sum.read_back_ns += self.read_back_ns;
+        sum.tokenize_ns += self.tokenize_ns;
+    }
 }
 
 /// Bytes the decode of one `ts` or `stream_ref` cell may hold, presence
@@ -1129,10 +1219,11 @@ fn read_back_into(
     object: &[u8],
     sink: &mut dyn BodyTokenSink,
     charge: &mut dyn BlockCharge,
+    clock: &mut ReadBackClock,
 ) -> std::result::Result<ReadBackOutcome, LogSegError> {
     let mut outcome = ReadBackOutcome::default();
     let mut held = 0u64;
-    let read = read_blocks(object, sink, charge, &mut held, &mut outcome);
+    let read = read_blocks(object, sink, charge, clock, &mut held, &mut outcome);
     charge.release(held);
     read.map(|()| outcome)
 }
@@ -1141,6 +1232,7 @@ fn read_blocks(
     object: &[u8],
     sink: &mut dyn BodyTokenSink,
     charge: &mut dyn BlockCharge,
+    clock: &mut ReadBackClock,
     held: &mut u64,
     outcome: &mut ReadBackOutcome,
 ) -> std::result::Result<(), LogSegError> {
@@ -1171,12 +1263,14 @@ fn read_blocks(
             break;
         };
         outcome.blocks_decoded += 1;
+        clock.lap_read_back();
         sink.begin_block();
         for i in 0..view.surviving_count() {
             sink.begin_row();
             for_each_token_bytes(view.body(i).unwrap_or_default(), |t| sink.token(t));
         }
         sink.end_block();
+        clock.lap_tokenize();
         if *held > bound {
             charge.release(*held - bound);
             *held = bound;
@@ -1256,7 +1350,8 @@ pub(crate) fn read_back_recorded(
     object: &[u8],
 ) -> std::result::Result<RecordedCounts, LogSegError> {
     let mut counts = RecordedCounts::default();
-    read_back_into(object, &mut counts, &mut NoCharge)?;
+    let clock = &mut ReadBackClock::start();
+    read_back_into(object, &mut counts, &mut NoCharge, clock)?;
     Ok(counts)
 }
 
@@ -1352,7 +1447,8 @@ pub fn count_index_read_back_blocks(
         fn end_block(&mut self) {}
     }
     let mut tally = Tally(0);
-    read_back_into(object, &mut tally, &mut Observe(each)).map_err(|e| e.to_string())?;
+    let clock = &mut ReadBackClock::start();
+    read_back_into(object, &mut tally, &mut Observe(each), clock).map_err(|e| e.to_string())?;
     Ok(tally.0)
 }
 
@@ -1376,6 +1472,9 @@ pub(crate) struct PartStaging {
     /// The first builder error other than abandonment; staging stops there
     /// and the commit abandons the index.
     error: Option<CountIndexError>,
+    /// Where a read-back into this staging adds its CPU.
+    #[cfg(feature = "stage-timing")]
+    report: Option<CountIndexReport>,
     /// Moves the staged block boundaries away from the bytes'.
     #[cfg(test)]
     fault: Option<FaultState>,

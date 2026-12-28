@@ -238,8 +238,10 @@ compaction-jemalloc = ["dep:tikv-jemallocator"]
 # stage-breakdown field with this on, so no default gate stops covering the bin
 # and the default build never fails on a cfg-gated seam. Forwards to
 # `ravel-ingest/stage-timing`, which compiles the monotonic `Instant` seam into
-# the metrics/logs actors. Adds no new external dependency.
-stage-timing = ["ravel-ingest/stage-timing"]
+# the metrics/logs actors, and to `ravel-maintain/stage-timing`, which splits
+# the index-on CPU of `token_census --s1c` (issue #5389). Adds no new external
+# dependency.
+stage-timing = ["ravel-ingest/stage-timing", "ravel-maintain/stage-timing"]
 # The ADR-0100 decision 3 SQL corpus (`src/sql_corpus.rs`) and, once #428
 # lands, the `sql_latency_bench` harness that runs it. Off by default: the
 # corpus gate reads `ravel_sql::conformance::registry()`, so it activates the
