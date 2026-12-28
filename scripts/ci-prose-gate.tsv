@@ -4,10 +4,11 @@
 #
 # step: the script a gated step runs, or the job. documents: the documents its
 # files name, comma-separated, or -; NAME=DOCUMENT says which one a name with a
-# variable in front means. inputs: the scripts and sources it uses; a
-# directory ends in / and counts every document under it as read. reason: why
-# prose outside those two columns cannot change its result, with the files it
-# reads as data alone: what a workflow or manifest names is not read by a step
+# variable in front means, and !NAME says that the script opens no tracked file
+# of that name. inputs: the scripts and sources it uses; a directory ends in /
+# and counts every document under it as read. reason: why prose outside those two
+# columns cannot change its result, with the files it reads as data alone: what a
+# workflow or manifest names is not read by a step
 # that parses it.
 #
 # step	documents	inputs	reason

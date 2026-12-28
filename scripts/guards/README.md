@@ -705,6 +705,7 @@ than passing for "no pull request open".
   of a name that several documents share is a finding when one of them lies at the
   root or in a directory the row lists; `<name>=<document>` in the documents
   column says which one it is, and a change to that document then runs the step.
+  `!<name>` accepts it when the script never opens a tracked file of that name.
   The scan reads names: a script that walks a directory without naming a `.md`
   file needs that directory in its inputs column. With `--prose-only` it reads `git diff --no-renames
   --name-status` on stdin and prints `true` or `false`; the `changes` job calls
