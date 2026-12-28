@@ -1,0 +1,342 @@
+# ADR-5647: Cluster status from records that exist today
+
+Status: Accepted (2026-12-29); not built. Adds a read-only `GET /api/v1/admin/cluster`
+on a new listener and a `ravel-cli cluster status` command. No persistent
+format changes: no proto field, no object key, no IAM grant. Phase 2 of the
+issue (new heartbeat fields) is out of scope and needs its own ADR.
+Epic #5647.
+
+## Context
+
+Nothing says which servers form a Ravel deployment. `/metrics` has
+`ravel_maintain_workers_live`, a count that covers maintaining processes and
+names none of them. To learn which process compacts a shard, an operator
+lists `sys/maintain/workers/` in the bucket and recomputes the rendezvous
+hash by hand.
+
+The records needed for a first answer already exist:
+
+- `sys/maintain/workers/<process_id>` holds a `WorkerHeartbeat` (ADR-0065,
+  authenticated by ADR-3130): process id, start time, heartbeat time, MAC.
+- `sys/query/workers/<process_id>` holds a `QueryWorkerRecord` (ADR-1918):
+  process id, fragment endpoint, protocol version, heartbeat stamp, MAC.
+- `sys/maintain/claims/compaction/<work_id>` holds a `CompactionClaim`
+  (ADR-1029): owner, attempt, state, renewals, lease.
+- `owner()` in `ravel-fleet` maps a unit `(tenant_hash, signal, shard)` to
+  one member of a live set.
+
+Reading the code against the issue found these constraints. Each one shapes a
+decision below.
+
+1. **There is no operator credential.** Every `TenantResolver` returns exactly
+   one tenant and `Principal.tenant` is not optional. `POST
+   /api/v1/admin/fold` accepts any tenant credential and acts for that tenant.
+   ADR-0048 states that an admin authorization plane is its own decision.
+2. **No process can read everything.** A gateway or query process refuses
+   `--maintain-key-file` and its storage role has no grant on
+   `sys/maintain/`. The maintain role may not LIST the claims prefix and may
+   not GET a query worker record. Only the Admin role, which `ravel-cli`
+   uses and a running server must never hold, reads all of `sys/*`.
+3. **The live set in memory is a list of ids.** The heartbeat task publishes
+   `Vec<Uuid>` on a `watch` channel. Heartbeat times, the time of the read and
+   the rejected records are dropped. `live_set_read` returns ids and reapable
+   keys; rejects go to a counter and a debug log.
+4. **A record that looks old is never fetched.** A key whose LIST mtime is
+   past the liveness window (180 s at defaults) is skipped without a GET, and
+   the heartbeat tick deletes it past 360 s. A stopped process is therefore
+   visible as stale for about three minutes, by key and mtime only, and its
+   MAC is not checked in that time.
+5. **A claim does not name its unit.** The key is a one-way hash of tenant,
+   signal, shard and hour, and the payload carries none of them. Nothing
+   deletes a claim, so the prefix holds completed and dead claims until a
+   lifecycle rule ages them out. There is no read-only claim reader:
+   `acquire` writes first. A claim owner may have no heartbeat (the
+   background migrate id, `ravel-cli maintain`).
+6. **There is no unit list in memory.** The maintenance loop lists `t/` once
+   a cycle and reads each tenant's shard count from the store.
+7. **`--mode all` without a key file signs with a random key made at start.**
+   Its records verify under no key file, and it admits no sibling.
+8. **A process has three unrelated ids** (maintain worker, query worker,
+   on-demand folder) and no getter for its start time.
+
+Three statements in the issue do not hold and are corrected here:
+
+- "Started at" for a query worker is not available. `started_unix_ns` in
+  `QueryWorkerRecord` is re-stamped on every heartbeat. Phase 1 reports it as
+  the heartbeat time. A real start time is a Phase 2 field.
+- The issue cites a two-server test from #5644. No such test is in the tree;
+  #5644 is a manual load measurement. The pattern to follow is
+  `services/ravel-server/tests/maintain_worker_registry_auth_e2e.rs`, which
+  starts two maintaining servers on one store and recomputes ownership.
+- "With different key files, each names the other's record as `bad_mac`" is
+  also what two keyless `--mode all` processes see. The answer has to tell
+  the two cases apart (decision 4).
+
+## Decision
+
+### 1. The route lives on its own listener and takes no credential
+
+A new flag `--admin-listener <addr>`, unset by default, binds a plain HTTP
+listener that serves `GET /api/v1/admin/cluster` and nothing else. The route
+is not mounted on `--listen-http`, the mTLS listener or the health listener.
+A request for it on any of those gets 404, whatever credential it carries.
+
+Network placement is the access control, as it is for `/metrics` in practice.
+The response names process ids, fragment endpoints and tenant hashes, so the
+flag's help text and the deployment guide say to bind it to loopback or to an
+address only operators reach, behind a network policy.
+
+Startup refuses, before any listener binds, when `--admin-listener` equals
+the address of another listener (`--listen-http`, `--listen-grpc`,
+`--mtls-listener`, `--fragment-listener`, `--listen-health`). This follows
+ADR-0050 decision 1, where a listener misconfiguration is a refusal and not a
+warning. A non-loopback address is accepted, because a Kubernetes pod has to
+bind one to be reached, and the server logs one line at start that names the
+address and says the route takes no credential.
+
+Every mode accepts the flag. What a process can answer depends on its mode
+(decision 2).
+
+### 2. The answer is made of sections, and each section says whether it is complete
+
+The response is one JSON object with `"schema": 1` and these sections:
+
+| Section | Content | Answered by |
+|---|---|---|
+| `responder` | maintain worker id, query worker id if any, mode, version, start time, uptime | every process |
+| `maintain_workers` | each record: id, started at, last heartbeat, age, `live` or `stale`; rejects by key and reason; when the set was read; key source | a process that runs the maintenance loop |
+| `query_workers` | each record: id, fragment endpoint, protocol version, last heartbeat, `live` or `drained`; rejects by key and reason | a process with `--distributed-query` |
+| `ownership` | units per worker, largest share over the mean; unit rows on request (decision 5) | a process that runs the maintenance loop |
+| `claims` | compaction claims this process holds now: unit, hour, age, lease, renewals | a process that runs the maintenance loop |
+
+Each section has a `status`: `ok`, or `unavailable` with a `reason` from a
+fixed list (`not_maintaining`, `not_distributed_query`, `not_read_yet`,
+`store_error`). A section that could not be read is present and marked. It is
+never an empty list that reads as "none". A section whose last read failed
+keeps the last good content, with the time of that read and the error.
+
+No IAM grant changes. A gateway answers `responder` only. The whole picture
+from one place is the CLI's job (decision 6), because only the Admin role can
+read every prefix.
+
+`responder.id` is the maintain worker id (`WorkerSet.process_id`), which
+every mode builds. The query worker id is a second field. `WorkerSet` gains a
+getter for its start time.
+
+### 3. The handler issues no store request
+
+Each registry already has a task that reads it once per interval: the
+maintain heartbeat task for `sys/maintain/workers/`, and the query worker
+heartbeat loop in `distrib.rs` for `sys/query/workers/`. Each now publishes
+what it read, and the handler serves a `ClusterSnapshot` assembled from those
+parts with the age of each. A `--mode query` process has only the second
+task, a `--mode maintain` process only the first.
+
+```mermaid
+flowchart LR
+  subgraph trusted["Operator network"]
+    OP[operator or scraper]
+    CLI["ravel-cli cluster status<br/>Admin storage role"]
+  end
+  subgraph public["Public network"]
+    T[tenant client]
+  end
+  subgraph proc["ravel-server process"]
+    PUB["--listen-http<br/>tenant credential"]
+    ADM["--admin-listener<br/>no credential, no store request"]
+    HB["maintain heartbeat task and<br/>query worker heartbeat loop<br/>one read per interval each"]
+    ML[maintenance loop]
+    SNAP[(ClusterSnapshot<br/>in memory)]
+  end
+  S3[("bucket<br/>sys/maintain/workers/<br/>sys/query/workers/<br/>sys/maintain/claims/compaction/")]
+  T -->|"/api/v1/admin/cluster: 404"| PUB
+  OP -->|GET /api/v1/admin/cluster| ADM
+  ADM -->|read| SNAP
+  HB -->|"records, rejects, read time"| SNAP
+  ML -->|"last unit enumeration, held claims"| SNAP
+  HB -->|"LIST + GET, role-scoped"| S3
+  CLI -->|"LIST + GET, read only"| S3
+```
+
+`ravel-fleet` gains a detail read for each registry that returns what the
+existing read computes and throws away: the verified records, the keys
+skipped as stale by mtime, and each reject with its key and reason.
+`live_set_read` and `QueryWorkers::live_set` become wrappers over it, so a
+tick issues the same LIST and GET requests as today and the reject counters
+count each record once per tick, as today. Scrub keeps its own read.
+
+A maintain record is reported as:
+
+- `live`: MAC verified and stamp inside the window.
+- `stale` with `"verified": true`: MAC verified and stamp outside the window
+  (the `stale_stamp` reason). The entry carries the record's own times. This
+  is the only stale form on a backend that reports no mtime, where the mtime
+  skip is off.
+- `stale` with `"verified": false`: skipped by LIST mtime without a GET. The
+  entry carries the id from the key and the mtime.
+- rejected: listed under `rejects` with key and reason (`bad_mac`,
+  `missing_mac`, `malformed`, `oversize`).
+
+`stale_stamp` still counts in `ravel_maintain_worker_record_rejects_total`
+as today. A stale entry leaves the answer when its key is reaped.
+
+The snapshot also carries the time of the last successful read, the last
+error if the latest read failed, and whether the set in use is the process
+alone because no read has succeeded yet.
+
+### 4. `bad_mac` gets a plain message that names the cause
+
+`maintain_workers.key_source` is `file` or `ephemeral`. When there is at
+least one `bad_mac` reject the section carries a `hint`:
+
+- `ephemeral`: this process was started without `--maintain-key-file`. It
+  signs with a key made at start, admits no other process, and compacts every
+  unit itself.
+- `file`: a record is signed under a key this process does not hold. The
+  process that wrote it has a different key file or none. Each side leaves
+  the other out of its live set, so both sides maintain the same units.
+
+### 5. Ownership comes from the loop's last enumeration
+
+At the end of each discovery cycle the maintenance loop publishes the units
+it enumerated: tenant hash, signal, shard count. The handler runs `owner()`
+over them with the snapshot's live set, in memory.
+
+The default answer holds per-worker unit counts and the largest share over
+the mean. Unit rows are returned only for `?tenant_hash=<32 hex>`, so one
+tenant's rows are at most three signals times its shard count. The parameter
+is the hash and not the tenant id, because the maintenance loop knows tenants
+only as the hashes it lists under `t/`, and the route must not depend on a
+`--mode maintain` process holding the tenant hash key. `ravel-cli cluster
+status --tenant <id>` prints the hash. A hash the last enumeration did not
+hold gets an empty row list marked `unknown_tenant`, not an error. There is
+no all-units mode in Phase 1.
+
+`ownership` names the cycle its enumeration came from and its age. It covers
+the `(tenant, signal, shard)` units of the discovery loop, and the section
+says so in a `scope` field. The query-audit shard, the alerts shard, the
+query-worker reap key and the compat late-write keys are owned the same way
+and are not listed.
+
+### 6. Claims: a server lists its own, the CLI lists the prefix
+
+A server knows the unit and hour of every claim it holds while it holds it,
+but today that knowledge is local to each `ClaimGuard`. This ADR adds a
+shared table of held claims, owned by the maintenance state in
+`ravel-server` and handed to each guard: a guard adds its entry when it
+acquires, updates it on renewal and removes it when it completes, is stolen
+from or is dropped. `claims` lists that table at no store cost. The server
+does not list the prefix: the maintain role has no LIST there and the listing
+cannot name units.
+
+`ravel-fleet` gains a read-only claim listing (LIST, then one GET per key
+whose mtime is inside the 24 h lease cap) used by the CLI alone. It reports
+owner, state, age, lease, renewals and whether the lease has run out. A claim
+is named when its work id matches one recomputed for `--tenant <id>` over
+that tenant's signals, shards and the last `--claim-hours` hours (default
+72). Any other claim is shown with its work id as `unidentified`. None is
+dropped. Completed claims of the last 24 h are fetched too, so the listing
+has two caps, one on LIST pages and one on GETs, and says `truncated` with
+the count of keys it did not fetch when it reaches either.
+
+### 7. `ravel-cli cluster status` reads the bucket and writes nothing
+
+- It uses the detail reads of decision 3 through an entry point that takes no
+  `WorkerSet`, so the CLI does not count itself, writes no heartbeat and
+  reaps nothing. It is classified as a read in `command_is_write`.
+- It takes `--maintain-key-file` and `--fragment-key-file`. The key file
+  parser moves from `ravel-server` config to `ravel-fleet` so both binaries
+  share one. Without a key a record is decoded and shown as `unverified`,
+  never as `bad_mac`. With a key, a deployment of one keyless `--mode all`
+  server shows that server's record as `bad_mac`, and the text output adds
+  that a server started without a key file produces this.
+- Liveness is judged against the CLI host's clock. The output prints that
+  time and the window.
+- Ownership is computed for `--tenant <id>` only, from the members that
+  verified, and is marked as computed from unverified members when no key was
+  given.
+- `--json` emits the same section shape as the route, with the same
+  `status` and `reason` fields. A prefix the credential cannot read is
+  `unavailable` with `store_error`.
+- With `--store` unset it refuses instead of reporting an empty in-memory
+  store.
+
+### 8. Store requests, pre-registered
+
+| Caller | Requests |
+|---|---|
+| `GET /api/v1/admin/cluster`, any mode, any query string | 0 |
+| maintain heartbeat tick | unchanged: LIST pages of `sys/maintain/workers/`, one range GET per sibling with a fresh mtime |
+| query worker heartbeat tick | unchanged: LIST pages of `sys/query/workers/`, one range GET per sibling with a fresh mtime |
+| `cluster status`, workers | LIST pages of each registry prefix, one range GET per key with a fresh mtime, the caller's own key not excepted |
+| `cluster status`, claims | LIST pages up to the page cap, one GET per key with mtime inside 24 h up to the GET cap |
+| `cluster status --tenant` | plus that tenant's shard count reads |
+
+Tests pin each row as an exact count on a recording store.
+
+## Rejected alternatives
+
+- **An operator credential on the public listener.** It needs a principal
+  with no tenant, a way to mint and rotate it, and a rule for every existing
+  route that assumes a tenant. ADR-0048 already ruled that this is its own
+  decision. Taking it here would put an authorization design under a status
+  endpoint.
+- **A capability word on a tenant token, as `agents_admin` is.** The token
+  would still belong to a tenant, so a cross-tenant answer would hang off one
+  tenant's credential, and the durable `sys/auth` map could grant it to any
+  tenant token.
+- **A tenant-scoped view on the public listener beside the operator view.**
+  It would show a tenant the ids and count of the servers that maintain it.
+  No tenant need for that is stated, and it doubles the surface to test.
+- **Unauthenticated on `--listen-http`, as `/metrics` is.** `/metrics`
+  exposes counts. This exposes process ids, internal endpoints and tenant
+  hashes on the address tenants reach.
+- **Mounting on `--listen-health`.** That listener runs on its own thread to
+  stay up when the runtime is stalled and serves probe routes only. Kubelets
+  and load balancers reach it.
+- **Reading the registry in the handler.** Each call would cost a LIST and a
+  GET per member, and each call would add to
+  `ravel_maintain_worker_record_rejects_total`, so the counter would measure
+  how often someone looked.
+- **Widening the storage roles so any server can answer everything.** It
+  amends ADR-0055 and gives every gateway read access to maintenance records
+  to serve a view the CLI already gives under the Admin role.
+- **Listing the claims prefix from the server.** The maintain role cannot
+  LIST it, nothing deletes claims so the listing grows without bound, and the
+  result cannot name a unit.
+- **All unit rows in one answer.** Tenants times signals times shards has no
+  bound. Counts and skew answer "is the work even", and one tenant's rows
+  answer "who compacts this".
+- **Adding version, mode and address to `WorkerHeartbeat` now.** Readers
+  accept `format_version` 2 exactly and the MAC covers a fixed field list.
+  That is Phase 2 and a format-change ADR.
+
+## Consequences
+
+- An operator gets membership, rejects with reasons, ownership and running
+  claims from one request to a maintaining process, at no store cost, and the
+  whole deployment from the CLI with no server up.
+- A deployment has one more address to place. Left unset, nothing changes.
+- Anyone who can reach the admin listener can read the view. This is stated
+  in the flag help, the deployment guide and the trust-boundary section of
+  `docs/architecture.md`.
+- The view is as old as the last heartbeat tick (60 s at defaults) and the
+  last discovery cycle. Every section carries its age.
+- Two processes agree on owners only when their live sets agree. The route
+  reports each process's own view; comparing two answers is how a split is
+  seen.
+- A stale maintain record is shown unverified and only until it is reaped.
+  A process stopped for more than six minutes is absent, not stale.
+- Gateways appear nowhere: they write no record. That stays a Phase 2 gap
+  and the guide says so.
+- The `watch` channel of ids becomes a channel of snapshots; fold, compat
+  maintain and the discovery loop read the id list from it.
+- `ravel-fleet` gains three read-only entry points and the key file parser.
+  `ravel-cli` gains two key file flags. `ClaimGuard` gains a handle to the
+  held-claims table.
+- Docs updated with the code: `docs/reference/http-api.md`,
+  `docs/reference/ravel-cli-flags.md`, `docs/guides/observability.md`,
+  `docs/guides/operations/maintenance.md`,
+  `docs/guides/operations/deployment.md`,
+  `docs/guides/operations/configuration.md`, `docs/guides/kubernetes.md`,
+  `docs/guides/operations/troubleshooting.md`, `docs/architecture.md`.
