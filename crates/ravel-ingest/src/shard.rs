@@ -860,7 +860,9 @@ impl FlushCtx {
             .put_data_object_with_retry(&data_key, written.bytes.clone(), deadline_ns, &grant)
             .await
         {
-            Ok(()) => self.metrics.record_data_put(trigger, written.bytes.len() as u64),
+            Ok(()) => self
+                .metrics
+                .record_data_put(trigger, written.bytes.len() as u64),
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, buffered_points, waiters, refused);
                 return;
