@@ -931,9 +931,99 @@ impl PhaseAccountingSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use ravel_types::accounting::AccountedOp;
-
     use super::*;
+
+    /// A worker's decoded slice report of these `(name, GETs, bytes)`.
+    fn reported(phases: &[(&str, u64, u64)]) -> Option<WorkerSliceReport> {
+        use ravel_proto::queryfrag::v1 as pb;
+        crate::distrib::codec::decode_slice_report(Some(pb::SliceReport {
+            phases: phases
+                .iter()
+                .map(|(phase, get_requests, get_wire_bytes)| pb::PhaseReport {
+                    phase: (*phase).to_string(),
+                    get_requests: *get_requests,
+                    get_wire_bytes: *get_wire_bytes,
+                    ..pb::PhaseReport::default()
+                })
+                .collect(),
+            ..pb::SliceReport::default()
+        }))
+    }
+
+    /// ADR-5559 decision 4: a worker's GETs land on the phases it names, the
+    /// rest of its pooled spend stays on scan and what its report leaves out
+    /// is unattributed. Whatever the report says, the pooled total grows by
+    /// the slice's own accounting.
+    #[test]
+    fn a_worker_slice_is_split_by_its_report_and_never_grows() {
+        let mut spent = gets_alone(10, 1_000);
+        spent.cache_hits = 3;
+        spent.segments_opened = 2;
+        let gets = |requests, wire_bytes| UnattributedGets {
+            requests,
+            wire_bytes,
+        };
+        for (leg, report, [plan, probe, scan], unattributed) in [
+            (
+                "every GET reported",
+                reported(&[("plan", 4, 100), ("probe", 1, 200), ("scan", 5, 700)]),
+                [gets(4, 100), gets(1, 200), gets(5, 700)],
+                gets(0, 0),
+            ),
+            (
+                "a phase name this build does not know",
+                reported(&[("plan", 4, 100), ("nextPhase", 6, 900)]),
+                [gets(4, 100), gets(0, 0), gets(6, 900)],
+                gets(6, 900),
+            ),
+            (
+                "no report",
+                None,
+                [gets(0, 0), gets(0, 0), gets(10, 1_000)],
+                gets(10, 1_000),
+            ),
+            (
+                "more requests than the slice's accounting",
+                reported(&[("plan", 11, 1_000)]),
+                [gets(0, 0), gets(0, 0), gets(10, 1_000)],
+                gets(10, 1_000),
+            ),
+            (
+                "more bytes than the slice's accounting",
+                reported(&[("plan", 1, 1_001)]),
+                [gets(0, 0), gets(0, 0), gets(10, 1_000)],
+                gets(10, 1_000),
+            ),
+            (
+                "a sum past u64::MAX",
+                reported(&[("plan", u64::MAX, 0), ("scan", 11, 0)]),
+                [gets(0, 0), gets(0, 0), gets(10, 1_000)],
+                gets(10, 1_000),
+            ),
+        ] {
+            let accounting = PhaseAccounting::new();
+            accounting.merge_worker_slice(&spent, report.as_ref());
+            let snapshot = accounting.snapshot();
+            let charged = |phase: QueryPhase| {
+                let phase = snapshot.phase(phase);
+                gets(
+                    phase.s3_requests(AccountedOp::Get),
+                    phase.s3_bytes(AccountedOp::Get),
+                )
+            };
+            assert_eq!(charged(QueryPhase::Plan), plan, "{leg}");
+            assert_eq!(charged(QueryPhase::Probe), probe, "{leg}");
+            assert_eq!(charged(QueryPhase::Scan), scan, "{leg}");
+            assert_eq!(accounting.unattributed(), unattributed, "{leg}");
+            assert_eq!(snapshot.pooled(), spent, "{leg}: the pooled total");
+            assert_eq!(snapshot.scan.cache_hits, 3, "{leg}");
+            assert_eq!(snapshot.scan.segments_opened, 2, "{leg}");
+
+            let one_handle = QueryAccounting::new();
+            PhaseAccounting::pooled_over(&one_handle).merge_worker_slice(&spent, report.as_ref());
+            assert_eq!(one_handle.snapshot(), spent, "{leg}: over one handle");
+        }
+    }
 
     /// An investigation receipt names its phases from a closed list of its own
     /// (`ravel-maintain` cannot depend on this crate), so the two must agree.

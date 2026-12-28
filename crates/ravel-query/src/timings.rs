@@ -1513,6 +1513,14 @@ mod tests {
             (0..MAX_FANOUT_SLICES as u64).collect::<Vec<_>>()
         );
         assert_eq!(fanout.slices_omitted, 2);
+        assert_eq!(
+            fanout.ledger,
+            FanoutLedger {
+                slices_lost: count,
+                ..FanoutLedger::default()
+            },
+            "the ledger counts the omitted entries too"
+        );
         assert_eq!(fanout.wire_union_ns, Some(200 + 100));
         assert_eq!(slice(0, None, 1).status_name(), "error");
     }
