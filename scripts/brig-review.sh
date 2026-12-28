@@ -166,6 +166,10 @@ unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_
 exec sh -c '
   set -e
   trap "cd / && rm -rf \"\$0\"" EXIT
+  # The prompt is read before the files of the commit are on disk. A program
+  # of the commit runs as this user and could rewrite the file, and the agent
+  # would then start on instructions the commit wrote.
+  prompt=$(cat "$0/prompt.md")
   git checkout -q --detach "$FLEET_COMMIT_SHA"
 
   # A commit can pin a toolchain the image lacks, and this sandbox cannot
@@ -179,7 +183,8 @@ exec sh -c '
   shift
 
   rc=0
-  claude -p --output-format stream-json --verbose --dangerously-skip-permissions \
-    "$@" <"$0/prompt.md" || rc=$?
+  printf "%s\n" "$prompt" |
+    claude -p --output-format stream-json --verbose --dangerously-skip-permissions \
+      "$@" || rc=$?
   exit "$rc"
 ' "$tmp" "$merge_base" "$@"
