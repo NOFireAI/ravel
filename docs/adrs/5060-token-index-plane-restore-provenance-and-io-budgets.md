@@ -645,7 +645,8 @@ that one surface.
   evaluation. `query.language` is `alert:promql` or `alert:sql`, `query.id` is
   the rule id, and there is no subject.
 - **`required` now covers alerting.** The evaluator waits for the record
-  before it tests the condition. Under `--audit-mode required` a record that
+  before it tests the condition (the one-wait amendment below moves the wait).
+  Under `--audit-mode required` a record that
   did not become durable refuses the rule for that tick. It writes no
   transition, keeps the state of its alerts, and runs again on the next tick.
   Alerting therefore fails closed on the audit plane: while audit records
@@ -653,11 +654,48 @@ that one surface.
   change an audit failure did not reach alerting. Under `best-effort` the
   failure is counted and the rule is evaluated. Under `off` there is no record
   and no wait.
-- **The cost is tick time.** The rules of a tenant wait one after another, and
-  the evaluator has no timeout of its own on the wait. The pipeline bounds the
+- **The cost is tick time.** The rules of a tenant wait one after another
+  (changed by the one-wait amendment below), and the evaluator has no timeout of its own on the wait. The pipeline bounds the
   write of one tenant's batch at 30 seconds, so a slow store can make a tick
   outlive the alert lease. `docs/guides/alerting.md`, "Time that the query
   audit adds", has the figures.
 
 The other surfaces, and the audit modes on them, stand as decision 8 has them.
 The record's shape is in the #5070 amendment of ADR-1101.
+
+## Amendment (2026-12-28, #5534): an alert tick waits once for its audit records
+
+<!-- amendment-applies: sections="Amendment (2026-12-26, #5070): alert evaluation writes an audit record of its own" pointer="one-wait amendment" -->
+<!-- amendment-supersedes: phrase="before it tests the condition" pointer="one-wait amendment" -->
+<!-- amendment-supersedes: phrase="wait one after another" pointer="one-wait amendment" -->
+
+The #5070 amendment had the evaluator wait for each rule's record in turn. A
+tick then grew by one audit write for each rule, which on a slow store is long
+enough to outlive the alert lease (#5534). This amendment changes when the
+evaluator waits. What a record holds, one record for each rule evaluation, and
+what `required` and `best-effort` do with a failed write all stand.
+
+- **One wait.** With the audit on, the evaluator submits each rule's record
+  when that rule's query ends, tests the condition, and runs the next rule's
+  query. After the last query it waits once for every record of the tick, and
+  only then writes the transitions of any rule, in rule order. A rule whose
+  record was refused under `required` writes none and keeps the state of its
+  alerts, as before.
+- **Shared writes.** Records queued together share a write, so one failed
+  write refuses each rule whose record it held. The other rules of the tick
+  are evaluated.
+- **A long tick writes nothing.** Transitions now come after every query. A
+  tick whose queries and wait outlast the publish lifetime writes no
+  transition for any rule, where the earlier rules used to write theirs
+  before the tick was abandoned. A rule not yet queried, or with a transition
+  to write, fails with the abandoned-tick error and runs again on the next
+  tick; a rule that was queried and has no transition to write counts as
+  evaluated.
+- **`off` is unchanged.** With no record there is no wait, and each rule
+  writes its transitions before the next rule's query runs.
+
+Measured on a paused clock over a store whose PUT takes 1 second, the wait of
+a tick under `required` went from 200 seconds to about 2 at 100 rules, and
+from over 600 seconds to about 8 at 1,000 (issue #5534, comment 8133665233).
+`docs/guides/alerting.md`, "Time that the query audit adds", has the figures
+for a healthy store.

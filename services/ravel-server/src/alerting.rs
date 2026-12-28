@@ -71,16 +71,20 @@
 //! # The audit record
 //!
 //! Each rule query the evaluator runs submits one `kind = query` record to the
-//! process's query-audit sink (ADR-5060 decision 8), before the rule's
-//! condition is tested. Under `--audit-mode required` a record that did not
-//! become durable refuses the rule for this tick, so no transition rests on a
-//! query the trail does not hold. Under `off` the evaluator holds the no-op
-//! sink and builds nothing.
+//! process's query-audit sink (ADR-5060 decision 8) when the query ends, and
+//! the next rule's query runs without waiting for it. The tick then waits for
+//! all of its records at once, and only after that applies any rule's
+//! transitions. Under `--audit-mode required` a record that did not become
+//! durable refuses its own rule for this tick, so no transition rests on a
+//! query the trail does not hold. One failed flush fails every record in its
+//! batch, and so can refuse several rules. Under `off` the evaluator holds the
+//! no-op sink, builds nothing, and applies each rule's transitions before it
+//! runs the next rule's query.
 //!
-//! The evaluator awaits each submission with no timeout of its own, in both
-//! other modes, one rule after another. The pipeline bounds one tenant's write,
-//! not the writes queued ahead of it, so the wait adds to the tick's length and
-//! counts against the lease, which only the start of a tick renews.
+//! The evaluator puts no timeout of its own on the wait, in both other modes.
+//! The pipeline bounds one tenant's write, not the writes queued ahead of it,
+//! so the wait adds to the tick's length and counts against the lease, which
+//! only the start of a tick renews.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -103,13 +107,14 @@ use ravel_commit::rng::{RngSource, SystemRng};
 use ravel_commit::{keys, publish, record};
 use ravel_ingest::Clock;
 use ravel_logseg::{LogSegError, ObjectIdentity, Predicate, RlogConfig, RlogReader, WriteVersion};
-use ravel_maintain::{AuditCall, AuditCallSink, NoopQueryAuditSink, QueryAuditSink};
+use ravel_maintain::receipt::ReceiptKeys;
+use ravel_maintain::{AuditCall, AuditCallSink, AuditEvent, NoopQueryAuditSink, QueryAuditSink};
 use ravel_object_store::{
     GetRange, ObjectMeta, ObjectStoreBackend, PageToken, PutMode, PutOptions, StoreError,
 };
 use ravel_promql::Value as PromqlValue;
 use ravel_query::http::{
-    ApiError, InstantEvaluation, NoopQueryUsageSink, QueryControls, QueryErrorResponse,
+    InstantEvaluation, NoopQueryUsageSink, QueryControls, QueryErrorResponse,
     audit_instant_evaluation,
 };
 use ravel_query::{
@@ -1233,6 +1238,68 @@ struct RlogPolicy {
     epoch: u64,
 }
 
+/// The sink one rule's record is built against. It starts the submission to
+/// `inner` in a task of its own and returns at once.
+///
+/// A task, and not a future the tick holds: a submission that waits for room in
+/// the pipeline's queue keeps its place there while nothing polls it, and every
+/// other submitter in the process waits behind it.
+struct DetachedAuditSink {
+    inner: Arc<dyn QueryAuditSink>,
+    submission: parking_lot::Mutex<Option<JoinHandle<ravel_maintain::Result<()>>>>,
+}
+
+impl DetachedAuditSink {
+    fn new(inner: Arc<dyn QueryAuditSink>) -> Arc<Self> {
+        Arc::new(DetachedAuditSink {
+            inner,
+            submission: parking_lot::Mutex::new(None),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl QueryAuditSink for DetachedAuditSink {
+    async fn submit(&self, event: AuditEvent) -> ravel_maintain::Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let submission = tokio::spawn(async move { inner.submit(event).await });
+        *self.submission.lock() = Some(submission);
+        Ok(())
+    }
+
+    fn receipt_keys(&self) -> Option<Arc<ReceiptKeys>> {
+        self.inner.receipt_keys()
+    }
+
+    fn records(&self) -> bool {
+        self.inner.records()
+    }
+}
+
+/// The audit record of one rule query, on its way to the sink.
+struct SubmittedRecord {
+    /// `None` when nothing was submitted, which counts as a failure.
+    submission: Option<JoinHandle<ravel_maintain::Result<()>>>,
+    /// Why the query failed, if it did.
+    query_error: Option<String>,
+}
+
+/// What a rule's query decided. Bounded by
+/// [`ravel_alerting::MAX_ALERTS_PER_RULE`], unlike the query's result.
+struct RuleDecision {
+    /// The alerts whose condition is met.
+    matched: Vec<AlertInstance>,
+    /// Each matched alert's sample value.
+    values: Vec<(AlertId, f64)>,
+}
+
+/// One rule after its query ended and before its transitions are applied.
+struct QueriedRule {
+    /// `None` when the audit is off or the rule ran no query.
+    record: Option<SubmittedRecord>,
+    decision: anyhow::Result<RuleDecision>,
+}
+
 /// What [`AlertEvaluator::lease_step`] decided for one tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LeaseStep {
@@ -1308,13 +1375,18 @@ impl AlertEvaluator {
     /// it: `query.language` is `alert:` before the engine's language, and
     /// `query.id` the rule id. Only the audit step runs through them, so the
     /// other three controls are the ones that do nothing.
-    fn audit_controls(&self, rule: &Rule, engine_language: &str) -> QueryControls {
+    fn audit_controls(
+        &self,
+        rule: &Rule,
+        engine_language: &str,
+        sink: Arc<DetachedAuditSink>,
+    ) -> QueryControls {
         QueryControls {
             admission: QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
             cost_recorder: Arc::new(NoopQueryCostRecorder),
             usage_sink: Arc::new(NoopQueryUsageSink),
             audit_sink: Arc::new(AuditCallSink::new(
-                Arc::clone(&self.audit_sink),
+                sink,
                 AuditCall {
                     language: format!("alert:{engine_language}"),
                     query_id: rule.rule_id.clone(),
@@ -1325,23 +1397,28 @@ impl AlertEvaluator {
         }
     }
 
-    /// The refusal of `rule` when its record's submission failed. The refusal
-    /// hides the query's own error, `query_error`, so that is logged here; the
-    /// submission's error is logged where it is submitted.
-    fn refuse_unaudited(
-        &self,
-        rule: &Rule,
-        submitted: Result<(), ApiError>,
-        query_error: Option<&dyn std::fmt::Display>,
-    ) -> anyhow::Result<()> {
-        if submitted.is_ok() {
-            return Ok(());
-        }
-        if let Some(error) = query_error {
+    /// Wait for `rule`'s record and refuse the rule when its submission failed.
+    /// The refusal hides the query's own error, so that is logged here too.
+    async fn await_record(&self, rule: &Rule, record: SubmittedRecord) -> anyhow::Result<()> {
+        let error = match record.submission {
+            Some(submission) => match submission.await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
+            },
+            None => "no record was submitted".to_string(),
+        };
+        tracing::warn!(
+            tenant = %self.tenant.to_hex(),
+            rule_id = %rule.rule_id,
+            error,
+            "alert evaluation: query audit submission failed; refusing the rule"
+        );
+        if let Some(error) = record.query_error {
             tracing::warn!(
                 tenant = %self.tenant.to_hex(),
                 rule_id = %rule.rule_id,
-                %error,
+                error,
                 "alert evaluation: the query of a rule refused for its audit record failed too"
             );
         }
@@ -1674,59 +1751,64 @@ impl AlertEvaluator {
             // `rules` is moved out for the loop so `self` stays mutably
             // borrowable for the write path; it is put back before returning.
             let rules = std::mem::take(&mut self.rules);
-            for rule in &rules {
-                if self.tick_past_publish_lifetime(now_ns) {
-                    tracing::warn!(
-                        tenant = %self.tenant.to_hex(),
-                        rule_id = %rule.rule_id,
-                        "alert evaluation: tick ran past the sys/compat publish lifetime; \
-                         abandoning the rest of it, retried next tick"
-                    );
-                    report.rules_failed += 1;
-                    observed
-                        .rule_errors
-                        .insert(rule.rule_id.clone(), MSG_TICK_ABANDONED.to_string());
-                    continue;
-                }
-                let mut written = 0;
-                let result = self
-                    .evaluate_rule(
-                        rule,
-                        &mut latest,
-                        now_ns,
-                        &mut written,
-                        &mut observed.values,
-                    )
-                    .await;
-                report.records_written += written;
-                match result {
-                    Ok(()) => report.rules_evaluated += 1,
-                    Err(err) => {
+            // With the audit on, every rule's query runs and submits its record
+            // before the one wait for all of them. With it off there is no
+            // wait to share, so each rule is a group of its own.
+            let group = if self.audit_sink.records() {
+                rules.len().max(1)
+            } else {
+                1
+            };
+            for group in rules.chunks(group) {
+                let mut queried = Vec::with_capacity(group.len());
+                for rule in group {
+                    if self.tick_past_publish_lifetime(now_ns) {
+                        tracing::warn!(
+                            tenant = %self.tenant.to_hex(),
+                            rule_id = %rule.rule_id,
+                            "alert evaluation: tick ran past the sys/compat publish lifetime; \
+                             abandoning the rest of it, retried next tick"
+                        );
                         report.rules_failed += 1;
-                        if let Some(AlertError::TooManyAlerts { count, limit, .. }) =
-                            err.downcast_ref::<AlertError>()
-                        {
-                            tracing::warn!(
-                                tenant = %self.tenant.to_hex(),
-                                rule_id = %rule.rule_id,
-                                count,
-                                limit,
-                                "alert evaluation: rule failed with TooManyAlerts: it matched \
-                                 {count} series, over the limit of {limit} alerts per rule; no \
-                                 record written, retried next tick. Narrow the selector or \
-                                 aggregate"
-                            );
-                        } else {
-                            tracing::warn!(
-                                tenant = %self.tenant.to_hex(),
-                                rule_id = %rule.rule_id,
-                                error = %format_args!("{err:#}"),
-                                "alert evaluation: rule failed; retried next tick"
-                            );
-                        }
                         observed
                             .rule_errors
-                            .insert(rule.rule_id.clone(), rule_last_error(err));
+                            .insert(rule.rule_id.clone(), MSG_TICK_ABANDONED.to_string());
+                        continue;
+                    }
+                    queried.push((rule, self.query_rule(rule, now_ns).await));
+                }
+                // Every record of the group is submitted by now, so this waits
+                // as long as the slowest one, not for the sum of them.
+                let mut decided = Vec::with_capacity(queried.len());
+                for (rule, queried) in queried {
+                    decided.push((rule, self.await_decision(rule, queried).await));
+                }
+                for (rule, decision) in decided {
+                    let mut written = 0;
+                    let result = match decision {
+                        Ok(decision) => {
+                            self.apply_rule(
+                                rule,
+                                decision,
+                                &mut latest,
+                                now_ns,
+                                &mut written,
+                                &mut observed.values,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    report.records_written += written;
+                    match result {
+                        Ok(()) => report.rules_evaluated += 1,
+                        Err(err) => {
+                            report.rules_failed += 1;
+                            self.log_failed_rule(rule, &err);
+                            observed
+                                .rule_errors
+                                .insert(rule.rule_id.clone(), rule_last_error(err));
+                        }
                     }
                 }
             }
@@ -1756,7 +1838,7 @@ impl AlertEvaluator {
             // alert lease permits a two-holder overlap (see `lease_step`): a
             // prior holder can still publish one in-flight transition after this
             // holder's tail LIST, stamped at that holder's clock reading at its
-            // own publish (`evaluate_rule`). If that stamp lands in an hour below
+            // own publish (`write_transition`). If that stamp lands in an hour below
             // the watermark, the tail would exclude it from every future tick and
             // the memo would omit it permanently. `seal_bound_hour` holds the
             // watermark back far enough that a stamp taken on a clock disagreeing
@@ -1796,6 +1878,29 @@ impl AlertEvaluator {
         report
     }
 
+    fn log_failed_rule(&self, rule: &Rule, err: &anyhow::Error) {
+        if let Some(AlertError::TooManyAlerts { count, limit, .. }) =
+            err.downcast_ref::<AlertError>()
+        {
+            tracing::warn!(
+                tenant = %self.tenant.to_hex(),
+                rule_id = %rule.rule_id,
+                count,
+                limit,
+                "alert evaluation: rule failed with TooManyAlerts: it matched {count} series, \
+                 over the limit of {limit} alerts per rule; no record written, retried next \
+                 tick. Narrow the selector or aggregate"
+            );
+        } else {
+            tracing::warn!(
+                tenant = %self.tenant.to_hex(),
+                rule_id = %rule.rule_id,
+                error = %format_args!("{err:#}"),
+                "alert evaluation: rule failed; retried next tick"
+            );
+        }
+    }
+
     /// The newest ingest hour that is sealed for alert writes as of `now_ns`:
     /// the memo watermark. No overlapping lease holder can still stamp a
     /// transition into this hour or any older one, so a tail LIST that starts at
@@ -1804,7 +1909,7 @@ impl AlertEvaluator {
     ///
     /// The alert lease documents a two-holder overlap (see [`Self::lease_step`]):
     /// a prior holder whose lease has expired can still finish an in-flight tick
-    /// and publish one transition. [`Self::evaluate_rule`] reads the clock
+    /// and publish one transition. [`Self::write_transition`] reads the clock
     /// immediately before that write, so the margin has to bound the prior
     /// holder's *stamp*, not the duration of its tick: a tick of any length
     /// stamps at the reading it holds when it publishes, which on one clock is at
@@ -2185,21 +2290,45 @@ impl AlertEvaluator {
         });
     }
 
-    /// Evaluate one rule: run its query, decide which series match, and write
-    /// a record for every alert whose state transitions. `written` counts each
-    /// record as it becomes durable, so a write that fails partway through the
-    /// rule's alerts still leaves the earlier ones counted.
+    /// Run one rule's query, submit its audit record, and decide which series
+    /// match. Writes nothing and waits for no audit record:
+    /// [`Self::await_decision`] does that.
     ///
-    /// Each matched series is its own alert (ADR-0117 decisions 1 and 2), fed
-    /// through [`evaluate_transition`] with its own prior record. An alert of
-    /// this rule that is Pending or Firing in `latest` and absent from the
-    /// matched set is fed `condition_met = false` and so resolves (decision 4).
     /// A rule that matches more than [`ravel_alerting::MAX_ALERTS_PER_RULE`]
-    /// series, or two series that merge to one label set, fails before
+    /// series, or two series that merge to one label set, fails here, before
     /// anything is written, leaving its prior state untouched.
-    ///
-    /// `values` receives each matched alert's sample value, for the published
-    /// snapshot.
+    async fn query_rule(&self, rule: &Rule, now_ns: i64) -> QueriedRule {
+        let (record, summary) = self.run_query(rule, now_ns).await;
+        let decision = summary.and_then(|summary| {
+            let matched = alert_instances(rule, &summary)?;
+            let values = matching_series(&rule.condition, &summary)?
+                .into_iter()
+                .map(|(series, value)| {
+                    let labels = merged_alert_labels(&rule.labels, &series);
+                    (AlertInstance::new(&rule.rule_id, labels).alert_id, value)
+                })
+                .collect();
+            Ok(RuleDecision { matched, values })
+        });
+        QueriedRule { record, decision }
+    }
+
+    /// What `rule`'s query decided, once its audit record is settled. A record
+    /// that `--audit-mode required` could not make durable refuses the rule,
+    /// whatever its query did.
+    async fn await_decision(
+        &self,
+        rule: &Rule,
+        queried: QueriedRule,
+    ) -> anyhow::Result<RuleDecision> {
+        if let Some(record) = queried.record {
+            self.await_record(rule, record).await?;
+        }
+        queried.decision
+    }
+
+    /// The steps [`Self::evaluate_tick`] takes for one rule, on their own.
+    #[cfg(test)]
     async fn evaluate_rule(
         &mut self,
         rule: &Rule,
@@ -2208,13 +2337,38 @@ impl AlertEvaluator {
         written: &mut u32,
         values: &mut HashMap<AlertId, f64>,
     ) -> anyhow::Result<()> {
-        let summary = self.run_query(rule, now_ns).await?;
-        let matched = alert_instances(rule, &summary)?;
-        for (series, value) in matching_series(&rule.condition, &summary)? {
-            let instance =
-                AlertInstance::new(&rule.rule_id, merged_alert_labels(&rule.labels, &series));
-            values.insert(instance.alert_id, value);
-        }
+        let queried = self.query_rule(rule, now_ns).await;
+        let decision = self.await_decision(rule, queried).await?;
+        self.apply_rule(rule, decision, latest, now_ns, written, values)
+            .await
+    }
+
+    /// Write a record for every alert of `rule` whose state `decision`
+    /// transitions. `written` counts each record as it becomes durable, so a
+    /// write that fails partway through the rule's alerts still leaves the
+    /// earlier ones counted.
+    ///
+    /// Each matched series is its own alert (ADR-0117 decisions 1 and 2), fed
+    /// through [`evaluate_transition`] with its own prior record. An alert of
+    /// this rule that is Pending or Firing in `latest` and absent from the
+    /// matched set is fed `condition_met = false` and so resolves (decision 4).
+    ///
+    /// `values` receives each matched alert's sample value, for the published
+    /// snapshot.
+    async fn apply_rule(
+        &mut self,
+        rule: &Rule,
+        decision: RuleDecision,
+        latest: &mut HashMap<AlertId, AlertRecord>,
+        now_ns: i64,
+        written: &mut u32,
+        values: &mut HashMap<AlertId, f64>,
+    ) -> anyhow::Result<()> {
+        let RuleDecision {
+            matched,
+            values: matched_values,
+        } = decision;
+        values.extend(matched_values);
         let matched_ids: HashSet<AlertId> = matched.iter().map(|m| m.alert_id).collect();
 
         let mut absent: Vec<AlertInstance> = latest
@@ -2282,7 +2436,7 @@ impl AlertEvaluator {
         // would then re-transition from the same stale state every tick instead
         // of converging.
         //
-        // The transition decision in `evaluate_rule` still uses the tick's own `now_ns`:
+        // The transition decision in `apply_rule` still uses the tick's own `now_ns`:
         // pending-duration elapse is a property of when the rule was evaluated,
         // not of when its record reached the store.
         let publish_ns = self.clock.now_ns();
@@ -2379,7 +2533,7 @@ impl AlertEvaluator {
     ///
     /// Two instants reach the engine. `now_ns` is the tick's reading: the
     /// instant the rule is evaluated at, shared with the transition decision
-    /// [`Self::evaluate_rule`] makes from the result. The engine's entry
+    /// [`Self::apply_rule`] makes from the result. The engine's entry
     /// reading is taken here instead, immediately before the engine call: the
     /// engine adds this rule's `query_deadline` to it for the query's
     /// wall-clock deadline, which every fragment capability expires at and
@@ -2389,10 +2543,14 @@ impl AlertEvaluator {
     /// took.
     ///
     /// The query's audit record is submitted here, once the query has ended
-    /// and whichever way it did, and awaited before the result is used. A
-    /// submission `--audit-mode required` failed refuses the rule. A SQL rule
-    /// this process has no executor for ran no query and has no record.
-    async fn run_query(&self, rule: &Rule, now_ns: i64) -> anyhow::Result<QueryResultSummary> {
+    /// and whichever way it did, and returned still on its way: the caller
+    /// must await it before it uses the result. A SQL rule this process has no
+    /// executor for ran no query and has no record.
+    async fn run_query(
+        &self,
+        rule: &Rule,
+        now_ns: i64,
+    ) -> (Option<SubmittedRecord>, anyhow::Result<QueryResultSummary>) {
         match &rule.query {
             RuleQuery::Promql(text) => {
                 let entry_ns = self.clock.now_ns();
@@ -2415,8 +2573,10 @@ impl AlertEvaluator {
                         self.query_deadline,
                     )
                     .await;
+                let mut record = None;
                 if audited.is_some() {
-                    let controls = self.audit_controls(rule, "promql");
+                    let sink = DetachedAuditSink::new(Arc::clone(&self.audit_sink));
+                    let controls = self.audit_controls(rule, "promql", Arc::clone(&sink));
                     let evaluation = InstantEvaluation {
                         query: text,
                         time_ms,
@@ -2424,26 +2584,32 @@ impl AlertEvaluator {
                         result: &result,
                         live: &live,
                     };
-                    let submitted = Box::pin(audit_instant_evaluation(
+                    // The sink's own submit never fails: the submission it
+                    // started is what says how the record ended.
+                    let _ = Box::pin(audit_instant_evaluation(
                         &controls,
                         engine,
                         self.tenant,
                         &evaluation,
                     ))
                     .await;
-                    let error = result.as_ref().err().map(|err| err as _);
-                    self.refuse_unaudited(rule, submitted, error)?;
+                    record = Some(SubmittedRecord {
+                        submission: sink.submission.lock().take(),
+                        query_error: result.as_ref().err().map(ToString::to_string),
+                    });
                 }
-                let (value, stats) = result?;
-                if let Coverage::Partial { skipped } = Coverage::from_stats(&stats) {
-                    return Err(RuleRefusal(format!(
-                        "alert rule query ran over partial federated coverage (degraded \
-                         clusters: {}); refusing to evaluate the rule on an incomplete result",
-                        skipped.join(", ")
-                    ))
-                    .into());
-                }
-                promql_summary(value)
+                let summary = result.map_err(Into::into).and_then(|(value, stats)| {
+                    if let Coverage::Partial { skipped } = Coverage::from_stats(&stats) {
+                        return Err(RuleRefusal(format!(
+                            "alert rule query ran over partial federated coverage (degraded \
+                             clusters: {}); refusing to evaluate the rule on an incomplete result",
+                            skipped.join(", ")
+                        ))
+                        .into());
+                    }
+                    promql_summary(value)
+                });
+                (record, summary)
             }
             RuleQuery::Sql(text) => self.run_sql(rule, text, now_ns).await,
         }
@@ -2455,12 +2621,12 @@ impl AlertEvaluator {
         rule: &Rule,
         text: &str,
         now_ns: i64,
-    ) -> anyhow::Result<QueryResultSummary> {
+    ) -> (Option<SubmittedRecord>, anyhow::Result<QueryResultSummary>) {
         let Some(executor) = self.engines.sql.as_ref() else {
-            return Err(RuleRefusal(
+            let refusal = RuleRefusal(
                 "SQL alert rule needs a SQL executor, and this process mounts none".to_string(),
-            )
-            .into());
+            );
+            return (None, Err(refusal.into()));
         };
         let lookback_ns = i64::try_from(self.sql_lookback.as_nanos()).unwrap_or(i64::MAX);
         let request = ravel_sql::SqlRequest {
@@ -2485,15 +2651,19 @@ impl AlertEvaluator {
         let result = executor
             .execute_accounted(self.tenant, &request, &live)
             .await;
+        let mut record = None;
         if self.audit_sink.records() {
-            let submitted =
+            let submission =
                 Box::pin(self.audit_sql(rule, executor, &request, &result, &live)).await;
-            let error = result.as_ref().err().map(|err| err as _);
-            self.refuse_unaudited(rule, submitted, error)?;
+            record = Some(SubmittedRecord {
+                submission,
+                query_error: result.as_ref().err().map(ToString::to_string),
+            });
         }
-        Ok(QueryResultSummary::RowCount(
-            result?.output.num_rows() as u64
-        ))
+        let summary = result
+            .map(|outcome| QueryResultSummary::RowCount(outcome.output.num_rows() as u64))
+            .map_err(Into::into);
+        (record, summary)
     }
 
     /// Submit the audit record of `rule`'s SQL query, which ended as `result`
@@ -2509,7 +2679,7 @@ impl AlertEvaluator {
         request: &ravel_sql::SqlRequest,
         result: &Result<ravel_sql::SqlOutcome, ravel_sql::SqlError>,
         live: &ravel_sql::LiveAccounting,
-    ) -> Result<(), ApiError> {
+    ) -> Option<JoinHandle<ravel_maintain::Result<()>>> {
         let run = receipt::Run {
             basis: Some(WindowBasis::Read),
             requested: BudgetFigures::default(),
@@ -2532,7 +2702,10 @@ impl AlertEvaluator {
                 ),
             ),
         };
-        self.audit_controls(rule, "sql")
+        let sink = DetachedAuditSink::new(Arc::clone(&self.audit_sink));
+        // As for a PromQL rule: the submission says how the record ended.
+        let _ = self
+            .audit_controls(rule, "sql", Arc::clone(&sink))
             .audit_with_receipt(
                 self.tenant,
                 request.now_ns,
@@ -2543,7 +2716,8 @@ impl AlertEvaluator {
                 None,
                 &receipt,
             )
-            .await
+            .await;
+        sink.submission.lock().take()
     }
 
     #[cfg(not(feature = "sql"))]
@@ -2552,12 +2726,12 @@ impl AlertEvaluator {
         _rule: &Rule,
         _text: &str,
         _now_ns: i64,
-    ) -> anyhow::Result<QueryResultSummary> {
-        Err(RuleRefusal(
+    ) -> (Option<SubmittedRecord>, anyhow::Result<QueryResultSummary>) {
+        let refusal = RuleRefusal(
             "SQL alert rules require the `sql` feature; this build of ravel-server has it disabled"
                 .to_string(),
-        )
-        .into())
+        );
+        (None, Err(refusal.into()))
     }
 
     /// PUT the RLOG object and publish its commit record, the same two-step any
@@ -2761,7 +2935,7 @@ impl AlertEvaluator {
     /// corrupted into a decodable but too-large value, would otherwise start the
     /// tail cursor past the hours the current commit keys live in: the tail
     /// would skip them, the seed would serve state from before them, and
-    /// `evaluate_rule` would take a skipped firing transition for a resolved
+    /// `apply_rule` would take a skipped firing transition for a resolved
     /// alert and write the transition again. Clamping restores the staleness
     /// invariant's precondition (the watermark is at or below every hour the
     /// tail must cover) and only ever widens the tail, which the fold tolerates

@@ -201,8 +201,8 @@ delivery. The work that precedes delivery in the same tick spends it too:
 - the history read
 - the lease acquire
 - on the lease holder, rule evaluation, the repeat pass, and the alert state
-  memo write. With the query audit on, rule evaluation includes the wait for
-  [the audit record of each rule](#time-that-the-query-audit-adds)
+  memo write. With the query audit on, rule evaluation includes one wait for
+  [the audit records of all rules](#time-that-the-query-audit-adds)
 
 On a tick whose history read failed, delivery follows that store read
 directly, with no rule evaluation. The same applies after the lease acquire
@@ -430,28 +430,35 @@ never trip. Until that is wired, write rules against the other four tables.
 ### Time that the query audit adds
 
 With the [query audit](audit.md#alert-rule-evaluations) on, the evaluator
-submits one audit record for the query of each rule, and waits until the write
-of that record ends before it tests the condition. The rules of a tenant run
-one after another, so a tick gets longer by the sum of these waits. The wait
-is the same under `--audit-mode required` and `best-effort`, which differ only
-in what a failed write does. The evaluator puts no timeout of its own on it.
+submits one audit record for the query of each rule when that query ends, and
+runs the next query without waiting for the record. After the last query it
+waits once, until the writes of all the records have ended. Only then does it
+write the transitions of any rule, so the first transition of a tick comes
+after the queries of all the rules. The wait is the same under `--audit-mode
+required` and `best-effort`, which differ only in what a failed write does.
+The evaluator puts no timeout of its own on it.
 
-- **Healthy store.** Each rule adds two PUT requests, one after the other: the
-  data object and its commit record. If each takes 50 ms, 100 rules add 10
-  seconds to a tick. A record that does not find the audit pipeline idle waits
-  up to `--audit-max-age` more (25 ms by default).
-- **Slow store.** The pipeline gives the write of a record 30 seconds in
-  total, with its retries. So a tick can grow by 30 seconds for each rule: 5
-  minutes for 10 rules. One task writes the audit records of every tenant and
-  query surface of the process, one tenant after another. A rule also waits
-  for the writes ahead of its own, and each of those has its own 30 seconds.
+- **Healthy store.** Records that are queued together share a write, up to
+  `--audit-max-batch` of them (256 by default). A write is two PUT requests,
+  one after the other: the data object and its commit record. If each PUT
+  takes 50 ms and the queries take almost no time, the records of 100 rules
+  need one or two writes and add 0.1 to 0.2 seconds to a tick. Those of 1,000
+  rules need four or five and add 0.4 to 0.5 seconds. A write can start up to
+  `--audit-max-age` later (25 ms by default), to collect more records.
+- **Slow store.** The pipeline gives each write 30 seconds in total, with its
+  retries. After the last query, a tick waits for the write in progress and
+  for the writes that hold the rest of its records: with 256 rules or fewer,
+  that is usually at most two writes, or 60 seconds. One task writes the audit
+  records of every tenant and query surface of the process, one tenant after
+  another. A tick also waits for the writes ahead of its own, and each of
+  those has its own 30 seconds.
 
 **The lease.** The evaluator takes or renews the alert lease of the tenant at
 the start of a tick, for three evaluation intervals, and does not renew it
 during the tick. The next tick starts up to 1.1 intervals after this one ends.
 So a tick longer than about 1.9 intervals, 114 seconds at the default interval
 of 60 seconds, can let the lease expire before the evaluator renews it. Four
-rules that each wait 30 seconds can be enough. Then:
+writes of 30 seconds each, of this tenant or ahead of it, can be enough. Then:
 
 - Another replica with the same rules can take the lease. If the first tick is
   still running then, both replicas evaluate the rules, and one transition can
@@ -459,7 +466,18 @@ rules that each wait 30 seconds can be enough. Then:
 - `GET /api/v1/alerts` can answer `503` until the slow tick ends, because the
   snapshot is too old. See [`GET /api/v1/alerts`](#get-apiv1alerts).
 
-To shorten the ticks, use fewer rules. A longer `--alert-eval-interval-secs`
+**A tick past the publish lifetime.** With the audit on, a tick writes its
+transitions only after the queries of all the rules and the wait. If those
+take longer than the publish lifetime, one hour by default, the tick writes no
+transition for any rule. A rule that the tick had not yet queried, or that has
+a transition to write, fails with `alert tick abandoned past the publish
+lifetime`, counts on `ravel_alert_rules_failed_total`, and runs again on the
+next tick. A rule that was queried and has no transition to write counts as
+evaluated. With the audit off, the rules that a tick reaches before the
+lifetime passes still write theirs.
+
+Fewer rules shorten the queries of a tick, but they shorten this wait only when
+their records need fewer writes. A longer `--alert-eval-interval-secs`
 makes the lease longer in proportion. `--audit-mode off` avoids the wait: the
 evaluator then writes no audit record, and neither does any query surface.
 
