@@ -11,7 +11,7 @@
 //! services/ravel-server/tests/format_window_refusal_binary.rs, so an edit
 //! here must keep that test compiling and passing too.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +21,10 @@ use axum::response::{IntoResponse, Response};
 
 /// Bucket subresources the control plane reads.
 const SUBRESOURCES: [&str; 4] = ["versioning", "lifecycle", "replication", "object-lock"];
+
+/// Query parameters of the listings only [`FakeS3::script_listing`] answers:
+/// `ListObjectVersions`, `ListMultipartUploads` and `ListParts`.
+const SCRIPTED_LISTINGS: [&str; 3] = ["versions", "uploads", "uploadId"];
 
 /// Every object's `Last-Modified`, as a header and as a listing timestamp.
 const LAST_MODIFIED_HEADER: &str = "Wed, 21 Oct 2020 07:28:00 GMT";
@@ -89,9 +93,25 @@ pub(crate) struct FakeS3 {
     pub refuse_puts_ending: Mutex<Option<String>>,
     /// Answer 403 to every GET or HEAD whose key ends with this suffix.
     pub refuse_gets_ending: Mutex<Option<String>>,
+    /// The answers left for each of [`SCRIPTED_LISTINGS`].
+    scripted: Mutex<HashMap<&'static str, VecDeque<(StatusCode, String)>>>,
 }
 
 impl FakeS3 {
+    /// Answer the next GET that carries the query parameter `listing` with
+    /// this. One with no answer left gets 501, as from an endpoint that does
+    /// not implement the listing.
+    // Used only by tests/store_inventory.rs, which includes this file.
+    #[allow(dead_code)]
+    pub fn script_listing(&self, listing: &'static str, status: StatusCode, body: &str) {
+        self.scripted
+            .lock()
+            .expect("scripted lock")
+            .entry(listing)
+            .or_default()
+            .push_back((status, body.to_string()));
+    }
+
     pub fn puts(&self) -> Vec<SeenPut> {
         self.puts.lock().expect("puts lock").clone()
     }
@@ -168,6 +188,7 @@ pub(crate) async fn spawn(
         refuse_deletes: AtomicBool::new(false),
         refuse_puts_ending: Mutex::default(),
         refuse_gets_ending: Mutex::default(),
+        scripted: Mutex::default(),
     });
     let shared = Arc::clone(&state);
     let app = axum::Router::new().fallback(
@@ -216,6 +237,18 @@ fn handle(
         && params.get("list-type").map(String::as_str) == Some("2")
     {
         return list_objects(state, &params);
+    }
+
+    if *method == Method::GET
+        && let Some(listing) = SCRIPTED_LISTINGS
+            .iter()
+            .find(|name| params.contains_key(**name))
+    {
+        let mut scripted = state.scripted.lock().expect("scripted lock");
+        return match scripted.get_mut(listing).and_then(VecDeque::pop_front) {
+            Some(answer) => answer.into_response(),
+            None => StatusCode::NOT_IMPLEMENTED.into_response(),
+        };
     }
 
     let delete = *method == Method::DELETE || (*method == Method::POST && subresource == "delete");

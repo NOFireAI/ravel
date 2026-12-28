@@ -1111,6 +1111,40 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
         result
     }
 
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::VersionPage, StoreError> {
+        let issued = self.issue(StoreOp::List);
+        let result = self.inner.list_versions(prefix, page).await;
+        issued.complete(0, &result);
+        result
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPage, StoreError> {
+        let issued = self.issue(StoreOp::List);
+        let result = self.inner.list_uploads(prefix, page).await;
+        issued.complete(0, &result);
+        result
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPartsPage, StoreError> {
+        let issued = self.issue(StoreOp::List);
+        let result = self.inner.list_upload_parts(key, upload_id, page).await;
+        issued.complete(0, &result);
+        result
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let issued = self.issue(StoreOp::Delete);
         let result = self.inner.delete(key).await;

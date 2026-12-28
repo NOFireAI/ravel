@@ -1,0 +1,477 @@
+//! `ravel-cli store inventory`, run as the binary against a fake S3 endpoint:
+//! what an operator, or a tool that reads the JSON, gets.
+
+#![allow(clippy::expect_used)]
+
+#[allow(clippy::expect_used, dead_code)]
+#[path = "../src/fake_s3.rs"]
+mod fake_s3;
+
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use fake_s3::FakeS3;
+use ravel_object_store::s3::{S3AuthMode, S3Config, S3Store};
+use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use serde_json::{Value, json};
+
+const TENANT: &str = "abababababababababababababababab";
+const DENIED: &str = "<Error><Code>AccessDenied</Code></Error>";
+
+fn l0_key() -> String {
+    format!(
+        "t/{TENANT}/m/l0/0007/00000000-0000-4000-8000-000000000001.1.00000000000000000002.\
+         0123456789abcdef.rseg"
+    )
+}
+
+fn l1_key() -> String {
+    format!("t/{TENANT}/m/l1/0007/20260102T03/0123456789abcdef.0000.fedcba9876543210.rseg")
+}
+
+fn head_key() -> String {
+    format!("t/{TENANT}/catalog/m/HEAD")
+}
+
+fn version(key: &str, id: &str, latest: bool, size: u64, rest: &str) -> String {
+    format!(
+        "<Version><Key>{key}</Key><VersionId>{id}</VersionId><IsLatest>{latest}</IsLatest>\
+         <Size>{size}</Size>{rest}</Version>"
+    )
+}
+
+fn page(root: &str, inner: &str, markers: Option<&str>) -> String {
+    format!(
+        "<{root}>{inner}<IsTruncated>{}</IsTruncated>{}</{root}>",
+        markers.is_some(),
+        markers.unwrap_or("")
+    )
+}
+
+fn upload(key: &str, id: &str) -> String {
+    format!(
+        "<Upload><Key>{key}</Key><UploadId>{id}</UploadId>\
+         <StorageClass>STANDARD_IA</StorageClass>\
+         <Initiated>2020-10-21T07:28:00.000Z</Initiated></Upload>"
+    )
+}
+
+fn parts(sizes: &[u64], next: Option<&str>) -> String {
+    let parts: String = sizes
+        .iter()
+        .enumerate()
+        .map(|(n, size)| {
+            format!(
+                "<Part><PartNumber>{}</PartNumber><Size>{size}</Size></Part>",
+                n + 1
+            )
+        })
+        .collect();
+    page("ListPartsResult", &parts, next)
+}
+
+/// Script one full listing: a current and a noncurrent version of one L0
+/// object and a delete marker, the noncurrent version and the marker repeated at
+/// the page boundary, a catalog HEAD with neither time nor storage class, a
+/// second version of the marker, an upload with 13 bytes in two pages of parts,
+/// and one that ends before its parts are listed.
+fn script_versioned_bucket(fake: &FakeS3) {
+    let modified = "<LastModified>2020-10-21T07:28:00.000Z</LastModified>";
+    let old = version(
+        &l0_key(),
+        "v1",
+        false,
+        40,
+        &format!("{modified}<StorageClass>GLACIER</StorageClass>"),
+    );
+    let new = version(
+        &l0_key(),
+        "v2",
+        true,
+        100,
+        &format!("{modified}<StorageClass>STANDARD</StorageClass>"),
+    );
+    let head = version(&head_key(), "v3", true, 7, "");
+    let marker = |id: &str, latest: bool| {
+        format!(
+            "<DeleteMarker><Key>gone</Key><VersionId>{id}</VersionId>\
+             <IsLatest>{latest}</IsLatest></DeleteMarker>"
+        )
+    };
+    let (repeated, older) = (marker("d2", true), marker("d1", false));
+    let markers = format!(
+        "<NextKeyMarker>{}</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>",
+        l0_key()
+    );
+    let ok = StatusCode::OK;
+    fake.script_listing(
+        "versions",
+        ok,
+        &page(
+            "ListVersionsResult",
+            &format!("{head}{new}{old}{repeated}"),
+            Some(&markers),
+        ),
+    );
+    fake.script_listing(
+        "versions",
+        ok,
+        &page(
+            "ListVersionsResult",
+            &format!("{old}{repeated}{older}"),
+            None,
+        ),
+    );
+    fake.script_listing(
+        "uploads",
+        ok,
+        &page(
+            "ListMultipartUploadsResult",
+            &format!("{}{}", upload(&l1_key(), "u1"), upload(&l1_key(), "u2")),
+            None,
+        ),
+    );
+    let next = "<NextPartNumberMarker>1</NextPartNumberMarker>";
+    fake.script_listing("uploadId", ok, &parts(&[10], Some(next)));
+    fake.script_listing("uploadId", ok, &parts(&[3], None));
+    fake.script_listing(
+        "uploadId",
+        StatusCode::NOT_FOUND,
+        "<Error><Code>NoSuchUpload</Code></Error>",
+    );
+}
+
+async fn inventory(endpoint: &str, tail: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ravel-cli"));
+    command
+        .args(["--store", "s3", "--s3-bucket", "ravel-test"])
+        .args(["--s3-endpoint", endpoint])
+        .args(["--s3-access-key", "test", "--s3-secret-key", "test"])
+        .args(["store", "inventory"])
+        .args(tail);
+    tokio::task::spawn_blocking(move || command.output().expect("run ravel-cli"))
+        .await
+        .expect("join")
+}
+
+fn stdout(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).expect("utf-8")
+}
+
+fn assert_nothing_read_or_written(fake: &FakeS3) {
+    assert_eq!((fake.gets().len(), fake.heads().len()), (0, 0));
+    assert_eq!((fake.puts().len(), fake.deletes().len()), (0, 0));
+    assert_eq!(fake.control_plane().len(), 0);
+}
+
+/// STANDARD at 2^30 nanodollars per GiB-month: one nanodollar per byte.
+fn profile_file() -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().expect("profile file");
+    std::fs::write(
+        file.path(),
+        "name = \"mine\"\nput_class_nanodollars = 1\nget_class_nanodollars = 1\n\
+         transfer_nanodollars_per_gib = 0\nretrieval_nanodollars_per_gib = 0\n\
+         [storage_nanodollars_per_gib_month]\nSTANDARD = 1073741824\n",
+    )
+    .expect("write profile");
+    file
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_versioned_bucket_is_reported_exactly_as_json_and_as_text() {
+    let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    let file = profile_file();
+    let path = file.path().to_str().expect("utf-8 path");
+
+    script_versioned_bucket(&fake);
+    let out = inventory(&endpoint, &["--json", "--store-cost-profile", path]).await;
+    let report: Value = serde_json::from_str(&stdout(&out)).expect("one JSON object");
+    assert_eq!(report["store"], "s3");
+    assert_eq!(
+        report["total"],
+        json!({"objects": 4, "bytes": 160, "complete": true, "left_out": []})
+    );
+    let states = report["states"].as_array().expect("states");
+    let state = |at: usize| {
+        let row = &states[at];
+        (
+            row["state"].as_str().expect("state"),
+            row["objects"].as_u64(),
+            row["bytes"].as_u64(),
+        )
+    };
+    assert_eq!(state(0), ("current", Some(2), Some(107)));
+    assert_eq!(state(1), ("noncurrent", Some(1), Some(40)));
+    assert_eq!(state(2), ("held", None, None));
+    assert_eq!(state(3), ("delayed", None, None));
+    assert_eq!(state(4), ("incomplete_upload", Some(1), Some(13)));
+    let rows = |table: &str, name: &str| -> Vec<(Value, u64, u64)> {
+        report[table]
+            .as_array()
+            .expect("table")
+            .iter()
+            .filter(|row| row["objects"] != 0)
+            .map(|row| {
+                let count = |field: &str| row[field].as_u64().expect("count");
+                (row[name].clone(), count("objects"), count("bytes"))
+            })
+            .collect()
+    };
+    assert_eq!(
+        rows("key_classes", "key_class"),
+        [
+            (json!("data_l0"), 2, 140),
+            (json!("data_l1"), 1, 13),
+            (json!("catalog"), 1, 7),
+        ]
+    );
+    assert_eq!(
+        rows("age_bands", "age_band"),
+        [(json!("90d_and_over"), 3, 153), (json!("unknown"), 1, 7)]
+    );
+    assert_eq!(
+        report["storage_classes"],
+        json!([
+            {"storage_class": null, "objects": 1, "bytes": 7, "nanodollars_per_month": null},
+            {"storage_class": "GLACIER", "objects": 1, "bytes": 40,
+             "nanodollars_per_month": null},
+            {"storage_class": "STANDARD", "objects": 1, "bytes": 100,
+             "nanodollars_per_month": 100},
+            {"storage_class": "STANDARD_IA", "objects": 1, "bytes": 13,
+             "nanodollars_per_month": null},
+        ])
+    );
+    assert_eq!(
+        report["pricing"],
+        json!({"profile": "mine", "nanodollars_per_month": 100, "priced_bytes": 100,
+               "unpriced_bytes": 60})
+    );
+    assert_eq!(report["delete_markers"], 2, "the repeated marker once");
+    assert_eq!(
+        report["requests"],
+        json!({"list_calls": 6, "object_pages": 0, "version_pages": 2, "upload_pages": 1,
+               "upload_part_pages": 2})
+    );
+
+    script_versioned_bucket(&fake);
+    let text = stdout(&inventory(&endpoint, &["--store-cost-profile", path]).await);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for line in [
+        "store: s3",
+        "total: 4 objects, 160 bytes",
+        "total complete: yes",
+        "current 2 107",
+        "noncurrent 1 40",
+        "incomplete_upload 1 13",
+        "data_l0 2 140",
+        "90d_and_over 3 153",
+        "not reported 1 7 not priced",
+        "STANDARD 1 100 $0.000000100",
+        "storage cost: $0.000000100 per month for 100 bytes under profile \"mine\"; 60 bytes not \
+         priced; total complete: yes",
+        "delete markers: 2",
+        "LIST calls: 6 (pages: 0 object, 2 version, 1 upload, 2 upload part)",
+    ] {
+        assert!(lines.iter().any(|l| l == line), "no {line:?} in:\n{text}");
+    }
+    assert!(text.contains("held                 not available: "));
+    assert!(text.contains("delayed              not available: "));
+
+    assert_eq!(
+        fake.lists().len(),
+        0,
+        "the version listing has every object"
+    );
+    assert_nothing_read_or_written(&fake);
+}
+
+/// Without the permission to list versions, or to list the parts of an upload,
+/// those rows are not available and the current objects are still counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_listing_makes_its_row_unavailable_and_not_zero() {
+    let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    seed(&endpoint, &l0_key()).await;
+    fake.puts.lock().expect("puts lock").clear();
+    fake.script_listing("versions", StatusCode::FORBIDDEN, DENIED);
+    let listed = page(
+        "ListMultipartUploadsResult",
+        &format!("{}{}", upload(&l1_key(), "u1"), upload(&l1_key(), "u2")),
+        None,
+    );
+    fake.script_listing("uploads", StatusCode::OK, &listed);
+    fake.script_listing("uploadId", StatusCode::OK, &parts(&[10], None));
+    fake.script_listing("uploadId", StatusCode::FORBIDDEN, DENIED);
+
+    let out = inventory(&endpoint, &["--json"]).await;
+    let report: Value = serde_json::from_str(&stdout(&out)).expect("one JSON object");
+    assert_eq!(
+        report["total"],
+        json!({"objects": 1, "bytes": 5, "complete": false,
+               "left_out": ["noncurrent", "incomplete_upload"]})
+    );
+    for (at, what) in [
+        (1, "object versions"),
+        (4, "the parts of multipart uploads"),
+    ] {
+        let row = &report["states"][at];
+        assert_eq!(
+            (&row["objects"], &row["bytes"]),
+            (&Value::Null, &Value::Null)
+        );
+        let reason = row["reason"].as_str().expect("reason");
+        let start = format!("the credential may not list {what}: ");
+        assert!(reason.starts_with(&start), "{reason}");
+    }
+    assert_eq!(report["delete_markers"], Value::Null);
+    assert_eq!(fake.lists().len(), 1);
+    assert_nothing_read_or_written(&fake);
+}
+
+/// One refused listing leaves its row out of the total, and both forms name
+/// that row and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_total_names_the_row_a_refused_listing_leaves_out() {
+    let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    seed(&endpoint, &l0_key()).await;
+    let file = profile_file();
+    let path = file.path().to_str().expect("utf-8 path");
+    let (ok, denied) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let versions = page(
+        "ListVersionsResult",
+        &format!(
+            "{}{}",
+            version(&l0_key(), "v2", true, 100, ""),
+            version(&l0_key(), "v1", false, 40, "")
+        ),
+        None,
+    );
+    let uploads = page("ListMultipartUploadsResult", &upload(&l1_key(), "u1"), None);
+    let no_uploads = page("ListMultipartUploadsResult", "", None);
+    let no_versions = page("ListVersionsResult", "", None);
+    let cases = [
+        // The 5-byte object of the plain listing and the 13-byte upload.
+        (
+            (denied, DENIED),
+            (ok, uploads.as_str()),
+            (2, 18),
+            Some("noncurrent"),
+        ),
+        (
+            (ok, versions.as_str()),
+            (denied, DENIED),
+            (2, 140),
+            Some("incomplete_upload"),
+        ),
+        // Rows that count nothing are figures: the total leaves nothing out.
+        (
+            (ok, no_versions.as_str()),
+            (ok, no_uploads.as_str()),
+            (0, 0),
+            None,
+        ),
+    ];
+    for (versions, uploads, (objects, bytes), left_out) in cases {
+        let script = || {
+            fake.script_listing("versions", versions.0, versions.1);
+            fake.script_listing("uploads", uploads.0, uploads.1);
+            if uploads.1.contains("<Upload>") {
+                fake.script_listing("uploadId", ok, &parts(&[13], None));
+            }
+        };
+        script();
+        let out = stdout(&inventory(&endpoint, &["--json"]).await);
+        let report: Value = serde_json::from_str(&out).expect("one JSON object");
+        let names: Vec<&str> = left_out.into_iter().collect();
+        assert_eq!(
+            report["total"],
+            json!({"objects": objects, "bytes": bytes, "complete": names.is_empty(),
+                   "left_out": names})
+        );
+
+        let complete = match left_out {
+            Some(state) => format!("total complete: no, leaves out {state}"),
+            None => "total complete: yes".to_string(),
+        };
+        for (args, cost) in [
+            (&[][..], "not priced: no --store-cost-profile was given"),
+            (
+                &["--store-cost-profile", path][..],
+                "not priced: profile \"mine\" has no storage price for a listed storage class",
+            ),
+        ] {
+            script();
+            let text = stdout(&inventory(&endpoint, args).await);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(
+                lines[2..4],
+                [
+                    &format!("total: {objects} objects, {bytes} bytes"),
+                    &complete
+                ],
+                "{text}"
+            );
+            let cost = format!("storage cost: {cost}; {complete}");
+            assert!(lines.contains(&cost.as_str()), "no {cost:?} in:\n{text}");
+        }
+    }
+}
+
+/// Once a page of versions is counted no other listing can stand in for the
+/// rest, so the command fails and prints no report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_listing_that_breaks_off_fails_the_command() {
+    let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    let markers = "<NextKeyMarker>k</NextKeyMarker><NextVersionIdMarker>v</NextVersionIdMarker>";
+    let first = page(
+        "ListVersionsResult",
+        &version("k", "v", true, 1, ""),
+        Some(markers),
+    );
+    for (status, body, message) in [
+        (StatusCode::FORBIDDEN, DENIED, "listing object versions"),
+        // The same markers again: the listing makes no progress.
+        (StatusCode::OK, first.as_str(), "listing object versions"),
+    ] {
+        fake.script_listing("versions", StatusCode::OK, &first);
+        fake.script_listing("versions", status, body);
+        let out = inventory(&endpoint, &["--json"]).await;
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert_eq!(fake.lists().len(), 0);
+}
+
+async fn seed(endpoint: &str, key: &str) {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(
+        S3Store::new(S3Config {
+            bucket: "ravel-test".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(endpoint.to_string()),
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            allow_http: true,
+            force_path_style: true,
+            auth: S3AuthMode::Static,
+            session_token: None,
+            credentials_file: None,
+            instance_metadata_endpoint: None,
+            kms_key_id: None,
+        })
+        .expect("store"),
+    );
+    store
+        .put(key, "12345".into(), PutOptions::default())
+        .await
+        .expect("seed");
+}

@@ -1869,7 +1869,10 @@ async fn shared_key_requests_verify_and_a_wrong_key_is_access_denied() {
 #[tokio::test]
 async fn multipart_sends_put_block_and_put_block_list_and_abort_sends_nothing() {
     let fake = fake().await;
-    let store = store(&fake).await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = AzureStore::with_metrics(fake.config(), Arc::clone(&metrics))
+        .await
+        .expect("store");
     let first = Bytes::from(vec![3u8; crate::MULTIPART_MIN_PART_SIZE]);
     let mut upload = store.put_multipart("u/k").await.expect("open");
     upload.put_part(first.clone(), None).await.expect("part 1");
@@ -1893,6 +1896,12 @@ async fn multipart_sends_put_block_and_put_block_list_and_abort_sends_nothing() 
     assert_eq!(fake.etag_of("u/k"), Some(outcome.etag.0.clone()));
     assert_eq!(outcome.version.0, outcome.etag.0);
     assert_eq!(fake.uncommitted_blocks(), 0);
+    // Whole, Range, then multipart create, part, complete and abort.
+    let put_kinds = || {
+        let billed = metrics.snapshot().billed.op(StoreOp::Put);
+        billed.attempts_by_kind
+    };
+    assert_eq!(put_kinds(), [0, 0, 0, 2, 1, 0].map(Count::Counted));
 
     fake.clear_requests();
     let mut upload = store.put_multipart("u/aborted").await.expect("open");
@@ -1903,6 +1912,11 @@ async fn multipart_sends_put_block_and_put_block_list_and_abort_sends_nothing() 
     upload.abort().await.expect("abort");
     assert_eq!(methods(&blob_requests(&fake, "u/aborted")), ["PUT"]);
     assert_eq!(fake.data_of("u/aborted"), None);
+    assert_eq!(
+        put_kinds(),
+        [0, 0, 0, 3, 1, 0].map(Count::Counted),
+        "the aborted upload's one part, and no abort request"
+    );
 }
 
 #[tokio::test]

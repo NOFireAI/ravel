@@ -137,7 +137,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use crate::{
     Capabilities, DelimitedList, Etag, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
     ObjectStoreBackend, PageToken, PartSequence, Pin, PinnedRead, PutMode, PutOptions, PutOutcome,
-    StoreError, UploadChecksum, Version, multipart_finished, multipart_poisoned,
+    StoreError, UploadChecksum, UploadPage, UploadPartsPage, Version, VersionPage,
+    multipart_finished, multipart_poisoned,
 };
 
 mod bucket_config;
@@ -157,6 +158,8 @@ pub(crate) mod http_date;
 
 pub(crate) mod list;
 use list::ListClient;
+
+mod inventory;
 
 pub(crate) mod connector;
 use connector::{GetObservation, ObservedStoreTime, S3HttpConnector, ShuffleResolver};
@@ -1351,6 +1354,14 @@ impl S3Store {
         let mut store = Self::with_http_config(config, http)?;
         store.page_size = page_size.max(1);
         Ok(store)
+    }
+}
+
+impl S3Store {
+    /// The page size as one request can ask for it: at most the 1000 entries S3
+    /// returns per response.
+    fn wire_page_size(&self) -> usize {
+        self.page_size.clamp(1, LIST_PAGE_SIZE)
     }
 }
 
@@ -2924,6 +2935,43 @@ impl ObjectStoreBackend for S3Store {
 
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
         connector::scope(StoreOp::ListDelimited, self.lister.list_delimited(prefix)).await
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<VersionPage, StoreError> {
+        connector::scope(
+            StoreOp::List,
+            inventory::list_versions(&self.lister, prefix, page, self.wire_page_size()),
+        )
+        .await
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<UploadPage, StoreError> {
+        connector::scope(
+            StoreOp::List,
+            inventory::list_uploads(&self.lister, prefix, page, self.wire_page_size()),
+        )
+        .await
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<UploadPartsPage, StoreError> {
+        connector::scope(
+            StoreOp::List,
+            inventory::list_upload_parts(&self.lister, key, upload_id, page, self.wire_page_size()),
+        )
+        .await
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {

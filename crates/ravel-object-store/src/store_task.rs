@@ -276,6 +276,35 @@ impl<T: ObjectStoreBackend + ?Sized> ObjectStoreBackend for TaggedStore<T> {
         as_task(self.task(), self.inner.list_delimited(prefix)).await
     }
 
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::VersionPage, StoreError> {
+        as_task(self.task(), self.inner.list_versions(prefix, page)).await
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPage, StoreError> {
+        as_task(self.task(), self.inner.list_uploads(prefix, page)).await
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPartsPage, StoreError> {
+        as_task(
+            self.task(),
+            self.inner.list_upload_parts(key, upload_id, page),
+        )
+        .await
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         as_task(self.task(), self.inner.delete(key)).await
     }
