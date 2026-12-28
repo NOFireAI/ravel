@@ -1,0 +1,325 @@
+# ADR-4714: Resolve the process's own cgroup for the memory limit
+
+Status: Accepted (2026-12-28); not implemented. Epic #4714. The number is
+the epic issue number. This ADR changes no persistent format, no object byte and no flag.
+It changes which files the server, the loader and `ravel-cli maintain` read
+to learn a cgroup memory limit, and which cgroups the memory gate's headroom
+term covers. When built it amends ADR-1170 (available-memory amendment) and
+ADR-2633 (host available memory amendment, decisions 1 and 6). Code
+references are to main at `cd4e22208`.
+
+Stage 0 (a profiled baseline) is skipped: the epic makes no performance
+claim. The three evidence blocks on #4714 are the baseline, and "Acceptance
+on a real host" below states the figures the fix has to reproduce.
+
+## Context
+
+### Three readers, one assumption
+
+Every reader of the cgroup memory limit opens fixed paths at the root of
+`/sys/fs/cgroup`:
+
+| Reader | Code | Files |
+|---|---|---|
+| Server sizing, `HostProfile::detect_cgroup_memory_limit_bytes` | `services/ravel-server/src/config.rs:6436` | `/sys/fs/cgroup/memory.max`, else `/sys/fs/cgroup/memory/memory.limit_in_bytes` |
+| Memory gate sampler, `HostMemoryFile::path` and `read_cgroup_available` | `services/ravel-server/src/memory_gate.rs:468` and `:547` | the same two, plus the usage and `memory.stat` files beside them |
+| `detect_host_memory_total_bytes`, used by `ravel-cli load`, `ravel-cli maintain` and the server's `mem_total_bytes` | `crates/ravel-maintain/src/config.rs:1593` | the same two limit files |
+
+Those files are this process's own only when `/sys/fs/cgroup` is the root of
+a private cgroup namespace, which is what a container on cgroup v2 gets by
+default from Docker and containerd. Anywhere else they belong to the root of
+the hierarchy. The v2 root has no `memory.max`, so the limit reads as
+unknown. On v1 the root's `memory.limit_in_bytes` holds the no-limit
+sentinel, with the same result.
+
+Even where the fixed path is the process's own cgroup, only that one cgroup
+is read. A limit on an ancestor is never seen, and the ancestor's limit can
+be the one that binds.
+
+### What was measured (#4714)
+
+1. **No namespace, limit ignored.** The server in a systemd user unit under
+   a slice with `MemoryMax=1900M MemorySwapMax=0`, on a host with
+   4,078,759,936 bytes of memory. Without a namespace the startup stamp
+   reads `cgroup_memory_limit_known=false` and the budget is 1,889,129,472
+   bytes (`derived-available`), which is 103,164,928 bytes below the cap.
+   Started through `unshare -Urm --cgroup` it reads
+   `cgroup_memory_limit_bytes=1992294400` and the budget is 1,186,988,032
+   bytes (`derived-cgroup`).
+2. **Ancestor limit, gate blind.** The unit and the slice above it both at
+   `MemoryMax=1900M`, the slice also holding RustFS and a process that grows
+   by 50 MB/s to 700 MB. `ravel_memory_gate_available_bytes` stayed between
+   735 and 870 MB for the 13 s the slice took to fill, and the kernel's
+   cgroup OOM killer took the server. Purges 0, gate refusals 0. With
+   `ravel-cli load` as the co-tenant under 80 connections the server was
+   killed in 3 of 3 runs. With the gate pointed by hand at the slice's
+   files it survived both.
+3. **The loader.** Under the same cap without a namespace `ravel-cli load`
+   derived its budget from the host's 4,078,759,936 bytes.
+
+### Who is exposed
+
+- systemd deployments with `MemoryMax=` on the unit or on a slice. That is
+  the usual way to cap a bare-metal or VM install.
+- Containers started without a private cgroup namespace
+  (`docker run --cgroupns=host`, and cgroup v1 hosts where the runtime does
+  not bind-mount the container's own cgroup).
+- Any limit on a parent cgroup shared with other processes.
+
+Not exposed: a host with no cgroup limit, and a container whose own cgroup
+carries the binding limit inside a private namespace.
+
+### What a process can see
+
+Two kernel facts bound what any fix can do. Both are from
+`cgroup_namespaces(7)` and `proc(5)`.
+
+- `/proc/self/cgroup` gives the process's cgroup path relative to the root
+  of its cgroup namespace. `/proc/self/mountinfo` gives, for each cgroup
+  mount, the mount point and the mount's root within the hierarchy (field
+  4), also relative to the namespace root. The process's cgroup directory
+  is the mount point joined to the cgroup path with the mount's root
+  stripped from its front. Joining the path to the mount point without
+  stripping the root is wrong whenever the mount is not of the hierarchy
+  root, which is what Docker does on cgroup v1.
+- A process in a private cgroup namespace cannot name any cgroup above the
+  namespace root through a cgroup mount made inside that namespace. A limit
+  set there is invisible from inside. This covers a Kubernetes pod-level
+  limit seen from a container, and evidence 2 as it was set up (the server's
+  unit had its own namespace and the binding limit was on the slice above).
+
+So a walk up the hierarchy fixes the no-namespace cases completely and
+cannot fix a limit above a namespace root. Nothing a process reads can.
+
+## Decision
+
+The server, the loader and `ravel-cli maintain` resolve the process's own
+cgroup, walk from it to the top of the hierarchy they can see, and use every
+finite memory limit on that chain. The fixed paths remain as the fallback.
+
+```mermaid
+flowchart TD
+    A["/proc/self/cgroup"] --> R["resolve the chain<br/>(ravel-maintain, one resolver)"]
+    B["/proc/self/mountinfo"] --> R
+    R -->|"cannot resolve"| F["fixed paths under /sys/fs/cgroup<br/>(today's behaviour)"]
+    R --> C["chain: own cgroup, parent, ..., mount point"]
+    F --> C
+    C --> L["limit = smallest finite limit on the chain"]
+    C --> H["headroom = smallest<br/>limit - usage + inactive file<br/>over the limited cgroups"]
+    L --> S1["server: HostProfile, budget (derived-cgroup),<br/>gate floors"]
+    L --> S2["ravel-cli load and maintain:<br/>detect_host_memory_total_bytes"]
+    H --> G["memory gate sampler:<br/>min(MemAvailable, headroom)"]
+```
+
+### 1. One resolver, in `ravel-maintain`
+
+A new module in `ravel-maintain` owns the resolution. `ravel-server` and
+`ravel-cli` already depend on that crate for
+`detect_host_memory_total_bytes`, so no dependency is added. The resolver
+reads through an injected filesystem root, so every case below is a fixture
+directory in a test and none needs a real cgroup.
+
+The server's startup detection, the gate sampler and
+`detect_host_memory_total_bytes` all call it. The duplicate of the limit
+read in `services/ravel-server/src/config.rs` and the path table in
+`memory_gate.rs` are removed. One resolver is a correctness requirement, not
+tidiness: the sampler warns when the terms it reads differ from the source
+resolved at startup, and two resolvers that disagree on one host would fire
+that warning on a healthy server.
+
+### 2. Finding the chain
+
+1. Read `/proc/self/cgroup`. If a line names the `memory` controller (v1,
+   `<id>:<controllers>:<path>` with `memory` in the comma-separated list),
+   the hierarchy is v1 and that line's path is used. Otherwise the `0::`
+   line is used and the hierarchy is v2. A hybrid host, where the unified
+   hierarchy is mounted and memory is still a v1 controller, takes the v1
+   branch by this rule.
+2. Find the matching mount in `/proc/self/mountinfo`: filesystem type
+   `cgroup2` for v2, or type `cgroup` with `memory` among its super options
+   for v1. Take its mount point and root.
+3. Strip the mount's root from the front of the cgroup path. The leaf
+   directory is the mount point joined to what remains.
+4. The chain is the leaf and each parent directory up to and including the
+   mount point.
+
+The resolver falls back to the fixed paths, as a chain of one directory
+(`/sys/fs/cgroup` for v2, then `/sys/fs/cgroup/memory` for v1, in today's
+order), when any of these holds: either proc file cannot be read or parsed,
+no matching mount exists, the cgroup path does not start with the mount's
+root (which includes a path containing `..`, as a process outside its
+namespace root reports), or the leaf directory does not exist. The fallback
+keeps every deployment that works today working the same way.
+
+### 3. The limit
+
+The limit is the smallest finite value of the limit file over the chain:
+`memory.max` on v2, `memory.limit_in_bytes` on v1. `max`, the v1 no-limit
+sentinel and a missing file are not finite and are skipped. A missing file
+is normal on v2: the root has none, and neither does a cgroup whose parent
+has not enabled the memory controller for its children.
+
+This limit replaces the fixed-path read in both
+`HostProfile::cgroup_memory_limit_bytes` and
+`detect_host_memory_total_bytes`. Everything downstream is unchanged: the
+`derived-cgroup` budget, `mem_total_bytes` as `MemTotal` capped by the
+limit, the gate's floors, the loader's and `maintain`'s budgets.
+
+The `host profile detected` line gains `cgroup_memory_limit_path`, the
+directory the limit came from, or empty when no limit is known. An operator
+who sets a limit and sees `cgroup_memory_limit_known=false` can then tell
+which cgroup was read.
+
+`memory.high` and the swap limits are not read. `memory.high` throttles and
+reclaims; it does not kill, and the budget is about the kill.
+
+### 4. The gate's headroom
+
+On each sample the cgroup term is the smallest
+`limit - usage + inactive file`, saturating at zero, over the cgroups on the
+chain that carry a finite limit on that sample. Usage and the inactive file
+count are read from the same directory as the limit they are subtracted
+from (v2 `memory.current` and `memory.stat`'s `inactive_file`; v1
+`memory.usage_in_bytes` and `total_inactive_file`). A cgroup's usage
+includes its descendants, so an ancestor's term counts every process that
+shares its limit, which is what evidence 2 was missing.
+
+A limited cgroup whose usage or stat file does not parse on a sample is
+left out of that sample's minimum. If no limited cgroup yields a term, the
+cgroup term is absent and `MemAvailable` stands alone, as today. The final
+reading is still the smaller of `MemAvailable` and the cgroup term, and
+`available_source` keeps its three values.
+
+The sampler re-reads `/proc/self/cgroup` on every sample and resolves the
+chain again only when the path differs from the last one. A process moved
+to another cgroup is then followed on the next sample for the cost of one
+small file read. The limit files are read on every sample, as today, so a
+limit that changes is seen.
+
+Cost per sample: one read of `/proc/self/cgroup`, one limit file per
+directory on the chain, and a usage and a stat file per limited cgroup. A
+systemd service is three to five directories deep with one or two limits.
+The sampler's interval is unchanged.
+
+### 5. What is not fixed, and what the docs say
+
+A limit above the root of a private cgroup namespace stays invisible (see
+"What a process can see"). The operations guide states the rule for that
+case: give the server's own cgroup a memory limit, sized at or below any
+limit above it, and keep other processes out of that cgroup. On Kubernetes
+that is a memory limit on the server's container. The same section keeps
+`--memory-budget-bytes` and `--load-memory-bytes` as the explicit override.
+
+### 6. Tests
+
+- Fixture trees for: v2 in a private namespace (`0::/`), v2 under systemd
+  with no namespace (`0::/system.slice/ravel.service`, limit on the unit),
+  the same with the only limit on the slice, limits on both with the
+  ancestor smaller, v1 with the container's cgroup bind-mounted (mount root
+  equals the cgroup path), v1 with no bind mount, hybrid, the root cgroup
+  with no `memory.max`, a `..` path, a missing leaf directory, and
+  unreadable proc files. Each asserts the exact chain and the exact limit.
+- Gate fixtures: a co-tenant under a shared parent drives the parent's
+  headroom below the close floor while the leaf's own headroom is above it,
+  and the gate closes. This is evidence 2 with the namespace removed. The
+  test is shown failing against the leaf-only read.
+- Reachability: the server's startup path and the sampler are driven
+  through the same entry points `main` uses, over a fixture root, so the
+  resolver is proven wired and not only unit-tested. A Linux-only test
+  resolves the real `/proc/self/cgroup` of the test process and asserts the
+  leaf directory exists, which CI runners (no private namespace) exercise.
+- Property test for the two proc parsers: arbitrary input gives a typed
+  miss, never a panic.
+
+### Acceptance on a real host
+
+Evidence 1 is re-run with the no-namespace arm, same unit and cap. Expected,
+each present exactly once in the startup log:
+
+| Figure | Expected |
+|---|---|
+| `cgroup_memory_limit_known` | `true` |
+| `cgroup_memory_limit_bytes` | 1,992,294,400 |
+| `memory_budget_bytes` | 1,186,988,032, `source="derived-cgroup"` |
+| `host_memory_bytes` (gate) | 1,992,294,400 |
+| `available_source` | `meminfo+cgroup` |
+
+Evidence 2 is re-run without the server's private namespace: the gate's
+available reading falls with the slice's headroom and the server is not
+OOM-killed. Evidence 3 is re-run: `ravel-cli load` reports a host total of
+1,992,294,400 bytes. The figures are posted to #4714 before the runs.
+
+## Rejected alternatives
+
+- **Resolve the process's own cgroup and read only that one.** Fixes
+  evidence 1 and 3 and leaves evidence 2. The comment on #4714 offers this
+  with a documentation note for the shared-parent case. It lost because the
+  walk costs one more loop over directories the resolver already has, and
+  the shared slice is not exotic: `ravel-cli load` beside the server under
+  one slice killed the server 3 times in 3.
+- **Documentation only.** Tell operators to pass `--memory-budget-bytes`
+  and run in a namespace. Leaves a systemd `MemoryMax=` install sizing
+  itself 103 MB below its cap with no warning, which is the first thing a
+  bare-metal operator does.
+- **Join the cgroup path to the mount point without the mount root**, as
+  the issue sketches. Wrong under Docker on cgroup v1, where the mount's
+  root is the container's own cgroup and the join would name a directory
+  that does not exist.
+- **Parse `/proc/self/cgroup` only and assume `/sys/fs/cgroup` as the mount
+  point.** Breaks on v1 controller mounts and on any host that mounts
+  cgroup2 elsewhere; mountinfo is one more file.
+- **A `--cgroup-path` flag.** Moves the kernel's bookkeeping to the
+  operator and is wrong after the first unit rename. The explicit budget
+  flags already exist for the operator who wants to override.
+- **Use PSI or `memory.events` instead of headroom.** A different signal
+  with different floors; it would replace ADR-2633's gate, not fix what it
+  reads.
+- **Resolve the chain once at startup.** A process moved between cgroups
+  (systemd does this for a unit that changes slices, and some supervisors
+  start a child before placing it) would be sampled against a stale chain
+  for its whole life.
+
+## Consequences
+
+- A server under systemd `MemoryMax=` with no namespace now derives its
+  budget from the limit. On upgrade its `memory_budget_bytes` drops (in
+  evidence 1 from 1,889,129,472 to 1,186,988,032) and the source changes
+  from `derived-available` to `derived-cgroup`. That is the fix, and it is
+  a visible change: the CHANGELOG entry says so. An explicit
+  `--memory-budget-bytes` is unaffected.
+- A finite limit on any visible ancestor now caps the budget and feeds the
+  gate, including one the operator did not think of as the server's. The
+  new `cgroup_memory_limit_path` field names it.
+- On cgroup v1 an ancestor's limit is treated as binding. That holds under
+  hierarchical accounting, which systemd and the container runtimes use and
+  which current kernels no longer let a cgroup turn off. On an old kernel
+  with `memory.use_hierarchy=0` the result is a budget smaller than needed,
+  never larger.
+- The gate reads more files per sample (decision 4). No new metric, flag or
+  label.
+- A limit above a private namespace root is still not seen. The operations
+  guide states the deployment rule instead (decision 5).
+- `ravel-bench`'s two callers of `detect_host_memory_total_bytes` pick up
+  the same resolution with no change of their own.
+
+## Other ADRs this changes
+
+Both amendments are written in the commit that changes the server, not in
+this one, so each ADR keeps describing the code as it stands.
+
+- **ADR-1170, available-memory amendment.** "A cgroup memory limit is
+  present" becomes the smallest finite limit on the resolved chain.
+- **ADR-2633, host available memory amendment.** Decision 1's cgroup term
+  becomes the smallest headroom over the limited cgroups on the chain, and
+  decision 6's `available_source` rule reads the resolved limit.
+
+## Task decomposition
+
+Two waves, because the server task builds on the resolver's API and both
+tasks would otherwise meet in `ravel-maintain`.
+
+| Task | Crates | Delivers |
+|---|---|---|
+| T1 | ravel-maintain | The resolver module, its fixtures and property test; `detect_host_memory_total_bytes` on the resolved limit; loader and maintain docs |
+| T2 | ravel-server | `HostProfile` and the gate sampler on the resolver; `cgroup_memory_limit_path`; the gate and reachability tests; configuration, flags, observability and troubleshooting docs; the ADR-1170 and ADR-2633 amendments; CHANGELOG |
+| T3 | none (measurement) | The real-host acceptance runs above, pre-registered on #4714 |
