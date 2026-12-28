@@ -872,8 +872,14 @@ miss (fail-open to at-least-once), never the reverse.
 ## `store inventory`
 
 The command reports how many objects and bytes the bucket holds, in four
-breakdowns: by state, by key class, by age and by storage class. It sends
-listing requests only. It reads no object, writes nothing and deletes nothing.
+breakdowns: by state, by key class, by age and by storage class. The report is
+made from listing requests alone. The command reads no object, writes nothing
+and deletes nothing.
+
+Building the store sends no request on S3 and GCS. On Azure it sends Get Account
+Information, once or twice, as for any command that uses the store, and the
+`LIST calls` line of the report does not count it. A credential that is not static is fetched
+from its own credential service.
 
 ```sh
 ravel-cli --store s3 store inventory --store-cost-profile profile.toml
@@ -883,6 +889,7 @@ ravel-cli --store s3 store inventory --store-cost-profile profile.toml
 store: s3
 prefix: ""
 total: 4 objects, 160 bytes
+total complete: yes
 
 state                     objects                bytes
 current                         2                  107
@@ -914,8 +921,8 @@ GLACIER                         1                   40           not priced
 STANDARD                        1                  100         $0.000000100
 STANDARD_IA                     1                   13           not priced
 
-storage cost: $0.000000100 per month for 100 bytes under profile "mine"; 60 bytes not priced
-delete markers: 1
+storage cost: $0.000000100 per month for 100 bytes under profile "mine"; 60 bytes not priced; total complete: yes
+delete markers: 2
 LIST calls: 6 (pages: 0 object, 2 version, 1 upload, 2 upload part)
 ```
 
@@ -931,6 +938,25 @@ LIST calls: 6 (pages: 0 object, 2 version, 1 upload, 2 upload part)
 The rows of each breakdown add up to the total. If they do not, the command
 prints the report and then exits non-zero.
 
+### What the total covers
+
+`total` is the bytes and objects of every state row that has a figure. The
+storage cost is computed from the same bytes. The `total complete` line, the end
+of the `storage cost` line and `total.complete` in the JSON form say whether
+that is everything:
+
+| Case | `total.complete` | `total.left_out` |
+|---|---|---|
+| `noncurrent` and `incomplete_upload` both have a figure, zero included | `true` | `[]` |
+| the listing of versions was refused | `false` | `["noncurrent"]` |
+| the listing of uploads, or of the parts of one, was refused | `false` | `["incomplete_upload"]` |
+| the memory store, GCS and Azure, which have neither listing in Ravel | `false` | `["noncurrent", "incomplete_upload"]` |
+
+The last case is `false` by design. A GCS or an Azure bucket can hold old
+versions and unfinished uploads that the provider bills, and the command cannot
+tell such a bucket from one that holds none. `held` and `delayed` are not in
+`left_out`: those objects are in the total, counted in the other states.
+
 ### States
 
 | State | What it counts | Where it is available |
@@ -942,15 +968,60 @@ prints the report and then exits non-zero.
 | `incomplete_upload` | multipart uploads neither completed nor aborted, with the bytes of their stored parts | S3, with permission to list uploads and their parts |
 
 Where a state has no figure, its row prints the reason in place of the counts,
-as `held` does above, so a zero in this table is a count. Ravel records holds and pending deletions
+as `held` does above, so a zero in this table is a count of what the listing
+returned. Ravel records holds and pending deletions
 inside objects, and the command reads none, so `held` and `delayed` have no
 figure on any backend. Those objects are counted in the other states.
 
-On S3 the full report needs `s3:ListBucketVersions`,
-`s3:ListBucketMultipartUploads` and `s3:ListMultipartUploadParts`. Without the
-first, the command lists current objects with `s3:ListBucket`, and the
-`noncurrent` row has no figure. If the listing of one upload's parts is
-refused, the whole `incomplete_upload` row has no figure.
+Some S3-compatible stores list incomplete uploads only for a prefix that is an
+exact object key. MinIO documents this. On such a store the listing succeeds and
+is empty, so the `incomplete_upload` row can read 0, and the total can call
+itself complete, while uploads exist. The command was not verified against such
+a store.
+
+### Permissions on S3
+
+The full report needs `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`
+and `s3:ListMultipartUploadParts`. Without the first, the command lists current
+objects with `s3:ListBucket`, and the `noncurrent` row has no figure. If the
+listing of one upload's parts is refused, the whole `incomplete_upload` row has
+no figure.
+
+No role file under [`deploy/iam`](../../deploy/iam/README.md) grants any of the
+three, and each `s3:ListBucket` grant in those files names the prefixes it
+allows. So with a shipped role:
+
+- The default, the whole bucket, is refused: no grant allows the empty prefix.
+- `--prefix t/` is allowed by all four roles and lists the current objects of
+  every tenant.
+- `--prefix sys/` and `--prefix t/<tenant_hash>/` are allowed by the admin role
+  only. The other three allow narrower prefixes below a tenant, such as
+  `t/<tenant_hash>/<signal>/l0/`.
+- The report then has current objects only, with `noncurrent` and
+  `incomplete_upload` in `total.left_out`.
+
+For the full report, add these statements to the policy of the identity that
+runs the command, with your bucket name:
+
+```json
+[
+  {
+    "Sid": "InventoryListBucket",
+    "Effect": "Allow",
+    "Action": ["s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
+    "Resource": "arn:aws:s3:::my-ravel-bucket"
+  },
+  {
+    "Sid": "InventoryListUploadParts",
+    "Effect": "Allow",
+    "Action": "s3:ListMultipartUploadParts",
+    "Resource": "arn:aws:s3:::my-ravel-bucket/*"
+  }
+]
+```
+
+They have no prefix condition, so they show every key of the bucket. They were
+not tried against AWS.
 
 ### Key classes
 
@@ -991,13 +1062,13 @@ durations.
 |---|---|
 | `report_version` | `1`. A removed, renamed or redefined field raises it. A new field does not. |
 | `store`, `prefix`, `now_unix_ms` | the backend, the prefix, and the time that ages are measured from |
-| `total` | `objects`, `bytes` |
+| `total` | `objects`, `bytes`: the sum of every state row that has a figure. `complete`: `false` when `noncurrent` or `incomplete_upload` has no figure. `left_out`: the names of those rows, `[]` when `complete` is `true`. |
 | `states[]` | `state`, `available`, `objects`, `bytes`, `reason`. When `available` is `false`, `objects` and `bytes` are `null` and `reason` says why. |
 | `key_classes[]` | `key_class`, `objects`, `bytes` |
 | `age_bands[]` | `age_band`, `min_age_days` (inclusive), `max_age_days` (exclusive), `objects`, `bytes` |
 | `storage_classes[]` | `storage_class` (`null` when not reported), `objects`, `bytes`, `nanodollars_per_month` (`null` when not priced) |
 | `pricing` | `profile`, `nanodollars_per_month`, `priced_bytes`, `unpriced_bytes` |
-| `delete_markers` | delete markers on a versioned bucket. They are not in `total`. |
+| `delete_markers` | delete markers on a versioned bucket, `null` when versions are not available. They are not in `total`. |
 | `requests` | `list_calls`, `object_pages`, `version_pages`, `upload_pages`, `upload_part_pages` |
 
 `list_calls` counts a refused listing too, so it can be larger than the sum of

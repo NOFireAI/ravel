@@ -1180,6 +1180,52 @@ reads are refused, the commands report every bucket condition as unknown, and
 that holds those four actions. Whether a shipped role should carry them is
 issue #2230.
 
+## Inventory listings: granted by no template
+
+`ravel-cli store inventory` lists object versions, incomplete multipart uploads
+and the parts of each. No template here grants the actions those need:
+`s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and
+`s3:ListMultipartUploadParts`. Every `s3:ListBucket` statement in the four files
+carries an `s3:prefix` condition, and none of them allows the empty prefix. So
+under a shipped role:
+
+| `--prefix` | `admin.json` | `gateway.json` | `query.json` | `maintain.json` |
+|---|---|---|---|---|
+| none (the whole bucket) | refused | refused | refused | refused |
+| `t/` | current objects | current objects | current objects | current objects |
+| `sys/` | current objects | refused | refused | refused |
+| `t/<tenant_hash>/` | current objects | refused | refused | refused |
+| `t/<tenant_hash>/<signal>/l0/` | current objects | current objects | current objects | current objects |
+
+"Current objects" is a report whose `noncurrent` and `incomplete_upload` rows
+are not available and whose `total.complete` is `false`. `t/` covers every
+tenant and leaves out `sys/`, `admission/` and `quarantine/`.
+
+For the full report, add two statements to the policy of the identity that runs
+the command. They have no prefix condition, so that identity can see every key
+of the bucket:
+
+```json
+[
+  {
+    "Sid": "InventoryListBucket",
+    "Effect": "Allow",
+    "Action": ["s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
+    "Resource": "arn:aws:s3:::my-ravel-bucket"
+  },
+  {
+    "Sid": "InventoryListUploadParts",
+    "Effect": "Allow",
+    "Action": "s3:ListMultipartUploadParts",
+    "Resource": "arn:aws:s3:::my-ravel-bucket/*"
+  }
+]
+```
+
+`s3:ListBucket` is not among them: where versions can be listed, the command
+does not send the plain object listing. The statements were not tried against
+AWS. Issue #5633 adds a role that carries them.
+
 ## EKS Pod Identity: one role per ServiceAccount
 
 A `RavelCluster` with `spec.storage.s3.auth: podIdentity` holds no access
