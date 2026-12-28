@@ -327,7 +327,8 @@ the rest. (It was struck: see the 2026-12-28 AWS-run correction below.)
   our reading of the policy language a second time. `iam_templates.rs`
   already does that.
 - **AWS only.** Needs credentials and a cloud bucket on every run, so it
-  cannot run on a pull request. Kept as the manual run of decision 9.
+  cannot run on a pull request. Kept as the manual run of decision 9. (That
+  run was struck: see the 2026-12-28 AWS-run correction.)
 - **More legs on the acknowledgement drill.** A different old release, a
   different verdict and a different clock. Two behaviours in one script share
   every red run.
@@ -350,7 +351,8 @@ the rest. (It was struck: see the 2026-12-28 AWS-run correction below.)
 - A pinned client image for the store's admin interface enters the tree, and
   the `1.0.0-glibc` store image gains a second user.
 - The drill's policies are the shipped files less two condition keys and the
-  KMS statement. Only AWS evaluates the files whole (decision 9).
+  KMS statement. Only AWS evaluates the files whole (decision 9; no drill run
+  does so: see the 2026-12-28 AWS-run correction).
 - The drill depends on libfaketime in the workflow image, with a stated way
   out.
 - Not covered: Object Lock and bucket versioning, the operator, and any
@@ -379,7 +381,8 @@ separate waves.
 - **R6, the AWS run** (low, after R4, manual). Needs a sandbox bucket and
   role from the owner.
 
-R1, R2 and R5 are wave 1. R3 is wave 2. R4 is wave 3. R6 is last.
+R1, R2 and R5 are wave 1. R3 is wave 2. R4 is wave 3. R6 is last. (R6 was
+struck: see the 2026-12-28 AWS-run correction.)
 
 ## Correction (2026-12-27): a family is activated one version at a time
 
@@ -622,10 +625,19 @@ of `erasure` read: it holds every catalog command.
 
 ## Correction (2026-12-28): the AWS run of decision 9 is struck
 
-<!-- amendment-applies: sections="9. One run on AWS, on request" pointer="2026-12-28 AWS-run correction" -->
+<!-- amendment-applies: sections="9. One run on AWS, on request|Rejected alternatives|Consequences|Task decomposition" pointer="2026-12-28 AWS-run correction" -->
 
 The owner struck the manual run on AWS on 2026-12-28 (#5573). Decision 9 said
-it could be struck without changing the rest, and nothing else changes.
+it could be struck without changing the rest.
+
+The means decision 9 describes were not built either. The drill does not take
+its endpoint and credentials from the environment: it starts the store itself,
+on loopback, and sets the endpoint and the keys of every process from that
+store (`scripts/compat/retention-upgrade-drill.sh`), and the workflow's
+`workflow_dispatch` has no input. The legs also move the store's clock
+(decision 6), which a bucket on AWS does not allow. So the drill runs only
+against the store it starts, and a run on AWS needs a different drill, not a
+bucket.
 
 What stands in its place is narrower than a run. On 2026-12-27 AWS's IAM policy
 simulator evaluated the role files whole, with their condition keys and the KMS
@@ -637,6 +649,9 @@ the read and denied the write and the deletes.
 
 What no run covers: the drill has run only on RustFS, which loads the role files
 less the `s3:if-none-match` and `s3:if-match` condition keys and the one KMS
-statement of each file. No drill has had AWS evaluate a request against a
-bucket, so the conditional-write statements and the KMS statements are not
-exercised by any leg.
+statement of each file. The statements that carried a condition are still
+loaded, without it, so on those keys the drill's policies allow more than the
+shipped ones. No drill has had AWS evaluate a request against a bucket, so the
+conditions of the conditional-write statements and the KMS statements are not
+exercised by any leg. The simulator calls above are all on `cidx/` and reach
+neither.
