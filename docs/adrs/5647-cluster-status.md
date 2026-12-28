@@ -190,7 +190,10 @@ as today. A stale entry leaves the answer when its key is reaped.
 A query worker record has the same states, plus `drained` for a record that
 carries the drained stamp: a worker that stopped on purpose. A query worker
 that crashed is `stale`, verified or not by the same two rules, until the
-maintain role reaps its key.
+maintain role reaps its key. `drained` is read from the record, so it is
+reported only while the key's LIST mtime is inside the liveness window. After
+that the key is skipped without a GET and a drained worker shows as `stale`
+and unverified, like a crashed one, until it is reaped.
 
 The snapshot also carries the time of the last successful read, the last
 error if the latest read failed, and whether the set in use is the process
@@ -215,13 +218,16 @@ it enumerated: tenant hash, signal, shard count. The handler runs `owner()`
 over them with the snapshot's live set, in memory.
 
 A cycle can fail to enumerate part of the deployment: the loop skips a
-tenant and signal whose shard count it could not read. The published enumeration therefore
-carries the number of tenants and of (tenant, signal) pairs the cycle left
-out, and `ownership` carries `"complete": false` with those two counts when
-either is above zero. The unit counts and the skew then cover the enumerated
-units only, and the section says so. A cycle whose `t/` listing failed
-publishes nothing, and the section is `degraded` on the previous cycle's
-enumeration, or `unavailable` with `not_read_yet` when there is none.
+tenant and signal whose shard count it could not read. The published
+enumeration therefore carries the (tenant, signal) pairs the cycle left out,
+and `ownership` carries `"complete": false` with the number of those pairs
+and of the tenants they belong to when there is at least one. The unit counts
+and the skew then cover the enumerated units only, and the section says so.
+
+A cycle whose `t/` listing failed publishes no enumeration, only the failure.
+The section is then `degraded` on the previous cycle's enumeration, or
+`unavailable` with `store_error` when there is none. `not_read_yet` means no
+cycle has finished since the process started.
 
 The default answer holds per-worker unit counts and the largest share over
 the mean. Unit rows are returned only for `?tenant_hash=<32 hex>`, so one
@@ -229,8 +235,10 @@ tenant's rows are at most three signals times its shard count. The parameter
 is the hash and not the tenant id, because the maintenance loop knows tenants
 only as the hashes it lists under `t/`, and the route must not depend on a
 `--mode maintain` process holding the tenant hash key. `ravel-cli cluster
-status --tenant <id>` prints the hash. A hash the last enumeration did not
-hold gets an empty row list marked `unknown_tenant`, not an error. There is
+status --tenant <id>` prints the hash. A signal the cycle left out for that
+tenant is returned as a row marked `not_enumerated` with no owner. A hash the
+last enumeration neither held nor left out gets an empty row list marked
+`unknown_tenant`, not an error. There is
 no all-units mode in Phase 1.
 
 `ownership` names the cycle its enumeration came from and its age. It covers
