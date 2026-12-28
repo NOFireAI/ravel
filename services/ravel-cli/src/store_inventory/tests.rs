@@ -363,7 +363,8 @@ fn each_age_boundary_is_the_start_of_the_older_band() {
 #[tokio::test]
 async fn a_breakdown_that_lost_an_entry_is_refused() {
     let (store, _) = fixture(MemoryStore::new()).await;
-    let tampered: [(&str, fn(&mut Report)); 5] = [
+    type Tamper = fn(&mut Report);
+    let tampered: [(&str, Tamper); 5] = [
         ("state", |r| r.states[0].bytes = Some(0)),
         ("state", |r| r.states[0].objects = Some(0)),
         ("key class", |r| r.key_classes[0].counts.objects -= 1),
