@@ -487,6 +487,170 @@ async fn acknowledged_row_families_render_every_cause_from_zero() {
     }
 }
 
+/// The flush triggers as the data-PUT families spell them (ADR-5559 decision 3).
+const DATA_PUT_TRIGGERS: [&str; 6] = [
+    "by_size",
+    "by_age",
+    "by_age_adaptive",
+    "by_age_floor",
+    "by_arrival",
+    "manual",
+];
+
+/// Every sample line of the data-PUT families in a scrape.
+fn data_put_samples(body: &str) -> BTreeSet<&str> {
+    body.lines()
+        .filter(|line| line.starts_with("ravel_ingest_data_put"))
+        .collect()
+}
+
+/// The 36 data-PUT samples of an ingest process, twelve families by three
+/// signals: zero, but for the (count, bytes) `by_arrival` gives a signal.
+fn expected_data_put_samples(mode: &str, by_arrival: &[(&str, u64, u64)]) -> BTreeSet<String> {
+    let mut samples = BTreeSet::new();
+    for trigger in DATA_PUT_TRIGGERS {
+        for signal in ["metrics", "logs", "spans"] {
+            let moved = by_arrival
+                .iter()
+                .find(|(moved, _, _)| *moved == signal && trigger == "by_arrival");
+            let (puts, bytes) = moved.map_or((0, 0), |(_, puts, bytes)| (*puts, *bytes));
+            for (measure, value) in [("puts", puts), ("put_bytes", bytes)] {
+                samples.insert(format!(
+                    "ravel_ingest_data_{measure}_{trigger}_total\
+                     {{mode=\"{mode}\",signal=\"{signal}\"}} {value}"
+                ));
+            }
+        }
+    }
+    assert_eq!(samples.len(), 36);
+    samples
+}
+
+fn assert_data_put_samples(body: &str, expected: &BTreeSet<String>) {
+    let expected: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(data_put_samples(body), expected);
+}
+
+/// ADR-5559 decision 3: the twelve data-PUT families are declared once and
+/// render every signal from zero in the modes that run an ingest router, 36
+/// series in all, and none in query mode.
+#[tokio::test]
+async fn data_put_families_render_every_signal_from_zero() {
+    for (mode, ingest_label) in [
+        (Mode::All, Some("all")),
+        (Mode::Gateway, Some("gateway")),
+        (Mode::Query, None),
+    ] {
+        let running = start_test_server(mode, u64::MAX, false).await;
+        let body = scrape(&running).await;
+        running.shutdown().await.expect("graceful shutdown");
+        let expected =
+            ingest_label.map_or_else(BTreeSet::new, |mode| expected_data_put_samples(mode, &[]));
+        assert_data_put_samples(&body, &expected);
+        for trigger in DATA_PUT_TRIGGERS {
+            for measure in ["puts", "put_bytes"] {
+                let family = format!("ravel_ingest_data_{measure}_{trigger}_total");
+                for line in [
+                    format!("# TYPE {family} counter\n"),
+                    format!("# HELP {family} "),
+                ] {
+                    assert_eq!(
+                        body.matches(&line).count(),
+                        usize::from(ingest_label.is_some()),
+                        "mode {mode:?}, {line:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// One strict-arrival write per signal through the server's OTLP endpoints
+/// moves that signal's arrival pair to one PUT and the size of the data object
+/// in the store, and leaves the other 30 samples at zero.
+#[tokio::test]
+async fn data_put_families_move_with_a_write_of_each_signal() {
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+
+    let store = Arc::new(MemoryStore::new());
+    let running = ravel_server::start(
+        test_server_config(Mode::All, u64::MAX, false),
+        store.clone(),
+        store.clone(),
+        Arc::new(StoreMetrics::default()),
+        None,
+    )
+    .await
+    .expect("server starts");
+
+    let now_ns = admission_now_ns();
+    let logs = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    time_unix_nano: now_ns as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let traces = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![7; 16],
+                    span_id: vec![7; 8],
+                    name: "checkout".to_string(),
+                    start_time_unix_nano: now_ns as u64,
+                    end_time_unix_nano: now_ns as u64 + 1_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let tenant = TenantId::new("acme").hash().to_hex();
+    let mut moved = Vec::new();
+    for (signal, key_segment, path, body) in [
+        (
+            "metrics",
+            "m",
+            "metrics",
+            export_request(1, now_ns).encode_to_vec(),
+        ),
+        ("logs", "l", "logs", logs.encode_to_vec()),
+        ("spans", "s", "traces", traces.encode_to_vec()),
+    ] {
+        let written = reqwest::Client::new()
+            .post(format!("http://{}/v1/{path}", running.http_addr))
+            .header("x-ravel-ingest-mode", "strict-arrival")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/x-protobuf")
+            .body(body)
+            .send()
+            .await
+            .expect("export request completes");
+        assert_eq!(written.status(), 200, "{signal}");
+        let objects = list_all(store.as_ref(), &format!("t/{tenant}/{key_segment}/l0/"))
+            .await
+            .expect("list data objects");
+        assert_eq!(objects.len(), 1, "{signal}: {objects:?}");
+        assert!(objects[0].size > 0);
+        moved.push((signal, 1, objects[0].size));
+        assert_data_put_samples(
+            &scrape(&running).await,
+            &expected_data_put_samples("all", &moved),
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// One declaration of counter `family` and one zero sample per ingest signal
 /// in the modes that run an ingest router, none in query mode.
 async fn assert_zero_per_ingest_signal(family: &str) {

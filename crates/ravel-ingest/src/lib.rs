@@ -16,6 +16,7 @@ mod compat_get_store;
 #[cfg(test)]
 mod compat_signal_tests;
 mod config;
+mod data_puts;
 mod deferral;
 mod error;
 mod flush_share;
@@ -68,6 +69,7 @@ pub use config::{
     RlogZstdLevelError, SEGMENT_FORMAT_VERSION, SPAN_SEGMENT_FORMAT_VERSION,
     STRICT_VISIBILITY_RESERVE_NS, buffer_memory_backstop_bytes, plausible_ingest_clock,
 };
+pub use data_puts::{DataPutTotals, DataPutsSnapshot};
 pub use error::WriteError;
 pub use format_floor::{
     BelowFormatFloor, FloorAboveWriter, FloorAdmission, FormatFamily, FormatFloorFamilySnapshot,

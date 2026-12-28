@@ -4,7 +4,7 @@
 //! # Counting convention
 //!
 //! Identical to [`crate::metrics`]'s, and worth restating because mixing the
-//! two timing conventions up misreads the numbers. Every counter here is a
+//! timing conventions up misreads the numbers. Every counter here is a
 //! monotonic process-global total with **no per-shard and no per-tenant
 //! dimension**: a single [`LogIngestMetrics`] is constructed once by the log
 //! router and shared by every log shard actor through an `Arc`, so a value is
@@ -22,6 +22,10 @@
 //!   strict waiters are acked, i.e. at the flush's terminal outcome. They
 //!   count strict-mode waiters only: a buffered-mode flush, or an age/size
 //!   flush with no strict waiter attached, records zero on both.
+//! - **Data-PUT time.** `data_puts` counts a flush, under the trigger that
+//!   opened it, once the PUT of its data object is accepted. A flush abandoned
+//!   before or at that PUT is in `flushes_by_*` and not here; one abandoned at
+//!   its commit-record PUT is in both.
 //!
 //! `flushes_manual` covers every [`FlushTrigger::Manual`] flush: an explicit
 //! flush request, the shutdown drain, and the channel-close drop-path drain.
@@ -42,6 +46,7 @@ use ravel_types::TenantHash;
 use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::{TenantCount, TenantPutAttribution, TenantTopK};
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
+use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
 use crate::generation::HandBackReason;
 use crate::log_latency::{FlushPhase, LogLatency, LogLatencySnapshot, StrictAckPhase};
 use crate::metrics::{FlushTrigger, ShardSkew, ShardSkewStats};
@@ -385,6 +390,9 @@ pub struct LogIngestMetrics {
     /// written (ADR-5479 decision 5). Counts rows, where the `abandoned_*`
     /// counters count flushes of either mode.
     acked_rows: AckedRowCounters,
+    /// Data objects put and their body bytes, by flush trigger (ADR-5559
+    /// decision 3). Success-time, unlike `flushes_by_*`.
+    data_puts: DataPutCounters,
 }
 
 /// Point-in-time copy of [`LogIngestMetrics`] for scraping. See the
@@ -556,6 +564,10 @@ pub struct LogIngestMetricsSnapshot {
     /// written (ADR-5479 decision 5). The log pipeline leaves
     /// `shutdown_overrun` at 0.
     pub acked_rows: AckedRowsSnapshot,
+    /// Data objects put and their body bytes, by the trigger of the flush
+    /// that put them (ADR-5559 decision 3). A flush abandoned before its data
+    /// PUT, or whose data PUT failed, is not in it.
+    pub data_puts: DataPutsSnapshot,
 }
 
 /// Why a shard buffer refused a write at merge, when a buffer holding one
@@ -890,6 +902,11 @@ impl LogIngestMetrics {
     /// a shutdown overrun.
     pub fn acked_rows(&self) -> &AckedRowCounters {
         &self.acked_rows
+    }
+
+    /// One data object of `object_bytes` put by a flush `trigger` opened.
+    pub(crate) fn record_data_put(&self, trigger: FlushTrigger, object_bytes: u64) {
+        self.data_puts.record(trigger, object_bytes);
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -1346,6 +1363,7 @@ impl LogIngestMetrics {
             pending_ack_shed: 0,
             latency: self.latency.snapshot(),
             acked_rows: self.acked_rows.snapshot(),
+            data_puts: self.data_puts.snapshot(),
         }
     }
 }

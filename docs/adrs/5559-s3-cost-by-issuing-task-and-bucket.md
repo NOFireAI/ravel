@@ -190,6 +190,9 @@ enum has it. Two parked review rows (timer-driven and size-driven PUTs)
 cannot be ranked without this. There is no tenant label on `/metrics`; the
 per-tenant split is in the ledger report of a run.
 
+(The bytes are body bytes, not wire bytes, and the trigger is in the family
+name: see the data-PUT correction below.)
+
 ### 4. Worker reads keep their phase
 
 A worker's snapshot carries its counts per phase, and the coordinator merges
@@ -422,3 +425,31 @@ says, or are not said by it:
   `Catalog::store`.
 
 The rest of decision 1 stands.
+
+## Correction (2026-12-28): the ingest data-PUT counters hold body bytes, and name the trigger in the family
+
+<!-- amendment-applies: sections="3. Ingest PUTs carry their flush trigger" pointer="data-PUT correction" -->
+
+#5576 counts the data PUTs at the ingest layer. Three points of decision 3 are
+not as it says:
+
+- **The bytes are not wire bytes.** The flush knows the object it offered. It
+  does not see the HTTP requests the store connector makes for it, so it cannot
+  count what each one sent. The counter holds the body of the data object, once
+  per object the store accepted. Retries and request headers are not in it.
+  Where the store counts wire bytes, those of all PUTs under task `ingest`,
+  commit records included, are in `ravel_store_wire_bytes_sent_total`, without
+  the trigger.
+  The PUT count is per object as well: the store's `attempts` has the requests.
+- **The trigger is in the family name, not a label.** The label allowlist of
+  `/metrics` has no key for it, so there are two families for each trigger,
+  `ravel_ingest_data_puts_*_total` and `ravel_ingest_data_put_bytes_*_total`,
+  by `mode` and `signal`, named as the flush families are.
+- **The age triggers are not only timer-driven.** A size trigger refused before the flush
+  opens leaves its buffer in place, and the age tick can open that flush later,
+  under an age trigger. The usual refusal is the queued-flush cap or the
+  tenant's flush share, counted on `ravel_ingest_flush_trigger_deferred_total`.
+  A ranking of timer-driven against size-driven PUTs has to read that counter
+  beside these families.
+
+The rest of decision 3 stands.

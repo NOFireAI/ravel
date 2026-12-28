@@ -327,6 +327,8 @@ struct EncodedSpanFlush {
 /// and carried verbatim into the task. Nothing in [`SpanFlushCtx::run_flush`]
 /// may re-read the clock or re-derive any of these.
 struct SpanPinnedFlush {
+    /// What opened the flush, for the data-PUT counters (ADR-5559 decision 3).
+    trigger: FlushTrigger,
     tenant_hash: ravel_types::TenantHash,
     seq: u64,
     identity: ObjectIdentity,
@@ -357,6 +359,7 @@ impl SpanFlushCtx {
     /// the clock for identity purposes.
     async fn run_flush(&self, pinned: SpanPinnedFlush, grant: PublishGrant) {
         let SpanPinnedFlush {
+            trigger,
             tenant_hash,
             seq,
             identity,
@@ -495,7 +498,7 @@ impl SpanFlushCtx {
             .put_data_object_with_retry(&data_key, data.clone(), deadline_ns, &grant)
             .await
         {
-            Ok(()) => {}
+            Ok(()) => self.metrics.record_data_put(trigger, data.len() as u64),
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
                 return;
@@ -2273,6 +2276,7 @@ impl SpanShardActor {
         let max_ingest_ts_ns = max_ingest_ts_ns.unwrap_or(flush_open_ns);
 
         let pinned = SpanPinnedFlush {
+            trigger,
             tenant_hash,
             seq,
             identity,
