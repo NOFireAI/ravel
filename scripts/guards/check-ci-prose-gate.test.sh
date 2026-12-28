@@ -245,10 +245,19 @@ echo '#[doc = include_str!("../../docs/adrs/1-a.md")]' >>"${R}/crates/ravel-segm
 check "a crate reads one in an attribute" 1 "crates/ravel-segment/lib.rs:2: names docs/adrs/1-a.md"
 # A name several documents share.
 fresh
-# shellcheck disable=SC2016 # fixture text
-echo 'cat "$ROOT/README.md"' >>"${R}/scripts/guard.sh"
+echo 'cat README.md' >>"${R}/scripts/guard.sh"
 check "a bare shared name means the root's" 1 "names README.md, which"
 check "a bare shared name means the root's alone" 1 " 1 finding(s)"
+# FLIP: drop `tail in found`.
+fresh
+# shellcheck disable=SC2016 # fixture text
+echo 'cat "$ROOT/README.md"' >>"${R}/scripts/guard.sh"
+# shellcheck disable=SC2016 # fixture text
+check "a root name behind a variable, no directory listed" 1 '`$ROOT/README.md` does not say which document'
+# shellcheck disable=SC2016 # fixture text
+edit scripts/ci-prose-gate.tsv 's/^\(scripts.guard.test.sh\)\t-/\1\t$ROOT\/README.md=README.md/'
+check "a root name the row says the document of" 0
+answer "a change to that root document" false 'M\tREADME.md'
 fresh
 echo 'cat ingest.md' >>"${R}/scripts/guard.sh"
 check "a shared name with none at the root means each" 1 "names docs/guides/ingest.md"

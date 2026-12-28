@@ -702,11 +702,11 @@ than passing for "no pull request open".
   wildcard or a variable in its last part is a finding too, because it does not
   say which document it is; `!<name>` in the row's documents column accepts it
   for a script that never opens such a file. A variable, a `..` or a `/` in front
-  of a name that several documents share is a finding when one of them lies in a
-  directory the row lists; `<name>=<document>` in the documents column says which
-  one it is, and a change to that document then runs the step. The scan reads
-  names: a script that walks a directory without naming a `.md` file needs that directory in its
-  inputs column. With `--prose-only` it reads `git diff --no-renames
+  of a name that several documents share is a finding when one of them lies at the
+  root or in a directory the row lists; `<name>=<document>` in the documents
+  column says which one it is, and a change to that document then runs the step.
+  The scan reads names: a script that walks a directory without naming a `.md`
+  file needs that directory in its inputs column. With `--prose-only` it reads `git diff --no-renames
   --name-status` on stdin and prints `true` or `false`; the `changes` job calls
   it that way. Exit 70 is could-not-check (no list, no rows, a malformed row, an
   unexpected ci.yml), never a pass, and 64 is bad usage. Wired into ci.yml's

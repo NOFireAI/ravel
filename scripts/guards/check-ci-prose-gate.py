@@ -22,10 +22,10 @@ when it lies in a directory that a row lists. A name with a wildcard or a
 variable in its last part fails the check, unless the row lists it with a
 leading `!` because the script never opens such a file. So does a variable, a
 `..` or a `/` in front of a name that several documents share, when one of them
-lies in a listed directory: the row says which one is meant with `NAME=DOCUMENT`, as in
-`$KIT/README.md=bench/kit/README.md`. The scan reads names, not
-behaviour: a document reached through a directory walk, with no `.md` in the
-script, has to be covered by listing the directory.
+lies in a listed directory or at the root: the row says which one is meant with
+`NAME=DOCUMENT`, as in `$KIT/README.md=bench/kit/README.md`. The scan reads
+names, not behaviour: a document reached through a directory walk, with no `.md`
+in the script, has to be covered by listing the directory.
 
 Exit codes: 0 answered or clean, 1 findings, 64 bad usage, 70 could not check
 (the list or ci.yml is missing or does not have the expected shape).
@@ -227,8 +227,11 @@ def documents_named(name, docs, row):
     if len(found) > 1:
         # A name several documents share: the one in the row's own directory,
         # else the one at the root, else any of them, so all have to be listed.
-        if any(row.has_beside_it(d) for d in found):
-            return None if ELSEWHERE.search(name) else []
+        near = any(row.has_beside_it(d) for d in found)
+        if ELSEWHERE.search(name) and (near or tail in found):
+            return None
+        if near:
+            return []
         return [d for d in found if d == tail] or found
     return found
 

@@ -32,7 +32,7 @@ scripts/guards/check-test-hygiene.sh	-	-	reads .rs files under crates/ and servi
 scripts/ci-create-bucket.test.sh	-	scripts/ci-create-bucket.sh	stub aws
 scripts/ci-verify-protection-cases.test.sh	-	scripts/ci-verify-protection-cases.sh	stub ravel-cli and aws
 scripts/demo.test.sh	-	scripts/demo.sh	stub docker
-scripts/guards/check-lockfile-downgrade.test.sh	README.md	scripts/guards/check-lockfile-downgrade.sh	fixture repositories, which hold a README.md of their own
+scripts/guards/check-lockfile-downgrade.test.sh	!${d}/README.md	scripts/guards/check-lockfile-downgrade.sh	fixture repositories, which hold a README.md of their own
 scripts/guards/check-release-profile.test.sh	-	scripts/guards/check-release-profile.sh	fixture repositories
 scripts/pr-review-status.test.sh	-	scripts/pr-review-status.sh,scripts/lib/,scripts/guards/assert-fresh-merge-base.sh,scripts/guards/assert-struct-literals-current.sh	stub gh and git
 scripts/guards/disk-watchdog.test.sh	-	scripts/guards/disk-watchdog.sh	stub df and processes of its own
@@ -42,5 +42,5 @@ scripts/tests/assert-no-duplicate-dispatch.test.sh	!docs/*.md	scripts/guards/ass
 scripts/tests/assert-green-head.test.sh	-	scripts/guards/assert-green-head.sh	stub gh
 .claude/guards/epic-status-nudge.test.sh	-	.claude/guards/epic-status-nudge.mjs	JSON payloads on stdin
 benchmarks/clickbench/parquet/make-reference.test.sh	-	benchmarks/clickbench/parquet/make-reference.sh	stub datafusion-cli
-scripts/tests/fleet-result-merge-squash.test.sh	README.md	scripts/fleet-result-merge.sh,scripts/fleet-result-inspect.sh,scripts/guards/strip-attribution-trailers.sh,scripts/guards/assert-clean-authorship.sh	fixture repositories, which hold a README.md of their own
-scripts/tests/check-test-suites-run.test.sh	README.md	scripts/guards/check-test-suites-run.sh	fixture repositories, which hold a README.md of their own
+scripts/tests/fleet-result-merge-squash.test.sh	README.md,!${dir}/README.md	scripts/fleet-result-merge.sh,scripts/fleet-result-inspect.sh,scripts/guards/strip-attribution-trailers.sh,scripts/guards/assert-clean-authorship.sh	fixture repositories, which hold a README.md of their own
+scripts/tests/check-test-suites-run.test.sh	README.md,!${d}/README.md	scripts/guards/check-test-suites-run.sh	fixture repositories, which hold a README.md of their own
