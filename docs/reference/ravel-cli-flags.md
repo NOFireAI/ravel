@@ -463,6 +463,16 @@ Read the bucket's protection configuration and check it against the deployment's
 | `--expect-replication` |  |  | Expect replication: `delete-marker-replication` must pass. Without it the condition is printed and does not affect the exit code |
 | `--expected-noncurrent-days` |  |  | The noncurrent-version expiration, in days, the lifecycle rule covering `t/` must carry (`E_v`) |
 
+### store inventory
+
+Report the bytes and object counts at rest by state, key class, age and storage class. Read-only: the report is made from listing requests alone, and on a large bucket those cost money too. Building the store sends no request on S3 and GCS; on Azure it sends Get Account Information, as for any command that uses the store. States: `current`, `noncurrent`, `held`, `delayed` and `incomplete_upload`; one the listings cannot show is printed as not available with the reason, and is `null` in JSON. `held` and `delayed` are not available on any backend. `total` is the bytes and objects of every state row that has a figure; `total.complete` in JSON, and `total complete` in the text form, say whether `noncurrent` or `incomplete_upload` is left out of it. Age is the time since the last-modified time, or since the start of an upload, in the bands [0, 1), [1, 7), [7, 30), [30, 90) and 90 or more days; a time in the future counts in the first band, and an entry with no time in a row of its own. Exits non-zero when the rows of a breakdown do not add up to the total, after printing the report
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--json` |  |  | Print the report as one JSON object instead of tables |
+| `--prefix` |  |  | Inventory only the keys that start with this prefix, for example `t/<tenant_hash>/`. The default is the whole bucket |
+| `--store-cost-profile` |  |  | TOML store cost profile, the file `ravel-server --store-cost-profile` reads. Its `storage_nanodollars_per_gib_month` table prices the bytes of each storage class. Without it the report has bytes and no dollars |
+
 ## hold
 
 Place, clear, and list legal holds (ADR-0048 decision 2): the only production mechanism to set a hold

@@ -258,13 +258,15 @@ advisory; the amendment is in that file.
 uploads where the store has them, and reports bytes and object counts by:
 
 - state: current, noncurrent, held (a legal hold or a version hold), delayed
-  (named for deletion and inside the protection horizon), incomplete upload;
+  (named for deletion and inside the protection horizon), incomplete upload
+  (held and delayed are not reported: see the 2026-12-28 correction below);
 - key class: data by level, commit records, catalog, index, count index;
 - age band.
 
 It deletes nothing and writes nothing. On a store without versions it says
 "not available" for those rows, not zero. `StoreCostProfile` gains optional
-storage prices per GiB-month by storage class.
+storage prices per GiB-month by storage class. (Corrected to a type that wraps
+it: see the 2026-12-28 correction below.)
 
 ### 7. One ledger, three unit costs, and a residual
 
@@ -453,3 +455,34 @@ not as it says:
   beside these families.
 
 The rest of decision 3 stands.
+
+## Correction (2026-12-28): what the inventory reports, and where the storage prices are
+
+<!-- amendment-applies: sections="6. A read-only inventory of the bucket" pointer="2026-12-28 correction" -->
+<!-- amendment-supersedes: phrase="`StoreCostProfile` gains optional storage prices" pointer="2026-12-28 correction" -->
+
+Four points of decision 6 differ from what task L6 (#5579) built.
+
+- **Held and delayed are not reported.** Deciding them needs object bodies: hold
+  records, tombstones, compaction records and rewrite records. The command makes
+  its report from listing calls only. Both rows print "not available" on every
+  backend, and those objects are counted in the other states. Issue #5633 adds
+  the two rows behind a flag.
+- **Storage prices are not a field of `StoreCostProfile`.** They are in a new
+  type, `StorePrices`, which wraps the profile and is read from the same file. A
+  field would have changed the struct literals in crates outside the task:
+  `ravel-bench`, `ravel-query` and `ravel-sql` hold 23, of which 6 name every
+  field and would not compile. Bench reports embed `StoreCostProfile`, so they
+  carry no storage price.
+- **Noncurrent versions and incomplete uploads have a figure on S3 only.** They
+  are listed through three new methods of the store trait, `list_versions`,
+  `list_uploads` and `list_upload_parts`. The default of each answers
+  `Unsupported`, and only `S3Store` implements them.
+- **The total is the sum of the state rows that have a figure.** It says so: in
+  JSON, `total.complete` is `false` and `total.left_out` names the rows when
+  `noncurrent` or `incomplete_upload` has none, on a refused listing and on a
+  backend without the listing alike. The ledger of decision 7 reads `total`, and
+  must not take a total that is not complete for the whole bucket.
+
+The rest of decision 6 stands: the command deletes and writes nothing, and a row
+without a figure is "not available", not zero.

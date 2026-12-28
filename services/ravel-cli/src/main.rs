@@ -2298,6 +2298,22 @@ enum StoreCommand {
         #[arg(long)]
         expect_replication: bool,
     },
+    /// Report the bytes and object counts at rest by state, key class, age
+    /// and storage class. Read-only: the report is made from listing requests
+    /// alone, and on a large bucket those cost money too. Building the store
+    /// sends no request on S3 and GCS; on Azure it sends Get Account
+    /// Information, as for any command that uses the store. States: `current`,
+    /// `noncurrent`, `held`, `delayed` and `incomplete_upload`; one the
+    /// listings cannot show is printed as not available with the reason, and
+    /// is `null` in JSON. `held` and `delayed` are not available on any
+    /// backend. `total` is the bytes and objects of every state row that has a
+    /// figure; `total.complete` in JSON, and `total complete` in the text form,
+    /// say whether `noncurrent` or `incomplete_upload` is left out of it. Age is the time since the last-modified time, or since the
+    /// start of an upload, in the bands [0, 1), [1, 7), [7, 30), [30, 90) and
+    /// 90 or more days; a time in the future counts in the first band, and an
+    /// entry with no time in a row of its own. Exits non-zero when the rows of
+    /// a breakdown do not add up to the total, after printing the report.
+    Inventory(ravel_cli::store_inventory::InventoryArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -4687,6 +4703,18 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 std::process::exit(outcome.exit_code);
             }
             Ok(())
+        }
+        Command::Store {
+            command: StoreCommand::Inventory(args),
+        } => {
+            ravel_cli::store_inventory::run(
+                store::build_store(&cli.store)?,
+                cli.store.selection(),
+                &args,
+                ravel_cli::now_ns()?,
+                &mut std::io::stdout(),
+            )
+            .await
         }
         Command::Hold {
             command:
