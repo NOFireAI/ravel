@@ -633,6 +633,8 @@ struct EncodedFlush {
 /// fixed here and carried verbatim into the task. Nothing in
 /// [`FlushCtx::run_flush`] may re-read the clock or re-derive any of these.
 struct PinnedFlush {
+    /// What opened the flush, for the data-PUT counters (ADR-5559 decision 3).
+    trigger: FlushTrigger,
     tenant_hash: TenantHash,
     seq: u64,
     identity: SegmentIdentity,
@@ -683,6 +685,7 @@ impl FlushCtx {
     /// that is not identity-affecting).
     async fn commit_flush(&self, pinned: PinnedFlush, grant: PublishGrant) {
         let PinnedFlush {
+            trigger,
             tenant_hash,
             seq,
             identity,
@@ -857,7 +860,7 @@ impl FlushCtx {
             .put_data_object_with_retry(&data_key, written.bytes.clone(), deadline_ns, &grant)
             .await
         {
-            Ok(()) => {}
+            Ok(()) => self.metrics.record_data_put(trigger, written.bytes.len() as u64),
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, buffered_points, waiters, refused);
                 return;
@@ -3312,6 +3315,7 @@ impl ShardActor {
         };
 
         let pinned = PinnedFlush {
+            trigger,
             tenant_hash,
             seq,
             identity,
