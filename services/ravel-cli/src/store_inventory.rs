@@ -817,6 +817,30 @@ impl Report {
         Ok(())
     }
 
+    /// Why no listed byte has a price under `profile`. A row that holds only
+    /// empty objects is no reason: there is nothing in it to price.
+    fn not_priced_reason(&self, profile: &str) -> String {
+        let (mut unreported, mut unpriced) = (0u64, 0u64);
+        for row in &self.storage_classes {
+            let bytes = match row.storage_class {
+                None => &mut unreported,
+                Some(_) => &mut unpriced,
+            };
+            *bytes = bytes.saturating_add(row.counts.bytes);
+        }
+        let no_class = format!("no storage class was reported for {unreported} bytes");
+        let no_price = format!(
+            "profile {profile:?} has no storage price for {unpriced} bytes of a reported storage \
+             class"
+        );
+        match (unreported, unpriced) {
+            (0, 0) => "no bytes were listed".to_string(),
+            (_, 0) => no_class,
+            (0, _) => no_price,
+            (_, _) => format!("{no_class}, and {no_price}"),
+        }
+    }
+
     fn write_text(&self, out: &mut dyn Write) -> std::io::Result<()> {
         writeln!(out, "store: {}", self.store)?;
         writeln!(out, "prefix: {:?}", self.prefix)?;
@@ -882,8 +906,8 @@ impl Report {
             )?,
             (Some(profile), None) => writeln!(
                 out,
-                "storage cost: not priced: profile {profile:?} has no storage price for a listed \
-                 storage class; {completeness}"
+                "storage cost: not priced: {}; {completeness}",
+                self.not_priced_reason(profile)
             )?,
             (Some(profile), Some(cost)) => writeln!(
                 out,
