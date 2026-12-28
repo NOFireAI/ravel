@@ -70,6 +70,7 @@ use crate::timings::TestClock;
 use ravel_cpu_gate::MonotonicClock;
 
 mod extra_get_requests;
+mod read_reconciliation;
 
 const NS: i64 = 1_000_000;
 pub(super) const TENANT: TenantHash = TenantHash([7u8; 16]);

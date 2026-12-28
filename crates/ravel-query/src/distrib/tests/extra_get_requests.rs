@@ -21,7 +21,7 @@ const OWN_K: u64 = 3;
 const WORKER_K: u64 = 5;
 
 #[derive(Debug, Clone, Copy)]
-enum Path {
+pub(super) enum Path {
     /// `Distributed::fetch`, two metrics slices.
     Metrics,
     /// `Distributed::fetch_logs`, two log slices.
@@ -85,7 +85,7 @@ async fn spawn_worker_over(
 
 /// Three segments of `path`'s signal in shards 0, 1 and 2: the first for the
 /// coordinator's own read, the other two for the worker.
-async fn write_corpus(store: &MemoryStore, path: Path) -> Vec<SegmentRef> {
+pub(super) async fn write_corpus(store: &MemoryStore, path: Path) -> Vec<SegmentRef> {
     let mut segments = Vec::new();
     for shard in 0..3u32 {
         let key = u64::from(shard) + 1;
