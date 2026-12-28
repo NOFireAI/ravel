@@ -137,7 +137,9 @@ that warning on a healthy server.
    branch by this rule.
 2. Find the matching mount in `/proc/self/mountinfo`: filesystem type
    `cgroup2` for v2, or type `cgroup` with `memory` among its super options
-   for v1. Take its mount point and root.
+   for v1. Take its mount point and root. When several mounts match, the
+   first one in the file whose root is a whole-component prefix of the
+   cgroup path is used.
 3. Strip the mount's root from the front of the cgroup path. The leaf
    directory is the mount point joined to what remains.
 4. The chain is the leaf and each parent directory up to and including the
@@ -161,9 +163,41 @@ has not enabled the memory controller for its children.
 
 This limit replaces the fixed-path read in both
 `HostProfile::cgroup_memory_limit_bytes` and
-`detect_host_memory_total_bytes`. Everything downstream is unchanged: the
-`derived-cgroup` budget, `mem_total_bytes` as `MemTotal` capped by the
-limit, the gate's floors, the loader's and `maintain`'s budgets.
+`detect_host_memory_total_bytes`. `mem_total_bytes` stays `MemTotal`
+capped by the limit, and the gate's floors and the loader's and
+`maintain`'s budgets derive from it as before. Those can only shrink: the
+figure they start from was the host's `MemTotal` and is now at most that.
+
+The server's budget needs one more rule, because its `derived-cgroup`
+branch takes the limit minus the reserve and does not consult
+`MemAvailable`. ADR-1170 justifies that by the limit being this process's
+own share. That holds for a limit on the process's own cgroup. It does not
+hold for a limit on an ancestor, which other processes may share: a 60 GiB
+limit on a slice whose co-tenant leaves 22 GiB available would give a
+58 GiB budget where today's `derived-available` gives about 20 GiB.
+
+So the budget branch depends on where the limits are:
+
+| Finite limits on the chain | Budget | Logged source |
+|---|---|---|
+| Only on the leaf (the process's own cgroup) | The limit minus the reserve, as today | `derived-cgroup` |
+| On at least one ancestor, with or without one on the leaf | `min(limit - RESERVE, max(FLOOR, available + own RSS - RESERVE))`, where `limit` is the smallest finite limit on the chain and `available` is the smaller of `MemAvailable` and the chain's headroom (decision 4) read at startup, over whichever of the two can be read | `derived-cgroup-shared` |
+
+`RESERVE` and `FLOOR` are the terms of ADR-1170's available-memory
+amendment, unchanged. If neither `MemAvailable` nor the headroom can be
+read on the second row, the budget is the limit minus the reserve under
+`derived-cgroup`. A chain of one directory, which is every private
+namespace and every fallback, is always the first row, so no container
+that reads its limit today changes branch.
+
+Against today's result on the same host the second row never gives a
+larger budget: today such a host reads no limit and derives
+`min(MemTotal - RESERVE, max(FLOOR, MemAvailable + own RSS - RESERVE))`,
+and the second row is the same expression with a smaller or equal total
+and a smaller or equal available term. The first row can give a larger
+budget than today's on a no-namespace host whose `MemAvailable` is below
+the unit's own limit. That is ADR-1170's existing position for a container
+with its own limit, now applied to a systemd unit with its own limit.
 
 The `host profile detected` line gains `cgroup_memory_limit_path`, the
 directory the limit came from, or empty when no limit is known. An operator
@@ -219,6 +253,11 @@ that is a memory limit on the server's container. The same section keeps
   equals the cgroup path), v1 with no bind mount, hybrid, the root cgroup
   with no `memory.max`, a `..` path, a missing leaf directory, and
   unreadable proc files. Each asserts the exact chain and the exact limit.
+- Budget: a loose ancestor limit with a busy co-tenant (60 GiB on the
+  slice, 22 GiB available) resolves `derived-cgroup-shared` at the exact
+  figure the formula gives, not the limit minus the reserve; a limit on the
+  leaf alone resolves `derived-cgroup`; limits on both resolve the shared
+  row.
 - Gate fixtures: a co-tenant under a shared parent drives the parent's
   headroom below the close floor while the leaf's own headroom is above it,
   and the gate closes. This is evidence 2 with the namespace removed. The
@@ -233,8 +272,10 @@ that is a memory limit on the server's container. The same section keeps
 
 ### Acceptance on a real host
 
-Evidence 1 is re-run with the no-namespace arm, same unit and cap. Expected,
-each present exactly once in the startup log:
+Evidence 1 is re-run with the no-namespace arm, with the cap on the
+server's unit and no finite limit on the slice or anything above it, so
+the budget is on the `derived-cgroup` row. Expected, each present exactly
+once in the startup log:
 
 | Figure | Expected |
 |---|---|
@@ -281,15 +322,23 @@ OOM-killed. Evidence 3 is re-run: `ravel-cli load` reports a host total of
 
 ## Consequences
 
-- A server under systemd `MemoryMax=` with no namespace now derives its
-  budget from the limit. On upgrade its `memory_budget_bytes` drops (in
-  evidence 1 from 1,889,129,472 to 1,186,988,032) and the source changes
-  from `derived-available` to `derived-cgroup`. That is the fix, and it is
-  a visible change: the CHANGELOG entry says so. An explicit
-  `--memory-budget-bytes` is unaffected.
-- A finite limit on any visible ancestor now caps the budget and feeds the
+- A server under systemd `MemoryMax=` on its own unit, with no namespace,
+  now derives its budget from the limit. On upgrade the source changes
+  from `derived-available` to `derived-cgroup` and `memory_budget_bytes`
+  becomes the limit minus the reserve (in evidence 1 it drops from
+  1,889,129,472 to 1,186,988,032). On a host whose `MemAvailable` was below
+  the unit's limit at startup the budget rises instead (decision 3). The
+  CHANGELOG entry says both. An explicit `--memory-budget-bytes` is
+  unaffected.
+- A finite limit on a visible ancestor now caps the budget and feeds the
   gate, including one the operator did not think of as the server's. The
-  new `cgroup_memory_limit_path` field names it.
+  budget is then logged as `derived-cgroup-shared`, a new value of the
+  budget's source, and is never larger than what the same host derives
+  today. The new `cgroup_memory_limit_path` field names the cgroup.
+- Between the two code tasks landing, a server under a no-namespace limit
+  has its `mem_total_bytes` and gate floors from the resolved limit while
+  its own limit field and the gate's cgroup term still use the fixed
+  paths. No release is cut between them.
 - On cgroup v1 an ancestor's limit is treated as binding. That holds under
   hierarchical accounting, which systemd and the container runtimes use and
   which current kernels no longer let a cgroup turn off. On an old kernel
@@ -308,7 +357,8 @@ Both amendments are written in the commit that changes the server, not in
 this one, so each ADR keeps describing the code as it stands.
 
 - **ADR-1170, available-memory amendment.** "A cgroup memory limit is
-  present" becomes the smallest finite limit on the resolved chain.
+  present" becomes the smallest finite limit on the resolved chain, and the
+  budget table gains the `derived-cgroup-shared` row of decision 3.
 - **ADR-2633, host available memory amendment.** Decision 1's cgroup term
   becomes the smallest headroom over the limited cgroups on the chain, and
   decision 6's `available_source` rule reads the resolved limit.
@@ -320,6 +370,6 @@ tasks would otherwise meet in `ravel-maintain`.
 
 | Task | Crates | Delivers |
 |---|---|---|
-| T1 | ravel-maintain | The resolver module, its fixtures and property test; `detect_host_memory_total_bytes` on the resolved limit; loader and maintain docs |
-| T2 | ravel-server | `HostProfile` and the gate sampler on the resolver; `cgroup_memory_limit_path`; the gate and reachability tests; configuration, flags, observability and troubleshooting docs; the ADR-1170 and ADR-2633 amendments; CHANGELOG |
+| T1 | ravel-maintain | The resolver module, its fixtures and property test; `detect_host_memory_total_bytes` on the resolved limit, which also moves the server's `mem_total_bytes`; loader and maintain docs; its own changelog entry |
+| T2 | ravel-server | `HostProfile` and the gate sampler on the resolver; the `derived-cgroup-shared` budget row; `cgroup_memory_limit_path`; the gate and reachability tests; configuration, flags, observability and troubleshooting docs; the ADR-1170 and ADR-2633 amendments; CHANGELOG |
 | T3 | none (measurement) | The real-host acceptance runs above, pre-registered on #4714 |
