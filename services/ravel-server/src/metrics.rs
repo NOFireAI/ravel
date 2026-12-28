@@ -109,10 +109,10 @@ use axum::routing::get;
 use ravel_cache::CacheMetricsSnapshot;
 use ravel_catalog::Catalog;
 use ravel_ingest::{
-    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, HandBackReason, IngestMetricsSnapshot, IngestRouter,
-    LatencyHistogramSnapshot, LogIngestMetricsSnapshot, LogIngestRouter, LogLatencySnapshot,
-    ProvisioningReadCause, SpanIngestMetricsSnapshot, SpanIngestRouter, StrictAckPhase,
-    TenantPutAttribution, TenantUsage,
+    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, HandBackReason,
+    IngestMetricsSnapshot, IngestRouter, LatencyHistogramSnapshot, LogIngestMetricsSnapshot,
+    LogIngestRouter, LogLatencySnapshot, ProvisioningReadCause, SpanIngestMetricsSnapshot,
+    SpanIngestRouter, StrictAckPhase, TenantPutAttribution, TenantUsage,
 };
 use ravel_maintain::ScrubLevel;
 use ravel_maintain::UnreadableReason;
@@ -15509,6 +15509,91 @@ mod tests {
             "the floor family must carry one sample per signal and no other \
              label set:\n{body}"
         );
+    }
+
+    /// ADR-5559 decision 3: each of the twelve data-PUT families renders its
+    /// own trigger's own measure for its own signal. The 36 figures are
+    /// distinct and come from the ingest crate's snapshots, so a family fed
+    /// another trigger, measure or signal fails. The HELP text says how the
+    /// count differs from the flush family and which bytes are held.
+    #[test]
+    fn data_put_families_render_each_trigger_and_measure() {
+        let puts = |base: u64| {
+            let of = |i: u64| DataPutTotals {
+                puts: base + i,
+                bytes: 10 * (base + i),
+            };
+            DataPutsSnapshot {
+                by_size: of(1),
+                by_age: of(2),
+                by_age_adaptive: of(3),
+                by_age_floor: of(4),
+                by_arrival: of(5),
+                manual: of(6),
+            }
+        };
+        let mut body = String::new();
+        render_ingest_family(
+            &mut body,
+            Mode::Gateway,
+            &[
+                IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot {
+                    data_puts: puts(100),
+                    ..Default::default()
+                }),
+                IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot {
+                    data_puts: puts(200),
+                    ..Default::default()
+                }),
+                IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot {
+                    data_puts: puts(300),
+                    ..Default::default()
+                }),
+            ],
+        );
+
+        let mut expected = Vec::new();
+        for (i, trigger) in [
+            "by_size",
+            "by_age",
+            "by_age_adaptive",
+            "by_age_floor",
+            "by_arrival",
+            "manual",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (measure, scale) in [("puts", 1), ("put_bytes", 10)] {
+                let family = format!("ravel_ingest_data_{measure}_{trigger}_total");
+                for (signal, base) in [("metrics", 100), ("logs", 200), ("spans", 300)] {
+                    let value = scale * (base + i + 1);
+                    expected.push(format!(
+                        "{family}{{mode=\"gateway\",signal=\"{signal}\"}} {value}"
+                    ));
+                }
+                assert_eq!(
+                    body.matches(&format!("# TYPE {family} counter\n")).count(),
+                    1
+                );
+                let help = body
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("# HELP {family} ")))
+                    .expect("a HELP line");
+                let says = if measure == "puts" {
+                    format!("ravel_ingest_flushes_{trigger}_total counts flushes when they open")
+                } else {
+                    "Not wire bytes: retries, request headers and commit records are not included"
+                        .to_string()
+                };
+                assert!(help.contains(&says), "{family}: {help}");
+            }
+        }
+        let rendered: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("ravel_ingest_data_put"))
+            .collect();
+        assert_eq!(rendered, expected);
     }
 
     /// Issue #4363: a buffer dropped after `max_flush_lifetime` on an
