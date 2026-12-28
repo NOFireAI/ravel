@@ -2850,10 +2850,12 @@ ceiling, `memory_budget_bytes`, at startup. A `--mode gateway` process serves
 no query and runs no fold, so it derives none: its budget and remainder read
 `u64::MAX` with source `not-applicable`, no overhead reserve is subtracted,
 each cache ceiling is its explicit flag or else `0`, and the startup refusal
-below does not apply. The derived budget is cgroup-capped effective memory
-(`/proc/meminfo`'s `MemTotal`, capped
-by the cgroup v2 `memory.max` or v1 `memory.limit_in_bytes` when the process
-runs under a finite one) minus an overhead reserve for the allocator, thread
+below does not apply. The derived budget starts from `MemTotal`, or from the
+smallest finite memory limit on the process's own cgroup or any ancestor it
+can see, and is lowered by available memory when there is no limit or the
+limit is shared with other processes
+(docs/guides/operations/configuration.md, "Process memory budget"). It is
+that memory minus an overhead reserve for the allocator, thread
 stacks, the ingest buffer, and everything outside this accounting. The
 reserve is a quarter of the memory, at most 2 GiB (so 2 GiB from 8 GiB of
 memory up), but never less than what the mode holds outside the budget (a

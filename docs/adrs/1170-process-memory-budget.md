@@ -944,7 +944,9 @@ server were alone on the host, and on that host it was not.
    `MemAvailable` counting page cache also means a host whose page cache is
    merely warm does not shrink the budget. Under a cgroup limit nothing
    changes: the limit is already the server's share, and memory outside the
-   cgroup does not count against it.
+   cgroup does not count against it. (A limit on an ancestor cgroup that other
+   processes share is the exception since ADR-4714: see the cgroup chain
+   amendment below.)
 
    The host profile must carry what this branch needs. Today it holds one
    figure, `MemTotal` already capped by the cgroup limit, with no record of
@@ -2041,3 +2043,37 @@ resolve. The pressure
 evictor does not take record-cache bytes. The startup refusal no longer
 counts a derived `B`, and refuses an explicit `--catalog-record-cache-max-bytes`
 above the remainder.
+
+## Amendment (2026-12-28, ADR-4714, #5625): the cgroup chain amendment
+
+<!-- amendment-applies: sections="Amendment (2026-10-03, issue #2367): the budget starts from available memory" pointer="cgroup chain amendment" -->
+
+The available-memory amendment reads "a cgroup memory limit" as one figure
+at the fixed path under `/sys/fs/cgroup`, and treats any such limit as the
+server's own share. ADR-4714 changes both.
+
+1. **Where the limit comes from.** The limit is the smallest finite limit
+   over the process's own cgroup and each ancestor up to the cgroup mount
+   point, resolved from `/proc/self/cgroup` and `/proc/self/mountinfo`
+   (`ravel_maintain::cgroup`). The fixed paths are read only when that
+   resolution fails. A limit above the root of a private cgroup namespace
+   is not visible to the process and is not read.
+2. **Own limit.** When the only finite limit is on the process's own
+   cgroup, or the topmost cgroup of the chain carries one, the budget is
+   the limit (capped by `MemTotal`) minus the reserve and `MemAvailable` is
+   not consulted: the available-memory amendment's rule, unchanged, logged
+   `derived-cgroup`. Every deployment that read a limit through the fixed
+   path with one cgroup mount is in this case.
+3. **Shared limit.** When a cgroup that is not the process's own carries a
+   finite limit and the topmost one does not, other processes may share the
+   limit, so it is not the server's share. The budget is the smaller of the
+   limit minus its reserve and the figure item 1 of the available-memory
+   amendment derives from the uncapped `MemTotal`, with the available term
+   the smaller of `MemAvailable` and the chain's headroom at startup. The
+   reserve in that figure is on the uncapped `MemTotal` basis. Logged
+   `derived-cgroup-shared`. When the uncapped `MemTotal` cannot be read the
+   budget is the limit minus its reserve under `derived-cgroup`.
+
+The host profile gains the directory the limit came from, which of the two
+cases applies, and the chain's headroom at startup. ADR-4714 decision 3 has
+the full table and the reasoning for the reserve's basis.

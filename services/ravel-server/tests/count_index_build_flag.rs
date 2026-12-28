@@ -44,8 +44,18 @@ fn child_prints_the_resolved_switches() {
             return;
         }
     };
-    let host = HostProfile::new(16, Some(32 << 30), Some(32 << 30), None, None, None);
-    let performance = cli.resolve_performance(host).expect("performance");
+    let host = HostProfile::new(
+        16,
+        Some(32 << 30),
+        Some(32 << 30),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let performance = cli.resolve_performance(&host).expect("performance");
     let gc_runtime = cli
         .resolve_gc_runtime(performance.query_deadline)
         .expect("gc runtime");

@@ -232,10 +232,13 @@ async fn run_statement(
     // `--logs-fetch-policy` is resolved into the byte quantities below.
     let cli = Cli::try_parse_from(argv).expect("flags parse");
     let resolved = cli
-        .resolve_performance(ravel_server::config::HostProfile::new(
+        .resolve_performance(&ravel_server::config::HostProfile::new(
             16,
             Some(32_212_254_720),
             Some(32_212_254_720),
+            None,
+            None,
+            None,
             None,
             None,
             None,

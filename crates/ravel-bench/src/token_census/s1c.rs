@@ -80,7 +80,7 @@ use ravel_maintain::{
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::commit::v1::CompactionRecord;
-use ravel_server::config::HostProfile;
+use ravel_server::config::{CgroupLimitScope, HostProfile};
 use ravel_types::declared_stats::{DeclaredColumnStat, DeclaredStatType, DeclaredStatValue};
 use ravel_types::logstream::LogStreamId;
 use ravel_types::{Signal, TenantHash};
@@ -312,7 +312,10 @@ impl ServerHost {
 
     /// The profile ravel-server builds from these readings: its
     /// `mem_total_bytes` is `MemTotal` capped by a finite cgroup limit, the
-    /// figure its detection gives, and the raw total is `MemTotal` itself.
+    /// figure its detection gives, and the raw total is `MemTotal` itself. A
+    /// limit is taken as the server's own: these readings do not record that a
+    /// census host's limit is shared, under which a server derives a budget no
+    /// larger than this one.
     pub fn profile(&self) -> HostProfile {
         let capped = match (self.mem_total_bytes, self.cgroup_limit_bytes) {
             (Some(total), Some(limit)) => Some(total.min(limit)),
@@ -324,6 +327,9 @@ impl ServerHost {
             capped,
             self.mem_total_bytes,
             self.cgroup_limit_bytes,
+            None,
+            self.cgroup_limit_bytes.map(|_| CgroupLimitScope::Own),
+            None,
             self.mem_available_bytes,
             self.own_rss_bytes,
         )
@@ -468,7 +474,7 @@ fn resolve_server(host: &ServerHost, flags: &[&str]) -> Result<ServerResolution,
     let cli = ravel_server::Cli::try_parse_from(argv)
         .map_err(|e| format!("ravel-server flags {flags:?}: {e}"))?;
     let performance = cli
-        .resolve_performance(host.profile())
+        .resolve_performance(&host.profile())
         .map_err(|e| format!("ravel-server performance defaults: {e:#}"))?;
     let gc = cli
         .resolve_gc_runtime(performance.query_deadline)

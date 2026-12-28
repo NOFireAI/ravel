@@ -362,7 +362,7 @@ async fn recording_server(
     let cli = Cli::try_parse_from(argv).expect("flags parse");
     cli.validate().expect("flags validate");
     let resolved = cli
-        .resolve_performance(HostProfile::detect())
+        .resolve_performance(&HostProfile::detect())
         .expect("performance defaults resolve");
     let engine_config = cli
         .query_budgets(&resolved)

@@ -1579,8 +1579,9 @@ impl std::fmt::Display for ResolvedL1PartMemoryTarget {
     }
 }
 
-/// This host's usable memory in bytes: the one detector `ravel-cli maintain`
-/// and `ravel-server`'s `HostProfile::detect` both call. On Linux it is
+/// This host's usable memory in bytes, as `ravel-cli load` and `ravel-cli
+/// maintain` read it. `ravel-server`'s `HostProfile::detect` derives the same
+/// figure on Linux from the same [`crate::cgroup`] resolution. On Linux it is
 /// `/proc/meminfo`'s `MemTotal` capped by the smallest finite memory limit on
 /// this process's own cgroup or any ancestor up to the cgroup mount point (v2
 /// `memory.max` or v1 `memory.limit_in_bytes`, see [`crate::cgroup`]; when the
@@ -4172,6 +4173,16 @@ mod tests {
             parse_meminfo_total_bytes("MemAvailable:    100 kB\nMemTotal:       1024 kB\n"),
             Some(1024 * 1024)
         );
+    }
+
+    #[test]
+    fn cgroup_limit_no_limit_boundary_is_two_to_the_sixty() {
+        assert_eq!(
+            parse_cgroup_memory_limit("1152921504606846975\n"),
+            Some((1 << 60) - 1)
+        );
+        assert_eq!(parse_cgroup_memory_limit("1152921504606846976\n"), None);
+        assert_eq!(parse_cgroup_memory_limit("1152921504606846977\n"), None);
     }
 
     #[test]

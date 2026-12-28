@@ -2775,7 +2775,7 @@ These flags bound what one query can spend. Unset, each resolves at startup:
 |---|---|
 | `--store-get-concurrency`, `--sql-partition-count`, and `--promql-fetch-fanout` (or the legacy `--fetch-concurrency`, which sets all three) | The core count. |
 | `--sql-aggregate-partition-count` | The core count and the store, or the SQL partition count when an operator set that. |
-| The two SQL ceilings | Memory: shares of `MemTotal`, capped by the cgroup memory limit when the process runs in a container. |
+| The two SQL ceilings | Memory: shares of `MemTotal`, capped by the cgroup memory limit when one is known. |
 | `--max-segments` | No host resource. It is a fixed 1,000,000 on every host. |
 | `--max-series` and `--max-samples` | No host resource. They are a fixed 10,000 and 10,000,000 on every host. |
 
@@ -2939,7 +2939,8 @@ the budget starts from available memory and not from raw total.
 | Host | Budget | Logged source |
 |---|---|---|
 | No cgroup memory limit, and a readable `MemAvailable` | `min(MemTotal - RESERVE, max(FLOOR, MemAvailable + own RSS - RESERVE))`, every subtraction saturating at zero | `derived-available` |
-| A cgroup memory limit is present | That limit minus the reserve. `MemAvailable` is not consulted. | `derived-cgroup` |
+| A cgroup memory limit of the process's own: the only limit is on its own cgroup, or the top cgroup it can see carries one | The smallest limit, capped by `MemTotal`, minus the reserve. `MemAvailable` is not consulted. | `derived-cgroup` |
+| A cgroup memory limit that other processes may share: a cgroup above the process's own carries one, and the top cgroup it can see does not | The smaller of the row above and of the budget with no cgroup limit (rows one and four), where `MemAvailable` is replaced by the headroom left under the limits when that is lower or `MemAvailable` cannot be read | `derived-cgroup-shared` |
 | No cgroup limit, a readable `MemTotal`, and no readable `MemAvailable` (an unusual Linux kernel or container runtime whose `/proc/meminfo` parses `MemTotal` but not `MemAvailable`) | `MemTotal` minus the reserve | `derived` |
 | Neither a readable `MemTotal` nor a cgroup limit (every non-Linux build, or a Linux host with no cgroup limit whose `/proc/meminfo` cannot be read) | No budget is derived: the budget is unlimited | `fallback` |
 | `/proc/meminfo` cannot be read but a cgroup limit is set | The limit is the memory figure | `derived-cgroup` |
@@ -2950,8 +2951,8 @@ Terms in the first row:
 - `MemAvailable` is the estimate in `/proc/meminfo` on Linux of the memory
   that a new allocation can claim without swapping.
 - `RESERVE` is the overhead reserve: `max(min(2 GiB, memory / 4), held)` of
-  the memory the budget starts from (`MemTotal`, or the cgroup memory limit
-  when one applies). `held` is what the process holds outside the budget: a
+  the memory it is subtracted from (`MemTotal`, or the cgroup memory limit
+  where the row subtracts it from the limit). `held` is what the process holds outside the budget: a
   provisional, uncalibrated 256 MiB baseline, plus the
   `--max-ingest-buffer-bytes` ceiling in `--mode all`, or 2 GiB when that flag
   is `0`, since an unbounded buffer cannot be accounted. `held` wins over the
@@ -2981,8 +2982,23 @@ Terms in the first row:
   call the resident pages of a process "available", but this process can
   reuse them and does not compete with them.
 
-A cgroup limit is already the whole share of this process, so a whole-host
-`MemAvailable` is the wrong figure to consult there.
+The cgroup memory limit is the smallest finite limit on the process's own
+cgroup or any ancestor up to the cgroup mount point, found from
+`/proc/self/cgroup` and `/proc/self/mountinfo`. So a `MemoryMax=` on the
+server's systemd unit counts, and so does one on the slice above it. When the
+cgroup cannot be resolved, the limit is read at the fixed paths
+`/sys/fs/cgroup/memory.max` and
+`/sys/fs/cgroup/memory/memory.limit_in_bytes`. A limit above the root of a
+private cgroup namespace, such as one on the pod or the slice around a
+container, is not visible to the process and is not counted. The
+`host profile detected` line at startup names the directory the limit came
+from in `cgroup_memory_limit_path`, which is empty when no limit is known.
+
+A limit of the process's own is already its whole share, so a whole-host
+`MemAvailable` is the wrong figure to consult there. A shared limit is not:
+other processes under it take memory this one then cannot use. The headroom
+is the smallest limit minus usage plus inactive file cache over the limited
+cgroups, read once at startup.
 
 `--memory-budget-bytes` still goes through the same startup refusal as a
 derived budget (below). Use it on a host where this process shares memory
@@ -3116,7 +3132,8 @@ from:
 | `derived-16-cores` | `sql_aggregate_partition_count` only: the host has exactly 16 cores and the SQL partition count is derived, so the value is 64. |
 | `sql-partition-count` | `sql_aggregate_partition_count` only: `--sql-partition-count` or `--fetch-concurrency` was set, and this count has the same value. |
 | `derived-available` | `memory_budget_bytes` only: no cgroup limit, derived from `MemAvailable`. |
-| `derived-cgroup` | `memory_budget_bytes` only: a cgroup memory limit is present, so the budget is that limit minus the reserve, ignoring `MemAvailable`. |
+| `derived-cgroup` | `memory_budget_bytes` only: a cgroup memory limit of the process's own is present, so the budget is that limit minus the reserve, ignoring `MemAvailable`. Also a shared limit on a host whose `MemTotal` cannot be read. |
+| `derived-cgroup-shared` | `memory_budget_bytes` only: the cgroup memory limit is one other processes may share, so the budget is the smaller of that limit minus the reserve and the budget derived with no limit, with the headroom under the limits in place of `MemAvailable` when it is lower. |
 | `budget-carve` | A fixed share of `memory_budget_bytes` and not of raw `MemTotal`. The three cache ceilings resolve to this on a host whose memory could be read or whose budget was set with `--memory-budget-bytes`; the record-cache budget, a share of the same budget that is charged rather than carved, resolves to `derived` there. |
 | `budget-carve-loopback` | The 24% share of the fetcher cache. It is resolved in place of `budget-carve` when the store is `s3` against a loopback endpoint and `--cache-max-bytes` is unset. |
 | `fallback` | No flag and no readable `MemTotal`, so the compiled-in constant is used. |
@@ -3162,7 +3179,7 @@ comes after the `memory_remainder_bytes` line and before the two SQL pool
 lines:
 
 ```
-WARN memory_budget_bytes was held at MEMORY_BUDGET_FLOOR_BYTES: MemAvailable plus this process's own resident set left little or no room after the overhead reserve, most likely a co-resident process claiming most of the host; the subsequent min against MemTotal less the overhead reserve can still clip memory_budget_bytes below this floor on a small host; set --memory-budget-bytes to size the budget explicitly memory_budget_bytes=1073741824 mem_available_bytes=2147483648 own_rss_bytes=0
+WARN memory_budget_bytes was held at MEMORY_BUDGET_FLOOR_BYTES: MemAvailable, or the headroom under a shared cgroup memory limit when that is lower, plus this process's own resident set left little or no room after the overhead reserve, most likely a co-resident process claiming most of the memory; the subsequent min against MemTotal, or a shared cgroup memory limit, less the overhead reserve can still clip memory_budget_bytes below this floor; set --memory-budget-bytes to size the budget explicitly memory_budget_bytes=1073741824 mem_available_bytes=2147483648 cgroup_headroom_bytes=0 own_rss_bytes=0
 ```
 
 ## Background

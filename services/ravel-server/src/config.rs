@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use ravel_maintain::RetentionPolicy;
+use ravel_maintain::cgroup::{CgroupLimit, CgroupMemory};
 use ravel_tenant_resolve::Principal;
 use ravel_types::cost_profile::StoreCostProfile;
 use ravel_types::{TenantHash, TenantId};
@@ -4749,9 +4750,10 @@ pub struct LoadGateArgs {
     ///
     /// Every `--memory-gate-interval-ms` the `ravel-memory-gate` sampler
     /// reads `MemAvailable` from `/proc/meminfo` and, under a finite cgroup
-    /// memory limit, the cgroup's own headroom (`memory.max` minus
-    /// `memory.current` plus `memory.stat`'s `inactive_file`), takes the
-    /// smaller, and closes the gate once `--memory-gate-close-after-samples`
+    /// memory limit, the smallest headroom of the limited cgroups from the
+    /// process's own up to the cgroup mount point (each one's limit minus its
+    /// usage plus its inactive file cache), takes the smaller, and closes the
+    /// gate once `--memory-gate-close-after-samples`
     /// consecutive readings are below this floor; a closed gate refuses
     /// memory reservations until a reading at or above it (ADR-2633
     /// section 2, as amended for issues #2806 and #2838). Host memory is
@@ -6298,34 +6300,46 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// 1, which resolves to the same minimum a 1-core host gets. `mem_total_bytes`
 /// does: a percentage of an unknown total is not a number, so every
 /// memory-derived default falls back to its compiled-in constant instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostProfile {
     /// Usable parallelism, from `std::thread::available_parallelism`, floored
     /// at 1.
     pub cores: usize,
     /// Usable memory in bytes: `/proc/meminfo`'s `MemTotal` on Linux, capped
-    /// by the cgroup memory limit when the process runs under a finite one
-    /// (cgroup v2 `memory.max`, else v1 `memory.limit_in_bytes`), so a
-    /// container derives from the memory it may use rather than the host's.
-    /// `None` when neither can be read or parsed, and on every non-Linux
-    /// target.
+    /// by [`Self::cgroup_memory_limit_bytes`] when a limit is known, so a
+    /// container or a limited systemd unit derives from the memory it may use
+    /// rather than the host's. Either one alone when the other is unknown.
+    /// `None` when both are, and on every non-Linux target.
     pub mem_total_bytes: Option<u64>,
     /// The uncapped `/proc/meminfo` `MemTotal`, read independently of any
     /// cgroup limit (ADR-1170, amended 2026-10-03 by issue #2367): the
     /// available-memory budget derivation needs the host's whole memory when
     /// no cgroup limit caps this process, which [`Self::mem_total_bytes`]
     /// cannot supply once a limit is set (it is already the capped figure).
-    /// `None` under the same conditions as [`Self::mem_total_bytes`].
+    /// `None` when `/proc/meminfo` cannot be read or parsed, and on every
+    /// non-Linux target.
     pub mem_total_raw_bytes: Option<u64>,
-    /// The cgroup memory limit itself, when this process runs under a finite
-    /// one: v2 `memory.max`, else v1 `memory.limit_in_bytes`, with `max` or
-    /// an implausibly large v1 value (the same `>= 1 << 60` sentinel
-    /// [`Self::mem_total_bytes`]'s detection already treats as no limit) read
-    /// as `None`. `None` on every non-Linux target too. The budget
-    /// derivation branches on this: a cgroup limit present keeps the
-    /// pre-amendment derivation (the limit is already this process's share of
-    /// the host), and only its absence looks at [`Self::mem_available_bytes`].
+    /// The smallest finite memory limit on this process's own cgroup or any
+    /// ancestor up to the cgroup mount point, as
+    /// [`ravel_maintain::cgroup::CgroupMemory`] resolves them: v2
+    /// `memory.max` or v1 `memory.limit_in_bytes`. When the cgroup cannot be
+    /// resolved it is the limit at the fixed path under `/sys/fs/cgroup`. A
+    /// limit above the root of a private cgroup namespace is not visible to
+    /// the process and not counted. `None` when no limit is finite, and on
+    /// every non-Linux target. The budget derivation branches on this and on
+    /// [`Self::cgroup_memory_limit_scope`].
     pub cgroup_memory_limit_bytes: Option<u64>,
+    /// The cgroup directory [`Self::cgroup_memory_limit_bytes`] came from, the
+    /// one nearest the process's own cgroup when several hold that figure.
+    pub cgroup_memory_limit_path: Option<PathBuf>,
+    /// Whose memory the chain's limits bound; `None` when no limit is known.
+    pub cgroup_memory_limit_scope: Option<CgroupLimitScope>,
+    /// The memory left under the cgroup chain's limits when [`Self::detect`]
+    /// ran ([`ravel_maintain::cgroup::CgroupMemory::headroom_bytes`]). The
+    /// budget derivation reads it for a [`CgroupLimitScope::Shared`] limit
+    /// only. `None` when no limit is finite, or no limited cgroup's usage could
+    /// be read.
+    pub cgroup_headroom_bytes: Option<u64>,
     /// `/proc/meminfo`'s `MemAvailable`: a kernel estimate of memory
     /// available for new allocations without swapping, including reclaimable
     /// page cache. `None` when unreadable or unparsable, and on every
@@ -6342,18 +6356,53 @@ pub struct HostProfile {
     pub own_rss_bytes: Option<u64>,
 }
 
+/// Whose memory the finite limits on the process's cgroup chain bound: this
+/// process's own share of the host, or a share other processes draw on too
+/// (ADR-4714 decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupLimitScope {
+    /// The only finite limit is on the process's own cgroup, or the top of
+    /// the chain carries one. The root of a real hierarchy carries none, so a
+    /// limited top is a container's own cgroup seen from inside it.
+    Own,
+    /// A cgroup above the process's own carries a finite limit and the top of
+    /// the chain does not.
+    Shared,
+}
+
+impl CgroupLimitScope {
+    /// The scope of the finite limits `limited` on the chain `dirs` (leaf
+    /// first, mount point last); `None` when there are none.
+    fn of(dirs: &[PathBuf], limited: &[CgroupLimit]) -> Option<Self> {
+        if limited.is_empty() {
+            return None;
+        }
+        let is_limited = |dir: Option<&PathBuf>| limited.iter().any(|l| Some(&l.dir) == dir);
+        let only_the_leaf = limited.len() == 1 && is_limited(dirs.first());
+        if only_the_leaf || is_limited(dirs.last()) {
+            Some(Self::Own)
+        } else {
+            Some(Self::Shared)
+        }
+    }
+}
+
 impl HostProfile {
     /// Build a profile from known values. `cores` is floored at 1 here, so a
     /// caller (or a test) cannot construct a zero-core host that would resolve
-    /// a zero fetch concurrency. Six explicit arguments rather than defaulting
-    /// the new fields internally, so every existing call site states what it
-    /// assumes about a cgroup limit, `MemAvailable`, and this process's own
-    /// RSS instead of inheriting it silently.
+    /// a zero fetch concurrency. Every field is an explicit argument rather than
+    /// defaulted internally, so each call site states what it assumes about a
+    /// cgroup limit, `MemAvailable`, and this process's own RSS instead of
+    /// inheriting it silently.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cores: usize,
         mem_total_bytes: Option<u64>,
         mem_total_raw_bytes: Option<u64>,
         cgroup_memory_limit_bytes: Option<u64>,
+        cgroup_memory_limit_path: Option<PathBuf>,
+        cgroup_memory_limit_scope: Option<CgroupLimitScope>,
+        cgroup_headroom_bytes: Option<u64>,
         mem_available_bytes: Option<u64>,
         own_rss_bytes: Option<u64>,
     ) -> Self {
@@ -6362,6 +6411,9 @@ impl HostProfile {
             mem_total_bytes,
             mem_total_raw_bytes,
             cgroup_memory_limit_bytes,
+            cgroup_memory_limit_path,
+            cgroup_memory_limit_scope,
+            cgroup_headroom_bytes,
             mem_available_bytes,
             own_rss_bytes,
         }
@@ -6371,94 +6423,54 @@ impl HostProfile {
     /// value is resolved: every consumer takes the resolved values, not the
     /// profile, so no later code re-reads the host and no two resolutions can
     /// disagree.
+    ///
+    /// Memory stays unknown outside Linux (ADR-0088), so every memory-derived
+    /// default is on its compiled-in fallback there.
     pub fn detect() -> Self {
-        HostProfile {
-            cores: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
-            mem_total_bytes: Self::detect_mem_total_bytes(),
-            mem_total_raw_bytes: Self::detect_mem_total_raw_bytes(),
-            cgroup_memory_limit_bytes: Self::detect_cgroup_memory_limit_bytes(),
-            mem_available_bytes: Self::detect_mem_available_bytes(),
-            own_rss_bytes: Self::detect_own_rss_bytes(),
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        if cfg!(target_os = "linux") {
+            Self::detect_at(Path::new("/"), cores)
+        } else {
+            Self::new(cores, None, None, None, None, None, None, None, None)
         }
     }
 
-    /// The shared detector also reads `sysctl hw.memsize` on macOS; the server
-    /// keeps memory unknown there (ADR-0088), so every memory-derived default
-    /// stays on its compiled-in fallback outside Linux.
-    #[cfg(target_os = "linux")]
-    fn detect_mem_total_bytes() -> Option<u64> {
-        ravel_maintain::detect_host_memory_total_bytes()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn detect_mem_total_bytes() -> Option<u64> {
-        None
-    }
-
-    /// Read independently of [`Self::detect_mem_total_bytes`] (which returns
-    /// the cgroup-capped figure): the amendment needs the raw total even
-    /// under a finite cgroup limit, to compare against in tests, though the
-    /// budget derivation itself only reads it on the no-cgroup-limit branch.
-    #[cfg(target_os = "linux")]
-    fn detect_mem_total_raw_bytes() -> Option<u64> {
-        std::fs::read_to_string("/proc/meminfo")
+    /// [`Self::detect`] over the `/proc` files and cgroup mounts under `root`.
+    fn detect_at(root: &Path, cores: usize) -> Self {
+        let meminfo = std::fs::read_to_string(root.join("proc/meminfo")).ok();
+        let meminfo_field = |prefix| parse_meminfo_field_bytes(meminfo.as_deref()?, prefix);
+        let mem_total_raw_bytes = meminfo_field("MemTotal:");
+        let mem_available_bytes = meminfo_field("MemAvailable:");
+        let own_rss_bytes = std::fs::read_to_string(root.join("proc/self/status"))
             .ok()
-            .and_then(|meminfo| parse_meminfo_field_bytes(&meminfo, "MemTotal:"))
-    }
+            .and_then(|status| parse_vmrss_bytes(&status));
 
-    #[cfg(not(target_os = "linux"))]
-    fn detect_mem_total_raw_bytes() -> Option<u64> {
-        None
-    }
-
-    /// Read at startup for the budget derivation and for the memory gate's
-    /// resolution; the sampler re-reads the same field on every sample
-    /// through its own file reader (`crate::memory_gate::read_available`).
-    #[cfg(target_os = "linux")]
-    fn detect_mem_available_bytes() -> Option<u64> {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|meminfo| parse_meminfo_field_bytes(&meminfo, "MemAvailable:"))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn detect_mem_available_bytes() -> Option<u64> {
-        None
-    }
-
-    /// cgroup v2 first (`memory.max`), then v1 (`memory.limit_in_bytes`): the
-    /// same precedence `ravel_maintain`'s own detector uses, duplicated here
-    /// rather than imported because that detector folds the limit into its
-    /// already-capped total and exposes neither the limit nor the raw total
-    /// on their own. The memory gate sampler reads the same two files on
-    /// every sample through `crate::memory_gate::HostMemoryFile`.
-    #[cfg(target_os = "linux")]
-    fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
-        std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-            .ok()
-            .and_then(|contents| parse_cgroup_memory_limit_bytes(&contents))
-            .or_else(|| {
-                std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                    .ok()
-                    .and_then(|contents| parse_cgroup_memory_limit_bytes(&contents))
-            })
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
-        None
-    }
-
-    #[cfg(target_os = "linux")]
-    fn detect_own_rss_bytes() -> Option<u64> {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| parse_vmrss_bytes(&status))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn detect_own_rss_bytes() -> Option<u64> {
-        None
+        let mut cgroup = CgroupMemory::resolve(root);
+        let limited = cgroup.limited_dirs();
+        let scope = CgroupLimitScope::of(cgroup.dirs(), &limited);
+        let headroom_bytes = cgroup.headroom_bytes();
+        // `min_by_key` keeps the first of equal minima, the one nearest the
+        // leaf, as `CgroupMemory::limit` does.
+        let (limit_bytes, limit_path) = limited
+            .into_iter()
+            .min_by_key(|limit| limit.bytes)
+            .map(|limit| (limit.bytes, limit.dir))
+            .unzip();
+        let mem_total_bytes = match (mem_total_raw_bytes, limit_bytes) {
+            (Some(total), Some(limit)) => Some(total.min(limit)),
+            (total, limit) => total.or(limit),
+        };
+        Self::new(
+            cores,
+            mem_total_bytes,
+            mem_total_raw_bytes,
+            limit_bytes,
+            limit_path,
+            scope,
+            headroom_bytes,
+            mem_available_bytes,
+            own_rss_bytes,
+        )
     }
 }
 
@@ -6479,27 +6491,8 @@ pub(crate) fn parse_meminfo_field_bytes(meminfo: &str, prefix: &str) -> Option<u
     }
 }
 
-/// A cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`) as a
-/// finite byte limit. `max` (the v2 no-limit spelling), `0`, and any value at
-/// or above `1 << 60` (the v1 no-limit sentinel, the same implausibly-large
-/// convention `ravel_maintain`'s own parser treats as unlimited) are `None`,
-/// as is anything malformed. Compiled on every target for the same reason as
-/// [`parse_meminfo_field_bytes`].
-pub(crate) fn parse_cgroup_memory_limit_bytes(contents: &str) -> Option<u64> {
-    let raw = contents.trim();
-    if raw == "max" {
-        return None;
-    }
-    let bytes: u64 = raw.parse().ok()?;
-    if bytes == 0 || bytes >= (1 << 60) {
-        return None;
-    }
-    Some(bytes)
-}
-
 /// `/proc/self/status`'s `VmRSS` line in bytes. The kernel always reports it
 /// in `kB`; a missing line, a non-numeric count, or any other unit is `None`.
-#[cfg(any(target_os = "linux", test))]
 fn parse_vmrss_bytes(status: &str) -> Option<u64> {
     let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
     let mut fields = line.split_whitespace().skip(1);
@@ -6850,11 +6843,20 @@ pub const PERF_SOURCE_NOT_APPLICABLE: &str = "not-applicable";
 /// `MemTotal` (ADR-1170, amended 2026-10-03 by issue #2367).
 pub const PERF_SOURCE_DERIVED_AVAILABLE: &str = "derived-available";
 /// [`ResolvedPerformanceDefaults`] source: `--memory-budget-bytes` was unset
-/// and this process runs under a finite cgroup memory limit, so
-/// `memory_budget_bytes` is that limit minus the overhead reserve, with
-/// `MemAvailable` ignored: the limit is already this process's share of the
-/// host (ADR-1170, amended 2026-10-03 by issue #2367).
+/// and this process runs under a finite cgroup memory limit of its own
+/// ([`CgroupLimitScope::Own`]), so `memory_budget_bytes` is that limit minus
+/// the overhead reserve, with `MemAvailable` ignored: the limit is already
+/// this process's share of the host (ADR-1170, amended 2026-10-03 by issue
+/// #2367). Also the source under a [`CgroupLimitScope::Shared`] limit on a
+/// host whose `MemTotal` could not be read.
 pub const PERF_SOURCE_DERIVED_CGROUP: &str = "derived-cgroup";
+/// [`ResolvedPerformanceDefaults`] source: `--memory-budget-bytes` was unset
+/// and the finite cgroup memory limit is one other processes may share
+/// ([`CgroupLimitScope::Shared`]), so `memory_budget_bytes` is the smaller of
+/// that limit minus the overhead reserve and what the host derives with no
+/// limit, taking the cgroup headroom for the available memory when it is below
+/// `MemAvailable` (ADR-4714 decision 3).
+pub const PERF_SOURCE_DERIVED_CGROUP_SHARED: &str = "derived-cgroup-shared";
 /// [`ResolvedPerformanceDefaults`] source: a derived knob was lowered because
 /// the store is a loopback endpoint (`PerformanceFlags::store_is_loopback`) and
 /// neither its own flag nor `--fetch-concurrency` was set. Three knobs carry
@@ -7198,14 +7200,15 @@ pub struct ResolvedPerformanceDefaults {
     /// says so, because the per-tenant number in force is not what the
     /// derivation alone produced.
     pub sql_tenant_max_bytes_raised: bool,
-    /// Whether the available-memory `memory_budget_bytes` derivation
-    /// (`source == PERF_SOURCE_DERIVED_AVAILABLE`) was held at
-    /// [`MEMORY_BUDGET_FLOOR_BYTES`]: `MemAvailable + own_rss -
-    /// reserve`, before the subsequent `min` against `MemTotal - reserve`,
-    /// fell below the floor (the reserve is
-    /// [`Self::memory_overhead_reserve_bytes`]). Set independent of whether that `min` then clips the budget
-    /// even lower on a genuinely tiny host: the floor is what the WARN names,
-    /// not the final figure. Always `false` on every other source.
+    /// Whether the available-memory term of the `memory_budget_bytes`
+    /// derivation (`source == PERF_SOURCE_DERIVED_AVAILABLE`, or
+    /// `PERF_SOURCE_DERIVED_CGROUP_SHARED`, whose available figure is the
+    /// smaller of `MemAvailable` and the cgroup headroom) was held at
+    /// [`MEMORY_BUDGET_FLOOR_BYTES`]: `available + own_rss - reserve`, with
+    /// the reserve taken on `MemTotal`, fell below the floor before any
+    /// subsequent `min`. Set independent of whether that `min` then clips the
+    /// budget even lower on a genuinely tiny host or limit: the floor is what
+    /// the WARN names, not the final figure. Always `false` on every other source.
     pub memory_budget_floor_bound: bool,
     /// Whether [`Self::sql_tenant_max_bytes`] was reduced to
     /// [`SQL_POOL_REMAINDER_CAP_PERCENT`] of [`Self::memory_remainder_bytes`]
@@ -7327,6 +7330,105 @@ fn resolve_aggregate_partition_count(
     )
 }
 
+/// One derivation of `memory_budget_bytes` from the host.
+struct DerivedMemoryBudget {
+    bytes: u64,
+    source: &'static str,
+    /// [`ResolvedPerformanceDefaults::memory_budget_floor_bound`].
+    floor_bound: bool,
+    /// The overhead reserve deducted, and the memory it was scaled to.
+    reserve: u64,
+    reserve_basis: u64,
+}
+
+/// `memory` minus the overhead reserve scaled to it.
+fn budget_less_reserve(
+    memory: u64,
+    non_budget_floor: u64,
+    source: &'static str,
+) -> DerivedMemoryBudget {
+    let reserve = effective_memory_overhead_reserve_bytes(memory, non_budget_floor);
+    DerivedMemoryBudget {
+        bytes: memory.saturating_sub(reserve),
+        source,
+        floor_bound: false,
+        reserve,
+        reserve_basis: memory,
+    }
+}
+
+/// The budget of a host of `mem_total` bytes with no cgroup limit: from
+/// `available` when it is known, else from `mem_total` alone.
+fn budget_without_limit(
+    mem_total: u64,
+    available: Option<u64>,
+    own_rss: Option<u64>,
+    non_budget_floor: u64,
+) -> DerivedMemoryBudget {
+    let whole = budget_less_reserve(mem_total, non_budget_floor, PERF_SOURCE_DERIVED);
+    let Some(available) = available else {
+        return whole;
+    };
+    let available_term = available
+        .saturating_add(own_rss.unwrap_or(0))
+        .saturating_sub(whole.reserve);
+    DerivedMemoryBudget {
+        bytes: whole
+            .bytes
+            .min(available_term.max(MEMORY_BUDGET_FLOOR_BYTES)),
+        source: PERF_SOURCE_DERIVED_AVAILABLE,
+        floor_bound: available_term < MEMORY_BUDGET_FLOOR_BYTES,
+        ..whole
+    }
+}
+
+/// The derived `memory_budget_bytes` of `host`, whose usable memory is
+/// `total` ([`HostProfile::mem_total_bytes`]).
+fn derive_memory_budget(
+    host: &HostProfile,
+    total: u64,
+    non_budget_floor: u64,
+) -> DerivedMemoryBudget {
+    let mem_available = host.mem_available_bytes;
+    if host.cgroup_memory_limit_bytes.is_none() {
+        return match host.mem_total_raw_bytes {
+            Some(raw_total) => budget_without_limit(
+                raw_total,
+                mem_available,
+                host.own_rss_bytes,
+                non_budget_floor,
+            ),
+            None => budget_less_reserve(total, non_budget_floor, PERF_SOURCE_DERIVED),
+        };
+    }
+    let own = budget_less_reserve(total, non_budget_floor, PERF_SOURCE_DERIVED_CGROUP);
+    let (Some(CgroupLimitScope::Shared), Some(raw_total)) =
+        (host.cgroup_memory_limit_scope, host.mem_total_raw_bytes)
+    else {
+        return own;
+    };
+    // The reserve inside this term is on `MemTotal`, not on the limit: the
+    // smaller limit-based reserve would raise the budget above what the same
+    // host derives with no limit.
+    let available = [mem_available, host.cgroup_headroom_bytes]
+        .into_iter()
+        .flatten()
+        .min();
+    let unlimited =
+        budget_without_limit(raw_total, available, host.own_rss_bytes, non_budget_floor);
+    let floor_bound = unlimited.floor_bound;
+    let smaller = if own.bytes <= unlimited.bytes {
+        own
+    } else {
+        unlimited
+    };
+    DerivedMemoryBudget {
+        source: PERF_SOURCE_DERIVED_CGROUP_SHARED,
+        floor_bound,
+        ..smaller
+    }
+}
+
 /// Resolve the six performance settings from the host and the operator's flags
 /// (ADR-0088 as amended by issue #1141).
 ///
@@ -7355,10 +7457,16 @@ fn resolve_aggregate_partition_count(
 /// - `memory_budget_bytes` (ADR-1170 decision 3, amended by issue #1255, and
 ///   amended again 2026-10-03 by issue #2367): `--memory-budget-bytes` wins
 ///   unconditionally (source [`PERF_SOURCE_FLAG`]). Absent that flag, a
-///   finite cgroup memory limit keeps the pre-#2367 rule unchanged -- the
+///   finite cgroup memory limit of the process's own
+///   ([`CgroupLimitScope::Own`]) keeps the pre-#2367 rule unchanged -- the
 ///   limit minus `RESERVE` (source [`PERF_SOURCE_DERIVED_CGROUP`]),
 ///   `MemAvailable` ignored, since the limit is already this process's share
-///   of the host. With no cgroup limit and `MemAvailable` known:
+///   of the host. A limit other processes may share
+///   ([`CgroupLimitScope::Shared`]) gives the smaller of that figure and what
+///   the no-limit rules below give from `MemTotal`, with the cgroup headroom
+///   for the available memory when it is below `MemAvailable` or that is
+///   unknown (source [`PERF_SOURCE_DERIVED_CGROUP_SHARED`], ADR-4714). With no
+///   cgroup limit and `MemAvailable` known:
 ///   `min(MemTotal - RESERVE, max(FLOOR, MemAvailable + own_rss -
 ///   RESERVE))`, every subtraction saturating, `FLOOR` being
 ///   [`MEMORY_BUDGET_FLOOR_BYTES`] (source
@@ -7368,7 +7476,7 @@ fn resolve_aggregate_partition_count(
 ///   itself is unknown (source [`PERF_SOURCE_FALLBACK`]; no trustworthy
 ///   ceiling can be derived, which is unlimited, not `0`). In every derived
 ///   branch `RESERVE` is [`effective_memory_overhead_reserve_bytes`] of the
-///   limit or `MemTotal` the branch starts from, at the floor
+///   limit or `MemTotal` the term it is deducted from starts from, at the floor
 ///   [`non_budget_floor_bytes`] gives `flags.ingest_buffer_limit`:
 ///   `max(min(2 GiB, memory / 4), floor)` (issue #2607).
 ///   `Cli::resolve_performance` refuses a derived budget
@@ -7434,7 +7542,7 @@ fn resolve_aggregate_partition_count(
 /// Derived-vs-derived and fallback-vs-fallback never cross by construction
 /// (50% <= 50%, 256 MiB <= 1 GiB), so neither flag fires there.
 pub fn resolve_performance_defaults(
-    host: HostProfile,
+    host: &HostProfile,
     flags: PerformanceFlags,
 ) -> ResolvedPerformanceDefaults {
     let cores = host.cores.max(1);
@@ -7548,14 +7656,16 @@ pub fn resolve_performance_defaults(
     // claims.
     // ADR-1170, amended 2026-10-03 by issue #2367: an explicit
     // --memory-budget-bytes wins unconditionally. Absent that, a finite
-    // cgroup memory limit keeps the pre-amendment rule (the limit is already
-    // this process's share, so MemAvailable -- a whole-host figure -- would
-    // only be wrong to consult). Only with no cgroup limit does the
-    // derivation look at MemAvailable: min(MemTotal - RESERVE, max(FLOOR,
-    // MemAvailable + own_rss - RESERVE)), every subtraction saturating. Own
-    // RSS counts as available because the kernel's own accounting does not
-    // call a process's resident pages "available", yet they are memory this
-    // process may reuse rather than a competing claim against it.
+    // cgroup memory limit of the process's own keeps the pre-amendment rule
+    // (the limit is already this process's share, so MemAvailable -- a
+    // whole-host figure -- would only be wrong to consult). A limit other
+    // processes may share only lowers the no-limit derivation (ADR-4714).
+    // With no cgroup limit the derivation looks at MemAvailable:
+    // min(MemTotal - RESERVE, max(FLOOR, MemAvailable + own_rss - RESERVE)),
+    // every subtraction saturating. Own RSS counts as available because the
+    // kernel's own accounting does not call a process's resident pages
+    // "available", yet they are memory this process may reuse rather than a
+    // competing claim against it.
     //
     // Every derived arm deducts the reserve scaled to the memory it starts
     // from, at this mode's non-budget floor (issue #2607), so the cgroup and
@@ -7593,45 +7703,16 @@ pub fn resolve_performance_defaults(
                 MEMORY_OVERHEAD_RESERVE_BYTES,
                 None,
             ),
-            Some(total) if host.cgroup_memory_limit_bytes.is_some() => {
-                let reserve = effective_memory_overhead_reserve_bytes(total, non_budget_floor);
+            Some(total) => {
+                let derived = derive_memory_budget(host, total, non_budget_floor);
                 (
-                    total.saturating_sub(reserve),
-                    PERF_SOURCE_DERIVED_CGROUP,
-                    false,
-                    reserve,
-                    Some(total),
+                    derived.bytes,
+                    derived.source,
+                    derived.floor_bound,
+                    derived.reserve,
+                    Some(derived.reserve_basis),
                 )
             }
-            Some(total) => match (host.mem_total_raw_bytes, host.mem_available_bytes) {
-                (Some(raw_total), Some(available)) => {
-                    let reserve =
-                        effective_memory_overhead_reserve_bytes(raw_total, non_budget_floor);
-                    let own_rss = host.own_rss_bytes.unwrap_or(0);
-                    let mem_total_minus_reserve = raw_total.saturating_sub(reserve);
-                    let raw_available_term =
-                        available.saturating_add(own_rss).saturating_sub(reserve);
-                    let floor_bound = raw_available_term < MEMORY_BUDGET_FLOOR_BYTES;
-                    let available_term = raw_available_term.max(MEMORY_BUDGET_FLOOR_BYTES);
-                    (
-                        mem_total_minus_reserve.min(available_term),
-                        PERF_SOURCE_DERIVED_AVAILABLE,
-                        floor_bound,
-                        reserve,
-                        Some(raw_total),
-                    )
-                }
-                _ => {
-                    let reserve = effective_memory_overhead_reserve_bytes(total, non_budget_floor);
-                    (
-                        total.saturating_sub(reserve),
-                        PERF_SOURCE_DERIVED,
-                        false,
-                        reserve,
-                        Some(total),
-                    )
-                }
-            },
         }
     };
     // The ingest buffer set the reserve when the reserve is larger than the
@@ -8098,7 +8179,7 @@ impl ResolvedPerformanceDefaults {
     }
 
     /// Refuse a derived budget below [`MIN_DERIVED_MEMORY_BUDGET_BYTES`]
-    /// (issue #2607). Applies to the three derived sources only: an explicit
+    /// (issue #2607). Applies to the four derived sources only: an explicit
     /// `--memory-budget-bytes` is the operator's figure, and the fallback and
     /// not-applicable budgets are `u64::MAX`. Like [`Self::check_memory_budget`]
     /// it is a no-op under `--disable-cache`, which keeps a container too small
@@ -8106,7 +8187,7 @@ impl ResolvedPerformanceDefaults {
     /// budget was resolved from, read for the memory figure the message names.
     pub fn check_memory_budget_minimum(
         &self,
-        host: HostProfile,
+        host: &HostProfile,
     ) -> Result<(), MemoryBudgetBelowMinimum> {
         if self.cache_disabled {
             return Ok(());
@@ -8114,9 +8195,17 @@ impl ResolvedPerformanceDefaults {
         let source = self.sources.memory_budget_bytes;
         let (memory_basis, memory_bytes) = if source == PERF_SOURCE_DERIVED_AVAILABLE {
             ("MemTotal", host.mem_total_raw_bytes)
-        } else if source == PERF_SOURCE_DERIVED_CGROUP {
-            let capped_by_limit = host.cgroup_memory_limit_bytes == host.mem_total_bytes;
-            let basis = if capped_by_limit {
+        } else if source == PERF_SOURCE_DERIVED_CGROUP
+            || source == PERF_SOURCE_DERIVED_CGROUP_SHARED
+        {
+            // A shared budget this low is the limit's own term: the other term
+            // is at least 1 GiB or `MemTotal` less its reserve, which is no
+            // smaller than the limit less its reserve.
+            let limit_caps_total = host.cgroup_memory_limit_bytes.is_some_and(|limit| {
+                host.mem_total_raw_bytes
+                    .is_none_or(|mem_total| limit <= mem_total)
+            });
+            let basis = if limit_caps_total {
                 "the cgroup memory limit"
             } else {
                 "MemTotal"
@@ -8149,7 +8238,7 @@ impl ResolvedPerformanceDefaults {
     /// the host rather than typed by whoever wrote the unit file. A clamped
     /// per-query SQL pool gets an additional WARN, because the flag the operator
     /// set is then not the number in force.
-    pub fn emit(&self, host: HostProfile) {
+    pub fn emit(&self, host: &HostProfile) {
         tracing::info!(
             cores = host.cores,
             mem_total_bytes = host.mem_total_bytes.unwrap_or(0),
@@ -8157,6 +8246,11 @@ impl ResolvedPerformanceDefaults {
             mem_total_raw_bytes = host.mem_total_raw_bytes.unwrap_or(0),
             cgroup_memory_limit_bytes = host.cgroup_memory_limit_bytes.unwrap_or(0),
             cgroup_memory_limit_known = host.cgroup_memory_limit_bytes.is_some(),
+            cgroup_memory_limit_path = %host
+                .cgroup_memory_limit_path
+                .as_deref()
+                .unwrap_or(Path::new(""))
+                .display(),
             mem_available_bytes = host.mem_available_bytes.unwrap_or(0),
             mem_available_known = host.mem_available_bytes.is_some(),
             own_rss_bytes = host.own_rss_bytes.unwrap_or(0),
@@ -8346,12 +8440,14 @@ impl ResolvedPerformanceDefaults {
             tracing::warn!(
                 memory_budget_bytes = self.memory_budget_bytes,
                 mem_available_bytes = host.mem_available_bytes.unwrap_or(0),
+                cgroup_headroom_bytes = host.cgroup_headroom_bytes.unwrap_or(0),
                 own_rss_bytes = host.own_rss_bytes.unwrap_or(0),
-                "memory_budget_bytes was held at MEMORY_BUDGET_FLOOR_BYTES: MemAvailable plus \
-                 this process's own resident set left little or no room after the overhead \
-                 reserve, most likely a co-resident process claiming most of the host; the \
-                 subsequent min against MemTotal less the overhead reserve can still clip \
-                 memory_budget_bytes below this floor on a small host; set \
+                "memory_budget_bytes was held at MEMORY_BUDGET_FLOOR_BYTES: MemAvailable, or \
+                 the headroom under a shared cgroup memory limit when that is lower, plus this \
+                 process's own resident set left little or no room after the overhead reserve, \
+                 most likely a co-resident process claiming most of the memory; the subsequent \
+                 min against MemTotal, or a shared cgroup memory limit, less the overhead \
+                 reserve can still clip memory_budget_bytes below this floor; set \
                  --memory-budget-bytes to size the budget explicitly"
             );
         }
@@ -8363,7 +8459,8 @@ impl ResolvedPerformanceDefaults {
         // serve much, or refuse outright at `0`.
         let derived_budget = self.sources.memory_budget_bytes == PERF_SOURCE_DERIVED
             || self.sources.memory_budget_bytes == PERF_SOURCE_DERIVED_AVAILABLE
-            || self.sources.memory_budget_bytes == PERF_SOURCE_DERIVED_CGROUP;
+            || self.sources.memory_budget_bytes == PERF_SOURCE_DERIVED_CGROUP
+            || self.sources.memory_budget_bytes == PERF_SOURCE_DERIVED_CGROUP_SHARED;
         if self.cache_disabled
             && derived_budget
             && self.memory_budget_bytes < MIN_DERIVED_MEMORY_BUDGET_BYTES
@@ -10019,7 +10116,7 @@ impl Cli {
     /// Resolve the two CPU gates' permit counts (ADR-1702 decision 3): each
     /// flag verbatim when set, otherwise the core-count derivation for
     /// `host`. A `0` is refused by [`Self::validate`], not clamped here.
-    pub fn resolve_cpu_gate_permits(&self, host: HostProfile) -> CpuGatePermits {
+    pub fn resolve_cpu_gate_permits(&self, host: &HostProfile) -> CpuGatePermits {
         let derived = CpuGatePermits::derive(host.cores);
         CpuGatePermits {
             read: self.gates.cpu_gate_read_permits.unwrap_or(derived.read),
@@ -12364,7 +12461,7 @@ impl Cli {
     /// `--fetch-concurrency`, or the host-derived default.
     pub fn resolve_performance(
         &self,
-        host: HostProfile,
+        host: &HostProfile,
     ) -> anyhow::Result<ResolvedPerformanceDefaults> {
         let resolved = resolve_performance_defaults(host, self.performance_flags()?);
         resolved.check_memory_budget_minimum(host)?;
@@ -14192,7 +14289,7 @@ mod tests {
         zero.validate()
             .expect("the size is checked once it is resolved");
         let err = zero
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect_err("tail with a zero-byte cache must refuse startup");
         let message = err.to_string();
         assert!(
@@ -14244,7 +14341,7 @@ mod tests {
         let gateway = cli(&["--mode", "gateway", "--cache-admit", "tail"]);
         gateway.validate().expect("flags validate");
         let err = gateway
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect_err("tail over a derived zero-byte cache must refuse startup");
         let message = err.to_string();
         assert!(
@@ -14416,7 +14513,7 @@ mod tests {
     /// and the hard-caps assertion reads 601,295,421 high.
     #[test]
     fn process_record_cache_budget_derives_and_is_not_a_carve() {
-        let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let derived = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         assert_eq!(derived.memory_budget_bytes, 30_064_771_072);
         assert_eq!(derived.record_cache_max_bytes, Some(601_295_421));
         assert_eq!(derived.sources.record_cache_max_bytes, PERF_SOURCE_DERIVED);
@@ -14432,7 +14529,7 @@ mod tests {
         );
 
         let small = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 memory_budget_bytes: Some(1_000_000_000),
                 ..PerformanceFlags::default()
@@ -14445,7 +14542,17 @@ mod tests {
         );
 
         let unknown = resolve_performance_defaults(
-            HostProfile::new(REFERENCE_CORES, None, None, None, None, None),
+            &HostProfile::new(
+                REFERENCE_CORES,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             PerformanceFlags::default(),
         );
         assert_eq!(unknown.record_cache_max_bytes, None);
@@ -14460,7 +14567,7 @@ mod tests {
                 ..PerformanceFlags::default()
             },
         ] {
-            let resolved = resolve_performance_defaults(reference_host(), flags);
+            let resolved = resolve_performance_defaults(&reference_host(), flags);
             assert_eq!(resolved.record_cache_max_bytes, None, "{flags:?}");
         }
 
@@ -14508,14 +14615,14 @@ mod tests {
             .expect("flags parse")
         };
         let at = parse("680000000")
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect("a budget equal to the remainder starts");
         assert_eq!(at.memory_hard_caps_bytes, 320_000_000);
         assert_eq!(at.memory_remainder_bytes, 680_000_000);
         assert_eq!(at.record_cache_max_bytes, Some(680_000_000));
 
         let err = parse("680000001")
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect_err("one byte above the remainder is refused");
         let refused = err
             .downcast_ref::<RecordCacheBudgetAboveRemainder>()
@@ -14567,7 +14674,7 @@ mod tests {
             .collect();
         for args in [&kit[..], &explicit[..]] {
             let resolved = cli(args)
-                .resolve_performance(reference_host())
+                .resolve_performance(&reference_host())
                 .expect("performance defaults resolve");
             assert_eq!(resolved.memory_budget_bytes, 25_769_803_776, "{args:?}");
             assert_eq!(resolved.cache_max_bytes, 6_184_752_906, "{args:?}");
@@ -16168,6 +16275,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -16190,7 +16300,7 @@ mod tests {
     #[test]
     fn derived_store_get_concurrency_on_loopback_is_capped_and_reaches_the_engine() {
         let big = host_with_cores(192);
-        let resolve = |args: &[&str], host: HostProfile| {
+        let resolve = |args: &[&str], host: &HostProfile| {
             cli(args)
                 .resolve_performance(host)
                 .expect("performance defaults resolve")
@@ -16198,7 +16308,7 @@ mod tests {
 
         let loopback = cli(&LOOPBACK_S3);
         let capped = loopback
-            .resolve_performance(big)
+            .resolve_performance(&big)
             .expect("performance defaults resolve");
         assert_eq!(
             (
@@ -16246,7 +16356,7 @@ mod tests {
                 "--s3-endpoint",
                 "https://s3.us-east-1.amazonaws.com",
             ],
-            big,
+            &big,
         );
         assert_eq!(
             (
@@ -16259,7 +16369,7 @@ mod tests {
 
         let mut explicit_args = LOOPBACK_S3.to_vec();
         explicit_args.extend(["--store-get-concurrency", "384"]);
-        let explicit = resolve(&explicit_args, big);
+        let explicit = resolve(&explicit_args, &big);
         assert_eq!(
             (
                 explicit.store_get_concurrency,
@@ -16271,7 +16381,7 @@ mod tests {
 
         let mut legacy_args = LOOPBACK_S3.to_vec();
         legacy_args.extend(["--fetch-concurrency", "384"]);
-        let legacy = resolve(&legacy_args, big);
+        let legacy = resolve(&legacy_args, &big);
         assert_eq!(
             (
                 legacy.store_get_concurrency,
@@ -16281,7 +16391,7 @@ mod tests {
             "the legacy --fetch-concurrency is used as given"
         );
 
-        let reference = resolve(&LOOPBACK_S3, host_with_cores(16));
+        let reference = resolve(&LOOPBACK_S3, &host_with_cores(16));
         assert_eq!(
             (
                 reference.store_get_concurrency,
@@ -16291,7 +16401,7 @@ mod tests {
             "a derived value under the cap is kept, not raised to it"
         );
 
-        let at_cap = resolve(&LOOPBACK_S3, host_with_cores(32));
+        let at_cap = resolve(&LOOPBACK_S3, &host_with_cores(32));
         assert_eq!(
             (
                 at_cap.store_get_concurrency,
@@ -16312,11 +16422,11 @@ mod tests {
     fn loopback_store_get_cap_is_named_on_the_startup_stamp() {
         let big = host_with_cores(192);
         let capped = cli(&LOOPBACK_S3)
-            .resolve_performance(big)
+            .resolve_performance(&big)
             .expect("performance defaults resolve");
 
         let (captured, _guard) = capture_events(tracing::Level::INFO);
-        capped.emit(big);
+        capped.emit(&big);
         let lines = captured.lock();
         let expected = format!(
             " setting=\"store_get_concurrency\" value=64 \
@@ -16350,11 +16460,11 @@ mod tests {
     fn loopback_sql_partition_cap_is_named_on_the_startup_stamp() {
         let big = host_with_cores(192);
         let capped = cli(&LOOPBACK_S3)
-            .resolve_performance(big)
+            .resolve_performance(&big)
             .expect("performance defaults resolve");
 
         let (captured, _guard) = capture_events(tracing::Level::INFO);
-        capped.emit(big);
+        capped.emit(&big);
         let lines = captured.lock();
         let expected = format!(
             " setting=\"sql_partition_count\" value=32 \
@@ -16395,7 +16505,7 @@ mod tests {
         let stamp_on = |args: &[&str]| {
             let parsed = cli(args);
             let resolved = parsed
-                .resolve_performance(big)
+                .resolve_performance(&big)
                 .expect("performance defaults resolve");
             parsed
                 .query_budgets(&resolved)
@@ -16469,7 +16579,7 @@ mod tests {
     #[test]
     fn derived_sql_partition_count_on_loopback_is_capped_and_reaches_the_engine() {
         let big = host_with_cores(192);
-        let resolve = |args: &[&str], host: HostProfile| {
+        let resolve = |args: &[&str], host: &HostProfile| {
             cli(args)
                 .resolve_performance(host)
                 .expect("performance defaults resolve")
@@ -16477,7 +16587,7 @@ mod tests {
 
         let loopback = cli(&LOOPBACK_S3);
         let capped = loopback
-            .resolve_performance(big)
+            .resolve_performance(&big)
             .expect("performance defaults resolve");
         assert_eq!(
             (
@@ -16497,7 +16607,7 @@ mod tests {
         );
         // The CPU-gate read permits are core-derived (191 on 192 cores: the
         // M3 p32 stamp's RP=191) and no loopback cap touches them.
-        assert_eq!(loopback.resolve_cpu_gate_permits(big).read, 191);
+        assert_eq!(loopback.resolve_cpu_gate_permits(&big).read, 191);
 
         let engine = loopback
             .query_budgets(&capped)
@@ -16518,7 +16628,7 @@ mod tests {
                 "--s3-endpoint",
                 "https://s3.us-east-1.amazonaws.com",
             ],
-            big,
+            &big,
         );
         assert_eq!(
             (
@@ -16531,7 +16641,7 @@ mod tests {
 
         let mut explicit_args = LOOPBACK_S3.to_vec();
         explicit_args.extend(["--sql-partition-count", "384"]);
-        let explicit = resolve(&explicit_args, big);
+        let explicit = resolve(&explicit_args, &big);
         assert_eq!(
             (
                 explicit.sql_partition_count,
@@ -16543,7 +16653,7 @@ mod tests {
 
         let mut legacy_args = LOOPBACK_S3.to_vec();
         legacy_args.extend(["--fetch-concurrency", "384"]);
-        let legacy = resolve(&legacy_args, big);
+        let legacy = resolve(&legacy_args, &big);
         assert_eq!(
             (
                 legacy.sql_partition_count,
@@ -16553,14 +16663,14 @@ mod tests {
             "the legacy --fetch-concurrency is used as given"
         );
 
-        let eight = resolve(&LOOPBACK_S3, host_with_cores(8));
+        let eight = resolve(&LOOPBACK_S3, &host_with_cores(8));
         assert_eq!(
             (eight.sql_partition_count, eight.sources.sql_partition_count),
             (16, PERF_SOURCE_DERIVED),
             "a derived value under the cap is kept, not raised to it"
         );
 
-        let two = resolve(&LOOPBACK_S3, host_with_cores(2));
+        let two = resolve(&LOOPBACK_S3, &host_with_cores(2));
         assert_eq!(
             (two.sql_partition_count, two.sources.sql_partition_count),
             (MIN_DERIVED_FETCH_CONCURRENCY, PERF_SOURCE_DERIVED),
@@ -16571,7 +16681,7 @@ mod tests {
         // At 32 cores the derived value (64) is above the partition cap (32)
         // but at the GET cap (64): partitions are lowered and GET permits are
         // not, so the two caps are proven to be distinct values.
-        let at_cap = resolve(&LOOPBACK_S3, host_with_cores(32));
+        let at_cap = resolve(&LOOPBACK_S3, &host_with_cores(32));
         assert_eq!(
             (
                 at_cap.sql_partition_count,
@@ -16690,7 +16800,7 @@ mod tests {
             let cli = cli(&args);
             cli.validate().expect("the flags combine");
             let resolved = cli
-                .resolve_performance(host_with_cores(cores))
+                .resolve_performance(&host_with_cores(cores))
                 .expect("performance defaults resolve");
             let budgets = cli.query_budgets(&resolved).expect("budgets resolve");
             assert_eq!(
@@ -16729,10 +16839,10 @@ mod tests {
         ] {
             let host = host_with_cores(cores);
             let resolved = cli(args)
-                .resolve_performance(host)
+                .resolve_performance(&host)
                 .expect("performance defaults resolve");
             let (captured, guard) = capture_events(tracing::Level::INFO);
-            resolved.emit(host);
+            resolved.emit(&host);
             drop(guard);
             let lines = captured.lock();
             let matching: Vec<&String> = lines
@@ -16768,7 +16878,7 @@ mod tests {
     /// `derived`.
     #[test]
     fn reference_host_resolves_the_three_unbundled_knobs() {
-        let resolved = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         assert_eq!(resolved.store_get_concurrency, 32);
         assert_eq!(resolved.sql_partition_count, 32);
         assert_eq!(resolved.promql_fetch_fanout, 32);
@@ -16782,10 +16892,13 @@ mod tests {
     #[test]
     fn small_host_floors_the_three_unbundled_knobs_at_the_minimum() {
         let tiny = resolve_performance_defaults(
-            HostProfile::new(
+            &HostProfile::new(
                 1,
                 Some(8 * 1024 * 1024 * 1024),
                 Some(8 * 1024 * 1024 * 1024),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -17436,7 +17549,7 @@ mod tests {
     /// reads 16 against the expected 32.
     #[test]
     fn reference_host_resolves_the_clickbench_settings() {
-        let resolved = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
 
         assert_eq!(resolved.fetch_concurrency, 32);
         // ADR-1170 decision 3: carved from memory_budget_bytes (MemTotal minus
@@ -17505,8 +17618,11 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         assert_eq!(resolved.fetch_concurrency, 8);
         assert_eq!(resolved.memory_budget_bytes, 6_442_450_944);
@@ -17534,10 +17650,13 @@ mod tests {
 
         // A one-core host still gets the floor, never 2.
         let tiny = resolve_performance_defaults(
-            HostProfile::new(
+            &HostProfile::new(
                 1,
                 Some(8 * 1024 * 1024 * 1024),
                 Some(8 * 1024 * 1024 * 1024),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -17576,8 +17695,11 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         let expected_budget = CLICKBENCH_HOST_MEM_BYTES - MEMORY_OVERHEAD_RESERVE_BYTES;
         let expected_cache = percent_of(expected_budget, CACHE_MEMORY_PERCENT);
@@ -17610,7 +17732,7 @@ mod tests {
     #[test]
     fn the_budget_derived_carve_differs_from_a_flat_share_of_mem_total() {
         let host = reference_host();
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         let flat_share_of_mem_total = percent_of(REFERENCE_MEM_BYTES, CACHE_MEMORY_PERCENT);
         assert_eq!(flat_share_of_mem_total, 8_053_063_680);
@@ -17630,8 +17752,8 @@ mod tests {
     /// 268,435,456.
     #[test]
     fn unknown_memory_falls_back_to_the_compiled_in_constants() {
-        let host = HostProfile::new(16, None, None, None, None, None);
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let host = HostProfile::new(16, None, None, None, None, None, None, None, None);
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         assert_eq!(resolved.cache_max_bytes, 268_435_456);
         assert_eq!(resolved.cache_max_bytes, DEFAULT_CACHE_MAX_BYTES);
@@ -17709,14 +17831,14 @@ mod tests {
             memory_budget_bytes: Some(0),
             ..PerformanceFlags::default()
         };
-        let resolved = resolve_performance_defaults(host, flags);
+        let resolved = resolve_performance_defaults(&host, flags);
         assert_eq!(resolved.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
         assert_eq!(resolved.memory_budget_bytes, 0);
         assert_eq!(resolved.memory_hard_caps_bytes, 0);
 
         let cli = Cli::try_parse_from(["ravel-server", "--memory-budget-bytes", "0"])
             .expect("flag parses");
-        let err = cli.resolve_performance(host).expect_err(
+        let err = cli.resolve_performance(&host).expect_err(
             "a 0-byte budget must refuse to start, not silently run with a \
                          0/0/0 memory-budget triple",
         );
@@ -17773,10 +17895,10 @@ mod tests {
     /// `cache_max_bytes`: 7,516,192,768 against the expected 4096).
     #[test]
     fn an_explicit_flag_overrides_each_derived_value_independently() {
-        let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let derived = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
 
         let with_fetch = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 fetch_concurrency: Some(3),
                 ..PerformanceFlags::default()
@@ -17788,7 +17910,7 @@ mod tests {
         assert_eq!(with_fetch.max_segments, derived.max_segments);
 
         let with_segments = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 max_segments: Some(1024),
                 ..PerformanceFlags::default()
@@ -17799,7 +17921,7 @@ mod tests {
         assert_eq!(with_segments.fetch_concurrency, derived.fetch_concurrency);
 
         let with_cache = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 cache_max_bytes: Some(4096),
                 ..PerformanceFlags::default()
@@ -17823,7 +17945,7 @@ mod tests {
         );
 
         let with_query_pool = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_max_query_bytes: Some(7 * 1024 * 1024),
                 ..PerformanceFlags::default()
@@ -17842,7 +17964,7 @@ mod tests {
         assert!(!with_query_pool.sql_tenant_max_bytes_raised);
 
         let with_tenant_pool = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_tenant_max_bytes: Some(20 * 1024 * 1024 * 1024),
                 ..PerformanceFlags::default()
@@ -17862,7 +17984,7 @@ mod tests {
         );
 
         let with_deadline = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 query_deadline: Some(Duration::from_secs(30)),
                 ..PerformanceFlags::default()
@@ -17887,7 +18009,7 @@ mod tests {
     #[test]
     fn the_per_query_sql_pool_is_clamped_to_the_per_tenant_ceiling() {
         let clamped = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_tenant_max_bytes: Some(1024 * 1024),
                 ..PerformanceFlags::default()
@@ -17908,7 +18030,7 @@ mod tests {
 
         // Both set, crossed: the same rule applies to two explicit flags.
         let both = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_max_query_bytes: Some(8 * 1024 * 1024),
                 sql_tenant_max_bytes: Some(4 * 1024 * 1024),
@@ -17941,7 +18063,7 @@ mod tests {
     /// `an_explicit_query_pool_raises_a_non_explicit_tenant_ceiling`).
     #[test]
     fn the_derived_per_query_pool_is_the_tenant_share() {
-        let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let derived = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         assert_eq!(derived.sql_max_query_bytes, 16_106_127_360);
         assert_eq!(derived.sql_tenant_max_bytes, 16_106_127_360);
         assert_eq!(derived.sql_max_query_bytes, derived.sql_tenant_max_bytes);
@@ -17955,7 +18077,7 @@ mod tests {
         // An explicit per-query flag above an explicit tenant ceiling equal to
         // the derived share is clamped to it, and the ceiling is not raised.
         let clamped = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_max_query_bytes: Some(20_000_000_000),
                 sql_tenant_max_bytes: Some(16_106_127_360),
@@ -17986,16 +18108,20 @@ mod tests {
     #[test]
     fn the_catalog_cache_derives_at_its_own_share_independent_of_the_fetch_flag() {
         // Reference profile: fetcher 25%, catalog 5% of the same budget.
-        let reference = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let reference =
+            resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         assert_eq!(reference.cache_max_bytes, 7_516_192_768);
         assert_eq!(reference.catalog_cache_max_bytes, 1_503_238_553);
 
         // 4 cores / 8 GiB.
         let small = resolve_performance_defaults(
-            HostProfile::new(
+            &HostProfile::new(
                 4,
                 Some(8 * 1024 * 1024 * 1024),
                 Some(8 * 1024 * 1024 * 1024),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -18006,7 +18132,7 @@ mod tests {
 
         // Unknown memory: both fall back to the compiled-in constant.
         let unknown = resolve_performance_defaults(
-            HostProfile::new(16, None, None, None, None, None),
+            &HostProfile::new(16, None, None, None, None, None, None, None, None),
             PerformanceFlags::default(),
         );
         assert_eq!(unknown.catalog_cache_max_bytes, 268_435_456);
@@ -18018,7 +18144,7 @@ mod tests {
         // ADR-2023: an explicit --cache-max-bytes no longer reaches the
         // catalog cache. It still derives its own 5% share.
         let cache_max_bytes_does_not_affect_it = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 cache_max_bytes: Some(12_345_678),
                 ..PerformanceFlags::default()
@@ -18041,7 +18167,7 @@ mod tests {
 
         // --catalog-cache-max-bytes sets the catalog cache alone.
         let catalog_flagged = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 catalog_cache_max_bytes: Some(12_345_678),
                 ..PerformanceFlags::default()
@@ -18089,7 +18215,7 @@ mod tests {
         );
 
         let (captured, _guard) = capture_events(tracing::Level::INFO);
-        resolved.emit(reference_host());
+        resolved.emit(&reference_host());
         let lines = captured.lock();
         assert!(
             lines
@@ -18210,7 +18336,7 @@ mod tests {
     /// 32,212,254,720) against the expected 601,295,421.
     #[test]
     fn column_stats_cache_derives_two_percent_of_the_reference_budget() {
-        let resolved = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         assert_eq!(resolved.memory_budget_bytes, 30_064_771_072);
         assert_eq!(resolved.column_stats_cache_max_bytes, 601_295_421);
         assert_eq!(
@@ -18245,9 +18371,9 @@ mod tests {
     /// budget, 368,934,881,474,191,032, against the expected 67,108,864.
     #[test]
     fn column_stats_cache_falls_back_to_the_catalog_default_on_unknown_memory() {
-        let unknown = HostProfile::new(16, None, None, None, None, None);
+        let unknown = HostProfile::new(16, None, None, None, None, None, None, None, None);
         let resolved = cli(&[])
-            .resolve_performance(unknown)
+            .resolve_performance(&unknown)
             .expect("fallback path resolves");
         assert_eq!(
             ravel_catalog::DEFAULT_COLUMN_STATS_CACHE_MAX_BYTES,
@@ -18374,12 +18500,12 @@ mod tests {
             "400000000",
         ];
         let two_caps = cli(&[&base[..], &["--column-stats-cache-max-bytes", "0"]].concat())
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect("the first two caps alone leave room");
         assert_eq!(two_caps.memory_hard_caps_bytes, 800_000_000);
 
         let err = cli(&[&base[..], &["--column-stats-cache-max-bytes", "200000000"]].concat())
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect_err("three caps summing to the budget must refuse");
         let exceeded = err
             .downcast_ref::<MemoryBudgetExceeded>()
@@ -18400,7 +18526,7 @@ mod tests {
         );
 
         let started = cli(&[&base[..], &["--column-stats-cache-max-bytes", "199999999"]].concat())
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect("one byte under the budget starts");
         assert_eq!(started.memory_remainder_bytes, 1);
     }
@@ -18445,7 +18571,9 @@ mod tests {
     fn unknown_memory_on_loopback_falls_back_like_today() {
         let loopback = cli(&["--store", "s3", "--s3-endpoint", "http://127.0.0.1:9000"]);
         let resolved = loopback
-            .resolve_performance(HostProfile::new(16, None, None, None, None, None))
+            .resolve_performance(&HostProfile::new(
+                16, None, None, None, None, None, None, None, None,
+            ))
             .expect("fallback path resolves");
 
         assert_eq!(resolved.cache_max_bytes, DEFAULT_CACHE_MAX_BYTES);
@@ -18475,7 +18603,9 @@ mod tests {
     fn explicit_memory_budget_flag_carves_caches_on_a_non_linux_shaped_host() {
         let cli = cli(&["--memory-budget-bytes", "500000000"]);
         let resolved = cli
-            .resolve_performance(HostProfile::new(16, None, None, None, None, None))
+            .resolve_performance(&HostProfile::new(
+                16, None, None, None, None, None, None, None, None,
+            ))
             .expect("a flag-derived budget must not spuriously refuse to start");
 
         assert_eq!(resolved.memory_budget_bytes, 500_000_000);
@@ -18503,7 +18633,7 @@ mod tests {
         // Flag per-query 8 GiB against the FALLBACK tenant ceiling (memory
         // unknown, so tenant is the 1 GiB compiled-in default).
         let raised_over_fallback = resolve_performance_defaults(
-            HostProfile::new(16, None, None, None, None, None),
+            &HostProfile::new(16, None, None, None, None, None, None, None, None),
             PerformanceFlags {
                 sql_max_query_bytes: Some(8 * 1024 * 1024 * 1024),
                 ..PerformanceFlags::default()
@@ -18526,7 +18656,7 @@ mod tests {
         // Flag per-query 20 GiB against the DERIVED tenant ceiling on the
         // reference host (16 GiB): the derived ceiling is raised to 20 GiB.
         let raised_over_derived = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_max_query_bytes: Some(20 * 1024 * 1024 * 1024),
                 ..PerformanceFlags::default()
@@ -18557,7 +18687,7 @@ mod tests {
         // Both explicit, crossed: the tenant ceiling wins and the per-query
         // pool is clamped to it.
         let clamped = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 sql_max_query_bytes: Some(8 * 1024 * 1024 * 1024),
                 sql_tenant_max_bytes: Some(1024 * 1024 * 1024),
@@ -18575,7 +18705,7 @@ mod tests {
 
         // Derived vs derived on the reference host: 50% <= 50% by construction,
         // so no crossing and neither flag fires.
-        let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let derived = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         assert_eq!(derived.sql_max_query_bytes, 16_106_127_360);
         assert_eq!(derived.sql_tenant_max_bytes, 16_106_127_360);
         assert!(!derived.sql_max_query_bytes_clamped);
@@ -18648,7 +18778,7 @@ mod tests {
         .expect("flags parse");
 
         let err = cli
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect_err("hard caps of 40,000,000,000 must exceed the 30,064,771,072 budget");
         let exceeded = err
             .downcast_ref::<MemoryBudgetExceeded>()
@@ -18686,7 +18816,7 @@ mod tests {
     /// pinned.
     #[test]
     fn startup_refuses_hard_caps_leaving_no_remainder() {
-        let resolved = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         let budget = resolved.memory_budget_bytes;
         let half = budget / 2;
         assert_eq!(
@@ -18707,7 +18837,7 @@ mod tests {
         ])
         .expect("flags parse");
         let err = cli
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect_err("hard caps landing exactly at the budget must leave zero remainder");
         let exceeded = err
             .downcast_ref::<MemoryBudgetExceeded>()
@@ -18794,10 +18924,13 @@ mod tests {
     #[test]
     fn unbounded_queries_derive_the_resolve_ceiling_from_cores() {
         let eight_cores = resolve_performance_defaults(
-            HostProfile::new(
+            &HostProfile::new(
                 8,
                 Some(REFERENCE_MEM_BYTES),
                 Some(REFERENCE_MEM_BYTES),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -18830,10 +18963,13 @@ mod tests {
         // derivation directly, and setting both pins it against both inputs at
         // once.
         let low_fetch_flags = resolve_performance_defaults(
-            HostProfile::new(
+            &HostProfile::new(
                 8,
                 Some(REFERENCE_MEM_BYTES),
                 Some(REFERENCE_MEM_BYTES),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -18863,10 +18999,13 @@ mod tests {
         // The cap does not apply there: the clamp product lands exactly on
         // 1,024 rather than above it, and only a product above it is held down.
         let one_core = resolve_performance_defaults(
-            HostProfile::new(
+            &HostProfile::new(
                 1,
                 Some(REFERENCE_MEM_BYTES),
                 Some(REFERENCE_MEM_BYTES),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -18952,7 +19091,7 @@ mod tests {
             "20000000000",
         ])
         .expect("flags parse");
-        let resolved = cli.resolve_performance(reference_host()).expect(
+        let resolved = cli.resolve_performance(&reference_host()).expect(
             "a process that builds no cache holds no cache memory, so the three fictitious hard \
              caps must not refuse startup",
         );
@@ -18977,10 +19116,20 @@ mod tests {
         // below the 256 MiB minimum, which refuses with the caches on
         // (`budget_below_minimum_refuses_with_a_plain_message`) and must start
         // with them off.
-        let tiny = HostProfile::new(2, Some(300 << 20), Some(300 << 20), None, None, None);
+        let tiny = HostProfile::new(
+            2,
+            Some(300 << 20),
+            Some(300 << 20),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let cli = Cli::try_parse_from(["ravel-server", "--disable-cache"]).expect("flag parses");
         let resolved = cli
-            .resolve_performance(tiny)
+            .resolve_performance(&tiny)
             .expect("a container that ran before ADR-1170 must keep starting with --disable-cache");
         assert_eq!(resolved.memory_overhead_reserve_bytes, 768 << 20);
         assert_eq!(resolved.memory_budget_bytes, 0);
@@ -18996,7 +19145,7 @@ mod tests {
         ])
         .expect("flags parse");
         let resolved = cli
-            .resolve_performance(reference_host())
+            .resolve_performance(&reference_host())
             .expect("a process with no cache must start on a 0-byte budget");
         assert_eq!(resolved.memory_budget_bytes, 0);
         assert_eq!(resolved.memory_hard_caps_bytes, 0);
@@ -19005,11 +19154,11 @@ mod tests {
         // Without the flag, both still refuse: this test must not be passing
         // because the refusals stopped working altogether.
         let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
-        cli.resolve_performance(tiny)
+        cli.resolve_performance(&tiny)
             .expect_err("the refusal still fires for a process that does build caches");
         let cli = Cli::try_parse_from(["ravel-server", "--memory-budget-bytes", "0"])
             .expect("flag parses");
-        cli.resolve_performance(reference_host())
+        cli.resolve_performance(&reference_host())
             .expect_err("the refusal still fires for a process that does build caches");
     }
 
@@ -19023,7 +19172,7 @@ mod tests {
     /// fails the explicit-zero `contains` assertion.
     #[test]
     fn disable_cache_warns_with_the_cause_of_each_branch() {
-        let warns_for = |args: &[&str], host: HostProfile| {
+        let warns_for = |args: &[&str], host: &HostProfile| {
             let cli =
                 Cli::try_parse_from(std::iter::once("ravel-server").chain(args.iter().copied()))
                     .expect("flags parse");
@@ -19035,8 +19184,18 @@ mod tests {
             let lines = captured.lock().clone();
             lines.join("\n")
         };
-        let tiny = HostProfile::new(2, Some(300 << 20), Some(300 << 20), None, None, None);
-        let below = warns_for(&["--mode", "query", "--disable-cache"], tiny);
+        let tiny = HostProfile::new(
+            2,
+            Some(300 << 20),
+            Some(300 << 20),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let below = warns_for(&["--mode", "query", "--disable-cache"], &tiny);
         assert!(
             below.contains("the derived memory budget is below the 256 MiB minimum"),
             "{below}"
@@ -19046,7 +19205,7 @@ mod tests {
 
         let zero = warns_for(
             &["--disable-cache", "--memory-budget-bytes", "0"],
-            reference_host(),
+            &reference_host(),
         );
         assert!(
             zero.contains("is 0 bytes, from an explicit --memory-budget-bytes 0"),
@@ -19087,10 +19246,13 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         );
         let cli = Cli::try_parse_from(["ravel-server", "--mode", "gateway"]).expect("flags parse");
         let resolved = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("a gateway uses no memory budget, so a 512 MiB pod must start");
 
         assert!(resolved.memory_budget_not_applicable);
@@ -19127,7 +19289,7 @@ mod tests {
         // same as every other mode-independent field above -- they are just no
         // longer comparable to a raw query-mode computation on a host this
         // small.
-        let query = resolve_performance_defaults(host, PerformanceFlags::default());
+        let query = resolve_performance_defaults(&host, PerformanceFlags::default());
         assert_eq!(resolved.fetch_concurrency, query.fetch_concurrency);
         assert_eq!(resolved.store_get_concurrency, query.store_get_concurrency);
         assert_eq!(resolved.sql_partition_count, query.sql_partition_count);
@@ -19161,7 +19323,7 @@ mod tests {
         ])
         .expect("flags parse");
         let resolved = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("explicit cache ceilings in a gateway bound no memory");
         assert_eq!(resolved.cache_max_bytes, 20_000_000_000);
         assert_eq!(resolved.sources.cache_max_bytes, PERF_SOURCE_FLAG);
@@ -19195,20 +19357,36 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         );
         let cgroup = HostProfile::new(
             2,
             Some(SMALL_POD_MEM_BYTES),
             Some(32 << 30),
             Some(SMALL_POD_MEM_BYTES),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(30 << 30),
             Some(0),
         );
-        let tiny = HostProfile::new(2, Some(300 << 20), Some(300 << 20), None, None, None);
+        let tiny = HostProfile::new(
+            2,
+            Some(300 << 20),
+            Some(300 << 20),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         for host in [whole_host, cgroup] {
             let all = Cli::try_parse_from(["ravel-server", "--mode", "all"]).expect("flags parse");
             let err = all
-                .resolve_performance(host)
+                .resolve_performance(&host)
                 .expect_err("--mode all at 512 MiB takes a 768 MiB reserve and must refuse");
             let refused = err
                 .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -19223,7 +19401,7 @@ mod tests {
                 let cli =
                     Cli::try_parse_from(["ravel-server", "--mode", mode]).expect("flags parse");
                 let resolved = cli
-                    .resolve_performance(host)
+                    .resolve_performance(&host)
                     .expect("a 512 MiB host derives exactly the 256 MiB minimum, which starts");
                 assert_eq!(
                     resolved.memory_overhead_reserve_bytes,
@@ -19237,7 +19415,7 @@ mod tests {
         for (mode, budget) in [("all", 0), ("query", 44 << 20), ("maintain", 44 << 20)] {
             let cli = Cli::try_parse_from(["ravel-server", "--mode", mode]).expect("flags parse");
             let err = cli
-                .resolve_performance(tiny)
+                .resolve_performance(&tiny)
                 .expect_err("a 300 MiB host derives a budget below the minimum, which must refuse");
             let refused = err
                 .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -19247,7 +19425,7 @@ mod tests {
         let gateway =
             Cli::try_parse_from(["ravel-server", "--mode", "gateway"]).expect("flags parse");
         gateway
-            .resolve_performance(tiny)
+            .resolve_performance(&tiny)
             .expect("a gateway uses no memory budget, so it is not held to the minimum");
     }
 
@@ -19268,12 +19446,15 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         );
         let cli = Cli::try_parse_from(["ravel-server", "--mode", "gateway"]).expect("flags parse");
-        let resolved = cli.resolve_performance(host).expect("gateway resolves");
+        let resolved = cli.resolve_performance(&host).expect("gateway resolves");
         let (captured, _guard) = capture_events(tracing::Level::INFO);
 
-        resolved.emit(host);
+        resolved.emit(&host);
 
         let lines = captured.lock();
         let joined = lines.join("\n");
@@ -19326,10 +19507,10 @@ mod tests {
     /// reads 1 reserve line, not 0.
     #[test]
     fn emit_logs_each_new_memory_figure_exactly_once() {
-        let resolved = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         let (captured, _guard) = capture_events(tracing::Level::INFO);
 
-        resolved.emit(reference_host());
+        resolved.emit(&reference_host());
 
         let lines = captured.lock();
         let joined = lines.join("\n");
@@ -19361,21 +19542,31 @@ mod tests {
         // A flag or fallback budget subtracts no reserve, so its reserve line
         // is not printed; the other three still are, once each.
         let flagged = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 memory_budget_bytes: Some(4 * 1024 * 1024 * 1024),
                 ..PerformanceFlags::default()
             },
         );
-        let unknown = HostProfile::new(REFERENCE_CORES, None, None, None, None, None);
-        let fallback = resolve_performance_defaults(unknown, PerformanceFlags::default());
+        let unknown = HostProfile::new(
+            REFERENCE_CORES,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let fallback = resolve_performance_defaults(&unknown, PerformanceFlags::default());
         for (resolved, host, source) in [
             (flagged, reference_host(), PERF_SOURCE_FLAG),
             (fallback, unknown, PERF_SOURCE_FALLBACK),
         ] {
             assert_eq!(resolved.sources.memory_budget_bytes, source);
             let (captured, _guard) = capture_events(tracing::Level::INFO);
-            resolved.emit(host);
+            resolved.emit(&host);
             let joined = captured.lock().join("\n");
             assert_eq!(
                 joined
@@ -19404,9 +19595,9 @@ mod tests {
     /// `value=320000000`.
     #[test]
     fn emit_logs_series_samples_and_selector_cache_cap() {
-        let derived = resolve_performance_defaults(reference_host(), PerformanceFlags::default());
+        let derived = resolve_performance_defaults(&reference_host(), PerformanceFlags::default());
         let flagged = resolve_performance_defaults(
-            reference_host(),
+            &reference_host(),
             PerformanceFlags {
                 max_series: Some(7),
                 max_samples: Some(9),
@@ -19434,7 +19625,7 @@ mod tests {
             ),
         ] {
             let (captured, _guard) = capture_events(tracing::Level::INFO);
-            resolved.emit(reference_host());
+            resolved.emit(&reference_host());
             let lines = captured.lock();
             for (setting, value) in expected {
                 let needle = format!("setting=\"{setting}\"");
@@ -19472,13 +19663,16 @@ mod tests {
             Some(4 * 1024 * 1024 * 1024),
             Some(32 * 1024 * 1024 * 1024),
             Some(4 * 1024 * 1024 * 1024),
+            Some(PathBuf::from("/sys/fs/cgroup/system.slice")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(10 * 1024 * 1024 * 1024),
             Some(2 * 1024 * 1024 * 1024),
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
         let (captured, _guard) = capture_events(tracing::Level::INFO);
 
-        resolved.emit(host);
+        resolved.emit(&host);
 
         let lines = captured.lock();
         let line = lines
@@ -19492,6 +19686,7 @@ mod tests {
             "mem_total_raw_bytes=34359738368",
             "cgroup_memory_limit_bytes=4294967296",
             "cgroup_memory_limit_known=true",
+            "cgroup_memory_limit_path=/sys/fs/cgroup/system.slice ",
             "mem_available_bytes=10737418240",
             "mem_available_known=true",
             "own_rss_bytes=2147483648",
@@ -19501,6 +19696,20 @@ mod tests {
                 "host profile detected line missing {expected}, line: {line}"
             );
         }
+        drop(lines);
+
+        // No limit: the path is there and empty.
+        captured.lock().clear();
+        resolved.emit(&reference_host());
+        let lines = captured.lock();
+        let line = lines
+            .iter()
+            .find(|l| l.contains("host profile detected"))
+            .expect("the host profile detected line must be logged");
+        assert!(
+            line.contains("cgroup_memory_limit_known=false cgroup_memory_limit_path= "),
+            "{line}"
+        );
     }
 
     /// `--gc-max-query-duration` reachability under the derived default: unset,
@@ -19568,12 +19777,15 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
         )
     }
 
     /// The performance defaults a parsed CLI resolves on the reference host.
     fn resolved_from(cli: &Cli) -> ResolvedPerformanceDefaults {
-        cli.resolve_performance(reference_host())
+        cli.resolve_performance(&reference_host())
             .expect("performance defaults resolve")
     }
 
@@ -21011,24 +21223,26 @@ mod tests {
     /// gate's derivation.
     #[test]
     fn cpu_gate_permits_derive_from_cores_unless_a_flag_is_set() {
-        let host = HostProfile::new(8, None, None, None, None, None);
+        let host = HostProfile::new(8, None, None, None, None, None, None, None, None);
         let unset = Cli::try_parse_from(["ravel-server"]).expect("parses");
         let stock = |read, write| CpuGatePermits {
             read,
             write,
             write_inline_floor_bytes: ravel_cpu_gate::DEFAULT_WRITE_INLINE_FLOOR_BYTES,
         };
-        assert_eq!(unset.resolve_cpu_gate_permits(host), stock(7, 4));
+        assert_eq!(unset.resolve_cpu_gate_permits(&host), stock(7, 4));
         assert_eq!(
-            unset.resolve_cpu_gate_permits(HostProfile::new(1, None, None, None, None, None)),
+            unset.resolve_cpu_gate_permits(&HostProfile::new(
+                1, None, None, None, None, None, None, None, None
+            )),
             stock(1, 1)
         );
         let read_only =
             Cli::try_parse_from(["ravel-server", "--cpu-gate-read-permits", "3"]).expect("parses");
-        assert_eq!(read_only.resolve_cpu_gate_permits(host), stock(3, 4));
+        assert_eq!(read_only.resolve_cpu_gate_permits(&host), stock(3, 4));
         let write_only =
             Cli::try_parse_from(["ravel-server", "--cpu-gate-write-permits", "9"]).expect("parses");
-        assert_eq!(write_only.resolve_cpu_gate_permits(host), stock(7, 9));
+        assert_eq!(write_only.resolve_cpu_gate_permits(&host), stock(7, 9));
     }
 
     /// Issue #2818: unset, the write gate's inline floor is 1 MiB (1048576
@@ -21039,9 +21253,9 @@ mod tests {
     /// non-numeric value is a parse error.
     #[test]
     fn write_gate_inline_floor_defaults_to_1_mib_and_the_flag_overrides_it() {
-        let host = HostProfile::new(8, None, None, None, None, None);
+        let host = HostProfile::new(8, None, None, None, None, None, None, None, None);
         let unset = Cli::try_parse_from(["ravel-server"]).expect("parses");
-        let resolved = unset.resolve_cpu_gate_permits(host);
+        let resolved = unset.resolve_cpu_gate_permits(&host);
         assert_eq!(resolved.write_inline_floor_bytes, 1_048_576);
         assert_eq!(
             CpuGatePermits::default().write_inline_floor_bytes,
@@ -21058,7 +21272,7 @@ mod tests {
                 Cli::try_parse_from(["ravel-server", "--cpu-gate-write-inline-floor-bytes", value])
                     .expect("parses");
             cli.validate().expect("any byte floor validates");
-            let permits = cli.resolve_cpu_gate_permits(host);
+            let permits = cli.resolve_cpu_gate_permits(&host);
             assert_eq!(permits.write_inline_floor_bytes, expected);
             assert_eq!((permits.read, permits.write), (7, 4));
         }
@@ -22709,10 +22923,13 @@ mod tests {
                 .resolve_gc_runtime(Duration::from_secs(30))
                 .expect("gc runtime");
             let performance = big
-                .resolve_performance(HostProfile::new(
+                .resolve_performance(&HostProfile::new(
                     REFERENCE_CORES,
                     Some(128 << 30),
                     Some(128 << 30),
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -22732,8 +22949,11 @@ mod tests {
         // An unknown host memory falls back to 256 MiB.
         let unknown = cli(&[]);
         let performance = unknown
-            .resolve_performance(HostProfile::new(
+            .resolve_performance(&HostProfile::new(
                 REFERENCE_CORES,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -22786,7 +23006,7 @@ mod tests {
         // PERF_SOURCE_DERIVED.
         let available_host = adr_reference_host_no_cgroup();
         let performance = cli(&[])
-            .resolve_performance(available_host)
+            .resolve_performance(&available_host)
             .expect("performance defaults resolve");
         assert_eq!(
             performance.sources.memory_budget_bytes,
@@ -22800,11 +23020,14 @@ mod tests {
             Some(4 * 1024 * 1024 * 1024),
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             Some(4 * 1024 * 1024 * 1024),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(1_073_741_824),
             Some(0),
         );
         let performance = cli(&[])
-            .resolve_performance(cgroup_host)
+            .resolve_performance(&cgroup_host)
             .expect("performance defaults resolve");
         assert_eq!(
             performance.sources.memory_budget_bytes,
@@ -22822,7 +23045,9 @@ mod tests {
             "--count-index-build=false",
         ]);
         let performance = flagged
-            .resolve_performance(HostProfile::new(16, None, None, None, None, None))
+            .resolve_performance(&HostProfile::new(
+                16, None, None, None, None, None, None, None, None,
+            ))
             .expect("performance defaults resolve");
         assert_eq!(performance.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
         let target = flagged
@@ -22846,7 +23071,9 @@ mod tests {
         argv.extend_from_slice(args);
         let cli = cli(&argv);
         let performance = cli
-            .resolve_performance(HostProfile::new(16, None, None, None, None, None))
+            .resolve_performance(&HostProfile::new(
+                16, None, None, None, None, None, None, None, None,
+            ))
             .expect("performance defaults resolve");
         assert_eq!(performance.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
         let gc_runtime = cli
@@ -23084,10 +23311,13 @@ mod tests {
             Some(MEM_TOTAL_BYTES),
             Some(MEM_TOTAL_BYTES),
             None,
+            None,
+            None,
+            None,
             Some(MEM_AVAILABLE_BYTES),
             Some(OWN_RSS_BYTES),
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
         assert_eq!(resolved.memory_budget_bytes, EXPECTED_BUDGET_BYTES);
         assert_eq!(
             resolved.sources.memory_budget_bytes,
@@ -23120,10 +23350,13 @@ mod tests {
                 .resolve_gc_runtime(Duration::from_secs(30))
                 .expect("gc runtime");
             let performance = big
-                .resolve_performance(HostProfile::new(
+                .resolve_performance(&HostProfile::new(
                     REFERENCE_CORES,
                     Some(128 << 30),
                     Some(128 << 30),
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -23179,8 +23412,11 @@ mod tests {
                 .resolve_gc_runtime(Duration::from_secs(30))
                 .expect("gc runtime");
             let performance = cli
-                .resolve_performance(HostProfile::new(
+                .resolve_performance(&HostProfile::new(
                     REFERENCE_CORES,
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -28136,6 +28372,9 @@ mod tests {
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             None,
+            None,
+            None,
+            None,
             Some(AVAILABLE_ADR_MEM_AVAILABLE_BYTES),
             Some(0),
         )
@@ -28153,7 +28392,7 @@ mod tests {
     #[test]
     fn adr_reference_figures_derive_the_available_memory_budget_for_s3() {
         let host = adr_reference_host_no_cgroup();
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         assert_eq!(
             resolved.memory_budget_bytes,
@@ -28187,7 +28426,7 @@ mod tests {
         let host = adr_reference_host_no_cgroup();
         let loopback = cli(&["--store", "s3", "--s3-endpoint", "http://127.0.0.1:9000"]);
         let resolved = loopback
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("performance defaults resolve");
 
         assert_eq!(
@@ -28230,7 +28469,7 @@ mod tests {
         let host = adr_reference_host_no_cgroup();
         let loopback = cli(&["--store", "s3", "--s3-endpoint", "http://127.0.0.1:9000"]);
         let resolved = loopback
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("performance defaults resolve");
 
         assert_eq!(
@@ -28262,7 +28501,7 @@ mod tests {
         );
 
         let (captured, _guard) = capture_events(tracing::Level::INFO);
-        resolved.emit(host);
+        resolved.emit(&host);
         let lines = captured.lock();
         let cache_lines: Vec<&String> = lines
             .iter()
@@ -28292,7 +28531,7 @@ mod tests {
             "https://s3.us-east-1.amazonaws.com",
         ]);
         let resolved = remote
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("performance defaults resolve");
         assert_eq!(resolved.cache_max_bytes, 6_943_751_168);
         assert_eq!(resolved.sources.cache_max_bytes, PERF_SOURCE_BUDGET_CARVE);
@@ -28308,7 +28547,7 @@ mod tests {
     /// further than the limit alone does.
     ///
     /// Prove-the-test: apply the available-memory term unconditionally
-    /// (drop the `host.cgroup_memory_limit_bytes.is_some()` guard) and
+    /// (take `budget_without_limit` under every limit) and
     /// `memory_budget_bytes` reads 1,073,741,824 (the floor, since
     /// `MemAvailable` here saturates below it) against the expected
     /// 3,221,225,472 (`limit - limit / 4`, the reserve a 4 GiB limit takes).
@@ -28321,10 +28560,13 @@ mod tests {
             Some(CGROUP_LIMIT_BYTES),
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             Some(CGROUP_LIMIT_BYTES),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(LOW_MEM_AVAILABLE_BYTES),
             Some(0),
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         assert_eq!(
             resolved.memory_budget_bytes,
@@ -28355,10 +28597,13 @@ mod tests {
             Some(MEM_TOTAL_BYTES),
             Some(MEM_TOTAL_BYTES),
             None,
+            None,
+            None,
+            None,
             Some(MEM_AVAILABLE_BYTES),
             Some(OWN_RSS_BYTES),
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         assert_eq!(
             resolved.memory_budget_bytes,
@@ -28395,10 +28640,13 @@ mod tests {
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             None,
+            None,
+            None,
+            None,
             Some(500_000_000),
             Some(0),
         );
-        let resolved = resolve_performance_defaults(starved, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&starved, PerformanceFlags::default());
         assert_eq!(resolved.memory_budget_bytes, MEMORY_BUDGET_FLOOR_BYTES);
         assert_eq!(resolved.memory_budget_bytes, 1_073_741_824);
         assert!(resolved.memory_budget_floor_bound);
@@ -28410,10 +28658,13 @@ mod tests {
             Some(600 << 20),
             Some(600 << 20),
             None,
+            None,
+            None,
+            None,
             Some(500 << 20),
             Some(0),
         );
-        let resolved = resolve_performance_defaults(tiny, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&tiny, PerformanceFlags::default());
         assert_eq!(resolved.memory_overhead_reserve_bytes, 256 << 20);
         assert_eq!(resolved.memory_budget_bytes, 344 << 20);
         assert_eq!(resolved.memory_budget_bytes, 360_710_144);
@@ -28448,7 +28699,7 @@ mod tests {
 
         // No cgroup, MemAvailable known: would otherwise derive-available.
         let available_host = adr_reference_host_no_cgroup();
-        let resolved = resolve_performance_defaults(available_host, flags_with_flag);
+        let resolved = resolve_performance_defaults(&available_host, flags_with_flag);
         assert_eq!(resolved.memory_budget_bytes, EXPLICIT_BUDGET_BYTES);
         assert_eq!(resolved.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
         assert!(!resolved.memory_budget_floor_bound);
@@ -28459,16 +28710,19 @@ mod tests {
             Some(4 * 1024 * 1024 * 1024),
             Some(AVAILABLE_ADR_MEM_TOTAL_BYTES),
             Some(4 * 1024 * 1024 * 1024),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(1_073_741_824),
             Some(0),
         );
-        let resolved = resolve_performance_defaults(cgroup_host, flags_with_flag);
+        let resolved = resolve_performance_defaults(&cgroup_host, flags_with_flag);
         assert_eq!(resolved.memory_budget_bytes, EXPLICIT_BUDGET_BYTES);
         assert_eq!(resolved.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
 
         // Memory wholly unknown: would otherwise fall back.
-        let unknown_host = HostProfile::new(16, None, None, None, None, None);
-        let resolved = resolve_performance_defaults(unknown_host, flags_with_flag);
+        let unknown_host = HostProfile::new(16, None, None, None, None, None, None, None, None);
+        let resolved = resolve_performance_defaults(&unknown_host, flags_with_flag);
         assert_eq!(resolved.memory_budget_bytes, EXPLICIT_BUDGET_BYTES);
         assert_eq!(resolved.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
     }
@@ -28491,7 +28745,7 @@ mod tests {
             memory_budget_not_applicable: true,
             ..PerformanceFlags::default()
         };
-        let resolved = resolve_performance_defaults(available_host, flags_gateway);
+        let resolved = resolve_performance_defaults(&available_host, flags_gateway);
         assert_eq!(resolved.memory_budget_bytes, u64::MAX);
         assert_eq!(
             resolved.sources.memory_budget_bytes,
@@ -28524,7 +28778,7 @@ mod tests {
         ])
         .expect("flags parse");
         let err = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect_err("an explicit budget too small for the caches must still refuse");
         let exceeded = err
             .downcast_ref::<MemoryBudgetExceeded>()
@@ -28556,7 +28810,7 @@ mod tests {
             "1000000",
         ]);
         let resolved = loopback
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("performance defaults resolve");
 
         assert_eq!(resolved.sql_tenant_max_bytes, 20_000_000_000);
@@ -28589,7 +28843,7 @@ mod tests {
             "20000000000",
         ]);
         let resolved = loopback
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("performance defaults resolve");
 
         // Without the explicit per-query flag the same shape caps the tenant
@@ -28602,7 +28856,7 @@ mod tests {
             "--cache-max-bytes",
             "11110001868",
         ])
-        .resolve_performance(host)
+        .resolve_performance(&host)
         .expect("performance defaults resolve");
         assert_eq!(unraised.memory_remainder_bytes, 14_720_752_478);
         assert_eq!(unraised.sql_tenant_max_bytes, 13_248_677_230);
@@ -28645,29 +28899,6 @@ mod tests {
         );
     }
 
-    /// `parse_cgroup_memory_limit_bytes`: `max` (v2's no-limit spelling), `0`,
-    /// and any value at or above `1 << 60` (the v1 no-limit sentinel) are
-    /// `None`; anything else parses as a finite limit.
-    #[test]
-    fn parse_cgroup_memory_limit_bytes_reads_finite_limits_and_no_limit_sentinels() {
-        assert_eq!(parse_cgroup_memory_limit_bytes("max\n"), None);
-        assert_eq!(parse_cgroup_memory_limit_bytes("max"), None);
-        assert_eq!(parse_cgroup_memory_limit_bytes("0\n"), None);
-        assert_eq!(
-            parse_cgroup_memory_limit_bytes(&(1u64 << 60).to_string()),
-            None
-        );
-        assert_eq!(
-            parse_cgroup_memory_limit_bytes(&((1u64 << 60) + 1).to_string()),
-            None
-        );
-        assert_eq!(
-            parse_cgroup_memory_limit_bytes("4294967296\n"),
-            Some(4_294_967_296)
-        );
-        assert_eq!(parse_cgroup_memory_limit_bytes("not-a-number"), None);
-    }
-
     /// `parse_vmrss_bytes` reads `/proc/self/status`'s `VmRSS` line, always
     /// `kB`-suffixed; a missing line or any other unit is `None`.
     #[test]
@@ -28689,6 +28920,9 @@ mod tests {
             2,
             Some(mem_total),
             Some(mem_total),
+            None,
+            None,
+            None,
             None,
             Some(mem_available),
             Some(own_rss),
@@ -28715,7 +28949,7 @@ mod tests {
     #[test]
     fn small_host_derives_a_positive_budget_and_caches() {
         let host = available_host(1912 * MIB, 1400 * MIB, 50 * MIB);
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
 
         assert_eq!(resolved.memory_overhead_reserve_bytes, 1912 * MIB / 4);
         assert_eq!(resolved.memory_overhead_reserve_bytes, 501_219_328);
@@ -28738,25 +28972,25 @@ mod tests {
 
         let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
         let started = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("a 1,912 MiB host must start with stock flags");
         assert_eq!(started.memory_overhead_reserve_bytes, 805_306_368);
         assert_eq!(started.memory_budget_bytes, 1_073_741_824);
         assert!(started.memory_budget_floor_bound);
 
         let host = available_host(600 * MIB, 400 * MIB, 20 * MIB);
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
         assert_eq!(resolved.memory_overhead_reserve_bytes, 256 * MIB);
         assert_eq!(resolved.memory_overhead_reserve_bytes, 268_435_456);
         assert_eq!(resolved.memory_budget_bytes, 344 * MIB);
         assert_eq!(resolved.memory_budget_bytes, 360_710_144);
         let query = Cli::try_parse_from(["ravel-server", "--mode", "query"]).expect("flags parse");
         let started = query
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("a 344 MiB derived budget is above the 256 MiB minimum");
         assert_eq!(started.memory_budget_bytes, 360_710_144);
         let refused = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect_err("--mode all at 600 MiB takes a 768 MiB reserve and must refuse");
         let refused = refused
             .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -28796,7 +29030,7 @@ mod tests {
         ];
         for (total, available, own_rss) in cases {
             let resolved = resolve_performance_defaults(
-                available_host(total, available, own_rss),
+                &available_host(total, available, own_rss),
                 PerformanceFlags::default(),
             );
             let budget = old_budget(total, available, own_rss);
@@ -28836,14 +29070,27 @@ mod tests {
                 Some(total),
                 Some(64 * GIB),
                 Some(total),
+                Some(PathBuf::from("/sys/fs/cgroup")),
+                Some(CgroupLimitScope::Own),
+                None,
                 Some(GIB),
                 Some(0),
             );
-            let resolved = resolve_performance_defaults(cgroup, PerformanceFlags::default());
+            let resolved = resolve_performance_defaults(&cgroup, PerformanceFlags::default());
             assert_eq!(resolved.memory_overhead_reserve_bytes, OLD_RESERVE);
             assert_eq!(resolved.memory_budget_bytes, total - OLD_RESERVE);
-            let plain = HostProfile::new(4, Some(total), Some(total), None, None, None);
-            let resolved = resolve_performance_defaults(plain, PerformanceFlags::default());
+            let plain = HostProfile::new(
+                4,
+                Some(total),
+                Some(total),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let resolved = resolve_performance_defaults(&plain, PerformanceFlags::default());
             assert_eq!(resolved.sources.memory_budget_bytes, PERF_SOURCE_DERIVED);
             assert_eq!(resolved.memory_overhead_reserve_bytes, OLD_RESERVE);
             assert_eq!(resolved.memory_budget_bytes, total - OLD_RESERVE);
@@ -28866,19 +29113,32 @@ mod tests {
                         Some(total),
                         Some(64 * GIB),
                         Some(total),
+                        Some(PathBuf::from("/sys/fs/cgroup")),
+                        Some(CgroupLimitScope::Own),
+                        None,
                         Some(GIB),
                         Some(0),
                     ),
                     total - OLD_RESERVE,
                 ),
                 (
-                    HostProfile::new(4, Some(total), Some(total), None, None, None),
+                    HostProfile::new(
+                        4,
+                        Some(total),
+                        Some(total),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
                     total - OLD_RESERVE,
                 ),
             ];
             for (host, budget) in hosts {
                 let resolved = ingesting
-                    .resolve_performance(host)
+                    .resolve_performance(&host)
                     .expect("an 8 GiB or larger host starts with stock flags");
                 assert_eq!(
                     resolved.memory_overhead_reserve_bytes, OLD_RESERVE,
@@ -28927,12 +29187,25 @@ mod tests {
         let query = parse("query", &ceiling_flags);
         let hosts = |total: u64, available: u64, own_rss: u64| {
             [
-                HostProfile::new(4, Some(total), Some(total), None, None, None),
+                HostProfile::new(
+                    4,
+                    Some(total),
+                    Some(total),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
                 HostProfile::new(
                     4,
                     Some(total),
                     Some(64 * GIB),
                     Some(total),
+                    Some(PathBuf::from("/sys/fs/cgroup")),
+                    Some(CgroupLimitScope::Own),
+                    None,
                     Some(GIB),
                     Some(0),
                 ),
@@ -28949,9 +29222,9 @@ mod tests {
         for (total, available, own_rss, all_available, query_reserve, query_available) in cases {
             let [plain, cgroup, avail] = hosts(total, available, own_rss);
             for (host, budget) in [
-                (plain, total - RESERVE),
-                (cgroup, total - RESERVE),
-                (avail, all_available),
+                (&plain, total - RESERVE),
+                (&cgroup, total - RESERVE),
+                (&avail, all_available),
             ] {
                 let resolved = all
                     .resolve_performance(host)
@@ -28965,9 +29238,9 @@ mod tests {
                 );
             }
             for (host, budget) in [
-                (plain, total - query_reserve),
-                (cgroup, total - query_reserve),
-                (avail, query_available),
+                (&plain, total - query_reserve),
+                (&cgroup, total - query_reserve),
+                (&avail, query_available),
             ] {
                 let resolved = query
                     .resolve_performance(host)
@@ -28987,7 +29260,7 @@ mod tests {
         let stock = parse("all", &[]);
         for host in hosts(32 * GIB, 20 * GIB, 0) {
             let resolved = stock
-                .resolve_performance(host)
+                .resolve_performance(&host)
                 .expect("stock flags start at 32 GiB");
             assert_eq!(
                 resolved.memory_overhead_reserve_bytes, MEMORY_OVERHEAD_RESERVE_BYTES,
@@ -28995,9 +29268,19 @@ mod tests {
             );
         }
 
-        let small = HostProfile::new(4, Some(3 * GIB), Some(3 * GIB), None, None, None);
+        let small = HostProfile::new(
+            4,
+            Some(3 * GIB),
+            Some(3 * GIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let err = all
-            .resolve_performance(small)
+            .resolve_performance(&small)
             .expect_err("a 3.25 GiB reserve on a 3 GiB host must refuse");
         let refused = err
             .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29033,10 +29316,13 @@ mod tests {
             Some(LIMIT),
             Some(32 * GIB),
             Some(LIMIT),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(30 * GIB),
             Some(0),
         );
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
         assert_eq!(
             resolved.sources.memory_budget_bytes,
             PERF_SOURCE_DERIVED_CGROUP
@@ -29049,13 +29335,13 @@ mod tests {
         assert!(resolved.memory_remainder_bytes > 0);
         let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
         let started = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("a 1.5 GiB container must start with stock flags");
         assert_eq!(started.memory_overhead_reserve_bytes, 805_306_368);
         assert_eq!(started.memory_budget_bytes, 805_306_368);
 
         let uncapped = available_host(LIMIT, LIMIT, 0);
-        let available = resolve_performance_defaults(uncapped, PerformanceFlags::default());
+        let available = resolve_performance_defaults(&uncapped, PerformanceFlags::default());
         assert_eq!(
             available.sources.memory_budget_bytes,
             PERF_SOURCE_DERIVED_AVAILABLE
@@ -29086,13 +29372,13 @@ mod tests {
     #[test]
     fn budget_below_minimum_refuses_with_a_plain_message() {
         let host = available_host(300 * MIB, 250 * MIB, 10 * MIB);
-        let resolved = resolve_performance_defaults(host, PerformanceFlags::default());
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
         assert_eq!(resolved.memory_overhead_reserve_bytes, 256 * MIB);
         assert_eq!(resolved.memory_budget_bytes, 44 * MIB);
 
         let cli = Cli::try_parse_from(["ravel-server", "--mode", "query"]).expect("flags parse");
         let err = cli
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect_err("a 44 MiB derived budget must refuse to start");
         let refused = err
             .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29125,11 +29411,14 @@ mod tests {
             Some(320 * MIB),
             Some(32 * GIB),
             Some(320 * MIB),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(30 * GIB),
             Some(0),
         );
         let err = cli
-            .resolve_performance(container)
+            .resolve_performance(&container)
             .expect_err("a 64 MiB derived budget must refuse to start");
         let message = err
             .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29144,7 +29433,7 @@ mod tests {
         let flagged = Cli::try_parse_from(["ravel-server", "--memory-budget-bytes", "104857600"])
             .expect("flag parses");
         let started = flagged
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect("an explicit --memory-budget-bytes is not held to the minimum");
         assert_eq!(started.memory_budget_bytes, 100 * MIB);
 
@@ -29153,10 +29442,10 @@ mod tests {
         // minimum budget.
         let threshold = available_host(536_870_912, 536_870_912, 0);
         let at = cli
-            .resolve_performance(threshold)
+            .resolve_performance(&threshold)
             .expect("536,870,912 bytes derives exactly the minimum");
         assert_eq!(at.memory_budget_bytes, MIN_DERIVED_MEMORY_BUDGET_BYTES);
-        cli.resolve_performance(available_host(536_870_911, 536_870_911, 0))
+        cli.resolve_performance(&available_host(536_870_911, 536_870_911, 0))
             .expect_err("one byte less derives one byte under the minimum");
     }
 
@@ -29190,11 +29479,24 @@ mod tests {
                     Some(memory),
                     Some(64 * GIB),
                     Some(memory),
+                    Some(PathBuf::from("/sys/fs/cgroup")),
+                    Some(CgroupLimitScope::Own),
+                    None,
                     Some(60 * GIB),
                     Some(0),
                 ),
                 available_host(memory, memory, 0),
-                HostProfile::new(2, Some(memory), Some(memory), None, None, None),
+                HostProfile::new(
+                    2,
+                    Some(memory),
+                    Some(memory),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
             ];
             for host in hosts {
                 for mode in ["all", "query", "maintain"] {
@@ -29208,7 +29510,7 @@ mod tests {
                             &ingest_flag,
                         ])
                         .expect("flags parse");
-                        let Ok(resolved) = cli.resolve_performance(host) else {
+                        let Ok(resolved) = cli.resolve_performance(&host) else {
                             continue;
                         };
                         let held = if mode == "all" { ingest } else { 0 };
@@ -29261,12 +29563,25 @@ mod tests {
     fn t3a_small_reserve_and_budget_per_mode() {
         const T3A_SMALL: u64 = 1912 * MIB;
         let hosts = [
-            HostProfile::new(2, Some(T3A_SMALL), Some(T3A_SMALL), None, None, None),
+            HostProfile::new(
+                2,
+                Some(T3A_SMALL),
+                Some(T3A_SMALL),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
             HostProfile::new(
                 2,
                 Some(T3A_SMALL),
                 Some(32 * GIB),
                 Some(T3A_SMALL),
+                Some(PathBuf::from("/sys/fs/cgroup")),
+                Some(CgroupLimitScope::Own),
+                None,
                 Some(30 * GIB),
                 Some(0),
             ),
@@ -29287,7 +29602,7 @@ mod tests {
                 )
                 .expect("flags parse");
                 let resolved = cli
-                    .resolve_performance(host)
+                    .resolve_performance(&host)
                     .expect("a t3a.small starts in every mode");
                 assert_eq!(resolved.memory_overhead_reserve_bytes, reserve, "{args:?}");
                 assert_eq!(resolved.memory_budget_bytes, budget, "{args:?}");
@@ -29299,7 +29614,9 @@ mod tests {
 
             let gateway =
                 Cli::try_parse_from(["ravel-server", "--mode", "gateway"]).expect("flags parse");
-            let resolved = gateway.resolve_performance(host).expect("a gateway starts");
+            let resolved = gateway
+                .resolve_performance(&host)
+                .expect("a gateway starts");
             assert!(resolved.memory_budget_not_applicable);
             assert_eq!(resolved.memory_budget_bytes, u64::MAX);
             assert_eq!(resolved.memory_overhead_reserve_ingest_limit, None);
@@ -29313,7 +29630,7 @@ mod tests {
             ])
             .expect("flags parse");
             let err = unbounded
-                .resolve_performance(host)
+                .resolve_performance(&host)
                 .expect_err("an unbounded ingest buffer takes the whole 2 GiB reserve");
             let refused = err
                 .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29337,10 +29654,20 @@ mod tests {
     /// fails.
     #[test]
     fn refusal_names_the_ingest_flag_only_when_it_set_the_reserve() {
-        let host = HostProfile::new(2, Some(600 * MIB), Some(600 * MIB), None, None, None);
+        let host = HostProfile::new(
+            2,
+            Some(600 * MIB),
+            Some(600 * MIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let all = Cli::try_parse_from(["ravel-server", "--mode", "all"]).expect("flags parse");
         let err = all
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect_err("--mode all at 600 MiB must refuse");
         let refused = err
             .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29377,7 +29704,7 @@ mod tests {
         ])
         .expect("flags parse");
         let err = unbounded
-            .resolve_performance(host)
+            .resolve_performance(&host)
             .expect_err("an unbounded ingest buffer at 600 MiB must refuse");
         let refused = err
             .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29395,11 +29722,21 @@ mod tests {
             assert!(message.contains(needle), "missing {needle:?}: {message}");
         }
 
-        let tiny = HostProfile::new(2, Some(300 * MIB), Some(300 * MIB), None, None, None);
+        let tiny = HostProfile::new(
+            2,
+            Some(300 * MIB),
+            Some(300 * MIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         for mode in ["query", "maintain"] {
             let cli = Cli::try_parse_from(["ravel-server", "--mode", mode]).expect("flags parse");
             let err = cli
-                .resolve_performance(tiny)
+                .resolve_performance(&tiny)
                 .expect_err("a 44 MiB budget must refuse");
             let refused = err
                 .downcast_ref::<MemoryBudgetBelowMinimum>()
@@ -29412,16 +29749,36 @@ mod tests {
             );
         }
 
-        let t3a_small = HostProfile::new(2, Some(1912 * MIB), Some(1912 * MIB), None, None, None);
+        let t3a_small = HostProfile::new(
+            2,
+            Some(1912 * MIB),
+            Some(1912 * MIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         let resolved = all
-            .resolve_performance(t3a_small)
+            .resolve_performance(&t3a_small)
             .expect("t3a.small starts");
         assert_eq!(
             resolved.memory_overhead_reserve_ingest_limit,
             Some(ravel_ingest::IngestByteBudgetLimit::Bounded(536_870_912))
         );
-        let large = HostProfile::new(4, Some(8 * GIB), Some(8 * GIB), None, None, None);
-        let resolved = all.resolve_performance(large).expect("8 GiB starts");
+        let large = HostProfile::new(
+            4,
+            Some(8 * GIB),
+            Some(8 * GIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let resolved = all.resolve_performance(&large).expect("8 GiB starts");
         assert_eq!(resolved.memory_overhead_reserve_ingest_limit, None);
     }
 
@@ -29570,5 +29927,454 @@ mod tests {
             Cli::try_parse_from(["ravel-server", "--ingest-hold-queued-flushes", "0"]).is_err(),
             "an override of 0 is refused"
         );
+    }
+
+    // ADR-4714: the limit comes from the process's own cgroup chain, and a
+    // limit other processes share only lowers the no-limit budget.
+
+    /// A filesystem root holding the `/proc` and cgroup files
+    /// [`HostProfile::detect_at`] reads.
+    struct HostFixture(tempfile::TempDir);
+
+    impl HostFixture {
+        /// A process in `cgroup` on a host whose cgroup2 hierarchy is mounted
+        /// whole at `/sys/fs/cgroup`, with `limits` as the `memory.max` of the
+        /// directories named, relative to the mount point.
+        fn new(meminfo: &str, cgroup: &str, limits: &[(&str, &str)]) -> Self {
+            let fixture = Self(tempfile::tempdir().expect("temporary root"));
+            fixture.write("proc/meminfo", meminfo);
+            fixture.write("proc/self/cgroup", &format!("0::{cgroup}\n"));
+            fixture.write(
+                "proc/self/mountinfo",
+                "30 25 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+            );
+            let leaf = fixture.0.path().join(format!("sys/fs/cgroup{cgroup}"));
+            std::fs::create_dir_all(leaf).expect("create the leaf");
+            for (dir, limit) in limits {
+                fixture.write(
+                    &format!("sys/fs/cgroup{dir}/memory.max"),
+                    &format!("{limit}\n"),
+                );
+            }
+            fixture
+        }
+
+        fn write(&self, relative: &str, contents: &str) {
+            let path = self.0.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("create parent");
+            std::fs::write(path, contents).expect("write fixture file");
+        }
+
+        fn detect(&self) -> HostProfile {
+            HostProfile::detect_at(self.0.path(), 4)
+        }
+
+        fn cgroup_dir(&self, dir: &str) -> PathBuf {
+            self.0.path().join(format!("sys/fs/cgroup{dir}"))
+        }
+    }
+
+    /// `/proc/meminfo` of a 64 GiB host with 22 GiB available.
+    const MEMINFO_64G: &str = "MemTotal: 67108864 kB\nMemAvailable: 23068672 kB\n";
+
+    /// A 64 GiB host under a `limit`-byte limit shared with other processes.
+    fn shared_host(
+        limit: u64,
+        headroom: Option<u64>,
+        available: Option<u64>,
+        own_rss: Option<u64>,
+    ) -> HostProfile {
+        HostProfile::new(
+            4,
+            Some(limit.min(64 * GIB)),
+            Some(64 * GIB),
+            Some(limit),
+            Some(PathBuf::from("/sys/fs/cgroup/ravel.slice")),
+            Some(CgroupLimitScope::Shared),
+            headroom,
+            available,
+            own_rss,
+        )
+    }
+
+    /// The budget and source `host` derives in `--mode query`.
+    fn query_budget(host: &HostProfile) -> (u64, &'static str) {
+        let resolved = Cli::try_parse_from(["ravel-server", "--mode", "query"])
+            .expect("flags parse")
+            .resolve_performance(host)
+            .expect("performance resolves");
+        (
+            resolved.memory_budget_bytes,
+            resolved.sources.memory_budget_bytes,
+        )
+    }
+
+    /// A systemd unit with `MemoryMax=` and no private cgroup namespace,
+    /// through the function [`HostProfile::detect`] calls with `/` and the
+    /// resolution `main` calls. The budget is the figure a server logged under
+    /// the same limit inside a private namespace.
+    ///
+    /// Prove-the-test: read the limit at the fixed path in `detect_at` and
+    /// `cgroup_memory_limit_bytes` is `None`.
+    #[test]
+    fn host_profile_detects_a_systemd_unit_limit_from_a_fixture_root() {
+        let fixture = HostFixture::new(
+            "MemTotal:        3983164 kB\nMemAvailable:    2900000 kB\n",
+            "/system.slice/ravel.service",
+            &[
+                ("/system.slice", "max"),
+                ("/system.slice/ravel.service", "1992294400"),
+            ],
+        );
+        let host = fixture.detect();
+        assert_eq!(host.cgroup_memory_limit_bytes, Some(1_992_294_400));
+        assert_eq!(host.mem_total_bytes, Some(1_992_294_400));
+        assert_eq!(host.mem_total_raw_bytes, Some(4_078_759_936));
+        assert_eq!(host.mem_available_bytes, Some(2_969_600_000));
+        assert_eq!(
+            host.cgroup_memory_limit_path,
+            Some(fixture.cgroup_dir("/system.slice/ravel.service"))
+        );
+        assert_eq!(host.cgroup_memory_limit_scope, Some(CgroupLimitScope::Own));
+
+        let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
+        let resolved = cli.resolve_performance(&host).expect("resolves");
+        assert_eq!(
+            resolved.sources.memory_budget_bytes,
+            PERF_SOURCE_DERIVED_CGROUP
+        );
+        assert_eq!(resolved.memory_budget_bytes, 1_186_988_032);
+    }
+
+    /// `detect_at` reads the chain's headroom and this process's resident set
+    /// from the same root.
+    #[test]
+    fn host_profile_detects_the_shared_headroom_and_own_rss() {
+        let fixture = HostFixture::new(
+            MEMINFO_64G,
+            "/ravel.slice/server.service",
+            &[("/ravel.slice", "10737418240")],
+        );
+        fixture.write("proc/self/status", "Name:\travel\nVmRSS:\t 2048 kB\n");
+        fixture.write("sys/fs/cgroup/ravel.slice/memory.current", "4294967296\n");
+        fixture.write(
+            "sys/fs/cgroup/ravel.slice/memory.stat",
+            "inactive_file 4096\n",
+        );
+        assert_eq!(
+            fixture.detect(),
+            HostProfile::new(
+                4,
+                Some(10 * GIB),
+                Some(64 * GIB),
+                Some(10 * GIB),
+                Some(fixture.cgroup_dir("/ravel.slice")),
+                Some(CgroupLimitScope::Shared),
+                Some(6 * GIB + 4096),
+                Some(22 * GIB),
+                Some(2 * MIB),
+            )
+        );
+    }
+
+    /// A 60 GiB limit on a slice whose co-tenants leave 22 GiB available: the
+    /// budget is exactly what the host derives with no limit.
+    ///
+    /// Prove-the-test: treat every limit as [`CgroupLimitScope::Own`] and the
+    /// budget is 58 GiB under `derived-cgroup`.
+    #[test]
+    fn a_loose_shared_limit_derives_the_no_limit_budget() {
+        let limited = HostFixture::new(
+            MEMINFO_64G,
+            "/ravel.slice/server.service",
+            &[("/ravel.slice", "64424509440")],
+        )
+        .detect();
+        assert_eq!(limited.cgroup_memory_limit_bytes, Some(60 * GIB));
+        assert_eq!(
+            limited.cgroup_memory_limit_scope,
+            Some(CgroupLimitScope::Shared)
+        );
+        let unlimited = HostProfile::new(
+            4,
+            Some(64 * GIB),
+            Some(64 * GIB),
+            None,
+            None,
+            None,
+            None,
+            Some(22 * GIB),
+            None,
+        );
+        assert_eq!(
+            query_budget(&unlimited),
+            (21_474_836_480, PERF_SOURCE_DERIVED_AVAILABLE)
+        );
+        assert_eq!(
+            query_budget(&limited),
+            (21_474_836_480, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+    }
+
+    /// The reserve inside the available term is on `MemTotal`: an 8 GiB host
+    /// reserves 2 GiB of its 3.5 GiB, where a reserve on the 4 GiB limit takes
+    /// 1 GiB and gives 2.5 GiB, more than the host derives with no limit.
+    #[test]
+    fn a_shared_limit_reserves_on_the_mem_total_basis() {
+        let host = HostProfile::new(
+            4,
+            Some(4 * GIB),
+            Some(8 * GIB),
+            Some(4 * GIB),
+            Some(PathBuf::from("/sys/fs/cgroup/ravel.slice")),
+            Some(CgroupLimitScope::Shared),
+            Some(3 * GIB),
+            Some(3 * GIB),
+            Some(512 * MIB),
+        );
+        assert_eq!(
+            query_budget(&host),
+            (1_610_612_736, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+    }
+
+    /// A startup headroom 1 GiB below `MemAvailable` lowers the budget by
+    /// exactly that; one above it changes nothing. A headroom with no room for
+    /// the reserve holds the term at the floor.
+    #[test]
+    fn a_shared_headroom_below_mem_available_lowers_the_budget() {
+        let budget = |headroom| {
+            query_budget(&shared_host(
+                60 * GIB,
+                Some(headroom),
+                Some(22 * GIB),
+                Some(0),
+            ))
+        };
+        assert_eq!(
+            budget(22 * GIB),
+            (20 * GIB, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+        assert_eq!(
+            budget(21 * GIB),
+            (19 * GIB, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+        assert_eq!(
+            budget(40 * GIB),
+            (20 * GIB, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+
+        let starved = shared_host(60 * GIB, Some(GIB), Some(22 * GIB), Some(0));
+        let resolved = resolve_performance_defaults(&starved, PerformanceFlags::default());
+        assert_eq!(resolved.memory_budget_bytes, MEMORY_BUDGET_FLOOR_BYTES);
+        assert!(resolved.memory_budget_floor_bound);
+    }
+
+    /// Each reading a shared limit's budget takes, missing in turn.
+    #[test]
+    fn a_shared_limit_budget_with_unreadable_inputs() {
+        // The headroom unreadable: `MemAvailable` alone.
+        assert_eq!(
+            query_budget(&shared_host(60 * GIB, None, Some(22 * GIB), Some(0))),
+            (20 * GIB, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+        // `MemAvailable` unreadable: the headroom alone.
+        assert_eq!(
+            query_budget(&shared_host(60 * GIB, Some(12 * GIB), None, Some(0))),
+            (10 * GIB, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+        // Both unreadable: `MemTotal` less its reserve is 62 GiB, so the
+        // limit less its reserve is the smaller.
+        assert_eq!(
+            query_budget(&shared_host(60 * GIB, None, None, Some(0))),
+            (58 * GIB, PERF_SOURCE_DERIVED_CGROUP_SHARED)
+        );
+        // `MemTotal` unreadable: the limit less its reserve, whatever the
+        // available readings say.
+        let no_mem_total = HostProfile {
+            mem_total_bytes: Some(60 * GIB),
+            mem_total_raw_bytes: None,
+            ..shared_host(60 * GIB, Some(12 * GIB), Some(22 * GIB), Some(0))
+        };
+        assert_eq!(
+            query_budget(&no_mem_total),
+            (58 * GIB, PERF_SOURCE_DERIVED_CGROUP)
+        );
+    }
+
+    /// A process in `cgroup` under `limits`, the smallest of them 40 GiB on
+    /// `limit_dir`, on a 64 GiB host with 22 GiB available, derives `budget`
+    /// from `source`.
+    #[track_caller]
+    fn assert_budget_row(
+        cgroup: &str,
+        limits: &[(&str, &str)],
+        limit_dir: &str,
+        budget: u64,
+        source: &str,
+    ) {
+        let fixture = HostFixture::new(MEMINFO_64G, cgroup, limits);
+        let host = fixture.detect();
+        assert_eq!(host.cgroup_memory_limit_bytes, Some(40 * GIB), "{limits:?}");
+        assert_eq!(
+            host.cgroup_memory_limit_path,
+            Some(fixture.cgroup_dir(limit_dir)),
+            "{limits:?}"
+        );
+        assert_eq!(query_budget(&host), (budget, source), "{limits:?}");
+    }
+
+    const G40: &str = "42949672960";
+    const G48: &str = "51539607552";
+
+    #[test]
+    fn a_limit_on_the_leaf_or_the_top_is_the_process_own() {
+        const UNIT: &str = "/ravel.slice/server.service";
+        let own = |cgroup, limits, limit_dir| {
+            assert_budget_row(
+                cgroup,
+                limits,
+                limit_dir,
+                38 * GIB,
+                PERF_SOURCE_DERIVED_CGROUP,
+            );
+        };
+        own(UNIT, &[(UNIT, G40)], UNIT);
+        own(UNIT, &[(UNIT, G40), ("", G48)], UNIT);
+        own(UNIT, &[(UNIT, G48), ("", G40)], "");
+        own(
+            UNIT,
+            &[(UNIT, G48), ("/ravel.slice", G40), ("", G48)],
+            "/ravel.slice",
+        );
+        // A private namespace: the leaf is the top.
+        own("/", &[("", G40)], "");
+    }
+
+    /// A container that runs the server in `/init` below its own cgroup.
+    ///
+    /// Prove-the-test: call every chain with a limit above the leaf shared and
+    /// the first case reads 20 GiB from `derived-cgroup-shared`.
+    #[test]
+    fn a_limited_top_above_an_init_child_is_the_process_own() {
+        let source = PERF_SOURCE_DERIVED_CGROUP;
+        assert_budget_row("/init", &[("", G40)], "", 38 * GIB, source);
+        assert_budget_row(
+            "/init",
+            &[("/init", G40), ("", G48)],
+            "/init",
+            38 * GIB,
+            source,
+        );
+    }
+
+    #[test]
+    fn limits_on_the_leaf_and_a_middle_directory_are_shared() {
+        const UNIT: &str = "/ravel.slice/server.service";
+        assert_budget_row(
+            UNIT,
+            &[(UNIT, G40), ("/ravel.slice", G48)],
+            UNIT,
+            20 * GIB,
+            PERF_SOURCE_DERIVED_CGROUP_SHARED,
+        );
+    }
+
+    /// A cgroup that cannot be resolved is read at the fixed path, as the
+    /// process's own limit.
+    #[test]
+    fn a_fallback_chain_is_the_process_own_limit() {
+        let fixture = HostFixture::new(MEMINFO_64G, "/", &[("", "42949672960")]);
+        fixture.write("proc/self/cgroup", "0::/../other\n");
+        let host = fixture.detect();
+        assert_eq!(host.cgroup_memory_limit_path, Some(fixture.cgroup_dir("")));
+        assert_eq!(query_budget(&host), (38 * GIB, PERF_SOURCE_DERIVED_CGROUP));
+    }
+
+    /// A 100 GiB limit on a 64 GiB host is capped by `MemTotal`: 62 GiB on the
+    /// process's own cgroup.
+    #[test]
+    fn an_own_limit_above_mem_total_is_capped_by_it() {
+        let unit = "/ravel.slice/server.service";
+        let host = HostFixture::new(MEMINFO_64G, unit, &[(unit, "107374182400")]).detect();
+        assert_eq!(host.cgroup_memory_limit_bytes, Some(100 * GIB));
+        assert_eq!(host.mem_total_bytes, Some(64 * GIB));
+        assert_eq!(query_budget(&host), (62 * GIB, PERF_SOURCE_DERIVED_CGROUP));
+    }
+
+    /// The below-minimum refusal names the memory the budget came from: the
+    /// cgroup limit when it is the smaller, on a chain whose limit is on the
+    /// unit, on the slice, and on both; `MemTotal` when that is the smaller.
+    #[test]
+    fn a_budget_below_minimum_names_the_chain_limit_or_mem_total() {
+        const LIMIT: &str = "314572800"; // 300 MiB
+        let unit = "/ravel.slice/server.service";
+        let cli = Cli::try_parse_from(["ravel-server", "--mode", "query"]).expect("flags parse");
+        let small = "MemTotal: 307200 kB\nMemAvailable: 204800 kB\n"; // 300 MiB
+        let limit = "the cgroup memory limit";
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'static str);
+        let cases: &[Case<'_>] = &[
+            (MEMINFO_64G, &[(unit, LIMIT)], limit),
+            (MEMINFO_64G, &[("/ravel.slice", LIMIT)], limit),
+            (
+                MEMINFO_64G,
+                &[(unit, "42949672960"), ("/ravel.slice", LIMIT)],
+                limit,
+            ),
+            (small, &[(unit, "42949672960")], "MemTotal"),
+            (small, &[("/ravel.slice", "42949672960")], "MemTotal"),
+        ];
+        for (meminfo, limits, memory_basis) in cases {
+            let host = HostFixture::new(meminfo, unit, limits).detect();
+            let err = cli
+                .resolve_performance(&host)
+                .expect_err("a 44 MiB derived budget must refuse to start");
+            assert_eq!(
+                err.downcast_ref::<MemoryBudgetBelowMinimum>(),
+                Some(&MemoryBudgetBelowMinimum {
+                    memory_basis,
+                    memory_bytes: 314_572_800,
+                    reserve_bytes: 268_435_456,
+                    memory_budget_bytes: 46_137_344,
+                    ingest_buffer_limit: None,
+                }),
+                "{limits:?}"
+            );
+        }
+    }
+
+    /// The startup lines of a server under a shared limit carry the new source
+    /// and the directory the limit came from.
+    #[test]
+    fn a_shared_limit_is_stamped_with_its_source_and_path() {
+        let fixture = HostFixture::new(
+            MEMINFO_64G,
+            "/ravel.slice/server.service",
+            &[("/ravel.slice", "64424509440")],
+        );
+        let host = fixture.detect();
+        let resolved = resolve_performance_defaults(&host, PerformanceFlags::default());
+        let (captured, _guard) = capture_events(tracing::Level::INFO);
+        resolved.emit(&host);
+        let lines = captured.lock();
+        let line = |needle: &str| {
+            lines
+                .iter()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no line with {needle}: {lines:?}"))
+        };
+        let profile = line("host profile detected");
+        let path = fixture.cgroup_dir("/ravel.slice");
+        assert!(
+            profile.contains(&format!("cgroup_memory_limit_path={} ", path.display())),
+            "{profile}"
+        );
+        for setting in ["memory_budget_bytes", "memory_overhead_reserve_bytes"] {
+            let budget = line(&format!("setting=\"{setting}\""));
+            assert!(
+                budget.contains("source=\"derived-cgroup-shared\""),
+                "{budget}"
+            );
+        }
     }
 }

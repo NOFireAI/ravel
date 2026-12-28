@@ -77,8 +77,18 @@ async fn startup(flags: &[&str], store: &MemoryStore, key: Option<&[u8; 32]>) ->
     ];
     argv.extend_from_slice(flags);
     let mut cli = Cli::try_parse_from(argv).expect("flags parse");
-    let host = HostProfile::new(16, Some(32 << 30), Some(32 << 30), None, None, None);
-    let performance = cli.resolve_performance(host).expect("performance");
+    let host = HostProfile::new(
+        16,
+        Some(32 << 30),
+        Some(32 << 30),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let performance = cli.resolve_performance(&host).expect("performance");
     let gc_runtime = cli
         .resolve_gc_runtime(performance.query_deadline)
         .expect("gc runtime");

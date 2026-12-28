@@ -852,7 +852,9 @@ every run in the Context tables peaks above it (8.82 to 10.44 GB against an
    advance). Available memory is the smaller of two terms, over whichever
    of them can be read on that sample: `MemAvailable` from
    `/proc/meminfo`, and, when a finite cgroup memory limit is in effect,
-   the cgroup's headroom, `limit - current + inactive_file` saturating at
+   the cgroup's headroom (since ADR-4714 the smallest over a chain of
+   cgroups: see the cgroup chain amendment below),
+   `limit - current + inactive_file` saturating at
    zero (v2 `memory.max`, `memory.current` and `memory.stat`'s
    `inactive_file`; v1 `memory.limit_in_bytes`, `memory.usage_in_bytes`
    and `total_inactive_file`). That is the kubelet's working-set figure:
@@ -1091,3 +1093,31 @@ the catalog's own passes only and does not move on one. ADR-1170's
 pressure-evictor counter amendment (2026-11-10, issue #4015) records the
 counters this moves, and which entries the catalog's pressure pass may
 take.
+
+## Amendment (2026-12-28, ADR-4714, #5625): the cgroup chain amendment
+
+<!-- amendment-applies: sections="Amendment (2026-10-11, #2806): the gate closes on host available memory" pointer="cgroup chain amendment" -->
+
+Decision 1 of the host available memory amendment computes the cgroup term
+from one cgroup, read at the fixed path under `/sys/fs/cgroup`. That path is
+the process's own cgroup only at the root of a private cgroup namespace, and
+a limit on a parent cgroup was never read, so a co-tenant under a shared
+limit could fill it while the gate showed headroom (#4714, evidence 2).
+
+The cgroup term is now the smallest `limit - usage + inactive file`,
+saturating at zero, over every cgroup that carries a finite limit on that
+sample, from the process's own cgroup up to the cgroup mount point. Each
+term takes its usage and inactive file count from the same cgroup as its
+limit. A limited cgroup whose usage or stat file does not parse is left out
+of that sample's minimum, and with no term left `MemAvailable` stands
+alone. The sampler re-reads `/proc/self/cgroup` on every sample and
+resolves the chain again when it has changed. The final reading is still
+the smaller of `MemAvailable` and the cgroup term, and the three
+`available_source` values keep their meaning.
+
+Decision 6's `available_source` rule is unchanged in wording: it is
+`meminfo+cgroup` when the host profile carries a finite cgroup limit. That
+limit is now the smallest on the chain.
+
+A limit above the root of a private cgroup namespace is not on the chain
+and the gate does not see it.

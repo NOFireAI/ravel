@@ -477,7 +477,7 @@ fn server(backend: &Arc<TimedStore>, transfer: u64, flags: &[&str]) -> Router {
     let cli = Cli::try_parse_from(argv).expect("flags parse");
     cli.validate().expect("flags validate");
     let resolved = cli
-        .resolve_performance(HostProfile::detect())
+        .resolve_performance(&HostProfile::detect())
         .expect("performance defaults resolve");
     let built = build_store_over(
         &cli,

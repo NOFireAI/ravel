@@ -113,9 +113,9 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
     // in meaning.
     let host = ravel_server::config::HostProfile::detect();
     let performance = cli
-        .resolve_performance(host)
+        .resolve_performance(&host)
         .context("failed to resolve the host-derived performance defaults")?;
-    performance.emit(host);
+    performance.emit(&host);
     cli.emit_cache_admission();
     configure_allocator();
     // ADR-2633 task 2, amended for issue #2806: the memory gate's floors on
@@ -123,13 +123,13 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
     // from. Refuses a purge floor not above the close floor, and a close
     // floor at or above host memory.
     let memory_gate = cli
-        .resolve_memory_gate(&performance, host)
+        .resolve_memory_gate(&performance, &host)
         .context("failed to resolve the memory gate")?;
     memory_gate.emit();
     // ADR-1702 decision 3: the read and write CPU gates' permits, derived from
     // the same host profile unless a flag sets them, with the write gate's
     // inline floor (issue #2818).
-    let cpu_gate_permits = cli.resolve_cpu_gate_permits(host);
+    let cpu_gate_permits = cli.resolve_cpu_gate_permits(&host);
     tracing::info!(
         read_permits = cpu_gate_permits.read,
         write_permits = cpu_gate_permits.write,

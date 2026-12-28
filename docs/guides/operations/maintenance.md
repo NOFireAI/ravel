@@ -2084,7 +2084,7 @@ The inputs differ between the server and `ravel-cli`:
 
 | Input | Server | `ravel-cli` |
 |---|---|---|
-| Host memory | Its effective memory: `MemTotal` lowered to a cgroup limit, from the same detector that `ravel-cli` calls. | `MemTotal` from `/proc/meminfo`, lowered to a cgroup memory limit when one is set (`sysctl hw.memsize` on macOS). |
+| Host memory | Its effective memory: `MemTotal` lowered to a cgroup limit, from the same cgroup resolution that `ravel-cli` uses. | `MemTotal` from `/proc/meminfo`, lowered to a cgroup memory limit when one is set (`sysctl hw.memsize` on macOS). |
 | Concurrent merges | `--maintain-unit-concurrency` | `--bucket-concurrency` (1 for `compact-bucket`) |
 | Cursor budget | Deducted once. At a unit concurrency above 1 the server therefore undercounts what that many concurrent merges can hold in their cursors. | Without `--merge-cursor-budget-bytes`, `compact-tenant` splits the one 20 GiB cursor budget between its concurrent buckets, so the whole 20 GiB is deducted whatever `--bucket-concurrency` is. With `--merge-cursor-budget-bytes B`, each bucket holds B undivided and `B * --bucket-concurrency` is deducted. |
 
