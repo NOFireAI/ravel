@@ -304,9 +304,9 @@ empty window.
 
 The [alert evaluator](alerting.md) runs the query of each rule on every tick.
 With the query audit on, it submits one record for each of those queries when
-the query ends, and waits for the record before it tests the condition of the
-rule. A rule that changes no alert has a record too, and so has a rule whose
-query failed.
+the query ends. After the last query it waits once for all of the records,
+before it writes a transition of any rule. A rule that changes no alert has a
+record too, and so has a rule whose query failed.
 
 A rule that runs no query has no record. That is so:
 
@@ -323,10 +323,14 @@ What a failed write does depends on `--audit-mode`:
   alerts stay in the state they had, and the next tick runs the query again.
   The refusal counts on `ravel_alert_rules_failed_total`, and `lastError` in
   `/api/v1/rules` is `alert rule refused: the audit record of its query could
-  not be written`. While the audit prefix cannot be written, no alert of the
-  tenant fires or resolves.
+  not be written`. One write can hold the records of several rules: when it
+  fails, each of those rules is refused, and the other rules of the tick are
+  evaluated. While the audit prefix cannot be written, no alert of the tenant
+  fires or resolves.
 - `best-effort`: the failure is counted on
-  `ravel_audit_write_failures_total` and the rule is evaluated.
+  `ravel_audit_write_failures_total` and the rule is evaluated. One case
+  differs: a submission that panics refuses its rule for the tick, as under
+  `required`.
 
 **Volume.** These records do not depend on how often anyone queries. While
 one replica holds the lease of a tenant, they are at most, for that tenant:
@@ -341,23 +345,28 @@ to 10% jitter, after each tick ends. A second replica adds none while the other
 holds the lease. The records are on the query-audit shard with every other
 query record and expire with them, after `--audit-retention`. At its default of
 90 days, one rule keeps up to 129,600 records, and 100 rules keep up to
-12,960,000. The rules of one tenant wait for their records one after another,
-so each record is usually a write of its own: two PUT requests, the data object
-and its commit record. To lower the volume, raise the interval or use fewer
-rules. `query.language` starts with `alert:` on every one of these records, so
+12,960,000. A write is two PUT requests, the data object and its commit record.
+Records of one tenant that are queued together share a write, so a tick with
+fast queries makes fewer writes than it has rules. When each query takes longer
+than a write, each record can still be a write of its own. To lower the volume,
+raise the interval or use fewer rules. `query.language` starts with `alert:` on every one of these records, so
 a statement over `audit` can leave them out.
 
-**Tick time.** The wait for each record makes the tick longer, under
+**Tick time.** The one wait for the records makes the tick longer, under
 `required` and `best-effort` alike, and the evaluator puts no timeout of its
 own on it:
 
-- On a healthy store, each rule adds the time of its two PUT requests, and up
-  to `--audit-max-age` when its record does not find the pipeline idle (see
-  [Batching](#batching)).
-- On a slow store, the write of a record ends after at most 30 seconds, with
-  its retries, so a tick can grow by 30 seconds for each rule. One task writes
-  the records of all tenants, one tenant after another. A rule also waits for
-  the writes ahead of its own, and each of those has its own 30 seconds.
+- On a healthy store, the wait is the time of the writes that the records still
+  need after the last query: the write in progress, then one for each
+  `--audit-max-batch` records, and up to `--audit-max-age` more (see
+  [Batching](#batching)). It does not grow with each rule.
+- On a slow store, each write ends after at most 30 seconds, with its retries.
+  One task writes the records of all tenants, one tenant after another. A tick
+  also waits for the write in progress and for the writes ahead of its own, and
+  each of those has its own 30 seconds.
+- The records of a tick are queued together, so the reverse holds too: a tick
+  of 1,000 rules can put four or five writes ahead of the record of another
+  tenant's query.
 
 The evaluator renews the lease of the tenant only at the start of a tick, so
 ticks that become this long can let it expire. `--audit-mode off` avoids the
