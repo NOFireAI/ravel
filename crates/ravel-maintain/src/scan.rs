@@ -2368,19 +2368,22 @@ pub async fn scan_and_maintain_with_memo(
                 .await?;
                 (outcome, expiry, None, None, None)
             } else {
+                // Boxed: the wrapper holds its argument by value in more than
+                // one state, so an inline future multiplies in this one and in
+                // every caller's stack frame.
+                let bucket_pass = Box::pin(maintain_bucket_observed(
+                    &mut reach,
+                    store,
+                    clock,
+                    config,
+                    retention_window_ns,
+                    lease,
+                    &bucket,
+                    rewrite_bound,
+                    &mut swept_objects,
+                ));
                 let (observed, all_late) =
-                    crate::late_commit::observe_compaction_all_late(maintain_bucket_observed(
-                        &mut reach,
-                        store,
-                        clock,
-                        config,
-                        retention_window_ns,
-                        lease,
-                        &bucket,
-                        rewrite_bound,
-                        &mut swept_objects,
-                    ))
-                    .await;
+                    crate::late_commit::observe_compaction_all_late(bucket_pass).await;
                 plan_all_late = all_late;
                 observed?
             };
@@ -4489,6 +4492,45 @@ mod invalidate_tests {
         assert_eq!(
             again.retention_lag_ns, NS_PER_HOUR,
             "the memoised answer keeps the tombstone as the only bound"
+        );
+    }
+}
+
+#[cfg(test)]
+mod future_size_tests {
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_types::TenantId;
+
+    use super::*;
+    use crate::clock::FixedClock;
+    use crate::sweep::NoLeases;
+
+    /// The bound fails with the box around `maintain_bucket_observed` in
+    /// [`scan_and_maintain_with_memo`] removed. That box hides everything
+    /// inside the per-bucket pass, so this bound does not catch a compaction
+    /// or merge future growing.
+    ///
+    /// Measured on aarch64 on 2026-12-28: at most 3512 bytes boxed in any
+    /// feature set tried, 13464 inline. The bound is 4680 bytes over the first
+    /// and 5272 under the second.
+    #[test]
+    fn scan_future_stays_under_its_size_bound() {
+        const BOUND: usize = 8 << 10;
+        let store = MemoryStore::new();
+        let size = std::mem::size_of_val(&scan_and_maintain_with_memo(
+            &mut MaintainMemo::new(0),
+            &store,
+            &FixedClock::new(0),
+            &CompactorConfig::default(),
+            &RetentionConfig::default(),
+            &NoLeases,
+            TenantId::new("acme").hash(),
+            Signal::Logs,
+            0,
+        ));
+        assert!(
+            size <= BOUND,
+            "scan future is {size} bytes, over {BOUND}: box what it grew by"
         );
     }
 }
