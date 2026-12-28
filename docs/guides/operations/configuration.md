@@ -2162,11 +2162,14 @@ on. Measure again on the build that you run.
 of this deployment and, optionally, two request timings measured from its
 hosts.
 
-- The file is read only to resolve `cost-based`. No price reaches the fetch
-  layer, which runs on byte quantities alone.
-- `ravel-bench` reads the same file, so the engine and the ledger price a run
-  the same way.
-- Omitted, the reference profile `s3-intra-region-2026` is used.
+- The server reads the file only to resolve `cost-based`. No price reaches the
+  fetch layer, which runs on byte quantities alone.
+- [`ravel-cli store inventory`](../inspecting-data.md#store-inventory) reads
+  the storage prices from the same file. Nothing else uses them.
+- No other program reads the file. The `ravel-bench` binaries take no profile
+  and price a run at the reference profile.
+- Omitted, the server uses the reference profile `s3-intra-region-2026`, and the
+  inventory prices nothing.
 
 ```toml
 name = "s3-intra-region-2026"
@@ -2178,6 +2181,10 @@ retrieval_nanodollars_per_gib = 0     # per-GiB retrieval on classes that bill i
 request_latency_micros = 70000        # optional; one request's latency
 per_connection_throughput_bytes_per_s = 90000000  # optional; set with the latency
 timings_measured = "measured on the reference box of the reference suite, intra-region against the object store"
+
+[storage_nanodollars_per_gib_month]   # optional; not in the reference profile
+STANDARD = 23000000
+STANDARD_IA = 12500000
 ```
 
 **Prices.** Prices are integer nanodollars, never floats. The reference values model S3 standard
@@ -2187,6 +2194,15 @@ at those prices. Every price is a modeled figure under a named profile, not a
 billed amount. The same run under a different profile reprices to different
 numbers.
 
+**Storage prices.** `storage_nanodollars_per_gib_month` is an optional table of
+storage prices by S3 storage class. The keys are `STANDARD`,
+`REDUCED_REDUNDANCY`, `INTELLIGENT_TIERING`, `STANDARD_IA`, `ONEZONE_IA`,
+`EXPRESS_ONEZONE`, `GLACIER_IR`, `GLACIER` and `DEEP_ARCHIVE`. A class that the
+table leaves out is not priced, which is different from a price of zero. The
+reference profile prices no class. A `ravel-server` from before this table
+refuses to start with a file that has it, because an unknown key is an error. A
+file without the table loads in both.
+
 **Timings.** The two timings are measured constants, not prices: the latency
 of one request from the hosts of the deployment, and the bytes that one
 connection transfers per second. They are optional, and you set both or
@@ -2195,17 +2211,18 @@ neither.
 `timings_measured` is a free-text note of their provenance, and nothing
 derives a figure from it. The reference profile's note records no date.
 
-**Validation.** Every field is required except `delete_class_nanodollars` and
-the three timing fields. Loading is fail-closed. Each of these refuses
-startup with an error that names the flag:
+**Validation.** Every field is required except `delete_class_nanodollars`, the
+storage prices and the three timing fields. Loading is fail-closed. Each of
+these refuses the startup of `ravel-server`, and a run of `ravel-cli store
+inventory`, with an error that names the flag:
 
 - an unreadable file
 - invalid TOML
-- an unknown or misspelled key
+- an unknown or misspelled key, or an unknown storage class
 - one timing without the other (the error names the missing one)
 - a blank name
 
-Ravel never falls back to the reference prices.
+A file that is refused is not replaced by the reference prices.
 
 **How `cost-based` resolves.** It converts the profile into the one byte
 quantity that the fetch layer runs on: how many transferred bytes one saved

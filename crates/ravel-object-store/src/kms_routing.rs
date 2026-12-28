@@ -351,6 +351,31 @@ impl ObjectStoreBackend for KmsRoutingStore {
         self.default.list_delimited(prefix).await
     }
 
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::VersionPage, StoreError> {
+        self.default.list_versions(prefix, page).await
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPage, StoreError> {
+        self.default.list_uploads(prefix, page).await
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPartsPage, StoreError> {
+        self.default.list_upload_parts(key, upload_id, page).await
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         // Delete is never key-routed: the object is identified by key, and no
         // encryption decision rides on a DELETE.

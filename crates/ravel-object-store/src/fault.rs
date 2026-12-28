@@ -843,6 +843,19 @@ fn not_applicable(op_name: &str) -> StoreError {
     ))
 }
 
+/// What a scripted fault returns from a listing. A lost acknowledgement leaves
+/// a read nothing to have applied, so it is the error alone.
+fn listing_fault(fault: ScriptedFault, op_name: &str) -> StoreError {
+    match fault {
+        ScriptedFault::DuplicateDelivery => duplicate_delivery_error(),
+        ScriptedFault::Timeout => StoreError::Timeout,
+        ScriptedFault::Throttled { retry_after_ms } => StoreError::Throttled { retry_after_ms },
+        ScriptedFault::Transient(msg) => StoreError::Transient(msg),
+        ScriptedFault::Permanent(msg) => StoreError::Permanent(msg),
+        _ => not_applicable(op_name),
+    }
+}
+
 #[async_trait::async_trait]
 impl<S: ObjectStoreBackend> ObjectStoreBackend for FaultStore<S> {
     async fn put(
@@ -1147,6 +1160,43 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for FaultStore<S> {
             Some(ScriptedFault::Transient(msg)) => Err(StoreError::Transient(msg)),
             Some(ScriptedFault::Permanent(msg)) => Err(StoreError::Permanent(msg)),
             Some(_) => Err(not_applicable("list_delimited")),
+        }
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::VersionPage, StoreError> {
+        self.gate_hold(Op::List, prefix).await;
+        match self.resolve(Op::List, prefix) {
+            None => self.inner.list_versions(prefix, page).await,
+            Some(fault) => Err(listing_fault(fault, "list_versions")),
+        }
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPage, StoreError> {
+        self.gate_hold(Op::List, prefix).await;
+        match self.resolve(Op::List, prefix) {
+            None => self.inner.list_uploads(prefix, page).await,
+            Some(fault) => Err(listing_fault(fault, "list_uploads")),
+        }
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPartsPage, StoreError> {
+        self.gate_hold(Op::List, key).await;
+        match self.resolve(Op::List, key) {
+            None => self.inner.list_upload_parts(key, upload_id, page).await,
+            Some(fault) => Err(listing_fault(fault, "list_upload_parts")),
         }
     }
 
