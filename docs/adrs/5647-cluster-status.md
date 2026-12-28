@@ -105,15 +105,22 @@ The response is one JSON object with `"schema": 1` and these sections:
 |---|---|---|
 | `responder` | maintain worker id, query worker id if any, mode, version, start time, uptime | every process |
 | `maintain_workers` | each record: id, started at, last heartbeat, age, `live` or `stale`; rejects by key and reason; when the set was read; key source | a process that runs the maintenance loop |
-| `query_workers` | each record: id, fragment endpoint, protocol version, last heartbeat, `live` or `drained`; rejects by key and reason | a process with `--distributed-query` |
+| `query_workers` | each record: id, fragment endpoint, protocol version, last heartbeat, `live`, `drained` or `stale`; rejects by key and reason | a process with `--distributed-query` |
 | `ownership` | units per worker, largest share over the mean; unit rows on request (decision 5) | a process that runs the maintenance loop |
 | `claims` | compaction claims this process holds now: unit, hour, age, lease, renewals | a process that runs the maintenance loop |
 
-Each section has a `status`: `ok`, or `unavailable` with a `reason` from a
-fixed list (`not_maintaining`, `not_distributed_query`, `not_read_yet`,
-`store_error`). A section that could not be read is present and marked. It is
-never an empty list that reads as "none". A section whose last read failed
-keeps the last good content, with the time of that read and the error.
+Each section has a `status`, one of three values:
+
+- `ok`: the content comes from the latest read and that read succeeded.
+- `degraded`: the latest read failed and an earlier one succeeded. The
+  section keeps the content of the last good read, with the time of that
+  read, and carries the `reason` and the error.
+- `unavailable`: there is no content. The section carries a `reason`.
+
+`reason` comes from a fixed list: `not_maintaining`,
+`not_distributed_query`, `not_read_yet`, `store_error`. A section that could
+not be read is present and marked. It is never an empty list that reads as
+"none".
 
 No IAM grant changes. A gateway answers `responder` only. The whole picture
 from one place is the CLI's job (decision 6), because only the Admin role can
@@ -180,6 +187,11 @@ A maintain record is reported as:
 `stale_stamp` still counts in `ravel_maintain_worker_record_rejects_total`
 as today. A stale entry leaves the answer when its key is reaped.
 
+A query worker record has the same states, plus `drained` for a record that
+carries the drained stamp: a worker that stopped on purpose. A query worker
+that crashed is `stale`, verified or not by the same two rules, until the
+maintain role reaps its key.
+
 The snapshot also carries the time of the last successful read, the last
 error if the latest read failed, and whether the set in use is the process
 alone because no read has succeeded yet.
@@ -201,6 +213,15 @@ least one `bad_mac` reject the section carries a `hint`:
 At the end of each discovery cycle the maintenance loop publishes the units
 it enumerated: tenant hash, signal, shard count. The handler runs `owner()`
 over them with the snapshot's live set, in memory.
+
+A cycle can fail to enumerate part of the deployment: the loop skips a
+tenant and signal whose shard count it could not read. The published enumeration therefore
+carries the number of tenants and of (tenant, signal) pairs the cycle left
+out, and `ownership` carries `"complete": false` with those two counts when
+either is above zero. The unit counts and the skew then cover the enumerated
+units only, and the section says so. A cycle whose `t/` listing failed
+publishes nothing, and the section is `degraded` on the previous cycle's
+enumeration, or `unavailable` with `not_read_yet` when there is none.
 
 The default answer holds per-worker unit counts and the largest share over
 the mean. Unit rows are returned only for `?tenant_hash=<32 hex>`, so one
@@ -325,8 +346,9 @@ Tests pin each row as an exact count on a recording store.
 - Two processes agree on owners only when their live sets agree. The route
   reports each process's own view; comparing two answers is how a split is
   seen.
-- A stale maintain record is shown unverified and only until it is reaped.
-  A process stopped for more than six minutes is absent, not stale.
+- A stale record is shown only until its key is reaped, and unverified when
+  it was skipped by mtime. At the default interval a maintaining process
+  stopped for more than six minutes is absent, not stale.
 - Gateways appear nowhere: they write no record. That stays a Phase 2 gap
   and the guide says so.
 - The `watch` channel of ids becomes a channel of snapshots; fold, compat
@@ -335,6 +357,7 @@ Tests pin each row as an exact count on a recording store.
   `ravel-cli` gains two key file flags. `ClaimGuard` gains a handle to the
   held-claims table.
 - Docs updated with the code: `docs/reference/http-api.md`,
+  `docs/reference/ravel-server-flags.md`,
   `docs/reference/ravel-cli-flags.md`, `docs/guides/observability.md`,
   `docs/guides/operations/maintenance.md`,
   `docs/guides/operations/deployment.md`,
