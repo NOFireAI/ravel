@@ -102,7 +102,7 @@ use std::time::Duration;
 
 use ravel_promql::LabelMatcher;
 use ravel_proto::queryfrag::v1 as pb;
-use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
+use ravel_types::accounting::QueryAccountingSnapshot;
 use ravel_types::{SeriesId, Signal, TenantHash};
 
 use crate::config::EngineConfig;
@@ -112,6 +112,7 @@ use crate::engine::bytes_scanned_exceeded;
 use crate::erasure::ErasurePredicate;
 use crate::error::QueryError;
 use crate::fetcher::{FetchStats, FetchedHistogramSeries, FetchedSeriesSoa};
+use crate::phase_accounting::PhaseAccounting;
 
 /// The default per-remote soft timeout. A remote that has not answered within
 /// this bound is treated as unavailable (skipped or fatal per
@@ -269,16 +270,18 @@ impl Federation {
     /// Resolve request so a remote stops reading for the query when the query
     /// itself stops.
     ///
-    /// The `accounting` handle is folded with every remote's reported cost
-    /// (saturating), so the query's reported total reflects federated fetches
-    /// even when the query then fails.
+    /// The `accounting` handle is folded with the reported cost of every
+    /// remote that answers `Ok`, `BudgetExceeded` or `Timeout` (saturating),
+    /// its GETs phase by phase ([`PhaseAccounting::merge_worker_slice`]), so
+    /// the query's reported total reflects federated fetches even when the
+    /// query then fails.
     ///
     /// Every parameter is taken **by value**, not by reference. A named
     /// `async fn` that holds a borrow across its inner `async_trait`
     /// [`SliceFetcher`] await yields a future that is `Send` only for a fixed
     /// lifetime, not higher-ranked over all of them, which fails axum's
     /// `Handler` blanket-impl `Send` bound at the router call site upstream.
-    /// `QueryAccounting` is `Arc`-backed so an owned clone still folds into the
+    /// `PhaseAccounting` is `Arc`-backed so an owned clone still folds into the
     /// same shared handle, and `EngineConfig` is `Copy`.
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch(
@@ -290,7 +293,7 @@ impl Federation {
         window_start_ns: i64,
         window_end_ns: i64,
         min_commit_tokens: Vec<String>,
-        accounting: QueryAccounting,
+        accounting: PhaseAccounting,
         config: EngineConfig,
         deadline: WallDeadline,
     ) -> Result<FederationOutcome, QueryError> {
@@ -659,12 +662,12 @@ fn skipped_cluster_warning(name: &str) -> String {
 /// snapshot (the basis for the bytes-scanned re-check), and sums its
 /// `FetchStats` page counters. Both accounting folds saturate.
 fn fold_remote(
-    live: &QueryAccounting,
+    live: &PhaseAccounting,
     running: &mut QueryAccountingSnapshot,
     outcome: &mut FederationOutcome,
     response: &SliceResponse,
 ) {
-    live.merge_snapshot(&response.accounting);
+    live.merge_worker_slice(&response.accounting, response.timing.report.as_ref());
     *running = running.saturating_merge(&response.accounting);
     outcome.spend_folded = true;
     let stats = &mut outcome.stats;
@@ -771,7 +774,7 @@ mod tests {
             0,
             1_000,
             Vec::new(),
-            QueryAccounting::new(),
+            PhaseAccounting::new(),
             EngineConfig::default(),
             test_deadline(),
         )
@@ -1325,7 +1328,7 @@ mod tests {
                 0,
                 1_000,
                 Vec::new(),
-                QueryAccounting::new(),
+                PhaseAccounting::new(),
                 EngineConfig::default(),
                 test_deadline(),
             )
@@ -1397,7 +1400,7 @@ mod tests {
                 .lock()
                 .expect("deadlines lock")
                 .push(r.deadline_unix_ns);
-            let spent = QueryAccounting::new();
+            let spent = ravel_types::accounting::QueryAccounting::new();
             spent.record_s3_request(ravel_types::accounting::AccountedOp::Get);
             spent.add_s3_bytes(ravel_types::accounting::AccountedOp::Get, self.spend_bytes);
             Ok(SliceResponse {
@@ -1439,7 +1442,7 @@ mod tests {
             true,
             Duration::from_secs(5),
         );
-        let accounting = QueryAccounting::new();
+        let accounting = PhaseAccounting::new();
         let err = fed
             .fetch(
                 TenantHash([1u8; 16]),
@@ -1470,7 +1473,7 @@ mod tests {
             *deadlines.lock().expect("deadlines lock"),
             vec![DEADLINE_NS]
         );
-        let folded = accounting.snapshot();
+        let folded = accounting.snapshot().pooled();
         assert_eq!(folded.total_s3_requests(), 1);
         assert_eq!(folded.total_s3_bytes(), 8_192);
     }

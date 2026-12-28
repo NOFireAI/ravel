@@ -230,7 +230,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
                     &snapshot,
                     &[],
                     &[],
-                    &accounting,
+                    &PhaseAccounting::pooled_over(&accounting),
                     &config,
                     test_deadline(),
                 )
@@ -247,7 +247,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
                     &snapshot,
                     &[],
                     &[],
-                    &accounting,
+                    &PhaseAccounting::pooled_over(&accounting),
                     &config,
                     test_deadline(),
                 )
@@ -276,7 +276,7 @@ async fn exchange(path: Path, own_k: u64, worker_k: u64) -> Exchange {
                     i64::MIN,
                     i64::MAX,
                     Vec::new(),
-                    accounting.clone(),
+                    PhaseAccounting::pooled_over(&accounting),
                     config,
                     test_deadline(),
                 )
@@ -374,7 +374,7 @@ async fn assert_the_workers_extra_requests_are_folded(path: Path, want: Expected
 /// FLIP: write 0 for `s3_get_extra_requests` in `encode_accounting` and the
 /// folded figure is the coordinator's own 2; add field 17 to
 /// `s3_requests[Get]` in `decode_accounting` and the GET figure reads 11, not
-/// 3; zero the counter in `fold_slice` before `merge_snapshot` and the folded
+/// 3; zero the counter in `fold_slice` before the merge and the folded
 /// figure is the coordinator's own 2.
 #[tokio::test]
 async fn a_metrics_fan_out_adds_its_workers_extra_get_requests() {
@@ -461,7 +461,7 @@ fn a_summary_without_field_17_folds_as_zero_extra_requests() {
         let mut running = QueryAccountingSnapshot::default();
         let mut stats = crate::fetcher::FetchStats::default();
         crate::distrib::fold_slice(
-            &live,
+            &PhaseAccounting::pooled_over(&live),
             &mut running,
             &mut stats,
             &decoded_summary(accounting),
@@ -478,7 +478,7 @@ fn a_summary_without_field_17_folds_as_zero_extra_requests() {
 /// The federation path: `Federation::fetch` folds a remote cluster's summary
 /// through `fold_remote`.
 ///
-/// FLIP: zero the counter in `fold_remote` before `merge_snapshot` and the
+/// FLIP: zero the counter in `fold_remote` before the merge and the
 /// folded figure is the coordinator's own 2.
 #[tokio::test]
 async fn a_federated_fetch_adds_the_remote_clusters_extra_get_requests() {

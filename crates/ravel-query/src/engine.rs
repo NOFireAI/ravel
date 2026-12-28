@@ -40,7 +40,9 @@ use crate::io_shape::{IoShapeCounts, PlanClass, QueryIoShape};
 use crate::limiter::GetLimiter;
 use crate::log_fetcher::{DEFAULT_LOG_WHOLE_OBJECT_THRESHOLD, LogFetchError, LogSegmentFetcher};
 use crate::log_series;
-use crate::phase_accounting::{PhaseAccounting, PhaseAccountingSnapshot, QueryPhase};
+use crate::phase_accounting::{
+    PhaseAccounting, PhaseAccountingSnapshot, QueryPhase, UnattributedGets,
+};
 use crate::request_budgets::RequestBudgets;
 use crate::segment_admission::{self, RequestBudget};
 use crate::timings::{FallbackReason, QueryRoute, QueryStage, QueryTimings};
@@ -155,12 +157,13 @@ pub struct QueryStats {
     /// pools: resolve (catalog snapshot resolve), plan (footer/skip-index
     /// probing), probe (segment catalog fetch), scan (block/page reads).
     /// See `crate::phase_accounting` for phase boundaries and what each
-    /// byte counter counts. Federation and distributed-worker fan-out
-    /// (`federate_scalar`, `federate_discovery`, `distrib::fetch`) are
-    /// opaque remote fetches whose own internal phase breakdown is not
-    /// visible here; their GETs land on the `scan` phase by convention
-    /// (see the call sites in `prefetch`/`resolve_series_for_labels`).
+    /// byte counter counts. The GETs of a distributed slice or a federated
+    /// remote land on the phase its slice report names; its other counters
+    /// land on `scan`.
     pub phase_accounting: PhaseAccountingSnapshot,
+    /// The share of `phase_accounting`'s scan GETs that a slice worker or a
+    /// remote reported in no phase this build knows (ADR-5559 decision 4).
+    pub unattributed: UnattributedGets,
     /// Upper-envelope cost estimate computed after snapshot resolution and
     /// before any page fetch (ADR-0044 decision 3).
     pub estimate: CostEstimate,
@@ -288,12 +291,13 @@ impl QueryStats {
         segments_fetched: u64,
         segments_pruned: u64,
         page_stats: FetchStats,
-        phase_accounting: PhaseAccountingSnapshot,
+        spent: &PhaseAccounting,
         estimate: CostEstimate,
         io_shape: QueryIoShape,
         dictionary_probe: DictionaryProbeStats,
         resolved: Option<ResolvedLane>,
     ) -> Self {
+        let phase_accounting = spent.snapshot();
         QueryStats {
             segments_fetched,
             segments_pruned,
@@ -307,6 +311,7 @@ impl QueryStats {
             page_stats,
             accounting: phase_accounting.pooled(),
             phase_accounting,
+            unattributed: spent.unattributed(),
             estimate,
             estimate_excludes_spend: false,
             partial: false,
@@ -336,6 +341,7 @@ impl Default for QueryStats {
             page_stats: FetchStats::default(),
             accounting: QueryAccountingSnapshot::default(),
             phase_accounting: PhaseAccountingSnapshot::default(),
+            unattributed: UnattributedGets::default(),
             estimate: CostEstimate::new(0, 0, 0, 0, 0),
             estimate_excludes_spend: false,
             partial: false,
@@ -599,6 +605,16 @@ impl LiveQueryAccounting {
             .iter()
             .fold(PhaseAccountingSnapshot::default(), |total, accounting| {
                 combine_phase_accounting(&total, &accounting.snapshot())
+            })
+    }
+
+    /// The share of [`Self::phase_snapshot`]'s scan GETs that no known phase
+    /// claims, summed over every registered handle.
+    pub fn unattributed(&self) -> UnattributedGets {
+        self.lock()
+            .iter()
+            .fold(UnattributedGets::default(), |total, accounting| {
+                total.saturating_add(&accounting.unattributed())
             })
     }
 
@@ -1858,8 +1874,8 @@ impl QueryEngine {
         // structurally preventing this cluster's tokens from leaking). The
         // operator credential is baked into the fetcher, so no client credential
         // is threaded here and the remote's tenant identity comes from its own
-        // auth, never the wire. Remote spend is charged to `scan` (issue #796
-        // finding, same treatment as `federate_scalar`).
+        // auth, never the wire. The remote's GETs land on the phases its slice
+        // report names, as in `federate_scalar`.
         let outcome = federation
             .fetch(
                 tenant_hash,
@@ -1869,7 +1885,7 @@ impl QueryEngine {
                 window.start_ns,
                 window.end_ns,
                 Vec::new(),
-                accounting.scan().clone(),
+                accounting.clone(),
                 self.config,
                 wall_deadline,
             )
@@ -3161,7 +3177,7 @@ impl QueryEngine {
                             second_segments,
                             second_pruned,
                             page_stats,
-                            second_accounting.snapshot(),
+                            &second_accounting,
                             second_estimate,
                             second_io_shape,
                             second_accounting.dictionary_probe().stats(),
@@ -3177,7 +3193,7 @@ impl QueryEngine {
                     first_segments,
                     first_pruned,
                     page_stats,
-                    first_accounting.snapshot(),
+                    &first_accounting,
                     first_estimate,
                     first_io_shape,
                     first_accounting.dictionary_probe().stats(),
@@ -3568,15 +3584,6 @@ impl QueryEngine {
                     QueryRoute::Fanout
                 });
                 let erasure = snapshot_erasure_predicates(snapshot);
-                // `distributed.fetch` takes a single pooled `QueryAccounting`
-                // handle: a worker's per-slice spend crosses the
-                // coordinator/worker protobuf wire as one pooled
-                // `QueryAccountingSnapshot` (`distrib/client.rs`'s
-                // `SliceResponse.accounting`), predating issue #796 and
-                // requiring a wire-format version bump to phase-split -- out
-                // of this ticket's scope. Charged to `scan` rather than left
-                // unaccounted (issue #796 finding, same treatment as
-                // federation above).
                 if let Some((triple, pushed, carried_abandoned_spend)) = distributed
                     .fetch_reporting_carried_spend(
                         tenant_hash,
@@ -3584,7 +3591,7 @@ impl QueryEngine {
                         snapshot,
                         matchers,
                         &erasure,
-                        accounting.scan(),
+                        accounting,
                         &self.config,
                         wall_deadline,
                         partial_aggregate,
@@ -3725,9 +3732,8 @@ impl QueryEngine {
             // tokens). The operator credential is baked into the fetcher, so no
             // client credential is threaded here.
             // Owned args (accounting is an `Arc` clone that folds into the same
-            // handle) keep the fan-out future higher-ranked `Send`. Remote
-            // spend is charged to `scan` (issue #796 finding: opaque remote
-            // fetch, no phase breakdown of its own).
+            // handle) keep the fan-out future higher-ranked `Send`. The remote's
+            // GETs land on the phases its slice report names.
             let outcome = federation
                 .fetch(
                     tenant_hash,
@@ -3737,7 +3743,7 @@ impl QueryEngine {
                     start_ns,
                     end_ns,
                     Vec::new(),
-                    accounting.scan().clone(),
+                    accounting.clone(),
                     self.config,
                     wall_deadline,
                 )
@@ -3746,10 +3752,9 @@ impl QueryEngine {
             // combined local+remote spend now folded into `accounting`, so a
             // tight cap trips typed on the union of both clusters' frames AND
             // the local resolve/plan/probe/scan spend already recorded on the
-            // other phase handles this query attempt shares -- `pooled()` is
-            // required here, not just the `scan` sub-handle the remote spend
-            // landed on, or a local-heavy resolve/plan/probe cost would be
-            // invisible to this check. A budget trip is never masked by
+            // phase handles this query attempt shares -- `pooled()` is required
+            // here, not one phase's handle, or a local-heavy resolve/plan/probe
+            // cost would be invisible to this check. A budget trip is never masked by
             // skip_unavailable.
             if let Some(err) = bytes_scanned_exceeded(
                 accounting.snapshot().pooled().total_s3_bytes(),

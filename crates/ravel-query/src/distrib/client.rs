@@ -193,8 +193,9 @@ pub struct SliceResponse {
     /// longer call that estimate an upper envelope (issue #3789). False for
     /// a response decoded off the wire: only a re-dispatching fetcher sets it.
     pub carried_abandoned_spend: bool,
-    /// What the slice's timing is known to be. Reported only: no fold, budget
-    /// check or refusal reads it.
+    /// What the slice's timing is known to be. Reported only: no budget check
+    /// or refusal reads it. The fold reads the report's per-phase GETs, to
+    /// split `accounting` over the query's phases and not to change its sum.
     pub timing: SliceTiming,
 }
 
@@ -203,9 +204,9 @@ pub struct SliceResponse {
 pub struct SliceTiming {
     /// The worker's own report from its terminal summary (`Summary` field 7),
     /// decoded by [`codec::decode_slice_report`]. `None` when the summary
-    /// carried none (a worker built before the field, a metrics slice that
-    /// failed before its fetch, or one the worker stopped at its deadline)
-    /// or the response was not decoded from a summary.
+    /// carried none (a worker built before the field, a slice refused before
+    /// its pinned resolve, or one the worker stopped at its deadline) or the
+    /// response was not decoded from a summary.
     pub report: Option<codec::WorkerSliceReport>,
     /// A reading of the coordinator's query clock, the monotonic clock the
     /// query's [`crate::QueryTimings`] reads, taken when the slice's first
@@ -239,6 +240,8 @@ pub struct SliceLogResponse {
     pub status: pb::status::Code,
     /// The status' human-readable detail (empty for `Ok`).
     pub status_message: String,
+    /// The worker's slice report, `None` when its summary carried none.
+    pub report: Option<codec::WorkerSliceReport>,
 }
 
 impl SliceLogResponse {
@@ -254,6 +257,7 @@ impl SliceLogResponse {
             records_returned: 0,
             status: pb::status::Code::Unsupported,
             status_message: message.into(),
+            report: None,
         }
     }
 }
@@ -280,6 +284,8 @@ pub struct SliceSpanResponse {
     pub status: pb::status::Code,
     /// The status' human-readable detail (empty for `Ok`).
     pub status_message: String,
+    /// The worker's slice report, `None` when its summary carried none.
+    pub report: Option<codec::WorkerSliceReport>,
 }
 
 impl SliceSpanResponse {
@@ -295,6 +301,7 @@ impl SliceSpanResponse {
             spans_returned: 0,
             status: pb::status::Code::Unsupported,
             status_message: message.into(),
+            report: None,
         }
     }
 }

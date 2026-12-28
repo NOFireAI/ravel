@@ -49,8 +49,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ravel_logseg::decoded_cache::DecodedCacheCounters;
 use ravel_object_store::get_latency::GetPhase;
-use ravel_types::accounting::{AccessIntent, QueryAccounting, QueryAccountingSnapshot};
+use ravel_types::accounting::{
+    ACCOUNTED_OP_COUNT, AccessIntent, AccountedOp, QueryAccounting, QueryAccountingSnapshot,
+};
 
+use crate::distrib::codec::{WorkerPhase, WorkerSliceReport};
 use crate::fetcher::DictionaryProbeGates;
 use crate::refetch::{RefetchCounts, RefetchPartition, RefetchScope, RefetchTracker};
 use crate::timings::QueryTimings;
@@ -504,6 +507,46 @@ impl ProbeWireCounter {
     }
 }
 
+/// The GETs, and their wire bytes, that slice workers reported in their pooled
+/// accounting and in no phase the coordinator knows (ADR-5559 decision 4).
+///
+/// The [`PhaseAccounting`] that holds them also counts them on its scan
+/// handle, so a pooled total and a budget check see them. A cost report shows
+/// them on a line of their own and takes them out of `scan`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnattributedGets {
+    pub requests: u64,
+    pub wire_bytes: u64,
+}
+
+impl UnattributedGets {
+    /// Field-wise saturating sum.
+    #[must_use]
+    pub fn saturating_add(&self, other: &UnattributedGets) -> UnattributedGets {
+        UnattributedGets {
+            requests: self.requests.saturating_add(other.requests),
+            wire_bytes: self.wire_bytes.saturating_add(other.wire_bytes),
+        }
+    }
+}
+
+/// `requests` GETs that moved `wire_bytes`, and nothing else.
+fn gets_alone(requests: u64, wire_bytes: u64) -> QueryAccountingSnapshot {
+    let mut gets = QueryAccountingSnapshot::default();
+    gets.s3_requests[AccountedOp::Get.index()] = requests;
+    gets.s3_bytes[AccountedOp::Get.index()] = wire_bytes;
+    gets
+}
+
+/// `counts` with its GET entry replaced by `from`'s.
+fn with_get(
+    mut counts: [u64; ACCOUNTED_OP_COUNT],
+    from: &[u64; ACCOUNTED_OP_COUNT],
+) -> [u64; ACCOUNTED_OP_COUNT] {
+    counts[AccountedOp::Get.index()] = from[AccountedOp::Get.index()];
+    counts
+}
+
 /// Six independent [`QueryAccounting`] handles, one per [`QueryPhase`]
 /// (issue #796). Cheap to clone: each phase handle is itself an `Arc`-backed
 /// clone, exactly like `QueryAccounting`, so cloning the whole struct clones
@@ -550,6 +593,11 @@ pub struct PhaseAccounting {
     /// one object (issue #5093), shared by every clone. Fed only by a fetcher
     /// given a [`RefetchScope`] from [`Self::refetch_scope`].
     refetch: Arc<RefetchTracker>,
+    /// The share of [`Self::scan`]'s GETs and wire bytes that is
+    /// [`UnattributedGets`], shared by every clone. Written only by
+    /// [`Self::merge_worker_slice`]. A handle of its own, so it saturates as
+    /// the phases do.
+    unattributed: QueryAccounting,
 }
 
 impl PhaseAccounting {
@@ -595,6 +643,73 @@ impl PhaseAccounting {
             plan_wire: Arc::default(),
             probe_wire: Arc::default(),
             refetch: Arc::default(),
+            unattributed: QueryAccounting::new(),
+        }
+    }
+
+    /// Fold one slice worker's spend in, its GETs and wire bytes phase by
+    /// phase (ADR-5559 decision 4).
+    ///
+    /// `spent` is the slice's pooled accounting and decides how much is
+    /// added: the pooled total of this handle grows by exactly `spent`,
+    /// whatever `report` says. `report` only says which phase a GET belongs
+    /// to. What `spent` holds beyond the report's phases is
+    /// [`UnattributedGets`]: every GET of a slice with no report, one under a
+    /// phase name this build does not know, and the spend of an attempt that
+    /// was abandoned before the one that answered. A report whose phases add
+    /// up to more than `spent`, in requests or in bytes, contradicts it, and
+    /// none of its split is used.
+    ///
+    /// Every other counter of `spent` has no split on the wire and is charged
+    /// to the scan handle.
+    pub(crate) fn merge_worker_slice(
+        &self,
+        spent: &QueryAccountingSnapshot,
+        report: Option<&WorkerSliceReport>,
+    ) {
+        let requests = spent.s3_requests(AccountedOp::Get);
+        let wire_bytes = spent.s3_bytes(AccountedOp::Get);
+        let split = |phases: &[Option<WorkerPhase>; QueryPhase::ALL.len()]| {
+            phases.iter().flatten().fold((0u64, 0u64), |sum, phase| {
+                (
+                    sum.0.saturating_add(phase.get_requests),
+                    sum.1.saturating_add(phase.get_wire_bytes),
+                )
+            })
+        };
+        let phases = report
+            .map(|report| report.phases)
+            .filter(|phases| {
+                let (known_requests, known_bytes) = split(phases);
+                known_requests <= requests && known_bytes <= wire_bytes
+            })
+            .unwrap_or_default();
+        let (known_requests, known_bytes) = split(&phases);
+        for phase in QueryPhase::ALL {
+            if let Some(reported) = phases[phase.index()] {
+                self.phase(phase)
+                    .merge_snapshot(&gets_alone(reported.get_requests, reported.get_wire_bytes));
+            }
+        }
+        let unattributed = gets_alone(
+            requests.saturating_sub(known_requests),
+            wire_bytes.saturating_sub(known_bytes),
+        );
+        self.scan.merge_snapshot(&QueryAccountingSnapshot {
+            s3_requests: with_get(spent.s3_requests, &unattributed.s3_requests),
+            s3_bytes: with_get(spent.s3_bytes, &unattributed.s3_bytes),
+            ..*spent
+        });
+        self.unattributed.merge_snapshot(&unattributed);
+    }
+
+    /// The share of the scan phase's GETs that no known phase claims.
+    #[must_use]
+    pub fn unattributed(&self) -> UnattributedGets {
+        let gets = self.unattributed.snapshot();
+        UnattributedGets {
+            requests: gets.s3_requests(AccountedOp::Get),
+            wire_bytes: gets.s3_bytes(AccountedOp::Get),
         }
     }
 

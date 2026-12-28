@@ -64,7 +64,7 @@ use crate::erasure::ErasurePredicate;
 use crate::error::QueryError;
 use crate::fetcher::SegmentFetcher;
 use crate::log_fetcher::{LogFetchError, LogQuery, LogSegmentFetcher};
-use crate::phase_accounting::QueryPhase;
+use crate::phase_accounting::{PhaseAccounting, QueryPhase};
 use crate::span_fetcher::{SpanFetchError, SpanRow, SpanSegmentFetcher};
 use crate::timings::TestClock;
 use ravel_cpu_gate::MonotonicClock;
@@ -2145,7 +2145,7 @@ async fn federation_fetch(fed: &Federation, config: EngineConfig) -> crate::erro
         0,
         1_000,
         Vec::new(),
-        QueryAccounting::new(),
+        PhaseAccounting::new(),
         config,
         test_deadline(),
     )
@@ -4186,7 +4186,7 @@ fn a_worker_ignoring_the_caps_is_refused_by_the_coordinator() {
                         snapshot,
                         &[],
                         &[],
-                        &accounting,
+                        &PhaseAccounting::pooled_over(&accounting),
                         &config,
                         test_deadline(),
                         Some(want),
@@ -5354,6 +5354,7 @@ impl SliceFetcher for StatusSpendWorker {
             records_returned: 0,
             status: self.status,
             status_message: "scripted".to_string(),
+            report: None,
         })
     }
 
@@ -5368,6 +5369,7 @@ impl SliceFetcher for StatusSpendWorker {
             spans_returned: 0,
             status: self.status,
             status_message: "scripted".to_string(),
+            report: None,
         })
     }
 }
@@ -5451,7 +5453,7 @@ async fn folded_spend_of(
                 snapshot,
                 &[],
                 &[],
-                &accounting,
+                &PhaseAccounting::pooled_over(&accounting),
                 config,
                 test_deadline(),
             )
@@ -5464,7 +5466,7 @@ async fn folded_spend_of(
                 snapshot,
                 &[],
                 &[],
-                &accounting,
+                &PhaseAccounting::pooled_over(&accounting),
                 config,
                 test_deadline(),
             )
@@ -6135,6 +6137,7 @@ struct RecordSummary {
     stats: crate::fetcher::FetchStats,
     /// The record count the worker reported (it rides `series_returned`).
     returned: u64,
+    report: Option<crate::distrib::codec::WorkerSliceReport>,
 }
 
 fn accept_summary(
@@ -6166,6 +6169,7 @@ fn read_summary(summary: Option<pb::Summary>) -> Result<RecordSummary, DistribEr
             histogram_series_skipped: 0,
         },
         returned: summary.series_returned,
+        report: crate::distrib::codec::decode_slice_report(summary.slice_report),
     })
 }
 
@@ -6233,6 +6237,7 @@ impl LogSliceStreamDecoder {
             records_returned: summary.returned,
             status: summary.status,
             status_message: summary.status_message,
+            report: summary.report,
         })
     }
 }
@@ -6298,6 +6303,7 @@ impl SpanSliceStreamDecoder {
             spans_returned: summary.returned,
             status: summary.status,
             status_message: summary.status_message,
+            report: summary.report,
         })
     }
 }
@@ -6838,7 +6844,7 @@ async fn run_log_differential(corpus: Vec<(u32, Vec<LogRecord>)>, cap: usize, si
             &snapshot,
             &[],
             &[],
-            &accounting,
+            &PhaseAccounting::pooled_over(&accounting),
             &EngineConfig::default(),
             test_deadline(),
         )
@@ -6911,7 +6917,7 @@ async fn run_span_differential(corpus: Vec<(u32, Vec<SpanRecord>)>, cap: usize) 
             &snapshot,
             &[],
             &[],
-            &accounting,
+            &PhaseAccounting::pooled_over(&accounting),
             &EngineConfig::default(),
             test_deadline(),
         )
@@ -7016,7 +7022,7 @@ async fn distributed_logs_on(
             snapshot,
             &[],
             erasure,
-            accounting,
+            &PhaseAccounting::pooled_over(accounting),
             &EngineConfig::default(),
             test_deadline(),
         )
@@ -7038,7 +7044,7 @@ async fn distributed_spans(
             snapshot,
             &[],
             erasure,
-            accounting,
+            &PhaseAccounting::pooled_over(accounting),
             &EngineConfig::default(),
             test_deadline(),
         )
@@ -9128,7 +9134,7 @@ async fn an_older_worker_summary_decodes_as_not_reported() {
                     snapshot,
                     &[],
                     &[],
-                    &accounting,
+                    &PhaseAccounting::pooled_over(&accounting),
                     &EngineConfig::default(),
                     test_deadline(),
                     None,
@@ -9667,7 +9673,7 @@ async fn timed_fan_out(
             &snapshot_of(segments),
             &[],
             &[],
-            &accounting,
+            &PhaseAccounting::pooled_over(&accounting),
             &config,
             test_deadline(),
             None,
@@ -9914,7 +9920,7 @@ async fn two_slice_query_reports_each_slice_exactly() {
             &snapshot_of(&segments),
             &[],
             &[],
-            &accounting,
+            &PhaseAccounting::pooled_over(&accounting),
             &EngineConfig::default(),
             test_deadline(),
             None,
@@ -10189,7 +10195,7 @@ async fn scripted_fan_out(script: Vec<Scripted>) -> ScriptedRun {
             &snapshot_of(&segments),
             &[],
             &[],
-            &accounting,
+            &PhaseAccounting::pooled_over(&accounting),
             &EngineConfig::default(),
             test_deadline(),
             None,
@@ -10471,7 +10477,7 @@ async fn deadline_abandons_the_slice_in_flight() {
             &snapshot_of(&segments),
             &[],
             &[],
-            &accounting,
+            &PhaseAccounting::pooled_over(&accounting),
             &EngineConfig::default(),
             test_deadline(),
             None,
