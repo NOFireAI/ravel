@@ -337,7 +337,8 @@ async fn a_refused_listing_makes_its_row_unavailable_and_not_zero() {
 }
 
 /// One refused listing leaves its row out of the total, and both forms name
-/// that row and no other.
+/// that row and no other. The profile prices STANDARD and nothing else, and the
+/// storage-cost line gives the reason that is true of the listed bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_total_names_the_row_a_refused_listing_leaves_out() {
     let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
@@ -357,29 +358,69 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
     let uploads = page("ListMultipartUploadsResult", &upload(&l1_key(), "u1"), None);
     let no_uploads = page("ListMultipartUploadsResult", "", None);
     let no_versions = page("ListVersionsResult", "", None);
+    let glacier = |size: u64| {
+        let class = "<StorageClass>GLACIER</StorageClass>";
+        let version = version(&l0_key(), "v1", true, size, class);
+        page("ListVersionsResult", &version, None)
+    };
+    let (archived, empty_object) = (glacier(40), glacier(0));
     let cases = [
-        // The 5-byte object of the plain listing and the 13-byte upload.
+        // Both kinds of bytes: the plain listing gives no class for its 5-byte
+        // object, and the 13-byte upload is STANDARD_IA.
         (
             (denied, DENIED),
             (ok, uploads.as_str()),
             (2, 18),
             Some("noncurrent"),
+            "no storage class was reported for 5 bytes, and profile \"mine\" has no storage \
+             price for 13 bytes of a reported storage class",
         ),
+        // The plain listing alone: no byte has a class, so the profile is not
+        // at fault.
+        (
+            (denied, DENIED),
+            (ok, no_uploads.as_str()),
+            (1, 5),
+            Some("noncurrent"),
+            "no storage class was reported for 5 bytes",
+        ),
+        // Two versions listed with no StorageClass element: the same reason
+        // from the version listing.
         (
             (ok, versions.as_str()),
             (denied, DENIED),
             (2, 140),
             Some("incomplete_upload"),
+            "no storage class was reported for 140 bytes",
+        ),
+        // Every byte is reported as GLACIER: here the profile lacks the price.
+        (
+            (ok, archived.as_str()),
+            (ok, no_uploads.as_str()),
+            (1, 40),
+            None,
+            "profile \"mine\" has no storage price for 40 bytes of a reported storage class",
         ),
         // Rows that count nothing are figures: the total leaves nothing out.
+        // With no bytes there is neither a missing class nor a missing price.
         (
             (ok, no_versions.as_str()),
             (ok, no_uploads.as_str()),
             (0, 0),
             None,
+            "no bytes were listed",
+        ),
+        // An empty GLACIER object makes a storage class row, but the reason is
+        // decided from bytes and the row has none.
+        (
+            (ok, empty_object.as_str()),
+            (ok, no_uploads.as_str()),
+            (1, 0),
+            None,
+            "no bytes were listed",
         ),
     ];
-    for (versions, uploads, (objects, bytes), left_out) in cases {
+    for (versions, uploads, (objects, bytes), left_out, reason) in cases {
         let script = || {
             fake.script_listing("versions", versions.0, versions.1);
             fake.script_listing("uploads", uploads.0, uploads.1);
@@ -402,11 +443,8 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
             None => "total complete: yes".to_string(),
         };
         for (args, cost) in [
-            (&[][..], "not priced: no --store-cost-profile was given"),
-            (
-                &["--store-cost-profile", path][..],
-                "not priced: profile \"mine\" has no storage price for a listed storage class",
-            ),
+            (&[][..], "no --store-cost-profile was given"),
+            (&["--store-cost-profile", path][..], reason),
         ] {
             script();
             let text = stdout(&inventory(&endpoint, args).await);
@@ -419,7 +457,7 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
                 ],
                 "{text}"
             );
-            let cost = format!("storage cost: {cost}; {complete}");
+            let cost = format!("storage cost: not priced: {cost}; {complete}");
             assert!(lines.contains(&cost.as_str()), "no {cost:?} in:\n{text}");
         }
     }
