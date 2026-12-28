@@ -16,7 +16,8 @@
 #     as the default toolchain;
 #   - cargo-nextest and cargo-deny;
 #   - the crates.io registry filled for Cargo.lock, so a build needs no fetch;
-#   - an npm cache filled for sdk/typescript/package-lock.json.
+#   - an npm cache filled for sdk/typescript/package-lock.json;
+#   - scripts/brig-review.sh as /usr/local/bin/brig-review.
 #
 # Build it from the repository root:
 #   docker build -f .brig/Dockerfile -t ravel-dev .
@@ -111,5 +112,14 @@ COPY sdk/typescript /tmp/ravel-sdk
 RUN cd /tmp/ravel-sdk \
  && npm ci --ignore-scripts --no-audit --no-fund \
  && cd / && rm -rf /tmp/ravel-sdk
+
+# The review target's entry script, for a sandbox that mounts no checkout: the
+# host that starts a review there runs brig-review from the image. It comes
+# from main and not from the commit under review, because it handles the
+# review's tokens before that commit is fetched. The run shows that it starts
+# here: with no environment it stops at the first variable that is missing.
+COPY --chmod=0555 scripts/brig-review.sh /usr/local/bin/brig-review
+RUN out=$(brig-review 2>&1) && exit 1; \
+    test "$out" = "brig-review: FLEET_SESSION_TOKEN is not set"
 
 WORKDIR /work

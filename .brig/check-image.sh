@@ -7,8 +7,9 @@
 #
 # Run from the repository root. It fails when the image's Rust toolchain is
 # not the one rust-toolchain.toml names, a component or gate tool is missing,
-# Node's major version is not sdk/typescript/.node-version, or the image's
-# registry cannot serve Cargo.lock offline.
+# Node's major version is not sdk/typescript/.node-version, the image's
+# registry cannot serve Cargo.lock offline, or /usr/local/bin/brig-review is
+# not scripts/brig-review.sh.
 set -euo pipefail
 
 image=${1:?usage: .brig/check-image.sh <image>}
@@ -51,6 +52,16 @@ check npm-cache "test -d \"\$npm_config_cache/_cacache\" && echo \$npm_config_ca
 for tool in git gh jq python3 curl claude cc; do
   check "$tool" "command -v $tool"
 done
+
+# The review entry script is the repository's, and only root owns it, with no
+# write bit.
+if docker run --rm --entrypoint cat "$image" /usr/local/bin/brig-review | cmp - scripts/brig-review.sh &&
+  [ "$(docker run --rm --entrypoint stat "$image" -c '%U %a' /usr/local/bin/brig-review)" = "root 555" ]; then
+  echo "ok    brig-review: matches scripts/brig-review.sh, root 555"
+else
+  echo "FAIL  brig-review: differs from scripts/brig-review.sh or is not root 555" >&2
+  fail=1
+fi
 
 # The registry serves Cargo.lock with no network: the checkout is mounted
 # read-only and cargo fetch runs offline against the image's registry.
