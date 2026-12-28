@@ -269,12 +269,61 @@ pub struct FanoutSnapshot {
     /// The wall covered by at least one stamped slice's interval from its
     /// first frame to its fold, `None` when no slice carried a stamp.
     pub wire_union_ns: Option<u64>,
+    /// The slice reads the query's per-phase totals leave out.
+    pub ledger: FanoutLedger,
+}
+
+/// What the per-phase totals of a request leave out of its slices' GETs
+/// (ADR-5559 decision 4), over every slice recorded, listed or not.
+///
+/// The record GETs are a figure the workers reported. The other fields count
+/// slices, because a coordinator has no figure for the reads behind them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FanoutLedger {
+    /// GETs of commit and manifest records the workers' pinned resolves
+    /// issued, summed over the reports that arrived. In no accounting total.
+    pub record_get_requests: u64,
+    /// Wire bytes of [`Self::record_get_requests`].
+    pub record_get_wire_bytes: u64,
+    /// Slices that answered without a report: their record GETs, if any, are
+    /// unknown.
+    pub slices_unreported: u64,
+    /// Slices that answered after an attempt that had spent was abandoned:
+    /// the abandoned attempt's record GETs are unknown.
+    pub slices_retried: u64,
+    /// Slices that ended in an error with no summary: what the last attempt
+    /// read is unknown.
+    pub slices_lost: u64,
+    /// Slices the coordinator stopped waiting for: what they read is unknown.
+    pub slices_cancelled: u64,
+}
+
+impl FanoutLedger {
+    /// Counts one recorded slice.
+    fn note(&mut self, entry: &SliceEntry) {
+        let slices = match (entry.status, &entry.report) {
+            (SliceStatus::Answered(_), Some(report)) => {
+                self.record_get_requests = self
+                    .record_get_requests
+                    .saturating_add(report.record_get_requests);
+                self.record_get_wire_bytes = self
+                    .record_get_wire_bytes
+                    .saturating_add(report.record_get_wire_bytes);
+                return;
+            }
+            (SliceStatus::Answered(_), None) => &mut self.slices_unreported,
+            (SliceStatus::Error, _) => &mut self.slices_lost,
+            (SliceStatus::Abandoned, _) => &mut self.slices_cancelled,
+        };
+        *slices = slices.saturating_add(1);
+    }
 }
 
 #[derive(Debug, Default)]
 struct FanoutState {
     slices: Vec<SliceEntry>,
     omitted: u64,
+    ledger: FanoutLedger,
     /// One `[first frame, folded]` pair per stamped slice, all of them.
     wire: Vec<(u64, u64)>,
 }
@@ -777,9 +826,11 @@ impl QueryTimings {
 
     /// Keeps one slice's entry: listed while fewer than
     /// [`MAX_FANOUT_SLICES`] are, counted as omitted after that. A stamped
-    /// slice's wire interval is kept either way.
+    /// slice's wire interval and its [`FanoutLedger`] figures are kept either
+    /// way.
     pub(crate) fn record_slice(&self, entry: SliceEntry) {
         let mut fanout = self.lock_fanout();
+        fanout.ledger.note(&entry);
         if let Some(first_frame_ns) = entry.first_frame_ns {
             fanout.wire.push((first_frame_ns, entry.folded_ns));
         }
@@ -788,6 +839,13 @@ impl QueryTimings {
         } else {
             fanout.omitted = fanout.omitted.saturating_add(1);
         }
+    }
+
+    /// Counts one slice whose accounting carries an abandoned attempt's spend.
+    /// Reads no clock.
+    pub(crate) fn note_retried_slice(&self) {
+        let mut fanout = self.lock_fanout();
+        fanout.ledger.slices_retried = fanout.ledger.slices_retried.saturating_add(1);
     }
 
     /// The slice entries so far, `None` before the first slice was
@@ -807,6 +865,7 @@ impl QueryTimings {
             slices,
             slices_omitted: fanout.omitted,
             wire_union_ns: (!fanout.wire.is_empty()).then(|| union_ns(fanout.wire.clone())),
+            ledger: fanout.ledger,
         })
     }
 
@@ -1454,6 +1513,14 @@ mod tests {
             (0..MAX_FANOUT_SLICES as u64).collect::<Vec<_>>()
         );
         assert_eq!(fanout.slices_omitted, 2);
+        assert_eq!(
+            fanout.ledger,
+            FanoutLedger {
+                slices_lost: count,
+                ..FanoutLedger::default()
+            },
+            "the ledger counts the omitted entries too"
+        );
         assert_eq!(fanout.wire_union_ns, Some(200 + 100));
         assert_eq!(slice(0, None, 1).status_name(), "error");
     }

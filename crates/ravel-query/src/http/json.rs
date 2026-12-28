@@ -8,7 +8,7 @@ use ravel_types::{LabelSet, SeriesId};
 use serde::{Serialize, Serializer};
 
 use crate::http::error::ApiError;
-use crate::phase_accounting::{PhaseAccountingSnapshot, QueryPhase};
+use crate::phase_accounting::{PhaseAccountingSnapshot, QueryPhase, UnattributedGets};
 
 #[derive(Serialize)]
 #[serde(tag = "status")]
@@ -137,8 +137,9 @@ pub struct QueryStatsJson {
     /// phases of a query's object-store cost (issue #935, ADR-0927 decision 7;
     /// the split itself is issue #796's `PhaseAccounting`, which until now
     /// reached no reader outside the engine's own unit tests). One entry per
-    /// [`QueryPhase`], in [`QueryPhase::ALL`] order, each phase exactly once:
-    /// `resolve`, `plan`, `probe`, `scan`.
+    /// [`QueryPhase`], in [`QueryPhase::ALL`] order, each phase exactly once,
+    /// then an `unattributed` entry when slice workers reported GETs in no
+    /// phase this process knows (ADR-5559 decision 4).
     ///
     /// Additive to `accounting`, never a replacement: every per-phase counter
     /// here sums back to its pooled counterpart there, so a consumer reading
@@ -225,6 +226,33 @@ pub(crate) struct FanoutJson {
     wire_union_ms: Option<f64>,
     slices: Vec<SliceEntryJson>,
     slices_omitted: u64,
+    ledger: FanoutLedgerJson,
+}
+
+/// `stats.timings.fanout.ledger`: [`crate::timings::FanoutLedger`].
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FanoutLedgerJson {
+    record_gets: RecordGetsJson,
+    slices_unreported: u64,
+    slices_retried: u64,
+    slices_lost: u64,
+    slices_cancelled: u64,
+}
+
+impl From<crate::timings::FanoutLedger> for FanoutLedgerJson {
+    fn from(ledger: crate::timings::FanoutLedger) -> Self {
+        FanoutLedgerJson {
+            record_gets: RecordGetsJson {
+                requests: ledger.record_get_requests,
+                wire_bytes: ledger.record_get_wire_bytes,
+            },
+            slices_unreported: ledger.slices_unreported,
+            slices_retried: ledger.slices_retried,
+            slices_lost: ledger.slices_lost,
+            slices_cancelled: ledger.slices_cancelled,
+        }
+    }
 }
 
 impl FanoutJson {
@@ -244,6 +272,7 @@ impl FanoutJson {
                 .map(|entry| SliceEntryJson::new(entry, max_worker_bytes))
                 .collect(),
             slices_omitted: fanout.slices_omitted.saturating_add(cut),
+            ledger: fanout.ledger.into(),
         }
     }
 }
@@ -521,7 +550,7 @@ impl From<crate::QueryStats> for QueryStatsJson {
             segments_probed_two_step: stats.segments_probed_two_step,
             dictionary_probe_switched_off: stats.dictionary_probe_switched_off,
             accounting: QueryAccountingJson::from_snapshot(&stats.accounting, &stats.page_stats),
-            phases: phase_costs(&stats.phase_accounting),
+            phases: phase_costs(&stats.phase_accounting, stats.unattributed),
             io: stats.io_shape.into(),
             estimate: stats.estimate.into(),
             partial: stats.partial,
@@ -754,13 +783,15 @@ impl QueryAccountingJson {
 /// nowhere on this path), `s3ListBytes` (`Catalog::guarded_list_all` counts
 /// the LIST request but no bytes for it), and `peakIntermediateBytes` (SQL
 /// executor only). They keep their pooled fields; they gain no phase fields.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct PhaseCostJson {
     /// The phase, as [`QueryPhase::name`] spells it: `resolve` (catalog
     /// snapshot resolve), `plan` (footer and skip-index probing to build a
     /// fetch plan), `probe` (segment catalog fetch), or `scan` (block, page,
     /// and chunk data reads). See `crate::phase_accounting`'s module docs for
-    /// the full phase boundaries.
+    /// the full phase boundaries. Or `unattributed`: GETs a slice worker
+    /// reported in no phase this process knows, whose other counters stay
+    /// under `scan`.
     pub phase: &'static str,
     /// GET requests this phase issued. A LOGICAL call count, not a billed
     /// request count: `object_store` retries beneath `InstrumentedStore`, so
@@ -835,20 +866,40 @@ pub struct PhaseCostJson {
     pub series_matched: u64,
 }
 
+/// The `phase` of the [`phase_costs`] entry that holds the GETs no known phase
+/// claims.
+const UNATTRIBUTED: &str = "unattributed";
+
 /// One entry per [`QueryPhase`], in [`QueryPhase::ALL`] order, each phase
 /// exactly once. Driven off `ALL` rather than a hand-written list of four so a
 /// phase added to the enum cannot be silently dropped from the response, the
 /// same reason `ravel-bench`'s `sql_latency::phase_wire_bytes` is built this
 /// way (issue #913).
-pub(crate) fn phase_costs(snapshot: &PhaseAccountingSnapshot) -> Vec<PhaseCostJson> {
-    QueryPhase::ALL
+///
+/// `unattributed` is the share of `snapshot`'s scan GETs that no known phase
+/// claims ([`crate::PhaseAccounting::unattributed`]). It is taken out of the
+/// `scan` entry and, when it is not zero, follows the phases as an entry of
+/// its own, so the entries sum to the same totals either way.
+pub(crate) fn phase_costs(
+    snapshot: &PhaseAccountingSnapshot,
+    unattributed: UnattributedGets,
+) -> Vec<PhaseCostJson> {
+    let mut costs: Vec<PhaseCostJson> = QueryPhase::ALL
         .iter()
         .map(|phase| {
             let s = snapshot.phase(*phase);
+            let elsewhere = match phase {
+                QueryPhase::Scan => unattributed,
+                _ => UnattributedGets::default(),
+            };
             PhaseCostJson {
                 phase: phase.name(),
-                s3_get_requests: s.s3_requests(AccountedOp::Get),
-                s3_get_wire_bytes: s.s3_bytes(AccountedOp::Get),
+                s3_get_requests: s
+                    .s3_requests(AccountedOp::Get)
+                    .saturating_sub(elsewhere.requests),
+                s3_get_wire_bytes: s
+                    .s3_bytes(AccountedOp::Get)
+                    .saturating_sub(elsewhere.wire_bytes),
                 s3_list_requests: s.s3_requests(AccountedOp::List),
                 cache_hits: s.cache_hits,
                 cache_misses: s.cache_misses,
@@ -860,7 +911,16 @@ pub(crate) fn phase_costs(snapshot: &PhaseAccountingSnapshot) -> Vec<PhaseCostJs
                 series_matched: s.series_matched,
             }
         })
-        .collect()
+        .collect();
+    if unattributed != UnattributedGets::default() {
+        costs.push(PhaseCostJson {
+            phase: UNATTRIBUTED,
+            s3_get_requests: unattributed.requests,
+            s3_get_wire_bytes: unattributed.wire_bytes,
+            ..PhaseCostJson::default()
+        });
+    }
+    costs
 }
 
 /// A query's I/O dependency shape (issue #1214), rendered under `stats.io`.

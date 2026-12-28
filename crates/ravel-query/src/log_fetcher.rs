@@ -1343,6 +1343,15 @@ impl LogSegmentFetcher {
         self.wire_bytes.clone()
     }
 
+    /// Counts this fetcher's and its `block_range`'s GETs on `counter` from
+    /// here on, apart from every other clone's.
+    #[must_use]
+    pub(crate) fn with_wire_byte_counter(mut self, counter: PhaseWireByteCounter) -> Self {
+        self.block_range = self.block_range.with_wire_byte_counter(counter.clone());
+        self.wire_bytes = counter;
+        self
+    }
+
     /// This fetcher's accumulating per-phase probe-miss counter (#883). Clone it
     /// out before handing the fetcher to whatever will own it, then read
     /// [`ProbeMissCounter::snapshot`] around each execution to attribute misses

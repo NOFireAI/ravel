@@ -22,7 +22,7 @@ use serde::Serialize;
 use crate::http::ApiError;
 use crate::http::json::{PhaseCostJson, TimingsJson, ms, phase_costs, slice_entry_json_bytes};
 use crate::http::service::{UsageStatus, usage_status_of};
-use crate::phase_accounting::PhaseAccountingSnapshot;
+use crate::phase_accounting::{PhaseAccountingSnapshot, UnattributedGets};
 use crate::timings::FanoutSnapshot;
 use crate::{LiveQueryAccounting, QueryStage, QueryTimings, QueryTrace, TimingsSnapshot};
 
@@ -46,7 +46,7 @@ pub const MAX_DIAGNOSTIC_RECORD_BYTES: usize = 16 * 1024;
 /// `a_worst_case_record_fits_its_bound`. The worst case, not a cap: no code
 /// path reads it.
 #[cfg_attr(not(test), allow(dead_code))]
-pub const MIN_RECORD_FANOUT_SLICES: usize = 5;
+pub const MIN_RECORD_FANOUT_SLICES: usize = 4;
 
 /// The most bytes of a slice entry's worker name a record keeps.
 pub const MAX_RECORD_WORKER_BYTES: usize = 128;
@@ -150,6 +150,7 @@ pub struct QueryDiagnosticRecord {
     in_flight: Option<(QueryStage, u64)>,
     timings: TimingsSnapshot,
     phases: PhaseAccountingSnapshot,
+    unattributed: UnattributedGets,
 }
 
 impl QueryDiagnosticRecord {
@@ -173,8 +174,8 @@ impl QueryDiagnosticRecord {
     /// `endpoint`, `status` (`ok`, `error`, `timeout` or `canceled`),
     /// `errorType` (the response's, `null` on `ok` and `canceled`),
     /// `inFlightStage` and `inFlightMs` (`null` on `ok` and when no stage was
-    /// open), `timings` (the sealed `stats.timings` block) and `phases` (one
-    /// `stats.phases` entry per query phase).
+    /// open), `timings` (the sealed `stats.timings` block) and `phases` (the
+    /// `stats.phases` entries).
     pub fn to_json(&self) -> serde_json::Value {
         self.to_json_listing(self.listed_slices())
     }
@@ -223,7 +224,7 @@ impl QueryDiagnosticRecord {
                 max_slices,
                 Some(MAX_RECORD_WORKER_BYTES),
             ),
-            phases: phase_costs(&self.phases),
+            phases: phase_costs(&self.phases, self.unattributed),
         };
         serde_json::to_value(record).unwrap_or_default()
     }
@@ -421,6 +422,7 @@ impl QueryDiagnosticGuard {
             in_flight,
             timings,
             phases: live.phase_snapshot(),
+            unattributed: live.unattributed(),
         });
     }
 }
@@ -620,12 +622,13 @@ mod tests {
         // A worker name longer than the cut, so the record cuts it.
         let worst = vec![worst_case_slice(MAX_RECORD_WORKER_BYTES + 64); 8];
 
-        // (a) Nothing omitted before: 5 listed, 3 counted.
+        // (a) Nothing omitted before: 4 listed, 4 counted.
         let record = worst_case_record(worst.clone(), 0);
         let json = record.to_json();
         assert_eq!(
             json["phases"].as_array().expect("phases").len(),
-            QueryPhase::ALL.len()
+            QueryPhase::ALL.len() + 1,
+            "every phase and the unattributed entry"
         );
         assert_eq!(
             json["timings"]["phases"]
@@ -635,7 +638,7 @@ mod tests {
             QueryPhase::ALL.len()
         );
         assert_eq!(listed(&json).len(), MIN_RECORD_FANOUT_SLICES);
-        assert_eq!(json["timings"]["fanout"]["slicesOmitted"].as_u64(), Some(3));
+        assert_eq!(json["timings"]["fanout"]["slicesOmitted"].as_u64(), Some(4));
         for slice in json["timings"]["fanout"]["slices"]
             .as_array()
             .expect("slices")
@@ -649,14 +652,14 @@ mod tests {
                 Some(QueryPhase::ALL.len())
             );
         }
-        let five = bytes(&json);
-        let six = bytes(&record.to_json_listing(MIN_RECORD_FANOUT_SLICES + 1));
-        assert!(five <= MAX_DIAGNOSTIC_RECORD_BYTES, "{five} bytes: {json}");
-        assert!(six > MAX_DIAGNOSTIC_RECORD_BYTES, "{six} bytes with six");
+        let four = bytes(&json);
+        let five = bytes(&record.to_json_listing(MIN_RECORD_FANOUT_SLICES + 1));
+        assert!(four <= MAX_DIAGNOSTIC_RECORD_BYTES, "{four} bytes: {json}");
+        assert!(five > MAX_DIAGNOSTIC_RECORD_BYTES, "{five} bytes with five");
         // The figures docs/query-engine.md states.
-        assert_eq!((five, six), (16_293, 18_645));
+        assert_eq!((four, five), (14_455, 16_807));
 
-        // (b) u64::MAX omitted before: 5 listed, the count saturated.
+        // (b) u64::MAX omitted before: 4 listed, the count saturated.
         let record = worst_case_record(worst, u64::MAX);
         let json = record.to_json();
         assert_eq!(listed(&json).len(), MIN_RECORD_FANOUT_SLICES);
@@ -664,9 +667,9 @@ mod tests {
             json["timings"]["fanout"]["slicesOmitted"].as_u64(),
             Some(u64::MAX)
         );
-        let five = bytes(&json);
-        let six = bytes(&record.to_json_listing(MIN_RECORD_FANOUT_SLICES + 1));
-        assert_eq!((five, six), (16_312, 18_664));
+        let four = bytes(&json);
+        let five = bytes(&record.to_json_listing(MIN_RECORD_FANOUT_SLICES + 1));
+        assert_eq!((four, five), (14_474, 16_826));
     }
 
     /// Issue #4818: 8 ordinary entries, beside the rest of the record at its
@@ -683,11 +686,12 @@ mod tests {
         )
         .expect("entry serializes");
         // The figures docs/query-engine.md states.
-        assert_eq!((entry, bytes(&json)), (698, 10_125));
+        assert_eq!((entry, bytes(&json)), (698, 10_639));
     }
 
     /// Entries 0 and 1 ordinary, 2 to 6 at their worst case, 7 to 11
-    /// ordinary, entry 1 replaced by `tuned` when that is `Some`.
+    /// ordinary, entry 1 replaced by `tuned` when that is `Some`. The ledger
+    /// is zero and nothing is unattributed, which leaves room to tune.
     fn prefix_record(tuned: Option<crate::timings::SliceEntry>) -> QueryDiagnosticRecord {
         let mut slices: Vec<_> = (0..12)
             .map(|index| match index {
@@ -701,7 +705,11 @@ mod tests {
         if let Some(tuned) = tuned {
             slices[1] = tuned;
         }
-        worst_case_record(slices, 0)
+        let mut record = worst_case_record(slices, 0);
+        record.unattributed = UnattributedGets::default();
+        record.timings.fanout.as_mut().expect("fanout").ledger =
+            crate::timings::FanoutLedger::default();
+        record
     }
 
     /// Entry 1 with every figure at `u64::MAX`, every phase reported, status
@@ -728,7 +736,7 @@ mod tests {
         let sizes: Vec<usize> = (0..=12)
             .map(|k| bytes(&record.to_json_listing(k)))
             .collect();
-        assert_eq!((sizes[6], sizes[7]), (15_263, 17_596));
+        assert_eq!((sizes[6], sizes[7]), (15_390, 17_723));
         for (k, size) in sizes.iter().enumerate() {
             assert_eq!(predicted(&record, k), *size, "{k} listed");
         }
@@ -751,17 +759,17 @@ mod tests {
         );
 
         // The exact boundary. Entry 1 at its largest figures with an empty
-        // worker name leaves 273 bytes of slack at 6 listed, more than 127
-        // plain bytes fill, so its 48-byte ASCII name is 45 control bytes
-        // (270 serialized) and 3 plain ones.
+        // worker name leaves 146 bytes of slack at 6 listed, more than 127
+        // plain bytes fill, so its 26-byte ASCII name is 24 control bytes
+        // (144 serialized) and 2 plain ones.
         let untuned = bytes(&prefix_record(Some(tuned_slice(0, 0))).to_json_listing(6));
-        assert_eq!(untuned, 16_111);
-        let exact = prefix_record(Some(tuned_slice(45, 3)));
+        assert_eq!(untuned, 16_238);
+        let exact = prefix_record(Some(tuned_slice(24, 2)));
         let json = exact.to_json();
         assert_eq!(bytes(&json), MAX_DIAGNOSTIC_RECORD_BYTES);
         assert_eq!(listed(&json), (0..6).collect::<Vec<_>>());
         // One byte more on that name: 5 listed.
-        let over = prefix_record(Some(tuned_slice(45, 4)));
+        let over = prefix_record(Some(tuned_slice(24, 3)));
         let json = over.to_json();
         assert_eq!(listed(&json), (0..5).collect::<Vec<_>>());
         assert_eq!(json["timings"]["fanout"]["slicesOmitted"].as_u64(), Some(7));
@@ -812,6 +820,14 @@ mod tests {
                 slices,
                 slices_omitted,
                 wire_union_ns: Some(u64::MAX),
+                ledger: crate::timings::FanoutLedger {
+                    record_get_requests: u64::MAX,
+                    record_get_wire_bytes: u64::MAX,
+                    slices_unreported: u64::MAX,
+                    slices_retried: u64::MAX,
+                    slices_lost: u64::MAX,
+                    slices_cancelled: u64::MAX,
+                },
             }),
         };
         // Every figure a `stats.phases` entry renders.
@@ -874,6 +890,11 @@ mod tests {
             in_flight: Some((longest_stage, u64::MAX)),
             timings,
             phases,
+            // Splits the scan entry's GETs into two figures of 19 digits.
+            unattributed: UnattributedGets {
+                requests: u64::MAX / 2,
+                wire_bytes: u64::MAX / 2,
+            },
         }
     }
 }

@@ -1660,14 +1660,16 @@ pub struct WorkerPhase {
     pub get_wire_bytes: u64,
 }
 
-/// What a worker measured while it ran one metrics slice (`Summary` field 7,
-/// ADR-4802). Reported only: nothing in it is charged to a series, sample or
+/// What a worker measured while it ran one slice (`Summary` field 7,
+/// ADR-4802). Nothing in it is charged to a series, sample or
 /// memory budget or read to compute an answer; its bytes count toward the
-/// slice byte cap with the summary frame.
+/// slice byte cap with the summary frame. The coordinator charges the slice's
+/// GETs to the phases it names (ADR-5559 decision 4), never more of them than
+/// the summary's own accounting holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkerSliceReport {
-    /// From the start of the worker's metrics slice run to the reading this
-    /// report was built at.
+    /// From the start of the slice's pinned resolve to the reading this report
+    /// was built at.
     pub wall_ns: u64,
     /// Each phase the worker reported, indexed by [`QueryPhase::index`];
     /// `None` for a phase it did not report.
@@ -1723,8 +1725,10 @@ pub fn encode_slice_report(report: &WorkerSliceReport) -> pb::SliceReport {
 /// Decodes `Summary` field 7. An absent field is `None`, a summary from a
 /// worker that reported nothing, never a zero report. A phase entry whose name
 /// is not a [`QueryPhase::name`] is skipped, and of two entries with one name
-/// the first is kept. Infallible: the report changes no answer, so nothing in
-/// it can fail a slice.
+/// the first is kept. The GETs of a skipped entry are still in the summary's
+/// accounting, so the coordinator counts them as unattributed
+/// ([`crate::UnattributedGets`]). Infallible: the report changes no answer, so
+/// nothing in it can fail a slice.
 pub fn decode_slice_report(report: Option<pb::SliceReport>) -> Option<WorkerSliceReport> {
     let report = report?;
     let mut phases = [None; QueryPhase::ALL.len()];

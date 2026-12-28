@@ -1,9 +1,9 @@
 # ADR-5559: S3 request and storage cost is counted by issuing task and reconciled per bucket
 
 Status: Accepted (2026-12-27); not implemented. Epic #5559. The number is the
-epic issue number. It changes no stored object. Decision 4 may add LIST and
-HEAD counts to `PhaseReport` in `ravel.queryfrag.v1`, the frozen wire schema
-of the read fan-out, under the additive rule for proto records. It adds a label to the
+epic issue number. It changes no stored object and no wire schema: decision 4
+needs no LIST or HEAD count in `PhaseReport` (see the worker-reads correction
+below). It adds a label to the
 `ravel_store_*` metric families, amends ADR-0070 decision 3 and takes over
 workstream A of epic #996.
 
@@ -199,7 +199,8 @@ A worker's snapshot carries its counts per phase, and the coordinator merges
 them per phase instead of into scan. The three known gaps (pinned-resolve
 record GETs, a slice lost before its summary, a cancelled slice) stay outside
 the per-query total by design, and each gets a line in the ledger so that the
-store-level total and the query totals reconcile exactly in a fixture.
+store-level total and the query totals reconcile exactly in a fixture. (Two of
+the lines count slices and not reads: see the worker-reads correction below.)
 
 Every slice type ends with the same `Summary` frame, and that frame already
 has a per-phase report: `slice_report` (field 7), a `PhaseReport` per phase
@@ -208,7 +209,8 @@ with GET requests and GET wire bytes. The coordinator shows it under
 message, and a worker path that leaves the report empty today fills the
 field that exists.
 
-`PhaseReport` has no LIST or HEAD count. If the per-phase split needs them
+`PhaseReport` has no LIST or HEAD count. (It needs none: see the worker-reads
+correction below.) If the per-phase split needs them
 from a worker, they are added to `PhaseReport` in `ravel.queryfrag.v1`. That
 schema is frozen, so the change follows the format-change procedure, and
 this is the case it falls under:
@@ -486,3 +488,41 @@ Four points of decision 6 differ from what task L6 (#5579) built.
 
 The rest of decision 6 stands: the command deletes and writes nothing, and a row
 without a figure is "not available", not zero.
+
+## Correction (2026-12-28): a worker's reads need no LIST or HEAD field, and four ledger lines count slices
+
+<!-- amendment-applies: sections="4. Worker reads keep their phase" pointer="worker-reads correction" -->
+
+#5578 merged the workers' reports. What decision 4 left open, and where it does
+not hold as written:
+
+- **`PhaseReport` gets no LIST or HEAD count.** A slice with a pinned scope
+  issues neither: its resolve GETs the records its pins name, and the metric,
+  log and span fetchers only GET. The only LISTs a slice request can cause are on
+  a federated remote, which resolves its own catalog before it runs the slice
+  (`resolve_scope` in `services/ravel-server/src/distrib.rs`). They are all in
+  the resolve phase, and they are in the remote's bucket and in no total of the
+  query. So the status line no longer names a schema change.
+- **A lost slice and a cancelled slice are counted, their reads are not.** The
+  coordinator learns what a slice read from its summary, and these two have
+  none. The query's ledger (`stats.timings.fanout.ledger`) gives the number of
+  slices lost and cancelled. The reads behind them are the difference between
+  the store's count and the query's, and the fixture measures them at the store.
+  The pinned-resolve record GETs are a figure, reported by the worker.
+- **Two more lines count slices.** The record GETs of a slice that answered
+  without a report, and those of an attempt abandoned before the slice was
+  answered by another, are unknown as well. The other GETs of both are in the
+  query's total, under `unattributed`.
+- **Two cases have no line.** A slice the worker stops at its deadline sends
+  an empty report, because the stop drops the run that holds it: its data GETs
+  are `unattributed`, its record GETs are unknown, and it counts as unreported.
+  An attempt abandoned with no reported spend and answered by another worker
+  (lost in the transport, or a pinned resolve that read some records and then
+  failed as unavailable) raises no count at all, so its record GETs are in no
+  figure of the query. The reconciliation is exact only without such an
+  attempt.
+- **The audit receipt and the MCP budget read the same split.** Their plan,
+  probe and scan figures move as the HTTP response's do. They carry no
+  `unattributed` entry: GETs that no known phase claims stay in their `scan`.
+
+The rest of decision 4 stands.

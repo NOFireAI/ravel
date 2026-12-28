@@ -86,7 +86,7 @@ pub use log_fetcher::{
 };
 pub use phase_accounting::{
     PhaseAccounting, PhaseAccountingSnapshot, PhaseWireByteCounter, PhaseWireByteCounts,
-    PlanWireSplit, ProbeWireSplit, QueryPhase, WireKind,
+    PlanWireSplit, ProbeWireSplit, QueryPhase, UnattributedGets, WireKind,
 };
 pub use query_admission::{
     QueryAdmissionController, QueryConcurrencyLimit, QueryPermit, QueryRejected,
