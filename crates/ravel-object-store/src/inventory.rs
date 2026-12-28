@@ -9,7 +9,7 @@
 use crate::PageToken;
 
 /// One stored version of an object. Delete markers are not versions: they are
-/// counted in [`VersionPage::delete_markers`].
+/// in [`VersionPage::delete_markers`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedVersion {
     pub key: String,
@@ -24,12 +24,20 @@ pub struct ListedVersion {
     pub last_modified_unix_ms: Option<i64>,
 }
 
-/// One page of [`ListedVersion`]s, in key order.
+/// A delete marker: a version entry that hides the key and holds no object
+/// bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedDeleteMarker {
+    pub key: String,
+    pub version_id: String,
+}
+
+/// One page of [`ListedVersion`]s, in the order the store lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionPage {
     pub versions: Vec<ListedVersion>,
-    /// Delete markers the page listed. They hold no object bytes.
-    pub delete_markers: u64,
+    /// Delete markers the page listed, in the order the store lists them.
+    pub delete_markers: Vec<ListedDeleteMarker>,
     pub next: Option<PageToken>,
 }
 
@@ -45,7 +53,7 @@ pub struct ListedUpload {
     pub initiated_unix_ms: Option<i64>,
 }
 
-/// One page of [`ListedUpload`]s, in key order.
+/// One page of [`ListedUpload`]s, in the order the store lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadPage {
     pub uploads: Vec<ListedUpload>,

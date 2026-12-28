@@ -166,8 +166,8 @@ impl StorageClass {
 ///
 /// Ships with a reference profile ([`StoreCostProfile::reference`], named
 /// [`StoreCostProfile::S3_INTRA_REGION_2026`]) and is overridable from a TOML
-/// document ([`StoreCostProfile::from_toml_str`]), so the bench, the server,
-/// and any cost-based planner read one artifact.
+/// document ([`StoreCostProfile::from_toml_str`]), so `ravel-server` and
+/// `ravel-cli store inventory` read one artifact.
 ///
 /// Serialization is TOML config only, never an on-object format: this type is
 /// not part of any frozen persistent contract and carries no version domain.

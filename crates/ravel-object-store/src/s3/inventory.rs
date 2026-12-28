@@ -2,13 +2,19 @@
 //! retry and recording of [`super::list::ListClient`] (ADR-5559 decision 6).
 
 use super::bucket_config::{self, ControlPlaneError, XmlElement};
-use super::list::{ListClient, listed_text};
-use crate::inventory::{ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage};
+use super::list::{ListClient, control_plane_error, listed_text};
+use crate::inventory::{
+    ListedDeleteMarker, ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage,
+};
 use crate::{PageToken, StoreError};
 
 /// Between the two markers of a page token. A key may hold a newline, so the id
 /// comes first and the split is at the first separator.
 const MARKER_SEPARATOR: char = '\n';
+
+const LIST_VERSIONS: &str = "list object versions";
+const LIST_UPLOADS: &str = "list multipart uploads";
+const LIST_PARTS: &str = "list upload parts";
 
 fn marker_token(key: &str, id: &str) -> PageToken {
     PageToken(format!("{id}{MARKER_SEPARATOR}{key}"))
@@ -44,9 +50,9 @@ pub(crate) async fn list_versions(
         query.push(pair("version-id-marker", version_id));
     }
     let body = client
-        .fetch_optional("list object versions", prefix, None, &query)
+        .fetch_optional(LIST_VERSIONS, prefix, None, &query)
         .await?;
-    parse_versions(&body).map_err(|e| super::list::control_plane_error(prefix, e))
+    parse_versions(&body).map_err(|e| control_plane_error(LIST_VERSIONS, prefix, e))
 }
 
 pub(crate) async fn list_uploads(
@@ -67,9 +73,9 @@ pub(crate) async fn list_uploads(
         query.push(pair("upload-id-marker", upload_id));
     }
     let body = client
-        .fetch_optional("list multipart uploads", prefix, None, &query)
+        .fetch_optional(LIST_UPLOADS, prefix, None, &query)
         .await?;
-    parse_uploads(&body).map_err(|e| super::list::control_plane_error(prefix, e))
+    parse_uploads(&body).map_err(|e| control_plane_error(LIST_UPLOADS, prefix, e))
 }
 
 pub(crate) async fn list_upload_parts(
@@ -87,9 +93,9 @@ pub(crate) async fn list_upload_parts(
         query.push(pair("part-number-marker", marker.clone()));
     }
     let body = client
-        .fetch_optional("list upload parts", key, Some(key), &query)
+        .fetch_optional(LIST_PARTS, key, Some(key), &query)
         .await?;
-    parse_parts(&body).map_err(|e| super::list::control_plane_error(key, e))
+    parse_parts(&body).map_err(|e| control_plane_error(LIST_PARTS, key, e))
 }
 
 fn missing(what: &str) -> ControlPlaneError {
@@ -186,9 +192,16 @@ pub(crate) fn parse_versions(body: &[u8]) -> Result<VersionPage, ControlPlaneErr
             last_modified_unix_ms: time_of(entry, "LastModified")?,
         });
     }
+    let mut delete_markers = Vec::new();
+    for entry in root.children_named("DeleteMarker") {
+        delete_markers.push(ListedDeleteMarker {
+            key: key_of(entry, encoded)?,
+            version_id: required(entry, "VersionId")?,
+        });
+    }
     Ok(VersionPage {
         versions,
-        delete_markers: root.children_named("DeleteMarker").count() as u64,
+        delete_markers,
         next: next_markers(&root, encoded, "NextVersionIdMarker")?,
     })
 }

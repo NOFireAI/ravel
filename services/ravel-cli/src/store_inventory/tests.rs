@@ -179,7 +179,9 @@ fn expected_report() -> Value {
         "store": "memory",
         "prefix": "",
         "now_unix_ms": 1_800_000_000_000i64,
-        "total": {"objects": 59, "bytes": 196_607},
+        // The memory store lists neither versions nor uploads.
+        "total": {"objects": 59, "bytes": 196_607, "complete": false,
+                  "left_out": ["noncurrent", "incomplete_upload"]},
         "states": [
             {"state": "current", "available": true, "objects": 59, "bytes": 196_607,
              "reason": null},
@@ -271,6 +273,7 @@ async fn the_text_form_prints_every_row_and_names_what_is_not_available() {
             "store: memory",
             "prefix: \"\"",
             "total: 59 objects, 196607 bytes",
+            "total complete: no, leaves out noncurrent, incomplete_upload",
             "",
             "state objects bytes",
             "current 59 196607",
@@ -299,7 +302,8 @@ async fn the_text_form_prints_every_row_and_names_what_is_not_available() {
             "storage class objects bytes per month",
             "not reported 59 196607 not priced",
             "",
-            "storage cost: not priced: no --store-cost-profile was given",
+            "storage cost: not priced: no --store-cost-profile was given; total complete: no, \
+             leaves out noncurrent, incomplete_upload",
             "delete markers: not available",
             "LIST calls: 3 (pages: 1 object, 0 version, 0 upload, 0 upload part)",
         ]
@@ -316,7 +320,10 @@ async fn a_prefix_limits_the_inventory() {
     };
     let report: Value = serde_json::from_str(&output(&store, args).await).expect("JSON");
     // Three index objects and the snapshot name in the wrong directory.
-    assert_eq!(report["total"], json!({"objects": 4, "bytes": 5888}));
+    assert_eq!(
+        (&report["total"]["objects"], &report["total"]["bytes"]),
+        (&json!(4), &json!(5888))
+    );
 }
 
 #[test]
@@ -380,6 +387,36 @@ async fn a_breakdown_that_lost_an_entry_is_refused() {
         let err = report.reconcile().expect_err(name).to_string();
         assert!(err.starts_with(&format!("the {name} rows hold")), "{err}");
     }
+}
+
+/// A profile file this command cannot load stops it before anything is listed.
+#[tokio::test]
+async fn a_bad_profile_file_is_refused_by_flag_name() {
+    let (store, metrics) = fixture(MemoryStore::new()).await;
+    let file = tempfile::NamedTempFile::new().expect("profile file");
+    std::fs::write(
+        file.path(),
+        "name = \"p\"\nput_class_nanodollars = 1\nget_class_nanodollars = 1\n\
+         transfer_nanodollars_per_gib = 0\nretrieval_nanodollars_per_gib = 0\n\
+         [storage_nanodollars_per_gib_month]\nSTANDRAD = 1\n",
+    )
+    .expect("write profile");
+    let args = InventoryArgs {
+        store_cost_profile: Some(file.path().to_path_buf()),
+        ..InventoryArgs::default()
+    };
+    let mut out = Vec::new();
+    let selection = StoreSelection::explicit(StoreKind::Memory);
+    let err = run(store, selection, &args, NOW_MS * 1_000_000, &mut out)
+        .await
+        .expect_err("refused");
+    let message = format!("{err:#}");
+    assert!(
+        message.starts_with("invalid --store-cost-profile") && message.contains("STANDRAD"),
+        "{message}"
+    );
+    assert!(out.is_empty());
+    assert_eq!(metrics.snapshot().list.calls, 0);
 }
 
 /// The empty fallback store would print a report of zeros.
