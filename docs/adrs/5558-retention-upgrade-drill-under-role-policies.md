@@ -1,6 +1,7 @@
 # ADR-5558: The retention upgrade is drilled under the role policies operators deploy
 
-Status: Accepted (2026-12-27); not implemented. Epic #5558. The number is the
+Status: Accepted (2026-12-27); implemented, except the AWS run of decision 9,
+which was struck on 2026-12-28. Epic #5558. The number is the
 epic issue number. It changes no persistent format and no retention rule. It adds one
 alert rule and one dashboard panel to the shipped set.
 
@@ -315,7 +316,7 @@ The drill takes its endpoint and credentials from the environment, so a
 `workflow_dispatch` input can point it at a sandbox bucket with real roles.
 That run is manual, pre-registered on the epic before launch, and not part of
 the weekly schedule. It is the last task and can be struck without changing
-the rest.
+the rest. (It was struck: see the 2026-12-28 AWS-run correction below.)
 
 ## Rejected alternatives
 
@@ -618,3 +619,24 @@ behaviour and texts the rows of `erasure` read.
 weekly run: it holds the whole maintain loop. So is
 `services/ravel-cli/src/catalog.rs`, whose fold report and HEAD listing the rows
 of `erasure` read: it holds every catalog command.
+
+## Correction (2026-12-28): the AWS run of decision 9 is struck
+
+<!-- amendment-applies: sections="9. One run on AWS, on request" pointer="2026-12-28 AWS-run correction" -->
+
+The owner struck the manual run on AWS on 2026-12-28 (#5573). Decision 9 said
+it could be struck without changing the rest, and nothing else changes.
+
+What stands in its place is narrower than a run. On 2026-12-27 AWS's IAM policy
+simulator evaluated the role files whole, with their condition keys and the KMS
+statement (comment on #5558). `maintain.json` as shipped at tag `v0.39.0` was
+denied `s3:ListBucket` on a `cidx/` prefix and `s3:GetObject`, `s3:PutObject`,
+`s3:DeleteObject` and `s3:DeleteObjectVersion` on a key under it. The corrected
+`maintain.json` was allowed all five, and `query.json` was allowed the list and
+the read and denied the write and the deletes.
+
+What no run covers: the drill has run only on RustFS, which loads the role files
+less the `s3:if-none-match` and `s3:if-match` condition keys and the one KMS
+statement of each file. No drill has had AWS evaluate a request against a
+bucket, so the conditional-write statements and the KMS statements are not
+exercised by any leg.
