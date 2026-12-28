@@ -61,7 +61,8 @@
 //! `max_s3_requests` here or on the coordinator, and are not in the slice's
 //! reported cost. They are still reported: every resolve hands its request
 //! and byte totals to the worker's [`RecordGetObserver`], which the embedding
-//! process backs with its own counters.
+//! process backs with its own counters, and the slice report carries them to
+//! the coordinator, which shows them on a line of their own.
 //!
 //! A structurally malformed identity is [`ResolveIdentityError::Invalid`] and
 //! fails the slice with `BAD_DATA`. A record that is missing, unreadable,
@@ -111,7 +112,7 @@ use crate::fetcher::{
     FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa, SegmentFetcher,
 };
 use crate::log_fetcher::{LogFetchError, LogQuery, LogSegmentFetcher};
-use crate::phase_accounting::{PhaseAccounting, QueryPhase};
+use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, QueryPhase};
 use crate::span_fetcher::{SpanFetchError, SpanSegmentFetcher};
 use crate::timings::{QueryStage, QueryTimings};
 
@@ -195,7 +196,7 @@ pub trait SegmentResolver: Send + Sync {
     /// substitutes a different segment for one it cannot resolve. Any store
     /// request it issues is charged to `accounting`, which the caller picks:
     /// the slice service passes a handle apart from the slice's own (see
-    /// `SeriesFetchService::resolve_pinned`).
+    /// `SeriesFetchService::resolve_pinned_counted`).
     async fn resolve(
         &self,
         identity: &pb::SegmentIdentity,
@@ -658,9 +659,10 @@ impl SegmentResolver for SnapshotSegmentResolver {
 /// it raises itself.
 ///
 /// [`From<(pb::status::Code, String)>`] builds the zero-spend shape, so a
-/// pre-fetch failure (version skew, a malformed request, an unresolved pinned
-/// segment) stays a plain `Err((code, message))?` at its call site and converts
-/// implicitly: those really did spend nothing.
+/// failure before the pinned resolve (version skew, a malformed request) stays
+/// a plain `Err((code, message))?` at its call site and converts implicitly:
+/// those really did spend nothing. A refused resolve attaches a report, which
+/// holds the record GETs it issued.
 struct SliceFailure {
     code: pb::status::Code,
     message: String,
@@ -694,22 +696,48 @@ impl SliceFailure {
         self
     }
 
-    /// Attach the worker's slice report (`Summary` field 7). Called beside
-    /// [`Self::with_spend`] on the metrics slice path.
+    /// Attach the worker's slice report (`Summary` field 7). Called at every
+    /// failure site from the pinned resolve on.
     fn with_report(mut self, report: pb::SliceReport) -> Self {
         self.report = Some(report);
         self
     }
 }
 
-/// The phases a metrics slice reports: the worker opens no key-index or
-/// fetch interval.
+/// The phases a slice reports: the worker opens no key-index or fetch
+/// interval.
 pub(crate) const WORKER_REPORTED_PHASES: [QueryPhase; 4] = [
     QueryPhase::Resolve,
     QueryPhase::Plan,
     QueryPhase::Probe,
     QueryPhase::Scan,
 ];
+
+/// Seals `timings` and encodes the report of a log or span slice: each
+/// phase's GETs and wire bytes as `gets` gives them, beside the pinned
+/// resolve's `record_gets`. These fetchers time no phase of their own, so the
+/// scan phase's time covers whole segment fetches and no wait or compute time
+/// is reported.
+fn record_slice_report(
+    timings: &QueryTimings,
+    gets: impl Fn(QueryPhase) -> (u64, u64),
+    record_gets: (u64, u64),
+) -> pb::SliceReport {
+    let mut report = timings.seal().worker_slice_report(
+        &WORKER_REPORTED_PHASES,
+        None,
+        record_gets.0,
+        record_gets.1,
+    );
+    for phase in WORKER_REPORTED_PHASES {
+        if let Some(reported) = &mut report.phases[phase.index()] {
+            (reported.get_requests, reported.get_wire_bytes) = gets(phase);
+            reported.wait_ns = None;
+            reported.compute_ns = None;
+        }
+    }
+    codec::encode_slice_report(&report)
+}
 
 /// The worker-side fragment service. Holds a [`SegmentFetcher`] over the same
 /// object store the coordinator's snapshot pins, and a [`SegmentResolver`] to
@@ -1129,34 +1157,23 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         )])
     }
 
-    /// Resolves a pinned slice's shipped identities to refs. A typed refusal
-    /// carries its own status (see [`ResolveIdentityError::status_code`]).
+    /// Resolves a pinned slice's shipped identities to refs, and returns the
+    /// record GETs that took and the wire bytes they transferred, the figures
+    /// its observer is handed. A typed refusal carries its own status (see
+    /// [`ResolveIdentityError::status_code`]).
     ///
     /// The record GETs a resolver issues are charged to a handle of their own,
     /// never to the slice's. The slice's accounting is what this worker and the
     /// coordinator hold to `max_bytes_scanned` and `max_s3_requests`, and
     /// local execution never issues these GETs, so charging them would fail a
     /// query distributed that succeeds locally (ADR-0071 pinned-record
-    /// amendment). The summary carries one pooled snapshot with no phase
-    /// split, so they are not in the slice's reported cost either.
+    /// amendment). The summary carries them apart from its accounting, in the
+    /// slice report.
     ///
     /// Off the budget is not unreported: the handle's totals go to this
     /// worker's [`RecordGetObserver`] before the result is returned, whether
     /// the resolve succeeded or refused partway, so the process exports the
     /// requests and bytes its resolve phase spent.
-    #[expect(
-        clippy::result_large_err,
-        reason = "SliceFailure carries the attempt accounting by value; boxing it is a type change outside the toolchain bump"
-    )]
-    async fn resolve_pinned(
-        &self,
-        identities: &[pb::SegmentIdentity],
-    ) -> Result<Vec<SegmentRef>, SliceFailure> {
-        self.resolve_pinned_counted(identities).await.0
-    }
-
-    /// [`Self::resolve_pinned`], also returning the record GETs it issued and
-    /// the wire bytes they transferred, the figures its observer is handed.
     async fn resolve_pinned_counted(
         &self,
         identities: &[pb::SegmentIdentity],
@@ -1174,6 +1191,28 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         let resolved = resolved
             .map_err(|err| SliceFailure::from((self.resolve_status(&err), err.to_string())));
         (resolved, record_gets)
+    }
+
+    /// [`Self::resolve_pinned_counted`] under a slice report's clock: the
+    /// resolve phase's busy and union time are its resolve stage's.
+    async fn resolve_pinned_timed(
+        &self,
+        identities: &[pb::SegmentIdentity],
+    ) -> (
+        Arc<QueryTimings>,
+        Result<Vec<SegmentRef>, SliceFailure>,
+        (u64, u64),
+    ) {
+        // It samples the fetch memory budget at each reading for the
+        // report's peak (ADR-4802).
+        let timings = QueryTimings::start(
+            Arc::clone(&self.clock),
+            Arc::clone(self.fetcher.memory_budget()),
+        );
+        timings.enter(QueryStage::Resolve);
+        let (resolved, record_gets) = self.resolve_pinned_counted(identities).await;
+        timings.leave();
+        (timings, resolved, record_gets)
     }
 
     /// The status a resolve refusal fails this slice with. Every variant takes
@@ -1212,12 +1251,6 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         erasure: Vec<crate::erasure::ErasurePredicate>,
         partial_aggregate: Option<pb::PartialAggregateRequest>,
     ) -> Result<Vec<pb::FetchResponse>, SliceFailure> {
-        // The slice report's clock (ADR-4802). It samples the fetch memory
-        // budget at each reading for the report's peak.
-        let timings = QueryTimings::start(
-            Arc::clone(&self.clock),
-            Arc::clone(self.fetcher.memory_budget()),
-        );
         let identities = match scope {
             Some(pb::fetch_request::Scope::Pinned(pinned)) => pinned.segments,
             // Cross-cluster resolve scope is future work; fall back to local.
@@ -1229,12 +1262,8 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             }
         };
 
-        // The resolve phase's busy and union time are the resolve stage's.
-        timings.enter(QueryStage::Resolve);
-        let (resolved, (record_get_requests, record_get_wire_bytes)) =
-            self.resolve_pinned_counted(&identities).await;
-        timings.leave();
-        let segments = resolved?;
+        let (timings, resolved, (record_get_requests, record_get_wire_bytes)) =
+            self.resolve_pinned_timed(&identities).await;
         // Seals the timings and encodes the report a summary carries.
         let report = |reduce_ns: Option<u64>| {
             codec::encode_slice_report(&timings.seal().worker_slice_report(
@@ -1244,6 +1273,8 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                 record_get_wire_bytes,
             ))
         };
+        // A refused resolve reports the record GETs it issued.
+        let segments = resolved.map_err(|failure| failure.with_report(report(None)))?;
         // One accounting handle per slice: the coordinator folds the returned
         // snapshot into the query's aggregate (ADR-0071).
         let accounting = self.slice_accounting();
@@ -1544,7 +1575,22 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             }
         };
 
-        let segments = self.resolve_pinned(&identities).await?;
+        let (timings, resolved, record_gets) = self.resolve_pinned_timed(&identities).await;
+        // This slice's own counter, so the per-phase figures hold no other
+        // slice's GETs.
+        let phase_gets = PhaseWireByteCounter::new();
+        let log_fetcher = log_fetcher
+            .clone()
+            .with_wire_byte_counter(phase_gets.clone());
+        let report = || {
+            let gets = phase_gets.snapshot();
+            record_slice_report(
+                &timings,
+                |phase| (gets.phase_requests(phase), gets.phase(phase)),
+                record_gets,
+            )
+        };
+        let segments = resolved.map_err(|failure| failure.with_report(report()))?;
         let accounting = self.slice_accounting();
 
         let byte_limit = slice_byte_limit(budgets.as_ref(), self.engine.max_bytes_scanned);
@@ -1565,14 +1611,18 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         // `FetchStats` stays zero, exactly what a local log read reports.
         let stats = FetchStats::default();
         for seg in &segments {
+            let scan = timings.phase_interval(QueryPhase::Scan);
             let out = log_fetcher
                 .fetch_accounted_with_tenant(seg, tenant_hash, &query, &accounting)
-                .await
-                // Carries the spend of this slice's already-fetched segments,
-                // as the metric path does (issue #1723).
-                .map_err(|e| {
-                    SliceFailure::from(map_log_fetch_error(e)).with_spend(&accounting, &stats)
-                })?;
+                .await;
+            drop(scan);
+            // Carries the spend of this slice's already-fetched segments, as
+            // the metric path does (issue #1723).
+            let out = out.map_err(|e| {
+                SliceFailure::from(map_log_fetch_error(e))
+                    .with_spend(&accounting, &stats)
+                    .with_report(report())
+            })?;
             if let Some(output) = out {
                 records.extend(output.records);
             }
@@ -1590,7 +1640,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     pb::status::Code::BudgetExceeded,
                     err.to_string(),
                     &stats,
-                    None,
+                    Some(report()),
                 )]);
             }
         }
@@ -1616,7 +1666,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             pb::status::Code::Ok,
             String::new(),
             &stats,
-            None,
+            Some(report()),
         ));
         Ok(frames)
     }
@@ -1682,8 +1732,24 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             }
         };
 
-        let segments = self.resolve_pinned(&identities).await?;
+        let (timings, resolved, record_gets) = self.resolve_pinned_timed(&identities).await;
         let accounting = self.slice_accounting();
+        // A time-range span read issues every GET as scan.
+        let report = || {
+            let spent = accounting.snapshot();
+            record_slice_report(
+                &timings,
+                |phase| match phase {
+                    QueryPhase::Scan => (
+                        spent.s3_requests(AccountedOp::Get),
+                        spent.s3_bytes(AccountedOp::Get),
+                    ),
+                    _ => (0, 0),
+                },
+                record_gets,
+            )
+        };
+        let segments = resolved.map_err(|failure| failure.with_report(report()))?;
 
         let byte_limit = slice_byte_limit(budgets.as_ref(), self.engine.max_bytes_scanned);
 
@@ -1701,14 +1767,18 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
         // `FetchStats` stays zero, exactly what a local span read reports.
         let stats = FetchStats::default();
         for seg in &segments {
+            let scan = timings.phase_interval(QueryPhase::Scan);
             let out = span_fetcher
                 .fetch_accounted(seg, tenant_hash, &query, None, None, &[], &accounting)
-                .await
-                // Carries the spend of this slice's already-fetched segments,
-                // as the metric path does (issue #1723).
-                .map_err(|e| {
-                    SliceFailure::from(map_span_fetch_error(e)).with_spend(&accounting, &stats)
-                })?;
+                .await;
+            drop(scan);
+            // Carries the spend of this slice's already-fetched segments, as
+            // the metric path does (issue #1723).
+            let out = out.map_err(|e| {
+                SliceFailure::from(map_span_fetch_error(e))
+                    .with_spend(&accounting, &stats)
+                    .with_report(report())
+            })?;
             if let Some(output) = out {
                 spans.extend(output.records);
             }
@@ -1726,7 +1796,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     pb::status::Code::BudgetExceeded,
                     err.to_string(),
                     &stats,
-                    None,
+                    Some(report()),
                 )]);
             }
         }
@@ -1760,7 +1830,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
             pb::status::Code::Ok,
             String::new(),
             &stats,
-            None,
+            Some(report()),
         ));
         Ok(frames)
     }
@@ -1840,7 +1910,10 @@ struct PushedSliceCaps {
 /// worker to route around.
 ///
 /// The `FetchStats` page counters read zero: they accumulate inside the run
-/// the worker dropped, and nothing reports them for a query that fails.
+/// the worker dropped, and nothing reports them for a query that fails. The
+/// slice report was in that run too, so the summary carries none: the GETs of
+/// `spent` are unattributed at the coordinator, and the record GETs are
+/// unknown to it.
 pub fn expired_slice_summary(
     spent: &QueryAccountingSnapshot,
     message: String,
@@ -1857,8 +1930,9 @@ pub fn expired_slice_summary(
 }
 
 /// A terminal summary. `report` is the worker's slice report (`Summary` field
-/// 7): a metrics slice that got past its resolve passes one, and logs, spans,
-/// an expired slice and a failure before the fetch pass `None`.
+/// 7): a slice of any signal passes one from its pinned resolve on. A slice
+/// refused before it, which issued no store call, and one stopped at the
+/// deadline pass `None`.
 #[allow(clippy::too_many_arguments)]
 fn summary_frame(
     accounting: &QueryAccountingSnapshot,
@@ -3053,8 +3127,9 @@ mod reconstruct_tests {
         )
         .with_record_get_observer(Arc::clone(&observer) as Arc<dyn RecordGetObserver>);
         let segments = service
-            .resolve_pinned(identities)
+            .resolve_pinned_counted(identities)
             .await
+            .0
             .unwrap_or_else(|failure| panic!("the pins resolve: {}", failure.message));
         (segments, observer.totals())
     }
@@ -3120,8 +3195,9 @@ mod reconstruct_tests {
         )
         .with_record_get_observer(Arc::clone(&observer) as Arc<dyn RecordGetObserver>);
         let failure = service
-            .resolve_pinned(&[l0_identity()])
+            .resolve_pinned_counted(&[l0_identity()])
             .await
+            .0
             .expect_err("a missing commit record refuses the slice");
         assert_eq!(failure.code, pb::status::Code::Unsupported);
         let (calls, requests, bytes) = observer.totals();
@@ -3145,8 +3221,9 @@ mod reconstruct_tests {
             service = service.with_local_attempt();
         }
         service
-            .resolve_pinned(std::slice::from_ref(identity))
+            .resolve_pinned_counted(std::slice::from_ref(identity))
             .await
+            .0
             .expect_err("the resolve must refuse")
     }
 

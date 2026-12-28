@@ -60,6 +60,7 @@ use crate::engine::bytes_scanned_exceeded;
 use crate::erasure::ErasurePredicate;
 use crate::error::QueryError;
 use crate::fetcher::{FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa};
+use crate::phase_accounting::PhaseAccounting;
 use crate::span_fetcher::SpanRow;
 use crate::timings::{QueryTimings, SliceEntry, SliceStatus};
 
@@ -161,8 +162,8 @@ impl Distributed {
     }
 
     /// [`fetch_reporting_carried_spend`](Self::fetch_reporting_carried_spend)
-    /// for a caller that does not report whether a slice's accounting carried
-    /// abandoned attempts' spend.
+    /// for a caller that keeps one pooled accounting handle and does not report
+    /// whether a slice's accounting carried abandoned attempts' spend.
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch(
         &self,
@@ -183,7 +184,7 @@ impl Distributed {
                 snapshot,
                 matchers,
                 erasure,
-                accounting,
+                &PhaseAccounting::pooled_over(accounting),
                 config,
                 deadline,
                 partial_aggregate,
@@ -242,7 +243,7 @@ impl Distributed {
         snapshot: &Snapshot,
         matchers: &[LabelMatcher],
         erasure: &[ErasurePredicate],
-        accounting: &QueryAccounting,
+        accounting: &PhaseAccounting,
         config: &EngineConfig,
         deadline: WallDeadline,
         partial_aggregate: Option<pb::PartialAggregateRequest>,
@@ -635,7 +636,7 @@ impl Distributed {
         snapshot: &Snapshot,
         matchers: &[LabelMatcher],
         erasure: &[ErasurePredicate],
-        accounting: &QueryAccounting,
+        accounting: &PhaseAccounting,
         config: &EngineConfig,
         deadline: WallDeadline,
     ) -> Result<Option<Vec<LogRecord>>, QueryError> {
@@ -820,7 +821,7 @@ impl Distributed {
         snapshot: &Snapshot,
         matchers: &[LabelMatcher],
         erasure: &[ErasurePredicate],
-        accounting: &QueryAccounting,
+        accounting: &PhaseAccounting,
         config: &EngineConfig,
         deadline: WallDeadline,
     ) -> Result<Option<Vec<SpanRow>>, QueryError> {
@@ -1075,6 +1076,11 @@ impl<'a> SliceStamp<'a> {
     /// Reads the clock once more, the fold done, and records the slice's
     /// entry under its typed status. A second call records nothing.
     fn record(&mut self, response: &client::SliceResponse) {
+        if let Some((slice, _)) = &self.open
+            && response.carried_abandoned_spend
+        {
+            slice.timings.note_retried_slice();
+        }
         self.close(
             SliceStatus::Answered(response.status),
             response.timing.clone(),
@@ -1105,18 +1111,19 @@ impl Drop for SliceStamp<'_> {
     }
 }
 
-/// Folds one OK/Unsupported slice's reported cost into both the query's live
-/// accounting handle (so the reported total reflects it) and the coordinator's
-/// running snapshot (the basis for the incremental bytes-scanned check), and
-/// sums its `FetchStats` page counters. Both accounting folds saturate, so a
+/// Folds one answered slice's reported cost into both the query's live
+/// accounting handle, its GETs phase by phase
+/// ([`PhaseAccounting::merge_worker_slice`]), and the coordinator's running
+/// snapshot (the basis for the incremental bytes-scanned check), and sums its
+/// `FetchStats` page counters. Both accounting folds saturate, so a
 /// worker reporting a counter near `u64::MAX` clamps rather than wrapping.
 fn fold_slice(
-    live: &QueryAccounting,
+    live: &PhaseAccounting,
     running: &mut QueryAccountingSnapshot,
     stats: &mut FetchStats,
     response: &client::SliceResponse,
 ) {
-    live.merge_snapshot(&response.accounting);
+    live.merge_worker_slice(&response.accounting, response.timing.report.as_ref());
     *running = running.saturating_merge(&response.accounting);
     stats.raw_f64_pages = stats
         .raw_f64_pages
@@ -1144,11 +1151,13 @@ fn fold_slice(
 /// Closing that is a wire change (accounting ahead of the frames), not a
 /// coordinator-side one.
 ///
+/// The spend carries no slice report, so its GETs are unattributed.
+///
 /// The running snapshot is deliberately not updated: the caller returns
 /// immediately, so nothing reads it again.
-fn fold_error_spend(live: &QueryAccounting, err: DistribError) -> QueryError {
+fn fold_error_spend(live: &PhaseAccounting, err: DistribError) -> QueryError {
     if let Some(spend) = err.spend() {
-        live.merge_snapshot(spend);
+        live.merge_worker_slice(spend, None);
     }
     distrib_error(err)
 }
@@ -1166,11 +1175,11 @@ fn slice_deadline_exceeded(deadline: WallDeadline) -> QueryError {
 /// check). The log sibling of [`fold_slice`]; a log slice carries no `FetchStats`
 /// page counters (a metric-path concept), so there is none to sum.
 fn fold_log_slice(
-    live: &QueryAccounting,
+    live: &PhaseAccounting,
     running: &mut QueryAccountingSnapshot,
     response: &SliceLogResponse,
 ) {
-    live.merge_snapshot(&response.accounting);
+    live.merge_worker_slice(&response.accounting, response.report.as_ref());
     *running = running.saturating_merge(&response.accounting);
 }
 
@@ -1179,11 +1188,11 @@ fn fold_log_slice(
 /// check). The span sibling of [`fold_log_slice`]; a span slice carries no
 /// `FetchStats` page counters (a metric-path concept), so there is none to sum.
 fn fold_span_slice(
-    live: &QueryAccounting,
+    live: &PhaseAccounting,
     running: &mut QueryAccountingSnapshot,
     response: &SliceSpanResponse,
 ) {
-    live.merge_snapshot(&response.accounting);
+    live.merge_worker_slice(&response.accounting, response.report.as_ref());
     *running = running.saturating_merge(&response.accounting);
 }
 

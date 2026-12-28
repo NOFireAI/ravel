@@ -251,11 +251,13 @@ mod tests {
     use ravel_cpu_gate::MonotonicClock;
     use ravel_maintain::QueryAuditSink;
     use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
+    use ravel_object_store::instrument::{InstrumentedStore, StoreMetrics, StoreOp};
     use ravel_object_store::memory::MemoryStore;
     use ravel_object_store::{
         Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta,
         ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError,
     };
+    use ravel_object_store::{ForTask, StoreTask};
     use ravel_segment::{
         HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds, ResetHint,
         SegmentIdentity, SegmentWriter, SeriesInput, SeriesInputV3, SeriesValues, WrittenSegment,
@@ -918,6 +920,9 @@ mod tests {
         clock: Arc<TestClock>,
         store_clock: Arc<StoreClock>,
         store: Arc<ClockedStore>,
+        /// Every call the coordinator (but for a fixture with
+        /// [`FixtureOptions::faults`]) and the loopback worker issued.
+        store_metrics: Arc<StoreMetrics>,
         audit: Arc<ClockedAudit>,
         cost: Arc<ClockedCostRecorder>,
         gate: Option<Arc<ravel_cpu_gate::ReadGate>>,
@@ -1129,10 +1134,15 @@ mod tests {
             };
             Arc::new(FaultStore::new(Arc::clone(&inner), plan))
         });
-        let worker_store: Arc<dyn ObjectStoreBackend> = inner.clone();
+        let counted = Arc::new(InstrumentedStore::with_clock(
+            inner,
+            Arc::new(crate::tally_test_support::StillClock),
+        ));
+        let store_metrics = counted.metrics();
+        let worker_store = counted.for_query();
         let below: Arc<dyn ObjectStoreBackend> = match &faults {
             Some(faults) => faults.clone(),
-            None => inner,
+            None => counted.for_query(),
         };
         let store = Arc::new(ClockedStore {
             inner: below,
@@ -1209,7 +1219,7 @@ mod tests {
         if opts.loopback_worker {
             engine = engine.with_distributed(Arc::new(crate::distrib::Distributed::new(
                 Arc::new(
-                    spawn_loopback_worker(worker_store, tenant_hash)
+                    spawn_loopback_worker(worker_store, tenant_hash, opts.ranged)
                         .with_first_frame_clock(Arc::clone(&query_clock)),
                 ),
                 crate::distrib::partition::DistribThresholds {
@@ -1244,6 +1254,7 @@ mod tests {
             clock,
             store_clock,
             store,
+            store_metrics,
             audit,
             cost,
             gate,
@@ -1304,6 +1315,7 @@ mod tests {
     fn spawn_loopback_worker(
         store: Arc<dyn ObjectStoreBackend>,
         tenant_hash: TenantHash,
+        ranged: bool,
     ) -> crate::distrib::client::RemoteSliceFetcher {
         let limiter = Arc::new(crate::GetLimiter::new(8).expect("limiter"));
         let resolver = Arc::new(crate::distrib::service::ReconstructingSegmentResolver::new(
@@ -1312,11 +1324,12 @@ mod tests {
             Signal::Metrics,
             Arc::clone(&limiter),
         ));
-        let service = crate::distrib::service::SeriesFetchService::new(
-            crate::fetcher::SegmentFetcher::new(store).with_get_limiter(limiter),
-            resolver,
-        )
-        .into_server();
+        let mut fetcher = crate::fetcher::SegmentFetcher::new(store).with_get_limiter(limiter);
+        if ranged {
+            fetcher = fetcher.with_whole_object_threshold(0).with_suffix_len(64);
+        }
+        let service =
+            crate::distrib::service::SeriesFetchService::new(fetcher, resolver).into_server();
         let incoming =
             tonic::transport::server::TcpIncoming::bind("127.0.0.1:0".parse().expect("addr"))
                 .expect("bind");
@@ -1390,6 +1403,114 @@ mod tests {
             assert!(timings.get("fanout").is_none(), "{uri}: {timings}");
             let record = one_record(&local.diagnostics, uri);
             assert!(record["timings"].get("fanout").is_none(), "{uri}: {record}");
+        }
+    }
+
+    /// ADR-5559 decision 4: the response of a distributed query shows its
+    /// worker's GETs under the phases the worker issued them in, and its
+    /// phases plus the record GET line are every store call of the query,
+    /// the coordinator's own resolve included.
+    #[tokio::test]
+    async fn the_response_shows_a_workers_reads_under_their_phases() {
+        let now = 1_700_000_000 * NS_PER_SEC;
+        let time = (now - 2 * NS_PER_MIN) / NS_PER_SEC;
+        let start = (now - 4 * NS_PER_MIN) / NS_PER_SEC;
+        for uri in [
+            format!("/api/v1/query?query=bench_gauge&time={time}"),
+            format!("/api/v1/query_range?query=bench_gauge&start={start}&end={time}&step=60s"),
+        ] {
+            let fixture = clocked_fixture_with(
+                FixtureOptions {
+                    loopback_worker: true,
+                    ranged: true,
+                    ..FixtureOptions::new(2, 10)
+                },
+                now,
+            )
+            .await;
+            let (status, _, json) = send(&fixture.app, &uri, None, true).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+            let stats = &json["data"]["stats"];
+            assert_eq!(stats["timings"]["route"], "fanout", "{uri}: {stats}");
+            let phases = stats["phases"].as_array().expect("phases");
+            let figure = |entry: &JsonValue, name: &str| entry[name].as_u64().expect("u64");
+            let gets = |name: &str| {
+                let entry = phases
+                    .iter()
+                    .find(|entry| entry["phase"] == name)
+                    .unwrap_or_else(|| panic!("{uri}: {name} in {stats}"));
+                (
+                    figure(entry, "s3GetRequests"),
+                    figure(entry, "s3GetWireBytes"),
+                )
+            };
+            let served = |task: StoreTask| {
+                let snapshot = fixture.store_metrics.task_snapshot(task);
+                let get = snapshot.op(StoreOp::Get);
+                (get.calls, get.bytes)
+            };
+
+            // The coordinator reads no segment itself, so the data phases
+            // are the worker's: per segment two plan GETs (the 64-byte tail
+            // and the footer below it), one probe and one scan.
+            for (name, task, requests) in [
+                ("plan", StoreTask::Plan, 2 * 2),
+                ("probe", StoreTask::Probe, 2),
+                ("scan", StoreTask::Scan, 2),
+            ] {
+                assert_eq!(gets(name), served(task), "{uri}: {name}");
+                assert_eq!(gets(name).0, requests, "{uri}: {name}");
+            }
+            assert_eq!(fixture.store.data_gets.load(Ordering::SeqCst), 0, "{uri}");
+
+            // The worker read one commit record per segment. The resolve
+            // phase holds the coordinator's own record GETs, and the store
+            // saw both as resolve.
+            let ledger = &stats["timings"]["fanout"]["ledger"];
+            let records = (
+                figure(&ledger["recordGets"], "requests"),
+                figure(&ledger["recordGets"], "wireBytes"),
+            );
+            assert_eq!(records.0, 2, "{uri}: {ledger}");
+            assert_eq!(
+                gets("resolve").0,
+                fixture.store.catalog_gets.load(Ordering::SeqCst),
+                "{uri}"
+            );
+            let resolve = served(StoreTask::Resolve);
+            assert_eq!(
+                (gets("resolve").0 + records.0, gets("resolve").1 + records.1),
+                resolve,
+                "{uri}"
+            );
+            for line in [
+                "slicesUnreported",
+                "slicesRetried",
+                "slicesLost",
+                "slicesCancelled",
+            ] {
+                assert_eq!(ledger[line], 0, "{uri}: {line}");
+            }
+
+            // Every operation, over the whole query.
+            let store = fixture.store_metrics.snapshot();
+            let sum = |name: &str| -> u64 { phases.iter().map(|entry| figure(entry, name)).sum() };
+            assert_eq!(
+                (
+                    sum("s3GetRequests") + records.0,
+                    sum("s3GetWireBytes") + records.1
+                ),
+                (store.op(StoreOp::Get).calls, store.op(StoreOp::Get).bytes),
+                "{uri}: GET"
+            );
+            assert_eq!(
+                sum("s3ListRequests"),
+                store.op(StoreOp::List).calls + store.op(StoreOp::ListDelimited).calls,
+                "{uri}: LIST"
+            );
+            assert!(sum("s3ListRequests") > 0, "{uri}: the resolve lists");
+            assert_eq!(store.op(StoreOp::Head).calls, 0, "{uri}: HEAD");
+            assert_eq!(stats["accounting"]["s3HeadRequests"], 0, "{uri}: HEAD");
         }
     }
 

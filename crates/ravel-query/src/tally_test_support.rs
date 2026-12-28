@@ -12,6 +12,17 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError, tally_request,
 };
 
+/// A clock that stands still, for an
+/// [`InstrumentedStore`](ravel_object_store::instrument::InstrumentedStore)
+/// read only for its counters.
+pub struct StillClock;
+
+impl ravel_object_store::instrument::MonotonicClock for StillClock {
+    fn now_nanos(&self) -> u64 {
+        0
+    }
+}
+
 /// One `get` call a [`TallyingStore`] served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TalliedGet {
