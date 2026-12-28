@@ -707,9 +707,16 @@ only caller. No commit, read or delete path uses them.
 - The default implementation refuses with `Unsupported`. A caller reports the
   figure as unknown, which differs from zero: the bucket may hold versions that
   the backend does not list.
-- One call is one page. The caller follows `next` until it is `None`. An entry
-  can repeat at a page boundary.
-- `list_versions` counts delete markers apart from the versions.
+- One call is one page. The caller follows `next` until it is `None`. An entry,
+  a delete marker included, can repeat at a page boundary, and the caller drops
+  the repeat.
+- Entries come in the order of the store's response, and the adapter neither
+  sorts nor checks it. S3 documents key order for both listings, with the newest
+  version of a key first and the uploads of a key by start time.
+  `list_upload_parts` returns sums, which have no order.
+- The three are reads. A call that is cancelled leaves nothing behind in the
+  store, and the caller can send it again with the same page token.
+- `list_versions` returns delete markers apart from the versions.
   `list_upload_parts` returns `NotFound` when the upload was completed or
   aborted since it was listed.
 - `S3Store` implements them with signed `ListObjectVersions`,
@@ -719,8 +726,19 @@ only caller. No commit, read or delete path uses them.
   end of the listing.
 - `MemoryStore`, `GcsStore`, `AzureStore` and `ExternalStore` keep the default.
 - `TaggedStore`, `InstrumentedStore`, the scheduler's handles,
-  `KmsRoutingStore`, `FaultStore` and `Arc` forward them. The metrics count each
-  call as one `list` under the task of the handle.
+  `KmsRoutingStore`, `FaultStore` and `Arc` forward them.
+- A wrapper that does not forward them answers `Unsupported`, whatever it wraps.
+  Outside tests, those are `SharedKmsStore` and `LastErrorStore` in
+  `ravel-server`, `CostedStore` and `ResolveStore` in `ravel-sql`,
+  `ScratchMeter` and `StoreProxy` in `ravel-maintain`, `ShiftedObservationStore`
+  in `ravel-cli load`, and the measuring and simulation wrappers of
+  `ravel-bench`, `ravel-sim` and `ravel-agents-sim`. `SharedKmsStore` is part of
+  the server's store when per-tenant KMS keys are configured, so the server's
+  handle then refuses on S3 too. `store inventory` builds its own store and
+  passes through none of them.
+- The metrics count each call as one `list` under the task of the handle. AWS
+  bills the three requests in the tier of LIST, with PUT, COPY and POST, so they
+  are priced with the listings.
 
 ## Mandatory capabilities (production)
 

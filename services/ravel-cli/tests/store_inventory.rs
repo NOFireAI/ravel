@@ -72,9 +72,10 @@ fn parts(sizes: &[u64], next: Option<&str>) -> String {
 }
 
 /// Script one full listing: a current and a noncurrent version of one L0
-/// object, the noncurrent one repeated at the page boundary, a catalog HEAD
-/// with neither time nor storage class, a delete marker, an upload with 13
-/// bytes in two pages of parts, and one that ends before its parts are listed.
+/// object and a delete marker, the noncurrent version and the marker repeated at
+/// the page boundary, a catalog HEAD with neither time nor storage class, a
+/// second version of the marker, an upload with 13 bytes in two pages of parts,
+/// and one that ends before its parts are listed.
 fn script_versioned_bucket(fake: &FakeS3) {
     let modified = "<LastModified>2020-10-21T07:28:00.000Z</LastModified>";
     let old = version(
@@ -92,8 +93,13 @@ fn script_versioned_bucket(fake: &FakeS3) {
         &format!("{modified}<StorageClass>STANDARD</StorageClass>"),
     );
     let head = version(&head_key(), "v3", true, 7, "");
-    let marker = "<DeleteMarker><Key>gone</Key><VersionId>d</VersionId>\
-                  <IsLatest>true</IsLatest></DeleteMarker>";
+    let marker = |id: &str, latest: bool| {
+        format!(
+            "<DeleteMarker><Key>gone</Key><VersionId>{id}</VersionId>\
+             <IsLatest>{latest}</IsLatest></DeleteMarker>"
+        )
+    };
+    let (repeated, older) = (marker("d2", true), marker("d1", false));
     let markers = format!(
         "<NextKeyMarker>{}</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker>",
         l0_key()
@@ -104,14 +110,18 @@ fn script_versioned_bucket(fake: &FakeS3) {
         ok,
         &page(
             "ListVersionsResult",
-            &format!("{head}{new}{old}"),
+            &format!("{head}{new}{old}{repeated}"),
             Some(&markers),
         ),
     );
     fake.script_listing(
         "versions",
         ok,
-        &page("ListVersionsResult", &format!("{old}{marker}"), None),
+        &page(
+            "ListVersionsResult",
+            &format!("{old}{repeated}{older}"),
+            None,
+        ),
     );
     fake.script_listing(
         "uploads",
@@ -183,7 +193,10 @@ async fn a_versioned_bucket_is_reported_exactly_as_json_and_as_text() {
     let out = inventory(&endpoint, &["--json", "--store-cost-profile", path]).await;
     let report: Value = serde_json::from_str(&stdout(&out)).expect("one JSON object");
     assert_eq!(report["store"], "s3");
-    assert_eq!(report["total"], json!({"objects": 4, "bytes": 160}));
+    assert_eq!(
+        report["total"],
+        json!({"objects": 4, "bytes": 160, "complete": true, "left_out": []})
+    );
     let states = report["states"].as_array().expect("states");
     let state = |at: usize| {
         let row = &states[at];
@@ -239,7 +252,7 @@ async fn a_versioned_bucket_is_reported_exactly_as_json_and_as_text() {
         json!({"profile": "mine", "nanodollars_per_month": 100, "priced_bytes": 100,
                "unpriced_bytes": 60})
     );
-    assert_eq!(report["delete_markers"], 1);
+    assert_eq!(report["delete_markers"], 2, "the repeated marker once");
     assert_eq!(
         report["requests"],
         json!({"list_calls": 6, "object_pages": 0, "version_pages": 2, "upload_pages": 1,
@@ -255,6 +268,7 @@ async fn a_versioned_bucket_is_reported_exactly_as_json_and_as_text() {
     for line in [
         "store: s3",
         "total: 4 objects, 160 bytes",
+        "total complete: yes",
         "current 2 107",
         "noncurrent 1 40",
         "incomplete_upload 1 13",
@@ -263,8 +277,8 @@ async fn a_versioned_bucket_is_reported_exactly_as_json_and_as_text() {
         "not reported 1 7 not priced",
         "STANDARD 1 100 $0.000000100",
         "storage cost: $0.000000100 per month for 100 bytes under profile \"mine\"; 60 bytes not \
-         priced",
-        "delete markers: 1",
+         priced; total complete: yes",
+        "delete markers: 2",
         "LIST calls: 6 (pages: 0 object, 2 version, 1 upload, 2 upload part)",
     ] {
         assert!(lines.iter().any(|l| l == line), "no {line:?} in:\n{text}");
@@ -299,7 +313,11 @@ async fn a_refused_listing_makes_its_row_unavailable_and_not_zero() {
 
     let out = inventory(&endpoint, &["--json"]).await;
     let report: Value = serde_json::from_str(&stdout(&out)).expect("one JSON object");
-    assert_eq!(report["total"], json!({"objects": 1, "bytes": 5}));
+    assert_eq!(
+        report["total"],
+        json!({"objects": 1, "bytes": 5, "complete": false,
+               "left_out": ["noncurrent", "incomplete_upload"]})
+    );
     for (at, what) in [
         (1, "object versions"),
         (4, "the parts of multipart uploads"),
@@ -316,6 +334,95 @@ async fn a_refused_listing_makes_its_row_unavailable_and_not_zero() {
     assert_eq!(report["delete_markers"], Value::Null);
     assert_eq!(fake.lists().len(), 1);
     assert_nothing_read_or_written(&fake);
+}
+
+/// One refused listing leaves its row out of the total, and both forms name
+/// that row and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_total_names_the_row_a_refused_listing_leaves_out() {
+    let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    seed(&endpoint, &l0_key()).await;
+    let file = profile_file();
+    let path = file.path().to_str().expect("utf-8 path");
+    let (ok, denied) = (StatusCode::OK, StatusCode::FORBIDDEN);
+    let versions = page(
+        "ListVersionsResult",
+        &format!(
+            "{}{}",
+            version(&l0_key(), "v2", true, 100, ""),
+            version(&l0_key(), "v1", false, 40, "")
+        ),
+        None,
+    );
+    let uploads = page("ListMultipartUploadsResult", &upload(&l1_key(), "u1"), None);
+    let no_uploads = page("ListMultipartUploadsResult", "", None);
+    let no_versions = page("ListVersionsResult", "", None);
+    let cases = [
+        // The 5-byte object of the plain listing and the 13-byte upload.
+        (
+            (denied, DENIED),
+            (ok, uploads.as_str()),
+            (2, 18),
+            Some("noncurrent"),
+        ),
+        (
+            (ok, versions.as_str()),
+            (denied, DENIED),
+            (2, 140),
+            Some("incomplete_upload"),
+        ),
+        // Rows that count nothing are figures: the total leaves nothing out.
+        (
+            (ok, no_versions.as_str()),
+            (ok, no_uploads.as_str()),
+            (0, 0),
+            None,
+        ),
+    ];
+    for (versions, uploads, (objects, bytes), left_out) in cases {
+        let script = || {
+            fake.script_listing("versions", versions.0, versions.1);
+            fake.script_listing("uploads", uploads.0, uploads.1);
+            if uploads.1.contains("<Upload>") {
+                fake.script_listing("uploadId", ok, &parts(&[13], None));
+            }
+        };
+        script();
+        let out = stdout(&inventory(&endpoint, &["--json"]).await);
+        let report: Value = serde_json::from_str(&out).expect("one JSON object");
+        let names: Vec<&str> = left_out.into_iter().collect();
+        assert_eq!(
+            report["total"],
+            json!({"objects": objects, "bytes": bytes, "complete": names.is_empty(),
+                   "left_out": names})
+        );
+
+        let complete = match left_out {
+            Some(state) => format!("total complete: no, leaves out {state}"),
+            None => "total complete: yes".to_string(),
+        };
+        for (args, cost) in [
+            (&[][..], "not priced: no --store-cost-profile was given"),
+            (
+                &["--store-cost-profile", path][..],
+                "not priced: profile \"mine\" has no storage price for a listed storage class",
+            ),
+        ] {
+            script();
+            let text = stdout(&inventory(&endpoint, args).await);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(
+                lines[2..4],
+                [
+                    &format!("total: {objects} objects, {bytes} bytes"),
+                    &complete
+                ],
+                "{text}"
+            );
+            let cost = format!("storage cost: {cost}; {complete}");
+            assert!(lines.contains(&cost.as_str()), "no {cost:?} in:\n{text}");
+        }
+    }
 }
 
 /// Once a page of versions is counted no other listing can stand in for the

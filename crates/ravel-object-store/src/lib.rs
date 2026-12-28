@@ -39,7 +39,9 @@ pub use instrument::{
     TaskMetricsSnapshot,
 };
 
-pub use inventory::{ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage};
+pub use inventory::{
+    ListedDeleteMarker, ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage,
+};
 /// Per-tenant SSE-KMS key routing decorator (ADR-0062 decision 1a): routes
 /// tenant writes to lazily-built, cached per-tenant [`s3::S3Store`]s while every
 /// read and non-tenant key delegates to the default store.
@@ -955,8 +957,8 @@ pub trait ObjectStoreBackend: Send + Sync + 'static {
 
     /// Every stored version under `prefix`, the current ones included, one page
     /// per call and one request per page (ADR-5559 decision 6). Follow
-    /// [`VersionPage::next`] until `None`. A version may be delivered again at
-    /// a page boundary.
+    /// [`VersionPage::next`] until `None`. A version or a delete marker may be
+    /// delivered again at a page boundary.
     ///
     /// The default refuses with [`StoreError::Unsupported`], which a caller
     /// reports as "not available": a backend that cannot list versions has not

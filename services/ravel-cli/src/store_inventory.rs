@@ -1,10 +1,11 @@
 //! `ravel-cli store inventory`: bytes and object counts at rest, by state, key
 //! class, age and storage class (ADR-5559 decision 6).
 //!
-//! The command only lists. It sends no GET of an object, no HEAD, no PUT and
-//! no DELETE, and every call counts under [`StoreTask::Harness`]. On a backend
-//! that lists versions that one listing gives the current and the noncurrent
-//! objects; on any other the plain object listing gives the current ones.
+//! The report is made from listing calls alone, each counted under
+//! [`StoreTask::Harness`]. Building the store is the caller's, and on Azure
+//! that sends Get Account Information. On a backend that lists versions that
+//! one listing gives the current and the noncurrent objects; on any other the
+//! plain object listing gives the current ones.
 //!
 //! Every listed entry falls in exactly one row of each breakdown, and
 //! [`Report::reconcile`] refuses a report whose rows do not add up to its
@@ -19,7 +20,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use ravel_commit::keys;
 use ravel_object_store::{
-    ForTask, ListedUpload, MAX_LIST_PAGES, ObjectStoreBackend, PageToken, StoreError, StoreTask,
+    ForTask, ListedDeleteMarker, ListedUpload, MAX_LIST_PAGES, ObjectStoreBackend, PageToken,
+    StoreError, StoreTask,
 };
 use ravel_types::cost_profile::{StorageClass, StorePrices};
 use ravel_types::{Signal, TenantHash};
@@ -258,6 +260,47 @@ impl Counts {
     }
 }
 
+/// The bytes and objects of every state row that has a figure.
+#[derive(Debug, Serialize)]
+struct Total {
+    #[serde(flatten)]
+    counts: Counts,
+    /// Whether `left_out` is empty.
+    complete: bool,
+    /// The states whose entries are not in the counts because their row has no
+    /// figure, whether the listing was refused or the backend has none. `held`
+    /// and `delayed` are not among them: those entries are in the other rows.
+    left_out: Vec<&'static str>,
+}
+
+impl Total {
+    fn new(counts: Counts, states: &[StateRow]) -> Total {
+        let left_out: Vec<&str> = [State::Noncurrent, State::IncompleteUpload]
+            .into_iter()
+            .map(|state| &states[state as usize])
+            .filter(|row| !row.available)
+            .map(|row| row.state)
+            .collect();
+        Total {
+            counts,
+            complete: left_out.is_empty(),
+            left_out,
+        }
+    }
+
+    /// The same statement for the text form.
+    fn completeness(&self) -> String {
+        if self.complete {
+            "total complete: yes".to_string()
+        } else {
+            format!(
+                "total complete: no, leaves out {}",
+                self.left_out.join(", ")
+            )
+        }
+    }
+}
+
 /// One listed object, version or upload.
 struct Entry<'a> {
     key: &'a str,
@@ -365,6 +408,7 @@ impl Walk<'_> {
     async fn versions(&mut self) -> Result<Availability, StoreError> {
         let mut pager = Pager::new(self.prefix);
         let mut last: Option<(String, String)> = None;
+        let mut last_marker: Option<ListedDeleteMarker> = None;
         loop {
             self.requests.list_calls += 1;
             let listed = self
@@ -381,7 +425,12 @@ impl Walk<'_> {
                 Err(err) => return Err(err),
             };
             self.requests.version_pages += 1;
-            self.delete_markers += page.delete_markers;
+            for marker in page.delete_markers {
+                if last_marker.as_ref() != Some(&marker) {
+                    self.delete_markers += 1;
+                    last_marker = Some(marker);
+                }
+            }
             for version in page.versions {
                 let id = (version.key, version.version_id);
                 if last.as_ref() == Some(&id) {
@@ -594,7 +643,7 @@ struct Report {
     store: String,
     prefix: String,
     now_unix_ms: i64,
-    total: Counts,
+    total: Total,
     states: Vec<StateRow>,
     key_classes: Vec<KeyClassRow>,
     age_bands: Vec<AgeRow>,
@@ -636,7 +685,7 @@ async fn take(
         ..
     } = walk;
 
-    let states = State::ALL
+    let states: Vec<StateRow> = State::ALL
         .into_iter()
         .map(|state| {
             let available = match state {
@@ -713,7 +762,7 @@ async fn take(
         store: store_name.to_string(),
         prefix: prefix.to_string(),
         now_unix_ms: now_ms,
-        total: tally.total,
+        total: Total::new(tally.total, &states),
         states,
         key_classes,
         age_bands,
@@ -728,6 +777,7 @@ impl Report {
     /// Refuse a report in which some breakdown's rows do not add up to the
     /// total, objects and bytes.
     fn reconcile(&self) -> anyhow::Result<()> {
+        let total = self.total.counts;
         let sum = |rows: &mut dyn Iterator<Item = Counts>| {
             rows.fold(Counts::default(), |sum, row| Counts {
                 objects: sum.objects + row.objects,
@@ -755,13 +805,13 @@ impl Report {
         ];
         for (name, rows) in breakdowns {
             anyhow::ensure!(
-                rows == self.total,
+                rows == total,
                 "the {name} rows hold {} objects and {} bytes, but {} objects and {} bytes were \
                  listed",
                 rows.objects,
                 rows.bytes,
-                self.total.objects,
-                self.total.bytes
+                total.objects,
+                total.bytes
             );
         }
         Ok(())
@@ -773,8 +823,10 @@ impl Report {
         writeln!(
             out,
             "total: {} objects, {} bytes",
-            self.total.objects, self.total.bytes
+            self.total.counts.objects, self.total.counts.bytes
         )?;
+        let completeness = self.total.completeness();
+        writeln!(out, "{completeness}")?;
         let heading = |out: &mut dyn Write, name: &str| {
             writeln!(out, "\n{name:<20} {:>12} {:>20}", "objects", "bytes")
         };
@@ -826,17 +878,17 @@ impl Report {
         match (&self.pricing.profile, self.pricing.nanodollars_per_month) {
             (None, _) => writeln!(
                 out,
-                "storage cost: not priced: no --store-cost-profile was given"
+                "storage cost: not priced: no --store-cost-profile was given; {completeness}"
             )?,
             (Some(profile), None) => writeln!(
                 out,
                 "storage cost: not priced: profile {profile:?} has no storage price for a listed \
-                 storage class"
+                 storage class; {completeness}"
             )?,
             (Some(profile), Some(cost)) => writeln!(
                 out,
                 "storage cost: {} per month for {} bytes under profile {profile:?}; {} bytes not \
-                 priced",
+                 priced; {completeness}",
                 dollars(cost),
                 self.pricing.priced_bytes,
                 self.pricing.unpriced_bytes
