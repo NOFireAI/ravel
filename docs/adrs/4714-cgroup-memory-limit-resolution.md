@@ -176,28 +176,61 @@ hold for a limit on an ancestor, which other processes may share: a 60 GiB
 limit on a slice whose co-tenant leaves 22 GiB available would give a
 58 GiB budget where today's `derived-available` gives about 20 GiB.
 
-So the budget branch depends on where the limits are:
+So the budget branch depends on where the limits are. `limit` is the
+smallest finite limit on the chain. The top of the chain is the mount point
+directory, the last one in it.
 
 | Finite limits on the chain | Budget | Logged source |
 |---|---|---|
-| Only on the leaf (the process's own cgroup) | The limit minus the reserve, as today | `derived-cgroup` |
-| On at least one ancestor, with or without one on the leaf | `min(limit - RESERVE, max(FLOOR, available + own RSS - RESERVE))`, where `limit` is the smallest finite limit on the chain and `available` is the smaller of `MemAvailable` and the chain's headroom (decision 4) read at startup, over whichever of the two can be read | `derived-cgroup-shared` |
+| Only on the leaf, or one on the top of the chain (whatever else is limited) | `limit - RESERVE(limit)`, today's branch | `derived-cgroup` |
+| On a directory that is not the leaf, and none on the top of the chain | `min(limit - RESERVE(limit), U)`, with `U` defined below | `derived-cgroup-shared` |
 
-`RESERVE` and `FLOOR` are the terms of ADR-1170's available-memory
-amendment, unchanged. If neither `MemAvailable` nor the headroom can be
-read on the second row, the budget is the limit minus the reserve under
-`derived-cgroup`. A chain of one directory, which is every private
-namespace and every fallback, is always the first row, so no container
-that reads its limit today changes branch.
+A finite limit on the top of the chain means the visible hierarchy is not
+the real one: the real root carries no finite limit on either version. The
+process is then inside a private namespace or a bind-mounted cgroup, the
+top's limit is the container's own, and ADR-1170's rule against reading
+the host's `MemAvailable` inside a container applies. That is also exactly
+the set of deployments that read a finite limit through the fixed path
+today, so none of them changes branch. Their `limit` can only fall, to a
+smaller limit on a cgroup below the top (a server in `/init` inside a
+container that limits `/init` below its own limit).
 
-Against today's result on the same host the second row never gives a
-larger budget: today such a host reads no limit and derives
-`min(MemTotal - RESERVE, max(FLOOR, MemAvailable + own RSS - RESERVE))`,
-and the second row is the same expression with a smaller or equal total
-and a smaller or equal available term. The first row can give a larger
-budget than today's on a no-namespace host whose `MemAvailable` is below
-the unit's own limit. That is ADR-1170's existing position for a container
-with its own limit, now applied to a systemd unit with its own limit.
+`U` is what the host derives today with no limit known, with one term
+changed. `RESERVE(x)` is the overhead reserve computed on basis `x`
+(ADR-1170, small-host reserve amendment: it scales with the basis below
+8 GiB), and `FLOOR` is the available-memory amendment's floor:
+
+- `MemAvailable` readable:
+  `U = min(MemTotal - RESERVE(MemTotal), max(FLOOR, available + own RSS - RESERVE(MemTotal)))`,
+  where `available` is the smaller of `MemAvailable` and the chain's
+  headroom (decision 4) read at startup, or `MemAvailable` alone when the
+  headroom cannot be read.
+- `MemAvailable` unreadable, `MemTotal` readable: the same expression with
+  `available` the headroom alone, or `U = MemTotal - RESERVE(MemTotal)`
+  when the headroom cannot be read either.
+- `MemTotal` unreadable: `U` is absent and the budget is
+  `limit - RESERVE(limit)` under `derived-cgroup`.
+
+The reserve in `U` is on the `MemTotal` basis on purpose. With the smaller
+limit-based reserve in the available term, an 8 GiB host with a 4 GiB slice
+limit would subtract 1 GiB where it subtracts 2 GiB today and its budget
+would rise.
+
+On the second row the budget is at most what the same host derives today.
+Today such a host reads no limit through the fixed path, because the top
+of its chain has none, and derives `U` with `available = MemAvailable`
+(or `MemTotal - RESERVE(MemTotal)` without `MemAvailable`). The second row
+takes the minimum of that expression, with a smaller or equal `available`,
+and one more term. This holds where the cgroup mount is at the fixed path;
+a host that mounts it elsewhere reads no limit today on either row.
+
+On the first row a no-namespace host that reads no limit today (a systemd
+unit with its own `MemoryMax=`) moves from today's `U` to
+`limit - RESERVE(limit)`. That is smaller when the host has more free
+memory than the limit, as in evidence 1, and larger when
+`MemAvailable + own RSS - RESERVE(MemTotal)` is below it. The second case
+is ADR-1170's existing position for a container with its own limit, now
+applied to a unit with its own limit.
 
 The `host profile detected` line gains `cgroup_memory_limit_path`, the
 directory the limit came from, or empty when no limit is known. An operator
@@ -255,9 +288,13 @@ that is a memory limit on the server's container. The same section keeps
   unreadable proc files. Each asserts the exact chain and the exact limit.
 - Budget: a loose ancestor limit with a busy co-tenant (60 GiB on the
   slice, 22 GiB available) resolves `derived-cgroup-shared` at the exact
-  figure the formula gives, not the limit minus the reserve; a limit on the
-  leaf alone resolves `derived-cgroup`; limits on both resolve the shared
-  row.
+  figure the formula gives, not the limit minus the reserve; an 8 GiB host
+  with a 4 GiB slice limit resolves exactly the figure the same host
+  derives with no limit, which pins the reserve's basis; a limit on the
+  leaf alone resolves `derived-cgroup`; limits on the leaf and on a middle
+  directory resolve the shared row; a process in `/init` with the only
+  limit on the mount point, and one with limits on both, resolve
+  `derived-cgroup` at the smallest limit.
 - Gate fixtures: a co-tenant under a shared parent drives the parent's
   headroom below the close floor while the leaf's own headroom is above it,
   and the gate closes. This is evidence 2 with the namespace removed. The
@@ -326,15 +363,17 @@ OOM-killed. Evidence 3 is re-run: `ravel-cli load` reports a host total of
   now derives its budget from the limit. On upgrade the source changes
   from `derived-available` to `derived-cgroup` and `memory_budget_bytes`
   becomes the limit minus the reserve (in evidence 1 it drops from
-  1,889,129,472 to 1,186,988,032). On a host whose `MemAvailable` was below
-  the unit's limit at startup the budget rises instead (decision 3). The
+  1,889,129,472 to 1,186,988,032). On a host short of free memory at
+  startup the budget rises instead (decision 3, last paragraph). The
   CHANGELOG entry says both. An explicit `--memory-budget-bytes` is
   unaffected.
 - A finite limit on a visible ancestor now caps the budget and feeds the
   gate, including one the operator did not think of as the server's. The
   budget is then logged as `derived-cgroup-shared`, a new value of the
-  budget's source, and is never larger than what the same host derives
-  today. The new `cgroup_memory_limit_path` field names the cgroup.
+  budget's source, and is at most what the same host derives today where
+  the cgroup mount is at the fixed path (decision 3). A container whose
+  server runs in a child cgroup below a smaller limit keeps
+  `derived-cgroup` and sizes from that smaller limit. The new `cgroup_memory_limit_path` field names the cgroup.
 - Between the two code tasks landing, a server under a no-namespace limit
   has its `mem_total_bytes` and gate floors from the resolved limit while
   its own limit field and the gate's cgroup term still use the fixed
