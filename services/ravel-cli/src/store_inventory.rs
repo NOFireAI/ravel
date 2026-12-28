@@ -21,7 +21,7 @@ use ravel_commit::keys;
 use ravel_object_store::{
     ForTask, ListedUpload, MAX_LIST_PAGES, ObjectStoreBackend, PageToken, StoreError, StoreTask,
 };
-use ravel_types::cost_profile::{StorageClass, StoreCostProfile};
+use ravel_types::cost_profile::{StorageClass, StorePrices};
 use ravel_types::{Signal, TenantHash};
 use serde::Serialize;
 
@@ -610,7 +610,7 @@ async fn take(
     store_name: &str,
     prefix: &str,
     now_ns: i64,
-    profile: Option<&StoreCostProfile>,
+    prices: Option<&StorePrices>,
 ) -> anyhow::Result<Report> {
     let tagged = store.for_task(StoreTask::Harness);
     let now_ms = now_ns.div_euclid(1_000_000);
@@ -681,7 +681,7 @@ async fn take(
     });
 
     let mut pricing = Pricing {
-        profile: profile.map(|p| p.name.clone()),
+        profile: prices.map(|p| p.profile.name.clone()),
         nanodollars_per_month: None,
         priced_bytes: 0,
         unpriced_bytes: 0,
@@ -691,7 +691,7 @@ async fn take(
         let price = class
             .as_deref()
             .and_then(StorageClass::from_name)
-            .zip(profile)
+            .zip(prices)
             .and_then(|(class, p)| p.storage_nanodollars_per_month(class, counts.bytes));
         match price {
             Some(price) => {
@@ -864,10 +864,10 @@ fn dollars(nanodollars: u64) -> String {
     )
 }
 
-fn load_profile(path: &Path) -> anyhow::Result<StoreCostProfile> {
+fn load_prices(path: &Path) -> anyhow::Result<StorePrices> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read --store-cost-profile {}", path.display()))?;
-    StoreCostProfile::from_toml_str(&text)
+    StorePrices::from_toml_str(&text)
         .with_context(|| format!("invalid --store-cost-profile {}", path.display()))
 }
 
@@ -885,17 +885,17 @@ pub async fn run(
         "--store defaulted to memory, which holds no objects, so store inventory would report an \
          empty bucket. Pass --store s3, gcs or azure"
     );
-    let profile = args
+    let prices = args
         .store_cost_profile
         .as_deref()
-        .map(load_profile)
+        .map(load_prices)
         .transpose()?;
     let report = take(
         &store,
         selection.kind().flag_value(),
         &args.prefix,
         now_ns,
-        profile.as_ref(),
+        prices.as_ref(),
     )
     .await?;
     if args.json {
