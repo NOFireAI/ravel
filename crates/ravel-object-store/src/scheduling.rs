@@ -817,6 +817,43 @@ impl ObjectStoreBackend for ScheduledHandle {
         result
     }
 
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::VersionPage, StoreError> {
+        let _permit = self.scheduler.acquire(self.class).await;
+        let start = self.clock.now_nanos();
+        let result = self.inner.list_versions(prefix, page).await;
+        self.record(StoreOp::List, start, 0, &result);
+        result
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPage, StoreError> {
+        let _permit = self.scheduler.acquire(self.class).await;
+        let start = self.clock.now_nanos();
+        let result = self.inner.list_uploads(prefix, page).await;
+        self.record(StoreOp::List, start, 0, &result);
+        result
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::UploadPartsPage, StoreError> {
+        let _permit = self.scheduler.acquire(self.class).await;
+        let start = self.clock.now_nanos();
+        let result = self.inner.list_upload_parts(key, upload_id, page).await;
+        self.record(StoreOp::List, start, 0, &result);
+        result
+    }
+
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let _permit = self.scheduler.acquire(self.class).await;
         let start = self.clock.now_nanos();

@@ -325,7 +325,7 @@ fn parse_contents(entry: &XmlElement, encoded: bool) -> Result<ObjectMeta, Contr
 
 /// A listed key or common prefix as the store holds it, or its still-encoded
 /// text when it does not decode.
-fn listed_text(text: &str, encoded: bool) -> String {
+pub(crate) fn listed_text(text: &str, encoded: bool) -> String {
     if !encoded {
         return text.to_string();
     }
@@ -429,6 +429,11 @@ pub(crate) fn status_retryable(status: u16) -> bool {
     (500..600).contains(&status) || status == 429 || status == 408
 }
 
+/// Whether an endpoint's answer says it does not implement the request.
+fn not_implemented(status: u16, code: Option<&str>) -> bool {
+    status == 501 || matches!(code, Some("NotImplemented" | "MethodNotAllowed"))
+}
+
 // --- The client ---
 
 /// Signs and sends ListObjectsV2 requests for one bucket.
@@ -512,22 +517,41 @@ impl ListClient {
         request: &ListRequest<'_>,
     ) -> Result<ListResponse, StoreError> {
         let query_pairs = request.query_pairs();
-        let body = connector::one_request(self.send(prefix, &query_pairs)).await?;
+        let body = connector::one_request(self.send(prefix, None, &query_pairs, None)).await?;
         parse_list_bucket_result(&body).map_err(|e| control_plane_error(prefix, e))
     }
 
-    /// Send one GET under the retry rules and return the success body.
+    /// The success body of one listing that an S3-compatible endpoint may not
+    /// implement: such an answer ([`not_implemented`]) is
+    /// [`StoreError::Unsupported`] naming `operation`, and is not retried. A
+    /// 404 whose code is `NoSuchUpload` is [`StoreError::NotFound`].
+    /// `context` is the prefix or key error messages name.
+    pub(crate) async fn fetch_optional(
+        &self,
+        operation: &str,
+        context: &str,
+        object_key: Option<&str>,
+        query_pairs: &[(String, String)],
+    ) -> Result<Vec<u8>, StoreError> {
+        connector::one_request(self.send(context, object_key, query_pairs, Some(operation))).await
+    }
+
+    /// Send one GET under the retry rules and return the success body. The GET
+    /// is of the bucket, or of `object_key`. `optional` names the operation
+    /// when [`Self::fetch_optional`] sends it.
     async fn send(
         &self,
         prefix: &str,
+        object_key: Option<&str>,
         query_pairs: &[(String, String)],
+        optional: Option<&str>,
     ) -> Result<Vec<u8>, StoreError> {
         let target = bucket_config::request_target(
             &self.bucket,
             &self.region,
             self.endpoint.as_deref(),
             self.force_path_style,
-            None,
+            object_key,
             query_pairs,
         )
         .map_err(|e| control_plane_error(prefix, e))?;
@@ -541,6 +565,16 @@ impl ListClient {
                 Ok(response) => self.read_response(prefix, response).await,
                 Err(failure) => Err(failure),
             };
+            if let (Some(operation), Err(Failure::Status { status, code })) = (optional, &outcome) {
+                if not_implemented(*status, code.as_deref()) {
+                    return Err(StoreError::Unsupported {
+                        operation: operation.to_string(),
+                    });
+                }
+                if *status == 404 && code.as_deref() == Some("NoSuchUpload") {
+                    return Err(StoreError::NotFound);
+                }
+            }
             let retry = match &outcome {
                 Ok(_) => false,
                 Err(Failure::Status { status, .. }) => status_retryable(*status),

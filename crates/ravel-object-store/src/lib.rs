@@ -13,6 +13,7 @@ pub mod fault;
 pub mod gcs;
 pub mod get_latency;
 pub mod instrument;
+pub mod inventory;
 pub mod kms_routing;
 pub mod memory;
 pub mod request_tally;
@@ -41,6 +42,7 @@ pub use instrument::{
 /// Per-tenant SSE-KMS key routing decorator (ADR-0062 decision 1a): routes
 /// tenant writes to lazily-built, cached per-tenant [`s3::S3Store`]s while every
 /// read and non-tenant key delegates to the default store.
+pub use inventory::{ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage};
 pub use kms_routing::{KmsRoutingStore, routes_through_tenant_key};
 
 /// How many HTTP requests one store call issued (ADR-5171 decision 1): a
@@ -951,6 +953,57 @@ pub trait ObjectStoreBackend: Send + Sync + 'static {
     /// One-level listing with delimiter `/`.
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError>;
 
+    /// Every stored version under `prefix`, the current ones included, one page
+    /// per call and one request per page (ADR-5559 decision 6). Follow
+    /// [`VersionPage::next`] until `None`. A version may be delivered again at
+    /// a page boundary.
+    ///
+    /// The default refuses with [`StoreError::Unsupported`], which a caller
+    /// reports as "not available": a backend that cannot list versions has not
+    /// shown that it holds none. A decorator that does not forward this method
+    /// answers the same.
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<VersionPage, StoreError> {
+        let _ = page;
+        Err(StoreError::Unsupported {
+            operation: format!("list object versions under {prefix:?}"),
+        })
+    }
+
+    /// The multipart uploads under `prefix` that were started and neither
+    /// completed nor aborted, one request per page. The listing gives no size;
+    /// [`list_upload_parts`](Self::list_upload_parts) does. The default
+    /// refuses, as for [`list_versions`](Self::list_versions).
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<UploadPage, StoreError> {
+        let _ = page;
+        Err(StoreError::Unsupported {
+            operation: format!("list multipart uploads under {prefix:?}"),
+        })
+    }
+
+    /// The parts stored for one upload [`list_uploads`](Self::list_uploads)
+    /// returned, summed per page. [`StoreError::NotFound`] when the upload has
+    /// been completed or aborted since. The default refuses, as for
+    /// [`list_versions`](Self::list_versions).
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<UploadPartsPage, StoreError> {
+        let _ = (upload_id, page);
+        Err(StoreError::Unsupported {
+            operation: format!("list the parts of an upload of {key:?}"),
+        })
+    }
+
     /// Idempotent: deleting a missing key succeeds.
     async fn delete(&self, key: &str) -> Result<(), StoreError>;
 
@@ -1065,6 +1118,31 @@ impl<T: ObjectStoreBackend + ?Sized> ObjectStoreBackend for Arc<T> {
 
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
         (**self).list_delimited(prefix).await
+    }
+
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<VersionPage, StoreError> {
+        (**self).list_versions(prefix, page).await
+    }
+
+    async fn list_uploads(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<UploadPage, StoreError> {
+        (**self).list_uploads(prefix, page).await
+    }
+
+    async fn list_upload_parts(
+        &self,
+        key: &str,
+        upload_id: &str,
+        page: Option<PageToken>,
+    ) -> Result<UploadPartsPage, StoreError> {
+        (**self).list_upload_parts(key, upload_id, page).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {

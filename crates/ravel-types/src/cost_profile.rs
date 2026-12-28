@@ -24,6 +24,8 @@
 //! byte-denominated exchange rate from the profile's ratio and hands the query
 //! engine only byte quantities. Nothing in the fetch path learns a price.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::accounting::AccountedOp;
@@ -110,6 +112,56 @@ impl From<AccountedOp> for CostedStoreOp {
     }
 }
 
+/// An S3 storage class a profile can price, spelled in the file and in a
+/// listing as S3 spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StorageClass {
+    Standard,
+    ReducedRedundancy,
+    IntelligentTiering,
+    StandardIa,
+    OnezoneIa,
+    ExpressOnezone,
+    GlacierIr,
+    Glacier,
+    DeepArchive,
+}
+
+impl StorageClass {
+    pub const ALL: [StorageClass; 9] = [
+        StorageClass::Standard,
+        StorageClass::ReducedRedundancy,
+        StorageClass::IntelligentTiering,
+        StorageClass::StandardIa,
+        StorageClass::OnezoneIa,
+        StorageClass::ExpressOnezone,
+        StorageClass::GlacierIr,
+        StorageClass::Glacier,
+        StorageClass::DeepArchive,
+    ];
+
+    /// S3's spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            StorageClass::Standard => "STANDARD",
+            StorageClass::ReducedRedundancy => "REDUCED_REDUNDANCY",
+            StorageClass::IntelligentTiering => "INTELLIGENT_TIERING",
+            StorageClass::StandardIa => "STANDARD_IA",
+            StorageClass::OnezoneIa => "ONEZONE_IA",
+            StorageClass::ExpressOnezone => "EXPRESS_ONEZONE",
+            StorageClass::GlacierIr => "GLACIER_IR",
+            StorageClass::Glacier => "GLACIER",
+            StorageClass::DeepArchive => "DEEP_ARCHIVE",
+        }
+    }
+
+    /// The class a listing names, or `None` for one no profile can price.
+    pub fn from_name(name: &str) -> Option<StorageClass> {
+        StorageClass::ALL.into_iter().find(|c| c.name() == name)
+    }
+}
+
 /// The active deployment's object-store prices (ADR-0996 decision 1).
 ///
 /// Ships with a reference profile ([`StoreCostProfile::reference`], named
@@ -159,6 +211,13 @@ pub struct StoreCostProfile {
     /// description. Provenance only: nothing derives a figure from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings_measured: Option<String>,
+    /// Nanodollars per GiB stored for one month, by storage class (ADR-5559
+    /// decision 6). A class that is absent is not priced, which is not a price
+    /// of zero; the reference profile prices none. An unknown class is refused
+    /// like an unknown field. Rendered only when a class is priced, because a
+    /// build from before this field refuses a document that names it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_nanodollars_per_gib_month: BTreeMap<StorageClass, u64>,
 }
 
 /// Prices of the reference profile, carrying an empty name: a `String` cannot
@@ -176,6 +235,7 @@ const S3_INTRA_REGION_2026_PRICES: StoreCostProfile = StoreCostProfile {
     request_latency_micros: Some(70_000),
     per_connection_throughput_bytes_per_s: Some(90_000_000),
     timings_measured: None,
+    storage_nanodollars_per_gib_month: BTreeMap::new(),
 };
 
 /// Where the reference profile's two timings were measured.
@@ -323,6 +383,15 @@ impl StoreCostProfile {
     /// exact way [`Self::modeled_nanodollars`] prorates transfer.
     pub fn retrieval_nanodollars(&self, retrieval_bytes: u64) -> u64 {
         per_gib_nanodollars(retrieval_bytes, self.retrieval_nanodollars_per_gib)
+    }
+
+    /// Nanodollars for `bytes` stored in `class` for one month, prorated like
+    /// [`Self::retrieval_nanodollars`]; `None` when the profile does not price
+    /// the class.
+    pub fn storage_nanodollars_per_month(&self, class: StorageClass, bytes: u64) -> Option<u64> {
+        self.storage_nanodollars_per_gib_month
+            .get(&class)
+            .map(|price| per_gib_nanodollars(bytes, *price))
     }
 }
 
@@ -519,6 +588,7 @@ mod tests {
             request_latency_micros: None,
             per_connection_throughput_bytes_per_s: None,
             timings_measured: None,
+            storage_nanodollars_per_gib_month: BTreeMap::new(),
         };
         // 3 PUTs + 7 GETs + exactly 2 GiB transferred.
         let two_gib = 2 * 1024 * 1024 * 1024;
@@ -541,6 +611,7 @@ mod tests {
             request_latency_micros: None,
             per_connection_throughput_bytes_per_s: None,
             timings_measured: None,
+            storage_nanodollars_per_gib_month: BTreeMap::new(),
         };
         // Half a GiB is half a dollar, exactly.
         assert_eq!(p.modeled_nanodollars(0, 0, 512 * 1024 * 1024), 500_000_000);
@@ -563,6 +634,7 @@ mod tests {
             request_latency_micros: Some(u64::MAX),
             per_connection_throughput_bytes_per_s: Some(u64::MAX),
             timings_measured: None,
+            storage_nanodollars_per_gib_month: BTreeMap::new(),
         };
         assert_eq!(
             p.modeled_nanodollars(u64::MAX, u64::MAX, u64::MAX),
@@ -589,6 +661,10 @@ mod tests {
             request_latency_micros: Some(12_345),
             per_connection_throughput_bytes_per_s: Some(67_890_000),
             timings_measured: Some("a test host".to_string()),
+            storage_nanodollars_per_gib_month: BTreeMap::from([
+                (StorageClass::Standard, 23_000_000),
+                (StorageClass::GlacierIr, 0),
+            ]),
         };
         let rendered = original.to_toml_string().expect("render");
         let parsed = StoreCostProfile::from_toml_str(&rendered).expect("parse");
@@ -818,5 +894,79 @@ retrieval_nanodollars_per_gib = 0
             matches!(render_err, CostProfileError::EmptyName),
             "got {render_err:?}"
         );
+    }
+
+    const PRICES_ONLY: &str = "name = \"p\"\nput_class_nanodollars = 5000\n\
+                               get_class_nanodollars = 400\n\
+                               transfer_nanodollars_per_gib = 0\n\
+                               retrieval_nanodollars_per_gib = 0\n";
+
+    #[test]
+    fn a_profile_without_storage_prices_loads_and_prices_no_class() {
+        let parsed = StoreCostProfile::from_toml_str(PRICES_ONLY).expect("an older file loads");
+        assert!(parsed.storage_nanodollars_per_gib_month.is_empty());
+        for class in StorageClass::ALL {
+            assert_eq!(parsed.storage_nanodollars_per_month(class, 1 << 30), None);
+        }
+        // Nothing is rendered for it, so a build from before the field still
+        // reads what this one writes.
+        for profile in [parsed, StoreCostProfile::reference()] {
+            let rendered = profile.to_toml_string().expect("render");
+            assert!(!rendered.contains("storage"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn storage_prices_load_by_class_and_round_trip() {
+        let doc = format!(
+            "{PRICES_ONLY}[storage_nanodollars_per_gib_month]\nSTANDARD = 23000000\n\
+             DEEP_ARCHIVE = 0\n"
+        );
+        let parsed = StoreCostProfile::from_toml_str(&doc).expect("load");
+        assert_eq!(
+            parsed.storage_nanodollars_per_month(StorageClass::Standard, 3 << 29),
+            Some(34_500_000),
+            "1.5 GiB at $0.023"
+        );
+        assert_eq!(
+            parsed.storage_nanodollars_per_month(StorageClass::DeepArchive, 1 << 30),
+            Some(0),
+            "a price of zero is a price"
+        );
+        assert_eq!(
+            parsed.storage_nanodollars_per_month(StorageClass::Glacier, 1 << 30),
+            None
+        );
+        let rendered = parsed.to_toml_string().expect("render");
+        assert_eq!(
+            StoreCostProfile::from_toml_str(&rendered).expect("reload"),
+            parsed
+        );
+    }
+
+    #[test]
+    fn an_unknown_storage_class_is_refused_by_name() {
+        let doc =
+            format!("{PRICES_ONLY}[storage_nanodollars_per_gib_month]\nSTANDRAD = 23000000\n");
+        let err = StoreCostProfile::from_toml_str(&doc).expect_err("refused");
+        assert!(matches!(err, CostProfileError::Toml(_)), "{err:?}");
+        assert!(err.to_string().contains("STANDRAD"), "{err}");
+    }
+
+    #[test]
+    fn every_storage_class_is_spelled_the_same_in_a_file_and_in_a_listing() {
+        for class in StorageClass::ALL {
+            let doc = format!(
+                "{PRICES_ONLY}[storage_nanodollars_per_gib_month]\n{} = 7\n",
+                class.name()
+            );
+            let parsed = StoreCostProfile::from_toml_str(&doc).expect("load");
+            assert_eq!(
+                parsed.storage_nanodollars_per_gib_month,
+                BTreeMap::from([(class, 7)])
+            );
+            assert_eq!(StorageClass::from_name(class.name()), Some(class));
+        }
+        assert_eq!(StorageClass::from_name("standard"), None);
     }
 }
