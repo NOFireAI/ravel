@@ -4,8 +4,9 @@ name: brig-image
 # it with .brig/check-image.sh, and on main publishes it as
 # ghcr.io/nofireai/ravel-dev. It holds the toolchain rust-toolchain.toml
 # names, a registry filled for Cargo.lock and scripts/brig-review.sh, so it is
-# rebuilt when any of them changes. Each platform builds on its native runner, so no step runs under
-# emulation. A pull request builds and checks both and pushes nothing.
+# rebuilt when any of them changes. Each platform builds on its native runner,
+# so no step runs under emulation. A pull request builds and checks both and
+# pushes nothing.
 on:
   push:
     branches:

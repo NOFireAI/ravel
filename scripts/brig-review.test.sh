@@ -70,9 +70,17 @@ cat >"$tmp/bin/claude" <<STUB
 } >"$tmp/claude.values"
 exit 7
 STUB
+# Each stub records whether it could read the session token, from its own
+# environment or, on Linux, from the one its parent started with. A commit can
+# replace rustc and cargo with programs of its own.
 for tool in rustc cargo; do
   cat >"$tmp/bin/$tool" <<STUB
 #!/bin/sh
+parent=clean
+if [ -r "/proc/\$PPID/environ" ] && tr '\\0' '\\n' <"/proc/\$PPID/environ" | grep -qx "FLEET_SESSION_TOKEN=$token"; then
+  parent=leak
+fi
+echo "$tool session:\${FLEET_SESSION_TOKEN:-unset} parent:\$parent" >>"$tmp/tool.env"
 [ ! -e "$tmp/no-toolchain" ] || exit 1
 echo "$tool stub"
 STUB
@@ -89,7 +97,9 @@ git -C "$src" config user.name t
 git -C "$src" config user.email t@example.com
 git -C "$src" checkout -q -b main
 echo base >"$src/f"
-git -C "$src" add f
+# A checkout runs the filter that git is configured with for this file.
+echo 'f filter=probe' >"$src/.gitattributes"
+git -C "$src" add f .gitattributes
 git -C "$src" commit -q -m base
 fork=$(git -C "$src" rev-parse HEAD)
 git -C "$src" checkout -q -b feature
@@ -107,6 +117,13 @@ done
 git clone -q --bare "$src" "$tmp/remote.git"
 printf 'review this change\n' >"$tmp/prompt.md"
 git config --file "$tmp/.gitconfig" trace2.normalTarget "$tmp/git.trace"
+cat >"$tmp/bin/probe-filter" <<STUB
+#!/bin/sh
+echo "session:\${FLEET_SESSION_TOKEN:-unset}" >>"$tmp/filter.env"
+cat
+STUB
+chmod +x "$tmp/bin/probe-filter"
+git config --file "$tmp/.gitconfig" filter.probe.smudge "$tmp/bin/probe-filter"
 
 run_review() {
   env -i PATH="$tmp/bin:$PATH" HOME="$tmp" CARGO_HOME="$tmp" \
@@ -145,6 +162,11 @@ done
 check "no token value in the output" "$leak"
 check "claude does not get the session token, the prompt URL or the git helper, and no process still holds the token" \
   "$([ "$(tr '\n' ' ' <"$tmp/claude.env")" = 'session:unset prompt_url:unset git_config:unset model:set parent:clean ' ] && echo 0 || echo 1)"
+
+check "rustc and cargo cannot read the session token" \
+  "$([ "$(tr '\n' '|' <"$tmp/tool.env")" = 'rustc session:unset parent:clean|cargo session:unset parent:clean|' ] && echo 0 || echo 1)"
+check "a checkout filter cannot read the session token" \
+  "$([ "$(cat "$tmp/filter.env" 2>/dev/null)" = 'session:unset' ] && echo 0 || echo 1)"
 
 check "a fetch starts no git maintenance" \
   "$(grep -q 'fetch' "$tmp/git.trace" && ! grep -q 'maintenance run' "$tmp/git.trace" && echo 0 || echo 1)"
