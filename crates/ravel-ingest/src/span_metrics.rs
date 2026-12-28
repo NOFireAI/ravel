@@ -17,6 +17,10 @@
 //! - **Success-time.** `acks_ok`/`acks_err` are recorded when a flush's strict
 //!   waiters are acked, i.e. at the flush's terminal outcome. They count
 //!   strict-mode waiters only.
+//! - **Data-PUT time.** `data_puts` counts a flush, under the trigger that
+//!   opened it, once the PUT of its data object is accepted. A flush abandoned
+//!   before or at that PUT is in `flushes_by_*` and not here; one abandoned at
+//!   its commit-record PUT is in both.
 //!
 //! One field name differs from [`crate::LogIngestMetricsSnapshot`]'s, because
 //! the unit differs: `buffered_spans_total`. There is no
@@ -32,6 +36,7 @@ use ravel_types::TenantHash;
 use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::TenantPutAttribution;
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
+use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
 use crate::generation::HandBackReason;
 use crate::metrics::{FlushTrigger, ShardSkew, ShardSkewStats};
 
@@ -267,6 +272,9 @@ pub struct SpanIngestMetrics {
     /// written (ADR-5479 decision 5). Counts rows, where the `abandoned_*`
     /// counters count flushes of either mode.
     acked_rows: AckedRowCounters,
+    /// Data objects put and their body bytes, by flush trigger (ADR-5559
+    /// decision 3). Data-PUT time, unlike `flushes_by_*`.
+    data_puts: DataPutCounters,
 }
 
 /// Point-in-time copy of [`SpanIngestMetrics`] for scraping. See the
@@ -418,6 +426,10 @@ pub struct SpanIngestMetricsSnapshot {
     /// written (ADR-5479 decision 5). The span pipeline leaves
     /// `shutdown_overrun` and `merge_refused` at 0.
     pub acked_rows: AckedRowsSnapshot,
+    /// Data objects put and their body bytes, by the trigger of the flush
+    /// that put them (ADR-5559 decision 3). A flush abandoned before its data
+    /// PUT, or whose data PUT failed, is not in it.
+    pub data_puts: DataPutsSnapshot,
 }
 
 impl SpanIngestMetrics {
@@ -563,6 +575,11 @@ impl SpanIngestMetrics {
     /// a shutdown overrun.
     pub fn acked_rows(&self) -> &AckedRowCounters {
         &self.acked_rows
+    }
+
+    /// One data object of `object_bytes` put by a flush `trigger` opened.
+    pub(crate) fn record_data_put(&self, trigger: FlushTrigger, object_bytes: u64) {
+        self.data_puts.record(trigger, object_bytes);
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -875,6 +892,7 @@ impl SpanIngestMetrics {
             pending_strict_acks: 0,
             pending_ack_shed: 0,
             acked_rows: self.acked_rows.snapshot(),
+            data_puts: self.data_puts.snapshot(),
         }
     }
 }
