@@ -1580,28 +1580,33 @@ impl std::fmt::Display for ResolvedL1PartMemoryTarget {
 
 /// This host's usable memory in bytes: the one detector `ravel-cli maintain`
 /// and `ravel-server`'s `HostProfile::detect` both call. On Linux it is
-/// `/proc/meminfo`'s `MemTotal` capped by a finite cgroup memory limit (v2
-/// `memory.max`, else v1 `memory.limit_in_bytes`), because a container reads the
-/// host's `MemTotal` and a share of it alone would size against memory the
-/// container may not use; on macOS it is `sysctl -n hw.memsize`. `None` when
-/// none of these can be read or parsed, and on every other target.
+/// `/proc/meminfo`'s `MemTotal` capped by the smallest finite memory limit on
+/// this process's own cgroup or any ancestor up to the cgroup mount point (v2
+/// `memory.max` or v1 `memory.limit_in_bytes`, see [`crate::cgroup`]; when the
+/// cgroup cannot be resolved, by the limit at the fixed path under
+/// `/sys/fs/cgroup` alone), because
+/// `MemTotal` is the host's figure inside a container or a limited systemd unit
+/// and a share of it alone would size against memory the process may not use;
+/// on macOS it is `sysctl -n hw.memsize`. `None` when none of these can be read
+/// or parsed, and on every other target.
 pub fn detect_host_memory_total_bytes() -> Option<u64> {
     detect_host_memory_total_bytes_impl()
 }
 
 #[cfg(target_os = "linux")]
 fn detect_host_memory_total_bytes_impl() -> Option<u64> {
-    let mem_total = std::fs::read_to_string("/proc/meminfo")
+    host_memory_total_bytes_at(std::path::Path::new("/"))
+}
+
+/// The Linux detector over the `/proc` and cgroup mounts under `root`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn host_memory_total_bytes_at(root: &std::path::Path) -> Option<u64> {
+    let mem_total = std::fs::read_to_string(root.join("proc/meminfo"))
         .ok()
         .and_then(|contents| parse_meminfo_total_bytes(&contents));
-    let cgroup_limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .and_then(|contents| parse_cgroup_memory_limit(&contents))
-        .or_else(|| {
-            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                .ok()
-                .and_then(|contents| parse_cgroup_memory_limit(&contents))
-        });
+    let cgroup_limit = crate::cgroup::CgroupMemory::resolve(root)
+        .limit()
+        .map(|limit| limit.bytes);
     effective_memory_total(mem_total, cgroup_limit)
 }
 
@@ -1651,8 +1656,7 @@ fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
 /// A cgroup memory limit file as a finite byte limit. `max`, the v1 no-limit
 /// sentinel (any value at or above 2^60), `0` and anything malformed are
 /// `None`, so an unlimited cgroup caps nothing.
-#[cfg(any(target_os = "linux", test))]
-fn parse_cgroup_memory_limit(contents: &str) -> Option<u64> {
+pub(crate) fn parse_cgroup_memory_limit(contents: &str) -> Option<u64> {
     let raw = contents.trim();
     if raw == "max" {
         return None;
