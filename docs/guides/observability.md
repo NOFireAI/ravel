@@ -231,6 +231,18 @@ never counts on `ravel_ingest_acks_ok_total`, which counts strict waiters only.
 | `ravel_ingest_flushes_by_arrival_total` | Flushes opened by a strict write under the arrival policy (header `strict-arrival`, or `--strict-flush-policy arrival`), in the write handler when the tenant had no flush in flight on the shard, or on the reap of that flush for the writes that coalesced behind it. |
 | `ravel_ingest_arrival_coalesced_total` | Strict-arrival writes that found a flush in flight on their shard and were folded into the one flush the reap opens, instead of opening their own. |
 | `ravel_ingest_flushes_manual_total` | Flushes opened by an explicit, shutdown, or drop-path drain. |
+| `ravel_ingest_data_puts_by_size_total` | Data objects put by flushes opened by a buffer that reached target_bytes. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
+| `ravel_ingest_data_put_bytes_by_size_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_by_size_total`: each object's size, once. |
+| `ravel_ingest_data_puts_by_age_total` | Data objects put by flushes opened by a buffer that aged past the fixed delay. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
+| `ravel_ingest_data_put_bytes_by_age_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_by_age_total`: each object's size, once. |
+| `ravel_ingest_data_puts_by_age_adaptive_total` | Data objects put by flushes opened by the adaptive-delay age trigger. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). Zero for logs and spans, which have no adaptive delay. |
+| `ravel_ingest_data_put_bytes_by_age_adaptive_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_by_age_adaptive_total`: each object's size, once. |
+| `ravel_ingest_data_puts_by_age_floor_total` | Data objects put by flushes opened by the sub-floor hold (`--idle-flush-byte-floor`). See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
+| `ravel_ingest_data_put_bytes_by_age_floor_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_by_age_floor_total`: each object's size, once. |
+| `ravel_ingest_data_puts_by_arrival_total` | Data objects put by flushes opened by a strict write under the arrival policy. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
+| `ravel_ingest_data_put_bytes_by_arrival_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_by_arrival_total`: each object's size, once. |
+| `ravel_ingest_data_puts_manual_total` | Data objects put by flushes opened by an explicit, shutdown, or drop-path drain. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
+| `ravel_ingest_data_put_bytes_manual_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_manual_total`: each object's size, once. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
 | `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned by retry-budget or lifetime exhaustion. |
 | `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
@@ -320,11 +332,39 @@ process still renders a real (possibly zero) sample for each:
 - `ravel_ingest_flush_trigger_deferred_total`
 - `ravel_ingest_acknowledged_rows_lost_total`, every cause
 - `ravel_ingest_acknowledged_rows_unwritten`
+- The twelve `ravel_ingest_data_put*` families, the adaptive one included
 - `ravel_ingest_abandoned_hour_bound_total`
 - `ravel_ingest_abandoned_stale_provisioning_total`
 - `ravel_ingest_grace_extended_stale_flushes_total`
 - `ravel_ingest_flush_all_residue_tenants_total`
 - The three `ravel_ingest_clock_lag_*` families
+
+#### Data PUTs by flush trigger
+
+The twelve `ravel_ingest_data_put*` families say how many data objects the
+flushes put, and how large the objects were, by the trigger that opened the
+flush. An ingest process renders 36 series of them, one per family and signal,
+from zero.
+
+- **When a flush counts.** Once, when the store accepts the PUT of its data
+  object. The `ravel_ingest_flushes_*` families count a flush when it opens, so
+  a flush abandoned before that PUT, or whose PUT failed, is in those families
+  only. A flush whose data object landed and whose commit record then failed is
+  in both.
+- **What is one PUT.** One data object, not one HTTP request: a retried PUT
+  counts once. `ravel_store_attempts_total` counts the requests. When the last
+  attempt gets no answer, the flush is abandoned and not counted, although the
+  store may hold the object.
+- **Which bytes.** The body of the object, once per object. They are not wire
+  bytes: retries and request headers are not in them, and neither is the commit
+  record. Where the store counts wire bytes,
+  `ravel_store_wire_bytes_sent_total{task="ingest",op="put"}` has those of all
+  PUTs under that task, without the trigger.
+- **Which trigger.** The one the flush was opened by, as in the
+  `ravel_ingest_flushes_*` families. A size trigger that was deferred
+  (`ravel_ingest_flush_trigger_deferred_total`) and is retried by the age tick
+  opens the flush under an age trigger. While that counter rises, the age
+  families can hold flushes that a full buffer caused.
 
 #### The writer clock-lag alert
 
