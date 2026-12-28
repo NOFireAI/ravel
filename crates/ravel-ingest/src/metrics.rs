@@ -16,7 +16,7 @@
 //! latency histograms docs/ingest.md still lists as future work are not
 //! implemented here.
 //!
-//! Two timing conventions coexist, and mixing them up misreads the numbers:
+//! Three timing conventions coexist, and mixing them up misreads the numbers:
 //!
 //! - **Attempt-time.** [`record_flush`](IngestMetrics::record_flush) fires when
 //!   a flush is *opened* (`shard.rs` `flush_tenant`), before the segment build,
@@ -34,6 +34,10 @@
 //!   strict-mode waiters only: a buffered-mode flush, or an age/size flush with
 //!   no strict waiter attached, records zero on both. They are an ack-outcome
 //!   counter, not a flush-outcome counter, despite sitting next to one.
+//! - **Data-PUT time.** `data_puts` counts a flush, under the trigger that
+//!   opened it, once the PUT of its data object is accepted. A flush abandoned
+//!   before or at that PUT is in `flushes_by_*` and not here; one abandoned at
+//!   its commit-record PUT is in both.
 //!
 //! `flushes_manual` covers every `FlushTrigger::Manual` flush: an explicit
 //! `FlushNow`, the `Shutdown` drain, and the channel-close drop-path drain
@@ -54,6 +58,7 @@ use ravel_types::TenantHash;
 use crate::acked_rows::{AckedRowCounters, AckedRowsSnapshot};
 use crate::attribution::TenantPutAttribution;
 use crate::compat::{CompatRefusalCounters, CompatRefusalReason, CompatRefusalSnapshot};
+use crate::data_puts::{DataPutCounters, DataPutsSnapshot};
 use crate::generation::HandBackReason;
 
 /// Shard indices [`IngestMetrics::new`] preallocates per-shard skew
@@ -484,6 +489,9 @@ pub struct IngestMetrics {
     /// written (ADR-5479 decision 5). Counts points, where the `abandoned_*`
     /// counters count flushes of either mode.
     acked_rows: AckedRowCounters,
+    /// Data objects put and their body bytes, by flush trigger (ADR-5559
+    /// decision 3). Data-PUT time, unlike `flushes_by_*`.
+    data_puts: DataPutCounters,
 }
 
 /// Accumulator behind [`IngestMetrics::shard_skew`], one per shard. Each field
@@ -974,6 +982,10 @@ pub struct IngestMetricsSnapshot {
     /// written (ADR-5479 decision 5). The metrics pipeline leaves
     /// `shutdown_overrun` at 0.
     pub acked_rows: AckedRowsSnapshot,
+    /// Data objects put and their body bytes, by the trigger of the flush
+    /// that put them (ADR-5559 decision 3). A flush abandoned before its data
+    /// PUT, or whose data PUT failed, is not in it.
+    pub data_puts: DataPutsSnapshot,
 }
 
 impl IngestMetrics {
@@ -1179,6 +1191,11 @@ impl IngestMetrics {
     /// a shutdown overrun.
     pub fn acked_rows(&self) -> &AckedRowCounters {
         &self.acked_rows
+    }
+
+    /// One data object of `object_bytes` put by a flush `trigger` opened.
+    pub(crate) fn record_data_put(&self, trigger: FlushTrigger, object_bytes: u64) {
+        self.data_puts.record(trigger, object_bytes);
     }
 
     pub(crate) fn record_put_retry(&self) {
@@ -1495,6 +1512,7 @@ impl IngestMetrics {
             pending_strict_acks: 0,
             pending_ack_shed: 0,
             acked_rows: self.acked_rows.snapshot(),
+            data_puts: self.data_puts.snapshot(),
         }
     }
 }

@@ -1280,6 +1280,8 @@ struct EncodedRlog {
 /// and carried verbatim into the task. Nothing in [`LogFlushCtx::run_flush`]
 /// may re-read the clock or re-derive any of these.
 struct LogPinnedFlush {
+    /// What opened the flush, for the data-PUT counters (ADR-5559 decision 3).
+    trigger: FlushTrigger,
     tenant_hash: ravel_types::TenantHash,
     seq: u64,
     identity: ObjectIdentity,
@@ -1377,6 +1379,7 @@ impl LogFlushCtx {
     /// `finish()`, not in this module.
     async fn run_flush(&self, pinned: LogPinnedFlush, grant: PublishGrant) {
         let LogPinnedFlush {
+            trigger,
             tenant_hash,
             seq,
             identity,
@@ -1739,7 +1742,7 @@ impl LogFlushCtx {
             elapsed_ns(data_put_start_ns, self.clock.now_ns()),
         );
         match data_put {
-            Ok(()) => {}
+            Ok(()) => self.metrics.record_data_put(trigger, data.len() as u64),
             Err(PutAbort::Refused(refused)) => {
                 self.refuse_compat(tenant_hash, buffered_rows, waiters, refused);
                 return;
@@ -3937,6 +3940,7 @@ impl LogShardActor {
         let max_ingest_ts_ns = max_ingest_ts_ns.unwrap_or(flush_open_ns);
 
         let pinned = LogPinnedFlush {
+            trigger,
             tenant_hash,
             seq,
             identity,

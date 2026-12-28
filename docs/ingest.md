@@ -2687,6 +2687,18 @@ Counters recorded today:
   a later-abandoned flush is counted here as well as in an `abandoned_*`
   counter. Successful flushes = the six trigger counters minus the five
   `abandoned_*` counters, minus `flush_gate_faults`.
+- `data_puts`: data objects put and their body bytes, a pair for each of the
+  same six triggers (ADR-5559 decision 3). The trigger travels in the pinned
+  flush from its open to its data PUT, and the pair moves once per object, when
+  the PUT returns success after any retries. A retry that finds the object
+  already stored by an earlier attempt is a success too. A flush abandoned
+  before its data PUT, or whose data PUT failed, is in the `flushes_*` counters
+  and not here; one abandoned at its commit record is in both. The bytes are
+  the object's size once, not wire bytes, and leave out the commit record. The
+  adaptive pair stays zero on the log and span pipelines, which do not raise
+  that trigger. Exported as `ravel_ingest_data_puts_by_size_total` and
+  `ravel_ingest_data_put_bytes_by_size_total`, and the same two names for each
+  other trigger, by `{mode, signal}`.
 - `flush_gate_faults`: flush whose encode the ADR-1702 write gate returned no
   result for: the job, or one of a log flush's page jobs, panicked, or the
   runtime cancelled it while shutting down. Nothing is stored and the buffered rows are dropped. Such a flush is
