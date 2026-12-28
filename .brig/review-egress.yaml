@@ -1,0 +1,19 @@
+# Brig egress policy for the Ravel `review` target. See "The review target"
+# in docs/internal/dev-in-brig.md.
+#
+# It allows the two crates.io hosts egress.yaml allows, for the crates a newer
+# Cargo.lock adds, and nothing else. It has no routes and names no credential.
+# On a managed host, the address of the service that serves the prompt, the
+# code and the model is allowed by the host's own policy, not by this file,
+# because that address is not the repository's to name.
+apiVersion: brig.sh/v1alpha1
+kind: Policy
+metadata:
+  name: ravel-review-egress
+  description: Default-deny egress for the Ravel review target, with crates.io allowed; no routes and no credential.
+spec:
+  egress:
+    default: deny
+    allow:
+      - host: index.crates.io
+      - host: static.crates.io

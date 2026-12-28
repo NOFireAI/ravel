@@ -3,8 +3,8 @@ name: brig-image
 # Builds the guest image of the Brigfile's targets (.brig/Dockerfile), checks
 # it with .brig/check-image.sh, and on main publishes it as
 # ghcr.io/nofireai/ravel-dev. It holds the toolchain rust-toolchain.toml
-# names and a registry filled for Cargo.lock, so it is rebuilt when either
-# changes. Each platform builds on its native runner, so no step runs under
+# names, a registry filled for Cargo.lock and scripts/brig-review.sh, so it is
+# rebuilt when any of them changes. Each platform builds on its native runner, so no step runs under
 # emulation. A pull request builds and checks both and pushes nothing.
 on:
   push:
@@ -14,6 +14,7 @@ on:
       - .brig/Dockerfile
       - .brig/check-image.sh
       - .dockerignore
+      - scripts/brig-review.sh
       - Cargo.lock
       - rust-toolchain.toml
       - sdk/typescript/.node-version
@@ -24,6 +25,7 @@ on:
       - .brig/Dockerfile
       - .brig/check-image.sh
       - .dockerignore
+      - scripts/brig-review.sh
       - Cargo.lock
       - rust-toolchain.toml
       - sdk/typescript/.node-version

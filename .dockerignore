@@ -42,7 +42,10 @@ docs/
 # produce a byte-identical binary. No build.rs or cargo target reads either
 # tree; the release binaries do not change when they do.
 deploy/
-scripts/
+scripts/*
+# Except the one script .brig/Dockerfile copies into its image. A change to it
+# also rebuilds the COPY . . layers.
+!scripts/brig-review.sh
 
 # Editor/OS cruft.
 **/__pycache__/

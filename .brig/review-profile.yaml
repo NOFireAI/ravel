@@ -1,0 +1,38 @@
+# Brig repository profile for the Ravel `review` target. It differs from
+# profile.yaml in two ways: its deny list leaves out ANTHROPIC_AUTH_TOKEN,
+# because a review receives its model token and base URL in its environment
+# (see "The review target" in docs/internal/dev-in-brig.md), and its size is
+# smaller. Neither profile declares a secret. The image, boot, network,
+# toolchain environment and onboarding seed are the same. Keep the two in
+# step.
+name: ravel-review
+desc: Ravel review sandbox, with Claude Code, the pinned Rust toolchain and no secret
+image: ghcr.io/nofireai/ravel-dev:latest
+genericBoot: true
+network: isolated
+guestHome: /root
+binary: bash
+headless: true
+# A profile must declare a size. The Brigfile's target sets the size the
+# sandbox runs at.
+mem: 12288
+cpus: 4
+env:
+  - { name: IS_SANDBOX, value: '1' }
+  - { name: CARGO_BUILD_JOBS, value: '4' }
+  - { name: RUSTUP_HOME, value: /usr/local/rustup }
+  - { name: CARGO_HOME, value: /usr/local/cargo }
+  - { name: npm_config_cache, value: /opt/npm-cache }
+# A review gets its model token and base URL from its environment
+# (scripts/brig-review.sh), so ANTHROPIC_AUTH_TOKEN is not denied here.
+# CLAUDE_CODE_USE_BEDROCK and CLAUDE_CODE_USE_VERTEX would move Claude Code
+# off the Anthropic API; with egress denied that reads as a network error.
+deny: [ANTHROPIC_API_KEY, ANTHROPIC_CUSTOM_HEADERS,
+       CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX, OPENAI_API_KEY,
+       AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
+       AWS_BEARER_TOKEN_BEDROCK, GH_TOKEN, GITHUB_TOKEN,
+       GITHUB_ENTERPRISE_TOKEN, CARGO_REGISTRY_TOKEN, RAVEL_REAL_STORE_URL]
+onboarding:
+  file: .claude.json
+  seed: { hasCompletedOnboarding: true, hasTrustDialogAccepted: true }
+  trustKey: [projects, hasTrustDialogAccepted]

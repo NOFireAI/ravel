@@ -546,3 +546,11 @@ connection, a pushed-but-broken main).
   `target/brig/`, defaults `CARGO_BUILD_JOBS` to 4, and execs
   Claude Code or a login shell. It exits 1 outside a Brig sandbox or in a
   linked worktree.
+- `scripts/brig-review.sh --commit SHA --base-ref REF --prompt-url URL
+  --git-remote-url URL --model-base-url URL -- [claude args]`: the guest
+  side of the Brigfile's `review` target, also in the guest image as
+  `/usr/local/bin/brig-review`. `FLEET_SESSION_TOKEN` and
+  `ANTHROPIC_AUTH_TOKEN` come from the environment. It exits 2 on a bad
+  option, 1 on a missing value or no merge base, and otherwise with claude's
+  code. `scripts/brig-review.test.sh` holds the cases
+  (docs/internal/dev-in-brig.md, "The review target").

@@ -10,6 +10,8 @@ defaultTarget: dev
 profiles:
   ravel:
     file: .brig/profile.yaml
+  ravel-review:
+    file: .brig/review-profile.yaml
 policies:
   egress:
     file: .brig/egress.yaml
@@ -17,6 +19,8 @@ policies:
     file: .brig/claude.yaml
   github:
     file: .brig/github.yaml
+  review-egress:
+    file: .brig/review-egress.yaml
 targets:
   dev:
     profile: ravel
@@ -25,3 +29,13 @@ targets:
       cpus: 8
       mem: 12288
     args: [scripts/brig-dev.sh]
+  # A review reads a diff and runs one crate's tests. It has no model
+  # credential of its own and no GitHub access: scripts/brig-review.sh gets
+  # both from its environment. See docs/internal/dev-in-brig.md.
+  review:
+    profile: ravel-review
+    policies: [review-egress]
+    overrides:
+      cpus: 4
+      mem: 12288
+    args: [scripts/brig-review.sh]

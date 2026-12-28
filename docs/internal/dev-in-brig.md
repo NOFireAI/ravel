@@ -132,6 +132,79 @@ make brig-stop NAME=4405-brig
 make brig NAME=4405-brig
 ```
 
+## The review target
+
+`brig run --target review` starts a sandbox for one code review: the commit
+under review checked out detached, with the Rust toolchain. The review agent
+reads the diff against the merge base and the files, and runs one crate's
+tests. CI owns the build, lint and the full test suite. The target differs
+from `dev` in four ways: it uses `.brig/review-profile.yaml`, it uses the one
+policy `review-egress` (`.brig/review-egress.yaml`, default-deny egress to
+`index.crates.io` and `static.crates.io`, no routes, no credential), it runs
+`scripts/brig-review.sh`, and it boots with 4 vCPUs and 12288 MB.
+
+The image carries the script as `/usr/local/bin/brig-review`, for a sandbox
+that mounts no checkout. That copy comes from `main`: a pull request that
+edits the script is reviewed with the published one. `brig run --target
+review` runs the copy in your checkout.
+
+```sh
+brig-review --commit <sha> --base-ref <ref> --prompt-url <url> \
+  --git-remote-url <url> --model-base-url <url> -- <claude args...>
+```
+
+| Option | Variable | Meaning |
+| --- | --- | --- |
+| `--commit` | `FLEET_COMMIT_SHA` | The commit under review |
+| `--base-ref` | `FLEET_BASE_REF` | The branch the commit is reviewed against |
+| `--prompt-url` | `FLEET_PROMPT_URL` | Where the prompt is fetched from |
+| `--git-remote-url` | `FLEET_GIT_REMOTE_URL` | The git remote that holds the commit |
+| `--model-base-url` | `ANTHROPIC_BASE_URL` | The model endpoint |
+| none | `FLEET_SESSION_TOKEN` | Bearer token for the prompt service and the git remote |
+| none | `ANTHROPIC_AUTH_TOKEN` | The model token |
+
+All seven values are required, and the script accepts neither token as an
+argument. The five plain values travel as arguments because Brig replaces
+every environment value of 4 bytes or more with `[masked]` in the command's
+output, which would cut every `main` out of a review of a branch against
+`main`. An option wins over its variable, and the variable is used when the
+option is missing. When the first argument is neither one of the five options
+nor `--`, every argument goes to `claude` and all seven values come from the
+environment.
+
+The script fetches the prompt into a mode 0600 file, then fetches the commit
+and the base branch at depth 200, doubling the depth up to 3200 until
+`git merge-base` succeeds. Before it starts `claude -p` on the prompt, it
+drops `FLEET_SESSION_TOKEN`, `FLEET_PROMPT_URL` and the git credential helper
+and replaces its own shell, so the agent has no git credential. The agent
+still holds `ANTHROPIC_AUTH_TOKEN`, which it needs to call the model. The
+exit code is claude's.
+
+Build output goes to a `target/` directory beside the checkout, in the
+guest's temporary directory, and is removed when `claude` exits. The guest
+root disk is 16 GiB, so a crate with a large dependency tree may not fit. A commit whose
+`rust-toolchain.toml` names a toolchain the image lacks is still reviewed,
+but the sandbox cannot download the toolchain, so the review cannot build or
+test.
+
+A repository profile cannot bind a host environment variable, so the host
+that runs the target forwards the two tokens with `BRIG_FORWARD_ENV`:
+
+```sh
+export FLEET_SESSION_TOKEN=... ANTHROPIC_AUTH_TOKEN=...
+export BRIG_FORWARD_ENV="FLEET_SESSION_TOKEN ANTHROPIC_AUTH_TOKEN"
+brig config --target review     # what the target resolves to, boots nothing
+brig run --target review -f Brigfile -- scripts/brig-review.sh \
+  --commit <sha> --base-ref main --prompt-url https://... \
+  --git-remote-url https://github.com/NOFireAI/ravel.git \
+  --model-base-url https://... --
+```
+
+The egress policy must also allow the hosts of the prompt URL, the git remote
+and the model. On a managed host, the host's own policy allows them.
+`scripts/brig-review.test.sh` runs the script against a local repository with
+no Brig and no network.
+
 ## Limits
 
 - Brig runs no containers in the guest. `make rustfs`, `make quickstart`,
@@ -164,9 +237,11 @@ make brig NAME=4405-brig
 
 | File | What it holds |
 | --- | --- |
-| `Brigfile` | The `dev` target: profile, policies, size and arguments |
+| `Brigfile` | The `dev` and `review` targets: profile, policies, size and arguments |
 | `.brig/profile.yaml` | The image, the guest environment and the denied keys |
 | `.brig/egress.yaml`, `.brig/claude.yaml`, `.brig/github.yaml` | The egress list and the routes |
 | `.brig/Dockerfile`, `.brig/check-image.sh` | The guest image and its check, built by `.github/workflows/brig-image.yml` |
 | `scripts/brig.sh` | The host side of the `make brig*` targets |
 | `scripts/brig-dev.sh` | The guest side: the environment, then Claude Code or a shell |
+| `.brig/review-profile.yaml`, `.brig/review-egress.yaml` | The `review` target's profile and egress list |
+| `scripts/brig-review.sh`, `scripts/brig-review.test.sh` | The guest side of `review`, and its cases |
