@@ -983,9 +983,12 @@ a store.
 
 The full report needs `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`
 and `s3:ListMultipartUploadParts`. Without the first, the command lists current
-objects with `s3:ListBucket`, and the `noncurrent` row has no figure. If the
-listing of one upload's parts is refused, the whole `incomplete_upload` row has
-no figure.
+objects with `s3:ListBucket`, and the `noncurrent` row has no figure. None of
+those objects can be priced either, whatever the cost profile holds, because
+the plain listing carries no storage class in this build. Only incomplete
+uploads, whose own listing gives a class, can then have a price. If the listing
+of one upload's parts is refused, the whole `incomplete_upload` row has no
+figure.
 
 No role file under [`deploy/iam`](../../deploy/iam/README.md) grants any of the
 three, and each `s3:ListBucket` grant in those files names the prefixes it
@@ -998,30 +1001,11 @@ allows. So with a shipped role:
   only. The other three allow narrower prefixes below a tenant, such as
   `t/<tenant_hash>/<signal>/l0/`.
 - The report then has current objects only, with `noncurrent` and
-  `incomplete_upload` in `total.left_out`.
+  `incomplete_upload` in `total.left_out`, and no part of it is priced.
 
-For the full report, add these statements to the policy of the identity that
-runs the command, with your bucket name:
-
-```json
-[
-  {
-    "Sid": "InventoryListBucket",
-    "Effect": "Allow",
-    "Action": ["s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
-    "Resource": "arn:aws:s3:::my-ravel-bucket"
-  },
-  {
-    "Sid": "InventoryListUploadParts",
-    "Effect": "Allow",
-    "Action": "s3:ListMultipartUploadParts",
-    "Resource": "arn:aws:s3:::my-ravel-bucket/*"
-  }
-]
-```
-
-They have no prefix condition, so they show every key of the bucket. They were
-not tried against AWS.
+For the full report, add the two statements in
+[Inventory listings](../../deploy/iam/README.md#inventory-listings-granted-by-no-template)
+to the policy of the identity that runs the command.
 
 ### Key classes
 
@@ -1048,11 +1032,25 @@ it was written, not from when it was replaced. Each band includes its lower
 bound and excludes its upper bound. A time in the future counts in `under_1d`,
 and an entry with no time counts in `unknown`.
 
-The storage class comes from the version and upload listings. Where the
-listing gives none, as on GCS and Azure, the row is `not reported` and has no
-price: the command does not guess `STANDARD`. A price is the bytes times the
-price per GiB-month. It leaves out minimum billable sizes and minimum storage
-durations.
+The storage class comes from the version and upload listings. The plain object
+listing gives none. The command uses it on GCS and Azure, and on S3 when the
+version listing is refused. Entries with no class are in the row `not reported`,
+which has no price: the command does not guess `STANDARD`. A price is the bytes
+times the price per GiB-month. It leaves out minimum billable sizes and minimum
+storage durations.
+
+When a cost profile is given and nothing is priced, the `storage cost` line says
+why:
+
+| Reason on the line | What to do |
+|---|---|
+| `no storage class was reported for <n> bytes` | The profile is not the cause. On S3, check that the identity [may list versions](#permissions-on-s3). |
+| `profile "<name>" has no storage price for <n> bytes of a reported storage class` | Add a price for each class that the table names and shows as `not priced`. A class that the profile format does not know cannot be priced. |
+| both, joined by `, and` | Both of the above. |
+| `no bytes were listed` | Nothing: there is nothing to price. |
+
+The JSON form has no field for this reason. The `storage_classes` rows show it:
+`storage_class` is `null` for the bytes with no class.
 
 ### JSON output
 
