@@ -109,7 +109,7 @@ use axum::routing::get;
 use ravel_cache::CacheMetricsSnapshot;
 use ravel_catalog::Catalog;
 use ravel_ingest::{
-    AdmissionController, FlushPhase, HandBackReason, IngestMetricsSnapshot, IngestRouter,
+    AdmissionController, DataPutTotals, DataPutsSnapshot, FlushPhase, HandBackReason, IngestMetricsSnapshot, IngestRouter,
     LatencyHistogramSnapshot, LogIngestMetricsSnapshot, LogIngestRouter, LogLatencySnapshot,
     ProvisioningReadCause, SpanIngestMetricsSnapshot, SpanIngestRouter, StrictAckPhase,
     TenantPutAttribution, TenantUsage,
@@ -1583,6 +1583,10 @@ pub struct IngestPipelineSnapshot {
     /// real (zero, unless the flag is set) sample too.
     pub flushes_by_age_floor: u64,
     pub flushes_manual: u64,
+    /// Data objects put and their body bytes, by the trigger of the flush that
+    /// put them (ADR-5559 decision 3). Carried for every signal and trigger,
+    /// the adaptive one included, which stays zero for logs and spans.
+    pub data_puts: DataPutsSnapshot,
     pub put_retries: u64,
     pub abandoned_retry_exhausted: u64,
     /// Flushes abandoned by their flush-open deadline while queued for a
@@ -1841,6 +1845,7 @@ impl IngestPipelineSnapshot {
             flushes_by_age: snapshot.flushes_by_age,
             flushes_by_age_floor: snapshot.flushes_by_age_floor,
             flushes_manual: snapshot.flushes_manual,
+            data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
@@ -1907,6 +1912,7 @@ impl IngestPipelineSnapshot {
             flushes_by_age: snapshot.flushes_by_age,
             flushes_by_age_floor: snapshot.flushes_by_age_floor,
             flushes_manual: snapshot.flushes_manual,
+            data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
@@ -1972,6 +1978,7 @@ impl IngestPipelineSnapshot {
             flushes_by_age: snapshot.flushes_by_age,
             flushes_by_age_floor: snapshot.flushes_by_age_floor,
             flushes_manual: snapshot.flushes_manual,
+            data_puts: snapshot.data_puts,
             put_retries: snapshot.put_retries,
             abandoned_retry_exhausted: snapshot.abandoned_retry_exhausted,
             abandoned_queue_deadline: snapshot.abandoned_queue_deadline,
@@ -2174,6 +2181,99 @@ fn rerouted_flushes_for(pipeline: &IngestPipelineSnapshot, reason: HandBackReaso
     }
 }
 
+/// The two data-PUT families of each flush trigger: the PUT count, the byte
+/// count, the flush family they are read against, what opened the flush, and
+/// the snapshot's figures.
+type DataPutFamily = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&DataPutsSnapshot) -> DataPutTotals,
+);
+
+const DATA_PUT_FAMILIES: [DataPutFamily; 6] = [
+    (
+        "ravel_ingest_data_puts_by_size_total",
+        "ravel_ingest_data_put_bytes_by_size_total",
+        "ravel_ingest_flushes_by_size_total",
+        "the size trigger",
+        |puts| puts.by_size,
+    ),
+    (
+        "ravel_ingest_data_puts_by_age_total",
+        "ravel_ingest_data_put_bytes_by_age_total",
+        "ravel_ingest_flushes_by_age_total",
+        "the fixed age trigger",
+        |puts| puts.by_age,
+    ),
+    (
+        "ravel_ingest_data_puts_by_age_adaptive_total",
+        "ravel_ingest_data_put_bytes_by_age_adaptive_total",
+        "ravel_ingest_flushes_by_age_adaptive_total",
+        "the adaptive-delay age trigger",
+        |puts| puts.by_age_adaptive,
+    ),
+    (
+        "ravel_ingest_data_puts_by_age_floor_total",
+        "ravel_ingest_data_put_bytes_by_age_floor_total",
+        "ravel_ingest_flushes_by_age_floor_total",
+        "the sub-floor hold (--idle-flush-byte-floor)",
+        |puts| puts.by_age_floor,
+    ),
+    (
+        "ravel_ingest_data_puts_by_arrival_total",
+        "ravel_ingest_data_put_bytes_by_arrival_total",
+        "ravel_ingest_flushes_by_arrival_total",
+        "a strict-arrival write",
+        |puts| puts.by_arrival,
+    ),
+    (
+        "ravel_ingest_data_puts_manual_total",
+        "ravel_ingest_data_put_bytes_manual_total",
+        "ravel_ingest_flushes_manual_total",
+        "an explicit, shutdown, or drop-path drain",
+        |puts| puts.manual,
+    ),
+];
+
+/// Data objects put and their body bytes, one family per flush trigger and
+/// measure (ADR-5559 decision 3). A trigger is a family and not a label, as in
+/// the flush families: the label allowlist has no key for it.
+fn render_data_put_families(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
+    for (puts_name, bytes_name, flushes_name, opened_by, totals) in DATA_PUT_FAMILIES {
+        let puts_help = format!(
+            "Data objects put by flushes opened by {opened_by}, by signal. Counted once per \
+             object when the store accepts its PUT, not per attempt or multipart part. \
+             {flushes_name} counts flushes when they open, so it also holds those abandoned \
+             before the data PUT or whose data PUT failed; this does not."
+        );
+        let bytes_help = format!(
+            "Body bytes of the data objects counted by {puts_name}, by signal: each object's \
+             size once. Not wire bytes: retries, request headers and commit records are not \
+             included."
+        );
+        for (name, help, value) in [
+            (
+                puts_name,
+                puts_help,
+                (|totals| totals.puts) as fn(DataPutTotals) -> u64,
+            ),
+            (bytes_name, bytes_help, |totals| totals.bytes),
+        ] {
+            write_header(out, name, &help, "counter");
+            for pipeline in pipelines {
+                write_sample(
+                    out,
+                    name,
+                    &[Label::Mode(mode), Label::Signal(pipeline.signal)],
+                    value(totals(&pipeline.data_puts)),
+                );
+            }
+        }
+    }
+}
+
 fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelineSnapshot]) {
     fn labels(mode: Mode, signal: Signal) -> [Label; 2] {
         [Label::Mode(mode), Label::Signal(signal)]
@@ -2282,6 +2382,8 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             pipeline.flushes_manual,
         );
     }
+
+    render_data_put_families(out, mode, pipelines);
 
     write_header(
         out,
