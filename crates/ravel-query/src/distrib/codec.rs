@@ -1661,14 +1661,14 @@ pub struct WorkerPhase {
 }
 
 /// What a worker measured while it ran one slice (`Summary` field 7,
-/// ADR-4802). Reported only: nothing in it is charged to a series, sample or
+/// ADR-4802). Nothing in it is charged to a series, sample or
 /// memory budget or read to compute an answer; its bytes count toward the
 /// slice byte cap with the summary frame. The coordinator charges the slice's
 /// GETs to the phases it names (ADR-5559 decision 4), never more of them than
 /// the summary's own accounting holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkerSliceReport {
-    /// From the start of the worker's slice run to the reading this report
+    /// From the start of the slice's pinned resolve to the reading this report
     /// was built at.
     pub wall_ns: u64,
     /// Each phase the worker reported, indexed by [`QueryPhase::index`];

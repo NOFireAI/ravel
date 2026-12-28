@@ -781,6 +781,52 @@ async fn log_and_span_slices_report_their_reads_by_phase() {
     }
 }
 
+/// A log or span slice that stops at its byte budget reports the GETs it
+/// issued up to there.
+#[tokio::test]
+async fn a_log_or_span_slice_over_its_byte_budget_reports_its_reads() {
+    for (signal, path) in [
+        (Signal::Logs, extra_get_requests::Path::Logs),
+        (Signal::Spans, extra_get_requests::Path::Spans),
+    ] {
+        let memory = Arc::new(MemoryStore::new());
+        let segments = extra_get_requests::write_corpus(&memory, path).await;
+        let counted = counted(memory);
+        let store = counted.for_query();
+        let service = SeriesFetchService::new(
+            SegmentFetcher::new(Arc::clone(&store)),
+            Arc::new(SnapshotSegmentResolver::new(segments.clone())),
+        )
+        .with_monotonic_clock(Arc::new(TestClock::default()))
+        .with_log_fetcher(LogSegmentFetcher::new(Arc::clone(&store)))
+        .with_span_fetcher(SpanSegmentFetcher::new(store));
+        let (channel, server) = serve_loopback(service).await;
+        let request = pb::FetchRequest {
+            budgets: Some(pb::Budgets {
+                max_bytes_scanned: 1,
+                ..pb::Budgets::default()
+            }),
+            ..signal_request(&segments, signal)
+        };
+        let response = SliceFetcher::fetch(&LoopbackSliceFetcher::new(channel), request)
+            .await
+            .expect("a terminal summary");
+        server.abort();
+        assert_eq!(
+            response.status,
+            pb::status::Code::BudgetExceeded,
+            "{signal:?}"
+        );
+        let (requests, bytes) = reported_gets(&response);
+        assert!(requests > 0, "{signal:?}");
+        assert_eq!(
+            Gets { requests, bytes },
+            all_store_gets(&counted.metrics()),
+            "{signal:?}"
+        );
+    }
+}
+
 /// A slice of any signal refused by its pinned resolve reports the record
 /// GETs it issued, and no other GET.
 #[tokio::test]

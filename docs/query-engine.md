@@ -4114,13 +4114,14 @@ image is; see "The SQL-lane distributed scan" below.
 
 ### The worker's slice report (ADR-4802)
 
-A metrics slice's terminal summary carries what the worker measured while it
+A slice's terminal summary carries what the worker measured while it
 ran the slice, in `Summary` field 7, a nested `SliceReport`. The worker times
 the slice on its own monotonic clock (`SeriesFetchService::with_monotonic_clock`
 replaces it, for tests) with the same per-phase timer the PromQL timing block
-uses (see "Stage timings (ADR-4802)"):
+uses (see "Stage timings (ADR-4802)"). The fields are described for a metrics
+slice; what differs for logs and spans follows the list:
 
-- `wall_ns`: from the first statement of the worker's metrics slice run,
+- `wall_ns`: from the start of the slice's pinned resolve,
   after the request's protocol version check and decode, to the clock
   reading taken when this report is built: after the slice's series or
   partial frames are encoded and before this summary is, or at the failure
@@ -4153,27 +4154,61 @@ uses (see "Stage timings (ADR-4802)"):
   budget, as before.
 - `timer_reads`: the clock readings the worker made for this report.
 
-The report is sent on every summary a metrics slice ends with once its pinned
-resolve has succeeded: the raw and pushdown answers
-(`a_worker_reports_its_slice_times_exactly`) and six refusals. The
+A logs or spans slice sends the same report with the GET figures of the
+phases the store saw them in: a log segment read in ranges has its metadata
+GETs under `probe` and its block GETs under `scan`, and a span slice has every
+GET under `scan` (`log_and_span_slices_report_their_reads_by_phase`). Their
+fetchers time no phase, so `scan`'s time covers whole segment fetches, `plan`
+and `probe` read 0 and `wait_ns` and `compute_ns` are absent. The log fetcher
+counts a GET to its phase once it returned, so a log GET that failed is in
+field 1 and in no phase
+(`failed_log_slice_reports_the_segments_it_already_paid_for`).
+
+The report is sent on every summary a slice ends with from its pinned resolve
+on, the deadline apart. For a metrics slice that is the raw and pushdown
+answers (`a_worker_reports_its_slice_times_exactly`) and seven refusals. The
 byte-budget refusal is pinned by `a_worker_reports_its_slice_times_exactly`,
 a refused pushdown merge (over its series cap) by
-`a_pushdown_reduce_is_timed_alone`, and a fetch error, a pushdown with one
+`a_pushdown_reduce_is_timed_alone`, a fetch error, a pushdown with one
 reduce bound, the pushdown refusal for native-histogram series and the
 resolve-scope count refusal by
-`every_listed_refusal_carries_the_slice_report`. A logs or spans slice, a
-slice the worker stopped at its deadline (`expired_slice_summary`), and a
-failure before the fetch (version skew, a malformed request, an unsupported
-scope, a refused resolve) send none. Coordinator-local slices run
-through the same `SeriesFetchService`, so they carry it too.
+`every_listed_refusal_carries_the_slice_report`, and a refused resolve by
+`a_refused_resolve_reports_its_record_gets`. For a logs or spans slice it is
+the answer, a refused resolve (the same test), a fetch error
+(`failed_log_slice_reports_the_segments_it_already_paid_for` and its span
+twin) and the byte-budget refusal
+(`a_log_or_span_slice_over_its_byte_budget_reports_its_reads`). A slice the
+worker stopped at its deadline (`expired_slice_summary`) sends none, and
+neither does a refusal before the pinned resolve (version skew, a malformed
+request, an unsupported scope), which issued no store call. Coordinator-local
+slices run through the same `SeriesFetchService`, so they carry it too.
 
 The coordinator decodes the field into `SliceResponse::timing.report`
 (`SliceTiming`, holding an `Option<WorkerSliceReport>`) in both
 `decode_slice_frames` and `SliceStreamDecoder::finish`, through
 `codec::decode_slice_report`. A phase entry with a name that is not a
 `QueryPhase` name is skipped, and of two entries with one name the first is
-kept. The report is reported only: no fold, budget check or refusal reads it,
-and the field 1 accounting a slice is charged and folded by is unchanged. It
+kept. No budget check or refusal reads the report: field 1 decides what a
+slice is charged. The report decides which phase of the query's cost the
+slice's GETs and their wire bytes are charged to
+(`PhaseAccounting::merge_worker_slice`, ADR-5559 decision 4):
+
+- A phase the report names takes its `get_requests` and `get_wire_bytes`
+  (`a_fan_out_reports_every_worker_read_under_its_phase`).
+- What field 1 holds beyond the report's phases is **unattributed**, a line of
+  its own in the cost report (`stats.phases`, below): every GET of a slice
+  with no report (`an_older_workers_reads_are_unattributed`), a GET under a
+  phase name the coordinator does not know, and the spend of an attempt
+  abandoned before the one that answered
+  (`a_retried_slice_counts_each_attempts_reads_once`). A report whose phases
+  add up to more than field 1, in requests or in bytes, is not used, and the
+  slice's GETs are all unattributed.
+- Field 1's other counters (cache hits, segments opened, decoded bytes and the
+  rest) have no split on the wire and are charged to `scan`.
+
+The query's totals grow by field 1 whatever the report says
+(`a_worker_slice_is_split_by_its_report_and_never_grows`). A federated
+remote's summary is merged by the same rule. The report
 rides in the summary frame, so its bytes count toward the coordinator's
 slice byte cap like the rest of the frame, at most 370 bytes from a worker
 of this build (`the_slice_report_adds_at_most_370_bytes_to_a_summary_frame`,
@@ -4782,16 +4817,15 @@ pooled number: `QueryStats::accounting` is computed as
 full `phase_accounting: PhaseAccountingSnapshot` for callers that want
 the split.
 
-Two entry points issue GETs the phase split cannot attribute without a
-change outside this crate:
+Two kinds of read have a split of their own:
 
 - Federation and distributed fan-out (`federate_discovery`,
   `federate_scalar`, `distrib::client`'s `SliceFetcher`) cross a wire
   boundary as one pooled `QueryAccountingSnapshot`
-  (`SliceResponse.accounting`); a worker's per-slice
-  spend is charged to `scan` on the coordinator side rather than left
-  unaccounted. Splitting it for real would need a wire-format version
-  bump to the coordinator/worker protobuf.
+  (`SliceResponse.accounting`) beside the worker's slice report. A worker's
+  GETs are merged phase by phase from the report, what it leaves out is
+  unattributed, and every other counter is charged to `scan` ("The worker's
+  slice report (ADR-4802)", above).
 - `LogSegmentFetcher`'s three streaming entry points that return a live
   `LogSegmentScan` (`scan_accounted_with_tenant`,
   `scan_whole_accounted_with_tenant`, `scan_accounted_with_tenant_subset`)
@@ -5091,7 +5125,17 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   footer, section and page read the winners' row fetch issues, held apart from
   the ordinary phase-1 `scan`; 0 on any statement that runs no late
   materialization). The rendering iterates `QueryPhase::ALL`, so a phase added to
-  the enum cannot be silently dropped. Per-phase fields: `phase`,
+  the enum cannot be silently dropped. On the PromQL endpoints, the GETs of a
+  distributed or federated query that no known phase claims follow the phases
+  as one more entry, `unattributed`, with only its `s3GetRequests` and
+  `s3GetWireBytes` set ("The worker's slice report (ADR-4802)"). The entry is
+  present only when it is not zero, it is not part of `scan`, and the entries
+  with it still sum to `stats.accounting`
+  (`an_older_workers_reads_are_unattributed`). A distributed query's GETs are
+  in the phase its workers issued them in
+  (`the_response_shows_a_workers_reads_under_their_phases`); what the phases
+  leave out of its slices is `timings.fanout.ledger` ("Fan-out slices",
+  below). Per-phase fields: `phase`,
   `s3GetRequests`, `s3GetWireBytes`, `s3ListRequests`, `cacheHits`,
   `cacheMisses`, `cacheServedBytes`, `lateServedBytes`,
   `decompressedOutputBytes`, `reusedRegionBytes`, `segmentsOpened`,
@@ -5998,7 +6042,7 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
   `scan`, `keyIndex`, `fetch` in that order (the names and order of
   `QueryPhase::ALL`, the same phases as `stats.phases`), each
   `{ busyMs, unionMs, waitMs, computeMs }` (below).
-- `fanout`: `{ wireUnionMs, slices, slicesOmitted }`, present only when the
+- `fanout`: `{ wireUnionMs, slices, slicesOmitted, ledger }`, present only when the
   query dispatched at least one metrics slice ("Fan-out slices", below).
 
 **The identity.** The stages run one after another. Opening a stage closes
@@ -6235,6 +6279,35 @@ whose first slice is refused before the second is polled). `fanout` holds:
   first frame to its fold, merged over every slice with a first-frame
   stamp, listed or not, so overlapping slices count once. `null` when no
   slice carries a stamp.
+- `ledger`: what `stats.phases` leaves out of the slices' GETs (ADR-5559
+  decision 4), over every slice recorded, listed or not
+  (`fanout_lists_64_entries_and_unions_every_stamped_slice`). `recordGets`
+  `{ requests, wireBytes }` is a figure: the record GETs of the workers'
+  pinned resolves, summed over the reports that arrived. The other four count
+  slices, because the coordinator has no figure for the reads behind them:
+  - `slicesUnreported`: answered without a slice report. Their record GETs
+    are unknown; their other GETs are `unattributed`.
+  - `slicesRetried`: answered after an attempt that had reported spend was
+    abandoned. That attempt's record GETs are unknown; its other GETs are
+    `unattributed`.
+  - `slicesLost`: ended as `error`, before a summary was decoded. What the
+    last attempt read is unknown.
+  - `slicesCancelled`: `abandoned` by the coordinator. What they read is
+    unknown.
+
+  When the four counts are zero and the query resolved once, `stats.phases`
+  plus `recordGets` is every GET the store served the query
+  (`a_fan_out_reports_every_worker_read_under_its_phase`,
+  `the_response_shows_a_workers_reads_under_their_phases`). Otherwise the
+  store's count is higher by the unknown reads, which
+  `a_lost_slice_is_counted_and_its_reads_are_the_store_remainder`,
+  `a_cancelled_slice_is_counted_and_its_reads_are_the_store_remainder`,
+  `a_retried_slice_counts_each_attempts_reads_once` and
+  `an_older_workers_reads_are_unattributed` measure at the store. A query that
+  resolved again after a snapshot invalidation has the slices of every attempt
+  here, and only the last attempt's reads in `stats.phases`. An attempt lost
+  inside the transport and dispatched again there (ravel-server's
+  `RoutingSliceFetcher`) reports no spend, so no count shows it.
 
 Each entry, keys exact. The coordinator fills `index`, `segments`, `status`,
 `wallMs`; the transport fills `firstFrameMs` and `worker`; the worker's own
@@ -6296,9 +6369,11 @@ figures are present for every worker that sends the report. The first-frame
 reading is not counted in `timerReads`: the decoder holds the clock, not the
 `QueryTimings`.
 
-Nothing in an entry is charged to a budget, read by `fold_slice` or used to
+Nothing in an entry is charged to a budget or used to
 compute an answer (`an_older_worker_is_reported_not_reported` pins that a
-slice without a report merges and folds as one with). The exact figures over
+slice without a report merges and costs in total as one with). `fold_slice`
+reads the report's per-phase GETs to split the slice's cost ("The worker's
+slice report (ADR-4802)"). The exact figures over
 two overlapping slices are pinned by
 `two_slice_query_reports_each_slice_exactly`, the `null`s without a stamp by
 `wire_union_is_null_without_first_frame_stamps`, and the block on both
@@ -6416,8 +6491,10 @@ docs/reference/http-api.md for the route).
   reaching them ("Stage timings (ADR-4802)", Counts).
 - `phases`: one entry per query phase in the shape of a `stats.phases`
   entry, read from the live per-phase handles of every lane and attempt
-  the request ran, summed phase by phase and not pooled. A GET counts as
-  soon as it is issued, so a GET held when the query ended is in it.
+  the request ran, summed phase by phase and not pooled, with the
+  `unattributed` entry when it is not zero. A GET counts as
+  soon as it is issued, so a GET held when the query ended is in it. A
+  worker's GETs count when its summary is folded.
 
 The success path reads the clock no more than it did before the record
 existed; another exit may add one reading for its stage in flight and one
@@ -6445,16 +6522,16 @@ also pins a record of exactly 16,384 bytes listing its entries and one byte
 more listing one fewer). One pass measures each entry once and predicts the
 record's length for each count listed, `slicesOmitted`'s digits included
 (the same test checks the prediction against the serialized length for
-every count). A record that holds at least `MIN_RECORD_FANOUT_SLICES`, 5,
-entries lists at least 5 whatever their figures: the worst case, not a cap.
+every count). A record that holds at least `MIN_RECORD_FANOUT_SLICES`, 4,
+entries lists at least 4 whatever their figures: the worst case, not a cap.
 With every figure at `u64::MAX`, every phase reported and 128-byte worker
 names of control bytes, which JSON escapes to six bytes each, a record of 8
-entries lists 5 and counts 3, in 16,293 bytes; with 6 listed it would be
-18,645 (16,312 and 18,664 when `slicesOmitted` is already `u64::MAX`;
+entries lists 4 and counts 4, in 14,455 bytes; with 5 listed it would be
+16,807 (14,474 and 16,826 when `slicesOmitted` is already `u64::MAX`;
 `a_worst_case_record_fits_its_bound`). Ordinary entries cost far less: one
 with walls of a few ms, 37 segments, a 14-byte worker name and a raw
 slice's report is 698 bytes, and 8 of them beside the rest of the record at
-its worst case are all listed, in 10,125 bytes
+its worst case are all listed, in 10,639 bytes
 (`eight_ordinary_slices_fit_the_record`). The response block keeps its own
 cap of 64, so a record can list fewer entries than its response.
 

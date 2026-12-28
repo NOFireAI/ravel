@@ -5906,6 +5906,18 @@ fn signal_request(segments: &[SegmentRef], signal: Signal) -> pb::FetchRequest {
     }
 }
 
+/// The GETs and wire bytes of every phase in `response`'s slice report.
+fn reported_gets(response: &crate::distrib::client::SliceResponse) -> (u64, u64) {
+    let report = response.timing.report.as_ref().expect("a slice report");
+    report
+        .phases
+        .iter()
+        .flatten()
+        .fold((0, 0), |(requests, bytes), phase| {
+            (requests + phase.get_requests, bytes + phase.get_wire_bytes)
+        })
+}
+
 /// The worker half of issue #1723 on the RLOG-family path: a log slice that
 /// fetched its first segment and then took a store 503 on the second reports the
 /// first segment's real cost on its terminal `Unavailable` summary, exactly as
@@ -5997,6 +6009,12 @@ fn failed_log_slice_reports_the_segments_it_already_paid_for() {
             "the requests that served them, plus the refused GET, charged as a \
              request and no bytes"
         );
+        // The log fetcher counts a GET to its phase once it returned, so the
+        // refused one is in no phase.
+        assert_eq!(
+            reported_gets(&response),
+            (oracle.total_s3_requests(), oracle.total_s3_bytes())
+        );
     });
 }
 
@@ -6081,6 +6099,10 @@ fn failed_span_slice_reports_the_segments_it_already_paid_for() {
             oracle.total_s3_requests() + 1,
             "and the requests that served them plus the refused GET, which the \
              span fetcher counts once issued"
+        );
+        assert_eq!(
+            reported_gets(&response),
+            (oracle.total_s3_requests() + 1, oracle.total_s3_bytes())
         );
     });
 }
