@@ -71,8 +71,18 @@ fn compactor(flags: &[&str]) -> ravel_maintain::CompactorConfig {
     ];
     argv.extend_from_slice(flags);
     let cli = Cli::try_parse_from(argv).expect("flags parse");
-    let host = HostProfile::new(16, Some(32 << 30), Some(32 << 30), None, None, None);
-    let performance = cli.resolve_performance(host).expect("performance");
+    let host = HostProfile::new(
+        16,
+        Some(32 << 30),
+        Some(32 << 30),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let performance = cli.resolve_performance(&host).expect("performance");
     let gc_runtime = cli
         .resolve_gc_runtime(performance.query_deadline)
         .expect("gc runtime");

@@ -11,8 +11,10 @@
 //! private cgroup namespace, or above a bind-mounted cgroup, is not visible
 //! here and is not accounted for.
 //!
-//! [`CgroupMemory::headroom_bytes`] has no production caller yet; it is here
-//! for the server's memory gate to read.
+//! When several mounts of the hierarchy hold the process's own cgroup, the
+//! chain is built under the one with the shortest root, whose directories reach
+//! furthest up: a bind mount of the cgroup alone would hide its ancestors'
+//! limits.
 
 use std::path::{Path, PathBuf};
 
@@ -75,7 +77,8 @@ pub enum CgroupFallback {
     /// The hierarchy is mounted, but no mount's root is the cgroup path or an
     /// ancestor of it.
     MountRootNotPrefix,
-    /// The resolved directory of the process's own cgroup does not exist.
+    /// A mount's root is the cgroup path or an ancestor of it, but the
+    /// directory of the process's own cgroup exists under no such mount.
     LeafMissing,
 }
 
@@ -136,19 +139,26 @@ impl CgroupMemory {
     /// the directory nearest the leaf when several hold it. A directory whose
     /// limit file is missing or not finite is skipped.
     pub fn limit(&self) -> Option<CgroupLimit> {
-        let mut smallest: Option<CgroupLimit> = None;
-        for dir in &self.chain.dirs {
-            let Some(bytes) = read_limit(dir, self.chain.version) else {
-                continue;
-            };
-            if smallest.as_ref().is_none_or(|found| bytes < found.bytes) {
-                smallest = Some(CgroupLimit {
-                    bytes,
+        // `min_by_key` keeps the first of equal minima.
+        self.limited_dirs()
+            .into_iter()
+            .min_by_key(|limit| limit.bytes)
+    }
+
+    /// Each directory of the chain that carries a finite limit now, with that
+    /// limit, in chain order: nearest the leaf first.
+    pub fn limited_dirs(&self) -> Vec<CgroupLimit> {
+        let version = self.chain.version;
+        self.chain
+            .dirs
+            .iter()
+            .filter_map(|dir| {
+                Some(CgroupLimit {
+                    bytes: read_limit(dir, version)?,
                     dir: dir.clone(),
-                });
-            }
-        }
-        smallest
+                })
+            })
+            .collect()
     }
 
     /// The memory left under the chain's limits, counting inactive file pages
@@ -214,25 +224,39 @@ fn resolve_own_chain(root: &Path, contents: Option<&[u8]>) -> Result<Chain, Cgro
     if mounts.is_empty() {
         return Err(CgroupFallback::NoMatchingMount);
     }
-    let (mount_point, below_mount) = mounts
-        .iter()
-        .find_map(|mount| {
-            let mount_root: Vec<&str> = components(&mount.root).collect();
-            let below = cgroup_path.strip_prefix(mount_root.as_slice())?;
-            Some((&mount.mount_point, below))
-        })
-        .ok_or(CgroupFallback::MountRootNotPrefix)?;
-
-    let mut dir = root.to_path_buf();
-    dir.extend(components(mount_point));
-    let mut dirs = vec![dir.clone()];
-    for component in below_mount {
-        dir.push(component);
-        dirs.push(dir.clone());
+    let mut chosen: Option<(usize, Vec<PathBuf>)> = None;
+    let mut root_is_prefix = false;
+    for mount in &mounts {
+        let mount_root: Vec<&str> = components(&mount.root).collect();
+        let Some(below) = cgroup_path.strip_prefix(mount_root.as_slice()) else {
+            continue;
+        };
+        root_is_prefix = true;
+        // Strictly shorter, so the first mount in the file wins a tie.
+        if chosen
+            .as_ref()
+            .is_some_and(|(shortest, _)| mount_root.len() >= *shortest)
+        {
+            continue;
+        }
+        let mut dir = root.to_path_buf();
+        dir.extend(components(&mount.mount_point));
+        let mut dirs = vec![dir.clone()];
+        for component in below {
+            dir.push(component);
+            dirs.push(dir.clone());
+        }
+        if dir.is_dir() {
+            chosen = Some((mount_root.len(), dirs));
+        }
     }
-    if !dir.is_dir() {
-        return Err(CgroupFallback::LeafMissing);
-    }
+    let Some((_, mut dirs)) = chosen else {
+        return Err(if root_is_prefix {
+            CgroupFallback::LeafMissing
+        } else {
+            CgroupFallback::MountRootNotPrefix
+        });
+    };
     dirs.reverse();
     Ok(Chain {
         version,
@@ -650,21 +674,77 @@ mod tests {
     }
 
     #[test]
-    fn the_first_mount_whose_root_is_a_prefix_is_taken() {
+    fn the_mount_with_the_shortest_prefix_root_is_taken() {
         let fixture = Fixture::new(
             "0::/a/b\n",
             "30 25 0:26 /x /mnt/x rw - cgroup2 cgroup2 rw\n\
              31 25 0:26 /a /mnt/a rw - cgroup2 cgroup2 rw\n\
-             32 25 0:26 / /mnt/all rw - cgroup2 cgroup2 rw\n",
+             32 25 0:26 / /mnt/all rw - cgroup2 cgroup2 rw\n\
+             33 25 0:26 / /mnt/again rw - cgroup2 cgroup2 rw\n",
         );
-        fixture.write("mnt/a/b/memory.max", "1600000000\n");
+        fixture.write("mnt/a/b/memory.max", "1500000000\n");
         fixture.write("mnt/all/a/b/memory.max", "1600000000\n");
+        // The same root later in the file does not win the tie.
+        fixture.write("mnt/again/a/b/memory.max", "1700000000\n");
+        fixture.assert_resolves(
+            CgroupVersion::V2,
+            &["mnt/all/a/b", "mnt/all/a", "mnt/all"],
+            None,
+            Some((1_600_000_000, "mnt/all/a/b")),
+        );
+
+        // Without the leaf under either mount of `/`, the longer root is used.
+        for mount in ["mnt/all", "mnt/again"] {
+            std::fs::remove_dir_all(fixture.path(mount)).expect("remove the mount's tree");
+        }
         fixture.assert_resolves(
             CgroupVersion::V2,
             &["mnt/a/b", "mnt/a"],
             None,
-            Some((1_600_000_000, "mnt/a/b")),
+            Some((1_500_000_000, "mnt/a/b")),
         );
+    }
+
+    #[test]
+    fn a_bind_mount_of_the_own_cgroup_does_not_hide_an_ancestor_limit() {
+        let fixture = Fixture::new(
+            "0::/a/b\n",
+            "30 25 0:26 /a/b /mnt/own rw - cgroup2 cgroup2 rw\n\
+             31 25 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        );
+        fixture.write("mnt/own/memory.max", "max\n");
+        fixture.write("sys/fs/cgroup/a/b/memory.max", "max\n");
+        fixture.write("sys/fs/cgroup/a/memory.max", "1800000000\n");
+        fixture.assert_resolves(
+            CgroupVersion::V2,
+            &["sys/fs/cgroup/a/b", "sys/fs/cgroup/a", MOUNT],
+            None,
+            Some((1_800_000_000, "sys/fs/cgroup/a")),
+        );
+    }
+
+    #[test]
+    fn limited_dirs_lists_each_finite_limit_in_chain_order() {
+        let fixture = systemd_unit("3000000000\n", "2000000000\n");
+        let memory = fixture.resolve();
+        let limit = |bytes, dir| CgroupLimit {
+            bytes,
+            dir: fixture.path(dir),
+        };
+        assert_eq!(
+            memory.limited_dirs(),
+            [limit(3_000_000_000, UNIT), limit(2_000_000_000, SLICE)]
+        );
+        // The files are read again on each call.
+        fixture.write(&format!("{UNIT}/memory.max"), "max\n");
+        fixture.write(&format!("{MOUNT}/memory.max"), "2500000000\n");
+        assert_eq!(
+            memory.limited_dirs(),
+            [limit(2_000_000_000, SLICE), limit(2_500_000_000, MOUNT)]
+        );
+        fixture.write(&format!("{SLICE}/memory.max"), "max\n");
+        fixture.write(&format!("{MOUNT}/memory.max"), "max\n");
+        assert_eq!(memory.limited_dirs(), []);
     }
 
     #[test]

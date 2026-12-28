@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ravel_maintain::cgroup::CgroupMemory;
 use ravel_memory::MemoryBudget;
 
 use crate::config::{Cli, HostProfile, Mode, PERF_SOURCE_FALLBACK, ResolvedPerformanceDefaults};
@@ -100,16 +101,16 @@ pub struct MemoryGateFlags {
 /// files it could read, and the sampler warns once when the two differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMemorySource {
-    /// `MemAvailable` from `/proc/meminfo` alone: no finite cgroup limit is
-    /// in effect, or its files could not be read on this sample.
+    /// `MemAvailable` from `/proc/meminfo` alone: no cgroup on the process's
+    /// chain carries a finite limit, or no limited one's usage files could be
+    /// read on this sample.
     MemInfo,
-    /// The smaller of `MemAvailable` and the cgroup's own headroom, the
-    /// limit minus its current usage plus its inactive file cache (v2
-    /// `memory.max`, `memory.current` and `memory.stat`'s `inactive_file`;
-    /// v1 `memory.limit_in_bytes`, `memory.usage_in_bytes` and
-    /// `memory.stat`'s `total_inactive_file`). Resolved at startup when the
-    /// host profile carries a finite cgroup limit, the branch the budget
-    /// derivation takes too.
+    /// The smaller of `MemAvailable` and the headroom of the process's cgroup
+    /// chain: the smallest limit minus usage plus inactive file cache over the
+    /// cgroups with a finite limit, from the process's own up to the cgroup
+    /// mount point ([`CgroupMemory::headroom_bytes`]). Resolved at startup
+    /// when the host profile carries a finite cgroup limit, whether that limit
+    /// is the process's own or shared.
     MemInfoAndCgroup,
     /// The cgroup headroom alone, because `/proc/meminfo` could not be read
     /// on this sample. Never resolved at startup: a host without
@@ -328,7 +329,7 @@ pub fn resolve(
     flags: MemoryGateFlags,
     mode: Mode,
     performance: &ResolvedPerformanceDefaults,
-    host: HostProfile,
+    host: &HostProfile,
     jemalloc: bool,
 ) -> Result<MemoryGate, MemoryGateFloorError> {
     let off = if !mode.uses_memory_budget() {
@@ -423,7 +424,7 @@ impl Cli {
     pub fn resolve_memory_gate(
         &self,
         performance: &ResolvedPerformanceDefaults,
-        host: HostProfile,
+        host: &HostProfile,
     ) -> anyhow::Result<MemoryGate> {
         let flags = MemoryGateFlags {
             min_available_bytes: self.gates.memory_gate_min_available_bytes,
@@ -444,49 +445,30 @@ impl Cli {
     }
 }
 
-/// The files one available-memory sample reads, each at its fixed path.
+/// The host-wide file one available-memory sample reads. The cgroup files are
+/// not here: [`CgroupMemory`] resolves their directories and reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostMemoryFile {
     /// `/proc/meminfo`, for `MemAvailable`.
     MemInfo,
-    /// cgroup v2 `memory.max`: the limit, or `max`.
-    CgroupV2Max,
-    /// cgroup v2 `memory.current`: the cgroup's charged bytes, page cache
-    /// included.
-    CgroupV2Current,
-    /// cgroup v2 `memory.stat`, for `inactive_file`.
-    CgroupV2Stat,
-    /// cgroup v1 `memory.limit_in_bytes`.
-    CgroupV1Limit,
-    /// cgroup v1 `memory.usage_in_bytes`.
-    CgroupV1Usage,
-    /// cgroup v1 `memory.stat`, for `total_inactive_file`.
-    CgroupV1Stat,
 }
 
 impl HostMemoryFile {
     pub const fn path(self) -> &'static str {
         match self {
             Self::MemInfo => "/proc/meminfo",
-            Self::CgroupV2Max => "/sys/fs/cgroup/memory.max",
-            Self::CgroupV2Current => "/sys/fs/cgroup/memory.current",
-            Self::CgroupV2Stat => "/sys/fs/cgroup/memory.stat",
-            Self::CgroupV1Limit => "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            Self::CgroupV1Usage => "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-            Self::CgroupV1Stat => "/sys/fs/cgroup/memory/memory.stat",
         }
     }
 }
 
-/// The sampler's file reader: [`ProcFiles`] in the process, a fixture in
-/// tests, so [`read_available`] is tested without `/proc` or `/sys`.
+/// The sampler's reader of [`HostMemoryFile`]: [`ProcFiles`] in the process, a
+/// fixture in tests, so [`read_available`] is tested without `/proc`.
 pub trait HostMemoryFiles {
     /// The file's text, `None` when it cannot be read.
     fn read(&mut self, file: HostMemoryFile) -> Option<String>;
 }
 
-/// Reads each [`HostMemoryFile`] from its path on every call, so a limit
-/// that changes or a file that goes away is seen on the next sample.
+/// Reads each [`HostMemoryFile`] from its path on every call.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcFiles;
 
@@ -504,25 +486,31 @@ pub struct AvailableReading {
 }
 
 /// The host's available memory right now: the smaller of `MemAvailable` and
-/// the cgroup's headroom, over whichever of the two can be read. `None` when
-/// neither can; the sampler then keeps the gate's last state.
+/// the headroom of the process's cgroup chain, over whichever of the two can
+/// be read. `None` when neither can; the sampler then keeps the gate's last
+/// state.
 ///
-/// The cgroup term is `limit - current + inactive_file`, saturating at zero:
-/// the kubelet's working-set figure. `memory.current` charges page cache,
-/// which the kernel reclaims under pressure, so `limit - current` alone falls
-/// toward zero on a healthy container whose cache or spill directory has
-/// filled the page cache; adding back the inactive file pages counts only
-/// what cannot be reclaimed. The term is present only when a finite limit is
-/// in effect on this sample (v2 `memory.max`, else v1
-/// `memory.limit_in_bytes`) and both its other files parse, and it is never
-/// trusted alone against the host: a limit above physical memory, or an
-/// overcommitted node, reads high while the host runs out, which is what the
-/// `min` with `MemAvailable` catches.
-pub fn read_available(files: &mut impl HostMemoryFiles) -> Option<AvailableReading> {
+/// The cgroup term is [`CgroupMemory::headroom_bytes`]: the smallest
+/// `limit - usage + inactive_file`, saturating at zero, over the cgroups from
+/// the process's own up to the mount point that carry a finite limit on this
+/// sample. A cgroup's usage counts every process under it, so a co-tenant that
+/// fills a shared parent lowers the term. Usage charges page cache, which the
+/// kernel reclaims under pressure, so `limit - usage` alone falls toward zero
+/// on a healthy container whose cache or spill directory has filled the page
+/// cache; adding back the inactive file pages gives the kubelet's working-set
+/// figure. A limited cgroup whose usage or stat file does not parse is left
+/// out of the sample, and the term is absent when no cgroup gives one. It is
+/// not trusted alone when `MemAvailable` reads: a limit above physical memory,
+/// or an overcommitted node, reads high while the host runs out, which is what
+/// the `min` with `MemAvailable` catches.
+pub fn read_available(
+    files: &mut impl HostMemoryFiles,
+    cgroup: &mut CgroupMemory,
+) -> Option<AvailableReading> {
     let host = files
         .read(HostMemoryFile::MemInfo)
         .and_then(|meminfo| crate::config::parse_meminfo_field_bytes(&meminfo, "MemAvailable:"));
-    let cgroup = read_cgroup_available(files);
+    let cgroup = cgroup.headroom_bytes();
     match (host, cgroup) {
         (Some(host), Some(cgroup)) => Some(AvailableReading {
             bytes: host.min(cgroup),
@@ -538,65 +526,6 @@ pub fn read_available(files: &mut impl HostMemoryFiles) -> Option<AvailableReadi
         }),
         (None, None) => None,
     }
-}
-
-/// The cgroup term of [`read_available`]: v2 first, then v1, in the
-/// precedence the startup limit detection uses. `None` when no finite limit
-/// is in effect or the usage or stat file of the same hierarchy does not
-/// parse.
-fn read_cgroup_available(files: &mut impl HostMemoryFiles) -> Option<u64> {
-    const V2: (HostMemoryFile, HostMemoryFile, &str) = (
-        HostMemoryFile::CgroupV2Current,
-        HostMemoryFile::CgroupV2Stat,
-        "inactive_file",
-    );
-    const V1: (HostMemoryFile, HostMemoryFile, &str) = (
-        HostMemoryFile::CgroupV1Usage,
-        HostMemoryFile::CgroupV1Stat,
-        "total_inactive_file",
-    );
-    let (limit, (current_file, stat_file, key)) =
-        if let Some(limit) = read_cgroup_limit(files, HostMemoryFile::CgroupV2Max) {
-            (limit, V2)
-        } else {
-            (read_cgroup_limit(files, HostMemoryFile::CgroupV1Limit)?, V1)
-        };
-    let current = files
-        .read(current_file)
-        .and_then(|contents| parse_cgroup_memory_current_bytes(&contents))?;
-    let inactive_file = files
-        .read(stat_file)
-        .and_then(|contents| parse_cgroup_memory_stat_bytes(&contents, key))?;
-    Some(limit.saturating_add(inactive_file).saturating_sub(current))
-}
-
-/// A finite cgroup limit from `file`; `max`, the v1 no-limit sentinel, and
-/// an unreadable file are `None`.
-fn read_cgroup_limit(files: &mut impl HostMemoryFiles, file: HostMemoryFile) -> Option<u64> {
-    files
-        .read(file)
-        .and_then(|contents| crate::config::parse_cgroup_memory_limit_bytes(&contents))
-}
-
-/// A cgroup usage file (`memory.current` or `memory.usage_in_bytes`): one
-/// decimal byte count. Anything else is `None`.
-pub(crate) fn parse_cgroup_memory_current_bytes(contents: &str) -> Option<u64> {
-    contents.trim().parse().ok()
-}
-
-/// A `memory.stat` counter by exact key: the line whose first token is `key`
-/// and whose second is a decimal byte count. A missing key, a line with no
-/// count, or a non-numeric count is `None`. The match is on the whole
-/// token, so `inactive_file` does not read v1's `total_inactive_file` line
-/// and the other way round.
-pub(crate) fn parse_cgroup_memory_stat_bytes(contents: &str, key: &str) -> Option<u64> {
-    contents.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        if fields.next()? != key {
-            return None;
-        }
-        fields.next()?.parse().ok()
-    })
 }
 
 /// Upper bounds, in microseconds, of the `ravel_memory_gate_purge_seconds`
@@ -851,19 +780,17 @@ pub fn start_sampler(gate: &MemoryGate, budget: Arc<MemoryBudget>) -> std::io::R
     }
 }
 
-fn run_sampler(
-    budget: &MemoryBudget,
-    floors: Floors,
-    interval: Duration,
+/// The sampler's available-memory read: [`read_available`] over the reader and
+/// the cgroup chain it owns for its life, with one WARN the first time a
+/// reading's source differs from `resolved_source`.
+fn available_reader(
+    mut files: impl HostMemoryFiles,
+    mut cgroup: CgroupMemory,
     resolved_source: HostMemorySource,
-) {
-    let mut now = Instant::now;
-    let mut last_purge = None;
-    let mut below_floor_run = 0;
-    let mut files = ProcFiles;
+) -> impl FnMut() -> Option<u64> {
     let mut warned_source = false;
-    let mut read_available = move || {
-        let reading = read_available(&mut files)?;
+    move || {
+        let reading = read_available(&mut files, &mut cgroup)?;
         if reading.source != resolved_source && !warned_source {
             warned_source = true;
             tracing::warn!(
@@ -874,7 +801,22 @@ fn run_sampler(
             );
         }
         Some(reading.bytes)
-    };
+    }
+}
+
+/// The sampler thread. It resolves the process's cgroup chain once here, and
+/// [`CgroupMemory::headroom_bytes`] follows a later move to another cgroup.
+fn run_sampler(
+    budget: &MemoryBudget,
+    floors: Floors,
+    interval: Duration,
+    resolved_source: HostMemorySource,
+) {
+    let mut now = Instant::now;
+    let mut last_purge = None;
+    let mut below_floor_run = 0;
+    let mut read_available =
+        available_reader(ProcFiles, CgroupMemory::resolve("/"), resolved_source);
     let mut read_resident = crate::mem_stats::read_resident;
     let mut purge = || {
         let report = crate::mem_stats::purge_arenas();
@@ -937,9 +879,12 @@ fn next_sleep(interval: Duration, elapsed: Duration) -> Duration {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::config::{
-        MIN_DERIVED_MEMORY_BUDGET_BYTES, PERF_SOURCE_DERIVED_CGROUP, PERF_SOURCE_FLAG,
+        CgroupLimitScope, MIN_DERIVED_MEMORY_BUDGET_BYTES, PERF_SOURCE_DERIVED_CGROUP,
+        PERF_SOURCE_FLAG,
     };
 
     const GIB: u64 = 1 << 30;
@@ -981,7 +926,7 @@ mod tests {
 
     /// Resolved defaults for a `--memory-budget-bytes` of `budget` on
     /// `host`.
-    fn performance(mode: Mode, budget: u64, host: HostProfile) -> ResolvedPerformanceDefaults {
+    fn performance(mode: Mode, budget: u64, host: &HostProfile) -> ResolvedPerformanceDefaults {
         let cli = <Cli as clap::Parser>::try_parse_from([
             "ravel-server".to_string(),
             "--mode".to_string(),
@@ -1000,6 +945,9 @@ mod tests {
             Some(32 * GIB),
             Some(32 * GIB),
             None,
+            None,
+            None,
+            None,
             Some(20 * GIB),
             None,
         )
@@ -1012,6 +960,9 @@ mod tests {
             4,
             Some(mem_total),
             Some(mem_total),
+            None,
+            None,
+            None,
             None,
             Some(mem_total / 2),
             None,
@@ -1026,6 +977,9 @@ mod tests {
             Some(limit),
             Some(32 * GIB),
             Some(limit),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(20 * GIB),
             None,
         )
@@ -1033,7 +987,7 @@ mod tests {
 
     /// Resolved defaults with no `--memory-budget-bytes`, so the budget is
     /// derived from `host`.
-    fn derived_performance(mode: Mode, host: HostProfile) -> ResolvedPerformanceDefaults {
+    fn derived_performance(mode: Mode, host: &HostProfile) -> ResolvedPerformanceDefaults {
         let cli = <Cli as clap::Parser>::try_parse_from([
             "ravel-server".to_string(),
             "--mode".to_string(),
@@ -2086,9 +2040,9 @@ mod tests {
         );
         assert_eq!(default_purge_available_bytes(512 * MIB, 4 * GIB), GIB);
 
-        let on = performance(Mode::Query, 27 * GB, host());
+        let on = performance(Mode::Query, 27 * GB, &host());
         assert_eq!(on.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
-        let gate = resolve(flags(), Mode::Query, &on, host(), true).expect("resolves");
+        let gate = resolve(flags(), Mode::Query, &on, &host(), true).expect("resolves");
         assert!(gate.enabled);
         assert_eq!(gate.source, SOURCE_DEFAULT);
         assert_eq!(gate.host_memory_bytes, 32 * GIB);
@@ -2120,10 +2074,10 @@ mod tests {
         // The 1 GiB container derives its budget on main and keeps doing so;
         // the gate resolves at the defaults beside it.
         let container = container_of(GIB);
-        let on = derived_performance(Mode::Query, container);
+        let on = derived_performance(Mode::Query, &container);
         assert_eq!(on.sources.memory_budget_bytes, PERF_SOURCE_DERIVED_CGROUP);
         assert!(on.memory_budget_bytes >= MIN_DERIVED_MEMORY_BUDGET_BYTES);
-        let gate = resolve(flags(), Mode::Query, &on, container, true).expect("resolves on 1 GiB");
+        let gate = resolve(flags(), Mode::Query, &on, &container, true).expect("resolves on 1 GiB");
         assert!(gate.enabled);
         assert_eq!(gate.source, SOURCE_DEFAULT);
         assert_eq!(gate.host_memory_bytes, GIB);
@@ -2136,8 +2090,8 @@ mod tests {
             (256 * MIB, 33_554_432, 67_108_864),
         ] {
             let host = host_of(mem_total);
-            let on = performance(Mode::Query, 200 * MIB, host);
-            let gate = resolve(flags(), Mode::Query, &on, host, true)
+            let on = performance(Mode::Query, 200 * MIB, &host);
+            let gate = resolve(flags(), Mode::Query, &on, &host, true)
                 .unwrap_or_else(|refused| panic!("{mem_total} bytes of host memory: {refused}"));
             assert!(gate.enabled);
             assert_eq!(gate.source, SOURCE_DEFAULT);
@@ -2162,7 +2116,7 @@ mod tests {
     #[test]
     fn a_flagged_floor_on_a_1_gib_host_keeps_the_flag_refusals() {
         let host = host_of(GIB);
-        let on = performance(Mode::Query, 768 * MIB, host);
+        let on = performance(Mode::Query, 768 * MIB, &host);
 
         // A flagged close floor at host memory is refused before the purge
         // floor is derived, so the message names the close flag.
@@ -2173,7 +2127,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host,
+            &host,
             true,
         )
         .expect_err("close floor at host memory");
@@ -2196,7 +2150,7 @@ mod tests {
                 },
                 Mode::Query,
                 &on,
-                host,
+                &host,
                 true,
             )
             .expect_err("purge floor not derivable");
@@ -2233,7 +2187,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host,
+            &host,
             true,
         )
         .expect("both floors flagged");
@@ -2257,7 +2211,7 @@ mod tests {
                 },
                 Mode::Query,
                 &on,
-                host,
+                &host,
                 true,
             )
             .expect("purge floor derives");
@@ -2269,7 +2223,7 @@ mod tests {
 
     #[test]
     fn the_floors_are_validated_against_each_other_and_host_memory() {
-        let on = performance(Mode::Query, 27 * GB, host());
+        let on = performance(Mode::Query, 27 * GB, &host());
 
         // A purge floor at or below the close floor is refused.
         let refused = resolve(
@@ -2279,7 +2233,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect_err("purge floor equal to the close floor");
@@ -2308,7 +2262,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect("one byte above the close floor");
@@ -2322,7 +2276,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect_err("close floor at host memory");
@@ -2347,7 +2301,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect("both floors under host memory");
@@ -2370,7 +2324,7 @@ mod tests {
                 },
                 Mode::Query,
                 &on,
-                host(),
+                &host(),
                 true,
             )
             .expect_err("purge floor at host memory");
@@ -2410,7 +2364,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect_err("default purge floor not derivable");
@@ -2429,7 +2383,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect("purge floor derives as a quarter of host memory");
@@ -2444,7 +2398,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect("off gate is not checked");
@@ -2454,10 +2408,10 @@ mod tests {
 
     #[test]
     fn the_stamp_reports_every_source() {
-        let on = performance(Mode::Query, 27 * GB, host());
+        let on = performance(Mode::Query, 27 * GB, &host());
         assert_eq!(on.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
 
-        let default = resolve(flags(), Mode::Query, &on, host(), true).expect("resolves");
+        let default = resolve(flags(), Mode::Query, &on, &host(), true).expect("resolves");
         assert_eq!(default.source, SOURCE_DEFAULT);
         assert!(default.enabled);
 
@@ -2471,7 +2425,7 @@ mod tests {
                 ..flags()
             },
         ] {
-            let gate = resolve(flagged, Mode::Query, &on, host(), true).expect("resolves");
+            let gate = resolve(flagged, Mode::Query, &on, &host(), true).expect("resolves");
             assert_eq!(gate.source, SOURCE_FLAG);
             assert!(gate.enabled);
         }
@@ -2482,7 +2436,7 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect("resolves");
@@ -2493,8 +2447,8 @@ mod tests {
             "twice the flagged close floor"
         );
 
-        let gateway = performance(Mode::Gateway, 27 * GB, host());
-        let off = resolve(flags(), Mode::Gateway, &gateway, host(), true).expect("resolves");
+        let gateway = performance(Mode::Gateway, 27 * GB, &host());
+        let off = resolve(flags(), Mode::Gateway, &gateway, &host(), true).expect("resolves");
         assert_eq!(off.source, SOURCE_DISABLED_GATEWAY);
         assert!(!off.enabled);
         assert_eq!(off.min_available_bytes, 0);
@@ -2502,7 +2456,7 @@ mod tests {
 
         let mut fallback = on;
         fallback.sources.memory_budget_bytes = PERF_SOURCE_FALLBACK;
-        let off = resolve(flags(), Mode::Query, &fallback, host(), true).expect("resolves");
+        let off = resolve(flags(), Mode::Query, &fallback, &host(), true).expect("resolves");
         assert_eq!(off.source, SOURCE_DISABLED_FALLBACK_BUDGET);
         assert!(!off.enabled);
 
@@ -2513,23 +2467,23 @@ mod tests {
             },
             Mode::Query,
             &on,
-            host(),
+            &host(),
             true,
         )
         .expect("resolves");
         assert_eq!(off.source, SOURCE_DISABLED_FLAG);
         assert!(!off.enabled);
 
-        let off = resolve(flags(), Mode::Query, &on, host(), false).expect("resolves");
+        let off = resolve(flags(), Mode::Query, &on, &host(), false).expect("resolves");
         assert_eq!(off.source, SOURCE_NOT_JEMALLOC);
         assert!(!off.enabled);
 
         // A host whose memory could not be read, with the budget set by
         // flag so the fallback-budget reason does not fire first.
-        let unknown = HostProfile::new(8, None, None, None, None, None);
-        let on_unknown = performance(Mode::Query, 27 * GB, unknown);
+        let unknown = HostProfile::new(8, None, None, None, None, None, None, None, None);
+        let on_unknown = performance(Mode::Query, 27 * GB, &unknown);
         assert_eq!(on_unknown.sources.memory_budget_bytes, PERF_SOURCE_FLAG);
-        let off = resolve(flags(), Mode::Query, &on_unknown, unknown, true).expect("resolves");
+        let off = resolve(flags(), Mode::Query, &on_unknown, &unknown, true).expect("resolves");
         assert_eq!(off.source, SOURCE_DISABLED_NO_HOST_MEMORY);
         assert!(!off.enabled);
         assert_eq!(off.host_memory_bytes, 0);
@@ -2540,10 +2494,20 @@ mod tests {
         //
         // FLIP: resolve on `mem_total_bytes.is_none()` alone and this gate
         // stamps `enabled=true`.
-        let no_available = HostProfile::new(8, Some(32 * GIB), Some(32 * GIB), None, None, None);
-        let on_no_available = performance(Mode::Query, 27 * GB, no_available);
+        let no_available = HostProfile::new(
+            8,
+            Some(32 * GIB),
+            Some(32 * GIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let on_no_available = performance(Mode::Query, 27 * GB, &no_available);
         let off =
-            resolve(flags(), Mode::Query, &on_no_available, no_available, true).expect("resolves");
+            resolve(flags(), Mode::Query, &on_no_available, &no_available, true).expect("resolves");
         assert_eq!(off.source, SOURCE_DISABLED_NO_HOST_MEMORY);
         assert!(!off.enabled);
         assert_eq!(off.host_memory_bytes, 32 * GIB);
@@ -2551,9 +2515,10 @@ mod tests {
 
         // `MemAvailable` without `MemTotal`: no host memory to take the
         // default floor of, so the gate is off too.
-        let no_total = HostProfile::new(8, None, None, None, Some(20 * GIB), None);
-        let on_no_total = performance(Mode::Query, 27 * GB, no_total);
-        let off = resolve(flags(), Mode::Query, &on_no_total, no_total, true).expect("resolves");
+        let no_total =
+            HostProfile::new(8, None, None, None, None, None, None, Some(20 * GIB), None);
+        let on_no_total = performance(Mode::Query, 27 * GB, &no_total);
+        let off = resolve(flags(), Mode::Query, &on_no_total, &no_total, true).expect("resolves");
         assert_eq!(off.source, SOURCE_DISABLED_NO_HOST_MEMORY);
         assert!(!off.enabled);
 
@@ -2563,11 +2528,14 @@ mod tests {
             Some(16 * GIB),
             Some(32 * GIB),
             Some(16 * GIB),
+            Some(PathBuf::from("/sys/fs/cgroup")),
+            Some(CgroupLimitScope::Own),
+            None,
             Some(20 * GIB),
             None,
         );
-        let on_limited = performance(Mode::Query, 8 * GB, limited);
-        let gate = resolve(flags(), Mode::Query, &on_limited, limited, true).expect("resolves");
+        let on_limited = performance(Mode::Query, 8 * GB, &limited);
+        let gate = resolve(flags(), Mode::Query, &on_limited, &limited, true).expect("resolves");
         assert!(gate.enabled);
         assert_eq!(gate.available_source, HostMemorySource::MemInfoAndCgroup);
         assert_eq!(gate.available_source.as_str(), "meminfo+cgroup");
@@ -2663,13 +2631,23 @@ mod tests {
 
     #[test]
     fn an_off_gate_starts_no_sampler_and_never_sets_the_gate() {
-        let no_available = HostProfile::new(8, Some(32 * GIB), Some(32 * GIB), None, None, None);
-        let mut fallback = performance(Mode::Query, 27 * GB, host());
+        let no_available = HostProfile::new(
+            8,
+            Some(32 * GIB),
+            Some(32 * GIB),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut fallback = performance(Mode::Query, 27 * GB, &host());
         fallback.sources.memory_budget_bytes = PERF_SOURCE_FALLBACK;
         for (mode, performance, host, source) in [
             (
                 Mode::Gateway,
-                performance(Mode::Gateway, 27 * GB, host()),
+                performance(Mode::Gateway, 27 * GB, &host()),
                 host(),
                 SOURCE_DISABLED_GATEWAY,
             ),
@@ -2681,12 +2659,12 @@ mod tests {
             ),
             (
                 Mode::Query,
-                performance(Mode::Query, 27 * GB, no_available),
+                performance(Mode::Query, 27 * GB, &no_available),
                 no_available,
                 SOURCE_DISABLED_NO_HOST_MEMORY,
             ),
         ] {
-            let gate = resolve(flags(), mode, &performance, host, true).expect("resolves");
+            let gate = resolve(flags(), mode, &performance, &host, true).expect("resolves");
             assert!(!gate.enabled);
             assert_eq!(gate.source, source);
             let budget = Arc::new(MemoryBudget::new(GIB));
@@ -2745,8 +2723,8 @@ mod tests {
         let gate = resolve(
             flags(),
             Mode::Query,
-            &performance(Mode::Query, 27 * GB, host()),
-            host(),
+            &performance(Mode::Query, 27 * GB, &host()),
+            &host(),
             true,
         )
         .expect("resolves");
@@ -2792,13 +2770,13 @@ mod tests {
         .expect("flags parse");
         assert_eq!(cli.gates.memory_gate_close_after_samples, 7);
         let performance = cli
-            .resolve_performance(host())
+            .resolve_performance(&host())
             .expect("performance resolves");
         let flagged = MemoryGateFlags {
             close_after_samples: cli.gates.memory_gate_close_after_samples,
             ..flags()
         };
-        let gate = resolve(flagged, cli.mode, &performance, host(), true).expect("resolves");
+        let gate = resolve(flagged, cli.mode, &performance, &host(), true).expect("resolves");
         assert!(gate.enabled);
         assert_eq!(gate.close_after_samples, 7, "resolve carries the flag");
         let floors = gate.floors();
@@ -2874,168 +2852,192 @@ mod tests {
         assert_eq!(stats.snapshot().samples_below_floor, 7);
     }
 
-    /// A fixture reader: the files present and their text, nothing else.
-    struct Files(Vec<(HostMemoryFile, &'static str)>);
-
-    impl HostMemoryFiles for Files {
-        fn read(&mut self, file: HostMemoryFile) -> Option<String> {
-            self.0
-                .iter()
-                .find(|(present, _)| *present == file)
-                .map(|(_, text)| (*text).to_string())
-        }
-    }
-
     const MEMINFO: &str = "MemTotal:       33554432 kB\nMemFree:          102400 kB\n\
                            MemAvailable:     976563 kB\nBuffers:            1024 kB\n";
     /// `MemAvailable` above, in bytes.
     const MEMINFO_AVAILABLE: u64 = 1_000_000_512;
     /// A 2 GiB limit with 1.5 GiB charged, 100 MiB of it inactive file
     /// cache: a headroom of 512 MiB + 100 MiB.
-    const V2_MAX: &str = "2147483648\n";
-    const V2_CURRENT: &str = "1610612736\n";
-    const V2_STAT: &str = "anon 4096\nfile 209715200\nkernel 8192\ninactive_file 104857600\n\
-                           active_file 104857600\n";
+    const LIMIT: &str = "2147483648\n";
+    const USAGE: &str = "1610612736\n";
+    const STAT: &str = "anon 4096\nfile 209715200\nkernel 8192\ninactive_file 104857600\n\
+                        active_file 104857600\n";
     const CGROUP_AVAILABLE: u64 = 641_728_512;
 
-    fn reading(files: Vec<(HostMemoryFile, &'static str)>) -> Option<AvailableReading> {
-        read_available(&mut Files(files))
+    const V2_MOUNTINFO: &str = "30 25 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+    const V1_MOUNTINFO: &str = "33 25 0:30 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+    const SLICE: &str = "sys/fs/cgroup/ravel.slice";
+    const UNIT: &str = "sys/fs/cgroup/ravel.slice/server.service";
+
+    /// `/proc/meminfo` as this text, or unreadable.
+    struct MemInfoFile(Option<&'static str>);
+
+    impl HostMemoryFiles for MemInfoFile {
+        fn read(&mut self, file: HostMemoryFile) -> Option<String> {
+            match file {
+                HostMemoryFile::MemInfo => self.0.map(str::to_string),
+            }
+        }
+    }
+
+    /// A filesystem root holding the process's cgroup files.
+    struct CgroupFixture(tempfile::TempDir);
+
+    impl CgroupFixture {
+        fn new(proc_cgroup: &str, mountinfo: &str) -> Self {
+            let fixture = Self(tempfile::tempdir().expect("temporary root"));
+            fixture.write("proc/self/cgroup", proc_cgroup);
+            fixture.write("proc/self/mountinfo", mountinfo);
+            fixture
+        }
+
+        /// A private v2 namespace: the chain is the mount point alone.
+        fn private_v2() -> Self {
+            let fixture = Self::new("0::/\n", V2_MOUNTINFO);
+            std::fs::create_dir_all(fixture.0.path().join("sys/fs/cgroup"))
+                .expect("create the mount point");
+            fixture
+        }
+
+        /// [`Self::private_v2`] with the mount point's three files.
+        fn limited_v2(limit: &str, usage: &str, stat: &str) -> Self {
+            let fixture = Self::private_v2();
+            fixture.v2("sys/fs/cgroup", limit, usage, stat);
+            fixture
+        }
+
+        /// `server.service` in `ravel.slice`, with no cgroup namespace.
+        fn in_a_slice() -> Self {
+            Self::new("0::/ravel.slice/server.service\n", V2_MOUNTINFO)
+        }
+
+        fn write(&self, relative: &str, contents: &str) {
+            let path = self.0.path().join(relative);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("create parent");
+            std::fs::write(path, contents).expect("write fixture file");
+        }
+
+        fn remove(&self, relative: &str) {
+            std::fs::remove_file(self.0.path().join(relative)).expect("remove fixture file");
+        }
+
+        fn v2(&self, dir: &str, limit: &str, usage: &str, stat: &str) {
+            self.write(&format!("{dir}/memory.max"), limit);
+            self.write(&format!("{dir}/memory.current"), usage);
+            self.write(&format!("{dir}/memory.stat"), stat);
+        }
+
+        fn resolve(&self) -> CgroupMemory {
+            CgroupMemory::resolve(self.0.path())
+        }
+
+        fn reading(&self, meminfo: Option<&'static str>) -> Option<AvailableReading> {
+            read_available(&mut MemInfoFile(meminfo), &mut self.resolve())
+        }
+    }
+
+    fn read(bytes: u64, source: HostMemorySource) -> Option<AvailableReading> {
+        Some(AvailableReading { bytes, source })
     }
 
     /// No cgroup files: `MemAvailable` alone, from `meminfo`.
     #[test]
     fn read_available_from_meminfo_alone() {
         assert_eq!(
-            reading(vec![(HostMemoryFile::MemInfo, MEMINFO)]),
-            Some(AvailableReading {
-                bytes: MEMINFO_AVAILABLE,
-                source: HostMemorySource::MemInfo,
-            })
+            CgroupFixture::private_v2().reading(Some(MEMINFO)),
+            read(MEMINFO_AVAILABLE, HostMemorySource::MemInfo)
         );
     }
 
-    /// A finite v2 limit whose headroom is below `MemAvailable`: the reading
-    /// is the headroom, limit minus current plus inactive file cache.
+    /// A finite limit whose headroom is below `MemAvailable`: the reading is
+    /// the headroom, limit minus usage plus inactive file cache.
     ///
-    /// FLIP: drop `inactive_file` from the term (`limit - current`) and the
-    /// reading is 536,870,912; drop the `min` and take `MemAvailable` and it
-    /// is 1,000,000,512.
+    /// FLIP: drop the `min` and take `MemAvailable` and it is 1,000,000,512.
     #[test]
     fn read_available_takes_the_smaller_cgroup_term() {
         assert_eq!(
-            reading(vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV2Max, V2_MAX),
-                (HostMemoryFile::CgroupV2Current, V2_CURRENT),
-                (HostMemoryFile::CgroupV2Stat, V2_STAT),
-            ]),
-            Some(AvailableReading {
-                bytes: CGROUP_AVAILABLE,
-                source: HostMemorySource::MemInfoAndCgroup,
-            })
+            CgroupFixture::limited_v2(LIMIT, USAGE, STAT).reading(Some(MEMINFO)),
+            read(CGROUP_AVAILABLE, HostMemorySource::MemInfoAndCgroup)
         );
         // The same figures through the v1 files, where the key is
         // `total_inactive_file` and the bare `inactive_file` line is the
         // cgroup without its children.
+        let v1 = CgroupFixture::new("7:memory:/\n", V1_MOUNTINFO);
+        v1.write("sys/fs/cgroup/memory/memory.limit_in_bytes", LIMIT);
+        v1.write("sys/fs/cgroup/memory/memory.usage_in_bytes", USAGE);
+        v1.write(
+            "sys/fs/cgroup/memory/memory.stat",
+            "cache 209715200\nrss 4096\ninactive_file 1\ntotal_inactive_file 104857600\n",
+        );
         assert_eq!(
-            reading(vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV1Limit, V2_MAX),
-                (HostMemoryFile::CgroupV1Usage, V2_CURRENT),
-                (
-                    HostMemoryFile::CgroupV1Stat,
-                    "cache 209715200\nrss 4096\ninactive_file 1\ntotal_inactive_file 104857600\n",
-                ),
-            ]),
-            Some(AvailableReading {
-                bytes: CGROUP_AVAILABLE,
-                source: HostMemorySource::MemInfoAndCgroup,
-            })
+            v1.reading(Some(MEMINFO)),
+            read(CGROUP_AVAILABLE, HostMemorySource::MemInfoAndCgroup)
         );
     }
 
     /// A limit above what the host has: `MemAvailable` is the smaller term
     /// and the reading, with the cgroup still counted in the source.
     ///
-    /// FLIP: read the cgroup term alone under a limit (the branch before
-    /// this fix) and the reading is 63 GiB.
+    /// FLIP: read the cgroup term alone under a limit and the reading is
+    /// 63 GiB.
     #[test]
     fn read_available_takes_the_smaller_meminfo_term() {
+        let fixture =
+            CgroupFixture::limited_v2("68719476736\n", "1073741824\n", "inactive_file 0\n");
         assert_eq!(
-            reading(vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV2Max, "68719476736\n"),
-                (HostMemoryFile::CgroupV2Current, "1073741824\n"),
-                (HostMemoryFile::CgroupV2Stat, "inactive_file 0\n"),
-            ]),
-            Some(AvailableReading {
-                bytes: MEMINFO_AVAILABLE,
-                source: HostMemorySource::MemInfoAndCgroup,
-            })
+            fixture.reading(Some(MEMINFO)),
+            read(MEMINFO_AVAILABLE, HostMemorySource::MemInfoAndCgroup)
         );
     }
 
     /// `memory.max` reading `max`, or the v1 no-limit sentinel: no cgroup
     /// term, `MemAvailable` alone, even with the usage files present.
-    ///
-    /// FLIP: `?` on the limit (the branch before this fix) and this sample
-    /// is unread.
     #[test]
     fn read_available_without_a_finite_limit_is_meminfo_alone() {
-        for (limit_file, limit) in [
-            (HostMemoryFile::CgroupV2Max, "max\n"),
-            (HostMemoryFile::CgroupV1Limit, "9223372036854771712\n"),
-        ] {
+        let v1 = CgroupFixture::new("7:memory:/\n", V1_MOUNTINFO);
+        v1.write(
+            "sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "9223372036854771712\n",
+        );
+        v1.write("sys/fs/cgroup/memory/memory.usage_in_bytes", USAGE);
+        v1.write(
+            "sys/fs/cgroup/memory/memory.stat",
+            "total_inactive_file 104857600\n",
+        );
+        for fixture in [CgroupFixture::limited_v2("max\n", USAGE, STAT), v1] {
             assert_eq!(
-                reading(vec![
-                    (HostMemoryFile::MemInfo, MEMINFO),
-                    (limit_file, limit),
-                    (HostMemoryFile::CgroupV2Current, V2_CURRENT),
-                    (HostMemoryFile::CgroupV2Stat, V2_STAT),
-                    (HostMemoryFile::CgroupV1Usage, V2_CURRENT),
-                    (
-                        HostMemoryFile::CgroupV1Stat,
-                        "total_inactive_file 104857600\n"
-                    ),
-                ]),
-                Some(AvailableReading {
-                    bytes: MEMINFO_AVAILABLE,
-                    source: HostMemorySource::MemInfo,
-                }),
-                "{limit_file:?} {limit:?}"
+                fixture.reading(Some(MEMINFO)),
+                read(MEMINFO_AVAILABLE, HostMemorySource::MemInfo)
             );
         }
     }
 
-    /// A finite limit whose `memory.current` is missing, or whose
-    /// `memory.stat` lacks the key: no cgroup term, `MemAvailable` alone.
+    /// A finite limit whose usage file is missing or malformed, or whose
+    /// `memory.stat` lacks a count for the key: no cgroup term,
+    /// `MemAvailable` alone.
     #[test]
     fn read_available_without_the_usage_files_is_meminfo_alone() {
-        for files in [
-            vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV2Max, V2_MAX),
-                (HostMemoryFile::CgroupV2Stat, V2_STAT),
-            ],
-            vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV2Max, V2_MAX),
-                (HostMemoryFile::CgroupV2Current, V2_CURRENT),
-                (HostMemoryFile::CgroupV2Stat, "anon 4096\nfile 8192\n"),
-            ],
-            vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV2Max, V2_MAX),
-                (HostMemoryFile::CgroupV2Current, "garbage\n"),
-                (HostMemoryFile::CgroupV2Stat, V2_STAT),
-            ],
+        let missing = CgroupFixture::limited_v2(LIMIT, USAGE, STAT);
+        missing.remove("sys/fs/cgroup/memory.current");
+        let mut fixtures = vec![missing];
+        for usage in ["", "garbage\n", "1 2\n", "-5\n"] {
+            fixtures.push(CgroupFixture::limited_v2(LIMIT, usage, STAT));
+        }
+        for stat in [
+            "",
+            "anon 4096\nfile 8192\n",
+            "total_inactive_file 123456\n",
+            "inactive_file\n",
+            "inactive_file abc\n",
+            "inactive_file -1\n",
         ] {
+            fixtures.push(CgroupFixture::limited_v2(LIMIT, USAGE, stat));
+        }
+        for (case, fixture) in fixtures.iter().enumerate() {
             assert_eq!(
-                reading(files),
-                Some(AvailableReading {
-                    bytes: MEMINFO_AVAILABLE,
-                    source: HostMemorySource::MemInfo,
-                })
+                fixture.reading(Some(MEMINFO)),
+                read(MEMINFO_AVAILABLE, HostMemorySource::MemInfo),
+                "case {case}"
             );
         }
     }
@@ -3044,18 +3046,13 @@ mod tests {
     /// from a readable `/proc/meminfo` counts as unreadable.
     #[test]
     fn read_available_with_neither_term_is_unread() {
-        assert_eq!(reading(vec![]), None);
-        assert_eq!(
-            reading(vec![(HostMemoryFile::MemInfo, "MemTotal: 33554432 kB\n")]),
-            None
-        );
-        assert_eq!(
-            reading(vec![
-                (HostMemoryFile::MemInfo, "MemTotal: 33554432 kB\n"),
-                (HostMemoryFile::CgroupV2Max, V2_MAX),
-            ]),
-            None
-        );
+        const NO_AVAILABLE: &str = "MemTotal: 33554432 kB\n";
+        let unlimited = CgroupFixture::private_v2();
+        assert_eq!(unlimited.reading(None), None);
+        assert_eq!(unlimited.reading(Some(NO_AVAILABLE)), None);
+        let limit_alone = CgroupFixture::private_v2();
+        limit_alone.write("sys/fs/cgroup/memory.max", LIMIT);
+        assert_eq!(limit_alone.reading(Some(NO_AVAILABLE)), None);
     }
 
     /// `/proc/meminfo` unreadable under a finite limit: the cgroup term
@@ -3063,15 +3060,8 @@ mod tests {
     #[test]
     fn read_available_from_the_cgroup_alone() {
         assert_eq!(
-            reading(vec![
-                (HostMemoryFile::CgroupV2Max, V2_MAX),
-                (HostMemoryFile::CgroupV2Current, V2_CURRENT),
-                (HostMemoryFile::CgroupV2Stat, V2_STAT),
-            ]),
-            Some(AvailableReading {
-                bytes: CGROUP_AVAILABLE,
-                source: HostMemorySource::Cgroup,
-            })
+            CgroupFixture::limited_v2(LIMIT, USAGE, STAT).reading(None),
+            read(CGROUP_AVAILABLE, HostMemorySource::Cgroup)
         );
     }
 
@@ -3080,142 +3070,152 @@ mod tests {
     #[test]
     fn read_available_saturates_the_cgroup_term_at_zero() {
         assert_eq!(
-            reading(vec![
-                (HostMemoryFile::MemInfo, MEMINFO),
-                (HostMemoryFile::CgroupV2Max, "1073741824\n"),
-                (HostMemoryFile::CgroupV2Current, "2147483648\n"),
-                (HostMemoryFile::CgroupV2Stat, "inactive_file 4096\n"),
-            ]),
-            Some(AvailableReading {
-                bytes: 0,
-                source: HostMemorySource::MemInfoAndCgroup,
-            })
+            CgroupFixture::limited_v2("1073741824\n", "2147483648\n", "inactive_file 4096\n")
+                .reading(Some(MEMINFO)),
+            read(0, HostMemorySource::MemInfoAndCgroup)
         );
     }
 
     /// The files are read on every call: a limit that reads `max` on the
     /// second sample drops the cgroup term then, with nothing fixed at the
     /// first.
-    ///
-    /// FLIP: decide the source once (cache the first `memory.max` read) and
-    /// the second reading keeps the cgroup term.
     #[test]
     fn read_available_decides_the_source_on_every_call() {
-        struct Changing {
-            calls: usize,
+        let fixture = CgroupFixture::limited_v2(LIMIT, USAGE, STAT);
+        let mut files = MemInfoFile(Some(MEMINFO));
+        let mut cgroup = fixture.resolve();
+        assert_eq!(
+            read_available(&mut files, &mut cgroup),
+            read(CGROUP_AVAILABLE, HostMemorySource::MemInfoAndCgroup)
+        );
+        fixture.write("sys/fs/cgroup/memory.max", "max\n");
+        assert_eq!(
+            read_available(&mut files, &mut cgroup),
+            read(MEMINFO_AVAILABLE, HostMemorySource::MemInfo)
+        );
+    }
+
+    /// A limited directory whose stat does not parse is left out of the
+    /// minimum; the other limited directory still gives the term.
+    #[test]
+    fn read_available_leaves_out_a_limited_directory_it_cannot_parse() {
+        let fixture = CgroupFixture::in_a_slice();
+        fixture.v2(UNIT, LIMIT, USAGE, STAT);
+        // 1.75 GiB - 1.5 GiB = 256 MiB, the smaller term while it parses.
+        fixture.v2(SLICE, "1879048192\n", USAGE, "inactive_file 0\n");
+        assert_eq!(
+            fixture.reading(Some(MEMINFO)),
+            read(268_435_456, HostMemorySource::MemInfoAndCgroup)
+        );
+        fixture.write(&format!("{SLICE}/memory.stat"), "inactive_file lots\n");
+        assert_eq!(
+            fixture.reading(Some(MEMINFO)),
+            read(CGROUP_AVAILABLE, HostMemorySource::MemInfoAndCgroup)
+        );
+    }
+
+    /// The process moves to another cgroup between two samples: the second
+    /// reads the new cgroup's headroom.
+    #[test]
+    fn read_available_follows_a_move_to_another_cgroup() {
+        let fixture = CgroupFixture::in_a_slice();
+        fixture.v2(UNIT, LIMIT, USAGE, STAT);
+        fixture.v2(
+            "sys/fs/cgroup/other.service",
+            "2147483648\n",
+            "1879048192\n",
+            "inactive_file 4096\n",
+        );
+        let mut files = MemInfoFile(Some(MEMINFO));
+        let mut cgroup = fixture.resolve();
+        assert_eq!(
+            read_available(&mut files, &mut cgroup),
+            read(CGROUP_AVAILABLE, HostMemorySource::MemInfoAndCgroup)
+        );
+        fixture.write("proc/self/cgroup", "0::/other.service\n");
+        // 2 GiB - 1.75 GiB + 4 KiB.
+        assert_eq!(
+            read_available(&mut files, &mut cgroup),
+            read(268_439_552, HostMemorySource::MemInfoAndCgroup)
+        );
+    }
+
+    /// A server under its own 8 GiB limit in a slice limited to 10 GiB, and a
+    /// co-tenant in the slice that grows. The server's own headroom stays at
+    /// 6 GiB, far above the close floor; the slice's falls below it, and the
+    /// gate closes on the third such sample. `MemAvailable` is 20 GiB
+    /// throughout, so neither it nor the server's own cgroup can close it.
+    ///
+    /// FLIP: read the cgroup term from the process's own cgroup alone and the
+    /// first sample's available reading is 6,442,450,944.
+    #[test]
+    fn a_co_tenant_under_a_shared_parent_closes_the_gate() {
+        const MEMINFO_20G: &str = "MemTotal: 33554432 kB\nMemAvailable: 20971520 kB\n";
+        const SLICE_LIMIT: u64 = 10 * GIB;
+        const SLICE_INACTIVE: u64 = 64 * MIB;
+        let fixture = CgroupFixture::in_a_slice();
+        fixture.v2(
+            UNIT,
+            &format!("{}\n", 8 * GIB),
+            &format!("{}\n", 2 * GIB),
+            "inactive_file 0\n",
+        );
+        let co_tenant_grows_to = |slice_usage: u64| {
+            fixture.v2(
+                SLICE,
+                &format!("{SLICE_LIMIT}\n"),
+                &format!("{slice_usage}\n"),
+                &format!("inactive_file {SLICE_INACTIVE}\n"),
+            );
+        };
+        co_tenant_grows_to(5 * GIB);
+
+        let floors = floors();
+        assert_eq!(floors.close_after_samples, 3);
+        let budget = MemoryBudget::new(4 * GIB);
+        let stats = MemoryGateStats::new();
+        let mut now = Instant::now;
+        let mut last_purge = None;
+        let mut below_floor_run = 0;
+        let mut read_available = available_reader(
+            MemInfoFile(Some(MEMINFO_20G)),
+            fixture.resolve(),
+            HostMemorySource::MemInfoAndCgroup,
+        );
+        for (slice_usage, available, closed) in [
+            // 10 GiB + 64 MiB less the usage.
+            (5 * GIB, 5_435_817_984, false),
+            // Below the 687,194,767-byte close floor from here on.
+            (10 * GIB - 500 * MIB, 591_396_864, false),
+            (10 * GIB - 400 * MIB, 486_539_264, false),
+            (10 * GIB - 300 * MIB, 381_681_664, true),
+        ] {
+            co_tenant_grows_to(slice_usage);
+            let sample = sample_once(
+                &budget,
+                &stats,
+                floors,
+                &mut now,
+                &mut last_purge,
+                &mut below_floor_run,
+                &mut read_available,
+                &mut || Some(GIB),
+                &mut || {},
+            );
+            assert!(
+                matches!(
+                    sample,
+                    Sample::Sampled { available: read, closed: shut, .. }
+                        if read == available && shut == closed
+                ),
+                "slice usage {slice_usage}: expected {available} closed={closed}, got {sample:?}"
+            );
+            assert_eq!(budget.gate_open(), !closed, "slice usage {slice_usage}");
         }
-        impl HostMemoryFiles for Changing {
-            fn read(&mut self, file: HostMemoryFile) -> Option<String> {
-                match file {
-                    HostMemoryFile::MemInfo => Some(MEMINFO.to_string()),
-                    HostMemoryFile::CgroupV2Max => {
-                        self.calls += 1;
-                        Some(if self.calls == 1 { V2_MAX } else { "max\n" }.to_string())
-                    }
-                    HostMemoryFile::CgroupV2Current => Some(V2_CURRENT.to_string()),
-                    HostMemoryFile::CgroupV2Stat => Some(V2_STAT.to_string()),
-                    _ => None,
-                }
-            }
-        }
-        let mut files = Changing { calls: 0 };
-        assert_eq!(
-            read_available(&mut files),
-            Some(AvailableReading {
-                bytes: CGROUP_AVAILABLE,
-                source: HostMemorySource::MemInfoAndCgroup,
-            })
-        );
-        assert_eq!(
-            read_available(&mut files),
-            Some(AvailableReading {
-                bytes: MEMINFO_AVAILABLE,
-                source: HostMemorySource::MemInfo,
-            })
-        );
-        assert_eq!(files.calls, 2);
     }
 
     #[test]
-    fn memory_stat_parses_by_exact_key() {
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes(V2_STAT, "inactive_file"),
-            Some(104_857_600)
-        );
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes("anon 1\ninactive_file 123456\n", "inactive_file"),
-            Some(123_456)
-        );
-        let v1 = "cache 209715200\ninactive_file 5\ntotal_inactive_file 123456\n";
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes(v1, "total_inactive_file"),
-            Some(123_456)
-        );
-        // The whole token, not a prefix or a suffix.
-        assert_eq!(parse_cgroup_memory_stat_bytes(v1, "inactive_file"), Some(5));
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes("total_inactive_file 123456\n", "inactive_file"),
-            None
-        );
-        // Missing key, and garbage.
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes("anon 4096\nfile 8192\n", "inactive_file"),
-            None
-        );
-        assert_eq!(parse_cgroup_memory_stat_bytes("", "inactive_file"), None);
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes("inactive_file\n", "inactive_file"),
-            None
-        );
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes("inactive_file abc\n", "inactive_file"),
-            None
-        );
-        assert_eq!(
-            parse_cgroup_memory_stat_bytes("inactive_file -1\n", "inactive_file"),
-            None
-        );
-    }
-
-    #[test]
-    fn memory_current_parses_one_decimal_count() {
-        assert_eq!(
-            parse_cgroup_memory_current_bytes(V2_CURRENT),
-            Some(1_610_612_736)
-        );
-        assert_eq!(parse_cgroup_memory_current_bytes("0"), Some(0));
-        assert_eq!(parse_cgroup_memory_current_bytes(""), None);
-        assert_eq!(parse_cgroup_memory_current_bytes("garbage\n"), None);
-        assert_eq!(parse_cgroup_memory_current_bytes("1 2\n"), None);
-        assert_eq!(parse_cgroup_memory_current_bytes("-5\n"), None);
-    }
-
-    #[test]
-    fn every_host_memory_file_has_its_fixed_path() {
+    fn the_host_memory_file_is_proc_meminfo() {
         assert_eq!(HostMemoryFile::MemInfo.path(), "/proc/meminfo");
-        assert_eq!(
-            HostMemoryFile::CgroupV2Max.path(),
-            "/sys/fs/cgroup/memory.max"
-        );
-        assert_eq!(
-            HostMemoryFile::CgroupV2Current.path(),
-            "/sys/fs/cgroup/memory.current"
-        );
-        assert_eq!(
-            HostMemoryFile::CgroupV2Stat.path(),
-            "/sys/fs/cgroup/memory.stat"
-        );
-        assert_eq!(
-            HostMemoryFile::CgroupV1Limit.path(),
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes"
-        );
-        assert_eq!(
-            HostMemoryFile::CgroupV1Usage.path(),
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes"
-        );
-        assert_eq!(
-            HostMemoryFile::CgroupV1Stat.path(),
-            "/sys/fs/cgroup/memory/memory.stat"
-        );
     }
 }

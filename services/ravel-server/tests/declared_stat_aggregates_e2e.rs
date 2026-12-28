@@ -783,8 +783,20 @@ fn maintain_compactor(cli: &Cli) -> ravel_maintain::CompactorConfig {
     let gc_runtime = cli
         .resolve_gc_runtime(Duration::from_secs(30))
         .expect("gc runtime");
-    let host = HostProfile::new(8, Some(32 << 30), Some(32 << 30), None, None, None);
-    let performance = cli.resolve_performance(host).expect("performance defaults");
+    let host = HostProfile::new(
+        8,
+        Some(32 << 30),
+        Some(32 << 30),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let performance = cli
+        .resolve_performance(&host)
+        .expect("performance defaults");
     cli.resolve_compactor_config(&gc_runtime, &performance)
         .expect("compactor config")
 }

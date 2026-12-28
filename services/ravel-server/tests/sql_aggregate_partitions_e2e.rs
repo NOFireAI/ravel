@@ -40,9 +40,9 @@ fn query_budgets() -> QueryBudgets {
         "5",
     ])
     .expect("flags parse");
-    let host = HostProfile::new(8, Some(32 << 30), None, None, None, None);
+    let host = HostProfile::new(8, Some(32 << 30), None, None, None, None, None, None, None);
     let resolved = cli
-        .resolve_performance(host)
+        .resolve_performance(&host)
         .expect("performance defaults resolve");
     cli.query_budgets(&resolved).expect("budgets resolve")
 }

@@ -30,10 +30,13 @@ fn store() -> Arc<dyn ObjectStoreBackend> {
 /// `--gc-max-query-duration`, or the host-derived default (issue #1141).
 /// Resolved against an injected host so no test here reads the real machine.
 fn query_deadline(cli: &Cli) -> std::time::Duration {
-    cli.resolve_performance(ravel_server::config::HostProfile::new(
+    cli.resolve_performance(&ravel_server::config::HostProfile::new(
         16,
         Some(32_212_254_720),
         Some(32_212_254_720),
+        None,
+        None,
+        None,
         None,
         None,
         None,

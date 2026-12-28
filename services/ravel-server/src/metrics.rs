@@ -9651,7 +9651,9 @@ fn render_memory_gate_family(
             "ravel_memory_gate_available_bytes",
             "Host available memory as the memory gate sampler last read it, after the forced \
              purge when one ran: MemAvailable, or under a finite cgroup memory limit the smaller \
-             of MemAvailable and the limit minus its usage plus its inactive file cache; written \
+             of MemAvailable and the smallest headroom (limit minus usage plus inactive file \
+             cache) over the limited cgroups from the process's own up to the cgroup mount \
+             point; written \
              on every sample, so it shows a dip below the close floor while the gate is still \
              open; 0 when the gate is off or before its first sample.",
             "gauge",
@@ -13946,8 +13948,7 @@ mod tests {
             (
                 "ravel_memory_gate_available_bytes",
                 "gauge",
-                "the smaller of MemAvailable and the limit minus its usage plus its inactive \
-                 file cache",
+                "the smallest headroom (limit minus usage plus inactive file cache)",
             ),
             (
                 "ravel_memory_gate_available_floor_bytes",

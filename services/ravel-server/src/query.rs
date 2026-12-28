@@ -2332,10 +2332,13 @@ mod catalog_cache_tests {
 
         let cli = crate::Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
         let resolved = cli
-            .resolve_performance(HostProfile::new(
+            .resolve_performance(&HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2369,10 +2372,13 @@ mod catalog_cache_tests {
         let flagged = crate::Cli::try_parse_from(["ravel-server", "--cache-max-bytes", "4096"])
             .expect("flag parses");
         let resolved = flagged
-            .resolve_performance(HostProfile::new(
+            .resolve_performance(&HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2388,10 +2394,13 @@ mod catalog_cache_tests {
             crate::Cli::try_parse_from(["ravel-server", "--catalog-cache-max-bytes", "4096"])
                 .expect("flag parses");
         let resolved = catalog_flagged
-            .resolve_performance(HostProfile::new(
+            .resolve_performance(&HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -3091,10 +3100,13 @@ mod catalog_cache_tests {
         let cli = crate::Cli::parse_validated_from(argv).expect("flags parse");
         cli.validate().expect("flags validate");
         let resolved = cli
-            .resolve_performance(crate::config::HostProfile::new(
+            .resolve_performance(&crate::config::HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -3883,10 +3895,13 @@ mod tests {
         // memory, so a test that read the machine it runs on would assert a
         // different number on every box.
         let resolved = cli
-            .resolve_performance(crate::config::HostProfile::new(
+            .resolve_performance(&crate::config::HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -4006,10 +4021,13 @@ mod tests {
             crate::tests::publish_small_log_segment(store.as_ref(), &tenant, &records).await;
             let cli = crate::Cli::try_parse_from(argv).expect("flags parse");
             let resolved = cli
-                .resolve_performance(crate::config::HostProfile::new(
+                .resolve_performance(&crate::config::HostProfile::new(
                     16,
                     Some(32_212_254_720),
                     Some(32_212_254_720),
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -4368,10 +4386,13 @@ mod tests {
         use clap::Parser;
         let cli = crate::Cli::try_parse_from(argv).expect("flags parse");
         let resolved = cli
-            .resolve_performance(crate::config::HostProfile::new(
+            .resolve_performance(&crate::config::HostProfile::new(
                 cores,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -4990,10 +5011,13 @@ mod tests {
             argv.extend_from_slice(args);
             let cli = crate::Cli::try_parse_from(argv).expect("flags parse");
             let resolved = cli
-                .resolve_performance(crate::config::HostProfile::new(
+                .resolve_performance(&crate::config::HostProfile::new(
                     16,
                     Some(32_212_254_720),
                     Some(32_212_254_720),
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -5084,10 +5108,13 @@ mod tests {
             argv.extend_from_slice(args);
             let cli = crate::Cli::try_parse_from(argv).expect("flags parse");
             let resolved = cli
-                .resolve_performance(crate::config::HostProfile::new(
+                .resolve_performance(&crate::config::HostProfile::new(
                     16,
                     Some(32_212_254_720),
                     Some(32_212_254_720),
+                    None,
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -5370,10 +5397,13 @@ mod tests {
         let cli = crate::Cli::try_parse_from(["ravel-server", "--cache-dir", cache_arg])
             .expect("flags parse");
         let resolved = cli
-            .resolve_performance(crate::config::HostProfile::new(
+            .resolve_performance(&crate::config::HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -5528,10 +5558,13 @@ mod tests {
         ])
         .expect("flags parse");
         let resolved = cli
-            .resolve_performance(crate::config::HostProfile::new(
+            .resolve_performance(&crate::config::HostProfile::new(
                 16,
                 Some(32_212_254_720),
                 Some(32_212_254_720),
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,

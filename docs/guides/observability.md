@@ -3337,7 +3337,7 @@ or why the gate is off).
 
 | Metric | Meaning |
 |---|---|
-| `ravel_memory_gate_available_bytes` | Gauge. Host available memory as the sampler last read it, after the forced purge when one ran: `MemAvailable`, or under a finite cgroup memory limit the smaller of `MemAvailable` and the limit minus its usage plus its inactive file cache. 0 when the gate is off or before its first sample. |
+| `ravel_memory_gate_available_bytes` | Gauge. Host available memory as the sampler last read it, after the forced purge when one ran: `MemAvailable`, or under a finite cgroup memory limit the smaller of `MemAvailable` and the smallest headroom (limit minus usage plus inactive file cache) over the limited cgroups from the process's own up to the cgroup mount point. 0 when the gate is off or before its first sample. |
 | `ravel_memory_gate_available_floor_bytes` | Gauge. The close floor, `--memory-gate-min-available-bytes`. 0 when the gate is off or before its first sample. |
 | `ravel_memory_gate_purge_floor_bytes` | Gauge. The purge floor, `--memory-gate-purge-available-bytes`. 0 when the gate is off. |
 | `ravel_memory_gate_resident_bytes` | Gauge. jemalloc `stats.resident` as the sampler last read it, after the forced purge when one ran. Reported only; the gate decides on available memory. 0 when the gate is off or before its first reading. |

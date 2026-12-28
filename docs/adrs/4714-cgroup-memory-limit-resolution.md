@@ -1,6 +1,7 @@
 # ADR-4714: Resolve the process's own cgroup for the memory limit
 
-Status: Accepted (2026-12-28); not implemented. Epic #4714. The number is
+Status: Accepted (2026-12-28); built, real-host acceptance pending (#5626).
+Epic #4714. The number is
 the epic issue number. This ADR changes no persistent format, no object byte and no flag.
 It changes which files the server, the loader and `ravel-cli maintain` read
 to learn a cgroup memory limit, and which cgroups the memory gate's headroom
@@ -139,7 +140,7 @@ that warning on a healthy server.
    `cgroup2` for v2, or type `cgroup` with `memory` among its super options
    for v1. Take its mount point and root. When several mounts match, the
    first one in the file whose root is a whole-component prefix of the
-   cgroup path is used.
+   cgroup path is used (changed: see the as-built amendment below).
 3. Strip the mount's root from the front of the cgroup path. The leaf
    directory is the mount point joined to what remains.
 4. The chain is the leaf and each parent directory up to and including the
@@ -196,7 +197,8 @@ smaller limit on a cgroup below the top (a server in `/init` inside a
 container that limits `/init` below its own limit).
 
 `U` is what the host derives today with no limit known, with one term
-changed. `RESERVE(x)` is the overhead reserve computed on basis `x`
+changed. (`limit` in the table is capped by `MemTotal`: see the as-built amendment
+below.) `RESERVE(x)` is the overhead reserve computed on basis `x`
 (ADR-1170, small-host reserve amendment: it scales with the basis below
 8 GiB), and `FLOOR` is the available-memory amendment's floor:
 
@@ -412,3 +414,42 @@ tasks would otherwise meet in `ravel-maintain`.
 | T1 | ravel-maintain | The resolver module, its fixtures and property test; `detect_host_memory_total_bytes` on the resolved limit, which also moves the server's `mem_total_bytes`; loader and maintain docs; its own changelog entry |
 | T2 | ravel-server | `HostProfile` and the gate sampler on the resolver; the `derived-cgroup-shared` budget row; `cgroup_memory_limit_path`; the gate and reachability tests; configuration, flags, observability and troubleshooting docs; the ADR-1170 and ADR-2633 amendments; CHANGELOG |
 | T3 | none (measurement) | The real-host acceptance runs above, pre-registered on #4714 |
+
+## Amendment (2026-12-28, #5625): the as-built amendment
+
+<!-- amendment-applies: sections="2. Finding the chain|3. The limit" pointer="as-built amendment" -->
+
+Four things differ from the text above in the code that landed.
+
+1. **Mount choice (decision 2, step 2).** Among the matching mounts whose
+   root is a whole-component prefix of the cgroup path and under which the
+   leaf directory exists, the one with the shortest root is used, the first
+   in the file on a tie. Taking the first match let a bind mount of the
+   process's own cgroup, listed before the full mount, hide the limits on
+   its ancestors. Matching mounts with no existing leaf fall back with the
+   leaf-missing reason.
+2. **`limit` in the budget table (decision 3).** It is the smallest finite
+   limit on the chain capped by `MemTotal` when that is readable, which is
+   what the existing `derived-cgroup` arm already used. A 100 GiB limit on
+   a 64 GiB host sizes from 64 GiB.
+3. **A container that also mounts the whole hierarchy.** Decision 3 says no
+   deployment that reads a limit through the fixed path changes branch.
+   That holds with one cgroup mount. A container that also has the host's
+   whole hierarchy mounted now resolves its chain through that mount, and
+   a limit on an intermediate cgroup with none on that mount's top gives
+   `derived-cgroup-shared` where the fixed path gave `derived-cgroup`.
+4. **A fallback chain picks its version once.** When the chain cannot be
+   resolved, the fixed v2 directory is used if it holds a finite limit at
+   that moment and the v1 directory otherwise, until `/proc/self/cgroup`
+   changes. A limit set on the fixed v2 path after startup is then not
+   seen by the gate, where the old sampler tried both paths on every
+   sample. Resolved chains read every limit file on every sample.
+
+The reserve-basis test of decision 6 uses `--mode query`, an 8 GiB host, a
+4 GiB limit on a middle cgroup, `MemAvailable` plus own RSS of 3.5 GiB and
+headroom at or above `MemAvailable`: the budget is 1,610,612,736 bytes, and
+2,684,354,560 with the reserve on the limit's basis.
+
+The reachability tests drive `HostProfile::detect_at` and `read_available`
+over a fixture root. No test starts the sampler thread or calls `detect()`
+at `/`; the real-host acceptance (#5626) covers those two call sites.
