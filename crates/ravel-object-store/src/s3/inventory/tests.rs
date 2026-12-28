@@ -38,29 +38,29 @@ async fn endpoint(answers: Vec<(u16, String)>) -> (String, Seen) {
     (url, seen)
 }
 
+fn config(endpoint: String) -> S3Config {
+    S3Config {
+        bucket: "b".to_string(),
+        region: "us-east-1".to_string(),
+        endpoint: Some(endpoint),
+        access_key_id: "k".to_string(),
+        secret_access_key: "s".to_string(),
+        allow_http: true,
+        force_path_style: true,
+        auth: S3AuthMode::Static,
+        session_token: None,
+        credentials_file: None,
+        instance_metadata_endpoint: None,
+        kms_key_id: None,
+    }
+}
+
 async fn store(
     answers: Vec<(u16, String)>,
 ) -> (Arc<InstrumentedStore<S3Store>>, Arc<StoreMetrics>, Seen) {
     let (url, seen) = endpoint(answers).await;
     let metrics = Arc::new(StoreMetrics::default());
-    let store = S3Store::with_metrics(
-        S3Config {
-            bucket: "b".to_string(),
-            region: "us-east-1".to_string(),
-            endpoint: Some(url),
-            access_key_id: "k".to_string(),
-            secret_access_key: "s".to_string(),
-            allow_http: true,
-            force_path_style: true,
-            auth: S3AuthMode::Static,
-            session_token: None,
-            credentials_file: None,
-            instance_metadata_endpoint: None,
-            kms_key_id: None,
-        },
-        Arc::clone(&metrics),
-    )
-    .expect("store");
+    let store = S3Store::with_metrics(config(url), Arc::clone(&metrics)).expect("store");
     let store = Arc::new(InstrumentedStore::with_metrics(store, Arc::clone(&metrics)));
     (store, metrics, seen)
 }
@@ -252,4 +252,45 @@ async fn a_backend_without_the_listings_answers_unsupported_through_every_decora
         store.list_upload_parts("k", "u", None).await,
         Err(StoreError::Unsupported { .. })
     ));
+}
+
+/// Every decorator hands the three listings to the store below it. One that
+/// used the trait default would answer `Unsupported` here.
+#[tokio::test]
+async fn every_decorator_forwards_the_listings() {
+    let uploads = "<ListMultipartUploadsResult><Upload><Key>k</Key><UploadId>u</UploadId></Upload>\
+        <IsTruncated>false</IsTruncated></ListMultipartUploadsResult>";
+    let parts = "<ListPartsResult><Part><PartNumber>1</PartNumber><Size>10</Size></Part>\
+        <IsTruncated>false</IsTruncated></ListPartsResult>";
+    type Wrap = fn(Arc<InstrumentedStore<S3Store>>) -> Arc<dyn ObjectStoreBackend>;
+    let wraps: [(&str, Wrap); 4] = [
+        ("tagged", |store| store.for_task(StoreTask::Harness)),
+        ("fault", |store| {
+            let plan = crate::fault::FaultPlan::default();
+            Arc::new(crate::fault::FaultStore::new(store, plan))
+        }),
+        ("scheduled", |store| {
+            let config = crate::scheduling::SchedulerConfig::new(1, 1, 1);
+            crate::scheduling::ClassedStore::scheduled(store, config).background()
+        }),
+        ("kms routing", |store| {
+            Arc::new(crate::KmsRoutingStore::new(
+                store,
+                config("http://127.0.0.1:1".to_string()),
+                crate::s3::S3HttpConfig::default(),
+                Arc::default(),
+            ))
+        }),
+    ];
+    for (name, wrap) in wraps {
+        let answers = [VERSIONS_1, uploads, parts].map(|body| (200, body.to_string()));
+        let (inner, ..) = store(answers.to_vec()).await;
+        let store = wrap(inner);
+        let versions = store.list_versions("", None).await.expect(name);
+        assert_eq!(versions.versions.len(), 2, "{name}");
+        let uploads = store.list_uploads("", None).await.expect(name);
+        assert_eq!(uploads.uploads.len(), 1, "{name}");
+        let parts = store.list_upload_parts("k", "u", None).await.expect(name);
+        assert_eq!(parts.bytes, 10, "{name}");
+    }
 }

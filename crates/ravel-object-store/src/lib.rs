@@ -39,10 +39,10 @@ pub use instrument::{
     TaskMetricsSnapshot,
 };
 
+pub use inventory::{ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage};
 /// Per-tenant SSE-KMS key routing decorator (ADR-0062 decision 1a): routes
 /// tenant writes to lazily-built, cached per-tenant [`s3::S3Store`]s while every
 /// read and non-tenant key delegates to the default store.
-pub use inventory::{ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage};
 pub use kms_routing::{KmsRoutingStore, routes_through_tenant_key};
 
 /// How many HTTP requests one store call issued (ADR-5171 decision 1): a
