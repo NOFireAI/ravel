@@ -23,9 +23,10 @@ variable in its last part fails the check, unless the row lists it with a
 leading `!` because the script never opens such a file. So does a variable, a
 `..` or a `/` in front of a name that several documents share, when one of them
 lies in a listed directory or at the root: the row says which one is meant with
-`NAME=DOCUMENT`, as in `$KIT/README.md=bench/kit/README.md`. The scan reads
-names, not behaviour: a document reached through a directory walk, with no `.md`
-in the script, has to be covered by listing the directory.
+`NAME=DOCUMENT`, as in `$KIT/README.md=bench/kit/README.md`, or lists `!NAME` when
+the script never opens a tracked file of that name. The scan reads names, not
+behaviour: a document reached through a directory walk, with no `.md` in the
+script, has to be covered by listing the directory.
 
 Exit codes: 0 answered or clean, 1 findings, 64 bad usage, 70 could not check
 (the list or ci.yml is missing or does not have the expected shape).
