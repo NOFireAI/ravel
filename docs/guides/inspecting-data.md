@@ -941,8 +941,8 @@ prints the report and then exits non-zero.
 | `delayed` | objects named for deletion and still inside the protection horizon | no backend |
 | `incomplete_upload` | multipart uploads neither completed nor aborted, with the bytes of their stored parts | S3, with permission to list uploads and their parts |
 
-Where a state has no figure, its row prints `not available` and the reason,
-so a zero in this table is a count. Ravel records holds and pending deletions
+Where a state has no figure, its row prints the reason in place of the counts,
+as `held` does above, so a zero in this table is a count. Ravel records holds and pending deletions
 inside objects, and the command reads none, so `held` and `delayed` have no
 figure on any backend. Those objects are counted in the other states.
 
