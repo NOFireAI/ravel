@@ -413,14 +413,22 @@ impl PrometheusClient {
     ) -> QueryOutcome {
         let client = self.client_for(deadline);
         let start = Instant::now();
-        let deadline_at = start + deadline;
-        let mut timing = QueryTiming::default();
-
         let send = self
             .authorized(client.get(format!("{}{}", self.base_url, path)))
             .query(params)
             .query(&self.extra_params)
             .send();
+        self.read_response(send, start, deadline).await
+    }
+
+    async fn read_response(
+        &self,
+        send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
+        start: Instant,
+        deadline: Duration,
+    ) -> QueryOutcome {
+        let deadline_at = start + deadline;
+        let mut timing = QueryTiming::default();
         let mut resp = match tokio::time::timeout_at(deadline_at, send).await {
             Err(_) => return timeout(TimeoutPhase::Headers, start, timing),
             Ok(Err(e)) if e.is_connect() && e.is_timeout() => {
@@ -588,6 +596,36 @@ mod tests {
         assert_eq!(ms_to_seconds_str(-500), "-0.500");
         assert_eq!(ms_to_seconds_str(-1_500), "-1.500");
         assert_eq!(ms_to_seconds_str(-1_700_000_000_123), "-1700000000.123");
+    }
+
+    /// Each phase fits 500 ms alone, but the body arrives at 700 ms.
+    #[tokio::test(start_paused = true)]
+    async fn deadline_is_shared_across_phases() {
+        let deadline = Duration::from_millis(500);
+        let client = PrometheusClient::with_deadline("http://127.0.0.1:9", deadline);
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let body = futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                    br#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
+                ))
+            });
+            let response = axum::http::Response::new(reqwest::Body::wrap_stream(body));
+            Ok(reqwest::Response::from(response))
+        };
+
+        let outcome = client.read_response(send, Instant::now(), deadline).await;
+        match outcome {
+            QueryOutcome::Timeout { phase, timing, .. } => {
+                assert_eq!(phase, TimeoutPhase::Body);
+                assert!(timing.dispatch_to_headers.is_some(), "{timing:?}");
+                assert!(timing.headers_to_body_complete.is_none(), "{timing:?}");
+                assert!(timing.elapsed >= deadline, "{timing:?}");
+                assert!(timing.elapsed < Duration::from_millis(700), "{timing:?}");
+            }
+            other => panic!("expected Timeout {{ phase: Body }}, got {other:?}"),
+        }
     }
 
     #[tokio::test]

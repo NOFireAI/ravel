@@ -136,32 +136,6 @@ async fn stalled_body_through_the_wrapper_is_the_timeout_error() {
     );
 }
 
-/// The deadline covers the whole operation, not each phase: headers at
-/// 300 ms and the body at 700 ms each fit 500 ms on their own.
-#[tokio::test]
-async fn deadline_is_shared_across_phases() {
-    let body = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
-    let addr = serve_once(
-        vec![
-            step(300, headers("200 OK", body.len())),
-            step(400, body.as_bytes()),
-        ],
-        true,
-    )
-    .await;
-    let outcome = client(addr)
-        .instant_query_with_deadline("up", 0, DEADLINE)
-        .await;
-    match outcome {
-        QueryOutcome::Timeout { phase, timing, .. } => {
-            assert_eq!(phase, TimeoutPhase::Body);
-            assert!(timing.dispatch_to_headers.is_some(), "{timing:?}");
-            assert!(timing.headers_to_body_complete.is_none(), "{timing:?}");
-        }
-        other => panic!("expected Timeout {{ phase: Body }}, got {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn refused_connect_is_transport_not_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
