@@ -704,9 +704,9 @@ below).
 bucket holds beyond its current objects. `ravel-cli store inventory` is their
 only caller. No commit, read or delete path uses them.
 
-- The default implementation refuses with `Unsupported`. A caller reports that
-  as "not available" and never as zero: a backend that cannot list versions
-  has not shown that it holds none.
+- The default implementation refuses with `Unsupported`. A caller reports the
+  figure as unknown, which differs from zero: the bucket may hold versions that
+  the backend does not list.
 - One call is one page. The caller follows `next` until it is `None`. An entry
   can repeat at a page boundary.
 - `list_versions` counts delete markers apart from the versions.

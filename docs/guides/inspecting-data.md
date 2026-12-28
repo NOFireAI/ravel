@@ -941,16 +941,16 @@ prints the report and then exits non-zero.
 | `delayed` | objects named for deletion and still inside the protection horizon | no backend |
 | `incomplete_upload` | multipart uploads neither completed nor aborted, with the bytes of their stored parts | S3, with permission to list uploads and their parts |
 
-A state that is not available prints `not available` and the reason. It is
-never printed as zero. A listing cannot show holds or pending deletions,
-because Ravel records them inside objects. Those objects are counted in the
-other states.
+Where a state has no figure, its row prints `not available` and the reason,
+so a zero in this table is a count. Ravel records holds and pending deletions
+inside objects, and the command reads none, so `held` and `delayed` have no
+figure on any backend. Those objects are counted in the other states.
 
 On S3 the full report needs `s3:ListBucketVersions`,
 `s3:ListBucketMultipartUploads` and `s3:ListMultipartUploadParts`. Without the
-first, the command lists current objects with `s3:ListBucket` and reports
-`noncurrent` as not available. If the parts of one upload cannot be listed,
-the whole `incomplete_upload` row is not available.
+first, the command lists current objects with `s3:ListBucket`, and the
+`noncurrent` row has no figure. If the listing of one upload's parts is
+refused, the whole `incomplete_upload` row has no figure.
 
 ### Key classes
 
@@ -985,7 +985,7 @@ durations.
 
 ### JSON output
 
-`--json` prints one object. A figure that is not available is `null`.
+`--json` prints one object. An unknown figure is `null`.
 
 | Field | Content |
 |---|---|
