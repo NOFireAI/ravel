@@ -3030,7 +3030,9 @@ async fn run_pipeline<C: SegmentCodec>(
     start_ns: i64,
     planned: &BucketListing,
 ) -> Result<CompactionOutcome> {
-    let fenced = crate::rewrite::rewrite_and_publish_loaded::<C>(
+    // Boxed: held inline, the merge is most of the compaction future, which
+    // every caller up to the maintain supervisor holds in turn.
+    let fenced = Box::pin(crate::rewrite::rewrite_and_publish_loaded::<C>(
         store,
         clock,
         config,
@@ -3040,7 +3042,7 @@ async fn run_pipeline<C: SegmentCodec>(
         start_ns,
         Some(planned),
         UnwritableInputs::Skip,
-    )
+    ))
     .await?;
 
     Ok(match fenced {

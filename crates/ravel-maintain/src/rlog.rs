@@ -10623,15 +10623,55 @@ mod tests {
         (a_bytes, b_bytes, parts.remove(0))
     }
 
-    /// [`compact_bucket`]'s future holds the merge of every signal inline, and
-    /// an unoptimised build puts it on the caller's stack several times over,
-    /// so a merge route it grows by has to be boxed. The bound is under the
-    /// size with the scatter route held inline (its future alone is about
-    /// 15 KiB); the two-level merge is boxed too, but this bound is not shown
-    /// to catch that one being unboxed.
+    /// The RLOG merge's own future, measured directly because `run_pipeline`
+    /// boxes the merge and so hides its size from [`compact_bucket`]'s.
+    ///
+    /// The bound fails with the box around `scatter_merge` or the one around
+    /// `two_level_merge` removed. It does not catch the box around
+    /// `plan_unit_merge` being removed, which leaves this size unchanged.
+    ///
+    /// Measured on aarch64 on 2026-12-28: at most 7368 bytes boxed in any
+    /// feature set tried, at least 11520 with `two_level_merge` inline and
+    /// 18096 with `scatter_merge` inline. The bound is 1848 bytes over the
+    /// first and 2304 under the second.
+    #[test]
+    fn merge_future_stays_under_its_size_bound() {
+        const BOUND: usize = 9 << 10;
+        let store = MemoryStore::new();
+        let config = CompactorConfig::default();
+        let bucket = bucket();
+        let size = std::mem::size_of_val(&merge_catalogs_with_geometry(
+            &store,
+            &config,
+            &bucket,
+            &[],
+            &[0; 32],
+            Vec::new(),
+            Vec::new(),
+            true,
+            false,
+            GeometryCheck::Off,
+            CountIndexChoice::Off,
+            RangeCut::Off,
+            &mut |_| Ok(true),
+        ));
+        assert!(
+            size <= BOUND,
+            "RLOG merge future is {size} bytes, over {BOUND}: box what it grew by"
+        );
+    }
+
+    /// The bound on [`compact_bucket`]'s future fails with the box around the
+    /// merge in `run_pipeline` removed. That box hides everything inside the
+    /// merge, so this bound says nothing about the merge routes:
+    /// [`merge_future_stays_under_its_size_bound`] measures those.
+    ///
+    /// Measured on aarch64 on 2026-12-28 in every feature set tried: 3864
+    /// bytes boxed, 10096 inline. The bound is 3304 bytes over the first and
+    /// 2928 under the second.
     #[test]
     fn compaction_future_stays_under_its_size_bound() {
-        const BOUND: usize = 12 << 10;
+        const BOUND: usize = 7 << 10;
         let store = MemoryStore::new();
         let clock = FixedClock::new(sealed_now_ns());
         let config = CompactorConfig::default();

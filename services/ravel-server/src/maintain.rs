@@ -3868,7 +3868,9 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
         // same process (ADR-4747 decision (a) rule 1, and "A `.done` already
         // written").
         if interval_work && worker.owns_unit(live_set, tenant, signal, FOLD_UNIT_SHARD) {
-            let erasure = run_erasure_pass(
+            // Boxed: held inline, the erasure pass is most of the tick's
+            // future, whether or not a request is pending.
+            let erasure = Box::pin(run_erasure_pass(
                 store,
                 clock,
                 compactor,
@@ -3878,7 +3880,7 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                 scan_shards,
                 memo,
                 safety,
-            )
+            ))
             .await;
             deleted += erasure.deleted;
             match refold {
@@ -17657,6 +17659,39 @@ mod tests {
                 "attempt {attempt}: no pass after the shutdown"
             );
         }
+    }
+
+    /// The bound fails with the box around `run_erasure_pass` in
+    /// [`run_tick_scoped`] removed, for the clock the supervisor runs on
+    /// ([`WallClock`]). That box hides everything inside the erasure pass, so
+    /// this bound does not catch the pass itself growing.
+    ///
+    /// Measured on aarch64 on 2026-12-28 in every feature set tried: 6920
+    /// bytes boxed, 13160 inline. The bound is 3320 bytes over the first and
+    /// 2920 under the second.
+    #[test]
+    fn tick_future_stays_under_its_size_bound() {
+        const BOUND: usize = 10 << 10;
+        let worker = solo_worker();
+        let size = std::mem::size_of_val(&run_tick_scoped(
+            &WallClock,
+            &MemoryStore::new(),
+            &TenantId::new("acme").hash(),
+            &CompactorConfig::default(),
+            &RetentionConfig::default(),
+            1,
+            &mut MaintainMemo::with_default_interval(),
+            &MaintenanceSafetyMetrics::default(),
+            &MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS),
+            &worker,
+            &worker.solo_live_set(),
+            None,
+            PassScope::Full,
+        ));
+        assert!(
+            size <= BOUND,
+            "tick future is {size} bytes, over {BOUND}: box what it grew by"
+        );
     }
 
     /// A pass at [`PassScope::Scan`] neither counts toward a unit's stall
