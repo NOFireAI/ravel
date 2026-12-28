@@ -471,26 +471,36 @@ table are in the results comment on #5626, measured 2026-12-28.
   close floor and within 4,096 bytes of the parent's headroom read in the
   same second, it was back above the floor on the first sample after the
   co-tenant exited, and the parent's `oom_kill` count stayed 0. The closed
-  state was read from the below-floor sample counter. No refused request
-  was observed.
+  state is inferred, not observed: across the hold
+  `ravel_memory_gate_samples_below_floor_total` rose by as much as
+  `ravel_memory_gate_samples_total` between every pair of scrapes, an
+  unbroken run far past the 3 samples that close the gate. No refused
+  request was observed.
 - Evidence 3: `ravel-cli load` reported a host total of 1,992,294,400
   bytes.
 - The binary built at `f4e2aceda`, before the change, reported
   `cgroup_memory_limit_known=false` and a `derived-available` budget in
   the layout of evidence 1.
 
-One registered figure missed. Evidence 2 was registered with a budget of
-1,186,988,032 bytes, the figure for the 4 GiB host of the original report.
-On the 33 GB host the budget was 1,073,741,824 bytes with source
+One registered figure missed, and the registration was wrong, not the
+binary. Evidence 2 was registered with a budget of 1,186,988,032 bytes.
+That is the own-limit row's figure from evidence 1, applied by mistake to
+the shared row. The budget was 1,073,741,824 bytes with source
 `derived-cgroup-shared`. Decision 3's second term takes its reserve on
-`MemTotal`, which is 2 GiB on a host of 8 GiB or more. Under a shared
-limit of 1,992,294,400 bytes the headroom less that reserve is below zero,
-so the term is the 1 GiB floor and the `min` picks it. A second run with a
-4 GiB shared limit, registered before it ran, gave 2,158,419,968 bytes:
-the headroom plus the server's resident set less 2 GiB, below the own-limit
-term of 3,221,225,472.
+`MemTotal`, 2 GiB on this host. Under a shared limit of 1,992,294,400
+bytes the headroom less that reserve is below zero, so the term is the
+1 GiB floor and the `min` picks it. The 4 GiB host of the original report
+would give the same budget by the same arithmetic (predicted, not
+measured): its reserve is a quarter of `MemTotal`, about 1,020,000,000
+bytes, and a headroom of at most 1,992,294,400 less that is under the
+floor. A second run with a 4 GiB shared limit, registered before it ran,
+gave 2,158,419,968 bytes: the headroom plus the server's resident set
+less 2 GiB, below the own-limit term of 3,221,225,472.
 
-So on a large host a shared limit below about 3 GiB holds the budget at
-the floor with no co-tenant running, and the startup warning for that case
-names a co-resident process as the likely cause. Issue #5642 tracks the
-warning's wording and whether the floor is the right budget there.
+So a shared limit in a band holds the budget at the 1 GiB floor with no
+co-tenant running. For `--mode all` at the defaults on a host of 8 GiB or
+more the band is from about 1.75 GiB to about 3 GiB: above it the second
+term clears the floor, and below it the limit less its own 768 MiB
+reserve is under the floor and is the budget. The startup warning for the
+floor names a co-resident process as the likely cause. Issue #5642 tracks
+the warning's wording and whether the floor is the right budget there.
