@@ -1938,7 +1938,12 @@ jobs:
   #   - ravel-bench --features stage-timing     (ravel-ingest/stage-timing;
   #                                              per-stage ingest breakdown,
   #                                              ADR-0104. RUNS its test, does
-  #                                              not merely compile it)
+  #                                              not merely compile it. The
+  #                                              same leg lints ravel-logseg,
+  #                                              ravel-ingest and
+  #                                              ravel-maintain with the
+  #                                              feature on and RUNS their
+  #                                              tests)
   #   - ravel-bench --features saturation       (ravel-server/jemalloc; the
   #                                              ADR-1702 task 11 bins. Clippy
   #                                              and RUNS the band tests)
@@ -2085,29 +2090,28 @@ jobs:
       - name: Doctests ravel-bench --features stage-timing
         if: matrix.lane == 'stage-timing'
         run: cargo test --locked --doc --profile ci -p ravel-bench --features stage-timing
-      - name: Clippy ravel-logseg + ravel-ingest --features stage-timing
+      - name: Clippy ravel-logseg + ravel-ingest + ravel-maintain --features stage-timing
         if: matrix.lane == 'stage-timing'
-        run: cargo clippy --locked --profile ci -p ravel-logseg -p ravel-ingest --features stage-timing --all-targets -- -D warnings
-        # The step above enables ravel-logseg/stage-timing and
-        # ravel-ingest/stage-timing transitively, so it does type-check their
-        # production code. It cannot reach their TESTS: `-p ravel-bench` builds
-        # both crates as library dependencies, and cargo never compiles a
-        # dependency's `#[cfg(test)]` module. Every
-        # `#[cfg(feature = "stage-timing")]` test in those two crates was
-        # unreachable from any lane -- including the ones that pin the logs
-        # stage set and the per-block bloom sample count (issue #1516). This
-        # pair of steps is the lane that compiles and runs them.
+        run: cargo clippy --locked --profile ci -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing --all-targets -- -D warnings
+        # The step above enables ravel-logseg/stage-timing,
+        # ravel-ingest/stage-timing and ravel-maintain/stage-timing
+        # transitively, so it does type-check their production code. It cannot
+        # reach their TESTS: `-p ravel-bench` builds all three crates as
+        # library dependencies, and cargo never compiles a dependency's
+        # `#[cfg(test)]` module. Their unit tests run with the feature on here
+        # and in no other required lane, including the ones that pin the logs
+        # stage set and the per-block bloom sample count (issue #1516).
         #
         # services/ravel-cli also declares stage-timing and is deliberately NOT
         # in this selection: its stage-timing test is broken on main under
         # issue #1522, so including it would make this lane red for a reason
         # unrelated to the seam.
-      - name: Test ravel-logseg + ravel-ingest --features stage-timing
+      - name: Test ravel-logseg + ravel-ingest + ravel-maintain --features stage-timing
         if: matrix.lane == 'stage-timing'
-        run: cargo nextest run --locked --cargo-profile ci -p ravel-logseg -p ravel-ingest --features stage-timing
-      - name: Doctests ravel-logseg + ravel-ingest --features stage-timing
+        run: cargo nextest run --locked --cargo-profile ci -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing
+      - name: Doctests ravel-logseg + ravel-ingest + ravel-maintain --features stage-timing
         if: matrix.lane == 'stage-timing'
-        run: cargo test --locked --doc --profile ci -p ravel-logseg -p ravel-ingest --features stage-timing
+        run: cargo test --locked --doc --profile ci -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing
       # The ADR-1702 task 11 saturation bins carry
       # `required-features = ["saturation"]`, so outside this leg only the
       # non-required all-features clippy builds them, and their band tests run

@@ -129,7 +129,7 @@ flight_clippy='==> cargo clippy --locked -p ravel-server -p ravel-sql --features
 flight_test='==> cargo nextest run --locked -p ravel-server -p ravel-sql --features flight-sql'
 esql_clippy='==> cargo clippy --locked -p ravel-server --features esql --all-targets -- -D warnings'
 esql_test='==> cargo nextest run --locked -p ravel-server --features esql'
-stage_clippy='==> cargo clippy --locked -p ravel-logseg -p ravel-ingest --features stage-timing --all-targets -- -D warnings'
+stage_clippy='==> cargo clippy --locked -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing --all-targets -- -D warnings'
 cli_explain_clippy='==> cargo clippy --locked -p ravel-cli --features sql-explain --all-targets -- -D warnings'
 cli_explain_test='==> cargo nextest run --locked -p ravel-cli --features sql-explain'
 invariants_clippy='==> cargo clippy --locked -p ravel-invariant -p ravel-commit -p ravel-ingest -p ravel-catalog -p ravel-maintain -p ravel-fleet --features ravel-invariant/capture,ravel-invariant/antithesis-mutants --all-targets -- -D warnings'
@@ -586,8 +586,8 @@ cat >"${tmp}/query_merge.want" <<'EOF'
 ==> cargo nextest run --locked -p ravel-bench --features walk-expiry
 ==> cargo check --locked -p ravel-bench --features stage-timing --all-targets
 ==> cargo test --locked -p ravel-bench --features stage-timing
-==> cargo clippy --locked -p ravel-logseg -p ravel-ingest --features stage-timing --all-targets -- -D warnings
-==> cargo nextest run --locked -p ravel-logseg -p ravel-ingest --features stage-timing
+==> cargo clippy --locked -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing --all-targets -- -D warnings
+==> cargo nextest run --locked -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing
 ==> cargo clippy --locked -p ravel-server -p ravel-cli --features ravel-invariant/capture,ravel-invariant/antithesis-mutants --all-targets -- -D warnings
 ==> cargo nextest run --locked -p ravel-server -p ravel-cli --features ravel-invariant/capture,ravel-invariant/antithesis-mutants
 ==> cargo nextest run --locked -p ravel-server --lib --features ravel-invariant/antithesis,ravel-invariant/antithesis-mutants

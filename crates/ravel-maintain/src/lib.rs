@@ -200,6 +200,8 @@ pub use retention::{
 };
 pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite_and_publish};
 pub use rlog::RlogCodec;
+#[cfg(feature = "stage-timing")]
+pub use rlog::count_index::ReadBackCpu;
 pub use rlog::count_index::{
     CountIndexPublication, CountIndexReport, CountIndexResult, NOT_BUILT_SCATTER,
     NOT_BUILT_SHARE_TOO_SMALL, NOT_BUILT_SIGNAL, NOT_BUILT_TOKENIZER, NOT_CONFIRMED_HEAD_FAILED,

@@ -1470,7 +1470,7 @@ in memory. Per output (`token_census::s1c`):
 
 It prints the stamp, at most one `s1c_warning` line, an `s1c_stamp` line,
 then per output one `s1c_output` line and one `s1c_input_settings` line, the
-figures, the bands, one `ci_decide s1c.<row>` line per gated row and one
+builder and CPU split lines (below), the figures, the bands, one `ci_decide s1c.<row>` line per gated row and one
 `s1c_decide` line. Each `s1c_output` line is printed once, on stdout; stderr
 carries one `s1c_progress` line per output. The `s1c_stamp` line holds the
 geometry, budget, memory and stored targets, `level2_workers` and
@@ -1528,6 +1528,55 @@ raised to the builder's minimum. The `s1c_output` line prints it as
 `restage_share_bytes`
 (`s1c_two_level_parts_restage_at_the_worker_share`).
 
+**Builders and their CPU.** After the `s1c_output` lines the census prints,
+for each index-on run, one `s1c_builder_run` line, then one `s1c_builders`
+line for the cell, then the `s1c_index_on_cpu` lines. All of it is reported,
+none of it gated.
+
+- `s1c_builder_run`: `run` (the repeat, from 1), `route`, `workers` (the
+  scatter route's range workers, a two-level output's level-2 workers, or 1
+  for a single-level one), `encode_tasks` (the part encodes each range worker
+  runs at once, each staging its counts into that worker's builder share; 0 on
+  another route), `core_share` (the cores the run's configuration gave the
+  unit, which the route sizes its workers and encode tasks with),
+  `builders_started`, `share_too_small` (the
+  builders refused because their share is under the builder's minimum or
+  cannot hold the worker's part of the merge scratch, which
+  `CountIndexWorker::new` reserves from it at once: every
+  worker of the run, since the shares are equal), `index_abandoned` (0 or 1),
+  `builder_share_bytes` (each worker's share, the budget over the workers
+  rounded down) and `result`. The builder counts come from the run's
+  `CountIndexResult`, not from a log line
+  (`a_budget_under_one_builder_counts_every_worker_as_share_too_small`). The
+  run is refused when the summed share the builders report is not that many
+  equal shares
+  (`s1c::tests::a_builder_run_is_refused_when_the_builders_disagree`).
+- `s1c_builders`: `range_workers_pin`, `range_workers_source`
+  (`range_workers_flag` for a count, `range_workers_max` for `max`) and
+  `unloaded_core_share`, each `none` without `--range-workers`, then
+  `workers`, `builders_started` and `share_too_small` summed over the
+  index-on runs, and `abandoned_outputs`, the outputs any index-on run
+  abandoned the index of.
+- `s1c_index_on_cpu` (issue #5389): the run's `probe_closed_parts` and its
+  process CPU, `index_on_cpu_ns`, split into `read_back_cpu_ns` (opening the
+  probe-closed parts and decoding their blocks again), `tokenize_cpu_ns`
+  (tokenizing those bodies and staging each row's counts in the builder) and
+  `other_cpu_ns`, the total less those two
+  (`index_on_cpu_splits_out_the_read_back_of_probe_closed_parts`,
+  `index_on_cpu_laps_are_charged_to_their_phase`). The total
+  is the index-on run, not the index's added CPU, which is
+  `s1c_build_cpu_us_per_row`; divide by the line's `rows` to compare. The
+  staging is inside `tokenize_cpu_ns` because the two alternate row by row. A
+  fix that reuses the probe's tokens would still stage their counts, so
+  `tokenize_cpu_ns` is an upper bound on the tokenizing CPU it saves.
+  Only a build with `--features stage-timing` measures it; any other prints
+  one line per output reading `split=not_measured`
+  (`index_on_cpu_split_is_marked_unmeasured_without_stage_timing`).
+
+The encode tasks, on the `s1c_builder_run` and `s1c_output` lines, are the one
+figure still read from a log event, the one the route writes when it has built
+the unit: the scatter route reports the count nowhere else.
+
 The gated rows (`s1c::s1c_decide`):
 
 | Row | GO | STOP |
@@ -1542,7 +1591,7 @@ The gated rows (`s1c::s1c_decide`):
 | `part_closing`, with `--default-server-parts` only: per output, the published parts closed on the memory target, on a probe and at the end of a range or input | no published part of any output closed on a probe | any probe-closed published part, or no output; the line lists each output as `shard/hour=parts:P,memory:M,probe:Q,end:E,probes:R,ranges:N`, with probes run and ranges reported, not gated |
 | `not_built`: `s1c_not_built_outputs` | 0 | none; any output whose builder reported NotBuilt is between and listed as `shard/hour=reason` |
 | `route` | `--expect-route single`, `two-level` or `scatter`, every output on it | none; an output off it is between and listed, and `--expect-route any` (the default) is between, except under `--cell S1`, where it prints no route line |
-| `w2` | `--level2-workers` given, or `--default-server-parts` (W2 derived on each output's server grant) | none; otherwise W2 was derived on the census host and the row is between |
+| `w2` | `--level2-workers` given, or `--default-server-parts` (W2 derived on each output's server grant, or set by `--range-workers`) | none; otherwise W2 was derived on the census host and the row is between |
 | `order`: `s1c_order_out_of_hour_rows`, `s1c_order_fallback_rows` | each at most 0.1 % of every output's rows | none; an output above it is between and listed as `shard/hour=out_of_hour:fallback/rows` |
 | `cell` | `--cell` given (for `--cell S1`, with `--expect-rows` too) | none; without `--cell` it is between |
 
@@ -1567,6 +1616,47 @@ output's line adds `range_workers` and `encode_tasks` for every run,
 `worker_budget_share_derived` (the builders' summed share divided by the
 workers, assuming an equal split), `scatter_refused` and `off_route_runs`.
 
+`--range-workers N|max` (issue #5440) runs every unit as the server does with
+ingest idle and that unit alone, and sets its scatter range workers, index on
+and index off. Without it a unit runs on the grant of a server that is
+ingesting. It needs the scatter route and cannot be given with
+`--level2-workers` (`range_workers_flag_reaches_the_census_report`).
+
+- The grant is the one `s1c::unloaded_grant` gives: a plan of all
+  `--server-host-cores` (`grant_reason=idle_widening`), one unit, so the whole
+  merge budget as its ceiling and the unloaded core share, `unit_core_share`
+  of those cores
+  (`range_worker_pin_sets_the_builders_started_and_their_shares`). The route
+  derives its encode tasks as the parts a worker's memory holds, at most the
+  core share, so a cell pinned at 8 on 8 cores with room for 7 parts per
+  worker runs 7 of them, where the loaded grant's share of 3 gives 3
+  (`a_pinned_unit_runs_the_unloaded_servers_encode_tasks`).
+- On an idle server admission may still grant a unit that fits its limit in a
+  smaller share a unit concurrency above 1, and so fewer cores. The pinned
+  cell measures the lone unit at a unit concurrency of 1.
+- `max` is the count the route itself derives there: the unloaded core share,
+  one range worker per `--server-host-cores` core, lowered to what the ceiling
+  holds beside the builder budget and to the unit's ranges
+  (`range_workers_max_is_the_simulated_servers_unloaded_share`,
+  `a_max_run_starts_the_route_derived_workers`). `range_workers_pin` prints it
+  before the ranges are known. It is not the physical cores plus one: that is
+  a different limit, which the route puts on its spill workers for a unit on
+  the low-priority pool.
+- A count above the unloaded core share is refused with the share named, since
+  no unit of that host derives it
+  (`a_range_worker_count_above_the_unloaded_share_is_refused`).
+- A census host with fewer cores than `--server-host-cores` is refused, as for
+  any grant that plans more cores than it has.
+- The route starts at most one worker per range of the unit, and refuses a
+  count whose shares its ceiling does not hold, in which case the unit runs
+  two-level and `scatter_refused` says why. Read `workers` on the
+  `s1c_builder_run` lines, not the pin.
+- `CompactorConfig` has one setting for the route's range workers and a
+  two-level merge's `W2`, so an output that runs two-level runs a pinned
+  count too, and with `max` the `W2` the compactor derives on the unloaded
+  share. The `w2` row names the pin (`w2_source=range_workers_flag` or
+  `range_workers_max`), since no production `W2` was given.
+
 Under `--cell S1` the bands above apply unchanged, with these differences:
 
 - The `ci_share` and `cpu` rows decide on the scatter outputs alone
@@ -1574,7 +1664,7 @@ Under `--cell S1` the bands above apply unchanged, with these differences:
   `s1c_ci_share` and `s1c_build_cpu_us_per_row` are reported. With no
   scatter output both rows are between.
 - Each output's index-off runs are pinned to the range workers its first
-  index-on run started. The index-off run's workers then each get a larger
+  index-on run started, or to a `--range-workers` count. The index-off run's workers then each get a larger
   share of the ceiling, so its encode tasks can differ. A pair whose workers
   still differ, or that took different routes, is left out of the CPU
   figure and counted in `s1c_cpu_excluded_outputs`.
@@ -1636,6 +1726,9 @@ RAVEL_S3_BUCKET=... token_census --tenant-hash <hex> --s1c --repeat 5 \
 token_census --store gcs --gcs-bucket <bucket> --tenant-hash <hex> --s1c \
     --repeat 5 --cell S1 --output 0/494801 --expect-rows error=<N> \
     --out s1c-s1.json
+token_census --store gcs --gcs-bucket <bucket> --tenant-hash <hex> --s1c \
+    --repeat 5 --cell S1 --range-workers max --expect-rows error=<N> \
+    --out s1c-s1-max.json
 token_census --fixture --s1c --term error --expect-rows error=4
 ```
 

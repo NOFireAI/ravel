@@ -9,11 +9,11 @@ use std::process::Command;
 use bytes::Bytes;
 use ravel_bench::token_census::count_index::ExpectRows;
 use ravel_bench::token_census::s1c::{
-    ExpectIndexed, ExpectRoute, S1cCell, S1cCellName, S1cError, S1cGates, S1cGeometry, S1cOutput,
-    S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource, SEED_SPILL_ROWS,
-    SeededOutput, ServerHost, derive_default_server_parts, derived_worker_budget_shares,
-    exactness_mismatches, part_closing_row, run_output, s1c_complete, s1c_decide, s1c_figure_names,
-    s1c_figures, seed_output,
+    ExpectIndexed, ExpectRoute, RangeWorkers, S1cCell, S1cCellName, S1cError, S1cGates,
+    S1cGeometry, S1cOutput, S1cOverrides, S1cParts, S1cPartsKind, S1cResult, S1cRoute, S1cSource,
+    SEED_SPILL_ROWS, SeededOutput, ServerHost, derive_default_server_parts,
+    derived_worker_budget_shares, exactness_mismatches, part_closing_row, run_cell, run_output,
+    s1c_complete, s1c_decide, s1c_figure_names, s1c_figures, seed_output,
 };
 use ravel_bench::token_census::{Decision, Figure, OutputKey, figure};
 use ravel_codec::bloom::VALUE_MEMO_BYTES;
@@ -151,6 +151,7 @@ fn geometry(name: &str, stored_target_bytes: u64, budget_bytes: u64) -> S1cGeome
         seed_input_rows: 1_000,
         seed_spill_rows: SEED_SPILL_ROWS,
         level2_workers: None,
+        range_workers: None,
         overrides: S1cOverrides::default(),
         scatter_route: false,
         grant: None,
@@ -177,6 +178,7 @@ fn gates<'a>(
         expect_route: ExpectRoute::Single,
         route_mismatches: Vec::new(),
         level2_workers: Some(2),
+        range_workers: None,
         order_offenders: Vec::new(),
         not_built: Vec::new(),
         scatter_route: false,
@@ -438,6 +440,14 @@ async fn s1c_counts_an_abandoned_output_as_not_indexed() {
     let figs = s1c_figures(&cell, &toks, &expects);
     assert!(s1c_complete(&figs, &toks, &expects, false));
     assert_eq!(value(&figs, "s1c_abandoned_outputs"), 1.0);
+    // Its one builder started, so the share was not too small.
+    let line = one_line(&cell, "s1c_builder_run ");
+    assert_eq!(field(&line, "builders_started"), "1", "{line}");
+    assert_eq!(field(&line, "share_too_small"), "0", "{line}");
+    assert_eq!(field(&line, "index_abandoned"), "1", "{line}");
+    let line = one_line(&cell, "s1c_builders ");
+    assert_eq!(field(&line, "share_too_small"), "0", "{line}");
+    assert_eq!(field(&line, "abandoned_outputs"), "1", "{line}");
     assert_eq!(value(&figs, "s1c_outputs_indexed"), 0.0);
     assert_eq!(value(&figs, "s1c_error_outputs_indexed"), 0.0);
     assert_eq!(value(&figs, "s1c_error_rows_indexed"), 0.0);
@@ -1495,9 +1505,14 @@ async fn default_server_parts_close_on_the_memory_target() {
 
 /// The calibration host as `--server-host-*` flags.
 fn calibration_flags() -> Vec<String> {
+    host_flags(8)
+}
+
+/// [`calibration_flags`] with `cores` for its core count.
+fn host_flags(cores: usize) -> Vec<String> {
     [
         "--server-host-cores",
-        "8",
+        &cores.to_string(),
         "--server-host-mem-total-bytes",
         "33658269696",
         "--server-host-mem-available-bytes",
@@ -1781,8 +1796,17 @@ fn scatter_parts() -> Vec<(S1cSource, Bytes)> {
 /// builder budget and the compactor settings lowered so that a 32,000-row
 /// output fails the geometry check as a full-hour unit does.
 fn scatter_geometry(name: &str) -> S1cGeometry {
+    scatter_geometry_on(8, name)
+}
+
+/// [`scatter_geometry`] with `cores` for the calibration host's core count.
+fn scatter_geometry_on(cores: usize, name: &str) -> S1cGeometry {
     let dir = std::env::temp_dir().join(format!("ravel-s1c-test-{}-{name}", std::process::id()));
-    let mut g = S1cGeometry::default_server(calibration_host(), dir, None)
+    let host = ServerHost {
+        cores,
+        ..calibration_host()
+    };
+    let mut g = S1cGeometry::default_server(host, dir, None)
         .expect("derives")
         .with_scatter_route()
         .expect("the default-server geometry has the route");
@@ -1857,6 +1881,7 @@ fn decide_s1(cell: &S1cCell, expects: &[ExpectRows]) -> (Vec<String>, Option<Dec
             expect_route: ExpectRoute::Any,
             route_mismatches: cell.route_mismatches(ExpectRoute::Any),
             level2_workers: None,
+            range_workers: cell.geometry.range_worker_pin().expect("the pin"),
             order_offenders: cell.order_offenders(),
             not_built: cell.not_built(),
             scatter_route: cell.geometry.scatter_route,
@@ -1866,10 +1891,29 @@ fn decide_s1(cell: &S1cCell, expects: &[ExpectRows]) -> (Vec<String>, Option<Dec
     )
 }
 
+/// The cores of the host the test runs on.
+fn host_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+/// The simulated server cores an unloaded run is tested at: 8, or 4 on a host
+/// with fewer than 8, since a run is refused on a host with fewer cores than
+/// its plan. `None`, and the test skips, under 4.
+fn unloaded_cores() -> Option<usize> {
+    match host_cores() {
+        8.. => Some(8),
+        4.. => Some(4),
+        n => {
+            eprintln!("skipped: an unloaded run needs 4 cores, this host has {n}");
+            None
+        }
+    }
+}
+
 /// Three range workers need a grant of three cores, which a server takes
 /// from the host.
 fn too_few_cores() -> bool {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = host_cores();
     if cores < 3 {
         eprintln!("skipped: the scatter geometry needs 3 cores, this host has {cores}");
     }
@@ -2534,4 +2578,594 @@ fn cells_with_registered_totals_refuse_output() {
         assert_eq!(stdout.is_empty(), code == 2, "{cell}: {stdout}");
     }
     let _ = std::fs::remove_file(&out_path);
+}
+
+/// The one line of `cell`'s builder lines starting with `prefix`.
+fn one_line(cell: &S1cCell, prefix: &str) -> String {
+    let lines = cell.builder_lines();
+    let mut hits = lines.iter().filter(|l| l.starts_with(prefix));
+    match (hits.next(), hits.next()) {
+        (Some(line), None) => line.clone(),
+        _ => panic!("expected one {prefix}: {lines:#?}"),
+    }
+}
+
+/// `outputs` through the census entry point the binary calls, `run_cell`.
+async fn census(
+    g: &S1cGeometry,
+    outputs: Vec<(u32, Vec<(S1cSource, Bytes)>)>,
+    repeat: usize,
+) -> S1cCell {
+    let mut objects = std::collections::BTreeMap::new();
+    let mut keyed = Vec::new();
+    for (ingest_hour_bucket, sources) in outputs {
+        let key = OutputKey {
+            shard: 0,
+            ingest_hour_bucket,
+        };
+        keyed.push((key, sources.iter().map(|(s, _)| s.clone()).collect()));
+        objects.extend(sources.into_iter().map(|(s, b)| (s.key, b)));
+    }
+    let live = objects.values().map(|b| b.len() as u64).sum();
+    let cell = run_cell(tenant(), &keyed, live, g, &tokens(), repeat, |key| {
+        let got = objects.get(&key).cloned().ok_or(format!("no {key}"));
+        async move { got }
+    })
+    .await
+    .expect("census");
+    let _ = std::fs::remove_dir_all(&g.scratch_dir);
+    cell
+}
+
+/// [`scatter_geometry_on`] with memory for eight range workers: part targets
+/// of 256 KiB, so 8 shares of 683 KiB and a 9 MiB builder budget fit its
+/// 16 MiB ceiling.
+fn pinned_geometry(
+    cores: usize,
+    name: &str,
+    budget_bytes: u64,
+    workers: Option<RangeWorkers>,
+) -> S1cGeometry {
+    let mut g = scatter_geometry_on(cores, name);
+    g.budget_bytes = budget_bytes;
+    g.memory_target_bytes = 256 << 10;
+    g.stored_target_bytes = g.memory_target_bytes;
+    match workers {
+        Some(w) => g.with_range_workers(w).expect("pin"),
+        None => g,
+    }
+}
+
+/// `--range-workers` sets the builders a run starts, not only the count it
+/// prints. The budget leaves another remainder over 3 workers than over 8 or
+/// 4, so the summed share the builders themselves report tells the counts
+/// apart, and the merge tracker keeps one peak per worker that ran. The
+/// unpinned run keeps the loaded grant; a pinned one takes the idle server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn range_worker_pin_sets_the_builders_started_and_their_shares() {
+    let Some(cores) = unloaded_cores() else {
+        return;
+    };
+    const BUDGET: u64 = (9 << 20) + 7;
+    assert_ne!(BUDGET / 3 * 3, BUDGET / 8 * 8);
+    assert_ne!(BUDGET / 3 * 3, BUDGET / 4 * 4);
+    let run = async |name: &str, pin| {
+        let g = pinned_geometry(cores, name, BUDGET, pin);
+        census(&g, vec![(HOUR, scatter_parts())], 1).await
+    };
+    let unpinned = run("unpinned", None).await;
+    let grant = unpinned.outputs[0].grant.clone().expect("a grant");
+    assert_eq!(grant.reason, "share");
+    assert!(grant.core_share < 3, "{grant:?}");
+    let line = one_line(&unpinned, "s1c_builder_run ");
+    assert_eq!(field(&line, "workers"), grant.core_share.to_string());
+    assert_eq!(field(&line, "core_share"), grant.core_share.to_string());
+    let line = one_line(&unpinned, "s1c_builders ");
+    assert_eq!(field(&line, "range_workers_pin"), "none", "{line}");
+    assert_eq!(field(&line, "unloaded_core_share"), "none", "{line}");
+
+    for pin in [3usize, cores] {
+        let cell = run(&format!("pin-{pin}"), Some(RangeWorkers::Count(pin))).await;
+        let o = &cell.outputs[0];
+        let workers = pin as u64;
+        let share = BUDGET / workers;
+        assert_eq!(o.route, S1cRoute::Scatter, "{}", o.line());
+        // Reported by the builders that ran.
+        assert_eq!(o.share_bytes, share * workers, "{}", o.line());
+        assert_eq!(o.range_workers_on, [workers], "{}", o.line());
+        assert_eq!(o.range_workers_off, [workers], "{}", o.line());
+        assert_eq!(o.mismatches, 0, "{}", o.line());
+        let unloaded = o.grant.as_ref().expect("a grant");
+        assert_eq!(
+            (
+                unloaded.reason,
+                unloaded.plan_cores,
+                unloaded.unit_concurrency,
+                unloaded.core_share,
+                unloaded.ceiling_bytes,
+            ),
+            ("idle_widening", cores, 1, cores, ROUTE_CEILING)
+        );
+
+        let line = one_line(&cell, "s1c_builder_run ");
+        for (name, want) in [
+            ("run", "1".to_string()),
+            ("route", "scatter".to_string()),
+            ("workers", pin.to_string()),
+            ("core_share", cores.to_string()),
+            ("builders_started", pin.to_string()),
+            ("share_too_small", "0".to_string()),
+            ("index_abandoned", "0".to_string()),
+            (
+                "builder_share_bytes",
+                vec![share.to_string(); pin].join(","),
+            ),
+            ("result", "indexed".to_string()),
+        ] {
+            assert_eq!(field(&line, name), want, "{name}: {line}");
+        }
+        let line = one_line(&cell, "s1c_builders ");
+        for (name, want) in [
+            ("range_workers_pin", pin.to_string()),
+            ("range_workers_source", "range_workers_flag".to_string()),
+            ("unloaded_core_share", cores.to_string()),
+            ("index_on_runs", "1".to_string()),
+            ("workers", pin.to_string()),
+            ("builders_started", pin.to_string()),
+            ("share_too_small", "0".to_string()),
+            ("abandoned_outputs", "0".to_string()),
+        ] {
+            assert_eq!(field(&line, name), want, "{name}: {line}");
+        }
+        let stamp = cell.stamp_line(1, ExpectRoute::Any);
+        assert_eq!(field(&stamp, "builders_per_output"), pin.to_string());
+        assert_eq!(field(&stamp, "w2_source"), "range_workers_flag");
+        assert_eq!(
+            field(&stamp, "index_off_range_workers_source"),
+            "range_workers_flag"
+        );
+    }
+}
+
+/// [`pinned_geometry`] with part targets of 90 KiB. The 7 MiB its ceiling
+/// leaves beside the 9 MiB builder budget give each of 8 workers 896 KiB,
+/// whose three quarters hold 7 part targets, as each of the calibration
+/// host's 8 workers holds 7 of 256 MiB: `(20 GiB - 160 MiB) / 8 x 3 / 4` is
+/// 7.4 of them.
+fn seven_part_geometry(cores: usize, name: &str, workers: Option<RangeWorkers>) -> S1cGeometry {
+    let mut g = pinned_geometry(cores, name, 9 << 20, None);
+    g.memory_target_bytes = 90 << 10;
+    g.stored_target_bytes = g.memory_target_bytes;
+    match workers {
+        Some(w) => g.with_range_workers(w).expect("pin"),
+        None => g,
+    }
+}
+
+/// The `workers`, `encode_tasks` and `core_share` of a one-run cell's
+/// `s1c_builder_run` line, beside the encode tasks each index-on and
+/// index-off build logged.
+async fn builder_run_sizes(g: &S1cGeometry) -> ([u64; 3], Vec<u64>) {
+    let cell = scatter_cell(g).await;
+    let o = &cell.outputs[0];
+    assert_eq!(o.route, S1cRoute::Scatter, "{}", o.line());
+    assert_eq!(o.mismatches, 0, "{}", o.line());
+    let line = one_line(&cell, "s1c_builder_run ");
+    let sizes = ["workers", "encode_tasks", "core_share"]
+        .map(|name| field(&line, name).parse().expect("a count"));
+    let built = [&o.encode_tasks_on[..], &o.encode_tasks_off[..]].concat();
+    (sizes, built)
+}
+
+/// A pinned unit runs with the encode tasks of an unloaded server: on 8
+/// cores with room for 7 parts per worker, 7, at a core share of 8. The same
+/// unit unpinned keeps the loaded grant's 3 workers, 3 encode tasks and core
+/// share of 3. On 4 cores every worker's memory holds more parts than the
+/// share, so the pinned unit runs 4 encode tasks and the unpinned one 2.
+/// Pinned at 3, below the share, a worker has room for more parts than the
+/// share and runs one encode task per core of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_unit_runs_the_unloaded_servers_encode_tasks() {
+    let Some(cores) = unloaded_cores() else {
+        return;
+    };
+    let (loaded, full, encode) = if cores == 8 { (3, 8, 7) } else { (2, 4, 4) };
+    let run =
+        async |name: &str, pin| builder_run_sizes(&seven_part_geometry(cores, name, pin)).await;
+    let (sizes, built) = run("encode-unpinned", None).await;
+    assert_eq!((sizes, built), ([loaded; 3], vec![loaded; 2]));
+    let (sizes, built) = run("encode-full", Some(RangeWorkers::Count(cores))).await;
+    assert_eq!(sizes, [full, encode, full]);
+    // The index-off workers divide the builder budget's 9 MiB too.
+    assert_eq!(built, [encode, full]);
+    let (sizes, _) = run("encode-3", Some(RangeWorkers::Count(3))).await;
+    assert_eq!(sizes, [3, full, full]);
+}
+
+/// `max` is the simulated server's unloaded core share, one range worker per
+/// logical core, whatever the host the census runs on: 8 on the calibration
+/// host's 8 vCPUs, where the spill cap of its 4 physical cores plus one is 5.
+/// Memory lowers it as it lowers the route's own count: 16 MiB less the
+/// budget leaves 7 MiB, which holds 5 workers of two 512 KiB parts in three
+/// quarters of their share, and 6 do not fit.
+#[test]
+fn range_workers_max_is_the_simulated_servers_unloaded_share() {
+    let max = |g: S1cGeometry| {
+        let g = g.with_range_workers(RangeWorkers::Max).expect("max");
+        assert_eq!(g.pinned_workers(), None, "the route sizes max itself");
+        let pin = g.range_worker_pin().expect("resolves").expect("a pin");
+        assert_eq!(pin.source, "range_workers_max");
+        (pin.workers, pin.unloaded_core_share)
+    };
+    let census = host_cores();
+    for cores in [1, 2, 6, 8, census + 3] {
+        let host = ServerHost {
+            cores,
+            ..calibration_host()
+        };
+        let d = derive_default_server_parts(host.clone()).expect("derives");
+        assert_eq!(d.unloaded_core_share(), cores);
+        let g = S1cGeometry::default_server(host, std::env::temp_dir(), None)
+            .and_then(S1cGeometry::with_scatter_route)
+            .expect("geometry");
+        // 20 GiB less 160 MiB holds 29 workers of two 256 MiB parts.
+        assert_eq!(max(g), (cores.min(29), cores), "{cores} cores");
+    }
+    let mut g = scatter_geometry("max-memory");
+    g.budget_bytes = 9 << 20;
+    assert_eq!(max(g.clone()), (5, 8));
+    g.budget_bytes = 16 << 20;
+    let e = g.with_range_workers(RangeWorkers::Max).unwrap_err();
+    assert!(e.contains("holds no range worker"), "{e}");
+}
+
+/// A `max` run starts the count the route derives at the unloaded share, and
+/// its index-off run takes the same count: every core where memory allows,
+/// fewer under a ceiling that holds fewer, and one per range of a unit with
+/// fewer ranges, where the pin prints the count before the ranges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_max_run_starts_the_route_derived_workers() {
+    let Some(cores) = unloaded_cores() else {
+        return;
+    };
+    let full = cores as u64;
+    let ample = seven_part_geometry(cores, "max-ample", Some(RangeWorkers::Max));
+    let mut tight = scatter_geometry_on(cores, "max-tight");
+    // 5 MiB beside the budget: 3 workers of 8/3 x 512 KiB fit, 4 do not.
+    tight.budget_bytes = 11 << 20;
+    let tight = tight.with_range_workers(RangeWorkers::Max).expect("max");
+    let mut two_ranges = seven_part_geometry(cores, "max-ranges", Some(RangeWorkers::Max));
+    two_ranges.overrides.rlog_range_records = Some(INTERLEAVED_ROWS / 2);
+    for (g, pinned, started) in [(ample, full, full), (tight, 3, 3), (two_ranges, full, 2)] {
+        let cell = scatter_cell(&g).await;
+        let o = &cell.outputs[0];
+        assert_eq!(o.route, S1cRoute::Scatter, "{}", o.line());
+        assert_eq!(o.range_workers_on, [started], "{}", o.line());
+        assert_eq!(o.range_workers_off, [started], "{}", o.line());
+        let line = one_line(&cell, "s1c_builder_run ");
+        assert_eq!(field(&line, "workers"), started.to_string(), "{line}");
+        assert_eq!(field(&line, "core_share"), full.to_string(), "{line}");
+        let line = one_line(&cell, "s1c_builders ");
+        assert_eq!(field(&line, "range_workers_pin"), pinned.to_string());
+        assert_eq!(field(&line, "range_workers_source"), "range_workers_max");
+        let stamp = cell.stamp_line(1, ExpectRoute::Any);
+        assert_eq!(field(&stamp, "w2_source"), "range_workers_max");
+        assert_eq!(field(&stamp, "level2_workers"), "derived");
+        assert_eq!(
+            field(&stamp, "index_off_range_workers_source"),
+            "index_on_run"
+        );
+    }
+}
+
+/// A count above the unloaded core share is one no unit of that server
+/// derives: it is refused with the share named, and the share itself taken.
+#[test]
+fn a_range_worker_count_above_the_unloaded_share_is_refused() {
+    for cores in [4, 8] {
+        let g = scatter_geometry_on(cores, "over-share");
+        let e = g
+            .clone()
+            .with_range_workers(RangeWorkers::Count(cores + 1))
+            .unwrap_err();
+        let want = format!(
+            "--range-workers {} is above the unloaded core share {cores} ",
+            cores + 1
+        );
+        assert!(e.contains(&want), "{e}");
+        g.with_range_workers(RangeWorkers::Count(cores))
+            .expect("the share itself");
+    }
+}
+
+/// A budget under one builder's minimum starts none, and `share_too_small`
+/// counts every worker of every index-on run, not the output once. The
+/// output is not built, which is not an abandonment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_budget_under_one_builder_counts_every_worker_as_share_too_small() {
+    let Some(cores) = unloaded_cores() else {
+        return;
+    };
+    let budget = MIN_SHARE_BYTES - 1;
+    let g = pinned_geometry(cores, "too-small", budget, Some(RangeWorkers::Count(cores)));
+    let cell = census(&g, vec![(HOUR, scatter_parts())], 2).await;
+    assert_eq!(cell.outputs[0].route, S1cRoute::Scatter);
+    let lines = cell.builder_lines();
+    let runs: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("s1c_builder_run "))
+        .collect();
+    assert_eq!(runs.len(), 2, "{lines:#?}");
+    for (n, line) in runs.into_iter().enumerate() {
+        for (name, want) in [
+            ("run", (n + 1).to_string()),
+            ("workers", cores.to_string()),
+            ("builders_started", "0".to_string()),
+            ("share_too_small", cores.to_string()),
+            ("index_abandoned", "0".to_string()),
+            (
+                "builder_share_bytes",
+                vec![(budget / cores as u64).to_string(); cores].join(","),
+            ),
+            ("result", "not_built(share_too_small)".to_string()),
+        ] {
+            assert_eq!(field(line, name), want, "{name}: {line}");
+        }
+    }
+    let line = one_line(&cell, "s1c_builders ");
+    let both = (2 * cores).to_string();
+    assert_eq!(field(&line, "workers"), both, "{line}");
+    assert_eq!(field(&line, "builders_started"), "0", "{line}");
+    assert_eq!(field(&line, "share_too_small"), both, "{line}");
+    assert_eq!(field(&line, "abandoned_outputs"), "0", "{line}");
+}
+
+/// The binary takes `--range-workers N` and `max`, prints the pin with the
+/// builder lines once each, and refuses the flag where it would set nothing,
+/// something else sets the count, or no unit of the server host derives it.
+/// `max` is the simulated host's core count, not this host's. The `w2` row
+/// names the pin and never a production W2. The fixture's outputs run
+/// single-level, so each has one builder on the whole budget whatever the
+/// pin, and no encode task.
+#[test]
+fn range_workers_flag_reaches_the_census_report() {
+    let out_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("token_census_s1c_rw_{}.json", std::process::id()));
+    let census = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_token_census"))
+            .args(["--fixture", "--s1c", "--repeat", "1"])
+            .args(args)
+            .arg("--out")
+            .arg(&out_path)
+            .output()
+            .expect("run token_census")
+    };
+    let mut runs = Vec::new();
+    for cores in [4usize, 8] {
+        if host_cores() >= cores {
+            runs.push((cores, "3", 3, "range_workers_flag", "3"));
+            runs.push((cores, "max", cores, "range_workers_max", "derived"));
+        }
+    }
+    for (cores, flag, pin, source, level2) in runs {
+        let host = host_flags(cores);
+        let mut args = vec!["--cell", "S1", "--range-workers", flag];
+        args.extend(host.iter().map(String::as_str));
+        let out = census(&args);
+        let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+        let of = |prefix: &str| -> Vec<&str> {
+            stdout.lines().filter(|l| l.starts_with(prefix)).collect()
+        };
+        let [builders] = of("s1c_builders ")[..] else {
+            panic!("one s1c_builders line: {stdout}");
+        };
+        for (name, want) in [
+            ("range_workers_pin", pin.to_string()),
+            ("range_workers_source", source.to_string()),
+            ("unloaded_core_share", cores.to_string()),
+            ("index_on_runs", "3".to_string()),
+            ("share_too_small", "0".to_string()),
+            ("abandoned_outputs", "0".to_string()),
+        ] {
+            assert_eq!(field(builders, name), want, "{name}: {builders}");
+        }
+        let stamp = of("s1c_stamp ")[0];
+        for (name, want) in [
+            ("level2_workers", level2.to_string()),
+            ("w2_source", source.to_string()),
+            ("grant_reason", "idle_widening".to_string()),
+            ("grant_core_share", cores.to_string()),
+        ] {
+            assert_eq!(field(stamp, name), want, "{name}: {stamp}");
+        }
+        let runs = of("s1c_builder_run ");
+        assert_eq!(runs.len(), 3, "{stdout}");
+        for r in runs {
+            assert_eq!(field(r, "workers"), "1", "{r}");
+            assert_eq!(field(r, "encode_tasks"), "0", "{r}");
+            assert_eq!(field(r, "core_share"), cores.to_string(), "{r}");
+            assert_eq!(field(r, "builder_share_bytes"), "167772160", "{r}");
+        }
+        let [w2] = of("ci_decide s1c.w2 ")[..] else {
+            panic!("one w2 row: {stdout}");
+        };
+        let want = format!("ci_decide s1c.w2 GO range_workers={pin} w2_source={source} (");
+        assert!(w2.starts_with(&want), "{w2}");
+        assert!(!w2.contains("level2_workers="), "{w2}");
+        assert_eq!(of("s1c_index_on_cpu ").len(), 3, "{stdout}");
+    }
+    for (args, code, want) in [
+        (&["--cell", "S1", "--range-workers", "0"][..], 2, "above 0"),
+        (
+            &[
+                "--cell",
+                "S1",
+                "--range-workers",
+                "3",
+                "--level2-workers",
+                "3",
+            ][..],
+            2,
+            "cannot be used with",
+        ),
+        (
+            &["--cell", "A3", "--range-workers", "3"][..],
+            1,
+            "--range-workers needs --scatter-route or --cell S1",
+        ),
+        (
+            &[
+                "--cell",
+                "S1",
+                "--range-workers",
+                "9",
+                "--server-host-cores",
+                "8",
+            ][..],
+            1,
+            "--range-workers 9 is above the unloaded core share 8 ",
+        ),
+    ] {
+        let out = census(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {stderr}");
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
+    }
+}
+
+/// The process's CPU so far, read apart from the census's own reads.
+#[cfg(feature = "stage-timing")]
+fn process_cpu_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// One output of `rows` rows with `body_of(n)` as row `n`'s body, beside a
+/// string attribute no other row holds, which gives the parts their bytes.
+#[cfg(feature = "stage-timing")]
+fn body_objects(rows: u64, body_of: impl Fn(u64) -> String) -> Vec<(S1cSource, Bytes)> {
+    let rows = (0..rows)
+        .map(|n| {
+            let noise: String = (0..100)
+                .map(|k| format!("{:016x}", mix(n * 100 + k)))
+                .collect();
+            LogRecord {
+                body: body_of(n),
+                attrs: vec![("noise".to_string(), AttrValue::Str(noise))],
+                ..row(n, HOUR, 4)
+            }
+        })
+        .collect();
+    sources("bodies", vec![object_of(rows, 1, |w| w)])
+}
+
+/// With `stage-timing`, each index-on run's CPU line holds the read-back,
+/// the tokenization and the rest once each. The rest is the total less the
+/// other two, so their sum says nothing; what is checked is each measured
+/// figure against one taken apart from it:
+///
+/// - the total against the compaction's and the index encode's own clocks,
+///   and the runs' totals against the process CPU this test reads around the
+///   census;
+/// - the two laps against the compaction's CPU, which they are part of;
+/// - the probe-closed count against the published parts, every one of which
+///   closed on the probe but the last;
+/// - a run whose parts all close elsewhere, which has no part to read back,
+///   against zero for the count and both laps.
+#[cfg(feature = "stage-timing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_on_cpu_splits_out_the_read_back_of_probe_closed_parts() {
+    let outputs = || {
+        (0..2)
+            .map(|i| {
+                let objects = sources(&format!("source-{i}"), output_objects(i));
+                (HOUR + i as u32, objects)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (name, target, probes) in [
+        ("split-probe", STORED_TARGET, true),
+        ("split-end", 128 << 20, false),
+    ] {
+        let before = process_cpu_ns();
+        let cell = census(&geometry(name, target, 160 << 20), outputs(), 2).await;
+        let spent = process_cpu_ns() - before;
+        let lines = cell.builder_lines();
+        let mut totals = 0;
+        for o in &cell.outputs {
+            let closed = if probes { o.parts - 1 } else { 0 };
+            assert_eq!(o.end_closed_parts, 1, "{}", o.line());
+            assert_eq!(o.parts > 16, probes, "{}", o.line());
+            let prefix = format!(
+                "s1c_index_on_cpu shard=0 hour={} ",
+                o.output.ingest_hour_bucket
+            );
+            let runs: Vec<&String> = lines.iter().filter(|l| l.starts_with(&prefix)).collect();
+            assert_eq!(runs.len(), 2, "{lines:#?}");
+            for (n, line) in runs.into_iter().enumerate() {
+                let ns = |name: &str| -> u64 {
+                    let named = format!(" {name}=");
+                    assert_eq!(line.matches(&named).count(), 1, "{name}: {line}");
+                    field(line, name).parse().expect("a count")
+                };
+                assert_eq!(ns("run"), n as u64 + 1, "{line}");
+                assert_eq!(ns("rows"), ROWS_PER_OUTPUT, "{line}");
+                assert_eq!(ns("probe_closed_parts"), closed, "{line}");
+                let (read, tokenize) = (ns("read_back_cpu_ns"), ns("tokenize_cpu_ns"));
+                assert_eq!((read > 0, tokenize > 0), (probes, probes), "{line}");
+                let compaction = o.compaction_cpu_on_s[n] * 1e9;
+                assert!(((read + tokenize) as f64) < compaction, "{line}");
+                let total = ns("index_on_cpu_ns");
+                let clocked = compaction + o.encode_cpu_s[n] * 1e9;
+                assert!((total as f64 - clocked).abs() <= 2.0, "{clocked}: {line}");
+                ns("other_cpu_ns");
+                totals += total;
+            }
+        }
+        assert!(totals > 0 && totals <= spent, "{totals} of {spent}");
+    }
+}
+
+/// Each lap is charged to its own phase. Bodies of 200 words cost more to
+/// tokenize and stage than to decode, and rows with no body give the
+/// tokenizer nothing while their parts are still opened and decoded. The
+/// two ratios measured 3.9 and 7.6 in a debug build on 2026-12-28, so
+/// swapped laps fail both ways round.
+#[cfg(feature = "stage-timing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_on_cpu_laps_are_charged_to_their_phase() {
+    let laps = async |name: &str, objects| {
+        let g = geometry(name, STORED_TARGET, 160 << 20);
+        let cell = census(&g, vec![(HOUR, objects)], 1).await;
+        let line = one_line(&cell, "s1c_index_on_cpu ");
+        assert_ne!(field(&line, "probe_closed_parts"), "0", "{line}");
+        ["read_back_cpu_ns", "tokenize_cpu_ns"]
+            .map(|name| field(&line, name).parse::<u64>().expect("a count"))
+    };
+    let words = |n: u64| -> String {
+        (0..200)
+            .map(|k| format!("w{:x} ", mix(n * 200 + k) % 5_000))
+            .collect()
+    };
+    let [read, tokenize] = laps("laps-words", body_objects(1_000, words)).await;
+    eprintln!("words: read-back {read} ns, tokenize {tokenize} ns");
+    assert!(tokenize > read, "tokenize {tokenize}, read-back {read}");
+    let [read, tokenize] = laps("laps-none", body_objects(1_000, |_| String::new())).await;
+    eprintln!("no body: read-back {read} ns, tokenize {tokenize} ns");
+    assert!(read > tokenize, "tokenize {tokenize}, read-back {read}");
+}
+
+/// Without `stage-timing` the report says the split was not measured, once
+/// per output, and prints no figure.
+#[cfg(not(feature = "stage-timing"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_on_cpu_split_is_marked_unmeasured_without_stage_timing() {
+    let g = geometry("no-split", STORED_TARGET, 160 << 20);
+    let objects = sources("source-0", output_objects(0));
+    let cell = census(&g, vec![(HOUR, objects)], 1).await;
+    let line = one_line(&cell, "s1c_index_on_cpu ");
+    assert_eq!(field(&line, "split"), "not_measured", "{line}");
+    assert!(!line.contains("cpu_ns="), "{line}");
 }

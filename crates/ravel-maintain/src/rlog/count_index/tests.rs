@@ -843,7 +843,13 @@ fn a_small_block_after_a_large_one_keeps_the_survivor_peak_reserved() {
 
     let mut ledger = Ledger::default();
     let mut tally = RecordedCounts::default();
-    let outcome = read_back_into(&object, &mut tally, &mut ledger).expect("read back");
+    let outcome = read_back_into(
+        &object,
+        &mut tally,
+        &mut ledger,
+        &mut ReadBackClock::start(),
+    )
+    .expect("read back");
     assert_eq!(outcome.blocks_decoded, 2);
     assert_eq!(
         ledger.at_decode,
