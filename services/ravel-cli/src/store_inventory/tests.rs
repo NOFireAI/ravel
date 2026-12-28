@@ -330,6 +330,22 @@ fn each_key_of_the_layout_has_its_class() {
     }
 }
 
+proptest::proptest! {
+    /// Classifying takes any listed text, and a class other than unclassified
+    /// only for a key under a real tenant prefix.
+    #[test]
+    fn any_key_has_a_class(
+        head in "(t/|t/[0-9a-f]{32}/)?(l/|m/|catalog/l/)?(l0|l1|c|cidx|snap|idx|HEAD)?/?",
+        tail in ".{0,60}",
+    ) {
+        let key = format!("{head}{tail}");
+        let tenant = key.strip_prefix("t/").and_then(|rest| rest.split('/').next());
+        if KeyClass::of(&key) != KeyClass::Unclassified {
+            proptest::prop_assert!(tenant.is_some_and(is_tenant), "{key:?}");
+        }
+    }
+}
+
 #[test]
 fn each_age_boundary_is_the_start_of_the_older_band() {
     let row = |age_ms: i64| age_row(NOW_MS, Some(NOW_MS - age_ms));
