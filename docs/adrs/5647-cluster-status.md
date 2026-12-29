@@ -1,6 +1,6 @@
 # ADR-5647: Cluster status from records that exist today
 
-Status: Accepted (2026-12-29); route built (#5651), command lands with #5652.
+Status: Accepted (2026-12-29); implemented: route (#5651), command (#5652).
 Adds a read-only `GET /api/v1/admin/cluster` on a new listener and a
 `ravel-cli cluster status` command. No persistent
 format changes: no proto field, no object key, no IAM grant. Phase 2 of the
@@ -388,8 +388,8 @@ Tests pin each row as an exact count on a recording store.
 <!-- amendment-applies: sections="1. The route lives on its own listener and takes no credential|2. The answer is made of sections, and each section says whether it is complete|3. The handler issues no store request|5. Ownership comes from the loop's last enumeration|6. Claims: a server lists its own, the CLI lists the prefix|7. `ravel-cli cluster status` reads the bucket and writes nothing|Consequences" pointer="as-built amendment" -->
 
 This is the as-built amendment. The route, its listener and the read-only
-readers in `ravel-fleet` are built (#5651). `ravel-cli cluster status` lands
-with #5652. The decisions stand. These points correct or complete their text.
+readers in `ravel-fleet` are built (#5651), and so is `ravel-cli cluster
+status` (#5652). The decisions stand. These points correct or complete their text.
 
 - **Decision 1.** Startup refuses an `--admin-listener` whose IP address and
   port equal those of another listener. It does not catch two addresses that
