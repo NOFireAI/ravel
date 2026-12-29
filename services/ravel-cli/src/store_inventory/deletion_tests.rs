@@ -1117,21 +1117,26 @@ async fn the_sweeps_delete_exactly_what_the_inventory_has_past_the_horizon() {
     assert!(markers >= waiting.len(), "{markers}");
 
     let now_ns = NOW_NS + 2 * NS_PER_HOUR;
-    let current = marked
+    let current: Vec<Listed> = marked
         .iter()
         .map(|(key, bytes)| Listed {
             key: key.clone(),
             bytes: *bytes,
         })
         .collect();
-    let rows = deletion::rows(f.store.clone(), current, now_ns)
-        .await
-        .expect("rows");
-    assert_eq!(rows.len(), marked.len());
-    // The rows are the seeded ones, and a marker is current.
-    for (key, row) in &rows {
-        let lands = f.lands.get(key).copied().unwrap_or(Lands::Current);
-        assert_eq!(*row, format!("{lands:?}"), "{key}");
+    // The same rows at both passes: the horizon of the older records ends at
+    // the instant of the first one.
+    let mut rows = Vec::new();
+    for at in [NOW_NS, now_ns] {
+        rows = deletion::rows(f.store.clone(), current.clone(), at)
+            .await
+            .expect("rows");
+        assert_eq!(rows.len(), marked.len());
+        // The rows are the seeded ones, and a marker is current.
+        for (key, row) in &rows {
+            let lands = f.lands.get(key).copied().unwrap_or(Lands::Current);
+            assert_eq!(*row, format!("{lands:?}"), "{key}");
+        }
     }
 
     let outcomes = sweep(&f.store, now_ns).await;
