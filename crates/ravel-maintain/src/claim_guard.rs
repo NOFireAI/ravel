@@ -2571,4 +2571,37 @@ mod tests {
             assert_eq!(listed, expected);
         }
     }
+
+    /// A pass lists its claim in the table its participant carries, and in no
+    /// table when the participant carries none.
+    #[tokio::test]
+    async fn claim_bucket_lists_the_claim_in_the_participants_table() {
+        let clock = FixedClock::new(1_000);
+        let table = HeldClaims::new();
+        let config = |participant: ClaimParticipant| CompactorConfig {
+            claim_participant: Some(participant),
+            claim_lease_duration: Duration::from_secs(3),
+            ..CompactorConfig::default()
+        };
+
+        let store = MemoryStore::new();
+        let listing = config(participant(1, &clock).with_held_claims(table.clone()));
+        let claim = claim_bucket(&store, &listing, &bucket(), "test")
+            .await
+            .expect("claim the bucket");
+        let BucketClaim::Held { guard, .. } = claim else {
+            panic!("an unclaimed bucket is acquired");
+        };
+        assert_eq!(table.snapshot(), vec![fresh_entry(&guard, 1_000)]);
+        guard.complete(&store).await.expect("complete");
+        assert_eq!(table.snapshot(), vec![]);
+
+        let store = MemoryStore::new();
+        let unlisted = config(participant(1, &clock));
+        let claim = claim_bucket(&store, &unlisted, &bucket(), "test")
+            .await
+            .expect("claim the bucket");
+        assert!(matches!(claim, BucketClaim::Held { .. }));
+        assert_eq!(table.snapshot(), vec![]);
+    }
 }

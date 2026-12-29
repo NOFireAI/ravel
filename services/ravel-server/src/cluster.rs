@@ -616,3 +616,225 @@ fn error(status: StatusCode, error_type: &'static str, message: String) -> Respo
     let body = json!({ "status": "error", "errorType": error_type, "error": message });
     (status, axum::Json(body)).into_response()
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
+
+    use parking_lot::RwLock;
+    use ravel_fleet::query_workers::{QueryWorkers, RecordKeys, query_worker_key};
+    use ravel_fleet::record_auth::RejectedRecord;
+    use ravel_object_store::fault::{
+        FaultKind, FaultPlan, FaultStore, Op, ScriptedFault, Sequence,
+    };
+    use ravel_object_store::memory::MemoryStore;
+
+    use super::*;
+
+    const NS_PER_SEC: i64 = 1_000_000_000;
+    const NS_PER_MIN: i64 = 60 * NS_PER_SEC;
+    const T0: i64 = 1_000 * NS_PER_MIN;
+
+    struct TestClock(AtomicI64);
+
+    impl ravel_maintain::Clock for TestClock {
+        fn now_ns(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ravel_ingest::Clock for TestClock {
+        fn now_ns(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn worker(port: u16, key: u8) -> QueryWorkers {
+        QueryWorkers::with_defaults(
+            format!("127.0.0.1:{port}"),
+            4,
+            RecordKeys::from_file_keys(&[[key; 32]]).expect("one key"),
+        )
+    }
+
+    /// The query worker heartbeat loop's own reads, across a failed one: every
+    /// record state on its own row, `not_read_yet` before the first read, and
+    /// the last good content and time while reads fail. The routing set the
+    /// loop also fills holds the live records and survives the failure.
+    #[tokio::test(start_paused = true)]
+    async fn the_query_heartbeat_loop_publishes_each_registry_read_and_its_failures() {
+        let memory = MemoryStore::new();
+        let (own, live, drained, stale, unread, foreign) = (
+            worker(7000, 1),
+            worker(7001, 1),
+            worker(7002, 1),
+            worker(7003, 1),
+            worker(7004, 1),
+            worker(7005, 2),
+        );
+        memory.set_clock_ms(((T0 - 4 * NS_PER_MIN) / 1_000_000) as u64);
+        let written = "seed a record";
+        unread
+            .write_heartbeat(&memory, T0 - 4 * NS_PER_MIN)
+            .await
+            .expect(written);
+        memory.set_clock_ms((T0 / 1_000_000) as u64);
+        live.write_heartbeat(&memory, T0 - NS_PER_SEC)
+            .await
+            .expect(written);
+        drained.mark_drained(&memory).await.expect(written);
+        stale
+            .write_heartbeat(&memory, T0 - 60 * NS_PER_MIN)
+            .await
+            .expect(written);
+        foreign.write_heartbeat(&memory, T0).await.expect(written);
+        let store = Arc::new(FaultStore::new(
+            memory,
+            FaultPlan::empty().with_sequence(
+                Sequence::new(Op::List)
+                    .with_key_contains("sys/query/workers/")
+                    .then_passthrough()
+                    .then_fault(ScriptedFault::Transient("registry down".to_string())),
+            ),
+        ));
+
+        let clock = Arc::new(TestClock(AtomicI64::new(T0)));
+        let routing = Arc::new(RwLock::new(Arc::new(Vec::new())));
+        let (registry_tx, registry) = watch::channel(LastRead::default());
+        let state = ClusterState {
+            mode: Mode::Query,
+            worker: Arc::new(WorkerSet::with_defaults(T0)),
+            clock: clock.clone(),
+            maintain: None,
+            query: Some(QuerySource {
+                worker_id: own.process_id(),
+                liveness_window_ns: own.liveness_window_ns(),
+                registry: registry.clone(),
+            }),
+        };
+        assert_eq!(
+            state.answer(None).query_workers,
+            unavailable(Reason::NotReadYet)
+        );
+
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let mut published = registry.clone();
+        let handle = crate::distrib::spawn_heartbeat(
+            Arc::new(own.clone()),
+            store.clone(),
+            clock.clone(),
+            routing.clone(),
+            registry_tx,
+            stop_rx,
+        )
+        .expect("the default heartbeat period is non-zero");
+        published.changed().await.expect("the first read");
+
+        let row = |worker: &QueryWorkers, state, stamp: Option<i64>| QueryWorker {
+            id: worker.process_id(),
+            state,
+            verified: true,
+            fragment_endpoint: Some(worker.fragment_endpoint().to_string()),
+            protocol_version: Some(4),
+            heartbeat_unix_ns: stamp,
+            last_modified_unix_ns: None,
+            age_ns: stamp.map(|at| T0 - at),
+        };
+        let mut live_rows = vec![
+            row(&own, QueryWorkerState::Live, Some(T0)),
+            row(&live, QueryWorkerState::Live, Some(T0 - NS_PER_SEC)),
+        ];
+        // The registry sorts live records by the text of their id, which is
+        // the order of the ids themselves.
+        live_rows.sort_by_key(|row| row.id);
+        let mut rows = live_rows;
+        rows.extend([
+            row(&drained, QueryWorkerState::Drained, None),
+            row(&stale, QueryWorkerState::Stale, Some(T0 - 60 * NS_PER_MIN)),
+            QueryWorker {
+                id: unread.process_id(),
+                state: QueryWorkerState::Stale,
+                verified: false,
+                fragment_endpoint: None,
+                protocol_version: None,
+                heartbeat_unix_ns: None,
+                last_modified_unix_ns: Some(T0 - 4 * NS_PER_MIN),
+                age_ns: Some(4 * NS_PER_MIN),
+            },
+        ]);
+        let content = QueryWorkersStatus {
+            liveness_window_ns: 3 * NS_PER_MIN,
+            workers: rows,
+            rejects: vec![RejectedRecord {
+                key: query_worker_key(&foreign.process_id().to_string()),
+                reason: RecordReject::BadMac,
+            }],
+        };
+        assert_eq!(
+            state.answer(None).query_workers,
+            Section::Ok {
+                read_unix_ns: T0,
+                age_ns: 0,
+                content: content.clone(),
+            }
+        );
+        let routed = || {
+            let mut ids: Vec<String> = routing
+                .read()
+                .iter()
+                .map(|record: &ravel_fleet::query_workers::QueryWorkerRecord| {
+                    record.process_id.clone()
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let mut both = [own.process_id().to_string(), live.process_id().to_string()];
+        both.sort_unstable();
+        assert_eq!(routed(), both);
+
+        clock.0.store(T0 + NS_PER_MIN, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        published.changed().await.expect("the failed read");
+        let aged = |rows: &QueryWorkersStatus| QueryWorkersStatus {
+            workers: rows
+                .workers
+                .iter()
+                .map(|row| QueryWorker {
+                    age_ns: row.age_ns.map(|age| age + NS_PER_MIN),
+                    ..row.clone()
+                })
+                .collect(),
+            ..rows.clone()
+        };
+        match state.answer(None).query_workers {
+            Section::Degraded {
+                read_unix_ns,
+                age_ns,
+                reason,
+                error,
+                content: kept,
+            } => {
+                assert_eq!((read_unix_ns, age_ns), (T0, NS_PER_MIN));
+                assert_eq!(reason, Reason::StoreError);
+                assert!(error.contains("registry down"), "{error}");
+                assert_eq!(kept, aged(&content));
+            }
+            other => panic!("not degraded: {other:?}"),
+        }
+        assert_eq!(routed(), both, "a failed read keeps the routing set");
+        assert_eq!(store.fault_count(Op::List, FaultKind::Transient), 1);
+
+        clock.0.store(T0 + 2 * NS_PER_MIN, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        published.changed().await.expect("the next good read");
+        match state.answer(None).query_workers {
+            Section::Ok { read_unix_ns, .. } => assert_eq!(read_unix_ns, T0 + 2 * NS_PER_MIN),
+            other => panic!("not ok: {other:?}"),
+        }
+        stop.send(()).expect("the loop is still running");
+        handle.await.expect("the loop exits");
+    }
+}

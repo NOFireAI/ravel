@@ -25887,6 +25887,49 @@ mod tests {
             .expect("a distinct --listen-health address must validate");
     }
 
+    /// Refused for its own five neighbours, each named, and accepted beside
+    /// them on an address of its own.
+    #[test]
+    fn admin_listener_must_not_equal_any_other_listener() {
+        let key = fragment_key_tmp();
+        let material = fragment_tls_material(crate::fragment_cert::test_certs::BOTH_USAGES_PEM);
+        // The fragment listener is on 127.0.0.1:4319.
+        let mut all = fragment_tls_args(key.path().to_str().expect("utf8"), &material);
+        all.extend_from_slice(&[
+            "--listen-http",
+            "127.0.0.1:4318",
+            "--listen-grpc",
+            "127.0.0.1:4317",
+            "--mtls-enabled",
+            "--mtls-listener",
+            "127.0.0.1:4321",
+            "--listen-health",
+            "127.0.0.1:4316",
+            "--admin-listener",
+        ]);
+        for (flag, addr) in [
+            ("--listen-http", "127.0.0.1:4318"),
+            ("--listen-grpc", "127.0.0.1:4317"),
+            ("--mtls-listener", "127.0.0.1:4321"),
+            ("--fragment-listener", "127.0.0.1:4319"),
+            ("--listen-health", "127.0.0.1:4316"),
+        ] {
+            let msg = cli(&[&all[..], &[addr]].concat())
+                .validate()
+                .expect_err("a shared address must refuse startup")
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "--admin-listener '{addr}' must not equal {flag} '{addr}'"
+                )),
+                "{msg}"
+            );
+        }
+        let own = cli(&[&all[..], &["127.0.0.1:4322"]].concat());
+        own.validate().expect("an address of its own validates");
+        assert_eq!(cli(&[]).admin_listener, None, "off by default");
+    }
+
     #[test]
     fn mtls_listener_equal_to_listen_http_fails_validate() {
         let err = cli(&[
