@@ -14,7 +14,7 @@ pub const ATTEMPTS: Family = family("ravel_store_attempts_total", &["op", "task"
 pub const ERRORS: Family = family("ravel_store_errors_total", &["op", "task", "error_kind"]);
 pub const BYTES: Family = family("ravel_store_bytes_total", &["op", "task"]);
 /// The four counts that a store may not have. A series of them that is absent
-/// is a figure nobody counted, not a zero.
+/// from both scrapes is a figure nobody counted, not a zero.
 pub const RETRIES: Family = family("ravel_store_retries_total", &["op", "task"]);
 pub const CANCELLED: Family = family("ravel_store_cancelled_total", &["op", "task"]);
 pub const WIRE_SENT: Family = family("ravel_store_wire_bytes_sent_total", &["op", "task"]);
@@ -126,6 +126,10 @@ pub enum ReadingError {
     FamilyMissing { side: Side, family: &'static str },
     #[error("{side}: the series {series} is missing")]
     SeriesMissing { side: Side, series: Series },
+    #[error("{side}: the series {series} is missing, and the other scrape has it")]
+    SeriesInOneScrape { side: Side, series: Series },
+    #[error("{side}: the file is larger than {} MiB, the most a scrape may have", .limit >> 20)]
+    TooLarge { side: Side, limit: u64 },
     #[error("{side}: the ledger does not know the series {series}: {problem}")]
     UnknownSeries {
         side: Side,
@@ -268,17 +272,28 @@ impl Reading {
             .collect()
     }
 
-    /// A family that a store may not count: the series that both scrapes have.
+    /// A family that a store may not count. A series is in both scrapes or in
+    /// neither: what records into a store is fixed when the process builds it.
     pub fn counted(&self, family: &Family) -> Result<BTreeMap<Key, u64>, ReadingError> {
         let before = self.counts(Side::Before, family)?;
-        let mut differences = BTreeMap::new();
-        for (key, after) in self.counts(Side::After, family)? {
-            if let Some(&before) = before.get(&key) {
-                let difference = self.difference(family, &key, before, after)?;
-                differences.insert(key, difference);
-            }
+        let after = self.counts(Side::After, family)?;
+        let one_sided = |side, key: &Key| ReadingError::SeriesInOneScrape {
+            side,
+            series: self.series(family, key),
+        };
+        if let Some(key) = before.keys().find(|key| !after.contains_key(*key)) {
+            return Err(one_sided(Side::After, key));
         }
-        Ok(differences)
+        after
+            .into_iter()
+            .map(|(key, after)| {
+                let before = *before
+                    .get(&key)
+                    .ok_or_else(|| one_sided(Side::Before, &key))?;
+                let difference = self.difference(family, &key, before, after)?;
+                Ok((key, difference))
+            })
+            .collect()
     }
 
     fn difference(

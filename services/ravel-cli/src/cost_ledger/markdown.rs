@@ -8,6 +8,8 @@ use crate::store_inventory::dollars;
 
 const NOT_COUNTED: &str = "not counted";
 const NOT_PRICED: &str = "not priced";
+/// A cost that the report gives a reason for not having.
+const NOT_KNOWN: &str = "not known";
 
 fn count_or(count: Option<u64>, absent: &str) -> String {
     count.map_or(absent.to_string(), |n| n.to_string())
@@ -47,6 +49,10 @@ fn unit(cost: &UnitCost) -> String {
 }
 
 fn request_row(out: &mut String, task: &str, op: &str, f: &Figures) -> std::fmt::Result {
+    let no_byte_cost = match f.reason {
+        Some(_) => NOT_KNOWN,
+        None => NOT_PRICED,
+    };
     writeln!(
         out,
         "| {task} | {op} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
@@ -59,9 +65,9 @@ fn request_row(out: &mut String, task: &str, op: &str, f: &Figures) -> std::fmt:
         f.bytes,
         count_or(f.wire_bytes_sent, NOT_COUNTED),
         count_or(f.wire_bytes_received, NOT_COUNTED),
-        dollars(f.request_nanodollars),
-        dollars_or(f.byte_nanodollars, NOT_PRICED),
-        dollars(f.nanodollars),
+        dollars_or(f.request_nanodollars, NOT_KNOWN),
+        dollars_or(f.byte_nanodollars, no_byte_cost),
+        dollars_or(f.nanodollars, NOT_KNOWN),
     )
 }
 
@@ -71,11 +77,15 @@ fn task_lines(out: &mut String, group: &TaskGroup) -> std::fmt::Result {
             out,
             "- {}: {}, attempts {}",
             task.task,
-            dollars(task.nanodollars),
+            dollars_or(task.nanodollars, NOT_KNOWN),
             task.attempts
         )?;
     }
-    writeln!(out, "- total: {}", dollars(group.nanodollars))
+    write!(out, "- total: {}", dollars_or(group.nanodollars, NOT_KNOWN))?;
+    match group.reason {
+        Some(reason) => writeln!(out, ": {reason}"),
+        None => writeln!(out),
+    }
 }
 
 /// `profile` is the priced profile as the TOML document it can be read from.
@@ -100,8 +110,8 @@ pub fn render(report: &Report, profile: &str) -> Result<String, std::fmt::Error>
     match &inputs.inventory {
         Some(i) => writeln!(
             out,
-            "- inventory: `{}`, store `{}`, prefix {:?}, taken at Unix ms {}",
-            i.file, i.store, i.prefix, i.taken_at_unix_ms
+            "- inventory: `{}`, store `{}`, prefix {:?}, taken at Unix ms {}. {}",
+            i.file, i.store, i.prefix, i.taken_at_unix_ms, i.not_checked
         )?,
         None => writeln!(out, "- inventory: none")?,
     }
@@ -136,6 +146,12 @@ pub fn render(report: &Report, profile: &str) -> Result<String, std::fmt::Error>
         "\n{} more pairs of task and operation have no figure other than zero.",
         requests.zero_rows
     )?;
+    if let Some(reason) = requests.total.reason {
+        writeln!(
+            out,
+            "\nThe costs marked `{NOT_KNOWN}` have no figure: {reason}."
+        )?;
+    }
     for family in &requests.not_counted {
         writeln!(
             out,
@@ -183,27 +199,29 @@ pub fn render(report: &Report, profile: &str) -> Result<String, std::fmt::Error>
     let units = &report.unit_costs;
     let rows = &units.per_billion_rows;
     writeln!(out, "\n## Unit costs\n")?;
-    writeln!(
+    write!(
         out,
-        "- Per billion rows: {}. Tasks: {}, {}. Rows admitted into shard buffers: {}{}.",
+        "- Per billion rows: {}. Tasks: {}, {}. Rows admitted into shard buffers: {}",
         unit(&rows.cost),
         task_names(&rows.of),
-        dollars(rows.of.nanodollars),
-        count_or(rows.rows, NOT_COUNTED),
-        rows.rows_by_signal
-            .as_ref()
-            .map_or(String::new(), |split_of| format!(" ({})", split(split_of))),
+        dollars_or(rows.of.nanodollars, NOT_KNOWN),
+        count_or(rows.rows_admitted, NOT_COUNTED),
     )?;
+    match &rows.rows_admitted_by_signal {
+        Some(by_signal) => writeln!(out, " ({}). {}", split(by_signal), rows.basis)?,
+        None => writeln!(out, ".")?,
+    }
     let queries = &units.per_thousand_queries;
     writeln!(
         out,
-        "- Per 1,000 queries: {}. Tasks: {}, {}. Queries: {} ({}). The figure is over all \
+        "- Per 1,000 queries: {}. Tasks: {}, {}. Queries: {} ({}). {} The figure is over all \
          workload classes: store cost is not split by class.",
         unit(&queries.cost),
         task_names(&queries.of),
-        dollars(queries.of.nanodollars),
+        dollars_or(queries.of.nanodollars, NOT_KNOWN),
         queries.queries,
         split(&queries.queries_by_workload_class),
+        queries.basis,
     )?;
     let retained = &units.per_gib_month;
     let mark = match retained.complete {

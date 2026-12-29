@@ -209,7 +209,7 @@ async fn every_mode_of_the_server_renders_what_the_ledger_needs() {
         assert_eq!(report["ingest_data_puts"].is_object(), ingest, "{name}");
         let probes = &report["requests"]["idempotency_probe_gets"];
         assert_eq!(probes.is_object(), ingest, "{name}");
-        let rows = &report["unit_costs"]["per_billion_rows"]["rows"];
+        let rows = &report["unit_costs"]["per_billion_rows"]["rows_admitted"];
         assert_eq!(*rows, if ingest { json!(0) } else { Value::Null }, "{name}");
     }
 }
@@ -219,7 +219,7 @@ async fn a_write_and_a_query_show_in_the_ledger() {
     let report = ledger(Mode::All, true).await;
     let units = &report["unit_costs"];
     assert_eq!(
-        units["per_billion_rows"]["rows_by_signal"],
+        units["per_billion_rows"]["rows_admitted_by_signal"],
         json!({"logs": 3, "metrics": 0, "spans": 0})
     );
     assert_eq!(
@@ -254,4 +254,26 @@ async fn a_write_and_a_query_show_in_the_ledger() {
             "ravel_store_wire_bytes_received_total",
         ])
     );
+    // It has calls and no attempts, so there is no cost, which is not zero.
+    let no_cost = |figure: &Value| {
+        assert_eq!(figure["nanodollars"], Value::Null, "{figure}");
+        let reason = figure["reason"].as_str().expect("a reason");
+        assert!(
+            reason.starts_with("the store counts no billed attempts"),
+            "{reason}"
+        );
+    };
+    let mut rows_with_calls = 0;
+    for row in rows.iter().filter(|row| row["calls"] != 0) {
+        assert_eq!(row["attempts"], 0, "{row}");
+        assert_eq!(row["request_nanodollars"], Value::Null, "{row}");
+        no_cost(row);
+        rows_with_calls += 1;
+    }
+    assert!(rows_with_calls >= 3, "{report}");
+    no_cost(&report["requests"]["total"]);
+    for unit in ["per_billion_rows", "per_thousand_queries"] {
+        no_cost(&units[unit]);
+        no_cost(&units[unit]["of"]);
+    }
 }

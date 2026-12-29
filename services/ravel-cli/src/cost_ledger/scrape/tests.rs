@@ -123,6 +123,24 @@ fn a_line_that_is_not_the_format_is_a_typed_error() {
     assert_eq!(Scrape::parse(b"m \xff\n"), Err(ScrapeError::NotUtf8));
 }
 
+/// One carriage return before a line feed ends the line. Any other is text.
+#[test]
+fn a_line_may_end_in_a_carriage_return_and_a_line_feed() {
+    let text = "# TYPE a_total counter\n\na_total{mode=\"all\"} 12\nbare 7 1700000000123\n";
+    let crlf = text.replace('\n', "\r\n");
+    let scrape = parse(&crlf).expect("CRLF line ends");
+    assert_eq!(scrape, parse(text).expect("LF line ends"));
+    assert_eq!(scrape.samples("bare")[0].count(), Ok(7));
+    assert_eq!(parse("bare 7\r"), Err(ScrapeError::CutOff));
+    assert_eq!(
+        parse("bare 7\r\r\n"),
+        Err(ScrapeError::Syntax {
+            line: 1,
+            problem: "a sample has no valid value"
+        })
+    );
+}
+
 #[test]
 fn a_series_twice_is_refused_whatever_the_order_of_its_labels() {
     let error = parse("m{a=\"1\",b=\"2\"} 1\nm{a=\"1\"} 1\nm{b=\"2\",a=\"1\"} 1\n")
@@ -212,6 +230,15 @@ proptest! {
             prop_assert_eq!(sample.count(), Ok(*value));
             prop_assert_eq!(sample.timestamp_ms, *timestamp);
         }
+    }
+
+    /// `write` escapes a line feed in a label value, so each one it leaves ends
+    /// a line.
+    #[test]
+    fn crlf_line_ends_read_as_line_feeds(all in series()) {
+        let text = write(&all);
+        let crlf = parse(&text.replace('\n', "\r\n")).expect("CRLF line ends");
+        prop_assert_eq!(crlf, parse(&text).expect("LF line ends"));
     }
 
     /// A scrape cut at any byte is refused, or holds whole lines only.

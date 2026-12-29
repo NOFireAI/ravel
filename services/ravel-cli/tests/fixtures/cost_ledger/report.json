@@ -15,7 +15,8 @@
       "file": "inventory.json",
       "store": "s3",
       "prefix": "",
-      "taken_at_unix_ms": 1798502400000
+      "taken_at_unix_ms": 1798502400000,
+      "not_checked": "The command cannot check that the inventory and the scrapes are of the same bucket and the same time."
     },
     "store_cost_profile": "profile.toml"
   },
@@ -32,8 +33,8 @@
     }
   },
   "pricing": {
-    "rule": "The request cost of a row is its attempts times the profile's price for the class they bill in. Attempts and not calls: the provider bills a retry. A multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's transfer and retrieval prices; other operations have none.",
-    "rounding": "Request costs are exact. A cost divided by GiB, rows or queries is rounded down to a whole nanodollar once, at that division."
+    "rule": "The request cost of a row is its attempts times the profile's price for the class they bill in. Attempts and not calls: a retry is a request too. The request cost is an upper bound: an attempt is counted before it is sent, so one that got a 5xx or no answer is priced, and AWS does not bill a request that it answers with a 5xx, 503 Slow Down included. It bills most 4xx. The bound is loosest under throttling. A multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's transfer and retrieval prices; other operations have none.",
+    "rounding": "Costs are summed and divided exactly. Each printed cost is rounded down once, from its exact value, to a whole nanodollar, so a printed sum can be higher than the sum of the printed rows."
   },
   "requests": {
     "rows": [
@@ -61,7 +62,8 @@
         "wire_bytes_received": 4096,
         "request_nanodollars": 5120100,
         "byte_nanodollars": null,
-        "nanodollars": 5120100
+        "nanodollars": 5120100,
+        "reason": null
       },
       {
         "task": "ingest",
@@ -82,7 +84,8 @@
         "wire_bytes_received": 9000,
         "request_nanodollars": 20000,
         "byte_nanodollars": 9,
-        "nanodollars": 20009
+        "nanodollars": 20009,
+        "reason": null
       },
       {
         "task": "compaction",
@@ -101,7 +104,8 @@
         "wire_bytes_received": 0,
         "request_nanodollars": 20000,
         "byte_nanodollars": null,
-        "nanodollars": 20000
+        "nanodollars": 20000,
+        "reason": null
       },
       {
         "task": "compaction",
@@ -121,7 +125,8 @@
         "wire_bytes_received": 3221225984,
         "request_nanodollars": 26000,
         "byte_nanodollars": 30000000,
-        "nanodollars": 30026000
+        "nanodollars": 30026000,
+        "reason": null
       },
       {
         "task": "maintenance",
@@ -140,7 +145,8 @@
         "wire_bytes_received": 60000,
         "request_nanodollars": 35000,
         "byte_nanodollars": null,
-        "nanodollars": 35000
+        "nanodollars": 35000,
+        "reason": null
       },
       {
         "task": "maintenance",
@@ -159,7 +165,8 @@
         "wire_bytes_received": 0,
         "request_nanodollars": 3000,
         "byte_nanodollars": null,
-        "nanodollars": 3000
+        "nanodollars": 3000,
+        "reason": null
       },
       {
         "task": "fold",
@@ -180,7 +187,8 @@
         "wire_bytes_received": 200,
         "request_nanodollars": 15000,
         "byte_nanodollars": null,
-        "nanodollars": 15000
+        "nanodollars": 15000,
+        "reason": null
       },
       {
         "task": "resolve",
@@ -199,7 +207,8 @@
         "wire_bytes_received": 100000,
         "request_nanodollars": 50000,
         "byte_nanodollars": null,
-        "nanodollars": 50000
+        "nanodollars": 50000,
+        "reason": null
       },
       {
         "task": "plan",
@@ -218,7 +227,8 @@
         "wire_bytes_received": 8192,
         "request_nanodollars": 3200,
         "byte_nanodollars": 76,
-        "nanodollars": 3276
+        "nanodollars": 3276,
+        "reason": null
       },
       {
         "task": "probe",
@@ -237,7 +247,8 @@
         "wire_bytes_received": 65536,
         "request_nanodollars": 6400,
         "byte_nanodollars": 610,
-        "nanodollars": 7010
+        "nanodollars": 7010,
+        "reason": null
       },
       {
         "task": "scan",
@@ -259,7 +270,8 @@
         "wire_bytes_received": 1073741831,
         "request_nanodollars": 80000,
         "byte_nanodollars": 10000000,
-        "nanodollars": 10080000
+        "nanodollars": 10080000,
+        "reason": null
       },
       {
         "task": "harness",
@@ -278,7 +290,8 @@
         "wire_bytes_received": 0,
         "request_nanodollars": 400,
         "byte_nanodollars": 0,
-        "nanodollars": 400
+        "nanodollars": 400,
+        "reason": null
       },
       {
         "task": "control",
@@ -297,7 +310,8 @@
         "wire_bytes_received": 0,
         "request_nanodollars": 2000,
         "byte_nanodollars": null,
-        "nanodollars": 2000
+        "nanodollars": 2000,
+        "reason": null
       },
       {
         "task": "control",
@@ -316,7 +330,8 @@
         "wire_bytes_received": 700,
         "request_nanodollars": 10000,
         "byte_nanodollars": null,
-        "nanodollars": 10000
+        "nanodollars": 10000,
+        "reason": null
       }
     ],
     "zero_rows": 52,
@@ -345,8 +360,9 @@
       "wire_bytes_sent": 3130513648,
       "wire_bytes_received": 4295215539,
       "request_nanodollars": 5391100,
-      "byte_nanodollars": 40000695,
-      "nanodollars": 45391795
+      "byte_nanodollars": 40000696,
+      "nanodollars": 45391796,
+      "reason": null
     },
     "not_counted": [],
     "idempotency_probe_gets": {
@@ -397,53 +413,62 @@
   },
   "unit_costs": {
     "per_billion_rows": {
-      "nanodollars": 7343012857,
+      "nanodollars": 7343013623,
       "reason": null,
       "of": {
         "tasks": [
           {
             "task": "ingest",
             "attempts": 1075,
-            "nanodollars": 5140109
+            "nanodollars": 5140109,
+            "reason": null
           }
         ],
-        "nanodollars": 5140109
+        "nanodollars": 5140109,
+        "reason": null
       },
-      "rows": 700000,
-      "rows_by_signal": {
+      "basis": "The rows are those that the shard buffers took, not committed rows. A row whose flush later failed is counted, so the figure can read low. A row still buffered at the second scrape is counted while its PUTs are not yet issued, so the figure can read low. A row buffered before the first scrape and flushed after it is not counted while its PUTs are, so the figure can read high.",
+      "rows_admitted": 700000,
+      "rows_admitted_by_signal": {
         "logs": 250000,
         "metrics": 400000,
         "spans": 50000
       }
     },
     "per_thousand_queries": {
-      "nanodollars": 202805720,
+      "nanodollars": 202805732,
       "reason": null,
       "of": {
         "tasks": [
           {
             "task": "resolve",
             "attempts": 10,
-            "nanodollars": 50000
+            "nanodollars": 50000,
+            "reason": null
           },
           {
             "task": "plan",
             "attempts": 8,
-            "nanodollars": 3276
+            "nanodollars": 3276,
+            "reason": null
           },
           {
             "task": "probe",
             "attempts": 16,
-            "nanodollars": 7010
+            "nanodollars": 7010,
+            "reason": null
           },
           {
             "task": "scan",
             "attempts": 200,
-            "nanodollars": 10080000
+            "nanodollars": 10080000,
+            "reason": null
           }
         ],
-        "nanodollars": 10140286
+        "nanodollars": 10140286,
+        "reason": null
       },
+      "basis": "The queries are those that completed and reported accounting. The cost includes the requests of queries that failed, timed out or were cancelled, so the figure can read high. A Flight SQL statement counts once when it is planned and once for each result stream, also one that failed, so with Flight SQL the figure can read low.",
       "queries": 50,
       "queries_by_workload_class": {
         "background": 10,
@@ -462,40 +487,48 @@
       {
         "task": "compaction",
         "attempts": 69,
-        "nanodollars": 30046000
+        "nanodollars": 30046000,
+        "reason": null
       },
       {
         "task": "maintenance",
         "attempts": 37,
-        "nanodollars": 38000
+        "nanodollars": 38000,
+        "reason": null
       },
       {
         "task": "fold",
         "attempts": 3,
-        "nanodollars": 15000
+        "nanodollars": 15000,
+        "reason": null
       },
       {
         "task": "control",
         "attempts": 7,
-        "nanodollars": 12000
+        "nanodollars": 12000,
+        "reason": null
       }
     ],
-    "nanodollars": 30111000
+    "nanodollars": 30111000,
+    "reason": null
   },
   "apart": {
     "tasks": [
       {
         "task": "harness",
         "attempts": 1,
-        "nanodollars": 400
+        "nanodollars": 400,
+        "reason": null
       },
       {
         "task": "unattributed",
         "attempts": 0,
-        "nanodollars": 0
+        "nanodollars": 0,
+        "reason": null
       }
     ],
-    "nanodollars": 400
+    "nanodollars": 400,
+    "reason": null
   },
   "storage": {
     "complete": true,
@@ -522,6 +555,10 @@
     "nanodollars_per_month": 267500000
   },
   "not_measured": [
+    {
+      "item": "attempts the provider did not bill (5xx and unanswered)",
+      "reason": "they are priced, because attempts are counted before they are sent, not by their answer"
+    },
     {
       "item": "KMS requests",
       "reason": "the object store sends them, not Ravel, and no family counts them"

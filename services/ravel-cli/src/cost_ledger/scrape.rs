@@ -2,7 +2,8 @@
 //! `ravel-server` writes it and as Prometheus federates it.
 //!
 //! It accepts or refuses a whole scrape: a line it cannot read, a series that
-//! repeats and a last line that was cut off are each a [`ScrapeError`]. A value
+//! repeats and a last line that was cut off are each a [`ScrapeError`]. A line
+//! may end in a carriage return and a line feed. A value
 //! keeps its text, because a counter near `u64::MAX` has no exact `f64`;
 //! [`Sample::count`] reads it as an integer.
 
@@ -128,6 +129,8 @@ impl Scrape {
         let mut seen: BTreeMap<(String, Labels), usize> = BTreeMap::new();
         for (index, text) in text.split_terminator('\n').enumerate() {
             let line = index + 1;
+            // A file saved or copied through Windows tools ends its lines so.
+            let text = text.strip_suffix('\r').unwrap_or(text);
             let mut cursor = Cursor { rest: text };
             cursor.skip_blanks();
             if cursor.rest.is_empty() {

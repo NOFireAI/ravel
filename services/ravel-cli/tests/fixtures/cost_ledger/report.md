@@ -6,7 +6,7 @@
 - after: `after.prom`, the scrape carries no time
 - interval: not known, a scrape carries no time
 - mode: `all`
-- inventory: `inventory.json`, store `s3`, prefix "", taken at Unix ms 1798502400000
+- inventory: `inventory.json`, store `s3`, prefix "", taken at Unix ms 1798502400000. The command cannot check that the inventory and the scrapes are of the same bucket and the same time.
 - store cost profile: `profile.toml`
 
 ## Price profile
@@ -23,9 +23,9 @@ STANDARD = 23000000
 STANDARD_IA = 12500000
 ```
 
-The request cost of a row is its attempts times the profile's price for the class they bill in. Attempts and not calls: the provider bills a retry. A multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's transfer and retrieval prices; other operations have none.
+The request cost of a row is its attempts times the profile's price for the class they bill in. Attempts and not calls: a retry is a request too. The request cost is an upper bound: an attempt is counted before it is sent, so one that got a 5xx or no answer is priced, and AWS does not bill a request that it answers with a 5xx, 503 Slow Down included. It bills most 4xx. The bound is loosest under throttling. A multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's transfer and retrieval prices; other operations have none.
 
-Request costs are exact. A cost divided by GiB, rows or queries is rounded down to a whole nanodollar once, at that division.
+Costs are summed and divided exactly. Each printed cost is rounded down once, from its exact value, to a whole nanodollar, so a printed sum can be higher than the sum of the printed rows.
 
 ## Store requests by task and operation
 
@@ -45,7 +45,7 @@ Request costs are exact. A cost divided by GiB, rows or queries is rounded down 
 | harness | get | 1 | 0 | 1 | whole 1 | 0 | - | 0 | 0 | 0 | $0.000000400 | $0.000000000 | $0.000000400 |
 | control | head | 5 | 0 | 5 | whole 5 | 0 | - | 0 | 0 | 0 | $0.000002000 | not priced | $0.000002000 |
 | control | list_delimited | 2 | 0 | 2 | whole 2 | 0 | - | 0 | 0 | 700 | $0.000010000 | not priced | $0.000010000 |
-| all | all | 1255 | 4 | 1426 | multipart_abort 1, multipart_complete 2, multipart_create 2, multipart_part 10, range 256, whole 1155 | 16 | already_exists 3, not_found 40, precondition_failed 1, throttled 1, timeout 1 | 7414055696 | 3130513648 | 4295215539 | $0.005391100 | $0.040000695 | $0.045391795 |
+| all | all | 1255 | 4 | 1426 | multipart_abort 1, multipart_complete 2, multipart_create 2, multipart_part 10, range 256, whole 1155 | 16 | already_exists 3, not_found 40, precondition_failed 1, throttled 1, timeout 1 | 7414055696 | 3130513648 | 4295215539 | $0.005391100 | $0.040000696 | $0.045391796 |
 
 52 more pairs of task and operation have no figure other than zero.
 
@@ -68,8 +68,8 @@ Bucket-protection control plane, in no row and no total: 3 requests, $0.00000120
 
 ## Unit costs
 
-- Per billion rows: $7.343012857. Tasks: ingest, $0.005140109. Rows admitted into shard buffers: 700000 (logs 250000, metrics 400000, spans 50000).
-- Per 1,000 queries: $0.202805720. Tasks: resolve, plan, probe, scan, $0.010140286. Queries: 50 (background 10, interactive 40). The figure is over all workload classes: store cost is not split by class.
+- Per billion rows: $7.343013623. Tasks: ingest, $0.005140109. Rows admitted into shard buffers: 700000 (logs 250000, metrics 400000, spans 50000). The rows are those that the shard buffers took, not committed rows. A row whose flush later failed is counted, so the figure can read low. A row still buffered at the second scrape is counted while its PUTs are not yet issued, so the figure can read low. A row buffered before the first scrape and flushed after it is not counted while its PUTs are, so the figure can read high.
+- Per 1,000 queries: $0.202805732. Tasks: resolve, plan, probe, scan, $0.010140286. Queries: 50 (background 10, interactive 40). The queries are those that completed and reported accounting. The cost includes the requests of queries that failed, timed out or were cancelled, so the figure can read high. A Flight SQL statement counts once when it is planned and once for each result stream, also one that failed, so with Flight SQL the figure can read low. The figure is over all workload classes: store cost is not split by class.
 - Per retained GiB-month: $0.020576923. No task: the storage table below.
 
 Background cost, in no unit cost:
@@ -98,6 +98,7 @@ Complete: yes.
 
 ## Not measured
 
+- attempts the provider did not bill (5xx and unanswered): they are priced, because attempts are counted before they are sent, not by their answer.
 - KMS requests: the object store sends them, not Ravel, and no family counts them.
 - CPU and memory: the profile has no price for them.
 - network path charges (transfer, NAT, cross-zone): a scrape does not say which path a byte took; the transfer price of the profile, when it has one, is applied to the payload of every get.

@@ -1,9 +1,10 @@
 //! The ledger itself: every figure of the report, computed from the differences
 //! of two scrapes, an inventory and the prices.
 //!
-//! Money is integer nanodollars. A sum or a cost that does not fit 64 bits is
-//! an [`Overflow`], and a unit cost that does not is left out with that reason;
-//! no figure wraps or is clamped. [`round_down`] is the one place that rounds.
+//! A printed cost is integer nanodollars. Costs are summed and divided as
+//! [`Exact`] ones, and [`round_down`] is the one place that rounds. A sum or a
+//! cost that does not fit is an [`Overflow`], and a unit cost that does not is
+//! left out with that reason; no figure wraps or is clamped.
 
 use std::collections::BTreeMap;
 
@@ -20,11 +21,31 @@ use super::reading::{self, Family, Reading};
 pub const REPORT_VERSION: u32 = 1;
 
 pub const PRICING_RULE: &str = "The request cost of a row is its attempts times the profile's \
-     price for the class they bill in. Attempts and not calls: the provider bills a retry. A \
-     multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the \
-     profile's transfer and retrieval prices; other operations have none.";
-pub const ROUNDING: &str = "Request costs are exact. A cost divided by GiB, rows or queries is \
-     rounded down to a whole nanodollar once, at that division.";
+     price for the class they bill in. Attempts and not calls: a retry is a request too. The \
+     request cost is an upper bound: an attempt is counted before it is sent, so one that got a \
+     5xx or no answer is priced, and AWS does not bill a request that it answers with a 5xx, 503 \
+     Slow Down included. It bills most 4xx. The bound is loosest under throttling. A multipart \
+     abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's \
+     transfer and retrieval prices; other operations have none.";
+pub const ROUNDING: &str = "Costs are summed and divided exactly. Each printed cost is rounded \
+     down once, from its exact value, to a whole nanodollar, so a printed sum can be higher than \
+     the sum of the printed rows.";
+
+/// Why a figure with a row that has calls and no attempts is not known.
+const NO_ATTEMPTS: &str =
+    "the store counts no billed attempts for calls in this figure, so their cost is not known";
+
+const ROWS_BASIS: &str = "The rows are those that the shard buffers took, not committed rows. A \
+     row whose flush later failed is counted, so the figure can read low. A row still buffered at \
+     the second scrape is counted while its PUTs are not yet issued, so the figure can read low. A \
+     row buffered before the first scrape and flushed after it is not counted while its PUTs are, \
+     so the figure can read high.";
+const QUERIES_BASIS: &str = "The queries are those that completed and reported accounting. The \
+     cost includes the requests of queries that failed, timed out or were cancelled, so the figure \
+     can read high. A Flight SQL statement counts once when it is planned and once for each result \
+     stream, also one that failed, so with Flight SQL the figure can read low.";
+pub const INVENTORY_NOT_CHECKED: &str = "The command cannot check that the inventory and the \
+     scrapes are of the same bucket and the same time.";
 
 const BYTES_PER_GIB: u64 = 1 << 30;
 
@@ -53,15 +74,35 @@ fn add(sum: &mut u64, more: u64, what: &'static str) -> Result<(), Overflow> {
     Ok(())
 }
 
-/// `nanodollars / by`, cut to a whole nanodollar. `None` when `by` is zero or
-/// the result does not fit 64 bits.
-fn round_down(nanodollars: u128, by: u64) -> Option<u64> {
-    u64::try_from(nanodollars.checked_div(u128::from(by))?).ok()
+/// `cost / by`, cut to a whole nanodollar. `None` when `by` is zero or the
+/// result does not fit 64 bits.
+fn round_down(cost: Exact, by: u64) -> Option<u64> {
+    let by = u128::from(by).checked_mul(u128::from(BYTES_PER_GIB))?;
+    u64::try_from(cost.0.checked_div(by)?).ok()
 }
 
-/// `amount * price / per`.
-fn prorate(amount: u64, price: u128, per: u64) -> Option<u64> {
-    round_down(u128::from(amount).checked_mul(price)?, per)
+/// A cost with nothing cut off, in units of a nanodollar divided by the bytes
+/// of a GiB: what one byte costs at one nanodollar per GiB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Exact(u128);
+
+impl Exact {
+    fn of_bytes(bytes: u64, nanodollars_per_gib: u128) -> Option<Exact> {
+        Some(Exact(u128::from(bytes).checked_mul(nanodollars_per_gib)?))
+    }
+
+    fn of_nanodollars(nanodollars: u64) -> Exact {
+        // 64 bits times 2^30 fit 128.
+        Exact(u128::from(nanodollars) * u128::from(BYTES_PER_GIB))
+    }
+
+    fn plus(self, more: Exact) -> Option<Exact> {
+        Some(Exact(self.0.checked_add(more.0)?))
+    }
+
+    fn times(self, n: u64) -> Option<Exact> {
+        Some(Exact(self.0.checked_mul(u128::from(n))?))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -106,6 +147,7 @@ pub struct InventoryInput {
     pub store: String,
     pub prefix: String,
     pub taken_at_unix_ms: i64,
+    pub not_checked: &'static str,
 }
 
 /// The profile in full, with the storage prices of the same file.
@@ -161,14 +203,55 @@ pub struct Figures {
     pub bytes: u64,
     pub wire_bytes_sent: Option<u64>,
     pub wire_bytes_received: Option<u64>,
-    pub request_nanodollars: u64,
-    /// `null` when the profile has no price for the bytes.
+    /// `null` with a `reason`, as all three costs are.
+    pub request_nanodollars: Option<u64>,
+    /// `null` when the profile has no price for the bytes, too.
     pub byte_nanodollars: Option<u64>,
     /// The two costs together.
-    pub nanodollars: u64,
+    pub nanodollars: Option<u64>,
+    /// Why there is no cost.
+    pub reason: Option<&'static str>,
+    #[serde(skip)]
+    cost: Costs,
+}
+
+/// The costs behind the three printed ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Costs {
+    request_nanodollars: u64,
+    /// `None` when the profile has no price for the bytes.
+    bytes: Option<Exact>,
 }
 
 impl Figures {
+    /// `None` with a `reason`.
+    fn exact(&self) -> Result<Option<Exact>, Overflow> {
+        if self.reason.is_some() {
+            return Ok(None);
+        }
+        Exact::of_nanodollars(self.cost.request_nanodollars)
+            .plus(self.cost.bytes.unwrap_or_default())
+            .map(Some)
+            .ok_or(Overflow("the sum of the costs"))
+    }
+
+    /// Fill the printed costs from `cost`.
+    fn print_costs(
+        &mut self,
+        bytes_what: &'static str,
+        what: &'static str,
+    ) -> Result<(), Overflow> {
+        let round = |cost, what| round_down(cost, 1).ok_or(Overflow(what));
+        let exact = self.exact()?;
+        self.request_nanodollars = exact.map(|_| self.cost.request_nanodollars);
+        self.byte_nanodollars = exact
+            .and(self.cost.bytes)
+            .map(|cost| round(cost, bytes_what))
+            .transpose()?;
+        self.nanodollars = exact.map(|cost| round(cost, what)).transpose()?;
+        Ok(())
+    }
+
     fn is_zero(&self) -> bool {
         let optional = [
             self.cancelled,
@@ -183,7 +266,8 @@ impl Figures {
             && optional.into_iter().flatten().all(|n| n == 0)
     }
 
-    /// Add a row. A count that one row does not have, the sum does not have.
+    /// Add a row, but for the printed costs. A count or a cost that one row does
+    /// not have, the sum does not have.
     fn add(&mut self, row: &Figures) -> Result<(), Overflow> {
         fn both(
             sum: &mut Option<u64>,
@@ -228,20 +312,19 @@ impl Figures {
             row.wire_bytes_received,
             "the sum of the wire bytes received",
         )?;
+        self.reason = self.reason.or(row.reason);
         add(
-            &mut self.request_nanodollars,
-            row.request_nanodollars,
+            &mut self.cost.request_nanodollars,
+            row.cost.request_nanodollars,
             "the sum of the request costs",
         )?;
-        if let Some(cost) = row.byte_nanodollars {
-            let sum = self.byte_nanodollars.get_or_insert(0);
-            add(sum, cost, "the sum of the byte costs")?;
+        if let Some(cost) = row.cost.bytes {
+            let sum = self.cost.bytes.get_or_insert_default();
+            *sum = sum
+                .plus(cost)
+                .ok_or(Overflow("the sum of the byte costs"))?;
         }
-        add(
-            &mut self.nanodollars,
-            row.nanodollars,
-            "the sum of the costs",
-        )
+        Ok(())
     }
 }
 
@@ -290,12 +373,15 @@ impl UnitCost {
         }
     }
 
-    /// `cost` over `count` things, per `unit` of them.
-    fn of(cost: u64, unit: u32, count: u64, no_count: &str) -> UnitCost {
+    /// The cost of `group` over `count` things, per `unit` of them.
+    fn of(group: &TaskGroup, unit: u64, count: u64, no_count: &str) -> UnitCost {
         if count == 0 {
             return UnitCost::none(no_count);
         }
-        match prorate(cost, u128::from(unit), count) {
+        let Some(cost) = group.exact else {
+            return UnitCost::none(NO_ATTEMPTS);
+        };
+        match cost.times(unit).and_then(|cost| round_down(cost, count)) {
             Some(cost) => UnitCost {
                 nanodollars: Some(cost),
                 reason: None,
@@ -310,9 +396,11 @@ pub struct PerBillionRows {
     #[serde(flatten)]
     pub cost: UnitCost,
     pub of: TaskGroup,
+    /// What the divisor counts, and which way that moves the figure.
+    pub basis: &'static str,
     /// `null` in a mode that runs no ingest.
-    pub rows: Option<u64>,
-    pub rows_by_signal: Option<BTreeMap<String, u64>>,
+    pub rows_admitted: Option<u64>,
+    pub rows_admitted_by_signal: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -320,6 +408,8 @@ pub struct PerThousandQueries {
     #[serde(flatten)]
     pub cost: UnitCost,
     pub of: TaskGroup,
+    /// As in [`PerBillionRows`].
+    pub basis: &'static str,
     pub queries: u64,
     pub queries_by_workload_class: BTreeMap<String, u64>,
     /// Whether the cost is split as the queries are. `/metrics` does not.
@@ -338,14 +428,20 @@ pub struct PerGibMonth {
 #[derive(Debug, Serialize)]
 pub struct TaskGroup {
     pub tasks: Vec<TaskCost>,
-    pub nanodollars: u64,
+    /// `null` with a `reason`, as for a task.
+    pub nanodollars: Option<u64>,
+    /// Why there is no cost.
+    pub reason: Option<&'static str>,
+    #[serde(skip)]
+    exact: Option<Exact>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct TaskCost {
     pub task: &'static str,
     pub attempts: u64,
-    pub nanodollars: u64,
+    pub nanodollars: Option<u64>,
+    pub reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -381,7 +477,11 @@ pub struct NotMeasured {
     pub reason: &'static str,
 }
 
-const NOT_MEASURED: [NotMeasured; 6] = [
+const NOT_MEASURED: [NotMeasured; 7] = [
+    NotMeasured {
+        item: "attempts the provider did not bill (5xx and unanswered)",
+        reason: "they are priced, because attempts are counted before they are sent, not by their answer",
+    },
     NotMeasured {
         item: "KMS requests",
         reason: "the object store sends them, not Ravel, and no family counts them",
@@ -580,7 +680,7 @@ fn request_figures(
                 .checked_mul(n)
                 .ok_or(Overflow("the request cost of a task"))?;
             add(
-                &mut row.request_nanodollars,
+                &mut row.cost.request_nanodollars,
                 cost,
                 "the request cost of a task",
             )?;
@@ -593,15 +693,15 @@ fn request_figures(
             }
         }
         if op == StoreOp::Get && byte_price > 0 {
-            row.byte_nanodollars = Some(
-                prorate(row.bytes, byte_price, BYTES_PER_GIB)
+            row.cost.bytes = Some(
+                Exact::of_bytes(row.bytes, byte_price)
                     .ok_or(Overflow("the byte cost of a task"))?,
             );
         }
-        row.nanodollars = row
-            .request_nanodollars
-            .checked_add(row.byte_nanodollars.unwrap_or(0))
-            .ok_or(Overflow("the cost of a task"))?;
+        if row.calls > 0 && row.attempts == 0 {
+            row.reason = Some(NO_ATTEMPTS);
+        }
+        row.print_costs("the byte cost of a task", "the cost of a task")?;
         rows.push((task, op, row));
     }
     Ok(rows)
@@ -611,28 +711,40 @@ fn group(
     tasks: &[StoreTask],
     rows: &[(StoreTask, StoreOp, Figures)],
 ) -> Result<TaskGroup, Overflow> {
-    let mut group = TaskGroup {
-        tasks: Vec::new(),
-        nanodollars: 0,
+    // A cost that one part does not have, the sum does not have.
+    let sum = |sum: Option<Exact>, more: Option<Exact>, what| match (sum, more) {
+        (Some(a), Some(b)) => a.plus(b).map(Some).ok_or(Overflow(what)),
+        _ => Ok(None),
     };
+    let print = |cost: Option<Exact>, what| {
+        cost.map(|cost| round_down(cost, 1).ok_or(Overflow(what)))
+            .transpose()
+    };
+    let reason = |cost: Option<Exact>| cost.is_none().then_some(NO_ATTEMPTS);
+
+    let mut parts = Vec::new();
+    let mut total = Some(Exact::default());
     for task in tasks {
-        let mut cost = TaskCost {
-            task: task.name(),
-            attempts: 0,
-            nanodollars: 0,
-        };
+        let mut attempts = 0;
+        let mut cost = Some(Exact::default());
         for (_, _, row) in rows.iter().filter(|(of, _, _)| of == task) {
-            add(&mut cost.attempts, row.attempts, "the attempts of a task")?;
-            add(&mut cost.nanodollars, row.nanodollars, "the cost of a task")?;
+            add(&mut attempts, row.attempts, "the attempts of a task")?;
+            cost = sum(cost, row.exact()?, "the cost of a task")?;
         }
-        add(
-            &mut group.nanodollars,
-            cost.nanodollars,
-            "the cost of several tasks",
-        )?;
-        group.tasks.push(cost);
+        total = sum(total, cost, "the cost of several tasks")?;
+        parts.push(TaskCost {
+            task: task.name(),
+            attempts,
+            nanodollars: print(cost, "the cost of a task")?,
+            reason: reason(cost),
+        });
     }
-    Ok(group)
+    Ok(TaskGroup {
+        tasks: parts,
+        nanodollars: print(total, "the cost of several tasks")?,
+        reason: reason(total),
+        exact: total,
+    })
 }
 
 /// A family by `signal`, every one of `signals` present.
@@ -698,8 +810,8 @@ fn storage(inventory: &Inventory, prices: &StorePrices) -> anyhow::Result<(Stora
         unpriced_bytes: 0,
         nanodollars_per_month: None,
     };
-    // Bytes times price, before the division by GiB.
-    let mut undivided = 0u128;
+    let overflow = || Overflow("the storage cost");
+    let mut exact = Exact::default();
     for class in &inventory.storage_classes {
         let price = class
             .storage_class
@@ -709,19 +821,11 @@ fn storage(inventory: &Inventory, prices: &StorePrices) -> anyhow::Result<(Stora
         let mut cost = None;
         match price {
             Some(&price) => {
-                let overflow = Overflow("the storage cost");
-                let part = prorate(class.bytes, u128::from(price), BYTES_PER_GIB)
-                    .ok_or_else(|| overflow.clone())?;
-                undivided = undivided
-                    .checked_add(u128::from(class.bytes) * u128::from(price))
-                    .ok_or(overflow)?;
-                add(
-                    storage.nanodollars_per_month.get_or_insert(0),
-                    part,
-                    "the storage cost",
-                )?;
+                let part = Exact::of_bytes(class.bytes, u128::from(price)).ok_or_else(overflow)?;
+                exact = exact.plus(part).ok_or_else(overflow)?;
+                storage.nanodollars_per_month = Some(round_down(exact, 1).ok_or_else(overflow)?);
                 add(&mut storage.priced_bytes, class.bytes, "the priced bytes")?;
-                cost = Some(part);
+                cost = Some(round_down(part, 1).ok_or_else(overflow)?);
             }
             None => add(
                 &mut storage.unpriced_bytes,
@@ -761,7 +865,9 @@ fn storage(inventory: &Inventory, prices: &StorePrices) -> anyhow::Result<(Stora
     } else {
         UnitCost {
             // The mean of prices that fit 64 bits fits too.
-            nanodollars: round_down(undivided, storage.priced_bytes),
+            nanodollars: exact
+                .times(BYTES_PER_GIB)
+                .and_then(|cost| round_down(cost, storage.priced_bytes)),
             reason: None,
         }
     };
@@ -791,6 +897,7 @@ pub fn compute(
     for (_, _, row) in &rows {
         total.add(row)?;
     }
+    total.print_costs("the sum of the byte costs", "the sum of the costs")?;
     let not_counted = [
         (total.cancelled, reading::CANCELLED),
         (total.retries, reading::RETRIES),
@@ -842,7 +949,7 @@ pub fn compute(
                 add(sum, *n, "the sum of the rows")?;
             }
             UnitCost::of(
-                ingest.nanodollars,
+                &ingest,
                 1_000_000_000,
                 *sum,
                 "no row was admitted between the scrapes",
@@ -915,17 +1022,19 @@ pub fn compute(
             per_billion_rows: PerBillionRows {
                 cost: row_cost,
                 of: ingest,
-                rows: ingested,
-                rows_by_signal,
+                basis: ROWS_BASIS,
+                rows_admitted: ingested,
+                rows_admitted_by_signal: rows_by_signal,
             },
             per_thousand_queries: PerThousandQueries {
                 cost: UnitCost::of(
-                    query.nanodollars,
+                    &query,
                     1_000,
                     queries,
                     "no query completed between the scrapes",
                 ),
                 of: query,
+                basis: QUERIES_BASIS,
                 queries,
                 queries_by_workload_class: by_class,
                 split_by_workload_class: false,

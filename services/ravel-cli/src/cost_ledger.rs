@@ -2,16 +2,17 @@
 //! `/metrics` cost, by task, with three unit costs (ADR-5559 decision 7).
 //!
 //! The command reads files only. It refuses an input it cannot take whole: a
-//! family it needs that is missing, a series that repeats, a counter that fell
-//! and a figure that does not fit 64 bits each end it with an error and no
-//! report. A count that a store does not make is reported as not counted.
+//! family it needs that is missing, a series that repeats, a counter that fell,
+//! a file above [`MAX_SCRAPE_BYTES`] and a figure that does not fit 64 bits each
+//! end it with an error and no report. A count that a store does not make is
+//! reported as not counted, and a cost that needs one as not known.
 
 mod markdown;
 mod reading;
 mod report;
 mod scrape;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -27,17 +28,20 @@ pub enum CostCommand {
     /// 1,000 queries and per retained GiB-month. Reads files only: it opens no
     /// store and sends no request. Exits non-zero, with no report, when a
     /// family it needs is missing, a series repeats, a counter is lower in the
-    /// second scrape, or a figure does not fit 64 bits.
+    /// second scrape, a figure does not fit 64 bits, or a scrape file is larger
+    /// than 64 MiB. The request cost is an upper bound: a request that the
+    /// provider did not bill is priced too.
     Ledger(LedgerArgs),
 }
 
 /// Arguments of `cost ledger`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct LedgerArgs {
-    /// The first scrape: the body of `GET /metrics`, saved to a file.
+    /// The first scrape: the body of `GET /metrics`, saved to a file of at most
+    /// 64 MiB.
     #[arg(long, value_name = "FILE")]
     pub before: PathBuf,
-    /// The second scrape, of the same process.
+    /// The second scrape, of the same process, in a file of at most 64 MiB.
     #[arg(long, value_name = "FILE")]
     pub after: PathBuf,
     /// The output of `store inventory --json`. Without it the report has no
@@ -58,12 +62,21 @@ pub struct LedgerArgs {
     pub json: bool,
 }
 
-fn read(flag: &str, path: &Path) -> anyhow::Result<Vec<u8>> {
-    std::fs::read(path).with_context(|| format!("failed to read {flag} {}", path.display()))
-}
+/// The largest scrape file the command reads. The help of `--before` and
+/// `--after` states it.
+const MAX_SCRAPE_BYTES: u64 = 64 << 20;
 
 fn scrape(side: Side, path: &Path) -> anyhow::Result<Scrape> {
-    let bytes = read(&side.to_string(), path)?;
+    let mut bytes = Vec::new();
+    // One byte more than the bound, to tell a file at it from one above it.
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_SCRAPE_BYTES + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("failed to read {side} {}", path.display()))?;
+    if bytes.len() as u64 > MAX_SCRAPE_BYTES {
+        let limit = MAX_SCRAPE_BYTES;
+        return Err(ReadingError::TooLarge { side, limit })
+            .with_context(|| format!("cannot use {}", path.display()));
+    }
     Scrape::parse(&bytes)
         .map_err(|error| ReadingError::Scrape { side, error })
         .with_context(|| format!("cannot use {}", path.display()))
@@ -79,7 +92,9 @@ pub fn run(command: &CostCommand, out: &mut dyn Write) -> anyhow::Result<()> {
         .inventory
         .as_deref()
         .map(|path| {
-            let inventory = Inventory::parse(&read("--inventory", path)?)
+            let json = std::fs::read(path)
+                .with_context(|| format!("failed to read --inventory {}", path.display()))?;
+            let inventory = Inventory::parse(&json)
                 .with_context(|| format!("cannot use --inventory {}", path.display()))?;
             anyhow::Ok((path, inventory))
         })
@@ -105,6 +120,7 @@ pub fn run(command: &CostCommand, out: &mut dyn Write) -> anyhow::Result<()> {
             store: inventory.store.clone(),
             prefix: inventory.prefix.clone(),
             taken_at_unix_ms: inventory.now_unix_ms,
+            not_checked: report::INVENTORY_NOT_CHECKED,
         }),
         store_cost_profile: file(&args.store_cost_profile),
     };

@@ -481,12 +481,12 @@ _No flags._
 
 ### cost ledger
 
-Price the store requests between two scrapes of one ravel-server process, by task and operation, and give dollars per billion rows, per 1,000 queries and per retained GiB-month. Reads files only: it opens no store and sends no request. Exits non-zero, with no report, when a family it needs is missing, a series repeats, a counter is lower in the second scrape, or a figure does not fit 64 bits
+Price the store requests between two scrapes of one ravel-server process, by task and operation, and give dollars per billion rows, per 1,000 queries and per retained GiB-month. Reads files only: it opens no store and sends no request. Exits non-zero, with no report, when a family it needs is missing, a series repeats, a counter is lower in the second scrape, a figure does not fit 64 bits, or a scrape file is larger than 64 MiB. The request cost is an upper bound: a request that the provider did not bill is priced too
 
 | Flag | Environment variable | Default | Help |
 | --- | --- | --- | --- |
-| `--after` |  |  | The second scrape, of the same process |
-| `--before` |  |  | The first scrape: the body of `GET /metrics`, saved to a file |
+| `--after` |  |  | The second scrape, of the same process, in a file of at most 64 MiB |
+| `--before` |  |  | The first scrape: the body of `GET /metrics`, saved to a file of at most 64 MiB |
 | `--inventory` |  |  | The output of `store inventory --json`. Without it the report has no storage figure |
 | `--json` |  |  | Print the report as one JSON object instead of Markdown |
 | `--mode` |  |  | The process mode to report, as the `mode` label of the scrape spells it. Needed when a file holds the samples of more than one mode |

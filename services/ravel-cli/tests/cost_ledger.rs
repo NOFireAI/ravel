@@ -163,7 +163,7 @@ fn the_binary_prints_both_forms_of_the_fixture_report() {
 
 /// Every cost of the fixture. The prices, in nanodollars: a PUT or LIST
 /// attempt 5000, a GET or HEAD attempt 400, a DELETE attempt 100, a GiB read
-/// 10,000,000. Byte costs are rounded down.
+/// 10,000,000. Every printed cost is rounded down once, from its exact value.
 #[test]
 fn the_dollar_figures_of_the_fixture_are_the_ones_computed_by_hand() {
     let report = golden();
@@ -237,24 +237,41 @@ fn the_dollar_figures_of_the_fixture_are_the_ones_computed_by_hand() {
         sum(&["compaction", "maintenance", "fold", "control"]),
         background
     );
+    // A sum is rounded down after it is made. The byte costs of the four small
+    // gets are 74,752 bytes * 10^7 / 2^30 = 696.2 together, and 695 as the sum
+    // of the rounded rows.
     let total = &report["requests"]["total"];
-    assert_eq!(total["nanodollars"], ingest + query + background + 400);
+    assert_eq!(1024 + 8192 + 65536, 74_752);
+    assert_eq!(read(74_752), 696);
+    assert_eq!(total["request_nanodollars"], 5_391_100);
+    assert_eq!(total["byte_nanodollars"], 40_000_000 + 696);
+    assert_eq!(total["nanodollars"], 5_391_100 + 40_000_000 + 696);
+    assert_eq!(ingest + query + background + 400, 45_391_795);
     assert_eq!(report["background"]["nanodollars"], background);
     assert_eq!(report["apart"]["nanodollars"], 400);
     // 3 GETs * 400, in no total.
     assert_eq!(report["requests"]["control_plane"]["nanodollars"], 1_200);
 
     let units = &report["unit_costs"];
+    // floor((requests + bytes * 10^7 / 2^30) * unit / count), cut once.
+    let unit = |requests: u64, bytes: u64, unit: u128, count: u128| {
+        let gib = u128::from(GIB);
+        let cost = u128::from(requests) * gib + u128::from(bytes) * 10_000_000;
+        cost * unit / (gib * count)
+    };
     // Rows: 400,000 + 250,000 + 50,000.
-    // 5,140,109 * 10^9 / 700,000 = 7,343,012,857.1.
+    // (5,140,100 + 1024 * 10^7 / 2^30) * 10^9 / 700,000 = 7,343,013,623.9.
+    assert_eq!(unit(5_140_100, 1024, 1_000_000_000, 700_000), 7_343_013_623);
     assert_eq!(units["per_billion_rows"]["of"]["nanodollars"], ingest);
-    assert_eq!(units["per_billion_rows"]["rows"], 700_000);
-    assert_eq!(units["per_billion_rows"]["nanodollars"], 7_343_012_857_u64);
+    assert_eq!(units["per_billion_rows"]["rows_admitted"], 700_000);
+    assert_eq!(units["per_billion_rows"]["nanodollars"], 7_343_013_623_u64);
     // Queries: 15 of a new tenant + 25 + 10 background.
-    // 10,140,286 * 1000 / 50.
+    // (139,600 + (8192 + 65536 + 2^30) * 10^7 / 2^30) * 1000 / 50.
+    let bytes = 8192 + 65536 + GIB;
+    assert_eq!(unit(139_600, bytes, 1_000, 50), 202_805_732);
     assert_eq!(units["per_thousand_queries"]["of"]["nanodollars"], query);
     assert_eq!(units["per_thousand_queries"]["queries"], 50);
-    assert_eq!(units["per_thousand_queries"]["nanodollars"], 202_805_720);
+    assert_eq!(units["per_thousand_queries"]["nanodollars"], 202_805_732);
     // 10 GiB * 23,000,000 and 3 GiB * 12,500,000, over 13 GiB: 20,576,923.1.
     let storage = &report["storage"];
     assert_eq!(storage["rows"][0]["nanodollars_per_month"], 230_000_000);
@@ -435,8 +452,8 @@ fn a_cut_or_corrupt_scrape_is_refused() {
     );
 }
 
-/// Each count that a store may not make, absent from one scrape or both: the
-/// report says so, and is otherwise the pinned one.
+/// Each count that a store may not make, absent from both scrapes: the report
+/// says so, and is otherwise the pinned one.
 #[test]
 fn a_count_the_store_does_not_make_is_not_counted_and_changes_nothing_else() {
     for (family, field) in NOT_COUNTED {
@@ -448,10 +465,234 @@ fn a_count_the_store_does_not_make_is_not_counted_and_changes_nothing_else() {
         expected["requests"]["not_counted"] = json!([family]);
         let mut case = Case::new();
         case.after = without(&case.after, family);
-        assert_eq!(case.json(), expected, "{family} absent from --after");
         case.before = without(&case.before, family);
-        assert_eq!(case.json(), expected, "{family} absent from both");
+        assert_eq!(case.json(), expected, "{family}");
     }
+}
+
+/// One series of a family that a store may not count, in one scrape alone.
+#[test]
+fn a_series_of_an_optional_family_in_one_scrape_only_is_named() {
+    let without_series = |text: &str, series: &str| -> String {
+        text.lines()
+            .filter(|line| !line.starts_with(series))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    };
+    for (family, _) in NOT_COUNTED {
+        let series = format!("{family}{{mode=\"all\",op=\"get\",task=\"scan\"}}");
+        let whole = Case::new();
+        let before = Case {
+            before: without_series(&whole.before, &series),
+            ..Case::new()
+        };
+        let after = Case {
+            after: without_series(&whole.after, &series),
+            ..Case::new()
+        };
+        for (side, case) in [("--before", before), ("--after", after)] {
+            let message = case.refusal(&["--json"]);
+            let expected =
+                format!("{side}: the series {series} is missing, and the other scrape has it");
+            assert!(message.contains(&expected), "{message}");
+        }
+    }
+}
+
+const NO_ATTEMPTS: &str =
+    "the store counts no billed attempts for calls in this figure, so their cost is not known";
+
+/// A store that counts calls and no attempts, for the one row `probe` `get`:
+/// that row, every sum with it and the query unit cost have no dollar figure.
+/// Every other figure is the pinned one.
+#[test]
+fn calls_without_attempts_have_no_cost_in_either_form() {
+    let mut case = Case::new();
+    let series =
+        "ravel_store_attempts_total{mode=\"all\",op=\"get\",task=\"probe\",kind=\"range\"}";
+    case.before = with_value(&case.before, series, "0");
+    case.after = with_value(&case.after, series, "0");
+
+    let mut expected = golden();
+    let no_cost = |figure: &mut Value| {
+        for name in ["request_nanodollars", "byte_nanodollars", "nanodollars"] {
+            if let Some(cost) = figure.get_mut(name) {
+                *cost = Value::Null;
+            }
+        }
+        figure["reason"] = json!(NO_ATTEMPTS);
+    };
+    let rows = expected["requests"]["rows"].as_array_mut().expect("rows");
+    let row = rows
+        .iter_mut()
+        .find(|row| row["task"] == "probe")
+        .expect("the probe row");
+    row["attempts"] = json!(0);
+    row["attempts_by_kind"] = json!({});
+    no_cost(row);
+    let total = &mut expected["requests"]["total"];
+    total["attempts"] = json!(1426 - 16);
+    total["attempts_by_kind"]["range"] = json!(256 - 16);
+    no_cost(total);
+    let queries = &mut expected["unit_costs"]["per_thousand_queries"];
+    no_cost(queries);
+    no_cost(&mut queries["of"]);
+    queries["of"]["tasks"][2]["attempts"] = json!(0);
+    no_cost(&mut queries["of"]["tasks"][2]);
+    assert_eq!(case.json(), expected);
+
+    let markdown = case.markdown();
+    for line in [
+        "| probe | get | 16 | 0 | 0 | - | 0 | - | 65536 | 0 | 65536 | not known | not known | \
+         not known |"
+            .to_string(),
+        format!("The costs marked `not known` have no figure: {NO_ATTEMPTS}."),
+    ] {
+        assert!(markdown.lines().any(|l| l == line), "{line}\n{markdown}");
+    }
+    let total = markdown
+        .lines()
+        .find(|l| l.starts_with("| all | all | 1255"));
+    let total = total.expect("the total row");
+    assert!(
+        total.ends_with("| not known | not known | not known |"),
+        "{total}"
+    );
+    assert!(
+        markdown.contains(&format!(
+            "- Per 1,000 queries: no figure: {NO_ATTEMPTS}. Tasks: resolve, plan, probe, scan, \
+             not known. Queries: 50 "
+        )),
+        "{markdown}"
+    );
+    assert!(markdown.contains("- Per billion rows: $7.343013623. "));
+}
+
+/// The background list says why it has no total.
+#[test]
+fn background_calls_without_attempts_have_no_total() {
+    let mut case = Case::new();
+    let series = "ravel_store_attempts_total{mode=\"all\",op=\"put\",task=\"fold\",kind=\"whole\"}";
+    case.before = with_value(&case.before, series, "0");
+    case.after = with_value(&case.after, series, "0");
+    let background = &case.json()["background"];
+    assert_eq!(background["nanodollars"], Value::Null);
+    assert_eq!(background["reason"], NO_ATTEMPTS);
+    assert_eq!(background["tasks"][0]["nanodollars"], 30_046_000);
+    assert_eq!(background["tasks"][2]["nanodollars"], Value::Null);
+    let markdown = case.markdown();
+    assert!(
+        markdown.contains(&format!(
+            "- fold: not known, attempts 0\n- control: $0.000012000, attempts 7\n\
+             - total: not known: {NO_ATTEMPTS}\n"
+        )),
+        "{markdown}"
+    );
+}
+
+/// What each figure is over, and which way that moves it, in both forms.
+#[test]
+fn both_forms_say_what_the_figures_are_over() {
+    let (json, markdown) = (golden(), fixture("report.md"));
+    let units = &json["unit_costs"];
+    let not_billed = json["not_measured"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .find(|line| line["item"] == "attempts the provider did not bill (5xx and unanswered)")
+        .expect("the line on attempts not billed");
+    for (field, text) in [
+        (
+            &units["per_thousand_queries"]["basis"],
+            "The queries are those that completed and reported accounting. The cost includes the \
+             requests of queries that failed, timed out or were cancelled, so the figure can read \
+             high. A Flight SQL statement counts once when it is planned and once for each result \
+             stream, also one that failed, so with Flight SQL the figure can read low.",
+        ),
+        (
+            &units["per_billion_rows"]["basis"],
+            "The rows are those that the shard buffers took, not committed rows. A row whose \
+             flush later failed is counted, so the figure can read low. A row still buffered at \
+             the second scrape is counted while its PUTs are not yet issued, so the figure can \
+             read low. A row buffered before the first scrape and flushed after it is not counted \
+             while its PUTs are, so the figure can read high.",
+        ),
+        (
+            &json["pricing"]["rule"],
+            "The request cost of a row is its attempts times the profile's price for the class \
+             they bill in. Attempts and not calls: a retry is a request too. The request cost is \
+             an upper bound: an attempt is counted before it is sent, so one that got a 5xx or no \
+             answer is priced, and AWS does not bill a request that it answers with a 5xx, 503 \
+             Slow Down included. It bills most 4xx. The bound is loosest under throttling. A \
+             multipart abort is priced as a delete. The byte cost of a get is its payload bytes \
+             times the profile's transfer and retrieval prices; other operations have none.",
+        ),
+        (
+            &json["pricing"]["rounding"],
+            "Costs are summed and divided exactly. Each printed cost is rounded down once, from \
+             its exact value, to a whole nanodollar, so a printed sum can be higher than the sum \
+             of the printed rows.",
+        ),
+        (
+            &json["inputs"]["inventory"]["not_checked"],
+            "The command cannot check that the inventory and the scrapes are of the same bucket \
+             and the same time.",
+        ),
+        (
+            &not_billed["reason"],
+            "they are priced, because attempts are counted before they are sent, not by their answer",
+        ),
+    ] {
+        assert_eq!(field, text);
+        assert_eq!(markdown.matches(text).count(), 1, "{text}");
+    }
+}
+
+/// The bound that the help states: a file at it is read, and refused for what
+/// is in it, and a file one byte above it is refused for its size.
+#[test]
+fn a_scrape_file_above_64_mib_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in ["before.prom", "after.prom", "profile.toml"] {
+        std::fs::copy(fixtures().join(name), dir.path().join(name)).expect("copy an input");
+    }
+    let sized = |name: &str, bytes: u64| {
+        let file = std::fs::File::create(dir.path().join(name)).expect("create");
+        file.set_len(bytes).expect("a sparse file");
+        let output = ledger(dir.path(), &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).expect("UTF-8 message")
+    };
+    let limit = 64 << 20;
+    let message = sized("after.prom", limit);
+    assert!(
+        message.contains("--after: the last line has no"),
+        "{message}"
+    );
+    let too_large = "the file is larger than 64 MiB, the most a scrape may have";
+    let message = sized("after.prom", limit + 1);
+    assert!(
+        message.contains(&format!("--after: {too_large}")),
+        "{message}"
+    );
+    let message = sized("before.prom", limit + 1);
+    assert!(
+        message.contains(&format!("--before: {too_large}")),
+        "{message}"
+    );
+
+    let help = ledger(dir.path(), &["--help"]);
+    assert_eq!(stdout(&help).matches("64 MiB").count(), 3);
+}
+
+/// A scrape that was saved with CRLF line ends gives the pinned report.
+#[test]
+fn crlf_line_ends_change_no_figure() {
+    let mut case = Case::new();
+    case.before = case.before.replace('\n', "\r\n");
+    case.after = case.after.replace('\n', "\r\n");
+    assert_eq!(case.json(), golden());
 }
 
 #[test]
@@ -621,7 +862,7 @@ fn no_rows_and_no_queries_give_a_reason_and_no_figure() {
     let rows = &units["per_billion_rows"];
     assert_eq!(rows["nanodollars"], Value::Null);
     assert_eq!(rows["reason"], "no row was admitted between the scrapes");
-    assert_eq!(rows["rows"], 0);
+    assert_eq!(rows["rows_admitted"], 0);
     let queries = &units["per_thousand_queries"];
     assert_eq!(queries["nanodollars"], Value::Null);
     assert_eq!(queries["reason"], "no query completed between the scrapes");
@@ -681,7 +922,7 @@ fn a_scrape_with_two_modes_needs_a_mode() {
     assert_eq!(query["requests"]["idempotency_probe_gets"], Value::Null);
     assert_eq!(query["ingest_data_puts"], Value::Null);
     let rows = &query["unit_costs"]["per_billion_rows"];
-    assert_eq!(rows["rows"], Value::Null);
+    assert_eq!(rows["rows_admitted"], Value::Null);
     assert_eq!(rows["nanodollars"], Value::Null);
     assert_eq!(
         rows["reason"],
@@ -778,7 +1019,7 @@ fn a_unit_cost_that_does_not_fit_64_bits_is_no_figure() {
     );
     let report = case.json();
     let unit = &report["unit_costs"]["per_billion_rows"];
-    assert_eq!(unit["rows"], 1);
+    assert_eq!(unit["rows_admitted"], 1);
     assert_eq!(unit["nanodollars"], Value::Null);
     assert_eq!(unit["reason"], "the figure does not fit 64 bits");
 }

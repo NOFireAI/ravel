@@ -1105,7 +1105,7 @@ first. Lines of this example report are left out at each `...`:
 | ingest | get | 50 | 0 | 50 | whole 50 | 0 | not_found 40 | 1024 | 0 | 9000 | $0.000020000 | $0.000000009 | $0.000020009 |
 | scan | get | 100 | 3 | 200 | range 180, whole 20 | 2 | timeout 1 | 1073741824 | 0 | 1073741831 | $0.000080000 | $0.010000000 | $0.010080000 |
 ...
-| all | all | 1255 | 4 | 1426 | multipart_abort 1, multipart_complete 2, multipart_create 2, multipart_part 10, range 256, whole 1155 | 16 | already_exists 3, not_found 40, precondition_failed 1, throttled 1, timeout 1 | 7414055696 | 3130513648 | 4295215539 | $0.005391100 | $0.040000695 | $0.045391795 |
+| all | all | 1255 | 4 | 1426 | multipart_abort 1, multipart_complete 2, multipart_create 2, multipart_part 10, range 256, whole 1155 | 16 | already_exists 3, not_found 40, precondition_failed 1, throttled 1, timeout 1 | 7414055696 | 3130513648 | 4295215539 | $0.005391100 | $0.040000696 | $0.045391796 |
 
 52 more pairs of task and operation have no figure other than zero.
 
@@ -1124,8 +1124,8 @@ Bucket-protection control plane, in no row and no total: 3 requests, $0.00000120
 
 ## Unit costs
 
-- Per billion rows: $7.343012857. Tasks: ingest, $0.005140109. Rows admitted into shard buffers: 700000 (logs 250000, metrics 400000, spans 50000).
-- Per 1,000 queries: $0.202805720. Tasks: resolve, plan, probe, scan, $0.010140286. Queries: 50 (background 10, interactive 40). The figure is over all workload classes: store cost is not split by class.
+- Per billion rows: $7.343013623. Tasks: ingest, $0.005140109. Rows admitted into shard buffers: 700000 (logs 250000, metrics 400000, spans 50000). The rows are those that the shard buffers took, not committed rows. A row whose flush later failed is counted, so the figure can read low. A row still buffered at the second scrape is counted while its PUTs are not yet issued, so the figure can read low. A row buffered before the first scrape and flushed after it is not counted while its PUTs are, so the figure can read high.
+- Per 1,000 queries: $0.202805732. Tasks: resolve, plan, probe, scan, $0.010140286. Queries: 50 (background 10, interactive 40). The queries are those that completed and reported accounting. The cost includes the requests of queries that failed, timed out or were cancelled, so the figure can read high. A Flight SQL statement counts once when it is planned and once for each result stream, also one that failed, so with Flight SQL the figure can read low. The figure is over all workload classes: store cost is not split by class.
 - Per retained GiB-month: $0.020576923. No task: the storage table below.
 
 Background cost, in no unit cost:
@@ -1164,7 +1164,8 @@ The files behind this example are in
   `storage_nanodollars_per_gib_month` table.
 - `--inventory` takes the output of
   [`store inventory --json`](#store-inventory). The command prices the bytes
-  again with its own profile.
+  again with its own profile. It cannot check that the inventory and the scrapes
+  are of the same bucket and the same time.
 - `--mode` picks the process when both files hold the samples of more than one
   `mode` label. Without it such a file is refused.
 - `--json` prints the report as JSON in place of Markdown.
@@ -1176,23 +1177,47 @@ The files behind this example are in
   price, GET and HEAD attempts the GET-class price, and DELETE attempts the
   DELETE-class price. A multipart abort counts under `put` and has the
   DELETE-class price.
+- **Request cost is an upper bound.** An attempt is counted before it is sent, so
+  one that got a 5xx or no answer is priced. AWS does not bill a request that it
+  answers with a 5xx, 503 Slow Down included, and bills most 4xx. The bound is
+  loosest under throttling. This is the rule of AWS. Other providers differ.
+- **A cost that is not known** reads `not known`, or `null` with a `reason` in
+  JSON. A row with calls and no attempts has none, because the store counts no
+  billed attempts. The memory store is such a store. A sum or a unit cost that
+  includes the row has none either. If a store that counts attempts has such a
+  row, a call may have been sent before the first scrape and have ended after it:
+  scrape over a longer interval.
 - **Byte cost** is the payload of a `get` times the transfer price plus the
   retrieval price of the profile. When both are zero, and for every other
   operation, it reads `not priced`. The transfer price is applied to every `get`,
   whatever path its bytes took.
 - **Per billion rows** is the cost of the task `ingest` over the rows that the
   shard buffers took (`ravel_ingest_buffered_items_total`). `/metrics` does not
-  count committed rows: a row whose flush then failed is in the divisor.
+  count committed rows, which moves the figure in three ways:
+  - A row whose flush later failed is counted. The figure reads low.
+  - A row still buffered at the second scrape is counted, and its PUTs are not
+    yet issued. The figure reads low.
+  - A row buffered before the first scrape and flushed after it is not counted,
+    and its PUTs are. The figure reads high.
 - **Per 1,000 queries** is the cost of `resolve`, `plan`, `probe` and `scan` over
-  `ravel_query_queries_total`. The store counters are not split by workload
-  class, so neither is the figure.
+  `ravel_query_queries_total`, the queries that completed and reported
+  accounting. The store counters are not split by workload class, so neither is
+  the figure. Three things move it:
+  - The cost includes the requests of queries that failed, timed out or were
+    cancelled, and the divisor does not. The figure reads high.
+  - The queries of alert rules are not in the divisor, and their requests are in
+    the cost. The figure reads high.
+  - A Flight SQL statement counts once when it is planned and once for each
+    result stream, also one that failed. The figure reads low.
 - **Per retained GiB-month** is the monthly cost of the priced bytes of the
   inventory over those bytes. It is marked incomplete when the inventory leaves
   out a state or covers only a prefix, or when some bytes have no price.
 - **Background cost** is the tasks `compaction`, `maintenance`, `fold` and
   `control`. It is not spread over rows or queries. The tasks `harness` and
   `unattributed` are apart from both.
-- **Rounding.** Costs are whole nanodollars. Each division rounds down once.
+- **Rounding.** Costs are summed and divided exactly. Each printed cost is rounded
+  down once, from its exact value, to a whole nanodollar, so a printed sum can be
+  higher than the sum of the printed rows.
 
 A unit cost with nothing to divide by has a reason in place of a figure.
 
@@ -1205,10 +1230,13 @@ JSON, which is not zero. No cost is built on them.
 These end the command with a non-zero exit code and no report:
 
 - a needed family or series is missing from a scrape, or a series is there twice
+- a series of the four counts above is in one scrape only
+- a scrape file is larger than 64 MiB
 - a counter is lower in the second scrape, which means that the process restarted
 - the two scrapes are of different modes or, if they carry a `build_info` series,
   of different builds
-- a scrape is cut off or is not the Prometheus text format
+- a scrape is cut off or is not the Prometheus text format (CRLF line ends are
+  accepted)
 - a series has a label, a task or an operation that this build does not know
 - a cost or a sum does not fit 64 bits (a unit cost that does not fit is left out,
   with that reason)
@@ -1228,18 +1256,18 @@ an integer number of nanodollars.
 | Field | Content |
 |---|---|
 | `report_version` | `1`. A removed, renamed or redefined field raises it. A new field does not. |
-| `inputs` | `before` and `after`, each with `file` and `scraped_at_unix_ms` (`null` when no sample carries a timestamp; `ravel-server` writes none). `interval_ms`, `null` unless both have a time. `mode`. `inventory`: `file`, `store`, `prefix`, `taken_at_unix_ms`, or `null`. `store_cost_profile`: the file. |
+| `inputs` | `before` and `after`, each with `file` and `scraped_at_unix_ms` (`null` when no sample carries a timestamp; `ravel-server` writes none). `interval_ms`, `null` unless both have a time. `mode`. `inventory`: `file`, `store`, `prefix`, `taken_at_unix_ms`, `not_checked` (what the command cannot check about it, as a sentence), or `null`. `store_cost_profile`: the file. |
 | `profile` | every field that the profile sets, under the names of the file |
 | `pricing` | `rule` and `rounding`, as sentences |
 | `requests` | `rows`, `zero_rows` (pairs of task and operation left out because every figure is zero), `total`, `not_counted` (families with no figure for some pair), `idempotency_probe_gets` by signal (`null` without ingest; the `ingest` `get` row has them too), `control_plane` with `requests` and `nanodollars` (in no total) |
 | `requests.rows[]` | `task`, `op`, and the figures of the next row |
-| `requests.total` | `calls`, `cancelled`, `attempts`, `attempts_by_kind`, `retries`, `failed_calls`, `failed_calls_by_class`, `bytes`, `wire_bytes_sent`, `wire_bytes_received`, `request_nanodollars`, `byte_nanodollars` (`null` when not priced), `nanodollars` (both costs). A kind or a class with no count is left out. |
+| `requests.total` | `calls`, `cancelled`, `attempts`, `attempts_by_kind`, `retries`, `failed_calls`, `failed_calls_by_class`, `bytes`, `wire_bytes_sent`, `wire_bytes_received`, `request_nanodollars`, `byte_nanodollars` (`null` when not priced), `nanodollars` (both costs), `reason` (why all three costs are `null`; else `null`). A kind or a class with no count is left out. |
 | `ingest_data_puts` | `rows` with `trigger`, `signal`, `data_puts` and `body_bytes`; `zero_rows`; the sums `data_puts` and `body_bytes`. `null` without ingest. |
 | `unit_costs` | `per_billion_rows`, `per_thousand_queries` and `per_gib_month`. Each has `nanodollars` and `reason`, one of them `null`. |
-| `unit_costs.per_billion_rows` | also `of` (the tasks it sums), `rows`, `rows_by_signal` |
-| `unit_costs.per_thousand_queries` | also `of`, `queries`, `queries_by_workload_class`, `split_by_workload_class` (`false`) |
+| `unit_costs.per_billion_rows` | also `of` (the tasks it sums), `basis` (what the divisor counts and which way that moves the figure, in sentences), `rows_admitted` (the rows that the shard buffers took, not committed rows), `rows_admitted_by_signal` |
+| `unit_costs.per_thousand_queries` | also `of`, `basis`, `queries`, `queries_by_workload_class`, `split_by_workload_class` (`false`) |
 | `unit_costs.per_gib_month` | also `complete`, `null` without a figure |
-| `background`, `apart`, and each `of` | `tasks` with `task`, `attempts` and `nanodollars`; their sum `nanodollars` |
+| `background`, `apart`, and each `of` | `tasks` with `task`, `attempts`, `nanodollars` and `reason`; their sum `nanodollars`, and its `reason`. One of `nanodollars` and `reason` is `null`. |
 | `storage` | `complete`, `incomplete` (a sentence for each thing left out), `left_out` (the state rows that the inventory leaves out), `rows` with `storage_class`, `objects`, `bytes` and `nanodollars_per_month` (`null` when not priced), the sums `objects`, `bytes` and `nanodollars_per_month`, `priced_bytes`, `unpriced_bytes`. `null` without an inventory. |
 | `not_measured` | `item` and `reason` of each cost that the ledger leaves out |
 | `bill` | `joined` (`false`) and `line` (`no bill joined`) |
