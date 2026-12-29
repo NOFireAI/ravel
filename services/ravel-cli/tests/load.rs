@@ -359,11 +359,12 @@ type = "str"
 "#,
     );
 
-    // Fail the SECOND log data-object PUT and every retry of it, so the first
-    // batch is durable and the second batch's flush is abandoned. The key
+    // Refuse the SECOND log data-object PUT for good, so the first
+    // batch is durable and the second batch's flush is abandoned at once: a
+    // retryable fault would be retried until the flush deadline. The key
     // filter `/l/l0/` matches only log data objects (not the provisioning
     // record or commit records), so the first data PUT passes through.
-    let fault = ScriptedFault::Transient("injected PUT failure".into());
+    let fault = ScriptedFault::Permanent("injected PUT failure".into());
     let mut seq = Sequence::new(Op::Put)
         .with_key_contains("/l/l0/")
         .then_passthrough();
