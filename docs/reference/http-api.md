@@ -21,6 +21,11 @@ Related pages:
 over gRPC on a second listener (`--listen-grpc`). This page documents the
 HTTP surface only.
 
+An operator can add a listener for one route, `GET /api/v1/admin/cluster`,
+with `--admin-listener`. It takes no credential. No other listener serves that
+route, and that listener serves no other route (see
+[Cluster status route](#cluster-status-route)).
+
 A tenant-scoped route resolves the request to a tenant before it does any
 work. The default resolver is a static bearer-token map (`--tenant-token` or
 `--tenant-token-file`). A deployment can instead resolve the tenant from an
@@ -862,6 +867,266 @@ The call returns 200 with one of four named outcomes:
 
 A 503 on this route means that the outcome is unknown. Retry the call. A 503
 never means that nothing was written.
+
+## Cluster status route
+
+Served in every mode, on the `--admin-listener` address only. The flag is
+unset by default, and then nothing serves the route. On the other HTTP
+listeners the path is a 404, with or without a tenant credential.
+
+| Method | Path | Request | Response | Status codes | Credential | Modes | Feature |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| GET | `/api/v1/admin/cluster` | Query parameter: optional `tenant_hash` | JSON: `schema` and five sections | 200, 400, 405, 500 | No | all modes, only with `--admin-listener` and only on that listener | none |
+
+The route reports which maintain and query workers this process sees, which
+worker owns which maintenance unit, and the compaction claims this process
+holds. It is read-only, and it answers from memory: a request to it issues no
+object-store request.
+
+The listener is plain HTTP and reads no credential. The answer names process
+ids, fragment endpoints and tenant hashes. Bind the listener to loopback or to
+an address that only operators reach. Startup refuses an `--admin-listener`
+equal to the address of `--listen-http`, `--listen-grpc`, `--mtls-listener`,
+`--fragment-listener` or `--listen-health`. The server logs one line at start
+that names the bound address and says that the route takes no credential.
+
+`tenant_hash` is the tenant's 32-character hexadecimal hash, as it appears
+under `t/` in the bucket. It adds that tenant's unit rows to the `ownership`
+section. A value that is not 32 hexadecimal characters is a 400. A 500 means
+that this process failed to assemble the answer.
+
+### What the answer covers
+
+- It is one process's view. Two processes agree on owners only while their
+  live sets agree, so compare two answers to see a split.
+- `maintain_workers` and `query_workers` are as old as the last heartbeat
+  tick that read the registry. Both ticks run every 60 s.
+- `ownership` takes its units from the last discovery cycle of the maintenance
+  loop. The first cycle starts about one `--maintain-interval-secs` after the
+  process does. Its owners are computed over the live workers of the
+  `maintain_workers` section.
+- A gateway answers `responder` only. Gateways write no registry record, so
+  they appear in no section of any other process.
+- A worker that stopped is `stale` once it has not beaten for the liveness
+  window (3 minutes), and only until a maintaining process deletes its
+  registry key. A key becomes eligible once it is older than 6 minutes: the
+  next heartbeat tick deletes a maintain worker's key, and a maintenance pass
+  deletes a query worker's. After that the worker is absent.
+- `ownership` covers the `(tenant, signal, shard)` units of the discovery
+  loop. It leaves out the query-audit shard, the alerts shard, the query-worker
+  reap key and the compatibility late-write keys, which have owners too.
+
+### Sections
+
+Every section carries `status`:
+
+- `ok`: the content comes from the latest read, and that read succeeded.
+- `degraded`: the latest read failed and an earlier one succeeded. The content
+  and `read_unix_ns` are those of the last good read, `reason` is
+  `store_error`, and `error` is the text of the latest error.
+- `unavailable`: there is no content. `reason` says why, and `error` is present
+  when a read failed.
+
+| `reason` | Meaning |
+| --- | --- |
+| `not_maintaining` | This process runs no maintenance loop. |
+| `not_distributed_query` | This process runs without `--distributed-query`. |
+| `not_read_yet` | No registry read, or no discovery cycle, has finished since the process started. |
+| `store_error` | The object store failed or refused the read, and no earlier read succeeded. `error` holds the text. |
+
+An `ok` or `degraded` section also carries `read_unix_ns`, the time of the read
+its content comes from, and `age_ns`, the age of that read when the answer was
+made. For `responder` and `claims`, which come from this process's own state,
+the read is the request itself. Times and durations are integer nanoseconds. An
+optional field that has no value is left out.
+
+| Section | Answered by | Content |
+| --- | --- | --- |
+| `responder` | every process | `id` (the maintain worker id, which every process has), `query_worker_id` with `--distributed-query`, `mode`, `version`, `started_unix_ns`, `uptime_ns` |
+| `maintain_workers` | a process that runs the maintenance loop | `key_source`, `hint`, `liveness_window_ns`, `workers`, `rejects` |
+| `query_workers` | a process with `--distributed-query` | `liveness_window_ns`, `workers`, `rejects` |
+| `ownership` | a process that runs the maintenance loop | `scope`, `members`, `cycle`, `complete`, `tenants_left_out`, `pairs_left_out`, `workers`, `largest_over_mean`, `tenant` |
+| `claims` | a process that runs the maintenance loop | `claims`, `truncated`, `not_fetched`, `list_incomplete` |
+
+### Worker records
+
+Each row of `workers` in the two registry sections has an `id`, a `state` and
+`verified`, which says whether the record's MAC was checked and is good:
+
+- `live`: verified, and the heartbeat is inside the liveness window. The
+  answering process is always in its own list, and its own row is not read
+  from the bucket: it carries the time of the read as its heartbeat, so it
+  shows live even while its heartbeat writes fail.
+- `stale` with `verified: true`: the record verified, and its heartbeat is
+  outside the window.
+- `stale` with `verified: false`: the key's modification time is already
+  outside the window, so the record was not fetched. The row has the id from
+  the key and `last_modified_unix_ns`, and no heartbeat.
+- `drained` (query workers only): the worker stopped on purpose. Its record
+  carries no time. Once the key's modification time is outside the window, a
+  drained worker is `stale` and unverified like any other.
+
+A maintain worker's row has `started_unix_ns` and `heartbeat_unix_ns`. A query
+worker's row has `fragment_endpoint`, `protocol_version` and
+`heartbeat_unix_ns`. It has no start time, because the record does not hold
+one. `age_ns` is the age of the heartbeat, or of the modification time.
+
+`rejects` lists each other record whose key names a process id, by `key` and
+`reason`: `bad_mac`, `missing_mac`, `malformed` or `oversize`. A rejected
+record is not in this process's live set. A key under the prefix that names no
+process id is in no list.
+
+`key_source` is `file` with `--maintain-key-file` and `ephemeral` for an `all`
+process without it. When a maintain record is rejected as `bad_mac`, `hint`
+says what that means for this key source. With `ephemeral`, this process signs
+with a key made at start, admits no other process, and compacts every unit
+itself. With `file`, the other process has a different key file or none, and
+both sides maintain the same units.
+
+### Ownership and tenant rows
+
+`workers` has a row of `id` and `units` for every live worker, one that owns
+nothing included. `largest_over_mean` is the largest count over the mean count:
+1 is an even split. `members` is `verified`, or `self_only` while no registry
+read has succeeded and the live set is this process alone. `cycle` numbers the
+discovery cycle that the units come from.
+
+A cycle leaves out a tenant and signal whose shard count it could not read, and
+every signal of a tenant whose legal holds it could not refresh. Then
+`complete` is `false`, `pairs_left_out` and `tenants_left_out` count them, and
+the unit counts cover the other units only. A cycle whose tenant listing failed
+leaves the section `degraded` on the previous enumeration, or `unavailable`
+with `store_error` when there is none.
+
+With `tenant_hash`, `tenant` holds the hash, `unknown_tenant` and `units`. Each
+row names its `signal`, `shard` and `owner`. A signal that the cycle left out is
+one row with `not_enumerated: true` and neither shard nor owner.
+`unknown_tenant: true` means that the last enumeration has no such tenant.
+Either the tenant has nothing in the bucket, or it was created after the last
+discovery cycle, or this process does not maintain it, because
+`--maintain-tenant` or a static tenant token restricts the maintained tenants
+and this one is left out.
+
+### Claims
+
+`claims` lists the bucket claims that this process holds at the moment of the
+request, and no other process's claims. A compaction, an erasure rewrite and a
+background migration each take one. A row leaves the list when the work
+completes or loses its claim. With `--maintain-claims off` the list is empty.
+
+Each row has a `work_id`, its `unit` (`tenant_hash`, `signal`, `shard` and the
+ingest `hour`), `state` (`running`), `attempt_id`, `renewed_count`, `age_ns`
+since the claim was taken or last renewed, `lease_ns` and `lease_expired`.
+`truncated`, `not_fetched`, `list_incomplete` and `unidentified` are always
+`false` or `0` here: they describe a listing of the bucket, which this route
+does not make.
+
+### Example
+
+`GET /api/v1/admin/cluster?tenant_hash=10025476981032547698103254769810` to one
+of two maintaining servers, for a tenant with one shard per signal:
+
+```json
+{
+  "schema": 1,
+  "responder": {
+    "status": "ok",
+    "read_unix_ns": 1798502460000000000,
+    "age_ns": 0,
+    "id": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8",
+    "mode": "maintain",
+    "version": "0.40.0",
+    "started_unix_ns": 1798498860000000000,
+    "uptime_ns": 3600000000000
+  },
+  "maintain_workers": {
+    "status": "ok",
+    "read_unix_ns": 1798502430000000000,
+    "age_ns": 30000000000,
+    "key_source": "file",
+    "liveness_window_ns": 180000000000,
+    "workers": [
+      {
+        "id": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8",
+        "state": "live",
+        "verified": true,
+        "started_unix_ns": 1798498860000000000,
+        "heartbeat_unix_ns": 1798502430000000000,
+        "age_ns": 30000000000
+      },
+      {
+        "id": "c41d9f36-85b2-4b7a-a0e4-7f2d1c3b5e90",
+        "state": "live",
+        "verified": true,
+        "started_unix_ns": 1798498920000000000,
+        "heartbeat_unix_ns": 1798502400000000000,
+        "age_ns": 60000000000
+      },
+      {
+        "id": "e7a30b14-2f6c-4d81-b95e-6c0d8a7f1234",
+        "state": "stale",
+        "verified": false,
+        "last_modified_unix_ns": 1798502200000000000,
+        "age_ns": 260000000000
+      }
+    ],
+    "rejects": []
+  },
+  "query_workers": {
+    "status": "unavailable",
+    "reason": "not_distributed_query"
+  },
+  "ownership": {
+    "status": "ok",
+    "read_unix_ns": 1798502300000000000,
+    "age_ns": 160000000000,
+    "scope": "(tenant, signal, shard) units of the discovery loop",
+    "members": "verified",
+    "cycle": 11,
+    "complete": true,
+    "tenants_left_out": 0,
+    "pairs_left_out": 0,
+    "workers": [
+      { "id": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8", "units": 1 },
+      { "id": "c41d9f36-85b2-4b7a-a0e4-7f2d1c3b5e90", "units": 2 }
+    ],
+    "largest_over_mean": 1.3333333333333333,
+    "tenant": {
+      "tenant_hash": "10025476981032547698103254769810",
+      "unknown_tenant": false,
+      "units": [
+        {
+          "signal": "metrics",
+          "shard": 0,
+          "owner": "c41d9f36-85b2-4b7a-a0e4-7f2d1c3b5e90",
+          "not_enumerated": false
+        },
+        {
+          "signal": "logs",
+          "shard": 0,
+          "owner": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8",
+          "not_enumerated": false
+        },
+        {
+          "signal": "spans",
+          "shard": 0,
+          "owner": "c41d9f36-85b2-4b7a-a0e4-7f2d1c3b5e90",
+          "not_enumerated": false
+        }
+      ]
+    }
+  },
+  "claims": {
+    "status": "ok",
+    "read_unix_ns": 1798502460000000000,
+    "age_ns": 0,
+    "claims": [],
+    "truncated": false,
+    "not_fetched": 0,
+    "list_incomplete": false
+  }
+}
+```
 
 ## Alert rules and alerts routes
 

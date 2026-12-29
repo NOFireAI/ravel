@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
+use ravel_fleet::record_auth::parse_record_key_file;
 use ravel_maintain::RetentionPolicy;
 use ravel_maintain::cgroup::{CgroupLimit, CgroupMemory};
 use ravel_tenant_resolve::Principal;
@@ -1309,6 +1310,17 @@ pub struct Cli {
     /// way.
     #[arg(long = "listen-health", value_name = "ADDR")]
     pub listen_health: Option<SocketAddr>,
+
+    /// Operator listener for `GET /api/v1/admin/cluster`, which reports the
+    /// maintain and query workers this process sees, which worker owns which
+    /// maintenance unit, and the compaction claims it holds (ADR-5647). It
+    /// serves nothing else, in every mode, and no other listener serves the
+    /// route. It is plain HTTP and takes no credential, and the response names
+    /// process ids, fragment endpoints and tenant hashes: bind it to loopback
+    /// or to an address only operators reach. Must not equal any other
+    /// listener address. Unset, nothing binds.
+    #[arg(long = "admin-listener", value_name = "ADDR")]
+    pub admin_listener: Option<SocketAddr>,
 
     /// The object store every durable object is kept in: `memory` (in-process,
     /// lost on exit), `s3` (an S3-compatible bucket, the `--s3-*` flags),
@@ -10414,7 +10426,7 @@ impl Cli {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             anyhow::anyhow!("failed to read --maintain-key-file {}: {e}", path.display())
         })?;
-        let file_keys = parse_fragment_keys(&raw)
+        let file_keys = parse_record_key_file(&raw)
             .map_err(|e| anyhow::anyhow!("invalid --maintain-key-file {}: {e}", path.display()))?;
         let keys = ravel_maintain::worker_set::MaintainRecordKeys::from_file_keys(&file_keys)
             .map_err(|e| anyhow::anyhow!("invalid --maintain-key-file {}: {e}", path.display()))?;
@@ -10439,7 +10451,7 @@ impl Cli {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             anyhow::anyhow!("failed to read --fragment-key-file {}: {e}", path.display())
         })?;
-        let fragment_keys = parse_fragment_keys(&raw)
+        let fragment_keys = parse_record_key_file(&raw)
             .map_err(|e| anyhow::anyhow!("invalid --fragment-key-file {}: {e}", path.display()))?;
         let sql_ticket_keys = match &self.distrib.sql_ticket_key_file {
             Some(path) => {
@@ -10449,7 +10461,7 @@ impl Cli {
                         path.display()
                     )
                 })?;
-                Some(parse_fragment_keys(&raw).map_err(|e| {
+                Some(parse_record_key_file(&raw).map_err(|e| {
                     anyhow::anyhow!("invalid --sql-ticket-key-file {}: {e}", path.display())
                 })?)
             }
@@ -12215,6 +12227,28 @@ impl Cli {
             );
         }
 
+        // The admin route takes no credential (ADR-5647 decision 1), so it must
+        // not share an address with a listener that serves anyone else.
+        if let Some(admin_listener) = self.admin_listener {
+            let others = [
+                ("--listen-http", Some(self.listen_http)),
+                ("--listen-grpc", Some(self.listen_grpc)),
+                ("--mtls-listener", self.auth.mtls_listener),
+                ("--fragment-listener", self.distrib.fragment_listener),
+                ("--listen-health", self.listen_health),
+            ];
+            for (flag, other) in others {
+                if other == Some(admin_listener) {
+                    anyhow::bail!(
+                        "--admin-listener '{admin_listener}' must not equal {flag} \
+                         '{admin_listener}': the cluster status route takes no credential \
+                         (ADR-5647 decision 1), so it binds its own address. Bind \
+                         --admin-listener to a different address."
+                    );
+                }
+            }
+        }
+
         // The health listener binds its own socket before `start`, so an alias
         // would otherwise surface as a bare "Address already in use" at bind.
         if let Some(listen_health) = self.listen_health {
@@ -12984,40 +13018,6 @@ fn parse_deployment_key(raw: &[u8]) -> anyhow::Result<[u8; 32]> {
          bytes (got {} bytes)",
         raw.len()
     );
-}
-
-/// Parse the `--fragment-key-file` contents into the cluster fragment key list
-/// (ADR-0071 amendment, decision 2). One key per non-empty line, each line 64
-/// hex characters (32 bytes); blank lines and `#` comment lines are ignored. The
-/// first key is the minting key, the rest are additional verify keys for
-/// rotation. A file with no key line, or any line that is not exactly 64 hex
-/// characters, fails rather than truncating or padding a wrong-length key into
-/// place. `--sql-ticket-key-file` is parsed here too, so no error names the
-/// kind of key; the caller prefixes the flag.
-fn parse_fragment_keys(raw: &str) -> anyhow::Result<Vec<[u8; 32]>> {
-    let mut keys = Vec::new();
-    for (i, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            anyhow::bail!(
-                "line {} is not a 32-byte key: expected exactly 64 hex characters",
-                i + 1
-            );
-        }
-        let bytes = hex::decode(trimmed)
-            .map_err(|e| anyhow::anyhow!("line {} is not valid hex: {e}", i + 1))?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("line {} did not decode to 32 bytes", i + 1))?;
-        keys.push(arr);
-    }
-    if keys.is_empty() {
-        anyhow::bail!("must contain at least one 32-byte key (64 hex characters on its own line)");
-    }
-    Ok(keys)
 }
 
 /// Parse a humantime duration string into a nanosecond window, rejecting
@@ -25885,6 +25885,49 @@ mod tests {
         cli(&["--listen-health", "127.0.0.1:4316"])
             .validate()
             .expect("a distinct --listen-health address must validate");
+    }
+
+    /// Refused for its own five neighbours, each named, and accepted beside
+    /// them on an address of its own.
+    #[test]
+    fn admin_listener_must_not_equal_any_other_listener() {
+        let key = fragment_key_tmp();
+        let material = fragment_tls_material(crate::fragment_cert::test_certs::BOTH_USAGES_PEM);
+        // The fragment listener is on 127.0.0.1:4319.
+        let mut all = fragment_tls_args(key.path().to_str().expect("utf8"), &material);
+        all.extend_from_slice(&[
+            "--listen-http",
+            "127.0.0.1:4318",
+            "--listen-grpc",
+            "127.0.0.1:4317",
+            "--mtls-enabled",
+            "--mtls-listener",
+            "127.0.0.1:4321",
+            "--listen-health",
+            "127.0.0.1:4316",
+            "--admin-listener",
+        ]);
+        for (flag, addr) in [
+            ("--listen-http", "127.0.0.1:4318"),
+            ("--listen-grpc", "127.0.0.1:4317"),
+            ("--mtls-listener", "127.0.0.1:4321"),
+            ("--fragment-listener", "127.0.0.1:4319"),
+            ("--listen-health", "127.0.0.1:4316"),
+        ] {
+            let msg = cli(&[&all[..], &[addr]].concat())
+                .validate()
+                .expect_err("a shared address must refuse startup")
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "--admin-listener '{addr}' must not equal {flag} '{addr}'"
+                )),
+                "{msg}"
+            );
+        }
+        let own = cli(&[&all[..], &["127.0.0.1:4322"]].concat());
+        own.validate().expect("an address of its own validates");
+        assert_eq!(cli(&[]).admin_listener, None, "off by default");
     }
 
     #[test]

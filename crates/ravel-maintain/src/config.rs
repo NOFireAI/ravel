@@ -2113,6 +2113,7 @@ pub struct ClaimParticipant {
     process_id: Uuid,
     clock: Arc<dyn crate::clock::Clock>,
     sleeper: Arc<dyn crate::claim_guard::ClaimSleeper>,
+    held_claims: Option<crate::held_claims::HeldClaims>,
 }
 
 impl std::fmt::Debug for ClaimParticipant {
@@ -2133,6 +2134,7 @@ impl ClaimParticipant {
             process_id,
             clock,
             sleeper: Arc::new(crate::claim_guard::TokioSleeper),
+            held_claims: None,
         }
     }
 
@@ -2140,6 +2142,20 @@ impl ClaimParticipant {
     /// instead of tokio's timer.
     pub fn with_sleeper(self, sleeper: Arc<dyn crate::claim_guard::ClaimSleeper>) -> Self {
         ClaimParticipant { sleeper, ..self }
+    }
+
+    /// This participant, listing the claims its passes hold in `held_claims`
+    /// while they hold them. Replaces a table installed earlier.
+    pub fn with_held_claims(self, held_claims: crate::held_claims::HeldClaims) -> Self {
+        ClaimParticipant {
+            held_claims: Some(held_claims),
+            ..self
+        }
+    }
+
+    /// The table this participant's passes list their claims in, if any.
+    pub fn held_claims(&self) -> Option<&crate::held_claims::HeldClaims> {
+        self.held_claims.as_ref()
     }
 
     /// The sleeper the acquisition jitter is waited out on.

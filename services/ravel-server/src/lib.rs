@@ -29,6 +29,7 @@ pub mod analytics;
 pub mod bucket_protection;
 pub mod cache_warm;
 pub mod cli_reference;
+pub mod cluster;
 pub mod compat;
 pub mod compat_gate;
 pub mod compat_maintain;
@@ -1221,6 +1222,9 @@ pub struct Running {
     /// decision 1), `Some` exactly when `--fragment-listener` was configured on a
     /// `--distributed-query` query-serving process.
     pub fragment_addr: Option<SocketAddr>,
+    /// Bound address of the admin listener (ADR-5647 decision 1), `Some`
+    /// exactly when [`start`] was given one.
+    pub admin_addr: Option<SocketAddr>,
     /// Refused SQL slice capabilities by reason (ADR-1689 decision 2), one set
     /// shared by the Flight service on every listener of this process, `Some`
     /// whenever Flight SQL is served. The same set `/metrics` renders as
@@ -1247,6 +1251,8 @@ pub struct Running {
     mtls_task: Option<JoinHandle<anyhow::Result<()>>>,
     fragment_shutdown: Option<oneshot::Sender<()>>,
     fragment_task: Option<JoinHandle<anyhow::Result<()>>>,
+    admin_shutdown: Option<oneshot::Sender<()>>,
+    admin_task: Option<JoinHandle<anyhow::Result<()>>>,
     ingest_router: Option<Arc<IngestRouter>>,
     /// The process's one metric metadata sink (ADR-0085 decision 1), `Some`
     /// exactly in the ingest-serving modes that built it. Public by design as a
@@ -1767,6 +1773,8 @@ impl Running {
             mtls_task,
             fragment_shutdown,
             fragment_task,
+            admin_shutdown,
+            admin_task,
             ingest_router,
             log_ingest_router,
             span_ingest_router,
@@ -1848,11 +1856,15 @@ impl Running {
         if let Some(tx) = fragment_shutdown {
             let _ = tx.send(());
         }
+        if let Some(tx) = admin_shutdown {
+            let _ = tx.send(());
+        }
 
         let mut listener_tasks: Vec<JoinHandle<anyhow::Result<()>>> = vec![http_task];
         listener_tasks.extend(grpc_task);
         listener_tasks.extend(mtls_task);
         listener_tasks.extend(fragment_task);
+        listener_tasks.extend(admin_task);
 
         // A listener error captured inside the drain must survive even if the
         // OUTER `--shutdown-timeout` fires and drops the drain future, so it is
@@ -2772,6 +2784,52 @@ pub async fn start_with_ipcrypt(
     cache: Option<ravel_query::ReadCache>,
     ipcrypt: Arc<ipcrypt::IpcryptPolicy>,
 ) -> anyhow::Result<Running> {
+    start_beating(
+        config,
+        store,
+        store_background,
+        store_metrics,
+        cache,
+        ipcrypt,
+        None,
+    )
+    .await
+}
+
+/// [`start`] with the ADR-5647 admin listener bound on `admin_listener`, as
+/// `--admin-listener` binds it; [`Running::admin_addr`] is the bound address.
+/// [`start`] binds none.
+pub async fn start_with_admin_listener(
+    config: ServerConfig,
+    store: Arc<dyn ObjectStoreBackend>,
+    store_background: Arc<dyn ObjectStoreBackend>,
+    store_metrics: Arc<StoreMetrics>,
+    cache: Option<ravel_query::ReadCache>,
+    admin_listener: SocketAddr,
+) -> anyhow::Result<Running> {
+    start_beating(
+        config,
+        store,
+        store_background,
+        store_metrics,
+        cache,
+        ipcrypt::IpcryptPolicy::disabled(),
+        Some(admin_listener),
+    )
+    .await
+}
+
+/// [`start_with_heartbeat_and_ipcrypt`] with a runtime heartbeat of its own,
+/// which stops when the [`Running`] is dropped.
+async fn start_beating(
+    config: ServerConfig,
+    store: Arc<dyn ObjectStoreBackend>,
+    store_background: Arc<dyn ObjectStoreBackend>,
+    store_metrics: Arc<StoreMetrics>,
+    cache: Option<ravel_query::ReadCache>,
+    ipcrypt: Arc<ipcrypt::IpcryptPolicy>,
+    admin_listener: Option<SocketAddr>,
+) -> anyhow::Result<Running> {
     let heartbeat = health_listener::Heartbeat::new(Arc::new(SystemClock));
     let task = AbortOnDrop(heartbeat.spawn());
     let mut running = start_with_heartbeat_and_ipcrypt(
@@ -2783,6 +2841,7 @@ pub async fn start_with_ipcrypt(
         heartbeat,
         ipcrypt,
         logs_direct::DirectDecode::On,
+        admin_listener,
         startup_retry::StartupRetry::disabled(),
     )
     .await?;
@@ -2810,6 +2869,7 @@ pub async fn start_with_heartbeat(
         heartbeat,
         ipcrypt::IpcryptPolicy::disabled(),
         logs_direct::DirectDecode::On,
+        None,
         startup_retry::StartupRetry::disabled(),
     )
     .await
@@ -2850,6 +2910,10 @@ fn spawn_decoded_cache_sweeper(cache: &Arc<ravel_logseg::decoded_cache::DecodedC
 /// walks a request straight into columnar pieces ([`logs_direct`]). The other
 /// `start` variants pass [`logs_direct::DirectDecode::On`], the flag's
 /// default.
+///
+/// `admin_listener` is `--admin-listener`: the address that serves
+/// [`cluster::CLUSTER_ROUTE`], bound in every mode, or `None` for no such
+/// listener.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_with_heartbeat_and_ipcrypt(
     mut config: ServerConfig,
@@ -2860,6 +2924,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     heartbeat: health_listener::Heartbeat,
     ipcrypt: Arc<ipcrypt::IpcryptPolicy>,
     logs_direct_decode: logs_direct::DirectDecode,
+    admin_listener: Option<SocketAddr>,
     startup_retry: startup_retry::StartupRetry,
 ) -> anyhow::Result<Running> {
     validate_idle_flush_byte_floor(&config)?;
@@ -3632,6 +3697,18 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             )
         }
         (None, _) => None,
+    };
+
+    // What the cluster status route says of those keys. `maintain.enabled` is
+    // asked too because `maintain::spawn` starts no loop without it, even in
+    // `Mode::Maintain`.
+    let cluster_key_source = if maintain_membership.is_some() && config.maintain.enabled {
+        Some(match &config.maintain.worker_record_keys {
+            Some(_) => ravel_fleet::cluster_status::KeySource::File,
+            None => ravel_fleet::cluster_status::KeySource::Ephemeral,
+        })
+    } else {
+        None
     };
 
     // The RLOG k-way merge peak-bytes gauge (ADR-0065 decision 4). Built here,
@@ -4723,15 +4800,16 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // to 3). Both share `maintain_worker`, built above.
     //
     // The membership view both loops partition against. The maintenance
-    // heartbeat task publishes every freshly computed live set here; the fold
-    // reads the latest value at the top of each tick. It starts as this
+    // heartbeat task publishes every registry read here; the fold
+    // reads the latest live set at the top of each tick. It starts as this
     // process's solo set, which is also the value it keeps for the whole
     // lifetime of a process that runs no maintenance loop (nothing publishes
     // there) and of a `Mode::All` process on an ephemeral maintain key (no
     // sibling verifies), so that process owns every unit and folds everything
     // (ADR-1693 decision 3).
-    let (live_set_tx, live_set_rx) = tokio::sync::watch::channel(maintain_worker.solo_live_set());
-    let live_set_tx = Arc::new(live_set_tx);
+    let maintain_status = Arc::new(cluster::MaintainStatus::new(
+        maintain_worker.solo_live_set(),
+    ));
     // The one blessed wall clock for both loops: the fold reads the same
     // instance the maintenance context injects rather than a second clock of
     // its own (ADR-1693 decision 6).
@@ -4751,7 +4829,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             config.fold,
             fold_retention,
             maintain_worker.clone(),
-            live_set_rx,
+            maintain_status.subscribe(),
             maintain_clock.clone(),
             fold_loop_metrics.clone(),
             refold_queue.clone(),
@@ -4790,7 +4868,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             ownership_metrics,
             maintain_worker.clone(),
             membership,
-            live_set_tx.clone(),
+            maintain_status.clone(),
             maintain_clock.clone(),
             fold::refold_queue_for_maintain(config.mode, &config.fold, &refold_queue),
         )
@@ -5193,6 +5271,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // returning; a draining process
     // must stop advertising itself to sibling coordinators, not linger in their
     // live set until its stamp ages past the staleness window.
+    let mut cluster_query: Option<cluster::QuerySource> = None;
     let query_worker_heartbeat: Option<QueryWorkerHeartbeat> = match (
         distributed.as_ref(),
         fragment_addr,
@@ -5230,12 +5309,20 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             // Ignore a set() race: `start` sets this exactly once, so the
             // first (only) write wins and any later call is a no-op.
             let _ = distrib_self_id.set(workers.process_id());
+            let (registry_tx, registry_rx) =
+                tokio::sync::watch::channel(cluster::LastRead::default());
+            cluster_query = Some(cluster::QuerySource {
+                worker_id: workers.process_id(),
+                liveness_window_ns: workers.liveness_window_ns(),
+                registry: registry_rx,
+            });
             let (hb_shutdown, hb_rx) = oneshot::channel::<()>();
             let handle = distrib::spawn_heartbeat(
                 workers,
                 stores.control.clone(),
                 Arc::new(SystemClock),
                 distrib_live_workers.clone(),
+                registry_tx,
                 hb_rx,
             )
             .map_err(|e| anyhow::anyhow!("query-worker heartbeat refused to start: {e}"))?;
@@ -5258,6 +5345,41 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         let (tx, rx) = oneshot::channel::<()>();
         let task: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
             axum::serve(listen::nodelay(listener), mtls_router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await?;
+            Ok(())
+        });
+        (Some(addr), Some(tx), Some(task))
+    } else {
+        (None, None, None)
+    };
+
+    // The admin listener (ADR-5647 decision 1), in every mode. It serves the
+    // cluster status route alone, and no other router here mounts that route.
+    let (admin_addr, admin_shutdown, admin_task) = if let Some(addr) = admin_listener {
+        let router = cluster::router(cluster::ClusterState {
+            mode: config.mode,
+            worker: maintain_worker.clone(),
+            clock: maintain_clock.clone(),
+            maintain: cluster_key_source.map(|key_source| cluster::MaintainSource {
+                status: maintain_status.clone(),
+                key_source,
+            }),
+            query: cluster_query,
+        });
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let addr = listener.local_addr()?;
+        tracing::info!(
+            admin = %addr,
+            "admin listener bound; {} takes no credential, so anyone who can reach this address \
+             can read it",
+            cluster::CLUSTER_ROUTE
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        let task: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
+            axum::serve(listen::nodelay(listener), router)
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
                 })
@@ -5453,6 +5575,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         grpc_addr,
         mtls_addr,
         fragment_addr,
+        admin_addr,
         #[cfg(feature = "flight-sql")]
         sql_slice_rejects,
         #[cfg(feature = "flight-sql")]
@@ -5467,6 +5590,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         mtls_task,
         fragment_shutdown,
         fragment_task,
+        admin_shutdown,
+        admin_task,
         ingest_router,
         metadata_sink,
         query_accounting,
