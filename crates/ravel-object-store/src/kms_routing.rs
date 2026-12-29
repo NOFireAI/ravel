@@ -351,6 +351,14 @@ impl ObjectStoreBackend for KmsRoutingStore {
         self.default.list_delimited(prefix).await
     }
 
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::ObjectPage, StoreError> {
+        self.default.list_objects(prefix, page).await
+    }
+
     async fn list_versions(
         &self,
         prefix: &str,

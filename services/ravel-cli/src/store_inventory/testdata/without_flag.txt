@@ -1,0 +1,35 @@
+store: memory
+prefix: ""
+total: 41 objects, 16782681 bytes
+total complete: no, leaves out noncurrent, incomplete_upload
+
+state                     objects                bytes
+current                        41             16782681
+noncurrent           not available: this backend does not list object versions
+held                 not available: a listing does not show holds: legal holds are in the bodies of audit records, and the format-version hold depends on the version inside each data object. Held objects are counted in the other states
+delayed              not available: a listing does not show what a compaction record, rewrite record or tombstone names, nor the protection horizon in sys/gc. Objects waiting for deletion are counted in the other states
+incomplete_upload    not available: this backend does not list multipart uploads
+
+key class                 objects                bytes
+data_l0                        12             16563018
+data_l1                         7                81951
+commit_records                 19                 4545
+catalog                         0                    0
+index                           0                    0
+count_index                     1               131072
+unclassified                    2                 2095
+
+age                       objects                bytes
+under_1d                        0                    0
+1d_to_7d                        0                    0
+7d_to_30d                       0                    0
+30d_to_90d                      0                    0
+90d_and_over                   41             16782681
+unknown                         0                    0
+
+storage class             objects                bytes            per month
+not reported                   41             16782681           not priced
+
+storage cost: not priced: no --store-cost-profile was given; total complete: no, leaves out noncurrent, incomplete_upload
+delete markers: not available
+LIST calls: 3 (pages: 1 object, 0 version, 0 upload, 0 upload part)

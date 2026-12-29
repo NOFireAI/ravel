@@ -40,7 +40,8 @@ pub use instrument::{
 };
 
 pub use inventory::{
-    ListedDeleteMarker, ListedUpload, ListedVersion, UploadPage, UploadPartsPage, VersionPage,
+    ListedDeleteMarker, ListedObject, ListedUpload, ListedVersion, ObjectPage, UploadPage,
+    UploadPartsPage, VersionPage,
 };
 /// Per-tenant SSE-KMS key routing decorator (ADR-0062 decision 1a): routes
 /// tenant writes to lazily-built, cached per-tenant [`s3::S3Store`]s while every
@@ -955,6 +956,21 @@ pub trait ObjectStoreBackend: Send + Sync + 'static {
     /// One-level listing with delimiter `/`.
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError>;
 
+    /// The pages of [`list`](Self::list) with the storage class of each object,
+    /// for an inventory of bytes at rest (ADR-5559 decision 6). Keys are raw,
+    /// and the ones no operation can address are among the objects.
+    ///
+    /// The default answers from `list` with no storage class. A backend whose
+    /// listing response carries the class overrides it. A decorator that does
+    /// not forward this method loses the classes and nothing else.
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<ObjectPage, StoreError> {
+        Ok(self.list(prefix, page).await?.into())
+    }
+
     /// Every stored version under `prefix`, the current ones included, one page
     /// per call and one request per page (ADR-5559 decision 6). Follow
     /// [`VersionPage::next`] until `None`. A version or a delete marker may be
@@ -1120,6 +1136,14 @@ impl<T: ObjectStoreBackend + ?Sized> ObjectStoreBackend for Arc<T> {
 
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
         (**self).list_delimited(prefix).await
+    }
+
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<ObjectPage, StoreError> {
+        (**self).list_objects(prefix, page).await
     }
 
     async fn list_versions(

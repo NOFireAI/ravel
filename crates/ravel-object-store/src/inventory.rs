@@ -1,12 +1,62 @@
-//! What the version and upload listings return (ADR-5559 decision 6).
+//! What the inventory listings return (ADR-5559 decision 6).
 //!
-//! [`ObjectStoreBackend::list_versions`](crate::ObjectStoreBackend::list_versions),
+//! [`ObjectStoreBackend::list_objects`](crate::ObjectStoreBackend::list_objects),
+//! [`list_versions`](crate::ObjectStoreBackend::list_versions),
 //! [`list_uploads`](crate::ObjectStoreBackend::list_uploads) and
 //! [`list_upload_parts`](crate::ObjectStoreBackend::list_upload_parts) are for
 //! an inventory of bytes at rest. Their keys are the raw keys of the store and
 //! are not classified as addressable or not.
 
-use crate::PageToken;
+use crate::{ListPage, PageToken};
+
+/// One current object, as an inventory counts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    pub key: String,
+    pub size: u64,
+    /// The storage class as the store spells it, `None` when the listing gives
+    /// none.
+    pub storage_class: Option<String>,
+    pub last_modified_unix_ms: i64,
+}
+
+/// One page of [`ListedObject`]s in key order, the ones no operation can
+/// address included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectPage {
+    pub objects: Vec<ListedObject>,
+    pub next: Option<PageToken>,
+}
+
+impl From<ListPage> for ObjectPage {
+    /// The same entries without a storage class, which a [`ListPage`] does not
+    /// carry.
+    fn from(page: ListPage) -> Self {
+        let addressable = page
+            .objects
+            .into_iter()
+            .map(|meta| (meta.key, meta.size, meta.last_modified_unix_ms));
+        let unaddressable = page
+            .unaddressable
+            .into_iter()
+            .map(|skipped| (skipped.key, skipped.size, skipped.last_modified_unix_ms));
+        let mut objects: Vec<ListedObject> = addressable
+            .chain(unaddressable)
+            .map(|(key, size, last_modified_unix_ms)| ListedObject {
+                key,
+                size,
+                storage_class: None,
+                last_modified_unix_ms,
+            })
+            .collect();
+        // Stable, so two entries of one key keep the order they came in.
+        objects.sort_by(|a, b| a.key.cmp(&b.key));
+        ObjectPage {
+            objects,
+            next: page.next,
+        }
+    }
+}
 
 /// One stored version of an object. Delete markers are not versions: they are
 /// in [`VersionPage::delete_markers`].

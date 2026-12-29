@@ -1085,7 +1085,7 @@ async fn physical_sweep(
 /// version byte, the KEY_IDX prefix); RSPAN the same suffix GET plus up to two
 /// (a footer that did not fit, the KEY_IDX version byte). Each GET returns the
 /// object's total size, so no separate HEAD is needed.
-async fn held_out_of_window(
+pub async fn held_out_of_window(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
     l0_data_keys: &[String],
