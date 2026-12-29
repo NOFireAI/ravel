@@ -61,14 +61,19 @@
 # the hour after "ended:", exclusive. They hold what this script and its child
 # processes sent to the store. They do not cover a job step that uses the store
 # before the script; the s3 run of .github/workflows/cost-ledger-run.yml has none
-# today. A script that is killed with SIGKILL writes no "ended:" and no bill lines.
+# today. A script that is killed with SIGKILL writes no "ended:" and no bill lines,
+# and neither does one whose server is still there 10 s after its SIGKILL. When the
+# bill hours cannot be computed, "ended:" is there with no bill lines, and the run
+# exits non-zero.
 #
 # The wait before the second scrape is for two maintenance passes, and two folds
 # of this run's tenant for each of logs and metrics. /metrics has neither per
 # tenant: the fold counter rises once for each tenant folded. So on a bucket where
 # the server maintains N tenants the wait is for 3N - 1 folds of each signal, which
 # hold two of each tenant (class Background in cost_ledger_run.py), and the second
-# scrape then has the passes and folds of those other tenants in it as well.
+# scrape then has the passes and folds of those other tenants in it as well. A pass
+# that did not scan every unit does not count, so on a bucket where the units of
+# some maintained tenant fail in each pass the wait times out and the run fails.
 #
 # What it leaves in the bucket: this script deletes nothing from the store and
 # has no option to. The objects of its tenant stay, and so do the server's
@@ -236,17 +241,32 @@ mkdir -p "$OUT"
 # neither is in an uploaded artifact.
 PRIVATE=$(mktemp -d)
 
+# Stops the server and what is left of its process group: stop_pid's SIGKILL
+# reaches timeout only. Returns 1 when a process of the group is still there.
+# The pid is that of the only background command, so an interrupted stop, which
+# may have removed server.pid already, can be done again.
+STOPPED=
+stop_server() {
+  local pid=${!:-} i
+  if [ -z "$pid" ] || [ -n "$STOPPED" ]; then return 0; fi
+  stop_pid "$OUT/server.pid"
+  kill -KILL -- "-$pid" 2> /dev/null || true
+  for i in $(seq 1 100); do
+    if ! kill -0 -- "-$pid" 2> /dev/null; then
+      STOPPED=1
+      return 0
+    fi
+    sleep 0.1
+  done
+  say "a process of the server's group $pid is still there after SIGKILL" >&2
+  return 1
+}
+
 finish() {
-  local code=$? pid
+  local code=$?
   trap - EXIT
-  if [ -f "$OUT/server.pid" ]; then
-    pid=$(cat "$OUT/server.pid")
-    stop_pid "$OUT/server.pid"
-    # stop_pid's SIGKILL reaches timeout only; take the server with it.
-    kill -KILL -- "-$pid" 2> /dev/null || true
-  fi
+  if stop_server; then ended || true; fi
   rm -rf "$PRIVATE"
-  ended || true
   # A run that stopped early still gets its table, with what is missing.
   if [ ! -f "$OUT/judged.md" ] && [ -f "$OUT/expected.tsv" ]; then
     python3 "$CLIENT" judge --run "$OUT" || true
@@ -332,7 +352,7 @@ python3 "$CLIENT" scrape --url "$URL" --out "$OUT/after.prom"
 echo "second scrape: $(utc)" | tee -a "$OUT/run.txt"
 
 say "stopping ravel-server"
-stop_pid "$OUT/server.pid"
+stop_server
 grep -q '^graceful ' "$OUT/server.stop" || die "the server did not stop by itself: $(cat "$OUT/server.stop")"
 
 HASHED=$(python3 "$CLIENT" tenant --scrape "$OUT/after.prom")

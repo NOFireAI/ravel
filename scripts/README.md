@@ -178,10 +178,13 @@ connection, a pushed-but-broken main).
   tenant have ended since, scrapes again, stops the server, and runs `ravel-cli
   store inventory` and `ravel-cli cost ledger`. The fold counter of `/metrics`
   counts the folds of all tenants, so with N maintained tenants it waits for
-  3N - 1 folds of each signal, which hold two of each tenant. It prints 22 figures
-  with band and formula before the server starts. A figure that is outside its
-  band, missing or present twice fails the run. Request counts per task and dollars are recorded in the same
-  table and not judged. `figures` prints the figures and runs nothing;
+  3N - 1 folds of each signal, which hold two of each tenant. That count starts
+  again after a failed or refused fold or a restart of a fold loop, and a
+  maintenance pass that did not scan every unit does not count, so a tenant whose
+  units fail in each pass makes the run fail. It prints 22 figures with band and
+  formula before the server starts. A figure that is outside its band, missing or
+  present twice fails the run. Request counts per task and dollars are recorded in
+  the same table and not judged. `figures` prints the figures and runs nothing;
   `judge DIR` judges a finished run again.
   Environment: `RAVEL_S3_BUCKET`, `RAVEL_S3_REGION`, `RAVEL_S3_ACCESS_KEY` and
   `RAVEL_S3_SECRET_KEY` (required), `RAVEL_S3_ENDPOINT` for a store other than

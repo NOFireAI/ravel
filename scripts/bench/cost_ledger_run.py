@@ -55,10 +55,12 @@ UNWRITTEN = "ravel_ingest_acknowledged_rows_unwritten"
 LAST_PASS = "ravel_maintain_last_cycle_completed_timestamp_seconds"
 FOLDS = "ravel_catalog_fold_cycles_total"
 FOLDS_FAILED = "ravel_catalog_fold_failures_total"
+FOLD_LOOP_RESTARTS = "ravel_catalog_fold_loop_restarts_total"
 REFUSED = "ravel_compat_publish_refused_total"
 MAINTAINED = "ravel_maintain_tenants_maintained"
 NOT_DISCOVERED = "ravel_maintain_tenant_discovery_failures_total"
 NOT_HELD = "ravel_maintain_legal_hold_refresh_failures_total"
+NOT_SCANNED = "ravel_maintain_units_scan_failed"
 ACKS = "ravel_ingest_acknowledgements_total"
 CALLS = "ravel_store_calls_total"
 ADMITTED = "ravel_admission_admitted_total"
@@ -289,61 +291,106 @@ class Background:
     tenant, with --metrics-tenant-labels or without.
 
     A pass is one new LAST_PASS stamp and covers every maintained tenant. The
-    stamp also moves when the pass found no tenants because the listing failed,
-    and when it skipped a tenant whose legal holds it could not read, so each of
-    those failures takes one pass off.
+    stamp also moves in three cases that are not such a pass. The pass found no
+    tenants because the listing failed, or it skipped a tenant whose legal holds
+    it could not read: each of those failures takes one pass off. Or it skipped
+    the units of a tenant and signal whose provisioning check or shard generations
+    it could not read, or the scan of a unit failed: NOT_SCANNED counts those
+    units. It is a gauge that holds the figure of the last pass that listed the
+    tenants, set before the stamp, so a new stamp counts only when it is 0. Two
+    such passes in a row can leave it at the same value, so a rise is not the test.
 
     FOLDS rises by one for each tenant folded. A round of the fold loop folds
     each of the N maintained tenants once, in an order this does not rely on. Of
     3N - 1 folds in a row, at most N belong to the round that was running at the
     first, so they hold every tenant twice; for one tenant that is two. A tenant
     whose fold failed or was refused is missing from its round, so the count
-    starts again when a failure or a refused write was counted. A tenant is also
-    left out, uncounted, when its catalog HEAD is younger than the fold interval;
-    rounds of one process are an interval apart, so that takes a fold by another
-    process.
+    starts again when a failure or a refused write was counted. A panic raises
+    neither figure and drops the rest of its round. The supervisor starts the loop
+    again after a backoff, with a new round, and counts that in
+    FOLD_LOOP_RESTARTS, so a rise of that starts the count again too.
+
+    A tenant is also left out, uncounted, when its catalog HEAD is younger than
+    the fold interval. Rounds of one process are an interval apart, except the
+    first after a panic, and that one is where the count starts again. In any
+    other round it takes a fold by another process.
 
     N is the maintenance loop's figure. The fold loop narrows the same listing by
     the same rule, but on its own, so this assumes that no other tenant got its
-    first object or its config record during the wait. The server folds all N
-    itself: without --maintain-key-file it shares them with no other process."""
+    first object or its config record during the wait. It also assumes that the
+    fold loop could read the config records: a tenant whose record it could not
+    read stays in its round, so that round can fold more than N tenants, and then
+    3N - 1 is too small. That takes a store fault that outlasts the retries of the
+    server's store client. The server folds all N itself: without
+    --maintain-key-file it shares them with no other process."""
 
     def __init__(self, first):
-        self.stamps = {one(first, LAST_PASS)}
+        self.stamp = one(first, LAST_PASS)
+        self.passes = 0
         self.failed_passes = self.passes_failed(first)
         self.tenants = one(first, MAINTAINED)
-        self.restart(first)
+        self.first_failures = self.fold_failures(first)
+        self.restarts = 0
+        self.count_from(first)
 
     @staticmethod
     def passes_failed(text):
         return one(text, NOT_DISCOVERED) + one(text, NOT_HELD)
 
     @staticmethod
-    def folds_failed(text):
+    def fold_failures(text):
+        """{series: value} of the figures that start the count of folds again."""
+        found = {
+            "%s %s" % (metric, s): one(text, metric, signal=s)
+            for metric in (FOLDS_FAILED, FOLD_LOOP_RESTARTS)
+            for s in SIGNALS
+        }
         # A server on a bucket with no deployment key has no write policy that
-        # could refuse a fold, and no series of REFUSED.
-        refused = sum(value for _, value in samples(text, REFUSED))
-        return refused + sum(one(text, FOLDS_FAILED, signal=s) for s in SIGNALS)
+        # could refuse a fold, and no series of REFUSED. A series at 0 is left
+        # out, so that one that is new at 0 is no change.
+        for labels, value in samples(text, REFUSED):
+            if value:
+                found["%s %s %s" % (REFUSED, labels["family"], labels["reason"])] = value
+        return found
 
-    def restart(self, text):
-        self.failed_folds = self.folds_failed(text)
+    def count_from(self, text):
+        self.failures = self.fold_failures(text)
         self.folds = {s: one(text, FOLDS, signal=s) for s in SIGNALS}
 
     def see(self, text):
         """(done, state) after the next scrape."""
-        self.stamps.add(one(text, LAST_PASS))
-        passes = len(self.stamps) - 1 - (self.passes_failed(text) - self.failed_passes)
-        if self.folds_failed(text) != self.failed_folds:
-            self.restart(text)
+        stamp = one(text, LAST_PASS)
+        not_scanned = sum(one(text, NOT_SCANNED, signal=s) for s in (*SIGNALS, "spans"))
+        if stamp != self.stamp:
+            self.stamp = stamp
+            self.passes += not_scanned == 0
+        passes = self.passes - (self.passes_failed(text) - self.failed_passes)
+        if self.fold_failures(text) != self.failures:
+            self.count_from(text)
+            self.restarts += 1
         # The gauge is from the start of a pass, so it counts this run's tenant
         # by the time two passes have ended.
         self.tenants = max(self.tenants, one(text, MAINTAINED))
         need = max(2, 3 * self.tenants - 1)
         folds = {s: one(text, FOLDS, signal=s) - self.folds[s] for s in SIGNALS}
-        state = "maintenance passes: %d of 2, folds of all tenants: %s, of %d each that hold two of each of %d tenants" % (
-            passes, folds, need, self.tenants,
+        state = (
+            "maintenance passes: %d of 2, units the last pass did not scan: %d, folds of all tenants: %s, "
+            "of %d each that hold two of each of %d tenants; %s"
+            % (passes, not_scanned, folds, need, self.tenants, self.restarted())
         )
         return passes >= 2 and self.tenants >= 1 and min(folds.values()) >= need, state
+
+    def restarted(self):
+        rises = ", ".join(
+            "%s %d to %d" % (name, self.first_failures.get(name, 0), value)
+            for name, value in self.failures.items()
+            if value != self.first_failures.get(name, 0)
+        )
+        return (
+            "the count of folds started again %d times (%s); a failed fold of any tenant, a restart of the "
+            "logs or metrics fold loop and a refused write of any family each start it again"
+            % (self.restarts, rises or "no failure since the first scrape")
+        )
 
 
 def wait(args):
