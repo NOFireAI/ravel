@@ -1,7 +1,7 @@
-//! The cluster status answer (ADR-5647 decision 2): the JSON shape meant for
-//! both the admin route in `ravel-server` and `ravel-cli cluster status --json`
-//! (the command is not built yet), and the ownership share calculation for its
-//! `ownership` section. Nothing here touches a store.
+//! The cluster status answer (ADR-5647 decision 2): the JSON shape of both
+//! `GET /api/v1/admin/cluster` in `ravel-server` and `ravel-cli cluster status
+//! --json`, and the ownership share calculation for its `ownership` section.
+//! Nothing here touches a store.
 //!
 //! In the JSON, ids are hyphenated UUID strings, tenant hashes and work ids are
 //! lowercase hex, signals are their lowercase names, and times and durations
@@ -103,6 +103,11 @@ pub enum Reason {
     NotReadYet,
     /// The store failed or refused the read.
     StoreError,
+    /// The answer was read from the bucket and no server answered.
+    NoServer,
+    /// Ownership read from the bucket is computed for one tenant; pass
+    /// `--tenant`.
+    NeedsTenant,
 }
 
 /// The process that answered.
@@ -253,7 +258,8 @@ pub struct Ownership {
     pub tenant: Option<TenantUnits>,
 }
 
-/// How evenly a live set shares a list of units.
+/// How evenly a live set shares a list of units, and the signals the list
+/// leaves out because the store failed.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnershipShare {
     /// Every member of the live set, sorted by id, those that own nothing
@@ -263,6 +269,19 @@ pub struct OwnershipShare {
     /// Absent when there is no worker or no unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub largest_over_mean: Option<f64>,
+    /// Signals of the tenant whose shard count the store failed to give, so
+    /// that `workers` counts none of their units. Omitted from the JSON when
+    /// empty. [`ownership_share`] leaves it empty; a server does not fill it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_signals: Vec<UnreadSignal>,
+}
+
+/// One signal whose shard count the store failed to give.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadSignal {
+    #[serde(with = "text")]
+    pub signal: Signal,
+    pub error: String,
 }
 
 /// How many units one worker owns.
@@ -301,14 +320,58 @@ pub struct UnitRow {
 /// Compaction claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
-    pub claims: Vec<ClaimRow>,
+    #[serde(flatten)]
+    pub claims: ClaimRows,
     /// A request cap was reached before every recent claim was read.
     pub truncated: bool,
-    /// Listed recent claims that were not read. A lower bound when
-    /// `list_incomplete` is set.
+    /// Listed recent claims that were not read. Exact for the pages that were
+    /// listed, and a lower bound when `list_incomplete` is set.
     pub not_fetched: u64,
     /// The listing stopped at its page cap, so more claims may exist.
     pub list_incomplete: bool,
+}
+
+/// The claims that were read, and counts of the listed keys that gave no row
+/// for a reason other than a request cap. In the JSON these are fields of the
+/// `claims` section itself, and a count of 0 is omitted. Each count covers the
+/// listed pages only.
+///
+/// Dereferences to the rows. Collecting rows gives counts of 0.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRows {
+    #[serde(rename = "claims")]
+    pub rows: Vec<ClaimRow>,
+    /// Claims last written more than 24 h ago, which were not read. Can include
+    /// a version-protected claim, which this build treats as held at any age.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub past_lease_cap: u64,
+    /// Keys that name no work id.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub foreign_keys: u64,
+    /// Claims deleted between the LIST and their GET.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vanished: u64,
+}
+
+impl std::ops::Deref for ClaimRows {
+    type Target = [ClaimRow];
+
+    fn deref(&self) -> &[ClaimRow] {
+        &self.rows
+    }
+}
+
+impl FromIterator<ClaimRow> for ClaimRows {
+    fn from_iter<I: IntoIterator<Item = ClaimRow>>(rows: I) -> Self {
+        ClaimRows {
+            rows: rows.into_iter().collect(),
+            ..ClaimRows::default()
+        }
+    }
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// What a claim's payload says about it.
@@ -393,6 +456,7 @@ where
     OwnershipShare {
         workers,
         largest_over_mean,
+        unread_signals: Vec::new(),
     }
 }
 
@@ -614,6 +678,10 @@ mod tests {
                         WorkerUnits { id: B, units: 1 },
                     ],
                     largest_over_mean: Some(1.5),
+                    unread_signals: vec![UnreadSignal {
+                        signal: Signal::Spans,
+                        error: "access denied".into(),
+                    }],
                 },
                 tenant: Some(TenantUnits {
                     tenant_hash: TENANT,
@@ -635,37 +703,42 @@ mod tests {
                 }),
             }),
             claims: ok(Claims {
-                claims: vec![
-                    ClaimRow {
-                        work_id: WorkId([0xCD; 32]),
-                        unit: Some(ClaimUnit {
-                            tenant_hash: TENANT,
-                            signal: Signal::Metrics,
-                            shard: 3,
-                            hour: 480_000,
-                        }),
-                        unidentified: false,
-                        state: ClaimRowState::Running,
-                        owner_process_id: Some(A),
-                        attempt_id: Some(B),
-                        renewed_count: Some(4),
-                        age_ns: Some(10),
-                        lease_ns: Some(300_000_000_000),
-                        lease_expired: false,
-                    },
-                    ClaimRow {
-                        work_id: WorkId([0xEF; 32]),
-                        unit: None,
-                        unidentified: true,
-                        state: ClaimRowState::Malformed,
-                        owner_process_id: None,
-                        attempt_id: None,
-                        renewed_count: None,
-                        age_ns: None,
-                        lease_ns: None,
-                        lease_expired: true,
-                    },
-                ],
+                claims: ClaimRows {
+                    rows: vec![
+                        ClaimRow {
+                            work_id: WorkId([0xCD; 32]),
+                            unit: Some(ClaimUnit {
+                                tenant_hash: TENANT,
+                                signal: Signal::Metrics,
+                                shard: 3,
+                                hour: 480_000,
+                            }),
+                            unidentified: false,
+                            state: ClaimRowState::Running,
+                            owner_process_id: Some(A),
+                            attempt_id: Some(B),
+                            renewed_count: Some(4),
+                            age_ns: Some(10),
+                            lease_ns: Some(300_000_000_000),
+                            lease_expired: false,
+                        },
+                        ClaimRow {
+                            work_id: WorkId([0xEF; 32]),
+                            unit: None,
+                            unidentified: true,
+                            state: ClaimRowState::Malformed,
+                            owner_process_id: None,
+                            attempt_id: None,
+                            renewed_count: None,
+                            age_ns: None,
+                            lease_ns: None,
+                            lease_expired: true,
+                        },
+                    ],
+                    past_lease_cap: 5,
+                    foreign_keys: 6,
+                    vanished: 7,
+                },
                 truncated: true,
                 not_fetched: 9,
                 list_incomplete: true,
@@ -722,6 +795,7 @@ mod tests {
                     share: OwnershipShare {
                         workers: vec![WorkerUnits { id: A, units: 4 }],
                         largest_over_mean: Some(1.0),
+                        unread_signals: vec![],
                     },
                     tenant: Some(TenantUnits {
                         tenant_hash: TENANT,
@@ -762,6 +836,70 @@ mod tests {
         assert_eq!(back, status);
     }
 
+    /// A server's rows, collected, serialize to the four fields the route has
+    /// always answered; each count of a bucket listing appears beside them only
+    /// when it is not zero.
+    #[test]
+    fn claim_counts_are_omitted_at_zero_and_flat_otherwise() {
+        let mut claims = Claims {
+            claims: std::iter::empty().collect(),
+            truncated: false,
+            not_fetched: 0,
+            list_incomplete: false,
+        };
+        let json = |claims: &Claims| {
+            let text = serde_json::to_string(&ok(claims.clone())).expect("serialize");
+            let back: Section<Claims> = serde_json::from_str(&text).expect("deserialize");
+            assert_eq!(back, ok(claims.clone()));
+            text
+        };
+        assert_eq!(
+            json(&claims),
+            r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"claims":[],"truncated":false,"not_fetched":0,"list_incomplete":false}"#
+        );
+        claims.claims.past_lease_cap = 5;
+        claims.claims.foreign_keys = 6;
+        claims.claims.vanished = 7;
+        assert_eq!(
+            json(&claims),
+            r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"claims":[],"past_lease_cap":5,"foreign_keys":6,"vanished":7,"truncated":false,"not_fetched":0,"list_incomplete":false}"#
+        );
+    }
+
+    /// A server's share, from [`ownership_share`], keeps the text the route has
+    /// always answered; an unread signal is a field of the section itself.
+    #[test]
+    fn unread_signals_are_omitted_when_empty_and_flat_otherwise() {
+        let mut ownership = Ownership {
+            scope: "units".into(),
+            members: OwnershipMembers::Verified,
+            cycle: None,
+            complete: false,
+            tenants_left_out: 1,
+            pairs_left_out: 1,
+            share: ownership_share(std::iter::empty::<Vec<u8>>(), &[]),
+            tenant: None,
+        };
+        let json = |ownership: &Ownership| {
+            let text = serde_json::to_string(&ok(ownership.clone())).expect("serialize");
+            let back: Section<Ownership> = serde_json::from_str(&text).expect("deserialize");
+            assert_eq!(back, ok(ownership.clone()));
+            text
+        };
+        assert_eq!(
+            json(&ownership),
+            r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"scope":"units","members":"verified","complete":false,"tenants_left_out":1,"pairs_left_out":1,"workers":[]}"#
+        );
+        ownership.share.unread_signals = vec![UnreadSignal {
+            signal: Signal::Logs,
+            error: "access denied".into(),
+        }];
+        assert_eq!(
+            json(&ownership),
+            r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"scope":"units","members":"verified","complete":false,"tenants_left_out":1,"pairs_left_out":1,"workers":[],"unread_signals":[{"signal":"logs","error":"access denied"}]}"#
+        );
+    }
+
     #[test]
     fn a_degraded_section_keeps_its_content_and_every_reason_has_its_name() {
         for (reason, name) in [
@@ -769,6 +907,8 @@ mod tests {
             (Reason::NotDistributedQuery, "not_distributed_query"),
             (Reason::NotReadYet, "not_read_yet"),
             (Reason::StoreError, "store_error"),
+            (Reason::NoServer, "no_server"),
+            (Reason::NeedsTenant, "needs_tenant"),
         ] {
             let gone: Section<MaintainWorkers> = unavailable(reason);
             assert_eq!(
@@ -877,6 +1017,7 @@ mod tests {
                     },
                 ],
                 largest_over_mean: Some(PINNED_RATIO),
+                unread_signals: vec![],
             }
         );
 
@@ -896,6 +1037,7 @@ mod tests {
                     WorkerUnits { id: B, units: 0 },
                 ],
                 largest_over_mean: None,
+                unread_signals: vec![],
             }
         );
         let one = [unit_key(&TENANT, Signal::Logs, 0)];

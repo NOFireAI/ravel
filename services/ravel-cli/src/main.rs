@@ -196,6 +196,12 @@ fn command_hashes_tenant(command: &Command) -> bool {
         // `cache reclaim-legacy` operates on a local directory, not object
         // storage: no tenant prefix, no store built.
         | Command::Cache { .. } => false,
+        // The registries and the claims are bucket-root objects; only
+        // `--tenant` names a `t/<tenant_hash>/` prefix, which `run_cluster`
+        // hashes itself.
+        Command::Cluster { command } => match command {
+            ClusterCommand::Status { tenant, .. } => tenant.is_some(),
+        },
         // `tenant token` reads and writes bucket-root `sys/auth`;
         // `tenant parquet-grant` reads and writes the grants record at
         // `t/<tenant_hash>/pq/grants`, so only the second half hashes.
@@ -369,6 +375,10 @@ fn command_is_write(command: &Command) -> bool {
         // (which needs a `sys/tenancy` marker) would be wrong. verify/status
         // only read.
         Command::Compat { .. } => false,
+        // Lists and reads the registries, the claims and shard counts.
+        Command::Cluster { command } => match command {
+            ClusterCommand::Status { .. } => false,
+        },
         Command::Segment { .. }
         | Command::Rlog { .. }
         | Command::Rspan { .. }
@@ -445,6 +455,11 @@ enum Command {
     Compat {
         #[command(subcommand)]
         command: CompatCommand,
+    },
+    /// See which servers form a deployment, from the bucket alone.
+    Cluster {
+        #[command(subcommand)]
+        command: ClusterCommand,
     },
     /// Object store backend qualification (ADR-0050 section 6).
     Store {
@@ -2683,6 +2698,60 @@ enum CompatCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum ClusterCommand {
+    /// Report the maintain and query workers, who owns which unit, and the
+    /// compaction claims, read from the bucket with no server running.
+    ///
+    /// Issues LIST and GET requests only. Refuses to run without `--store`.
+    /// Liveness is judged against this host's clock.
+    ///
+    /// Exit codes: 0 when every section that was attempted was read, 3 when
+    /// the report was printed and at least one section is `unavailable` with
+    /// `store_error` or `ownership` lists `unread_signals`, 1 for any other
+    /// error, 2 for a usage error.
+    Status {
+        /// Emit the report as JSON, in the shape of the server's `GET
+        /// /api/v1/admin/cluster`.
+        #[arg(long)]
+        json: bool,
+        /// Also report which worker owns each metrics, logs and spans shard of
+        /// this tenant, and name the tenant's claims. Without it `ownership`
+        /// is `unavailable` with `needs_tenant`.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Name `--tenant`'s claims on this many ingest hours, counting back
+        /// from the current one. A claim on an older hour is shown as
+        /// `unidentified`.
+        #[arg(long, value_name = "N", default_value_t = ravel_cli::cluster::DEFAULT_CLAIM_HOURS)]
+        claim_hours: u32,
+        /// The servers' `--maintain-key-file`, to verify maintain worker
+        /// records with. Without it those records are shown as unverified.
+        #[arg(long, value_name = "PATH")]
+        maintain_key_file: Option<std::path::PathBuf>,
+        /// The servers' `--fragment-key-file`, to verify query worker records
+        /// with. Without it those records are shown as unverified.
+        #[arg(long, value_name = "PATH")]
+        fragment_key_file: Option<std::path::PathBuf>,
+        /// The most LIST pages of the claims prefix to read. The report says
+        /// so when it stopped there.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = ravel_cli::cluster::DEFAULT_MAX_CLAIM_PAGES
+        )]
+        max_claim_pages: usize,
+        /// The most claims to read, one GET each. The report counts the
+        /// recent claims it left unread.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = ravel_cli::cluster::DEFAULT_MAX_CLAIM_GETS
+        )]
+        max_claim_gets: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum MaintainCommand {
     /// Run one compaction pass over a single sealed bucket. A bucket with at
     /// least 64 MiB of input is first claimed (ADR-1029); if another process
@@ -3869,6 +3938,53 @@ async fn run_agents(
     }
 }
 
+/// `ravel-cli cluster`. Hashes `--tenant` itself, under the scheme it reads,
+/// and installs none process-wide. Returns the exit code of a printed report.
+async fn run_cluster(
+    command: ClusterCommand,
+    store_args: &store::StoreArgs,
+    tenancy: &TenancyArgs,
+) -> anyhow::Result<i32> {
+    use ravel_cli::cluster;
+    let ClusterCommand::Status {
+        json,
+        tenant,
+        claim_hours,
+        maintain_key_file,
+        fragment_key_file,
+        max_claim_pages,
+        max_claim_gets,
+    } = command;
+    let store = store::build_store(store_args)?.control();
+    let tenant = match tenant {
+        Some(tenant) => {
+            let configured = tenancy::configured_scheme_from_flags(
+                tenancy.tenant_hash_key_file.as_deref(),
+                tenancy.tenant_hash_unkeyed,
+            )?;
+            Some(cluster::hash_tenant(store.as_ref(), configured, &tenant).await?)
+        }
+        None => None,
+    };
+    let options = cluster::StatusOptions {
+        tenant,
+        claim_hours,
+        claim_caps: ravel_fleet::claim::ClaimListCaps {
+            max_list_pages: max_claim_pages,
+            max_gets: max_claim_gets,
+        },
+        maintain_keys: cluster::load_maintain_keys(maintain_key_file.as_deref())?,
+        query_keys: cluster::load_query_keys(fragment_key_file.as_deref())?,
+        ..cluster::StatusOptions::default()
+    };
+    let clock = ravel_maintain::FixedClock::new(now_ns()?);
+    let report = cluster::cluster_status(store.as_ref(), &clock, &options).await;
+    ravel_cli::agents::emit(&mut std::io::stdout(), json, &report.status, |_| {
+        cluster::render(&report)
+    })?;
+    Ok(cluster::exit_code(&report.status))
+}
+
 /// [`run`], writing the `--tenant-kms-config` routing line to `log` rather
 /// than stderr.
 async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::Result<()> {
@@ -3919,14 +4035,22 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
     {
         ravel_cli::sql_explain::require_unaudited(*unaudited)?;
     }
+    // Refused before the tenant-hash scheme below is read from the store.
+    if let Command::Cluster { .. } = &cli.command {
+        ravel_cli::cluster::require_chosen_store(cli.store.selection())?;
+    }
     // Before running any subcommand that computes a tenant hash, resolve the
     // bucket's real tenant-hash scheme from `sys/tenancy` and install it
     // process-wide. Without this a hashing command would silently use the
     // v1-unkeyed default, so on a v2-keyed bucket it would address the wrong
     // `t/` prefix (a legal hold written where the server's sweeper never
     // looks, for example). A keyed bucket with no key configured refuses here
-    // rather than proceeding under the wrong derivation.
-    if command_hashes_tenant(&cli.command) {
+    // rather than proceeding under the wrong derivation. `cluster` resolves the
+    // scheme itself, because most of its report needs no tenant hash and is
+    // printed when `sys/tenancy` cannot be read.
+    if matches!(cli.command, Command::Cluster { .. }) {
+        // Nothing to install: `run_cluster` hashes under the scheme it reads.
+    } else if command_hashes_tenant(&cli.command) {
         let store = store::build_store(&cli.store)?.control();
         let configured = tenancy::configured_scheme_from_flags(
             cli.tenancy.tenant_hash_key_file.as_deref(),
@@ -4678,6 +4802,13 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             outcome.emit(json);
             if outcome.exit_code != compat::EXIT_OK {
                 std::process::exit(outcome.exit_code);
+            }
+            Ok(())
+        }
+        Command::Cluster { command } => {
+            let code = run_cluster(command, &cli.store, &cli.tenancy).await?;
+            if code != 0 {
+                std::process::exit(code);
             }
             Ok(())
         }
@@ -8511,6 +8642,8 @@ mod tests {
             ),
             (&["ravel", "agents", "dev"], false),
             (&["ravel", "agents", "scaffold", "d"], false),
+            (&["ravel", "cluster", "status"], false),
+            (&["ravel", "cluster", "status", "--tenant", "t"], false),
         ];
         for (args, expect_write) in cases {
             let cli =
@@ -8592,6 +8725,24 @@ mod tests {
                 "{args:?}"
             );
             assert_eq!(super::command_is_write(&cli.command), *writes, "{args:?}");
+        }
+    }
+
+    /// `cluster status` writes nothing, and hashes a tenant exactly when it is
+    /// given one.
+    #[test]
+    fn cluster_status_is_a_read_that_hashes_only_a_given_tenant() {
+        for (tail, hashes) in [(&[][..], false), (&["--tenant", "t"][..], true)] {
+            let args: Vec<&str> = ["ravel", "cluster", "status"]
+                .iter()
+                .chain(tail)
+                .copied()
+                .collect();
+            let cli = Cli::try_parse_from(&args).expect("cluster status parses");
+            assert_eq!(super::command_hashes_tenant(&cli.command), hashes);
+            assert!(!super::command_is_write(&cli.command));
+            assert!(super::command_scratch(&cli.command).is_none());
+            assert!(super::command_tenant_kms(&cli.command).is_none());
         }
     }
 
