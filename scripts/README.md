@@ -169,6 +169,37 @@ connection, a pushed-but-broken main).
   an input is unreadable. Cases in `scripts/bench-s3-compare.test.sh`, run by
   CI's `doc-scripts-rest`, and `scripts/test_bench_s3_compare.py`, which also
   checks the committed envelope.
+- `scripts/bench/cost-ledger-run.sh [--out DIR]`: one run of the S3 cost ledger
+  (issue #5663, ADR-5559 decisions 7 and 8). It starts one `ravel-server --mode
+  all` on the bucket the environment names, under a tenant of the run's own,
+  scrapes `/metrics`, sends 100 OTLP log requests (64,000 records), 100 OTLP
+  metric requests (50,000 points) and then 40 PromQL and series queries, waits
+  until the rows are flushed and two maintenance passes and two folds have ended
+  since, scrapes again, stops the server, and runs `ravel-cli store inventory`
+  and `ravel-cli cost ledger`. It prints 22 figures with band and formula before
+  the server starts. A figure that is outside its band, missing or present twice
+  fails the run. Request counts per task and dollars are recorded in the same
+  table and not judged. `figures` prints the figures and runs nothing;
+  `judge DIR` judges a finished run again.
+  Environment: `RAVEL_S3_BUCKET`, `RAVEL_S3_REGION`, `RAVEL_S3_ACCESS_KEY` and
+  `RAVEL_S3_SECRET_KEY` (required), `RAVEL_S3_ENDPOINT` for a store other than
+  AWS, `COST_LEDGER_SERVER` and `COST_LEDGER_CLI` (the binaries; release builds
+  by default), `COST_LEDGER_COMMIT`, `COST_LEDGER_RUN_ID`,
+  `COST_LEDGER_TENANT_HASH_KEY_FILE` (for a bucket with a keyed tenant hash) and
+  `COST_LEDGER_PORT`. `DIR` (default `.gate-logs/cost-ledger/<run id>`) gets both
+  scrapes, the inventory, the price profile, `ledger.json`, `ledger.md`, the
+  server log and `judged.md`. Exit 0 every figure passed, 1 a step failed or a
+  figure did not pass, 64 bad usage or environment.
+  It deletes nothing from the bucket: the tenant's objects stay, and on a bucket
+  that was never qualified so do about two thousand small objects under
+  `sys/qualify/`. The server it starts maintains any other tenant of the bucket
+  that has a config record, so use a bucket whose tenants do not matter.
+  `cost_ledger_run.py` holds the client and the judge.
+  `.github/workflows/cost-ledger-run.yml` runs it on dispatch, with `store` set to
+  `local` (RustFS in the job) or `s3` (the bench bucket, skipped without its
+  secrets), and on a pull request that touches its path filter, `local` only. It
+  first runs the cases, `scripts/bench/cost-ledger-run.test.sh`, on canned
+  scrapes and ledgers and a fake server.
 - `scripts/fleet-result-inspect.sh <task-id>`: fetches a dispatched
   task's result branch and prints its commits and diff scope vs `main`,
   for review before merging. Never trust an executor's own "gates green"
