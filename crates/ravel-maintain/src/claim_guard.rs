@@ -162,6 +162,7 @@ use crate::bucket::Bucket;
 use crate::clock::Clock;
 use crate::config::{ClaimParticipant, CompactorConfig, Coordination};
 use crate::error::{MaintainError, Result};
+use crate::held_claims::HeldClaims;
 use crate::request_ledger::{RequestLedger, RequestTimer, note_coordinate, request_timer};
 
 /// One of the quiescent points a claimed run may be cancelled at (ADR-1029
@@ -338,7 +339,46 @@ struct Inner {
     /// A third of the lease, in nanoseconds: the renewal cadence
     /// (ADR-1029 decision 3), evaluated at checkpoints and never on a timer.
     renew_after_ns: i64,
+    /// The process's table of held claims, when the caller keeps one.
+    held_claims: Option<HeldClaims>,
     state: tokio::sync::Mutex<State>,
+}
+
+impl Inner {
+    /// List this guard's claim as acquired at `now_ns`.
+    fn list_held(&self, now_ns: i64) {
+        if let Some(table) = &self.held_claims {
+            table.insert(
+                &self.identity,
+                self.work_id,
+                self.owner.attempt_id,
+                self.cfg.lease_duration,
+                now_ns,
+            );
+        }
+    }
+
+    /// Record a successful renewal at `now_ns`.
+    fn list_renewed(&self, now_ns: i64) {
+        if let Some(table) = &self.held_claims {
+            table.renewed(self.work_id, self.owner.attempt_id, now_ns);
+        }
+    }
+
+    /// Take this guard's own entry off the table, if it has one.
+    fn unlist(&self) {
+        if let Some(table) = &self.held_claims {
+            table.remove(self.work_id, self.owner.attempt_id);
+        }
+    }
+}
+
+/// Runs when the last clone of the guard goes, so a run that ends without
+/// completing its claim leaves no entry behind.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.unlist();
+    }
 }
 
 #[derive(Default)]
@@ -404,6 +444,33 @@ impl ClaimGuard {
         cfg: ClaimConfig,
         ledger: Option<RequestLedger>,
     ) -> Self {
+        Self::build(bucket, participant, cfg, ledger, None)
+    }
+
+    /// [`Self::new`], keeping this guard's entry in `held_claims` current: added
+    /// once the claim is acquired, updated by each successful renewal, and
+    /// removed when the claim is completed, when a checkpoint finds it lost, or
+    /// when the last clone of the guard is dropped.
+    ///
+    /// A renewal or completion that fails with a store error leaves the entry
+    /// in place until then: the claim was not confirmed lost.
+    pub fn with_held_claims(
+        bucket: &Bucket,
+        participant: &ClaimParticipant,
+        cfg: ClaimConfig,
+        ledger: Option<RequestLedger>,
+        held_claims: HeldClaims,
+    ) -> Self {
+        Self::build(bucket, participant, cfg, ledger, Some(held_claims))
+    }
+
+    fn build(
+        bucket: &Bucket,
+        participant: &ClaimParticipant,
+        cfg: ClaimConfig,
+        ledger: Option<RequestLedger>,
+        held_claims: Option<HeldClaims>,
+    ) -> Self {
         let identity = WorkIdentity::new(
             bucket.tenant_hash,
             bucket.signal,
@@ -423,6 +490,7 @@ impl ClaimGuard {
                 sleeper: Arc::clone(participant.sleeper()),
                 ledger,
                 renew_after_ns: (lease_ns / 3).max(1),
+                held_claims,
                 state: tokio::sync::Mutex::new(State::default()),
             }),
         }
@@ -502,6 +570,7 @@ impl ClaimGuard {
                         payload,
                         last_write_ns: now_ns,
                     });
+                    inner.list_held(now_ns);
                     return Ok(Acquire::Acquired);
                 }
                 Acquisition::Held { observed } => {
@@ -680,6 +749,7 @@ impl ClaimGuard {
                         payload,
                         last_write_ns: now_ns,
                     });
+                    inner.list_held(now_ns);
                     // `stolen` stays false: a reclaim of this process's own
                     // claim is reported as an acquisition, not a steal.
                     Ok(Acquire::Acquired)
@@ -740,6 +810,7 @@ impl ClaimGuard {
                     payload,
                     last_write_ns: now_ns,
                 });
+                inner.list_held(now_ns);
                 state.stolen = true;
                 Ok(Acquire::Acquired)
             }
@@ -800,6 +871,7 @@ impl ClaimGuard {
                     last_write_ns: now_ns,
                 });
                 state.renewals = state.renewals.saturating_add(1);
+                inner.list_renewed(now_ns);
                 Ok(Verdict::Continue)
             }
             // The claim was stolen, or the claim object is gone. Both mean this
@@ -812,6 +884,7 @@ impl ClaimGuard {
                 );
                 state.held = None;
                 state.cancelled_at = Some(at);
+                inner.unlist();
                 Ok(Verdict::Cancel)
             }
             // A genuine store error, distinct from a lost claim above: the
@@ -859,10 +932,12 @@ impl ClaimGuard {
                     payload,
                     last_write_ns: now_ns,
                 });
+                inner.unlist();
                 Ok(())
             }
             Ok(Completion::NotOwner) | Err(StoreError::NotFound) => {
                 state.held = None;
+                inner.unlist();
                 Ok(())
             }
             Err(err) => Err(MaintainError::Store(err)),
@@ -1017,6 +1092,7 @@ mod tests {
 
     use super::*;
     use crate::clock::FixedClock;
+    use crate::held_claims::HeldClaim;
 
     const HOUR: u32 = 495_000;
 
@@ -2249,5 +2325,248 @@ mod tests {
             "A's version was moved out from under it by B's reclaim"
         );
         assert!(!a.is_held().await);
+    }
+
+    fn listed_guard(clock: &FixedClock, process: u128, table: &HeldClaims) -> ClaimGuard {
+        ClaimGuard::with_held_claims(
+            &bucket(),
+            &participant(process, clock),
+            cfg(),
+            None,
+            table.clone(),
+        )
+    }
+
+    /// The entry `guard` should have on [`bucket`] when it acquired at
+    /// `acquired_at_ns` and has not renewed.
+    fn fresh_entry(guard: &ClaimGuard, acquired_at_ns: i64) -> HeldClaim {
+        HeldClaim {
+            tenant_hash: TenantId::new("acme").hash(),
+            signal: Signal::Logs,
+            shard: 3,
+            ingest_hour_bucket: HOUR,
+            work_id: bucket_identity().work_id(),
+            attempt_id: guard.inner.owner.attempt_id,
+            lease_duration: Duration::from_secs(3),
+            acquired_at_ns,
+            last_renewed_at_ns: None,
+            renewals: 0,
+        }
+    }
+
+    async fn acquired(guard: &ClaimGuard, store: &dyn ObjectStoreBackend) {
+        assert!(matches!(
+            guard.acquire(store).await.expect("acquire"),
+            Acquire::Acquired
+        ));
+    }
+
+    #[tokio::test]
+    async fn held_claims_table_tracks_acquire_renew_and_release() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(5);
+        let table = HeldClaims::new();
+        let guard = listed_guard(&clock, 1, &table);
+        assert_eq!(table.snapshot(), vec![], "nothing listed before acquire");
+
+        clock.set(7);
+        acquired(&guard, &store).await;
+        let fresh = fresh_entry(&guard, 7);
+        assert_eq!(table.snapshot(), vec![fresh]);
+
+        // Before the cadence: no renewal, so the entry does not move.
+        clock.set(1_000_000_006);
+        guard
+            .checkpoint(&store, Checkpoint::MergeLoop)
+            .await
+            .expect("checkpoint");
+        assert_eq!(table.snapshot(), vec![fresh]);
+
+        clock.set(1_000_000_123);
+        guard
+            .checkpoint(&store, Checkpoint::MergeLoop)
+            .await
+            .expect("checkpoint");
+        assert_eq!(
+            table.snapshot(),
+            vec![HeldClaim {
+                last_renewed_at_ns: Some(1_000_000_123),
+                renewals: 1,
+                ..fresh
+            }]
+        );
+
+        guard.complete(&store).await.expect("complete");
+        assert_eq!(table.snapshot(), vec![], "complete removes the entry");
+    }
+
+    /// A contender skipped by a live holder, and one whose acquisition fails
+    /// with a store error, are both absent from the table.
+    #[tokio::test]
+    async fn an_acquisition_that_does_not_take_the_claim_lists_nothing() {
+        let clock = FixedClock::new(0);
+        let table = HeldClaims::new();
+
+        let store = MemoryStore::new();
+        let holder = guard(&clock, 1, None);
+        acquired(&holder, &store).await;
+        let skipped = listed_guard(&clock, 2, &table);
+        assert!(matches!(
+            skipped.acquire(&store).await.expect("observes"),
+            Acquire::Skipped(_)
+        ));
+        assert_eq!(table.snapshot(), vec![]);
+
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Put, ScriptedFault::Transient("acquire error".into()))
+                .with_key_contains(COMPACTION_CLAIMS_PREFIX)
+                .with_occurrence(Occurrence::Nth(1)),
+        );
+        let store = FaultStore::new(MemoryStore::new(), plan);
+        let refused = listed_guard(&clock, 1, &table);
+        refused.acquire(&store).await.expect_err("store error");
+        assert_eq!(
+            store.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Transient),
+            1
+        );
+        assert_eq!(table.snapshot(), vec![]);
+    }
+
+    /// The steal path (another process id, lease expired) and the reclaim path
+    /// (this process id, lease live): the loser's checkpoint removes its own
+    /// entry and leaves the taker's.
+    #[tokio::test]
+    async fn a_lost_claim_removes_only_the_losers_entry() {
+        for (taker_process, taken_at_ms) in [(2, 1_700_000_004_000), (1, 1_700_000_001_000)] {
+            let store = MemoryStore::new();
+            store.set_clock_ms(1_700_000_000_000);
+            let clock = FixedClock::new(1_700_000_000_000 * 1_000_000);
+            let table = HeldClaims::new();
+            let loser = listed_guard(&clock, 1, &table);
+            acquired(&loser, &store).await;
+
+            store.set_clock_ms(taken_at_ms as u64);
+            clock.set(taken_at_ms * 1_000_000);
+            let taker = listed_guard(&clock, taker_process, &table);
+            acquired(&taker, &store).await;
+            assert_eq!(taker.stolen().await, taker_process == 2);
+            let taker_entry = fresh_entry(&taker, taken_at_ms * 1_000_000);
+            let snapshot = table.snapshot();
+            assert_eq!(snapshot.len(), 2, "the loser has not looked yet");
+            assert!(snapshot.contains(&taker_entry));
+            assert!(snapshot.contains(&fresh_entry(&loser, 1_700_000_000_000 * 1_000_000)));
+
+            assert_eq!(
+                loser
+                    .checkpoint(&store, Checkpoint::PartBoundary)
+                    .await
+                    .expect("checkpoint"),
+                Verdict::Cancel
+            );
+            assert_eq!(table.snapshot(), vec![taker_entry]);
+            drop(loser);
+            assert_eq!(table.snapshot(), vec![taker_entry]);
+        }
+    }
+
+    /// A completion that finds the claim taken removes the loser's entry too.
+    #[tokio::test]
+    async fn completing_a_claim_someone_took_removes_only_the_losers_entry() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(0);
+        let table = HeldClaims::new();
+        let loser = listed_guard(&clock, 1, &table);
+        acquired(&loser, &store).await;
+        let taker = listed_guard(&clock, 1, &table);
+        acquired(&taker, &store).await;
+
+        loser.complete(&store).await.expect("not the owner is fine");
+        assert!(!loser.is_held().await);
+        assert_eq!(table.snapshot(), vec![fresh_entry(&taker, 0)]);
+    }
+
+    /// The entry outlives one clone and goes with the last.
+    #[tokio::test]
+    async fn dropping_the_last_clone_without_completing_removes_the_entry() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(0);
+        let table = HeldClaims::new();
+        let guard = listed_guard(&clock, 1, &table);
+        acquired(&guard, &store).await;
+        let entry = fresh_entry(&guard, 0);
+
+        let clone = guard.clone();
+        drop(guard);
+        assert_eq!(table.snapshot(), vec![entry], "a clone still holds it");
+        drop(clone);
+        assert_eq!(table.snapshot(), vec![]);
+    }
+
+    /// The second PUT to the claim key fails: once as a renewal, once as a
+    /// completion. Neither confirms a loss, so the entry stays, unrenewed,
+    /// until the guard is dropped.
+    #[tokio::test]
+    async fn a_store_error_leaves_the_entry_unchanged_until_drop() {
+        for renew in [true, false] {
+            let store = faulted_store();
+            let clock = FixedClock::new(0);
+            let table = HeldClaims::new();
+            let guard = listed_guard(&clock, 1, &table);
+            acquired(&guard, &store).await;
+            let entry = fresh_entry(&guard, 0);
+
+            clock.set(1_000_000_000);
+            if renew {
+                guard
+                    .checkpoint(&store, Checkpoint::MergeLoop)
+                    .await
+                    .expect_err("renewal store error");
+            } else {
+                guard
+                    .complete(&store)
+                    .await
+                    .expect_err("completion store error");
+            }
+            assert_eq!(
+                store.fault_count(Op::Put, ravel_object_store::fault::FaultKind::Transient),
+                1
+            );
+            assert_eq!(table.snapshot(), vec![entry]);
+            drop(guard);
+            assert_eq!(table.snapshot(), vec![]);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_work_ids_are_listed_in_work_id_order() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(0);
+        let on_shard =
+            |shard: u32| Bucket::new(TenantId::new("acme").hash(), Signal::Logs, shard, HOUR);
+        let work_id = |b: &Bucket| {
+            WorkIdentity::new(b.tenant_hash, b.signal, b.shard, b.ingest_hour_bucket).work_id()
+        };
+        let mut buckets = [on_shard(0), on_shard(1)];
+        buckets.sort_by_key(work_id);
+        let expected: Vec<WorkId> = buckets.iter().map(work_id).collect();
+
+        // Both acquisition orders, so insertion order cannot pass for sorting.
+        for order in [[0, 1], [1, 0]] {
+            let table = HeldClaims::new();
+            let mut guards = Vec::new();
+            for i in order {
+                let guard = ClaimGuard::with_held_claims(
+                    &buckets[i],
+                    &participant(1, &clock),
+                    cfg(),
+                    None,
+                    table.clone(),
+                );
+                acquired(&guard, &store).await;
+                guards.push(guard);
+            }
+            let listed: Vec<WorkId> = table.snapshot().iter().map(|e| e.work_id).collect();
+            assert_eq!(listed, expected);
+        }
     }
 }
