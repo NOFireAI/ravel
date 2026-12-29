@@ -11,6 +11,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ravel_object_store::{GetOutcome, GetRange, ObjectMeta, ObjectStoreBackend, StoreError};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// The largest registry record a live-set read accepts (ADR-1918 decision 5,
 /// ADR-3130 decision 4). The reader asks for one byte more, so a longer
@@ -22,8 +24,10 @@ pub const MAX_RECORD_BYTES: u64 = 4096;
 /// `ravel_query_worker_record_rejects_total` and
 /// `ravel_maintain_worker_record_rejects_total`. A key that is not a UUID and
 /// a record skipped before the GET because its LIST modification time is
-/// outside the liveness window are not rejects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// outside the liveness window are not rejects. Serializes as
+/// [`reason`](Self::reason).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecordReject {
     /// The record decoded but carried no MAC (for the maintain registry, also
     /// any record whose `format_version` is not the current one).
@@ -71,6 +75,73 @@ impl RecordReject {
             RecordReject::StaleStamp => 4,
         }
     }
+}
+
+/// One registry record a detail read did not admit, and the first check it
+/// failed. A detail read reports a record that verified with a stamp outside
+/// the window as stale instead, so `reason` is not
+/// [`RecordReject::StaleStamp`] there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedRecord {
+    pub key: String,
+    pub reason: RecordReject,
+}
+
+/// A registry key whose LIST modification time is past the liveness window. It
+/// was not fetched, so nothing in its record was checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfetchedRecord {
+    pub key: String,
+    /// The process id the key names.
+    pub process_id: Uuid,
+    pub last_modified_unix_ms: i64,
+}
+
+/// Why [`parse_record_key_file`] refused a key file. Names a line, not its
+/// content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKeyFileError {
+    /// This 1-based line is neither blank, a comment, nor 64 hex characters.
+    MalformedLine(usize),
+    /// The file has no key line.
+    Empty,
+}
+
+impl std::fmt::Display for RecordKeyFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RecordKeyFileError::MalformedLine(line) => write!(
+                f,
+                "line {line} is not a 32-byte key: expected exactly 64 hex characters"
+            ),
+            RecordKeyFileError::Empty => f.write_str(
+                "must contain at least one 32-byte key (64 hex characters on its own line)",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecordKeyFileError {}
+
+/// Parse the text of a record key file: one 32-byte key per non-empty line, as
+/// 64 hex characters, in file order (the first mints). Whitespace around a line
+/// is trimmed; blank lines and lines starting with `#` are ignored.
+pub fn parse_record_key_file(text: &str) -> Result<Vec<[u8; 32]>, RecordKeyFileError> {
+    let mut keys = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut key = [0u8; 32];
+        hex::decode_to_slice(line, &mut key)
+            .map_err(|_| RecordKeyFileError::MalformedLine(index + 1))?;
+        keys.push(key);
+    }
+    if keys.is_empty() {
+        return Err(RecordKeyFileError::Empty);
+    }
+    Ok(keys)
 }
 
 /// Cumulative [`RecordReject`] counts of one process's live-set reads.
@@ -173,4 +244,74 @@ pub(crate) async fn read_bounded(
         return Ok(Err(RecordReject::Oversize));
     }
     Ok(Ok(got))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// The cases the server's tests of its private copy cover (a first key, a
+    /// comment, a blank line and a second key; a line that is no key; a file of
+    /// comments only), plus each length and character boundary.
+    #[test]
+    fn parse_record_key_file_accepts_and_refuses_as_the_server_does() {
+        let (cd, ef) = ("cd".repeat(32), "ef".repeat(32));
+        let ok = |text: &str| parse_record_key_file(text).expect("accepted");
+        assert_eq!(ok(&format!("{}\n", "ab".repeat(32))), [[0xab; 32]]);
+        assert_eq!(
+            ok(&format!("# new first\n{cd}\n\n{ef}\n")),
+            [[0xcd; 32], [0xef; 32]],
+            "file order"
+        );
+        assert_eq!(
+            ok(&format!(
+                "  {}\t\r\n  # indented comment\n{ef}",
+                cd.to_uppercase()
+            )),
+            [[0xcd; 32], [0xef; 32]],
+            "trimmed, either hex case, no final newline"
+        );
+
+        let err = |text: &str| parse_record_key_file(text).expect_err("refused");
+        assert_eq!(err("not a key\n"), RecordKeyFileError::MalformedLine(1));
+        for bad in [
+            cd[..62].to_string(),
+            cd[..63].to_string(),
+            format!("{cd}cd"),
+            format!("{}zz", &cd[..62]),
+            format!("{cd} # trailing comment"),
+        ] {
+            assert_eq!(
+                err(&format!("# c\n{ef}\n{bad}\n")),
+                RecordKeyFileError::MalformedLine(3),
+                "{bad}"
+            );
+        }
+        for empty in ["", "\n \n", "# comments only\n\n"] {
+            assert_eq!(err(empty), RecordKeyFileError::Empty, "{empty:?}");
+        }
+
+        assert_eq!(
+            RecordKeyFileError::MalformedLine(3).to_string(),
+            "line 3 is not a 32-byte key: expected exactly 64 hex characters"
+        );
+        assert_eq!(
+            RecordKeyFileError::Empty.to_string(),
+            "must contain at least one 32-byte key (64 hex characters on its own line)"
+        );
+    }
+
+    /// The serialized reason is the metric label.
+    #[test]
+    fn a_reject_serializes_as_its_metric_label() {
+        for reason in RecordReject::ALL {
+            let json = serde_json::to_string(&reason).expect("serialize");
+            assert_eq!(json, format!("\"{}\"", reason.reason()));
+            assert_eq!(
+                serde_json::from_str::<RecordReject>(&json).expect("deserialize"),
+                reason
+            );
+        }
+    }
 }

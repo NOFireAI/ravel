@@ -1,0 +1,908 @@
+//! The cluster status answer (ADR-5647 decision 2): the JSON shape meant for
+//! both the admin route and `ravel-cli cluster status --json`, neither of which
+//! is built yet, and the ownership share calculation for its `ownership`
+//! section. Nothing here touches a store.
+//!
+//! In the JSON, ids are hyphenated UUID strings, tenant hashes and work ids are
+//! lowercase hex, signals are their lowercase names, and times and durations
+//! are integer nanoseconds. An absent optional field is omitted, not `null`.
+
+use ravel_types::{Signal, TenantHash};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::claim::WorkId;
+use crate::record_auth::RejectedRecord;
+use crate::worker_set::owner;
+
+/// The `schema` value of [`ClusterStatus`].
+pub const CLUSTER_STATUS_SCHEMA: u32 = 1;
+
+/// What [`Ownership::scope`] says for the discovery loop's units.
+pub const DISCOVERY_LOOP_SCOPE: &str = "(tenant, signal, shard) units of the discovery loop";
+
+/// The `schema` field: serializes as [`CLUSTER_STATUS_SCHEMA`], and refuses to
+/// deserialize from any other number.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct Schema;
+
+impl From<Schema> for u32 {
+    fn from(_: Schema) -> u32 {
+        CLUSTER_STATUS_SCHEMA
+    }
+}
+
+impl TryFrom<u32> for Schema {
+    type Error = String;
+
+    fn try_from(schema: u32) -> Result<Self, String> {
+        if schema == CLUSTER_STATUS_SCHEMA {
+            Ok(Schema)
+        } else {
+            Err(format!("unsupported cluster status schema {schema}"))
+        }
+    }
+}
+
+/// The whole answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClusterStatus {
+    pub schema: Schema,
+    pub responder: Section<Responder>,
+    pub maintain_workers: Section<MaintainWorkers>,
+    pub query_workers: Section<QueryWorkersStatus>,
+    pub ownership: Section<Ownership>,
+    pub claims: Section<Claims>,
+}
+
+/// One section, tagged by `status`, with the fields of `T` beside the tag.
+///
+/// `T` must not have a field named `status`, `read_unix_ns`, `age_ns`,
+/// `reason` or `error`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Section<T> {
+    /// The latest read succeeded and this is its content.
+    Ok {
+        read_unix_ns: i64,
+        /// Age of the read when the answer was made.
+        age_ns: i64,
+        #[serde(flatten)]
+        content: T,
+    },
+    /// The latest read failed; this is the content of the last good one.
+    Degraded {
+        /// When the last good read happened.
+        read_unix_ns: i64,
+        /// Age of the last good read when the answer was made.
+        age_ns: i64,
+        reason: Reason,
+        /// The error of the latest read.
+        error: String,
+        #[serde(flatten)]
+        content: T,
+    },
+    /// There is no content.
+    Unavailable {
+        reason: Reason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// Why a section is degraded or unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// The process runs no maintenance loop.
+    NotMaintaining,
+    /// The process runs without `--distributed-query`.
+    NotDistributedQuery,
+    /// No read has finished since the process started.
+    NotReadYet,
+    /// The store failed or refused the read.
+    StoreError,
+}
+
+/// The process that answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Responder {
+    /// The maintain worker id, which every server process has.
+    #[serde(with = "text")]
+    pub id: Uuid,
+    #[serde(default, with = "text_opt", skip_serializing_if = "Option::is_none")]
+    pub query_worker_id: Option<Uuid>,
+    pub mode: String,
+    pub version: String,
+    pub started_unix_ns: i64,
+    pub uptime_ns: i64,
+}
+
+/// Where the reader's maintain record keys come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    /// A `--maintain-key-file`.
+    File,
+    /// A random key made at process start.
+    Ephemeral,
+    /// The reader has no keys and verified nothing.
+    None,
+}
+
+/// The maintain-worker registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintainWorkers {
+    pub key_source: KeySource,
+    /// What a `bad_mac` reject means for this `key_source` (ADR-5647 decision
+    /// 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    pub liveness_window_ns: i64,
+    pub workers: Vec<MaintainWorker>,
+    pub rejects: Vec<RejectedRecord>,
+}
+
+/// Whether a maintain worker's record is inside the liveness window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintainWorkerState {
+    Live,
+    Stale,
+}
+
+/// One maintain worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintainWorker {
+    #[serde(with = "text")]
+    pub id: Uuid,
+    pub state: MaintainWorkerState,
+    /// Whether the record's MAC verified.
+    pub verified: bool,
+    /// Absent for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ns: Option<i64>,
+    /// Absent for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_unix_ns: Option<i64>,
+    /// The key's modification time, for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_unix_ns: Option<i64>,
+    /// Age of the heartbeat, or of the modification time of a key that was not
+    /// fetched.
+    pub age_ns: i64,
+}
+
+/// The query-worker registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryWorkersStatus {
+    pub liveness_window_ns: i64,
+    pub workers: Vec<QueryWorker>,
+    pub rejects: Vec<RejectedRecord>,
+}
+
+/// Whether a query worker beats, stopped on purpose, or went quiet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryWorkerState {
+    Live,
+    Drained,
+    Stale,
+}
+
+/// One query worker. It has no start time: `QueryWorkerRecord` re-stamps
+/// `started_unix_ns` on every heartbeat, so that value is the heartbeat here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryWorker {
+    #[serde(with = "text")]
+    pub id: Uuid,
+    pub state: QueryWorkerState,
+    /// Whether the record's MAC verified.
+    pub verified: bool,
+    /// Absent for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_endpoint: Option<String>,
+    /// Absent for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    /// Absent for a drained record and for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_unix_ns: Option<i64>,
+    /// The key's modification time, for a key that was not fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified_unix_ns: Option<i64>,
+    /// Absent for a drained record, which carries no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ns: Option<i64>,
+}
+
+/// Which live set the owners were computed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnershipMembers {
+    /// Members whose records verified.
+    Verified,
+    /// Members of a registry read without keys.
+    Unverified,
+    /// The responder alone, because no registry read has succeeded.
+    SelfOnly,
+}
+
+/// Which worker maintains which unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ownership {
+    /// Which units the section covers, such as [`DISCOVERY_LOOP_SCOPE`].
+    pub scope: String,
+    pub members: OwnershipMembers,
+    /// The discovery cycle the units come from. Absent when no loop enumerated
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<u64>,
+    /// `false` when the enumeration left something out; the counts then cover
+    /// the enumerated units only.
+    pub complete: bool,
+    /// Tenants with at least one left-out pair.
+    pub tenants_left_out: u64,
+    /// `(tenant, signal)` pairs whose units could not be enumerated.
+    pub pairs_left_out: u64,
+    #[serde(flatten)]
+    pub share: OwnershipShare,
+    /// The rows of one tenant, when they were asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<TenantUnits>,
+}
+
+/// How evenly a live set shares a list of units.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnershipShare {
+    /// Every member of the live set, sorted by id, those that own nothing
+    /// included.
+    pub workers: Vec<WorkerUnits>,
+    /// The largest unit count over the mean unit count: 1 is an even split.
+    /// Absent when there is no worker or no unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest_over_mean: Option<f64>,
+}
+
+/// How many units one worker owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerUnits {
+    #[serde(with = "text")]
+    pub id: Uuid,
+    pub units: u64,
+}
+
+/// The unit rows of one tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantUnits {
+    #[serde(with = "text")]
+    pub tenant_hash: TenantHash,
+    /// The enumeration neither held nor left out this tenant.
+    pub unknown_tenant: bool,
+    pub units: Vec<UnitRow>,
+}
+
+/// One unit and its owner, or one signal whose units are unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitRow {
+    #[serde(with = "text")]
+    pub signal: Signal,
+    /// Absent on a `not_enumerated` row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<u32>,
+    /// Absent on a `not_enumerated` row.
+    #[serde(default, with = "text_opt", skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Uuid>,
+    /// The enumeration left this signal of the tenant out.
+    pub not_enumerated: bool,
+}
+
+/// Compaction claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claims {
+    pub claims: Vec<ClaimRow>,
+    /// A request cap was reached before every recent claim was read.
+    pub truncated: bool,
+    /// Listed recent claims that were not read. A lower bound when
+    /// `list_incomplete` is set.
+    pub not_fetched: u64,
+    /// The listing stopped at its page cap, so more claims may exist.
+    pub list_incomplete: bool,
+}
+
+/// What a claim's payload says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimRowState {
+    Running,
+    Completed,
+    /// The payload cannot be read.
+    Malformed,
+    /// The payload has a format version this build does not know.
+    VersionProtected,
+}
+
+/// One compaction claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRow {
+    #[serde(with = "text")]
+    pub work_id: WorkId,
+    /// What the claim is for, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<ClaimUnit>,
+    /// The work id matched no unit the reader knows.
+    pub unidentified: bool,
+    pub state: ClaimRowState,
+    #[serde(default, with = "text_opt", skip_serializing_if = "Option::is_none")]
+    pub owner_process_id: Option<Uuid>,
+    #[serde(default, with = "text_opt", skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewed_count: Option<u32>,
+    /// Time since the claim was last written. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ns: Option<i64>,
+    /// The lease the claim is judged by. Absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ns: Option<i64>,
+    pub lease_expired: bool,
+}
+
+/// The compaction bucket a claim covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimUnit {
+    #[serde(with = "text")]
+    pub tenant_hash: TenantHash,
+    #[serde(with = "text")]
+    pub signal: Signal,
+    pub shard: u32,
+    /// The ingest hour bucket.
+    pub hour: u32,
+}
+
+/// Count the units each member of `live_set` owns, by [`owner`]. `units` are
+/// keys as [`unit_key`](crate::worker_set::unit_key) builds them. A repeated
+/// member counts once.
+///
+/// With no unit, every member has a count of 0 and there is no ratio. With an
+/// empty live set there is no member and no ratio.
+pub fn ownership_share<I>(units: I, live_set: &[Uuid]) -> OwnershipShare
+where
+    I: IntoIterator,
+    I::Item: AsRef<[u8]>,
+{
+    let mut workers: Vec<WorkerUnits> = live_set
+        .iter()
+        .map(|id| WorkerUnits { id: *id, units: 0 })
+        .collect();
+    workers.sort_by_key(|worker| worker.id);
+    workers.dedup_by_key(|worker| worker.id);
+    for unit in units {
+        let slot = owner(unit.as_ref(), live_set)
+            .and_then(|id| workers.binary_search_by_key(&id, |worker| worker.id).ok())
+            .and_then(|index| workers.get_mut(index));
+        if let Some(worker) = slot {
+            worker.units += 1;
+        }
+    }
+    let total: u64 = workers.iter().map(|worker| worker.units).sum();
+    let largest = workers.iter().map(|worker| worker.units).max().unwrap_or(0);
+    let largest_over_mean =
+        (total > 0).then(|| largest as f64 * workers.len() as f64 / total as f64);
+    OwnershipShare {
+        workers,
+        largest_over_mean,
+    }
+}
+
+/// A value with one text form in the answer.
+trait Text: Sized {
+    fn to_text(&self) -> String;
+    /// Accepts at least every [`to_text`](Self::to_text) output.
+    fn from_text(text: &str) -> Option<Self>;
+
+    /// The value whose text form is exactly `text`.
+    fn from_exact_text(text: &str) -> Option<Self> {
+        Self::from_text(text).filter(|value| value.to_text() == text)
+    }
+}
+
+impl Text for Uuid {
+    fn to_text(&self) -> String {
+        self.to_string()
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        Uuid::parse_str(text).ok()
+    }
+}
+
+impl Text for TenantHash {
+    fn to_text(&self) -> String {
+        self.to_hex()
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        TenantHash::from_hex(text).ok()
+    }
+}
+
+impl Text for WorkId {
+    fn to_text(&self) -> String {
+        self.hex()
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        let mut bytes = [0u8; 32];
+        hex::decode_to_slice(text, &mut bytes).ok()?;
+        Some(WorkId(bytes))
+    }
+}
+
+impl Text for Signal {
+    fn to_text(&self) -> String {
+        match self {
+            Signal::Metrics => "metrics",
+            Signal::Logs => "logs",
+            Signal::Spans => "spans",
+            Signal::Profiles => "profiles",
+            Signal::Alerts => "alerts",
+            Signal::Audit => "audit",
+        }
+        .to_string()
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        [
+            Signal::Metrics,
+            Signal::Logs,
+            Signal::Spans,
+            Signal::Profiles,
+            Signal::Alerts,
+            Signal::Audit,
+        ]
+        .into_iter()
+        .find(|signal| signal.to_text() == text)
+    }
+}
+
+/// `#[serde(with)]` for a [`Text`] field.
+mod text {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::Text;
+
+    pub fn serialize<T: Text, S: Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&value.to_text())
+    }
+
+    pub fn deserialize<'de, T: Text, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+        let text = String::deserialize(d)?;
+        T::from_exact_text(&text)
+            .ok_or_else(|| D::Error::custom(format!("{text:?} is not in the expected form")))
+    }
+}
+
+/// `#[serde(with)]` for an optional [`Text`] field.
+mod text_opt {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::Text;
+
+    pub fn serialize<T: Text, S: Serializer>(value: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => s.serialize_some(&value.to_text()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T: Text, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            Some(text) => T::from_exact_text(&text)
+                .map(Some)
+                .ok_or_else(|| D::Error::custom(format!("{text:?} is not in the expected form"))),
+            None => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::record_auth::RecordReject;
+    use crate::worker_set::unit_key;
+
+    use super::*;
+
+    const A: Uuid = Uuid::from_u128(0xA);
+    const B: Uuid = Uuid::from_u128(0xB);
+    const C: Uuid = Uuid::from_u128(0xC);
+    const TENANT: TenantHash = TenantHash([0xAB; 16]);
+
+    fn ok<T>(content: T) -> Section<T> {
+        Section::Ok {
+            read_unix_ns: 1_000,
+            age_ns: 5,
+            content,
+        }
+    }
+
+    fn maintain_workers() -> MaintainWorkers {
+        MaintainWorkers {
+            key_source: KeySource::Ephemeral,
+            hint: Some("started without a key file".into()),
+            liveness_window_ns: 180_000_000_000,
+            workers: vec![
+                MaintainWorker {
+                    id: A,
+                    state: MaintainWorkerState::Live,
+                    verified: true,
+                    started_unix_ns: Some(i64::MAX),
+                    heartbeat_unix_ns: Some(-1),
+                    last_modified_unix_ns: None,
+                    age_ns: 7,
+                },
+                MaintainWorker {
+                    id: B,
+                    state: MaintainWorkerState::Stale,
+                    verified: false,
+                    started_unix_ns: None,
+                    heartbeat_unix_ns: None,
+                    last_modified_unix_ns: Some(900),
+                    age_ns: 100,
+                },
+            ],
+            rejects: vec![RejectedRecord {
+                key: "sys/maintain/workers/x".into(),
+                reason: RecordReject::BadMac,
+            }],
+        }
+    }
+
+    /// Every optional field present in at least one row.
+    fn full() -> ClusterStatus {
+        ClusterStatus {
+            schema: Schema,
+            responder: ok(Responder {
+                id: A,
+                query_worker_id: Some(B),
+                mode: "all".into(),
+                version: "0.40.0".into(),
+                started_unix_ns: 1,
+                uptime_ns: 2,
+            }),
+            maintain_workers: ok(maintain_workers()),
+            query_workers: ok(QueryWorkersStatus {
+                liveness_window_ns: 180_000_000_000,
+                workers: vec![
+                    QueryWorker {
+                        id: B,
+                        state: QueryWorkerState::Live,
+                        verified: true,
+                        fragment_endpoint: Some("10.0.0.1:9443".into()),
+                        protocol_version: Some(3),
+                        heartbeat_unix_ns: Some(995),
+                        last_modified_unix_ns: None,
+                        age_ns: Some(5),
+                    },
+                    QueryWorker {
+                        id: C,
+                        state: QueryWorkerState::Drained,
+                        verified: true,
+                        fragment_endpoint: Some("10.0.0.2:9443".into()),
+                        protocol_version: Some(3),
+                        heartbeat_unix_ns: None,
+                        last_modified_unix_ns: None,
+                        age_ns: None,
+                    },
+                ],
+                rejects: vec![],
+            }),
+            ownership: ok(Ownership {
+                scope: DISCOVERY_LOOP_SCOPE.into(),
+                members: OwnershipMembers::SelfOnly,
+                cycle: Some(12),
+                complete: false,
+                tenants_left_out: 1,
+                pairs_left_out: 2,
+                share: OwnershipShare {
+                    workers: vec![
+                        WorkerUnits { id: A, units: 3 },
+                        WorkerUnits { id: B, units: 1 },
+                    ],
+                    largest_over_mean: Some(1.5),
+                },
+                tenant: Some(TenantUnits {
+                    tenant_hash: TENANT,
+                    unknown_tenant: false,
+                    units: vec![
+                        UnitRow {
+                            signal: Signal::Logs,
+                            shard: Some(0),
+                            owner: Some(A),
+                            not_enumerated: false,
+                        },
+                        UnitRow {
+                            signal: Signal::Spans,
+                            shard: None,
+                            owner: None,
+                            not_enumerated: true,
+                        },
+                    ],
+                }),
+            }),
+            claims: ok(Claims {
+                claims: vec![
+                    ClaimRow {
+                        work_id: WorkId([0xCD; 32]),
+                        unit: Some(ClaimUnit {
+                            tenant_hash: TENANT,
+                            signal: Signal::Metrics,
+                            shard: 3,
+                            hour: 480_000,
+                        }),
+                        unidentified: false,
+                        state: ClaimRowState::Running,
+                        owner_process_id: Some(A),
+                        attempt_id: Some(B),
+                        renewed_count: Some(4),
+                        age_ns: Some(10),
+                        lease_ns: Some(300_000_000_000),
+                        lease_expired: false,
+                    },
+                    ClaimRow {
+                        work_id: WorkId([0xEF; 32]),
+                        unit: None,
+                        unidentified: true,
+                        state: ClaimRowState::Malformed,
+                        owner_process_id: None,
+                        attempt_id: None,
+                        renewed_count: None,
+                        age_ns: None,
+                        lease_ns: None,
+                        lease_expired: true,
+                    },
+                ],
+                truncated: true,
+                not_fetched: 9,
+                list_incomplete: true,
+            }),
+        }
+    }
+
+    fn unavailable<T>(reason: Reason) -> Section<T> {
+        Section::Unavailable {
+            reason,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_full_answer_round_trips_through_json() {
+        let status = full();
+        let json = serde_json::to_string(&status).expect("serialize");
+        let back: ClusterStatus = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, status);
+    }
+
+    /// The exact text of what a gateway answers, plus one degraded section that
+    /// keeps its content.
+    #[test]
+    fn a_small_answer_has_the_pinned_json_text() {
+        let status = ClusterStatus {
+            schema: Schema,
+            responder: ok(Responder {
+                id: A,
+                query_worker_id: None,
+                mode: "gateway".into(),
+                version: "0.40.0".into(),
+                started_unix_ns: 1,
+                uptime_ns: 999,
+            }),
+            maintain_workers: Section::Unavailable {
+                reason: Reason::StoreError,
+                error: Some("access denied".into()),
+            },
+            query_workers: unavailable(Reason::NotDistributedQuery),
+            ownership: Section::Degraded {
+                read_unix_ns: 800,
+                age_ns: 200,
+                reason: Reason::StoreError,
+                error: "listing failed".into(),
+                content: Ownership {
+                    scope: "units".into(),
+                    members: OwnershipMembers::Verified,
+                    cycle: Some(2),
+                    complete: true,
+                    tenants_left_out: 0,
+                    pairs_left_out: 0,
+                    share: OwnershipShare {
+                        workers: vec![WorkerUnits { id: A, units: 4 }],
+                        largest_over_mean: Some(1.0),
+                    },
+                    tenant: Some(TenantUnits {
+                        tenant_hash: TENANT,
+                        unknown_tenant: true,
+                        units: vec![],
+                    }),
+                },
+            },
+            claims: unavailable(Reason::NotMaintaining),
+        };
+        let json = serde_json::to_string(&status).expect("serialize");
+        let a = "00000000-0000-0000-0000-00000000000a";
+        let tenant = "abababababababababababababababab";
+        assert_eq!(
+            json,
+            format!(
+                concat!(
+                    r#"{{"schema":1,"#,
+                    r#""responder":{{"status":"ok","read_unix_ns":1000,"age_ns":5,"id":"{a}","#,
+                    r#""mode":"gateway","version":"0.40.0","started_unix_ns":1,"uptime_ns":999}},"#,
+                    r#""maintain_workers":{{"status":"unavailable","reason":"store_error","#,
+                    r#""error":"access denied"}},"#,
+                    r#""query_workers":{{"status":"unavailable","#,
+                    r#""reason":"not_distributed_query"}},"#,
+                    r#""ownership":{{"status":"degraded","read_unix_ns":800,"age_ns":200,"#,
+                    r#""reason":"store_error","error":"listing failed","scope":"units","#,
+                    r#""members":"verified","cycle":2,"complete":true,"tenants_left_out":0,"#,
+                    r#""pairs_left_out":0,"workers":[{{"id":"{a}","units":4}}],"#,
+                    r#""largest_over_mean":1.0,"tenant":{{"tenant_hash":"{tenant}","#,
+                    r#""unknown_tenant":true,"units":[]}}}},"#,
+                    r#""claims":{{"status":"unavailable","reason":"not_maintaining"}}}}"#,
+                ),
+                a = a,
+                tenant = tenant,
+            )
+        );
+        let back: ClusterStatus = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, status);
+    }
+
+    #[test]
+    fn a_degraded_section_keeps_its_content_and_every_reason_has_its_name() {
+        for (reason, name) in [
+            (Reason::NotMaintaining, "not_maintaining"),
+            (Reason::NotDistributedQuery, "not_distributed_query"),
+            (Reason::NotReadYet, "not_read_yet"),
+            (Reason::StoreError, "store_error"),
+        ] {
+            let gone: Section<MaintainWorkers> = unavailable(reason);
+            assert_eq!(
+                serde_json::to_string(&gone).expect("serialize"),
+                format!(r#"{{"status":"unavailable","reason":"{name}"}}"#)
+            );
+
+            let degraded = Section::Degraded {
+                read_unix_ns: 10,
+                age_ns: 1,
+                reason,
+                error: "boom".into(),
+                content: maintain_workers(),
+            };
+            let value = serde_json::to_value(&degraded).expect("serialize");
+            assert_eq!(value["status"], "degraded");
+            assert_eq!(value["reason"], name);
+            assert_eq!(value["error"], "boom");
+            assert_eq!(value["read_unix_ns"], 10);
+            assert_eq!(value["key_source"], "ephemeral");
+            assert_eq!(value["workers"][1]["id"], B.to_string());
+            assert_eq!(value["workers"][1]["verified"], false);
+            assert_eq!(value["rejects"][0]["reason"], "bad_mac");
+            let back: Section<MaintainWorkers> =
+                serde_json::from_value(value).expect("deserialize");
+            assert_eq!(back, degraded);
+        }
+    }
+
+    /// A schema, reason, id, hash or signal outside the shape is refused.
+    #[test]
+    fn values_outside_the_shape_are_refused() {
+        let json = serde_json::to_string(&full()).expect("serialize");
+        for (from, to) in [
+            (r#""schema":1"#, r#""schema":2"#),
+            (r#""status":"ok""#, r#""status":"fine""#),
+            (r#""reason":"bad_mac""#, r#""reason":"other""#),
+            (
+                r#""id":"00000000-0000-0000-0000-00000000000a""#,
+                r#""id":"0000000000000000000000000000000a""#,
+            ),
+            (r#""tenant_hash":"abababab"#, r#""tenant_hash":"ABababab"#),
+            (r#""work_id":"cdcd"#, r#""work_id":"cd"#),
+            (r#""signal":"logs""#, r#""signal":"log""#),
+        ] {
+            assert!(json.contains(from), "{from} is in the answer");
+            let bad = json.replacen(from, to, 1);
+            serde_json::from_str::<ClusterStatus>(&bad).expect_err(to);
+        }
+    }
+
+    #[test]
+    fn every_signal_has_one_text_form() {
+        for (signal, name) in [
+            (Signal::Metrics, "metrics"),
+            (Signal::Logs, "logs"),
+            (Signal::Spans, "spans"),
+            (Signal::Profiles, "profiles"),
+            (Signal::Alerts, "alerts"),
+            (Signal::Audit, "audit"),
+        ] {
+            assert_eq!(signal.to_text(), name);
+            assert_eq!(Signal::from_exact_text(name), Some(signal));
+        }
+    }
+
+    /// Owners recomputed here from the documented weight,
+    /// `blake3(unit_key || process_id)`, give the counts; the ratio is the
+    /// largest count over 12 units / 3 workers.
+    #[test]
+    fn ownership_share_counts_units_and_skew_exactly() {
+        let units: Vec<Vec<u8>> = (0..12)
+            .map(|shard| unit_key(&TENANT, Signal::Metrics, shard))
+            .collect();
+        let owned = |id: Uuid| {
+            let weight =
+                |unit: &[u8], w: Uuid| *blake3::hash(&[unit, w.as_bytes()].concat()).as_bytes();
+            units
+                .iter()
+                .filter(|unit| {
+                    [A, B, C]
+                        .into_iter()
+                        .all(|other| weight(unit, id) >= weight(unit, other))
+                })
+                .count() as u64
+        };
+        assert_eq!([owned(A), owned(B), owned(C)], PINNED);
+
+        // Out of order and with a repeat: the result is sorted and counts C once.
+        let share = ownership_share(&units, &[C, A, B, C]);
+        assert_eq!(
+            share,
+            OwnershipShare {
+                workers: vec![
+                    WorkerUnits {
+                        id: A,
+                        units: PINNED[0]
+                    },
+                    WorkerUnits {
+                        id: B,
+                        units: PINNED[1]
+                    },
+                    WorkerUnits {
+                        id: C,
+                        units: PINNED[2]
+                    },
+                ],
+                largest_over_mean: Some(PINNED_RATIO),
+            }
+        );
+
+        let alone = ownership_share(&units, &[B]);
+        assert_eq!(alone.workers, [WorkerUnits { id: B, units: 12 }]);
+        assert_eq!(alone.largest_over_mean, Some(1.0));
+    }
+
+    #[test]
+    fn ownership_share_of_nothing_has_no_ratio() {
+        let none: [Vec<u8>; 0] = [];
+        assert_eq!(
+            ownership_share(&none, &[B, A]),
+            OwnershipShare {
+                workers: vec![
+                    WorkerUnits { id: A, units: 0 },
+                    WorkerUnits { id: B, units: 0 },
+                ],
+                largest_over_mean: None,
+            }
+        );
+        let one = [unit_key(&TENANT, Signal::Logs, 0)];
+        assert_eq!(ownership_share(&one, &[]), OwnershipShare::default());
+        assert_eq!(ownership_share(&none, &[]), OwnershipShare::default());
+    }
+
+    const PINNED: [u64; 3] = [1, 5, 6];
+    const PINNED_RATIO: f64 = 1.5;
+}
