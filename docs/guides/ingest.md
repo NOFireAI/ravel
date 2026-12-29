@@ -271,7 +271,8 @@ Acked buffered rows can be lost in these cases:
   `max_flush_lifetime`, the budget for those store calls, defaults to
   3600 s. It runs from the
   moment the permit is granted, not from flush open, and it is not tunable
-  from the server. This case is therefore a stuck backend and not a queue
+  from the server. A PUT that fails with a retryable error is tried again until
+  then. This case is therefore a stuck backend and not a queue
   wait. `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes
   (`cause="retry_exhausted"` below).
 - **A flush past its flush-open deadline.** The flush is abandoned without

@@ -1243,11 +1243,12 @@ async fn a_failed_spans_load_reports_the_tokens_that_landed() {
     let pq = dir.path().join("spans.parquet");
     write_parquet(&pq, &fixture_batch(&fixtures));
 
-    // Fail the FOURTH span data-object PUT and every retry of it, so the first
-    // three batches are durable and the last batch's flush is abandoned. The
+    // Refuse the FOURTH span data-object PUT for good, so the first
+    // three batches are durable and the last batch's flush is abandoned at
+    // once: a retryable fault would be retried until the flush deadline. The
     // key filter `/s/l0/` matches only span data objects, not the provisioning
     // record or commit records, so the first three data PUTs pass through.
-    let fault = ScriptedFault::Transient("injected PUT failure".into());
+    let fault = ScriptedFault::Permanent("injected PUT failure".into());
     let mut seq = Sequence::new(Op::Put).with_key_contains("/s/l0/");
     for _ in 0..3 {
         seq = seq.then_passthrough();
