@@ -2410,7 +2410,7 @@ waiting for their ack.
 | max_flush_delay | 2 s (`--max-flush-delay`) |
 | max_flush_delay_idle | 40 s (`--max-flush-delay-idle`) |
 | strict flush policy (process default, all strict surfaces) | `aged` (`--strict-flush-policy`, `RAVEL_STRICT_FLUSH_POLICY`; `arrival` opens a strict write's flush on arrival) |
-| default ingest mode (OTLP and OTAP request with no mode header and no idempotency key) | `buffered` (`--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`; `strict` for no acknowledged loss in a crash; Remote Write ignores it) |
+| default ingest mode (OTLP and OTAP request with no mode header and no idempotency key) | `buffered` (`--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`; `strict` for no acknowledged loss in a crash or a storage outage; Remote Write ignores it) |
 | required ingest mode (every OTLP and OTAP request) | `none` (`--required-ingest-mode`, `RAVEL_REQUIRED_INGEST_MODE`; `strict` overrides the default ingest mode and a `buffered` header; Remote Write ignores it) |
 | min_flush_bytes (object bytes, not buffered memory) | 256 KiB (`--min-flush-bytes`) |
 | idle_flush_byte_floor (object bytes, all three pipelines) | 0 = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |

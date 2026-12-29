@@ -1685,7 +1685,7 @@ pub struct Cli {
     /// its time budget (docs/consistency-model.md, buffered mode). `strict`
     /// answers once the data object and its commit record are in object
     /// storage, as every request without a header was answered before
-    /// ADR-5361; it is the setting for no acknowledged loss in a crash. A
+    /// ADR-5361; it is the setting for no acknowledged loss in a crash or a storage outage. A
     /// request's `x-ravel-ingest-mode` header overrides this flag in both
     /// directions unless `--required-ingest-mode strict` is set, which
     /// overrides both, a header value Ravel does not know (an empty or unreadable

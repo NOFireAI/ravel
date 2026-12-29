@@ -172,7 +172,7 @@ fn the_buffered_default_is_logged_with_its_risk_and_the_flag() {
         .find(|line| line.contains("default ingest mode is buffered"))
         .unwrap_or_else(|| panic!("no startup line for the default; stdout: {stdout}"));
     assert!(
-        line.contains("a crash can lose acknowledged data"),
+        line.contains("a crash or a storage outage can lose acknowledged data"),
         "{line}"
     );
     assert!(line.contains("--default-ingest-mode strict"), "{line}");

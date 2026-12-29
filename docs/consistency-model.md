@@ -47,7 +47,8 @@ before its flush opens (buffered mode below has the exact window).
 Acknowledged rows can also be lost without a crash, when a flush cannot
 complete within its time budget (buffered mode below lists the cases).
 `--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict`
-on each request, is the setting for no acknowledged loss in a crash, with the
+on each request, is the setting for no acknowledged loss in a crash or a storage
+outage, with the
 guarantee strict mode states below. With `--required-ingest-mode strict`
 (`RAVEL_REQUIRED_INGEST_MODE`, default `none`; ADR-5479 decision 3) every OTLP
 and OTAP request is strict: one that the rules above would leave buffered is
@@ -78,7 +79,9 @@ Strict mode (`--default-ingest-mode strict`, or per request with the
   bucket; ADR-0010 §2).
 - After a strict ack, no crash of any Ravel process may lose that data.
   Object-store durability is the floor: data survives anything the object
-  store survives.
+  store survives. An outage of the store loses no strict-acked data either: a
+  strict write whose flush cannot be stored is answered with an error, not an
+  acknowledgement.
 - A strict write is never acknowledged from a flush the queued-flush cap
   deferred for at least the flush deferral cap (ADR-1642 deferral cap
   amendment): `FLUSH_BOUND_SLACK_HOURS` (2 h) less `max_flush_lifetime`, less

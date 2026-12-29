@@ -118,7 +118,8 @@ one. With `--idle-flush-byte-floor` set, a buffer below that floor can wait up
 to 1 h before its flush opens. A flush that runs past its time budget is
 abandoned and loses its acknowledged rows without any crash.
 
-Strict acknowledgement is the setting for no acknowledged loss in a crash.
+Strict acknowledgement is the setting for no acknowledged loss in a crash or a
+storage outage.
 Run the server with `--default-ingest-mode strict`
 (`RAVEL_DEFAULT_INGEST_MODE=strict`), or send `x-ravel-ingest-mode: strict`
 on a request. Ravel then answers a write only after its data object and
@@ -146,10 +147,11 @@ Wait if:
 - You depend on LogQL, TraceQL, or the Jaeger UI. Ravel serves PromQL and
   SQL, and it has no Jaeger or Tempo API.
 - You need write acknowledgement in single-digit milliseconds and no
-  acknowledged loss in a crash at once. Strict acknowledgement, which
+  acknowledged loss in a crash or a storage outage at once. Strict
+  acknowledgement, which
   guarantees the second, pays an object-store round trip; buffered, the
   default, does not wait for the store and can lose acknowledged rows in a
-  crash.
+  crash or a storage outage.
 
 Know these limits before you send data:
 

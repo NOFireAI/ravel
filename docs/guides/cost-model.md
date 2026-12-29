@@ -56,7 +56,7 @@ The two cases share one threshold. The bands are:
   plus the flush for its acknowledged rows. Under
   `--default-ingest-mode strict`, or with `x-ravel-ingest-mode: strict` on
   each request, the same tenant pays the priority rate and loses no
-  acknowledged row in a crash.
+  acknowledged row in a crash or a storage outage.
 - **Priority**: `max_flush_delay` (2s default). Applies to a buffer with a
   waiter, with enough bytes, or both.
 - **Adaptive priority** (off by default, metrics only): with adaptive flush
