@@ -203,8 +203,7 @@ before its flush opens. Acknowledged rows can also be
 lost without a crash, when a flush cannot complete within its time budget.
 Run the server with
 `--default-ingest-mode strict` for no acknowledged loss in a crash or a storage
-outage without
-changing clients. The
+outage without changing clients. The
 [consistency model](../consistency-model.md#acknowledgement-semantics) states
 both.
 

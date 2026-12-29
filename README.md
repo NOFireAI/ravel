@@ -119,15 +119,13 @@ to 1 h before its flush opens. A flush that runs past its time budget is
 abandoned and loses its acknowledged rows without any crash.
 
 Strict acknowledgement is the setting for no acknowledged loss in a crash or a
-storage outage.
-Run the server with `--default-ingest-mode strict`
-(`RAVEL_DEFAULT_INGEST_MODE=strict`), or send `x-ravel-ingest-mode: strict`
-on a request. Ravel then answers a write only after its data object and
-commit record are in the bucket, and returns one commit token per shard the
-write went through. A query without the token sees the write once the
-catalog's listing picks up its commit record. A request with a non-empty
-`x-ravel-idempotency-key` and no mode header, and every Prometheus Remote
-Write request, is strict.
+storage outage. Run the server with `--default-ingest-mode strict`
+(`RAVEL_DEFAULT_INGEST_MODE=strict`), or send `x-ravel-ingest-mode: strict` on a
+request. Ravel then answers a write only after its data object and commit record
+are in the bucket, and returns one commit token per shard the write went
+through. A query without the token sees the write once the catalog's listing
+picks up its commit record. A request with a non-empty `x-ravel-idempotency-key`
+and no mode header, and every Prometheus Remote Write request, is strict.
 
 The [consistency model](docs/consistency-model.md) is the normative statement
 of both modes, visibility, and crash behavior. The protocols behind it are
@@ -148,10 +146,9 @@ Wait if:
   SQL, and it has no Jaeger or Tempo API.
 - You need write acknowledgement in single-digit milliseconds and no
   acknowledged loss in a crash or a storage outage at once. Strict
-  acknowledgement, which
-  guarantees the second, pays an object-store round trip; buffered, the
-  default, does not wait for the store and can lose acknowledged rows in a
-  crash or a storage outage.
+  acknowledgement, which guarantees the second, pays an object-store round trip;
+  buffered, the default, does not wait for the store and can lose acknowledged
+  rows in a crash or a storage outage.
 
 Know these limits before you send data:
 

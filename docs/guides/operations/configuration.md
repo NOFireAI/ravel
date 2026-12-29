@@ -863,13 +863,12 @@ in both directions, unless a mode is [required](#requiring-strict). An acknowled
   mode). At the default flush settings a small write is not queryable for up
   to about 40 s.
 - `strict` answers only once the data object and its commit record are in
-  object storage and returns a commit token. Choose it when no client may
-  lose an acknowledged write in a crash or a storage outage: audit trails,
-  billing events, data
-  someone must be able to prove was kept. Its guarantee is the one the
-  [consistency model](../../consistency-model.md#acknowledgement-semantics)
-  states. It costs client throughput: a client's rate is bounded by its
-  requests in flight and the flush latency.
+  object storage and returns a commit token. Choose it when no client may lose
+  an acknowledged write in a crash or a storage outage: audit trails, billing
+  events, data someone must be able to prove was kept. Its guarantee is the one
+  the [consistency model](../../consistency-model.md#acknowledgement-semantics)
+  states. It costs client throughput: a client's rate is bounded by its requests
+  in flight and the flush latency.
 
 A header value Ravel does not know, an empty or unreadable one included, is
 strict, as is the header sent more than once with values that are not all
@@ -906,9 +905,8 @@ Kubernetes, `spec.gateway.requiredIngestMode` sets it on the gateway
 Deployment. Prometheus Remote Write is always strict and ignores it.
 
 Set it when you need no acknowledged loss in a crash or a storage outage and do
-not control what
-every sender puts in its header. A sender that hard-codes `buffered` keeps
-working and waits for the flush on each request.
+not control what every sender puts in its header. A sender that hard-codes
+`buffered` keeps working and waits for the flush on each request.
 
 Those requests now count against `--max-pending-strict-acks` (default 8,192)
 until their flush commits, where a buffered request does not. With many

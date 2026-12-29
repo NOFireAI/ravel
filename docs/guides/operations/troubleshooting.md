@@ -330,10 +330,9 @@ and the absence of an `x-ravel-ingest-mode` header on the request.
 token or an immediate read-back. Run the server with
 `--default-ingest-mode strict` (`RAVEL_DEFAULT_INGEST_MODE=strict`) when no
 client may lose an acknowledged write in a crash or a storage outage. A client
-that names
-`buffered` still gets buffered under that default; run the server with
-`--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE=strict`) to make
-its writes strict too.
+that names `buffered` still gets buffered under that default; run the server
+with `--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE=strict`) to
+make its writes strict too.
 
 ### Acknowledged rows dropped without a crash
 
