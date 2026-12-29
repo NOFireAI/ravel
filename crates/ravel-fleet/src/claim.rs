@@ -2322,4 +2322,359 @@ mod tests {
             }
         }
     }
+
+    /// `now` of the claim listing fixture.
+    const LIST_NOW_MS: i64 = 1_700_000_000_000;
+    const ROOMY: ClaimListCaps = ClaimListCaps {
+        max_list_pages: 100,
+        max_gets: 100,
+    };
+
+    type CountedStore = InstrumentedStore<FaultStore<MemoryStore>>;
+
+    /// Completed `[list, get, put, delete, head]` calls, one per LIST page.
+    fn requests(store: &CountedStore) -> [u64; 5] {
+        let snap = store.metrics().snapshot();
+        [
+            snap.op(StoreOp::List).calls,
+            snap.op(StoreOp::Get).calls,
+            snap.op(StoreOp::Put).calls,
+            snap.op(StoreOp::Delete).calls,
+            snap.op(StoreOp::Head).calls,
+        ]
+    }
+
+    /// `n` in every byte, so keys sort by `n`.
+    fn wid(n: u8) -> WorkId {
+        WorkId([n; 32])
+    }
+
+    async fn seed_claim(store: &MemoryStore, key: &str, age_ms: i64, bytes: Vec<u8>) {
+        store.set_clock_ms((LIST_NOW_MS - age_ms) as u64);
+        store
+            .put(key, bytes.into(), PutOptions::create_if_absent())
+            .await
+            .expect("seed claim");
+        store.set_clock_ms(LIST_NOW_MS as u64);
+    }
+
+    fn payload(n: u8, state: ClaimState, lease_ns: i64) -> CompactionClaim {
+        CompactionClaim {
+            format_version: CLAIM_FORMAT_VERSION,
+            owner_process_id: vec![n; 16],
+            attempt_id: vec![n + 100; 16],
+            input_set_hash: Vec::new(),
+            state: state as i32,
+            renewed_count: u32::from(n) * 10,
+            lease_duration_ns: lease_ns,
+            owner_clock_ns: 0,
+        }
+    }
+
+    fn readable(n: u8, state: ClaimState, lease_ns: i64) -> ClaimPayload {
+        ClaimPayload::Readable(ClaimHolder {
+            process_id: Some(Uuid::from_bytes([n; 16])),
+            attempt_id: Some(Uuid::from_bytes([n + 100; 16])),
+            state,
+            renewed_count: u32::from(n) * 10,
+            lease_duration_ns: lease_ns,
+            input_set_hash: Vec::new(),
+            owner_clock_ns: 0,
+        })
+    }
+
+    fn listed(
+        n: u8,
+        payload: ClaimPayload,
+        age_ms: i64,
+        lease_ms: Option<i64>,
+        lease_expired: bool,
+    ) -> ClaimEntry {
+        ClaimEntry {
+            work_id: wid(n),
+            payload,
+            last_modified_unix_ms: LIST_NOW_MS - age_ms,
+            age_ms: Some(age_ms),
+            lease_ms,
+            lease_expired,
+        }
+    }
+
+    const LEASE_NS: i64 = LEASE_MS * 1_000_000;
+
+    /// In key order: a running claim inside its lease, one exactly at its end,
+    /// a completed one, one past the 24 h cap, a malformed one, an empty one,
+    /// one exactly at the 24 h cap whose declared lease is clamped to it, an
+    /// oversize one, and one from a newer build. A key that names no work id
+    /// sorts after them.
+    async fn seed_claims(memory: &MemoryStore) {
+        let encoded =
+            |n, state, lease_ns| CompactionClaim::encode_to_vec(&payload(n, state, lease_ns));
+        let newer = CompactionClaim {
+            format_version: CLAIM_FORMAT_VERSION + 1,
+            ..payload(9, ClaimState::Running, LEASE_NS)
+        };
+        for (n, age_ms, bytes) in [
+            (1, LEASE_MS - 1, encoded(1, ClaimState::Running, LEASE_NS)),
+            (2, LEASE_MS, encoded(2, ClaimState::Running, LEASE_NS)),
+            (3, 1_000, encoded(3, ClaimState::Completed, LEASE_NS)),
+            (
+                4,
+                MAX_OBSERVED_LEASE_MS + 1,
+                encoded(4, ClaimState::Running, LEASE_NS),
+            ),
+            (5, 2_000, vec![0xFF; 9]),
+            (6, 3_000, Vec::new()),
+            (
+                7,
+                MAX_OBSERVED_LEASE_MS,
+                encoded(7, ClaimState::Running, i64::MAX),
+            ),
+            (8, 4_000, vec![0; MAX_RECORD_BYTES as usize + 1]),
+            (9, 5_000, newer.encode_to_vec()),
+        ] {
+            seed_claim(memory, &compaction_claim_key(&wid(n)), age_ms, bytes).await;
+        }
+        let foreign = format!("{COMPACTION_CLAIMS_PREFIX}not-a-work-id");
+        seed_claim(memory, &foreign, 1_000, vec![1]).await;
+    }
+
+    fn all_entries() -> Vec<ClaimEntry> {
+        let ceiling = Some(MAX_OBSERVED_LEASE_MS);
+        let running = ClaimState::Running;
+        vec![
+            listed(
+                1,
+                readable(1, running, LEASE_NS),
+                LEASE_MS - 1,
+                Some(LEASE_MS),
+                false,
+            ),
+            listed(
+                2,
+                readable(2, running, LEASE_NS),
+                LEASE_MS,
+                Some(LEASE_MS),
+                true,
+            ),
+            listed(
+                3,
+                readable(3, ClaimState::Completed, LEASE_NS),
+                1_000,
+                Some(LEASE_MS),
+                false,
+            ),
+            listed(5, ClaimPayload::Malformed, 2_000, ceiling, false),
+            listed(6, ClaimPayload::VersionProtected, 3_000, None, false),
+            listed(
+                7,
+                readable(7, running, i64::MAX),
+                MAX_OBSERVED_LEASE_MS,
+                ceiling,
+                true,
+            ),
+            listed(8, ClaimPayload::Malformed, 4_000, ceiling, false),
+            listed(9, ClaimPayload::VersionProtected, 5_000, None, false),
+        ]
+    }
+
+    /// The fixture store, on which any GET of the claim past the 24 h cap fails.
+    async fn claims_store(memory: MemoryStore) -> CountedStore {
+        seed_claims(&memory).await;
+        InstrumentedStore::new(FaultStore::new(
+            memory,
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Transient("a dead claim".into()))
+                    .with_key_contains(wid(4).hex())
+                    .with_occurrence(Occurrence::Always),
+            ),
+        ))
+    }
+
+    async fn list(store: &CountedStore, max_list_pages: usize, max_gets: usize) -> ClaimListing {
+        let caps = ClaimListCaps {
+            max_list_pages,
+            max_gets,
+        };
+        list_claims(store, LIST_NOW_MS * 1_000_000, caps)
+            .await
+            .expect("list claims")
+    }
+
+    /// 10 keys: 9 claims, of which 1 is past the 24 h cap, and 1 foreign key.
+    /// 8 GETs. At page size 2 that is 5 full pages plus the empty one the
+    /// store offers after a full page = 6 LISTs.
+    #[tokio::test]
+    async fn claim_listing_reports_each_recent_claim_and_writes_nothing() {
+        for (memory, pages) in [(MemoryStore::new(), 1), (MemoryStore::with_page_size(2), 6)] {
+            let store = claims_store(memory).await;
+            assert_eq!(
+                list(&store, ROOMY.max_list_pages, ROOMY.max_gets).await,
+                ClaimListing {
+                    entries: all_entries(),
+                    truncated: false,
+                    not_fetched: 0,
+                    list_incomplete: false,
+                    past_lease_cap: 1,
+                    foreign_keys: 1,
+                    vanished: 0,
+                }
+            );
+            assert_eq!(requests(&store), [pages, 8, 0, 0, 0]);
+            assert_eq!(store.inner().fault_count(Op::Get, FaultKind::Transient), 0);
+        }
+    }
+
+    /// The GET cap leaves 8 - 3 = 5 recent claims unread. A cap of exactly 8
+    /// leaves none and is no truncation.
+    #[tokio::test]
+    async fn claim_listing_get_cap_truncates_with_the_exact_count() {
+        let store = claims_store(MemoryStore::new()).await;
+        let expected = |gets: usize| ClaimListing {
+            entries: all_entries()[..gets].to_vec(),
+            truncated: gets < 8,
+            not_fetched: 8 - gets as u64,
+            list_incomplete: false,
+            past_lease_cap: 1,
+            foreign_keys: 1,
+            vanished: 0,
+        };
+        assert_eq!(list(&store, 100, 3).await, expected(3));
+        assert_eq!(requests(&store), [1, 3, 0, 0, 0]);
+        assert_eq!(list(&store, 100, 0).await, expected(0));
+        assert_eq!(requests(&store), [2, 3, 0, 0, 0]);
+        assert_eq!(list(&store, 100, 8).await, expected(8));
+        assert_eq!(requests(&store), [3, 11, 0, 0, 0]);
+    }
+
+    /// Two pages of 2 show claims 1 to 4, of which 3 are recent. With a GET cap
+    /// of 1 on top, 2 of those are left unread. The last page being the last
+    /// allowed one is no truncation.
+    #[tokio::test]
+    async fn claim_listing_page_cap_truncates_with_the_exact_count_of_listed_claims() {
+        let store = claims_store(MemoryStore::with_page_size(2)).await;
+        let expected = |gets: usize| ClaimListing {
+            entries: all_entries()[..gets].to_vec(),
+            truncated: true,
+            not_fetched: 3 - gets as u64,
+            list_incomplete: true,
+            past_lease_cap: 1,
+            foreign_keys: 0,
+            vanished: 0,
+        };
+        assert_eq!(list(&store, 2, 100).await, expected(3));
+        assert_eq!(requests(&store), [2, 3, 0, 0, 0]);
+        assert_eq!(list(&store, 2, 1).await, expected(1));
+        assert_eq!(requests(&store), [4, 4, 0, 0, 0]);
+
+        assert_eq!(
+            list(&store, 0, 100).await,
+            ClaimListing {
+                truncated: true,
+                list_incomplete: true,
+                ..ClaimListing::default()
+            }
+        );
+        assert_eq!(requests(&store), [4, 4, 0, 0, 0], "no page, no request");
+
+        let whole = list(&store, 6, 100).await;
+        assert!(!whole.truncated && !whole.list_incomplete);
+        assert_eq!(whole.entries, all_entries());
+    }
+
+    /// A failed LIST or GET is an error; a claim gone by its GET is counted.
+    #[tokio::test]
+    async fn claim_listing_surfaces_store_faults_and_counts_vanished_claims() {
+        for (op, fault, kind) in [
+            (
+                Op::List,
+                ScriptedFault::Transient("a blip".into()),
+                FaultKind::Transient,
+            ),
+            (
+                Op::Get,
+                ScriptedFault::Transient("a blip".into()),
+                FaultKind::Transient,
+            ),
+            (
+                Op::Get,
+                ScriptedFault::NotFoundBlip,
+                FaultKind::NotFoundBlip,
+            ),
+        ] {
+            let memory = MemoryStore::new();
+            seed_claims(&memory).await;
+            let plan = FaultPlan::empty()
+                .with_rule(Rule::new(op, fault).with_occurrence(Occurrence::Nth(1)));
+            let store = FaultStore::new(memory, plan);
+            let result = list_claims(&store, LIST_NOW_MS * 1_000_000, ROOMY).await;
+            assert_eq!(store.fault_count(op, kind), 1);
+            if kind == FaultKind::NotFoundBlip {
+                let listing = result.expect("a vanished claim is no failure");
+                assert_eq!(listing.vanished, 1);
+                assert_eq!(listing.entries, all_entries()[1..]);
+            } else {
+                let err = result.expect_err("the fault surfaces");
+                assert!(matches!(err, StoreError::Transient(_)), "{err:?}");
+            }
+        }
+    }
+
+    /// A store that reports no modification time gives a claim no age, and the
+    /// claim is read rather than taken for old. A claim that declares no lease
+    /// is judged by the default one.
+    #[tokio::test]
+    async fn a_listed_claim_without_a_time_or_a_lease_uses_the_defaults() {
+        let store = MemoryStore::new();
+        let key = compaction_claim_key(&wid(1));
+        seed_claim(
+            &store,
+            &key,
+            LIST_NOW_MS,
+            payload(1, ClaimState::Running, 0).encode_to_vec(),
+        )
+        .await;
+        let listing = list_claims(&store, LIST_NOW_MS * 1_000_000, ROOMY)
+            .await
+            .expect("list claims");
+        assert_eq!(
+            listing.entries,
+            [ClaimEntry {
+                work_id: wid(1),
+                payload: readable(1, ClaimState::Running, 0),
+                last_modified_unix_ms: 0,
+                age_ms: None,
+                lease_ms: Some(LEASE_MS),
+                lease_expired: true,
+            }]
+        );
+        assert_eq!(listing.past_lease_cap, 0);
+    }
+
+    proptest::proptest! {
+        /// Arbitrary bytes, and a valid claim with one byte changed, each come
+        /// back as one entry.
+        #[test]
+        fn claim_listing_gives_every_payload_one_typed_outcome(
+            arbitrary in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            flip in proptest::prelude::any::<(proptest::sample::Index, u8)>(),
+        ) {
+            let mut flipped = payload(1, ClaimState::Running, LEASE_NS).encode_to_vec();
+            let index = flip.0.index(flipped.len());
+            flipped[index] ^= flip.1;
+            for bytes in [arbitrary, flipped] {
+                let store = MemoryStore::new();
+                let key = compaction_claim_key(&wid(1));
+                futures::executor::block_on(seed_claim(&store, &key, 1_000, bytes));
+                let listing = futures::executor::block_on(list_claims(
+                    &store,
+                    LIST_NOW_MS * 1_000_000,
+                    ROOMY,
+                ))
+                .expect("no store fault");
+                proptest::prop_assert_eq!(listing.entries.len(), 1);
+                proptest::prop_assert_eq!(listing.entries[0].work_id, wid(1));
+            }
+        }
+    }
 }

@@ -507,3 +507,401 @@ mod text_opt {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use crate::record_auth::RecordReject;
+    use crate::worker_set::unit_key;
+
+    use super::*;
+
+    const A: Uuid = Uuid::from_u128(0xA);
+    const B: Uuid = Uuid::from_u128(0xB);
+    const C: Uuid = Uuid::from_u128(0xC);
+    const TENANT: TenantHash = TenantHash([0xAB; 16]);
+
+    fn ok<T>(content: T) -> Section<T> {
+        Section::Ok {
+            read_unix_ns: 1_000,
+            age_ns: 5,
+            content,
+        }
+    }
+
+    fn maintain_workers() -> MaintainWorkers {
+        MaintainWorkers {
+            key_source: KeySource::Ephemeral,
+            hint: Some("started without a key file".into()),
+            liveness_window_ns: 180_000_000_000,
+            workers: vec![
+                MaintainWorker {
+                    id: A,
+                    state: MaintainWorkerState::Live,
+                    verified: true,
+                    started_unix_ns: Some(i64::MAX),
+                    heartbeat_unix_ns: Some(-1),
+                    last_modified_unix_ns: None,
+                    age_ns: 7,
+                },
+                MaintainWorker {
+                    id: B,
+                    state: MaintainWorkerState::Stale,
+                    verified: false,
+                    started_unix_ns: None,
+                    heartbeat_unix_ns: None,
+                    last_modified_unix_ns: Some(900),
+                    age_ns: 100,
+                },
+            ],
+            rejects: vec![RejectedRecord {
+                key: "sys/maintain/workers/x".into(),
+                reason: RecordReject::BadMac,
+            }],
+        }
+    }
+
+    /// Every optional field present in at least one row.
+    fn full() -> ClusterStatus {
+        ClusterStatus {
+            schema: Schema,
+            responder: ok(Responder {
+                id: A,
+                query_worker_id: Some(B),
+                mode: "all".into(),
+                version: "0.40.0".into(),
+                started_unix_ns: 1,
+                uptime_ns: 2,
+            }),
+            maintain_workers: ok(maintain_workers()),
+            query_workers: ok(QueryWorkersStatus {
+                liveness_window_ns: 180_000_000_000,
+                workers: vec![
+                    QueryWorker {
+                        id: B,
+                        state: QueryWorkerState::Live,
+                        verified: true,
+                        fragment_endpoint: Some("10.0.0.1:9443".into()),
+                        protocol_version: Some(3),
+                        heartbeat_unix_ns: Some(995),
+                        last_modified_unix_ns: None,
+                        age_ns: Some(5),
+                    },
+                    QueryWorker {
+                        id: C,
+                        state: QueryWorkerState::Drained,
+                        verified: true,
+                        fragment_endpoint: Some("10.0.0.2:9443".into()),
+                        protocol_version: Some(3),
+                        heartbeat_unix_ns: None,
+                        last_modified_unix_ns: None,
+                        age_ns: None,
+                    },
+                ],
+                rejects: vec![],
+            }),
+            ownership: ok(Ownership {
+                scope: DISCOVERY_LOOP_SCOPE.into(),
+                members: OwnershipMembers::SelfOnly,
+                cycle: Some(12),
+                complete: false,
+                tenants_left_out: 1,
+                pairs_left_out: 2,
+                share: OwnershipShare {
+                    workers: vec![
+                        WorkerUnits { id: A, units: 3 },
+                        WorkerUnits { id: B, units: 1 },
+                    ],
+                    largest_over_mean: Some(1.5),
+                },
+                tenant: Some(TenantUnits {
+                    tenant_hash: TENANT,
+                    unknown_tenant: false,
+                    units: vec![
+                        UnitRow {
+                            signal: Signal::Logs,
+                            shard: Some(0),
+                            owner: Some(A),
+                            not_enumerated: false,
+                        },
+                        UnitRow {
+                            signal: Signal::Spans,
+                            shard: None,
+                            owner: None,
+                            not_enumerated: true,
+                        },
+                    ],
+                }),
+            }),
+            claims: ok(Claims {
+                claims: vec![
+                    ClaimRow {
+                        work_id: WorkId([0xCD; 32]),
+                        unit: Some(ClaimUnit {
+                            tenant_hash: TENANT,
+                            signal: Signal::Metrics,
+                            shard: 3,
+                            hour: 480_000,
+                        }),
+                        unidentified: false,
+                        state: ClaimRowState::Running,
+                        owner_process_id: Some(A),
+                        attempt_id: Some(B),
+                        renewed_count: Some(4),
+                        age_ns: Some(10),
+                        lease_ns: Some(300_000_000_000),
+                        lease_expired: false,
+                    },
+                    ClaimRow {
+                        work_id: WorkId([0xEF; 32]),
+                        unit: None,
+                        unidentified: true,
+                        state: ClaimRowState::Malformed,
+                        owner_process_id: None,
+                        attempt_id: None,
+                        renewed_count: None,
+                        age_ns: None,
+                        lease_ns: None,
+                        lease_expired: true,
+                    },
+                ],
+                truncated: true,
+                not_fetched: 9,
+                list_incomplete: true,
+            }),
+        }
+    }
+
+    fn unavailable<T>(reason: Reason) -> Section<T> {
+        Section::Unavailable {
+            reason,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_full_answer_round_trips_through_json() {
+        let status = full();
+        let json = serde_json::to_string(&status).expect("serialize");
+        let back: ClusterStatus = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, status);
+    }
+
+    /// The exact text of what a gateway answers, plus one degraded section that
+    /// keeps its content.
+    #[test]
+    fn a_small_answer_has_the_pinned_json_text() {
+        let status = ClusterStatus {
+            schema: Schema,
+            responder: ok(Responder {
+                id: A,
+                query_worker_id: None,
+                mode: "gateway".into(),
+                version: "0.40.0".into(),
+                started_unix_ns: 1,
+                uptime_ns: 999,
+            }),
+            maintain_workers: Section::Unavailable {
+                reason: Reason::StoreError,
+                error: Some("access denied".into()),
+            },
+            query_workers: unavailable(Reason::NotDistributedQuery),
+            ownership: Section::Degraded {
+                read_unix_ns: 800,
+                age_ns: 200,
+                reason: Reason::StoreError,
+                error: "listing failed".into(),
+                content: Ownership {
+                    scope: "units".into(),
+                    members: OwnershipMembers::Verified,
+                    cycle: Some(2),
+                    complete: true,
+                    tenants_left_out: 0,
+                    pairs_left_out: 0,
+                    share: OwnershipShare {
+                        workers: vec![WorkerUnits { id: A, units: 4 }],
+                        largest_over_mean: Some(1.0),
+                    },
+                    tenant: Some(TenantUnits {
+                        tenant_hash: TENANT,
+                        unknown_tenant: true,
+                        units: vec![],
+                    }),
+                },
+            },
+            claims: unavailable(Reason::NotMaintaining),
+        };
+        let json = serde_json::to_string(&status).expect("serialize");
+        let a = "00000000-0000-0000-0000-00000000000a";
+        let tenant = "abababababababababababababababab";
+        assert_eq!(
+            json,
+            format!(
+                concat!(
+                    r#"{{"schema":1,"#,
+                    r#""responder":{{"status":"ok","read_unix_ns":1000,"age_ns":5,"id":"{a}","#,
+                    r#""mode":"gateway","version":"0.40.0","started_unix_ns":1,"uptime_ns":999}},"#,
+                    r#""maintain_workers":{{"status":"unavailable","reason":"store_error","#,
+                    r#""error":"access denied"}},"#,
+                    r#""query_workers":{{"status":"unavailable","#,
+                    r#""reason":"not_distributed_query"}},"#,
+                    r#""ownership":{{"status":"degraded","read_unix_ns":800,"age_ns":200,"#,
+                    r#""reason":"store_error","error":"listing failed","scope":"units","#,
+                    r#""members":"verified","cycle":2,"complete":true,"tenants_left_out":0,"#,
+                    r#""pairs_left_out":0,"workers":[{{"id":"{a}","units":4}}],"#,
+                    r#""largest_over_mean":1.0,"tenant":{{"tenant_hash":"{tenant}","#,
+                    r#""unknown_tenant":true,"units":[]}}}},"#,
+                    r#""claims":{{"status":"unavailable","reason":"not_maintaining"}}}}"#,
+                ),
+                a = a,
+                tenant = tenant,
+            )
+        );
+        let back: ClusterStatus = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, status);
+    }
+
+    #[test]
+    fn a_degraded_section_keeps_its_content_and_every_reason_has_its_name() {
+        for (reason, name) in [
+            (Reason::NotMaintaining, "not_maintaining"),
+            (Reason::NotDistributedQuery, "not_distributed_query"),
+            (Reason::NotReadYet, "not_read_yet"),
+            (Reason::StoreError, "store_error"),
+        ] {
+            let gone: Section<MaintainWorkers> = unavailable(reason);
+            assert_eq!(
+                serde_json::to_string(&gone).expect("serialize"),
+                format!(r#"{{"status":"unavailable","reason":"{name}"}}"#)
+            );
+
+            let degraded = Section::Degraded {
+                read_unix_ns: 10,
+                age_ns: 1,
+                reason,
+                error: "boom".into(),
+                content: maintain_workers(),
+            };
+            let value = serde_json::to_value(&degraded).expect("serialize");
+            assert_eq!(value["status"], "degraded");
+            assert_eq!(value["reason"], name);
+            assert_eq!(value["error"], "boom");
+            assert_eq!(value["read_unix_ns"], 10);
+            assert_eq!(value["key_source"], "ephemeral");
+            assert_eq!(value["workers"][1]["id"], B.to_string());
+            assert_eq!(value["workers"][1]["verified"], false);
+            assert_eq!(value["rejects"][0]["reason"], "bad_mac");
+            let back: Section<MaintainWorkers> =
+                serde_json::from_value(value).expect("deserialize");
+            assert_eq!(back, degraded);
+        }
+    }
+
+    /// A schema, reason, id, hash or signal outside the shape is refused.
+    #[test]
+    fn values_outside_the_shape_are_refused() {
+        let json = serde_json::to_string(&full()).expect("serialize");
+        for (from, to) in [
+            (r#""schema":1"#, r#""schema":2"#),
+            (r#""status":"ok""#, r#""status":"fine""#),
+            (r#""reason":"bad_mac""#, r#""reason":"other""#),
+            (
+                r#""id":"00000000-0000-0000-0000-00000000000a""#,
+                r#""id":"0000000000000000000000000000000a""#,
+            ),
+            (r#""tenant_hash":"abababab"#, r#""tenant_hash":"ABababab"#),
+            (r#""work_id":"cdcd"#, r#""work_id":"cd"#),
+            (r#""signal":"logs""#, r#""signal":"log""#),
+        ] {
+            assert!(json.contains(from), "{from} is in the answer");
+            let bad = json.replacen(from, to, 1);
+            serde_json::from_str::<ClusterStatus>(&bad).expect_err(to);
+        }
+    }
+
+    #[test]
+    fn every_signal_has_one_text_form() {
+        for (signal, name) in [
+            (Signal::Metrics, "metrics"),
+            (Signal::Logs, "logs"),
+            (Signal::Spans, "spans"),
+            (Signal::Profiles, "profiles"),
+            (Signal::Alerts, "alerts"),
+            (Signal::Audit, "audit"),
+        ] {
+            assert_eq!(signal.to_text(), name);
+            assert_eq!(Signal::from_exact_text(name), Some(signal));
+        }
+    }
+
+    /// Owners recomputed here from the documented weight,
+    /// `blake3(unit_key || process_id)`, give the counts; the ratio is the
+    /// largest count over 12 units / 3 workers.
+    #[test]
+    fn ownership_share_counts_units_and_skew_exactly() {
+        let units: Vec<Vec<u8>> = (0..12)
+            .map(|shard| unit_key(&TENANT, Signal::Metrics, shard))
+            .collect();
+        let owned = |id: Uuid| {
+            let weight =
+                |unit: &[u8], w: Uuid| *blake3::hash(&[unit, w.as_bytes()].concat()).as_bytes();
+            units
+                .iter()
+                .filter(|unit| {
+                    [A, B, C]
+                        .into_iter()
+                        .all(|other| weight(unit, id) >= weight(unit, other))
+                })
+                .count() as u64
+        };
+        assert_eq!([owned(A), owned(B), owned(C)], PINNED);
+
+        // Out of order and with a repeat: the result is sorted and counts C once.
+        let share = ownership_share(&units, &[C, A, B, C]);
+        assert_eq!(
+            share,
+            OwnershipShare {
+                workers: vec![
+                    WorkerUnits {
+                        id: A,
+                        units: PINNED[0]
+                    },
+                    WorkerUnits {
+                        id: B,
+                        units: PINNED[1]
+                    },
+                    WorkerUnits {
+                        id: C,
+                        units: PINNED[2]
+                    },
+                ],
+                largest_over_mean: Some(PINNED_RATIO),
+            }
+        );
+
+        let alone = ownership_share(&units, &[B]);
+        assert_eq!(alone.workers, [WorkerUnits { id: B, units: 12 }]);
+        assert_eq!(alone.largest_over_mean, Some(1.0));
+    }
+
+    #[test]
+    fn ownership_share_of_nothing_has_no_ratio() {
+        let none: [Vec<u8>; 0] = [];
+        assert_eq!(
+            ownership_share(&none, &[B, A]),
+            OwnershipShare {
+                workers: vec![
+                    WorkerUnits { id: A, units: 0 },
+                    WorkerUnits { id: B, units: 0 },
+                ],
+                largest_over_mean: None,
+            }
+        );
+        let one = [unit_key(&TENANT, Signal::Logs, 0)];
+        assert_eq!(ownership_share(&one, &[]), OwnershipShare::default());
+        assert_eq!(ownership_share(&none, &[]), OwnershipShare::default());
+    }
+
+    const PINNED: [u64; 3] = [1, 5, 6];
+    const PINNED_RATIO: f64 = 1.5;
+}

@@ -1777,24 +1777,282 @@ mod tests {
         }
     }
 
+    fn record(id: Uuid, heartbeat_unix_ns: i64, verified: bool) -> MaintainWorkerRecord {
+        MaintainWorkerRecord {
+            process_id: id,
+            started_unix_ns: i64::try_from(id.as_u128()).expect("small id") * 100,
+            heartbeat_unix_ns,
+            verified,
+        }
+    }
+
+    fn reject(id: Uuid, reason: RecordReject) -> RejectedRecord {
+        RejectedRecord {
+            key: heartbeat_key(&id),
+            reason,
+        }
+    }
+
+    fn unfetched(id: Uuid, age_h: u64) -> UnfetchedRecord {
+        UnfetchedRecord {
+            key: heartbeat_key(&id),
+            process_id: id,
+            last_modified_unix_ms: (FIX_NOW_MS - age_h * H_MS) as i64,
+        }
+    }
+
+    /// What the fixture reads as under the key it was signed with, by a reader
+    /// that adds `me` as its own entry.
+    fn fixture_read(me: MaintainWorkerRecord) -> MaintainRegistryRead {
+        MaintainRegistryRead {
+            live: vec![
+                me,
+                record(LIVE_A, FIX_NOW_NS - 1, true),
+                record(LIVE_B, FIX_NOW_NS - 3 * H_NS, true),
+            ],
+            stale: vec![
+                record(STALE_STAMP, FIX_NOW_NS + 4 * H_NS, true),
+                record(OLD_STAMP, FIX_NOW_NS - 5 * H_NS, true),
+            ],
+            unfetched: vec![unfetched(MTIME_STALE, 4), unfetched(REAPABLE, 10)],
+            rejects: vec![
+                reject(OVERSIZE, RecordReject::Oversize),
+                reject(MALFORMED, RecordReject::Malformed),
+                reject(MISSING_MAC, RecordReject::MissingMac),
+                reject(BAD_MAC, RecordReject::BadMac),
+            ],
+            reapable: vec![heartbeat_key(&REAPABLE)],
+        }
+    }
+
+    /// The detail read names every record of the fixture in its place, and it
+    /// and `live_set_read` cost what `live_set_read` cost before the detail
+    /// read existed.
+    ///
+    /// The request literals were measured on commit 225acaae over this same
+    /// fixture. 11 keys are 1 LIST page at the default page size, and
+    /// 5 full pages of 2 plus 1 page of 1 = 6 at page size 2. The GETs are
+    /// 11 keys - 1 own - 2 stale by mtime = 8.
     #[tokio::test]
     async fn detail_read_reports_records_stale_and_rejects_with_unchanged_requests() {
-        for size in [1000, 2] {
-            let memory = MemoryStore::with_page_size(size);
+        for (memory, pages) in [(MemoryStore::new(), 1), (MemoryStore::with_page_size(2), 6)] {
             seed_registry(&memory).await;
             let store = counted(memory, no_get_of_mtime_stale_keys());
-            let m = membership();
-            let r = worker(100)
-                .with_process_id(ME)
-                .live_set_read(&store, &m, FIX_NOW_NS)
+            // A start time other than the stored own record's shows the own
+            // entry comes from the caller.
+            let me = worker(777).with_process_id(ME);
+            assert_eq!(me.started_unix_ns(), 777);
+
+            let old = membership();
+            let live = me
+                .live_set_read(&store, &old, FIX_NOW_NS)
                 .await
-                .expect("read");
-            println!(
-                "BASELINE {size} {:?} {:?} {:?}",
-                requests(&store),
-                r,
-                m.record_rejects().by_reason()
+                .expect("live set read");
+            assert_eq!(requests(&store), [pages, 8, 0, 0, 0]);
+            assert_eq!(
+                live,
+                LiveSetRead {
+                    live: vec![ME, LIVE_A, LIVE_B],
+                    reapable: vec![heartbeat_key(&REAPABLE)],
+                }
             );
+
+            let detail = membership();
+            let read = me
+                .registry_read(&store, &detail, FIX_NOW_NS)
+                .await
+                .expect("registry read");
+            assert_eq!(requests(&store), [2 * pages, 16, 0, 0, 0]);
+            assert_eq!(
+                read,
+                fixture_read(MaintainWorkerRecord {
+                    process_id: ME,
+                    started_unix_ns: 777,
+                    heartbeat_unix_ns: FIX_NOW_NS,
+                    verified: true,
+                })
+            );
+
+            // One of each, and two verified records outside the window.
+            for membership in [old, detail] {
+                assert_eq!(
+                    membership.record_rejects().by_reason(),
+                    [
+                        (RecordReject::MissingMac, 1),
+                        (RecordReject::BadMac, 1),
+                        (RecordReject::Oversize, 1),
+                        (RecordReject::Malformed, 1),
+                        (RecordReject::StaleStamp, 2),
+                    ]
+                );
+            }
+            assert_eq!(
+                store.inner().fault_count(Op::Get, FaultKind::Transient),
+                0,
+                "no GET of a key the LIST shows stale"
+            );
+        }
+    }
+
+    /// A failed LIST counts nothing. A failed GET fails the read and keeps the
+    /// rejects found before it, as `live_set_read` always has.
+    #[tokio::test]
+    async fn a_failed_list_or_get_fails_the_detail_read() {
+        for (op, key, rejects, gets) in [
+            (Op::List, WORKERS_PREFIX.to_string(), 0, 0),
+            // LIVE_A, LIVE_B, OVERSIZE, then the failed one.
+            (Op::Get, heartbeat_key(&MALFORMED), 1, 4),
+        ] {
+            let memory = MemoryStore::new();
+            seed_registry(&memory).await;
+            let fault = || {
+                FaultPlan::empty().with_rule(
+                    Rule::new(op, ScriptedFault::Transient("a blip".into()))
+                        .with_key_contains(key.clone())
+                        .with_occurrence(Occurrence::Always),
+                )
+            };
+            let store = counted(memory, fault());
+            let m = membership();
+            worker(0)
+                .with_process_id(ME)
+                .registry_read(&store, &m, FIX_NOW_NS)
+                .await
+                .expect_err("the fault surfaces");
+            assert_eq!(store.inner().fault_count(op, FaultKind::Transient), 1);
+            assert_eq!(requests(&store), [1, gets, 0, 0, 0]);
+            assert_eq!(m.record_rejects().get(RecordReject::Oversize), rejects);
+
+            read_maintain_registry(&store, None, FIX_NOW_NS, 3 * H_NS)
+                .await
+                .expect_err("the fault surfaces to an outside reader too");
+            assert_eq!(store.inner().fault_count(op, FaultKind::Transient), 2);
+        }
+    }
+
+    /// An outside reader with the right key sees the fixture as a member does,
+    /// except that ME is a record like any other. 11 keys - 2 stale by mtime =
+    /// 9 GETs.
+    #[tokio::test]
+    async fn outside_reader_reads_every_fresh_key_and_writes_nothing() {
+        let memory = MemoryStore::with_page_size(2);
+        seed_registry(&memory).await;
+        let store = counted(memory, no_get_of_mtime_stale_keys());
+        let m = membership();
+        let read = read_maintain_registry(&store, Some(m.keys()), FIX_NOW_NS, 3 * H_NS)
+            .await
+            .expect("outside read");
+        assert_eq!(read, fixture_read(record(ME, FIX_NOW_NS, true)));
+        assert_eq!(requests(&store), [6, 9, 0, 0, 0]);
+        assert_eq!(m.record_rejects().by_reason().map(|(_, n)| n), [0; 5]);
+
+        let empty =
+            read_maintain_registry(&MemoryStore::new(), Some(m.keys()), FIX_NOW_NS, 3 * H_NS)
+                .await
+                .expect("outside read");
+        assert_eq!(empty, MaintainRegistryRead::default(), "no id is added");
+    }
+
+    /// Without keys the unsigned and the foreign-signed record are live and
+    /// unverified, and only the rejects that need no key remain.
+    #[tokio::test]
+    async fn outside_reader_without_keys_marks_records_unverified() {
+        let memory = MemoryStore::new();
+        seed_registry(&memory).await;
+        let store = counted(memory, no_get_of_mtime_stale_keys());
+        let read = read_maintain_registry(&store, None, FIX_NOW_NS, 3 * H_NS)
+            .await
+            .expect("outside read");
+        assert_eq!(
+            read,
+            MaintainRegistryRead {
+                live: vec![
+                    record(ME, FIX_NOW_NS, false),
+                    record(LIVE_A, FIX_NOW_NS - 1, false),
+                    record(LIVE_B, FIX_NOW_NS - 3 * H_NS, false),
+                    record(MISSING_MAC, FIX_NOW_NS, false),
+                    record(BAD_MAC, FIX_NOW_NS, false),
+                ],
+                stale: vec![
+                    record(STALE_STAMP, FIX_NOW_NS + 4 * H_NS, false),
+                    record(OLD_STAMP, FIX_NOW_NS - 5 * H_NS, false),
+                ],
+                rejects: vec![
+                    reject(OVERSIZE, RecordReject::Oversize),
+                    reject(MALFORMED, RecordReject::Malformed),
+                ],
+                ..fixture_read(record(ME, FIX_NOW_NS, false))
+            }
+        );
+        assert_eq!(requests(&store), [1, 9, 0, 0, 0]);
+    }
+
+    /// Under a key no record was signed with, every signed record is `bad_mac`,
+    /// whatever its stamp.
+    #[tokio::test]
+    async fn outside_reader_with_the_wrong_key_reports_bad_mac() {
+        let memory = MemoryStore::new();
+        seed_registry(&memory).await;
+        let store = counted(memory, no_get_of_mtime_stale_keys());
+        let wrong = MaintainRecordKeys::from_file_keys(&[[0x11; 32]]).expect("one key");
+        let read = read_maintain_registry(&store, Some(&wrong), FIX_NOW_NS, 3 * H_NS)
+            .await
+            .expect("outside read");
+        assert_eq!(read.live, []);
+        assert_eq!(read.stale, []);
+        assert_eq!(
+            read.rejects,
+            [
+                reject(ME, RecordReject::BadMac),
+                reject(LIVE_A, RecordReject::BadMac),
+                reject(LIVE_B, RecordReject::BadMac),
+                reject(OVERSIZE, RecordReject::Oversize),
+                reject(MALFORMED, RecordReject::Malformed),
+                reject(MISSING_MAC, RecordReject::MissingMac),
+                reject(BAD_MAC, RecordReject::BadMac),
+                reject(STALE_STAMP, RecordReject::BadMac),
+                reject(OLD_STAMP, RecordReject::BadMac),
+            ]
+        );
+        assert_eq!(requests(&store), [1, 9, 0, 0, 0]);
+    }
+
+    proptest::proptest! {
+        /// Arbitrary bytes, and a valid record with one byte changed, land in
+        /// exactly one list of an outside read, with and without keys.
+        #[test]
+        fn outside_reader_gives_every_heartbeat_payload_one_typed_outcome(
+            arbitrary in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..200),
+            flip in proptest::prelude::any::<(proptest::sample::Index, u8)>(),
+        ) {
+            let m = membership();
+            let store = MemoryStore::new();
+            let w = worker(1).with_process_id(LIVE_A);
+            futures::executor::block_on(w.write_heartbeat(&store, &m, FIX_NOW_NS)).expect("seed");
+            let valid = futures::executor::block_on(
+                store.get(&heartbeat_key(&LIVE_A), GetRange::Full),
+            )
+            .expect("get")
+            .data;
+            let mut flipped = valid.to_vec();
+            let at = flip.0.index(flipped.len());
+            flipped[at] ^= flip.1;
+            for bytes in [arbitrary, flipped] {
+                futures::executor::block_on(put_raw(&store, LIVE_A, bytes.clone()));
+                for keys in [None, Some(m.keys())] {
+                    let read = futures::executor::block_on(
+                        read_maintain_registry(&store, keys, FIX_NOW_NS, 3 * H_NS),
+                    )
+                    .expect("no store fault");
+                    proptest::prop_assert_eq!(
+                        read.live.len() + read.stale.len() + read.rejects.len(),
+                        1
+                    );
+                    if keys.is_some() && bytes[..] != valid[..] {
+                        proptest::prop_assert_eq!(read.rejects.len(), 1, "a changed record");
+                    }
+                }
+            }
         }
     }
 }
