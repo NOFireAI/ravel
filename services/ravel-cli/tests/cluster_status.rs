@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ravel_cli::cluster::{
     self, KEY_FILE_HINT, Report, SECTION_UNREAD_EXIT, StatusOptions, cluster_status, exit_code,
-    render,
+    hash_tenant, render,
 };
 use ravel_commit::keys;
 use ravel_commit::publish::{self, RetryPolicy};
@@ -27,7 +27,7 @@ use ravel_fleet::claim::{
 use ravel_fleet::cluster_status::{
     ClaimRow, ClaimRowState, ClaimUnit, Claims, ClusterStatus, KeySource, MaintainWorker,
     MaintainWorkerState, MaintainWorkers, Ownership, OwnershipMembers, QueryWorker,
-    QueryWorkerState, Reason, Section, TenantUnits, UnitRow, WorkerUnits,
+    QueryWorkerState, Reason, Section, TenantUnits, UnitRow, UnreadSignal, WorkerUnits,
 };
 use ravel_fleet::query_workers::{QueryWorkers, RecordKeys, query_worker_key};
 use ravel_fleet::record_auth::{RecordReject, RejectedRecord};
@@ -47,7 +47,8 @@ use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
 use ravel_server::{Mode, Running, ServerConfig};
 use ravel_types::logstream::log_stream_id;
 use ravel_types::{
-    Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash, TenantId,
+    ConfiguredScheme, Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash,
+    TenantHashScheme, TenantId,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -274,7 +275,9 @@ fn counts(expected: &[(&'static str, String, usize)]) -> BTreeMap<(&'static str,
 // ---------------------------------------------------------------------------
 
 const SHARDS: u32 = 8;
-/// A 6 s liveness window.
+/// Short, so that two servers see each other soon. A server's own liveness
+/// window is three of these and not configurable; [`settled`] polls past a
+/// stall that is longer, and the command runs with [`WINDOW_NS`] instead.
 const HEARTBEAT: Duration = Duration::from_secs(2);
 
 /// A server whose only periodic work is the maintenance loop, on a 1 s cycle.
@@ -392,10 +395,10 @@ async fn route(address: SocketAddr, tenant: &TenantHash) -> ClusterStatus {
 }
 
 /// Poll the route until it lists `members` live workers and an enumeration, for
-/// up to 30 s.
+/// up to 2 min.
 async fn settled(running: &Running, tenant: &TenantHash, members: usize) -> ClusterStatus {
     let address = running.admin_addr.expect("an admin listener");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         let status = route(address, tenant).await;
         if let (Section::Ok { content, .. }, Section::Ok { .. }) =
@@ -604,9 +607,9 @@ async fn cluster_status_matches_two_running_servers() {
 
     let file = key_file(1);
     let options = StatusOptions {
-        tenant: Some(hash),
+        tenant: Some(Ok(hash)),
         maintain_keys: cluster::load_maintain_keys(Some(file.path())).expect("key file"),
-        maintain_window_ns: 3 * i64::try_from(HEARTBEAT.as_nanos()).expect("window"),
+        maintain_window_ns: WINDOW_NS,
         ..StatusOptions::default()
     };
     let recorder = Recorder::new(store.clone());
@@ -654,9 +657,20 @@ async fn cluster_status_matches_two_running_servers() {
     // Differ by design: the time of the read and every age, and the heartbeat
     // time, which a server gives for itself as the time of its read and which
     // moves on between two reads. The responder and the discovery cycle are the
-    // server's own.
-    let by_design = ["read_unix_ns", "age_ns", "heartbeat_unix_ns"];
+    // server's own, and so is its liveness window, which is pinned beside the
+    // command's.
+    let by_design = [
+        "read_unix_ns",
+        "age_ns",
+        "heartbeat_unix_ns",
+        "liveness_window_ns",
+    ];
+    assert_eq!(workers.liveness_window_ns, WINDOW_NS);
     for from_server in [&from_a, &from_b] {
+        assert_eq!(
+            ok(&from_server.maintain_workers).liveness_window_ns,
+            6 * NS_PER_SEC
+        );
         assert_eq!(
             without(&status.maintain_workers, &by_design),
             without(&from_server.maintain_workers, &by_design)
@@ -942,7 +956,7 @@ async fn owners_are_live_admitted_members_only() {
         ),
     ] {
         let options = StatusOptions {
-            tenant: Some(tenant),
+            tenant: Some(Ok(tenant)),
             maintain_keys: key.map(maintain_keys),
             ..StatusOptions::default()
         };
@@ -986,6 +1000,7 @@ async fn owners_are_live_admitted_members_only() {
                 share: ravel_fleet::cluster_status::OwnershipShare {
                     largest_over_mean: Some(largest as f64 * split.len() as f64 / 20.0),
                     workers: split,
+                    unread_signals: vec![],
                 },
                 tenant: Some(TenantUnits {
                     tenant_hash: tenant,
@@ -1010,7 +1025,7 @@ async fn a_resharded_signal_has_the_units_of_its_widest_generation() {
     let report = run(
         &store,
         &StatusOptions {
-            tenant: Some(tenant),
+            tenant: Some(Ok(tenant)),
             ..StatusOptions::default()
         },
     )
@@ -1043,7 +1058,7 @@ async fn ownership_needs_a_tenant_and_marks_an_unknown_one() {
 
     let tenant = TenantId::new("nobody").hash();
     let options = StatusOptions {
-        tenant: Some(tenant),
+        tenant: Some(Ok(tenant)),
         ..StatusOptions::default()
     };
     let report = run(&store, &options).await;
@@ -1155,7 +1170,7 @@ async fn cluster_status_issues_the_pre_registered_requests() {
     let report = run(
         &recorder,
         &StatusOptions {
-            tenant: Some(tenant),
+            tenant: Some(Ok(tenant)),
             claim_caps: ClaimListCaps {
                 max_list_pages: 2,
                 max_gets: 1,
@@ -1183,7 +1198,7 @@ async fn cluster_status_issues_the_pre_registered_requests() {
     run(
         &recorder,
         &StatusOptions {
-            tenant: Some(nobody),
+            tenant: Some(Ok(nobody)),
             claim_caps: ClaimListCaps {
                 max_list_pages: 0,
                 max_gets: 0,
@@ -1203,7 +1218,7 @@ async fn cluster_status_issues_the_pre_registered_requests() {
 
 fn claims_for(tenant: TenantHash, claim_hours: u32) -> StatusOptions {
     StatusOptions {
-        tenant: Some(tenant),
+        tenant: Some(Ok(tenant)),
         claim_hours,
         ..StatusOptions::default()
     }
@@ -1513,52 +1528,435 @@ async fn a_failed_prefix_is_its_own_unavailable_section_and_a_non_zero_exit() {
     }
 }
 
+/// What the bucket answers for one signal's shard count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Count {
+    Known(u32),
+    NoRecord,
+    /// A record this build cannot decode.
+    Garbled,
+    /// A record whose GET fails.
+    Failed,
+}
+
+/// The error text of a [`Count::Failed`] read.
+fn outage(tenant: &TenantHash, signal: Signal) -> String {
+    let name = printed_signal(signal);
+    format!(
+        "object store error on provisioning record \"{}\": transient error: scripted outage of \
+         {name}",
+        ravel_catalog::provisioning_key(tenant, signal)
+    )
+}
+
+/// One live worker, one running claim on shard 0 of each signal, and `counts`
+/// for metrics, logs and spans.
+async fn shard_counts(
+    tenant: &TenantHash,
+    counts: [Count; 3],
+) -> Recorder<FaultStore<MemoryStore>> {
+    let store = MemoryStore::new();
+    beat(&store, 1, 1, 0, 0).await;
+    let mut plan = FaultPlan::empty();
+    for (signal, count) in SIGNALS.into_iter().zip(counts) {
+        claim(&store, WorkIdentity::new(*tenant, signal, 0, HOUR), 1, 0).await;
+        let key = ravel_catalog::provisioning_key(tenant, signal);
+        match count {
+            Count::Known(shards) => provision(&store, tenant, signal, shards).await,
+            Count::NoRecord => {}
+            Count::Garbled => {
+                store
+                    .put(&key, Bytes::from_static(b"\xff"), PutOptions::default())
+                    .await
+                    .expect("put");
+            }
+            Count::Failed => {
+                // The record exists: a read that fails must not look like a
+                // record that is absent.
+                provision(&store, tenant, signal, 2).await;
+                let error = outage(tenant, signal);
+                let (_, message) = error.split_once("transient error: ").expect("a prefix");
+                plan = plan.with_rule(
+                    Rule::new(Op::Get, ScriptedFault::Transient(message.to_string()))
+                        .with_key_contains(key),
+                );
+            }
+        }
+    }
+    Recorder::new(FaultStore::new(store, plan))
+}
+
+fn tenant_lists(store: &Recorder<impl ObjectStoreBackend>, tenant: &TenantHash) -> usize {
+    let prefix = format!("t/{}/", tenant.to_hex());
+    store.counts().get(&("LIST", prefix)).copied().unwrap_or(0)
+}
+
+/// Which of the claims [`shard_counts`] made are named.
+fn named_claims(report: &Report, tenant: &TenantHash) -> [bool; 3] {
+    let claims = ok(&report.status.claims);
+    assert_eq!(claims.claims.len(), 3, "no claim is dropped");
+    SIGNALS.map(|signal| {
+        let row = row(claims, WorkIdentity::new(*tenant, signal, 0, HOUR));
+        assert_eq!(row.unit.is_none(), row.unidentified);
+        !row.unidentified
+    })
+}
+
+fn naming_incomplete(signal: &str) -> String {
+    format!(
+        "  naming incomplete for signal={signal}: its shard count could not be read, so a claim \
+         of this tenant on it is listed as unidentified\n"
+    )
+}
+
+/// The report's JSON as `--json` prints it.
+fn printed_json(report: &Report) -> Value {
+    let mut out = Vec::new();
+    ravel_cli::agents::emit(&mut out, true, &report.status, |_| String::new()).expect("emit");
+    serde_json::from_slice(&out).expect("JSON")
+}
+
+/// A failed read with no known count beside it says nothing about the tenant:
+/// not that it has data, not that it is unknown.
 #[tokio::test]
-async fn a_shard_count_that_cannot_be_read_is_a_row_and_all_of_them_a_section_error() {
+async fn a_failed_shard_count_read_with_no_known_count_makes_ownership_unavailable() {
+    use Count::{Failed, Garbled, NoRecord};
     let tenant = TenantId::new("faulted").hash();
-    for (pattern, faults) in [
-        (ravel_catalog::provisioning_key(&tenant, Signal::Logs), 1),
-        (format!("t/{}/", tenant.to_hex()), 3),
+    for counts in [
+        [NoRecord, Failed, NoRecord],
+        [Failed, NoRecord, Failed],
+        [Garbled, Failed, NoRecord],
+        [Failed, Failed, Failed],
     ] {
-        let store = MemoryStore::new();
-        beat(&store, 1, 1, 0, 0).await;
-        for signal in SIGNALS {
-            provision(&store, &tenant, signal, 2).await;
-        }
-        let store = FaultStore::new(
-            store,
-            FaultPlan::empty().with_rule(
-                Rule::new(
-                    Op::Get,
-                    ScriptedFault::Transient("scripted outage".to_string()),
-                )
-                .with_key_contains(pattern),
-            ),
-        );
+        let store = shard_counts(&tenant, counts).await;
         let report = run(&store, &claims_for(tenant, 72)).await;
-        assert_eq!(store.fault_count(Op::Get, FaultKind::Transient), faults);
-        if faults == 3 {
-            assert_eq!(exit_code(&report.status), 3);
-            assert!(unread(&report.status.ownership).contains("scripted outage"));
-            continue;
-        }
-        assert_eq!(exit_code(&report.status), 0);
-        let ownership = ok(&report.status.ownership);
-        assert_eq!((ownership.complete, ownership.pairs_left_out), (false, 1));
-        let rows = &ownership.tenant.as_ref().expect("rows").units;
+        let failed: Vec<Signal> = SIGNALS
+            .into_iter()
+            .zip(counts)
+            .filter_map(|(signal, count)| (count == Failed).then_some(signal))
+            .collect();
         assert_eq!(
-            rows.iter()
+            store.inner.fault_count(Op::Get, FaultKind::Transient),
+            failed.len() as u64,
+            "{counts:?}"
+        );
+        let errors: Vec<String> = failed
+            .iter()
+            .map(|signal| outage(&tenant, *signal))
+            .collect();
+        let error = format!("reading the tenant's shard counts: {}", errors.join("; "));
+        assert_eq!(unread(&report.status.ownership), error, "{counts:?}");
+        assert_eq!(exit_code(&report.status), 3, "{counts:?}");
+        assert_eq!(tenant_lists(&store, &tenant), 0, "{counts:?}");
+        assert_eq!(
+            printed_json(&report)["ownership"],
+            serde_json::json!({
+                "status": "unavailable",
+                "reason": "store_error",
+                "error": error,
+            })
+        );
+        let text = render(&report);
+        let block = format!("\nownership: unavailable reason=store_error\n  error: {error}\n");
+        assert!(text.contains(&block), "{text}");
+        assert!(!text.contains("unknown_tenant"), "{text}");
+        assert_eq!(named_claims(&report, &tenant), [false; 3], "{counts:?}");
+        for (signal, count) in SIGNALS.into_iter().zip(counts) {
+            assert_eq!(
+                text.contains(&naming_incomplete(&printed_signal(signal))),
+                count == Failed,
+                "{signal:?} of {counts:?}: {text}"
+            );
+        }
+    }
+}
+
+/// The rows, the counts and the named claims of the signals that are known are
+/// kept; the failed ones are named with their error.
+#[tokio::test]
+async fn a_failed_shard_count_read_beside_a_known_one_keeps_the_known_rows_and_exits_3() {
+    use Count::{Failed, Known, NoRecord};
+    let tenant = TenantId::new("faulted").hash();
+    for (counts, left_out) in [
+        ([Known(2), Failed, Known(3)], 1),
+        ([Failed, Failed, Known(1)], 2),
+        ([NoRecord, Known(4), Failed], 2),
+    ] {
+        let store = shard_counts(&tenant, counts).await;
+        let report = run(&store, &claims_for(tenant, 72)).await;
+        let mut rows = Vec::new();
+        let mut unread_signals = Vec::new();
+        for (signal, count) in SIGNALS.into_iter().zip(counts) {
+            if let Known(shards) = count {
+                rows.extend((0..shards).map(|shard| UnitRow {
+                    signal,
+                    shard: Some(shard),
+                    owner: Some(id(1)),
+                    not_enumerated: false,
+                }));
+                continue;
+            }
+            rows.push(UnitRow {
+                signal,
+                shard: None,
+                owner: None,
+                not_enumerated: true,
+            });
+            if count == Failed {
+                unread_signals.push(UnreadSignal {
+                    signal,
+                    error: outage(&tenant, signal),
+                });
+            }
+        }
+        assert_eq!(
+            store.inner.fault_count(Op::Get, FaultKind::Transient),
+            unread_signals.len() as u64
+        );
+        let units = rows.iter().filter(|row| !row.not_enumerated).count() as u64;
+        assert_eq!(
+            *ok(&report.status.ownership),
+            Ownership {
+                scope: "(tenant, signal, shard) units of the discovery loop".to_string(),
+                members: OwnershipMembers::Unverified,
+                cycle: None,
+                complete: false,
+                tenants_left_out: 1,
+                pairs_left_out: left_out,
+                share: ravel_fleet::cluster_status::OwnershipShare {
+                    workers: vec![WorkerUnits { id: id(1), units }],
+                    largest_over_mean: Some(1.0),
+                    unread_signals,
+                },
+                tenant: Some(TenantUnits {
+                    tenant_hash: tenant,
+                    unknown_tenant: false,
+                    units: rows,
+                }),
+            },
+            "{counts:?}"
+        );
+        assert_eq!(exit_code(&report.status), 3, "{counts:?}");
+        assert_eq!(tenant_lists(&store, &tenant), 0, "{counts:?}");
+        assert_eq!(
+            named_claims(&report, &tenant),
+            counts.map(|count| matches!(count, Known(_))),
+            "{counts:?}"
+        );
+        let text = render(&report);
+        for (signal, count) in SIGNALS.into_iter().zip(counts) {
+            let name = printed_signal(signal);
+            let error = format!(
+                "  unit signal={name} not_enumerated: the shard count could not be read: {}\n",
+                outage(&tenant, signal)
+            );
+            assert_eq!(text.contains(&error), count == Failed, "{text}");
+            assert_eq!(
+                text.contains(&naming_incomplete(&name)),
+                count == Failed,
+                "{text}"
+            );
+            let no_record = format!(
+                "  unit signal={name} not_enumerated: the bucket has no readable shard count for \
+                 this signal\n"
+            );
+            assert_eq!(text.contains(&no_record), count == NoRecord, "{text}");
+        }
+    }
+
+    // The JSON of the first case, by field name.
+    let store = shard_counts(&tenant, [Known(2), Failed, Known(3)]).await;
+    let json = printed_json(&run(&store, &claims_for(tenant, 72)).await);
+    let ownership = &json["ownership"];
+    assert_eq!(ownership["status"], "ok");
+    assert_eq!(ownership["complete"], false);
+    assert_eq!(ownership["pairs_left_out"], 1);
+    assert_eq!(
+        ownership["unread_signals"],
+        serde_json::json!([{ "signal": "logs", "error": outage(&tenant, Signal::Logs) }])
+    );
+}
+
+fn printed_signal(signal: Signal) -> String {
+    format!("{signal:?}").to_lowercase()
+}
+
+/// No record is not a failure, beside known counts or alone; nor is a record
+/// this build cannot use, which the store did give.
+#[tokio::test]
+async fn a_signal_with_no_record_and_no_failed_read_exits_0() {
+    use Count::{Garbled, Known, NoRecord};
+    let tenant = TenantId::new("faulted").hash();
+    for (counts, left_out, lists) in [
+        ([Known(2), NoRecord, Known(3)], 1, 0),
+        ([Known(2), Garbled, Known(3)], 1, 0),
+        ([NoRecord, NoRecord, NoRecord], 0, 1),
+    ] {
+        let store = shard_counts(&tenant, counts).await;
+        let report = run(&store, &claims_for(tenant, 72)).await;
+        assert_eq!(store.inner.fault_count(Op::Get, FaultKind::Transient), 0);
+        assert_eq!(exit_code(&report.status), 0, "{counts:?}");
+        assert_eq!(tenant_lists(&store, &tenant), lists, "{counts:?}");
+        let ownership = ok(&report.status.ownership);
+        assert_eq!(
+            (ownership.complete, ownership.pairs_left_out),
+            (left_out == 0, left_out)
+        );
+        assert_eq!(ownership.share.unread_signals, []);
+        let units = ownership.tenant.as_ref().expect("rows");
+        assert_eq!(units.unknown_tenant, lists == 1, "{counts:?}");
+        assert_eq!(
+            units
+                .units
+                .iter()
                 .map(|row| (row.signal, row.shard, row.owner, row.not_enumerated))
                 .collect::<Vec<_>>(),
-            [
-                (Signal::Metrics, Some(0), Some(id(1)), false),
-                (Signal::Metrics, Some(1), Some(id(1)), false),
-                (Signal::Logs, None, None, true),
-                (Signal::Spans, Some(0), Some(id(1)), false),
-                (Signal::Spans, Some(1), Some(id(1)), false),
-            ]
+            if lists == 1 {
+                vec![]
+            } else {
+                vec![
+                    (Signal::Metrics, Some(0), Some(id(1)), false),
+                    (Signal::Metrics, Some(1), Some(id(1)), false),
+                    (Signal::Logs, None, None, true),
+                    (Signal::Spans, Some(0), Some(id(1)), false),
+                    (Signal::Spans, Some(1), Some(id(1)), false),
+                    (Signal::Spans, Some(2), Some(id(1)), false),
+                ]
+            },
+            "{counts:?}"
         );
+        assert_eq!(
+            named_claims(&report, &tenant),
+            counts.map(|count| matches!(count, Known(_)))
+        );
+        let text = render(&report);
+        assert!(!text.contains("naming incomplete"), "{text}");
+        assert!(printed_json(&report)["ownership"]["unread_signals"].is_null());
     }
+}
+
+/// The LIST that tells an unknown tenant from one with data is a read like any
+/// other.
+#[tokio::test]
+async fn a_failed_listing_of_the_tenant_makes_ownership_unavailable() {
+    let tenant = TenantId::new("faulted").hash();
+    let store = MemoryStore::new();
+    beat(&store, 1, 1, 0, 0).await;
+    let store = FaultStore::new(
+        store,
+        FaultPlan::empty().with_rule(
+            Rule::new(
+                Op::List,
+                ScriptedFault::Transient("scripted outage".to_string()),
+            )
+            .with_key_contains(format!("t/{}/", tenant.to_hex())),
+        ),
+    );
+    let report = run(&store, &claims_for(tenant, 72)).await;
+    assert_eq!(store.fault_count(Op::List, FaultKind::Transient), 1);
+    assert_eq!(
+        unread(&report.status.ownership),
+        "listing the tenant's prefix: transient error: scripted outage"
+    );
+    assert_eq!(exit_code(&report.status), 3);
+}
+
+/// Without the tenant hash scheme there is no tenant hash, and everything that
+/// needs none is still reported.
+#[tokio::test]
+async fn a_failed_read_of_the_tenant_hash_scheme_leaves_the_other_sections() {
+    let store = shard_counts(&TenantId::new("acme").hash(), [Count::Known(1); 3]).await;
+    let Recorder { inner, .. } = store;
+    let store = Recorder::new(FaultStore::new(
+        inner,
+        FaultPlan::empty().with_rule(
+            Rule::new(
+                Op::Get,
+                ScriptedFault::Transient("scripted outage".to_string()),
+            )
+            .with_key_contains("sys/tenancy"),
+        ),
+    ));
+    let tenant = hash_tenant(&store, ConfiguredScheme::Unspecified, "acme")
+        .await
+        .expect("a store failure is not a refusal");
+    let failed = "failed to fetch sys/tenancy: transient error: scripted outage";
+    assert_eq!(tenant, Err(failed.to_string()));
+    assert_eq!(store.inner.fault_count(Op::Get, FaultKind::Transient), 1);
+    assert_eq!(
+        store.counts(),
+        counts(&[("GET", "sys/tenancy".to_string(), 1)])
+    );
+
+    let options = StatusOptions {
+        tenant: Some(tenant),
+        ..StatusOptions::default()
+    };
+    let report = run(&store, &options).await;
+    let error = format!("hashing the tenant: {failed}");
+    assert_eq!(unread(&report.status.ownership), error);
+    assert_eq!(exit_code(&report.status), 3);
+    assert_eq!(live_ids(ok(&report.status.maintain_workers)), [id(1)]);
+    assert_eq!(ok(&report.status.query_workers).workers, []);
+    let claims = ok(&report.status.claims);
+    assert_eq!(claims.claims.len(), 3);
+    assert!(claims.claims.iter().all(|row| row.unidentified));
+    // No request names a tenant.
+    for (op, key) in store.counts().keys() {
+        assert!(!key.starts_with("t/"), "{op} {key}");
+    }
+    let text = render(&report);
+    for said in [
+        format!("\nownership: unavailable reason=store_error\n  error: {error}\n"),
+        "  unidentified: the tenant could not be hashed, so none of its claims is named\n"
+            .to_string(),
+    ] {
+        assert!(text.contains(&said), "{said:?} in {text}");
+    }
+    assert!(!text.contains("tenant_hash="), "{text}");
+}
+
+/// The scheme decision is the one every other command makes: the bucket's
+/// marker decides, and a flag that disagrees with it is refused.
+#[tokio::test]
+async fn hash_tenant_follows_the_marker_and_refuses_a_flag_that_disagrees() {
+    use prost::Message as _;
+    let key = [5u8; 32];
+    let keyed = || ConfiguredScheme::Keyed(Box::new(key));
+    let acme = TenantId::new("acme");
+    let unkeyed = TenantHashScheme::V1Unkeyed.hash(&acme);
+
+    let store = MemoryStore::new();
+    let hashed = hash_tenant(&store, ConfiguredScheme::Unspecified, "acme").await;
+    assert_eq!(hashed.expect("no marker"), Ok(unkeyed));
+    let refused = hash_tenant(&store, keyed(), "acme").await;
+    let refused = refused.expect_err("a key and no marker").to_string();
+    assert!(
+        refused.contains("refusing to hash tenants under a key"),
+        "{refused}"
+    );
+
+    let marker = ravel_proto::sys::v1::TenancyMarker {
+        format_version: 1,
+        scheme: ravel_proto::sys::v1::TenantHashScheme::V2Keyed as i32,
+        key_fingerprint: ravel_types::tenant_key_fingerprint(&key).to_vec(),
+        created_unix_ns: 1,
+    };
+    store
+        .put(
+            "sys/tenancy",
+            marker.encode_to_vec().into(),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put the marker");
+    let hashed = hash_tenant(&store, keyed(), "acme").await;
+    let expected = TenantHashScheme::v2_from_deployment_key(&key).hash(&acme);
+    assert_ne!(expected, unkeyed);
+    assert_eq!(hashed.expect("the bucket's key"), Ok(expected));
+    hash_tenant(&store, ConfiguredScheme::Unspecified, "acme")
+        .await
+        .expect_err("a keyed bucket needs its key");
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,52 +2193,175 @@ fn the_binary_reports_a_chosen_store_on_stdout() {
     );
 }
 
-/// A store that refuses every request: each prefix is an unread section, the
-/// report is still printed, and the exit code is 3.
-#[test]
-fn the_binary_exits_3_with_its_report_when_the_store_refuses() {
+const REFUSED: (u16, &str) = (403, "<Error><Code>AccessDenied</Code></Error>");
+const ABSENT: (u16, &str) = (404, "<Error><Code>NoSuchKey</Code></Error>");
+const EMPTY_LIST: (u16, &str) = (
+    200,
+    "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>",
+);
+
+/// `cluster status` with `tail`, against an S3 endpoint that gives `answer` for
+/// each request line; the output and the request lines.
+fn against_s3(
+    top: &[&str],
+    tail: &[&str],
+    answer: impl Fn(&str) -> (u16, &'static str) + Send + Sync + 'static,
+) -> (Output, Vec<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lines);
+    let answer = Arc::new(answer);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
+            let Ok(stream) = stream else { return };
+            let (seen, answer) = (Arc::clone(&seen), Arc::clone(&answer));
             std::thread::spawn(move || {
-                use std::io::Read as _;
-                let mut request = [0u8; 8192];
-                let _ = stream.read(&mut request);
-                let body = "<Error><Code>AccessDenied</Code></Error>";
+                use std::io::BufRead as _;
+                let mut reader = std::io::BufReader::new(stream);
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok_and(|read| read > 2) {
+                    header.clear();
+                }
+                let (code, body) = answer(&request);
+                seen.lock().expect("lines").push(request);
                 let _ = write!(
-                    stream,
-                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    reader.into_inner(),
+                    "HTTP/1.1 {code} Scripted\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
         }
     });
-    let output = binary(&[
+    let store = [
         "--store",
         "s3",
         "--s3-bucket",
-        "refused",
+        "scripted",
         "--s3-endpoint",
         &endpoint,
         "--s3-access-key",
         "test",
         "--s3-secret-key",
         "test",
-        "cluster",
-        "status",
-    ]);
+    ];
+    let args: Vec<&str> = store
+        .iter()
+        .chain(top)
+        .chain(&["cluster", "status"])
+        .chain(tail)
+        .copied()
+        .collect();
+    let output = binary(&args);
+    let lines = lines.lock().expect("lines").clone();
+    (output, lines)
+}
+
+/// A store that refuses every request: each prefix is an unread section, the
+/// report is still printed, and the exit code is 3.
+#[test]
+fn the_binary_exits_3_with_its_report_when_the_store_refuses() {
+    for (tail, ownership) in [
+        (&[][..], "reason=needs_tenant\n"),
+        (
+            &["--tenant", "acme"][..],
+            "reason=store_error\n  error: hashing the tenant: failed to fetch sys/tenancy: ",
+        ),
+    ] {
+        let (output, _) = against_s3(&[], tail, |_| REFUSED);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let text = stdout(&output);
+        for section in ["maintain_workers", "query_workers", "claims"] {
+            let block = format!("\n{section}: unavailable reason=store_error\n  error: ");
+            assert!(text.contains(&block), "{section} in {text}");
+        }
+        let block = format!("\nownership: unavailable {ownership}");
+        assert!(text.contains(&block), "{block:?} in {text}");
+    }
+}
+
+/// `sys/tenancy` alone refused: the sections that need no tenant hash are
+/// read and printed.
+#[test]
+fn the_binary_reports_the_other_sections_when_sys_tenancy_is_refused() {
+    let (output, requests) = against_s3(&[], &["--json", "--tenant", "acme"], |request| {
+        if request.contains("list-type=2") {
+            EMPTY_LIST
+        } else {
+            REFUSED
+        }
+    });
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let status: ClusterStatus = serde_json::from_str(&stdout(&output)).expect("a ClusterStatus");
+    assert_eq!(ok(&status.maintain_workers).workers, []);
+    assert_eq!(ok(&status.query_workers).workers, []);
+    assert_eq!(ok(&status.claims).claims.len(), 0);
+    let error = unread(&status.ownership);
+    assert!(
+        error.starts_with("hashing the tenant: failed to fetch sys/tenancy: access denied: "),
+        "{error}"
+    );
+    let gets: Vec<&String> = requests
+        .iter()
+        .filter(|request| !request.contains("list-type=2"))
+        .collect();
+    assert_eq!(gets, ["GET /scripted/sys/tenancy HTTP/1.1\r\n"]);
+
+    // A refusal of the flags is not a store failure.
+    let key = key_file(1);
+    std::fs::write(key.path(), hex::encode([1u8; 32])).expect("a deployment key");
+    let path = key.path().display().to_string();
+    let (output, _) = against_s3(
+        &["--tenant-hash-key-file", &path],
+        &["--tenant", "acme"],
+        |_| ABSENT,
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stdout(&output), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to hash tenants under a key"),
+        "{stderr}"
+    );
+}
+
+/// The one record a tenant has cannot be read.
+#[test]
+fn the_binary_exits_3_when_one_shard_count_is_refused() {
+    let logs = ravel_catalog::provisioning_key(&TenantId::new("acme").hash(), Signal::Logs);
+    let logs = format!("GET /scripted/{logs} ");
+    let (output, requests) = against_s3(&[], &["--tenant", "acme"], move |request| {
+        if request.contains("list-type=2") {
+            EMPTY_LIST
+        } else if request.starts_with(&logs) {
+            REFUSED
+        } else {
+            ABSENT
+        }
+    });
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let text = stdout(&output);
+    let block = "\nownership: unavailable reason=store_error\n  error: reading the tenant's shard \
+                 counts: object store error on provisioning record ";
+    assert!(text.contains(block), "{text}");
+    assert!(text.contains("access denied: "), "{text}");
     for section in ["maintain_workers", "query_workers", "claims"] {
-        let block = format!("\n{section}: unavailable reason=store_error\n  error: ");
-        assert!(text.contains(&block), "{section} in {text}");
+        assert!(text.contains(&format!("\n{section}: ok\n")), "{text}");
     }
     assert!(
-        text.contains("\nownership: unavailable reason=needs_tenant\n"),
-        "{text}"
+        !requests
+            .iter()
+            .any(|request| request.contains("list-type=2") && request.contains("prefix=t%2F")),
+        "{requests:?}"
     );
+    let provisioning = requests
+        .iter()
+        .filter(|request| request.contains("/prov "))
+        .count();
+    assert_eq!(provisioning, 3, "{requests:?}");
 }
 
 #[test]
@@ -1865,7 +2386,8 @@ fn help_names_every_flag_its_default_and_the_exit_codes() {
         "[default: 100]",
         "[default: 1000]",
         "Exit codes: 0 when every section that was attempted was read, 3 when the report was \
-         printed and at least one section is `unavailable` with `store_error`",
+         printed and at least one section is `unavailable` with `store_error` or `ownership` lists \
+         `unread_signals`, 1 for any other error, 2 for a usage error",
         "Refuses to run without `--store`",
     ] {
         assert!(words.contains(said), "{said:?} in {words}");

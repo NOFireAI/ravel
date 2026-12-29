@@ -197,7 +197,8 @@ fn command_hashes_tenant(command: &Command) -> bool {
         // storage: no tenant prefix, no store built.
         | Command::Cache { .. } => false,
         // The registries and the claims are bucket-root objects; only
-        // `--tenant` names a `t/<tenant_hash>/` prefix.
+        // `--tenant` names a `t/<tenant_hash>/` prefix, which `run_cluster`
+        // hashes itself.
         Command::Cluster { command } => match command {
             ClusterCommand::Status { tenant, .. } => tenant.is_some(),
         },
