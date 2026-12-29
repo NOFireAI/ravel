@@ -726,8 +726,11 @@ pub struct IngestConfig {
     pub put_retry_max_attempts: u32,
     pub put_retry_base_delay: Duration,
     pub put_retry_max_delay: Duration,
-    /// A flush that cannot complete within this long after it opened is
-    /// abandoned: never published, waiters errored (ADR-0010 §1/§11).
+    /// The budget of a flush's encode and store calls. It runs from the grant
+    /// of the flush's permit, not from flush open, and is cut at the end of
+    /// the pinned ingest hour plus this long. A flush past it is abandoned and
+    /// its waiters errored (ADR-0010 §1/§11). A flush task that first runs this
+    /// long after flush open is abandoned before it waits for a permit.
     pub max_flush_lifetime: Duration,
     /// Window width of the flush-scoped exemplar admission cap (ADR-0047
     /// decision 2): at most one exemplar per series per window reaches the

@@ -902,12 +902,14 @@ move. Its steps, with the write gate held throughout:
    (`DEFAULT_MIN_COMPACTION_INPUTS`); the late record is not one of them.
 4. Keep the rule standing until the server gave the flush up: its node's
    `ravel_ingest_abandoned_retry_exhausted_total` went up and no PUT of the
-   key came for 20 s. The flush's publish loop makes five attempts, each one
+   key came for 20 s. The compose file pins the retry count with
+   `--flush-put-retry-max-attempts 4`: unset, the server has no count limit and
+   gives a refused flush up only at its 3600 s deadline, past the wait below.
+   With the flag the flush's publish loop makes five attempts, each one
    store-client operation of up to 180 s plus one 20 s request, so the
-   server can take about 1000 s plus backoff to give up, bounded by the
-   3600 s flush deadline. The wait is capped at 1028 s (the 1000 s, 8 s of
-   backoff between attempts, the 20 s quiet span), and past it the race is
-   not reached. Only then `pass`.
+   server can take about 1000 s plus backoff to give up. The wait is capped at
+   1028 s (the 1000 s, 8 s of backoff between attempts, the 20 s quiet span),
+   and past it the race is not reached. Only then `pass`.
 5. LIST the record's data prefix (`l/l0/<shard>/<writer>.<epoch>.<seq>.`)
    and HEAD the one `.rseg` under it. No data object is not reached: the
    replay never publishes a record without its data.
