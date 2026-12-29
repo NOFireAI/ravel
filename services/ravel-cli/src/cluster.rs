@@ -19,8 +19,8 @@ use ravel_fleet::claim::{
 use ravel_fleet::cluster_status::{
     ClaimRow, ClaimRowState, ClaimRows, ClaimUnit, Claims, ClusterStatus, DISCOVERY_LOOP_SCOPE,
     KeySource, MaintainWorker, MaintainWorkerState, MaintainWorkers, Ownership, OwnershipMembers,
-    QueryWorker, QueryWorkerState, QueryWorkersStatus, Reason, Schema, Section, TenantUnits,
-    UnitRow, ownership_share,
+    OwnershipShare, QueryWorker, QueryWorkerState, QueryWorkersStatus, Reason, Schema, Section,
+    TenantUnits, UnitRow, UnreadSignal, ownership_share,
 };
 use ravel_fleet::query_workers::{
     QueryRegistryRead, QueryWorkerEntry, RecordKeys, default_liveness_window_ns,
@@ -36,14 +36,14 @@ use ravel_fleet::worker_set::{
 use ravel_maintain::Clock;
 use ravel_object_store::{ObjectStoreBackend, StoreError};
 use ravel_proto::sys::v1::ClaimState;
-use ravel_types::{Signal, TenantHash};
+use ravel_types::{ConfiguredScheme, Signal, TenantHash, TenantId};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::store::StoreSelection;
 
-/// The exit code of a run that printed its report with at least one section
-/// `unavailable` with `store_error`.
+/// The exit code of a run that printed its report and in which the store failed
+/// at least one read: see [`exit_code`].
 pub const SECTION_UNREAD_EXIT: i32 = 3;
 
 /// Default of `--claim-hours`.
@@ -83,8 +83,9 @@ pub fn require_chosen_store(selection: StoreSelection) -> Result<(), StoreNotCho
 /// One `cluster status` run.
 #[derive(Debug, Clone)]
 pub struct StatusOptions {
-    /// `--tenant`, hashed under the bucket's scheme.
-    pub tenant: Option<TenantHash>,
+    /// `--tenant`, hashed under the bucket's scheme, or the store's error when
+    /// the scheme could not be read ([`hash_tenant`]).
+    pub tenant: Option<Result<TenantHash, String>>,
     /// `--claim-hours`: the ingest hours, ending with the current one, that
     /// claims are named for.
     pub claim_hours: u32,
@@ -125,7 +126,11 @@ pub struct Report {
     pub now_ns: i64,
     pub maintain_window_ns: i64,
     pub query_window_ns: i64,
-    pub tenant: Option<TenantHash>,
+    /// [`StatusOptions::tenant`].
+    pub tenant: Option<Result<TenantHash, String>>,
+    /// The tenant's signals whose shard count the store failed to give. Kept
+    /// here too because `ownership` has no content when it is `unavailable`.
+    pub unread_signals: Vec<UnreadSignal>,
     pub claim_hours: u32,
     /// Whether query worker records were checked against a key.
     pub query_keys_given: bool,
@@ -163,10 +168,32 @@ where
     derive(&file_keys).map(Some).with_context(invalid)
 }
 
+/// Hash `--tenant` under the bucket's scheme, for one GET of `sys/tenancy`.
+///
+/// The inner `Err` is a store failure of that GET, which leaves the registries
+/// and the claims readable. The outer one is a refusal of
+/// [`resolve_scheme`](crate::tenancy::resolve_scheme), such as a key the bucket
+/// is not pinned to.
+pub async fn hash_tenant(
+    store: &dyn ObjectStoreBackend,
+    configured: ConfiguredScheme,
+    tenant: &str,
+) -> anyhow::Result<Result<TenantHash, String>> {
+    // `resolve_scheme` returns untyped errors, and this is how it words the one
+    // that is a failed GET.
+    const UNREAD: &str = "failed to fetch sys/tenancy: ";
+    match crate::tenancy::resolve_scheme(store, configured).await {
+        Ok(scheme) => Ok(Ok(scheme.hash(&TenantId::new(tenant)))),
+        Err(err) if err.to_string().starts_with(UNREAD) => Ok(Err(err.to_string())),
+        Err(err) => Err(err),
+    }
+}
+
 /// Read the registries, the claims and, for a tenant, its shard counts, all
 /// judged at one `clock` reading. A read that fails marks its own section and
-/// the others are still attempted; `ownership` needs both the maintain registry
-/// and the shard counts.
+/// the others are still attempted. `ownership` needs the tenant's hash, the
+/// maintain registry and at least one shard count when a read of one failed;
+/// `TenantShards::store_failure` has the rule for the shard counts.
 pub async fn cluster_status(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -187,8 +214,9 @@ pub async fn cluster_status(
         options.query_window_ns,
     )
     .await;
-    let units = match options.tenant {
-        Some(tenant) => Some(TenantShards::read(store, tenant).await),
+    let units = match &options.tenant {
+        Some(Ok(tenant)) => Some(Ok(TenantShards::read(store, *tenant).await)),
+        Some(Err(error)) => Some(Err(error.as_str())),
         None => None,
     };
     let claims = list_claims(store, now_ns, options.claim_caps).await;
@@ -218,11 +246,11 @@ pub async fn cluster_status(
         }),
         claims: section(now_ns, claims, |listing| {
             let named = match &units {
-                Some(units) => {
+                Some(Ok(units)) => {
                     let ids = listing.entries.iter().map(|entry| entry.work_id).collect();
                     name_claims(ids, units, now_ns, options.claim_hours)
                 }
-                None => HashMap::new(),
+                Some(Err(_)) | None => HashMap::new(),
             };
             claim_section(listing, &named)
         }),
@@ -232,14 +260,18 @@ pub async fn cluster_status(
         now_ns,
         maintain_window_ns: options.maintain_window_ns,
         query_window_ns: options.query_window_ns,
-        tenant: options.tenant,
+        tenant: options.tenant.clone(),
+        unread_signals: match &units {
+            Some(Ok(units)) => units.unread_signals(),
+            Some(Err(_)) | None => Vec::new(),
+        },
         claim_hours: options.claim_hours,
         query_keys_given: options.query_keys.is_some(),
     }
 }
 
-/// [`SECTION_UNREAD_EXIT`] when a section is `unavailable` with `store_error`,
-/// otherwise 0.
+/// [`SECTION_UNREAD_EXIT`] when a section is `unavailable` with `store_error`
+/// or `ownership` names an unread signal, otherwise 0.
 pub fn exit_code(status: &ClusterStatus) -> i32 {
     fn unread<T>(section: &Section<T>) -> bool {
         matches!(
@@ -248,6 +280,13 @@ pub fn exit_code(status: &ClusterStatus) -> i32 {
                 reason: Reason::StoreError,
                 ..
             }
+        )
+    }
+    fn unread_signal(ownership: &Section<Ownership>) -> bool {
+        matches!(
+            ownership,
+            Section::Ok { content, .. } | Section::Degraded { content, .. }
+                if !content.share.unread_signals.is_empty()
         )
     }
     let ClusterStatus {
@@ -262,6 +301,7 @@ pub fn exit_code(status: &ClusterStatus) -> i32 {
         || unread(maintain_workers)
         || unread(query_workers)
         || unread(ownership)
+        || unread_signal(ownership)
         || unread(claims)
     {
         SECTION_UNREAD_EXIT
@@ -422,14 +462,17 @@ enum ShardCount {
 struct TenantShards {
     tenant: TenantHash,
     signals: Vec<(Signal, ShardCount)>,
-    /// Whether the bucket holds anything under the tenant's prefix; the error
-    /// when that could not be told.
-    has_data: Result<bool, String>,
+    /// Whether the bucket holds nothing under the tenant's prefix; the error
+    /// when that LIST failed. The LIST is sent only when every signal is
+    /// [`ShardCount::NotRecorded`]. In any other case this is `Ok(false)`, and
+    /// [`store_failure`](Self::store_failure) keeps it from being reported when
+    /// nothing but a failed read stands behind it.
+    unknown_tenant: Result<bool, String>,
 }
 
 impl TenantShards {
     /// One GET per maintained signal, and one LIST page of the tenant's prefix
-    /// when none of them has a record.
+    /// when every GET succeeded in finding no record.
     async fn read(store: &dyn ObjectStoreBackend, tenant: TenantHash) -> Self {
         let mut signals = Vec::with_capacity(MAINTAINED_SIGNALS.len());
         for signal in MAINTAINED_SIGNALS {
@@ -456,7 +499,7 @@ impl TenantShards {
                 };
             signals.push((signal, count));
         }
-        let has_data = if signals
+        let unknown_tenant = if signals
             .iter()
             .all(|(_, count)| *count == ShardCount::NotRecorded)
         {
@@ -464,37 +507,61 @@ impl TenantShards {
                 .list(&format!("t/{}/", tenant.to_hex()), None)
                 .await
                 .map(|page| {
-                    !page.objects.is_empty()
-                        || !page.unaddressable.is_empty()
-                        || page.next.is_some()
+                    page.objects.is_empty() && page.unaddressable.is_empty() && page.next.is_none()
                 })
                 .map_err(|err| err.to_string())
         } else {
-            Ok(true)
+            Ok(false)
         };
         TenantShards {
             tenant,
             signals,
-            has_data,
+            unknown_tenant,
         }
     }
 
-    /// The error when no signal's shard count was read because the store failed
-    /// each time, or when the store could not say whether the tenant exists.
-    fn store_failure(&self) -> Option<String> {
-        if let Err(err) = &self.has_data {
-            return Some(format!("listing the tenant's prefix: {err}"));
-        }
-        let errors: Vec<&str> = self
-            .signals
+    /// The signals whose shard count the store failed to give.
+    fn unread_signals(&self) -> Vec<UnreadSignal> {
+        self.signals
             .iter()
-            .filter_map(|(_, count)| match count {
-                ShardCount::Unread(error) => Some(error.as_str()),
+            .filter_map(|(signal, count)| match count {
+                ShardCount::Unread(error) => Some(UnreadSignal {
+                    signal: *signal,
+                    error: error.clone(),
+                }),
                 _ => None,
             })
-            .collect();
-        (errors.len() == self.signals.len())
-            .then(|| format!("reading the tenant's shard counts: {}", errors.join("; ")))
+            .collect()
+    }
+
+    /// The error that makes `ownership` unavailable, if there is one:
+    ///
+    /// - the LIST that tells an unknown tenant from one with data failed, or
+    /// - at least one shard count read failed and no signal's count is
+    ///   [`ShardCount::Known`]. A failed read says nothing about the tenant, so
+    ///   the section claims neither that it has data nor that it is unknown.
+    ///
+    /// With a failed read beside a known count the section has the rows of the
+    /// known signals, and names the failed ones in
+    /// [`unread_signals`](Self::unread_signals). A signal with no record is not
+    /// a failure.
+    fn store_failure(&self) -> Option<String> {
+        if let Err(err) = &self.unknown_tenant {
+            return Some(format!("listing the tenant's prefix: {err}"));
+        }
+        let known = self
+            .signals
+            .iter()
+            .any(|(_, count)| matches!(count, ShardCount::Known(_)));
+        let unread = self.unread_signals();
+        if known || unread.is_empty() {
+            return None;
+        }
+        let errors: Vec<String> = unread.into_iter().map(|signal| signal.error).collect();
+        Some(format!(
+            "reading the tenant's shard counts: {}",
+            errors.join("; ")
+        ))
     }
 
     /// `(signal, shard)` of every enumerated unit.
@@ -513,13 +580,19 @@ fn ownership(
     now_ns: i64,
     maintain: &Result<MaintainRegistryRead, StoreError>,
     members: OwnershipMembers,
-    units: Option<&TenantShards>,
+    units: Option<&Result<TenantShards, &str>>,
 ) -> Section<Ownership> {
-    let Some(units) = units else {
-        return Section::Unavailable {
-            reason: Reason::NeedsTenant,
-            error: None,
-        };
+    let units = match units {
+        Some(Ok(units)) => units,
+        Some(Err(error)) => {
+            return store_error(format!("hashing the tenant: {error}"));
+        }
+        None => {
+            return Section::Unavailable {
+                reason: Reason::NeedsTenant,
+                error: None,
+            };
+        }
     };
     let read = match maintain {
         Ok(read) => read,
@@ -536,7 +609,7 @@ fn ownership(
     // set it assigns units over.
     let live: Vec<Uuid> = read.live.iter().map(|record| record.process_id).collect();
     let tenant = units.tenant;
-    let unknown_tenant = units.has_data == Ok(false);
+    let unknown_tenant = units.unknown_tenant == Ok(true);
     let mut rows = Vec::new();
     let mut pairs_left_out = 0;
     if !unknown_tenant {
@@ -568,12 +641,15 @@ fn ownership(
             complete: pairs_left_out == 0,
             tenants_left_out: u64::from(pairs_left_out > 0),
             pairs_left_out,
-            share: ownership_share(
-                units
-                    .units()
-                    .map(|(signal, shard)| unit_key(&tenant, signal, shard)),
-                &live,
-            ),
+            share: OwnershipShare {
+                unread_signals: units.unread_signals(),
+                ..ownership_share(
+                    units
+                        .units()
+                        .map(|(signal, shard)| unit_key(&tenant, signal, shard)),
+                    &live,
+                )
+            },
             tenant: Some(TenantUnits {
                 tenant_hash: tenant,
                 unknown_tenant,
@@ -682,7 +758,7 @@ pub fn render(report: &Report) -> String {
             span(report.query_window_ns)
         ),
     );
-    if let Some(tenant) = &report.tenant {
+    if let Some(Ok(tenant)) = &report.tenant {
         line(&mut out, format_args!("tenant_hash={}", tenant.to_hex()));
     }
     render_section(
@@ -904,9 +980,26 @@ fn render_ownership(out: &mut String, ownership: &Ownership) {
             let _ = write!(out, " shard={shard}");
         }
         if unit.not_enumerated {
-            out.push_str(
-                " not_enumerated: the bucket has no readable shard count for this signal\n",
-            );
+            let unread = ownership
+                .share
+                .unread_signals
+                .iter()
+                .find(|unread| unread.signal == unit.signal);
+            match unread {
+                Some(unread) => line(
+                    out,
+                    format_args!(
+                        " not_enumerated: the shard count could not be read: {}",
+                        unread.error
+                    ),
+                ),
+                None => line(
+                    out,
+                    format_args!(
+                        " not_enumerated: the bucket has no readable shard count for this signal"
+                    ),
+                ),
+            }
             continue;
         }
         match unit.owner {
@@ -954,8 +1047,8 @@ fn render_claims(out: &mut String, claims: &Claims, report: &Report) {
         line(out, format_args!(" lease_expired={}", claim.lease_expired));
     }
     if claims.claims.iter().any(|claim| claim.unidentified) {
-        match report.tenant {
-            Some(_) => line(
+        match &report.tenant {
+            Some(Ok(_)) => line(
                 out,
                 format_args!(
                     "  unidentified: not a claim of this tenant in the last {} hours \
@@ -963,11 +1056,27 @@ fn render_claims(out: &mut String, claims: &Claims, report: &Report) {
                     report.claim_hours
                 ),
             ),
+            Some(Err(_)) => line(
+                out,
+                format_args!(
+                    "  unidentified: the tenant could not be hashed, so none of its claims is named"
+                ),
+            ),
             None => line(
                 out,
                 format_args!("  unidentified: pass --tenant to name that tenant's claims"),
             ),
         }
+    }
+    for unread in &report.unread_signals {
+        line(
+            out,
+            format_args!(
+                "  naming incomplete for signal={}: its shard count could not be read, so a claim \
+                 of this tenant on it is listed as unidentified",
+                signal_name(unread.signal)
+            ),
+        );
     }
     let at_least = if claims.list_incomplete {
         " (a lower bound: the listing stopped at the page cap)"
