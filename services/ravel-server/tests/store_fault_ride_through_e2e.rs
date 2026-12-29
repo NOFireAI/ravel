@@ -37,9 +37,9 @@ const ABANDONED: &str = "ravel_ingest_abandoned_retry_exhausted_total";
 
 /// The fault lasts at least this long.
 const FAULT: Duration = Duration::from_millis(2_500);
-/// And until one flush has met it more often than this, which five attempts
-/// per PUT never reach.
-const FAULTS_ON_ONE_FLUSH: u64 = 5;
+/// And until one flush has met it more often than this. Its data object PUT is
+/// refused each time, so a limit of 8 retries, 9 attempts, ends the flush first.
+const FAULTS_ON_ONE_FLUSH: u64 = 9;
 /// Ends a wait that would otherwise hang the test.
 const GIVE_UP: Duration = Duration::from_secs(30);
 const ROWS_PER_WRITE: u64 = 5;

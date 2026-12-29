@@ -1658,6 +1658,14 @@ impl AckedRowHandles {
     }
 }
 
+/// Attempt to flush a router's buffers. Does nothing for a signal this process
+/// has no router for.
+async fn flush_router<R: DrainRouter>(router: Option<&R>) {
+    if let Some(router) = router {
+        router.flush_all().await;
+    }
+}
+
 /// Attempt to flush a router's buffers, then join its shard actors only as a
 /// best-effort step. The flush ALWAYS runs (it takes `&self`); the join runs
 /// only when this is the sole `Arc` owner, because joining consumes the router.
@@ -1903,15 +1911,13 @@ impl Running {
             // the store (see the note after the calls). The shard actors are
             // joined later, once the listeners and the idle-tenant sweep have
             // released their router clones.
-            if let Some(router) = ingest_router.as_ref() {
-                router.flush_all().await;
-            }
-            if let Some(router) = log_ingest_router.as_ref() {
-                router.flush_all().await;
-            }
-            if let Some(router) = span_ingest_router.as_ref() {
-                router.flush_all().await;
-            }
+            // The three flushes run together: one that retries a store fault on
+            // its own signal's prefix does not keep the others from being sent.
+            tokio::join!(
+                flush_router(ingest_router.as_deref()),
+                flush_router(log_ingest_router.as_deref()),
+                flush_router(span_ingest_router.as_deref()),
+            );
             // The ingest flush has now completed for every buffered record: each
             // is durable, or was abandoned after exhausting its retry budget, and
             // `flush_all` returns either way. The flag therefore records that the
@@ -1964,10 +1970,13 @@ impl Running {
             }
 
             // Flush again (idempotent; catches anything buffered while the
-            // listeners closed) and best-effort join each router's shard actors.
-            let metrics_joined = drain_router(ingest_router, "metrics").await;
-            let log_joined = drain_router(log_ingest_router, "log").await;
-            let span_joined = drain_router(span_ingest_router, "span").await;
+            // listeners closed) and best-effort join each router's shard actors,
+            // the three signals together as above.
+            let (metrics_joined, log_joined, span_joined) = tokio::join!(
+                drain_router(ingest_router, "metrics"),
+                drain_router(log_ingest_router, "log"),
+                drain_router(span_ingest_router, "span"),
+            );
             shard_actors_joined.store(
                 metrics_joined && log_joined && span_joined,
                 Ordering::SeqCst,

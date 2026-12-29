@@ -171,11 +171,16 @@ request without a mode header or an idempotency key, and per request with the
   that does not retry a refused write loses what it sent. A fault that outlasts
   the deadline drops the acknowledged rows of that flush and counts them under
   `retry_exhausted` (case one below); a fault that also fails reads of the
-  store can end a flush as case eight or nine instead. A graceful shutdown
+  store can end a flush as case eight or nine instead. A flush that must first
+  raise the compat fence on its bucket's provisioning record does not ride out
+  a fault on that step: one retryable error of the record's read or its
+  conditional write refuses the flush, and its acknowledged rows are counted
+  under `compat_refused` (case eight). A graceful shutdown
   during a fault does not wait for the deadline: it is cut at
   `--shutdown-timeout` (25 s by default), and the acknowledged rows not yet
   written then, those of the flushes in flight included, are counted under
-  `shutdown_overrun`.
+  `shutdown_overrun`. It flushes metrics, logs and spans at the same time, so a
+  flush that retries on one signal's prefix does not hold back the others.
 - A stalled prefix holds at most `max_inflight_flushes_per_tenant` of its
   shard's permits (default `max(1, N - 1)` of 8), so a co-resident tenant's
   flush normally takes a free permit and does not queue behind the stall at

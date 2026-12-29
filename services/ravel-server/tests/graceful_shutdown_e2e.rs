@@ -37,7 +37,7 @@ use ravel_fleet::query_workers::{
     DRAINED_STAMP_NS, QUERY_WORKERS_PREFIX, QueryWorkerRecord, QueryWorkers, RecordKeys,
 };
 use ravel_ingest::{AckedLossCause, AckedRowsSnapshot};
-use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op};
+use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
 use ravel_query::distrib::partition::DistribThresholds;
@@ -118,6 +118,24 @@ fn export_request(
 /// Sends one buffered metrics export of `metric_rows` points and one buffered
 /// logs export of `log_rows` records.
 async fn send_buffered_rows(running: &ravel_server::Running, metric_rows: i64, log_rows: i64) {
+    let (metrics, logs) = export_bodies(metric_rows, log_rows);
+    for (path, body) in [("/v1/metrics", metrics), ("/v1/logs", logs)] {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}{path}", running.http_addr))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/x-protobuf")
+            .header("x-ravel-ingest-mode", "buffered")
+            .body(body)
+            .send()
+            .await
+            .expect("buffered export request succeeds");
+        assert_eq!(response.status(), 200, "{path}");
+    }
+}
+
+/// An encoded metrics export of `metric_rows` points and an encoded logs export
+/// of `log_rows` records.
+fn export_bodies(metric_rows: i64, log_rows: i64) -> (Vec<u8>, Vec<u8>) {
     let ts_ns = now_ns();
     let mut metrics = export_request("held_metric", "demo", 3.0, ts_ns);
     let Some(MetricData::Gauge(gauge)) =
@@ -149,21 +167,7 @@ async fn send_buffered_rows(running: &ravel_server::Running, metric_rows: i64, l
             ..Default::default()
         }],
     };
-    for (path, body) in [
-        ("/v1/metrics", metrics.encode_to_vec()),
-        ("/v1/logs", logs.encode_to_vec()),
-    ] {
-        let response = reqwest::Client::new()
-            .post(format!("http://{}{path}", running.http_addr))
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("content-type", "application/x-protobuf")
-            .header("x-ravel-ingest-mode", "buffered")
-            .body(body)
-            .send()
-            .await
-            .expect("buffered export request succeeds");
-        assert_eq!(response.status(), 200, "{path}");
-    }
+    (metrics.encode_to_vec(), logs.encode_to_vec())
 }
 
 /// The lines of the subscriber installed on this thread, where a
@@ -644,6 +648,183 @@ async fn drain_overrun_counter_increments_exactly_once_on_a_real_overrun() {
         }
     }
 
+    for id in gate.held() {
+        assert!(gate.release(id), "releasing a held call must succeed");
+    }
+}
+
+/// Rows in the commit records of `signal_prefix` (`m`, `l`), each checked
+/// against its data object.
+async fn committed_rows(store: &dyn ObjectStoreBackend, signal_prefix: &str) -> u64 {
+    let commits = format!(
+        "t/{}/{signal_prefix}/c/",
+        TenantId::new(TENANT).hash().to_hex()
+    );
+    let mut rows = 0;
+    for object in list_all(store, &commits).await.expect("list commits") {
+        let bytes = store
+            .get(&object.key, GetRange::Full)
+            .await
+            .expect("get commit record")
+            .data;
+        let commit = ravel_commit::record::decode(&bytes).expect("decode commit record");
+        let data = store.head(&commit.object_key).await.expect("data object");
+        assert_eq!(data.size, commit.object_size);
+        rows += commit.sample_count;
+    }
+    rows
+}
+
+/// A store that refuses every metrics data object PUT with a retryable error,
+/// and nothing else.
+fn metrics_data_puts_refused() -> FaultPlan {
+    let fault = ScriptedFault::Transient("connection reset".to_string());
+    FaultPlan::empty().with_rule(Rule::new(Op::Put, fault).with_key_contains(metrics_l0_prefix()))
+}
+
+/// A lasting retryable fault on the metrics data prefix holds the metrics flush
+/// until `--shutdown-timeout`. The logs flush is sent all the same: its rows
+/// are stored, and only the metric rows count under `shutdown_overrun`.
+#[tokio::test]
+async fn a_stalled_metrics_flush_does_not_keep_the_logs_flush_from_being_stored() {
+    let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
+
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+    const METRIC_ROWS: i64 = 3;
+    const LOG_ROWS: i64 = 5;
+
+    let faults = Arc::new(FaultStore::new(
+        MemoryStore::new(),
+        metrics_data_puts_refused(),
+    ));
+    let running = start_server_configured(faults.clone(), Mode::Gateway, None, |config| {
+        config.shutdown_timeout = SHUTDOWN_TIMEOUT;
+    })
+    .await;
+    send_buffered_rows(&running, METRIC_ROWS, LOG_ROWS).await;
+    let acked = running.acked_row_handles();
+
+    let err = running
+        .shutdown()
+        .await
+        .expect_err("the metrics flush holds the drain until its timeout");
+    assert!(
+        err.to_string()
+            .contains("before the ingest flush completed"),
+        "{err}"
+    );
+    assert_eq!(committed_rows(faults.inner(), "l").await, LOG_ROWS as u64);
+    assert_eq!(committed_rows(faults.inner(), "m").await, 0);
+    assert_eq!(
+        acked.snapshots(),
+        [
+            (Signal::Metrics, only_overrun(METRIC_ROWS as u64)),
+            (Signal::Logs, only_overrun(0)),
+            (Signal::Spans, only_overrun(0)),
+        ]
+    );
+}
+
+/// An export whose last body byte is not sent yet, so the HTTP listener cannot
+/// close.
+async fn begin_buffered_export(
+    addr: std::net::SocketAddr,
+    path: &str,
+    body: &[u8],
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to the http listener");
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
+         content-type: application/x-protobuf\r\nx-ravel-ingest-mode: buffered\r\n\
+         content-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.expect("send head");
+    stream
+        .write_all(&body[..body.len() - 1])
+        .await
+        .expect("send all but the last byte");
+    stream.flush().await.expect("flush the partial request");
+    stream
+}
+
+/// Sends the last body byte and reads the answer.
+async fn finish_buffered_export(mut stream: tokio::net::TcpStream, body: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    stream
+        .write_all(&body[body.len() - 1..])
+        .await
+        .expect("send the last byte");
+    let mut answer = [0u8; 12];
+    stream
+        .read_exact(&mut answer)
+        .await
+        .expect("read the status line");
+    assert_eq!(&answer, b"HTTP/1.1 200");
+}
+
+/// The drain's second flush, for rows that arrive while the listeners close,
+/// sends the signals together too. Two exports are in flight when the shutdown
+/// starts and complete after the first flush has stored what was buffered; the
+/// metrics fault begins in between.
+#[tokio::test]
+async fn a_stalled_second_metrics_flush_does_not_keep_the_logs_flush_from_being_stored() {
+    let _overrun_guard = DRAIN_OVERRUN_TEST_LOCK.lock().await;
+
+    /// The listener join gets four fifths of this, and the exports complete in
+    /// a small part of it.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    const METRIC_ROWS: i64 = 3;
+    const LOG_ROWS: i64 = 5;
+
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let running = start_server_configured(faults.clone(), Mode::Gateway, None, |config| {
+        config.shutdown_timeout = SHUTDOWN_TIMEOUT;
+    })
+    .await;
+    send_buffered_rows(&running, METRIC_ROWS, LOG_ROWS).await;
+    let (metrics, logs) = export_bodies(1, 2);
+    let addr = running.http_addr;
+    let metrics_stream = begin_buffered_export(addr, "/v1/metrics", &metrics).await;
+    let logs_stream = begin_buffered_export(addr, "/v1/logs", &logs).await;
+    let acked = running.acked_row_handles();
+    let shutdown = tokio::spawn(running.shutdown());
+    while acked.snapshots().iter().any(|(_, s)| s.unwritten != 0) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let gate = faults.hold(Op::Put, Some(metrics_l0_prefix()), Occurrence::Always);
+    finish_buffered_export(metrics_stream, &metrics).await;
+    finish_buffered_export(logs_stream, &logs).await;
+
+    let err = shutdown
+        .await
+        .expect("shutdown task")
+        .expect_err("the metrics flush holds the drain until its timeout");
+    assert!(
+        err.to_string().contains("the ingest flush completed"),
+        "the first flush returned: {err}"
+    );
+    assert_eq!(
+        committed_rows(faults.inner(), "l").await,
+        LOG_ROWS as u64 + 2
+    );
+    assert_eq!(
+        committed_rows(faults.inner(), "m").await,
+        METRIC_ROWS as u64
+    );
+    assert_eq!(
+        acked.snapshots(),
+        [
+            (Signal::Metrics, only_overrun(1)),
+            (Signal::Logs, only_overrun(0)),
+            (Signal::Spans, only_overrun(0)),
+        ]
+    );
     for id in gate.held() {
         assert!(gate.release(id), "releasing a held call must succeed");
     }
