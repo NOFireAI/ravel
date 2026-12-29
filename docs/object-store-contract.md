@@ -2547,24 +2547,35 @@ nobody named.
 
 `ravel-cli` tags the store of each command where it builds it. `TaskStores` in
 `services/ravel-cli/src/store.rs` hands out tagged handles and has no accessor
-for the untagged store:
+for the untagged store. `store qualify` and `store verify-protection` take a
+`BuiltStore` from the same module instead: its data-plane handle is tagged
+`control`, and the concrete S3 store beside it is private, used only for the
+bucket-configuration probes, which have no task, and for the store's
+`get_unverified` count. A command that only reads counts under `harness`,
+whatever group it is in, unless what it reads is control state or it is
+`sql explain`:
 
 | Task | Commands |
 |---|---|
 | `fold` | `catalog fold`, with its catalog resolves and with `--rebuild-key-index`; the preflight and the fold of `load --fold-after-load` |
-| `maintenance` | the `maintain` commands, `commit reconstruct`, `parquet sweep` and `parquet repair` |
+| `maintenance` | the `maintain` commands that write (`compact-bucket`, `compact-tenant`, `sweep` and `migrate`), `commit reconstruct`, `parquet sweep` and `parquet repair` |
 | `compaction` | the bucket compactions of `maintain compact-bucket` and `maintain compact-tenant` |
 | `ingest` | `load` |
-| `harness` | `segment inspect`, `rlog inspect`, `rlog footprint`, `rspan inspect`, the `commit decode` commands, the `inspect` commands, `catalog inspect`, `catalog list`, `catalog verify`, `parquet ls`, `erase verify`, `export` and `store inventory` |
+| `harness` | `segment inspect`, `rlog inspect`, `rlog footprint`, `rspan inspect`, the `commit decode` commands, the `inspect` commands, `catalog inspect`, `catalog list`, `catalog verify`, `parquet ls`, `erase verify`, `export`, `store inventory`, and `maintain status`, `backlog`, `copy-census`, `audit-versions` and `verify-custody` |
 | `control` | `compat`, `hold`, `erase submit`, `erase status`, `gc-config`, `provision`, `tenancy`, `tenant token`, `tenant parquet-grant`, `ipcrypt`, `idem`, `typed-attr-column`, `clustering-key`, `bloom-scope`, `store qualify`, `store verify-protection`, and the reads of `agents` |
 
-`sql explain` takes a `for_query` handle, so its resolve and its scans count
-under their read phases. The read of `sys/tenancy` that precedes a command that
+A command that can write keeps its task when it is run to write nothing, as with
+`--dry-run` or as `parquet repair` with no delete flag. `sql explain` takes a
+`for_query` handle, so its resolve and its scans count under their read phases. The read of `sys/tenancy` that precedes a command that
 hashes a tenant or writes counts under `control`, whichever task the command
 has. `catalog fold`, `maintain backlog` and `maintain copy-census` print their
 calls by task as `store_calls_by_task`. That count starts after the
-`sys/tenancy` read and after the key-epoch record of `--tenant-kms-config`, so
-it includes neither.
+`sys/tenancy` read, after the calls on the key-epoch record of
+`--tenant-kms-config`, and after the HEAD of `sys/compat` that `catalog fold`
+sends before it builds the KMS store when it is given both
+`--metrics-series-index` and `--tenant-kms-config`. All of these count under
+`control` and none is in the report. The fold then sends a HEAD of `sys/compat`
+of its own, under `fold`, which is.
 
 Some calls count under a task whose name does not say so:
 

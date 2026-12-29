@@ -21,8 +21,9 @@ const TENANT: &str = "acme";
 /// fake endpoint stamps every object in 2020, so neither commit record is late.
 const HOUR: u32 = 450_000;
 
-/// A fake S3 bucket holding two L0 logs objects in shard 0 of `HOUR`.
-async fn seeded_bucket() -> Vec<String> {
+/// A fake S3 bucket holding two L0 logs objects in shard 0 of `HOUR`, and the
+/// tenant's key-epoch record when `key_arn` is given.
+async fn seeded_bucket(key_arn: Option<&str>) -> Vec<String> {
     let (endpoint, _fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
     let flags: Vec<String> = [
         "--store",
@@ -42,6 +43,9 @@ async fn seeded_bucket() -> Vec<String> {
     let args = store::StoreArgs::try_parse_from(argv).expect("store flags parse");
     let plain = store::build_store(&args).expect("plain store").harness();
     fake_s3::seed::two_l0_logs(plain.as_ref(), TENANT, 0, HOUR).await;
+    if let Some(key_arn) = key_arn {
+        fake_s3::seed::key_epochs(plain.as_ref(), TENANT, key_arn).await;
+    }
     flags
 }
 
@@ -94,12 +98,23 @@ fn lines(report: &Value) -> Vec<String> {
 }
 
 /// Run `command` with and without `--json`, each over a bucket of its own on
-/// which each command of `before` ran first, and check both reports carry `expected` and
-/// nothing else under the key. Returns the JSON report.
+/// which each command of `before` ran first, and check both reports carry
+/// `expected` and nothing else under the key. Returns the JSON report.
 async fn assert_split(before: &[&[&str]], command: &[&str], expected: Value) -> Value {
+    assert_split_seeded(None, before, command, expected).await
+}
+
+/// [`assert_split`] over buckets that also hold [`TENANT`]'s key-epoch record
+/// with `key_arn` current, when one is given.
+async fn assert_split_seeded(
+    key_arn: Option<&str>,
+    before: &[&[&str]],
+    command: &[&str],
+    expected: Value,
+) -> Value {
     let json_command: Vec<&str> = command.iter().copied().chain(["--json"]).collect();
     let run = async |command: &[&str]| {
-        let flags = seeded_bucket().await;
+        let flags = seeded_bucket(key_arn).await;
         for before in before {
             stdout(&flags, before).await;
         }
@@ -135,6 +150,36 @@ async fn catalog_fold_prints_its_requests_by_task() {
     .await;
 }
 
+/// The report leaves out what the command calls before it starts the count,
+/// all of it under `control`: the `sys/tenancy` read, the `sys/compat` HEAD
+/// before the KMS store is built, and the key-epoch read. That they are made is
+/// pinned in src/store_task_tests.rs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_fold_leaves_out_the_calls_before_its_count() {
+    const KEY: &str = "arn:aws:kms:us-east-1:111122223333:key/acme-key";
+    let mut file = tempfile::NamedTempFile::new().expect("temp file");
+    std::io::Write::write_all(
+        &mut file,
+        format!("[tenants]\n{TENANT} = \"{KEY}\"\n").as_bytes(),
+    )
+    .expect("write kms file");
+    let path = file.path().to_str().expect("utf-8 path");
+    let command: Vec<&str> = FOLD
+        .into_iter()
+        .chain(["--metrics-series-index", "--tenant-kms-config", path])
+        .collect();
+    // As the plain fold above, and the fold's own HEAD of `sys/compat`.
+    let mut fold = calls(2, 6 + u64::from(ravel_invariant::EVALUATES), 1, 1);
+    fold["head"] = json!(1);
+    assert_split_seeded(
+        Some(KEY),
+        &[],
+        &command,
+        json!({ "fold": fold, "unattributed": calls(0, 0, 0, 0) }),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn maintain_backlog_prints_its_requests_by_task() {
     // GET: two commit records. LIST: the shard's commit records.
@@ -143,7 +188,7 @@ async fn maintain_backlog_prints_its_requests_by_task() {
         &[
             "maintain", "backlog", "--tenant", TENANT, "--signal", "logs",
         ],
-        json!({ "maintenance": calls(0, 2, 1, 0), "unattributed": calls(0, 0, 0, 0) }),
+        json!({ "harness": calls(0, 2, 1, 0), "unattributed": calls(0, 0, 0, 0) }),
     )
     .await;
     assert_eq!(
@@ -174,7 +219,7 @@ async fn copy_census_prints_its_requests_by_task() {
             "--hour",
             "450000",
         ],
-        json!({ "maintenance": calls(0, 8, 1, 0), "unattributed": calls(0, 0, 0, 0) }),
+        json!({ "harness": calls(0, 8, 1, 0), "unattributed": calls(0, 0, 0, 0) }),
     )
     .await;
     let phase = |name: &str| report["requests"][name]["requests"].clone();
