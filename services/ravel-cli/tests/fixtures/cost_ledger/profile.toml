@@ -1,0 +1,10 @@
+name = "fixture-prices"
+put_class_nanodollars = 5000
+get_class_nanodollars = 400
+delete_class_nanodollars = 100
+transfer_nanodollars_per_gib = 0
+retrieval_nanodollars_per_gib = 10000000
+
+[storage_nanodollars_per_gib_month]
+STANDARD = 23000000
+STANDARD_IA = 12500000

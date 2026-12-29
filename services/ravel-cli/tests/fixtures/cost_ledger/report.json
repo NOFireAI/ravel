@@ -1,0 +1,591 @@
+{
+  "report_version": 1,
+  "inputs": {
+    "before": {
+      "file": "before.prom",
+      "scraped_at_unix_ms": null
+    },
+    "after": {
+      "file": "after.prom",
+      "scraped_at_unix_ms": null
+    },
+    "interval_ms": null,
+    "mode": "all",
+    "inventory": {
+      "file": "inventory.json",
+      "store": "s3",
+      "prefix": "",
+      "taken_at_unix_ms": 1798502400000,
+      "not_checked": "The command cannot check that the inventory and the scrapes are of the same bucket and the same time."
+    },
+    "store_cost_profile": "profile.toml"
+  },
+  "profile": {
+    "name": "fixture-prices",
+    "put_class_nanodollars": 5000,
+    "get_class_nanodollars": 400,
+    "delete_class_nanodollars": 100,
+    "transfer_nanodollars_per_gib": 0,
+    "retrieval_nanodollars_per_gib": 10000000,
+    "storage_nanodollars_per_gib_month": {
+      "STANDARD": 23000000,
+      "STANDARD_IA": 12500000
+    }
+  },
+  "pricing": {
+    "rule": "The request cost of a row is its attempts times the profile's price for the class they bill in. Attempts and not calls: a retry is a request too. The request cost is an upper bound: an attempt is counted before it is sent, so one that got a 5xx or no answer is priced, and AWS does not bill a request that it answers with a 5xx, 503 Slow Down included. It bills most 4xx. The bound is loosest under throttling. A multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's transfer and retrieval prices; other operations have none.",
+    "rounding": "Costs are summed and divided exactly. Each printed cost is rounded down once, from its exact value, to a whole nanodollar, so a printed sum can be higher than the sum of the printed rows."
+  },
+  "requests": {
+    "rows": [
+      {
+        "task": "ingest",
+        "op": "put",
+        "calls": 1000,
+        "cancelled": 1,
+        "attempts": 1025,
+        "attempts_by_kind": {
+          "multipart_abort": 1,
+          "multipart_complete": 2,
+          "multipart_create": 2,
+          "multipart_part": 10,
+          "whole": 1010
+        },
+        "retries": 12,
+        "failed_calls": 4,
+        "failed_calls_by_class": {
+          "already_exists": 3,
+          "throttled": 1
+        },
+        "bytes": 971500000,
+        "wire_bytes_sent": 983000000,
+        "wire_bytes_received": 4096,
+        "request_nanodollars": 5120100,
+        "byte_nanodollars": null,
+        "nanodollars": 5120100,
+        "reason": null
+      },
+      {
+        "task": "ingest",
+        "op": "get",
+        "calls": 50,
+        "cancelled": 0,
+        "attempts": 50,
+        "attempts_by_kind": {
+          "whole": 50
+        },
+        "retries": 0,
+        "failed_calls": 40,
+        "failed_calls_by_class": {
+          "not_found": 40
+        },
+        "bytes": 1024,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 9000,
+        "request_nanodollars": 20000,
+        "byte_nanodollars": 9,
+        "nanodollars": 20009,
+        "reason": null
+      },
+      {
+        "task": "compaction",
+        "op": "put",
+        "calls": 4,
+        "cancelled": 0,
+        "attempts": 4,
+        "attempts_by_kind": {
+          "whole": 4
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 2147483648,
+        "wire_bytes_sent": 2147483648,
+        "wire_bytes_received": 0,
+        "request_nanodollars": 20000,
+        "byte_nanodollars": null,
+        "nanodollars": 20000,
+        "reason": null
+      },
+      {
+        "task": "compaction",
+        "op": "get",
+        "calls": 20,
+        "cancelled": 0,
+        "attempts": 65,
+        "attempts_by_kind": {
+          "range": 60,
+          "whole": 5
+        },
+        "retries": 1,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 3221225472,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 3221225984,
+        "request_nanodollars": 26000,
+        "byte_nanodollars": 30000000,
+        "nanodollars": 30026000,
+        "reason": null
+      },
+      {
+        "task": "maintenance",
+        "op": "list",
+        "calls": 6,
+        "cancelled": 0,
+        "attempts": 7,
+        "attempts_by_kind": {
+          "whole": 7
+        },
+        "retries": 1,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 0,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 60000,
+        "request_nanodollars": 35000,
+        "byte_nanodollars": null,
+        "nanodollars": 35000,
+        "reason": null
+      },
+      {
+        "task": "maintenance",
+        "op": "delete",
+        "calls": 30,
+        "cancelled": 0,
+        "attempts": 30,
+        "attempts_by_kind": {
+          "whole": 30
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 0,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 0,
+        "request_nanodollars": 3000,
+        "byte_nanodollars": null,
+        "nanodollars": 3000,
+        "reason": null
+      },
+      {
+        "task": "fold",
+        "op": "put",
+        "calls": 3,
+        "cancelled": 0,
+        "attempts": 3,
+        "attempts_by_kind": {
+          "whole": 3
+        },
+        "retries": 0,
+        "failed_calls": 1,
+        "failed_calls_by_class": {
+          "precondition_failed": 1
+        },
+        "bytes": 30000,
+        "wire_bytes_sent": 30000,
+        "wire_bytes_received": 200,
+        "request_nanodollars": 15000,
+        "byte_nanodollars": null,
+        "nanodollars": 15000,
+        "reason": null
+      },
+      {
+        "task": "resolve",
+        "op": "list",
+        "calls": 10,
+        "cancelled": 0,
+        "attempts": 10,
+        "attempts_by_kind": {
+          "whole": 10
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 0,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 100000,
+        "request_nanodollars": 50000,
+        "byte_nanodollars": null,
+        "nanodollars": 50000,
+        "reason": null
+      },
+      {
+        "task": "plan",
+        "op": "get",
+        "calls": 8,
+        "cancelled": 0,
+        "attempts": 8,
+        "attempts_by_kind": {
+          "whole": 8
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 8192,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 8192,
+        "request_nanodollars": 3200,
+        "byte_nanodollars": 76,
+        "nanodollars": 3276,
+        "reason": null
+      },
+      {
+        "task": "probe",
+        "op": "get",
+        "calls": 16,
+        "cancelled": 0,
+        "attempts": 16,
+        "attempts_by_kind": {
+          "range": 16
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 65536,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 65536,
+        "request_nanodollars": 6400,
+        "byte_nanodollars": 610,
+        "nanodollars": 7010,
+        "reason": null
+      },
+      {
+        "task": "scan",
+        "op": "get",
+        "calls": 100,
+        "cancelled": 3,
+        "attempts": 200,
+        "attempts_by_kind": {
+          "range": 180,
+          "whole": 20
+        },
+        "retries": 2,
+        "failed_calls": 1,
+        "failed_calls_by_class": {
+          "timeout": 1
+        },
+        "bytes": 1073741824,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 1073741831,
+        "request_nanodollars": 80000,
+        "byte_nanodollars": 10000000,
+        "nanodollars": 10080000,
+        "reason": null
+      },
+      {
+        "task": "harness",
+        "op": "get",
+        "calls": 1,
+        "cancelled": 0,
+        "attempts": 1,
+        "attempts_by_kind": {
+          "whole": 1
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 0,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 0,
+        "request_nanodollars": 400,
+        "byte_nanodollars": 0,
+        "nanodollars": 400,
+        "reason": null
+      },
+      {
+        "task": "control",
+        "op": "head",
+        "calls": 5,
+        "cancelled": 0,
+        "attempts": 5,
+        "attempts_by_kind": {
+          "whole": 5
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 0,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 0,
+        "request_nanodollars": 2000,
+        "byte_nanodollars": null,
+        "nanodollars": 2000,
+        "reason": null
+      },
+      {
+        "task": "control",
+        "op": "list_delimited",
+        "calls": 2,
+        "cancelled": 0,
+        "attempts": 2,
+        "attempts_by_kind": {
+          "whole": 2
+        },
+        "retries": 0,
+        "failed_calls": 0,
+        "failed_calls_by_class": {},
+        "bytes": 0,
+        "wire_bytes_sent": 0,
+        "wire_bytes_received": 700,
+        "request_nanodollars": 10000,
+        "byte_nanodollars": null,
+        "nanodollars": 10000,
+        "reason": null
+      }
+    ],
+    "zero_rows": 52,
+    "total": {
+      "calls": 1255,
+      "cancelled": 4,
+      "attempts": 1426,
+      "attempts_by_kind": {
+        "multipart_abort": 1,
+        "multipart_complete": 2,
+        "multipart_create": 2,
+        "multipart_part": 10,
+        "range": 256,
+        "whole": 1155
+      },
+      "retries": 16,
+      "failed_calls": 46,
+      "failed_calls_by_class": {
+        "already_exists": 3,
+        "not_found": 40,
+        "precondition_failed": 1,
+        "throttled": 1,
+        "timeout": 1
+      },
+      "bytes": 7414055696,
+      "wire_bytes_sent": 3130513648,
+      "wire_bytes_received": 4295215539,
+      "request_nanodollars": 5391100,
+      "byte_nanodollars": 40000696,
+      "nanodollars": 45391796,
+      "reason": null
+    },
+    "not_counted": [],
+    "idempotency_probe_gets": {
+      "logs": 26,
+      "spans": 3
+    },
+    "control_plane": {
+      "requests": 3,
+      "nanodollars": 1200
+    }
+  },
+  "ingest_data_puts": {
+    "rows": [
+      {
+        "trigger": "size",
+        "signal": "metrics",
+        "data_puts": 100,
+        "body_bytes": 800000000
+      },
+      {
+        "trigger": "age",
+        "signal": "logs",
+        "data_puts": 300,
+        "body_bytes": 150000000
+      },
+      {
+        "trigger": "age_adaptive",
+        "signal": "metrics",
+        "data_puts": 50,
+        "body_bytes": 20000000
+      },
+      {
+        "trigger": "arrival",
+        "signal": "logs",
+        "data_puts": 20,
+        "body_bytes": 1000000
+      },
+      {
+        "trigger": "manual",
+        "signal": "spans",
+        "data_puts": 1,
+        "body_bytes": 500
+      }
+    ],
+    "zero_rows": 13,
+    "data_puts": 471,
+    "body_bytes": 971000500
+  },
+  "unit_costs": {
+    "per_billion_rows": {
+      "nanodollars": 7343013623,
+      "reason": null,
+      "of": {
+        "tasks": [
+          {
+            "task": "ingest",
+            "attempts": 1075,
+            "nanodollars": 5140109,
+            "reason": null
+          }
+        ],
+        "nanodollars": 5140109,
+        "reason": null
+      },
+      "basis": "The rows are those that the shard buffers took, not committed rows. A row whose flush later failed is counted, so the figure can read low. A row still buffered at the second scrape is counted while its PUTs are not yet issued, so the figure can read low. A row buffered before the first scrape and flushed after it is not counted while its PUTs are, so the figure can read high.",
+      "rows_admitted": 700000,
+      "rows_admitted_by_signal": {
+        "logs": 250000,
+        "metrics": 400000,
+        "spans": 50000
+      }
+    },
+    "per_thousand_queries": {
+      "nanodollars": 202805732,
+      "reason": null,
+      "of": {
+        "tasks": [
+          {
+            "task": "resolve",
+            "attempts": 10,
+            "nanodollars": 50000,
+            "reason": null
+          },
+          {
+            "task": "plan",
+            "attempts": 8,
+            "nanodollars": 3276,
+            "reason": null
+          },
+          {
+            "task": "probe",
+            "attempts": 16,
+            "nanodollars": 7010,
+            "reason": null
+          },
+          {
+            "task": "scan",
+            "attempts": 200,
+            "nanodollars": 10080000,
+            "reason": null
+          }
+        ],
+        "nanodollars": 10140286,
+        "reason": null
+      },
+      "basis": "The queries are those that completed and reported accounting. The cost includes the requests of queries that failed, timed out or were cancelled, so the figure can read high. A Flight SQL statement counts once when it is planned and once for each result stream, also one that failed, so with Flight SQL the figure can read low.",
+      "queries": 50,
+      "queries_by_workload_class": {
+        "background": 10,
+        "interactive": 40
+      },
+      "split_by_workload_class": false
+    },
+    "per_gib_month": {
+      "nanodollars": 20576923,
+      "reason": null,
+      "complete": true
+    }
+  },
+  "background": {
+    "tasks": [
+      {
+        "task": "compaction",
+        "attempts": 69,
+        "nanodollars": 30046000,
+        "reason": null
+      },
+      {
+        "task": "maintenance",
+        "attempts": 37,
+        "nanodollars": 38000,
+        "reason": null
+      },
+      {
+        "task": "fold",
+        "attempts": 3,
+        "nanodollars": 15000,
+        "reason": null
+      },
+      {
+        "task": "control",
+        "attempts": 7,
+        "nanodollars": 12000,
+        "reason": null
+      }
+    ],
+    "nanodollars": 30111000,
+    "reason": null
+  },
+  "apart": {
+    "tasks": [
+      {
+        "task": "harness",
+        "attempts": 1,
+        "nanodollars": 400,
+        "reason": null
+      },
+      {
+        "task": "unattributed",
+        "attempts": 0,
+        "nanodollars": 0,
+        "reason": null
+      }
+    ],
+    "nanodollars": 400,
+    "reason": null
+  },
+  "storage": {
+    "complete": true,
+    "incomplete": [],
+    "left_out": [],
+    "rows": [
+      {
+        "storage_class": "STANDARD",
+        "objects": 120,
+        "bytes": 10737418240,
+        "nanodollars_per_month": 230000000
+      },
+      {
+        "storage_class": "STANDARD_IA",
+        "objects": 4,
+        "bytes": 3221225472,
+        "nanodollars_per_month": 37500000
+      }
+    ],
+    "objects": 124,
+    "bytes": 13958643712,
+    "priced_bytes": 13958643712,
+    "unpriced_bytes": 0,
+    "nanodollars_per_month": 267500000
+  },
+  "not_measured": [
+    {
+      "item": "attempts the provider did not bill (5xx and unanswered)",
+      "reason": "they are priced, because attempts are counted before they are sent, not by their answer"
+    },
+    {
+      "item": "KMS requests",
+      "reason": "the object store sends them, not Ravel, and no family counts them"
+    },
+    {
+      "item": "CPU and memory",
+      "reason": "the profile has no price for them"
+    },
+    {
+      "item": "network path charges (transfer, NAT, cross-zone)",
+      "reason": "a scrape does not say which path a byte took; the transfer price of the profile, when it has one, is applied to the payload of every get"
+    },
+    {
+      "item": "bytes of error bodies nobody read",
+      "reason": "wire bytes are counted as they are read"
+    },
+    {
+      "item": "requests of processes not scraped",
+      "reason": "the two scrapes are of one process"
+    },
+    {
+      "item": "minimum billable sizes and durations of storage classes",
+      "reason": "the storage cost is the listed bytes times the price"
+    }
+  ],
+  "bill": {
+    "joined": false,
+    "line": "no bill joined"
+  }
+}
