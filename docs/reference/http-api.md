@@ -998,6 +998,10 @@ the unit counts cover the other units only. A cycle whose tenant listing failed
 leaves the section `degraded` on the previous enumeration, or `unavailable`
 with `store_error` when there is none.
 
+A discovery cycle that panics publishes nothing, so the section keeps the
+status it had and only its `age_ns` grows.
+`ravel_maintain_loop_panics_total` on `/metrics` counts those cycles.
+
 With `tenant_hash`, `tenant` holds the hash, `unknown_tenant` and `units`. Each
 row names its `signal`, `shard` and `owner`. A signal that the cycle left out is
 one row with `not_enumerated: true` and neither shard nor owner.

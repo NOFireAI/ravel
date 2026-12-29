@@ -598,6 +598,15 @@ the router chain of the mTLS listener. So the public listeners are safe
 against header forgery by construction. Startup validation refuses any
 configuration that breaks the isolation.
 
+One listener authenticates nobody. `--admin-listener`, unset by default,
+serves the cluster status route and no other, and takes no credential
+(ADR-5647). Its boundary is network placement: whoever can reach the address
+can read which processes maintain the deployment, their fragment endpoints,
+and tenant hashes. The route is mounted on no other listener, and its handler
+holds no object-store handle, so it can neither read nor change stored data.
+The [deployment guide](guides/operations/deployment.md#the-admin-listener)
+says where to bind it.
+
 A remote cluster is a separate trust domain. Federation sends matchers and a
 time window to the remote's public API under an ordinary per-remote
 credential. The remote resolves its own snapshot under its own state. No

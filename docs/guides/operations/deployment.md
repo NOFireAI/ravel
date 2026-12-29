@@ -855,6 +855,36 @@ twice until the rollout finishes.
 3. Once step 2 has finished on every process, remove the old key and roll a
    third time. Until this step, the old key still verifies.
 
+## The admin listener
+
+`--admin-listener <addr>` binds one more HTTP listener. It is unset by
+default, and every mode accepts it. It serves one route,
+[`GET /api/v1/admin/cluster`](../../reference/http-api.md#cluster-status-route),
+which reports the maintain and query workers this process sees, the registry
+records it rejects, which worker owns which maintenance unit, and the
+compaction claims this process holds. No other listener serves that route.
+
+The listener is plain HTTP and takes no credential. Anyone who can reach the
+address can read the answer, and the answer names process ids, fragment
+endpoints and tenant hashes. Where you bind it is the only access control:
+
+- Bind it to loopback when the reader runs on the same host.
+- Otherwise bind it to an address that only operators reach, and restrict it
+  with a firewall rule or a network policy. In Kubernetes the pod has to bind
+  a non-loopback address to be reached, so the policy is what protects it.
+- Do not publish it through the load balancer, Service or Ingress that carries
+  tenant traffic.
+
+Startup refuses an `--admin-listener` equal to the address of
+`--listen-http`, `--listen-grpc`, `--mtls-listener`, `--fragment-listener` or
+`--listen-health`. The check compares the addresses as written. It does not
+catch an unspecified address and a loopback address on the same port, such as
+`0.0.0.0:9000` and `127.0.0.1:9000`; on Linux that pair fails later, when the
+second listener binds.
+
+The handler answers from memory and issues no object-store request, so a
+reader that polls it adds no storage cost.
+
 <a id="the-dedicated-fragment-listener"></a>
 
 ## The dedicated fragment listener
