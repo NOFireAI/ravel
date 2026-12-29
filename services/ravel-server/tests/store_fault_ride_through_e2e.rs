@@ -2,6 +2,7 @@
 //! store that refuses every PUT for longer than 2 s with a retryable error
 //! (issue #5664): the server builds its ingest config from the defaults, whose
 //! retries are bounded by the flush deadline and not by a count.
+//! `--flush-put-retry-max-attempts` sets a count, and flushes are then abandoned.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use clap::Parser;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValueKind;
@@ -24,7 +26,7 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError, list_all,
 };
 use ravel_server::config::{DefaultIngestMode, StrictFlushPolicy};
-use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
+use ravel_server::{Cli, FoldTaskConfig, Mode, ServerConfig};
 use ravel_types::{Signal, TenantId};
 
 const TOKEN: &str = "testtoken";
@@ -363,6 +365,52 @@ async fn a_shutdown_during_the_fault_counts_the_rows_under_shutdown_overrun() {
         assert_eq!(logs.lost(cause), expected, "{}", cause.as_str());
     }
     assert_eq!(logs.unwritten, 0);
+}
+
+/// `--flush-put-retry-max-attempts 1` abandons a flush after its first attempt
+/// and one retry, and `/metrics` counts each abandoned flush.
+#[tokio::test]
+async fn a_retry_count_of_one_abandons_each_flush_after_two_attempts() {
+    const FLUSHES: u64 = 3;
+    let store = Outage::new();
+    let config = ServerConfig {
+        ingest_hold: Cli::try_parse_from(["ravel-server", "--flush-put-retry-max-attempts", "1"])
+            .expect("the flag parses")
+            .resolve_ingest_hold(),
+        ..server_config()
+    };
+    let running = start(config, &store).await;
+    let base = format!("http://{}", running.http_addr);
+    let client = reqwest::Client::new();
+    // The tenant's provisioning record is written by its first request.
+    assert_eq!(post_buffered(&client, &base).await, ROWS_PER_WRITE);
+    until_no_log_row_is_unwritten(&base).await;
+
+    store.set_down(true);
+    for _ in 0..FLUSHES {
+        assert_eq!(post_buffered(&client, &base).await, ROWS_PER_WRITE);
+        until_no_log_row_is_unwritten(&base).await;
+    }
+
+    let attempts: Vec<u64> = {
+        let by_key = store.refused_log_objects.lock().unwrap();
+        by_key.values().copied().collect()
+    };
+    assert_eq!(
+        attempts, [2; FLUSHES as usize],
+        "data object PUTs, by flush"
+    );
+    let mut expected = nothing_lost();
+    expected.insert(
+        format!("{ABANDONED}{{mode=\"gateway\",signal=\"logs\"}}"),
+        FLUSHES,
+    );
+    expected.insert(
+        format!("{LOST}{{mode=\"gateway\",signal=\"logs\",cause=\"retry_exhausted\"}}"),
+        FLUSHES * ROWS_PER_WRITE,
+    );
+    assert_eq!(samples(&base, &[ABANDONED, LOST]).await, expected);
+    running.shutdown().await.expect("graceful shutdown");
 }
 
 #[tokio::test]

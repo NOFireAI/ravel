@@ -173,6 +173,7 @@ async fn start_test_server(
         ingest_hold: IngestHoldConfig {
             queued_flushes: None,
             max_wait,
+            ..Default::default()
         },
         max_pending_strict_acks: 8_192,
         ingest_buffer_budget_limit: ravel_server::IngestByteBudgetLimit::Unlimited,

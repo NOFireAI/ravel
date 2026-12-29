@@ -272,8 +272,10 @@ Acked buffered rows can be lost in these cases:
   3600 s. It runs from the
   moment the permit is granted, not from flush open, and it is not tunable
   from the server. A PUT that fails with a retryable error is tried again until
-  then. This case is therefore a stuck backend and not a queue
-  wait. `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes
+  then, unless `--flush-put-retry-max-attempts` sets a limit on the retries;
+  with one, a short fault can end the flush. This case is a store that fails or
+  stalls, not a queue wait.
+  `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes
   (`cause="retry_exhausted"` below).
 - **A flush past its flush-open deadline.** The flush is abandoned without
   taking a permit, and its rows are lost the same way.

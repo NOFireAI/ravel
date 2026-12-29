@@ -2291,6 +2291,7 @@ fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
+        put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
         // ADR-0076 decision 4: follows the actually-configured
         // max_flush_delay, not just its default, so the adaptive
         // corridor never contradicts the operator's chosen budget.
@@ -2320,6 +2321,7 @@ fn log_ingest_config(config: &ServerConfig) -> IngestConfig {
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
+        put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
         emit_declared_stat_aggregates: config.emit_declared_stat_aggregates,
         ..IngestConfig::default()
     }
@@ -2338,6 +2340,7 @@ fn span_ingest_config(config: &ServerConfig) -> IngestConfig {
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
+        put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
         ..IngestConfig::default()
     }
 }
@@ -5718,6 +5721,33 @@ mod pipeline_ingest_config_tests {
         for config in [&emitting, &withholding] {
             assert!(metrics_ingest_config(config).emit_declared_stat_aggregates);
             assert!(span_ingest_config(config).emit_declared_stat_aggregates);
+        }
+    }
+
+    /// `--flush-put-retry-max-attempts` reaches the `IngestConfig` of all three
+    /// pipelines, and unset it leaves each with no count limit.
+    #[test]
+    fn every_pipeline_takes_the_flush_put_retry_count() {
+        for (args, expected) in [
+            (&["ravel-server"][..], u32::MAX),
+            (
+                &["ravel-server", "--flush-put-retry-max-attempts", "4"][..],
+                4,
+            ),
+        ] {
+            let config = ServerConfig {
+                ingest_hold: <Cli as clap::Parser>::try_parse_from(args)
+                    .expect("args parse")
+                    .resolve_ingest_hold(),
+                ..startup_test_support::server_config(Mode::All)
+            };
+            for (signal, ingest) in [
+                ("metrics", metrics_ingest_config(&config)),
+                ("logs", log_ingest_config(&config)),
+                ("spans", span_ingest_config(&config)),
+            ] {
+                assert_eq!(ingest.put_retry_max_attempts, expected, "{signal}");
+            }
         }
     }
 }
