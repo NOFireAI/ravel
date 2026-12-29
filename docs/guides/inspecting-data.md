@@ -869,6 +869,199 @@ on `ravel_ingest_idempotency_newer_marker_refusals_total`. Any other marker
 that this command reports as corrupt is one that the ingest path treats as a
 miss (fail-open to at-least-once), never the reverse.
 
+## `cluster status`
+
+The command shows which servers form a deployment, which of them owns each
+shard of a tenant, and which compactions hold a claim. It reads the bucket and
+needs no running server.
+
+```sh
+ravel-cli --store s3 cluster status --tenant acme \
+  --maintain-key-file maintain.keys --fragment-key-file fragment.keys
+```
+
+```
+now=2027-01-15T08:30:00.000Z now_unix_ns=1800001800000000000 (this host's clock; liveness is judged against it)
+liveness_window maintain=3m query=3m
+tenant_hash=3f2a...
+
+responder: unavailable reason=no_server
+  the answer was read from the bucket; no server answered
+
+maintain_workers: ok
+  key_source=file
+  worker 0000...0001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z
+  reject sys/maintain/workers/0000...0004 reason=bad_mac
+  hint: a record is signed under a key this file does not hold. ...
+
+query_workers: ok
+  worker 5c1e... state=live verified=true age=1s heartbeat=2027-01-15T08:29:59.000Z fragment_endpoint=10.0.0.1:9443 protocol_version=3
+
+ownership: ok
+  scope=(tenant, signal, shard) units of the discovery loop
+  members=verified complete=true
+  worker 0000...0001 units=3
+  largest_over_mean=1.00
+  unit signal=metrics shard=0 owner=0000...0001
+  unit signal=logs shard=0 owner=0000...0001
+  unit signal=spans shard=0 owner=0000...0001
+
+claims: ok
+  claim 9a1c... signal=logs shard=0 hour=499998 (2027-01-15T06:00:00.000Z) state=running owner=0000...0001 attempt=0000...0065 renewals=0 age=10s lease=5m lease_expired=false
+```
+
+`--json` prints the same report in the shape of
+[`GET /api/v1/admin/cluster`](../reference/http-api.md). A server answers that
+route from its own memory; this command gives one view of the whole bucket, and
+is not itself in the lists.
+
+`--store` is required. Without it the command exits with an error and reads
+nothing.
+
+### What it reads
+
+The command sends LIST and GET requests and writes nothing. It needs both on
+these prefixes:
+
+- `sys/maintain/workers/`
+- `sys/query/workers/`
+- `sys/maintain/claims/compaction/`
+
+With `--tenant` it also reads:
+
+- `sys/tenancy`, which says how the bucket hashes a tenant name
+- the tenant's provisioning record, `t/<tenant_hash>/<signal>/prov`, which holds
+  the shard count, for each of metrics (`m`), logs (`l`) and spans (`s`)
+- a listing of `t/<tenant_hash>/`, when none of the three records exists, to
+  tell a tenant with data from an unknown one
+
+The admin role under [`deploy/iam`](../../deploy/iam/README.md) allows all of it.
+
+A section that cannot be read is printed as `unavailable reason=store_error`
+with the error, and the other sections are still attempted. `ownership` needs
+several reads, and is `unavailable` in each of these cases:
+
+- `sys/tenancy` cannot be read. The tenant then has no hash, so none of its
+  claims is named either.
+- The maintain workers cannot be read, because the owners are computed over
+  them.
+- The read of at least one provisioning record failed, and no signal's shard
+  count is known.
+- No provisioning record exists, and the listing of the tenant failed.
+
+When a provisioning record cannot be read and another signal's shard count is
+known, `ownership` stays `ok` and shows the owners it can compute. The failed
+signal is a `not_enumerated` row with the error beside it, `complete` is `false`,
+and `--json` lists the signal and the error under `unread_signals`.
+
+The exit codes are:
+
+- 0: every section that was attempted was read.
+- 3: the report was printed, and the store failed at least one read. A section is
+  `unavailable` with `store_error`, or `ownership` lists `unread_signals`.
+- 1: any other error, such as a `--tenant-hash-key-file` that does not match the
+  bucket.
+- 2: a usage error.
+
+### Workers
+
+A worker is `live` when its last heartbeat is inside the liveness window, and
+`stale` when it is not. A query worker that shut down cleanly is `drained` until
+its key is older than the window, and `stale` after that.
+
+Liveness is judged against the clock of the host the command runs on. The first
+line prints that time. If that clock is wrong by more than the window, in either
+direction, a running worker is shown as `stale`.
+
+`verified` says whether the record was checked against a key:
+
+- With a key file, `verified=true` means that the record is signed under one of
+  its keys. Give the servers' own `--maintain-key-file` and
+  `--fragment-key-file`.
+- Without a key file, the command checks no signature. Each record that decodes
+  is shown with `verified=false`, and `key_source=none` says why for the
+  maintain workers. Any process that can write to the prefix can write such a
+  record.
+- A key whose modification time is outside the liveness window is not read. It is
+  shown as `stale`, with `last_modified` in place of a heartbeat, and stays
+  `verified=false` even with the right key file.
+
+A `reject` line names a record that was not accepted and the reason. The reason
+`bad_mac` means that the record is signed under a key that is not in the file. A
+server started with `--mode all` and no `--maintain-key-file` always looks like
+this when you pass a key file, because it signs with a key it makes at start. Run
+the command without `--maintain-key-file` to see such a server, unverified.
+
+### Ownership
+
+`ownership` is computed for one tenant, so without `--tenant` it is
+`unavailable reason=needs_tenant`. The owners are computed from the live workers
+that were accepted. `members=unverified` says that no key was given.
+
+`not_enumerated` marks a signal whose shard count the command does not know. The
+counts then cover the other signals only, and `complete` is `false`. The row says
+which of two causes applies:
+
+- `the bucket has no readable shard count for this signal`: the signal has no
+  provisioning record. A signal gets its record at its first write, so one with
+  no data usually has none. A record that this build cannot decode or does not
+  support gives the same row, with the reason on stderr. This cause alone
+  leaves the exit code at 0; beside a failed read of another signal the exit
+  code is 3.
+- `the shard count could not be read`, with the error: the store failed the read.
+  The signal can have data. The exit code is 3.
+
+`unknown_tenant` means that the bucket holds nothing for the tenant.
+
+The owners are computed from the bucket. They can differ from what the servers
+do. These are the cases known, and the list may not be complete:
+
+- No server maintains the tenant. `--maintain-tenant` or static tenant tokens can
+  leave out a tenant that has no config record. A server's route then answers
+  `unknown_tenant`, and the command still names an owner for each shard.
+- The command runs without a key file, so the members are unverified. Two `--mode
+  all` servers started without `--maintain-key-file`, for example, reject each
+  other's record and each maintain every unit, while the command divides the
+  units between them.
+- A signal has no provisioning record. The command reports it as
+  `not_enumerated`, while a server lists units for it from its own `--shards`.
+- A server could not refresh the tenant's legal holds in its last discovery
+  cycle. It leaves all three signals of the tenant out of that cycle, and its
+  route reports them as left out, while the command still names owners.
+- A worker has just started or stopped. Each server reads the registry once per
+  heartbeat interval, so the live set it uses can be that old, and older while
+  its reads fail.
+
+### Claims
+
+A claim's key is a hash and does not say what the claim is for. With `--tenant`
+the command computes the hash for each shard of that tenant and each of the last
+`--claim-hours` ingest hours (72 by default, the current hour included), and
+names the claims that match. Any other claim is printed as `unidentified` with
+its hash:
+
+- a claim of another tenant, and every claim without `--tenant`
+- a claim on an ingest hour before the last `--claim-hours`
+- a claim on a signal that is `not_enumerated`. When the store failed the read of
+  its shard count, a `naming incomplete` line names the signal
+- every claim, when `sys/tenancy` could not be read
+
+`lease_expired=true` marks a claim whose lease has run out. Completed claims are
+listed too, with `state=completed`.
+
+Two limits bound the cost: `--max-claim-pages` (100 by default) and
+`--max-claim-gets` (1000 by default). The report says when it is not the whole
+answer:
+
+- `truncated` and `not_fetched`: that many recent claims were listed and not
+  read.
+- `list_incomplete`: the listing stopped at the page limit, so more claims may
+  exist and the counts are lower bounds.
+- `past_lease_cap`: claims last written more than 24 hours ago, which are not
+  read.
+- `foreign_keys`: keys under the prefix that are not claims.
+- `vanished`: claims deleted while the command ran.
+
 ## `store inventory`
 
 The command reports how many objects and bytes the bucket holds, in four
