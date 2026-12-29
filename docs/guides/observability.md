@@ -213,17 +213,17 @@ signals, from zero, and 3 of `ravel_ingest_acknowledged_rows_unwritten`.
 got the process default because they sent no `x-ravel-ingest-mode` header and
 no idempotency key, and its `ack_mode` is that default. An ingest process also
 logs the default once at startup, at `info`, as
-`default ingest mode is buffered` (with the warning that a crash or a storage outage can lose
-acknowledged data
-and the `--default-ingest-mode strict` value that prevents it) or
-`default ingest mode is strict`. Under `--required-ingest-mode strict` that
-line says `strict ingest mode is required` instead, no write counts as
-`buffered`, and `ravel_ingest_acknowledgements_total{source="required"}` counts
-the writes that would have been buffered without the requirement: those that
-named `buffered`, and, when `--default-ingest-mode` is `buffered`, those that
-sent no mode header and no idempotency key. When it is `strict`, the second
-group was strict already and counts under `source="default"`. A buffered write
-never counts on `ravel_ingest_acks_ok_total`, which counts strict waiters only.
+`default ingest mode is buffered` (with the warning that a crash or a storage
+outage can lose acknowledged data and the `--default-ingest-mode strict` value
+that prevents it) or `default ingest mode is strict`. Under
+`--required-ingest-mode strict` that line says `strict ingest mode is required`
+instead, no write counts as `buffered`, and
+`ravel_ingest_acknowledgements_total{source="required"}` counts the writes that
+would have been buffered without the requirement: those that named `buffered`,
+and, when `--default-ingest-mode` is `buffered`, those that sent no mode header
+and no idempotency key. When it is `strict`, the second group was strict already
+and counts under `source="default"`. A buffered write never counts on
+`ravel_ingest_acks_ok_total`, which counts strict waiters only.
 
 | Metric | Meaning |
 |---|---|

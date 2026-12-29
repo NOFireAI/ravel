@@ -48,14 +48,13 @@ Acknowledged rows can also be lost without a crash, when a flush cannot
 complete within its time budget (buffered mode below lists the cases).
 `--default-ingest-mode strict`, or the header `x-ravel-ingest-mode: strict`
 on each request, is the setting for no acknowledged loss in a crash or a storage
-outage, with the
-guarantee strict mode states below. With `--required-ingest-mode strict`
-(`RAVEL_REQUIRED_INGEST_MODE`, default `none`; ADR-5479 decision 3) every OTLP
-and OTAP request is strict: one that the rules above would leave buffered is
-accepted and acknowledged as strict, under the process
-`--strict-flush-policy`. Prometheus Remote Write reads no mode
-header, ignores both flags, and is always strict. OTAP reads the header and the
-key once, at stream open, for the whole stream.
+outage, with the guarantee strict mode states below. With
+`--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE`, default `none`;
+ADR-5479 decision 3) every OTLP and OTAP request is strict: one that the rules
+above would leave buffered is accepted and acknowledged as strict, under the
+process `--strict-flush-policy`. Prometheus Remote Write reads no mode header,
+ignores both flags, and is always strict. OTAP reads the header and the key
+once, at stream open, for the whole stream.
 
 The response names the mode the write was acknowledged under (ADR-5479
 decision 2). `x-ravel-effective-ingest-mode`, with the value `buffered` or

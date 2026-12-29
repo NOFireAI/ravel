@@ -574,7 +574,7 @@ impl Default for GatewaySpec {
 
 /// The acknowledgement an OTLP or OTAP request gets when it names no mode
 /// (`--default-ingest-mode`, ADR-5361). `buffered` answers once rows are
-/// admitted to memory, so a crash can lose acknowledged rows. `strict`
+/// admitted to memory, so a crash or a storage outage can lose acknowledged rows. `strict`
 /// answers once the data and its commit record are in object storage, and is
 /// the setting for zero acknowledged loss in a crash or a storage outage. A request's
 /// `x-ravel-ingest-mode` header still decides for that request unless
@@ -587,7 +587,7 @@ impl Default for GatewaySpec {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultIngestMode {
-    /// Acknowledge once admitted to memory. A crash can lose acknowledged rows.
+    /// Acknowledge once admitted to memory. A crash or a storage outage can lose acknowledged rows.
     Buffered,
     /// Acknowledge once the data and its commit record are in object storage.
     Strict,

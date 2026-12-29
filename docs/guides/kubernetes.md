@@ -42,9 +42,9 @@ buffers within `--shutdown-timeout` (25 s by default); one that overruns it
 loses what is still buffered.
 
 `strict` is the setting for zero acknowledged loss in a crash or a storage
-outage: a request is
-answered once its data and commit record are in object storage. To make it the
-default for every request that names no mode, set it on the cluster:
+outage: a request is answered once its data and commit record are in object
+storage. To make it the default for every request that names no mode, set it on
+the cluster:
 
 ```yaml
 spec:
@@ -420,7 +420,7 @@ and an Azure one in
 | `spec.gateway.fold` | object | none | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
 | `spec.gateway.maxInflightFlushes` | integer | `8` | `--max-inflight-flushes`. Per-shard cap on concurrent flushes. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`; `0` is rejected at admission. |
 | `spec.gateway.maxInflightFlushesPerTenant` | integer | none | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
-| `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
+| `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash or a storage outage loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash or a storage outage can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
 | `spec.gateway.requiredIngestMode` | `none` or `strict` | none | `--required-ingest-mode`. With `strict`, every OTLP and OTAP request is strict, whatever its `x-ravel-ingest-mode` header or `defaultIngestMode` says: one that names `buffered` is accepted, waits for object storage, and counts against `--max-pending-strict-acks`. `none` requires nothing. Omit to render no flag; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one refuses to start and restart-loops. |
 | `spec.gateway.ingestAffinity` | object | none | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
 | `spec.gateway.ingestAffinity.enabled` | boolean | `true` | `false` deletes the rendered objects and returns to the affinity-absent render. |
