@@ -64,7 +64,7 @@ use futures::{Stream, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use ravel_catalog::Catalog;
 use ravel_cpu_gate::MonotonicClock;
-use ravel_fleet::query_workers::{QueryWorkerRecord, QueryWorkers};
+use ravel_fleet::query_workers::{QueryRegistryRead, QueryWorkerRecord, QueryWorkers};
 use ravel_fleet::worker_set;
 use ravel_ingest::Clock;
 use ravel_object_store::ObjectStoreBackend;
@@ -89,6 +89,8 @@ use ravel_types::accounting::{QueryAccounting, QueryAccountingSnapshot};
 use ravel_types::{Signal, TenantHash, TimeRange};
 use tonic::transport::Channel;
 use uuid::Uuid;
+
+use crate::cluster::LastRead;
 
 /// Bound on the TCP connect to a remote worker. An unreachable worker times
 /// out here and the slice falls back to local execution (ADR-0071 failure
@@ -2478,9 +2480,10 @@ fn decode_tenant_hash(bytes: &[u8]) -> Option<TenantHash> {
 /// Spawn the query-worker heartbeat loop (ADR-0071 deliverable 3). Writes this
 /// process's `sys/query/workers/<uuid>` record immediately and then every
 /// interval, and refreshes `live_workers` from the store on the same cadence so
-/// the [`RoutingSliceFetcher`] always reads a recent membership view. The first
-/// write/read happens before the first sleep, so membership converges promptly
-/// after startup.
+/// the [`RoutingSliceFetcher`] always reads a recent membership view. Each read,
+/// or its error, is also published on `registry` for the cluster status route
+/// (ADR-5647). The first write/read happens before the first sleep, so
+/// membership converges promptly after startup.
 ///
 /// The loop stops when `shutdown` fires (graceful shutdown holds the sender on
 /// `Running`). On stop it overwrites its own `sys/query/workers/<uuid>` record
@@ -2500,6 +2503,7 @@ pub fn spawn_heartbeat(
     store: Arc<dyn ObjectStoreBackend>,
     clock: Arc<dyn Clock>,
     live_workers: Arc<RwLock<Arc<Vec<QueryWorkerRecord>>>>,
+    registry: tokio::sync::watch::Sender<LastRead<QueryRegistryRead>>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<()>, HeartbeatSpawnError> {
     let interval = workers.heartbeat_interval();
@@ -2512,12 +2516,15 @@ pub fn spawn_heartbeat(
             if let Err(err) = workers.write_heartbeat(store.as_ref(), now_ns).await {
                 tracing::warn!(error = %err, "query worker heartbeat write failed");
             }
-            match workers.live_set(store.as_ref(), now_ns).await {
-                Ok(live) => {
+            match workers.registry_read(store.as_ref(), now_ns).await {
+                Ok(read) => {
+                    let live = read.live.iter().map(|entry| entry.record.clone()).collect();
                     *live_workers.write() = Arc::new(live);
+                    registry.send_modify(|last| last.succeeded(now_ns, read));
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "query worker live_set read failed; keeping prior membership")
+                    tracing::warn!(error = %err, "query worker live_set read failed; keeping prior membership");
+                    registry.send_modify(|last| last.failed(err.to_string()));
                 }
             }
             tokio::select! {
@@ -4033,6 +4040,7 @@ mod tests {
             store.clone(),
             Arc::new(FixedClock(now_ns)),
             live_workers,
+            tokio::sync::watch::Sender::new(LastRead::default()),
             stop_rx,
         )
         .expect("the default heartbeat period is non-zero");
@@ -4210,6 +4218,7 @@ mod tests {
             store,
             Arc::new(FixedClock(1_000)),
             Arc::new(RwLock::new(Arc::new(Vec::new()))),
+            tokio::sync::watch::Sender::new(LastRead::default()),
             stop_rx,
         )
         .expect_err("a zero heartbeat period must be refused");

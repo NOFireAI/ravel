@@ -45,8 +45,8 @@ use ravel_maintain::compat_policy::part_family;
 use ravel_maintain::worker_set::owns;
 use ravel_maintain::{
     BackgroundMigrateOutcome, CertifyRefusal, CertifyReport, CertifyTimings, Clock,
-    CompactorConfig, LateWriteReport, MigrateBudget, WorkerSet, background_migrate_unit, certify,
-    late_write_pass,
+    CompactorConfig, HeldClaims, LateWriteReport, MigrateBudget, WorkerSet,
+    background_migrate_unit, certify, late_write_pass,
 };
 use ravel_object_store::{ForTask, ObjectStoreBackend, StoreError, StoreTask};
 use ravel_types::{Signal, TenantHash};
@@ -54,6 +54,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::cluster::Membership;
 use crate::fold::FOLD_UNIT_SHARD;
 use crate::tenant_discovery::discover_and_restrict_by_lifecycle;
 
@@ -137,6 +138,8 @@ pub struct CompatMaintainContext {
     /// tick claims as, so the walk stands down for a bucket the concurrently
     /// running tick holds rather than reclaiming it as its own.
     pub migrate_claim_process_id: Uuid,
+    /// The process's table of held claims, which the walk's claims join.
+    pub held_claims: HeldClaims,
     pub clock: Arc<dyn Clock>,
     pub shard_count: u32,
     pub fallback_allow: Option<Vec<TenantHash>>,
@@ -410,9 +413,13 @@ async fn run_background_migrate(
         claim_participant: None,
         ..CompactorConfig::clone(&ctx.compactor)
     };
-    let compactor =
-        crate::maintain::claiming(&unclaimed, ctx.migrate_claim_process_id, ctx.clock.clone())
-            .into_owned();
+    let compactor = crate::maintain::claiming(
+        &unclaimed,
+        ctx.migrate_claim_process_id,
+        ctx.clock.clone(),
+        &ctx.held_claims,
+    )
+    .into_owned();
     let runtime = tokio::runtime::Handle::current();
     // Dropping this tick (at shutdown) does not stop the blocking thread, so
     // the guard tells the walk to stop before its next unit.
@@ -628,14 +635,14 @@ pub fn log_report(report: &CompatMaintainReport) {
 /// `shutdown`.
 pub fn spawn(
     ctx: CompatMaintainContext,
-    mut live_rx: watch::Receiver<Vec<Uuid>>,
+    mut live_rx: watch::Receiver<Membership>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let process_id = ctx.worker.process_id();
         tokio::select! {
             _ = &mut shutdown => return,
-            admitted = live_rx.wait_for(|set| set.contains(&process_id)) => {
+            admitted = live_rx.wait_for(|set| set.live.contains(&process_id)) => {
                 if admitted.is_err() {
                     return;
                 }
@@ -648,7 +655,7 @@ pub fn spawn(
                 _ = &mut shutdown => return,
                 _ = ticker.tick() => {}
             }
-            let live_set = live_rx.borrow_and_update().clone();
+            let live_set = live_rx.borrow_and_update().live.clone();
             let tick = AssertUnwindSafe(run_tick(&ctx, &live_set)).catch_unwind();
             tokio::select! {
                 _ = &mut shutdown => return,
@@ -724,6 +731,7 @@ mod tests {
             compactor: Arc::new(CompactorConfig::default()),
             worker: Arc::new(WorkerSet::new(0, Duration::from_secs(60), 3, 1)),
             migrate_claim_process_id: Uuid::from_u128(0x3164_4448),
+            held_claims: HeldClaims::new(),
             clock: Arc::new(clock.clone()),
             shard_count: 1,
             fallback_allow: None,
@@ -1649,6 +1657,7 @@ mod tests {
             &ravel_commit::rng::SeededRng::new(SEED),
             &clock,
             &None,
+            &HeldClaims::new(),
         )
         .expect("a keyed process with a compat policy spawns compat maintenance");
 

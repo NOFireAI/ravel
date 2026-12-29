@@ -1,7 +1,7 @@
 //! The cluster status answer (ADR-5647 decision 2): the JSON shape meant for
-//! both the admin route and `ravel-cli cluster status --json`, neither of which
-//! is built yet, and the ownership share calculation for its `ownership`
-//! section. Nothing here touches a store.
+//! both the admin route in `ravel-server` and `ravel-cli cluster status --json`
+//! (the command is not built yet), and the ownership share calculation for its
+//! `ownership` section. Nothing here touches a store.
 //!
 //! In the JSON, ids are hyphenated UUID strings, tenant hashes and work ids are
 //! lowercase hex, signals are their lowercase names, and times and durations

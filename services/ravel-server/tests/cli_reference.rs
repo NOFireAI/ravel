@@ -107,3 +107,33 @@ fn cli_reference_is_current() {
          {REGEN}\nMarkers: {BEGIN_MARKER} .. {END_MARKER}"
     );
 }
+
+/// `--admin-listener` is in the rendered `--help` and in the committed
+/// reference, and both say what an operator must know before binding it.
+#[test]
+fn admin_listener_is_documented_with_its_missing_credential() {
+    let help = Cli::command().render_long_help().to_string();
+    let help = help
+        .split("--admin-listener <ADDR>")
+        .nth(1)
+        .expect("--help lists --admin-listener")
+        .split("\n      --")
+        .next()
+        .expect("the flag's own help");
+    let doc = std::fs::read_to_string(reference_doc()).expect("read the reference");
+    let row = doc
+        .lines()
+        .find(|line| line.starts_with("| `--admin-listener"))
+        .expect("the reference has a row for --admin-listener");
+    for text in [help, row] {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "/api/v1/admin/cluster",
+            "takes no credential",
+            "process ids, fragment endpoints and tenant hashes",
+            "bind it to loopback or to an address only operators reach",
+        ] {
+            assert!(text.contains(said), "{said:?} is missing from: {text}");
+        }
+    }
+}

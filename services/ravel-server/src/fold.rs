@@ -55,6 +55,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::cluster::Membership;
 use crate::config::Mode;
 use crate::tenant_discovery::restrict_by_lifecycle;
 
@@ -557,7 +558,7 @@ pub fn spawn(
     config: FoldTaskConfig,
     retention: Arc<RetentionConfig>,
     worker: Arc<WorkerSet>,
-    live_set: watch::Receiver<Vec<Uuid>>,
+    live_set: watch::Receiver<Membership>,
     clock: Arc<dyn Clock>,
     loop_metrics: Arc<FoldLoopMetrics>,
     refold: Arc<RefoldQueue>,
@@ -645,7 +646,7 @@ struct LoopContext {
     rng: Arc<dyn RngSource>,
     retention: Arc<RetentionConfig>,
     worker: Arc<WorkerSet>,
-    live_set: watch::Receiver<Vec<Uuid>>,
+    live_set: watch::Receiver<Membership>,
     clock: Arc<dyn Clock>,
     refold: Arc<RefoldQueue>,
     /// Called once at the top of every tick body, inside the `catch_unwind`
@@ -798,7 +799,7 @@ async fn run_loop(
             // once per tick so every pair in one tick is partitioned against
             // one membership view, the same way the maintenance discovery
             // cycle reads it (ADR-0065 decision 2).
-            let live = ctx.live_set.borrow().clone();
+            let live = ctx.live_set.borrow().live.clone();
             match run_tick(
                 ctx.catalog.as_ref(),
                 ctx.store.as_ref(),
@@ -1165,6 +1166,7 @@ mod tests {
     use ravel_types::{Label, LabelSet, Sample, SeriesId, TenantId};
 
     use super::*;
+    use crate::cluster::MaintainStatus;
 
     /// The injected clock's one value. Every fold in these tests stamps this
     /// exact number, so a stamp taken from a second clock fails rather than
@@ -1242,7 +1244,7 @@ mod tests {
             DEFAULT_LIVENESS_FACTOR,
             DEFAULT_UNIT_CONCURRENCY,
         ));
-        let live_set = watch::channel(worker.solo_live_set()).0.subscribe();
+        let live_set = MaintainStatus::new(worker.solo_live_set()).subscribe();
         LoopContext {
             catalog,
             store,
@@ -1676,7 +1678,7 @@ mod tests {
             DEFAULT_LIVENESS_FACTOR,
             DEFAULT_UNIT_CONCURRENCY,
         ));
-        let live_set = watch::channel(worker.solo_live_set()).0.subscribe();
+        let live_set = MaintainStatus::new(worker.solo_live_set()).subscribe();
         let config = FoldTaskConfig {
             enabled: true,
             fold_interval: Duration::ZERO,
