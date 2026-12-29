@@ -281,6 +281,9 @@ inventory, and a price profile, and writes JSON and a Markdown summary:
   and per retained GiB-month;
 - the profile it priced with, stamped in full.
 
+(A run's JSON is not an input, and two of the unit costs are not what the list
+says: see the ledger correction below.)
+
 Given a billing export for the bucket, it adds the residual per usage type:
 billed minus counted. AWS bills PUT, COPY, POST and LIST as one tier and GET
 and HEAD as another, so the join is per tier, and the report says so. The
@@ -526,3 +529,43 @@ not hold as written:
   `unattributed` entry: GETs that no known phase claims stay in their `scan`.
 
 The rest of decision 4 stands.
+
+## Correction (2026-12-29): what the ledger takes, and what its unit costs are over
+
+<!-- amendment-applies: sections="7. One ledger, three unit costs, and a residual" pointer="ledger correction" -->
+
+Task L7 (#5580) built the ledger as `ravel-cli cost ledger`. Six points of
+decision 7 are not as it says, or are not said by it:
+
+- **A run's JSON is not an input.** The command takes two scrapes and nothing in
+  their place. A bench run is priced from two scrapes saved around it.
+- **The rows are admitted rows, not committed rows.** `/metrics` has no count of
+  committed rows, nor of acknowledged ones: `ravel_ingest_acknowledgements_total`
+  counts writes, and `ravel_ingest_acks_ok_total` counts strict waiters. The
+  ledger divides by `ravel_ingest_buffered_items_total`, the rows that the shard
+  buffers took. A row whose flush then failed is in it, and so is a row still
+  buffered at the second scrape, whose PUTs are not yet issued. Both make the
+  figure lower than one over committed rows would be. A row buffered before the
+  first scrape and flushed after it makes the figure higher.
+- **The cost per 1,000 queries is one figure over all workload classes.** The
+  store families have no label for the class. `ravel_query_s3_requests_total` has
+  it, but adds up GET, LIST and HEAD, which have different prices. The report
+  gives the queries of each class beside the one figure.
+- **The queries are those that completed and reported accounting.** The ledger
+  divides by `ravel_query_queries_total`. The store requests of queries that
+  failed, timed out or were cancelled are in the cost, and so are those of alert
+  rules, whose queries report no accounting. The figure can read high. A Flight
+  SQL statement counts once when it is planned and once for each result stream,
+  also one that failed, so with Flight SQL the figure can read low.
+- **Request cost is an upper bound.** `attempts` is counted before a request is
+  sent, so one that got a 5xx or no answer is priced. AWS does not bill a request
+  that it answers with a 5xx, 503 Slow Down included, and bills most 4xx, so the
+  bound is loosest under throttling. Where a store counts calls and no attempts,
+  the request cost is not known, and the ledger gives no dollar figure.
+- **Dollars for bytes are for the payload of a `get` alone,** at the transfer and
+  retrieval prices of the profile. The profile has no price for a byte sent to
+  the store. The wire bytes are printed and not priced, because a store may not
+  count them.
+
+The rest of decision 7 stands. The residual against a bill is #5581; until then
+every report ends in the line "no bill joined".
