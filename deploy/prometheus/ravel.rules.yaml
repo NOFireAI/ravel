@@ -474,15 +474,17 @@ groups:
           severity: critical
         annotations:
           summary: >-
-            A Ravel maintain process cannot see itself as live, so it owns no
-            units
+            A Ravel process that should maintain reports no live maintain
+            worker: its maintenance loop has not started
           description: >-
-            A heartbeat write persistently failing, or a liveness read
-            persistently erroring. Check the maintain role's write and list
-            grants on the coordination prefix.
+            A running maintenance loop counts its own process, so the gauge is
+            at least 1 once the loop has started. A value of 0 means the
+            loop of this process has not started. A failing heartbeat write or
+            registry read does not take the gauge to 0: see the cluster status
+            route or ravel-cli cluster status for stale and rejected records.
           as_documented: >-
-            The guide states this condition with no duration, and says to fire
-            on the level, so no for: is set.
+            The guide states this condition as a level with no duration, so no
+            for: is set.
           runbook: docs/guides/operations/troubleshooting.md#maintenance-is-not-running-or-not-finishing
       - alert: RavelMaintainTenantsUnmaintained
         expr: |

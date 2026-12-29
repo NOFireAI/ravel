@@ -109,7 +109,8 @@ owns a `(tenant, signal, shard)` unit:
 - **Age.** The route answers from memory. Its worker sections are as old as
   the last registry read, which a process makes once per 60 s heartbeat tick.
   The units under `ownership` are as old as the last discovery cycle of the
-  maintenance loop. `age_ns` in each section gives the age.
+  maintenance loop. `age_ns` in each `ok` or `degraded` section gives the age;
+  an `unavailable` section has none.
 - **Processes that write no record.** A `gateway` process answers the
   `responder` section only. It writes no worker record, so it appears in no
   other process's answer and not in the command's output. The same holds for a
