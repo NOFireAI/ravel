@@ -1658,6 +1658,14 @@ impl AckedRowHandles {
     }
 }
 
+/// Attempt to flush a router's buffers. Does nothing for a signal this process
+/// has no router for.
+async fn flush_router<R: DrainRouter>(router: Option<&R>) {
+    if let Some(router) = router {
+        router.flush_all().await;
+    }
+}
+
 /// Attempt to flush a router's buffers, then join its shard actors only as a
 /// best-effort step. The flush ALWAYS runs (it takes `&self`); the join runs
 /// only when this is the sole `Arc` owner, because joining consumes the router.
@@ -1903,15 +1911,13 @@ impl Running {
             // the store (see the note after the calls). The shard actors are
             // joined later, once the listeners and the idle-tenant sweep have
             // released their router clones.
-            if let Some(router) = ingest_router.as_ref() {
-                router.flush_all().await;
-            }
-            if let Some(router) = log_ingest_router.as_ref() {
-                router.flush_all().await;
-            }
-            if let Some(router) = span_ingest_router.as_ref() {
-                router.flush_all().await;
-            }
+            // The three flushes run together: one that retries a store fault on
+            // its own signal's prefix does not keep the others from being sent.
+            tokio::join!(
+                flush_router(ingest_router.as_deref()),
+                flush_router(log_ingest_router.as_deref()),
+                flush_router(span_ingest_router.as_deref()),
+            );
             // The ingest flush has now completed for every buffered record: each
             // is durable, or was abandoned after exhausting its retry budget, and
             // `flush_all` returns either way. The flag therefore records that the
@@ -1964,10 +1970,13 @@ impl Running {
             }
 
             // Flush again (idempotent; catches anything buffered while the
-            // listeners closed) and best-effort join each router's shard actors.
-            let metrics_joined = drain_router(ingest_router, "metrics").await;
-            let log_joined = drain_router(log_ingest_router, "log").await;
-            let span_joined = drain_router(span_ingest_router, "span").await;
+            // listeners closed) and best-effort join each router's shard actors,
+            // the three signals together as above.
+            let (metrics_joined, log_joined, span_joined) = tokio::join!(
+                drain_router(ingest_router, "metrics"),
+                drain_router(log_ingest_router, "log"),
+                drain_router(span_ingest_router, "span"),
+            );
             shard_actors_joined.store(
                 metrics_joined && log_joined && span_joined,
                 Ordering::SeqCst,
@@ -2291,6 +2300,7 @@ fn metrics_ingest_config(config: &ServerConfig) -> IngestConfig {
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
+        put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
         // ADR-0076 decision 4: follows the actually-configured
         // max_flush_delay, not just its default, so the adaptive
         // corridor never contradicts the operator's chosen budget.
@@ -2320,6 +2330,7 @@ fn log_ingest_config(config: &ServerConfig) -> IngestConfig {
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
+        put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
         emit_declared_stat_aggregates: config.emit_declared_stat_aggregates,
         ..IngestConfig::default()
     }
@@ -2338,6 +2349,7 @@ fn span_ingest_config(config: &ServerConfig) -> IngestConfig {
         max_flush_delay_idle: config.max_flush_delay_idle,
         min_flush_bytes: config.min_flush_bytes,
         idle_flush_byte_floor: config.idle_flush_byte_floor,
+        put_retry_max_attempts: config.ingest_hold.flush_put_retry_max_attempts,
         ..IngestConfig::default()
     }
 }
@@ -5696,6 +5708,7 @@ mod start_catalog_wiring_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod pipeline_ingest_config_tests {
     use super::*;
 
@@ -5718,6 +5731,33 @@ mod pipeline_ingest_config_tests {
         for config in [&emitting, &withholding] {
             assert!(metrics_ingest_config(config).emit_declared_stat_aggregates);
             assert!(span_ingest_config(config).emit_declared_stat_aggregates);
+        }
+    }
+
+    /// `--flush-put-retry-max-attempts` reaches the `IngestConfig` of all three
+    /// pipelines, and unset it leaves each with no count limit.
+    #[test]
+    fn every_pipeline_takes_the_flush_put_retry_count() {
+        for (args, expected) in [
+            (&["ravel-server"][..], u32::MAX),
+            (
+                &["ravel-server", "--flush-put-retry-max-attempts", "4"][..],
+                4,
+            ),
+        ] {
+            let config = ServerConfig {
+                ingest_hold: <Cli as clap::Parser>::try_parse_from(args)
+                    .expect("args parse")
+                    .resolve_ingest_hold(),
+                ..startup_test_support::server_config(Mode::All)
+            };
+            for (signal, ingest) in [
+                ("metrics", metrics_ingest_config(&config)),
+                ("logs", log_ingest_config(&config)),
+                ("spans", span_ingest_config(&config)),
+            ] {
+                assert_eq!(ingest.put_retry_max_attempts, expected, "{signal}");
+            }
         }
     }
 }

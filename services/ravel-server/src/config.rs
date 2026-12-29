@@ -3879,15 +3879,15 @@ pub struct IngestArgs {
     /// key prefix is stalled leaves a permit for its co-resident tenants'
     /// flushes. At 1 there is no permit to leave: a stalled tenant holds the
     /// shard's only permit and co-resident tenants' flushes queue behind it
-    /// until the stall clears, and [`Cli::validate`] warns. How long one
-    /// stalled flush holds its permit depends on the stall. A hung
-    /// create-if-absent PUT is not retried inside object_store, so Ravel's
-    /// five attempts at the 20 s request timeout plus backoff hold it about
-    /// 101 s. A retryable status such as `503 SlowDown` (applied per prefix)
-    /// is retried inside object_store, so one Ravel attempt takes about 200 s
-    /// (`retry_timeout` plus one `request_timeout`) and five approach 1000 s,
-    /// bounded first by the flush deadline. A queued flush's deadline is set
-    /// when it acquires the permit, as `min(now, end(pinned hour)) +
+    /// until the stall clears, and [`Cli::validate`] warns. A stalled flush
+    /// holds its permit until its PUTs land or its deadline passes, because
+    /// the retries have no count limit unless `--flush-put-retry-max-attempts`
+    /// sets one. One attempt of a hung PUT ends at the 20 s request timeout:
+    /// both PUTs are create-if-absent, which object_store does not retry on a
+    /// timeout. A retryable status such as `503 SlowDown` (applied per prefix)
+    /// is retried inside object_store, so one attempt can take about 200 s
+    /// (its 180 s retry timeout plus one request). A queued flush's deadline is
+    /// set when it acquires the permit, as `min(now, end(pinned hour)) +
     /// max_flush_lifetime`: a wait inside the pinned hour's bound keeps the
     /// full lifetime, so a buffered write's rows stay invisible until the
     /// stall clears and then commit, while a flush granted past that bound is
@@ -3999,6 +3999,19 @@ pub struct IngestArgs {
         default_value_t = 8
     )]
     pub max_queued_flushes: u32,
+
+    /// Count limit on the retries after the first attempt of a flush's data
+    /// object PUT, and separately on those of its commit record PUT, for all
+    /// three ingest pipelines. Unset, the default, there is no count limit and
+    /// the flush deadline bounds the retries. Setting it brings back the loss
+    /// of acknowledged buffered rows on a short store fault: a flush whose
+    /// retries run out before the fault ends is abandoned with its rows.
+    #[arg(
+        long = "flush-put-retry-max-attempts",
+        env = "RAVEL_FLUSH_PUT_RETRY_MAX_ATTEMPTS",
+        value_name = "COUNT"
+    )]
+    pub flush_put_retry_max_attempts: Option<u32>,
 
     /// Fast-tier flush age threshold, shared by all three ingest pipelines
     /// (ADR-0076 decision 4), as a humantime duration (e.g. `2s`). Applied
@@ -6605,7 +6618,7 @@ impl Default for CpuGatePermits {
     }
 }
 
-/// The resolved ADR-3718 head hold settings, from
+/// The resolved ADR-3718 head hold settings and the flush retry count, from
 /// [`Cli::resolve_ingest_hold`]. `Default` has `max_wait: 0` (off), the
 /// posture a test building a `ServerConfig` by hand gets, matching the stock
 /// no-shedding posture of every other admission ceiling's `Default` in this
@@ -6619,6 +6632,12 @@ pub struct IngestHoldConfig {
     /// `--ingest-hold-max-wait`: the longest a request is held while
     /// congested. Zero turns the hold off and spawns no detector.
     pub max_wait: Duration,
+    /// `--flush-put-retry-max-attempts`, forwarded to
+    /// [`ravel_ingest::IngestConfig::put_retry_max_attempts`] on all three
+    /// ingest pipelines. `u32::MAX`, the default, is no count limit. Not a
+    /// head hold setting: it sits here because `ServerConfig` has no `Default`
+    /// and crates outside this one build it field by field.
+    pub flush_put_retry_max_attempts: u32,
 }
 
 impl Default for IngestHoldConfig {
@@ -6626,6 +6645,8 @@ impl Default for IngestHoldConfig {
         IngestHoldConfig {
             queued_flushes: None,
             max_wait: Duration::ZERO,
+            flush_put_retry_max_attempts: ravel_ingest::IngestConfig::default()
+                .put_retry_max_attempts,
         }
     }
 }
@@ -10137,12 +10158,17 @@ impl Cli {
         }
     }
 
-    /// Resolve the ADR-3718 head hold settings: both flags verbatim, since
-    /// their value parsers already enforce the legal ranges.
+    /// Resolve the ADR-3718 head hold settings, both flags verbatim since
+    /// their value parsers already enforce the legal ranges, and the flush
+    /// retry count, which keeps its default when its flag is unset.
     pub fn resolve_ingest_hold(&self) -> IngestHoldConfig {
         IngestHoldConfig {
             queued_flushes: self.gates.ingest_hold_queued_flushes,
             max_wait: self.gates.ingest_hold_max_wait,
+            flush_put_retry_max_attempts: self
+                .ingest
+                .flush_put_retry_max_attempts
+                .unwrap_or(IngestHoldConfig::default().flush_put_retry_max_attempts),
         }
     }
 
@@ -29957,8 +29983,29 @@ mod tests {
             IngestHoldConfig {
                 queued_flushes: None,
                 max_wait: Duration::from_secs(1),
+                flush_put_retry_max_attempts: u32::MAX,
             }
         );
+    }
+
+    #[test]
+    fn flush_put_retry_max_attempts_takes_a_non_negative_integer() {
+        for value in ["0", "4"] {
+            let cli =
+                Cli::try_parse_from(["ravel-server", "--flush-put-retry-max-attempts", value])
+                    .unwrap_or_else(|err| panic!("{value}: {err}"));
+            assert_eq!(
+                cli.resolve_ingest_hold().flush_put_retry_max_attempts,
+                value.parse::<u32>().expect("test value parses")
+            );
+        }
+        for value in ["-1", "1.5", "many", "4294967296"] {
+            let flag = format!("--flush-put-retry-max-attempts={value}");
+            assert!(
+                Cli::try_parse_from(["ravel-server", &flag]).is_err(),
+                "{value} is refused"
+            );
+        }
     }
 
     #[test]

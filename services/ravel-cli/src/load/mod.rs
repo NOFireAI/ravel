@@ -172,11 +172,17 @@ pub const MEASURED_PIPELINE_DEPTH: usize = 4;
 /// is a different workload with a different memory owner.
 pub const DEFAULT_MAX_INFLIGHT_FLUSHES: u32 = MEASURED_PIPELINE_DEPTH as u32;
 
+/// The retries after the first attempt that a load's flush gives each PUT.
+/// The loader waits in `flush_all` and reports a failure to its caller, so it
+/// keeps a count limit and fails fast instead of retrying until the flush
+/// deadline.
+pub(crate) const LOAD_PUT_RETRY_MAX_ATTEMPTS: u32 = 4;
+
 /// Build the router [`IngestConfig`] a load drives, given the three
 /// operator-facing flush levers.
 ///
 /// `max_flush_delay` `None` leaves the field at its [`IngestConfig::default`]
-/// value, so it produces a byte-for-byte default config. The CLI never passes
+/// value. The CLI never passes
 /// `None`: an unset `--max-flush-delay` is [`DEFAULT_MAX_FLUSH_DELAY`] there,
 /// and `None` is what a library caller gets. `Some(d)` overrides only
 /// the router's age trigger, the third binding constraint on object layout
@@ -202,6 +208,7 @@ pub(crate) fn build_ingest_config(
         // default) would only take a permit away from `--max-inflight-flushes`.
         max_inflight_flushes_per_tenant: usize::try_from(max_inflight_flushes).ok(),
         max_flush_delay: delay,
+        put_retry_max_attempts: LOAD_PUT_RETRY_MAX_ATTEMPTS,
         // ADR-0076 decision 4: follows the actually-configured
         // `max_flush_delay`, not just its default, so the adaptive corridor
         // never contradicts the configured cadence. Must EXCEED the delay by

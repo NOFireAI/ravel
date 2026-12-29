@@ -271,8 +271,11 @@ Acked buffered rows can be lost in these cases:
   `max_flush_lifetime`, the budget for those store calls, defaults to
   3600 s. It runs from the
   moment the permit is granted, not from flush open, and it is not tunable
-  from the server. This case is therefore a stuck backend and not a queue
-  wait. `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes
+  from the server. A PUT that fails with a retryable error is tried again until
+  then, unless `--flush-put-retry-max-attempts` sets a limit on the retries;
+  with one, a short fault can end the flush. This case is a store that fails or
+  stalls, not a queue wait.
+  `ravel_ingest_abandoned_retry_exhausted_total` counts these flushes
   (`cause="retry_exhausted"` below).
 - **A flush past its flush-open deadline.** The flush is abandoned without
   taking a permit, and its rows are lost the same way.
@@ -2184,7 +2187,11 @@ attribute cap) is rejected **fail-fast**. The run stops at the first bad
 row, prints a per-row error, and exits non-zero. Batches durable before that
 row stay durable.
 
-A failed flush (an object-store PUT failure) exits non-zero. A failure
+A failed flush (an object-store PUT failure) exits non-zero. The loader
+makes five attempts at a data object PUT or a commit record PUT that fails
+with a retryable error, and then gives up on that flush. It does not retry
+until the flush deadline, as `ravel-server` does by default: the waits
+between the five attempts add up to at most 1.5 s. A failure
 mid-file is a **partial load, not a rollback**. The run prints:
 
 - the commit tokens durable from batches completed before the failure

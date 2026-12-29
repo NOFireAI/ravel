@@ -737,6 +737,7 @@ mod tests {
         let config = IngestHoldConfig {
             queued_flushes: None,
             max_wait: Duration::ZERO,
+            ..Default::default()
         };
         let gate = Arc::new(IngestHoldGate::new(config.max_wait));
         let sampled = Arc::new(AtomicBool::new(false));
@@ -763,6 +764,7 @@ mod tests {
         let config = IngestHoldConfig {
             queued_flushes: None,
             max_wait: Duration::from_secs(1),
+            ..Default::default()
         };
         let gate = Arc::new(IngestHoldGate::new(config.max_wait));
         let deferred = AtomicU64::new(0);

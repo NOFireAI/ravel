@@ -2150,10 +2150,14 @@ async fn drain_inflight(
 /// `ravel-ingest`: once every outstanding write has reached a terminal outcome
 /// there is nothing left that can commit, so the reported list is exactly what
 /// landed, at any `--pipeline-depth`. The cost is on the failure path only, and
-/// it is bounded: the remaining writes were submitted before the failing one and
-/// run concurrently, so this waits at most one [`write_ack_deadline`], which is
-/// `--max-flush-delay` plus its margin (the target's encode allowance
-/// included) rather than a flat minute. Reached from the clean-exhaustion
+/// it has two parts. `flush_all` waits for every flush the shards have spawned,
+/// and no ack deadline cuts that wait: while the store answers each PUT with a
+/// retryable error, [`LOAD_PUT_RETRY_MAX_ATTEMPTS`] ends a flush after five
+/// attempts of a PUT, and a PUT that never answers ends at the flush's
+/// deadline. The writes still unresolved then run concurrently and were
+/// submitted before that flush, so waiting for them takes at most one
+/// [`write_ack_deadline`], which is `--max-flush-delay` plus its margin (the
+/// target's encode allowance included). Reached from the clean-exhaustion
 /// drain the wait is usually short, because the tail buffers were already
 /// published by the `flush_all` that precedes that drain -- with one
 /// exception either path shares: a write whose

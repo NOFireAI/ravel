@@ -160,8 +160,7 @@ fn loader_flush_window_default_diverges_from_the_serving_default() {
 }
 
 /// A `None` max flush delay leaves the router's age trigger at its
-/// `IngestConfig::default()` value, so a library caller that passes none
-/// builds a byte-for-byte default config (issue #801, deliverable 1). The
+/// `IngestConfig::default()` value (issue #801, deliverable 1). The
 /// CLI resolves an omitted `--max-flush-delay` to `DEFAULT_MAX_FLUSH_DELAY`
 /// before it gets here (issue #2753). The config
 /// field is the thing that flows to the router, so it is what this asserts.
@@ -436,6 +435,6 @@ fn strict_visibility_budget_follows_the_configured_flush_delay() {
     assert_eq!(
         unset.strict_visibility_budget_ns,
         IngestConfig::default().strict_visibility_budget_ns,
-        "an unset flag still builds a byte-for-byte default config"
+        "an unset flag keeps the default budget"
     );
 }
