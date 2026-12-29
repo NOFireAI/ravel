@@ -1047,15 +1047,17 @@ pub(crate) async fn claim_bucket(
     // keeps `claim_participant` unset on a dry run, so the two never meet. The
     // claim's `input_set_hash` forensics field stays empty: the claim identity
     // deliberately excludes it (ADR-1029 rejected alternative 3).
-    let guard = ClaimGuard::new(
-        bucket,
-        participant,
-        ClaimConfig {
-            lease_duration: config.claim_lease_duration,
-            ..ClaimConfig::default()
-        },
-        config.request_ledger.clone(),
-    );
+    let claim_config = ClaimConfig {
+        lease_duration: config.claim_lease_duration,
+        ..ClaimConfig::default()
+    };
+    let ledger = config.request_ledger.clone();
+    let guard = match participant.held_claims() {
+        Some(table) => {
+            ClaimGuard::with_held_claims(bucket, participant, claim_config, ledger, table.clone())
+        }
+        None => ClaimGuard::new(bucket, participant, claim_config, ledger),
+    };
     let skip = match guard.acquire(store).await? {
         Acquire::Acquired => {
             let stolen = guard.stolen().await;

@@ -108,8 +108,8 @@ use ravel_maintain::worker_set::{
 };
 use ravel_maintain::{
     AlertKeepSet, Bucket, ClaimParticipant, Clock, CompactionStore, CompactorConfig,
-    DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, ErasureAbandon, ErasureRewriteOutcome, HoldSource,
-    LeaseCheck, LegalHoldCheck, MaintainError, MemoSnapshotLimits, MemoSnapshotReject,
+    DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, ErasureAbandon, ErasureRewriteOutcome, HeldClaims,
+    HoldSource, LeaseCheck, LegalHoldCheck, MaintainError, MemoSnapshotLimits, MemoSnapshotReject,
     MemoSnapshotRejects, OrphanPass, PendingErasureRequest, QUERY_AUDIT_SHARD, RetentionConfig,
     VerifiedSnapshot, WorkerSet, erasure_rewrite_bucket, pending_erasure_requests,
     read_all_memo_snapshots, scan_and_compact, sweep_alert_retention, sweep_audit_retention,
@@ -121,12 +121,13 @@ use ravel_proto::commit::v1::{
     ErasureBucketDrop, ErasureCompletion, ErasureDeferralCause, ErasureRequest, RewriteRecord,
 };
 use ravel_types::{Signal, TenantHash};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::alert_state_memo::{MemoError, read_alert_state_memo};
 use crate::alerting::ALERT_SHARD;
+use crate::cluster::MaintainStatus;
 use crate::fold::{FOLD_UNIT_SHARD, RefoldQueue};
 use crate::tenant_discovery::{TenantDiscoveryMetrics, discover_and_restrict_by_lifecycle};
 
@@ -1881,7 +1882,7 @@ pub fn spawn(
     ownership: Arc<MaintenanceOwnershipMetrics>,
     worker: Arc<WorkerSet>,
     membership: MaintainMembership,
-    live_tx: Arc<watch::Sender<Vec<Uuid>>>,
+    status: Arc<MaintainStatus>,
     clock: Arc<dyn Clock>,
     refold: Option<Arc<RefoldQueue>>,
 ) -> Result<MaintenanceTasks, SpawnError> {
@@ -1934,8 +1935,9 @@ pub fn spawn(
         rng.as_ref(),
         &clock,
         &fallback_allow,
+        status.held_claims(),
     );
-    let compat_live_rx = live_tx.subscribe();
+    let compat_live_rx = status.subscribe();
 
     let (tx, rx) = oneshot::channel();
     let ctx = LoopContext {
@@ -1956,7 +1958,7 @@ pub fn spawn(
         // the scheduled fold reads the same instance (ADR-1693 decision 6);
         // tests inject a `FixedClock` here instead.
         clock,
-        live_tx,
+        status,
         refold,
         // Production has no test seam, so the per-cycle hook is a no-op. Tests
         // pass a closure that panics to exercise the supervisor's restart path.
@@ -1989,6 +1991,7 @@ pub fn spawn(
 /// compat policy or no `sys/compat` keys (an unkeyed bucket). Background
 /// migrate's claim process id is drawn here from `rng`, never taken from
 /// `worker`, whose id the maintenance tick claims as.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compat_maintain_context(
     config: &MaintenanceTaskConfig,
     store: &Arc<dyn ObjectStoreBackend>,
@@ -1997,6 +2000,7 @@ pub(crate) fn compat_maintain_context(
     rng: &dyn RngSource,
     clock: &Arc<dyn Clock>,
     fallback_allow: &Option<Vec<TenantHash>>,
+    held_claims: &HeldClaims,
 ) -> Option<crate::compat_maintain::CompatMaintainContext> {
     let (Some(keys), Some(policy)) = (&config.compat.keys, &compactor.compat_policy) else {
         if config.compat.background_migrate.is_some() {
@@ -2022,6 +2026,7 @@ pub(crate) fn compat_maintain_context(
         compactor: compactor.clone(),
         worker: worker.clone(),
         migrate_claim_process_id,
+        held_claims: held_claims.clone(),
         clock: clock.clone(),
         shard_count: config.shard_count,
         fallback_allow: fallback_allow.clone(),
@@ -2056,11 +2061,13 @@ struct LoopContext {
     membership: MaintainMembership,
     rng: Arc<dyn RngSource>,
     clock: Arc<dyn Clock>,
-    /// Publishes each freshly computed live set. The loop's own discovery reads
-    /// it back through a subscription, and the scheduled catalog fold
+    /// Publishes each registry read. The loop's own discovery reads the live
+    /// set back through a subscription, and the scheduled catalog fold
     /// subscribes to the same channel so both loops partition against one
-    /// membership view (ADR-1693 decision 1).
-    live_tx: Arc<watch::Sender<Vec<Uuid>>>,
+    /// membership view (ADR-1693 decision 1). Also takes each discovery
+    /// cycle's units and the claims the ticks hold, for the cluster status
+    /// route (ADR-5647).
+    status: Arc<MaintainStatus>,
     /// Where each tenant tick sends its sweeps' and its erasure pass's
     /// Named-blocked hours for the scheduled fold; `None` when this process
     /// runs no scheduled fold.
@@ -2320,7 +2327,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         membership,
         rng,
         clock,
-        live_tx,
+        status,
         refold,
         cycle_hook,
         pass_hook,
@@ -2378,20 +2385,20 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
     // `H` no matter how long a discovery cycle runs.
     //
     // The heartbeat task owns the write cadence, the `set_workers_live`
-    // accounting, and the live-set computation; it publishes each freshly
-    // computed live set over a `watch` channel that the discovery loop reads at
+    // accounting, and the live-set computation; it publishes each registry read
+    // over a `watch` channel whose live ids the discovery loop reads at
     // the top of every cycle. `interval`'s first tick fires immediately, so the
     // heartbeat is written and the live set computed before the first discovery
-    // cycle runs. A live-set read failure publishes nothing, so the receiver
+    // cycle runs. A failed read publishes only its error, so the receiver
     // keeps the last-known set (fail-open, ADR-0065 decision 1): ownership stays
     // stable rather than collapsing.
-    // The channel itself is owned by the caller (`spawn`'s `live_tx`
+    // The channel itself is owned by the caller (`spawn`'s `status`
     // parameter), because the scheduled catalog fold subscribes to the same
     // live set to gate its own unit ownership (ADR-1693 decision 1). It starts
     // holding this process's solo set, so a fold that runs before the first
     // heartbeat owns everything rather than nothing.
-    let live_rx = live_tx.subscribe();
-    ownership.set_workers_live(live_rx.borrow().len() as u64);
+    let live_rx = status.subscribe();
+    ownership.set_workers_live(live_rx.borrow().live.len() as u64);
     let (heartbeat_shutdown_tx, mut heartbeat_shutdown_rx) = oneshot::channel::<()>();
     // The loop's `sys/maintain/` records: heartbeats and memo snapshots.
     let control = store.for_task(StoreTask::Control);
@@ -2406,7 +2413,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         // the loop reads (issue #1756). The cadence stays on
         // `tokio::time::interval`, which a paused runtime already controls.
         let clock = Arc::clone(&clock);
-        let live_tx = Arc::clone(&live_tx);
+        let status = Arc::clone(&status);
         tokio::spawn(async move {
             let mut heartbeat = tokio::time::interval(worker.heartbeat_interval());
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2420,14 +2427,15 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                                 "maintenance: worker heartbeat write failed; self-corrects next interval"
                             );
                         }
-                        match worker.live_set_read(store.as_ref(), &membership, now).await {
-                            Ok(read) => {
-                                // One listing serves both: the live set the
-                                // discovery loop reads, and the keys past the
-                                // reap horizon. Reaping from the same read is
-                                // what makes it free rather than a second
-                                // LIST of the same prefix, which is how the
-                                // admission path does it too.
+                        match worker.registry_read(store.as_ref(), &membership, now).await {
+                            Ok(mut read) => {
+                                // One listing serves the live set the discovery
+                                // loop reads, the keys past the reap horizon,
+                                // and the cluster status route's detail.
+                                // Reaping from the same read is what makes it
+                                // free rather than a second LIST of the same
+                                // prefix, which is how the admission path does
+                                // it too.
                                 let reaped = worker.reap_keys(store.as_ref(), &read.reapable).await;
                                 if reaped > 0 {
                                     tracing::info!(
@@ -2435,19 +2443,26 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                                         "maintenance: reaped dead worker heartbeat keys"
                                     );
                                 }
-                                let computed = read.live;
-                                ownership.set_workers_live(computed.len() as u64);
-                                // Publish the latest live set for the discovery
-                                // loop. `send` fails only once the receiver has
-                                // dropped, i.e. the loop is shutting down; there
-                                // is nothing to publish to then.
-                                let _ = live_tx.send(computed);
+                                // A key deleted just now is gone, so the status
+                                // does not list it. `reap_keys` does not name
+                                // the keys it failed on, so after a partial
+                                // reap they all stay until the next read.
+                                if reaped == read.reapable.len() as u64 {
+                                    let reapable = std::mem::take(&mut read.reapable);
+                                    read.unfetched
+                                        .retain(|record| !reapable.contains(&record.key));
+                                }
+                                ownership.set_workers_live(read.live.len() as u64);
+                                status.publish_registry(now, read);
                             }
-                            Err(err) => tracing::warn!(
-                                error = %err,
-                                "maintenance: worker live-set read failed; keeping the last-known \
-                                 live set (fail-open, ADR-0065 decision 1)"
-                            ),
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "maintenance: worker live-set read failed; keeping the \
+                                     last-known live set (fail-open, ADR-0065 decision 1)"
+                                );
+                                status.publish_registry_failure(err.to_string());
+                            }
                         }
                     }
                     _ = &mut heartbeat_shutdown_rx => return,
@@ -2516,7 +2531,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     // rather than rescanned cold (ADR-0065 decision 3). `borrow`
                     // returns a guard, so clone out of it immediately and never hold
                     // it across an await.
-                    let live_set = live_rx.borrow().clone();
+                    let live_set = live_rx.borrow().live.clone();
                     if membership_changed(&prev_live_set, &live_set) {
                         reseed = true;
                     }
@@ -2583,6 +2598,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         &SharedClock(Arc::clone(&clock)),
                         refold.as_deref(),
                         scope,
+                        &status,
                     )
                     .await;
                     let deferred = admission_deferred_total().saturating_sub(deferred_before);
@@ -2768,11 +2784,13 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
         clock,
         refold,
         PassScope::Full,
+        &MaintainStatus::new(live_set.to_vec()),
     )
     .await
 }
 
-/// [`run_discovery_cycle`] at a given [`PassScope`]. At [`PassScope::Scan`]
+/// [`run_discovery_cycle`] at a given [`PassScope`], publishing to `status`
+/// the units the cycle enumerated, or that its tenant listing failed. At [`PassScope::Scan`]
 /// it skips the query-worker reap, runs each tenant tick at that scope
 /// ([`run_tick_scoped`]), and leaves the gauges only the interval work feeds
 /// at their last full pass's values
@@ -2793,6 +2811,7 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
     clock: &C,
     refold: Option<&RefoldQueue>,
     scope: PassScope,
+    status: &MaintainStatus,
 ) -> MaintainReport {
     // Before discovery, so a failed tenant listing does not also stall the
     // query-worker prefix.
@@ -2808,6 +2827,7 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
                 "maintenance: tenant discovery failed; skipping this cycle entirely, retried next cycle"
             );
             metrics.record_discovery_failure();
+            status.publish_cycle_failure(err.to_string());
             return MaintainReport::default();
         }
     };
@@ -2832,6 +2852,7 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
     // call is `run_tick_with_clock` rather than `run_tick` so the begin/publish
     // pair spans the whole cycle instead of one tenant.
     safety.begin_scan_cycle_scoped(scope);
+    status.begin_cycle();
 
     let mut total = MaintainReport::default();
     for tenant in &outcome.maintained {
@@ -2849,6 +2870,7 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
             live_set,
             refold,
             scope,
+            status,
         )
         .await;
         total.retired += report.retired;
@@ -2888,6 +2910,7 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
     // whose tick a transient fault skipped.
     ownership.end_cycle();
     safety.publish_scan_cycle();
+    status.publish_cycle(clock.now_ns());
     total
 }
 
@@ -3129,12 +3152,13 @@ pub async fn run_tick_with_clock<C: Clock + Clone + 'static>(
     .await
 }
 
-/// `compactor` taking bucket claims as `process_id` on `clock`, or unchanged
-/// when `--maintain-claims off` set coordination off or the caller already
-/// installed a participant. The maintenance tick and the background migrate
-/// both build their configuration here, from the one process clock, so a
-/// compaction, an erasure rewrite and a migration of one bucket all contend
-/// for its claim (ADR-1029, the 2026-10-03 amendment).
+/// `compactor` taking bucket claims as `process_id` on `clock` and listing the
+/// ones it holds in `held_claims`. A participant the caller already installed
+/// is kept and takes the table too; with coordination off (`--maintain-claims
+/// off`) and none installed, `compactor` is returned unchanged. The maintenance tick
+/// and the background migrate both build their configuration here, from the one
+/// process clock, so a compaction, an erasure rewrite and a migration of one
+/// bucket all contend for its claim (ADR-1029, the 2026-10-03 amendment).
 ///
 /// The two run concurrently, so each passes its own `process_id`: a
 /// participant reclaims a claim held under its own id without waiting for it
@@ -3142,12 +3166,21 @@ pub async fn run_tick_with_clock<C: Clock + Clone + 'static>(
 /// For the same reason a pre-installed participant must not be shared by
 /// concurrent callers: background migrate clears it before calling this, so
 /// only the tick keeps one.
-pub(crate) fn claiming(
-    compactor: &CompactorConfig,
+pub(crate) fn claiming<'a>(
+    compactor: &'a CompactorConfig,
     process_id: Uuid,
     clock: Arc<dyn Clock>,
-) -> std::borrow::Cow<'_, CompactorConfig> {
-    compactor.with_claim_participant(ClaimParticipant::new(process_id, clock))
+    held_claims: &HeldClaims,
+) -> std::borrow::Cow<'a, CompactorConfig> {
+    match &compactor.claim_participant {
+        Some(installed) => std::borrow::Cow::Owned(CompactorConfig {
+            claim_participant: Some(installed.clone().with_held_claims(held_claims.clone())),
+            ..compactor.clone()
+        }),
+        None => compactor.with_claim_participant(
+            ClaimParticipant::new(process_id, clock).with_held_claims(held_claims.clone()),
+        ),
+    }
 }
 
 /// [`run_tick_with_clock`], also handing the scheduled fold the hours the
@@ -3213,11 +3246,14 @@ pub async fn run_tick_with_refold<C: Clock + Clone + 'static>(
         live_set,
         refold,
         PassScope::Full,
+        &MaintainStatus::new(live_set.to_vec()),
     )
     .await
 }
 
-/// [`run_tick_with_refold`] at a given [`PassScope`]. At [`PassScope::Scan`]
+/// [`run_tick_with_refold`] at a given [`PassScope`]. Adds each of the
+/// tenant's signals to `status`'s cycle in progress, and lists the claims the
+/// tick holds in its table. At [`PassScope::Scan`]
 /// the tick runs the legal-hold refresh and each owned unit's retention and
 /// compaction scan, and nothing else: no shard sweep, no idempotency-marker
 /// or catalog-object sweep, no erasure pass, no query-audit or alert shard
@@ -3238,6 +3274,7 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
     live_set: &[Uuid],
     refold: Option<&RefoldQueue>,
     scope: PassScope,
+    status: &MaintainStatus,
 ) -> MaintainReport {
     let interval_work = scope.runs_interval_work();
     // Advisory-claim participation (ADR-1029 decision 5). The supervisor is one
@@ -3250,7 +3287,12 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
     // It is installed only with coordination on and the slot empty, on a clone
     // of this tick's own clock, so the claim decisions read the same time as
     // the rest of the tick.
-    let compactor = claiming(compactor, worker.process_id(), Arc::new(clock.clone()));
+    let compactor = claiming(
+        compactor,
+        worker.process_id(),
+        Arc::new(clock.clone()),
+        status.held_claims(),
+    );
     let compactor = compactor.as_ref();
 
     // Record this tenant's owned units from the ownership gate alone, before
@@ -3303,6 +3345,9 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                 "gc: a failed hold refresh skips the maintain tick",
                 std::collections::BTreeMap::from([("tenant", tenant.to_hex())])
             );
+            for signal in MAINTAINED_SIGNALS {
+                status.note_signal(*tenant, signal, None);
+            }
             // No sweep ran, so the tick deleted nothing.
             assert_refresh_failure_never_sweeps(tenant, refresh_ok, 0);
             return MaintainReport::default();
@@ -3340,6 +3385,7 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
             // maintain-only mismatch, not just an ingest-path one.
             crate::provisioning::note_provisioning_failure(&err);
             record_skipped_units_scan_failed(safety, worker, live_set, tenant, signal, shard_count);
+            status.note_signal(*tenant, signal, None);
             tracing::error!(
                 tenant = %tenant.to_hex(),
                 signal = ?signal,
@@ -3379,6 +3425,7 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                         signal,
                         shard_count,
                     );
+                    status.note_signal(*tenant, signal, None);
                     tracing::error!(
                         tenant = %tenant.to_hex(),
                         signal = ?signal,
@@ -3390,6 +3437,7 @@ pub async fn run_tick_scoped<C: Clock + Clone + 'static>(
                     continue;
                 }
             };
+        status.note_signal(*tenant, signal, Some(scan_shards));
         // Ownership gate (ADR-0065 decision 2): keep only the shards this
         // process owns under the current live set. A unit it does not own gets
         // no retention or compaction from it this tick (a discovery-time skip,
@@ -13846,7 +13894,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
 
         let discovery_interval = Duration::from_secs(300);
-        let live_tx = Arc::new(watch::channel(worker.solo_live_set()).0);
+        let status = Arc::new(MaintainStatus::new(worker.solo_live_set()));
         let handle = tokio::spawn(run_loop(
             LoopContext {
                 store,
@@ -13863,7 +13911,7 @@ mod tests {
                 membership: test_membership(),
                 rng: Arc::new(SystemRng),
                 clock: Arc::new(WallClock),
-                live_tx,
+                status,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
                 pass_hook: Arc::new(|pass, _scope| pass),
@@ -16971,7 +17019,7 @@ mod tests {
         ));
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
 
-        let live_tx = Arc::new(watch::channel(worker.solo_live_set()).0);
+        let status = Arc::new(MaintainStatus::new(worker.solo_live_set()));
         let handle = tokio::spawn(run_loop(
             LoopContext {
                 store,
@@ -16988,7 +17036,7 @@ mod tests {
                 membership: test_membership(),
                 rng: Arc::new(SystemRng),
                 clock: Arc::new(WallClock),
-                live_tx,
+                status,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
                 pass_hook: Arc::new(|pass, _scope| pass),
@@ -17063,7 +17111,7 @@ mod tests {
         ));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
-        let live_tx = Arc::new(watch::channel(worker.solo_live_set()).0);
+        let status = Arc::new(MaintainStatus::new(worker.solo_live_set()));
         let handle = tokio::spawn(run_loop(
             LoopContext {
                 store,
@@ -17082,7 +17130,7 @@ mod tests {
                 membership: test_membership(),
                 rng: Arc::new(SystemRng),
                 clock: Arc::new(WallClock),
-                live_tx,
+                status,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
                 pass_hook: Arc::new(|pass, _scope| pass),
@@ -17169,7 +17217,7 @@ mod tests {
                 membership: test_membership(),
                 rng: Arc::new(SystemRng),
                 clock: Arc::new(clock.clone()),
-                live_tx: Arc::new(watch::channel(worker.solo_live_set()).0),
+                status: Arc::new(MaintainStatus::new(worker.solo_live_set())),
                 worker,
                 refold: Some(Arc::new(RefoldQueue::default())),
                 cycle_hook: Arc::new(|| {}),
@@ -17295,7 +17343,7 @@ mod tests {
             membership: test_membership(),
             rng: Arc::new(SystemRng),
             clock: Arc::new(clock),
-            live_tx: Arc::new(watch::channel(worker.solo_live_set()).0),
+            status: Arc::new(MaintainStatus::new(worker.solo_live_set())),
             worker,
             refold: Some(Arc::new(RefoldQueue::default())),
             cycle_hook,
@@ -17694,6 +17742,7 @@ mod tests {
             &worker.solo_live_set(),
             None,
             PassScope::Full,
+            &MaintainStatus::new(Vec::new()),
         ));
         assert!(
             size <= BOUND,
@@ -17733,8 +17782,20 @@ mod tests {
         let tick = async |store: &dyn ObjectStoreBackend, scope: PassScope| {
             let mut memo = MaintainMemo::with_default_interval();
             run_tick_scoped(
-                &WallClock, store, &tenant, &compactor, &retention, 1, &mut memo, &safety,
-                &ownership, &worker, &live_set, None, scope,
+                &WallClock,
+                store,
+                &tenant,
+                &compactor,
+                &retention,
+                1,
+                &mut memo,
+                &safety,
+                &ownership,
+                &worker,
+                &live_set,
+                None,
+                scope,
+                &MaintainStatus::new(Vec::new()),
             )
             .await;
         };
@@ -17777,8 +17838,20 @@ mod tests {
         let mut memo = MaintainMemo::with_default_interval();
         for scope in [PassScope::Scan, PassScope::Full] {
             run_tick_scoped(
-                &WallClock, &store, &tenant, &compactor, &retention, 1, &mut memo, &safety,
-                &ownership, &worker, &live_set, None, scope,
+                &WallClock,
+                &store,
+                &tenant,
+                &compactor,
+                &retention,
+                1,
+                &mut memo,
+                &safety,
+                &ownership,
+                &worker,
+                &live_set,
+                None,
+                scope,
+                &MaintainStatus::new(Vec::new()),
             )
             .await;
             let expected = match scope {
@@ -18364,7 +18437,7 @@ mod tests {
             ownership,
             Arc::clone(&worker),
             test_membership(),
-            Arc::new(watch::channel(worker.solo_live_set()).0),
+            Arc::new(MaintainStatus::new(worker.solo_live_set())),
             Arc::new(WallClock),
             Some(Arc::new(RefoldQueue::default())),
         ) {
@@ -18401,7 +18474,7 @@ mod tests {
             ownership,
             Arc::clone(&worker),
             test_membership(),
-            Arc::new(watch::channel(worker.solo_live_set()).0),
+            Arc::new(MaintainStatus::new(worker.solo_live_set())),
             Arc::new(WallClock),
             Some(Arc::new(RefoldQueue::default())),
         )
@@ -18446,7 +18519,7 @@ mod tests {
                 )),
                 Arc::clone(&worker),
                 test_membership(),
-                Arc::new(watch::channel(worker.solo_live_set()).0),
+                Arc::new(MaintainStatus::new(worker.solo_live_set())),
                 Arc::new(WallClock),
                 Some(Arc::new(RefoldQueue::default())),
             )
@@ -18527,7 +18600,7 @@ mod tests {
                 )),
                 Arc::clone(&worker),
                 test_membership(),
-                Arc::new(watch::channel(worker.solo_live_set()).0),
+                Arc::new(MaintainStatus::new(worker.solo_live_set())),
                 Arc::new(WallClock),
                 Some(Arc::new(RefoldQueue::default())),
             ) {
@@ -18573,7 +18646,7 @@ mod tests {
             )),
             Arc::clone(&worker),
             test_membership(),
-            Arc::new(watch::channel(worker.solo_live_set()).0),
+            Arc::new(MaintainStatus::new(worker.solo_live_set())),
             Arc::new(WallClock),
             Some(Arc::new(RefoldQueue::default())),
         ) {
