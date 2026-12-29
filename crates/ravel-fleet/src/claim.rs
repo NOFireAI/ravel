@@ -141,13 +141,20 @@
 //! `now_unix_ms` / `now_unix_ns` parameters, and the acquisition jitter is
 //! derived by hashing (see [`jitter_ms`]), so a test pins both.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use prost::Message;
-use ravel_object_store::{GetRange, ObjectStoreBackend, PutMode, PutOptions, StoreError, Version};
+use ravel_object_store::{
+    DrainStep, GetRange, MAX_LIST_PAGES, ObjectMeta, ObjectStoreBackend, PutMode, PutOptions,
+    StoreError, Version, drain_pages,
+};
 use ravel_proto::sys::v1::{ClaimState, CompactionClaim};
 use ravel_types::{Signal, TenantHash};
 use uuid::Uuid;
+
+use crate::record_auth::MAX_RECORD_BYTES;
+use crate::worker_set::mtime_stale;
 
 /// Domain tag separating this hash space from every other blake3 use in the
 /// codebase, and versioning the whole claim key space at once: bumping it
@@ -720,38 +727,9 @@ async fn observe(
             (None, true)
         }
     };
-    // Expiry uses the lease the OWNER declared when it is readable and sane, so
-    // an observer configured with a shorter lease does not steal out from under
-    // a longer-leased owner. The base is always the store's timestamp.
-    // Clamped above by MAX_OBSERVED_LEASE_MS: nothing ever deletes a claim, so
-    // trusting an absurd holder-declared lease (misconfiguration, or decodable
-    // corruption) would suppress claimed compaction of the bucket until the
-    // heat death of i64. The clamp is an availability guard. A lease it cuts
-    // short lets a steal come sooner; a stolen owner cancels at its next
-    // renewal, and its pre-publish re-list catches a steal after that, apart
-    // from the short window before its record PUT (ADR-1029, the 2026-10-03
-    // amendment).
     let observer_lease_ms = cfg.lease_ms().min(MAX_OBSERVED_LEASE_MS);
-    let lease_ms = match holder.as_ref() {
-        Some(h) => Some(h.lease_duration_ns)
-            .filter(|ns| *ns > 0)
-            .map(|ns| ns / 1_000_000)
-            .filter(|ms| *ms > 0)
-            .unwrap_or(observer_lease_ms)
-            .min(MAX_OBSERVED_LEASE_MS),
-        // The writer's lease is unreadable, and a live writer of any lease up
-        // to the ceiling renews inside it, so the ceiling is the expiry.
-        None => MAX_OBSERVED_LEASE_MS,
-    };
-    // A version-protected claim never expires (ADR-4233 decision 4, H8): unlike
-    // an opaque-unreadable claim, it is not merely held to the lease ceiling,
-    // it is never stolen at all, so its expiry is pinned past any real clock
-    // value rather than computed from a lease.
-    let expiry_unix_ms = if version_protected {
-        i64::MAX
-    } else {
-        meta.last_modified_unix_ms.saturating_add(lease_ms)
-    };
+    let lease_ms = honored_lease_ms(holder.as_ref(), observer_lease_ms);
+    let expiry_unix_ms = expiry_unix_ms(meta.last_modified_unix_ms, lease_ms, version_protected);
     // An unreadable claim's jitter is drawn from this observer's own lease,
     // not the ceiling, so the hold past the ceiling stays under one lease.
     let jitter_lease_ms = if holder.is_some() {
@@ -776,6 +754,45 @@ async fn observe(
         holder,
         version_protected,
     }))
+}
+
+/// The lease a claim is judged by, in milliseconds.
+///
+/// Expiry uses the lease the OWNER declared when it is readable and sane, so
+/// an observer configured with a shorter lease does not steal out from under
+/// a longer-leased owner. The base is always the store's timestamp.
+/// Clamped above by [`MAX_OBSERVED_LEASE_MS`]: nothing ever deletes a claim, so
+/// trusting an absurd holder-declared lease (misconfiguration, or decodable
+/// corruption) would suppress claimed compaction of the bucket until the
+/// heat death of i64. The clamp is an availability guard. A lease it cuts
+/// short lets a steal come sooner; a stolen owner cancels at its next
+/// renewal, and its pre-publish re-list catches a steal after that, apart
+/// from the short window before its record PUT (ADR-1029, the 2026-10-03
+/// amendment).
+fn honored_lease_ms(holder: Option<&ClaimHolder>, observer_lease_ms: i64) -> i64 {
+    match holder {
+        Some(h) => Some(h.lease_duration_ns)
+            .filter(|ns| *ns > 0)
+            .map(|ns| ns / 1_000_000)
+            .filter(|ms| *ms > 0)
+            .unwrap_or(observer_lease_ms)
+            .min(MAX_OBSERVED_LEASE_MS),
+        // The writer's lease is unreadable, and a live writer of any lease up
+        // to the ceiling renews inside it, so the ceiling is the expiry.
+        None => MAX_OBSERVED_LEASE_MS,
+    }
+}
+
+/// A version-protected claim never expires (ADR-4233 decision 4, H8): unlike
+/// an opaque-unreadable claim, it is not merely held to the lease ceiling,
+/// it is never stolen at all, so its expiry is pinned past any real clock
+/// value rather than computed from a lease.
+fn expiry_unix_ms(last_modified_unix_ms: i64, lease_ms: i64, version_protected: bool) -> i64 {
+    if version_protected {
+        i64::MAX
+    } else {
+        last_modified_unix_ms.saturating_add(lease_ms)
+    }
 }
 
 /// Why an observed claim's ownership could not be attributed to any holder.
@@ -959,6 +976,205 @@ pub async fn mark_completed(
         }),
         Err(StoreError::PreconditionFailed) => Ok(Completion::NotOwner),
         Err(err) => Err(err),
+    }
+}
+
+/// The request bounds of one [`list_claims`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimListCaps {
+    pub max_list_pages: usize,
+    pub max_gets: usize,
+}
+
+/// What the payload of a listed claim says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimPayload {
+    /// The owner, attempt, state, renewal count and declared lease.
+    Readable(ClaimHolder),
+    /// Does not decode, carries the `UNSPECIFIED` state or malformed owner ids,
+    /// or is longer than [`MAX_RECORD_BYTES`]. Judged by
+    /// [`MAX_OBSERVED_LEASE_MS`].
+    Malformed,
+    /// `format_version` is 0 or above [`CLAIM_FORMAT_VERSION`]: this build
+    /// treats the claim as held at any age ([`ClaimObservation::version_protected`]).
+    VersionProtected,
+}
+
+/// One claim [`list_claims`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimEntry {
+    /// From the key.
+    pub work_id: WorkId,
+    pub payload: ClaimPayload,
+    pub last_modified_unix_ms: i64,
+    /// `now` minus `last_modified_unix_ms`, negative when the store's clock is
+    /// ahead. `None` when the store reported no modification time.
+    pub age_ms: Option<i64>,
+    /// The lease the claim is judged by, clamped to [`MAX_OBSERVED_LEASE_MS`].
+    /// `None` for a version-protected claim, which has no expiry.
+    pub lease_ms: Option<i64>,
+    /// Whether an observer at `now` would find the claim expired, by the rule
+    /// [`ClaimObservation::is_expired`] applies. Says nothing about the state: a
+    /// completed claim's lease runs out too.
+    pub lease_expired: bool,
+}
+
+/// The result of [`list_claims`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClaimListing {
+    /// In key order.
+    pub entries: Vec<ClaimEntry>,
+    /// Either cap was reached with work left: `not_fetched` is not zero, or
+    /// `list_incomplete` is set.
+    pub truncated: bool,
+    /// Listed claims inside the 24 h lease cap left unread by the GET cap.
+    /// Exact for the pages that were listed. Claims on unlisted pages are not
+    /// in it, so it is a lower bound when `list_incomplete` is set.
+    pub not_fetched: u64,
+    /// The page cap was reached and the store offered another page.
+    pub list_incomplete: bool,
+    /// Listed claims left out because their modification time is past
+    /// [`MAX_OBSERVED_LEASE_MS`]. Not a truncation.
+    pub past_lease_cap: u64,
+    /// Listed keys that name no work id, left out without a GET.
+    pub foreign_keys: u64,
+    /// Claims deleted between the LIST and their GET.
+    pub vanished: u64,
+}
+
+/// List the compaction claims under [`COMPACTION_CLAIMS_PREFIX`] and read the
+/// recent ones, writing and deleting nothing.
+///
+/// Costs at most `caps.max_list_pages` LIST pages and one GET per claim whose
+/// modification time is inside [`MAX_OBSERVED_LEASE_MS`], at most
+/// `caps.max_gets` of them, taken in key order. A claim with no usable
+/// modification time counts as recent. A claim that declares no lease is judged
+/// by [`DEFAULT_LEASE_DURATION`].
+///
+/// Only a failed LIST or GET is an `Err`.
+pub async fn list_claims(
+    store: &dyn ObjectStoreBackend,
+    now_ns: i64,
+    caps: ClaimListCaps,
+) -> Result<ClaimListing, StoreError> {
+    let mut listing = ClaimListing::default();
+    if caps.max_list_pages == 0 {
+        listing.truncated = true;
+        listing.list_incomplete = true;
+        return Ok(listing);
+    }
+    let max_pages = caps.max_list_pages.min(MAX_LIST_PAGES);
+    let (pages, incomplete) = (&AtomicUsize::new(0), &AtomicBool::new(false));
+    let mut recent = Vec::new();
+    let unaddressable = drain_pages(
+        COMPACTION_CLAIMS_PREFIX,
+        None,
+        max_pages,
+        |_start_after, token| async move {
+            let mut page = store.list(COMPACTION_CLAIMS_PREFIX, token).await?;
+            let listed = pages.fetch_add(1, Ordering::Relaxed) + 1;
+            if listed >= max_pages && page.next.take().is_some() {
+                incomplete.store(true, Ordering::Relaxed);
+            }
+            Ok::<_, StoreError>(page)
+        },
+        |meta| {
+            match work_id_of(&meta.key) {
+                None => listing.foreign_keys += 1,
+                Some(_)
+                    if mtime_stale(
+                        now_ns,
+                        meta.last_modified_unix_ms,
+                        MAX_OBSERVED_LEASE_MS.saturating_mul(1_000_000),
+                    ) =>
+                {
+                    listing.past_lease_cap += 1;
+                }
+                Some(work_id) => recent.push((work_id, meta)),
+            }
+            Ok(DrainStep::Continue)
+        },
+    )
+    .await?;
+    listing.foreign_keys += unaddressable.count;
+    listing.list_incomplete = incomplete.load(Ordering::Relaxed);
+    let left = recent.len().saturating_sub(caps.max_gets);
+    listing.not_fetched = u64::try_from(left).unwrap_or(u64::MAX);
+    listing.truncated = listing.list_incomplete || left > 0;
+
+    for (work_id, meta) in recent.into_iter().take(caps.max_gets) {
+        match read_claim_payload(store, &meta.key).await? {
+            Some(payload) => {
+                listing
+                    .entries
+                    .push(claim_entry(work_id, payload, &meta, now_ns));
+            }
+            None => listing.vanished += 1,
+        }
+    }
+    Ok(listing)
+}
+
+/// The work id a claim key names, or `None` for a key [`compaction_claim_key`]
+/// does not produce.
+fn work_id_of(key: &str) -> Option<WorkId> {
+    let raw = key.strip_prefix(COMPACTION_CLAIMS_PREFIX)?;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(raw, &mut bytes).ok()?;
+    Some(WorkId(bytes)).filter(|work_id| work_id.hex() == raw)
+}
+
+/// One GET of at most [`MAX_RECORD_BYTES`] plus one byte. `None` when the claim
+/// is gone.
+async fn read_claim_payload(
+    store: &dyn ObjectStoreBackend,
+    key: &str,
+) -> Result<Option<ClaimPayload>, StoreError> {
+    match store
+        .get(key, GetRange::Range(0, MAX_RECORD_BYTES + 1))
+        .await
+    {
+        Ok(got) => Ok(Some(claim_payload(got.data.as_ref()))),
+        // An empty object has no byte 0 to range over.
+        Err(StoreError::InvalidRange(_)) => Ok(Some(claim_payload(&[]))),
+        Err(StoreError::NotFound) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn claim_payload(bytes: &[u8]) -> ClaimPayload {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_RECORD_BYTES {
+        return ClaimPayload::Malformed;
+    }
+    match classify(bytes) {
+        Ok(holder) => ClaimPayload::Readable(holder),
+        Err(Unreadable::Opaque) => ClaimPayload::Malformed,
+        Err(Unreadable::VersionProtected { .. }) => ClaimPayload::VersionProtected,
+    }
+}
+
+fn claim_entry(
+    work_id: WorkId,
+    payload: ClaimPayload,
+    meta: &ObjectMeta,
+    now_ns: i64,
+) -> ClaimEntry {
+    let now_ms = now_ns.div_euclid(1_000_000);
+    let holder = match &payload {
+        ClaimPayload::Readable(holder) => Some(holder),
+        ClaimPayload::Malformed | ClaimPayload::VersionProtected => None,
+    };
+    let version_protected = payload == ClaimPayload::VersionProtected;
+    let lease_ms = honored_lease_ms(holder, ClaimConfig::default().lease_ms());
+    let expiry = expiry_unix_ms(meta.last_modified_unix_ms, lease_ms, version_protected);
+    ClaimEntry {
+        work_id,
+        payload,
+        last_modified_unix_ms: meta.last_modified_unix_ms,
+        age_ms: (meta.last_modified_unix_ms > 0)
+            .then(|| now_ms.saturating_sub(meta.last_modified_unix_ms)),
+        lease_ms: (!version_protected).then_some(lease_ms),
+        lease_expired: now_ms >= expiry,
     }
 }
 

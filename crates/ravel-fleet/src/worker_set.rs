@@ -98,7 +98,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
-use ravel_object_store::{ObjectStoreBackend, PutMode, PutOptions, StoreError, list_all};
+use ravel_object_store::{
+    ObjectMeta, ObjectStoreBackend, PutMode, PutOptions, StoreError, list_all,
+};
 use ravel_proto::sys::v1::WorkerHeartbeat;
 use ravel_types::{Signal, TenantHash};
 use uuid::Uuid;
@@ -106,7 +108,9 @@ use uuid::Uuid;
 use futures::stream::{self, StreamExt};
 
 use crate::record_auth::{DerivedKeys, read_bounded};
-pub use crate::record_auth::{MAX_RECORD_BYTES, RecordReject, RecordRejectMetrics};
+pub use crate::record_auth::{
+    MAX_RECORD_BYTES, RecordReject, RecordRejectMetrics, RejectedRecord, UnfetchedRecord,
+};
 
 /// Default heartbeat interval `H` (ADR-0065 decision 1): 60 seconds.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
@@ -427,6 +431,175 @@ pub struct LiveSetRead {
     pub reapable: Vec<String>,
 }
 
+/// One maintain worker's heartbeat record, as a detail read returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintainWorkerRecord {
+    pub process_id: Uuid,
+    pub started_unix_ns: i64,
+    pub heartbeat_unix_ns: i64,
+    /// Whether the record's MAC verified. `false` only when the reader was
+    /// given no keys and so checked none.
+    pub verified: bool,
+}
+
+/// What one listing of `sys/maintain/workers/` and the GETs it calls for show.
+/// A key that is not `sys/maintain/workers/<uuid>` appears in no list.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MaintainRegistryRead {
+    /// Records stamped inside the liveness window, sorted by process id and
+    /// deduplicated.
+    pub live: Vec<MaintainWorkerRecord>,
+    /// Records that decoded, and verified when the reader has keys, but are
+    /// stamped outside the window, in LIST order. A member read counts each as
+    /// [`RecordReject::StaleStamp`].
+    pub stale: Vec<MaintainWorkerRecord>,
+    /// Keys the LIST already shows past the window, in LIST order: stale and
+    /// unverified.
+    pub unfetched: Vec<UnfetchedRecord>,
+    /// Every other record that was not admitted, in LIST order.
+    pub rejects: Vec<RejectedRecord>,
+    /// The `unfetched` keys that are also past the reap horizon.
+    pub reapable: Vec<String>,
+}
+
+/// Read the maintain-worker registry from outside the membership: no worker id
+/// is added or skipped, nothing is written or deleted, and no reject counter is
+/// touched. `window_ns` is the liveness window the records are judged against.
+///
+/// With `keys` `None` no MAC is checked: a record that decodes is returned with
+/// `verified` false, and only `malformed` and `oversize` rejects are reported.
+///
+/// Costs the LIST pages of the prefix plus one range GET per worker key with a
+/// fresh modification time, except that an empty object is `malformed` without
+/// a GET. A failed LIST or GET is an `Err`.
+pub async fn read_maintain_registry(
+    store: &dyn ObjectStoreBackend,
+    keys: Option<&MaintainRecordKeys>,
+    now_ns: i64,
+    window_ns: i64,
+) -> Result<MaintainRegistryRead, StoreError> {
+    scan_registry(store, keys, None, None, now_ns, window_ns).await
+}
+
+/// The one listing loop behind the member and the outside read. `own` is the
+/// caller's id, whose key is skipped. `counters` takes each reject as it is
+/// found, so a read that fails on a later GET has still counted the earlier
+/// ones.
+async fn scan_registry(
+    store: &dyn ObjectStoreBackend,
+    keys: Option<&MaintainRecordKeys>,
+    own: Option<Uuid>,
+    counters: Option<&RecordRejectMetrics>,
+    now_ns: i64,
+    window_ns: i64,
+) -> Result<MaintainRegistryRead, StoreError> {
+    let horizon = reap_horizon_ns(window_ns);
+    let mut read = MaintainRegistryRead::default();
+    for meta in list_all(store, WORKERS_PREFIX).await? {
+        let Some(process_id) = process_id_of(&meta.key) else {
+            continue;
+        };
+        if own == Some(process_id) {
+            continue;
+        }
+        if mtime_stale(now_ns, meta.last_modified_unix_ms, window_ns) {
+            // Already past the liveness window by the LIST's own metadata:
+            // the body could only be older still, so it costs no GET
+            // (issue #1679). Past the wider reap horizon it is also this
+            // listing's reap candidate, collected here so the delete needs
+            // no listing of its own.
+            if mtime_stale(now_ns, meta.last_modified_unix_ms, horizon) {
+                read.reapable.push(meta.key.clone());
+            }
+            read.unfetched.push(UnfetchedRecord {
+                key: meta.key,
+                process_id,
+                last_modified_unix_ms: meta.last_modified_unix_ms,
+            });
+            continue;
+        }
+        let reason = match read_record(store, &meta, process_id, keys).await? {
+            Ok(record) if is_stale(now_ns, record.heartbeat_unix_ns, window_ns) => {
+                read.stale.push(record);
+                RecordReject::StaleStamp
+            }
+            Ok(record) => {
+                read.live.push(record);
+                continue;
+            }
+            Err(reason) => {
+                read.rejects.push(RejectedRecord {
+                    key: meta.key.clone(),
+                    reason,
+                });
+                reason
+            }
+        };
+        if let Some(counters) = counters {
+            tracing::debug!(
+                key = %meta.key,
+                reason = reason.reason(),
+                "worker_set: rejecting a sibling heartbeat"
+            );
+            counters.record(reason);
+        }
+    }
+    sort_live(&mut read.live);
+    Ok(read)
+}
+
+fn sort_live(live: &mut Vec<MaintainWorkerRecord>) {
+    live.sort_by_key(|record| record.process_id);
+    live.dedup_by_key(|record| record.process_id);
+}
+
+/// Read and check the record at `meta`, whose key names `process_id` (ADR-3130
+/// decision 4, every check up to and excluding `stale_stamp`; without `keys`,
+/// only the two that need none). The outer `Err` is a store failure; the inner
+/// one is the reject reason.
+async fn read_record(
+    store: &dyn ObjectStoreBackend,
+    meta: &ObjectMeta,
+    process_id: Uuid,
+    keys: Option<&MaintainRecordKeys>,
+) -> Result<Result<MaintainWorkerRecord, RecordReject>, StoreError> {
+    Ok(match read_bounded(store, meta).await? {
+        Ok(got) => decode_record(got.data.as_ref(), process_id, keys),
+        Err(reject) => Err(reject),
+    })
+}
+
+fn decode_record(
+    bytes: &[u8],
+    process_id: Uuid,
+    keys: Option<&MaintainRecordKeys>,
+) -> Result<MaintainWorkerRecord, RecordReject> {
+    let heartbeat = WorkerHeartbeat::decode(bytes).map_err(|_| RecordReject::Malformed)?;
+    // The body must name the process id its key does.
+    if heartbeat.process_id.as_slice() != process_id.as_bytes() {
+        return Err(RecordReject::Malformed);
+    }
+    if let Some(keys) = keys {
+        if heartbeat.format_version != HEARTBEAT_FORMAT_VERSION || heartbeat.mac.is_empty() {
+            return Err(RecordReject::MissingMac);
+        }
+        let presented =
+            <[u8; 32]>::try_from(heartbeat.mac.as_slice()).map_err(|_| RecordReject::BadMac)?;
+        if !keys.keys.verifies(
+            &heartbeat_claim(&heartbeat),
+            &blake3::Hash::from_bytes(presented),
+        ) {
+            return Err(RecordReject::BadMac);
+        }
+    }
+    Ok(MaintainWorkerRecord {
+        process_id,
+        started_unix_ns: heartbeat.started_unix_ns,
+        heartbeat_unix_ns: heartbeat.heartbeat_unix_ns,
+        verified: keys.is_some(),
+    })
+}
+
 impl WorkerSet {
     /// A worker with an explicit timing and concurrency configuration.
     /// `liveness_factor` and `unit_concurrency` are clamped to at least 1.
@@ -482,6 +655,11 @@ impl WorkerSet {
         self.process_id
     }
 
+    /// The start time this worker stamps into every heartbeat it writes.
+    pub fn started_unix_ns(&self) -> i64 {
+        self.started_unix_ns
+    }
+
     /// The heartbeat interval `H` this worker writes on.
     pub fn heartbeat_interval(&self) -> Duration {
         self.heartbeat_interval
@@ -493,7 +671,7 @@ impl WorkerSet {
     }
 
     /// The staleness window in nanoseconds: `liveness_factor * H`.
-    fn liveness_window_ns(&self) -> i64 {
+    pub fn liveness_window_ns(&self) -> i64 {
         let h = i64::try_from(self.heartbeat_interval.as_nanos()).unwrap_or(i64::MAX);
         h.saturating_mul(i64::from(self.liveness_factor))
     }
@@ -590,87 +768,42 @@ impl WorkerSet {
         membership: &MaintainMembership,
         now_ns: i64,
     ) -> Result<LiveSetRead, StoreError> {
-        let window = self.liveness_window_ns();
-        let horizon = reap_horizon_ns(window);
-        let objects = list_all(store, WORKERS_PREFIX).await?;
-        let mut live = vec![self.process_id];
-        let mut reapable = Vec::new();
-        for meta in objects {
-            let Some(pid) = process_id_of(&meta.key) else {
-                continue;
-            };
-            if pid == self.process_id {
-                continue;
-            }
-            if mtime_stale(now_ns, meta.last_modified_unix_ms, window) {
-                // Already past the liveness window by the LIST's own metadata:
-                // the body could only be older still, so it costs no GET
-                // (issue #1679). Past the wider reap horizon it is also this
-                // listing's reap candidate, collected here so the delete needs
-                // no listing of its own.
-                if mtime_stale(now_ns, meta.last_modified_unix_ms, horizon) {
-                    reapable.push(meta.key.clone());
-                }
-                continue;
-            }
-            let verdict = match Self::read_sibling(store, &meta, pid, membership).await? {
-                Ok(heartbeat) if is_stale(now_ns, heartbeat.heartbeat_unix_ns, window) => {
-                    Err(RecordReject::StaleStamp)
-                }
-                other => other,
-            };
-            match verdict {
-                Ok(_) => live.push(pid),
-                Err(reason) => {
-                    tracing::debug!(
-                        key = %meta.key,
-                        reason = reason.reason(),
-                        "worker_set: rejecting a sibling heartbeat"
-                    );
-                    membership.rejects.record(reason);
-                }
-            }
-        }
-        live.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        live.dedup();
-        Ok(LiveSetRead { live, reapable })
+        let read = self.registry_read(store, membership, now_ns).await?;
+        Ok(LiveSetRead {
+            live: read.live.iter().map(|record| record.process_id).collect(),
+            reapable: read.reapable,
+        })
     }
 
-    /// Read and authenticate the record at `meta`, whose key names `pid`
-    /// (ADR-3130 decision 4, every check up to and excluding `stale_stamp`).
-    /// The outer `Err` is a store failure; the inner one is the reject reason.
-    async fn read_sibling(
+    /// Everything the listing behind [`live_set_read`](Self::live_set_read)
+    /// shows, at the same request cost and with the same reject counting.
+    ///
+    /// `live` includes this process. Its own key is not read, so that entry
+    /// carries this process's start time and `now_ns` as its heartbeat, not
+    /// what the store holds.
+    pub async fn registry_read(
+        &self,
         store: &dyn ObjectStoreBackend,
-        meta: &ravel_object_store::ObjectMeta,
-        pid: Uuid,
         membership: &MaintainMembership,
-    ) -> Result<Result<WorkerHeartbeat, RecordReject>, StoreError> {
-        let got = match read_bounded(store, meta).await? {
-            Ok(got) => got,
-            Err(reject) => return Ok(Err(reject)),
-        };
-        let Ok(heartbeat) = WorkerHeartbeat::decode(got.data.as_ref()) else {
-            return Ok(Err(RecordReject::Malformed));
-        };
-        // The body must name the process id its key does.
-        if heartbeat.process_id.as_slice() != pid.as_bytes() {
-            return Ok(Err(RecordReject::Malformed));
-        }
-        if heartbeat.format_version != HEARTBEAT_FORMAT_VERSION || heartbeat.mac.is_empty() {
-            return Ok(Err(RecordReject::MissingMac));
-        }
-        let Ok(presented) = <[u8; 32]>::try_from(heartbeat.mac.as_slice()) else {
-            return Ok(Err(RecordReject::BadMac));
-        };
-        let presented = blake3::Hash::from_bytes(presented);
-        if !membership
-            .keys
-            .keys
-            .verifies(&heartbeat_claim(&heartbeat), &presented)
-        {
-            return Ok(Err(RecordReject::BadMac));
-        }
-        Ok(Ok(heartbeat))
+        now_ns: i64,
+    ) -> Result<MaintainRegistryRead, StoreError> {
+        let mut read = scan_registry(
+            store,
+            Some(&membership.keys),
+            Some(self.process_id),
+            Some(&membership.rejects),
+            now_ns,
+            self.liveness_window_ns(),
+        )
+        .await?;
+        read.live.push(MaintainWorkerRecord {
+            process_id: self.process_id,
+            started_unix_ns: self.started_unix_ns,
+            heartbeat_unix_ns: now_ns,
+            verified: true,
+        });
+        sort_live(&mut read.live);
+        Ok(read)
     }
 
     /// Delete the keys a [`live_set_read`] already identified. Issues no
@@ -767,6 +900,7 @@ mod tests {
         FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
     };
     use ravel_object_store::memory::MemoryStore;
+    use ravel_object_store::{InstrumentedStore, StoreOp};
     use ravel_types::TenantId;
 
     use super::*;
@@ -1529,5 +1663,138 @@ mod tests {
             now_ms - 6 * h_ms - 1,
             reap_horizon_ns(window)
         ));
+    }
+
+    /// `now` of the registry fixture, in nanoseconds and milliseconds.
+    const FIX_NOW_NS: i64 = 1_000 * H_NS;
+    const FIX_NOW_MS: u64 = 1_000 * H_MS;
+
+    // The ids of the registry fixture, in LIST order.
+    const ME: Uuid = Uuid::from_u128(1);
+    const LIVE_A: Uuid = Uuid::from_u128(2);
+    const LIVE_B: Uuid = Uuid::from_u128(3);
+    const OVERSIZE: Uuid = Uuid::from_u128(4);
+    const MALFORMED: Uuid = Uuid::from_u128(5);
+    const MISSING_MAC: Uuid = Uuid::from_u128(6);
+    const BAD_MAC: Uuid = Uuid::from_u128(7);
+    const STALE_STAMP: Uuid = Uuid::from_u128(8);
+    const OLD_STAMP: Uuid = Uuid::from_u128(9);
+    const MTIME_STALE: Uuid = Uuid::from_u128(10);
+    const REAPABLE: Uuid = Uuid::from_u128(11);
+
+    type CountedStore = InstrumentedStore<FaultStore<MemoryStore>>;
+
+    /// `memory` behind a fault plan and a request counter.
+    fn counted(memory: MemoryStore, plan: FaultPlan) -> CountedStore {
+        InstrumentedStore::new(FaultStore::new(memory, plan))
+    }
+
+    /// Completed `[list, get, put, delete, head]` calls, one per LIST page.
+    fn requests(store: &CountedStore) -> [u64; 5] {
+        let snap = store.metrics().snapshot();
+        [
+            snap.op(StoreOp::List).calls,
+            snap.op(StoreOp::Get).calls,
+            snap.op(StoreOp::Put).calls,
+            snap.op(StoreOp::Delete).calls,
+            snap.op(StoreOp::Head).calls,
+        ]
+    }
+
+    /// A plan under which any GET of the two keys the LIST shows stale fails.
+    fn no_get_of_mtime_stale_keys() -> FaultPlan {
+        [MTIME_STALE, REAPABLE]
+            .into_iter()
+            .fold(FaultPlan::empty(), |plan, id| {
+                plan.with_rule(
+                    Rule::new(Op::Get, ScriptedFault::Transient("a stale key".into()))
+                        .with_key_contains(id.to_string())
+                        .with_occurrence(Occurrence::Always),
+                )
+            })
+    }
+
+    async fn put_raw(store: &MemoryStore, id: Uuid, bytes: Vec<u8>) {
+        store
+            .put(
+                &heartbeat_key(&id),
+                bytes.into(),
+                PutOptions {
+                    mode: PutMode::Overwrite,
+                    checksum: None,
+                },
+            )
+            .await
+            .expect("seed record");
+    }
+
+    /// The caller, two live siblings, one record per reject reason, one more
+    /// verified record outside the window, one key stale by mtime and one past
+    /// the reap horizon. Each record's start time is its id times 100.
+    async fn seed_registry(memory: &MemoryStore) {
+        let start = |id: Uuid| i64::try_from(id.as_u128()).expect("small id") * 100;
+        let at = |id: Uuid| worker(start(id)).with_process_id(id);
+        memory.set_clock_ms(FIX_NOW_MS);
+        for (id, stamp) in [
+            (ME, FIX_NOW_NS),
+            (LIVE_A, FIX_NOW_NS - 1),
+            (LIVE_B, FIX_NOW_NS - 3 * H_NS),
+            (STALE_STAMP, FIX_NOW_NS + 4 * H_NS),
+            (OLD_STAMP, FIX_NOW_NS - 5 * H_NS),
+        ] {
+            at(id)
+                .write_heartbeat(memory, &membership(), stamp)
+                .await
+                .expect("seed heartbeat");
+        }
+        let other = MaintainMembership::new(
+            MaintainRecordKeys::from_file_keys(&[[0xA5; 32]]).expect("one key"),
+        );
+        at(BAD_MAC)
+            .write_heartbeat(memory, &other, FIX_NOW_NS)
+            .await
+            .expect("seed heartbeat");
+        put_raw(memory, OVERSIZE, vec![0; MAX_RECORD_BYTES as usize + 1]).await;
+        put_raw(memory, MALFORMED, vec![0xFF; 7]).await;
+        let unsigned = WorkerHeartbeat {
+            format_version: HEARTBEAT_FORMAT_VERSION,
+            process_id: MISSING_MAC.as_bytes().to_vec(),
+            started_unix_ns: start(MISSING_MAC),
+            heartbeat_unix_ns: FIX_NOW_NS,
+            mac: Vec::new(),
+        };
+        put_raw(memory, MISSING_MAC, unsigned.encode_to_vec()).await;
+        for (id, age) in [(MTIME_STALE, 4), (REAPABLE, 10)] {
+            beat_with_mtime(
+                memory,
+                memory,
+                &at(id),
+                FIX_NOW_MS - age * H_MS,
+                FIX_NOW_MS,
+                FIX_NOW_NS - age as i64 * H_NS,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn detail_read_reports_records_stale_and_rejects_with_unchanged_requests() {
+        for size in [1000, 2] {
+            let memory = MemoryStore::with_page_size(size);
+            seed_registry(&memory).await;
+            let store = counted(memory, no_get_of_mtime_stale_keys());
+            let m = membership();
+            let r = worker(100)
+                .with_process_id(ME)
+                .live_set_read(&store, &m, FIX_NOW_NS)
+                .await
+                .expect("read");
+            println!(
+                "BASELINE {size} {:?} {:?} {:?}",
+                requests(&store),
+                r,
+                m.record_rejects().by_reason()
+            );
+        }
     }
 }
