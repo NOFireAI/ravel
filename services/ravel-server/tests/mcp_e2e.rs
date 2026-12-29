@@ -704,8 +704,8 @@ mod with_mcp {
         // One permit, so a leaked one is the difference between a served call
         // and a refused one.
         config.query_concurrency_limit = ravel_query::QueryConcurrencyLimit::Bounded(1);
-        // One catalog LIST at a time, so the gate below parks the resolve at
-        // its first store call and no sibling completes behind it. With the
+        // One catalog request at a time, so the gate below parks the resolve at
+        // its first LIST and no sibling is issued behind it. With the
         // default fan-out the dropped call's spend depends on how many
         // concurrent LISTs happened to finish, which no exact figure can pin.
         config.catalog_resolve_concurrency = Some(1);
@@ -775,15 +775,16 @@ mod with_mcp {
             .collect();
         assert_eq!(canceled.len(), 1);
         // The dropped call's own usage record, with the exact spend it had
-        // reached rather than the spend of a call that finished: three store
-        // requests completed and the fourth was still parked in the gate, so
-        // no bytes had arrived. A record is written all the same, because a
+        // reached rather than the spend of a call that finished. 4 = three
+        // completed GETs (the provisioning check, the generation history and
+        // the catalog HEAD) plus the shard LIST in flight in the gate, so no
+        // bytes had arrived. A record is written all the same, because a
         // call abandoned mid-flight is still a call this tenant made.
         assert_eq!(
             canceled[0].counters,
             ravel_server::metrics::QueryCostCounters {
                 queries: 1,
-                s3_requests: 3,
+                s3_requests: 4,
                 s3_bytes: 0,
                 cache_hits: 0,
                 cache_misses: 1,
@@ -795,9 +796,10 @@ mod with_mcp {
         );
 
         // The call the released permit admitted, which is the same query run
-        // to completion: it reached one further request beyond the dropped
-        // call's three. The dropped call cached the HEAD's absence, so this
-        // call's HEAD lookup is a cache hit and issues no GET. Only a
+        // to completion. 4 = two GETs (the provisioning check and the
+        // generation history) plus two LISTs (the shard's and the pending-erasure
+        // one). The dropped call cached the HEAD's absence, so this call's
+        // HEAD lookup is a cache hit and issues no GET. Only a
         // completed plan carries an estimate.
         let succeeded: Vec<_> = outcomes
             .iter()
