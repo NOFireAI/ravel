@@ -13,7 +13,12 @@ FIXTURE="$HERE/../../services/ravel-cli/tests/fixtures/cost_ledger"
 TMP=$(mktemp -d)
 FAKE_PID=""
 cleanup() {
+  local file
   if [ -n "$FAKE_PID" ]; then kill "$FAKE_PID" 2> /dev/null || true; fi
+  # The servers of the whole runs, should a run have left one.
+  for file in "$TMP"/*/fake.pid; do
+    if [ -f "$file" ]; then kill -KILL "$(cat "$file")" 2> /dev/null || true; fi
+  done
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -210,19 +215,31 @@ done
 
 # The server of the client's cases, and of the whole run below. /metrics answers
 # scrape N as if a pass and a fold ended between any two. The file `mode` changes
-# the answers: a word, or NAME=VALUE pairs that set figures of /metrics.
+# the answers: a word, or NAME=VALUE pairs that set figures of /metrics. A VALUE
+# of A,B,C is the figure at each scrape since the mode was set, C from then on.
+# With a file `stubborn` the server ignores SIGTERM.
 # usage: fake.py DIR [PORT ROWS SERIES]
 cat > "$TMP/fake.py" << 'EOF'
-import http.server, json, sys
+import http.server, json, os, signal, sys
 
 tmp, scrapes = sys.argv[1], 0
+mode_now, mode_scrapes = None, 0
+if os.path.exists(tmp + "/stubborn"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(tmp + "/fake.pid", "w") as f:
+    f.write(str(os.getpid()))
 port, rows_sent, series_sent = [int(a) for a in sys.argv[2:]] or (0, 10, 6)
 
 def metrics(mode):
+    global mode_now, mode_scrapes
+    mode_scrapes = mode_scrapes + 1 if mode == mode_now else 0
+    mode_now = mode
     moved = 0 if mode == "stuck" else scrapes
-    now = {"folds": moved, "tenants": 1, "failed": 0, "undiscovered": 0, "unheld": 0}
+    now = {"folds": moved, "tenants": 1, "failed": 0, "restarts": 0, "undiscovered": 0, "unheld": 0, "unscanned": 0}
     if "=" in mode:
-        now.update(pair.split("=") for pair in mode.split())
+        for name, value in (pair.split("=") for pair in mode.split()):
+            steps = value.split(",")
+            now[name] = steps[min(mode_scrapes, len(steps) - 1)]
     # A figure that rises with every scrape.
     now = {name: moved if value == "rising" else int(value) for name, value in now.items()}
     text = "ravel_maintain_last_cycle_completed_timestamp_seconds{mode=\"all\"} %d\n" % moved
@@ -234,10 +251,15 @@ def metrics(mode):
         text += "ravel_compat_publish_refused_total{mode=\"all\",family=\"rseg\",reason=\"view_stale\"} 0\n"
         text += "ravel_compat_publish_refused_total{mode=\"all\",family=\"csnap\",reason=\"view_stale\"} %d\n" % now["refused"]
     text += "ravel_admission_admitted_total{mode=\"all\",tenant_hash=\"%s\"} 1\n" % ("ab" * 16)
+    # A provisioning check that fails is of one signal; here it is the spans.
+    for signal in ("metrics", "logs", "spans"):
+        text += "ravel_maintain_units_scan_failed{mode=\"all\",signal=\"%s\"} %d\n" % (
+            signal, now["unscanned"] if signal == "spans" else 0)
     for signal in ("logs", "metrics"):
         labels = "{mode=\"all\",signal=\"%s\"}" % signal
         text += "ravel_catalog_fold_cycles_total%s %d\n" % (labels, now["folds"])
         text += "ravel_catalog_fold_failures_total%s %d\n" % (labels, now["failed"])
+        text += "ravel_catalog_fold_loop_restarts_total%s %d\n" % (labels, now["restarts"])
         text += "ravel_ingest_acknowledged_rows_unwritten%s %d\n" % (labels, 3 if mode == "stuck" else 0)
     return text
 
@@ -276,7 +298,6 @@ class Fake(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Fake)
 with open(tmp + "/port.new", "w") as f:
     f.write(str(server.server_port))
-import os
 os.rename(tmp + "/port.new", tmp + "/port")
 server.serve_forever()
 EOF
@@ -345,6 +366,21 @@ expect "eight folds of three tenants hold each one twice" 0 "of 8 each that hold
 expect "a tenant that is new to the bucket is counted" 1 "of 5 each" background "folds=7 tenants=1" "folds=9 tenants=2"
 expect "a failed fold starts the count again" 1 "'logs': 0.0" \
   background "folds=7 tenants=3 failed=1" "folds=15 tenants=3 failed=2"
+for text in "started again 1 times (ravel_catalog_fold_failures_total logs 1 to 2, ravel_catalog_fold_failures_total metrics 1 to 2)" \
+  "a failed fold of any tenant" "a refused write of any family"; do
+  if grep -qF "$text" "$TMP/out"; then
+    ok "the timeout message says: $text"
+  else
+    bad "the timeout message says: $text, got: $(cat "$TMP/out")"
+  fi
+done
+expect "enough folds after a failed one end the wait" 0 "started again 1 times" \
+  background "folds=7 tenants=1 failed=1" "folds=8,10 tenants=1 failed=2"
+# The other tenant folds first and this one panics: the loop starts again after
+# 1, 2, 4 and 8 s, and folds the other tenant once in each of five attempts.
+expect "five folds of the other tenant by a loop that panics are not enough" 1 \
+  "ravel_catalog_fold_loop_restarts_total logs 0 to" \
+  background "folds=7 tenants=2 restarts=0" "folds=8,9,10,11,12 tenants=2 restarts=1,2,3,4,5"
 expect "a refused fold starts the count again" 1 "'logs': 0.0" \
   background "folds=7 tenants=3 refused=1" "folds=15 tenants=3 refused=2"
 expect "a keyed bucket with no refusal is waited for as any other" 0 "of 8 each" \
@@ -353,6 +389,9 @@ expect "a pass that found no tenants is not a pass" 1 "maintenance passes: 0 of 
   background "folds=7 undiscovered=rising" "folds=15 undiscovered=rising"
 expect "a pass that skipped a tenant is not a pass" 1 "maintenance passes: 0 of 2" \
   background "folds=7 unheld=rising" "folds=15 unheld=rising"
+# The gauge has the figure of one pass, so it is the same after each of them.
+expect "a pass that skipped the units of a signal is not a pass" 1 "maintenance passes: 0 of 2" \
+  background "folds=7 unscanned=4" "folds=15 unscanned=4"
 
 # --- the hours of the bill ---------------------------------------------------
 
@@ -378,36 +417,76 @@ expect "an end before the start is refused" 1 "before it started" \
 # --- run.txt of a whole run --------------------------------------------------
 
 # The script against the fake server and a ravel-cli that answers with nothing
-# to judge, so the run ends with exit 1 after its last step.
+# to judge, so a run ends with exit 1 after its last step. The runs are
+# independent, each with its own directory and ports, and run at the same time.
 cat > "$TMP/server" << EOF
 #!/usr/bin/env bash
 while [ "\$1" != --listen-http ]; do shift; done
-exec python3 "$TMP/fake.py" "$TMP/whole" "\${2##*:}" 64000 500
+exec python3 "$TMP/fake.py" "\$FAKE_DIR" "\${2##*:}" 64000 500
 EOF
 cat > "$TMP/cli" << EOF
 #!/usr/bin/env bash
-[ ! -f "$TMP/whole/no-store" ] || exit 1
+[ ! -f "\$FAKE_DIR/no-store" ] || exit 1
 echo '{"total": {"objects": 1}}'
 EOF
-chmod +x "$TMP/server" "$TMP/cli"
-mkdir "$TMP/whole"
-printf good > "$TMP/whole/mode"
-FREE=$(python3 -c '
+# Ahead of the real ones in PATH: a sleep of 0.1 s, so that the 120 s bound of a
+# stop is 12 s here, and a python3 that cannot compute bill hours.
+mkdir "$TMP/fast" "$TMP/no-bill-bin"
+cat > "$TMP/fast/sleep" << EOF
+#!/usr/bin/env bash
+exec "$(command -v sleep)" 0.1
+EOF
+cat > "$TMP/no-bill-bin/python3" << EOF
+#!/usr/bin/env bash
+[ "\${2:-}" != bill ] || exit 1
+exec "$(command -v python3)" "\$@"
+EOF
+chmod +x "$TMP/server" "$TMP/cli" "$TMP/fast/sleep" "$TMP/no-bill-bin/python3"
+# Three pairs of free ports next to each other.
+read -r -a FREE < <(python3 -c '
 import socket
-while True:
+held, pairs = [], []
+while len(pairs) < 3:
     a, b = socket.socket(), socket.socket()
+    held += [a, b]
     a.bind(("127.0.0.1", 0))
     try:
         b.bind(("127.0.0.1", a.getsockname()[1] + 1))
     except (OSError, OverflowError):
         continue
-    print(a.getsockname()[1])
-    break')
+    pairs.append(str(a.getsockname()[1]))
+print(*pairs)')
+# whole NAME PORT [PATH_ENTRY]: a run in $TMP/NAME/run, its output and exit code
+# beside it.
 whole() {
+  local dir=$TMP/$1 code=0
   env RAVEL_S3_BUCKET=b RAVEL_S3_REGION=r RAVEL_S3_ACCESS_KEY=a RAVEL_S3_SECRET_KEY=s COST_LEDGER_COMMIT=c \
-    COST_LEDGER_PORT="$FREE" COST_LEDGER_SERVER="$TMP/server" COST_LEDGER_CLI="$TMP/cli" "$RUN" --out "$1"
+    PATH="${3:+$3:}$PATH" FAKE_DIR="$dir" COST_LEDGER_PORT="$2" COST_LEDGER_SERVER="$TMP/server" \
+    COST_LEDGER_CLI="$TMP/cli" "$RUN" --out "$dir/run" > "$dir/out" 2>&1 || code=$?
+  echo "$code" > "$dir/code"
 }
-expect "a run goes on to the judge" 1 "figures passed." whole "$TMP/whole/run"
+# came_out NAME: what that run printed, and its exit code.
+came_out() {
+  cat "$TMP/$1/out"
+  return "$(cat "$TMP/$1/code")"
+}
+for name in whole early stubborn no-bill; do
+  mkdir "$TMP/$name"
+  printf good > "$TMP/$name/mode"
+done
+touch "$TMP/early/no-store" "$TMP/stubborn/stubborn"
+whole whole "${FREE[0]}" &
+RUNS=("$!")
+whole stubborn "${FREE[1]}" "$TMP/fast" &
+RUNS+=("$!")
+whole no-bill "${FREE[2]}" "$TMP/no-bill-bin" &
+RUNS+=("$!")
+wait "${RUNS[@]}"
+# It ends before it starts a server, so it can have the port of a finished run.
+whole early "${FREE[0]}"
+
+# The row passes only when the script itself ran ravel-cli cost ledger.
+expect "a run goes on to the judge" 1 "| ledger_exit_markdown | 0 | 0 | pass |" came_out whole
 RUN_TXT="$TMP/whole/run/run.txt"
 TIME='20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 for line in "started: $TIME" "first scrape: $TIME" "second scrape: $TIME" "ended: $TIME" \
@@ -424,13 +503,27 @@ if [ "$(wc -l <<< "$stamps")" -eq 4 ] && sort -c <<< "$stamps"; then
 else
   bad "the times of a run are in order: $stamps"
 fi
-touch "$TMP/whole/no-store"
-expect "a run that stops early fails" 1 "could not list the bucket" whole "$TMP/whole/early"
-if [ "$(grep -cE "^(ended|bill from|bill to): " "$TMP/whole/early/run.txt")" -eq 3 ] \
-  && ! grep -q "scrape: " "$TMP/whole/early/run.txt" && grep -q "^bill to: " "$TMP/whole/early/judged.md"; then
+expect "a run that stops early fails" 1 "could not list the bucket" came_out early
+if [ "$(grep -cE "^(ended|bill from|bill to): " "$TMP/early/run/run.txt")" -eq 3 ] \
+  && ! grep -q "scrape: " "$TMP/early/run/run.txt" && grep -q "^bill to: " "$TMP/early/run/judged.md"; then
   ok "a run that stops early has its end and its hours, and no scrape"
 else
-  bad "a run that stops early has its end and its hours, and no scrape: $(cat "$TMP/whole/early/run.txt")"
+  bad "a run that stops early has its end and its hours, and no scrape: $(cat "$TMP/early/run/run.txt")"
+fi
+expect "a server that ignores SIGTERM fails the run" 1 "the server did not stop by itself: killed" came_out stubborn
+# A zombie has exited: it only waits for its parent to collect it.
+stubborn=$(ps -o stat= -p "$(cat "$TMP/stubborn/fake.pid")" || true)
+if [[ "$stubborn" =~ ^(Z.*)?$ ]] && [ "$(grep -c '^ended: ' "$TMP/stubborn/run/run.txt")" -eq 1 ]; then
+  ok "a server that ignores SIGTERM is gone when the run has ended"
+else
+  bad "a server that ignores SIGTERM is gone when the run has ended: state \"$stubborn\", $(cat "$TMP/stubborn/run/run.txt")"
+fi
+expect "a run whose bill hours cannot be computed fails" 1 "failed, exit 1" came_out no-bill
+if [ "$(grep -c '^ended: ' "$TMP/no-bill/run/run.txt")" -eq 1 ] && ! grep -q '^bill ' "$TMP/no-bill/run/run.txt" \
+  && [ ! -e "$TMP/no-bill/run/ledger.json" ]; then
+  ok "such a run has its end, no hours and no ledger"
+else
+  bad "such a run has its end, no hours and no ledger: $(cat "$TMP/no-bill/run/run.txt")"
 fi
 
 # --- usage -------------------------------------------------------------------
