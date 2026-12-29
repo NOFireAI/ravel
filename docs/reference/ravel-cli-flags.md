@@ -440,6 +440,26 @@ Print the contract state from `sys/compat` without running a pass: every family'
 | --- | --- | --- | --- |
 | `--json` |  |  | Emit the report as JSON |
 
+## cluster
+
+See which servers form a deployment, from the bucket alone
+
+_No flags._
+
+### cluster status
+
+Report the maintain and query workers, who owns which unit, and the compaction claims, read from the bucket with no server running
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--claim-hours` |  | `72` | Name `--tenant`'s claims on this many ingest hours, counting back from the current one. A claim on an older hour is shown as `unidentified` |
+| `--fragment-key-file` |  |  | The servers' `--fragment-key-file`, to verify query worker records with. Without it those records are shown as unverified |
+| `--json` |  |  | Emit the report as JSON, in the shape of the server's `GET /api/v1/admin/cluster` |
+| `--maintain-key-file` |  |  | The servers' `--maintain-key-file`, to verify maintain worker records with. Without it those records are shown as unverified |
+| `--max-claim-gets` |  | `1000` | The most claims to read, one GET each. The report counts the recent claims it left unread |
+| `--max-claim-pages` |  | `100` | The most LIST pages of the claims prefix to read. The report says so when it stopped there |
+| `--tenant` |  |  | Also report which worker owns each metrics, logs and spans shard of this tenant, and name the tenant's claims. Without it `ownership` is `unavailable` with `needs_tenant` |
+
 ## store
 
 Object store backend qualification (ADR-0050 section 6)

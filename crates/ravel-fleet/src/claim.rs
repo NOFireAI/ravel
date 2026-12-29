@@ -1016,6 +1016,10 @@ pub struct ClaimEntry {
     /// Whether an observer at `now` would find the claim expired, by the rule
     /// [`ClaimObservation::is_expired`] applies. Says nothing about the state: a
     /// completed claim's lease runs out too.
+    ///
+    /// A payload longer than [`MAX_RECORD_BYTES`] is the exception: the listing
+    /// reports it as [`ClaimPayload::Malformed`] with the 24 h lease, where
+    /// [`acquire`] reads the claim in full and judges it by its own content.
     pub lease_expired: bool,
 }
 
@@ -1028,13 +1032,15 @@ pub struct ClaimListing {
     /// `list_incomplete` is set.
     pub truncated: bool,
     /// Listed claims inside the 24 h lease cap left unread by the GET cap.
-    /// Exact for the pages that were listed. Claims on unlisted pages are not
-    /// in it, so it is a lower bound when `list_incomplete` is set.
+    /// Exact for the pages that were listed, and a lower bound when the listing
+    /// stopped at the page cap (`list_incomplete`).
     pub not_fetched: u64,
     /// The page cap was reached and the store offered another page.
     pub list_incomplete: bool,
     /// Listed claims left out because their modification time is past
-    /// [`MAX_OBSERVED_LEASE_MS`]. Not a truncation.
+    /// [`MAX_OBSERVED_LEASE_MS`]. Not a truncation. They were not read, so the
+    /// count can include a version-protected claim, which this build still
+    /// treats as held.
     pub past_lease_cap: u64,
     /// Listed keys that name no work id, left out without a GET.
     pub foreign_keys: u64,
