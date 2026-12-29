@@ -932,7 +932,7 @@ impl Report {
 }
 
 /// Nanodollars as dollars, exactly.
-fn dollars(nanodollars: u64) -> String {
+pub(crate) fn dollars(nanodollars: u64) -> String {
     format!(
         "${}.{:09}",
         nanodollars / 1_000_000_000,
@@ -940,7 +940,7 @@ fn dollars(nanodollars: u64) -> String {
     )
 }
 
-fn load_prices(path: &Path) -> anyhow::Result<StorePrices> {
+pub(crate) fn load_prices(path: &Path) -> anyhow::Result<StorePrices> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read --store-cost-profile {}", path.display()))?;
     StorePrices::from_toml_str(&text)

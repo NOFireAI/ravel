@@ -1,0 +1,940 @@
+//! The ledger itself: every figure of the report, computed from the differences
+//! of two scrapes, an inventory and the prices.
+//!
+//! Money is integer nanodollars. Every sum and product is checked: a figure
+//! that does not fit 64 bits is an [`Overflow`], never a wrapped or a clamped
+//! number. [`prorate`] is the one place that rounds.
+
+use std::collections::BTreeMap;
+
+use anyhow::Context;
+use ravel_object_store::instrument::{StoreErrorClass, StoreOp};
+use ravel_object_store::{AttemptKind, StoreTask};
+use ravel_types::cost_profile::{CostedStoreOp, StorageClass, StoreCostProfile, StorePrices};
+use serde::{Deserialize, Serialize};
+
+use super::reading::{self, Family, Reading};
+
+/// Version of the JSON form. A change that removes or renames a field, or
+/// changes what one means, raises it; a new field does not.
+pub const REPORT_VERSION: u32 = 1;
+
+pub const PRICING_RULE: &str = "The request cost of a row is its attempts times the profile's \
+     price for the class they bill in. Attempts and not calls: the provider bills a retry. A \
+     multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the \
+     profile's transfer and retrieval prices; other operations have none.";
+pub const ROUNDING: &str = "Request costs are exact. A cost divided by GiB, rows or queries is \
+     rounded down to a whole nanodollar once, at that division.";
+
+const BYTES_PER_GIB: u64 = 1 << 30;
+
+const INGEST_TASKS: [StoreTask; 1] = [StoreTask::Ingest];
+const QUERY_TASKS: [StoreTask; 4] = [
+    StoreTask::Resolve,
+    StoreTask::Plan,
+    StoreTask::Probe,
+    StoreTask::Scan,
+];
+const BACKGROUND_TASKS: [StoreTask; 4] = [
+    StoreTask::Compaction,
+    StoreTask::Maintenance,
+    StoreTask::Fold,
+    StoreTask::Control,
+];
+const APART_TASKS: [StoreTask; 2] = [StoreTask::Harness, StoreTask::Unattributed];
+
+/// A figure that does not fit 64 bits.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0} does not fit 64 bits, so there is no ledger")]
+pub struct Overflow(pub &'static str);
+
+fn add(sum: &mut u64, more: u64, what: &'static str) -> Result<(), Overflow> {
+    *sum = sum.checked_add(more).ok_or(Overflow(what))?;
+    Ok(())
+}
+
+/// `amount * price / per`, rounded down. `None` when `per` is zero or the
+/// result does not fit 64 bits.
+fn prorate(amount: u64, price: u128, per: u64) -> Option<u64> {
+    let total = u128::from(amount).checked_mul(price)?;
+    u64::try_from(total.checked_div(u128::from(per))?).ok()
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub report_version: u32,
+    pub inputs: Inputs,
+    pub profile: Profile,
+    pub pricing: Pricing,
+    pub requests: Requests,
+    /// `null` in a mode that runs no ingest.
+    pub ingest_data_puts: Option<DataPuts>,
+    pub unit_costs: UnitCosts,
+    pub background: TaskGroup,
+    pub apart: TaskGroup,
+    /// `null` without an inventory.
+    pub storage: Option<Storage>,
+    pub not_measured: Vec<NotMeasured>,
+    pub bill: Bill,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Inputs {
+    pub before: ScrapeInput,
+    pub after: ScrapeInput,
+    /// `null` unless both scrapes carry a time.
+    pub interval_ms: Option<u64>,
+    pub mode: String,
+    pub inventory: Option<InventoryInput>,
+    pub store_cost_profile: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScrapeInput {
+    pub file: String,
+    /// `null` when no sample carries a timestamp.
+    pub scraped_at_unix_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InventoryInput {
+    pub file: String,
+    pub store: String,
+    pub prefix: String,
+    pub taken_at_unix_ms: i64,
+}
+
+/// The profile in full, with the storage prices of the same file.
+#[derive(Debug, Serialize)]
+pub struct Profile {
+    #[serde(flatten)]
+    pub requests: StoreCostProfile,
+    pub storage_nanodollars_per_gib_month: BTreeMap<StorageClass, u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Pricing {
+    pub rule: &'static str,
+    pub rounding: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Requests {
+    /// The rows with a figure other than zero.
+    pub rows: Vec<RequestRow>,
+    /// How many task and operation pairs have none.
+    pub zero_rows: usize,
+    pub total: Figures,
+    /// The families with no figure for at least one task and operation.
+    pub not_counted: Vec<&'static str>,
+    /// Calls that are in the `ingest` `get` row too, by signal. `null` in a
+    /// mode that runs no ingest.
+    pub idempotency_probe_gets: Option<BTreeMap<String, u64>>,
+    /// In no row and in no total.
+    pub control_plane: ControlPlane,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RequestRow {
+    pub task: &'static str,
+    pub op: &'static str,
+    #[serde(flatten)]
+    pub figures: Figures,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Figures {
+    pub calls: u64,
+    /// `null` when not counted, as for `retries` and the wire bytes.
+    pub cancelled: Option<u64>,
+    pub attempts: u64,
+    /// The kinds with an attempt.
+    pub attempts_by_kind: BTreeMap<&'static str, u64>,
+    pub retries: Option<u64>,
+    pub failed_calls: u64,
+    /// The classes with a failed call.
+    pub failed_calls_by_class: BTreeMap<&'static str, u64>,
+    pub bytes: u64,
+    pub wire_bytes_sent: Option<u64>,
+    pub wire_bytes_received: Option<u64>,
+    pub request_nanodollars: u64,
+    /// `null` when the profile has no price for the bytes.
+    pub byte_nanodollars: Option<u64>,
+    /// The two costs together.
+    pub nanodollars: u64,
+}
+
+impl Figures {
+    fn is_zero(&self) -> bool {
+        let optional = [
+            self.cancelled,
+            self.retries,
+            self.wire_bytes_sent,
+            self.wire_bytes_received,
+        ];
+        self.calls == 0
+            && self.attempts == 0
+            && self.failed_calls == 0
+            && self.bytes == 0
+            && optional.into_iter().flatten().all(|n| n == 0)
+    }
+
+    /// Add a row. A count that one row does not have, the sum does not have.
+    fn add(&mut self, row: &Figures) -> Result<(), Overflow> {
+        fn both(
+            sum: &mut Option<u64>,
+            more: Option<u64>,
+            what: &'static str,
+        ) -> Result<(), Overflow> {
+            *sum = match (*sum, more) {
+                (Some(a), Some(b)) => Some(a.checked_add(b).ok_or(Overflow(what))?),
+                _ => None,
+            };
+            Ok(())
+        }
+        add(&mut self.calls, row.calls, "the sum of the calls")?;
+        add(&mut self.attempts, row.attempts, "the sum of the attempts")?;
+        add(
+            &mut self.failed_calls,
+            row.failed_calls,
+            "the sum of the failed calls",
+        )?;
+        add(&mut self.bytes, row.bytes, "the sum of the bytes")?;
+        for (kind, n) in &row.attempts_by_kind {
+            let sum = self.attempts_by_kind.entry(kind).or_default();
+            add(sum, *n, "the sum of the attempts of a kind")?;
+        }
+        for (class, n) in &row.failed_calls_by_class {
+            let sum = self.failed_calls_by_class.entry(class).or_default();
+            add(sum, *n, "the sum of the failed calls of a class")?;
+        }
+        both(
+            &mut self.cancelled,
+            row.cancelled,
+            "the sum of the cancelled calls",
+        )?;
+        both(&mut self.retries, row.retries, "the sum of the retries")?;
+        both(
+            &mut self.wire_bytes_sent,
+            row.wire_bytes_sent,
+            "the sum of the wire bytes sent",
+        )?;
+        both(
+            &mut self.wire_bytes_received,
+            row.wire_bytes_received,
+            "the sum of the wire bytes received",
+        )?;
+        add(
+            &mut self.request_nanodollars,
+            row.request_nanodollars,
+            "the sum of the request costs",
+        )?;
+        if let Some(cost) = row.byte_nanodollars {
+            let sum = self.byte_nanodollars.get_or_insert(0);
+            add(sum, cost, "the sum of the byte costs")?;
+        }
+        add(
+            &mut self.nanodollars,
+            row.nanodollars,
+            "the sum of the costs",
+        )
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ControlPlane {
+    pub requests: u64,
+    pub nanodollars: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DataPuts {
+    /// The rows with a figure other than zero.
+    pub rows: Vec<DataPutRow>,
+    pub zero_rows: usize,
+    pub data_puts: u64,
+    pub body_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DataPutRow {
+    pub trigger: &'static str,
+    pub signal: &'static str,
+    pub data_puts: u64,
+    pub body_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnitCosts {
+    pub per_billion_rows: PerBillionRows,
+    pub per_thousand_queries: PerThousandQueries,
+    pub per_gib_month: PerGibMonth,
+}
+
+/// A unit cost, or why there is none. Exactly one of the two is `null`.
+#[derive(Debug, Serialize)]
+pub struct UnitCost {
+    pub nanodollars: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl UnitCost {
+    fn none(reason: impl Into<String>) -> UnitCost {
+        UnitCost {
+            nanodollars: None,
+            reason: Some(reason.into()),
+        }
+    }
+
+    /// `cost` over `count` things, per `unit` of them.
+    fn of(cost: u64, unit: u32, count: u64, no_count: &str) -> UnitCost {
+        if count == 0 {
+            return UnitCost::none(no_count);
+        }
+        match prorate(cost, u128::from(unit), count) {
+            Some(cost) => UnitCost {
+                nanodollars: Some(cost),
+                reason: None,
+            },
+            None => UnitCost::none("the figure does not fit 64 bits"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PerBillionRows {
+    #[serde(flatten)]
+    pub cost: UnitCost,
+    pub of: TaskGroup,
+    /// `null` in a mode that runs no ingest.
+    pub rows: Option<u64>,
+    pub rows_by_signal: Option<BTreeMap<String, u64>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PerThousandQueries {
+    #[serde(flatten)]
+    pub cost: UnitCost,
+    pub of: TaskGroup,
+    pub queries: u64,
+    pub queries_by_workload_class: BTreeMap<String, u64>,
+    /// Whether the cost is split as the queries are. `/metrics` does not.
+    pub split_by_workload_class: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PerGibMonth {
+    #[serde(flatten)]
+    pub cost: UnitCost,
+    /// Whether every retained byte is in the figure; `null` without one.
+    pub complete: Option<bool>,
+}
+
+/// The summed cost of some tasks.
+#[derive(Debug, Serialize)]
+pub struct TaskGroup {
+    pub tasks: Vec<TaskCost>,
+    pub nanodollars: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskCost {
+    pub task: &'static str,
+    pub attempts: u64,
+    pub nanodollars: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Storage {
+    /// Whether `incomplete` is empty.
+    pub complete: bool,
+    /// What the bytes or the cost leave out, a sentence each.
+    pub incomplete: Vec<String>,
+    /// `total.left_out` of the inventory.
+    pub left_out: Vec<String>,
+    pub rows: Vec<StorageRow>,
+    pub objects: u64,
+    pub bytes: u64,
+    pub priced_bytes: u64,
+    pub unpriced_bytes: u64,
+    /// `null` when no byte is priced.
+    pub nanodollars_per_month: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StorageRow {
+    /// `null` when the inventory gives none.
+    pub storage_class: Option<String>,
+    pub objects: u64,
+    pub bytes: u64,
+    /// `null` when the profile does not price the class.
+    pub nanodollars_per_month: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct NotMeasured {
+    pub item: &'static str,
+    pub reason: &'static str,
+}
+
+const NOT_MEASURED: [NotMeasured; 6] = [
+    NotMeasured {
+        item: "KMS requests",
+        reason: "the object store sends them, not Ravel, and no family counts them",
+    },
+    NotMeasured {
+        item: "CPU and memory",
+        reason: "the profile has no price for them",
+    },
+    NotMeasured {
+        item: "network path charges (transfer, NAT, cross-zone)",
+        reason: "a scrape does not say which path a byte took; the transfer price of the profile, \
+                 when it has one, is applied to the payload of every get",
+    },
+    NotMeasured {
+        item: "bytes of error bodies nobody read",
+        reason: "wire bytes are counted as they are read",
+    },
+    NotMeasured {
+        item: "requests of processes not scraped",
+        reason: "the two scrapes are of one process",
+    },
+    NotMeasured {
+        item: "minimum billable sizes and durations of storage classes",
+        reason: "the storage cost is the listed bytes times the price",
+    },
+];
+
+#[derive(Debug, Serialize)]
+pub struct Bill {
+    pub joined: bool,
+    pub line: &'static str,
+}
+
+/// The part of the `store inventory --json` report that the ledger reads.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Inventory {
+    report_version: u32,
+    pub store: String,
+    pub prefix: String,
+    pub now_unix_ms: i64,
+    total: InventoryTotal,
+    storage_classes: Vec<InventoryClass>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InventoryTotal {
+    objects: u64,
+    bytes: u64,
+    complete: bool,
+    left_out: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct InventoryClass {
+    storage_class: Option<String>,
+    objects: u64,
+    bytes: u64,
+}
+
+impl Inventory {
+    pub fn parse(json: &[u8]) -> anyhow::Result<Inventory> {
+        let inventory: Inventory = serde_json::from_slice(json)
+            .context("not the JSON report of `ravel-cli store inventory`")?;
+        anyhow::ensure!(
+            inventory.report_version == crate::store_inventory::REPORT_VERSION,
+            "the inventory has report_version {}, and this build reads {}",
+            inventory.report_version,
+            crate::store_inventory::REPORT_VERSION
+        );
+        let total = &inventory.total;
+        anyhow::ensure!(
+            total.complete == total.left_out.is_empty(),
+            "the inventory says total.complete is {} and leaves out {:?}",
+            total.complete,
+            total.left_out
+        );
+        let mut classes = std::collections::BTreeSet::new();
+        let (mut objects, mut bytes) = (0u64, 0u64);
+        for row in &inventory.storage_classes {
+            anyhow::ensure!(
+                classes.insert(&row.storage_class),
+                "the inventory has the storage class {:?} twice",
+                row.storage_class
+            );
+            add(&mut objects, row.objects, "the sum of the stored objects")?;
+            add(&mut bytes, row.bytes, "the sum of the stored bytes")?;
+        }
+        anyhow::ensure!(
+            (objects, bytes) == (total.objects, total.bytes),
+            "the storage classes of the inventory hold {objects} objects and {bytes} bytes, but \
+             its total is {} objects and {} bytes",
+            total.objects,
+            total.bytes
+        );
+        Ok(inventory)
+    }
+}
+
+/// What the attempts of `kind` bill as. An abort counts under `put` and is a
+/// DELETE request.
+fn billed_as(op: StoreOp, kind: AttemptKind) -> CostedStoreOp {
+    if kind == AttemptKind::MultipartAbort {
+        return CostedStoreOp::Delete;
+    }
+    match op {
+        StoreOp::Put => CostedStoreOp::Put,
+        StoreOp::Get => CostedStoreOp::Get,
+        StoreOp::Head => CostedStoreOp::Head,
+        StoreOp::List => CostedStoreOp::List,
+        StoreOp::ListDelimited => CostedStoreOp::ListDelimited,
+        StoreOp::Delete => CostedStoreOp::Delete,
+    }
+}
+
+/// The kinds that the server renders for `op` from zero.
+fn expected_kinds(op: StoreOp) -> &'static [AttemptKind] {
+    match op {
+        StoreOp::Get => &[AttemptKind::Whole, AttemptKind::Range],
+        StoreOp::Put => &[
+            AttemptKind::Whole,
+            AttemptKind::MultipartCreate,
+            AttemptKind::MultipartPart,
+            AttemptKind::MultipartComplete,
+            AttemptKind::MultipartAbort,
+        ],
+        StoreOp::Head | StoreOp::List | StoreOp::ListDelimited | StoreOp::Delete => {
+            &[AttemptKind::Whole]
+        }
+    }
+}
+
+/// Every task and operation, by task.
+fn pairs() -> impl Iterator<Item = (StoreTask, StoreOp)> {
+    StoreTask::ALL
+        .into_iter()
+        .flat_map(|task| StoreOp::ALL.map(|op| (task, op)))
+}
+
+type Counts = BTreeMap<Vec<String>, u64>;
+
+fn at(counts: &Counts, key: &[&str]) -> Option<u64> {
+    let key: Vec<String> = key.iter().map(|value| value.to_string()).collect();
+    counts.get(&key).copied()
+}
+
+fn request_figures(
+    reading: &Reading,
+    profile: &StoreCostProfile,
+) -> anyhow::Result<Vec<(StoreTask, StoreOp, Figures)>> {
+    let dense = || pairs().map(|(task, op)| vec![op.name(), task.name()]);
+    let calls = reading.needed(&reading::CALLS, dense())?;
+    let attempts = reading.needed(
+        &reading::ATTEMPTS,
+        pairs().flat_map(|(task, op)| {
+            expected_kinds(op)
+                .iter()
+                .map(move |kind| vec![op.name(), task.name(), kind.name()])
+        }),
+    )?;
+    let errors = reading.needed(
+        &reading::ERRORS,
+        pairs().flat_map(|(task, op)| {
+            StoreErrorClass::ALL.map(|class| vec![op.name(), task.name(), class.name()])
+        }),
+    )?;
+    let bytes = reading.needed(&reading::BYTES, dense())?;
+    let cancelled = reading.counted(&reading::CANCELLED)?;
+    let retries = reading.counted(&reading::RETRIES)?;
+    let wire_sent = reading.counted(&reading::WIRE_SENT)?;
+    let wire_received = reading.counted(&reading::WIRE_RECEIVED)?;
+
+    let byte_price = u128::from(profile.transfer_nanodollars_per_gib)
+        + u128::from(profile.retrieval_nanodollars_per_gib);
+    let mut rows = Vec::new();
+    for (task, op) in pairs() {
+        let key = [op.name(), task.name()];
+        let mut row = Figures {
+            // `needed` has checked that these series are there.
+            calls: at(&calls, &key).unwrap_or(0),
+            bytes: at(&bytes, &key).unwrap_or(0),
+            cancelled: at(&cancelled, &key),
+            retries: at(&retries, &key),
+            wire_bytes_sent: at(&wire_sent, &key),
+            wire_bytes_received: at(&wire_received, &key),
+            ..Figures::default()
+        };
+        for kind in AttemptKind::ALL {
+            let n = at(&attempts, &[key[0], key[1], kind.name()]).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            row.attempts_by_kind.insert(kind.name(), n);
+            add(&mut row.attempts, n, "the attempts of a task")?;
+            let cost = profile
+                .op_nanodollars(billed_as(op, kind))
+                .checked_mul(n)
+                .ok_or(Overflow("the request cost of a task"))?;
+            add(
+                &mut row.request_nanodollars,
+                cost,
+                "the request cost of a task",
+            )?;
+        }
+        for class in StoreErrorClass::ALL {
+            let n = at(&errors, &[key[0], key[1], class.name()]).unwrap_or(0);
+            if n > 0 {
+                row.failed_calls_by_class.insert(class.name(), n);
+                add(&mut row.failed_calls, n, "the failed calls of a task")?;
+            }
+        }
+        if op == StoreOp::Get && byte_price > 0 {
+            row.byte_nanodollars = Some(
+                prorate(row.bytes, byte_price, BYTES_PER_GIB)
+                    .ok_or(Overflow("the byte cost of a task"))?,
+            );
+        }
+        row.nanodollars = row
+            .request_nanodollars
+            .checked_add(row.byte_nanodollars.unwrap_or(0))
+            .ok_or(Overflow("the cost of a task"))?;
+        rows.push((task, op, row));
+    }
+    Ok(rows)
+}
+
+fn group(
+    tasks: &[StoreTask],
+    rows: &[(StoreTask, StoreOp, Figures)],
+) -> Result<TaskGroup, Overflow> {
+    let mut group = TaskGroup {
+        tasks: Vec::new(),
+        nanodollars: 0,
+    };
+    for task in tasks {
+        let mut cost = TaskCost {
+            task: task.name(),
+            attempts: 0,
+            nanodollars: 0,
+        };
+        for (_, _, row) in rows.iter().filter(|(of, _, _)| of == task) {
+            add(&mut cost.attempts, row.attempts, "the attempts of a task")?;
+            add(&mut cost.nanodollars, row.nanodollars, "the cost of a task")?;
+        }
+        add(
+            &mut group.nanodollars,
+            cost.nanodollars,
+            "the cost of several tasks",
+        )?;
+        group.tasks.push(cost);
+    }
+    Ok(group)
+}
+
+/// A family by `signal`, every one of `signals` present.
+fn by_signal(
+    reading: &Reading,
+    family: &Family,
+    signals: &[&'static str],
+) -> anyhow::Result<BTreeMap<String, u64>> {
+    let counts = reading.needed(family, signals.iter().map(|signal| vec![*signal]))?;
+    Ok(counts
+        .into_iter()
+        .filter_map(|(key, n)| Some((key.into_iter().next()?, n)))
+        .collect())
+}
+
+fn data_puts(reading: &Reading) -> anyhow::Result<DataPuts> {
+    let mut puts = DataPuts {
+        rows: Vec::new(),
+        zero_rows: 0,
+        data_puts: 0,
+        body_bytes: 0,
+    };
+    for (trigger, objects, bytes) in &reading::DATA_PUTS {
+        let objects = by_signal(reading, objects, &reading::SIGNALS)?;
+        let bytes = by_signal(reading, bytes, &reading::SIGNALS)?;
+        for signal in reading::SIGNALS {
+            let row = DataPutRow {
+                trigger,
+                signal,
+                data_puts: objects.get(signal).copied().unwrap_or(0),
+                body_bytes: bytes.get(signal).copied().unwrap_or(0),
+            };
+            add(
+                &mut puts.data_puts,
+                row.data_puts,
+                "the sum of the data PUTs",
+            )?;
+            add(
+                &mut puts.body_bytes,
+                row.body_bytes,
+                "the sum of the data PUT bytes",
+            )?;
+            if row.data_puts == 0 && row.body_bytes == 0 {
+                puts.zero_rows += 1;
+            } else {
+                puts.rows.push(row);
+            }
+        }
+    }
+    Ok(puts)
+}
+
+fn storage(inventory: &Inventory, prices: &StorePrices) -> anyhow::Result<(Storage, PerGibMonth)> {
+    let total = &inventory.total;
+    let mut storage = Storage {
+        complete: false,
+        incomplete: Vec::new(),
+        left_out: total.left_out.clone(),
+        rows: Vec::new(),
+        objects: total.objects,
+        bytes: total.bytes,
+        priced_bytes: 0,
+        unpriced_bytes: 0,
+        nanodollars_per_month: None,
+    };
+    // Bytes times price, before the division by GiB.
+    let mut undivided = 0u128;
+    for class in &inventory.storage_classes {
+        let price = class
+            .storage_class
+            .as_deref()
+            .and_then(StorageClass::from_name)
+            .and_then(|class| prices.storage_nanodollars_per_gib_month.get(&class));
+        let mut cost = None;
+        match price {
+            Some(&price) => {
+                let overflow = Overflow("the storage cost");
+                let part = prorate(class.bytes, u128::from(price), BYTES_PER_GIB)
+                    .ok_or_else(|| overflow.clone())?;
+                undivided = undivided
+                    .checked_add(u128::from(class.bytes) * u128::from(price))
+                    .ok_or(overflow)?;
+                add(
+                    storage.nanodollars_per_month.get_or_insert(0),
+                    part,
+                    "the storage cost",
+                )?;
+                add(&mut storage.priced_bytes, class.bytes, "the priced bytes")?;
+                cost = Some(part);
+            }
+            None => add(
+                &mut storage.unpriced_bytes,
+                class.bytes,
+                "the unpriced bytes",
+            )?,
+        }
+        storage.rows.push(StorageRow {
+            storage_class: class.storage_class.clone(),
+            objects: class.objects,
+            bytes: class.bytes,
+            nanodollars_per_month: cost,
+        });
+    }
+    if !storage.left_out.is_empty() {
+        storage.incomplete.push(format!(
+            "the inventory leaves out the rows {}",
+            storage.left_out.join(", ")
+        ));
+    }
+    if !inventory.prefix.is_empty() {
+        storage.incomplete.push(format!(
+            "the inventory covers only the keys under {:?}",
+            inventory.prefix
+        ));
+    }
+    if storage.unpriced_bytes > 0 {
+        storage.incomplete.push(format!(
+            "{} bytes have no storage price and are not in the cost",
+            storage.unpriced_bytes
+        ));
+    }
+    storage.complete = storage.incomplete.is_empty();
+
+    let cost = if storage.priced_bytes == 0 {
+        UnitCost::none("the inventory holds no byte that the profile prices")
+    } else {
+        UnitCost {
+            // The mean of prices that fit 64 bits fits too.
+            nanodollars: u64::try_from(undivided / u128::from(storage.priced_bytes)).ok(),
+            reason: None,
+        }
+    };
+    let unit = PerGibMonth {
+        complete: cost.nanodollars.map(|_| storage.complete),
+        cost,
+    };
+    Ok((storage, unit))
+}
+
+/// Compute the report. `inputs` is stamped into it as it is.
+pub fn compute(
+    reading: &Reading,
+    inputs: Inputs,
+    prices: &StorePrices,
+    inventory: Option<&Inventory>,
+) -> anyhow::Result<Report> {
+    let profile = &prices.profile;
+    let rows = request_figures(reading, profile)?;
+    let mut total = Figures {
+        cancelled: Some(0),
+        retries: Some(0),
+        wire_bytes_sent: Some(0),
+        wire_bytes_received: Some(0),
+        ..Figures::default()
+    };
+    for (_, _, row) in &rows {
+        total.add(row)?;
+    }
+    let not_counted = [
+        (total.cancelled, reading::CANCELLED),
+        (total.retries, reading::RETRIES),
+        (total.wire_bytes_sent, reading::WIRE_SENT),
+        (total.wire_bytes_received, reading::WIRE_RECEIVED),
+    ]
+    .into_iter()
+    .filter(|(sum, _)| sum.is_none())
+    .map(|(_, family)| family.name)
+    .collect();
+
+    let control_plane = at(&reading.needed(&reading::CONTROL_PLANE, [vec![]])?, &[]).unwrap_or(0);
+    let control_plane = ControlPlane {
+        requests: control_plane,
+        nanodollars: profile
+            .op_nanodollars(CostedStoreOp::Get)
+            .checked_mul(control_plane)
+            .ok_or(Overflow("the control-plane cost"))?,
+    };
+
+    // The server renders no ingest family in a mode without ingest. Any other
+    // process must have them all.
+    let runs_ingest =
+        !matches!(reading.mode.as_str(), "query" | "maintain") || reading.in_either(&reading::ROWS);
+    let (probes, puts, rows_by_signal) = if runs_ingest {
+        (
+            Some(by_signal(
+                reading,
+                &reading::PROBES,
+                &reading::PROBE_SIGNALS,
+            )?),
+            Some(data_puts(reading)?),
+            Some(by_signal(reading, &reading::ROWS, &reading::SIGNALS)?),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let ingest = group(&INGEST_TASKS, &rows)?;
+    let mut ingested = None;
+    let row_cost = match &rows_by_signal {
+        None => UnitCost::none(format!(
+            "a {} process runs no ingest and counts no row",
+            reading.mode
+        )),
+        Some(by_signal) => {
+            let sum = ingested.insert(0);
+            for n in by_signal.values() {
+                add(sum, *n, "the sum of the rows")?;
+            }
+            UnitCost::of(
+                ingest.nanodollars,
+                1_000_000_000,
+                *sum,
+                "no row was admitted between the scrapes",
+            )
+        }
+    };
+
+    let query = group(&QUERY_TASKS, &rows)?;
+    let mut queries = 0;
+    let mut by_class: BTreeMap<String, u64> = BTreeMap::new();
+    // No series before the first query, so none is asked for.
+    for (key, n) in reading.needed(&reading::QUERIES, [])? {
+        add(&mut queries, n, "the sum of the queries")?;
+        if let Some(class) = key.into_iter().nth(1) {
+            add(
+                by_class.entry(class).or_default(),
+                n,
+                "the queries of a class",
+            )?;
+        }
+    }
+
+    let (storage, per_gib_month) = match inventory {
+        Some(inventory) => {
+            let (storage, unit) = storage(inventory, prices)?;
+            (Some(storage), unit)
+        }
+        None => (
+            None,
+            PerGibMonth {
+                cost: UnitCost::none("no inventory was given"),
+                complete: None,
+            },
+        ),
+    };
+
+    let background = group(&BACKGROUND_TASKS, &rows)?;
+    let apart = group(&APART_TASKS, &rows)?;
+    let all = rows.len();
+    let rows: Vec<RequestRow> = rows
+        .into_iter()
+        .filter(|(_, _, figures)| !figures.is_zero())
+        .map(|(task, op, figures)| RequestRow {
+            task: task.name(),
+            op: op.name(),
+            figures,
+        })
+        .collect();
+    Ok(Report {
+        report_version: REPORT_VERSION,
+        inputs,
+        profile: Profile {
+            requests: profile.clone(),
+            storage_nanodollars_per_gib_month: prices.storage_nanodollars_per_gib_month.clone(),
+        },
+        pricing: Pricing {
+            rule: PRICING_RULE,
+            rounding: ROUNDING,
+        },
+        requests: Requests {
+            zero_rows: all - rows.len(),
+            rows,
+            total,
+            not_counted,
+            idempotency_probe_gets: probes,
+            control_plane,
+        },
+        ingest_data_puts: puts,
+        unit_costs: UnitCosts {
+            per_billion_rows: PerBillionRows {
+                cost: row_cost,
+                of: ingest,
+                rows: ingested,
+                rows_by_signal,
+            },
+            per_thousand_queries: PerThousandQueries {
+                cost: UnitCost::of(
+                    query.nanodollars,
+                    1_000,
+                    queries,
+                    "no query completed between the scrapes",
+                ),
+                of: query,
+                queries,
+                queries_by_workload_class: by_class,
+                split_by_workload_class: false,
+            },
+            per_gib_month,
+        },
+        background,
+        apart,
+        storage,
+        not_measured: NOT_MEASURED.to_vec(),
+        bill: Bill {
+            joined: false,
+            line: "no bill joined",
+        },
+    })
+}
