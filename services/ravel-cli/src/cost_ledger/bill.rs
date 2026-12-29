@@ -115,6 +115,18 @@ impl Tier {
     }
 }
 
+/// Whether a usage type bills tier 1 or tier 2 requests on objects of a storage
+/// class that it names: `EUC1-Requests-SIA-Tier1`, `Requests-GIR-Tier2`.
+pub fn is_tier_of_a_storage_class(usage_type: &str) -> bool {
+    let bare = usage_type
+        .strip_suffix("-Tier1")
+        .or_else(|| usage_type.strip_suffix("-Tier2"));
+    let Some((rest, class)) = bare.and_then(|bare| bare.rsplit_once('-')) else {
+        return false;
+    };
+    !class.is_empty() && (rest == "Requests" || rest.ends_with("-Requests"))
+}
+
 /// A band in requests, both ends inclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Band {
@@ -295,8 +307,18 @@ pub enum BillError {
     #[error("no row of the export has the bucket {0:?} in line_item_resource_id, in any hour")]
     NoSuchBucket(String),
     #[error(
-        "the delivery holds rows up to {latest} and --bill-to is {to}, so it may not hold the \
-         window yet"
+        "the files hold no request row of tier 1 or 2, of any bucket, so nothing says which hours \
+         they cover"
+    )]
+    NoRequestRow,
+    #[error(
+        "the earliest request row of tier 1 or 2 in the files starts at {earliest} and --bill-from \
+         is {from}, so a file of an earlier period may be missing"
+    )]
+    StartsLate { earliest: String, from: String },
+    #[error(
+        "the latest request row of tier 1 or 2 in the files ends at {latest} and --bill-to is \
+         {to}, so the delivery may not hold the window yet"
     )]
     NotDelivered { latest: String, to: String },
 }
@@ -380,6 +402,14 @@ impl Row<'_> {
             .map_err(|problem| self.refused(name, column, problem))
     }
 
+    /// The start and the end of the usage.
+    fn times(&self, columns: &Columns) -> Result<(i64, i64), BillError> {
+        Ok((
+            self.time(START, columns.start)?,
+            self.time(END, columns.end)?,
+        ))
+    }
+
     fn number<T>(
         &self,
         name: &'static str,
@@ -440,15 +470,22 @@ impl RowCounts {
 pub struct Export {
     /// The files with how many rows each has.
     pub files: Vec<(String, u64)>,
-    /// The latest end of a row of any bucket, in nanoseconds since the epoch.
-    pub latest_end: i64,
+    /// From the earliest start to the latest end of the usage rows of tier 1 and
+    /// 2, of any bucket or none. `None` without such a row.
+    pub request_hours: Option<Window>,
     pub rows: RowCounts,
     pub requests: BTreeMap<(Tier, String), Requests>,
     pub usage: BTreeMap<UsageKey, Usage>,
 }
 
 impl Export {
-    pub fn read(files: &[PathBuf], bucket: &str, window: Window) -> anyhow::Result<Export> {
+    /// The export, and its [`Export::request_hours`], which hold both ends of
+    /// `window`.
+    pub fn read(
+        files: &[PathBuf],
+        bucket: &str,
+        window: Window,
+    ) -> anyhow::Result<(Export, Window)> {
         let mut export = Export::default();
         let mut contents = BTreeMap::new();
         for path in files {
@@ -472,14 +509,22 @@ impl Export {
         if rows.kept == 0 && rows.outside_window == 0 && rows.other_types.is_empty() {
             return Err(BillError::NoSuchBucket(bucket.to_string()).into());
         }
-        if export.latest_end < window.to {
+        let hours = export.request_hours.ok_or(BillError::NoRequestRow)?;
+        if window.from < hours.from {
+            return Err(BillError::StartsLate {
+                earliest: rfc3339(hours.from),
+                from: rfc3339(window.from),
+            }
+            .into());
+        }
+        if hours.to < window.to {
             return Err(BillError::NotDelivered {
-                latest: rfc3339(export.latest_end),
+                latest: rfc3339(hours.to),
                 to: rfc3339(window.to),
             }
             .into());
         }
-        Ok(export)
+        Ok((export, hours))
     }
 
     /// Add the rows of one file, and return how many it has.
@@ -505,8 +550,15 @@ impl Export {
         bucket: &str,
         window: Window,
     ) -> anyhow::Result<()> {
-        let end = row.time(END, columns.end)?;
-        self.latest_end = self.latest_end.max(end);
+        let line_item_type = row.text(columns.line_item_type);
+        let usage_type = row.text(columns.usage_type);
+        let tier = Tier::of_usage_type(usage_type);
+        if line_item_type == "Usage" && tier.is_some() {
+            let (from, to) = row.times(columns)?;
+            let hours = self.request_hours.get_or_insert(Window { from, to });
+            hours.from = hours.from.min(from);
+            hours.to = hours.to.max(to);
+        }
         match row.text(columns.resource) {
             "" => {
                 self.rows.no_bucket += 1;
@@ -518,16 +570,13 @@ impl Export {
             }
             _ => {}
         }
-        let line_item_type = row.text(columns.line_item_type);
         if line_item_type != "Usage" {
             let rows = &mut self.rows.other_types;
             *rows.entry(line_item_type.to_string()).or_default() += 1;
             return Ok(());
         }
-        let start = row.time(START, columns.start)?;
-        let usage_type = row.text(columns.usage_type);
+        let (start, end) = row.times(columns)?;
         let unit = row.text(columns.unit);
-        let tier = Tier::of_usage_type(usage_type);
         // Before the window is asked: a request row of a whole day would be
         // outside a window that lies in the day, and its requests would be lost.
         if (tier.is_some() || unit == "Requests")

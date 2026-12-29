@@ -105,11 +105,14 @@ pub fn run(command: &CostCommand, out: &mut dyn Write) -> anyhow::Result<()> {
         .as_ref()
         .map(|input| {
             let window = input.window;
+            let checked_against_scrapes =
+                window.check_scrapes(reading.before_ms, reading.after_ms)?;
+            let (export, request_hours) = Export::read(input.files, input.bucket, window)?;
             anyhow::Ok(BillToJoin {
                 input,
-                checked_against_scrapes: window
-                    .check_scrapes(reading.before_ms, reading.after_ms)?,
-                export: Export::read(input.files, input.bucket, window)?,
+                export,
+                request_hours,
+                checked_against_scrapes,
             })
         })
         .transpose()?;

@@ -108,11 +108,11 @@ Complete: yes.
 
 ## Bill
 
-- file: `bill.csv`, 28 rows
+- file: `bill.csv`, 29 rows
 - bucket: `ravel-cost-fixture`
 - window: from 2026-12-28T00:00:00Z to 2026-12-28T03:00:00Z, the end not included. The window was not checked against the scrapes, because a scrape carries no time.
-- the delivery holds rows up to 2026-12-29T01:00:00Z
-- rows used: 20. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
+- the request rows of tier 1 and 2 in the files, of any bucket: the earliest starts at 2026-12-27T23:00:00Z, the latest ends at 2026-12-29T01:00:00Z
+- rows used: 21. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
 
 ### Requests of tier1
 
@@ -155,17 +155,21 @@ The costs of the bill are read as whole units of 10^-18 dollars and summed exact
 
 ### Billed and not joined
 
-The ledger has no count in that unit, or of that request tier, for that window. A row that covers a day is here when the day starts in the window, with the usage of the whole day.
+Where a usage type has no reason of its own, the ledger has no count in that unit, or of that request tier, for that window. A row that covers a day is here when the day starts in the window, with the usage of the whole day.
 
 | Usage type | Operation | Amount | Unit | Billed cost |
 |---|---|---|---|---|
 | EUC1-DataTransfer-In-Bytes | PutObject | 0.915 | GB | $0.000000000 |
 | EUC1-DataTransfer-Out-Bytes | GetObject | 0.00000046 | GB | $0.000000041 |
+| EUC1-Requests-SIA-Tier2 | GetObject | 6 | Requests | $0.000006000 |
 | EUC1-TimedStorage-ByteHrs | StandardStorage | 0.0131506849 | GB-Mo | $0.000322191 |
+
+- EUC1-Requests-SIA-Tier2: The server does not know the storage class of an object, so its attempts on objects of this class are counted in tier 1 or tier 2.
 
 ### How to read the residuals
 
 - The bill is in whole hours and holds every billed request to the bucket in them, from any process, so a request of another process (the CLI that qualified or listed the bucket, a console, a scanner) is in billed and not in counted.
 - Counted is attempts, so a request answered with a 5xx is in counted and not in billed, which pulls the residual below zero.
+- Requests on objects of a storage class other than STANDARD are billed under usage types of their own, such as Requests-SIA-Tier1, which are listed as not joined, while the ledger counts their attempts in tier 1 or tier 2, which pulls the residual below zero.
 - Requests that the server sent before the first scrape or after the second, inside the window, are in billed and not in counted.
 - AWS can add rows for an hour after a delivery, so a residual read from a delivery inside the billing month is not final.

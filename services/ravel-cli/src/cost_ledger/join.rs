@@ -6,7 +6,7 @@ use ravel_object_store::instrument::StoreOp;
 use ravel_types::cost_profile::StoreCostProfile;
 use serde::Serialize;
 
-use super::bill::{self, Band, BillInput, Decimal, Export, Tier};
+use super::bill::{self, Band, BillInput, Decimal, Export, Tier, Window};
 use super::report::{Overflow, add, billed_as};
 
 /// A tier and the operation in it as an export names it. `None`: AWS bills no row.
@@ -50,20 +50,26 @@ const ROUNDING: &str = "The costs of the bill are read as whole units of 10^-18 
      summed exactly. Each printed cost of this section is rounded down once, from its exact value, \
      to a whole nanodollar, and a negative one to the next lower.";
 
-const NOT_JOINED: &str = "The ledger has no count in that unit, or of that request tier, for that \
-     window. A row that covers a day is here when the day starts in the window, with the usage of \
-     the whole day.";
+const NOT_JOINED: &str = "Where a usage type has no reason of its own, the ledger has no count in \
+     that unit, or of that request tier, for that window. A row that covers a day is here when the \
+     day starts in the window, with the usage of the whole day.";
+
+const OF_A_STORAGE_CLASS: &str = "The server does not know the storage class of an object, so its \
+     attempts on objects of this class are counted in tier 1 or tier 2.";
 
 const WINDOW_CHECKED: &str = "Both scrapes were taken in the window.";
 const WINDOW_NOT_CHECKED: &str =
     "The window was not checked against the scrapes, because a scrape carries no time.";
 
-const STATEMENTS: [&str; 4] = [
+const STATEMENTS: [&str; 5] = [
     "The bill is in whole hours and holds every billed request to the bucket in them, from any \
      process, so a request of another process (the CLI that qualified or listed the bucket, a \
      console, a scanner) is in billed and not in counted.",
     "Counted is attempts, so a request answered with a 5xx is in counted and not in billed, which \
      pulls the residual below zero.",
+    "Requests on objects of a storage class other than STANDARD are billed under usage types of \
+     their own, such as Requests-SIA-Tier1, which are listed as not joined, while the ledger \
+     counts their attempts in tier 1 or tier 2, which pulls the residual below zero.",
     "Requests that the server sent before the first scrape or after the second, inside the \
      window, are in billed and not in counted.",
     "AWS can add rows for an hour after a delivery, so a residual read from a delivery inside the \
@@ -77,7 +83,10 @@ pub struct JoinedBill {
     pub files: Vec<BillFile>,
     pub bucket: String,
     pub window: BillWindow,
-    /// The latest end of a row of any bucket in the files.
+    /// The start of the earliest request row of tier 1 or 2 in the files, of any
+    /// bucket or none.
+    pub earliest_usage_start: String,
+    /// The end of the latest such row.
     pub latest_usage_end: String,
     pub rows: BillRows,
     pub tiers: Vec<TierJoin>,
@@ -85,7 +94,7 @@ pub struct JoinedBill {
     pub attempts_in_no_tier: u64,
     pub not_joined: NotJoined,
     pub rounding: &'static str,
-    pub statements: [&'static str; 4],
+    pub statements: [&'static str; 5],
 }
 
 #[derive(Debug, Serialize)]
@@ -184,6 +193,7 @@ pub struct BandResult {
 
 #[derive(Debug, Serialize)]
 pub struct NotJoined {
+    /// Of every row without a reason of its own.
     pub reason: &'static str,
     pub rows: Vec<NotJoinedRow>,
 }
@@ -196,6 +206,8 @@ pub struct NotJoinedRow {
     pub amount: String,
     pub pricing_unit: String,
     pub billed_nanodollars: i64,
+    /// `None`: that of [`NotJoined`].
+    pub reason: Option<&'static str>,
 }
 
 /// Why the join has no figures.
@@ -249,10 +261,11 @@ fn requests(figure: i128) -> Result<i64, Overflow> {
 }
 
 /// Join `export` to `attempts`, the attempts of every task by operation and
-/// kind.
+/// kind. `request_hours` are those of the export.
 pub fn join(
     input: &BillInput<'_>,
     export: Export,
+    request_hours: Window,
     checked_against_scrapes: bool,
     attempts: &[(StoreOp, AttemptKind, u64)],
     profile: &StoreCostProfile,
@@ -286,6 +299,8 @@ pub fn join(
                 amount: usage.amount.to_string(),
                 pricing_unit: key.unit.clone(),
                 billed_nanodollars: nanodollars(usage.cost)?,
+                reason: bill::is_tier_of_a_storage_class(&key.usage_type)
+                    .then_some(OF_A_STORAGE_CLASS),
             })
         })
         .collect::<Result<_, Overflow>>()?;
@@ -306,7 +321,8 @@ pub fn join(
                 false => WINDOW_NOT_CHECKED,
             },
         },
-        latest_usage_end: bill::rfc3339(export.latest_end),
+        earliest_usage_start: bill::rfc3339(request_hours.from),
+        latest_usage_end: bill::rfc3339(request_hours.to),
         rows: BillRows {
             kept: export.rows.kept,
             other_buckets: export.rows.other_buckets,

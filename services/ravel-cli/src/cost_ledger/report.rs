@@ -14,7 +14,7 @@ use ravel_object_store::{AttemptKind, StoreTask};
 use ravel_types::cost_profile::{CostedStoreOp, StorageClass, StoreCostProfile, StorePrices};
 use serde::{Deserialize, Serialize};
 
-use super::bill::{BillInput, Export};
+use super::bill::{BillInput, Export, Window};
 use super::join::{self, JoinedBill};
 use super::reading::{self, Family, Reading};
 
@@ -915,6 +915,7 @@ fn attempts_by_kind(
 pub struct BillToJoin<'a> {
     pub input: &'a BillInput<'a>,
     pub export: Export,
+    pub request_hours: Window,
     pub checked_against_scrapes: bool,
 }
 
@@ -1034,6 +1035,7 @@ pub fn compute(
             let joined = join::join(
                 bill.input,
                 bill.export,
+                bill.request_hours,
                 bill.checked_against_scrapes,
                 &attempts_by_kind(&rows)?,
                 profile,
