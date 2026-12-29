@@ -113,10 +113,11 @@ list every page by kind.
 - [guides/admission-limits.md](guides/admission-limits.md): the per-tenant
   ingest limits, their defaults, what a breach looks like to a client, and
   how to size them.
-- [guides/cost-model.md](guides/cost-model.md): why request charges, and
-  not stored bytes, are the bill. The write-side formula and the levers
-  that move it, the read-side knob that trades round trips for bytes, and
-  the [measured real-S3 envelope](guides/cost-model.md#measured-envelope).
+- [guides/cost-model.md](guides/cost-model.md): predicting what a
+  deployment pays the object store for requests. The write-side formula and
+  the levers that move it, the read-side knob that trades round trips for
+  bytes, [one run on real S3 priced by task](guides/cost-model.md#a-measured-run-on-real-s3),
+  and the [measured real-S3 envelope](guides/cost-model.md#measured-envelope).
 - [guides/distributed-query.md](guides/distributed-query.md): fan-out of
   one read across processes and federation across clusters, both off by
   default. The cost gate, the fragment keys and their rotation, the remote

@@ -10,10 +10,8 @@ before the first invoice. It has three parts:
 - one run on real S3, priced request by request from the server's own
   counters ([A measured run on real S3](#a-measured-run-on-real-s3)).
 
-The guide used to open with an illustrative share, request fees at over 97%
-of a modeled bill. That figure could not be recomputed from anything in this
-repository, and it is gone. The measured run replaces it with figures that
-one command reproduces. It is one short run at one load point: it says what
+The measured run gives figures that one command reproduces. It is one short
+run at one load point: it says what
 each kind of work costs per unit, and it does not say what share of your bill
 requests will be. For that, put your own tenant count, shard count, cadence,
 retention and prices into the formula and the ledger.
@@ -603,6 +601,13 @@ The prices are the profile `s3-intra-region-2026` of
 PUT, COPY, POST or LIST, 400 for a GET or HEAD, nothing for a DELETE and
 nothing for transfer.
 
+Those are not the prices of the run's region. The bill of eu-central-1
+charges 5,400 nanodollars for a request of the first class and 430 for one of
+the second, so the run's 594 and 703 attempts cost $0.003509890 there, 8
+percent more than the table's total. The dollars below are the profile's:
+compare them with each other, and price a bill with a profile of your
+region's rates.
+
 | Task | PUT | LIST | GET | Request cost |
 |---|---:|---:|---:|---:|
 | ingest | 51 | 4 | 9 | $0.000278600 |
@@ -630,8 +635,10 @@ the same requests there.
 
 Read each with its bias, which the ledger prints beside it:
 
-- The request cost is an upper bound. An attempt is counted before it is
-  sent, and AWS does not bill a request that it answers with a 5xx.
+- The request count is an upper bound on what is billed. An attempt is
+  counted before it is sent, and AWS does not bill a request that it answers
+  with a 5xx. The dollars are that count at the profile's prices, so they
+  bound a bill only where the profile holds the bill's rates.
 - The rows are those the shard buffers took, not committed rows.
 - The queries are completed HTTP queries. Requests of failed queries and of
   alert rules are in the cost and not in the divisor.
@@ -653,15 +660,21 @@ A client that checks whether its write is visible pays a resolve for each
 check. The weekly bench harness does so for every commit token, which is why
 its bucket's bill is mostly LIST; see [Measured envelope](#measured-envelope).
 
-### Background work does not scale with traffic
+### The idle floor of background work
 
 Maintenance, fold, control and compaction were $0.001934600 of the run's
 $0.003251200, 60 percent. Do not carry that share to a deployment: the run
 lasted about two minutes and ran its loops every 10 seconds, where the
-shipped intervals are longer. What carries over is the cost of one cycle,
-which is the same at any traffic. For one maintained tenant at 4 shards with
-no merge running, read from the code and fitted on this run and the local
-one:
+shipped intervals are 300 seconds.
+
+The run also measured only part of the background work. Its rows were in an
+hour that was not sealed yet, so no fold read their commit records and no
+compaction merged them. Both of those grow with the objects written, and this
+run has no figure for either.
+
+What it does give is the floor: what one cycle costs when it finds nothing to
+fold or merge. For one maintained tenant at 4 shards, read from the code and
+fitted on this run and the local one:
 
 | Cycle | Delimited LIST | GET |
 |---|---:|---:|
@@ -676,7 +689,8 @@ one tenant, `fold` sent 70 GETs for the same work. The plain LISTs of a pass
 are not in the table; they grow with the hours that hold data, and this run
 does not give a formula for them.
 
-So a server pays for every tenant prefix in its bucket on every cycle. Until
+So a server pays this floor at any traffic, and pays for every tenant prefix
+in its bucket on every cycle. Until
 that changes, do not share a bucket between a deployment and tenants it does
 not serve.
 
