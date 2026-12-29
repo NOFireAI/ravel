@@ -347,7 +347,10 @@ impl QueryAccounting {
         self.0.access_intent.store(intent.code(), Ordering::Relaxed);
     }
 
-    /// Record one completed store request of kind `op`.
+    /// Record one logical store call of kind `op`, whatever it answers.
+    ///
+    /// Callers record it when they issue the call, before they await it, so a
+    /// call that fails, and one dropped while in flight, are both counted.
     ///
     /// This is a **logical-call** count, not a billed-request count: it fires
     /// once per store operation the query funnels through, so the `object_store`

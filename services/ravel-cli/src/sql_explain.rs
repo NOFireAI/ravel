@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use ravel_catalog::{Catalog, CatalogConfig, DeclaredColumnType, read_config_values};
-use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask};
 use ravel_query::{LogSegmentFetcher, SegmentFetcher};
 use ravel_sql::{
     DeclaredColumn, DeclaredType, ParquetPlan, PinnedLanes, PinnedPlanInputs, SpanSegmentFetcher,
@@ -94,15 +94,17 @@ pub async fn run(
     let config = sql_config(opts)?;
 
     let tenant_hash = TenantId::new(&opts.tenant).hash();
+    // These run outside any read phase, where a query handle has no task.
+    let control = store.for_task(StoreTask::Control);
     require_tenant_data_present(
         selection,
-        store.as_ref(),
+        control.as_ref(),
         "sql explain",
         &opts.tenant,
         &tenant_hash,
     )
     .await?;
-    let declared = durable_declared_columns(store.as_ref(), &tenant_hash).await?;
+    let declared = durable_declared_columns(control.as_ref(), &tenant_hash).await?;
     let executor = executor(&store, opts, config, declared)?;
     let req = SqlRequest {
         sql: opts.sql.clone(),

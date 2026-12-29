@@ -24,6 +24,7 @@ use ravel_types::{Signal, TenantId};
 use serde_json::{Value, json};
 
 use crate::maintain::SignalArg;
+use crate::store::{TaskCallMeter, TaskCalls};
 
 /// Commit-record GETs kept in flight at once.
 const RECORD_READ_CONCURRENCY: usize = 32;
@@ -113,6 +114,7 @@ pub async fn copy_census(
         .into());
     }
 
+    let (store, meter) = TaskCallMeter::wrap(store);
     let ledger = RequestLedger::new();
     let mut listing = list_bucket_with_ledger(store.as_ref(), &bucket, Some(&ledger))
         .await
@@ -197,6 +199,7 @@ pub async fn copy_census(
             "census_what_if": cost_json(&census.what_if_cost),
             "bytes_basis": "response body bytes as returned to this command; LIST pages carry 0; retries inside the store client are not counted",
         },
+        (TaskCalls::FIELD): meter.calls(),
     }))
 }
 
@@ -340,6 +343,15 @@ pub fn print_report(report: &Value, json: bool) -> anyhow::Result<()> {
             so["max_displacement_inputs"],
             so["footer_out_of_order_inputs"],
         );
+    }
+    for (task, ops) in report[TaskCalls::FIELD].as_object().into_iter().flatten() {
+        let calls: Vec<String> = ops
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(op, calls)| format!("{op}={calls}"))
+            .collect();
+        println!("{}: task={task} {}", TaskCalls::FIELD, calls.join(" "));
     }
     for (phase, c) in report["requests"].as_object().into_iter().flatten() {
         if c.is_object() {
