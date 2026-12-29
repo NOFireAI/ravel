@@ -212,7 +212,9 @@ signals, from zero, and 3 of `ravel_ingest_acknowledged_rows_unwritten`.
 `ravel_ingest_acknowledgements_total{source="default"}` counts the writes that
 got the process default because they sent no `x-ravel-ingest-mode` header and
 no idempotency key, and its `ack_mode` is that default. An ingest process also
-logs the default once at startup, at `info`, as `default ingest mode is buffered` (with the crash-loss warning
+logs the default once at startup, at `info`, as
+`default ingest mode is buffered` (with the warning that a crash or a storage outage can lose
+acknowledged data
 and the `--default-ingest-mode strict` value that prevents it) or
 `default ingest mode is strict`. Under `--required-ingest-mode strict` that
 line says `strict ingest mode is required` instead, no write counts as

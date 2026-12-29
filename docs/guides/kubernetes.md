@@ -41,7 +41,8 @@ crash, when a flush cannot complete within its time budget
 buffers within `--shutdown-timeout` (25 s by default); one that overruns it
 loses what is still buffered.
 
-`strict` is the setting for zero acknowledged loss in a crash: a request is
+`strict` is the setting for zero acknowledged loss in a crash or a storage
+outage: a request is
 answered once its data and commit record are in object storage. To make it the
 default for every request that names no mode, set it on the cluster:
 

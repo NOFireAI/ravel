@@ -576,7 +576,7 @@ impl Default for GatewaySpec {
 /// (`--default-ingest-mode`, ADR-5361). `buffered` answers once rows are
 /// admitted to memory, so a crash can lose acknowledged rows. `strict`
 /// answers once the data and its commit record are in object storage, and is
-/// the setting for zero acknowledged loss in a crash. A request's
+/// the setting for zero acknowledged loss in a crash or a storage outage. A request's
 /// `x-ravel-ingest-mode` header still decides for that request unless
 /// `requiredIngestMode` is `strict`, and Remote Write is strict either way.
 /// Rendered on the gateway tier only, the one tier that serves OTLP and OTAP

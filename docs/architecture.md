@@ -429,7 +429,7 @@ rows can also be lost without a crash, when a flush cannot complete within
 its time budget. An OTLP or OTAP request that names no mode gets `--default-ingest-mode`, buffered
 unless the operator sets it; `--default-ingest-mode strict`, or the header
 `x-ravel-ingest-mode: strict`, is the setting for no acknowledged loss in a
-crash. Remote Write is always strict.
+crash or a storage outage. Remote Write is always strict.
 [docs/consistency-model.md](consistency-model.md) is normative for both, and
 [docs/ingest.md](ingest.md) holds the pipeline's internals.
 

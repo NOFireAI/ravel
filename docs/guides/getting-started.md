@@ -61,7 +61,7 @@ in the server's memory, and a buffer this small is flushed to RustFS 40
 seconds after its oldest row. A crash before that flush loses those
 acknowledged points. `--default-ingest-mode strict` on the server, or the
 header `x-ravel-ingest-mode: strict` on each export, is the setting for no
-acknowledged loss in a crash.
+acknowledged loss in a crash or a storage outage.
 
 ## Query your metrics
 
@@ -202,7 +202,8 @@ estimated object bytes, and about 40 s plus the flush for a smaller one. With
 before its flush opens. Acknowledged rows can also be
 lost without a crash, when a flush cannot complete within its time budget.
 Run the server with
-`--default-ingest-mode strict` for no acknowledged loss in a crash without
+`--default-ingest-mode strict` for no acknowledged loss in a crash or a storage
+outage without
 changing clients. The
 [consistency model](../consistency-model.md#acknowledgement-semantics) states
 both.

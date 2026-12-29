@@ -312,7 +312,8 @@ classic histogram exploding into several series, not a separate rule.
   flush cannot complete within its time budget (docs/consistency-model.md,
   buffered mode). Open the stream with `x-ravel-ingest-mode: strict`, or run
   the server with `--default-ingest-mode strict` or
-  `--required-ingest-mode strict`, for no acknowledged loss in a crash.
+  `--required-ingest-mode strict`, for no acknowledged loss in a crash or a
+  storage outage.
 - **Strict ack.** On a strict stream the gateway replies `BatchStatus` for a
   `batch_id` only after that batch's flushes have data and commit objects
   durable, with the commit tokens in the status details, so read-your-write

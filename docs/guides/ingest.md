@@ -188,7 +188,8 @@ unless the operator sets it. Under buffered mode a crash can lose
 acknowledged rows, at the default flush settings about 2 s plus the flush for
 a buffer with at least 256 KiB of estimated object bytes, and about 40 s plus
 the flush for a smaller one. With `--idle-flush-byte-floor` set, a buffer
-below that floor can wait up to 1 h before its flush opens. For no acknowledged loss in a crash, run the server with
+below that floor can wait up to 1 h before its flush opens. For no acknowledged
+loss in a crash or a storage outage, run the server with
 `--default-ingest-mode strict` or send `x-ravel-ingest-mode: strict` on each
 request.
 

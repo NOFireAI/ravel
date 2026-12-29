@@ -71,7 +71,7 @@ Served in `all` and `gateway` modes.
   time budget ([consistency model](../consistency-model.md), buffered mode).
   Run the server with
   `--default-ingest-mode strict`, or send `x-ravel-ingest-mode: strict`, for
-  no acknowledged loss in a crash.
+  no acknowledged loss in a crash or a storage outage.
 - A strict 2xx means that the data object and its commit record are durably
   stored. On a strict acknowledgement, the OTLP responses carry an
   `x-ravel-commit-token` header: a comma-separated token per shard that the

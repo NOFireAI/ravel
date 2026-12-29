@@ -251,7 +251,7 @@ pub(crate) fn default_ingest_mode_notice(
             let mut notice = String::from(
                 "default ingest mode is buffered: an OTLP or OTAP request without \
                  x-ravel-ingest-mode is acknowledged before its rows reach object storage, \
-                 so a crash can lose acknowledged data",
+                 so a crash or a storage outage can lose acknowledged data",
             );
             if idle_flush_byte_floor > 0 {
                 notice.push_str(&format!(

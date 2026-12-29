@@ -864,7 +864,8 @@ in both directions, unless a mode is [required](#requiring-strict). An acknowled
   to about 40 s.
 - `strict` answers only once the data object and its commit record are in
   object storage and returns a commit token. Choose it when no client may
-  lose an acknowledged write in a crash: audit trails, billing events, data
+  lose an acknowledged write in a crash or a storage outage: audit trails,
+  billing events, data
   someone must be able to prove was kept. Its guarantee is the one the
   [consistency model](../../consistency-model.md#acknowledgement-semantics)
   states. It costs client throughput: a client's rate is bounded by its
@@ -904,7 +905,8 @@ setting is process-wide: set it on every process that takes ingest. On
 Kubernetes, `spec.gateway.requiredIngestMode` sets it on the gateway
 Deployment. Prometheus Remote Write is always strict and ignores it.
 
-Set it when you need no acknowledged loss in a crash and do not control what
+Set it when you need no acknowledged loss in a crash or a storage outage and do
+not control what
 every sender puts in its header. A sender that hard-codes `buffered` keeps
 working and waits for the flush on each request.
 
