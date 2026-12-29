@@ -379,13 +379,119 @@ async fn a_breakdown_that_lost_an_entry_is_refused() {
         ("storage class", |r| r.storage_classes.clear()),
     ];
     for (name, tamper) in tampered {
-        let mut report = take(&store, "memory", "", NOW_MS * 1_000_000, None)
+        let mut report = take(&store, "memory", "", NOW_MS * 1_000_000, None, false)
             .await
             .expect("report");
         report.reconcile().expect("untouched");
         tamper(&mut report);
         let err = report.reconcile().expect_err(name).to_string();
         assert!(err.starts_with(&format!("the {name} rows hold")), "{err}");
+    }
+}
+
+/// A store whose listing gives `STANDARD` for the empty object and no class
+/// for any other.
+struct ClassOfTheEmptyObject(MemoryStore);
+
+#[async_trait::async_trait]
+impl ObjectStoreBackend for ClassOfTheEmptyObject {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<ravel_object_store::PutOutcome, StoreError> {
+        self.0.put(key, data, opts).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+        range: ravel_object_store::GetRange,
+    ) -> Result<ravel_object_store::GetOutcome, StoreError> {
+        self.0.get(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ravel_object_store::ObjectMeta, StoreError> {
+        self.0.head(key).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<ravel_object_store::ListPage, StoreError> {
+        self.0.list(prefix, page).await
+    }
+
+    async fn list_delimited(
+        &self,
+        prefix: &str,
+    ) -> Result<ravel_object_store::DelimitedList, StoreError> {
+        self.0.list_delimited(prefix).await
+    }
+
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<ravel_object_store::ObjectPage, StoreError> {
+        let mut page = self.0.list_objects(prefix, page).await?;
+        for object in page.objects.iter_mut().filter(|object| object.size == 0) {
+            object.storage_class = Some("STANDARD".to_string());
+        }
+        Ok(page)
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.0.delete(key).await
+    }
+
+    fn capabilities(&self) -> ravel_object_store::Capabilities {
+        self.0.capabilities()
+    }
+}
+
+/// A priced class that holds no byte leaves the cost not priced, with the
+/// reason the other bytes have none.
+#[tokio::test]
+async fn a_priced_class_of_zero_bytes_does_not_make_the_cost_zero() {
+    let prices = StorePrices::from_toml_str(
+        "name = \"p\"\nput_class_nanodollars = 1\nget_class_nanodollars = 1\n\
+         transfer_nanodollars_per_gib = 0\nretrieval_nanodollars_per_gib = 0\n\
+         [storage_nanodollars_per_gib_month]\nSTANDARD = 1073741824\n",
+    )
+    .expect("profile");
+    for (other_bytes, reason) in [
+        (7, "no storage class was reported for 7 bytes"),
+        (0, "no bytes were listed"),
+    ] {
+        let memory = MemoryStore::new();
+        for (key, size) in [("empty", 0), ("other", other_bytes)] {
+            memory
+                .put(key, Bytes::from(vec![0; size]), PutOptions::default())
+                .await
+                .expect("seed");
+        }
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(ClassOfTheEmptyObject(memory));
+        let report = take(
+            &store,
+            "memory",
+            "",
+            NOW_MS * 1_000_000,
+            Some(&prices),
+            false,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report.pricing.nanodollars_per_month, None);
+        assert_eq!(report.pricing.priced_bytes, 0);
+        assert_eq!(report.pricing.unpriced_bytes, other_bytes as u64);
+        let mut text = Vec::new();
+        report.write_text(&mut text).expect("text");
+        let text = String::from_utf8(text).expect("utf-8");
+        let line = format!("storage cost: not priced: {reason}; total complete: no");
+        assert!(text.contains(&line), "{text}");
     }
 }
 

@@ -546,11 +546,17 @@ impl Inventory {
     pub fn parse(json: &[u8]) -> anyhow::Result<Inventory> {
         let inventory: Inventory = serde_json::from_slice(json)
             .context("not the JSON report of `ravel-cli store inventory`")?;
+        // The fields read here mean the same in both versions.
+        let read = [
+            crate::store_inventory::REPORT_VERSION,
+            crate::store_inventory::DELETION_STATE_REPORT_VERSION,
+        ];
         anyhow::ensure!(
-            inventory.report_version == crate::store_inventory::REPORT_VERSION,
-            "the inventory has report_version {}, and this build reads {}",
+            read.contains(&inventory.report_version),
+            "the inventory has report_version {}, and this build reads {} and {}",
             inventory.report_version,
-            crate::store_inventory::REPORT_VERSION
+            read[0],
+            read[1]
         );
         let total = &inventory.total;
         anyhow::ensure!(

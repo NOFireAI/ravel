@@ -817,6 +817,18 @@ impl ObjectStoreBackend for ScheduledHandle {
         result
     }
 
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::ObjectPage, StoreError> {
+        let _permit = self.scheduler.acquire(self.class).await;
+        let start = self.clock.now_nanos();
+        let result = self.inner.list_objects(prefix, page).await;
+        self.record(StoreOp::List, start, 0, &result);
+        result
+    }
+
     async fn list_versions(
         &self,
         prefix: &str,

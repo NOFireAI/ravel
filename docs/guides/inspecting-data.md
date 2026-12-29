@@ -873,8 +873,9 @@ miss (fail-open to at-least-once), never the reverse.
 
 The command reports how many objects and bytes the bucket holds, in four
 breakdowns: by state, by key class, by age and by storage class. The report is
-made from listing requests alone. The command reads no object, writes nothing
-and deletes nothing.
+made from listing requests alone, unless
+[`--with-deletion-state`](#held-and-delayed-objects) asks for the held and the
+delayed objects too. The command writes nothing and deletes nothing.
 
 Building the store sends no request on S3 and GCS. On Azure it sends Get Account
 Information, once or twice, as for any command that uses the store, and the
@@ -932,6 +933,8 @@ LIST calls: 6 (pages: 0 object, 2 version, 1 upload, 2 upload part)
   [store cost profile](operations/configuration.md#the-store-cost-profile).
   Without one, or for a storage class that it does not price, the report has
   bytes and the words `not priced`.
+- `--with-deletion-state` fills the `held` and `delayed` rows. See
+  [Held and delayed objects](#held-and-delayed-objects).
 - `--store` is required in practice: with no store flag the command refuses,
   because the default memory store is empty.
 
@@ -940,10 +943,11 @@ prints the report and then exits non-zero.
 
 ### What the total covers
 
-`total` is the bytes and objects of every state row that has a figure. The
-storage cost is computed from the same bytes. The `total complete` line, the end
-of the `storage cost` line and `total.complete` in the JSON form say whether
-that is everything:
+`total` is the bytes and objects of every state row that has a figure, and of the
+objects that `--with-deletion-state` reports as not known. The storage cost is
+computed from the same bytes. The `total complete` line, the end of the
+`storage cost` line and `total.complete` in the JSON form say whether that is
+everything:
 
 | Case | `total.complete` | `total.left_out` |
 |---|---|---|
@@ -955,23 +959,23 @@ that is everything:
 The last case is `false` by design. A GCS or an Azure bucket can hold old
 versions and unfinished uploads that the provider bills, and the command cannot
 tell such a bucket from one that holds none. `held` and `delayed` are not in
-`left_out`: those objects are in the total, counted in the other states.
+`left_out`: those objects are in the total with the flag and without it.
 
 ### States
 
 | State | What it counts | Where it is available |
 |---|---|---|
-| `current` | the object that a plain read of the key returns | every backend |
+| `current` | the object that a plain read of the key returns. With `--with-deletion-state`, only those that are neither `held` nor `delayed` | every backend |
 | `noncurrent` | versions that a later write or a delete replaced | S3, with permission to list versions |
-| `held` | objects under a legal hold or a version hold | no backend |
-| `delayed` | objects named for deletion and still inside the protection horizon | no backend |
+| `held` | current objects that a legal hold or the format-version hold keeps | every backend, with `--with-deletion-state` |
+| `delayed` | current objects that a record names for deletion and that no hold keeps | every backend, with `--with-deletion-state` |
 | `incomplete_upload` | multipart uploads neither completed nor aborted, with the bytes of their stored parts | S3, with permission to list uploads and their parts |
 
 Where a state has no figure, its row prints the reason in place of the counts,
 as `held` does above, so a zero in this table is a count of what the listing
-returned. Ravel records holds and pending deletions inside objects, and the
-command reads none, so `held` and `delayed` have no figure on any backend. Those
-objects are counted in the other states.
+returned. Ravel records holds and pending deletions inside objects. Without
+`--with-deletion-state` the command reads none, so `held` and `delayed` have no
+figure and those objects are counted in the other states.
 
 Some S3-compatible stores list incomplete uploads only for a prefix that is an
 exact object key. MinIO documents this. On such a store the listing succeeds and
@@ -979,20 +983,123 @@ is empty, so the `incomplete_upload` row can read 0, and the total can call
 itself complete, while uploads exist. The command was not verified against such
 a store.
 
+### Held and delayed objects
+
+`--with-deletion-state` reads the records that hold an object or name it for
+deletion. The report then has a section of its own after the states:
+
+```
+state                     objects                bytes
+current                         4                 1240
+noncurrent           not available: this backend does not list object versions
+held                            1                    7
+delayed                         4                  116
+incomplete_upload    not available: this backend does not list multipart uploads
+
+deletion state            objects                bytes
+delayed, inside                 2                   45
+delayed, past                   2                   71
+held and named                  0                    0
+not known                       0                    0
+protection horizon: 90300000000000 ns
+```
+
+`current`, `held` and `delayed` divide the current objects of the listing. With
+the flag, `current` means an object that no hold covers and no record names for
+deletion. The three rows and `not known` add up to what was listed.
+
+| Row | What it counts |
+|---|---|
+| `delayed, inside` | The protection horizon has not ended, so the sweep may not delete the object yet. |
+| `delayed, past` | The horizon has ended. The sweep has not reached the object, or something blocks it, such as a catalog HEAD that still names it. The report does not say which. |
+| `held and named` | The part of `held` that a record also names for deletion. |
+| `not known` | Objects whose state a record decides that could not be read or decoded. |
+
+An object is named for deletion when it is:
+
+- in a bucket with a retention tombstone: every record, data object, part and
+  count index of that shard and ingest hour;
+- an input that a compaction or an erasure rewrite replaced: its commit record
+  and data object, or a replaced record with its parts.
+
+The horizon is `protection_horizon_ns` of the object `sys/gc`. It runs from the
+time in the tombstone or in the replacing record.
+
+A hold counts where the sweep would honor it. A legal hold on one object of a
+tombstoned bucket, or of a replaced input, holds everything the sweep would
+delete with it. The format-version hold is looked at where the sweep looks: in a
+tombstoned bucket whose horizon has ended.
+
+The query-audit age sweep applies the
+[format-version hold](operations/maintenance.md#the-format-version-hold) too. No
+record names the audit objects that it keeps, so they are in `current` and not in
+`held`.
+
+These objects stay in `current`, because no record names them for deletion:
+
+- orphans, unreferenced parts and unreferenced catalog objects
+- copies under `quarantine/`
+- erasure requests, and the unnamed-since markers that the sweeps write
+- what a time window alone retires: idempotency markers, expired alerts and query
+  audit records
+
+**When a record cannot be read,** its objects are in `not known`, and a line gives
+the key of the record and the reason. The command prints the report and exits
+non-zero. The scope depends on the record:
+
+| Record | Objects that are not known |
+|---|---|
+| a tombstone, a compaction or rewrite record, or a commit record that one of them needs | the objects of its bucket |
+| a legal-hold record | the objects of its tenant |
+| `sys/gc`, or it is absent | the objects named for deletion |
+
+An object that a hold covers directly stays in `held` when only a record of its
+bucket cannot be read.
+
+The bucket can change while the command runs. A record that the sweep deleted
+after the listing cannot be read, and its objects are then not known. Run the
+command again.
+
+**Cost.** The `GET calls` line counts the GETs and the bytes read. They are:
+
+- one for `sys/gc`
+- two for each legal-hold set or clear record
+- one for each tombstone, and for each commit record in a tombstoned bucket
+- one for each compaction and rewrite record under the prefix
+- one for the commit record of each input that still exists
+- in a tombstoned bucket past its horizon, up to four ranged reads for each data
+  object and part
+
+A bucket with long retention has one or more compaction records for each shard
+and hour, so on a large bucket their number leads the cost. The command keeps
+the key and size of every current object in memory while it runs.
+
+`--prefix` must cover whole tenants, for example `t/<tenant_hash>/`, because the
+records of an object are under other prefixes than the object. The command
+refuses any other prefix with this flag.
+
 ### Permissions on S3
 
 The full report needs `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`
 and `s3:ListMultipartUploadParts`. Without the first, the command lists current
-objects with `s3:ListBucket`, and the `noncurrent` row has no figure. None of
-those objects can be priced either, whatever the cost profile holds, because
-the plain listing carries no storage class in this build. Only incomplete
-uploads, whose own listing gives a class, can then have a price. If the listing
-of one upload's parts is refused, the whole `incomplete_upload` row has no
-figure.
+objects with `s3:ListBucket`, and the `noncurrent` row has no figure. If the
+listing of one upload's parts is refused, the whole `incomplete_upload` row has no
+figure. `--with-deletion-state` also needs `s3:GetObject` on the records and data
+objects it reads, and `kms:Decrypt` where a KMS key encrypts them.
 
-No role file under [`deploy/iam`](../../deploy/iam/README.md) grants any of the
-three, and each `s3:ListBucket` grant in those files names the prefixes it
-allows. So with a shipped role:
+Two role files are described in
+[`deploy/iam/README.md`](../../deploy/iam/README.md#inventory-listings-inventoryjson).
+`inventory.json` grants the listings and no read of an object.
+`inventory-deletion-state.json` grants the reads. Attach it only for the flag,
+because it lets the identity read the telemetry of every tenant.
+
+With the flag and without the second file, the store refuses the reads. The
+objects that the refused records decide are in `not known`, each line gives the
+reason `access denied: the credential may not read this object`, and the command
+exits non-zero. A refused `sys/gc` is worded `access to sys/gc was refused`.
+
+The four server roles beside it grant none of the first three, and each of their
+`s3:ListBucket` grants names the prefixes it allows. So with a server role:
 
 - The default, the whole bucket, is refused: no grant allows the empty prefix.
 - `--prefix t/` is allowed by all four roles and lists the current objects of
@@ -1001,11 +1108,7 @@ allows. So with a shipped role:
   only. The other three allow narrower prefixes below a tenant, such as
   `t/<tenant_hash>/<signal>/l0/`.
 - The report then has current objects only, with `noncurrent` and
-  `incomplete_upload` in `total.left_out`, and no part of it is priced.
-
-For the full report, add the two statements in
-[Inventory listings](../../deploy/iam/README.md#inventory-listings-granted-by-no-template)
-to the policy of the identity that runs the command.
+  `incomplete_upload` in `total.left_out`.
 
 ### Key classes
 
@@ -1032,9 +1135,9 @@ it was written, not from when it was replaced. Each band includes its lower
 bound and excludes its upper bound. A time in the future counts in `under_1d`,
 and an entry with no time counts in `unknown`.
 
-The storage class comes from the version and upload listings. The plain object
-listing gives none. The command uses it on GCS and Azure, and on S3 when the
-version listing is refused or the store does not support it. Entries with no
+The storage class comes from the listings. The command uses the plain object
+listing on GCS and Azure, and on S3 when the version listing is refused or the
+store does not support it. On GCS and Azure it gives no class. Entries with no
 class are in the row `not reported`, which has no price: the command does not
 guess `STANDARD`. A price is the bytes times the price per GiB-month. It leaves
 out minimum billable sizes and minimum storage durations.
@@ -1044,7 +1147,7 @@ why:
 
 | Reason on the line | What to do |
 |---|---|
-| `no storage class was reported for <n> bytes` | The profile is not the cause. On S3, check that the identity [may list versions](#permissions-on-s3). |
+| `no storage class was reported for <n> bytes` | The profile is not the cause: the store's listing gave no class for them. |
 | `profile "<name>" has no storage price for <n> bytes of a reported storage class` | Add a price for each class that the table names and shows as `not priced`. A class that the profile format does not know cannot be priced. |
 | both, joined by `, and` | Both of the above. |
 | `no bytes were listed` | Nothing: there is nothing to price. |
@@ -1058,16 +1161,24 @@ The JSON form has no field for this reason. The `storage_classes` rows show it:
 
 | Field | Content |
 |---|---|
-| `report_version` | `1`. A removed, renamed or redefined field raises it. A new field does not. |
+| `report_version` | `1`, or `2` with `--with-deletion-state`, where the `current` row of `states` leaves out held and delayed objects. A removed, renamed or redefined field raises it. A new field does not. |
 | `store`, `prefix`, `now_unix_ms` | the backend, the prefix, and the time that ages are measured from |
-| `total` | `objects`, `bytes`: the sum of every state row that has a figure. `complete`: `false` when `noncurrent` or `incomplete_upload` has no figure. `left_out`: the names of those rows, `[]` when `complete` is `true`. |
+| `total` | `objects`, `bytes`: the sum of every state row that has a figure, and of `deletion_state.not_known`. `complete`: `false` when `noncurrent` or `incomplete_upload` has no figure. `left_out`: the names of those rows, `[]` when `complete` is `true`. |
 | `states[]` | `state`, `available`, `objects`, `bytes`, `reason`. When `available` is `false`, `objects` and `bytes` are `null` and `reason` says why. |
 | `key_classes[]` | `key_class`, `objects`, `bytes` |
 | `age_bands[]` | `age_band`, `min_age_days` (inclusive), `max_age_days` (exclusive), `objects`, `bytes` |
 | `storage_classes[]` | `storage_class` (`null` when not reported), `objects`, `bytes`, `nanodollars_per_month` (`null` when not priced) |
 | `pricing` | `profile`, `nanodollars_per_month`, `priced_bytes`, `unpriced_bytes` |
 | `delete_markers` | delete markers on a versioned bucket, `null` when `noncurrent` has no figure. They are not in `total`. |
-| `requests` | `list_calls`, `object_pages`, `version_pages`, `upload_pages`, `upload_part_pages` |
+| `deletion_state` | Only with `--with-deletion-state`; the fields are below. |
+| `requests` | `list_calls`, `object_pages`, `version_pages`, `upload_pages`, `upload_part_pages`. With `--with-deletion-state` also `get_calls` and `get_bytes`, the body bytes of the GETs that succeeded. |
+
+| Field of `deletion_state` | Content |
+|---|---|
+| `protection_horizon_ns` | from `sys/gc`, `null` when it could not be read |
+| `delayed_inside_horizon`, `delayed_past_horizon` | `objects`, `bytes`. The two add up to the `delayed` row. |
+| `held_named_for_deletion` | `objects`, `bytes`: the part of the `held` row that a record names for deletion |
+| `not_known` | `objects`, `bytes`, and `records[]`: `record` (a key, or the prefix of a bucket), `reason`, `objects`, `bytes` |
 
 `list_calls` counts a refused listing too, so it can be larger than the sum of
 the pages. It counts calls, not billed requests: a call that the client
@@ -1240,7 +1351,7 @@ These end the command with a non-zero exit code and no report:
 - a series has a label, a task or an operation that this build does not know
 - a cost or a sum does not fit 64 bits (a unit cost that does not fit is left out,
   with that reason)
-- the inventory contradicts itself or has another `report_version`
+- the inventory contradicts itself or has a `report_version` other than 1 and 2
 
 A restart is not seen when every counter has passed its old value by the second
 scrape. Compare the start time of the process with the time of the first scrape.

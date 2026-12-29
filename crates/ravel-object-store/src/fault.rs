@@ -1163,6 +1163,18 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for FaultStore<S> {
         }
     }
 
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::ObjectPage, StoreError> {
+        self.gate_hold(Op::List, prefix).await;
+        match self.resolve(Op::List, prefix) {
+            None => self.inner.list_objects(prefix, page).await,
+            Some(fault) => Err(listing_fault(fault, "list_objects")),
+        }
+    }
+
     async fn list_versions(
         &self,
         prefix: &str,

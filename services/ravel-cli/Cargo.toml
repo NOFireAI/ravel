@@ -159,6 +159,11 @@ serde_json = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
 bytes = { workspace = true }
+# `store inventory --with-deletion-state` implements a read-only
+# `ObjectStoreBackend` over its own listing, and reads several buckets at once.
+# Both are workspace pins already in the lock.
+async-trait = { workspace = true }
+futures = { workspace = true }
 # Parquet reader for `load --parquet` (ADR-0089). Not in the workspace
 # `[workspace.dependencies]`; pinned directly here at the same major (59) as the
 # workspace `arrow` pin, following crates/ravel-bench/Cargo.toml's pattern, and
@@ -219,10 +224,6 @@ ravel-sql = { path = "../../crates/ravel-sql", version = "0.40.0" }
 # build_sql_state's process_memory_budget argument (ADR-1170) needs an
 # Arc<MemoryBudget> at test call sites. Workspace pin, test construction only.
 ravel-memory = { workspace = true }
-# Implementing a small `ObjectStoreBackend` test wrapper (hide one key from
-# LIST) needs the same async-trait the trait itself uses. Already a workspace
-# pin; adds no new external crate.
-async-trait = { workspace = true }
 # The ADR-0090 reachability test (tests/typed_attr_column_reachability_e2e.rs)
 # drives a real `POST /api/v1/sql` request through ravel-server's own handler
 # and its `build_sql_state` wiring, because proving a CLI-written declaration

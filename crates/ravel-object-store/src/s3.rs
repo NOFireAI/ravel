@@ -2937,6 +2937,19 @@ impl ObjectStoreBackend for S3Store {
         connector::scope(StoreOp::ListDelimited, self.lister.list_delimited(prefix)).await
     }
 
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::ObjectPage, StoreError> {
+        let after = page.as_ref().map(|PageToken(after)| after.as_str());
+        connector::scope(
+            StoreOp::List,
+            self.lister.list_objects(prefix, after, self.page_size),
+        )
+        .await
+    }
+
     async fn list_versions(
         &self,
         prefix: &str,

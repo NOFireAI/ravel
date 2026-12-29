@@ -1111,6 +1111,17 @@ impl<S: ObjectStoreBackend> ObjectStoreBackend for InstrumentedStore<S> {
         result
     }
 
+    async fn list_objects(
+        &self,
+        prefix: &str,
+        page: Option<PageToken>,
+    ) -> Result<crate::ObjectPage, StoreError> {
+        let issued = self.issue(StoreOp::List);
+        let result = self.inner.list_objects(prefix, page).await;
+        issued.complete(0, &result);
+        result
+    }
+
     async fn list_versions(
         &self,
         prefix: &str,
