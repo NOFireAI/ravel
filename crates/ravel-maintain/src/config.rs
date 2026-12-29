@@ -2928,9 +2928,13 @@ pub struct CompactorConfig {
     /// every unit inline. Carried in the config so `..CompactorConfig::default()`
     /// call sites are unaffected.
     pub read_gate: MaintainReadGate,
-    /// The handle [`crate::scan::scan_and_maintain_with_memo`] compacts a
-    /// bucket through, in place of the one it was given, which its retention
-    /// keeps. `None` uses the given handle for both.
+    /// The handle a pass that runs a bucket's retention and then its compaction
+    /// compacts through, in place of the one it was given, which its retention
+    /// keeps: [`crate::scan::scan_and_maintain_with_memo`],
+    /// [`crate::retention::maintain_bucket`] and
+    /// [`crate::retention::maintain_bucket_with_reach`]. `None` uses the given
+    /// handle for both. [`crate::scan::scan_and_compact`] does not read this:
+    /// its caller passes the handle to compact through as its store.
     pub compaction_store: Option<CompactionStore>,
     /// Optional test-injectable ledger of the run's store requests and wire
     /// bytes, split by the phase that issued them (ADR-0996 task 996-8).

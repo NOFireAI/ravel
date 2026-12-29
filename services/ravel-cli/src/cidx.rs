@@ -67,7 +67,7 @@ impl CidxSource {
             );
         }
         Ok(Self::Store {
-            store: build_store(args)?,
+            store: build_store(args)?.harness(),
             key: key_or_path.to_string(),
         })
     }
