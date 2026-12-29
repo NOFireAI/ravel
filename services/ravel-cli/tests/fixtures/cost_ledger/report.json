@@ -468,7 +468,7 @@
         "nanodollars": 10140286,
         "reason": null
       },
-      "basis": "The queries are those that completed and reported accounting. The cost includes the requests of queries that failed, timed out or were cancelled, so the figure can read high. A Flight SQL statement counts once when it is planned and once for each result stream, also one that failed, so with Flight SQL the figure can read low.",
+      "basis": "The queries are those that completed and reported accounting. The cost includes the requests of queries that failed, timed out or were cancelled, so the figure can read high. A Flight SQL statement counts once when it is planned and once for each result stream, also one that failed, so with Flight SQL the figure can read low. The queries of alert rules are in the cost and not in the divisor.",
       "queries": 50,
       "queries_by_workload_class": {
         "background": 10,

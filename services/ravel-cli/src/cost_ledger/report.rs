@@ -33,7 +33,7 @@ pub const ROUNDING: &str = "Costs are summed and divided exactly. Each printed c
 
 /// Why a figure with a row that has calls and no attempts is not known.
 const NO_ATTEMPTS: &str =
-    "the store counts no billed attempts for calls in this figure, so their cost is not known";
+    "calls in this figure have no counted attempt, so their cost is not known";
 
 const ROWS_BASIS: &str = "The rows are those that the shard buffers took, not committed rows. A \
      row whose flush later failed is counted, so the figure can read low. A row still buffered at \
@@ -43,7 +43,8 @@ const ROWS_BASIS: &str = "The rows are those that the shard buffers took, not co
 const QUERIES_BASIS: &str = "The queries are those that completed and reported accounting. The \
      cost includes the requests of queries that failed, timed out or were cancelled, so the figure \
      can read high. A Flight SQL statement counts once when it is planned and once for each result \
-     stream, also one that failed, so with Flight SQL the figure can read low.";
+     stream, also one that failed, so with Flight SQL the figure can read low. The queries of \
+     alert rules are in the cost and not in the divisor.";
 pub const INVENTORY_NOT_CHECKED: &str = "The command cannot check that the inventory and the \
      scrapes are of the same bucket and the same time.";
 
