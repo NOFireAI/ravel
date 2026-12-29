@@ -2187,7 +2187,11 @@ attribute cap) is rejected **fail-fast**. The run stops at the first bad
 row, prints a per-row error, and exits non-zero. Batches durable before that
 row stay durable.
 
-A failed flush (an object-store PUT failure) exits non-zero. A failure
+A failed flush (an object-store PUT failure) exits non-zero. The loader
+makes five attempts at a data object PUT or a commit record PUT that fails
+with a retryable error, and then gives up on that flush. It does not retry
+until the flush deadline, as `ravel-server` does by default: the waits
+between the five attempts add up to at most 1.5 s. A failure
 mid-file is a **partial load, not a rollback**. The run prints:
 
 - the commit tokens durable from batches completed before the failure

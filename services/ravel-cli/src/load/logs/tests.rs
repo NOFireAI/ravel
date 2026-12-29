@@ -5396,6 +5396,24 @@ fn the_loader_config_carries_the_stamp_aggregate_opt_out() {
     }
 }
 
+/// A load limits the retries of each PUT to four, where the ingest default has
+/// no count limit (issue #5664), and the logs loader's own config keeps that.
+#[test]
+fn a_load_limits_the_retries_of_each_put() {
+    assert_eq!(IngestConfig::default().put_retry_max_attempts, u32::MAX);
+    let shared = build_ingest_config(4, PER_BATCH_TARGET_BYTES, 4, None);
+    assert_eq!(shared.put_retry_max_attempts, 4);
+    let logs = log_load_ingest_config(
+        shared,
+        RlogZstdLevel::DEFAULT,
+        RlogGroupTargetBlocks::DEFAULT,
+        RlogChunkOrder::DEFAULT,
+        LoadPageChoice::default(),
+        DeclaredStatAggregates::default(),
+    );
+    assert_eq!(logs.put_retry_max_attempts, 4);
+}
+
 /// Issue #4212: the loader's router config carries `--page-choice` to the
 /// shard flush's RLOG writer whichever value it is, over a base whose own
 /// choice differs from it. The other writer levers carry through.

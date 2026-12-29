@@ -2430,7 +2430,7 @@ waiting for their ack.
 | required ingest mode (every OTLP and OTAP request) | `none` (`--required-ingest-mode`, `RAVEL_REQUIRED_INGEST_MODE`; `strict` overrides the default ingest mode and a `buffered` header; Remote Write ignores it) |
 | min_flush_bytes (object bytes, not buffered memory) | 256 KiB (`--min-flush-bytes`) |
 | idle_flush_byte_floor (object bytes, all three pipelines) | 0 = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |
-| put retries (each of the data and commit PUT) | no count limit (`put_retry_max_attempts` = `u32::MAX`; `--flush-put-retry-max-attempts`, `RAVEL_FLUSH_PUT_RETRY_MAX_ATTEMPTS`, sets one on `ravel-server`), until the flush's deadline; jittered backoff whose ceiling grows from 100 ms to 2 s |
+| put retries (each of the data and commit PUT) | no count limit (`put_retry_max_attempts` = `u32::MAX`; `--flush-put-retry-max-attempts`, `RAVEL_FLUSH_PUT_RETRY_MAX_ATTEMPTS`, sets one on `ravel-server`; `ravel-cli load` always sets 4), until the flush's deadline; jittered backoff whose ceiling grows from 100 ms to 2 s |
 | max in-flight ingest requests (process-wide) | 1024 (`--max-inflight-ingest-requests`, 0 = unlimited) |
 | max pending strict acks (process-wide, one budget shared by the three routers) | 8,192 (`--max-pending-strict-acks`, `RAVEL_MAX_PENDING_STRICT_ACKS`: the in-flight ingest ceiling times eight, 0 = unlimited, refused above the tokio semaphore maximum) |
 | max ingest buffer bytes (process-wide, all signals) | 512 MiB (`--max-ingest-buffer-bytes`, 0 = unlimited) |
