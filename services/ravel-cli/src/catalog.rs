@@ -23,7 +23,7 @@ use ravel_types::{Signal, TenantHash, TenantId};
 use uuid::Uuid;
 
 use crate::maintain::SignalArg;
-use crate::store::{StoreSelection, require_tenant_data_present};
+use crate::store::{StoreSelection, TaskCallMeter, TaskCalls, require_tenant_data_present};
 
 /// HEAD object key (docs/catalog-and-mvcc.md key layout, frozen format).
 /// Duplicated here rather than imported: `ravel-catalog` only exposes the
@@ -591,6 +591,7 @@ async fn fold_core(
     json: bool,
     column_stats_ceiling_override: Option<u64>,
 ) -> anyhow::Result<(FoldReport, String)> {
+    let (store, meter) = TaskCallMeter::wrap(store);
     refuse_series_index_on_compat_store(store.as_ref(), metrics_series_index).await?;
     let mut catalog_config = CatalogConfig {
         shard_count,
@@ -657,6 +658,7 @@ async fn fold_core(
                     seal_margin_ns,
                     part_max_entries,
                     None,
+                    &meter.calls(),
                     json,
                 )?;
                 print!("{out}");
@@ -675,6 +677,7 @@ async fn fold_core(
         seal_margin_ns,
         part_max_entries,
         figures,
+        &meter.calls(),
         json,
     )?;
     print!("{out}");
@@ -961,6 +964,23 @@ impl std::fmt::Display for RefoldHoursLeft {
 
 impl std::error::Error for RefoldHoursLeft {}
 
+/// Add [`TaskCalls::FIELD`] to a JSON report, refusing one that has it.
+fn insert_task_calls(value: &mut serde_json::Value, calls: &TaskCalls) -> anyhow::Result<()> {
+    let calls = serde_json::to_value(calls)
+        .map_err(|err| anyhow::anyhow!("failed to serialize the store calls: {err}"))?;
+    let Some(obj) = value.as_object_mut() else {
+        anyhow::bail!("the report did not serialize to a JSON object");
+    };
+    if obj.insert(TaskCalls::FIELD.to_string(), calls).is_some() {
+        anyhow::bail!(
+            "the report now has a `{0}` field, which collides with the report-level key of the \
+             same name; rename one of them",
+            TaskCalls::FIELD
+        );
+    }
+    Ok(())
+}
+
 /// Renders a [`FoldReport`] either as JSON (`json: true`) or as the
 /// human-readable field-by-field report (`json: false`). Both forms print
 /// every field on the struct: a reader without `--json` must never be
@@ -972,6 +992,7 @@ fn render_fold_report(
     seal_margin_ns: i64,
     snapshot_part_max_entries: usize,
     refold: Option<RefoldFigures>,
+    calls: &TaskCalls,
     json: bool,
 ) -> anyhow::Result<String> {
     if json {
@@ -1050,6 +1071,7 @@ fn render_fold_report(
                 }
             }
         }
+        insert_task_calls(&mut value, calls)?;
         let body = serde_json::to_string_pretty(&value)
             .map_err(|err| anyhow::anyhow!("failed to serialize fold report: {err}"))?;
         return Ok(format!("{body}\n"));
@@ -1221,6 +1243,7 @@ fn render_fold_report(
     let retired_hours = serde_json::to_string(&report.retired_hours)
         .map_err(|err| anyhow::anyhow!("failed to serialize retired_hours: {err}"))?;
     out.push_str(&format!("retired_hours: {retired_hours}\n"));
+    out.push_str(&calls.text());
     Ok(out)
 }
 
@@ -1469,6 +1492,7 @@ pub async fn rebuild_key_index_outcome_with_series_index(
     metrics_series_index_max_ratio_ppm: u32,
     json: bool,
 ) -> anyhow::Result<(Result<KeyIndexRebuildReport, KeyIndexRebuildError>, String)> {
+    let (store, meter) = TaskCallMeter::wrap(store);
     refuse_series_index_on_compat_store(store.as_ref(), metrics_series_index).await?;
     let tenant_hash = TenantId::new(tenant).hash();
     require_tenant_data_present(
@@ -1504,7 +1528,7 @@ pub async fn rebuild_key_index_outcome_with_series_index(
         Err(err) => err.report(),
     };
     let out = match report {
-        Some(report) => render_rebuild_report(report, selection, signal, json)?,
+        Some(report) => render_rebuild_report(report, selection, signal, &meter.calls(), json)?,
         None => String::new(),
     };
     Ok((result, out))
@@ -1517,6 +1541,7 @@ pub fn render_rebuild_report(
     report: &KeyIndexRebuildReport,
     selection: StoreSelection,
     signal: SignalArg,
+    calls: &TaskCalls,
     json: bool,
 ) -> anyhow::Result<String> {
     if json {
@@ -1541,6 +1566,7 @@ pub fn render_rebuild_report(
                 );
             }
         }
+        insert_task_calls(&mut value, calls)?;
         let body = serde_json::to_string_pretty(&value)
             .map_err(|err| anyhow::anyhow!("failed to serialize rebuild report: {err}"))?;
         return Ok(format!("{body}\n"));
@@ -1667,6 +1693,7 @@ pub fn render_rebuild_report(
             attempt.parts_published
         ));
     }
+    out.push_str(&calls.text());
     Ok(out)
 }
 
@@ -3047,6 +3074,7 @@ mod tests {
                 0,
                 1,
                 None,
+                &TaskCalls::default(),
                 json,
             )
             .expect("render")
@@ -3164,6 +3192,7 @@ mod tests {
                 0,
                 1,
                 None,
+                &TaskCalls::default(),
                 false,
             )
             .expect("render")
@@ -3204,6 +3233,7 @@ mod tests {
             &report,
             StoreSelection::explicit(crate::store::StoreKind::Memory),
             SignalArg::Metrics,
+            &TaskCalls::default(),
             false,
         )
         .expect("render");
