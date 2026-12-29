@@ -1,0 +1,32 @@
+{
+  "report_version": 1,
+  "store": "s3",
+  "prefix": "",
+  "now_unix_ms": 1798502400000,
+  "total": {
+    "objects": 124,
+    "bytes": 13958643712,
+    "complete": true,
+    "left_out": []
+  },
+  "storage_classes": [
+    {
+      "storage_class": "STANDARD",
+      "objects": 120,
+      "bytes": 10737418240,
+      "nanodollars_per_month": null
+    },
+    {
+      "storage_class": "STANDARD_IA",
+      "objects": 4,
+      "bytes": 3221225472,
+      "nanodollars_per_month": null
+    }
+  ],
+  "pricing": {
+    "profile": null,
+    "nanodollars_per_month": null,
+    "priced_bytes": 0,
+    "unpriced_bytes": 13958643712
+  }
+}

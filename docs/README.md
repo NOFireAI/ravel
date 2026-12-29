@@ -71,7 +71,8 @@ list every page by kind.
   and reading the trail is itself audited.
 - [guides/inspecting-data.md](guides/inspecting-data.md): `ravel-cli`
   worked examples that read segments, commit records and catalog listings
-  from the bucket, to show what is stored.
+  from the bucket, to show what is stored, and that price the store requests
+  between two saved scrapes of `/metrics`.
 - [guides/mcp-server.md](guides/mcp-server.md): the MCP server for an AI
   agent host. How to connect, the tools grouped by task, the result
   envelope field by field, budgets and cursors, and what an empty result

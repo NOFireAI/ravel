@@ -13,6 +13,7 @@ pub mod cli_profiling;
 pub mod compact_cost;
 pub mod compat;
 pub mod copy_census;
+pub mod cost_ledger;
 pub mod erase;
 pub mod export;
 #[cfg(test)]

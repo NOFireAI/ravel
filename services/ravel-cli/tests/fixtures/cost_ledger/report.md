@@ -1,0 +1,110 @@
+# Cost ledger
+
+## Inputs
+
+- before: `before.prom`, the scrape carries no time
+- after: `after.prom`, the scrape carries no time
+- interval: not known, a scrape carries no time
+- mode: `all`
+- inventory: `inventory.json`, store `s3`, prefix "", taken at Unix ms 1798502400000
+- store cost profile: `profile.toml`
+
+## Price profile
+
+```toml
+name = "fixture-prices"
+put_class_nanodollars = 5000
+get_class_nanodollars = 400
+delete_class_nanodollars = 100
+transfer_nanodollars_per_gib = 0
+retrieval_nanodollars_per_gib = 10000000
+[storage_nanodollars_per_gib_month]
+STANDARD = 23000000
+STANDARD_IA = 12500000
+```
+
+The request cost of a row is its attempts times the profile's price for the class they bill in. Attempts and not calls: the provider bills a retry. A multipart abort is priced as a delete. The byte cost of a get is its payload bytes times the profile's transfer and retrieval prices; other operations have none.
+
+Request costs are exact. A cost divided by GiB, rows or queries is rounded down to a whole nanodollar once, at that division.
+
+## Store requests by task and operation
+
+| Task | Operation | Calls | Cancelled calls | Attempts | Attempts by kind | Retries | Failed calls by class | Bytes | Wire bytes sent | Wire bytes received | Request cost | Byte cost | Cost |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ingest | put | 1000 | 1 | 1025 | multipart_abort 1, multipart_complete 2, multipart_create 2, multipart_part 10, whole 1010 | 12 | already_exists 3, throttled 1 | 971500000 | 983000000 | 4096 | $0.005120100 | not priced | $0.005120100 |
+| ingest | get | 50 | 0 | 50 | whole 50 | 0 | not_found 40 | 1024 | 0 | 9000 | $0.000020000 | $0.000000009 | $0.000020009 |
+| compaction | put | 4 | 0 | 4 | whole 4 | 0 | - | 2147483648 | 2147483648 | 0 | $0.000020000 | not priced | $0.000020000 |
+| compaction | get | 20 | 0 | 65 | range 60, whole 5 | 1 | - | 3221225472 | 0 | 3221225984 | $0.000026000 | $0.030000000 | $0.030026000 |
+| maintenance | list | 6 | 0 | 7 | whole 7 | 1 | - | 0 | 0 | 60000 | $0.000035000 | not priced | $0.000035000 |
+| maintenance | delete | 30 | 0 | 30 | whole 30 | 0 | - | 0 | 0 | 0 | $0.000003000 | not priced | $0.000003000 |
+| fold | put | 3 | 0 | 3 | whole 3 | 0 | precondition_failed 1 | 30000 | 30000 | 200 | $0.000015000 | not priced | $0.000015000 |
+| resolve | list | 10 | 0 | 10 | whole 10 | 0 | - | 0 | 0 | 100000 | $0.000050000 | not priced | $0.000050000 |
+| plan | get | 8 | 0 | 8 | whole 8 | 0 | - | 8192 | 0 | 8192 | $0.000003200 | $0.000000076 | $0.000003276 |
+| probe | get | 16 | 0 | 16 | range 16 | 0 | - | 65536 | 0 | 65536 | $0.000006400 | $0.000000610 | $0.000007010 |
+| scan | get | 100 | 3 | 200 | range 180, whole 20 | 2 | timeout 1 | 1073741824 | 0 | 1073741831 | $0.000080000 | $0.010000000 | $0.010080000 |
+| harness | get | 1 | 0 | 1 | whole 1 | 0 | - | 0 | 0 | 0 | $0.000000400 | $0.000000000 | $0.000000400 |
+| control | head | 5 | 0 | 5 | whole 5 | 0 | - | 0 | 0 | 0 | $0.000002000 | not priced | $0.000002000 |
+| control | list_delimited | 2 | 0 | 2 | whole 2 | 0 | - | 0 | 0 | 700 | $0.000010000 | not priced | $0.000010000 |
+| all | all | 1255 | 4 | 1426 | multipart_abort 1, multipart_complete 2, multipart_create 2, multipart_part 10, range 256, whole 1155 | 16 | already_exists 3, not_found 40, precondition_failed 1, throttled 1, timeout 1 | 7414055696 | 3130513648 | 4295215539 | $0.005391100 | $0.040000695 | $0.045391795 |
+
+52 more pairs of task and operation have no figure other than zero.
+
+Idempotency probe GETs, in the `ingest` `get` row too: logs 26, spans 3.
+
+Bucket-protection control plane, in no row and no total: 3 requests, $0.000001200 at the GET-class price.
+
+## Ingest data PUTs by flush trigger
+
+| Trigger | Signal | Data objects put | Body bytes |
+|---|---|---|---|
+| size | metrics | 100 | 800000000 |
+| age | logs | 300 | 150000000 |
+| age_adaptive | metrics | 50 | 20000000 |
+| arrival | logs | 20 | 1000000 |
+| manual | spans | 1 | 500 |
+| all | all | 471 | 971000500 |
+
+13 more pairs of trigger and signal are zero.
+
+## Unit costs
+
+- Per billion rows: $7.343012857. Tasks: ingest, $0.005140109. Rows admitted into shard buffers: 700000 (logs 250000, metrics 400000, spans 50000).
+- Per 1,000 queries: $0.202805720. Tasks: resolve, plan, probe, scan, $0.010140286. Queries: 50 (background 10, interactive 40). The figure is over all workload classes: store cost is not split by class.
+- Per retained GiB-month: $0.020576923. No task: the storage table below.
+
+Background cost, in no unit cost:
+
+- compaction: $0.030046000, attempts 69
+- maintenance: $0.000038000, attempts 37
+- fold: $0.000015000, attempts 3
+- control: $0.000012000, attempts 7
+- total: $0.030111000
+
+Apart, in no unit cost and not background:
+
+- harness: $0.000000400, attempts 1
+- unattributed: $0.000000000, attempts 0
+- total: $0.000000400
+
+## Storage at rest
+
+| Storage class | Objects | Bytes | Cost per month |
+|---|---|---|---|
+| STANDARD | 120 | 10737418240 | $0.230000000 |
+| STANDARD_IA | 4 | 3221225472 | $0.037500000 |
+| all | 124 | 13958643712 | $0.267500000 |
+
+Complete: yes.
+
+## Not measured
+
+- KMS requests: the object store sends them, not Ravel, and no family counts them.
+- CPU and memory: the profile has no price for them.
+- network path charges (transfer, NAT, cross-zone): a scrape does not say which path a byte took; the transfer price of the profile, when it has one, is applied to the payload of every get.
+- bytes of error bodies nobody read: wire bytes are counted as they are read.
+- requests of processes not scraped: the two scrapes are of one process.
+- minimum billable sizes and durations of storage classes: the storage cost is the listed bytes times the price.
+
+## Bill
+
+no bill joined
