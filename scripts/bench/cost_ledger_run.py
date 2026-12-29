@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Client and judge of scripts/bench/cost-ledger-run.sh (issue #5663, ADR-5559
+decisions 7 and 8). Standard library only.
+
+usage:
+  cost_ledger_run.py send    --url U --token-file F --requests N --records N
+                             --services N --series N --interval-ms N
+                             --window-max S --out client.tsv
+  cost_ledger_run.py query   --url U --token-file F --rounds N --rows N
+                             --series N --out client.tsv
+  cost_ledger_run.py scrape  --url U --out F
+  cost_ledger_run.py wait    --url U --for flushed --timeout S
+  cost_ledger_run.py wait    --url U --for background --since F --timeout S
+  cost_ledger_run.py tenant  --scrape F
+  cost_ledger_run.py judge   --run DIR
+
+send     N OTLP log requests and N OTLP metric requests, in turn, one pair every
+         interval-ms, with no ingest-mode header. Stops at the first request
+         that is not acknowledged in full.
+query    the queries of QUERIES, N rounds, each checked against its answer.
+wait     flushed: until no acknowledged log or metric row is only in memory.
+         background: until two maintenance passes and two catalog folds each of
+         logs and metrics ended after the scrape F. The first of two may have
+         been running at that scrape; the second was not.
+tenant   the one tenant hash in the admission counters of a scrape.
+judge    reads DIR/expected.tsv and the files of the run, writes DIR/judged.md
+         and exits 1 unless every figure of expected.tsv was found exactly once
+         and is inside its band.
+
+Exit: 0 done, 1 refused or failed, 2 or 64 bad usage.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compat"))
+from drill_payload import f_bytes, f_double, f_fixed64, f_str, f_varint, kv, resource  # noqa: E402
+
+GAUGE = "cost_ledger_gauge"
+REGIONS = 5
+SIGNALS = ("logs", "metrics")
+UNWRITTEN = "ravel_ingest_acknowledged_rows_unwritten"
+LAST_PASS = "ravel_maintain_last_cycle_completed_timestamp_seconds"
+FOLDS = "ravel_catalog_fold_cycles_total"
+ACKS = "ravel_ingest_acknowledgements_total"
+CALLS = "ravel_store_calls_total"
+ADMITTED = "ravel_admission_admitted_total"
+# Every op of the store families; a scrape has a series for each, zeros included.
+OPS = ("put", "get", "head", "list", "list_delimited", "delete")
+
+SCOPE = f_bytes(1, f_str(1, "ravel-cost-ledger-run"))
+WORDS = (
+    "accepted allocated batch cache checkout client closed connection customer "
+    "deadline dispatch expired gateway handler inventory invoice latency lookup "
+    "partition payment queue rejected replica request response retry session "
+    "shipment socket timeout token upstream user worker"
+).split()
+
+
+def die(message):
+    sys.stderr.write("cost_ledger_run.py: %s\n" % message)
+    raise SystemExit(1)
+
+
+# --- payloads ----------------------------------------------------------------
+
+
+def logs_body(seq, records, services, now_ns, rng):
+    """One export: `records` records spread over `services` resources, so over
+    as many log streams. Every record has a timestamp of its own."""
+    out = []
+    for service in range(services):
+        rows = []
+        for n in range(service, records, services):
+            ts = now_ns + n
+            text = "%s id=%016x took=%dms" % (
+                " ".join(rng.choices(WORDS, k=12)),
+                rng.getrandbits(64),
+                rng.randrange(5000),
+            )
+            rows.append(
+                f_bytes(
+                    2,
+                    f_fixed64(1, ts)
+                    + f_fixed64(11, ts)
+                    + f_varint(2, 9)
+                    + f_str(3, "INFO")
+                    + f_bytes(5, f_str(1, text))
+                    + f_bytes(6, kv("http.route", "/api/%d" % rng.randrange(20)))
+                    + f_bytes(6, kv("request", str(seq))),
+                )
+            )
+        out.append(f_bytes(1, resource("cost-ledger-%02d" % service) + f_bytes(2, SCOPE + b"".join(rows))))
+    return b"".join(out)
+
+
+def metrics_body(series, now_ns, rng):
+    """One export: one gauge, one point for each of `series` label sets."""
+    points = b"".join(
+        f_bytes(
+            1,
+            f_bytes(7, kv("instance", "i-%05d" % n))
+            + f_bytes(7, kv("region", "r-%d" % (n % REGIONS)))
+            + f_fixed64(3, now_ns)
+            + f_double(4, round(rng.uniform(0, 1000), 3)),
+        )
+        for n in range(series)
+    )
+    metric = f_str(1, GAUGE) + f_bytes(5, points)
+    return f_bytes(1, resource("cost-ledger") + f_bytes(2, SCOPE + f_bytes(2, metric)))
+
+
+# --- HTTP --------------------------------------------------------------------
+
+
+class Client:
+    """One keep-alive connection. A request is sent once and never retried, so
+    what the server counts is what was sent."""
+
+    def __init__(self, url, token_file=None):
+        parts = urllib.parse.urlsplit(url)
+        self.connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=120)
+        self.headers = {}
+        if token_file:
+            with open(token_file, encoding="utf-8") as f:
+                self.headers["Authorization"] = "Bearer " + f.read().split("=", 1)[0].strip()
+
+    def call(self, method, path, body=None, content_type=None):
+        headers = dict(self.headers)
+        if content_type:
+            headers["Content-Type"] = content_type
+        self.connection.request(method, path, body=body, headers=headers)
+        response = self.connection.getresponse()
+        return response.status, response.read()
+
+
+def record(path, name, value):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("%s\t%s\n" % (name, value))
+
+
+def send(args):
+    client = Client(args.url, args.token_file)
+    rng = random.Random(5663)
+    sent = dict.fromkeys(SIGNALS, 0)
+    acknowledged = dict.fromkeys(SIGNALS, 0)
+    refused = None
+    start = time.monotonic()
+    for seq in range(args.requests):
+        time.sleep(max(0.0, start + seq * args.interval_ms / 1000 - time.monotonic()))
+        now = time.time_ns()
+        bodies = {
+            "logs": logs_body(seq, args.records, args.services, now, rng),
+            "metrics": metrics_body(args.series, now, rng),
+        }
+        for signal in SIGNALS:
+            sent[signal] += 1
+            status, answer = client.call("POST", "/v1/" + signal, bodies[signal], "application/x-protobuf")
+            # A full success is an empty ExportServiceResponse. Anything in the
+            # body is a partial success, which names rows the server refused.
+            if status == 200 and not answer:
+                acknowledged[signal] += 1
+            else:
+                refused = "%s request %d: HTTP %d %r" % (signal, seq, status, answer[:300])
+                break
+        if refused:
+            break
+    window = time.monotonic() - start
+    for signal in SIGNALS:
+        record(args.out, "requests_sent_" + signal, sent[signal])
+        record(args.out, "requests_acknowledged_" + signal, acknowledged[signal])
+    record(args.out, "send_window_seconds", "%.1f" % window)
+    if refused:
+        die("not acknowledged in full: " + refused)
+    if window > args.window_max:
+        die("sending took %.1f s, above the %d s the data PUT band assumes" % (window, args.window_max))
+
+
+# --- queries -----------------------------------------------------------------
+
+
+def scalar(data):
+    (sample,) = data["result"]
+    return float(sample["value"][1])
+
+
+# (name, path, parameters, what the answer must be). ROWS and SERIES stand for
+# the rows and the series sent; None accepts any answer that is not empty.
+QUERIES = (
+    ("metrics instant", "/api/v1/query", {"query": "count(%s)" % GAUGE}, scalar, "SERIES"),
+    (
+        "metrics range",
+        "/api/v1/query_range",
+        {"query": "sum by (region) (%s)" % GAUGE, "start": "-300", "end": "0", "step": "15"},
+        lambda data: len(data["result"]),
+        "REGIONS",
+    ),
+    (
+        "logs",
+        "/api/v1/query",
+        {"query": "sum(count_over_time(ravel_log_lines[15m]))"},
+        scalar,
+        "ROWS",
+    ),
+    ("series listing", "/api/v1/series", {"match[]": GAUGE, "start": "-900", "end": "0"}, len, "SERIES"),
+)
+
+
+def query(args):
+    client = Client(args.url, args.token_file)
+    want = {"SERIES": args.series, "ROWS": args.rows, "REGIONS": REGIONS}
+    sent = right = 0
+    wrong = []
+    for _ in range(args.rounds):
+        for name, path, parameters, read, expected in QUERIES:
+            now = time.time()
+            sending = {
+                k: "%.3f" % (now + int(v)) if k in ("start", "end") else v for k, v in parameters.items()
+            }
+            sent += 1
+            status, body = client.call("GET", path + "?" + urllib.parse.urlencode(sending))
+            try:
+                got = read(json.loads(body)["data"]) if status == 200 else "HTTP %d" % status
+            except (ValueError, KeyError, TypeError) as error:
+                got = repr(error)
+            if got == want[expected]:
+                right += 1
+            else:
+                wrong.append("%s: got %s, want %d: %r" % (name, got, want[expected], body[:300]))
+    record(args.out, "queries_sent", sent)
+    record(args.out, "queries_answered", right)
+    if wrong:
+        die("wrong answers:\n  " + "\n  ".join(wrong))
+
+
+# --- scrapes -----------------------------------------------------------------
+
+
+def samples(text, metric):
+    """[(labels, value)] of one metric in the Prometheus text format."""
+    found = []
+    for line in text.splitlines():
+        m = re.fullmatch(re.escape(metric) + r"(?:\{(.*)\})? (\S+)", line)
+        if m:
+            found.append((dict(re.findall(r'(\w+)="([^"]*)"', m[1] or "")), float(m[2])))
+    return found
+
+
+def one(text, metric, **labels):
+    """The value of the one series of `metric` with these labels."""
+    found = [v for have, v in samples(text, metric) if labels.items() <= have.items()]
+    if len(found) != 1:
+        die("%s%s is in the scrape %d times, not once" % (metric, labels or "", len(found)))
+    return found[0]
+
+
+def metrics_text(client):
+    status, body = client.call("GET", "/metrics")
+    if status != 200:
+        die("/metrics answered HTTP %d" % status)
+    return body.decode()
+
+
+def scrape(args):
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write(metrics_text(Client(args.url)))
+
+
+def wait(args):
+    client = Client(args.url)
+    deadline = time.monotonic() + args.timeout
+    text = metrics_text(client)
+    first = text
+    if args.since:
+        with open(args.since, encoding="utf-8") as f:
+            first = f.read()
+    seen = {one(first, LAST_PASS)}
+    while True:
+        if args.what == "flushed":
+            left = {signal: one(text, UNWRITTEN, signal=signal) for signal in SIGNALS}
+            done = not any(left.values())
+            state = "rows only in memory: %s" % left
+        else:
+            seen.add(one(text, LAST_PASS))
+            passes = len(seen) - 1
+            folds = {s: one(text, FOLDS, signal=s) - one(first, FOLDS, signal=s) for s in SIGNALS}
+            done = passes >= 2 and min(folds.values()) >= 2
+            state = "maintenance passes: %d, folds: %s" % (passes, folds)
+        if done:
+            print(state)
+            return
+        if time.monotonic() > deadline:
+            die("no %s after %d s; %s" % (args.what, args.timeout, state))
+        time.sleep(0.5)
+        text = metrics_text(client)
+
+
+def tenant(args):
+    with open(args.scrape, encoding="utf-8") as f:
+        hashes = {labels["tenant_hash"] for labels, value in samples(f.read(), ADMITTED) if value}
+    if len(hashes) != 1 or not re.fullmatch(r"[0-9a-f]{16,}", next(iter(hashes))):
+        die("%s names the tenants %s, not one tenant hash" % (ADMITTED, sorted(hashes)))
+    print(hashes.pop())
+
+
+# --- judge -------------------------------------------------------------------
+
+
+class Repeated(list):
+    """The values of a JSON key that one object has more than once."""
+
+
+def no_repeats_lost(pairs):
+    out = {}
+    for name, value in pairs:
+        if name in out:
+            before = out[name]
+            out[name] = Repeated([*before, value] if isinstance(before, Repeated) else [before, value])
+        else:
+            out[name] = value
+    return out
+
+
+def at(document, *path):
+    """Every value at `path`: none when a step is absent or null, more than one
+    when a key is repeated."""
+    values = [document]
+    for step in path:
+        values = [value[step] for value in values if isinstance(value, dict) and step in value]
+        values = [v for value in values for v in (value if isinstance(value, Repeated) else [value])]
+    return [value for value in values if value is not None]
+
+
+def total(groups):
+    """The sum of figures that each have to be there once: `[]` when one is
+    absent, two values when one is repeated."""
+    if any(not group for group in groups) or not groups:
+        return []
+    if any(len(group) > 1 for group in groups):
+        return [sum(group[0] for group in groups), sum(group[-1] for group in groups)]
+    return [sum(group[0] for group in groups)]
+
+
+def group_by(rows, *names):
+    groups = {}
+    for row in rows:
+        groups.setdefault(tuple(row.get(n) for n in names), []).append(row)
+    return groups
+
+
+def text_of(run, name):
+    try:
+        with open(os.path.join(run, name), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def rise(before, after, metric, labels, vary=None, values=(None,)):
+    """How far the counter rose between the scrapes, summed over `values` of the
+    label `vary`, each of which has to be in both scrapes once."""
+    groups = []
+    for value in values:
+        want = dict(labels, **({vary: value} if vary else {}))
+        first, second = (
+            [v for have, v in samples(text, metric) if want.items() <= have.items()] for text in (before, after)
+        )
+        if not first or not second:
+            return []
+        groups.append([b - a for a in first for b in second])
+    return total(groups)
+
+
+def measure(run):
+    """{figure: [value, ...]}, one value for each time the run has the figure."""
+    client = {}
+    for line in text_of(run, "client.tsv").splitlines():
+        name, value = line.split("\t")
+        client.setdefault(name, []).append(float(value))
+    exits = {}
+    for line in text_of(run, "exits.tsv").splitlines():
+        name, value = line.split("\t")
+        exits.setdefault(name, []).append(float(value))
+    before, after = text_of(run, "before.prom"), text_of(run, "after.prom")
+    try:
+        ledger = json.loads(text_of(run, "ledger.json"), object_pairs_hook=no_repeats_lost)
+    except ValueError:
+        ledger = {}
+    markdown = text_of(run, "ledger.md").splitlines()
+
+    found = {name: client.get(name, []) for name in ("send_window_seconds", "queries_sent", "queries_answered")}
+    puts = [row for rows in at(ledger, "ingest_data_puts", "rows") for row in rows]
+    for signal in SIGNALS:
+        for name in ("requests_sent_", "requests_acknowledged_"):
+            found[name + signal] = client.get(name + signal, [])
+        # One series per ack_mode and source; only this pair can move here.
+        found["requests_counted_" + signal] = rise(
+            before, after, ACKS, {"signal": signal, "ack_mode": "buffered", "source": "default"}
+        )
+        found["rows_admitted_" + signal] = at(
+            ledger, "unit_costs", "per_billion_rows", "rows_admitted_by_signal", signal
+        )
+        triggers = group_by([row for row in puts if row.get("signal") == signal], "trigger")
+        found["data_puts_" + signal] = total([[r["data_puts"] for r in rows] for rows in triggers.values()])
+    found["queries_counted"] = at(ledger, "unit_costs", "per_thousand_queries", "queries")
+    found["queries_interactive"] = at(
+        ledger, "unit_costs", "per_thousand_queries", "queries_by_workload_class", "interactive"
+    )
+    apart = [row for rows in at(ledger, "apart", "tasks") for row in rows]
+    for task in ("unattributed", "harness"):
+        found["calls_" + task] = rise(before, after, CALLS, {"task": task}, "op", OPS)
+        found["attempts_" + task] = [row["attempts"] for row in apart if row.get("task") == task]
+    found["ledger_exit_json"] = exits.get("ledger_json", [])
+    found["ledger_exit_markdown"] = exits.get("ledger_markdown", [])
+    found["bill_line"] = [1 for line in markdown if line == "no bill joined"]
+    return found, ledger
+
+
+def recorded(run, ledger):
+    """[(name, value)] of the figures nobody predicted."""
+    rows = []
+
+    def add(name, values, unit=""):
+        shown = " and ".join(str(v) for v in values)
+        rows.append((name, shown + unit if values else "not known"))
+
+    for unit in ("per_billion_rows", "per_thousand_queries", "per_gib_month"):
+        add(unit, at(ledger, "unit_costs", unit, "nanodollars"), " nanodollars")
+    add("cost of all requests", at(ledger, "requests", "total", "nanodollars"), " nanodollars")
+    add("cost of background tasks", at(ledger, "background", "nanodollars"), " nanodollars")
+    for row in [row for found in at(ledger, "requests", "rows") for row in found]:
+        add("attempts, %s %s" % (row.get("task"), row.get("op")), at(row, "attempts"))
+    add("data PUT body bytes", at(ledger, "ingest_data_puts", "body_bytes"))
+    try:
+        inventory = json.loads(text_of(run, "inventory.json"))
+    except ValueError:
+        inventory = {}
+    add("stored objects", at(inventory, "total", "objects"))
+    add("stored bytes", at(inventory, "total", "bytes"))
+    return rows
+
+
+def verdict(values, low, high):
+    if len(values) != 1:
+        return "FAIL: missing" if not values else "FAIL: present %d times" % len(values)
+    if not low <= values[0] <= high:
+        return "FAIL: outside the band"
+    return "pass"
+
+
+def number(value):
+    return "%d" % value if float(value).is_integer() else "%s" % value
+
+
+def judge(args):
+    expected = []
+    for line in text_of(args.run, "expected.tsv").splitlines():
+        name, low, high, formula = line.split("\t")
+        expected.append((name, float(low), float(high), formula))
+    names = [row[0] for row in expected]
+    if not names or len(names) != len(set(names)):
+        die("expected.tsv in %s is absent, empty or names a figure twice" % args.run)
+    found, ledger = measure(args.run)
+    if set(names) != set(found):
+        die("expected.tsv and the judge differ on the figures %s" % sorted(set(names) ^ set(found)))
+
+    failed = 0
+    out = ["# Cost ledger run", "", "```", text_of(args.run, "run.txt").rstrip(), "```", ""]
+    out += ["## Pre-registered figures", "", "| Figure | Expected | Measured | Verdict | Formula |", "|---|---|---|---|---|"]
+    for name, low, high, formula in expected:
+        values = found[name]
+        answer = verdict(values, low, high)
+        failed += answer != "pass"
+        band = number(low) if low == high else "%s to %s" % (number(low), number(high))
+        shown = " and ".join(number(v) for v in values) or "none"
+        out.append("| %s | %s | %s | %s | %s |" % (name, band, shown, answer, formula))
+    out += ["", "%d of %d figures passed." % (len(expected) - failed, len(expected)), ""]
+    out += ["## Recorded, not pre-registered, not judged", "", "| Figure | Measured |", "|---|---|"]
+    out += ["| %s | %s |" % row for row in recorded(args.run, ledger)]
+    table = "\n".join(out) + "\n"
+    with open(os.path.join(args.run, "judged.md"), "w", encoding="utf-8") as f:
+        f.write(table)
+    sys.stdout.write(table)
+    return 1 if failed else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(name, run, *flags):
+        sub = commands.add_parser(name)
+        sub.set_defaults(run_command=run)
+        for flag in flags:
+            sub.add_argument("--" + flag, required=True)
+        return sub
+
+    def numbers(sub, *flags):
+        for flag in flags:
+            sub.add_argument("--" + flag, required=True, type=int)
+
+    numbers(
+        command("send", send, "url", "token-file", "out"),
+        "requests", "records", "services", "series", "interval-ms", "window-max",
+    )
+    numbers(command("query", query, "url", "token-file", "out"), "rounds", "rows", "series")
+    command("scrape", scrape, "url", "out")
+    waiting = command("wait", wait, "url")
+    waiting.add_argument("--for", dest="what", required=True, choices=("flushed", "background"))
+    waiting.add_argument("--since")
+    numbers(waiting, "timeout")
+    command("tenant", tenant, "scrape")
+    judging = commands.add_parser("judge")
+    judging.set_defaults(run_command=judge)
+    judging.add_argument("--run", required=True)
+    args = parser.parse_args()
+    return args.run_command(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -204,8 +204,9 @@ RAVEL_IMAGE_VAR_REF='${RAVEL_IMAGE:-ghcr.io/nofireai/ravel-server:0.40.0}'
 # image that job also runs is started and pinned by
 # scripts/compat/drill-lib.sh, outside this scan's scope. Raised 14->15 when
 # that workflow's drill job began to copy the store's binary out of the same
-# image with docker create (issue #5570).
-RUN_IMAGE_EXPECTED_COUNT=15
+# image with docker create (issue #5570). Raised 15->16 when
+# cost-ledger-run.yml started a RustFS container (issue #5663).
+RUN_IMAGE_EXPECTED_COUNT=16
 
 # Of those, the number that must carry a digest pin: every reference except
 # the three shell-variable exemptions below. Update deliberately alongside
@@ -219,8 +220,9 @@ RUN_IMAGE_EXPECTED_COUNT=15
 # ack-upgrade-drill.yml's RustFS run above, which is digest pinned. Raised
 # 7->8 with retention-upgrade-drill.yml's RustFS run above, which is digest
 # pinned. Raised 8->9 with that workflow's docker create above, digest pinned
-# too.
-RUN_IMAGE_EXPECTED_PINNED_COUNT=9
+# too. Raised 9->10 with cost-ledger-run.yml's RustFS run above, which is digest
+# pinned.
+RUN_IMAGE_EXPECTED_PINNED_COUNT=10
 
 # The exact text of an extracted image argument (same stripping as the
 # extraction below: the whitespace-delimited token itself, quotes included
