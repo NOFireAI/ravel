@@ -41,8 +41,12 @@ pub trait ObjectStoreBackend: Send + Sync + 'static {
         -> Result<ListPage, StoreError>;
     /// One-level listing: entries directly under prefix plus common sub-prefixes.
     async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError>;
+    /// The pages of list with the storage class of each object. By default it
+    /// answers from list, with no class. See "Inventory listings" below.
+    async fn list_objects(&self, prefix: &str, page: Option<PageToken>)
+        -> Result<ObjectPage, StoreError>;
     /// Every stored version, the current ones included, one request per page.
-    /// The three inventory listings refuse with `Unsupported` by default. See
+    /// This listing and the next two refuse with `Unsupported` by default. See
     /// "Inventory listings" below.
     async fn list_versions(&self, prefix: &str, page: Option<PageToken>)
         -> Result<VersionPage, StoreError>;
@@ -701,8 +705,20 @@ below).
 ### Inventory listings (ADR-5559 decision 6)
 
 `list_versions`, `list_uploads` and `list_upload_parts` answer how many bytes a
-bucket holds beyond its current objects. `ravel-cli store inventory` is their
-only caller. No commit, read or delete path uses them.
+bucket holds beyond its current objects, and `list_objects` in what storage class
+the current objects are. `ravel-cli store inventory` is their only caller. No
+commit, read or delete path uses them.
+
+`list_objects` sends the requests of `list` and pages as it does. It differs from
+the other three, which the list below is about:
+
+- Each object has the storage class that the response gives it, or none.
+- The objects that no operation can address are among the others, in key order.
+- The default implementation answers from `list`, with no storage class.
+  `S3Store` overrides it, and the wrappers that forward the other three forward
+  it. Under a wrapper that does not, the classes are missing and nothing else.
+
+For `list_versions`, `list_uploads` and `list_upload_parts`:
 
 - The default implementation refuses with `Unsupported`. A caller reports the
   figure as unknown, which differs from zero: the bucket may hold versions that

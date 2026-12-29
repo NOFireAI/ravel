@@ -32,7 +32,10 @@ use super::bucket_config::{
     self, ControlPlaneError, RequestTarget, SigningClock, SystemSigningClock, XmlElement,
 };
 use super::connector;
-use crate::{DelimitedList, Etag, ListPage, ObjectMeta, PageToken, StoreError, Version};
+use crate::{
+    DelimitedList, Etag, ListPage, ListedObject, ObjectMeta, ObjectPage, PageToken, StoreError,
+    Version,
+};
 
 /// Largest ListObjectsV2 response body read. A 1000-key response of 1024-byte
 /// keys, URL-encoded to up to three times that, with its per-object metadata,
@@ -96,6 +99,8 @@ impl ListRequest<'_> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ListResponse {
     pub(crate) contents: Vec<ObjectMeta>,
+    /// The storage class of each of `contents`, in the same order.
+    pub(crate) storage_classes: Vec<Option<String>>,
     /// Each with its trailing `/`.
     pub(crate) common_prefixes: Vec<String>,
     pub(crate) is_truncated: bool,
@@ -108,18 +113,59 @@ pub(crate) trait ListFetch {
     async fn fetch(&self, request: &ListRequest<'_>) -> Result<ListResponse, StoreError>;
 }
 
-/// One `ListPage`: up to `page_size` raw keys under `prefix`, after
-/// `start_after`. Follows `NextContinuationToken` within the call, and hands
-/// back the raw last key as the page token when the last response was
-/// truncated.
+/// One `ListPage`: the entries of [`raw_page`], split into addressable and
+/// unaddressable ones.
 pub(crate) async fn list_page<F: ListFetch>(
     fetch: &F,
     prefix: &str,
     start_after: Option<&str>,
     page_size: usize,
 ) -> Result<ListPage, StoreError> {
+    let (listed, _, next) = raw_page(fetch, prefix, start_after, page_size).await?;
+    let (objects, unaddressable) = crate::classify_objects(prefix, listed);
+    Ok(ListPage {
+        objects,
+        next,
+        unaddressable,
+    })
+}
+
+/// One `ObjectPage`: the entries of [`raw_page`] with their storage classes.
+pub(crate) async fn object_page<F: ListFetch>(
+    fetch: &F,
+    prefix: &str,
+    start_after: Option<&str>,
+    page_size: usize,
+) -> Result<ObjectPage, StoreError> {
+    let (listed, storage_classes, next) = raw_page(fetch, prefix, start_after, page_size).await?;
+    let objects = listed
+        .into_iter()
+        .zip(storage_classes.into_iter().chain(std::iter::repeat(None)))
+        .map(|(meta, storage_class)| ListedObject {
+            key: meta.key,
+            size: meta.size,
+            storage_class,
+            last_modified_unix_ms: meta.last_modified_unix_ms,
+        })
+        .collect();
+    Ok(ObjectPage { objects, next })
+}
+
+/// Listed entries, the storage class of each, and the next page's token.
+type RawPage = (Vec<ObjectMeta>, Vec<Option<String>>, Option<PageToken>);
+
+/// Up to `page_size` raw keys under `prefix`, after `start_after`. Follows
+/// `NextContinuationToken` within the call, and hands back the raw last key as
+/// the page token when the last response was truncated.
+async fn raw_page<F: ListFetch>(
+    fetch: &F,
+    prefix: &str,
+    start_after: Option<&str>,
+    page_size: usize,
+) -> Result<RawPage, StoreError> {
     let page_size = page_size.max(1);
     let mut listed: Vec<ObjectMeta> = Vec::new();
+    let mut storage_classes: Vec<Option<String>> = Vec::new();
     let mut token: Option<String> = None;
     let mut empty_responses = 0usize;
     let truncated = loop {
@@ -144,6 +190,7 @@ pub(crate) async fn list_page<F: ListFetch>(
             empty_responses = 0;
         }
         listed.extend(response.contents);
+        storage_classes.extend(response.storage_classes);
         if !response.is_truncated {
             break false;
         }
@@ -157,12 +204,7 @@ pub(crate) async fn list_page<F: ListFetch>(
     } else {
         None
     };
-    let (objects, unaddressable) = crate::classify_objects(prefix, listed);
-    Ok(ListPage {
-        objects,
-        next,
-        unaddressable,
-    })
+    Ok((listed, storage_classes, next))
 }
 
 /// The whole delimited listing under `prefix`, following
@@ -266,8 +308,17 @@ pub(crate) fn parse_list_bucket_result(body: &[u8]) -> Result<ListResponse, Cont
         .filter(|token| !token.is_empty());
 
     let mut contents = Vec::new();
+    let mut storage_classes = Vec::new();
     for entry in root.children_named("Contents") {
         contents.push(parse_contents(entry, encoded)?);
+        // Only an inventory reads the class, so a malformed one fails no
+        // listing: it is reported as absent.
+        let class = entry.single("StorageClass").ok().flatten();
+        storage_classes.push(
+            class
+                .map(|element| element.value().to_string())
+                .filter(|name| !name.is_empty()),
+        );
     }
     let mut common_prefixes = Vec::new();
     for entry in root.children_named("CommonPrefixes") {
@@ -280,6 +331,7 @@ pub(crate) fn parse_list_bucket_result(body: &[u8]) -> Result<ListResponse, Cont
     }
     Ok(ListResponse {
         contents,
+        storage_classes,
         common_prefixes,
         is_truncated,
         next_token,
@@ -491,6 +543,25 @@ impl ListClient {
         page_size: usize,
     ) -> Result<ListPage, StoreError> {
         list_page(
+            &Bound {
+                client: self,
+                prefix,
+            },
+            prefix,
+            start_after,
+            page_size,
+        )
+        .await
+    }
+
+    /// [`Self::list_page`] with the storage class of each object.
+    pub(crate) async fn list_objects(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        page_size: usize,
+    ) -> Result<ObjectPage, StoreError> {
+        object_page(
             &Bound {
                 client: self,
                 prefix,
@@ -1060,9 +1131,9 @@ mod tests {
     fn truncated(keys: &[&str], token: &str) -> ListResponse {
         ListResponse {
             contents: keys.iter().map(|k| meta(k)).collect(),
-            common_prefixes: Vec::new(),
             is_truncated: true,
             next_token: Some(token.to_string()),
+            ..ListResponse::default()
         }
     }
 

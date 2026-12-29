@@ -1,0 +1,155 @@
+{
+  "report_version": 1,
+  "store": "memory",
+  "prefix": "",
+  "now_unix_ms": 1800000000000,
+  "total": {
+    "objects": 41,
+    "bytes": 16782681,
+    "complete": false,
+    "left_out": [
+      "noncurrent",
+      "incomplete_upload"
+    ]
+  },
+  "states": [
+    {
+      "state": "current",
+      "available": true,
+      "objects": 41,
+      "bytes": 16782681,
+      "reason": null
+    },
+    {
+      "state": "noncurrent",
+      "available": false,
+      "objects": null,
+      "bytes": null,
+      "reason": "this backend does not list object versions"
+    },
+    {
+      "state": "held",
+      "available": false,
+      "objects": null,
+      "bytes": null,
+      "reason": "a listing does not show holds: legal holds are in the bodies of audit records, and the format-version hold depends on the version inside each data object. Held objects are counted in the other states"
+    },
+    {
+      "state": "delayed",
+      "available": false,
+      "objects": null,
+      "bytes": null,
+      "reason": "a listing does not show what a compaction record, rewrite record or tombstone names, nor the protection horizon in sys/gc. Objects waiting for deletion are counted in the other states"
+    },
+    {
+      "state": "incomplete_upload",
+      "available": false,
+      "objects": null,
+      "bytes": null,
+      "reason": "this backend does not list multipart uploads"
+    }
+  ],
+  "key_classes": [
+    {
+      "key_class": "data_l0",
+      "objects": 12,
+      "bytes": 16563018
+    },
+    {
+      "key_class": "data_l1",
+      "objects": 7,
+      "bytes": 81951
+    },
+    {
+      "key_class": "commit_records",
+      "objects": 19,
+      "bytes": 4545
+    },
+    {
+      "key_class": "catalog",
+      "objects": 0,
+      "bytes": 0
+    },
+    {
+      "key_class": "index",
+      "objects": 0,
+      "bytes": 0
+    },
+    {
+      "key_class": "count_index",
+      "objects": 1,
+      "bytes": 131072
+    },
+    {
+      "key_class": "unclassified",
+      "objects": 2,
+      "bytes": 2095
+    }
+  ],
+  "age_bands": [
+    {
+      "age_band": "under_1d",
+      "min_age_days": 0,
+      "max_age_days": 1,
+      "objects": 0,
+      "bytes": 0
+    },
+    {
+      "age_band": "1d_to_7d",
+      "min_age_days": 1,
+      "max_age_days": 7,
+      "objects": 0,
+      "bytes": 0
+    },
+    {
+      "age_band": "7d_to_30d",
+      "min_age_days": 7,
+      "max_age_days": 30,
+      "objects": 0,
+      "bytes": 0
+    },
+    {
+      "age_band": "30d_to_90d",
+      "min_age_days": 30,
+      "max_age_days": 90,
+      "objects": 0,
+      "bytes": 0
+    },
+    {
+      "age_band": "90d_and_over",
+      "min_age_days": 90,
+      "max_age_days": null,
+      "objects": 41,
+      "bytes": 16782681
+    },
+    {
+      "age_band": "unknown",
+      "min_age_days": null,
+      "max_age_days": null,
+      "objects": 0,
+      "bytes": 0
+    }
+  ],
+  "storage_classes": [
+    {
+      "storage_class": null,
+      "objects": 41,
+      "bytes": 16782681,
+      "nanodollars_per_month": null
+    }
+  ],
+  "pricing": {
+    "profile": null,
+    "nanodollars_per_month": null,
+    "priced_bytes": 0,
+    "unpriced_bytes": 16782681
+  },
+  "delete_markers": null,
+  "requests": {
+    "list_calls": 3,
+    "object_pages": 1,
+    "version_pages": 0,
+    "upload_pages": 0,
+    "upload_part_pages": 0
+  }
+}

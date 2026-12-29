@@ -197,8 +197,9 @@ pub use request_ledger::{
     RunRequestReport,
 };
 pub use retention::{
-    RetentionOutcome, SnapshotBlock, SnapshotReachability, maintain_bucket,
+    RetentionOutcome, SnapshotBlock, SnapshotReachability, held_out_of_window, maintain_bucket,
     maintain_bucket_with_reach, retention_sweep_bucket, retention_sweep_bucket_with_reach,
+    sweep_delete_keys,
 };
 pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite_and_publish};
 pub use rlog::RlogCodec;
@@ -233,10 +234,10 @@ pub use scrub::{
 pub use sweep::{
     CatalogSweepOutcome, ErasureRequestSweepOutcome, HeldBucket, IdemSweepOutcome, LeaseCheck,
     NoLeases, OrphanPass, OrphanSweepOutcome, QuarantineSweepOutcome, SupersededHolds,
-    SupersededSweepOutcome, SweepReport, sweep_erasure_requests, sweep_idempotency_markers,
-    sweep_orphans, sweep_quarantine, sweep_shard, sweep_shard_with_holds, sweep_shard_zoned,
-    sweep_shard_zoned_with_holds, sweep_superseded, sweep_unreferenced_catalog_objects,
-    sweep_unreferenced_parts,
+    SupersededSweepOutcome, SupersededUnits, SweepReport, read_superseded_units,
+    sweep_erasure_requests, sweep_idempotency_markers, sweep_orphans, sweep_quarantine,
+    sweep_shard, sweep_shard_with_holds, sweep_shard_zoned, sweep_shard_zoned_with_holds,
+    sweep_superseded, sweep_unreferenced_catalog_objects, sweep_unreferenced_parts,
 };
 pub use unnamed_marker::{
     MarkerAnchor, MarkerDecodeError, MarkerKind, MarkerReapOutcome, PinnedQueryWindow,

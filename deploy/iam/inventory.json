@@ -1,0 +1,17 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InventoryListBucket",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
+      "Resource": "arn:aws:s3:::my-ravel-bucket"
+    },
+    {
+      "Sid": "InventoryListUploadParts",
+      "Effect": "Allow",
+      "Action": "s3:ListMultipartUploadParts",
+      "Resource": "arn:aws:s3:::my-ravel-bucket/*"
+    }
+  ]
+}

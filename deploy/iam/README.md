@@ -1,10 +1,13 @@
 # IAM policy templates
 
 Four per-role templates: `gateway.json`, `query.json`, `maintain.json`,
-`admin.json`. Replace `my-ravel-bucket` and the KMS key placeholder before
-use. `crates/ravel-commit/tests/iam_templates.rs` pins the resource and
-action set of every statement in all four files; a hand edit that drifts
-from the pinned shape fails that suite.
+`admin.json`. Two more, `inventory.json` and `inventory-deletion-state.json`,
+are for one command and no server: see
+[Inventory listings](#inventory-listings-inventoryjson). Where this document
+says "all four", it does not mean those two. Replace `my-ravel-bucket` and the
+KMS key placeholder before use. `crates/ravel-commit/tests/iam_templates.rs`
+pins the resource and action set of every statement in the six files; a hand
+edit that drifts from the pinned shape fails that suite.
 
 ## Commit records (`t/*/*/c/*`) are deletable by design
 
@@ -1180,14 +1183,52 @@ reads are refused, the commands report every bucket condition as unknown, and
 that holds those four actions. Whether a shipped role should carry them is
 issue #2230.
 
-## Inventory listings: granted by no template
+## Inventory listings: `inventory.json`
 
-`ravel-cli store inventory` lists object versions, incomplete multipart uploads
-and the parts of each. No template here grants the actions those need:
-`s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and
-`s3:ListMultipartUploadParts`. Every `s3:ListBucket` statement in the four files
-carries an `s3:prefix` condition, and none of them allows the empty prefix. So
-under a shipped role:
+Two files are for an identity that runs `ravel-cli store inventory`. Neither
+grants a write or a delete.
+
+- `inventory.json` grants listings and no read of an object. The command needs
+  no more than this unless it runs with `--with-deletion-state`.
+- `inventory-deletion-state.json` grants `s3:GetObject`, and with it **the
+  identity can read the telemetry of every tenant**. Attach it, beside the first
+  file, only to an identity that runs `--with-deletion-state`.
+
+`inventory.json` has two statements:
+
+- `InventoryListBucket` lists objects, object versions and incomplete multipart
+  uploads. It has no prefix condition, so the identity can see every key of the
+  bucket.
+- `InventoryListUploadParts` lists the parts of each upload.
+
+`inventory-deletion-state.json` has one, `InventoryReadDeletionState`. It covers
+`sys/gc`, the records under `t/*/*/c/*`, and the data objects under `t/*/*/l0/*`
+and `t/*/*/l1/*`. The two kinds of hold need different parts of it:
+
+- Legal holds alone need only the keys of the audit hold shard: the commit
+  records under `t/*/u/c/0000/*` and the audit objects under `t/*/u/l0/0000/*`.
+- The format-version hold needs the data objects of every tenant, because it is
+  decided from the trailer of a data object. IAM cannot limit a grant to a
+  trailer.
+
+A role narrowed to the two audit patterns gets the objects that a legal hold
+covers directly. The tombstones and the compaction and rewrite records are then
+refused, and the objects of their buckets are reported as not known.
+
+With per-tenant KMS keys the identity also needs `kms:Decrypt` on each key, which
+neither file grants.
+
+A read that is refused, for a missing grant on the object or on its key, makes
+the command report the objects it decides as not known, with the key of the
+record and the reason `the credential may not read this object`. The command then
+exits non-zero.
+
+The policies were not tried against AWS.
+
+The four server templates grant none of `s3:ListBucketVersions`,
+`s3:ListBucketMultipartUploads` and `s3:ListMultipartUploadParts`. Every
+`s3:ListBucket` statement in them carries an `s3:prefix` condition, and none
+allows the empty prefix. So under one of those roles:
 
 | `--prefix` | `admin.json` | `gateway.json` | `query.json` | `maintain.json` |
 |---|---|---|---|---|
@@ -1200,31 +1241,6 @@ under a shipped role:
 "Current objects" is a report whose `noncurrent` and `incomplete_upload` rows
 are not available and whose `total.complete` is `false`. `t/` covers every
 tenant and leaves out `sys/`, `admission/` and `quarantine/`.
-
-For the full report, add two statements to the policy of the identity that runs
-the command. They have no prefix condition, so that identity can see every key
-of the bucket:
-
-```json
-[
-  {
-    "Sid": "InventoryListBucket",
-    "Effect": "Allow",
-    "Action": ["s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
-    "Resource": "arn:aws:s3:::my-ravel-bucket"
-  },
-  {
-    "Sid": "InventoryListUploadParts",
-    "Effect": "Allow",
-    "Action": "s3:ListMultipartUploadParts",
-    "Resource": "arn:aws:s3:::my-ravel-bucket/*"
-  }
-]
-```
-
-`s3:ListBucket` is not among them: where versions can be listed, the command
-does not send the plain object listing. The statements were not tried against
-AWS. Issue #5633 adds a role that carries them.
 
 ## EKS Pod Identity: one role per ServiceAccount
 

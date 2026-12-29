@@ -261,7 +261,9 @@ uploads where the store has them, and reports bytes and object counts by:
 
 - state: current, noncurrent, held (a legal hold or a version hold), delayed
   (named for deletion and inside the protection horizon), incomplete upload
-  (held and delayed are not reported: see the 2026-12-28 correction below);
+  (held and delayed are reported under a flag alone, and delayed is wider than
+  this: see the 2026-12-28 correction and the held-and-delayed correction
+  below);
 - key class: data by level, commit records, catalog, index, count index;
 - age band.
 
@@ -472,7 +474,7 @@ Four points of decision 6 differ from what task L6 (#5579) built.
   records, tombstones, compaction records and rewrite records. The command makes
   its report from listing calls only. Both rows print "not available" on every
   backend, and those objects are counted in the other states. Issue #5633 adds
-  the two rows behind a flag.
+  the two rows behind a flag (see the held-and-delayed correction below).
 - **Storage prices are not a field of `StoreCostProfile`.** They are in a new
   type, `StorePrices`, which wraps the profile and is read from the same file. A
   field would have changed the struct literals in crates outside the task:
@@ -569,3 +571,44 @@ decision 7 are not as it says, or are not said by it:
 
 The rest of decision 7 stands. The residual against a bill is #5581; until then
 every report ends in the line "no bill joined".
+
+## Correction (2026-12-29): held and delayed have figures behind a flag
+
+<!-- amendment-applies: sections="6. A read-only inventory of the bucket" pointer="held-and-delayed correction" -->
+
+Task L6b (#5633) added `store inventory --with-deletion-state`. Without the flag
+the command sends listing calls only and both rows are "not available", as the
+2026-12-28 correction says. With it:
+
+- **The command also reads.** It GETs the records that hold an object or name it
+  for deletion, under the task `harness`, and the report counts the GETs and
+  their bytes. It still writes and deletes nothing.
+- **Delayed is wider than decision 6 says.** It is every object that a tombstone,
+  a compaction record or a rewrite record names for deletion and that the bucket
+  still holds, in two figures: inside the protection horizon and past it. An
+  object past it is one that the sweep has not reached or may not delete. The
+  command does not say which.
+- **Held wins over delayed.** An object that a hold keeps and a record names is in
+  the held row, and in a figure of its own beside it. A hold on one object keeps
+  every object that the sweep would delete with it.
+- **Current leaves both out.** The three rows and the objects that are not known
+  add up to the current objects of the listing. This changes the meaning of the
+  row, so a report with the flag has `report_version` 2. The total does not
+  change, and the ledger of decision 7 takes both versions.
+- **An unread record is not guessed around.** The objects it decides are in a
+  figure "not known" with the key of the record, and the command exits non-zero
+  after printing the report.
+- **Orphans, quarantined copies and what a time window alone retires stay in
+  current.** No record names them for deletion, and the windows are settings of
+  the maintain process that the bucket does not hold.
+
+The plain object listing now carries the storage class, through a new method of
+the store trait, `list_objects`. Its default answers from `list` with no class.
+A role that may not list versions gets a priced report on S3.
+
+`deploy/iam/inventory.json` is the role for the command, and grants listings
+only. `deploy/iam/inventory-deletion-state.json` adds the reads that the flag
+needs. It is a file of its own because it covers the data objects of every
+tenant, which an operator who wants the plain report must not be given.
+
+The rest of decision 6 stands.

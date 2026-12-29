@@ -1085,7 +1085,7 @@ async fn physical_sweep(
 /// version byte, the KEY_IDX prefix); RSPAN the same suffix GET plus up to two
 /// (a footer that did not fit, the KEY_IDX version byte). Each GET returns the
 /// object's total size, so no separate HEAD is needed.
-async fn held_out_of_window(
+pub async fn held_out_of_window(
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
     l0_data_keys: &[String],
@@ -1190,7 +1190,10 @@ async fn held_version(
 /// closes. The gate reads this iterator; the deletes below are still written
 /// out per class, so a new key class goes in both places, and
 /// `the_delete_set_is_every_class_in_delete_order` pins that they match.
-fn sweep_delete_keys<'a>(
+///
+/// `ravel-cli store inventory --with-deletion-state` builds the keys of a
+/// tombstoned bucket from this function too.
+pub fn sweep_delete_keys<'a>(
     listing: &'a BucketListing,
     l0_data_keys: &'a [String],
     l1_part_keys: &'a [String],

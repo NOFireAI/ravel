@@ -823,14 +823,26 @@ fn unpriced_bytes_and_a_prefix_make_the_storage_figure_incomplete() {
     );
 }
 
+/// Version 2 is `store inventory --with-deletion-state`. It moves objects
+/// between the state rows, and the total the ledger prices is the same.
+#[test]
+fn an_inventory_with_the_deletion_state_gives_the_same_ledger() {
+    let mut case = Case::new();
+    let plain = case.json();
+    let whole = fixture("inventory.json");
+    case.inventory = Some(whole.replace("\"report_version\": 1", "\"report_version\": 2"));
+    assert_ne!(case.inventory, Some(whole));
+    assert_eq!(case.json(), plain);
+}
+
 #[test]
 fn an_inventory_that_contradicts_itself_is_refused() {
     let whole = fixture("inventory.json");
     for (from, to, problem) in [
         (
             "\"report_version\": 1",
-            "\"report_version\": 2",
-            "report_version 2",
+            "\"report_version\": 3",
+            "report_version 3",
         ),
         (
             "\"complete\": true",

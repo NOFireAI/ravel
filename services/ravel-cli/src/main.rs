@@ -2321,20 +2321,25 @@ enum StoreCommand {
         expect_replication: bool,
     },
     /// Report the bytes and object counts at rest by state, key class, age
-    /// and storage class. Read-only: the report is made from listing requests
-    /// alone, and on a large bucket those cost money too. Building the store
-    /// sends no request on S3 and GCS; on Azure it sends Get Account
-    /// Information, as for any command that uses the store. States: `current`,
-    /// `noncurrent`, `held`, `delayed` and `incomplete_upload`; one the
-    /// listings cannot show is printed as not available with the reason, and
-    /// is `null` in JSON. `held` and `delayed` are not available on any
-    /// backend. `total` is the bytes and objects of every state row that has a
-    /// figure; `total.complete` in JSON, and `total complete` in the text form,
-    /// say whether `noncurrent` or `incomplete_upload` is left out of it. Age is the time since the last-modified time, or since the
-    /// start of an upload, in the bands [0, 1), [1, 7), [7, 30), [30, 90) and
-    /// 90 or more days; a time in the future counts in the first band, and an
-    /// entry with no time in a row of its own. Exits non-zero when the rows of
-    /// a breakdown do not add up to the total, after printing the report.
+    /// and storage class. Read-only: the report is made from listing requests,
+    /// and with `--with-deletion-state` from GETs of records too; on a large
+    /// bucket those cost money. Building the store sends no request on S3 and
+    /// GCS; on Azure it sends Get Account Information, as for any command that
+    /// uses the store. States: `current`, `noncurrent`, `held`, `delayed` and
+    /// `incomplete_upload`; one the command did not find out is printed as not
+    /// available with the reason, and is `null` in JSON. `held` and `delayed`
+    /// need `--with-deletion-state`, and `current` then leaves their objects
+    /// out. `total` is the bytes and objects of every state row that has a
+    /// figure, and of the objects whose state the flag left not known;
+    /// `total.complete` in JSON, and `total complete` in the text form, say
+    /// whether `noncurrent` or `incomplete_upload` is left out of it. Age is
+    /// the time since the
+    /// last-modified time, or since the start of an upload, in the bands
+    /// [0, 1), [1, 7), [7, 30), [30, 90) and 90 or more days; a time in the
+    /// future counts in the first band, and an entry with no time in a row of
+    /// its own. Exits non-zero when the rows of a breakdown do not add up to
+    /// the total, or when `--with-deletion-state` could not read a record that
+    /// decides the state of an object, after printing the report.
     Inventory(ravel_cli::store_inventory::InventoryArgs),
 }
 

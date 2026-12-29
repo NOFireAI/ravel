@@ -4780,6 +4780,7 @@ dependencies = [
  "bytes",
  "clap",
  "crc32c",
+ "futures",
  "hex",
  "humantime",
  "opentelemetry-proto",

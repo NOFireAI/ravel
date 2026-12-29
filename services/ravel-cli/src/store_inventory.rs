@@ -1,11 +1,14 @@
 //! `ravel-cli store inventory`: bytes and object counts at rest, by state, key
 //! class, age and storage class (ADR-5559 decision 6).
 //!
-//! The report is made from listing calls alone, each counted under
-//! [`StoreTask::Harness`]. Building the store is the caller's, and on Azure
+//! Without a flag the report is made from listing calls alone, each counted
+//! under [`StoreTask::Harness`]. Building the store is the caller's, and on Azure
 //! that sends Get Account Information. On a backend that lists versions that
 //! one listing gives the current and the noncurrent objects; on any other the
 //! plain object listing gives the current ones.
+//!
+//! `--with-deletion-state` adds GETs under the same task, for the records that
+//! hold an object or name it for deletion ([`deletion`]).
 //!
 //! Every listed entry falls in exactly one row of each breakdown, and
 //! [`Report::reconcile`] refuses a report whose rows do not add up to its
@@ -20,18 +23,25 @@ use std::sync::Arc;
 use anyhow::Context;
 use ravel_commit::keys;
 use ravel_object_store::{
-    ForTask, ListedDeleteMarker, ListedUpload, MAX_LIST_PAGES, ObjectStoreBackend, PageToken,
-    StoreError, StoreTask,
+    ForTask, ListedDeleteMarker, ListedObject, ListedUpload, MAX_LIST_PAGES, ObjectStoreBackend,
+    PageToken, StoreError, StoreTask,
 };
 use ravel_types::cost_profile::{StorageClass, StorePrices};
 use ravel_types::{Signal, TenantHash};
 use serde::Serialize;
 
+use self::deletion::{DeletionState, Listed};
 use crate::store::StoreSelection;
+
+mod deletion;
 
 /// Version of the JSON form. A change that removes or renames a field, or
 /// changes what one means, raises it; a new field does not.
 pub const REPORT_VERSION: u32 = 1;
+
+/// Version of the JSON form with `--with-deletion-state`, in which the
+/// `current` row leaves out the objects of the `held` and `delayed` rows.
+pub const DELETION_STATE_REPORT_VERSION: u32 = 2;
 
 /// Arguments of `store inventory`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -53,6 +63,14 @@ pub struct InventoryArgs {
     /// of each storage class. Without it the report has bytes and no dollars.
     #[arg(long, value_name = "PATH")]
     pub store_cost_profile: Option<PathBuf>,
+    /// Also read, with GET, the records that hold an object or name it for
+    /// deletion, and fill the held and delayed rows. The current row then
+    /// leaves those objects out. The GETs are counted in the report. Needs a
+    /// --prefix that covers whole tenants, or none. Exits non-zero when a
+    /// record cannot be read, after printing which objects that leaves
+    /// undecided.
+    #[arg(long)]
+    pub with_deletion_state: bool,
 }
 
 /// Where a listed entry is in its life.
@@ -78,8 +96,8 @@ enum State {
     /// published data is always a durable transaction first (a retention
     /// tombstone, a compaction record, or a rewrite record), then logical
     /// exclusion from new snapshots, then physical removal via a sweeper."
-    /// Delayed is the time between the first and the last of these, while the
-    /// protection horizon runs.
+    /// Delayed is the time between the first and the last of these, whether the
+    /// protection horizon still runs or is over.
     Delayed,
     /// A multipart upload neither completed nor aborted.
     /// docs/deletion-and-gc.md does not cover it. docs/object-store-contract.md,
@@ -110,10 +128,10 @@ impl State {
 
 const HELD_UNAVAILABLE: &str = "a listing does not show holds: legal holds are in the bodies of \
      audit records, and the format-version hold depends on the version inside each data object. \
-     Held objects are counted in the other states";
+     Held objects are counted in the other states. Pass --with-deletion-state to read the records";
 const DELAYED_UNAVAILABLE: &str = "a listing does not show what a compaction record, rewrite \
      record or tombstone names, nor the protection horizon in sys/gc. Objects waiting for \
-     deletion are counted in the other states";
+     deletion are counted in the other states. Pass --with-deletion-state to read the records";
 
 /// What a key is for, from the key layout in docs/catalog-and-mvcc.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +276,13 @@ impl Counts {
         self.objects += 1;
         self.bytes = self.bytes.saturating_add(bytes);
     }
+
+    fn plus(self, other: Counts) -> Counts {
+        Counts {
+            objects: self.objects + other.objects,
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
 }
 
 /// The bytes and objects of every state row that has a figure.
@@ -339,6 +364,12 @@ struct Requests {
     version_pages: u64,
     upload_pages: u64,
     upload_part_pages: u64,
+    /// GETs issued, failed ones included, and the body bytes they returned.
+    /// Absent without `--with-deletion-state`, which issues none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    get_calls: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    get_bytes: Option<u64>,
 }
 
 /// Follows one listing's page tokens and refuses to spin on a backend that
@@ -401,9 +432,20 @@ struct Walk<'a> {
     tally: Tally,
     requests: Requests,
     delete_markers: u64,
+    /// The current objects, kept only when the records are read too.
+    current: Option<Vec<Listed>>,
 }
 
 impl Walk<'_> {
+    fn keep_current(&mut self, key: &str, bytes: u64) {
+        if let Some(current) = &mut self.current {
+            current.push(Listed {
+                key: key.to_string(),
+                bytes,
+            });
+        }
+    }
+
     /// Count every version as current or noncurrent.
     async fn versions(&mut self) -> Result<Availability, StoreError> {
         let mut pager = Pager::new(self.prefix);
@@ -437,6 +479,7 @@ impl Walk<'_> {
                     continue;
                 }
                 let state = if version.is_latest {
+                    self.keep_current(&id.0, version.size);
                     State::Current
                 } else {
                     State::Noncurrent
@@ -462,26 +505,16 @@ impl Walk<'_> {
     /// operation can address included.
     async fn objects(&mut self) -> Result<(), StoreError> {
         let mut pager = Pager::new(self.prefix);
-        let (mut last, mut last_unaddressable) = (None, None);
+        let mut last: Option<String> = None;
         loop {
             self.requests.list_calls += 1;
-            let page = self.store.list(self.prefix, pager.token.clone()).await?;
+            let page = self
+                .store
+                .list_objects(self.prefix, pager.token.clone())
+                .await?;
             self.requests.object_pages += 1;
             for object in page.objects {
-                self.object(
-                    &mut last,
-                    object.key,
-                    object.size,
-                    object.last_modified_unix_ms,
-                )?;
-            }
-            for skipped in page.unaddressable {
-                self.object(
-                    &mut last_unaddressable,
-                    skipped.key,
-                    skipped.size,
-                    skipped.last_modified_unix_ms,
-                )?;
+                self.object(&mut last, object)?;
             }
             if !pager.advance(page.next)? {
                 return Ok(());
@@ -493,17 +526,15 @@ impl Walk<'_> {
     fn object(
         &mut self,
         last: &mut Option<String>,
-        key: String,
-        bytes: u64,
-        modified_ms: i64,
+        object: ListedObject,
     ) -> Result<(), StoreError> {
         match last {
-            Some(previous) if key == *previous => return Ok(()),
-            Some(previous) if key < *previous => {
+            Some(previous) if object.key == *previous => return Ok(()),
+            Some(previous) if object.key < *previous => {
                 return Err(StoreError::ListOrderViolation {
                     prefix: self.prefix.to_string(),
                     previous: previous.clone(),
-                    offending: key,
+                    offending: object.key,
                 });
             }
             _ => {}
@@ -511,13 +542,14 @@ impl Walk<'_> {
         self.tally.add(
             State::Current,
             &Entry {
-                key: &key,
-                bytes,
-                modified_ms: Some(modified_ms),
-                storage_class: None,
+                key: &object.key,
+                bytes: object.size,
+                modified_ms: Some(object.last_modified_unix_ms),
+                storage_class: object.storage_class.as_deref(),
             },
         );
-        *last = Some(key);
+        self.keep_current(&object.key, object.size);
+        *last = Some(object.key);
         Ok(())
     }
 
@@ -651,6 +683,9 @@ struct Report {
     pricing: Pricing,
     /// `null` when versions are not available.
     delete_markers: Option<u64>,
+    /// Absent without `--with-deletion-state`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion_state: Option<DeletionState>,
     requests: Requests,
 }
 
@@ -660,6 +695,7 @@ async fn take(
     prefix: &str,
     now_ns: i64,
     prices: Option<&StorePrices>,
+    with_deletion_state: bool,
 ) -> anyhow::Result<Report> {
     let tagged = store.for_task(StoreTask::Harness);
     let now_ms = now_ns.div_euclid(1_000_000);
@@ -672,6 +708,7 @@ async fn take(
         },
         requests: Requests::default(),
         delete_markers: 0,
+        current: with_deletion_state.then(Vec::new),
     };
     let versions = walk.versions().await.context("listing object versions")?;
     if versions.is_err() {
@@ -679,20 +716,39 @@ async fn take(
     }
     let uploads = walk.uploads().await.context("listing multipart uploads")?;
     let Walk {
-        tally,
-        requests,
+        mut tally,
+        mut requests,
         delete_markers,
+        current,
         ..
     } = walk;
+    let deletion_state = match current {
+        None => None,
+        Some(current) => {
+            let listed = tally.states[State::Current as usize];
+            let state =
+                deletion::decide(Arc::clone(&tagged), prefix, current, listed, now_ns).await?;
+            tally.states[State::Current as usize] = state.current;
+            tally.states[State::Held as usize] = state.held;
+            tally.states[State::Delayed as usize] = state.delayed();
+            requests.get_calls = Some(state.get_calls);
+            requests.get_bytes = Some(state.get_bytes);
+            Some(state)
+        }
+    };
 
+    let read = |unavailable: &str| match deletion_state {
+        Some(_) => Ok(()),
+        None => Err(unavailable.to_string()),
+    };
     let states: Vec<StateRow> = State::ALL
         .into_iter()
         .map(|state| {
             let available = match state {
                 State::Current => Ok(()),
                 State::Noncurrent => versions.clone(),
-                State::Held => Err(HELD_UNAVAILABLE.to_string()),
-                State::Delayed => Err(DELAYED_UNAVAILABLE.to_string()),
+                State::Held => read(HELD_UNAVAILABLE),
+                State::Delayed => read(DELAYED_UNAVAILABLE),
                 State::IncompleteUpload => uploads.clone(),
             };
             let counts = available.is_ok().then_some(tally.states[state as usize]);
@@ -743,6 +799,9 @@ async fn take(
             .zip(prices)
             .and_then(|(class, p)| p.storage_nanodollars_per_month(class, counts.bytes));
         match price {
+            // A class that holds no byte prices none, so it must not turn a
+            // cost that is not known into zero.
+            Some(_) if counts.bytes == 0 => {}
             Some(price) => {
                 let sum = pricing.nanodollars_per_month.unwrap_or(0);
                 pricing.nanodollars_per_month = Some(sum.saturating_add(price));
@@ -758,7 +817,11 @@ async fn take(
     }
 
     Ok(Report {
-        report_version: REPORT_VERSION,
+        report_version: if deletion_state.is_some() {
+            DELETION_STATE_REPORT_VERSION
+        } else {
+            REPORT_VERSION
+        },
         store: store_name.to_string(),
         prefix: prefix.to_string(),
         now_unix_ms: now_ms,
@@ -769,25 +832,30 @@ async fn take(
         storage_classes,
         pricing,
         delete_markers: versions.is_ok().then_some(delete_markers),
+        deletion_state,
         requests,
     })
 }
 
 impl Report {
     /// Refuse a report in which some breakdown's rows do not add up to the
-    /// total, objects and bytes.
+    /// total, objects and bytes, or in which a record left objects undecided.
     fn reconcile(&self) -> anyhow::Result<()> {
+        if let Some(state) = &self.deletion_state {
+            state.check_partition()?;
+        }
         let total = self.total.counts;
-        let sum = |rows: &mut dyn Iterator<Item = Counts>| {
-            rows.fold(Counts::default(), |sum, row| Counts {
-                objects: sum.objects + row.objects,
-                bytes: sum.bytes.saturating_add(row.bytes),
+        let sum =
+            |rows: &mut dyn Iterator<Item = Counts>| rows.fold(Counts::default(), Counts::plus);
+        let not_known = self.deletion_state.as_ref().map(|s| s.not_known.counts);
+        let states = sum(&mut self
+            .states
+            .iter()
+            .map(|row| Counts {
+                objects: row.objects.unwrap_or(0),
+                bytes: row.bytes.unwrap_or(0),
             })
-        };
-        let states = sum(&mut self.states.iter().map(|row| Counts {
-            objects: row.objects.unwrap_or(0),
-            bytes: row.bytes.unwrap_or(0),
-        }));
+            .chain(not_known));
         let breakdowns = [
             ("state", states),
             (
@@ -814,7 +882,22 @@ impl Report {
                 total.bytes
             );
         }
-        Ok(())
+        match &self.deletion_state {
+            Some(state) => state.check_all_known(),
+            None => Ok(()),
+        }
+    }
+
+    /// Print the report, then fail if its figures do not stand.
+    fn finish(&self, json: bool, out: &mut dyn Write) -> anyhow::Result<()> {
+        if json {
+            serde_json::to_writer_pretty(&mut *out, self)?;
+            writeln!(out)?;
+        } else {
+            self.write_text(out)?;
+        }
+        out.flush()?;
+        self.reconcile()
     }
 
     /// Why no listed byte has a price under `profile`. A row that holds only
@@ -873,6 +956,24 @@ impl Report {
                 )?,
             }
         }
+        if let Some(state) = &self.deletion_state {
+            heading(out, "deletion state")?;
+            row(out, "delayed, inside", state.delayed_inside_horizon)?;
+            row(out, "delayed, past", state.delayed_past_horizon)?;
+            row(out, "held and named", state.held_named_for_deletion)?;
+            row(out, "not known", state.not_known.counts)?;
+            match state.protection_horizon_ns {
+                Some(ns) => writeln!(out, "protection horizon: {ns} ns")?,
+                None => writeln!(out, "protection horizon: not known")?,
+            }
+            for record in &state.not_known.records {
+                writeln!(
+                    out,
+                    "not known: {} objects, {} bytes: {}: {}",
+                    record.counts.objects, record.counts.bytes, record.record, record.reason
+                )?;
+            }
+        }
         heading(out, "key class")?;
         for class in &self.key_classes {
             row(out, class.key_class, class.counts)?;
@@ -927,7 +1028,11 @@ impl Report {
             out,
             "LIST calls: {} (pages: {} object, {} version, {} upload, {} upload part)",
             r.list_calls, r.object_pages, r.version_pages, r.upload_pages, r.upload_part_pages
-        )
+        )?;
+        if let (Some(calls), Some(bytes)) = (r.get_calls, r.get_bytes) {
+            writeln!(out, "GET calls: {calls} ({bytes} bytes)")?;
+        }
+        Ok(())
     }
 }
 
@@ -961,6 +1066,9 @@ pub async fn run(
         "--store defaulted to memory, which holds no objects, so store inventory would report an \
          empty bucket. Pass --store s3, gcs or azure"
     );
+    if args.with_deletion_state {
+        deletion::check_prefix(&args.prefix)?;
+    }
     let prices = args
         .store_cost_profile
         .as_deref()
@@ -972,18 +1080,15 @@ pub async fn run(
         &args.prefix,
         now_ns,
         prices.as_ref(),
+        args.with_deletion_state,
     )
     .await?;
-    if args.json {
-        serde_json::to_writer_pretty(&mut *out, &report)?;
-        writeln!(out)?;
-    } else {
-        report.write_text(out)?;
-    }
-    out.flush()?;
-    report.reconcile()
+    report.finish(args.json, out)
 }
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod deletion_tests;
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests;

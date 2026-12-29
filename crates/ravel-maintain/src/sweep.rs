@@ -2251,6 +2251,52 @@ pub(crate) async fn gather_superseded_groups(
     })
 }
 
+/// The deletion units [`read_superseded_units`] found in one ingest-hour bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SupersededUnits {
+    /// The keys of each unit. A sweep pass that finds a hold on one key of a
+    /// unit deletes none of them.
+    pub units: Vec<Vec<String>>,
+    /// Whether the bucket holds a supersession chain a deleting pass refuses,
+    /// so that `units` may leave out keys its records name.
+    pub refused: bool,
+}
+
+/// What a deleting pass of the superseded-input sweep would gather from one
+/// ingest-hour bucket at `now_ns`, before its hold and HEAD gates. It issues
+/// one LIST and the GETs of the records, and deletes nothing. A key of a unit
+/// may already be gone from the store.
+pub async fn read_superseded_units(
+    store: &dyn ObjectStoreBackend,
+    now_ns: i64,
+    protection_horizon_ns: i64,
+    bucket: &Bucket,
+) -> Result<SupersededUnits> {
+    let config = CompactorConfig {
+        protection_horizon_ns,
+        ..CompactorConfig::default()
+    };
+    let gathered = gather_superseded_groups(
+        store,
+        now_ns,
+        &config,
+        &bucket.tenant_hash,
+        bucket.signal,
+        bucket.shard,
+        Some(&[bucket.ingest_hour_bucket]),
+        SweepMode::Delete,
+    )
+    .await?;
+    Ok(SupersededUnits {
+        units: gathered
+            .groups
+            .iter()
+            .map(|group| group.keys().cloned().collect())
+            .collect(),
+        refused: !gathered.refused_buckets.is_empty() || !gathered.version_2.unresolved.is_empty(),
+    })
+}
+
 /// The HEAD answer for a set of groups sharing one marker: unreadable if any
 /// is, else named if any is, else clear.
 fn combine_head_gates(a: SnapshotGate, b: SnapshotGate) -> SnapshotGate {
