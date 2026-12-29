@@ -15914,8 +15914,8 @@ pub(crate) mod tests {
     /// attempt reads, through its live view, the spend of both attempts.
     ///
     /// FLIP: make `LiveAccounting::install` replace the held handle instead of
-    /// pushing one, and the view reads the held attempt's 1 request (one
-    /// listing, no get) instead of 6.
+    /// pushing one, and the view reads the held attempt's 2 requests
+    /// (two listings, no get) instead of 7.
     #[tokio::test]
     async fn live_accounting_sums_both_attempts_of_a_retry() {
         let (store, tenant_hash, data_key) = one_metrics_segment(
@@ -15964,18 +15964,22 @@ pub(crate) mod tests {
 
         // The discarded attempt in full: its two listings and three gets (the
         // catalog HEAD read, the commit-record read, and the 404'd data-object
-        // GET). Plus the held attempt's one listing, the only request it had
-        // issued when the gate held it: the replacing view reads that 1 alone.
+        // GET). Plus the held attempt's two listings, the only requests it had
+        // issued when the gate held it: its shard LIST, in flight and counted
+        // because the catalog records a request when it issues it, and the
+        // pending-erasure LIST issued alongside, which completed. Its catalog
+        // HEAD lookup is answered from the first attempt's cached absence. The
+        // replacing view reads those 2 alone. 7 = (2 + 3) + 2.
         let spent = live.snapshot();
         assert_eq!(
             spent.s3_requests(AccountedOp::List),
-            EXPLAIN_RESOLVE_LISTS + 1
+            2 * EXPLAIN_RESOLVE_LISTS
         );
         assert_eq!(
             spent.s3_requests(AccountedOp::Get),
             EXPLAIN_RESOLVE_GETS + 1
         );
-        assert_eq!(spent.total_s3_requests(), 6);
+        assert_eq!(spent.total_s3_requests(), 7);
     }
 
     /// Finding 2. `explain` never opens a data object, but it does issue the
