@@ -165,6 +165,9 @@ zstd = "0.13"
 lz4_flex = "0.14"
 snap = "1.1"
 flate2 = "1"
+# The billing export that `ravel-cli cost ledger --bill` reads (issue #5581).
+# Already in the lock through arrow.
+csv = "1.4"
 
 # query
 promql-parser = "0.10"

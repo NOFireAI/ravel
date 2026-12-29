@@ -11,7 +11,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value::Value as Any};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use prost::Message;
-use ravel_cli::cost_ledger::{CostCommand, LedgerArgs, run};
+use ravel_cli::cost_ledger::{BillArgs, CostCommand, LedgerArgs, run};
 use ravel_object_store::StoreMetrics;
 use ravel_object_store::instrument::InstrumentedStore;
 use ravel_object_store::memory::MemoryStore;
@@ -191,6 +191,7 @@ async fn ledger(mode: Mode, traffic: bool) -> Value {
         store_cost_profile: profile,
         mode: None,
         json: true,
+        bill: BillArgs::default(),
     };
     let mut out = Vec::new();
     run(&CostCommand::Ledger(args), &mut out).expect("a real scrape makes a ledger");

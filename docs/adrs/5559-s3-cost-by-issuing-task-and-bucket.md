@@ -290,7 +290,8 @@ Given a billing export for the bucket, it adds the residual per usage type:
 billed minus counted. AWS bills PUT, COPY, POST and LIST as one tier and GET
 and HEAD as another, so the join is per tier, and the report says so. The
 residual has a band stated before the run; outside it the command exits
-non-zero until each contributor is named.
+non-zero until each contributor is named. (Joined per operation too, and only for
+the two request tiers: see the bill-join correction below.)
 
 The export is an account setting. Until the owner enables it on the bench
 account, the ledger runs without the residual and says "no bill joined".
@@ -612,3 +613,32 @@ needs. It is a file of its own because it covers the data objects of every
 tenant, which an operator who wants the plain report must not be given.
 
 The rest of decision 6 stands.
+
+## Correction (2026-12-29): how the bill is joined
+
+<!-- amendment-applies: sections="7. One ledger, three unit costs, and a residual" pointer="bill-join correction" -->
+
+Task L8 (#5581) added `--bill` to `ravel-cli cost ledger`. Five points of
+decision 7 are not as it says, or are not said by it:
+
+- **The join is per tier and also per operation inside it.** The export names the
+  operation of each row, so the report sets the billed requests of `PutObject`,
+  `ListBucket`, `GetObject` and the others beside the attempts that map to them.
+  The residual and its band are per tier.
+- **The residual is in requests.** Dollars are beside it: what the tier was
+  billed, the counted attempts at the prices of the profile, and the difference.
+- **Only the two request tiers are joined.** Decision 7 asks for a residual per
+  usage type. Storage, transfer and any other request tier of the bucket are
+  listed with their amount and dollars and have no residual, because the ledger
+  has no count in their unit, or of that tier, for the window.
+- **A contributor is named by the bill or by an argument.** An operation in the
+  bill that no attempt maps to is listed under its own name and is not in the
+  unexplained residual. The caller names any other with `--bill-contributor`. The
+  band is for what is left. Outside it the command writes the report and then
+  exits non-zero.
+- **The caller gives the window, in whole hours.** The bill has no finer time, and
+  a scrape of `ravel-server` carries none. The requests of the first and the last
+  hour that lie outside the two scrapes are in the residual.
+
+The rest of decision 7 stands. Without `--bill` the report still ends in the line
+"no bill joined".
