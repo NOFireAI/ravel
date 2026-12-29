@@ -346,11 +346,13 @@ enum StructuralOutcome {
 }
 
 /// Suffix-GET the footer and re-verify the footer/section crc32c hierarchy for
-/// the object's format. RSEG (metrics and the other segment signals) goes
-/// through [`ravel_segment`]; RLOG (logs) through [`ravel_logseg`]. Both follow
-/// the same probe-then-range-chase protocol the compactor's reader uses: one
-/// suffix GET, growing to a second ranged GET only if the probe missed the
-/// footer.
+/// the object's format. Each signal's on-object format is read through its own
+/// footer reader: RSEG (metrics) through [`ravel_segment`], RLOG (logs, alerts,
+/// audit) through [`ravel_logseg`], and RSPAN (spans) through [`ravel_rspan`].
+/// They all follow the same probe-then-range-chase protocol the compactor's
+/// reader uses: one suffix GET, growing to a second ranged GET only if the
+/// probe missed the footer. Profiles have no on-object format yet, so there is
+/// no footer contract to verify for them.
 async fn verify_structure(
     store: &dyn ObjectStoreBackend,
     key: &str,
@@ -363,8 +365,14 @@ async fn verify_structure(
     let total = probe.total_size;
 
     match signal {
-        Signal::Logs => verify_structure_rlog(store, key, &probe.data, total).await,
-        _ => verify_structure_rseg(store, key, &probe.data, total).await,
+        Signal::Metrics => verify_structure_rseg(store, key, &probe.data, total).await,
+        Signal::Logs | Signal::Alerts | Signal::Audit => {
+            verify_structure_rlog(store, key, &probe.data, total).await
+        }
+        Signal::Spans => verify_structure_rspan(store, key, &probe.data, total).await,
+        // Profiles have no on-object format (no part family), so there is no
+        // footer to check; the content tier still hashes the object.
+        Signal::Profiles => Ok(()),
     }
 }
 
@@ -417,6 +425,33 @@ async fn verify_structure_rlog(
                 ravel_logseg::SuffixOutcome::Ready(_) => Ok(()),
                 ravel_logseg::SuffixOutcome::NeedRange { .. } => Err(StructuralOutcome::Corrupt(
                     "RLOG footer not covered even after range chase".to_string(),
+                )),
+            }
+        }
+    }
+}
+
+async fn verify_structure_rspan(
+    store: &dyn ObjectStoreBackend,
+    key: &str,
+    probe: &[u8],
+    total: u64,
+) -> Result<(), StructuralOutcome> {
+    match ravel_rspan::open_from_suffix(probe, total)
+        .map_err(|err| StructuralOutcome::Corrupt(format!("RSPAN footer: {err}")))?
+    {
+        ravel_rspan::SuffixOutcome::Ready(_) => Ok(()),
+        ravel_rspan::SuffixOutcome::NeedRange { offset, len } => {
+            let tail = store
+                .get(key, GetRange::Range(offset, offset + len))
+                .await
+                .map_err(|err| StructuralOutcome::Read(get_failure("footer range", err)))?;
+            match ravel_rspan::open_from_suffix(&tail.data, total)
+                .map_err(|err| StructuralOutcome::Corrupt(format!("RSPAN footer: {err}")))?
+            {
+                ravel_rspan::SuffixOutcome::Ready(_) => Ok(()),
+                ravel_rspan::SuffixOutcome::NeedRange { .. } => Err(StructuralOutcome::Corrupt(
+                    "RSPAN footer not covered even after range chase".to_string(),
                 )),
             }
         }
@@ -1088,6 +1123,112 @@ mod tests {
 
         let result = scrub_one_object(&store, &clock, &record, None).await;
         assert_eq!(result, ScrubResult::Clean);
+    }
+
+    /// Write a real RSPAN span object carrying one span, publish its data
+    /// object, and return the commit record. The record's `content_hash` is
+    /// the object's true whole-object blake3, so an unmodified object scrubs
+    /// clean.
+    async fn publish_span_segment(store: &MemoryStore, writer_id: Uuid, seq: u64) -> CommitRecord {
+        use ravel_rspan::{ObjectIdentity, RspanConfig, RspanWriter, SpanRecord, StatusCode};
+
+        let created_unix_ns = 500_002 * NS_PER_HOUR;
+        let ingest_hour_bucket = 500_002u32;
+        let mut writer = RspanWriter::new(
+            RspanConfig::default(),
+            ObjectIdentity {
+                tenant_hash: tenant().0,
+                shard: 0,
+                writer_id: writer_id.into_bytes(),
+                writer_epoch: 1,
+                writer_seq: seq,
+            },
+        );
+        writer.push(SpanRecord {
+            trace_id: [1; 16],
+            span_id: [1; 8],
+            parent_span_id: None,
+            name: "op".into(),
+            start_ts_ns: created_unix_ns - 1_000,
+            end_ts_ns: created_unix_ns,
+            status_code: StatusCode::Ok,
+            status_message: None,
+            attrs: vec![("service".to_string(), "checkout".to_string())],
+        });
+        let bytes = Bytes::from(writer.finish().expect("finish rspan"));
+        let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
+        let record = record::build(NewCommitRecord {
+            tenant_hash: tenant(),
+            signal: Signal::Spans,
+            shard: 0,
+            writer_id,
+            writer_epoch: 1,
+            writer_seq: seq,
+            object_size: bytes.len() as u64,
+            content_hash,
+            sample_count: 1,
+            series_count: 1,
+            min_event_ts_ns: created_unix_ns - 1_000,
+            max_event_ts_ns: created_unix_ns,
+            min_ingest_ts_ns: created_unix_ns - 1_000,
+            max_ingest_ts_ns: created_unix_ns,
+            segment_format_version: u32::from(ravel_rspan::WriteVersion::CURRENT.number()),
+            created_unix_ns,
+            ingest_hour_bucket,
+        })
+        .expect("valid record");
+        store
+            .put(&record.object_key, bytes, PutOptions::default())
+            .await
+            .expect("put data object");
+        record
+    }
+
+    /// A valid RSPAN span object scrubs clean through the structural tier.
+    /// Regression for #4364: the structural dispatch treated every non-RLOG
+    /// signal as RSEG, so a valid RSPAN object failed with
+    /// "RSEG footer: bad magic bytes".
+    #[tokio::test]
+    async fn valid_rspan_object_scrubs_clean() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(123);
+        let record = publish_span_segment(&store, Uuid::new_v4(), 1).await;
+
+        let result = scrub_one_object(&store, &clock, &record, None).await;
+        assert_eq!(result, ScrubResult::Clean);
+    }
+
+    /// The structural tier still verifies an RSPAN object's footer: a
+    /// corrupted trailer is reported as RSPAN corruption, not silently skipped.
+    #[tokio::test]
+    async fn corrupt_rspan_footer_is_structural_corruption() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(123);
+        let record = publish_span_segment(&store, Uuid::new_v4(), 1).await;
+        let mut bytes = store
+            .get(&record.object_key, GetRange::Full)
+            .await
+            .expect("get")
+            .data
+            .to_vec();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        store
+            .put(
+                &record.object_key,
+                Bytes::from(bytes),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put corrupt object");
+
+        let result = scrub_one_object(&store, &clock, &record, None).await;
+        match result {
+            ScrubResult::StructuralCorruption { detail } => {
+                assert!(detail.starts_with("RSPAN footer: "), "detail: {detail}");
+            }
+            other => panic!("expected structural corruption, got {other:?}"),
+        }
     }
 
     /// ADR-1702 task 10: the content tier's full-object hash runs on the read
