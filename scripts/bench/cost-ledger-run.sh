@@ -51,17 +51,38 @@
 # ledger.json, ledger.md, server.log, judged.md, and the inputs of the judge:
 # expected.tsv, client.tsv, exits.tsv and run.txt.
 #
+# The times in run.txt, which judged.md repeats, are UTC by this host's clock:
+# "started:" is before the first request to the store, "first scrape:" and
+# "second scrape:" are when before.prom and after.prom had been saved, and
+# "ended:" is after the server and the last ravel-cli that uses the store have
+# exited. In a run that gets that far, `ravel-cli cost ledger` and the judge
+# follow it; they read DIR and send nothing to the store. "bill from:" and "bill
+# to:" are the whole hours to look up in a bill: from the hour of "started:" to
+# the hour after "ended:", exclusive. They hold what this script and its child
+# processes sent to the store. They do not cover a job step that uses the store
+# before the script; the s3 run of .github/workflows/cost-ledger-run.yml has none
+# today. A script that is killed with SIGKILL writes no "ended:" and no bill lines.
+#
+# The wait before the second scrape is for two maintenance passes, and two folds
+# of this run's tenant for each of logs and metrics. /metrics has neither per
+# tenant: the fold counter rises once for each tenant folded. So on a bucket where
+# the server maintains N tenants the wait is for 3N - 1 folds of each signal, which
+# hold two of each tenant (class Background in cost_ledger_run.py), and the second
+# scrape then has the passes and folds of those other tenants in it as well.
+#
 # What it leaves in the bucket: this script deletes nothing from the store and
 # has no option to. The objects of its tenant stay, and so do the server's
 # records under sys/. When the bucket has no sys/qualification it runs
 # `ravel-cli store qualify` first, which leaves about two thousand small objects
-# under sys/qualify/ and deletes one probe object of its own. The server runs
-# the maintenance loop and the admission reconcile as shipped, with no retention
-# set, and those can delete what they delete in any deployment. The loop lists
-# the bucket's tenants, so its cost grows with the runs a bucket has seen, and it
-# maintains this run's tenant and any tenant that has a config record
-# (services/ravel-server/src/tenant_discovery.rs). So do not point this at a
-# bucket whose tenants matter.
+# under sys/qualify/<its run id>/ and deletes five scratch objects of its own
+# there (four when RAVEL_S3_UPLOAD_INTEGRITY or RAVEL_S3_REQUEST_STORED_CHECKSUM
+# turns its checksum probe off), so the credential needs s3:DeleteObject on that
+# prefix. The server runs the maintenance loop and the admission reconcile as
+# shipped, with no retention set, and those can delete what they delete in any
+# deployment. The loop lists the bucket's tenants, so its cost grows with the runs
+# a bucket has seen, and it maintains this run's tenant and any tenant that has a
+# config record (services/ravel-server/src/tenant_discovery.rs). So do not point
+# this at a bucket whose tenants matter.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -197,6 +218,19 @@ for port in "$PORT" "$((PORT + 1))"; do
   fi
 done
 
+utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# The last times of run.txt, once: call it when nothing uses the store any more.
+ended() {
+  local now
+  if [ ! -f "$OUT/run.txt" ] || grep -q '^ended: ' "$OUT/run.txt"; then return 0; fi
+  now=$(utc)
+  {
+    echo "ended: $now"
+    python3 "$CLIENT" bill --started "$STARTED" --ended "$now"
+  } | tee -a "$OUT/run.txt"
+}
+
 mkdir -p "$OUT"
 # The server's working directory and the bearer token, outside DIR so that
 # neither is in an uploaded artifact.
@@ -212,6 +246,7 @@ finish() {
     kill -KILL -- "-$pid" 2> /dev/null || true
   fi
   rm -rf "$PRIVATE"
+  ended || true
   # A run that stopped early still gets its table, with what is missing.
   if [ ! -f "$OUT/judged.md" ] && [ -f "$OUT/expected.tsv" ]; then
     python3 "$CLIENT" judge --run "$OUT" || true
@@ -229,13 +264,14 @@ else
 fi
 
 figures > "$OUT/expected.tsv"
+STARTED=$(utc)
 {
   echo "run: $RUN_ID"
   echo "tenant: $TENANT"
   echo "commit: ${COST_LEDGER_COMMIT:-$(git -C "$ROOT" rev-parse HEAD)}"
   echo "store: ${RAVEL_S3_ENDPOINT:-AWS S3}, region $RAVEL_S3_REGION"
   echo "server: --mode all --shards $SHARDS --metrics-tenant-labels --maintain-interval-secs $MAINTAIN_INTERVAL_S --fold-interval-secs $FOLD_INTERVAL_S"
-  echo "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "started: $STARTED"
 } > "$OUT/run.txt"
 cat "$OUT/run.txt"
 say "pre-registered figures: name, low, high, formula"
@@ -277,6 +313,7 @@ spawn "$OUT/server" env -C "$PRIVATE/work" HOME="$PRIVATE/home" XDG_CACHE_HOME="
 wait_ready "$URL" || die "the server never became ready (see $OUT/server.log)"
 
 python3 "$CLIENT" scrape --url "$URL" --out "$OUT/before.prom"
+echo "first scrape: $(utc)" | tee -a "$OUT/run.txt"
 say "sending $REQUESTS log and $REQUESTS metric requests"
 python3 "$CLIENT" send --url "$URL" --token-file "$PRIVATE/token" --requests "$REQUESTS" --records "$LOG_RECORDS" \
   --services "$LOG_SERVICES" --series "$METRIC_SERIES" --interval-ms "$SEND_INTERVAL_MS" \
@@ -289,9 +326,10 @@ python3 "$CLIENT" scrape --url "$URL" --out "$PRIVATE/flushed.prom"
 say "sending $((QUERY_ROUNDS * QUERIES_PER_ROUND)) queries"
 python3 "$CLIENT" query --url "$URL" --token-file "$PRIVATE/token" --rounds "$QUERY_ROUNDS" \
   --rows "$((REQUESTS * LOG_RECORDS))" --series "$METRIC_SERIES" --out "$OUT/client.tsv"
-say "waiting until the server has run two maintenance passes and two folds since the last flush"
+say "waiting until the server has run two maintenance passes and two folds of this tenant since the last flush"
 python3 "$CLIENT" wait --url "$URL" --for background --since "$PRIVATE/flushed.prom" --timeout "$BACKGROUND_TIMEOUT_S"
 python3 "$CLIENT" scrape --url "$URL" --out "$OUT/after.prom"
+echo "second scrape: $(utc)" | tee -a "$OUT/run.txt"
 
 say "stopping ravel-server"
 stop_pid "$OUT/server.pid"
@@ -301,6 +339,7 @@ HASHED=$(python3 "$CLIENT" tenant --scrape "$OUT/after.prom")
 echo "tenant prefix: t/$HASHED/" | tee -a "$OUT/run.txt"
 "$CLI" --store s3 store inventory --prefix "t/$HASHED/" --store-cost-profile "$OUT/profile.toml" --json \
   > "$OUT/inventory.json" || die "store inventory failed"
+ended
 
 ledger() {
   local name=$1 out=$2 code=0

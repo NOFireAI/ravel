@@ -174,11 +174,13 @@ connection, a pushed-but-broken main).
   all` on the bucket the environment names, under a tenant of the run's own,
   scrapes `/metrics`, sends 100 OTLP log requests (64,000 records), 100 OTLP
   metric requests (50,000 points) and then 40 PromQL and series queries, waits
-  until the rows are flushed and two maintenance passes and two folds have ended
-  since, scrapes again, stops the server, and runs `ravel-cli store inventory`
-  and `ravel-cli cost ledger`. It prints 22 figures with band and formula before
-  the server starts. A figure that is outside its band, missing or present twice
-  fails the run. Request counts per task and dollars are recorded in the same
+  until the rows are flushed and two maintenance passes and two folds of its own
+  tenant have ended since, scrapes again, stops the server, and runs `ravel-cli
+  store inventory` and `ravel-cli cost ledger`. The fold counter of `/metrics`
+  counts the folds of all tenants, so with N maintained tenants it waits for
+  3N - 1 folds of each signal, which hold two of each tenant. It prints 22 figures
+  with band and formula before the server starts. A figure that is outside its
+  band, missing or present twice fails the run. Request counts per task and dollars are recorded in the same
   table and not judged. `figures` prints the figures and runs nothing;
   `judge DIR` judges a finished run again.
   Environment: `RAVEL_S3_BUCKET`, `RAVEL_S3_REGION`, `RAVEL_S3_ACCESS_KEY` and
@@ -188,12 +190,17 @@ connection, a pushed-but-broken main).
   `COST_LEDGER_TENANT_HASH_KEY_FILE` (for a bucket with a keyed tenant hash) and
   `COST_LEDGER_PORT`. `DIR` (default `.gate-logs/cost-ledger/<run id>`) gets both
   scrapes, the inventory, the price profile, `ledger.json`, `ledger.md`, the
-  server log and `judged.md`. Exit 0 every figure passed, 1 a step failed or a
+  server log, `run.txt` and `judged.md`, which repeats `run.txt`: the UTC times of
+  the start, both scrapes and the end, and `bill from:` and `bill to:`, the whole
+  hours (the end exclusive) to look up in a bill for what the script and its child
+  processes sent to the store. Exit 0 every figure passed, 1 a step failed or a
   figure did not pass, 64 bad usage or environment.
-  It deletes nothing from the bucket: the tenant's objects stay, and on a bucket
-  that was never qualified so do about two thousand small objects under
-  `sys/qualify/`. The server it starts maintains any other tenant of the bucket
-  that has a config record, so use a bucket whose tenants do not matter.
+  The script deletes nothing from the bucket: the tenant's objects stay, and on a
+  bucket that was never qualified so do about two thousand small objects under
+  `sys/qualify/<its run id>/`. There `ravel-cli store qualify` deletes five scratch
+  objects of its own, so the credential needs `s3:DeleteObject` on that prefix. The
+  server it starts maintains any other tenant of the bucket that has a config
+  record, so use a bucket whose tenants do not matter.
   `cost_ledger_run.py` holds the client and the judge.
   `.github/workflows/cost-ledger-run.yml` runs it on dispatch, with `store` set to
   `local` (RustFS in the job) or `s3` (the bench bucket, skipped without its

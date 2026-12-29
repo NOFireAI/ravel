@@ -208,12 +208,38 @@ done
 
 # --- the client --------------------------------------------------------------
 
-# /metrics answers scrape N as if a pass and a fold ended between any two; the
-# writes and queries answer as the file `mode` says.
+# The server of the client's cases, and of the whole run below. /metrics answers
+# scrape N as if a pass and a fold ended between any two. The file `mode` changes
+# the answers: a word, or NAME=VALUE pairs that set figures of /metrics.
+# usage: fake.py DIR [PORT ROWS SERIES]
 cat > "$TMP/fake.py" << 'EOF'
 import http.server, json, sys
 
 tmp, scrapes = sys.argv[1], 0
+port, rows_sent, series_sent = [int(a) for a in sys.argv[2:]] or (0, 10, 6)
+
+def metrics(mode):
+    moved = 0 if mode == "stuck" else scrapes
+    now = {"folds": moved, "tenants": 1, "failed": 0, "undiscovered": 0, "unheld": 0}
+    if "=" in mode:
+        now.update(pair.split("=") for pair in mode.split())
+    # A figure that rises with every scrape.
+    now = {name: moved if value == "rising" else int(value) for name, value in now.items()}
+    text = "ravel_maintain_last_cycle_completed_timestamp_seconds{mode=\"all\"} %d\n" % moved
+    text += "ravel_maintain_tenants_maintained{mode=\"all\"} %d\n" % now["tenants"]
+    text += "ravel_maintain_tenant_discovery_failures_total{mode=\"all\"} %d\n" % now["undiscovered"]
+    text += "ravel_maintain_legal_hold_refresh_failures_total{mode=\"all\"} %d\n" % now["unheld"]
+    # As on a bucket with no deployment key, the series are absent unless set.
+    if "refused" in now:
+        text += "ravel_compat_publish_refused_total{mode=\"all\",family=\"rseg\",reason=\"view_stale\"} 0\n"
+        text += "ravel_compat_publish_refused_total{mode=\"all\",family=\"csnap\",reason=\"view_stale\"} %d\n" % now["refused"]
+    text += "ravel_admission_admitted_total{mode=\"all\",tenant_hash=\"%s\"} 1\n" % ("ab" * 16)
+    for signal in ("logs", "metrics"):
+        labels = "{mode=\"all\",signal=\"%s\"}" % signal
+        text += "ravel_catalog_fold_cycles_total%s %d\n" % (labels, now["folds"])
+        text += "ravel_catalog_fold_failures_total%s %d\n" % (labels, now["failed"])
+        text += "ravel_ingest_acknowledged_rows_unwritten%s %d\n" % (labels, 3 if mode == "stuck" else 0)
+    return text
 
 class Fake(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -237,23 +263,17 @@ class Fake(http.server.BaseHTTPRequestHandler):
         mode = open(tmp + "/mode").read()
         if self.path == "/metrics":
             scrapes += 1
-            moved = 0 if mode == "stuck" else scrapes
-            rows = 3 if mode == "stuck" else 0
-            self.answer("".join(
-                ["ravel_maintain_last_cycle_completed_timestamp_seconds{mode=\"all\"} %d\n" % moved]
-                + ["ravel_catalog_fold_cycles_total{mode=\"all\",signal=\"%s\"} %d\n" % (s, moved) for s in ("logs", "metrics")]
-                + ["ravel_ingest_acknowledged_rows_unwritten{mode=\"all\",signal=\"%s\"} %d\n" % (s, rows) for s in ("logs", "metrics")]
-            ).encode())
+            self.answer(metrics(mode).encode())
         elif self.path.startswith("/api/v1/series"):
-            self.answer(json.dumps({"data": [{}] * 6}).encode())
+            self.answer(json.dumps({"data": [{}] * series_sent}).encode())
         elif self.path.startswith("/api/v1/query_range"):
             self.answer(json.dumps({"data": {"result": [{}] * 5}}).encode())
         else:
-            count = 6 if "count%28" in self.path else 10
-            count -= mode == "short" and count == 10
+            count = series_sent if "count%28" in self.path else rows_sent
+            count -= mode == "short" and count == rows_sent
             self.answer(json.dumps({"data": {"result": [{"value": [0, str(count)]}]}}).encode())
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Fake)
 with open(tmp + "/port.new", "w") as f:
     f.write(str(server.server_port))
 import os
@@ -300,6 +320,118 @@ expect "a flush that does not come fails the run" 1 "no flushed after 1 s" \
   python3 "$CLIENT" wait --url "$URL" --for flushed --timeout 1
 expect "a maintenance loop that does not run fails the run" 1 "no background after 1 s" \
   python3 "$CLIENT" wait --url "$URL" --for background --timeout 1
+
+# --- two folds of this run's tenant ------------------------------------------
+
+# background BEFORE AFTER: the background wait from a scrape with the figures
+# BEFORE, on a server that has the figures AFTER from then on.
+background() {
+  printf '%s' "$1" > "$TMP/mode"
+  python3 "$CLIENT" scrape --url "$URL" --out "$TMP/since.prom"
+  printf '%s' "$2" > "$TMP/mode"
+  python3 "$CLIENT" wait --url "$URL" --for background --since "$TMP/since.prom" --timeout 2
+}
+expect "two folds of the only tenant are enough" 0 "of 2 each that hold two of each of 1 tenants" \
+  background "folds=7 tenants=1" "folds=9 tenants=1"
+# The two folds may be one of each tenant.
+expect "two folds in all, one of this tenant, are not enough" 1 "of 5 each that hold two of each of 2 tenants" \
+  background "folds=7 tenants=2" "folds=9 tenants=2"
+# They may be 2 of the round that was running, after this tenant's turn, the 3 of
+# the next round and 2 of the third, before its turn.
+expect "seven folds of three tenants can hold one tenant only once" 1 "of 8 each" \
+  background "folds=7 tenants=3" "folds=14 tenants=3"
+expect "eight folds of three tenants hold each one twice" 0 "of 8 each that hold two of each of 3 tenants" \
+  background "folds=7 tenants=3" "folds=15 tenants=3"
+expect "a tenant that is new to the bucket is counted" 1 "of 5 each" background "folds=7 tenants=1" "folds=9 tenants=2"
+expect "a failed fold starts the count again" 1 "'logs': 0.0" \
+  background "folds=7 tenants=3 failed=1" "folds=15 tenants=3 failed=2"
+expect "a refused fold starts the count again" 1 "'logs': 0.0" \
+  background "folds=7 tenants=3 refused=1" "folds=15 tenants=3 refused=2"
+expect "a keyed bucket with no refusal is waited for as any other" 0 "of 8 each" \
+  background "folds=7 tenants=3 refused=1" "folds=15 tenants=3 refused=1"
+expect "a pass that found no tenants is not a pass" 1 "maintenance passes: 0 of 2" \
+  background "folds=7 undiscovered=rising" "folds=15 undiscovered=rising"
+expect "a pass that skipped a tenant is not a pass" 1 "maintenance passes: 0 of 2" \
+  background "folds=7 unheld=rising" "folds=15 unheld=rising"
+
+# --- the hours of the bill ---------------------------------------------------
+
+# billed NAME STARTED ENDED FROM TO
+billed() {
+  local code=0
+  python3 "$CLIENT" bill --started "$2" --ended "$3" > "$TMP/out" 2>&1 || code=$?
+  if [ "$code" -eq 0 ] && [ "$(cat "$TMP/out")" = "bill from: $4"$'\n'"bill to: $5" ]; then
+    ok "$1"
+  else
+    bad "$1: exit $code, got: $(cat "$TMP/out")"
+  fi
+}
+billed "a run inside one hour is billed in that hour" \
+  2026-12-29T10:05:00Z 2026-12-29T10:07:30Z 2026-12-29T10:00:00Z 2026-12-29T11:00:00Z
+billed "a run that crosses an hour is billed in both" \
+  2026-12-31T23:59:30Z 2027-01-01T00:01:00Z 2026-12-31T23:00:00Z 2027-01-01T01:00:00Z
+billed "a run that ends on the hour is billed in the hour it ends in too" \
+  2026-12-29T10:58:00Z 2026-12-29T11:00:00Z 2026-12-29T10:00:00Z 2026-12-29T12:00:00Z
+expect "an end before the start is refused" 1 "before it started" \
+  python3 "$CLIENT" bill --started 2026-12-29T11:00:00Z --ended 2026-12-29T10:59:59Z
+
+# --- run.txt of a whole run --------------------------------------------------
+
+# The script against the fake server and a ravel-cli that answers with nothing
+# to judge, so the run ends with exit 1 after its last step.
+cat > "$TMP/server" << EOF
+#!/usr/bin/env bash
+while [ "\$1" != --listen-http ]; do shift; done
+exec python3 "$TMP/fake.py" "$TMP/whole" "\${2##*:}" 64000 500
+EOF
+cat > "$TMP/cli" << EOF
+#!/usr/bin/env bash
+[ ! -f "$TMP/whole/no-store" ] || exit 1
+echo '{"total": {"objects": 1}}'
+EOF
+chmod +x "$TMP/server" "$TMP/cli"
+mkdir "$TMP/whole"
+printf good > "$TMP/whole/mode"
+FREE=$(python3 -c '
+import socket
+while True:
+    a, b = socket.socket(), socket.socket()
+    a.bind(("127.0.0.1", 0))
+    try:
+        b.bind(("127.0.0.1", a.getsockname()[1] + 1))
+    except (OSError, OverflowError):
+        continue
+    print(a.getsockname()[1])
+    break')
+whole() {
+  env RAVEL_S3_BUCKET=b RAVEL_S3_REGION=r RAVEL_S3_ACCESS_KEY=a RAVEL_S3_SECRET_KEY=s COST_LEDGER_COMMIT=c \
+    COST_LEDGER_PORT="$FREE" COST_LEDGER_SERVER="$TMP/server" COST_LEDGER_CLI="$TMP/cli" "$RUN" --out "$1"
+}
+expect "a run goes on to the judge" 1 "figures passed." whole "$TMP/whole/run"
+RUN_TXT="$TMP/whole/run/run.txt"
+TIME='20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
+for line in "started: $TIME" "first scrape: $TIME" "second scrape: $TIME" "ended: $TIME" \
+  "bill from: ${TIME%%:*}:00:00Z" "bill to: ${TIME%%:*}:00:00Z"; do
+  if [ "$(grep -cxE "$line" "$RUN_TXT")" -eq 1 ] && [ "$(grep -cxE "$line" "$TMP/whole/run/judged.md")" -eq 1 ]; then
+    ok "in run.txt and judged.md once: ${line%%: *}"
+  else
+    bad "in run.txt and judged.md once: ${line%%: *}, got: $(cat "$RUN_TXT")"
+  fi
+done
+stamps=$(sed -nE 's/^(started|first scrape|second scrape|ended): //p' "$RUN_TXT")
+if [ "$(wc -l <<< "$stamps")" -eq 4 ] && sort -c <<< "$stamps"; then
+  ok "the times of a run are in order"
+else
+  bad "the times of a run are in order: $stamps"
+fi
+touch "$TMP/whole/no-store"
+expect "a run that stops early fails" 1 "could not list the bucket" whole "$TMP/whole/early"
+if [ "$(grep -cE "^(ended|bill from|bill to): " "$TMP/whole/early/run.txt")" -eq 3 ] \
+  && ! grep -q "scrape: " "$TMP/whole/early/run.txt" && grep -q "^bill to: " "$TMP/whole/early/judged.md"; then
+  ok "a run that stops early has its end and its hours, and no scrape"
+else
+  bad "a run that stops early has its end and its hours, and no scrape: $(cat "$TMP/whole/early/run.txt")"
+fi
 
 # --- usage -------------------------------------------------------------------
 

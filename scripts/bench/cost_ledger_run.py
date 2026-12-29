@@ -11,6 +11,7 @@ usage:
   cost_ledger_run.py scrape  --url U --out F
   cost_ledger_run.py wait    --url U --for flushed --timeout S
   cost_ledger_run.py wait    --url U --for background --since F --timeout S
+  cost_ledger_run.py bill    --started T --ended T
   cost_ledger_run.py tenant  --scrape F
   cost_ledger_run.py judge   --run DIR
 
@@ -19,9 +20,12 @@ send     N OTLP log requests and N OTLP metric requests, in turn, one pair every
          that is not acknowledged in full.
 query    the queries of QUERIES, N rounds, each checked against its answer.
 wait     flushed: until no acknowledged log or metric row is only in memory.
-         background: until two maintenance passes and two catalog folds each of
-         logs and metrics ended after the scrape F. The first of two may have
-         been running at that scrape; the second was not.
+         background: until two maintenance passes, and two catalog folds each of
+         the logs and the metrics of this run's tenant, ended after the scrape F.
+         The first of two may have been running at that scrape; the second was
+         not. The class Background says how /metrics shows it.
+bill     the lines "bill from:" and "bill to:" of run.txt: the whole UTC hours
+         that hold both times, the end exclusive.
 tenant   the one tenant hash in the admission counters of a scrape.
 judge    reads DIR/expected.tsv and the files of the run, writes DIR/judged.md
          and exits 1 unless every figure of expected.tsv was found exactly once
@@ -31,6 +35,7 @@ Exit: 0 done, 1 refused or failed, 2 or 64 bad usage.
 """
 
 import argparse
+import datetime
 import http.client
 import json
 import os
@@ -49,6 +54,11 @@ SIGNALS = ("logs", "metrics")
 UNWRITTEN = "ravel_ingest_acknowledged_rows_unwritten"
 LAST_PASS = "ravel_maintain_last_cycle_completed_timestamp_seconds"
 FOLDS = "ravel_catalog_fold_cycles_total"
+FOLDS_FAILED = "ravel_catalog_fold_failures_total"
+REFUSED = "ravel_compat_publish_refused_total"
+MAINTAINED = "ravel_maintain_tenants_maintained"
+NOT_DISCOVERED = "ravel_maintain_tenant_discovery_failures_total"
+NOT_HELD = "ravel_maintain_legal_hold_refresh_failures_total"
 ACKS = "ravel_ingest_acknowledgements_total"
 CALLS = "ravel_store_calls_total"
 ADMITTED = "ravel_admission_admitted_total"
@@ -273,6 +283,69 @@ def scrape(args):
         f.write(metrics_text(Client(args.url)))
 
 
+class Background:
+    """Whether two maintenance passes, and two folds of this run's tenant for
+    each signal, ended since the scrape `first`. No series of either is per
+    tenant, with --metrics-tenant-labels or without.
+
+    A pass is one new LAST_PASS stamp and covers every maintained tenant. The
+    stamp also moves when the pass found no tenants because the listing failed,
+    and when it skipped a tenant whose legal holds it could not read, so each of
+    those failures takes one pass off.
+
+    FOLDS rises by one for each tenant folded. A round of the fold loop folds
+    each of the N maintained tenants once, in an order this does not rely on. Of
+    3N - 1 folds in a row, at most N belong to the round that was running at the
+    first, so they hold every tenant twice; for one tenant that is two. A tenant
+    whose fold failed or was refused is missing from its round, so the count
+    starts again when a failure or a refused write was counted. A tenant is also
+    left out, uncounted, when its catalog HEAD is younger than the fold interval;
+    rounds of one process are an interval apart, so that takes a fold by another
+    process.
+
+    N is the maintenance loop's figure. The fold loop narrows the same listing by
+    the same rule, but on its own, so this assumes that no other tenant got its
+    first object or its config record during the wait. The server folds all N
+    itself: without --maintain-key-file it shares them with no other process."""
+
+    def __init__(self, first):
+        self.stamps = {one(first, LAST_PASS)}
+        self.failed_passes = self.passes_failed(first)
+        self.tenants = one(first, MAINTAINED)
+        self.restart(first)
+
+    @staticmethod
+    def passes_failed(text):
+        return one(text, NOT_DISCOVERED) + one(text, NOT_HELD)
+
+    @staticmethod
+    def folds_failed(text):
+        # A server on a bucket with no deployment key has no write policy that
+        # could refuse a fold, and no series of REFUSED.
+        refused = sum(value for _, value in samples(text, REFUSED))
+        return refused + sum(one(text, FOLDS_FAILED, signal=s) for s in SIGNALS)
+
+    def restart(self, text):
+        self.failed_folds = self.folds_failed(text)
+        self.folds = {s: one(text, FOLDS, signal=s) for s in SIGNALS}
+
+    def see(self, text):
+        """(done, state) after the next scrape."""
+        self.stamps.add(one(text, LAST_PASS))
+        passes = len(self.stamps) - 1 - (self.passes_failed(text) - self.failed_passes)
+        if self.folds_failed(text) != self.failed_folds:
+            self.restart(text)
+        # The gauge is from the start of a pass, so it counts this run's tenant
+        # by the time two passes have ended.
+        self.tenants = max(self.tenants, one(text, MAINTAINED))
+        need = max(2, 3 * self.tenants - 1)
+        folds = {s: one(text, FOLDS, signal=s) - self.folds[s] for s in SIGNALS}
+        state = "maintenance passes: %d of 2, folds of all tenants: %s, of %d each that hold two of each of %d tenants" % (
+            passes, folds, need, self.tenants,
+        )
+        return passes >= 2 and self.tenants >= 1 and min(folds.values()) >= need, state
+
+
 def wait(args):
     client = Client(args.url)
     deadline = time.monotonic() + args.timeout
@@ -281,18 +354,14 @@ def wait(args):
     if args.since:
         with open(args.since, encoding="utf-8") as f:
             first = f.read()
-    seen = {one(first, LAST_PASS)}
+    background = Background(first) if args.what == "background" else None
     while True:
         if args.what == "flushed":
             left = {signal: one(text, UNWRITTEN, signal=signal) for signal in SIGNALS}
             done = not any(left.values())
             state = "rows only in memory: %s" % left
         else:
-            seen.add(one(text, LAST_PASS))
-            passes = len(seen) - 1
-            folds = {s: one(text, FOLDS, signal=s) - one(first, FOLDS, signal=s) for s in SIGNALS}
-            done = passes >= 2 and min(folds.values()) >= 2
-            state = "maintenance passes: %d, folds: %s" % (passes, folds)
+            done, state = background.see(text)
         if done:
             print(state)
             return
@@ -300,6 +369,20 @@ def wait(args):
             die("no %s after %d s; %s" % (args.what, args.timeout, state))
         time.sleep(0.5)
         text = metrics_text(client)
+
+
+UTC = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def bill(args):
+    started, ended = (datetime.datetime.strptime(t, UTC) for t in (args.started, args.ended))
+    if ended < started:
+        die("the run ended at %s, before it started at %s" % (args.ended, args.started))
+    last = ended.replace(minute=0, second=0)
+    print("bill from: " + started.replace(minute=0, second=0).strftime(UTC))
+    # The hour of `ended` is in, also when it is on the hour: the stamp has no
+    # fraction, so the run may have reached into that hour.
+    print("bill to: " + (last + datetime.timedelta(hours=1)).strftime(UTC))
 
 
 def tenant(args):
@@ -516,6 +599,7 @@ def main():
     waiting.add_argument("--for", dest="what", required=True, choices=("flushed", "background"))
     waiting.add_argument("--since")
     numbers(waiting, "timeout")
+    command("bill", bill, "started", "ended")
     command("tenant", tenant, "scrape")
     judging = commands.add_parser("judge")
     judging.set_defaults(run_command=judge)
