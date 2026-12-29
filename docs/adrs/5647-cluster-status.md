@@ -1,7 +1,8 @@
 # ADR-5647: Cluster status from records that exist today
 
-Status: Accepted (2026-12-29); not built. Adds a read-only `GET /api/v1/admin/cluster`
-on a new listener and a `ravel-cli cluster status` command. No persistent
+Status: Accepted (2026-12-29); route built (#5651), command lands with #5652.
+Adds a read-only `GET /api/v1/admin/cluster` on a new listener and a
+`ravel-cli cluster status` command. No persistent
 format changes: no proto field, no object key, no IAM grant. Phase 2 of the
 issue (new heartbeat fields) is out of scope and needs its own ADR.
 Epic #5647.
@@ -92,7 +93,8 @@ the address of another listener (`--listen-http`, `--listen-grpc`,
 ADR-0050 decision 1, where a listener misconfiguration is a refusal and not a
 warning. A non-loopback address is accepted, because a Kubernetes pod has to
 bind one to be reached, and the server logs one line at start that names the
-address and says the route takes no credential.
+address and says the route takes no credential. (The check is for an equal
+address only: see the as-built amendment below.)
 
 Every mode accepts the flag. What a process can answer depends on its mode
 (decision 2).
@@ -118,7 +120,8 @@ Each section has a `status`, one of three values:
 - `unavailable`: there is no content. The section carries a `reason`.
 
 `reason` comes from a fixed list: `not_maintaining`,
-`not_distributed_query`, `not_read_yet`, `store_error`. A section that could
+`not_distributed_query`, `not_read_yet`, `store_error` (the command adds two:
+see the as-built amendment below). A section that could
 not be read is present and marked. It is never an empty list that reads as
 "none".
 
@@ -164,6 +167,8 @@ flowchart LR
   HB -->|"LIST + GET, role-scoped"| S3
   CLI -->|"LIST + GET, read only"| S3
 ```
+
+(No `ClusterSnapshot` type was built: see the as-built amendment below.)
 
 `ravel-fleet` gains a detail read for each registry that returns what the
 existing read computes and throws away: the verified records, the keys
@@ -218,7 +223,8 @@ it enumerated: tenant hash, signal, shard count. The handler runs `owner()`
 over them with the snapshot's live set, in memory.
 
 A cycle can fail to enumerate part of the deployment: the loop skips a
-tenant and signal whose shard count it could not read. The published
+tenant and signal whose shard count it could not read (one of several causes:
+see the as-built amendment below). The published
 enumeration therefore carries the (tenant, signal) pairs the cycle left out,
 and `ownership` carries `"complete": false` with the number of those pairs
 and of the tenants they belong to when there is at least one. The unit counts
@@ -266,7 +272,9 @@ that tenant's signals, shards and the last `--claim-hours` hours (default
 72). Any other claim is shown with its work id as `unidentified`. None is
 dropped. Completed claims of the last 24 h are fetched too, so the listing
 has two caps, one on LIST pages and one on GETs, and says `truncated` with
-the count of keys it did not fetch when it reaches either.
+the count of keys it did not fetch when it reaches either. (The count can be a
+lower bound, and claims past the lease cap are left out: see the as-built
+amendment below.)
 
 ### 7. `ravel-cli cluster status` reads the bucket and writes nothing
 
@@ -289,6 +297,8 @@ the count of keys it did not fetch when it reaches either.
   `unavailable` with `store_error`.
 - With `--store` unset it refuses instead of reporting an empty in-memory
   store.
+- The sections it cannot answer carry their own reasons: see the as-built
+  amendment below.
 
 ### 8. Store requests, pre-registered
 
@@ -350,7 +360,8 @@ Tests pin each row as an exact count on a recording store.
   in the flag help, the deployment guide and the trust-boundary section of
   `docs/architecture.md`.
 - The view is as old as the last heartbeat tick (60 s at defaults) and the
-  last discovery cycle. Every section carries its age.
+  last discovery cycle. Every section carries its age. (An `unavailable`
+  section has none: see the as-built amendment below.)
 - Two processes agree on owners only when their live sets agree. The route
   reports each process's own view; comparing two answers is how a split is
   seen.
@@ -371,3 +382,59 @@ Tests pin each row as an exact count on a recording store.
   `docs/guides/operations/deployment.md`,
   `docs/guides/operations/configuration.md`, `docs/guides/kubernetes.md`,
   `docs/guides/operations/troubleshooting.md`, `docs/architecture.md`.
+
+## Amendment (2026-12-29): the as-built amendment, what the route does and what the command adds
+
+<!-- amendment-applies: sections="1. The route lives on its own listener and takes no credential|2. The answer is made of sections, and each section says whether it is complete|3. The handler issues no store request|5. Ownership comes from the loop's last enumeration|6. Claims: a server lists its own, the CLI lists the prefix|7. `ravel-cli cluster status` reads the bucket and writes nothing|Consequences" pointer="as-built amendment" -->
+
+This is the as-built amendment. The route, its listener and the read-only
+readers in `ravel-fleet` are built (#5651). `ravel-cli cluster status` lands
+with #5652. The decisions stand. These points correct or complete their text.
+
+- **Decision 1.** Startup refuses an `--admin-listener` whose IP address and
+  port equal those of another listener. It does not catch two addresses that
+  overlap without being equal, such as `0.0.0.0:9000` and `127.0.0.1:9000`. On
+  Linux that pair fails when the second listener binds.
+- **Decision 2.** The command has no server to describe and no unit list of
+  its own, so it adds two reasons to the fixed list. Its `responder` is
+  `unavailable` with reason `no_server`. Its `ownership` is `unavailable` with
+  reason `needs_tenant` when no `--tenant` is given. The route returns neither.
+- **Decision 3.** There is no `ClusterSnapshot` value. Each loop publishes its
+  own part, and the handler assembles the answer from those parts on each
+  request. A process lists itself without reading its own key: its row carries
+  the time of the read as its heartbeat, so it is `live` even while its
+  heartbeat writes fail.
+- **Decision 5.** A cycle leaves a (tenant, signal) pair out for any of these
+  causes:
+  - The refresh of the tenant's legal holds failed. The cycle skips the
+    tenant, so all three signals are left out.
+  - The check of the pair's durable shard count failed. Either the
+    provisioning record could not be read or written, or was read and refused,
+    or there is no record and either the listing of the shard directories
+    failed or the bucket holds a shard index at or above `--shards`.
+  - The history of the pair's shard-count generations could not be read.
+
+  The shard count of a pair that is not left out is the largest one in that
+  history. A tenant that the process does not maintain is not a left-out pair:
+  it is not counted, and asking for it returns `unknown_tenant`. A cycle that
+  panics publishes nothing, so the section keeps the enumeration it had.
+- **Decision 6, the server.** The table holds every bucket claim the process
+  takes: compactions, erasure rewrites and background migrations. A row also
+  carries the work id and the attempt id. It carries no owner id, because the
+  background migrate claims under an id of its own and the table does not say
+  which of the two holds a claim.
+- **Decision 6, the listing.** Two fields say what is missing. `not_fetched`
+  counts the claims inside the 24 h lease cap that the GET cap left unread. It
+  is exact for the pages that were listed. `list_incomplete` says that the
+  listing stopped at the page cap, and `not_fetched` is then a lower bound.
+  `truncated` is true when either applies. A claim whose modification time is
+  past the lease cap is left out without a GET and is not a truncation. The
+  same holds for a key that names no work id. The command (#5652) adds three
+  counts for those: `past_lease_cap`, `foreign_keys`, and `vanished` for a
+  claim deleted between the LIST and its GET. Each is omitted when zero.
+- **Decision 8, the command with `--tenant`.** Beyond the shard count reads,
+  the binary reads `sys/tenancy` first, and the command lists the tenant's
+  prefix once when none of its provisioning records exists, to tell a tenant
+  without data from one whose signals have no recorded shard count.
+- **Consequences.** An `ok` or `degraded` section carries `age_ns`. An
+  `unavailable` section has no content and so no age.

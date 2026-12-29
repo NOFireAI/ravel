@@ -991,8 +991,9 @@ nothing included. `largest_over_mean` is the largest count over the mean count:
 read has succeeded and the live set is this process alone. `cycle` numbers the
 discovery cycle that the units come from.
 
-A cycle leaves out a tenant and signal whose shard count it could not read, and
-every signal of a tenant whose legal holds it could not refresh. Then
+A cycle leaves out a tenant and signal whose durable shard count it could not
+read or refused, or whose shard-count history it could not read, and every
+signal of a tenant whose legal holds it could not refresh. Then
 `complete` is `false`, `pairs_left_out` and `tenants_left_out` count them, and
 the unit counts cover the other units only. A cycle whose tenant listing failed
 leaves the section `degraded` on the previous enumeration, or `unavailable`
