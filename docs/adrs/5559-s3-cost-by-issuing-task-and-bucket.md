@@ -1,6 +1,9 @@
 # ADR-5559: S3 request and storage cost is counted by issuing task and reconciled per bucket
 
-Status: Accepted (2026-12-27); not implemented. Epic #5559. The number is the
+Status: Accepted (2026-12-27); implemented (2026-12-29), as the correction
+sections below amend it. No ledger run has been reconciled with its bill yet,
+so the guide lists savings without a rank, as decision 8 requires.
+Epic #5559. The number is the
 epic issue number. It changes no stored object and no wire schema: decision 4
 needs no LIST or HEAD count in `PhaseReport` (see the worker-reads correction
 below). It adds a label to the
