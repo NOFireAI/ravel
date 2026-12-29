@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write};
 
-use super::report::{Figures, Report, TaskGroup, UnitCost};
+use super::join::{JoinedBill, TierJoin};
+use super::report::{Bill, Figures, Report, TaskGroup, UnitCost};
 use crate::store_inventory::dollars;
 
 const NOT_COUNTED: &str = "not counted";
@@ -280,6 +281,158 @@ pub fn render(report: &Report, profile: &str) -> Result<String, std::fmt::Error>
     for line in &report.not_measured {
         writeln!(out, "- {}: {}.", line.item, line.reason)?;
     }
-    writeln!(out, "\n## Bill\n\n{}", report.bill.line)?;
+    writeln!(out, "\n## Bill\n")?;
+    match &report.bill {
+        Bill::NotJoined { line, .. } => writeln!(out, "{line}")?,
+        Bill::Joined(bill) => joined_bill(out, bill)?,
+    }
     Ok(text)
+}
+
+/// Nanodollars of either sign as dollars.
+fn signed_dollars(nanodollars: i64) -> String {
+    let sign = if nanodollars < 0 { "-" } else { "" };
+    format!("{sign}{}", dollars(nanodollars.unsigned_abs()))
+}
+
+fn joined_bill(out: &mut String, bill: &JoinedBill) -> std::fmt::Result {
+    for file in &bill.files {
+        writeln!(out, "- file: `{}`, {} rows", file.file, file.rows)?;
+    }
+    writeln!(out, "- bucket: `{}`", bill.bucket)?;
+    let window = &bill.window;
+    writeln!(
+        out,
+        "- window: from {} to {}, the end not included. {}",
+        window.from, window.to, window.check
+    )?;
+    writeln!(
+        out,
+        "- the delivery holds rows up to {}",
+        bill.latest_usage_end
+    )?;
+    let rows = &bill.rows;
+    writeln!(
+        out,
+        "- rows used: {}. Rows left out: {} of other buckets, {} of no bucket, {} of the bucket \
+         outside the window, and of the bucket with another line item type: {}",
+        rows.kept,
+        rows.other_buckets,
+        rows.no_bucket,
+        rows.outside_window,
+        cell(&split(&rows.other_line_item_types)),
+    )?;
+    for tier in &bill.tiers {
+        bill_tier(out, tier)?;
+    }
+    writeln!(
+        out,
+        "\nAttempts in no tier, the deletes and multipart aborts, for which AWS bills no row: {}.",
+        bill.attempts_in_no_tier
+    )?;
+    writeln!(out, "\n{}", bill.rounding)?;
+
+    writeln!(
+        out,
+        "\n### Billed and not joined\n\n{}\n",
+        bill.not_joined.reason
+    )?;
+    if bill.not_joined.rows.is_empty() {
+        writeln!(out, "No row.")?;
+    } else {
+        writeln!(
+            out,
+            "| Usage type | Operation | Amount | Unit | Billed cost |\n|---|---|---|---|---|"
+        )?;
+    }
+    for row in &bill.not_joined.rows {
+        writeln!(
+            out,
+            "| {} | {} | {} | {} | {} |",
+            cell(&row.usage_type),
+            cell(&row.operation),
+            row.amount,
+            cell(&row.pricing_unit),
+            signed_dollars(row.billed_nanodollars)
+        )?;
+    }
+    writeln!(out, "\n### How to read the residuals\n")?;
+    for statement in bill.statements {
+        writeln!(out, "- {statement}")?;
+    }
+    Ok(())
+}
+
+fn bill_tier(out: &mut String, tier: &TierJoin) -> std::fmt::Result {
+    writeln!(
+        out,
+        "\n### Requests of {}\n\n\
+         | Operation | Billed requests | Counted attempts | Billed minus counted | Billed cost |\n\
+         |---|---|---|---|---|",
+        tier.tier
+    )?;
+    for row in &tier.operations {
+        writeln!(
+            out,
+            "| {} | {} | {} | {} | {} |",
+            row.operation,
+            row.billed_requests,
+            row.counted_attempts,
+            row.difference_requests,
+            signed_dollars(row.billed_nanodollars)
+        )?;
+    }
+    for row in &tier.named_by_bill.operations {
+        writeln!(
+            out,
+            "| {} | {} | no attempt maps to it | named by the bill | {} |",
+            cell(&row.operation),
+            row.requests,
+            signed_dollars(row.billed_nanodollars)
+        )?;
+    }
+    writeln!(
+        out,
+        "| all | {} | {} | {} | {} |\n",
+        tier.billed_requests,
+        tier.counted_attempts,
+        tier.residual_requests,
+        signed_dollars(tier.billed_nanodollars)
+    )?;
+    writeln!(
+        out,
+        "- residual, billed minus counted: {} requests",
+        tier.residual_requests
+    )?;
+    writeln!(
+        out,
+        "- named by the bill: {} requests, {}",
+        tier.named_by_bill.requests,
+        signed_dollars(tier.named_by_bill.billed_nanodollars)
+    )?;
+    writeln!(
+        out,
+        "- named by the caller: {} requests",
+        tier.named_by_caller.requests
+    )?;
+    for contributor in &tier.named_by_caller.contributors {
+        let text = contributor.text.replace(['\n', '\r'], " ");
+        writeln!(out, "  - {}: {text}", contributor.requests)?;
+    }
+    let band = &tier.band;
+    writeln!(
+        out,
+        "- unexplained, the residual minus what is named: {} requests, {} the band {}..{}",
+        tier.unexplained_requests,
+        if band.inside { "inside" } else { "outside" },
+        band.from,
+        band.to
+    )?;
+    writeln!(
+        out,
+        "- billed {}, the counted attempts at the prices of the profile {}, difference {}",
+        signed_dollars(tier.billed_nanodollars),
+        dollars(tier.priced_nanodollars),
+        signed_dollars(tier.difference_nanodollars)
+    )
 }

@@ -4780,6 +4780,8 @@ dependencies = [
  "bytes",
  "clap",
  "crc32c",
+ "csv",
+ "flate2",
  "futures",
  "hex",
  "humantime",

@@ -1168,3 +1168,756 @@ fn the_guide_has_every_field_and_the_figures_of_the_fixture() {
         "{compared} lines of the example were compared"
     );
 }
+
+// The bill. The window is the first three hours of 2026-12-28, and the fixture
+// delivery holds rows up to 01:00 of the next day.
+
+const FROM: &str = "2026-12-28T00:00:00Z";
+const TO: &str = "2026-12-28T03:00:00Z";
+const CONTRIBUTOR: &str = "tier2:2:store qualify, run from the operator's shell";
+
+fn bill_args<'a>(tier1: &'a str, tier2: &'a str) -> Vec<&'a str> {
+    vec![
+        "--bill",
+        "bill.csv",
+        "--bill-bucket",
+        "ravel-cost-fixture",
+        "--bill-from",
+        FROM,
+        "--bill-to",
+        TO,
+        "--bill-band-tier1",
+        tier1,
+        "--bill-band-tier2",
+        tier2,
+    ]
+}
+
+/// The arguments of the pinned reports.
+fn pinned_bill_args() -> Vec<&'static str> {
+    let mut args = bill_args("-10..0", "0..5");
+    args.extend(["--bill-contributor", CONTRIBUTOR]);
+    args.extend(["--inventory", "inventory.json"]);
+    args
+}
+
+/// The arguments with the value of `name` replaced.
+fn with_arg<'a>(mut args: Vec<&'a str>, name: &str, value: &'a str) -> Vec<&'a str> {
+    let at = args.iter().position(|arg| *arg == name);
+    args[at.expect("the argument") + 1] = value;
+    args
+}
+
+/// Run on the fixture scrapes with `bill` as the file `bill.csv`.
+fn ledger_with_bill(bill: &[u8], args: &[&str]) -> Output {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in [
+        "before.prom",
+        "after.prom",
+        "profile.toml",
+        "inventory.json",
+    ] {
+        std::fs::copy(fixtures().join(name), dir.path().join(name)).expect("copy an input");
+    }
+    std::fs::write(dir.path().join("bill.csv"), bill).expect("write the bill");
+    ledger(dir.path(), args)
+}
+
+/// The message of a refused bill, which prints no report.
+fn bill_refusal(bill: &str, args: &[&str]) -> String {
+    let output = ledger_with_bill(bill.as_bytes(), args);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "a refused run prints no report");
+    String::from_utf8(output.stderr).expect("UTF-8 message")
+}
+
+/// The message of arguments that clap refuses.
+fn usage_error(args: &[&str]) -> String {
+    let output = ledger(&fixtures(), args);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).expect("UTF-8 message")
+}
+
+fn bill_golden() -> Value {
+    serde_json::from_str(&fixture("bill-report.json")).expect("the pinned report")
+}
+
+/// The figures of the pinned reports are computed by hand in
+/// [`the_bill_figures_of_the_fixture_are_the_ones_computed_by_hand`].
+#[test]
+fn the_binary_prints_both_forms_of_the_bill_report() {
+    let args = pinned_bill_args();
+    let markdown = stdout(&ledger(&fixtures(), &args));
+    let json = stdout(&ledger(&fixtures(), &[&args[..], &["--json"]].concat()));
+    if std::env::var_os("RAVEL_UPDATE_COST_LEDGER").is_some() {
+        std::fs::write(fixtures().join("bill-report.md"), &markdown).expect("write");
+        std::fs::write(fixtures().join("bill-report.json"), &json).expect("write");
+    }
+    assert_eq!(markdown, fixture("bill-report.md"));
+    assert_eq!(json, fixture("bill-report.json"));
+
+    // Nothing but the bill and the version differs from a report without one.
+    let (mut with, without) = (bill_golden(), golden());
+    assert_eq!(with["report_version"], 2);
+    with["report_version"] = json!(1);
+    with["bill"] = without["bill"].clone();
+    assert_eq!(with, without);
+    let head = |text: &str| text.split("\n## Bill\n").next().map(str::to_string);
+    assert_eq!(head(&markdown), head(&fixture("report.md")));
+    assert!(!markdown.contains("no bill joined"));
+}
+
+/// Every figure of both tiers. A billed tier 1 request costs 5400 nanodollars
+/// and a tier 2 request 430; the profile prices them at 5000 and 400.
+#[test]
+fn the_bill_figures_of_the_fixture_are_the_ones_computed_by_hand() {
+    let output = ledger(
+        &fixtures(),
+        &[&pinned_bill_args()[..], &["--json"]].concat(),
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("a JSON report");
+    let bill = &report["bill"];
+    let operation = |name: &str, billed: i64, counted: i64, price: i64| {
+        json!({
+            "operation": name,
+            "billed_requests": billed,
+            "counted_attempts": counted,
+            "difference_requests": billed - counted,
+            "billed_nanodollars": billed * price,
+        })
+    };
+    let named = |name: &str, requests: i64, price: i64| {
+        json!({
+            "operation": name,
+            "requests": requests,
+            "billed_nanodollars": requests * price,
+        })
+    };
+
+    // Hours 0, 1 and 2. PutObject: 400 + 309 + 300 billed; 1010 ingest + 4
+    // compaction + 3 fold counted. ListBucket: 8 + 8 + 7 billed; 7 maintenance
+    // + 10 resolve + 2 control (delimited) counted. CompleteMultipartUpload has
+    // attempts and no row.
+    let tier1 = &bill["tiers"][0];
+    assert_eq!(tier1["tier"], "tier1");
+    assert_eq!(
+        tier1["operations"],
+        json!([
+            operation("PutObject", 1009, 1017, 5400),
+            operation("InitiateMultipartUpload", 2, 2, 5400),
+            operation("UploadPart", 10, 10, 5400),
+            operation("CompleteMultipartUpload", 0, 2, 5400),
+            operation("ListBucket", 23, 19, 5400),
+        ])
+    );
+    assert_eq!(
+        tier1["named_by_bill"],
+        json!({
+            "requests": 4,
+            "billed_nanodollars": 4 * 5400,
+            "operations": [named("ListMultipartUploads", 4, 5400)],
+        })
+    );
+    assert_eq!(
+        tier1["named_by_caller"],
+        json!({"requests": 0, "contributors": []})
+    );
+    // 1009 + 2 + 10 + 0 + 23 + 4.
+    assert_eq!(tier1["billed_requests"], 1048);
+    // 1017 + 2 + 10 + 2 + 19.
+    assert_eq!(tier1["counted_attempts"], 1050);
+    // 1048 - 1050.
+    assert_eq!(tier1["residual_requests"], -2);
+    // -2 - 4 - 0.
+    assert_eq!(tier1["unexplained_requests"], -6);
+    assert_eq!(tier1["band"], json!({"from": -10, "to": 0, "inside": true}));
+    // 1048 * 5400, 1050 * 5000, and their difference.
+    assert_eq!(tier1["billed_nanodollars"], 5_659_200);
+    assert_eq!(tier1["priced_nanodollars"], 5_250_000);
+    assert_eq!(tier1["difference_nanodollars"], 409_200);
+
+    // GetObject: 140 + 103 + 100 billed; 50 ingest + 65 compaction + 8 plan +
+    // 16 probe + 200 scan + 1 harness counted. HeadObject: 7 billed, 5 of
+    // control counted.
+    let tier2 = &bill["tiers"][1];
+    assert_eq!(tier2["tier"], "tier2");
+    assert_eq!(
+        tier2["operations"],
+        json!([
+            operation("GetObject", 343, 340, 430),
+            operation("HeadObject", 7, 5, 430),
+        ])
+    );
+    // ReadLocation: 8 + 8.
+    assert_eq!(
+        tier2["named_by_bill"],
+        json!({
+            "requests": 24,
+            "billed_nanodollars": 24 * 430,
+            "operations": [
+                named("ReadBucketPolicy", 8, 430),
+                named("ReadLocation", 16, 430),
+            ],
+        })
+    );
+    assert_eq!(
+        tier2["named_by_caller"],
+        json!({
+            "requests": 2,
+            "contributors": [
+                {"text": "store qualify, run from the operator's shell", "requests": 2},
+            ],
+        })
+    );
+    // 343 + 7 + 24.
+    assert_eq!(tier2["billed_requests"], 374);
+    // 340 + 5.
+    assert_eq!(tier2["counted_attempts"], 345);
+    // 374 - 345.
+    assert_eq!(tier2["residual_requests"], 29);
+    // 29 - 24 - 2.
+    assert_eq!(tier2["unexplained_requests"], 3);
+    assert_eq!(tier2["band"], json!({"from": 0, "to": 5, "inside": true}));
+    // 374 * 430, 345 * 400, and their difference.
+    assert_eq!(tier2["billed_nanodollars"], 160_820);
+    assert_eq!(tier2["priced_nanodollars"], 138_000);
+    assert_eq!(tier2["difference_nanodollars"], 22_820);
+
+    // 30 deletes and 1 abort; with both tiers these are all the attempts.
+    assert_eq!(bill["attempts_in_no_tier"], 31);
+    assert_eq!(1050 + 345 + 31, 1426);
+    assert_eq!(report["requests"]["total"]["attempts"], 1426);
+
+    // 6 + 9 + 5 rows of the three hours, and 28 rows in the file.
+    assert_eq!(
+        bill["rows"],
+        json!({
+            "kept": 20,
+            "other_buckets": 3,
+            "no_bucket": 1,
+            "outside_window": 2,
+            "other_line_item_types": {"Credit": 1, "Tax": 1},
+        })
+    );
+    assert_eq!(bill["files"], json!([{"file": "bill.csv", "rows": 28}]));
+    assert_eq!(bill["latest_usage_end"], "2026-12-29T01:00:00Z");
+    // 2 * 20.9 is 41.8 nanodollars, cut once. 322,191.78 of storage.
+    let not_joined = |usage_type: &str, operation: &str, amount: &str, unit: &str, cost: i64| {
+        json!({
+            "usage_type": usage_type,
+            "operation": operation,
+            "amount": amount,
+            "pricing_unit": unit,
+            "billed_nanodollars": cost,
+        })
+    };
+    assert_eq!(
+        bill["not_joined"]["rows"],
+        json!([
+            not_joined("EUC1-DataTransfer-In-Bytes", "PutObject", "0.915", "GB", 0),
+            not_joined(
+                "EUC1-DataTransfer-Out-Bytes",
+                "GetObject",
+                "0.00000046",
+                "GB",
+                41
+            ),
+            not_joined(
+                "EUC1-TimedStorage-ByteHrs",
+                "StandardStorage",
+                "0.0131506849",
+                "GB-Mo",
+                322_191
+            ),
+        ])
+    );
+}
+
+#[test]
+fn a_gzip_copy_of_the_bill_gives_the_same_report() {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(fixture("bill.csv").as_bytes())
+        .expect("compress");
+    let gzip = encoder.finish().expect("compress");
+    let output = ledger_with_bill(&gzip, &pinned_bill_args());
+    assert_eq!(stdout(&output), fixture("bill-report.md"));
+}
+
+/// Two files of one delivery add up, and their columns may differ in order.
+#[test]
+fn a_delivery_in_two_files_gives_the_same_tiers() {
+    let whole = fixture("bill.csv");
+    let lines: Vec<&str> = whole.lines().collect();
+    let (header, rows) = lines.split_first().expect("a header");
+    let (first, second) = rows.split_at(12);
+    let first = [&[*header], first].concat().join("\n");
+    // The first column goes to the end.
+    let second: String = [&[*header], second]
+        .concat()
+        .iter()
+        .map(|line| {
+            let (column, rest) = line.split_once(',').expect("columns");
+            format!("{rest},{column}\n")
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in [
+        "before.prom",
+        "after.prom",
+        "profile.toml",
+        "inventory.json",
+    ] {
+        std::fs::copy(fixtures().join(name), dir.path().join(name)).expect("copy an input");
+    }
+    std::fs::write(dir.path().join("bill.csv"), first).expect("write");
+    std::fs::write(dir.path().join("second.csv"), second).expect("write");
+    let mut args = pinned_bill_args();
+    args.extend(["--bill", "second.csv", "--json"]);
+    let report: Value = serde_json::from_str(&stdout(&ledger(dir.path(), &args))).expect("JSON");
+    let mut expected = bill_golden();
+    expected["bill"]["files"] = json!([
+        {"file": "bill.csv", "rows": 12},
+        {"file": "second.csv", "rows": 16},
+    ]);
+    assert_eq!(report, expected);
+
+    let args = [&pinned_bill_args()[..], &["--bill", "./bill.csv"]].concat();
+    let message = bill_refusal(&whole, &args);
+    assert!(
+        message.contains("the file has the rows of bill.csv, which would be counted twice"),
+        "{message}"
+    );
+}
+
+/// The unexplained residuals without a contributor are -6 and 5.
+#[test]
+fn a_residual_outside_its_band_fails_after_the_report() {
+    let bill = fixture("bill.csv");
+    let run = |tier1: &str, tier2: &str, extra: &[&str]| {
+        let args = [&bill_args(tier1, tier2)[..], extra].concat();
+        ledger_with_bill(bill.as_bytes(), &args)
+    };
+    let inside = run("-6..-6", "5..5", &[]);
+    assert!(stdout(&inside).contains("-6 requests, inside the band -6..-6\n"));
+
+    for (tier1, tier2, tier, figure, band, explained) in [
+        ("-5..0", "5..5", "tier1", "-6", "-5..0", "tier1:-1:one 503"),
+        ("-9..-7", "5..5", "tier1", "-6", "-9..-7", "tier1:1:one"),
+        ("-6..-6", "6..9", "tier2", "5", "6..9", "tier2:-1:one 503"),
+        ("-6..-6", "-3..4", "tier2", "5", "-3..4", "tier2:1:one"),
+    ] {
+        let output = run(tier1, tier2, &[]);
+        assert_eq!(output.status.code(), Some(1), "{tier} {band}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        let expected = format!(
+            "the unexplained residual of {tier} is {figure} requests, outside its band {band}"
+        );
+        assert!(message.contains(&expected), "{message}");
+        assert_eq!(message.matches("unexplained residual").count(), 1);
+        let report = String::from_utf8(output.stdout).expect("UTF-8 output");
+        assert!(report.starts_with("# Cost ledger\n"));
+        assert!(
+            report.contains(&format!("{figure} requests, outside the band {band}\n")),
+            "{report}"
+        );
+        // The last section is there, so the report is whole.
+        assert!(report.contains("\n### How to read the residuals\n"));
+        assert!(report.ends_with("is not final.\n"));
+
+        let output = run(tier1, tier2, &["--json"]);
+        assert_eq!(output.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&output.stdout).expect("a whole JSON report");
+        let at = usize::from(tier == "tier2");
+        assert_eq!(report["bill"]["tiers"][at]["band"]["inside"], false);
+        assert_eq!(report["bill"]["tiers"][1 - at]["band"]["inside"], true);
+
+        stdout(&run(tier1, tier2, &["--bill-contributor", explained]));
+    }
+
+    let both = run("0..0", "0..0", &[]);
+    let message = String::from_utf8_lossy(&both.stderr);
+    assert!(
+        message.contains("outside its band 0..0; the unexplained residual of tier2 is 5"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_bill_argument_without_bill_and_a_bill_without_its_arguments_are_refused() {
+    for (name, value) in [
+        ("--bill-bucket", "b"),
+        ("--bill-from", FROM),
+        ("--bill-to", TO),
+        ("--bill-band-tier1", "0..0"),
+        ("--bill-band-tier2", "0..0"),
+        ("--bill-contributor", "tier1:1:text"),
+    ] {
+        let message = usage_error(&[name, value]);
+        assert!(
+            message.contains("required arguments were not provided:\n")
+                && message.contains("\n  --bill <FILE>\n"),
+            "{name}: {message}"
+        );
+    }
+    let whole = bill_args("0..0", "0..0");
+    for at in (2..whole.len()).step_by(2) {
+        let mut args = whole.clone();
+        args.drain(at..at + 2);
+        let message = usage_error(&args);
+        assert!(
+            message.contains(&format!("were not provided:\n  {} <", whole[at])),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_bill_argument_that_cannot_be_read_is_refused() {
+    for (name, value, problem) in [
+        (
+            "--bill-from",
+            "2026-12-28T00:30:00Z",
+            "2026-12-28T00:30:00Z is not on a whole UTC hour",
+        ),
+        (
+            "--bill-to",
+            "2026-12-28T03:00:00.001Z",
+            "is not on a whole UTC hour",
+        ),
+        // On the hour where it was written, and not in UTC.
+        (
+            "--bill-to",
+            "2026-12-28T03:00:00+05:30",
+            "is not on a whole UTC hour",
+        ),
+        ("--bill-from", "2026-12-28", "invalid RFC 3339 timestamp"),
+        ("--bill-band-tier1", "3..2", "3 is above 2"),
+        ("--bill-band-tier2", "-1..-2", "-1 is above -2"),
+        ("--bill-band-tier1", "5", "a band is LO..HI"),
+        (
+            "--bill-band-tier1",
+            "0..1.5",
+            "\"1.5\" is not a whole number of requests",
+        ),
+    ] {
+        let message = usage_error(&with_arg(bill_args("0..0", "0..0"), name, value));
+        assert!(message.contains(problem), "{message}");
+    }
+    for (value, problem) in [
+        ("tier1:5", "a contributor is TIER:COUNT:TEXT"),
+        ("tier3:5:text", "\"tier3\" is neither tier1 nor tier2"),
+        (
+            "tier1:5.0:text",
+            "\"5.0\" is not a whole number of requests",
+        ),
+        ("tier1:5: ", "the text is empty"),
+    ] {
+        let args = [
+            &bill_args("0..0", "0..0")[..],
+            &["--bill-contributor", value],
+        ]
+        .concat();
+        let message = usage_error(&args);
+        assert!(message.contains(problem), "{message}");
+    }
+}
+
+#[test]
+fn a_bill_that_cannot_be_joined_is_refused() {
+    let whole = fixture("bill.csv");
+    let args = || bill_args("-10..0", "0..5");
+    let refused = |bill: &str, args: &[&str], problem: &str| {
+        let message = bill_refusal(bill, args);
+        assert!(message.contains(problem), "{problem}\n{message}");
+    };
+    // The rows end at 01:00 of 2026-12-29.
+    let to = |time| with_arg(args(), "--bill-to", time);
+    stdout(&ledger_with_bill(
+        whole.as_bytes(),
+        &with_arg(to("2026-12-29T01:00:00Z"), "--bill-band-tier2", "0..16"),
+    ));
+    refused(
+        &whole,
+        &to("2026-12-29T02:00:00Z"),
+        "the delivery holds rows up to 2026-12-29T01:00:00Z and --bill-to is \
+         2026-12-29T02:00:00Z, so it may not hold the window yet",
+    );
+    for time in [FROM, "2026-12-27T23:00:00Z"] {
+        refused(
+            &whole,
+            &to(time),
+            &format!("--bill-from 2026-12-28T00:00:00Z is not before --bill-to {time}"),
+        );
+    }
+    refused(
+        &whole,
+        &with_arg(args(), "--bill-bucket", "ravel-cost-fixtures"),
+        "no row of the export has the bucket \"ravel-cost-fixtures\"",
+    );
+
+    // Line 3 is the first row of the window: 400.0 PutObject for 0.00216.
+    for (from, to, problem) in [
+        (
+            ",400.0,",
+            ",12.5,",
+            "line 3: line_item_usage_amount is \"12.5\": a count of requests is a whole number",
+        ),
+        (",400.0,", ",-1.0,", "a count of requests is not negative"),
+        (
+            ",400.0,",
+            ",18446744073709551616.0,",
+            "the count does not fit 64 bits",
+        ),
+        (
+            ",0.00216,",
+            ",2.16E-19,",
+            "line 3: line_item_unblended_cost is \"2.16E-19\": finer than 10^-18",
+        ),
+        (
+            ",0.00216,",
+            ",1E30,",
+            "out of the range that the ledger adds up",
+        ),
+        (",0.00216,", ",free,", "\"free\": not a decimal number"),
+        (
+            ",0.00216,USD,",
+            ",0.00216,EUR,",
+            "line 3: line_item_currency_code is \"EUR\": the ledger is in USD",
+        ),
+    ] {
+        assert_eq!(whole.matches(from).count(), 1, "{from}");
+        refused(&whole.replace(from, to), &args(), problem);
+    }
+    let daily = whole.replacen(
+        "2026-12-28T01:00:00.000Z,AmazonS3",
+        "2026-12-29T00:00:00.000Z,AmazonS3",
+        1,
+    );
+    refused(&daily, &args(), "does not lie in one hour");
+
+    for column in [
+        "line_item_line_item_type",
+        "line_item_usage_start_date",
+        "line_item_usage_end_date",
+        "line_item_usage_type",
+        "line_item_operation",
+        "line_item_resource_id",
+        "line_item_usage_amount",
+        "line_item_unblended_cost",
+        "line_item_currency_code",
+        "pricing_unit",
+    ] {
+        refused(
+            &whole.replacen(column, "another", 1),
+            &args(),
+            &format!("the export has no column {column}"),
+        );
+    }
+    refused(
+        &whole,
+        &with_arg(args(), "--bill", "absent.csv"),
+        "cannot use --bill absent.csv",
+    );
+}
+
+/// The bound that the help states. The unit tests have a file at a bound, and
+/// a gzip one above it.
+#[test]
+fn a_bill_file_above_256_mib_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in ["before.prom", "after.prom", "profile.toml"] {
+        std::fs::copy(fixtures().join(name), dir.path().join(name)).expect("copy an input");
+    }
+    let file = std::fs::File::create(dir.path().join("bill.csv")).expect("create");
+    file.set_len((256 << 20) + 1).expect("a sparse file");
+    let output = ledger(dir.path(), &bill_args("0..0", "0..0"));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let message = String::from_utf8(output.stderr).expect("UTF-8 message");
+    assert!(
+        message.contains("the file is larger than 256 MiB after decompression"),
+        "{message}"
+    );
+}
+
+/// An attempt that the table of billed operations has no row for is refused
+/// with a bill, and priced without one.
+#[test]
+fn attempts_that_map_to_no_billed_operation_are_refused() {
+    let mut case = Case::new();
+    case.after.push_str(
+        "ravel_store_attempts_total{mode=\"all\",op=\"head\",task=\"scan\",kind=\"range\"} 3\n",
+    );
+    stdout(&case.run(&[]));
+    let bill = fixtures().join("bill.csv");
+    let args = with_arg(
+        bill_args("-10..0", "0..5"),
+        "--bill",
+        bill.to_str().expect("a UTF-8 path"),
+    );
+    let message = case.refusal(&args);
+    assert!(
+        message.contains("the scrapes count 3 attempts of op \"head\" and kind \"range\""),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_window_is_checked_against_scrapes_that_carry_a_time() {
+    let stamped = |text: &str, ms: i64| -> String {
+        text.lines()
+            .map(|line| match line.starts_with('#') {
+                true => format!("{line}\n"),
+                false => format!("{line} {ms}\n"),
+            })
+            .collect()
+    };
+    // 00:00 of 2026-12-28.
+    let from = 1_798_416_000_000;
+    let hour = 3_600_000;
+    let bill = fixtures().join("bill.csv");
+    let args = with_arg(
+        bill_args("-10..0", "0..5"),
+        "--bill",
+        bill.to_str().expect("a UTF-8 path"),
+    );
+    let run = |before: i64, after: Option<i64>| {
+        let mut case = Case::new();
+        case.before = stamped(&case.before, before);
+        if let Some(after) = after {
+            case.after = stamped(&case.after, after);
+        }
+        case
+    };
+    let checked = stdout(&run(from, Some(from + 3 * hour - 1)).run(&args));
+    assert!(checked.contains("Both scrapes were taken in the window.\n"));
+    let unchecked = stdout(&run(from - 1, None).run(&args));
+    assert!(unchecked.contains(
+        "The window was not checked against the scrapes, because a scrape carries no time.\n"
+    ));
+    for (case, side) in [
+        (run(from - 1, Some(from)), "--before"),
+        (run(from, Some(from + 3 * hour)), "--after"),
+    ] {
+        let message = case.refusal(&args);
+        assert!(
+            message.contains(&format!("{side} was scraped at Unix ms ")),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "outside the window of --bill-from 2026-12-28T00:00:00Z and --bill-to \
+                 2026-12-28T03:00:00Z"
+            ),
+            "{message}"
+        );
+    }
+}
+
+/// Text of a bill or of the caller does not break the Markdown.
+#[test]
+fn text_from_outside_stays_in_its_cell() {
+    let bill = fixture("bill.csv").replace("ListMultipartUploads", "\"a|b\nc\"");
+    let mut args = bill_args("-10..0", "0..5");
+    args.extend(["--bill-contributor", "tier1:0:one\n## two: three"]);
+    let report = stdout(&ledger_with_bill(bill.as_bytes(), &args));
+    assert!(report.contains("| a\\|b c | 4 | no attempt maps to it | named by the bill |"));
+    assert!(report.contains("\n  - 0: one ## two: three\n"));
+}
+
+#[test]
+fn the_help_and_the_reference_have_every_bill_argument() {
+    let help = stdout(&ledger(&fixtures(), &["--help"]));
+    let reference =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/ravel-cli-flags.md");
+    let reference = std::fs::read_to_string(reference).expect("the reference");
+    for argument in [
+        "--bill <FILE>",
+        "--bill-bucket <NAME>",
+        "--bill-from <TIME>",
+        "--bill-to <TIME>",
+        "--bill-band-tier1 <LO..HI>",
+        "--bill-band-tier2 <LO..HI>",
+        "--bill-contributor <TIER:COUNT:TEXT>",
+    ] {
+        assert_eq!(help.matches(argument).count(), 1, "{argument}\n{help}");
+        let name = argument.split(' ').next().expect("a name");
+        assert_eq!(
+            reference.matches(&format!("\n| `{name}` |")).count(),
+            1,
+            "{name}"
+        );
+    }
+    assert!(help.contains("256 MiB after decompression"));
+}
+
+/// As for the report without a bill: every field of the `bill` object is in the
+/// guide, and the example of the guide is cut from the pinned report.
+#[test]
+fn the_guide_has_every_field_and_statement_of_the_bill() {
+    let guide = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/guides/inspecting-data.md");
+    let guide = std::fs::read_to_string(guide).expect("the guide");
+    let section = guide
+        .split("\n### Joining a bill\n")
+        .nth(1)
+        .expect("the section");
+    let section = section
+        .split("\n### Fields of the JSON form\n")
+        .next()
+        .expect("the section");
+    let table = guide
+        .split("\n### Fields of the JSON form\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("the table of fields");
+
+    fn fields(value: &Value, into: &mut std::collections::BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (name, value) in map {
+                    into.insert(name.clone());
+                    // The keys below it are of the bill.
+                    if name != "other_line_item_types" {
+                        fields(value, into);
+                    }
+                }
+            }
+            Value::Array(all) => all.iter().for_each(|value| fields(value, into)),
+            _ => {}
+        }
+    }
+    let golden = bill_golden();
+    let mut names = std::collections::BTreeSet::new();
+    fields(&golden["bill"], &mut names);
+    assert!(names.contains("unexplained_requests") && names.contains("contributors"));
+    for name in names {
+        assert!(
+            table.contains(&format!("`{name}`")),
+            "{name} is not documented"
+        );
+    }
+
+    let one_line = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    let statements = golden["bill"]["statements"].as_array().expect("statements");
+    assert_eq!(statements.len(), 4);
+    for statement in statements {
+        let statement = statement.as_str().expect("a sentence");
+        assert!(one_line.contains(statement), "{statement}");
+    }
+
+    let example = section.split("```markdown\n").nth(1).expect("an example");
+    let example = example.split("```").next().expect("an example");
+    let report = fixture("bill-report.md");
+    let mut compared = 0;
+    for line in example.lines().filter(|l| !l.is_empty() && *l != "...") {
+        assert!(
+            report.lines().any(|l| l == line),
+            "not in the report: {line}"
+        );
+        compared += 1;
+    }
+    assert!(compared > 15, "{compared} lines were compared");
+}

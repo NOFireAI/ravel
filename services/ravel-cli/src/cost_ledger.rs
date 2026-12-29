@@ -6,7 +6,13 @@
 //! a file above [`MAX_SCRAPE_BYTES`] and a figure that does not fit 64 bits each
 //! end it with an error and no report. A count that a store does not make is
 //! reported as not counted, and a cost that needs one as not known.
+//!
+//! With `--bill` it also joins a billing export of the bucket ([`bill`],
+//! [`join`]). A tier whose unexplained residual is outside its band ends the
+//! command with an error too, but after the report.
 
+mod bill;
+mod join;
 mod markdown;
 mod reading;
 mod report;
@@ -17,8 +23,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+pub use bill::BillArgs;
+use bill::Export;
 use reading::{Reading, ReadingError, Side};
-use report::{Inputs, Inventory, InventoryInput, ScrapeInput};
+use report::{Bill, BillToJoin, Inputs, Inventory, InventoryInput, ScrapeInput};
 use scrape::Scrape;
 
 #[derive(Debug, clap::Subcommand)]
@@ -30,7 +38,10 @@ pub enum CostCommand {
     /// family it needs is missing, a series repeats, a counter is lower in the
     /// second scrape, a figure does not fit 64 bits, or a scrape file is larger
     /// than 64 MiB. The request cost is an upper bound: a request that the
-    /// provider did not bill is priced too.
+    /// provider did not bill is priced too. With `--bill` the report also joins
+    /// a billing export of the bucket. A bill that cannot be joined ends the
+    /// command with no report, and an unexplained residual outside its band ends
+    /// it with a non-zero exit code after the report.
     Ledger(LedgerArgs),
 }
 
@@ -60,6 +71,8 @@ pub struct LedgerArgs {
     /// Print the report as one JSON object instead of Markdown.
     #[arg(long)]
     pub json: bool,
+    #[command(flatten)]
+    pub bill: BillArgs,
 }
 
 /// The largest scrape file the command reads. The help of `--before` and
@@ -87,6 +100,19 @@ pub fn run(command: &CostCommand, out: &mut dyn Write) -> anyhow::Result<()> {
     let before = scrape(Side::Before, &args.before)?;
     let after = scrape(Side::After, &args.after)?;
     let reading = Reading::new(before, after, args.mode.as_deref())?;
+    let bill_input = args.bill.input()?;
+    let bill = bill_input
+        .as_ref()
+        .map(|input| {
+            let window = input.window;
+            anyhow::Ok(BillToJoin {
+                input,
+                checked_against_scrapes: window
+                    .check_scrapes(reading.before_ms, reading.after_ms)?,
+                export: Export::read(input.files, input.bucket, window)?,
+            })
+        })
+        .transpose()?;
     let prices = crate::store_inventory::load_prices(&args.store_cost_profile)?;
     let inventory = args
         .inventory
@@ -125,7 +151,7 @@ pub fn run(command: &CostCommand, out: &mut dyn Write) -> anyhow::Result<()> {
         store_cost_profile: file(&args.store_cost_profile),
     };
     let inventory = inventory.as_ref().map(|(_, inventory)| inventory);
-    let report = report::compute(&reading, inputs, &prices, inventory)?;
+    let report = report::compute(&reading, inputs, &prices, inventory, bill)?;
     if args.json {
         serde_json::to_writer_pretty(&mut *out, &report)?;
         writeln!(out)?;
@@ -134,5 +160,8 @@ pub fn run(command: &CostCommand, out: &mut dyn Write) -> anyhow::Result<()> {
         out.write_all(markdown::render(&report, &profile)?.as_bytes())?;
     }
     out.flush()?;
+    if let Bill::Joined(bill) = &report.bill {
+        bill.check_bands()?;
+    }
     Ok(())
 }

@@ -14,11 +14,15 @@ use ravel_object_store::{AttemptKind, StoreTask};
 use ravel_types::cost_profile::{CostedStoreOp, StorageClass, StoreCostProfile, StorePrices};
 use serde::{Deserialize, Serialize};
 
+use super::bill::{BillInput, Export};
+use super::join::{self, JoinedBill};
 use super::reading::{self, Family, Reading};
 
-/// Version of the JSON form. A change that removes or renames a field, or
+/// Version of the JSON form without a bill. A change that removes or renames a field, or
 /// changes what one means, raises it; a new field does not.
 pub const REPORT_VERSION: u32 = 1;
+/// Version of a report with a bill: its `bill` object has other fields.
+pub const BILL_REPORT_VERSION: u32 = 2;
 
 pub const PRICING_RULE: &str = "The request cost of a row is its attempts times the profile's \
      price for the class they bill in. Attempts and not calls: a retry is a request too. The \
@@ -70,7 +74,7 @@ const APART_TASKS: [StoreTask; 2] = [StoreTask::Harness, StoreTask::Unattributed
 #[error("{0} does not fit 64 bits, so there is no ledger")]
 pub struct Overflow(pub &'static str);
 
-fn add(sum: &mut u64, more: u64, what: &'static str) -> Result<(), Overflow> {
+pub fn add(sum: &mut u64, more: u64, what: &'static str) -> Result<(), Overflow> {
     *sum = sum.checked_add(more).ok_or(Overflow(what))?;
     Ok(())
 }
@@ -511,9 +515,10 @@ const NOT_MEASURED: [NotMeasured; 7] = [
 ];
 
 #[derive(Debug, Serialize)]
-pub struct Bill {
-    pub joined: bool,
-    pub line: &'static str,
+#[serde(untagged)]
+pub enum Bill {
+    NotJoined { joined: bool, line: &'static str },
+    Joined(Box<JoinedBill>),
 }
 
 /// The part of the `store inventory --json` report that the ledger reads.
@@ -589,7 +594,7 @@ impl Inventory {
 
 /// What the attempts of `kind` bill as. An abort counts under `put` and is a
 /// DELETE request.
-fn billed_as(op: StoreOp, kind: AttemptKind) -> CostedStoreOp {
+pub fn billed_as(op: StoreOp, kind: AttemptKind) -> CostedStoreOp {
     if kind == AttemptKind::MultipartAbort {
         return CostedStoreOp::Delete;
     }
@@ -604,7 +609,7 @@ fn billed_as(op: StoreOp, kind: AttemptKind) -> CostedStoreOp {
 }
 
 /// The kinds that the server renders for `op` from zero.
-fn expected_kinds(op: StoreOp) -> &'static [AttemptKind] {
+pub fn expected_kinds(op: StoreOp) -> &'static [AttemptKind] {
     match op {
         StoreOp::Get => &[AttemptKind::Whole, AttemptKind::Range],
         StoreOp::Put => &[
@@ -885,12 +890,41 @@ fn storage(inventory: &Inventory, prices: &StorePrices) -> anyhow::Result<(Stora
     Ok((storage, unit))
 }
 
+/// The attempts of every task together, by operation and kind.
+fn attempts_by_kind(
+    rows: &[(StoreTask, StoreOp, Figures)],
+) -> Result<Vec<(StoreOp, AttemptKind, u64)>, Overflow> {
+    let mut attempts = Vec::new();
+    for op in StoreOp::ALL {
+        for kind in AttemptKind::ALL {
+            let mut sum = 0;
+            for (_, _, row) in rows.iter().filter(|(_, of, _)| *of == op) {
+                let n = row.attempts_by_kind.get(kind.name()).copied();
+                add(&mut sum, n.unwrap_or(0), "the attempts of a kind")?;
+            }
+            if sum > 0 {
+                attempts.push((op, kind, sum));
+            }
+        }
+    }
+    Ok(attempts)
+}
+
+/// A bill to join: the arguments, what was read, and whether its window was
+/// checked against the scrapes.
+pub struct BillToJoin<'a> {
+    pub input: &'a BillInput<'a>,
+    pub export: Export,
+    pub checked_against_scrapes: bool,
+}
+
 /// Compute the report. `inputs` is stamped into it as it is.
 pub fn compute(
     reading: &Reading,
     inputs: Inputs,
     prices: &StorePrices,
     inventory: Option<&Inventory>,
+    bill: Option<BillToJoin<'_>>,
 ) -> anyhow::Result<Report> {
     let profile = &prices.profile;
     let rows = request_figures(reading, profile)?;
@@ -995,6 +1029,25 @@ pub fn compute(
 
     let background = group(&BACKGROUND_TASKS, &rows)?;
     let apart = group(&APART_TASKS, &rows)?;
+    let (report_version, bill) = match bill {
+        Some(bill) => {
+            let joined = join::join(
+                bill.input,
+                bill.export,
+                bill.checked_against_scrapes,
+                &attempts_by_kind(&rows)?,
+                profile,
+            )?;
+            (BILL_REPORT_VERSION, Bill::Joined(Box::new(joined)))
+        }
+        None => (
+            REPORT_VERSION,
+            Bill::NotJoined {
+                joined: false,
+                line: "no bill joined",
+            },
+        ),
+    };
     let all = rows.len();
     let rows: Vec<RequestRow> = rows
         .into_iter()
@@ -1006,7 +1059,7 @@ pub fn compute(
         })
         .collect();
     Ok(Report {
-        report_version: REPORT_VERSION,
+        report_version,
         inputs,
         profile: Profile {
             requests: profile.clone(),
@@ -1052,9 +1105,6 @@ pub fn compute(
         apart,
         storage,
         not_measured: NOT_MEASURED.to_vec(),
-        bill: Bill {
-            joined: false,
-            line: "no bill joined",
-        },
+        bill,
     })
 }

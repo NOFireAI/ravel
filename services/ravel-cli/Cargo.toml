@@ -185,6 +185,11 @@ arrow = { workspace = true }
 # (Cargo.lock carries toml 1.x transitively); pinned directly here. Flagged as
 # a new direct dependency of ravel-cli per CLAUDE.md.
 toml = "1"
+# `cost ledger --bill` reads a billing export: CSV, plain or gzip (issue #5581).
+# `csv` is a new direct dependency at the version arrow already locks, `flate2`
+# a workspace pin.
+csv = { workspace = true }
+flate2 = { workspace = true }
 
 # Global allocator, compiled into this binary (issue #972). Kept off the msvc
 # target, which tikv-jemallocator does not support (its own documented cfg);

@@ -1385,8 +1385,8 @@ retried is one call. The calls count under the store task `harness`.
 
 The command says what the store requests of one `ravel-server` process cost
 between two moments, by the task that sent them. It reads files only: two saved
-scrapes of `/metrics`, a price profile and, if you have one, an inventory. It
-opens no store and sends no request.
+scrapes of `/metrics`, a price profile and, if you have them, an inventory and a
+[billing export](#joining-a-bill). It opens no store and sends no request.
 
 ```sh
 curl -s http://127.0.0.1:4318/metrics > before.prom
@@ -1477,6 +1477,8 @@ The files behind this example are in
 - `--mode` picks the process when both files hold the samples of more than one
   `mode` label. Without it such a file is refused.
 - `--json` prints the report as JSON in place of Markdown.
+- `--bill` and the arguments that start with it [join a bill](#joining-a-bill).
+  Without them the report ends in `no bill joined`, as above.
 
 ### How the figures are made
 
@@ -1556,6 +1558,146 @@ scrape. Compare the start time of the process with the time of the first scrape.
 A process in `query` or `maintain` mode renders no ingest family. Its report has
 no data PUTs and no cost per billion rows.
 
+### Joining a bill
+
+`--bill` joins a billing export of the bucket. The report then says, for each of
+the two request tiers, how many requests AWS billed and how many attempts the
+scrapes counted, and it lists what else was billed on the bucket.
+
+```sh
+ravel-cli cost ledger --before before.prom --after after.prom \
+  --inventory inventory.json --store-cost-profile profile.toml \
+  --bill bill.csv --bill-bucket ravel-cost-fixture \
+  --bill-from 2026-12-28T00:00:00Z --bill-to 2026-12-28T03:00:00Z \
+  --bill-band-tier1 -10..0 --bill-band-tier2 0..5 \
+  --bill-contributor "tier2:2:store qualify, run from the operator's shell"
+```
+
+- `--bill` names a file of an AWS Data Export: CUR 2.0, hourly, with resource
+  ids, as CSV. It may be gzip. The command finds the columns by name. A file may
+  have at most 256 MiB after decompression. Repeat the argument for each file of
+  one delivery. Do not mix two deliveries of the same month: the command refuses
+  a file with the same content as an earlier one, but it adds up rows that two
+  different files both have.
+- `--bill-bucket` is the bucket, as `line_item_resource_id` spells it.
+- `--bill-from` and `--bill-to` are the hours that are joined. The first is
+  included, the second is not. Each is a whole UTC hour. When both scrapes carry
+  a time, both must lie in the window. `ravel-server` writes no time, and then
+  the report says that the window was not checked.
+- `--bill-band-tier1` and `--bill-band-tier2` are the bands of the unexplained
+  residuals, in requests. Both ends are included and may be negative. State them
+  before the run.
+- `--bill-contributor` names a part of a residual that you can explain, as
+  `TIER:COUNT:TEXT`. Repeat it for each part.
+
+`--bill` needs all of these but the last. None of them is accepted without
+`--bill`.
+
+Lines of this example report are left out at each `...`:
+
+```markdown
+## Bill
+
+- window: from 2026-12-28T00:00:00Z to 2026-12-28T03:00:00Z, the end not included. The window was not checked against the scrapes, because a scrape carries no time.
+- the delivery holds rows up to 2026-12-29T01:00:00Z
+- rows used: 20. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
+
+### Requests of tier1
+
+| Operation | Billed requests | Counted attempts | Billed minus counted | Billed cost |
+|---|---|---|---|---|
+| PutObject | 1009 | 1017 | -8 | $0.005448600 |
+| InitiateMultipartUpload | 2 | 2 | 0 | $0.000010800 |
+| UploadPart | 10 | 10 | 0 | $0.000054000 |
+| CompleteMultipartUpload | 0 | 2 | -2 | $0.000000000 |
+| ListBucket | 23 | 19 | 4 | $0.000124200 |
+| ListMultipartUploads | 4 | no attempt maps to it | named by the bill | $0.000021600 |
+| all | 1048 | 1050 | -2 | $0.005659200 |
+
+- residual, billed minus counted: -2 requests
+- named by the bill: 4 requests, $0.000021600
+- named by the caller: 0 requests
+- unexplained, the residual minus what is named: -6 requests, inside the band -10..0
+- billed $0.005659200, the counted attempts at the prices of the profile $0.005250000, difference $0.000409200
+
+...
+
+- residual, billed minus counted: 29 requests
+- named by the bill: 24 requests, $0.000010320
+- named by the caller: 2 requests
+  - 2: store qualify, run from the operator's shell
+- unexplained, the residual minus what is named: 3 requests, inside the band 0..5
+- billed $0.000160820, the counted attempts at the prices of the profile $0.000138000, difference $0.000022820
+
+...
+
+### Billed and not joined
+
+...
+
+| Usage type | Operation | Amount | Unit | Billed cost |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| EUC1-TimedStorage-ByteHrs | StandardStorage | 0.0131506849 | GB-Mo | $0.000322191 |
+```
+
+How to read a tier:
+
+- **The tiers.** AWS bills PUT, COPY, POST and LIST requests as tier 1 and GET
+  and HEAD requests as tier 2. A usage type such as `EUC1-Requests-Tier1` names
+  the tier, with or without a region before it.
+- **The first rows of the table** are the operations that the store's attempts
+  map to. `ListBucket` is both `list` and `list_delimited`, and `GetObject` is
+  whole and ranged gets. The counted attempts are those of every task, `harness`
+  and `unattributed` included. An operation with attempts and no row in the bill
+  is billed zero.
+- **Named by the bill** are the operations that no attempt maps to, such as a copy
+  or a read of the bucket's configuration. Other processes send these. So does
+  `ravel-server`, when it checks the protection of the bucket: those requests are
+  the control-plane line of the report, which is in no row and in no tier.
+- **The residual** is billed minus counted. **Unexplained** is the residual minus
+  what the bill names and minus what you name. The band is for this figure.
+- **The dollars** are what AWS billed for the tier, the counted attempts at the
+  prices of the profile, and the difference. The costs of the bill are summed
+  exactly and rounded down once, to a whole nanodollar. A negative cost is
+  rounded to the next lower.
+- **Attempts in no tier** are deletes and multipart aborts. AWS bills no row for
+  them.
+
+When an unexplained residual is outside its band, the command prints the whole
+report and then exits with a non-zero code. The error names the tier, the figure
+and the band.
+
+Four things move a residual. The report says them too:
+
+- The bill is in whole hours and holds every billed request to the bucket in
+  them, from any process, so a request of another process (the CLI that qualified
+  or listed the bucket, a console, a scanner) is in billed and not in counted.
+- Counted is attempts, so a request answered with a 5xx is in counted and not in
+  billed, which pulls the residual below zero.
+- Requests that the server sent before the first scrape or after the second,
+  inside the window, are in billed and not in counted.
+- AWS can add rows for an hour after a delivery, so a residual read from a
+  delivery inside the billing month is not final.
+
+Storage, transfer and any other request tier are listed as billed and not joined,
+one line for each usage type, operation and unit. A storage row covers a day. It
+is listed when the day starts in the window, with the usage of the whole day.
+
+These end the command with a non-zero exit code and no report:
+
+- a file without a column that the join reads, or with one of them twice
+- a file larger than the bound, a damaged gzip file, or the same content twice
+- no row of the bucket in any hour: the name is probably wrong
+- a delivery whose latest row ends before `--bill-to`, because it may not hold the
+  window yet. The row may be of any bucket and any kind. A storage row ends with
+  its day, so this check can pass before the last request rows are there.
+- a request row of the bucket that does not lie in one hour
+- a row of the bucket in the window in a currency other than USD, or a row of
+  tier 1 or 2 whose unit is not `Requests`
+- a count of requests that is negative, has a fraction or does not fit 64 bits
+- a cost or an amount with a digit below 10^-18
+- attempts of an operation and kind that the command cannot map to a billed one
+
 ### Fields of the JSON form
 
 `--json` prints one object. A field named `nanodollars`, or that ends in it, is
@@ -1563,7 +1705,7 @@ an integer number of nanodollars.
 
 | Field | Content |
 |---|---|
-| `report_version` | `1`. A removed, renamed or redefined field raises it. A new field does not. |
+| `report_version` | `1`, or `2` with a bill, because the `bill` object then has other fields. A removed, renamed or redefined field raises it. A new field does not. |
 | `inputs` | `before` and `after`, each with `file` and `scraped_at_unix_ms` (`null` when no sample carries a timestamp; `ravel-server` writes none). `interval_ms`, `null` unless both have a time. `mode`. `inventory`: `file`, `store`, `prefix`, `taken_at_unix_ms`, `not_checked` (what the command cannot check about it, as a sentence), or `null`. `store_cost_profile`: the file. |
 | `profile` | every field that the profile sets, under the names of the file |
 | `pricing` | `rule` and `rounding`, as sentences |
@@ -1578,7 +1720,14 @@ an integer number of nanodollars.
 | `background`, `apart`, and each `of` | `tasks` with `task`, `attempts`, `nanodollars` and `reason`; their sum `nanodollars`, and its `reason`. One of `nanodollars` and `reason` is `null`. |
 | `storage` | `complete`, `incomplete` (a sentence for each thing left out), `left_out` (the state rows that the inventory leaves out), `rows` with `storage_class`, `objects`, `bytes` and `nanodollars_per_month` (`null` when not priced), the sums `objects`, `bytes` and `nanodollars_per_month`, `priced_bytes`, `unpriced_bytes`. `null` without an inventory. |
 | `not_measured` | `item` and `reason` of each cost that the ledger leaves out |
-| `bill` | `joined` (`false`) and `line` (`no bill joined`) |
+| `bill` | without `--bill`: `joined` (`false`) and `line` (`no bill joined`). With it: `joined` (`true`) and the fields of the next rows |
+| `bill`, with a bill | `files` (`file` and `rows` of each), `bucket`, `window` (`from`, `to`, `checked_against_scrapes`, and `check`, which says it as a sentence), `latest_usage_end` (the latest end of a row of any bucket), `rows`, `tiers`, `attempts_in_no_tier`, `not_joined`, `rounding` and `statements`, as sentences |
+| `bill.rows` | how many rows of the files are where: `kept` (used), `other_buckets`, `no_bucket`, `outside_window`, `other_line_item_types` (rows of the bucket that are not usage, by type) |
+| `bill.tiers[]` | `tier`, `operations`, `billed_requests`, `counted_attempts`, `residual_requests`, `named_by_bill`, `named_by_caller`, `unexplained_requests`, `band` (`from`, `to`, `inside`), `billed_nanodollars`, `priced_nanodollars` (the counted attempts at the prices of the profile), `difference_nanodollars` |
+| `bill.tiers[].operations[]` | `operation`, `billed_requests`, `counted_attempts`, `difference_requests`, `billed_nanodollars` |
+| `bill.tiers[].named_by_bill` | `requests`, `billed_nanodollars`, and `operations` with `operation`, `requests` and `billed_nanodollars` |
+| `bill.tiers[].named_by_caller` | `requests`, and `contributors` with `text` and `requests` |
+| `bill.not_joined` | `reason`, and `rows` with `usage_type`, `operation`, `amount` (an exact decimal, as text), `pricing_unit` and `billed_nanodollars` |
 
 ## `sql explain`
 
