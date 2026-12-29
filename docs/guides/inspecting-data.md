@@ -1013,7 +1013,7 @@ deletion. The three rows and `not known` add up to what was listed.
 | `delayed, inside` | The protection horizon has not ended, so the sweep may not delete the object yet. |
 | `delayed, past` | The horizon has ended. The sweep has not reached the object, or something blocks it, such as a catalog HEAD that still names it. The report does not say which. |
 | `held and named` | The part of `held` that a record also names for deletion. |
-| `not known` | Objects whose state a record decides that could not be read or decoded. |
+| `not known` | Objects whose state a record decides that could not be read or decoded, or whose bucket has records that do not resolve. |
 
 An object is named for deletion when it is:
 
@@ -1043,14 +1043,18 @@ These objects stay in `current`, because no record names them for deletion:
 - what a time window alone retires: idempotency markers, expired alerts and query
   audit records
 
-**When a record cannot be read,** its objects are in `not known`, and a line gives
-the key of the record and the reason. The command prints the report and exits
-non-zero. The scope depends on the record:
+**When a record cannot be read, or the records of a bucket do not resolve,** the
+objects they decide are in `not known`, and a line names the record or the bucket
+and gives the reason. The command prints the report and exits non-zero. The scope
+depends on what the line names:
 
-| Record | Objects that are not known |
+| The line names | Objects that are not known |
 |---|---|
 | a tombstone, a compaction or rewrite record, or a commit record that one of them needs | the objects of its bucket |
-| a legal-hold record | the objects of its tenant |
+| a data object of a tombstoned bucket whose horizon has ended, read for the format-version hold | the objects of its bucket |
+| a key among the records of a bucket that is no record this build knows | the objects of its bucket |
+| the prefix of a bucket, `t/<tenant_hash>/<signal>/c/<shard>/<hour>/`: its compaction and rewrite records can be read but do not resolve, for example a rewrite chain of more than 64 records | the objects of the bucket |
+| a legal-hold record, the audit object it names, or a key among those records that is no record | the objects of its tenant |
 | `sys/gc`, or it is absent | the objects named for deletion |
 
 An object that a hold covers directly stays in `held` when only a record of its
@@ -1178,7 +1182,7 @@ The JSON form has no field for this reason. The `storage_classes` rows show it:
 | `protection_horizon_ns` | from `sys/gc`, `null` when it could not be read |
 | `delayed_inside_horizon`, `delayed_past_horizon` | `objects`, `bytes`. The two add up to the `delayed` row. |
 | `held_named_for_deletion` | `objects`, `bytes`: the part of the `held` row that a record names for deletion |
-| `not_known` | `objects`, `bytes`, and `records[]`: `record` (a key, or the prefix of a bucket), `reason`, `objects`, `bytes` |
+| `not_known` | `objects`, `bytes`, and `records[]`: `record` (a key, or the prefix of a bucket whose records do not resolve), `reason`, `objects`, `bytes` |
 
 `list_calls` counts a refused listing too, so it can be larger than the sum of
 the pages. It counts calls, not billed requests: a call that the client
