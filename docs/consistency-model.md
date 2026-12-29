@@ -196,7 +196,9 @@ request without a mode header or an idempotency key, and per request with the
   (503). `max_flush_lifetime` defaults to 3600 s and is not operator-tunable from the
   server. `put_retry_max_attempts` can add a limit on the number of retries
   after the first attempt of each PUT; its default, `u32::MAX`, means no count
-  limit, and `ravel-server` leaves it there.
+  limit. `ravel-server` sets it from `--flush-put-retry-max-attempts` and keeps
+  the default when that flag is unset. With a limit, a flush whose retries run
+  out is a fourth ending of the same loop, counted the same way.
   Two: a graceful drain (`Shutdown`, channel close) whose flushes are still
   refused after every pass it makes -- every enforced pass refused by the
   ADR-1685 lag check or the ADR-1307 monotonic floor, and every bypass pass

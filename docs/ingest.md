@@ -871,8 +871,10 @@ Flush (still inside the actor; ingest-ordering per shard is the point):
 3. Build CommitRecord, `ravel-commit::publish` (CreateIfAbsent + idempotency
    check) -> CommitToken, retried the same way under the same deadline.
 4. Send token to all waiters; clear buffer; seq += 1.
-5. On permanent failure: error to all waiters (client retries; nothing was
-   acknowledged), drop the buffer (documented at-least-once), count it.
+5. On permanent failure: error to all waiters, drop the buffer, count the
+   flush. A strict write waits for its flush, so it was not acknowledged and its
+   client can retry. A buffered write was acknowledged at enqueue; its rows are
+   dropped, and `ravel_ingest_acknowledged_rows_lost_total` counts them by cause.
 
 Step 1 also decides which buffered exemplars the object carries (ADR-0047
 decisions 1 and 2). An exemplar whose parent sample is not in this flush is
@@ -1109,12 +1111,14 @@ the full lifetime from grant. Strict writes are unaffected: their
 The same deadline ends the retries of a flush during a store fault.
 `put_retry_max_attempts` defaults to no count limit, so on defaults a buffered
 flush rides out a retryable fault for up to `max_flush_lifetime` (3600 s) after
-its grant, cut at the bound of `H`. The flushes in flight keep their permits and
-byte charges meanwhile, so the buffer fills and the server refuses new writes
-with a retryable error. Rows already acknowledged are kept up to the deadline; a
-client that does not retry loses what it sends once the buffer is full. A PUT
-fault that outlasts the deadline drops the flush's acknowledged rows, counted
-under `retry_exhausted`. A graceful shutdown during a fault is cut at
+its grant, cut at the bound of `H`. On `ravel-server`,
+`--flush-put-retry-max-attempts` sets a count limit, and a flush whose retries
+run out before the fault ends drops its acknowledged rows. The flushes in flight
+keep their permits and byte charges meanwhile, so the buffer fills and the
+server refuses new writes with a retryable error. On defaults, rows already
+acknowledged are kept up to the deadline; a client that does not retry loses
+what it sends once the buffer is full. A PUT fault that outlasts the deadline
+drops the flush's acknowledged rows, counted under `retry_exhausted`. A graceful shutdown during a fault is cut at
 `--shutdown-timeout`, and the rows in flight are counted under
 `shutdown_overrun` (docs/consistency-model.md, buffered mode).
 
@@ -2426,7 +2430,7 @@ waiting for their ack.
 | required ingest mode (every OTLP and OTAP request) | `none` (`--required-ingest-mode`, `RAVEL_REQUIRED_INGEST_MODE`; `strict` overrides the default ingest mode and a `buffered` header; Remote Write ignores it) |
 | min_flush_bytes (object bytes, not buffered memory) | 256 KiB (`--min-flush-bytes`) |
 | idle_flush_byte_floor (object bytes, all three pipelines) | 0 = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |
-| put retries (each of the data and commit PUT) | no count limit (`put_retry_max_attempts` = `u32::MAX`; a lower value sets one), until the flush's deadline; jittered backoff whose ceiling grows from 100 ms to 2 s |
+| put retries (each of the data and commit PUT) | no count limit (`put_retry_max_attempts` = `u32::MAX`; `--flush-put-retry-max-attempts`, `RAVEL_FLUSH_PUT_RETRY_MAX_ATTEMPTS`, sets one on `ravel-server`), until the flush's deadline; jittered backoff whose ceiling grows from 100 ms to 2 s |
 | max in-flight ingest requests (process-wide) | 1024 (`--max-inflight-ingest-requests`, 0 = unlimited) |
 | max pending strict acks (process-wide, one budget shared by the three routers) | 8,192 (`--max-pending-strict-acks`, `RAVEL_MAX_PENDING_STRICT_ACKS`: the in-flight ingest ceiling times eight, 0 = unlimited, refused above the tokio semaphore maximum) |
 | max ingest buffer bytes (process-wide, all signals) | 512 MiB (`--max-ingest-buffer-bytes`, 0 = unlimited) |
@@ -2736,8 +2740,8 @@ Counters recorded today:
 - `abandoned_retry_exhausted`: flush abandoned because its deadline passed while
   its own store calls were running or being retried, the store refused a PUT
   with a non-retryable error, or a configured `put_retry_max_attempts` count
-  ran out (`WriteError::Abandoned`). Object-store durability signal;
-  retryable.
+  (`--flush-put-retry-max-attempts`) ran out (`WriteError::Abandoned`).
+  Object-store durability signal; retryable.
 - `abandoned_queue_deadline`: flush abandoned because its flush-open deadline
   elapsed while it was queued for a `max_inflight_flushes` permit, before any
   store call (`WriteError::Abandoned`). Contention signal, not an
