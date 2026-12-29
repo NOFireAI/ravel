@@ -199,6 +199,7 @@ pub use request_ledger::{
 pub use retention::{
     RetentionOutcome, SnapshotBlock, SnapshotReachability, held_out_of_window, maintain_bucket,
     maintain_bucket_with_reach, retention_sweep_bucket, retention_sweep_bucket_with_reach,
+    sweep_delete_keys,
 };
 pub use rewrite::{MigrateOutcome, RewriteOutcome, migrate_bucket_format, rewrite_and_publish};
 pub use rlog::RlogCodec;

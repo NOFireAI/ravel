@@ -6,7 +6,11 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use ravel_commit::signal;
 use ravel_commit::{erasure, record};
-use ravel_maintain::{GcConfigValues, bootstrap_gc_config, write_hold_set};
+use ravel_maintain::{
+    Bucket, CompactorConfig, FixedClock, GcConfigValues, LegalHoldCheck, RetentionOutcome,
+    SnapshotBlock, SnapshotReachability, bootstrap_gc_config, retention_sweep_bucket_with_reach,
+    sweep_superseded, write_hold_set,
+};
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, InstrumentedStore, PutOptions, StoreMetrics, StoreOp};
@@ -169,11 +173,23 @@ impl Fixture {
     /// A compaction of inputs `1..=inputs` of `hour`, with a part of `size`
     /// bytes. The record and its part are current. Returns the record's key.
     async fn compaction(&mut self, hour: u32, inputs: u64, created: i64, size: usize) -> String {
+        self.compaction_in(Signal::Metrics, hour, inputs, created, size)
+            .await
+    }
+
+    async fn compaction_in(
+        &mut self,
+        sig: Signal,
+        hour: u32,
+        inputs: u64,
+        created: i64,
+        size: usize,
+    ) -> String {
         let inputs: Vec<_> = (1..=inputs).map(|seq| identity(hour, seq)).collect();
         let record = CompactionRecord {
             format_version: 1,
             tenant_hash: TENANT.0.to_vec(),
-            signal: signal::to_proto(Signal::Metrics) as i32,
+            signal: signal::to_proto(sig) as i32,
             shard: SHARD,
             ingest_hour_bucket: hour,
             level: 1,
@@ -296,9 +312,14 @@ impl Fixture {
     }
 }
 
-/// Data sizes are distinct powers of two, so that a data object in the wrong
-/// row shows in the figure.
 async fn fixture() -> Fixture {
+    fixture_with(INSIDE).await
+}
+
+/// Data sizes are distinct powers of two, so that a data object in the wrong
+/// row shows in the figure. `inside` anchors the records whose objects are
+/// inside the horizon.
+async fn fixture_with(inside: i64) -> Fixture {
     let store = MemoryStore::new();
     let age = NOW_NS / 1_000_000 - 200 * DAY_MS;
     store.set_clock_ms(age.try_into().expect("fixture time"));
@@ -327,7 +348,7 @@ async fn fixture() -> Fixture {
     f.tombstoned(
         Signal::Metrics,
         HOUR + 2,
-        INSIDE,
+        inside,
         [1 << 13, 1 << 14, 0],
         Lands::Inside,
     )
@@ -344,7 +365,7 @@ async fn fixture() -> Fixture {
     // record, so it is a current object beside a superseded one.
     f.commit(Signal::Metrics, HOUR + 4, 1, 1 << 18, Lands::Inside)
         .await;
-    f.compaction(HOUR + 4, 1, INSIDE, 1).await;
+    f.compaction(HOUR + 4, 1, inside, 1).await;
     f.commit(Signal::Metrics, HOUR + 5, 1, 1 << 19, Lands::Past)
         .await;
     f.commit(Signal::Metrics, HOUR + 5, 2, 1 << 20, Lands::Current)
@@ -353,7 +374,7 @@ async fn fixture() -> Fixture {
     // One erasure-rewrite input on each side.
     f.commit(Signal::Metrics, HOUR + 6, 1, 1 << 21, Lands::Inside)
         .await;
-    f.rewrite(&rewrite_record(HOUR + 6, INSIDE, None), 4).await;
+    f.rewrite(&rewrite_record(HOUR + 6, inside, None), 4).await;
     f.commit(Signal::Metrics, HOUR + 7, 1, 1 << 22, Lands::Past)
         .await;
     f.rewrite(&rewrite_record(HOUR + 7, PAST, None), 8).await;
@@ -903,16 +924,235 @@ async fn a_prefix_that_cuts_through_a_tenant_is_refused_before_any_call() {
     }
 }
 
+/// Rows that do not account for the listing fail the command after the report
+/// is printed, whether or not a record is unread, and the message is about the
+/// rows. With the rows right, the same unread record is what it reports.
 #[tokio::test]
 async fn rows_that_do_not_add_up_to_the_listing_are_refused() {
     let f = fixture().await;
-    let mut report = report_at(&f, NOW_NS).await;
-    report.reconcile().expect("untouched");
-    let state = report.deletion_state.as_mut().expect("deletion state");
-    state.delayed_past_horizon.bytes -= 1;
-    let err = report.reconcile().expect_err("refused").to_string();
-    assert!(
-        err.starts_with("the current, held and delayed rows hold"),
-        "{err}"
-    );
+    let key = record_key(&f, 3, "retire.tmb");
+    let faulty: Arc<dyn ObjectStoreBackend> =
+        Arc::new(FaultStore::new(f.store.clone(), refusing(&key)));
+    let whole: Arc<dyn ObjectStoreBackend> = f.store.clone();
+    for (store, unread) in [(whole, 0), (faulty, 5)] {
+        type Tamper = fn(&mut DeletionState);
+        let tampers: [(&str, Tamper); 5] = [
+            ("a byte of delayed", |s| s.delayed_past_horizon.bytes -= 1),
+            ("an object of current", |s| s.current.objects -= 1),
+            ("a held object twice", |s| s.held.add(0)),
+            ("a not known object", |s| s.not_known.counts.add(0)),
+            ("a byte of the listing", |s| s.listed.bytes += 1),
+        ];
+        let take_one = || take(&store, "memory", "", NOW_NS, None, true);
+        for (what, tamper) in tampers {
+            let mut report = take_one().await.expect("report");
+            assert_eq!(deletion(&report).not_known.counts.objects, unread);
+            tamper(report.deletion_state.as_mut().expect("deletion state"));
+            let mut out = Vec::new();
+            let err = report.finish(true, &mut out).expect_err(what).to_string();
+            assert!(
+                err.starts_with("the current, held, delayed and not known rows hold"),
+                "{what}: {err}"
+            );
+            let printed = parsed(&String::from_utf8(out).expect("utf-8"));
+            assert_eq!(printed["report_version"], 2, "{what}");
+        }
+
+        let report = take_one().await.expect("report");
+        deletion(&report).check_partition().expect("untouched");
+        let result = report.finish(true, &mut Vec::new());
+        match unread {
+            0 => result.expect("untouched"),
+            _ => {
+                let err = result.expect_err("a record is unread").to_string();
+                assert!(err.starts_with("the state of 5 objects"), "{err}");
+                assert!(err.contains(&key), "{err}");
+            }
+        }
+    }
+}
+
+/// What the first sweep pass over the fixture of the test below needs before a
+/// second one may delete.
+fn sweep_config() -> CompactorConfig {
+    let config = CompactorConfig {
+        protection_horizon_ns: HORIZON_NS,
+        ..CompactorConfig::default()
+    };
+    assert!(config.max_query_duration_ns < 2 * NS_PER_HOUR);
+    config
+}
+
+/// The retention sweep over every bucket of the fixture and the
+/// superseded-input sweep over its shard, both as they delete in production.
+async fn sweep(store: &MemoryStore, now_ns: i64) -> BTreeMap<u32, RetentionOutcome> {
+    let clock = FixedClock::new(now_ns);
+    let config = sweep_config();
+    let holds = LegalHoldCheck::refresh(store, &TENANT)
+        .await
+        .expect("holds");
+    let mut outcomes = BTreeMap::new();
+    for sig in [Signal::Metrics, Signal::Logs] {
+        for hour in HOUR..HOUR + 20 {
+            let bucket = Bucket::new(TENANT, sig, SHARD, hour);
+            let outcome = retention_sweep_bucket_with_reach(
+                &mut SnapshotReachability::new(),
+                store,
+                &clock,
+                &config,
+                // No bucket expires in this pass: only the tombstones there are
+                // decide what goes.
+                Some(i64::MAX),
+                &holds,
+                &bucket,
+            )
+            .await
+            .expect("retention sweep");
+            if outcome != RetentionOutcome::NotExpired {
+                assert_eq!(outcomes.insert(hour, outcome), None, "one signal an hour");
+            }
+        }
+        sweep_superseded(store, &clock, &config, &holds, &TENANT, sig, SHARD)
+            .await
+            .expect("superseded sweep");
+    }
+    outcomes
+}
+
+async fn keys_of(store: &MemoryStore) -> BTreeMap<String, u64> {
+    let listed = ravel_object_store::list_all(store, "").await.expect("list");
+    listed.into_iter().map(|m| (m.key, m.size)).collect()
+}
+
+/// The keys the sweeps delete are the keys the inventory has past the horizon,
+/// and the keys they leave are the ones it has in every other row. The bucket
+/// of hour 12 has every class of key that a tombstoned bucket holds.
+///
+/// A mutant of the inventory that leaves out a key class, compares the horizon
+/// another way or splits a held bucket fails here, and so does a change of the
+/// sweep that the inventory does not follow, as far as the fixture has the
+/// class.
+#[tokio::test]
+async fn the_sweeps_delete_exactly_what_the_inventory_has_past_the_horizon() {
+    // Inside the horizon for the whole test: the sweeps need two passes.
+    let mut f = fixture_with(NOW_NS).await;
+    let past = Lands::Past;
+    let held = Lands::HeldAndNamed;
+    // Held whole: one by a legal hold on its data object, one by a data object
+    // in a format this build does not read.
+    f.tombstoned(Signal::Metrics, HOUR + 10, PAST, [10, 20, 0], held)
+        .await;
+    let key = f.data_key(HOUR + 10);
+    f.hold(3, &key).await;
+    f.tombstoned(Signal::Metrics, HOUR + 11, PAST, [10, 20, 0], held)
+        .await;
+    let key = f.data_key(HOUR + 11);
+    f.put(&key, future_segment(), held).await;
+    // Every record kind and a count index in one bucket.
+    let hour = HOUR + 12;
+    let before: Vec<String> = f.lands.keys().cloned().collect();
+    f.tombstoned(Signal::Logs, hour, PAST, [10, 20, 30], past)
+        .await;
+    let compacted = f.compaction_in(Signal::Logs, hour, 1, PAST, 40).await;
+    let mut rewrite = rewrite_record(hour, PAST, Some(&compacted));
+    rewrite.signal = signal::to_proto(Signal::Logs) as i32;
+    f.rewrite(&rewrite, 50).await;
+    let every_class: Vec<String> = f
+        .lands
+        .keys()
+        .filter(|key| !before.contains(key))
+        .cloned()
+        .collect();
+    for key in &every_class {
+        f.lands.insert(key.clone(), past);
+    }
+    for part in ["/l0/", "/l1/", "/cidx/", "/l1.", "/rw.", "/retire.tmb"] {
+        assert!(every_class.iter().any(|key| key.contains(part)), "{part}");
+    }
+    // A young tombstone over an input whose compaction is past the horizon.
+    let hour = HOUR + 13;
+    f.tombstoned(Signal::Metrics, hour, NOW_NS, [10, 20, 0], Lands::Inside)
+        .await;
+    f.compaction(hour, 1, PAST, 40).await;
+    for (key, lands) in &mut f.lands {
+        if key.contains(&writer(hour).to_string()) {
+            *lands = past;
+        } else if key.contains(&keys::ingest_hour_string(hour)) {
+            *lands = Lands::Inside;
+        }
+    }
+    // Neither has a record that names it: an erasure request, and an audit
+    // object that the query-audit age sweep would hold for its version.
+    let request = keys::erasure_request_key(&TENANT, Signal::Metrics, Uuid::from_u128(9))
+        .expect("request key");
+    f.put(&request, vec![0u8; 3], Lands::Current).await;
+    f.commit(Signal::Audit, HOUR + 14, 1, 10, Lands::Current)
+        .await;
+    let audit = f
+        .lands
+        .keys()
+        .find(|key| key.contains("/u/l0/0007/"))
+        .expect("the audit object")
+        .clone();
+    f.put(&audit, future_segment(), Lands::Current).await;
+    let f = f.finish().await;
+
+    // The first pass deletes nothing: it dates the markers of what it may not
+    // delete for the pinned-query window. So the horizon ends where the
+    // inventory says, for the objects whose horizon ends exactly now.
+    let seeded = keys_of(&f.store).await;
+    let outcomes = sweep(&f.store, NOW_NS).await;
+    let blocked = RetentionOutcome::BlockedBySnapshot(SnapshotBlock::PinnedWindow);
+    let waiting: Vec<u32> = outcomes
+        .iter()
+        .filter(|(_, outcome)| **outcome == blocked)
+        .map(|(hour, _)| hour - HOUR)
+        .collect();
+    assert_eq!(waiting, [3, 10, 11, 12]);
+    assert_eq!(outcomes[&(HOUR + 2)], RetentionOutcome::Tombstoned);
+    assert_eq!(outcomes[&(HOUR + 13)], RetentionOutcome::Tombstoned);
+    let marked = keys_of(&f.store).await;
+    assert!(seeded.keys().all(|key| marked.contains_key(key)));
+    let markers = marked.len() - seeded.len();
+    assert!(markers >= waiting.len(), "{markers}");
+
+    let now_ns = NOW_NS + 2 * NS_PER_HOUR;
+    let current = marked
+        .iter()
+        .map(|(key, bytes)| Listed {
+            key: key.clone(),
+            bytes: *bytes,
+        })
+        .collect();
+    let rows = deletion::rows(f.store.clone(), current, now_ns)
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), marked.len());
+    // The rows are the seeded ones, and a marker is current.
+    for (key, row) in &rows {
+        let lands = f.lands.get(key).copied().unwrap_or(Lands::Current);
+        assert_eq!(*row, format!("{lands:?}"), "{key}");
+    }
+
+    let outcomes = sweep(&f.store, now_ns).await;
+    let left = keys_of(&f.store).await;
+    for (hour, expected) in [
+        (3, RetentionOutcome::Swept),
+        (10, RetentionOutcome::SweptPartial),
+        (11, RetentionOutcome::SweptPartial),
+        (12, RetentionOutcome::Swept),
+    ] {
+        assert_eq!(outcomes[&(HOUR + hour)], expected, "{hour}");
+    }
+    let mut deleted = 0;
+    for (key, row) in &rows {
+        // The sweep retires a marker with the objects it was written for.
+        if !seeded.contains_key(key) {
+            continue;
+        }
+        assert_eq!(!left.contains_key(key), row == "Past", "{key} is {row}");
+        deleted += usize::from(!left.contains_key(key));
+    }
+    // 9 of the plain fixture, every key of hour 12 and one input of hour 13.
+    assert_eq!(deleted, 9 + every_class.len() + 2);
 }

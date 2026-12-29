@@ -1190,7 +1190,10 @@ async fn held_version(
 /// closes. The gate reads this iterator; the deletes below are still written
 /// out per class, so a new key class goes in both places, and
 /// `the_delete_set_is_every_class_in_delete_order` pins that they match.
-fn sweep_delete_keys<'a>(
+///
+/// `ravel-cli store inventory --with-deletion-state` builds the keys of a
+/// tombstoned bucket from this function too.
+pub fn sweep_delete_keys<'a>(
     listing: &'a BucketListing,
     l0_data_keys: &'a [String],
     l1_part_keys: &'a [String],

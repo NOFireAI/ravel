@@ -1030,10 +1030,16 @@ tombstoned bucket, or of a replaced input, holds everything the sweep would
 delete with it. The format-version hold is looked at where the sweep looks: in a
 tombstoned bucket whose horizon has ended.
 
+The query-audit age sweep applies the
+[format-version hold](operations/maintenance.md#the-format-version-hold) too. No
+record names the audit objects that it keeps, so they are in `current` and not in
+`held`.
+
 These objects stay in `current`, because no record names them for deletion:
 
 - orphans, unreferenced parts and unreferenced catalog objects
 - copies under `quarantine/`
+- erasure requests, and the unnamed-since markers that the sweeps write
 - what a time window alone retires: idempotency markers, expired alerts and query
   audit records
 
@@ -1078,12 +1084,19 @@ The full report needs `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`
 and `s3:ListMultipartUploadParts`. Without the first, the command lists current
 objects with `s3:ListBucket`, and the `noncurrent` row has no figure. If the
 listing of one upload's parts is refused, the whole `incomplete_upload` row has no
-figure. `--with-deletion-state` also needs `s3:GetObject` on the records it reads.
+figure. `--with-deletion-state` also needs `s3:GetObject` on the records and data
+objects it reads, and `kms:Decrypt` where a KMS key encrypts them.
 
-[`deploy/iam/inventory.json`](../../deploy/iam/README.md#inventory-listings-inventoryjson)
-grants all of these and no write. It lets the identity read telemetry data too;
-the page it is described on says why, and which statement to remove when the flag
-is not used.
+Two role files are described in
+[`deploy/iam/README.md`](../../deploy/iam/README.md#inventory-listings-inventoryjson).
+`inventory.json` grants the listings and no read of an object.
+`inventory-deletion-state.json` grants the reads. Attach it only for the flag,
+because it lets the identity read the telemetry of every tenant.
+
+With the flag and without the second file, the store refuses the reads. The
+objects that the refused records decide are in `not known`, each line gives the
+reason `access denied: the credential may not read this object`, and the command
+exits non-zero. A refused `sys/gc` is worded `access to sys/gc was refused`.
 
 The four server roles beside it grant none of the first three, and each of their
 `s3:ListBucket` grants names the prefixes it allows. So with a server role:

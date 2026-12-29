@@ -11507,21 +11507,40 @@ const QUESTION_MARK_PREFIX_STATEMENTS: [&str; 3] = [
     "maintain/MaintainListTenantBootstrapKeys",
 ];
 
-/// The role of `ravel-cli store inventory`. It is not in `ALL_ROLES`: it runs no
-/// server, so the grants every server role needs do not apply to it, and it
-/// lists the bucket without a prefix condition, which the choke point refuses.
-/// `the_inventory_role_reads_and_writes_nothing_else` pins the whole file.
-const INVENTORY_ROLE: &str = "inventory";
+/// The role of `ravel-cli store inventory`, and what the command's
+/// `--with-deletion-state` needs beside it. They are not in `ALL_ROLES`: they run
+/// no server, so the grants every server role needs do not apply to them, and the
+/// first lists the bucket without a prefix condition, which the choke point
+/// refuses. The two tests below pin both files whole.
+const INVENTORY_ROLES: [&str; 2] = ["inventory", "inventory-deletion-state"];
 
+fn inventory_policy(role: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(policy_json_path(role)).expect("read the policy");
+    serde_json::from_str(&text).expect("parse the policy")
+}
+
+/// An operator who attaches `inventory.json` gets listings and no object body.
 #[test]
-fn the_inventory_role_reads_and_writes_nothing_else() {
-    let path = policy_json_path(INVENTORY_ROLE);
-    let text = std::fs::read_to_string(&path).expect("read inventory.json");
-    let policy: serde_json::Value = serde_json::from_str(&text).expect("parse inventory.json");
-    let object = |pattern: &str| format!("{BUCKET_ARN}/{pattern}");
-    let reads = ["sys/gc", "t/*/*/c/*", "t/*/*/l0/*", "t/*/*/l1/*"];
-    // The whole document, so that a fourth statement, a condition, a wildcard
-    // action or a write action fails here.
+fn the_inventory_role_lists_and_reads_no_object() {
+    let policy = inventory_policy(INVENTORY_ROLES[0]);
+    let statements = policy["Statement"].as_array().expect("statements");
+    for statement in statements {
+        let actions = match &statement["Action"] {
+            serde_json::Value::String(action) => vec![action.as_str()],
+            many => many
+                .as_array()
+                .expect("actions")
+                .iter()
+                .map(|action| action.as_str().expect("action"))
+                .collect(),
+        };
+        assert!(!actions.is_empty());
+        for action in actions {
+            assert!(action.starts_with("s3:List"), "{action}");
+            assert!(!action.contains('*'), "{action}");
+        }
+    }
+    // The whole document, so that a third statement or a condition fails here.
     assert_eq!(
         policy,
         serde_json::json!({
@@ -11541,8 +11560,24 @@ fn the_inventory_role_reads_and_writes_nothing_else() {
                     "Sid": "InventoryListUploadParts",
                     "Effect": "Allow",
                     "Action": "s3:ListMultipartUploadParts",
-                    "Resource": object("*")
-                },
+                    "Resource": format!("{BUCKET_ARN}/*")
+                }
+            ]
+        })
+    );
+}
+
+/// The second file adds `s3:GetObject` on the keys `--with-deletion-state` reads
+/// and nothing else.
+#[test]
+fn the_deletion_state_role_reads_the_records_and_the_data_and_nothing_else() {
+    let object = |pattern: &str| format!("{BUCKET_ARN}/{pattern}");
+    let reads = ["sys/gc", "t/*/*/c/*", "t/*/*/l0/*", "t/*/*/l1/*"];
+    assert_eq!(
+        inventory_policy(INVENTORY_ROLES[1]),
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
                 {
                     "Sid": "InventoryReadDeletionState",
                     "Effect": "Allow",
@@ -11570,23 +11605,42 @@ fn the_inventory_role_reads_and_writes_nothing_else() {
     }
 }
 
-/// `deploy/iam/README.md` points at the file, and holds no second copy of the
-/// policy that could drift from it.
+/// `deploy/iam/README.md` points at both files, and holds no second copy of a
+/// policy that could drift from them. The two narrower patterns it gives for
+/// legal holds cover the audit hold shard's records and data objects, and no
+/// query audit record and no telemetry.
 #[test]
-fn the_readme_has_no_copy_of_the_inventory_policy() {
+fn the_readme_has_no_copy_of_the_inventory_policies() {
     let path = format!("{}/../../deploy/iam/README.md", env!("CARGO_MANIFEST_DIR"));
     let readme = std::fs::read_to_string(&path).expect("read README.md");
     assert!(readme.contains("## Inventory listings: `inventory.json`"));
+    assert!(readme.contains("`inventory-deletion-state.json`"));
     // Only a policy document quotes an action or a Sid like this.
-    for quoted in ["\"s3:List", "\"Inventory"] {
+    for quoted in ["\"s3:List", "\"s3:GetObject\"", "\"Inventory"] {
         assert!(!readme.contains(quoted), "{quoted}");
     }
+
+    let holds = ["t/*/u/c/0000/*", "t/*/u/l0/0000/*"];
+    for pattern in holds {
+        assert!(readme.contains(&format!("`{pattern}`")), "{pattern}");
+    }
+    let tenant = test_tenant().to_hex();
+    let shard = |dir: &str| format!("t/{tenant}/u/{dir}/{AUDIT_HOLD_SHARD:04}/");
+    let hold_shard = [shard("c"), shard("l0")];
+    let mut covered = 0;
+    for key in representative_keys() {
+        let admitted = holds.iter().any(|pattern| glob_matches(pattern, &key));
+        let wanted = hold_shard.iter().any(|prefix| key.starts_with(prefix));
+        assert_eq!(admitted, wanted, "{key}");
+        covered += usize::from(admitted);
+    }
+    assert!(covered >= 2, "{covered}");
 }
 
 /// Every shipped template under `deploy/iam` passes the choke point, and the set
 /// this file guards is exactly the set on disk. `ALL_ROLES` is hand-written, so
-/// without this a new template would ship unguarded. The inventory role has its
-/// own test.
+/// without this a new template would ship unguarded. The inventory roles have
+/// their own tests.
 #[test]
 fn every_shipped_template_passes_the_choke_point() {
     let dir = format!("{}/../../deploy/iam", env!("CARGO_MANIFEST_DIR"));
@@ -11602,7 +11656,7 @@ fn every_shipped_template_passes_the_choke_point() {
     on_disk.sort();
     let mut guarded: Vec<String> = ALL_ROLES
         .iter()
-        .chain([&INVENTORY_ROLE])
+        .chain(&INVENTORY_ROLES)
         .map(|r| (*r).to_string())
         .collect();
     guarded.sort();
@@ -11613,8 +11667,8 @@ fn every_shipped_template_passes_the_choke_point() {
     );
     assert_eq!(
         on_disk.len(),
-        5,
-        "expected 5 shipped templates: {on_disk:?}"
+        6,
+        "expected 6 shipped templates: {on_disk:?}"
     );
 
     let mut question_mark_resources: Vec<String> = Vec::new();

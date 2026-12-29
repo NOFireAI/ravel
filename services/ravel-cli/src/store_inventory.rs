@@ -725,7 +725,9 @@ async fn take(
     let deletion_state = match current {
         None => None,
         Some(current) => {
-            let state = deletion::decide(Arc::clone(&tagged), prefix, current, now_ns).await?;
+            let listed = tally.states[State::Current as usize];
+            let state =
+                deletion::decide(Arc::clone(&tagged), prefix, current, listed, now_ns).await?;
             tally.states[State::Current as usize] = state.current;
             tally.states[State::Held as usize] = state.held;
             tally.states[State::Delayed as usize] = state.delayed();
@@ -840,15 +842,20 @@ impl Report {
     /// total, objects and bytes, or in which a record left objects undecided.
     fn reconcile(&self) -> anyhow::Result<()> {
         if let Some(state) = &self.deletion_state {
-            state.reconcile()?;
+            state.check_partition()?;
         }
         let total = self.total.counts;
         let sum =
             |rows: &mut dyn Iterator<Item = Counts>| rows.fold(Counts::default(), Counts::plus);
-        let states = sum(&mut self.states.iter().map(|row| Counts {
-            objects: row.objects.unwrap_or(0),
-            bytes: row.bytes.unwrap_or(0),
-        }));
+        let not_known = self.deletion_state.as_ref().map(|s| s.not_known.counts);
+        let states = sum(&mut self
+            .states
+            .iter()
+            .map(|row| Counts {
+                objects: row.objects.unwrap_or(0),
+                bytes: row.bytes.unwrap_or(0),
+            })
+            .chain(not_known));
         let breakdowns = [
             ("state", states),
             (
@@ -875,7 +882,22 @@ impl Report {
                 total.bytes
             );
         }
-        Ok(())
+        match &self.deletion_state {
+            Some(state) => state.check_all_known(),
+            None => Ok(()),
+        }
+    }
+
+    /// Print the report, then fail if its figures do not stand.
+    fn finish(&self, json: bool, out: &mut dyn Write) -> anyhow::Result<()> {
+        if json {
+            serde_json::to_writer_pretty(&mut *out, self)?;
+            writeln!(out)?;
+        } else {
+            self.write_text(out)?;
+        }
+        out.flush()?;
+        self.reconcile()
     }
 
     /// Why no listed byte has a price under `profile`. A row that holds only
@@ -1061,14 +1083,7 @@ pub async fn run(
         args.with_deletion_state,
     )
     .await?;
-    if args.json {
-        serde_json::to_writer_pretty(&mut *out, &report)?;
-        writeln!(out)?;
-    } else {
-        report.write_text(out)?;
-    }
-    out.flush()?;
-    report.reconcile()
+    report.finish(args.json, out)
 }
 
 #[cfg(test)]
