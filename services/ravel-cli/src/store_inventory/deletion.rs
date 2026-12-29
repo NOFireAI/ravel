@@ -17,9 +17,10 @@ use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use ravel_commit::keys::{self, BucketEntry};
 use ravel_commit::record;
+use ravel_maintain::read::list_bucket;
 use ravel_maintain::{
     Bucket, GC_CONFIG_KEY, LeaseCheck, LegalHoldCheck, held_out_of_window, read_gc_config,
-    read_superseded_units,
+    read_superseded_units, sweep_delete_keys,
 };
 use ravel_object_store::{
     Capabilities, DelimitedList, Etag, GetOutcome, GetRange, ListPage, ObjectMeta,
@@ -68,7 +69,8 @@ pub(super) struct DeletionState {
     pub(super) current: Counts,
     #[serde(skip)]
     pub(super) held: Counts,
-    /// What the listing gave, which the rows have to add up to.
+    /// What the walk of the listing counted as current, before any object was
+    /// put in a row. The rows have to add up to it.
     #[serde(skip)]
     pub(super) listed: Counts,
     #[serde(skip)]
@@ -91,32 +93,41 @@ impl DeletionState {
         self.delayed_inside_horizon.plus(self.delayed_past_horizon)
     }
 
-    /// Refuse figures that do not account for every listed current object.
-    pub(super) fn reconcile(&self) -> anyhow::Result<()> {
-        if self.not_known.counts.objects > 0 {
-            let records: Vec<String> = self
-                .not_known
-                .records
-                .iter()
-                .map(|r| format!("{} ({})", r.record, r.reason))
-                .collect();
-            anyhow::bail!(
-                "the state of {} objects and {} bytes is not known, because these records could \
-                 not be read: {}",
-                self.not_known.counts.objects,
-                self.not_known.counts.bytes,
-                records.join("; ")
-            );
-        }
-        let rows = self.current.plus(self.held).plus(self.delayed());
+    /// Refuse rows that do not account for every listed current object, with
+    /// or without objects whose state is not known.
+    pub(super) fn check_partition(&self) -> anyhow::Result<()> {
+        let rows = self
+            .current
+            .plus(self.held)
+            .plus(self.delayed())
+            .plus(self.not_known.counts);
         anyhow::ensure!(
             rows == self.listed,
-            "the current, held and delayed rows hold {} objects and {} bytes, but {} current \
-             objects and {} bytes were listed",
+            "the current, held, delayed and not known rows hold {} objects and {} bytes, but {} \
+             current objects and {} bytes were listed",
             rows.objects,
             rows.bytes,
             self.listed.objects,
             self.listed.bytes
+        );
+        Ok(())
+    }
+
+    /// Refuse a report with objects whose state is not known.
+    pub(super) fn check_all_known(&self) -> anyhow::Result<()> {
+        let records: Vec<String> = self
+            .not_known
+            .records
+            .iter()
+            .map(|r| format!("{} ({})", r.record, r.reason))
+            .collect();
+        anyhow::ensure!(
+            self.not_known.counts.objects == 0,
+            "the state of {} objects and {} bytes is not known, because these records could not \
+             be read: {}",
+            self.not_known.counts.objects,
+            self.not_known.counts.bytes,
+            records.join("; ")
         );
         Ok(())
     }
@@ -158,6 +169,14 @@ impl Records {
         let start = self.listed.partition_point(|o| o.key.as_str() < prefix);
         let len = self.listed[start..].partition_point(|o| o.key.starts_with(prefix));
         start..start + len
+    }
+
+    /// The listed keys that start with `prefix` and that a store operation can
+    /// address, which are the ones a sweep's own listing gives.
+    fn addressable(&self, prefix: &str) -> impl Iterator<Item = &Listed> {
+        self.listed[self.under(prefix)]
+            .iter()
+            .filter(|o| is_addressable_key(&o.key))
     }
 
     fn index(&self, key: &str) -> Option<usize> {
@@ -231,6 +250,11 @@ impl ObjectStoreBackend for RecordReader {
                     "the object is gone since it was listed".to_string(),
                 ));
             }
+            Err(StoreError::AccessDenied(detail)) => {
+                return Err(StoreError::AccessDenied(format!(
+                    "the credential may not read this object: {detail}"
+                )));
+            }
             got => got?,
         };
         records
@@ -249,9 +273,9 @@ impl ObjectStoreBackend for RecordReader {
         if !prefix.starts_with(&self.records.prefix) {
             return Err(read_only("a listing outside --prefix"));
         }
-        let objects = self.records.listed[self.records.under(prefix)]
-            .iter()
-            .filter(|o| is_addressable_key(&o.key))
+        let objects = self
+            .records
+            .addressable(prefix)
             .map(|o| ObjectMeta {
                 key: o.key.clone(),
                 size: o.bytes,
@@ -322,6 +346,20 @@ struct Unread {
     reason: String,
 }
 
+/// The row of the report that one listed object is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Row {
+    Current,
+    Held {
+        /// A record also names the object for deletion.
+        named: bool,
+    },
+    Inside,
+    Past,
+    /// Index of the unread record that leaves the object undecided.
+    NotKnown(usize),
+}
+
 /// What the records say about one listed object.
 #[derive(Debug, Clone, Default)]
 struct Marks {
@@ -335,6 +373,28 @@ struct Marks {
     undecided: bool,
     /// Index of the unread record that leaves the object undecided.
     unread: Option<usize>,
+}
+
+impl Marks {
+    fn row(&self) -> Row {
+        // A hold on the object beats a record that names it. A hold on another
+        // object of its unit does too, unless a unit without a hold names it.
+        let named_only_by_held =
+            self.unit_held && self.unread.is_none() && !self.past && !self.inside;
+        if self.held || named_only_by_held {
+            Row::Held {
+                named: self.unit_held,
+            }
+        } else if let Some(index) = self.unread {
+            Row::NotKnown(index)
+        } else if self.past {
+            Row::Past
+        } else if self.inside {
+            Row::Inside
+        } else {
+            Row::Current
+        }
+    }
 }
 
 /// One ingest-hour bucket that has a tombstone, a compaction record or a
@@ -367,11 +427,13 @@ impl BucketWork {
     /// their keys have no ingest hour.
     fn prefixes(&self) -> Vec<String> {
         let mut prefixes = vec![self.prefix.clone(), self.sibling(keys::L1_DIR)];
-        // Count indexes exist for logs only (ADR-5255 decision 1).
-        if self.bucket.signal == Signal::Logs {
-            prefixes.push(self.sibling("cidx"));
-        }
+        prefixes.extend(self.count_index_prefix());
         prefixes
+    }
+
+    /// Count indexes exist for logs only (ADR-5255 decision 1).
+    fn count_index_prefix(&self) -> Option<String> {
+        (self.bucket.signal == Signal::Logs).then(|| self.sibling("cidx"))
     }
 }
 
@@ -460,23 +522,9 @@ async fn tombstoned_unit(
         Some(_) => Side::Inside,
     };
 
-    let listed = &reader.records.listed;
-    let mut unit: Vec<String> = Vec::new();
-    for prefix in work.prefixes() {
-        unit.extend(
-            listed[reader.records.under(&prefix)]
-                .iter()
-                .map(|o| o.key.clone()),
-        );
-    }
+    let listing = list_bucket(reader, &work.bucket).await?;
     let mut data_keys = Vec::new();
-    for key in &unit {
-        if !matches!(
-            keys::partition_bucket_entry(key),
-            Ok(BucketEntry::CommitRecord(_))
-        ) {
-            continue;
-        }
+    for key in &listing.commit_keys {
         let got = reader.get(key, GetRange::Full).await?;
         let commit = record::decode(&got.data)?;
         anyhow::ensure!(
@@ -485,13 +533,22 @@ async fn tombstoned_unit(
         );
         data_keys.push(keys::reconstruct_data_key(&commit)?);
     }
-    let l1_prefix = work.sibling(keys::L1_DIR);
-    let part_keys: Vec<String> = unit
-        .iter()
-        .filter(|key| key.starts_with(&l1_prefix))
-        .cloned()
-        .collect();
-    unit.extend(data_keys.iter().cloned());
+    let keys_under = |prefix: String| -> Vec<String> {
+        let objects = reader.records.addressable(&prefix);
+        objects.map(|o| o.key.clone()).collect()
+    };
+    let part_keys = keys_under(work.sibling(keys::L1_DIR));
+    let cidx_keys = work.count_index_prefix().map(keys_under);
+    // A key class that the sweep starts to delete is a new argument here.
+    let unit: Vec<String> = sweep_delete_keys(
+        &listing,
+        &data_keys,
+        &part_keys,
+        &cidx_keys.unwrap_or_default(),
+        tombstone_key,
+    )
+    .map(str::to_string)
+    .collect();
 
     // The sweep looks at the versions only in the pass that would delete.
     let version_held = side == Side::Past
@@ -620,15 +677,21 @@ async fn read_holds(records: &Arc<Records>, hash: &str) -> Result<LegalHoldCheck
     })
 }
 
-/// Decide the state of every object of `listed`, the current objects under
-/// `prefix`. A record that cannot be read leaves its objects not known; only a
-/// listing that the caller got wrong is an error.
-pub(super) async fn decide(
+/// What the records say about every listed object.
+struct Judged {
+    records: Arc<Records>,
+    /// Index for index with the listed objects.
+    marks: Vec<Marks>,
+    unread: Vec<Unread>,
+    horizon_ns: Option<i64>,
+}
+
+async fn judge(
     store: Arc<dyn ObjectStoreBackend>,
     prefix: &str,
     mut listed: Vec<Listed>,
     now_ns: i64,
-) -> anyhow::Result<DeletionState> {
+) -> anyhow::Result<Judged> {
     check_prefix(prefix)?;
     listed.sort_unstable();
     let records = Arc::new(Records {
@@ -708,10 +771,6 @@ pub(super) async fn decide(
     }
     drop(read);
 
-    let mut state = DeletionState {
-        protection_horizon_ns: horizon_ns,
-        ..DeletionState::default()
-    };
     if let Err(reason) = horizon
         && marks.iter().any(|m| m.undecided)
     {
@@ -723,6 +782,53 @@ pub(super) async fn decide(
             reason,
         });
     }
+    Ok(Judged {
+        records,
+        marks,
+        unread,
+        horizon_ns,
+    })
+}
+
+/// The row of each object of `current`, by the name that the tests give it.
+#[cfg(test)]
+pub(super) async fn rows(
+    store: Arc<dyn ObjectStoreBackend>,
+    current: Vec<Listed>,
+    now_ns: i64,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let judged = judge(store, "", current, now_ns).await?;
+    let named = judged.records.listed.iter().zip(&judged.marks);
+    let name = |mark: &Marks| match mark.row() {
+        Row::Held { named: true } => "HeldAndNamed".to_string(),
+        Row::Held { named: false } => "Held".to_string(),
+        row => format!("{row:?}"),
+    };
+    Ok(named.map(|(o, mark)| (o.key.clone(), name(mark))).collect())
+}
+
+/// Decide the state of every object of `current`, the current objects under
+/// `prefix`. A record that cannot be read leaves its objects not known; only a
+/// listing that the caller got wrong is an error. `listed` is what the caller
+/// counted while it listed them.
+pub(super) async fn decide(
+    store: Arc<dyn ObjectStoreBackend>,
+    prefix: &str,
+    current: Vec<Listed>,
+    listed: Counts,
+    now_ns: i64,
+) -> anyhow::Result<DeletionState> {
+    let Judged {
+        records,
+        marks,
+        unread,
+        horizon_ns,
+    } = judge(store, prefix, current, now_ns).await?;
+    let mut state = DeletionState {
+        listed,
+        protection_horizon_ns: horizon_ns,
+        ..DeletionState::default()
+    };
     let mut not_known: Vec<NotKnownRecord> = unread
         .into_iter()
         .map(|failed| NotKnownRecord {
@@ -731,29 +837,24 @@ pub(super) async fn decide(
             counts: Counts::default(),
         })
         .collect();
-    for (object, mark) in listed.iter().zip(&marks) {
-        state.listed.add(object.bytes);
-        // A hold on the object beats a record that names it. A hold on another
-        // object of its unit does too, unless a unit without a hold names it.
-        let named_only_by_held =
-            mark.unit_held && mark.unread.is_none() && !mark.past && !mark.inside;
-        let row = if mark.held || named_only_by_held {
-            if mark.unit_held {
-                state.held_named_for_deletion.add(object.bytes);
+    for (object, mark) in records.listed.iter().zip(&marks) {
+        let row = match mark.row() {
+            Row::Current => &mut state.current,
+            Row::Held { named } => {
+                if named {
+                    state.held_named_for_deletion.add(object.bytes);
+                }
+                &mut state.held
             }
-            &mut state.held
-        } else if let Some(index) = mark.unread {
-            state.not_known.counts.add(object.bytes);
-            &mut not_known
-                .get_mut(index)
-                .context("an object is not known for no recorded reason")?
-                .counts
-        } else if mark.past {
-            &mut state.delayed_past_horizon
-        } else if mark.inside {
-            &mut state.delayed_inside_horizon
-        } else {
-            &mut state.current
+            Row::Inside => &mut state.delayed_inside_horizon,
+            Row::Past => &mut state.delayed_past_horizon,
+            Row::NotKnown(index) => {
+                let record = not_known
+                    .get_mut(index)
+                    .context("an object is not known for no recorded reason")?;
+                record.counts.add(object.bytes);
+                &mut state.not_known.counts
+            }
         };
         row.add(object.bytes);
     }

@@ -591,10 +591,10 @@ the command sends listing calls only and both rows are "not available", as the
 - **Held wins over delayed.** An object that a hold keeps and a record names is in
   the held row, and in a figure of its own beside it. A hold on one object keeps
   every object that the sweep would delete with it.
-- **Current leaves both out.** The three rows add up to the current objects of the
-  listing. This changes the meaning of the row, so a report with the flag has
-  `report_version` 2. The total does not change, and the ledger of decision 7
-  takes both versions.
+- **Current leaves both out.** The three rows and the objects that are not known
+  add up to the current objects of the listing. This changes the meaning of the
+  row, so a report with the flag has `report_version` 2. The total does not
+  change, and the ledger of decision 7 takes both versions.
 - **An unread record is not guessed around.** The objects it decides are in a
   figure "not known" with the key of the record, and the command exits non-zero
   after printing the report.
@@ -606,6 +606,9 @@ The plain object listing now carries the storage class, through a new method of
 the store trait, `list_objects`. Its default answers from `list` with no class.
 A role that may not list versions gets a priced report on S3.
 
-`deploy/iam/inventory.json` is the role for the command.
+`deploy/iam/inventory.json` is the role for the command, and grants listings
+only. `deploy/iam/inventory-deletion-state.json` adds the reads that the flag
+needs. It is a file of its own because it covers the data objects of every
+tenant, which an operator who wants the plain report must not be given.
 
 The rest of decision 6 stands.
