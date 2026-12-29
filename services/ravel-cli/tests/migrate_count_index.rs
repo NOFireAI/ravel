@@ -1293,8 +1293,9 @@ async fn keyed_bucket() -> Keyed {
     let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
     let mut argv = vec!["ravel-cli".to_string()];
     argv.extend(store_flags(&endpoint));
-    let store =
-        build_store(&StoreArgs::try_parse_from(argv).expect("store flags")).expect("plain store");
+    let store = build_store(&StoreArgs::try_parse_from(argv).expect("store flags"))
+        .expect("plain store")
+        .harness();
     ravel_server::tenancy::resolve_and_pin(
         store.as_ref(),
         ravel_types::ConfiguredScheme::Keyed(Box::new(KEY)),

@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::maintain::SignalArg;
+use crate::store::{TaskCallMeter, TaskCalls};
 
 /// GETs kept in flight at once while reading records not in the cache.
 pub const DEFAULT_GET_CONCURRENCY: usize = 32;
@@ -156,6 +157,8 @@ pub struct BacklogReport {
     pub shards: Vec<ShardBacklog>,
     pub totals: BacklogTotals,
     pub requests: BacklogRequests,
+    /// The calls of `requests`, by the task they count under.
+    pub store_calls_by_task: TaskCalls,
     /// Set when no bucket was found: which signal was looked at and that it
     /// held nothing in range.
     pub notice: Option<String>,
@@ -398,6 +401,7 @@ pub async fn backlog(
     if from > to {
         bail!("--from-hour {from} is after --to-hour {to}");
     }
+    let (store, meter) = TaskCallMeter::wrap(store);
     let mut requests = BacklogRequests::default();
 
     let prefix = format!("t/{}/{}/c/", tenant_hash.to_hex(), signal.key_prefix());
@@ -662,6 +666,7 @@ pub async fn backlog(
     }
     drop(cache);
     report.requests = requests;
+    report.store_calls_by_task = meter.calls();
     Ok(report)
 }
 
@@ -722,6 +727,7 @@ pub fn print_report(report: &BacklogReport, json: bool) -> anyhow::Result<()> {
         "requests list_pages={} get={} bytes_read={} cache_hits={}",
         r.list_pages, r.get, r.bytes_read, r.cache_hits
     );
+    print!("{}", report.store_calls_by_task.text());
     Ok(())
 }
 

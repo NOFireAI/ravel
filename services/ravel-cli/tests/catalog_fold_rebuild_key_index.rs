@@ -21,7 +21,7 @@ use ravel_commit::publish::{self, RetryPolicy};
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{GetRange, ObjectStoreBackend, list_all};
+use ravel_object_store::{ForTask, GetRange, ObjectStoreBackend, StoreTask, list_all};
 use ravel_proto::catalog::v1::SnapshotHead;
 use ravel_rspan::{ObjectIdentity, RspanConfig, RspanWriter, SpanRecord, StatusCode};
 use ravel_types::{Signal, TenantId};
@@ -32,6 +32,10 @@ const NS_PER_HOUR: i64 = 3_600_000_000_000;
 const MEMORY: StoreSelection = StoreSelection::explicit(StoreKind::Memory);
 
 const TENANT: &str = "cli-fold-rebuild-key-index";
+
+/// The last line of a text report of a run whose store the test tagged.
+const UNATTRIBUTED: &str = "store_calls_by_task: task=unattributed delete=0 get=0 head=0 list=0 \
+                            list_delimited=0 put=0\n";
 
 /// Old enough that the default seal margin seals its hour whatever minute the
 /// test runs in (the same constant as `tests/catalog_signal.rs`).
@@ -167,7 +171,7 @@ async fn rebuild_on(
     json: bool,
 ) -> anyhow::Result<(KeyIndexRebuildReport, String)> {
     catalog::rebuild_key_index(
-        store,
+        store.for_task(StoreTask::Fold),
         MEMORY,
         TENANT,
         1,
@@ -217,6 +221,8 @@ async fn rebuild_attaches_a_leaf_and_prints_every_report_field() {
     );
     // The suffix GET returns the whole object: the footer phase's bytes.
     assert_eq!(report.footer_phase_bytes_read, object_size);
+    // `store_calls_by_task` GETs the tenant config, HEAD, the part, the footer
+    // and the section, and PUTs the leaf and HEAD.
     let expected = format!(
         "store: memory\n\
          signal: spans\n\
@@ -254,7 +260,9 @@ async fn rebuild_attaches_a_leaf_and_prints_every_report_field() {
          attempt_count: 1\n\
          attempt 1: parts=1 part_gets=1 ranged_gets=2 footer_phase_ranged_gets=1 \
          section_phase_ranged_gets=1 passes=1 sections_read=1 leaf_puts=1 \
-         head_cas_tries=1 parts_published=1\n",
+         head_cas_tries=1 parts_published=1\n\
+         store_calls_by_task: task=fold delete=0 get=5 head=0 list=0 list_delimited=0 put=2\n\
+         {UNATTRIBUTED}",
         leaf.size,
         report.section_bytes_read,
         report.section_bytes_read - object_size,
@@ -279,7 +287,7 @@ async fn rebuild_attaches_a_leaf_and_prints_every_report_field() {
         .keys()
         .cloned()
         .collect();
-    want.extend(["store".to_string(), "signal".to_string()]);
+    want.extend(["store", "signal", "store_calls_by_task"].map(str::to_string));
     let got: BTreeSet<String> = value.as_object().expect("object").keys().cloned().collect();
     assert_eq!(got, want, "--json carries every report field");
     assert_eq!(value["signal"], "spans");
@@ -363,7 +371,7 @@ async fn rebuild_stopped_before_publish_marks_its_attempt() {
             .with_rule(Rule::new(Op::Put, ScriptedFault::Timeout).with_key_contains(".kidx")),
     ));
     let (result, printed) = catalog::rebuild_key_index_outcome(
-        Arc::clone(&faulty) as Arc<dyn ObjectStoreBackend>,
+        faulty.for_task(StoreTask::Fold),
         MEMORY,
         TENANT,
         1,
@@ -385,12 +393,15 @@ async fn rebuild_stopped_before_publish_marks_its_attempt() {
     assert!(printed.contains("\npasses: 1\n"), "{printed}");
     assert!(printed.contains("\npasses_per_field: none\n"), "{printed}");
     assert!(
-        printed.ends_with(
+        printed.ends_with(&format!(
             "attempt_count: 0\n\
              attempt 1 (stopped before publish): parts=1 part_gets=1 ranged_gets=2 \
              footer_phase_ranged_gets=1 section_phase_ranged_gets=1 passes=1 \
-             sections_read=1 leaf_puts=1 head_cas_tries=0 parts_published=0\n"
-        ),
+             sections_read=1 leaf_puts=1 head_cas_tries=0 parts_published=0\n\
+             store_calls_by_task: task=fold delete=0 get=5 head=0 list=0 list_delimited=0 \
+             put=1\n\
+             {UNATTRIBUTED}"
+        )),
         "{printed}"
     );
     assert!(read_head(&store).await.parts[0].key_index.is_empty());

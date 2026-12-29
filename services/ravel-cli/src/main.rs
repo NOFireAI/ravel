@@ -3717,7 +3717,10 @@ async fn run_agents(
     let stdout = &mut std::io::stdout();
     let reader = |tenant: &str| {
         let hash = TenantId::new(tenant).hash();
-        Ok::<_, anyhow::Error>((agents::reader(store::build_store(store_args)?, hash), hash))
+        Ok::<_, anyhow::Error>((
+            agents::reader(store::build_store(store_args)?.control(), hash),
+            hash,
+        ))
     };
     match command {
         AgentsCommand::Dev {
@@ -3756,7 +3759,7 @@ async fn run_agents(
                 store_flags: store_args.echo_flags(&|_| true),
                 tenancy_flags,
                 store_env,
-                probe: store::build_store(store_args)?,
+                probe: store::build_store(store_args)?.control(),
                 child: None,
                 token_dir: None,
             };
@@ -3924,7 +3927,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
     // looks, for example). A keyed bucket with no key configured refuses here
     // rather than proceeding under the wrong derivation.
     if command_hashes_tenant(&cli.command) {
-        let store = store::build_store(&cli.store)?;
+        let store = store::build_store(&cli.store)?.control();
         let configured = tenancy::configured_scheme_from_flags(
             cli.tenancy.tenant_hash_key_file.as_deref(),
             cli.tenancy.tenant_hash_unkeyed,
@@ -3941,7 +3944,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         // bucket the server must accept at startup, so it clears the same
         // fail-closed gate even though it needs no `TenantHashScheme`
         // installed (issue #1184).
-        let store = store::build_store(&cli.store)?;
+        let store = store::build_store(&cli.store)?.control();
         let configured = tenancy::configured_scheme_from_flags(
             cli.tenancy.tenant_hash_key_file.as_deref(),
             cli.tenancy.tenant_hash_unkeyed,
@@ -3971,7 +3974,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     objects,
                 },
         } => {
-            let store = store::build_store(&cli.store)?;
+            let store = store::build_store(&cli.store)?.harness();
             let report = match tenant {
                 Some(tenant) => {
                     let keys = rlog_footprint::tenant_object_keys(
@@ -4026,7 +4029,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::reconstruct::reconstruct(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.maintenance(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4073,7 +4076,8 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     now_ns()?,
                     log,
                 )
-                .await?,
+                .await?
+                .fold(),
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -4130,7 +4134,8 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     now_ns()?,
                     log,
                 )
-                .await?,
+                .await?
+                .fold(),
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -4240,7 +4245,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             catalog::inspect(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4253,7 +4258,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             command: CatalogCommand::Verify { tenant, signal },
         } => {
             catalog::verify(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4295,7 +4300,8 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     now_ns()?,
                     log,
                 )
-                .await?,
+                .await?
+                .maintenance(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4352,7 +4358,8 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     now_ns()?,
                     log,
                 )
-                .await?,
+                .await?
+                .maintenance(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4385,7 +4392,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             maintain::sweep(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.maintenance(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4405,7 +4412,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             maintain::status(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4441,7 +4448,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 cache_file,
                 get_concurrency,
             };
-            let backend = store::build_store(&cli.store)?;
+            let backend = store::build_store(&cli.store)?.harness();
             store::require_tenant_data_present(
                 cli.store.selection(),
                 backend.as_ref(),
@@ -4479,7 +4486,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 what_if,
                 now_ns,
             };
-            let backend = store::build_store(&cli.store)?;
+            let backend = store::build_store(&cli.store)?.harness();
             store::require_tenant_data_present(
                 cli.store.selection(),
                 backend.as_ref(),
@@ -4495,7 +4502,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             command: MaintainCommand::AuditVersions { tenant, shards },
         } => {
             maintain::audit_versions(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -4511,7 +4518,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             maintain::verify_custody(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -4552,7 +4559,8 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     now_ns()?,
                     log,
                 )
-                .await?,
+                .await?
+                .maintenance(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4583,7 +4591,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         Command::Compat { command } => {
             use ravel_cli::compat;
             let keys = compat::load_compat_keys(cli.tenancy.tenant_hash_key_file.as_deref())?;
-            let store = store::build_store(&cli.store)?;
+            let store = store::build_store(&cli.store)?.control();
             let now = now_ns()?;
             let (outcome, json) = match command {
                 CompatCommand::Init {
@@ -4715,7 +4723,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             command: StoreCommand::Inventory(args),
         } => {
             ravel_cli::store_inventory::run(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &args,
                 ravel_cli::now_ns()?,
@@ -4735,7 +4743,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             hold::set(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 scope,
                 signal,
@@ -4754,7 +4762,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             hold::clear(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 scope,
                 signal,
@@ -4764,7 +4772,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         }
         Command::Hold {
             command: HoldCommand::List { tenant },
-        } => hold::list(store::build_store(&cli.store)?, &tenant).await,
+        } => hold::list(store::build_store(&cli.store)?.control(), &tenant).await,
         Command::Erase {
             command:
                 EraseCommand::Submit {
@@ -4798,7 +4806,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 cli.tenancy.tenant_hash_unkeyed,
             )?;
             ravel_cli::erase::submit_with_ipcrypt(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &ipcrypt,
                 &tenant,
                 signal,
@@ -4852,7 +4860,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     cli.tenancy.tenant_hash_unkeyed,
                 )?;
                 ravel_cli::ipcrypt::set_policy(
-                    store::build_store(&cli.store)?.as_ref(),
+                    store::build_store(&cli.store)?.control().as_ref(),
                     &policy,
                     &mut std::io::stdout(),
                 )
@@ -4875,8 +4883,13 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 ),
                 None => None,
             };
-            ravel_cli::erase::status(store::build_store(&cli.store)?, &tenant, signal, request_id)
-                .await
+            ravel_cli::erase::status(
+                store::build_store(&cli.store)?.control(),
+                &tenant,
+                signal,
+                request_id,
+            )
+            .await
         }
         Command::Erase {
             command:
@@ -4891,7 +4904,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             let request_id = uuid::Uuid::parse_str(&request_id)
                 .map_err(|_| anyhow::anyhow!("--request-id {request_id:?} is not a valid UUID"))?;
             let report = ravel_cli::erase::verify(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 &tenant,
                 signal,
                 request_id,
@@ -4909,7 +4922,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         Command::Idem {
             command: IdemCommand::Inspect { key },
         } => {
-            let report = idem::inspect(store::build_store(&cli.store)?, &key).await?;
+            let report = idem::inspect(store::build_store(&cli.store)?.control(), &key).await?;
             println!("{report}");
             Ok(())
         }
@@ -4919,7 +4932,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             },
         } => {
             let report = tenancy::show(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 tenant_hash_key_file.as_deref(),
             )
             .await?;
@@ -4933,9 +4946,11 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 cli.tenancy.tenant_hash_key_file.as_deref(),
                 cli.tenancy.tenant_hash_unkeyed,
             )?;
-            let scheme =
-                tenancy::resolve_scheme(store::build_store(&cli.store)?.as_ref(), configured)
-                    .await?;
+            let scheme = tenancy::resolve_scheme(
+                store::build_store(&cli.store)?.control().as_ref(),
+                configured,
+            )
+            .await?;
             println!("{}", tenancy::resolve(&scheme, &tenant));
             Ok(())
         }
@@ -4948,7 +4963,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::provision::adopt(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 shards,
                 signal,
@@ -4966,7 +4981,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::provision::reshard(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 signal,
                 shard_count,
@@ -4977,12 +4992,18 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         }
         Command::TypedAttrColumn {
             command: TypedAttrColumnCommand::Show { tenant },
-        } => ravel_cli::typed_attr_column::show(store::build_store(&cli.store)?, &tenant).await,
+        } => {
+            ravel_cli::typed_attr_column::show(store::build_store(&cli.store)?.control(), &tenant)
+                .await
+        }
         Command::ClusteringKey {
             command: ClusteringKeyCommand::Show { tenant },
         } => {
-            ravel_cli::storage_layout::clustering_key_show(store::build_store(&cli.store)?, &tenant)
-                .await
+            ravel_cli::storage_layout::clustering_key_show(
+                store::build_store(&cli.store)?.control(),
+                &tenant,
+            )
+            .await
         }
         Command::ClusteringKey {
             command:
@@ -4994,7 +5015,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::storage_layout::clustering_key_set(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 columns,
                 bucket_width,
@@ -5007,7 +5028,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             command: ClusteringKeyCommand::Clear { tenant, rollout },
         } => {
             ravel_cli::storage_layout::clustering_key_clear(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 rollout.write(),
                 now_ns()?,
@@ -5017,8 +5038,11 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         Command::BloomScope {
             command: BloomScopeCommand::Show { tenant },
         } => {
-            ravel_cli::storage_layout::bloom_scope_show(store::build_store(&cli.store)?, &tenant)
-                .await
+            ravel_cli::storage_layout::bloom_scope_show(
+                store::build_store(&cli.store)?.control(),
+                &tenant,
+            )
+            .await
         }
         Command::BloomScope {
             command:
@@ -5029,7 +5053,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::storage_layout::bloom_scope_set(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &tenant,
                 scope,
                 rollout.write(),
@@ -5061,7 +5085,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             match from_mapping {
                 Some(mapping_path) => {
                     ravel_cli::typed_attr_column::set_from_mapping(
-                        store::build_store(&cli.store)?,
+                        store::build_store(&cli.store)?.control(),
                         &tenant,
                         &mapping_path,
                         &key_index,
@@ -5071,7 +5095,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 }
                 None => {
                     ravel_cli::typed_attr_column::set(
-                        store::build_store(&cli.store)?,
+                        store::build_store(&cli.store)?.control(),
                         &tenant,
                         &columns,
                         &key_index,
@@ -5083,7 +5107,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         }
         Command::GcConfig {
             command: GcConfigCommand::Show {},
-        } => ravel_cli::gc_config::show(store::build_store(&cli.store)?).await,
+        } => ravel_cli::gc_config::show(store::build_store(&cli.store)?.control()).await,
         Command::GcConfig {
             command:
                 GcConfigCommand::Set {
@@ -5096,7 +5120,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::gc_config::set(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &protection_horizon,
                 &grace,
                 &max_query_duration,
@@ -5120,7 +5144,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             tenant_token::upsert(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &deployment_key_file,
                 token.as_bytes(),
                 &tenant,
@@ -5140,7 +5164,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             tenant_token::revoke(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 &deployment_key_file,
                 &tenant,
                 now_ns()?,
@@ -5156,8 +5180,11 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                         },
                 },
         } => {
-            let report =
-                tenant_token::list(store::build_store(&cli.store)?, &deployment_key_file).await?;
+            let report = tenant_token::list(
+                store::build_store(&cli.store)?.control(),
+                &deployment_key_file,
+            )
+            .await?;
             print!("{report}");
             Ok(())
         }
@@ -5173,7 +5200,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             ravel_cli::parquet_grant::add(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.control(),
                 cli.parquet_profiles.as_deref(),
                 &tenant,
                 &location,
@@ -5189,25 +5216,39 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     command: TenantParquetGrantCommand::Remove { tenant, location },
                 },
         } => {
-            ravel_cli::parquet_grant::remove(store::build_store(&cli.store)?, &tenant, &location)
-                .await
+            ravel_cli::parquet_grant::remove(
+                store::build_store(&cli.store)?.control(),
+                &tenant,
+                &location,
+            )
+            .await
         }
         Command::Tenant {
             command:
                 TenantCommand::ParquetGrant {
                     command: TenantParquetGrantCommand::Ls { tenant },
                 },
-        } => ravel_cli::parquet_grant::ls(store::build_store(&cli.store)?, &tenant).await,
+        } => ravel_cli::parquet_grant::ls(store::build_store(&cli.store)?.control(), &tenant).await,
         Command::Parquet {
             command: ParquetCommand::Ls { tenant, table },
         } => {
-            ravel_cli::parquet::ls(store::build_store(&cli.store)?, &tenant, table.as_deref()).await
+            ravel_cli::parquet::ls(
+                store::build_store(&cli.store)?.harness(),
+                &tenant,
+                table.as_deref(),
+            )
+            .await
         }
         Command::Parquet {
             command: ParquetCommand::Sweep { tenant, grace },
         } => {
-            ravel_cli::parquet::sweep(store::build_store(&cli.store)?, &tenant, &grace, now_ns()?)
-                .await
+            ravel_cli::parquet::sweep(
+                store::build_store(&cli.store)?.maintenance(),
+                &tenant,
+                &grace,
+                now_ns()?,
+            )
+            .await
         }
         Command::Parquet {
             command:
@@ -5221,7 +5262,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             use ravel_cli::parquet::RepairAction;
-            let store = store::build_store(&cli.store)?;
+            let store = store::build_store(&cli.store)?.maintenance();
             // clap makes `--stray` and `--table` exclusive and requires one.
             match table.filter(|_| !stray) {
                 None => {
@@ -5284,7 +5325,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             )?;
             let profile = ravel_cli::cli_profiling::ProfileSession::from_env("ravel-cli-load");
             let result = ravel_cli::load::run(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.ingest(),
                 &parquet,
                 &tenant,
                 &mapping,
@@ -5336,7 +5377,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
         } => {
             let bloom = ravel_cli::export::BloomColumns::from_flag(parquet_bloom_columns)?;
             ravel_cli::export::run(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -5384,7 +5425,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 sql_aggregate_partitions,
             };
             ravel_cli::sql_explain::run(
-                store::build_store(&cli.store)?,
+                store::build_store(&cli.store)?.query(),
                 cli.store.selection(),
                 &opts,
                 now_ns()?,
@@ -6424,7 +6465,7 @@ async fn refuse_series_index_before_tenant_kms(
 ) -> anyhow::Result<()> {
     if metrics_series_index && tenant_kms.tenant_kms_config.is_some() {
         catalog::refuse_series_index_on_compat_store(
-            store::build_store(store_args)?.as_ref(),
+            store::build_store(store_args)?.control().as_ref(),
             true,
         )
         .await?;
@@ -6439,7 +6480,7 @@ async fn catalog_list(
     shard_count: u32,
     json: bool,
 ) -> anyhow::Result<()> {
-    let store = store::build_store(store_args)?;
+    let store = store::build_store(store_args)?.harness();
     let selection = store_args.selection();
     let tenant_hash = TenantId::new(tenant).hash();
     if json {
@@ -10300,6 +10341,10 @@ mod cli_reference_tests {
 #[path = "fake_s3.rs"]
 mod fake_s3;
 
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod store_task_tests;
+
 /// `--tenant-kms-config` driven through [`run`], the function `main` calls,
 /// for each command that takes it, against a key-epoch record ravel-server's
 /// startup already wrote with the file's key: a real run's data writes under
@@ -10353,7 +10398,7 @@ mod tenant_kms_dispatch_tests {
         let flags = store_flags(endpoint);
         let without_tenancy = &flags[..flags.len() - 1];
         let args = store::StoreArgs::try_parse_from(without_tenancy).expect("store flags parse");
-        store::build_store(&args).expect("plain store")
+        store::build_store(&args).expect("plain store").harness()
     }
 
     /// Parse `command` after the global store flags, with the KMS file, and
@@ -10802,6 +10847,7 @@ mod parquet_repair_dispatch_tests {
             .expect("store flags parse");
         store::build_store(&args)
             .expect("store")
+            .harness()
             .put(&key, Bytes::from_static(b"x"), PutOptions::default())
             .await
             .expect("put");
@@ -10903,7 +10949,7 @@ mod rebuild_key_index_dispatch_tests {
         let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
         let args = store::StoreArgs::try_parse_from(&argv(&endpoint, &[])[..11])
             .expect("store flags parse");
-        let plain = store::build_store(&args).expect("store");
+        let plain = store::build_store(&args).expect("store").harness();
         let tenant_hash = TenantId::new(TENANT).hash();
         let writer_id = Uuid::from_u128(1);
         let mut writer = RspanWriter::new(
@@ -11078,7 +11124,7 @@ mod rebuild_key_index_dispatch_tests {
         let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
         let args = store::StoreArgs::try_parse_from(&argv(&endpoint, &[])[..11])
             .expect("store flags parse");
-        let plain = store::build_store(&args).expect("store");
+        let plain = store::build_store(&args).expect("store").harness();
         let tenant_hash = TenantId::new(TENANT).hash();
         let created = ravel_cli::now_ns().expect("wall clock") - 3 * NS_PER_HOUR;
         for writer_seq in 1..=4u64 {
