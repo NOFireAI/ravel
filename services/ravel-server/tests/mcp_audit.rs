@@ -212,8 +212,8 @@ async fn a_call_ended_by_its_deadline_audits_and_records_its_spend() {
     let store: Arc<dyn ObjectStoreBackend> = faults.clone();
     seed_fixture(store.as_ref()).await;
     let mut config = server_config();
-    // One catalog LIST at a time, so the held LIST parks the whole resolve
-    // and the spend reached before it is one exact figure.
+    // One catalog request at a time, so the held LIST parks the whole resolve
+    // and the spend at the deadline is one exact figure.
     config.catalog_resolve_concurrency = Some(1);
     let running = start_with(
         config,
@@ -266,9 +266,13 @@ async fn a_call_ended_by_its_deadline_audits_and_records_its_spend() {
     assert_eq!(audit_attr(&new[0], "query.status"), Some("error"));
     assert_eq!(audit_attr(&new[0], "query.outcome"), Some("timeout"));
     assert_eq!(audit_attr(&new[0], "query.cost.basis"), Some("pooled"));
+    // get=3: the provisioning check, the generation history and the catalog
+    // HEAD, all completed. list=1: the held shard LIST, in flight at the
+    // deadline. The pending-erasure LIST waits for the one resolve permit the
+    // held LIST has, so it was not issued.
     assert_eq!(
         audit_attr(&new[0], "query.cost.total"),
-        Some("get=3,list=0,head=0,wire_bytes=0")
+        Some("get=3,list=1,head=0,wire_bytes=0")
     );
 
     let outcomes = running.query_accounting.outcome_snapshot();
@@ -277,14 +281,14 @@ async fn a_call_ended_by_its_deadline_audits_and_records_its_spend() {
         .filter(|row| row.status == QueryOutcomeStatus::Timeout)
         .collect();
     assert_eq!(timed_out.len(), 1, "{outcomes:?}");
-    // Three store requests completed before the fourth, the held LIST; no
-    // bytes had arrived, and the HEAD lookup was the one cache miss. No plan
-    // completed, so there is no estimate.
+    // 4 = the three completed GETs plus the held LIST, in flight at the
+    // deadline; no bytes had arrived, and the HEAD lookup was the one cache
+    // miss. No plan completed, so there is no estimate.
     assert_eq!(
         timed_out[0].counters,
         QueryCostCounters {
             queries: 1,
-            s3_requests: 3,
+            s3_requests: 4,
             s3_bytes: 0,
             cache_hits: 0,
             cache_misses: 1,

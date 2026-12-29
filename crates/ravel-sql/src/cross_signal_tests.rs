@@ -1857,14 +1857,15 @@ fn assert_stopped_explain_cost_reached_the_caller(
         caller.total_s3_requests() > 0,
         "the stopped explain's cost reached the caller: {requests:?}"
     );
-    // The held listing never completed, so it is the one request the store saw
-    // that no accounting counted.
+    // Every request the store saw is counted once, the logs deletion listing in
+    // flight at the stop included: the catalog records a request when it issues
+    // it.
     assert_eq!(
         requests.last().map(String::as_str),
         Some(format!("LIST t/{}/l/del/", tenant_hash.to_hex()).as_str()),
         "the held listing is the last request"
     );
-    assert_eq!(caller.total_s3_requests(), requests.len() as u64 - 1);
+    assert_eq!(caller.total_s3_requests(), requests.len() as u64);
 }
 
 /// An `explain` stopped by its own request deadline still hands the caller
