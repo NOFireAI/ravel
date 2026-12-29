@@ -246,7 +246,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_data_puts_manual_total` | Data objects put by flushes opened by an explicit, shutdown, or drop-path drain. See [data PUTs by flush trigger](#data-puts-by-flush-trigger). |
 | `ravel_ingest_data_put_bytes_manual_total` | Body bytes of the data objects counted by `ravel_ingest_data_puts_manual_total`: each object's size, once. |
 | `ravel_ingest_put_retries_total` | Retried PUT attempts on the data-object or commit-record path. |
-| `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned by retry-budget or lifetime exhaustion. |
+| `ravel_ingest_abandoned_retry_exhausted_total` | Flushes abandoned because a PUT did not land before the flush's deadline, or because the store refused it for good. |
 | `ravel_ingest_abandoned_queue_deadline_total` | Flushes abandoned before any store call because their lifetime ran out while they were queued for a permit or waiting on the write gate. Their already-acknowledged buffered rows are dropped; see [the acknowledged-loss alert](#the-acknowledged-loss-alert). |
 | `ravel_ingest_abandoned_hour_bound_total` | Flushes abandoned at permit grant, before any store call, because the grant came after their pinned ingest hour's end plus `max_flush_lifetime`. The flush is not moved to a later hour, so a buffered flush queued behind a long stall drops its already-acknowledged rows here instead of publishing into an hour the catalog has sealed. Any increase means a shard's permits were held past an hour's bound, normally by a stall on the tenant's own prefix. |
 | `ravel_ingest_abandoned_input_rejected_total` | Flushes abandoned because the input could not build a durable object. |
@@ -429,7 +429,7 @@ gone, and no client reports it.
 
 | `cause` | What happened | What to do |
 |---|---|---|
-| `retry_exhausted` | The data or commit PUT did not land within its retries or `max_flush_lifetime`, or the store refused it for good. | Fix the store or its credentials. |
+| `retry_exhausted` | The data or commit PUT did not land before the flush's deadline (at most `max_flush_lifetime` after its permit grant), or the store refused it for good. | Fix the store or its credentials. |
 | `queue_deadline` | The flush's lifetime ran out while it waited for a permit or for its encode on the write gate. | Find what holds the shard's permits or the write gate. |
 | `hour_bound` | The flush got its permit after its ingest hour's bound. | Find the stalled flush that held the permits. |
 | `stale_provisioning` | The provisioning view stayed untrusted until the hold was spent, or a shutdown could not confirm it. | Fix the reads of the provisioning record. |

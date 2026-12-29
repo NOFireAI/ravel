@@ -716,11 +716,13 @@ pub struct IngestConfig {
     ///
     /// [`FlushTrigger::AgeFloor`]: crate::FlushTrigger::AgeFloor
     pub idle_flush_byte_floor: usize,
-    /// Retries after the first attempt for the data-object PUT (total
-    /// attempts = this + 1). Also bounds retries of the commit-record PUT.
-    /// This matches `ravel_commit::publish::RetryPolicy::max_attempts`'s own
-    /// "retries after the first attempt" convention, so both retry budgets in
-    /// the flush path count the same way.
+    /// Count limit on the retries after the first attempt of the data-object
+    /// PUT (total attempts = this + 1), and separately on those of the
+    /// commit-record PUT. `u32::MAX`, the default, means no count limit: the
+    /// flush's deadline then bounds the retries (`max_flush_lifetime` from the
+    /// permit grant, cut at the ingest hour's bound). A lower value restores a
+    /// count limit, and whichever of the two comes first abandons the flush.
+    /// Only a retryable store error is retried at any value.
     pub put_retry_max_attempts: u32,
     pub put_retry_base_delay: Duration,
     pub put_retry_max_delay: Duration,
@@ -937,7 +939,7 @@ impl Default for IngestConfig {
             max_flush_delay_idle: Duration::from_secs(40),
             min_flush_bytes: 256 * 1024,
             idle_flush_byte_floor: 0,
-            put_retry_max_attempts: 4,
+            put_retry_max_attempts: u32::MAX,
             put_retry_base_delay: Duration::from_millis(100),
             put_retry_max_delay: Duration::from_secs(2),
             max_flush_lifetime: Duration::from_secs(3600),
@@ -1437,7 +1439,7 @@ mod tests {
         assert_eq!(cfg.max_flush_delay_idle, Duration::from_secs(40));
         assert_eq!(cfg.min_flush_bytes, 256 * 1024);
         assert_eq!(cfg.idle_flush_byte_floor, 0);
-        assert_eq!(cfg.put_retry_max_attempts, 4);
+        assert_eq!(cfg.put_retry_max_attempts, u32::MAX);
         assert_eq!(cfg.put_retry_base_delay, Duration::from_millis(100));
         assert_eq!(cfg.put_retry_max_delay, Duration::from_secs(2));
         assert_eq!(cfg.max_flush_lifetime, Duration::from_secs(3600));
