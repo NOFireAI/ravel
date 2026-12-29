@@ -1,38 +1,22 @@
 # Predicting the S3 request bill
 
-Request charges dominate the cost of Ravel, and storage is a small part of it.
-In one illustrative scenario, request fees are roughly $7-8k/month against
-roughly $100-150/month of storage. That puts request fees over 97% of the bill
-of that scenario. The scenario is a modeled workload:
+This guide predicts what a deployment pays the object store for requests,
+before the first invoice. It has three parts:
 
-- 100 tenants and 1 TB/day
-- three signals: metrics, logs, and spans. Audit runs its own separate
-  maintenance path and is excluded here.
-- the shipped `--shards` default of 4
-- one ingest replica
-- the shipped flush cadence (see [The formula](#the-formula))
+- a formula for the write path, which sets the floor of the bill and comes
+  first ([The formula](#the-formula));
+- the read path, where the engine chooses a request count and one flag moves
+  it ([Read-side request cost](#read-side-request-cost));
+- one run on real S3, priced request by request from the server's own
+  counters ([A measured run on real S3](#a-measured-run-on-real-s3)).
 
-Both figures are an illustration, not a derivation. They come from the
-independent review reported by the request-cost decision record cited under
-Background.
-
-- The workload above fixes only the request side, through the formula.
-- A storage amount also needs a retention window, the compressed bytes that
-  those writes occupy on object storage, and a per-GB-month storage price. The
-  values of that review for the three are recorded nowhere in this repository.
-  You therefore cannot recompute the $100-150 or the 97% from this page.
-- To get your own ratio, supply those three inputs, plus the per-1k-request
-  prices of your provider.
-- 97% is a short-retention figure. Storage and request cost approach parity at
-  retention windows measured in hundreds of days. This is the one
-  qualification that the decision records carry.
-- A different shard count, replica count, or flush cadence moves the request
-  side of the ratio. Put your own values into the formula. Do not trust these
-  amounts at a different scale.
-
-Use the formula and the levers in this guide to predict and control that bill
-before you deploy. The write path sets most of the bill and comes first. The
-read path adds a request count that the engine chooses, and one flag moves it.
+The guide used to open with an illustrative share, request fees at over 97%
+of a modeled bill. That figure could not be recomputed from anything in this
+repository, and it is gone. The measured run replaces it with figures that
+one command reproduces. It is one short run at one load point: it says what
+each kind of work costs per unit, and it does not say what share of your bill
+requests will be. For that, put your own tenant count, shard count, cadence,
+retention and prices into the formula and the ledger.
 
 ## The formula
 
@@ -595,10 +579,141 @@ the exported family still count the whole statement. The
 [query engine reference](../query-engine.md#json-response-shape) lists the
 fields and the rules.
 
+## A measured run on real S3
+
+`scripts/bench/cost-ledger-run.sh` starts one `ravel-server` against a
+bucket, saves a scrape of `/metrics`, sends a fixed workload, waits for the
+background work that follows it, saves a second scrape, and prices the
+difference with [`ravel-cli cost ledger`](inspecting-data.md#cost-ledger). The
+figures below are from GitHub Actions run 52573695004 of
+`.github/workflows/cost-ledger-run.yml`, dispatched with `store` set to `s3`
+on 2026-12-29, against S3 in eu-central-1. To reproduce
+them, dispatch the workflow the same way, or run the script with the
+`RAVEL_S3_*` variables of a bucket of yours; its header says what it leaves
+in the bucket.
+
+The workload: 100 log requests of 640 records and 100 metric requests of 500
+series, sent in 9.9 seconds to a server with `--shards 4` and the shipped
+flush cadence, then 40 queries over HTTP. That is 114,000 rows and 24 data
+objects. The script checks 22 figures of the workload against bands written
+down before the run and fails outside them; all 22 passed.
+
+The prices are the profile `s3-intra-region-2026` of
+[the store cost profile](operations/configuration.md): 5,000 nanodollars for a
+PUT, COPY, POST or LIST, 400 for a GET or HEAD, nothing for a DELETE and
+nothing for transfer.
+
+| Task | PUT | LIST | GET | Request cost |
+|---|---:|---:|---:|---:|
+| ingest | 51 | 4 | 9 | $0.000278600 |
+| resolve and plan (40 queries) | 0 | 200 | 95 | $0.001038000 |
+| maintenance | 0 | 267 | 144 | $0.001392600 |
+| fold | 9 | 32 | 450 | $0.000385000 |
+| control | 14 | 14 | 2 | $0.000140800 |
+| compaction | 0 | 3 | 3 | $0.000016200 |
+| all | 74 | 520 | 703 | $0.003251200 |
+
+The counts are attempts, the requests the server sent, retries included; the
+run had none. LIST adds up the plain and the delimited listings.
+
+### Unit costs
+
+| Unit | Cost | Over |
+|---|---:|---|
+| per billion rows | $2.443860 | the `ingest` task; 114,000 rows admitted to shard buffers |
+| per 1,000 queries | $0.025950 | `resolve`, `plan`, `probe`, `scan`; 40 completed HTTP queries |
+| per retained GiB-month | $0.023000 | the profile's STANDARD price; the tenant held 62 objects and 2,782,127 bytes |
+
+Both request unit costs came out the same to the nanodollar on a local
+S3-compatible store (run 52453132457), because ingest and the queries sent
+the same requests there.
+
+Read each with its bias, which the ledger prints beside it:
+
+- The request cost is an upper bound. An attempt is counted before it is
+  sent, and AWS does not bill a request that it answers with a 5xx.
+- The rows are those the shard buffers took, not committed rows.
+- The queries are completed HTTP queries. Requests of failed queries and of
+  alert rules are in the cost and not in the divisor.
+- The cost per billion rows depends on rows per data object. This run put
+  about 4,750 rows in an object, because it sent a small load for 10 seconds
+  and every flush was by age. A load that fills objects pays less per row;
+  [The formula](#the-formula) gives the floor.
+
+### What a query pays before it reads data
+
+Each query's resolve issued 5 LISTs: one per shard over the hours that are
+not yet folded into the catalog, and one of the tenant's pending erasures.
+That is 200 of the run's 520 LISTs and 96 percent of the cost per 1,000
+queries. The count follows `--shards`, not the query's time range. On a
+window that is wholly folded only the erasure listing is left. Whether that
+one can go is an open question, named under [Background](#background).
+
+A client that checks whether its write is visible pays a resolve for each
+check. The weekly bench harness does so for every commit token, which is why
+its bucket's bill is mostly LIST; see [Measured envelope](#measured-envelope).
+
+### Background work does not scale with traffic
+
+Maintenance, fold, control and compaction were $0.001934600 of the run's
+$0.003251200, 60 percent. Do not carry that share to a deployment: the run
+lasted about two minutes and ran its loops every 10 seconds, where the
+shipped intervals are longer. What carries over is the cost of one cycle,
+which is the same at any traffic. For one maintained tenant at 4 shards with
+no merge running, read from the code and fitted on this run and the local
+one:
+
+| Cycle | Delimited LIST | GET |
+|---|---:|---:|
+| one maintenance pass | 15 | T + 22 |
+| one fold tick of one signal (three signals tick) | 1 | T + 4 |
+
+T is the number of tenant prefixes in the bucket, whether the server serves
+them or not. The run's bucket held 26, of which the server served one: every
+fold tick and every maintenance pass read the config record of all 26, and
+416 of the 450 `fold` GETs were answered not found. On the local store, with
+one tenant, `fold` sent 70 GETs for the same work. The plain LISTs of a pass
+are not in the table; they grow with the hours that hold data, and this run
+does not give a formula for them.
+
+So a server pays for every tenant prefix in its bucket on every cycle. Until
+that changes, do not share a bucket between a deployment and tenants it does
+not serve.
+
+### The bill
+
+`cost ledger --bill` joins a billing export of the bucket and reports, per
+request tier, what the provider billed minus what the server counted
+([Joining a bill](inspecting-data.md#joining-a-bill)). The export delivers a
+usage hour six hours or more after it ends, and the hour of this run had not
+been delivered when this section was written. So this run's figures are
+counted and priced, and not yet reconciled.
+
+One run has been compared with a bill, by hand: weekly bench run 52142122005
+of 2026-12-27. Its report counted 144 PUTs, 62,755 LISTs and 102,948 GETs,
+and the bill rows of the bucket for that hour hold 144 `PutObject`, 62,755
+`ListBucket` and 102,948 `GetObject`. The hour's only other request rows were
+8 `ReadLocation`, which Ravel does not send.
+
+### Savings, not ranked
+
+The ledger points at these; none is ranked until a run's bill is joined and
+its residual explained:
+
+- the config read of every tenant prefix on every cycle;
+- requests repeated inside one fold tick or maintenance pass;
+- the erasure listing on every resolve.
+
+The server has no counter of maintenance passes or fold ticks yet, so a
+ledger cannot give the cost per cycle directly. Each of the four has an open
+issue, named under [Background](#background).
+
 ## Limits of a modeled cost
 
 Every dollar figure in this guide is computed from counted requests and counted
 bytes multiplied by a published list price. None of it is read off an invoice.
+The one comparison of counts with a bill so far is under
+[The bill](#the-bill).
 Two assumptions sit under any such figure, and either can move it:
 
 - The **price sheet**. The figures here use us-east-1 list prices for PUT,
@@ -689,4 +804,10 @@ cost-based-versus-latency-first fetch policy and its measured trade: ADR-1196.
 The store cost profile, and the resolution that turns a fetch policy into the
 byte quantities the fetch layer runs on, including the precedence an explicit
 `--logs-request-cost-bytes` takes over a derived rate: ADR-0996. The three
-unexplained items in the measured envelope: issue #2686.
+unexplained items in the measured envelope: issue #2686. The cost ledger, the
+task that each store request is counted under, the run on real S3, and the
+rule that savings are ranked only after a run's bill residual is explained:
+ADR-5559. The config read of every tenant prefix on every cycle: issue #5683.
+Requests repeated inside one fold tick or maintenance pass: issue #5684. The
+erasure listing on every resolve: issue #5685. Counters of maintenance passes
+and fold ticks: issue #5686.
