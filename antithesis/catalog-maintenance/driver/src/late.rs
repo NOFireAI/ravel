@@ -43,13 +43,16 @@ const CAPTURE_WAIT: Duration = Duration::from_secs(30);
 /// an abandoned flush, means its server gave up: above `object_store`'s 15 s
 /// cap on one backoff and the flush loop's 2 s.
 const QUIET: Duration = Duration::from_secs(20);
+/// The `--flush-put-retry-max-attempts` config/docker-compose.yaml pins on
+/// every server. Unset, the server has no count limit and abandons a refused
+/// flush only at its 3600 s deadline, past [`ABANDON_WAIT_S`].
+const PUT_RETRIES: u64 = 4;
 /// The longest the race waits for the server to abandon the flush: its whole
-/// commit-PUT budget. The flush's publish loop makes five attempts
-/// (`put_retry_max_attempts` 4 in crates/ravel-ingest), each one store-client
-/// operation of up to its 180 s retry timeout plus one 20 s request
-/// (crates/ravel-object-store/src/s3.rs), with at most 2 s of backoff between
-/// attempts; then the quiet span itself. The 3600 s flush deadline is longer.
-pub const ABANDON_WAIT_S: u64 = 5 * (180 + 20) + 4 * 2 + QUIET.as_secs();
+/// commit-PUT budget. The flush's publish loop makes [`PUT_RETRIES`] + 1
+/// attempts, each one store-client operation of up to its 180 s retry timeout
+/// plus one 20 s request (crates/ravel-object-store/src/s3.rs), with at most
+/// 2 s of backoff between attempts; then the quiet span itself.
+pub const ABANDON_WAIT_S: u64 = (PUT_RETRIES + 1) * (180 + 20) + PUT_RETRIES * 2 + QUIET.as_secs();
 /// The write's node's `/metrics` read, at its bound.
 const METRICS_TIMEOUT: Duration = Duration::from_secs(5);
 /// One abandonment poll round past [`ABANDON_WAIT_S`]: `captured`, the
@@ -466,7 +469,8 @@ fn run(s: &Shared, prefix: &str, node: usize, found: &mut Found) -> Result<(), S
     Ok(())
 }
 
-/// The ingest metric counting flushes abandoned past their retry budget.
+/// The ingest metric counting flushes whose own store calls did not land:
+/// here, those the pinned retry count ended.
 const ABANDONED: &str = "ravel_ingest_abandoned_retry_exhausted_total";
 /// The maintenance metric counting late commit records plans left out
 /// (ADR-4561 R8).
@@ -732,6 +736,24 @@ mod tests {
     fn the_abandonment_wait_covers_the_whole_commit_put_budget() {
         // Five attempts of 180 s plus a 20 s request, 2 s between, then 20 s.
         assert_eq!(ABANDON_WAIT_S, 1028);
+    }
+
+    #[test]
+    fn the_compose_pins_the_retry_count_on_every_server() {
+        let compose = include_str!("../../config/docker-compose.yaml");
+        let set =
+            format!("      - \"--flush-put-retry-max-attempts\"\n      - \"{PUT_RETRIES}\"\n");
+        // Each command is one YAML anchor, shared by the two nodes of its mode.
+        for (anchor, node) in [("all-command", "ravel2"), ("maintain-command", "maint2")] {
+            let command = compose
+                .split(&format!("command: &{anchor}\n"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n\n").next())
+                .expect("the compose defines the command");
+            assert_eq!(command.matches(&set).count(), 1, "{anchor}");
+            let alias = format!("    hostname: {node}\n    command: *{anchor}\n");
+            assert_eq!(compose.matches(&alias).count(), 1, "{node}");
+        }
     }
 
     #[test]

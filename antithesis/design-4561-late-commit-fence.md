@@ -108,8 +108,12 @@ Facts that follow from those lines:
    while `attempt < put_retry_max_attempts` and `now < deadline`
    (`crates/ravel-ingest/src/shard.rs:1379-1391`), with defaults of 4
    retries, 100 ms base and 2 s cap
-   (`crates/ravel-ingest/src/config.rs:923-925`). Below that, the S3 adapter
-   times one request out at 20 s
+   (`crates/ravel-ingest/src/config.rs:923-925`). Since #5664 the default has
+   no count limit and the deadline alone ends the retries; the
+   catalog-maintenance deployment pins the 4 retries with
+   `--flush-put-retry-max-attempts 4`, so that its late-records race sees the
+   server abandon a refused flush within its 1028 s wait. Below that, the S3
+   adapter times one request out at 20 s
    (`crates/ravel-object-store/src/s3.rs:271`) and does not retry a
    timed-out create-if-absent PUT, but does retry 5xx and 429 for up to
    about 200 s inside one logical call
