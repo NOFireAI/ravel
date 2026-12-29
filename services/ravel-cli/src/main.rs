@@ -4405,7 +4405,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             maintain::status(
-                store::build_store(&cli.store)?.maintenance(),
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 signal,
@@ -4441,7 +4441,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 cache_file,
                 get_concurrency,
             };
-            let backend = store::build_store(&cli.store)?.maintenance();
+            let backend = store::build_store(&cli.store)?.harness();
             store::require_tenant_data_present(
                 cli.store.selection(),
                 backend.as_ref(),
@@ -4479,7 +4479,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 what_if,
                 now_ns,
             };
-            let backend = store::build_store(&cli.store)?.maintenance();
+            let backend = store::build_store(&cli.store)?.harness();
             store::require_tenant_data_present(
                 cli.store.selection(),
                 backend.as_ref(),
@@ -4495,7 +4495,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             command: MaintainCommand::AuditVersions { tenant, shards },
         } => {
             maintain::audit_versions(
-                store::build_store(&cli.store)?.maintenance(),
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 shards,
@@ -4511,7 +4511,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 },
         } => {
             maintain::verify_custody(
-                store::build_store(&cli.store)?.maintenance(),
+                store::build_store(&cli.store)?.harness(),
                 cli.store.selection(),
                 &tenant,
                 shards,

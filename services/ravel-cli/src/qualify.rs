@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ravel_object_store::conformance::{
-    BucketConfigProbe, BucketProbesSource, CONFORMANCE_SUITE_VERSION, LifecycleRuleStatus,
-    bucket_config_alarms, probe_bucket_lock_and_config, run_conformance_suite,
+    BucketConfigProbe, BucketProbes, BucketProbesSource, CONFORMANCE_SUITE_VERSION,
+    LifecycleRuleStatus, bucket_config_alarms, probe_bucket_lock_and_config, run_conformance_suite,
 };
 use ravel_object_store::s3::UploadIntegrity;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutMode, PutOptions, StoreError};
@@ -45,7 +45,7 @@ pub async fn qualify(
     list_page_size: usize,
 ) -> anyhow::Result<()> {
     qualify_built(
-        BuiltStore::Other(store),
+        BuiltStore::from_backend(store),
         backend_identity,
         run_id,
         list_page_size,
@@ -243,13 +243,9 @@ async fn re_record_if_stale(
     ))
 }
 
-/// [`bucket_probe_lines`] from the concrete S3 store when `built` holds one,
-/// else through the `dyn ObjectStoreBackend` impls.
+/// [`bucket_probe_lines`] over [`BuiltStore::bucket_probes`].
 pub async fn built_bucket_probe_lines(built: &BuiltStore) -> Vec<String> {
-    match built {
-        BuiltStore::S3 { store, .. } => bucket_probe_lines(store.as_ref()).await,
-        BuiltStore::Other(store) => bucket_probe_lines(store.as_ref()).await,
-    }
+    render_bucket_probes(&built.bucket_probes().await)
 }
 
 /// Label of the stored-checksum echo line in `store qualify`'s output.
@@ -323,7 +319,7 @@ impl ChecksumEcho {
 ///
 /// [`S3Store::get_unverified`]: ravel_object_store::s3::S3Store::get_unverified
 pub async fn checksum_echo(built: &BuiltStore, key: &str) -> (ChecksumEcho, Option<String>) {
-    let BuiltStore::S3 { store, http } = built else {
+    let Some(http) = built.s3_http() else {
         return (
             ChecksumEcho::NotChecked(
                 "not an S3 store: no upload checksum is stored or returned".to_string(),
@@ -332,7 +328,7 @@ pub async fn checksum_echo(built: &BuiltStore, key: &str) -> (ChecksumEcho, Opti
         );
     };
     let tagged = built.backend();
-    let outcome = checksum_echo_probe(store, tagged.as_ref(), http, key).await;
+    let outcome = checksum_echo_probe(built, tagged.as_ref(), http, key).await;
     if matches!(outcome, ChecksumEcho::NotChecked(_)) {
         return (outcome, None);
     }
@@ -345,12 +341,10 @@ pub async fn checksum_echo(built: &BuiltStore, key: &str) -> (ChecksumEcho, Opti
     (outcome, cleanup_error)
 }
 
-/// `s3` answers only [`S3Store::get_unverified`]; the calls go through `store`,
-/// the tagged handle to it.
-///
-/// [`S3Store::get_unverified`]: ravel_object_store::s3::S3Store::get_unverified
+/// `built` answers only [`BuiltStore::s3_get_unverified`]; the calls go through
+/// `store`, the tagged handle to it.
 async fn checksum_echo_probe(
-    s3: &ravel_object_store::s3::S3Store,
+    built: &BuiltStore,
     store: &dyn ObjectStoreBackend,
     http: &ravel_object_store::s3::S3HttpConfig,
     key: &str,
@@ -378,9 +372,9 @@ async fn checksum_echo_probe(
     if let Err(err) = store.put(key, body.clone(), PutOptions::default()).await {
         return ChecksumEcho::Failed(format!("the probe PUT of {key} failed: {err}"));
     }
-    let unverified_before = s3.get_unverified();
+    let unverified_before = built.s3_get_unverified();
     let read = store.get(key, GetRange::Full).await;
-    let unverified_after = s3.get_unverified();
+    let unverified_after = built.s3_get_unverified();
     match read {
         Err(StoreError::Corrupted(detail)) => ChecksumEcho::Failed(format!(
             "the endpoint returned a stored checksum for {key} that does not match the same \
@@ -402,7 +396,10 @@ async fn checksum_echo_probe(
 /// probe call, so a source that reads the bucket for its answers (`S3Store`)
 /// reads it once per qualify run rather than once per report.
 pub async fn bucket_probe_lines<S: BucketProbesSource + ?Sized>(source: &S) -> Vec<String> {
-    let probes = probe_bucket_lock_and_config(source).await;
+    render_bucket_probes(&probe_bucket_lock_and_config(source).await)
+}
+
+fn render_bucket_probes(probes: &BucketProbes) -> Vec<String> {
     let mut lines = vec![format!(
         "{:<40} {} (informational, non-blocking) {}",
         "object_lock/versioning",
@@ -717,7 +714,8 @@ mod tests {
             "{lines:?}"
         );
 
-        let through_dyn = built_bucket_probe_lines(&BuiltStore::Other(built.backend())).await;
+        let through_dyn =
+            built_bucket_probe_lines(&BuiltStore::from_backend(built.backend())).await;
         assert!(
             through_dyn[0].starts_with(&format!("{:<40} unknown ", "object_lock/versioning")),
             "{through_dyn:?}"
@@ -843,7 +841,7 @@ mod tests {
             "{not_requested:?}"
         );
         let (memory, _) = checksum_echo(
-            &BuiltStore::Other(Arc::new(ravel_object_store::memory::MemoryStore::new())),
+            &BuiltStore::from_backend(Arc::new(ravel_object_store::memory::MemoryStore::new())),
             key,
         )
         .await;
