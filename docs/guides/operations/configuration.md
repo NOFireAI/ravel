@@ -2165,7 +2165,9 @@ hosts.
 - The server reads the file only to resolve `cost-based`. No price reaches the
   fetch layer, which runs on byte quantities alone.
 - [`ravel-cli store inventory`](../inspecting-data.md#store-inventory) reads
-  the storage prices from the same file. Nothing else uses them.
+  the storage prices from the same file.
+- [`ravel-cli cost ledger`](../inspecting-data.md#cost-ledger) prices requests,
+  bytes read and stored bytes from it. The flag is required there.
 - No other program reads the file. The `ravel-bench` binaries take no profile
   and price a run at the reference profile.
 - Omitted, the server uses the reference profile `s3-intra-region-2026`, and the
@@ -2214,7 +2216,7 @@ derives a figure from it. The reference profile's note records no date.
 **Validation.** Every field is required except `delete_class_nanodollars`, the
 storage prices and the three timing fields. Loading is fail-closed. Each of
 these refuses the startup of `ravel-server`, and a run of `ravel-cli store
-inventory`, with an error that names the flag:
+inventory` or `ravel-cli cost ledger`, with an error that names the flag:
 
 - an unreadable file
 - invalid TOML

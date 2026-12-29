@@ -171,6 +171,8 @@ fn command_hashes_tenant(command: &Command) -> bool {
         Command::Segment { .. }
         | Command::Rspan { .. }
         | Command::Store { .. }
+        // Reads local files only.
+        | Command::Cost { .. }
         | Command::Idem { .. }
         // `inspect cstat` and `inspect kidx` take an explicit object key, exactly like
         // `segment inspect`/`rlog inspect`: no tenant to hash.
@@ -321,7 +323,7 @@ fn command_is_write(command: &Command) -> bool {
         // never under `t/<tenant_hash>/`; gating it would also break the
         // documented bootstrap order (it runs before the first server start,
         // which is what writes `sys/tenancy` in the first place).
-        Command::Store { .. } => false,
+        Command::Store { .. } | Command::Cost { .. } => false,
         Command::Tenant { command } => match command {
             TenantCommand::Token { command } => match command {
                 // `list` only reads `sys/auth`.
@@ -448,6 +450,11 @@ enum Command {
     Store {
         #[command(subcommand)]
         command: StoreCommand,
+    },
+    /// What the object store costs, from files saved earlier (ADR-5559).
+    Cost {
+        #[command(subcommand)]
+        command: ravel_cli::cost_ledger::CostCommand,
     },
     /// Place, clear, and list legal holds (ADR-0048 decision 2):
     /// the only production mechanism to set a hold.
@@ -4716,6 +4723,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             )
             .await
         }
+        Command::Cost { command } => ravel_cli::cost_ledger::run(&command, &mut std::io::stdout()),
         Command::Hold {
             command:
                 HoldCommand::Set {
