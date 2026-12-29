@@ -223,7 +223,16 @@ impl ObjectStoreBackend for RecordReader {
             return Ok(body);
         }
         records.get_calls.fetch_add(1, Ordering::Relaxed);
-        let got = records.store.get(key, range).await?;
+        let got = match records.store.get(key, range).await {
+            // `NotFound` would tell the sweep's readers that the record and
+            // what it names were deleted, and the listing has both.
+            Err(StoreError::NotFound) if records.index(key).is_some() => {
+                return Err(StoreError::Permanent(
+                    "the object is gone since it was listed".to_string(),
+                ));
+            }
+            got => got?,
+        };
         records
             .get_bytes
             .fetch_add(got.data.len() as u64, Ordering::Relaxed);

@@ -544,9 +544,9 @@ async fn the_flag_fills_the_held_and_delayed_rows_in_both_forms() {
     };
     let (past_bytes, inside_bytes) = (past_body.len() + 32, inside_body.len() + 5);
     for (key, body) in [
-        (past_key.as_str(), past_body.into()),
+        (past_key.as_str(), past_body),
         (&part(100), Bytes::from_static(&[0; 32])),
-        (inside_key.as_str(), inside_body.into()),
+        (inside_key.as_str(), inside_body),
         (&part(200), Bytes::from_static(b"12345")),
         (&l0_key(), Bytes::from_static(b"1234567")),
         (&head_key(), Bytes::from_static(b"123")),
