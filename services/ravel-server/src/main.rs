@@ -829,6 +829,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
         heartbeat,
         ipcrypt_policy,
         cli.logs_direct_decode(),
+        cli.admin_listener,
         startup_retry,
     )
     .await?;
