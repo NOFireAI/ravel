@@ -797,9 +797,9 @@ mod with_mcp {
 
         // The call the released permit admitted, which is the same query run
         // to completion. 4 = two GETs (the provisioning check and the
-        // generation history) plus two LISTs (the shard's and the pending-erasure
-        // one). The dropped call cached the HEAD's absence, so this call's
-        // HEAD lookup is a cache hit and issues no GET. Only a
+        // generation history) plus two LISTs (the shard's and the
+        // pending-erasure one). The dropped call cached the HEAD's absence, so
+        // this call's HEAD lookup is a cache hit and issues no GET. Only a
         // completed plan carries an estimate.
         let succeeded: Vec<_> = outcomes
             .iter()

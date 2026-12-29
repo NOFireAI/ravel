@@ -282,8 +282,8 @@ async fn a_call_ended_by_its_deadline_audits_and_records_its_spend() {
         .collect();
     assert_eq!(timed_out.len(), 1, "{outcomes:?}");
     // 4 = the three completed GETs plus the held LIST, in flight at the
-    // deadline; no bytes had arrived, and the HEAD lookup was the one cache miss. No plan
-    // completed, so there is no estimate.
+    // deadline; no bytes had arrived, and the HEAD lookup was the one cache
+    // miss. No plan completed, so there is no estimate.
     assert_eq!(
         timed_out[0].counters,
         QueryCostCounters {
