@@ -15,12 +15,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::Context;
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
-use ravel_commit::keys::{self, BucketEntry};
+use ravel_commit::keys::{self, BucketEntry, KeyError};
 use ravel_commit::record;
 use ravel_maintain::read::list_bucket;
 use ravel_maintain::{
-    Bucket, GC_CONFIG_KEY, LeaseCheck, LegalHoldCheck, held_out_of_window, read_gc_config,
-    read_superseded_units, sweep_delete_keys,
+    AUDIT_HOLD_SHARD, Bucket, GC_CONFIG_KEY, LeaseCheck, LegalHoldCheck, MaintainError,
+    held_out_of_window, read_gc_config, read_superseded_units, sweep_delete_keys,
 };
 use ravel_object_store::{
     Capabilities, DelimitedList, Etag, GetOutcome, GetRange, ListPage, ObjectMeta,
@@ -46,8 +46,8 @@ pub(super) struct Listed {
 /// The objects one record leaves undecided.
 #[derive(Debug, Serialize)]
 pub(super) struct NotKnownRecord {
-    /// The key of the record that could not be read, or the prefix of the
-    /// bucket whose records do not resolve.
+    /// The key of the object that could not be read or is no record, or the
+    /// prefix of the bucket whose records do not resolve.
     pub(super) record: String,
     pub(super) reason: String,
     #[serde(flatten)]
@@ -220,6 +220,15 @@ impl RecordReader {
             .clone()
     }
 
+    /// `err` as the failed read of the key asked for last, or of `prefix` when
+    /// none was.
+    fn unread(&self, prefix: &str, err: &anyhow::Error) -> Unread {
+        Unread {
+            record: self.last_key().unwrap_or_else(|| prefix.to_string()),
+            reason: format!("{err:#}"),
+        }
+    }
+
     fn body(&self, key: &str) -> Option<GetOutcome> {
         self.bodies
             .lock()
@@ -339,11 +348,21 @@ struct Unit {
     version_held: bool,
 }
 
-/// A record that could not be read, and why.
+/// What leaves objects undecided, and why: the key of an object, or the prefix
+/// of a bucket when no one record of it is at fault.
 #[derive(Debug, Clone)]
 struct Unread {
     record: String,
     reason: String,
+}
+
+impl Unread {
+    fn no_record(key: &str) -> Self {
+        Unread {
+            record: key.to_string(),
+            reason: "the key is no record this build knows".to_string(),
+        }
+    }
 }
 
 /// The row of the report that one listed object is in.
@@ -356,7 +375,7 @@ enum Row {
     },
     Inside,
     Past,
-    /// Index of the unread record that leaves the object undecided.
+    /// Index of the [`Unread`] that leaves the object undecided.
     NotKnown(usize),
 }
 
@@ -371,7 +390,7 @@ struct Marks {
     past: bool,
     /// A unit names it, and `sys/gc` gave no horizon.
     undecided: bool,
-    /// Index of the unread record that leaves the object undecided.
+    /// Index of the [`Unread`] that leaves the object undecided.
     unread: Option<usize>,
 }
 
@@ -572,10 +591,24 @@ async fn tombstoned_unit(
 /// protection_horizon".
 async fn superseded_units(
     reader: &RecordReader,
-    bucket: &Bucket,
+    work: &BucketWork,
     horizon_ns: Option<i64>,
     now_ns: i64,
-) -> anyhow::Result<Vec<Unit>> {
+) -> Result<Vec<Unit>, Unread> {
+    let bucket = &work.bucket;
+    let unresolved = |reason: String| Unread {
+        record: work.prefix.clone(),
+        reason,
+    };
+    let failed = |err: MaintainError| match err {
+        // The sweep builds the keys that a record names after it has read other
+        // records too, so the key asked for last need not be that record's. Only
+        // `Malformed` is about the key of the record just read.
+        MaintainError::Key(err) if !matches!(err, KeyError::Malformed { .. }) => {
+            unresolved(err.to_string())
+        }
+        err => reader.unread(&work.prefix, &err.into()),
+    };
     let unit = |side: Side| {
         move |keys: Vec<String>| Unit {
             side,
@@ -584,23 +617,29 @@ async fn superseded_units(
         }
     };
     // At the end of time every record is past its horizon.
-    let all = read_superseded_units(reader, i64::MAX, horizon_ns.unwrap_or(0), bucket).await?;
+    let all = read_superseded_units(reader, i64::MAX, horizon_ns.unwrap_or(0), bucket)
+        .await
+        .map_err(failed)?;
     let mut refused = all.refused;
     let mut units = Vec::new();
     match horizon_ns {
         None => units.extend(all.units.into_iter().map(unit(Side::Undecided))),
         Some(horizon) => {
-            let past = read_superseded_units(reader, now_ns, horizon, bucket).await?;
+            let past = read_superseded_units(reader, now_ns, horizon, bucket)
+                .await
+                .map_err(failed)?;
             refused |= past.refused;
             units.extend(all.units.into_iter().map(unit(Side::Inside)));
             units.extend(past.units.into_iter().map(unit(Side::Past)));
         }
     }
-    anyhow::ensure!(
-        !refused,
-        "the bucket's compaction and rewrite records do not resolve to one supersession chain, \
-         and the sweep refuses them too"
-    );
+    if refused {
+        return Err(unresolved(
+            "the bucket's compaction and rewrite records do not resolve to one supersession \
+             chain, and the sweep refuses them too"
+                .to_string(),
+        ));
+    }
     Ok(units)
 }
 
@@ -613,26 +652,18 @@ async fn read_bucket(
     now_ns: i64,
 ) -> Result<Vec<Unit>, Unread> {
     if let Some(key) = &work.foreign {
-        return Err(Unread {
-            record: key.clone(),
-            reason: "the key is no record this build knows".to_string(),
-        });
+        return Err(Unread::no_record(key));
     }
     let reader = records.reader();
-    let units = async {
-        let mut units = Vec::new();
-        if let Some(key) = &work.tombstone {
-            units.push(tombstoned_unit(&reader, work, key, holds, horizon_ns, now_ns).await?);
-        }
-        if work.supersedes {
-            units.extend(superseded_units(&reader, &work.bucket, horizon_ns, now_ns).await?);
-        }
-        anyhow::Ok(units)
-    };
-    units.await.map_err(|err| Unread {
-        record: reader.last_key().unwrap_or_else(|| work.prefix.clone()),
-        reason: format!("{err:#}"),
-    })
+    let mut units = Vec::new();
+    if let Some(key) = &work.tombstone {
+        let unit = tombstoned_unit(&reader, work, key, holds, horizon_ns, now_ns).await;
+        units.push(unit.map_err(|err| reader.unread(&work.prefix, &err))?);
+    }
+    if work.supersedes {
+        units.extend(superseded_units(&reader, work, horizon_ns, now_ns).await?);
+    }
+    Ok(units)
 }
 
 /// The hash of the tenant a key belongs to, a quarantined copy's included.
@@ -665,16 +696,18 @@ fn tenants(listed: &[Listed]) -> Vec<String> {
 /// hold set is honored by that batch".
 async fn read_holds(records: &Arc<Records>, hash: &str) -> Result<LegalHoldCheck, Unread> {
     let reader = records.reader();
+    let audit = format!("t/{hash}/{}/", Signal::Audit.key_prefix());
+    // The refresh refuses such a key after it has read the records before it.
+    let commits = format!("{audit}c/{AUDIT_HOLD_SHARD:04}/");
+    let mut listed = records.addressable(&commits);
+    if let Some(stray) = listed.find(|o| keys::partition_bucket_entry(&o.key).is_err()) {
+        return Err(Unread::no_record(&stray.key));
+    }
     let holds = async {
         let tenant = TenantHash::from_hex(hash)?;
         anyhow::Ok(LegalHoldCheck::refresh(&reader, &tenant).await?)
     };
-    holds.await.map_err(|err| Unread {
-        record: reader
-            .last_key()
-            .unwrap_or_else(|| format!("t/{hash}/{}/", Signal::Audit.key_prefix())),
-        reason: format!("{err:#}"),
-    })
+    holds.await.map_err(|err| reader.unread(&audit, &err))
 }
 
 /// What the records say about every listed object.

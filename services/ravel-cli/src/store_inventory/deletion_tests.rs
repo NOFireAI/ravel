@@ -81,6 +81,29 @@ fn identity(hour: u32, seq: u64) -> CompactionInputIdentity {
     }
 }
 
+/// A version 1 compaction of `inputs` with one part.
+fn compaction_record(
+    sig: Signal,
+    hour: u32,
+    inputs: Vec<CompactionInputIdentity>,
+    created: i64,
+) -> CompactionRecord {
+    CompactionRecord {
+        format_version: 1,
+        tenant_hash: TENANT.0.to_vec(),
+        signal: signal::to_proto(sig) as i32,
+        shard: SHARD,
+        ingest_hour_bucket: hour,
+        level: 1,
+        input_set_hash: erasure::compute_compaction_input_set_hash(&inputs).to_vec(),
+        inputs,
+        parts: vec![part(1)],
+        created_unix_ns: created,
+        superseded_record_key: String::new(),
+        count_index: None,
+    }
+}
+
 /// An erasure rewrite of input 1 of `hour`, or of the whole record at
 /// `replaces`.
 fn rewrite_record(hour: u32, created: i64, replaces: Option<&str>) -> RewriteRecord {
@@ -185,24 +208,16 @@ impl Fixture {
         created: i64,
         size: usize,
     ) -> String {
-        let inputs: Vec<_> = (1..=inputs).map(|seq| identity(hour, seq)).collect();
-        let record = CompactionRecord {
-            format_version: 1,
-            tenant_hash: TENANT.0.to_vec(),
-            signal: signal::to_proto(sig) as i32,
-            shard: SHARD,
-            ingest_hour_bucket: hour,
-            level: 1,
-            input_set_hash: erasure::compute_compaction_input_set_hash(&inputs).to_vec(),
-            inputs,
-            parts: vec![part(1)],
-            created_unix_ns: created,
-            superseded_record_key: String::new(),
-            count_index: None,
-        };
-        let key = keys::compaction_record_key_for(&record).expect("compaction key");
-        let part_key = keys::reconstruct_l1_part_key(&record, &record.parts[0]).expect("part key");
-        self.put(&key, record::encode_compaction(&record), Lands::Current)
+        let inputs = (1..=inputs).map(|seq| identity(hour, seq)).collect();
+        let record = compaction_record(sig, hour, inputs, created);
+        self.put_compaction(&record, size).await
+    }
+
+    /// `record` and its part of `size` bytes. Returns the record's key.
+    async fn put_compaction(&mut self, record: &CompactionRecord, size: usize) -> String {
+        let key = keys::compaction_record_key_for(record).expect("compaction key");
+        let part_key = keys::reconstruct_l1_part_key(record, &record.parts[0]).expect("part key");
+        self.put(&key, record::encode_compaction(record), Lands::Current)
             .await;
         self.put(&part_key, vec![0u8; size], Lands::Current).await;
         key
@@ -298,6 +313,19 @@ impl Fixture {
             self.lands.entry(meta.key).or_insert(Lands::Current);
         }
         self
+    }
+
+    /// Every object of the bucket of `hour`, its L0 data objects included.
+    async fn bucket_sum(&self, hour: u32) -> Counts {
+        let dir = format!("/{}/", keys::ingest_hour_string(hour));
+        let writer = writer(hour).to_string();
+        let mut sum = Counts::default();
+        for key in self.lands.keys() {
+            if key.contains(&dir) || key.contains(&writer) {
+                sum.add(self.store.head(key).await.expect("head").size);
+            }
+        }
+        sum
     }
 
     async fn sum(&self, wanted: &[Lands]) -> Counts {
@@ -764,14 +792,7 @@ async fn a_record_that_cannot_be_read_leaves_its_objects_not_known() {
         (5, commit.as_str(), 6),
     ] {
         let key = record_key(&f, offset, name);
-        let bucket = format!("/{}/", keys::ingest_hour_string(HOUR + offset));
-        let writer = writer(HOUR + offset).to_string();
-        let mut expected = Counts::default();
-        for listed in f.lands.keys() {
-            if listed.contains(&bucket) || listed.contains(&writer) {
-                expected.add(f.store.head(listed).await.expect("head").size);
-            }
-        }
+        let expected = f.bucket_sum(HOUR + offset).await;
         assert_eq!(expected.objects, objects, "{name}");
 
         let plan = refusing(&key);
@@ -805,6 +826,199 @@ async fn a_record_that_cannot_be_read_leaves_its_objects_not_known() {
             assert_eq!(rest.plus(expected), counts(all.objects, all.bytes - shrunk));
         }
     }
+}
+
+const UNRESOLVED: &str = "the bucket's compaction and rewrite records do not resolve to one \
+                          supersession chain, and the sweep refuses them too";
+const NO_RECORD: &str = "the key is no record this build knows";
+
+/// The commit prefix of the metrics bucket of `hour`.
+fn commit_prefix(hour: u32) -> String {
+    let hour = keys::ingest_hour_string(hour);
+    format!("t/{}/m/c/{SHARD:04}/{hour}/", TENANT.to_hex())
+}
+
+/// Both output forms print one not-known entry, `record` with `reason` and
+/// `expected`, and then the command fails. Returns the JSON report.
+async fn assert_one_not_known(f: &Fixture, record: &str, reason: &str, expected: Counts) -> Value {
+    let Counts { objects, bytes } = expected;
+    let (report, err) = undecided(f.store.clone()).await;
+    let entry = json!({
+        "record": record, "reason": reason, "objects": objects, "bytes": bytes,
+    });
+    assert_eq!(
+        report["deletion_state"]["not_known"],
+        json!({ "objects": objects, "bytes": bytes, "records": [entry] })
+    );
+    assert_eq!(
+        err,
+        format!(
+            "the state of {objects} objects and {bytes} bytes is not known, because these \
+             records could not be read: {record} ({reason})"
+        )
+    );
+    let store: Arc<dyn ObjectStoreBackend> = f.store.clone();
+    let (result, text) = inventory(&store, with_flag(false)).await;
+    assert_eq!(result.expect_err("objects are not known").to_string(), err);
+    let line = format!("not known: {objects} objects, {bytes} bytes: {record}: {reason}");
+    assert!(
+        text.lines().any(|printed| printed == line),
+        "{line:?} is not in\n{text}"
+    );
+    report
+}
+
+/// The sweep follows a chain of 64 records and refuses one of 65. Every record
+/// of it can be read, so the entry names the bucket and no record.
+#[tokio::test]
+async fn a_chain_deeper_than_the_sweeps_bound_names_the_bucket_prefix() {
+    let mut f = fixture().await;
+    let store: Arc<dyn ObjectStoreBackend> = f.store.clone();
+    let before = parsed(&inventory(&store, with_flag(true)).await.1);
+    let hour = HOUR + 12;
+    f.commit(Signal::Metrics, hour, 1, 100, Lands::Past).await;
+    let mut record = rewrite_record(hour, PAST, None);
+    f.rewrite(&record, 1).await;
+    for depth in 2..=65 {
+        if depth == 65 {
+            let (result, _) = inventory(&store, with_flag(true)).await;
+            result.expect("a chain of 64 records is followed");
+        }
+        let below = keys::rewrite_record_key_for(&record).expect("rewrite key");
+        record = rewrite_record(hour, PAST, Some(&below));
+        f.rewrite(&record, 1).await;
+    }
+    // The commit record and its data object, 65 rewrite records, 65 parts.
+    let expected = f.bucket_sum(hour).await;
+    assert_eq!(expected.objects, 132);
+    let report = assert_one_not_known(&f, &commit_prefix(hour), UNRESOLVED, expected).await;
+    for row in ["current", "held", "delayed"] {
+        assert_eq!(state(&report, row), state(&before, row), "{row}");
+    }
+}
+
+/// A version 2 compaction record has to have the inputs of the record it
+/// names. Here it has one more, so neither record can be taken for the live
+/// one, with no chain walked.
+#[tokio::test]
+async fn records_that_do_not_resolve_to_one_chain_name_the_bucket_prefix() {
+    let mut f = fixture().await;
+    let hour = HOUR + 13;
+    for seq in [1, 2] {
+        f.commit(Signal::Metrics, hour, seq, 100, Lands::Past).await;
+    }
+    let old = f.compaction(hour, 1, PAST, 50).await;
+    let inputs = vec![identity(hour, 1), identity(hour, 2)];
+    let hash = erasure::compute_superseding_compaction_input_set_hash(&inputs, &old);
+    let successor = CompactionRecord {
+        format_version: 2,
+        input_set_hash: hash.to_vec(),
+        superseded_record_key: old,
+        ..compaction_record(Signal::Metrics, hour, inputs, PAST)
+    };
+    f.put_compaction(&successor, 60).await;
+    // Two commit records and data objects, two compaction records and parts.
+    let expected = f.bucket_sum(hour).await;
+    assert_eq!(expected.objects, 8);
+    assert_one_not_known(&f, &commit_prefix(hour), UNRESOLVED, expected).await;
+}
+
+/// A record that decodes and names an impossible input is found out only after
+/// other records were read, and the sweep's error does not say which it is.
+#[tokio::test]
+async fn an_input_that_gives_no_key_names_the_bucket_prefix() {
+    let mut f = fixture().await;
+    let hour = HOUR + 14;
+    f.commit(Signal::Metrics, hour, 1, 100, Lands::Past).await;
+    f.compaction(hour, 1, PAST, 50).await;
+    let input = CompactionInputIdentity {
+        writer_id: "no-uuid".to_string(),
+        ..identity(hour, 1)
+    };
+    let record = compaction_record(Signal::Metrics, hour, vec![input], PAST);
+    f.put_compaction(&record, 60).await;
+    let expected = f.bucket_sum(hour).await;
+    assert_eq!(expected.objects, 6);
+    let reason = "invalid writer id \"no-uuid\"";
+    assert_one_not_known(&f, &commit_prefix(hour), reason, expected).await;
+}
+
+/// A commit record that has the body of another one is itself at fault, though
+/// the sweep's error for it is a key error too.
+#[tokio::test]
+async fn a_commit_record_under_another_ones_key_is_the_record_of_its_entry() {
+    let mut f = fixture().await;
+    let hour = HOUR + 5;
+    let commit = |seq: u64| {
+        let end = format!("{seq:020}.cmt");
+        let mut keys = f
+            .lands
+            .keys()
+            .filter(|key| key.starts_with(&commit_prefix(hour)) && key.ends_with(&end));
+        keys.next().expect("the commit record").clone()
+    };
+    let (named, other) = (commit(1), commit(2));
+    let body = f.store.get(&other, GetRange::Full).await.expect("get").data;
+    f.put(&named, body, Lands::Current).await;
+    let expected = f.bucket_sum(hour).await;
+    assert_eq!(expected.objects, 6);
+    let reason = format!(
+        "malformed key {named:?}: commit key does not match record identity (expected {other:?})"
+    );
+    assert_one_not_known(&f, &named, &reason, expected).await;
+}
+
+/// A key in a bucket's commit prefix that is no record leaves the bucket not
+/// known, and the entry names that key.
+#[tokio::test]
+async fn an_unknown_key_in_a_bucket_is_the_record_of_its_entry() {
+    let mut f = fixture().await;
+    let hour = HOUR + 5;
+    let stray = format!("{}stray.bin", commit_prefix(hour));
+    f.put(&stray, vec![0u8; 9], Lands::Current).await;
+    let expected = f.bucket_sum(hour).await;
+    assert_eq!(expected.objects, 7);
+    assert_one_not_known(&f, &stray, NO_RECORD, expected).await;
+}
+
+/// The same among the legal-hold records leaves the tenant not known. The key
+/// sorts after the hold records, which are healthy.
+#[tokio::test]
+async fn an_unknown_key_among_the_hold_records_is_the_record_of_its_entry() {
+    let mut f = fixture().await;
+    let tenant = format!("t/{}/", TENANT.to_hex());
+    let hour = keys::ingest_hour_string(HOUR + 200);
+    let stray = format!("{tenant}u/c/0000/{hour}/stray.bin");
+    f.put(&stray, vec![0u8; 9], Lands::Current).await;
+    let holds = format!("{tenant}u/c/0000/");
+    let last = f.lands.keys().rfind(|key| key.starts_with(&holds));
+    assert_eq!(last, Some(&stray));
+    let mut expected = Counts::default();
+    for key in f.lands.keys().filter(|key| key.starts_with(&tenant)) {
+        expected.add(f.store.head(key).await.expect("head").size);
+    }
+    assert_one_not_known(&f, &stray, NO_RECORD, expected).await;
+}
+
+/// The format-version hold reads the data objects of a tombstoned bucket past
+/// its horizon. One that cannot be read leaves the bucket not known.
+#[tokio::test]
+async fn a_data_object_that_cannot_be_read_leaves_its_bucket_not_known() {
+    let f = fixture().await;
+    let hour = HOUR + 3;
+    let writer = writer(hour).to_string();
+    let mut keys = f.lands.keys();
+    let data = keys
+        .find(|key| key.contains("/l0/") && key.contains(&writer))
+        .expect("the data object");
+    let faulty = Arc::new(FaultStore::new(f.store.clone(), refusing(data)));
+    let counters = Arc::clone(&faulty);
+    let (report, err) = undecided(faulty).await;
+    assert_eq!(counters.fault_count(Op::Get, FaultKind::Permanent), 1);
+    let not_known = &report["deletion_state"]["not_known"];
+    assert_eq!(figure(not_known), f.bucket_sum(hour).await);
+    assert_eq!(not_known["records"][0]["record"], *data);
+    assert!(err.contains(data), "{err}");
 }
 
 /// The sweep takes an absent record for one it already deleted. Here the
