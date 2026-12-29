@@ -1446,9 +1446,9 @@ impl Catalog {
     ///
     /// The sole funnel for every GET a query issues (ADR-0044 decision 2):
     /// `accounting` is credited one [`AccountedOp::Get`] request when the GET
-    /// is issued, whatever it answers, and its bytes only on success (`got.data.len()`,
-    /// mirroring `InstrumentedStore`'s convention that a failed GET moves no
-    /// bytes). Call sites never account for themselves.
+    /// is issued, whatever it answers, and its bytes only on success
+    /// (`got.data.len()`, mirroring `InstrumentedStore`'s convention that a
+    /// failed GET moves no bytes). Call sites never account for themselves.
     ///
     /// The HTTP requests the GET issued beyond its first are added to
     /// `accounting`'s extra GET requests on success and on error (ADR-5171
@@ -1574,8 +1574,8 @@ impl Catalog {
     ///
     /// The sole funnel for every LIST a query issues (ADR-0044 decision 2):
     /// `accounting` is credited one [`AccountedOp::List`] request per page
-    /// when the page is issued, whatever it answers, mirroring `InstrumentedStore`'s convention that a
-    /// LIST never moves bytes.
+    /// when the page is issued, whatever it answers, mirroring
+    /// `InstrumentedStore`'s convention that a LIST never moves bytes.
     ///
     /// Also the sole funnel for the ADR-0050 §2 LIST-prefix assertion: every
     /// returned key must begin with `tenant`'s prefix, or this is a hard

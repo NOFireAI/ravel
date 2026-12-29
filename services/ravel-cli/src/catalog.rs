@@ -985,6 +985,7 @@ fn insert_task_calls(value: &mut serde_json::Value, calls: &TaskCalls) -> anyhow
 /// human-readable field-by-field report (`json: false`). Both forms print
 /// every field on the struct: a reader without `--json` must never be
 /// missing a counter the JSON form carries (#1598).
+#[allow(clippy::too_many_arguments)]
 fn render_fold_report(
     report: &FoldReport,
     selection: StoreSelection,

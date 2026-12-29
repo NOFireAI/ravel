@@ -2602,8 +2602,8 @@ Some calls count under a task whose name does not say so:
   `maintenance`: each repairs stored state. `parquet ls` only reads, so it
   counts under `harness`.
 - The key-epoch record that a `ravel-cli` command given `--tenant-kms-config`
-  reads or writes counts under `control`. So does the tenant's config that `sql
-  explain` reads for the declared columns, before its statement runs.
+  reads or writes counts under `control`. So does the tenant's config, which
+  `sql explain` reads before its statement runs.
 
 The fold handle is chosen by a `tokio` task-local that is set while the fold is
 polled, so the choice holds only while the fold spawns nothing: a spawned task
