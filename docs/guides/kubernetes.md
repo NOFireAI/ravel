@@ -1799,7 +1799,8 @@ cluster only:
   plugin of the cluster enforces NetworkPolicy.
 - Do not add the port to the Service or Ingress that tenants reach.
 - Set the flag on the maintain pods to see maintain workers, ownership and
-  claims, and on the query pods to see query workers. Address one pod at a
+  claims, and on query pods that run with `--distributed-query` to see query
+  workers. Address one pod at a
   time: each answer is the view of the pod that gave it, and
   `responder.id` says which process that was.
 

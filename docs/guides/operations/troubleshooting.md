@@ -1042,7 +1042,10 @@ processes that maintain the bucket.
 
 - `0`: the maintenance loop of that process has not started. A running loop
   counts its own process, so the gauge is at least 1 from then on, even while
-  its heartbeat writes or registry reads fail.
+  its heartbeat writes or registry reads fail. The shipped alert
+  `RavelMaintainWorkersNotLive` fires on `ravel_maintain_workers_live == 0`,
+  with no duration. It therefore reports a loop that has not started, and it
+  does not report failing heartbeat writes.
 - Lower than the number of processes: this process does not admit some of the
   others. Their records are stale, because their heartbeat writes fail or a
   clock is off by more than the 3 minute liveness window, or this process
