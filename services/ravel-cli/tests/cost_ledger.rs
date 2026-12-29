@@ -500,7 +500,7 @@ fn a_series_of_an_optional_family_in_one_scrape_only_is_named() {
 }
 
 const NO_ATTEMPTS: &str =
-    "the store counts no billed attempts for calls in this figure, so their cost is not known";
+    "calls in this figure have no counted attempt, so their cost is not known";
 
 /// A store that counts calls and no attempts, for the one row `probe` `get`:
 /// that row, every sum with it and the query unit cost have no dollar figure.
@@ -607,7 +607,8 @@ fn both_forms_say_what_the_figures_are_over() {
             "The queries are those that completed and reported accounting. The cost includes the \
              requests of queries that failed, timed out or were cancelled, so the figure can read \
              high. A Flight SQL statement counts once when it is planned and once for each result \
-             stream, also one that failed, so with Flight SQL the figure can read low.",
+             stream, also one that failed, so with Flight SQL the figure can read low. The \
+             queries of alert rules are in the cost and not in the divisor.",
         ),
         (
             &units["per_billion_rows"]["basis"],

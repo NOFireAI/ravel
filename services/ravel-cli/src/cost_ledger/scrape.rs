@@ -1,5 +1,5 @@
 //! Parser of the Prometheus text exposition format, as `GET /metrics` of
-//! `ravel-server` writes it and as Prometheus federates it.
+//! `ravel-server` writes it.
 //!
 //! It accepts or refuses a whole scrape: a line it cannot read, a series that
 //! repeats and a last line that was cut off are each a [`ScrapeError`]. A line
