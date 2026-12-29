@@ -331,11 +331,12 @@ pub async fn checksum_echo(built: &BuiltStore, key: &str) -> (ChecksumEcho, Opti
             None,
         );
     };
-    let outcome = checksum_echo_probe(store, http, key).await;
+    let tagged = built.backend();
+    let outcome = checksum_echo_probe(store, tagged.as_ref(), http, key).await;
     if matches!(outcome, ChecksumEcho::NotChecked(_)) {
         return (outcome, None);
     }
-    let cleanup_error = match store.delete(key).await {
+    let cleanup_error = match tagged.delete(key).await {
         Ok(()) => None,
         Err(err) => Some(format!(
             "note: the probe object {key} was left in place: {err}"
@@ -344,8 +345,13 @@ pub async fn checksum_echo(built: &BuiltStore, key: &str) -> (ChecksumEcho, Opti
     (outcome, cleanup_error)
 }
 
+/// `s3` answers only [`S3Store::get_unverified`]; the calls go through `store`,
+/// the tagged handle to it.
+///
+/// [`S3Store::get_unverified`]: ravel_object_store::s3::S3Store::get_unverified
 async fn checksum_echo_probe(
-    store: &ravel_object_store::s3::S3Store,
+    s3: &ravel_object_store::s3::S3Store,
+    store: &dyn ObjectStoreBackend,
     http: &ravel_object_store::s3::S3HttpConfig,
     key: &str,
 ) -> ChecksumEcho {
@@ -372,9 +378,9 @@ async fn checksum_echo_probe(
     if let Err(err) = store.put(key, body.clone(), PutOptions::default()).await {
         return ChecksumEcho::Failed(format!("the probe PUT of {key} failed: {err}"));
     }
-    let unverified_before = store.get_unverified();
+    let unverified_before = s3.get_unverified();
     let read = store.get(key, GetRange::Full).await;
-    let unverified_after = store.get_unverified();
+    let unverified_after = s3.get_unverified();
     match read {
         Err(StoreError::Corrupted(detail)) => ChecksumEcho::Failed(format!(
             "the endpoint returned a stored checksum for {key} that does not match the same \

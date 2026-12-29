@@ -49,7 +49,7 @@ async fn seeded_bucket() -> (String, Arc<fake_s3::FakeS3>) {
     let mut argv = vec!["ravel-cli".to_string()];
     argv.extend(store_flags(&endpoint));
     let args = store::StoreArgs::try_parse_from(argv).expect("store flags parse");
-    let plain = store::build_store(&args).expect("plain store");
+    let plain = store::build_store(&args).expect("plain store").harness();
     fake_s3::seed::two_l0_logs(plain.as_ref() as &dyn ObjectStoreBackend, TENANT, 0, HOUR).await;
     (endpoint, fake)
 }

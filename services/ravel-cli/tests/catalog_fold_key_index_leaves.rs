@@ -467,7 +467,9 @@ async fn binary_fold_spans(flags: &[&str]) -> (serde_json::Value, usize) {
     let mut argv = vec!["ravel-cli".to_string()];
     argv.extend(store_flags.iter().cloned());
     let args = ravel_cli::store::StoreArgs::try_parse_from(argv).expect("store flags parse");
-    let plain = ravel_cli::store::build_store(&args).expect("plain store");
+    let plain = ravel_cli::store::build_store(&args)
+        .expect("plain store")
+        .harness();
     let now = ravel_cli::now_ns().expect("system clock readable");
     publish_trace_spans_to(plain.as_ref(), 1, now - SEALED_AGE_NS, &[1, 2, 3]).await;
 

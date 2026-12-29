@@ -171,7 +171,7 @@ fn assert_compaction_output_routed(routed: &BTreeSet<String>, records: &[String]
 async fn compact_bucket_writes_l1_parts_and_its_record_under_the_tenant_key() {
     let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
     let args = s3_args(&endpoint);
-    let plain = build_store(&args).expect("plain store");
+    let plain = build_store(&args).expect("plain store").harness();
     seed_server_epochs(plain.as_ref()).await;
     seed_two_l0_logs(plain.as_ref()).await;
     let start = fake.puts().len();
@@ -186,7 +186,8 @@ async fn compact_bucket_writes_l1_parts_and_its_record_under_the_tenant_key() {
         &mut std::io::sink(),
     )
     .await
-    .expect("routed store");
+    .expect("routed store")
+    .maintenance();
     maintain::compact(
         store,
         S3,
@@ -215,7 +216,7 @@ async fn compact_bucket_writes_l1_parts_and_its_record_under_the_tenant_key() {
 async fn compact_tenant_writes_l1_parts_and_its_records_under_the_tenant_key() {
     let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
     let args = s3_args(&endpoint);
-    let plain = build_store(&args).expect("plain store");
+    let plain = build_store(&args).expect("plain store").harness();
     seed_server_epochs(plain.as_ref()).await;
     seed_two_l0_logs(plain.as_ref()).await;
     let start = fake.puts().len();
@@ -230,7 +231,8 @@ async fn compact_tenant_writes_l1_parts_and_its_records_under_the_tenant_key() {
         &mut std::io::sink(),
     )
     .await
-    .expect("routed store");
+    .expect("routed store")
+    .maintenance();
     maintain::compact_tenant(
         store,
         S3,
@@ -271,7 +273,7 @@ async fn compact_tenant_writes_l1_parts_and_its_records_under_the_tenant_key() {
 async fn migrate_reencode_writes_l1_parts_and_its_record_under_the_tenant_key() {
     let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
     let args = s3_args(&endpoint);
-    let plain = build_store(&args).expect("plain store");
+    let plain = build_store(&args).expect("plain store").harness();
     let tenant_hash = TenantId::new(TENANT).hash();
     ravel_catalog::validate_or_adopt(
         plain.as_ref(),
@@ -328,7 +330,8 @@ async fn migrate_reencode_writes_l1_parts_and_its_record_under_the_tenant_key() 
         &mut std::io::sink(),
     )
     .await
-    .expect("routed store");
+    .expect("routed store")
+    .maintenance();
     let mut out = Vec::new();
     // The superseded record's part keeps the floor down until a sweep, so the
     // run reports stragglers and exits nonzero after writing its output.
@@ -380,7 +383,7 @@ async fn migrate_reencode_writes_l1_parts_and_its_record_under_the_tenant_key() 
 async fn catalog_fold_writes_its_snapshot_under_the_tenant_key() {
     let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
     let args = s3_args(&endpoint);
-    let plain = build_store(&args).expect("plain store");
+    let plain = build_store(&args).expect("plain store").harness();
     let now = crate::now_ns().expect("wall clock");
     seed::metrics_l0(plain.as_ref(), TENANT, SHARD, 1, now - 3 * NS_PER_HOUR).await;
     seed_server_epochs(plain.as_ref()).await;
@@ -396,7 +399,8 @@ async fn catalog_fold_writes_its_snapshot_under_the_tenant_key() {
         &mut std::io::sink(),
     )
     .await
-    .expect("routed store");
+    .expect("routed store")
+    .fold();
     crate::catalog::fold(store, S3, TENANT, 1, SignalArg::Metrics, None, now, false)
         .await
         .expect("fold runs");
@@ -435,7 +439,8 @@ async fn a_tenant_the_file_does_not_name_writes_under_the_bucket_default() {
         &mut std::io::sink(),
     )
     .await
-    .expect("routed store");
+    .expect("routed store")
+    .maintenance();
     let key = format!("{}l/l1/probe", tenant_prefix(TENANT));
     store
         .put(&key, Bytes::from_static(b"x"), PutOptions::default())
@@ -492,7 +497,7 @@ async fn a_dry_run_checks_the_record_and_writes_nothing() {
     assert_eq!(err.to_string(), absent_record_refusal());
     assert!(fake.puts().is_empty(), "a refused dry run writes nothing");
 
-    seed_server_epochs(build_store(&args).expect("plain store").as_ref()).await;
+    seed_server_epochs(build_store(&args).expect("plain store").harness().as_ref()).await;
     let start = fake.puts().len();
     let mut log = Vec::new();
     build_tenant_data_store(&args, &kms_args(&file), TENANT, DRY_RUN, 1_000, &mut log)
@@ -539,7 +544,7 @@ async fn a_recorded_key_that_differs_from_the_file_refuses_the_command() {
     const RECORDED_KEY: &str = "arn:aws:kms:us-east-1:111122223333:key/acme-old-key";
     let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
     let args = s3_args(&endpoint);
-    let plain = build_store(&args).expect("plain store");
+    let plain = build_store(&args).expect("plain store").harness();
     let tenant_hash = TenantId::new(TENANT).hash();
     seed::key_epochs(plain.as_ref(), TENANT, RECORDED_KEY).await;
     seed_two_l0_logs(plain.as_ref()).await;
@@ -557,7 +562,8 @@ async fn a_recorded_key_that_differs_from_the_file_refuses_the_command() {
             1_000,
             &mut std::io::sink(),
         )
-        .await?;
+        .await?
+        .maintenance();
         maintain::compact(
             store,
             S3,
@@ -613,7 +619,7 @@ async fn a_recorded_key_that_differs_from_the_file_refuses_the_command() {
 async fn an_absent_key_epoch_record_refuses_the_command() {
     let (endpoint, fake) = spawn(Echo::Stored, &[]).await;
     let args = s3_args(&endpoint);
-    let plain = build_store(&args).expect("plain store");
+    let plain = build_store(&args).expect("plain store").harness();
     seed_two_l0_logs(plain.as_ref()).await;
     let start = fake.puts().len();
     let file = kms_file();
@@ -627,7 +633,8 @@ async fn an_absent_key_epoch_record_refuses_the_command() {
             1_000,
             &mut std::io::sink(),
         )
-        .await?;
+        .await?
+        .maintenance();
         maintain::compact(
             store,
             S3,
