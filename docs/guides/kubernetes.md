@@ -1774,6 +1774,64 @@ both a `gate` label (`read` or `write`) and a `site` label naming the call
 site; see [CPU gates and runtime](observability.md#cpu-gates-and-runtime)
 in the observability guide for the full metric and site list.
 
+## Cluster status and the admin listener
+
+`ravel-server --admin-listener <addr>` serves one route,
+`GET /api/v1/admin/cluster`, which reports the workers that a process sees and
+who owns which maintenance unit. See
+[the admin listener](operations/deployment.md#the-admin-listener).
+
+**The operator does not set the flag yet.** `RavelCluster` has no field for it
+and no field for extra server arguments. On a cluster that the operator
+manages, run `ravel-cli cluster status` instead: it reads the same records
+from the bucket and needs no server. It runs under the Admin storage role,
+which the operator does not provision. See
+[who maintains a bucket](operations/maintenance.md#who-maintains-a-bucket).
+
+If you write the server Deployment yourself, expose the listener inside the
+cluster only:
+
+- Bind a non-loopback address, such as `--admin-listener 0.0.0.0:4320`, on a
+  port that no other listener of the pod uses. Another pod cannot reach a
+  loopback address.
+- Restrict the port with a NetworkPolicy. The route takes no credential, so the
+  policy is the only access control. It has an effect only when the network
+  plugin of the cluster enforces NetworkPolicy.
+- Do not add the port to the Service or Ingress that tenants reach.
+- Set the flag on the maintain pods to see maintain workers, ownership and
+  claims, and on the query pods to see query workers. Address one pod at a
+  time: each answer is the view of the pod that gave it, and
+  `responder.id` says which process that was.
+
+This policy admits the port from one namespace. A NetworkPolicy that selects a
+pod isolates every port on it, so the second rule keeps the other ports open.
+List there every other port that your container serves:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ravel-maintain-admin
+spec:
+  podSelector:
+    matchLabels:
+      app: ravel-maintain          # the labels of your own pods
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ravel-ops
+      ports:
+        - port: 4320               # --admin-listener
+    - ports:
+        - port: 4318               # --listen-http
+        - port: 4316               # --listen-health, when set
+```
+
+What the answer leaves out is in
+[limits of the cluster view](operations/maintenance.md#limits-of-the-cluster-view).
+
 ## Production notes
 
 The kind environment is a development tool. A real cluster differs in these

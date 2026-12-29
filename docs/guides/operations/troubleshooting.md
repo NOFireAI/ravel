@@ -1035,18 +1035,44 @@ an `all` process. See [Maintenance](maintenance.md).
 
 ### No live maintain worker
 
-**Symptom.** `ravel_maintain_workers_live == 0` while a maintain process is
-up.
+**Symptom.** `ravel_maintain_workers_live` is `0`, or lower than the number of
+processes that maintain the bucket.
 
-**Cause.** The process cannot see itself as live: a heartbeat write fails
-persistently, or a liveness read errors persistently. It then owns no units.
+**Cause.** The two values mean different things:
 
-**Confirm.** The gauge on the `/metrics` of that process.
+- `0`: the maintenance loop of that process has not started. A running loop
+  counts its own process, so the gauge is at least 1 from then on, even while
+  its heartbeat writes or registry reads fail.
+- Lower than the number of processes: this process does not admit some of the
+  others. Their records are stale, because their heartbeat writes fail or a
+  clock is off by more than the 3 minute liveness window, or this process
+  rejects their records. A process whose registry reads fail keeps its last
+  live set, so its gauge does not move.
 
-**Action.** Check the write and list grants of the maintain role on the
-coordination prefix. Without them the first heartbeat write fails closed with
-an access error. Fire the alert on the level, not on an increase, because no
-counter exists here.
+**Confirm.** The gauge is a count. To see who is live, who is stale, and which
+records are rejected and why:
+
+- Request `GET /api/v1/admin/cluster` from a maintaining process started with
+  `--admin-listener`. In `maintain_workers`, `workers` has each worker's
+  `state`, and `rejects` has each rejected key with its `reason`. A `status`
+  of `degraded` or `unavailable` with reason `store_error` means that the
+  registry read fails, and `error` has the text.
+- Run `ravel-cli cluster status --maintain-key-file <path>` under the Admin
+  storage role. It reads the records from the bucket and needs no server. A
+  record from a server started without `--maintain-key-file` shows as
+  `bad_mac`.
+
+A process always lists itself as live, so ask a different process, or run the
+command, to check that its heartbeat reaches the bucket. See
+[who maintains a bucket](maintenance.md#who-maintains-a-bucket) and
+[the limits of the view](maintenance.md#limits-of-the-cluster-view).
+
+**Action.** For a stale worker that still runs, look for
+`maintenance: worker heartbeat write failed` in its log, and check the write
+grant of the maintain role on `sys/maintain/workers/`. For a failed registry
+read, check the list and read grants on the same prefix. For a `bad_mac`
+reject, give every maintaining process the same `--maintain-key-file`; see
+[two maintaining processes without a shared key](maintenance.md#two-maintaining-processes-without-a-shared-key).
 
 ### Tenants without an owner
 

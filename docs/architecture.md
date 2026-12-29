@@ -588,21 +588,32 @@ hangs off that boundary.
 The listener is the authentication boundary:
 
 - `--listen-http` carries OTLP HTTP, Remote Write, the query and analytics
-  routes, and SQL.
-- `--listen-grpc` carries OTLP gRPC, Flight SQL, and the cluster-internal
-  fragment service.
+  routes, and SQL. It also serves the health routes and `/metrics`.
+- `--listen-grpc` carries OTLP gRPC, Flight SQL, and, under
+  `--distributed-query`, the fragment service for federation: a remote
+  coordinator's request under a tenant credential. It refuses the
+  intra-cluster fragment requests.
 - `--mtls-listener` is a separate listener for mTLS-terminated traffic.
+- `--fragment-listener` carries the intra-cluster fragment and SQL slice
+  requests under `--distributed-query`, over TLS with a required client
+  certificate.
+- `--listen-health` serves the health routes only.
+- `--admin-listener` serves the cluster status route only.
 
 The resolver that trusts a forwarded client-certificate header exists only in
 the router chain of the mTLS listener. So the public listeners are safe
 against header forgery by construction. Startup validation refuses any
 configuration that breaks the isolation.
 
-One listener authenticates nobody. `--admin-listener`, unset by default,
-serves the cluster status route and no other, and takes no credential
-(ADR-5647). Its boundary is network placement: whoever can reach the address
-can read which processes maintain the deployment, their fragment endpoints,
-and tenant hashes. The route is mounted on no other listener, and its handler
+Some routes take no credential. The health routes, on `--listen-http` and on
+`--listen-health`, and `/metrics` on `--listen-http` are among them, and so is
+the cluster status route on `--admin-listener`, which is unset by default
+(ADR-5647). The cluster status route says more than the health and metrics
+routes. Those name no process id and no fragment endpoint, and `/metrics` names
+a tenant hash only under `--metrics-tenant-labels`. The cluster status answer
+names all three: process ids, the fragment endpoints of query workers, and
+tenant hashes. Its boundary is network placement: whoever can reach the
+address can read it. The route is mounted on no other listener, and its handler
 holds no object-store handle, so it can neither read nor change stored data.
 The [deployment guide](guides/operations/deployment.md#the-admin-listener)
 says where to bind it.

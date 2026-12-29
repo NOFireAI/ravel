@@ -52,6 +52,12 @@ lacks the work of that mode, and nothing reports the gap.
 - A deployment of `gateway` and `query` processes alone folds nothing on a
   timer.
 
+Every mode also accepts `--admin-listener <addr>`, unset by default. It binds
+one more HTTP listener that serves the cluster status route and nothing else,
+and it takes no credential. Read
+[the admin listener](deployment.md#the-admin-listener) before you choose the
+address.
+
 Read [Maintenance](maintenance.md) before you decide that you do not need a
 process that runs maintenance.
 

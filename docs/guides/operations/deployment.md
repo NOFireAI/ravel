@@ -871,19 +871,24 @@ endpoints and tenant hashes. Where you bind it is the only access control:
 - Bind it to loopback when the reader runs on the same host.
 - Otherwise bind it to an address that only operators reach, and restrict it
   with a firewall rule or a network policy. In Kubernetes the pod has to bind
-  a non-loopback address to be reached, so the policy is what protects it.
+  a non-loopback address for another pod to reach it, so the policy is what
+  protects it. See
+  [the Kubernetes guide](../kubernetes.md#cluster-status-and-the-admin-listener).
 - Do not publish it through the load balancer, Service or Ingress that carries
   tenant traffic.
 
 Startup refuses an `--admin-listener` equal to the address of
 `--listen-http`, `--listen-grpc`, `--mtls-listener`, `--fragment-listener` or
-`--listen-health`. The check compares the addresses as written. It does not
-catch an unspecified address and a loopback address on the same port, such as
-`0.0.0.0:9000` and `127.0.0.1:9000`; on Linux that pair fails later, when the
-second listener binds.
+`--listen-health`. The check compares IP address and port for equality. It
+does not catch an unspecified address and a loopback address on the same port,
+such as `0.0.0.0:9000` and `127.0.0.1:9000`; on Linux that pair fails later,
+when the second listener binds.
 
 The handler answers from memory and issues no object-store request, so a
 reader that polls it adds no storage cost.
+
+What a process can answer depends on its mode. See
+[limits of the cluster view](maintenance.md#limits-of-the-cluster-view).
 
 <a id="the-dedicated-fragment-listener"></a>
 

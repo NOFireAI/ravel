@@ -2029,6 +2029,31 @@ dimension.
 | `ravel_maintain_claim_renew_failures_total` | Compaction claim renewals that failed with an object-store error rather than losing the claim, by `signal`. |
 | `ravel_maintain_claims_skipped_total` | Bucket evaluations skipped because this process could not take the bucket's claim (`held_by_another`, `steal_lost`, `unreadable_claim`, `version_protected_claim`, or `vanished_twice`), by `signal`. |
 
+These series count workers, units and claims, and name none of them. For the
+names, start the process with `--admin-listener <addr>` and request
+[`GET /api/v1/admin/cluster`](../reference/http-api.md#cluster-status-route)
+on that address. The answer is that one process's view, in five sections:
+
+| Section | Answers |
+|---|---|
+| `responder` | Which process answered: its ids, mode, version and start time. |
+| `maintain_workers` | Which maintain workers are live or stale, which records this process rejects, and why. |
+| `query_workers` | The same for query workers, with each fragment endpoint, and which workers drained. Needs `--distributed-query`. |
+| `ownership` | How many units each live worker owns, and with `?tenant_hash=` who owns each unit of one tenant. |
+| `claims` | Which compaction claims this process holds now. |
+
+Every section carries a `status`. `ok` means that the latest read succeeded.
+`degraded` means that the latest read failed and the content is from an earlier
+one, whose time is `read_unix_ns`. `unavailable` means that there is no
+content, and `reason` says why. Read the status before you read an empty list
+as "none".
+
+The route issues no object-store request.
+[Limits of the cluster view](operations/maintenance.md#limits-of-the-cluster-view)
+says what it leaves out. To read the same records from the bucket with no
+server running, use `ravel-cli cluster status`; see
+[who maintains a bucket](operations/maintenance.md#who-maintains-a-bucket).
+
 A merge counted by `ravel_maintain_compactions_in_flight` starts once the
 bucket has passed its gates and, for a run that takes a claim, its claim is
 held, before the first input catalog or block read. It ends when it publishes
