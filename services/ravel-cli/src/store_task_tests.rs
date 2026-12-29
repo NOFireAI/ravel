@@ -182,3 +182,116 @@ async fn sql_explain_counts_under_the_read_phases() {
     )
     .await;
 }
+
+/// The crate's non-test source files, each with its `#[cfg(test)]` modules cut
+/// out, as (path under `src/`, text). A module declared in a file of its own
+/// takes the directory of the same name with it.
+fn production_sources() -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![root.clone()];
+    let mut sources = Vec::new();
+    let mut test_files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read a source directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let stem = path.file_stem().expect("file stem");
+            let children = if ["main", "lib", "mod"].iter().any(|root| stem == *root) {
+                dir.clone()
+            } else {
+                dir.join(stem)
+            };
+            let text = std::fs::read_to_string(&path).expect("read a source file");
+            let mut kept = String::new();
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                if line != "#[cfg(test)]" {
+                    kept.push_str(line);
+                    kept.push('\n');
+                    continue;
+                }
+                let item = lines.find(|line| !line.starts_with("#[")).unwrap_or("");
+                match item.strip_prefix("mod ") {
+                    Some(module) if module.ends_with(';') => {
+                        let module = module.trim_end_matches(';');
+                        test_files.push(children.join(format!("{module}.rs")));
+                    }
+                    Some(module) if module.ends_with('{') => {
+                        lines.find(|line| *line == "}");
+                    }
+                    _ => {
+                        kept.push_str(item);
+                        kept.push('\n');
+                    }
+                }
+            }
+            sources.push((path, kept));
+        }
+    }
+    sources.retain(|(path, _)| {
+        !test_files
+            .iter()
+            .any(|file| path == file || path.starts_with(file.with_extension("")))
+    });
+    let mut sources: Vec<(String, String)> = sources
+        .into_iter()
+        .map(|(path, text)| {
+            let name = path.strip_prefix(&root).expect("path under src");
+            (name.to_string_lossy().into_owned(), text)
+        })
+        .collect();
+    sources.sort();
+    sources
+}
+
+/// The structural guard is `store::TaskStores`: a command's store comes out of
+/// it tagged, and nothing outside `store.rs` can read the untagged one. This
+/// test guards what that type cannot: a backend constructed anywhere else.
+///
+/// It reads source text, so it does not see a store built by a helper of
+/// another crate, one built through a renamed import or a macro, or whether a
+/// command took the accessor that fits it.
+#[test]
+fn no_command_builds_a_store_outside_the_store_module() {
+    const CONSTRUCTORS: [&str; 10] = [
+        "S3Store::",
+        "GcsStore::",
+        "AzureStore::",
+        "MemoryStore::",
+        "ScratchStore::",
+        "ExternalStore::",
+        "KmsRoutingStore::",
+        "FaultStore::",
+        "InstrumentedStore::",
+        "ClassedStore::",
+    ];
+    let sources = production_sources();
+    let in_store_module = sources
+        .iter()
+        .find(|(name, _)| name == "store.rs")
+        .map(|(_, text)| text.matches("Store::").count())
+        .expect("store.rs is scanned");
+    assert!(in_store_module > 0, "the scan finds no constructor at all");
+
+    let found: Vec<(&str, &str)> = sources
+        .iter()
+        .filter(|(name, _)| name != "store.rs")
+        .flat_map(|(name, text)| text.lines().map(move |line| (name.as_str(), line.trim())))
+        .filter(|(_, line)| !line.starts_with("//"))
+        .filter(|(_, line)| CONSTRUCTORS.iter().any(|call| line.contains(call)))
+        .collect();
+    assert_eq!(
+        found,
+        [(
+            "parquet_grant.rs",
+            "Ok(ExternalStore::open(profile, bucket)?.for_task(StoreTask::Control))",
+        )],
+        "a store built outside store.rs carries no task: take it from store::build_store"
+    );
+}
