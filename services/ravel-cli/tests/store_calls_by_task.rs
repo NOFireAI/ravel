@@ -181,7 +181,7 @@ async fn key_index_rebuild_prints_its_requests_by_task() {
     // GET: tenant config, HEAD, the one part and the footer of each of the two
     // objects. No object carries a key index, so the rebuild writes nothing.
     let rebuild: Vec<&str> = FOLD.into_iter().chain(["--rebuild-key-index"]).collect();
-    assert_split(
+    let report = assert_split(
         &[
             &FOLD,
             &[
@@ -197,4 +197,12 @@ async fn key_index_rebuild_prints_its_requests_by_task() {
         json!({ "fold": calls(0, 5, 0, 0), "unattributed": calls(0, 0, 0, 0) }),
     )
     .await;
+    assert_eq!(
+        (
+            &report["requests"]["list_pages"],
+            &report["requests"]["get"]
+        ),
+        (&json!(1), &json!(2)),
+        "the pooled figures count the same calls"
+    );
 }

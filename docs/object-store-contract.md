@@ -2545,6 +2545,27 @@ tagged `compaction` (`CompactorConfig::compaction_store`). `unattributed` is
 expected to be zero in a server: a count there is a handle or a read that
 nobody named.
 
+`ravel-cli` tags the store of each command where it builds it. `TaskStores` in
+`services/ravel-cli/src/store.rs` hands out tagged handles and has no accessor
+for the untagged store:
+
+| Task | Commands |
+|---|---|
+| `fold` | `catalog fold`, with its catalog resolves and with `--rebuild-key-index`; the preflight and the fold of `load --fold-after-load` |
+| `maintenance` | the `maintain` commands, `commit reconstruct`, `parquet sweep` and `parquet repair` |
+| `compaction` | the bucket compactions of `maintain compact-bucket` and `maintain compact-tenant` |
+| `ingest` | `load` |
+| `harness` | `segment inspect`, `rlog inspect`, `rlog footprint`, `rspan inspect`, the `commit decode` commands, the `inspect` commands, `catalog inspect`, `catalog list`, `catalog verify`, `parquet ls`, `erase verify`, `export` and `store inventory` |
+| `control` | `compat`, `hold`, `erase submit`, `erase status`, `gc-config`, `provision`, `tenancy`, `tenant token`, `tenant parquet-grant`, `ipcrypt`, `idem`, `typed-attr-column`, `clustering-key`, `bloom-scope`, `store qualify`, `store verify-protection`, and the reads of `agents` |
+
+`sql explain` takes a `for_query` handle, so its resolve and its scans count
+under their read phases. The read of `sys/tenancy` that precedes a command that
+hashes a tenant or writes counts under `control`, whichever task the command
+has. `catalog fold`, `maintain backlog` and `maintain copy-census` print their
+calls by task as `store_calls_by_task`. That count starts after the
+`sys/tenancy` read and after the key-epoch record of `--tenant-kms-config`, so
+it includes neither.
+
 Some calls count under a task whose name does not say so:
 
 - The Ravel Agents store, the query audit pipeline and the alert evaluator's
@@ -2569,6 +2590,20 @@ Some calls count under a task whose name does not say so:
   for `sys/compat`, `sys/gc`, the certify cursor under `sys/maintain/certify/`
   and the tenants' objects, so all of their calls count under `maintenance`. So do the
   calls of the loop's reap of dead query workers under `sys/query/workers/`.
+- Two rewrites count under `maintenance` and not under `compaction`, although
+  each writes a bucket's data again as a compaction does: the erasure rewrite
+  (`erasure_rewrite_bucket`, called with the loop's own store in
+  `services/ravel-server/src/maintain.rs`) and the background format migration
+  (`background_migrate_unit`, called with that store in
+  `services/ravel-server/src/compat_maintain.rs`). `ravel-cli maintain migrate`
+  counts under `maintenance` too.
+- `ravel-cli commit reconstruct`, which writes lost commit records again, and
+  `parquet repair`, which deletes forged manifest versions, count under
+  `maintenance`: each repairs stored state. `parquet ls` only reads, so it
+  counts under `harness`.
+- The key-epoch record that a `ravel-cli` command given `--tenant-kms-config`
+  reads or writes counts under `control`. So does the tenant's config that `sql
+  explain` reads for the declared columns, before its statement runs.
 
 The fold handle is chosen by a `tokio` task-local that is set while the fold is
 polled, so the choice holds only while the fold spawns nothing: a spawned task
