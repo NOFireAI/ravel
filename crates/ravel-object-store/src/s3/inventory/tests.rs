@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use super::*;
 use crate::instrument::{InstrumentedStore, StoreMetrics, StoreOp};
 use crate::s3::{S3AuthMode, S3Config, S3Store};
-use crate::{ForTask, ObjectStoreBackend, StoreTask};
+use crate::{ForTask, ListedObject, ObjectPage, ObjectStoreBackend, StoreTask};
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
@@ -125,6 +125,61 @@ async fn versions_are_listed_page_by_page_with_raw_keys_and_counted_as_lists() {
     assert_eq!(harness.op(StoreOp::List).attempts, 2);
     assert_eq!(metrics.snapshot().op(StoreOp::List).attempts, 2);
     assert_eq!(metrics.control_plane().requests, 0);
+}
+
+const OBJECTS: &str = "<ListBucketResult><EncodingType>url</EncodingType>\
+    <IsTruncated>false</IsTruncated>\
+    <Contents><Key>p/a%2Bb</Key><LastModified>2026-01-02T03:04:05.678Z</LastModified>\
+    <ETag>e</ETag><Size>7</Size><StorageClass>GLACIER</StorageClass></Contents>\
+    <Contents><Key>p/c//d</Key><LastModified>2026-01-02T03:04:05.678Z</LastModified>\
+    <ETag>e</ETag><Size>5</Size></Contents>\
+    <Contents><Key>p/e</Key><LastModified>2026-01-02T03:04:05.678Z</LastModified>\
+    <ETag>e</ETag><Size>3</Size><StorageClass>A</StorageClass>\
+    <StorageClass>B</StorageClass></Contents></ListBucketResult>";
+
+/// The object listing gives each object its class, an object that no operation
+/// can address included. An entry with no class, or with two, has none, and
+/// `list` answers from the same response.
+#[tokio::test]
+async fn objects_are_listed_with_their_storage_class_in_one_list_call() {
+    let (store, metrics, seen) = store(vec![(200, OBJECTS.to_string())]).await;
+    let tagged = store.for_task(StoreTask::Harness);
+    let page = tagged.list_objects("p/", None).await.expect("objects");
+    let object = |key: &str, size, class: Option<&str>| ListedObject {
+        key: key.to_string(),
+        size,
+        storage_class: class.map(str::to_string),
+        last_modified_unix_ms: 1_767_323_045_678,
+    };
+    assert_eq!(
+        page.objects,
+        [
+            object("p/a+b", 7, Some("GLACIER")),
+            object("p/c//d", 5, None),
+            object("p/e", 3, None),
+        ]
+    );
+    assert_eq!(page.next, None);
+    let harness = metrics.task_snapshot(StoreTask::Harness);
+    assert_eq!(harness.op(StoreOp::List).calls, 1);
+    assert_eq!(seen.lock().len(), 1);
+
+    let plain = tagged.list("p/", None).await.expect("list");
+    assert_eq!((plain.objects.len(), plain.unaddressable.len()), (2, 1));
+    let without_class = ObjectPage {
+        objects: page
+            .objects
+            .into_iter()
+            .map(|object| ListedObject {
+                storage_class: None,
+                ..object
+            })
+            .collect(),
+        next: None,
+    };
+    assert_eq!(ObjectPage::from(plain), without_class);
+    let seen = seen.lock();
+    assert_eq!(seen[0], seen[1], "the two listings send the same request");
 }
 
 #[tokio::test]
@@ -381,8 +436,9 @@ async fn a_backend_without_the_listings_answers_unsupported_through_every_decora
     ));
 }
 
-/// Every decorator hands the three listings to the store below it. One that
-/// used the trait default would answer `Unsupported` here.
+/// Every decorator hands the four listings to the store below it. One that
+/// used the trait default would answer `Unsupported` here, or give an object no
+/// storage class.
 #[tokio::test]
 async fn every_decorator_forwards_the_listings() {
     let uploads = "<ListMultipartUploadsResult><Upload><Key>k</Key><UploadId>u</UploadId></Upload>\
@@ -410,9 +466,15 @@ async fn every_decorator_forwards_the_listings() {
         }),
     ];
     for (name, wrap) in wraps {
-        let answers = [VERSIONS_1, uploads, parts].map(|body| (200, body.to_string()));
+        let answers = [OBJECTS, VERSIONS_1, uploads, parts].map(|body| (200, body.to_string()));
         let (inner, ..) = store(answers.to_vec()).await;
         let store = wrap(inner);
+        let objects = store.list_objects("p/", None).await.expect(name).objects;
+        assert_eq!(
+            objects[0].storage_class.as_deref(),
+            Some("GLACIER"),
+            "{name}"
+        );
         let versions = store.list_versions("", None).await.expect(name);
         assert_eq!(versions.versions.len(), 2, "{name}");
         let uploads = store.list_uploads("", None).await.expect(name);

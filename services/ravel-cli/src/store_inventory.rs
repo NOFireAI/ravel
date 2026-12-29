@@ -1,8 +1,8 @@
 //! `ravel-cli store inventory`: bytes and object counts at rest, by state, key
 //! class, age and storage class (ADR-5559 decision 6).
 //!
-//! The report is made from listing calls alone, each counted under
-//! [`StoreTask::Harness`]. Building the store is the caller's, and on Azure
+//! Without a flag the report is made from listing calls alone, each counted
+//! under [`StoreTask::Harness`]. Building the store is the caller's, and on Azure
 //! that sends Get Account Information. On a backend that lists versions that
 //! one listing gives the current and the noncurrent objects; on any other the
 //! plain object listing gives the current ones.
@@ -96,8 +96,8 @@ enum State {
     /// published data is always a durable transaction first (a retention
     /// tombstone, a compaction record, or a rewrite record), then logical
     /// exclusion from new snapshots, then physical removal via a sweeper."
-    /// Delayed is the time between the first and the last of these, while the
-    /// protection horizon runs.
+    /// Delayed is the time between the first and the last of these, whether the
+    /// protection horizon still runs or is over.
     Delayed,
     /// A multipart upload neither completed nor aborted.
     /// docs/deletion-and-gc.md does not cover it. docs/object-store-contract.md,

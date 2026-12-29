@@ -140,7 +140,7 @@ pub(crate) async fn object_page<F: ListFetch>(
     let (listed, storage_classes, next) = raw_page(fetch, prefix, start_after, page_size).await?;
     let objects = listed
         .into_iter()
-        .zip(storage_classes)
+        .zip(storage_classes.into_iter().chain(std::iter::repeat(None)))
         .map(|(meta, storage_class)| ListedObject {
             key: meta.key,
             size: meta.size,

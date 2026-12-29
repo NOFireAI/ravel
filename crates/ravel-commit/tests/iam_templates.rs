@@ -11507,9 +11507,86 @@ const QUESTION_MARK_PREFIX_STATEMENTS: [&str; 3] = [
     "maintain/MaintainListTenantBootstrapKeys",
 ];
 
+/// The role of `ravel-cli store inventory`. It is not in `ALL_ROLES`: it runs no
+/// server, so the grants every server role needs do not apply to it, and it
+/// lists the bucket without a prefix condition, which the choke point refuses.
+/// `the_inventory_role_reads_and_writes_nothing_else` pins the whole file.
+const INVENTORY_ROLE: &str = "inventory";
+
+#[test]
+fn the_inventory_role_reads_and_writes_nothing_else() {
+    let path = policy_json_path(INVENTORY_ROLE);
+    let text = std::fs::read_to_string(&path).expect("read inventory.json");
+    let policy: serde_json::Value = serde_json::from_str(&text).expect("parse inventory.json");
+    let object = |pattern: &str| format!("{BUCKET_ARN}/{pattern}");
+    let reads = ["sys/gc", "t/*/*/c/*", "t/*/*/l0/*", "t/*/*/l1/*"];
+    // The whole document, so that a fourth statement, a condition, a wildcard
+    // action or a write action fails here.
+    assert_eq!(
+        policy,
+        serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "InventoryListBucket",
+                    "Effect": "Allow",
+                    "Action": [
+                        "s3:ListBucket",
+                        "s3:ListBucketVersions",
+                        "s3:ListBucketMultipartUploads"
+                    ],
+                    "Resource": BUCKET_ARN
+                },
+                {
+                    "Sid": "InventoryListUploadParts",
+                    "Effect": "Allow",
+                    "Action": "s3:ListMultipartUploadParts",
+                    "Resource": object("*")
+                },
+                {
+                    "Sid": "InventoryReadDeletionState",
+                    "Effect": "Allow",
+                    "Action": "s3:GetObject",
+                    "Resource": reads.map(object)
+                }
+            ]
+        })
+    );
+
+    let admitted = |key: &str| reads.iter().any(|pattern| glob_matches(pattern, key));
+    let (wanted, others): (Vec<String>, Vec<String>) = representative_keys()
+        .into_iter()
+        .partition(|key| ["/c/", "/l0/", "/l1/"].iter().any(|dir| key.contains(dir)));
+    assert!(!wanted.is_empty() && !others.is_empty());
+    for key in &wanted {
+        assert!(admitted(key), "{key}");
+    }
+    let tenant = test_tenant().to_hex();
+    let secrets = ["config", "enc", "m/prov", "catalog/m/HEAD", "pq/grants"]
+        .map(|name| format!("t/{tenant}/{name}"));
+    let sys = ["sys/auth", "sys/tenancy", "sys/qualification"].map(str::to_string);
+    for key in others.iter().chain(&secrets).chain(&sys) {
+        assert!(!admitted(key), "{key}");
+    }
+}
+
+/// `deploy/iam/README.md` points at the file, and holds no second copy of the
+/// policy that could drift from it.
+#[test]
+fn the_readme_has_no_copy_of_the_inventory_policy() {
+    let path = format!("{}/../../deploy/iam/README.md", env!("CARGO_MANIFEST_DIR"));
+    let readme = std::fs::read_to_string(&path).expect("read README.md");
+    assert!(readme.contains("## Inventory listings: `inventory.json`"));
+    // Only a policy document quotes an action or a Sid like this.
+    for quoted in ["\"s3:List", "\"Inventory"] {
+        assert!(!readme.contains(quoted), "{quoted}");
+    }
+}
+
 /// Every shipped template under `deploy/iam` passes the choke point, and the set
 /// this file guards is exactly the set on disk. `ALL_ROLES` is hand-written, so
-/// without this a new template would ship unguarded.
+/// without this a new template would ship unguarded. The inventory role has its
+/// own test.
 #[test]
 fn every_shipped_template_passes_the_choke_point() {
     let dir = format!("{}/../../deploy/iam", env!("CARGO_MANIFEST_DIR"));
@@ -11523,17 +11600,21 @@ fn every_shipped_template_passes_the_choke_point() {
         })
         .collect();
     on_disk.sort();
-    let mut guarded: Vec<String> = ALL_ROLES.iter().map(|r| (*r).to_string()).collect();
+    let mut guarded: Vec<String> = ALL_ROLES
+        .iter()
+        .chain([&INVENTORY_ROLE])
+        .map(|r| (*r).to_string())
+        .collect();
     guarded.sort();
     assert_eq!(
         on_disk, guarded,
-        "the templates under deploy/iam and the roles ALL_ROLES guards must be the \
+        "the templates under deploy/iam and the roles this file guards must be the \
          same set"
     );
     assert_eq!(
         on_disk.len(),
-        4,
-        "expected 4 shipped templates: {on_disk:?}"
+        5,
+        "expected 5 shipped templates: {on_disk:?}"
     );
 
     let mut question_mark_resources: Vec<String> = Vec::new();

@@ -1,10 +1,12 @@
 # IAM policy templates
 
 Four per-role templates: `gateway.json`, `query.json`, `maintain.json`,
-`admin.json`. Replace `my-ravel-bucket` and the KMS key placeholder before
-use. `crates/ravel-commit/tests/iam_templates.rs` pins the resource and
-action set of every statement in all four files; a hand edit that drifts
-from the pinned shape fails that suite.
+`admin.json`. A fifth, `inventory.json`, is for one command and no server: see
+[Inventory listings](#inventory-listings-inventoryjson). Where this document
+says "all four", it does not mean that one. Replace `my-ravel-bucket` and the
+KMS key placeholder before use. `crates/ravel-commit/tests/iam_templates.rs`
+pins the resource and action set of every statement in the five files; a hand
+edit that drifts from the pinned shape fails that suite.
 
 ## Commit records (`t/*/*/c/*`) are deletable by design
 
@@ -1180,14 +1182,32 @@ reads are refused, the commands report every bucket condition as unknown, and
 that holds those four actions. Whether a shipped role should carry them is
 issue #2230.
 
-## Inventory listings: granted by no template
+## Inventory listings: `inventory.json`
 
-`ravel-cli store inventory` lists object versions, incomplete multipart uploads
-and the parts of each. No template here grants the actions those need:
-`s3:ListBucketVersions`, `s3:ListBucketMultipartUploads` and
-`s3:ListMultipartUploadParts`. Every `s3:ListBucket` statement in the four files
-carries an `s3:prefix` condition, and none of them allows the empty prefix. So
-under a shipped role:
+`inventory.json` is the policy of an identity that runs
+`ravel-cli store inventory`. It grants no write and no delete:
+
+- `InventoryListBucket` lists objects, object versions and incomplete multipart
+  uploads. It has no prefix condition, so the identity can see every key of the
+  bucket.
+- `InventoryListUploadParts` lists the parts of each upload.
+- `InventoryReadDeletionState` is for `--with-deletion-state` alone. It reads
+  `sys/gc`, the records under `t/*/*/c/*`, and the data objects under
+  `t/*/*/l0/*` and `t/*/*/l1/*`: the legal holds are in data objects of the
+  audit signal, and the format-version hold is decided from the trailer of a
+  data object. IAM cannot limit a grant to a trailer, so the identity can read
+  all telemetry of every tenant. Remove the statement if the flag is not used.
+
+With a per-tenant KMS key a read also needs `kms:Decrypt` on that key, which the
+file does not grant. A read that is refused makes the command report the
+objects it decides as not known and exit non-zero.
+
+The policy was not tried against AWS.
+
+The four server templates grant none of `s3:ListBucketVersions`,
+`s3:ListBucketMultipartUploads` and `s3:ListMultipartUploadParts`. Every
+`s3:ListBucket` statement in them carries an `s3:prefix` condition, and none
+allows the empty prefix. So under one of those roles:
 
 | `--prefix` | `admin.json` | `gateway.json` | `query.json` | `maintain.json` |
 |---|---|---|---|---|
@@ -1200,31 +1220,6 @@ under a shipped role:
 "Current objects" is a report whose `noncurrent` and `incomplete_upload` rows
 are not available and whose `total.complete` is `false`. `t/` covers every
 tenant and leaves out `sys/`, `admission/` and `quarantine/`.
-
-For the full report, add two statements to the policy of the identity that runs
-the command. They have no prefix condition, so that identity can see every key
-of the bucket:
-
-```json
-[
-  {
-    "Sid": "InventoryListBucket",
-    "Effect": "Allow",
-    "Action": ["s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
-    "Resource": "arn:aws:s3:::my-ravel-bucket"
-  },
-  {
-    "Sid": "InventoryListUploadParts",
-    "Effect": "Allow",
-    "Action": "s3:ListMultipartUploadParts",
-    "Resource": "arn:aws:s3:::my-ravel-bucket/*"
-  }
-]
-```
-
-`s3:ListBucket` is not among them: where versions can be listed, the command
-does not send the plain object listing. The statements were not tried against
-AWS. Issue #5633 adds a role that carries them.
 
 ## EKS Pod Identity: one role per ServiceAccount
 

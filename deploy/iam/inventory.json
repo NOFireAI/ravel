@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InventoryListBucket",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
+      "Resource": "arn:aws:s3:::my-ravel-bucket"
+    },
+    {
+      "Sid": "InventoryListUploadParts",
+      "Effect": "Allow",
+      "Action": "s3:ListMultipartUploadParts",
+      "Resource": "arn:aws:s3:::my-ravel-bucket/*"
+    },
+    {
+      "Sid": "InventoryReadDeletionState",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::my-ravel-bucket/sys/gc",
+        "arn:aws:s3:::my-ravel-bucket/t/*/*/c/*",
+        "arn:aws:s3:::my-ravel-bucket/t/*/*/l0/*",
+        "arn:aws:s3:::my-ravel-bucket/t/*/*/l1/*"
+      ]
+    }
+  ]
+}

@@ -11,10 +11,16 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use bytes::Bytes;
 use fake_s3::FakeS3;
+use ravel_commit::{keys, record, signal};
+use ravel_maintain::{GcConfigValues, bootstrap_gc_config, write_hold_set};
 use ravel_object_store::s3::{S3AuthMode, S3Config, S3Store};
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use ravel_proto::commit::v1::RetentionTombstone;
+use ravel_types::{Signal, TenantHash};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const TENANT: &str = "abababababababababababababababab";
 const DENIED: &str = "<Error><Code>AccessDenied</Code></Error>";
@@ -365,33 +371,40 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
     };
     let (archived, empty_object) = (glacier(40), glacier(0));
     let cases = [
-        // Both kinds of bytes: the plain listing gives no class for its 5-byte
-        // object, and the 13-byte upload is STANDARD_IA.
+        // The plain listing gives the class of its 5-byte object, so a role
+        // that may not list versions gets a price. The 13-byte upload is
+        // STANDARD_IA.
         (
             (denied, DENIED),
             (ok, uploads.as_str()),
             (2, 18),
             Some("noncurrent"),
-            "no storage class was reported for 5 bytes, and profile \"mine\" has no storage \
-             price for 13 bytes of a reported storage class",
+            "$0.000000005 per month for 5 bytes under profile \"mine\"; 13 bytes not priced",
         ),
-        // The plain listing alone: no byte has a class, so the profile is not
-        // at fault.
         (
             (denied, DENIED),
             (ok, no_uploads.as_str()),
             (1, 5),
             Some("noncurrent"),
-            "no storage class was reported for 5 bytes",
+            "$0.000000005 per month for 5 bytes under profile \"mine\"; 0 bytes not priced",
         ),
-        // Two versions listed with no StorageClass element: the same reason
-        // from the version listing.
+        // Both kinds of unpriced bytes: two versions listed with no
+        // StorageClass element, and the STANDARD_IA upload.
+        (
+            (ok, versions.as_str()),
+            (ok, uploads.as_str()),
+            (3, 153),
+            None,
+            "not priced: no storage class was reported for 140 bytes, and profile \"mine\" has \
+             no storage price for 13 bytes of a reported storage class",
+        ),
+        // No byte has a class, so the profile is not at fault.
         (
             (ok, versions.as_str()),
             (denied, DENIED),
             (2, 140),
             Some("incomplete_upload"),
-            "no storage class was reported for 140 bytes",
+            "not priced: no storage class was reported for 140 bytes",
         ),
         // Every byte is reported as GLACIER: here the profile lacks the price.
         (
@@ -399,7 +412,8 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
             (ok, no_uploads.as_str()),
             (1, 40),
             None,
-            "profile \"mine\" has no storage price for 40 bytes of a reported storage class",
+            "not priced: profile \"mine\" has no storage price for 40 bytes of a reported storage \
+             class",
         ),
         // Rows that count nothing are figures: the total leaves nothing out.
         // With no bytes there is neither a missing class nor a missing price.
@@ -408,7 +422,7 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
             (ok, no_uploads.as_str()),
             (0, 0),
             None,
-            "no bytes were listed",
+            "not priced: no bytes were listed",
         ),
         // An empty GLACIER object makes a storage class row, but the reason is
         // decided from bytes and the row has none.
@@ -417,10 +431,10 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
             (ok, no_uploads.as_str()),
             (1, 0),
             None,
-            "no bytes were listed",
+            "not priced: no bytes were listed",
         ),
     ];
-    for (versions, uploads, (objects, bytes), left_out, reason) in cases {
+    for (versions, uploads, (objects, bytes), left_out, with_profile) in cases {
         let script = || {
             fake.script_listing("versions", versions.0, versions.1);
             fake.script_listing("uploads", uploads.0, uploads.1);
@@ -443,8 +457,8 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
             None => "total complete: yes".to_string(),
         };
         for (args, cost) in [
-            (&[][..], "no --store-cost-profile was given"),
-            (&["--store-cost-profile", path][..], reason),
+            (&[][..], "not priced: no --store-cost-profile was given"),
+            (&["--store-cost-profile", path][..], with_profile),
         ] {
             script();
             let text = stdout(&inventory(&endpoint, args).await);
@@ -457,7 +471,7 @@ async fn the_total_names_the_row_a_refused_listing_leaves_out() {
                 ],
                 "{text}"
             );
-            let cost = format!("storage cost: not priced: {cost}; {complete}");
+            let cost = format!("storage cost: {cost}; {complete}");
             assert!(lines.contains(&cost.as_str()), "no {cost:?} in:\n{text}");
         }
     }
@@ -490,8 +504,162 @@ async fn a_version_listing_that_breaks_off_fails_the_command() {
     assert_eq!(fake.lists().len(), 0);
 }
 
+/// The flag through the binary, in both output forms, against a bucket that
+/// holds an object for each row. A corrupt tombstone then leaves its bucket not
+/// known: the report still prints, and the exit code and message say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_flag_fills_the_held_and_delayed_rows_in_both_forms() {
+    let (endpoint, fake) = fake_s3::spawn(fake_s3::Echo::Stored, &[]).await;
+    let store = client(&endpoint);
+    let tenant = TenantHash::from_hex(TENANT).expect("tenant");
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_nanos();
+    let now_ns = i64::try_from(now_ns).expect("in range");
+    bootstrap_gc_config(&*store, GcConfigValues::maintain_defaults(), now_ns)
+        .await
+        .expect("sys/gc");
+    // Bucket 100 was retired in 1970 and bucket 200 just now. Each holds its
+    // tombstone and a part.
+    let tombstone = |hour: u32, retired_at_ns: i64| {
+        let record = RetentionTombstone {
+            format_version: 1,
+            tenant_hash: tenant.0.to_vec(),
+            signal: signal::to_proto(Signal::Metrics) as i32,
+            shard: 7,
+            ingest_hour_bucket: hour,
+            retired_at_ns,
+            retention_window_ns: 1,
+            record_count_observed: 1,
+        };
+        let key = keys::retention_tombstone_key_for(&record).expect("tombstone key");
+        (key, record::encode_tombstone(&record))
+    };
+    let (past_key, past_body) = tombstone(100, 1);
+    let (inside_key, inside_body) = tombstone(200, now_ns);
+    let part = |hour: u32| {
+        let hash = "0303030303030303";
+        keys::l1_part_key(&tenant, Signal::Metrics, 7, hour, hash, 0, hash).expect("part key")
+    };
+    let (past_bytes, inside_bytes) = (past_body.len() + 32, inside_body.len() + 5);
+    for (key, body) in [
+        (past_key.as_str(), past_body.into()),
+        (&part(100), Bytes::from_static(&[0; 32])),
+        (inside_key.as_str(), inside_body.into()),
+        (&part(200), Bytes::from_static(b"12345")),
+        (&l0_key(), Bytes::from_static(b"1234567")),
+        (&head_key(), Bytes::from_static(b"123")),
+    ] {
+        store
+            .put(key, body, PutOptions::default())
+            .await
+            .expect("seed");
+    }
+    write_hold_set(&*store, &tenant, Uuid::from_u128(1), 1, &l0_key(), "case 1")
+        .await
+        .expect("hold");
+    fake.puts.lock().expect("puts lock").clear();
+    fake.gets.lock().expect("gets lock").clear();
+
+    let out = inventory(&endpoint, &["--with-deletion-state", "--json"]).await;
+    let report: Value = serde_json::from_str(&stdout(&out)).expect("one JSON object");
+    let detail = &report["deletion_state"];
+    let figure = |row: &Value| (row["objects"].as_u64(), row["bytes"].as_u64());
+    let counted = |objects: u64, bytes: usize| (Some(objects), Some(bytes as u64));
+    assert_eq!(report["report_version"], 2);
+    assert_eq!(figure(&report["states"][2]), counted(1, 7), "held");
+    assert_eq!(
+        figure(&report["states"][3]),
+        counted(4, past_bytes + inside_bytes),
+        "delayed"
+    );
+    assert_eq!(
+        figure(&detail["delayed_inside_horizon"]),
+        counted(2, inside_bytes)
+    );
+    assert_eq!(
+        figure(&detail["delayed_past_horizon"]),
+        counted(2, past_bytes)
+    );
+    // sys/gc, the hold's commit record and audit object, two tombstones, and
+    // the trailer of the part past the horizon.
+    let gets = fake.gets();
+    assert_eq!(report["requests"]["get_calls"], 6);
+    assert_eq!(gets.len(), 6, "{gets:?}");
+    assert_the_role_may_read(&gets);
+    // sys/gc, the catalog HEAD and the two objects of the hold.
+    assert_eq!(report["states"][0]["objects"], 4);
+    assert_eq!(report["total"]["objects"], 9);
+
+    let text = stdout(&inventory(&endpoint, &["--with-deletion-state"]).await);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for line in [
+        "held 1 7".to_string(),
+        format!("delayed 4 {}", past_bytes + inside_bytes),
+        format!("delayed, inside 2 {inside_bytes}"),
+        format!("delayed, past 2 {past_bytes}"),
+        "not known 0 0".to_string(),
+        format!("GET calls: 6 ({} bytes)", report["requests"]["get_bytes"]),
+    ] {
+        assert!(lines.contains(&line), "no {line:?} in:\n{text}");
+    }
+    assert_eq!((fake.puts().len(), fake.deletes().len()), (0, 0));
+
+    let garbage = Bytes::from_static(b"\xff\xff");
+    store
+        .put(&inside_key, garbage, PutOptions::default())
+        .await
+        .expect("corrupt");
+    let out = inventory(&endpoint, &["--with-deletion-state", "--json"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("the report is printed");
+    let not_known = &report["deletion_state"]["not_known"];
+    assert_eq!(figure(not_known), counted(2, 7));
+    assert_eq!(not_known["records"][0]["record"], inside_key);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&inside_key), "{stderr}");
+}
+
+/// `deploy/iam/inventory.json` grants a GET of every key in `gets`, and each of
+/// its patterns is used by at least one.
+fn assert_the_role_may_read(gets: &[String]) {
+    let policy: Value =
+        serde_json::from_str(include_str!("../../../deploy/iam/inventory.json")).expect("JSON");
+    let resources = policy["Statement"][2]["Resource"].as_array().expect("list");
+    let mut unread: Vec<&String> = gets.iter().collect();
+    for resource in resources {
+        let pattern = resource.as_str().expect("text");
+        let pattern = pattern
+            .strip_prefix("arn:aws:s3:::my-ravel-bucket/")
+            .expect("bucket");
+        // Compared by segment, so a `*` spans less here than it does in IAM.
+        let matches = |key: &str| {
+            let mut key = key.split('/');
+            pattern.split('/').all(|p| {
+                key.next()
+                    .is_some_and(|k| p == k || (p == "*" && !k.is_empty()))
+            }) && (pattern.ends_with('*') || key.next().is_none())
+        };
+        let before = unread.len();
+        unread.retain(|key| !matches(key));
+        assert!(unread.len() < before, "{pattern} is not used by {gets:?}");
+    }
+    assert!(unread.is_empty(), "not granted: {unread:?}");
+}
+
 async fn seed(endpoint: &str, key: &str) {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(
+    client(endpoint)
+        .put(key, "12345".into(), PutOptions::default())
+        .await
+        .expect("seed");
+}
+
+fn client(endpoint: &str) -> Arc<dyn ObjectStoreBackend> {
+    Arc::new(
         S3Store::new(S3Config {
             bucket: "ravel-test".to_string(),
             region: "us-east-1".to_string(),
@@ -507,9 +675,5 @@ async fn seed(endpoint: &str, key: &str) {
             kms_key_id: None,
         })
         .expect("store"),
-    );
-    store
-        .put(key, "12345".into(), PutOptions::default())
-        .await
-        .expect("seed");
+    )
 }
