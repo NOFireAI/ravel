@@ -258,7 +258,10 @@ async fn a_write_and_a_query_show_in_the_ledger() {
     let no_cost = |figure: &Value| {
         assert_eq!(figure["nanodollars"], Value::Null, "{figure}");
         let reason = figure["reason"].as_str().expect("a reason");
-        assert!(reason.starts_with("calls in this figure have no counted attempt"), "{reason}");
+        assert!(
+            reason.starts_with("calls in this figure have no counted attempt"),
+            "{reason}"
+        );
     };
     let mut rows_with_calls = 0;
     for row in rows.iter().filter(|row| row["calls"] != 0) {
