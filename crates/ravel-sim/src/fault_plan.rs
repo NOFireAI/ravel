@@ -281,8 +281,8 @@ pub fn generate(master_seed: &MasterSeed, config: &FaultScheduleConfig) -> Fault
         } else {
             ScriptedFault::Throttled { retry_after_ms: 50 }
         };
-        // Nth in 1..=2 so the rule fires exactly once, early, and well within
-        // the retry budget (put_retry_max_attempts defaults to 4).
+        // Nth in 1..=2 so the rule fires exactly once, early, and one retry
+        // absorbs it (put_retry_max_attempts defaults to no count limit).
         let nth = rng.random_range(1u64..=2);
         expected_faults.push((*op, fault.kind()));
         plan = plan.with_rule(

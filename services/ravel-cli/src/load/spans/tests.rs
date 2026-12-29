@@ -1968,9 +1968,9 @@ async fn a_failed_spans_load_says_attrs_dropped_covers_abandoned_batches() {
     writer.write(&batch).expect("write batch");
     writer.close().expect("close writer");
 
-    // Fail every span data-object PUT, so the one batch that was
+    // Refuse every span data-object PUT for good, so the one batch that was
     // decoded is the one the failure abandons and nothing lands.
-    let fault = ScriptedFault::Transient("injected PUT failure".into());
+    let fault = ScriptedFault::Permanent("injected PUT failure".into());
     let mut seq = Sequence::new(Op::Put).with_key_contains("/s/l0/");
     for _ in 0..8 {
         seq = seq.then_fault(fault.clone());

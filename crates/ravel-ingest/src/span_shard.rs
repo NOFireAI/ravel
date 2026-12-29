@@ -712,10 +712,11 @@ impl SpanFlushCtx {
         }
     }
 
-    /// Retries the data-object PUT with the caller's own budget, reusing the
-    /// pinned `key`/`bytes` on every attempt. Each attempt is bounded to
-    /// `deadline_ns` via [`Self::bound_to_deadline`], so a timeout never retries
-    /// past the deadline and is treated exactly like the abandonment path.
+    /// Retries the data-object PUT on a retryable store error until
+    /// `deadline_ns`, or until `put_retry_max_attempts` retries when that sets
+    /// a count limit, reusing the pinned `key`/`bytes` on every attempt. Each
+    /// attempt is bounded to `deadline_ns` via [`Self::bound_to_deadline`], so
+    /// one still running then is treated exactly like the abandonment path.
     /// The activation policy is asked before every attempt (ADR-4233
     /// decision 3).
     async fn put_data_object_with_retry(
@@ -735,11 +736,9 @@ impl SpanFlushCtx {
             match self.bound_to_deadline(deadline_ns, call).await {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
-                    // `put_retry_max_attempts` is the number of retries after
-                    // the first attempt (total attempts = this + 1), matching
-                    // `ravel_commit::publish::RetryPolicy`. Check the budget
-                    // before consuming a retry so the first attempt is not
-                    // itself counted against it.
+                    // The deadline ends the retries. A `put_retry_max_attempts`
+                    // below `u32::MAX` also limits their count, the first
+                    // attempt not included (total attempts = this + 1).
                     if attempt >= self.config.put_retry_max_attempts
                         || self.clock.now_ns() >= deadline_ns
                     {
@@ -747,16 +746,17 @@ impl SpanFlushCtx {
                     }
                     self.metrics.record_put_retry();
                     self.backoff_sleep(attempt).await;
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
                 Some(Err(_)) | None => return Err(PutAbort::Exhausted),
             }
         }
     }
 
-    /// Retries the commit-record PUT with the caller's own budget, passing
-    /// `publish` a zero-retry policy so it attempts once per call and this loop
-    /// checks `deadline_ns` between attempts. Includes the pinned-identity
+    /// Retries the commit-record PUT under the same bounds as
+    /// [`Self::put_data_object_with_retry`], passing `publish` a zero-retry
+    /// policy so it attempts once per call and this loop checks `deadline_ns`
+    /// between attempts. Includes the pinned-identity
     /// split-brain panic: identity is fixed at flush open, so a split-brain
     /// cannot fire on a benign retry and means the pinning invariant was broken
     /// upstream. The activation policy is asked before every attempt.
@@ -796,8 +796,8 @@ impl SpanFlushCtx {
                     );
                 }
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
-                    // See `put_data_object_with_retry`: `put_retry_max_attempts`
-                    // is retries after the first attempt (total = this + 1).
+                    // Same bounds as `put_data_object_with_retry`: the deadline,
+                    // and a count only below `u32::MAX`.
                     if attempt >= self.config.put_retry_max_attempts
                         || self.clock.now_ns() >= deadline_ns
                     {
@@ -805,7 +805,7 @@ impl SpanFlushCtx {
                     }
                     self.metrics.record_put_retry();
                     self.backoff_sleep(attempt).await;
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
                 Some(Err(_)) | None => return Err(PutAbort::Exhausted),
             }

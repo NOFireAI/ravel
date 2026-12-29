@@ -1320,13 +1320,13 @@ impl FlushCtx {
         }
     }
 
-    /// Retries the data-object PUT with the caller's own budget (separate
-    /// from `ravel_commit::publish`'s internal `RetryPolicy`, which only
-    /// governs the commit-record PUT). Reuses the same pinned `key`/`bytes`
+    /// Retries the data-object PUT on a retryable store error until
+    /// `deadline_ns`, or until `put_retry_max_attempts` retries when that sets
+    /// a count limit. Reuses the same pinned `key`/`bytes`
     /// on every attempt; `put_data_object` never re-derives either. Each
     /// attempt itself is bounded to `deadline_ns` via `bound_to_deadline`, so
-    /// a timeout (like a retryable store error) never retries past the
-    /// deadline and is treated exactly like the existing abandonment path.
+    /// one still running then is treated exactly like the existing abandonment
+    /// path.
     /// Every attempt that actually completes (whether it succeeds or fails)
     /// feeds its wall time into `self.rtt`, the observed-RTT input to the
     /// adaptive-delay ceiling (ADR-0067 decision 3); an attempt that never
@@ -1362,11 +1362,9 @@ impl FlushCtx {
             match outcome {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
-                    // `put_retry_max_attempts` is the number of retries after
-                    // the first attempt (total attempts = this + 1), matching
-                    // `ravel_commit::publish::RetryPolicy::max_attempts`'s own
-                    // convention. Check the budget before consuming a retry so
-                    // the first attempt is not itself counted against it.
+                    // The deadline ends the retries. A `put_retry_max_attempts`
+                    // below `u32::MAX` also limits their count, the first
+                    // attempt not included (total attempts = this + 1).
                     if attempt >= self.config.put_retry_max_attempts
                         || self.clock.now_ns() >= deadline_ns
                     {
@@ -1378,14 +1376,15 @@ impl FlushCtx {
                         std::collections::BTreeMap::from([("object", "data")])
                     );
                     self.backoff_sleep(attempt).await;
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
                 Some(Err(_)) | None => return Err(PutAbort::Exhausted),
             }
         }
     }
 
-    /// Retries the commit-record PUT with the caller's own budget. Passes
+    /// Retries the commit-record PUT under the same bounds as
+    /// `put_data_object_with_retry`. Passes
     /// `ravel_commit::publish::publish` a zero-retry policy so it attempts
     /// exactly once per call, letting this loop check `deadline_ns` between
     /// attempts (the crate's own internal retry loop has no such hook). Each
@@ -1463,8 +1462,8 @@ impl FlushCtx {
                     );
                 }
                 Some(Err(PublishError::Store { source, .. })) if source.is_retryable() => {
-                    // See `put_data_object_with_retry`: `put_retry_max_attempts`
-                    // is retries after the first attempt (total = this + 1).
+                    // Same bounds as `put_data_object_with_retry`: the deadline,
+                    // and a count only below `u32::MAX`.
                     if attempt >= self.config.put_retry_max_attempts
                         || self.clock.now_ns() >= deadline_ns
                     {
@@ -1476,7 +1475,7 @@ impl FlushCtx {
                         std::collections::BTreeMap::from([("object", "commit record")])
                     );
                     self.backoff_sleep(attempt).await;
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
                 Some(Err(_)) | None => return Err(PutAbort::Exhausted),
             }
