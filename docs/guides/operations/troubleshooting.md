@@ -1070,7 +1070,13 @@ command, to check that its heartbeat reaches the bucket. See
 [who maintains a bucket](maintenance.md#who-maintains-a-bucket) and
 [the limits of the view](maintenance.md#limits-of-the-cluster-view).
 
-**Action.** For a stale worker that still runs, look for
+**Action.** For a `0` that persists after the process has started, the
+maintenance loop of that process is not running. Read its log from the start
+for a `maintenance:` error, then restart the process. If no process in the
+deployment runs the loop, see
+[no process runs maintenance](#no-process-runs-maintenance).
+
+For a stale worker that still runs, look for
 `maintenance: worker heartbeat write failed` in its log, and check the write
 grant of the maintain role on `sys/maintain/workers/`. For a failed registry
 read, check the list and read grants on the same prefix. For a `bad_mac`
