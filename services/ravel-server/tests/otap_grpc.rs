@@ -1084,6 +1084,7 @@ async fn otap_batch_is_refused_by_the_ingest_hold() {
         ravel_server::config::IngestHoldConfig {
             queued_flushes: None,
             max_wait: std::time::Duration::from_millis(200),
+            ..Default::default()
         },
     )
     .await;

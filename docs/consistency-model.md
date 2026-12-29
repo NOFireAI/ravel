@@ -158,6 +158,31 @@ request without a mode header or an idempotency key, and per request with the
   and never deletes it (ADR-4561).
   The same deadline also bounds the flush's wait for a write gate permit
   for its encode (case six below).
+- On the default settings a buffered flush rides out a retryable store fault,
+  such as reset connections, timeouts or throttling, for as long as its
+  deadline above allows. Once it holds its permit it retries its data PUT, and
+  then its commit PUT, with the same key and bytes, up to
+  `max_flush_lifetime` (3600 s) after the grant, cut at its ingest hour's
+  bound. This keeps rows that were already acknowledged. It does not mean that
+  writes continue for an hour: while the fault lasts, the flushes in flight
+  keep their permits and their byte charge, the buffer fills, and once it is at
+  `--max-ingest-buffer-bytes` (512 MiB by default) the server refuses new
+  writes with a retryable error (HTTP 429, gRPC `RESOURCE_EXHAUSTED`). A client
+  that does not retry a refused write loses what it sent. A fault that outlasts
+  the deadline drops the acknowledged rows of that flush and counts them under
+  `retry_exhausted` (case one below); a fault that also fails reads of the
+  store can end a flush as case eight or nine instead. A flush that must first
+  raise the compat fence on its bucket's provisioning record does not ride out
+  a fault on that step: one retryable error of the record's read or its
+  conditional write refuses the flush, and its acknowledged rows are counted
+  under `compat_refused` (case eight). A graceful shutdown
+  during a fault does not wait for the deadline: it is cut at
+  `--shutdown-timeout` (25 s by default), and the acknowledged rows not yet
+  written then, those of the flushes in flight included, are counted under
+  `shutdown_overrun`. It sends the flushes of metrics, logs and spans at the same
+  time, so one that retries on its signal's prefix does not hold back the
+  others. Rows that arrive while the listeners close wait for a second flush of
+  each signal, which starts only when all three have ended.
 - A stalled prefix holds at most `max_inflight_flushes_per_tenant` of its
   shard's permits (default `max(1, N - 1)` of 8), so a co-resident tenant's
   flush normally takes a free permit and does not queue behind the stall at
@@ -171,12 +196,16 @@ request without a mode header or an idempotency key, and per request with the
   at enqueue and no drop happens before that. One: the flush's own store calls,
   after it holds the permit, do not land. That is a genuinely stuck backend
   rather than a queue wait, and it covers three endings of the same loop --
-  neither PUT completes within `max_flush_lifetime`, the store answers with a
-  non-retryable error, or the retryable retries reach
-  `put_retry_max_attempts`. `abandoned_retry_exhausted` counts each, and any
-  strict waiter is acked with the retryable `Abandoned` (503).
-  `max_flush_lifetime` defaults to 3600 s and is not operator-tunable from the
-  server; `put_retry_max_attempts` is the retry count after the first attempt.
+  an attempt is still running at the flush's deadline, the deadline passes
+  between two attempts while the store keeps answering with a retryable error,
+  or the store answers with a non-retryable error. `abandoned_retry_exhausted`
+  counts each, and any strict waiter is acked with the retryable `Abandoned`
+  (503). `max_flush_lifetime` defaults to 3600 s and is not operator-tunable from the
+  server. `put_retry_max_attempts` can add a limit on the number of retries
+  after the first attempt of each PUT; its default, `u32::MAX`, means no count
+  limit. `ravel-server` sets it from `--flush-put-retry-max-attempts` and keeps
+  the default when that flag is unset. With a limit, a flush whose retries run
+  out is a fourth ending of the same loop, counted the same way.
   Two: a graceful drain (`Shutdown`, channel close) whose flushes are still
   refused after every pass it makes -- every enforced pass refused by the
   ADR-1685 lag check or the ADR-1307 monotonic floor, and every bypass pass
@@ -368,7 +397,10 @@ request without a mode header or an idempotency key, and per request with the
   that hold every permit of its shard (see the share above) instead takes
   `WriteError::AckTimeout` once the request's ack deadline elapses while its
   flush is still queued for the permit, even though its own prefix stayed
-  healthy.
+  healthy. A strict write whose own flush is still retrying a store fault when
+  the ack deadline (10 s on `ravel-server`) elapses is answered with the same
+  retryable `AckTimeout` (503), and that flush is not stopped: it can still
+  commit after the answer.
 - Never described as durable. No commit token is returned.
 
 Rejection: admission failures (limits, auth, quota, the ingest byte budget)

@@ -202,6 +202,11 @@ services:
       - "5s"
       - "--min-flush-bytes"
       - "262144"
+      # Five attempts per PUT, so a flush whose commit PUT the proxy refuses is
+      # abandoned inside the late-records race's ABANDON_WAIT_S. Without the
+      # flag it retries until its 3600 s deadline.
+      - "--flush-put-retry-max-attempts"
+      - "4"
       # Fold every 15 s rather than every 300 s, so a timeline sees many
       # scheduled folds race the driver's on-demand ones.
       - "--fold-interval-secs"
@@ -238,6 +243,10 @@ services:
       # maintain containers run the same image, so they share the key.
       - "--maintain-key-file"
       - "/etc/ravel/maintain.key"
+      # The same retry count as the --mode all nodes; maintain mode has no
+      # flushes, so it changes nothing here.
+      - "--flush-put-retry-max-attempts"
+      - "4"
       - "--maintain-interval-secs"
       - "20"
       - "--fold-interval-secs"

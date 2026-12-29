@@ -146,6 +146,11 @@ services:
       - "5s"
       - "--min-flush-bytes"
       - "262144"
+      # Five attempts per PUT, so a flush whose commit PUT the proxy refuses is
+      # abandoned inside the late-records race's ABANDON_WAIT_S. Without the
+      # flag it retries until its 3600 s deadline.
+      - "--flush-put-retry-max-attempts"
+      - "4"
       - "--fold-interval-secs"
       - "15"
 
@@ -175,6 +180,10 @@ services:
       - "--tenant-hash-unkeyed"
       - "--maintain-key-file"
       - "/etc/ravel/maintain.key"
+      # The same retry count as the --mode all nodes; maintain mode has no
+      # flushes, so it changes nothing here.
+      - "--flush-put-retry-max-attempts"
+      - "4"
       - "--maintain-interval-secs"
       - "20"
       - "--fold-interval-secs"
