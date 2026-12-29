@@ -461,7 +461,7 @@ pub(super) async fn load_with_drain_reflush_period(
     // Before the provisioning check below, which can write a record.
     if fold_after_load {
         refuse_a_sealed_current_hour(
-            Arc::clone(&store),
+            store.for_task(StoreTask::Fold),
             tenant,
             &tenant_id,
             shards,
@@ -1123,7 +1123,7 @@ pub(super) async fn load_with_drain_reflush_period(
             stall_flusher.stop().await;
         }
         let outcome = fold_after_load_through(
-            store,
+            store.for_task(StoreTask::Fold),
             router,
             clock.as_ref(),
             &tenant_id,

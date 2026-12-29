@@ -24,7 +24,7 @@ use ravel_maintain::{
     migrate_family_with_reencode_config, sweep_shard,
 };
 use ravel_object_store::conformance::NoncurrentVersionSource;
-use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError, list_all};
+use ravel_object_store::{ForTask, GetRange, ObjectStoreBackend, StoreError, StoreTask, list_all};
 use ravel_types::{Signal, TenantHash, TenantId};
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber;
@@ -985,7 +985,8 @@ async fn compact_bucket_report(
     )
     .await?;
 
-    let outcome = compact_bucket_claimed(store.as_ref(), &clock, &config, &bucket)
+    let compaction = store.for_task(StoreTask::Compaction);
+    let outcome = compact_bucket_claimed(compaction.as_ref(), &clock, &config, &bucket)
         .await
         .map_err(|err| anyhow::anyhow!("compaction failed: {err}"))?;
 
@@ -1651,7 +1652,7 @@ pub async fn compact_tenant_to(
     let mut failed = 0usize;
     let mut failure_details: Vec<String> = Vec::new();
     run_bucket_walk(
-        &store,
+        &store.for_task(StoreTask::Compaction),
         &config,
         now_ns,
         tenant_hash,

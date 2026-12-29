@@ -52,9 +52,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::external::probe::{probe_not_ravel_bucket, probe_preconditions};
 use ravel_object_store::external::{ExternalKind, ExternalProfile, ExternalStore, load_profiles};
+use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask};
 use ravel_pqtable::clock::Clock;
 use ravel_pqtable::grants::{self, Grant, MAX_PROBE_LIST_PAGES, ProbeObject};
 use ravel_types::{TenantHash, TenantId};
@@ -237,12 +237,21 @@ pub async fn add(
         location,
         created_by,
         &AtNs(now_ns),
-        &|profile, bucket| ExternalStore::open(profile, bucket).map_err(anyhow::Error::from),
+        &open_control_store,
     )
     .await?;
     println!("granted");
     print_grant(&grant);
     Ok(())
+}
+
+/// Open the external bucket a profile names, its calls tagged `control` as the
+/// grant's own are.
+fn open_control_store(
+    profile: &ExternalProfile,
+    bucket: &str,
+) -> anyhow::Result<Arc<dyn ObjectStoreBackend>> {
+    Ok(ExternalStore::open(profile, bucket)?.for_task(StoreTask::Control))
 }
 
 /// `tenant parquet-grant remove`.
