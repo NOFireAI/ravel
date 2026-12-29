@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# One run of the S3 cost ledger (issue #5663, ADR-5559 decisions 7 and 8).
+#
+# Starts one ravel-server (--mode all) on the bucket the environment names,
+# saves a scrape of /metrics, sends a fixed workload, waits until its rows are
+# in the store and the maintenance loop and the catalog fold have run after
+# it, saves a second scrape, stops the server, and prices the difference with
+# `ravel-cli cost ledger`. The figures that can be predicted are printed with
+# their bands and formulas before the server starts, and judged at the end.
+#
+# usage: cost-ledger-run.sh [--out DIR]
+#          a run. DIR [.gate-logs/cost-ledger/<run id>] must not exist yet
+#        cost-ledger-run.sh figures
+#          prints the pre-registered figures (name, low, high, formula); runs
+#          nothing
+#        cost-ledger-run.sh judge DIR
+#          judges the files of a run again; needs no store
+#
+# Exit: 0 every pre-registered figure is present once and inside its band,
+# 1 a step failed or a figure did not pass, 64 bad usage or environment.
+#
+# Environment (defaults in brackets):
+#   RAVEL_S3_BUCKET, RAVEL_S3_REGION, RAVEL_S3_ACCESS_KEY, RAVEL_S3_SECRET_KEY
+#                    the store (required); ravel-server and ravel-cli read them
+#   RAVEL_S3_ENDPOINT
+#                    its URL, for a store other than AWS [unset]
+#   COST_LEDGER_SERVER, COST_LEDGER_CLI
+#                    the binaries [release/ in the cargo target directory]
+#   COST_LEDGER_COMMIT
+#                    the commit they were built from [HEAD]; stamped, not
+#                    checked, since the binaries do not report it
+#   COST_LEDGER_RUN_ID
+#                    [UTC time and pid]; letters, digits and "-". The tenant is
+#                    cost-ledger-<run id>
+#   COST_LEDGER_TENANT_HASH_KEY_FILE
+#                    the deployment key of a bucket whose tenant hash is keyed.
+#                    Without it the server runs with --tenant-hash-unkeyed,
+#                    which pins a fresh bucket to the unkeyed hash for good
+#   COST_LEDGER_PORT first of the two local ports used [19660]
+#
+# What it leaves in DIR: before.prom, after.prom, inventory.json, profile.toml,
+# ledger.json, ledger.md, server.log, judged.md, and the inputs of the judge:
+# expected.tsv, client.tsv, exits.tsv and run.txt.
+#
+# What it leaves in the bucket: this script deletes nothing from the store and
+# has no option to. The objects of its tenant stay, and so do the records
+# under sys/ that a first server start creates. When the bucket has no
+# sys/qualification it runs `ravel-cli store qualify` first, which leaves about
+# two thousand small objects under sys/qualify/ and deletes one probe object of
+# its own. The server it starts runs the maintenance loop as shipped, with no
+# retention set. That loop lists the bucket's tenants, and it maintains this
+# run's tenant and any tenant that has a config record
+# (services/ravel-server/src/tenant_discovery.rs), so do not point this at a
+# bucket whose tenants matter.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+# say, die, spawn, stop_pid and wait_ready.
+# shellcheck source=scripts/compat/drill-lib.sh
+. "$HERE/../compat/drill-lib.sh"
+CLIENT="$HERE/cost_ledger_run.py"
+
+# --- the workload ------------------------------------------------------------
+
+# Requests of each signal, one of each every SEND_INTERVAL_MS.
+REQUESTS=100
+SEND_INTERVAL_MS=100
+# The send phase fails above this; the data PUT band is computed from it.
+SEND_WINDOW_MAX_S=20
+# Records of one log request, spread over LOG_SERVICES log streams.
+LOG_RECORDS=640
+LOG_SERVICES=64
+# Points of one metric request: one for each series of one gauge.
+METRIC_SERIES=500
+# Rounds of the four queries of QUERIES in cost_ledger_run.py: a PromQL
+# instant query, a range query, a log count and a series listing.
+QUERY_ROUNDS=10
+QUERIES_PER_ROUND=4
+
+# --- the server --------------------------------------------------------------
+
+# --shards; 4 is also the server's default.
+SHARDS=4
+# The default --max-flush-delay. The server is started without the flag: the
+# run is at the shipped flush settings, and this only feeds the band.
+MAX_FLUSH_DELAY_S=2
+# The shipped default of both is 300 s. A shorter one means more passes and folds
+# per hour, so the background cost of a run is not that of a deployment.
+MAINTAIN_INTERVAL_S=10
+FOLD_INTERVAL_S=10
+# A buffer under 256 KiB waits 40 s for its flush, so the first is well above that.
+FLUSHED_TIMEOUT_S=120
+BACKGROUND_TIMEOUT_S=120
+# Upper bound on the life of the server.
+# shellcheck disable=SC2034  # read by spawn in drill-lib.sh
+LIFE=20m
+
+usage() {
+  sed -n '/^# usage:/,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+  exit 64
+}
+
+# One line per figure: name, low, high, formula, tab-separated.
+figures() {
+  local signal rows queries=$((QUERY_ROUNDS * QUERIES_PER_ROUND))
+  figure() { printf '%s\t%s\t%s\t%s\n' "$@"; }
+  figure send_window_seconds 0 "$SEND_WINDOW_MAX_S" "at most SEND_WINDOW_MAX_S"
+  for signal in logs metrics; do
+    if [ "$signal" = logs ]; then
+      rows="$((REQUESTS * LOG_RECORDS)) REQUESTS x LOG_RECORDS"
+    else
+      rows="$((REQUESTS * METRIC_SERIES)) REQUESTS x METRIC_SERIES"
+    fi
+    figure "requests_sent_$signal" "$REQUESTS" "$REQUESTS" "REQUESTS"
+    figure "requests_acknowledged_$signal" "$REQUESTS" "$REQUESTS" \
+      "requests sent: HTTP 200 with no partial success"
+    figure "requests_counted_$signal" "$REQUESTS" "$REQUESTS" \
+      "requests sent, on ravel_ingest_acknowledgements_total (buffered, default)"
+    figure "rows_admitted_$signal" "${rows%% *}" "${rows%% *}" "rows sent: ${rows#* }"
+    # Every shard gets rows and flushes them at least once. A shard opens an age
+    # flush once its oldest row is MAX_FLUSH_DELAY_S old, so two flushes of a
+    # shard are at least that far apart and all but the last open inside the
+    # send window. No buffer reaches the 8 MiB size trigger.
+    figure "data_puts_$signal" "$SHARDS" \
+      "$((SHARDS * (SEND_WINDOW_MAX_S / MAX_FLUSH_DELAY_S + 1)))" \
+      "SHARDS to SHARDS x (SEND_WINDOW_MAX_S / MAX_FLUSH_DELAY_S + 1): one object per flush, flushes by age"
+  done
+  figure queries_sent "$queries" "$queries" "QUERY_ROUNDS x QUERIES_PER_ROUND"
+  figure queries_answered "$queries" "$queries" "queries sent: each with the expected answer"
+  figure queries_counted "$queries" "$queries" "queries sent, in the ledger"
+  figure queries_interactive "$queries" "$queries" "queries sent: HTTP queries are all interactive"
+  for signal in unattributed harness; do
+    figure "calls_$signal" 0 0 "none: every handle of the server has another task"
+    figure "attempts_$signal" 0 0 "none: every handle of the server has another task"
+  done
+  figure ledger_exit_json 0 0 "ravel-cli cost ledger --json exits 0"
+  figure ledger_exit_markdown 0 0 "ravel-cli cost ledger exits 0"
+  figure bill_line 1 1 "the line \"no bill joined\", once"
+}
+
+OUT=
+case "${1:-}" in
+  figures)
+    [ $# -eq 1 ] || usage
+    figures
+    exit 0
+    ;;
+  judge)
+    [ $# -eq 2 ] || usage
+    exec python3 "$CLIENT" judge --run "$2"
+    ;;
+  --out)
+    [ $# -eq 2 ] && [ -n "$2" ] || usage
+    OUT=$2
+    ;;
+  "") ;;
+  *) usage ;;
+esac
+
+refuse() {
+  say "refused: $*" >&2
+  exit 64
+}
+
+RUN_ID=${COST_LEDGER_RUN_ID:-$(date -u +%Y%m%dt%H%M%Sz)-$$}
+[[ "$RUN_ID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || refuse "COST_LEDGER_RUN_ID may hold letters, digits and - only"
+TENANT=cost-ledger-$RUN_ID
+PORT=${COST_LEDGER_PORT:-19660}
+URL=http://127.0.0.1:$PORT
+BIN=${CARGO_TARGET_DIR:-$ROOT/target}/release
+SERVER=$(realpath -m "${COST_LEDGER_SERVER:-$BIN/ravel-server}")
+CLI=$(realpath -m "${COST_LEDGER_CLI:-$BIN/ravel-cli}")
+OUT=$(realpath -m "${OUT:-$ROOT/.gate-logs/cost-ledger/$RUN_ID}")
+
+for name in RAVEL_S3_BUCKET RAVEL_S3_REGION RAVEL_S3_ACCESS_KEY RAVEL_S3_SECRET_KEY; do
+  [ -n "${!name:-}" ] || refuse "$name is not set"
+done
+for bin in "$SERVER" "$CLI"; do
+  [ -x "$bin" ] || refuse "no binary at $bin"
+done
+[ ! -e "$OUT" ] || refuse "$OUT exists: a run writes to a new directory"
+for port in "$PORT" "$((PORT + 1))"; do
+  if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
+    refuse "something already listens on port $port"
+  fi
+done
+
+mkdir -p "$OUT"
+# The server's working directory and the bearer token, outside DIR so that
+# neither is in an uploaded artifact.
+PRIVATE=$(mktemp -d)
+
+finish() {
+  local code=$? pid
+  trap - EXIT
+  if [ -f "$OUT/server.pid" ]; then
+    pid=$(cat "$OUT/server.pid")
+    stop_pid "$OUT/server.pid"
+    # stop_pid's SIGKILL reaches timeout only; take the server with it.
+    kill -KILL -- "-$pid" 2> /dev/null || true
+  fi
+  rm -rf "$PRIVATE"
+  # A run that stopped early still gets its table, with what is missing.
+  if [ ! -f "$OUT/judged.md" ] && [ -f "$OUT/expected.tsv" ]; then
+    python3 "$CLIENT" judge --run "$OUT" || true
+  fi
+  if [ "$code" -ne 0 ]; then say "failed, exit $code; see $OUT" >&2; fi
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 1' INT TERM
+
+if [ -n "${COST_LEDGER_TENANT_HASH_KEY_FILE:-}" ]; then
+  HASH=(--tenant-hash-key-file "$(realpath -m "$COST_LEDGER_TENANT_HASH_KEY_FILE")")
+else
+  HASH=(--tenant-hash-unkeyed)
+fi
+
+figures > "$OUT/expected.tsv"
+{
+  echo "run: $RUN_ID"
+  echo "tenant: $TENANT"
+  echo "commit: ${COST_LEDGER_COMMIT:-$(git -C "$ROOT" rev-parse HEAD)}"
+  echo "store: ${RAVEL_S3_ENDPOINT:-AWS S3}, region $RAVEL_S3_REGION"
+  echo "server: --mode all --shards $SHARDS --metrics-tenant-labels --maintain-interval-secs $MAINTAIN_INTERVAL_S --fold-interval-secs $FOLD_INTERVAL_S"
+  echo "started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$OUT/run.txt"
+cat "$OUT/run.txt"
+say "pre-registered figures: name, low, high, formula"
+cat "$OUT/expected.tsv"
+
+# The prices of docs/guides/operations/configuration.md, "The store cost
+# profile", with the storage table of its example.
+cat > "$OUT/profile.toml" << 'EOF'
+name = "s3-intra-region-2026"
+put_class_nanodollars = 5000
+get_class_nanodollars = 400
+delete_class_nanodollars = 0
+transfer_nanodollars_per_gib = 0
+retrieval_nanodollars_per_gib = 0
+
+[storage_nanodollars_per_gib_month]
+STANDARD = 23000000
+STANDARD_IA = 12500000
+EOF
+
+# A server refuses a bucket with no qualification record.
+"$CLI" --store s3 store inventory --prefix sys/qualification --json > "$PRIVATE/qualified.json" \
+  || die "could not list the bucket"
+if [ "$(python3 -c 'import json, sys; print(json.load(sys.stdin)["total"]["objects"])' < "$PRIVATE/qualified.json")" = 0 ]; then
+  say "the bucket has no sys/qualification: running ravel-cli store qualify"
+  "$CLI" --store s3 store qualify > "$OUT/qualify.log" 2>&1 || die "store qualify failed (see $OUT/qualify.log)"
+fi
+
+(
+  umask 077
+  echo "$(openssl rand -hex 24)=$TENANT" > "$PRIVATE/token"
+)
+mkdir "$PRIVATE/work" "$PRIVATE/home" "$PRIVATE/tmp"
+say "starting ravel-server"
+spawn "$OUT/server" env -C "$PRIVATE/work" HOME="$PRIVATE/home" XDG_CACHE_HOME="$PRIVATE/home" TMPDIR="$PRIVATE/tmp" \
+  NO_COLOR=1 "$SERVER" --mode all --store s3 --listen-http "127.0.0.1:$PORT" --listen-grpc "127.0.0.1:$((PORT + 1))" \
+  --shards "$SHARDS" "${HASH[@]}" --tenant-token-file "$PRIVATE/token" --metrics-tenant-labels \
+  --maintain-interval-secs "$MAINTAIN_INTERVAL_S" --fold-interval-secs "$FOLD_INTERVAL_S"
+wait_ready "$URL" || die "the server never became ready (see $OUT/server.log)"
+
+python3 "$CLIENT" scrape --url "$URL" --out "$OUT/before.prom"
+say "sending $REQUESTS log and $REQUESTS metric requests"
+python3 "$CLIENT" send --url "$URL" --token-file "$PRIVATE/token" --requests "$REQUESTS" --records "$LOG_RECORDS" \
+  --services "$LOG_SERVICES" --series "$METRIC_SERIES" --interval-ms "$SEND_INTERVAL_MS" \
+  --window-max "$SEND_WINDOW_MAX_S" --out "$OUT/client.tsv"
+say "waiting for the last flush"
+python3 "$CLIENT" wait --url "$URL" --for flushed --timeout "$FLUSHED_TIMEOUT_S"
+# The background wait counts from here, so the passes and folds it waits for
+# also come after the last flush, and it overlaps the queries.
+python3 "$CLIENT" scrape --url "$URL" --out "$PRIVATE/flushed.prom"
+say "sending $((QUERY_ROUNDS * QUERIES_PER_ROUND)) queries"
+python3 "$CLIENT" query --url "$URL" --token-file "$PRIVATE/token" --rounds "$QUERY_ROUNDS" \
+  --rows "$((REQUESTS * LOG_RECORDS))" --series "$METRIC_SERIES" --out "$OUT/client.tsv"
+say "waiting until the server has run two maintenance passes and two folds since the last flush"
+python3 "$CLIENT" wait --url "$URL" --for background --since "$PRIVATE/flushed.prom" --timeout "$BACKGROUND_TIMEOUT_S"
+python3 "$CLIENT" scrape --url "$URL" --out "$OUT/after.prom"
+
+say "stopping ravel-server"
+stop_pid "$OUT/server.pid"
+grep -q '^graceful ' "$OUT/server.stop" || die "the server did not stop by itself: $(cat "$OUT/server.stop")"
+
+HASHED=$(python3 "$CLIENT" tenant --scrape "$OUT/after.prom")
+echo "tenant prefix: t/$HASHED/" | tee -a "$OUT/run.txt"
+"$CLI" --store s3 store inventory --prefix "t/$HASHED/" --store-cost-profile "$OUT/profile.toml" --json \
+  > "$OUT/inventory.json" || die "store inventory failed"
+
+ledger() {
+  local name=$1 out=$2 code=0
+  shift 2
+  "$CLI" cost ledger --before "$OUT/before.prom" --after "$OUT/after.prom" --inventory "$OUT/inventory.json" \
+    --store-cost-profile "$OUT/profile.toml" "$@" > "$out" || code=$?
+  printf '%s\t%s\n' "$name" "$code" >> "$OUT/exits.tsv"
+}
+ledger ledger_json "$OUT/ledger.json" --json
+ledger ledger_markdown "$OUT/ledger.md"
+
+python3 "$CLIENT" judge --run "$OUT"
