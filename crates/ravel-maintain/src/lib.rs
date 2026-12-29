@@ -58,6 +58,7 @@ pub mod erasure_rewrite;
 pub mod error;
 mod format_floor;
 pub mod gc_config;
+pub mod held_claims;
 mod kept_records;
 pub mod late_commit;
 pub mod late_writes;
@@ -155,6 +156,7 @@ pub use gc_config::{
     validate_maintain, validate_maintain_compaction_lifetime, validate_maintain_skew,
     validate_query_deadline, validate_query_head_cache_ttl,
 };
+pub use held_claims::{HeldClaim, HeldClaims};
 pub use late_commit::{
     all_inputs_late_buckets_total, late_commit_records_total, may_judge_completion,
     store_clock_unobserved_total,
