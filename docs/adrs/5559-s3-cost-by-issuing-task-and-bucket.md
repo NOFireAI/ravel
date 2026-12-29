@@ -643,8 +643,10 @@ decision 7 are not as it says, or are not said by it:
 - **The caller gives the window, in whole hours.** The bill has no finer time, and
   a scrape of `ravel-server` carries none. The requests of the first and the last
   hour that lie outside the two scrapes are in the residual. The command refuses a
-  window that starts before the earliest or ends after the latest `Usage` row of
-  tier 1 or 2 in the files, of any bucket, because the files may not hold it.
+  window that starts before the earliest or ends after the latest Amazon S3
+  request row of tier 1 or 2 in the files, of any bucket, because the files may
+  not hold it. A row of another product counts toward neither end and is not
+  joined, also when its resource id is the bucket.
 
 The rest of decision 7 stands. Without `--bill` the report still ends in the line
 "no bill joined".

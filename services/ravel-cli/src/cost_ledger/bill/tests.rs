@@ -3,8 +3,8 @@ use std::io::Write;
 use super::*;
 
 const HEADER: &str = "line_item_line_item_type,line_item_usage_start_date,\
-     line_item_usage_end_date,line_item_usage_type,line_item_operation,line_item_resource_id,\
-     line_item_usage_amount,line_item_unblended_cost,line_item_currency_code,pricing_unit\n";
+     line_item_usage_end_date,line_item_product_code,line_item_usage_type,line_item_operation,\
+     line_item_resource_id,line_item_usage_amount,line_item_unblended_cost,line_item_currency_code,pricing_unit\n";
 
 fn hour(text: &str) -> i64 {
     parse_hour(text).expect("a whole hour")
@@ -14,11 +14,11 @@ fn window() -> Window {
     Window::new(hour("2026-12-28T00:00:00Z"), hour("2026-12-28T03:00:00Z")).expect("a window")
 }
 
-/// One usage row of the bucket `b`, in the first hour of [`window`].
+/// One Amazon S3 usage row of the bucket `b`, in the first hour of [`window`].
 fn row(usage_type: &str, operation: &str, amount: &str, unit: &str) -> String {
     format!(
-        "Usage,2026-12-28T00:00:00.000Z,2026-12-28T01:00:00.000Z,{usage_type},{operation},b,\
-         {amount},1E-9,USD,{unit}\n"
+        "Usage,2026-12-28T00:00:00.000Z,2026-12-28T01:00:00.000Z,AmazonS3,{usage_type},\
+         {operation},b,{amount},1E-9,USD,{unit}\n"
     )
 }
 
@@ -72,7 +72,8 @@ fn a_tier_of_a_storage_class_is_told_from_other_usage() {
     }
 }
 
-/// The hours are those of the usage in tier 1 and 2, whatever the bucket.
+/// The hours are those of the Amazon S3 usage in tier 1 and 2, whatever the
+/// bucket.
 #[test]
 fn the_request_hours_are_of_every_bucket_and_of_none() {
     let at = |row: String, from: &str, to: &str| {
@@ -96,6 +97,34 @@ fn the_request_hours_are_of_every_bucket_and_of_none() {
         assert_eq!(read(&rows).expect("an export").request_hours, Some(hours));
     }
     assert_eq!(read("").expect("an export").request_hours, None);
+}
+
+/// Rows of another product are counted under their own name and are in no other
+/// figure, whatever their type, their resource id and their hour.
+#[test]
+fn a_row_of_another_product_is_only_counted() {
+    let rows = [
+        row("Requests-Tier1", "PutObject", "1.0", "Requests"),
+        row("Requests-Tier2", "GetObject", "1.0", "Requests"),
+        row("Bytes", "GetObject", "0.1", "GB"),
+        row("Requests-Tier1", "PutObject", "1.0", "Requests").replace("Usage,", "Credit,"),
+        row("Requests-Tier2", "GetObject", "1.0", "Requests").replace(",b,", ",c,"),
+        row("Requests-Tier2", "GetObject", "1.0", "Requests").replace(",b,", ",,"),
+        row("Requests-Tier2", "GetObject", "1.0", "Requests")
+            .replace("2026-12-28T0", "2026-12-29T0"),
+    ]
+    .concat();
+    for product in ["AmazonCloudFront", "AmazonS3x", ""] {
+        let export = read(&rows.replace(",AmazonS3,", &format!(",{product},"))).expect("an export");
+        let counts = RowCounts {
+            other_products: 7,
+            ..RowCounts::default()
+        };
+        assert_eq!(export.rows, counts, "{product:?}");
+        assert_eq!(export.request_hours, None, "{product:?}");
+        assert!(export.requests.is_empty(), "{product:?}");
+        assert!(export.usage.is_empty(), "{product:?}");
+    }
 }
 
 /// A request tier other than 1 and 2 is usage that is listed, in its own unit.

@@ -308,16 +308,18 @@ fn joined_bill(out: &mut String, bill: &JoinedBill) -> std::fmt::Result {
     )?;
     writeln!(
         out,
-        "- the request rows of tier 1 and 2 in the files, of any bucket: the earliest starts at \
-         {}, the latest ends at {}",
+        "- the Amazon S3 request rows of tier 1 or 2 in the files, of any bucket: the earliest \
+         starts at {}, the latest ends at {}",
         bill.earliest_usage_start, bill.latest_usage_end
     )?;
     let rows = &bill.rows;
     writeln!(
         out,
-        "- rows used: {}. Rows left out: {} of other buckets, {} of no bucket, {} of the bucket \
-         outside the window, and of the bucket with another line item type: {}",
+        "- rows used: {}. Rows left out: {} of products other than Amazon S3, {} of other buckets, \
+         {} of no bucket, {} of the bucket outside the window, and of the bucket with another \
+         line item type: {}",
         rows.kept,
+        rows.other_products,
         rows.other_buckets,
         rows.no_bucket,
         rows.outside_window,
