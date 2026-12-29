@@ -52,6 +52,52 @@ fn a_tier_is_read_with_and_without_a_region() {
     }
 }
 
+#[test]
+fn a_tier_of_a_storage_class_is_told_from_other_usage() {
+    for (usage_type, named) in [
+        ("EUC1-Requests-SIA-Tier1", true),
+        ("Requests-GIR-Tier2", true),
+        ("Requests-Tier1", false),
+        ("EUC1-Requests-Tier2", false),
+        ("EUC1-Requests-SIA-Tier3", false),
+        ("Requests--Tier1", false),
+        ("OtherRequests-SIA-Tier1", false),
+        ("EUC1-TimedStorage-SIA-ByteHrs", false),
+    ] {
+        assert_eq!(
+            is_tier_of_a_storage_class(usage_type),
+            named,
+            "{usage_type}"
+        );
+    }
+}
+
+/// The hours are those of the usage in tier 1 and 2, whatever the bucket.
+#[test]
+fn the_request_hours_are_of_every_bucket_and_of_none() {
+    let at = |row: String, from: &str, to: &str| {
+        row.replace("2026-12-28T01:", to)
+            .replace("2026-12-28T00:", from)
+    };
+    let request = || row("Requests-Tier1", "PutObject", "1.0", "Requests");
+    let class = row("Requests-SIA-Tier1", "PutObject", "1.0", "Requests");
+    let rows = [
+        at(class.clone(), "2026-12-26T00:", "2026-12-26T01:"),
+        at(request(), "2026-12-27T05:", "2026-12-27T06:").replace(",b,", ",c,"),
+        request(),
+        at(request(), "2026-12-28T07:", "2026-12-28T08:").replace(",b,", ",,"),
+        at(class, "2026-12-28T09:", "2026-12-28T10:"),
+    ];
+    let hours = Window {
+        from: hour("2026-12-27T05:00:00Z"),
+        to: hour("2026-12-28T08:00:00Z"),
+    };
+    for rows in [rows.concat(), rows.iter().rev().cloned().collect()] {
+        assert_eq!(read(&rows).expect("an export").request_hours, Some(hours));
+    }
+    assert_eq!(read("").expect("an export").request_hours, None);
+}
+
 /// A request tier other than 1 and 2 is usage that is listed, in its own unit.
 #[test]
 fn rows_add_up_by_operation_and_other_usage_by_its_unit() {

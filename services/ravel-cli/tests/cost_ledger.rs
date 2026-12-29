@@ -1169,8 +1169,9 @@ fn the_guide_has_every_field_and_the_figures_of_the_fixture() {
     );
 }
 
-// The bill. The window is the first three hours of 2026-12-28, and the fixture
-// delivery holds rows up to 01:00 of the next day.
+// The bill. The window is the first three hours of 2026-12-28. The request rows
+// of the fixture delivery begin an hour before it and end at 01:00 of the next
+// day.
 
 const FROM: &str = "2026-12-28T00:00:00Z";
 const TO: &str = "2026-12-28T03:00:00Z";
@@ -1389,18 +1390,19 @@ fn the_bill_figures_of_the_fixture_are_the_ones_computed_by_hand() {
     assert_eq!(1050 + 345 + 31, 1426);
     assert_eq!(report["requests"]["total"]["attempts"], 1426);
 
-    // 6 + 9 + 5 rows of the three hours, and 28 rows in the file.
+    // 6 + 10 + 5 rows of the three hours, and 29 rows in the file.
     assert_eq!(
         bill["rows"],
         json!({
-            "kept": 20,
+            "kept": 21,
             "other_buckets": 3,
             "no_bucket": 1,
             "outside_window": 2,
             "other_line_item_types": {"Credit": 1, "Tax": 1},
         })
     );
-    assert_eq!(bill["files"], json!([{"file": "bill.csv", "rows": 28}]));
+    assert_eq!(bill["files"], json!([{"file": "bill.csv", "rows": 29}]));
+    assert_eq!(bill["earliest_usage_start"], "2026-12-27T23:00:00Z");
     assert_eq!(bill["latest_usage_end"], "2026-12-29T01:00:00Z");
     // 2 * 20.9 is 41.8 nanodollars, cut once. 322,191.78 of storage.
     let not_joined = |usage_type: &str, operation: &str, amount: &str, unit: &str, cost: i64| {
@@ -1410,8 +1412,22 @@ fn the_bill_figures_of_the_fixture_are_the_ones_computed_by_hand() {
             "amount": amount,
             "pricing_unit": unit,
             "billed_nanodollars": cost,
+            "reason": null,
         })
     };
+    // 6 * 1000 nanodollars. The requests are in no tier: the sums above do not
+    // have them.
+    let mut infrequent = not_joined(
+        "EUC1-Requests-SIA-Tier2",
+        "GetObject",
+        "6",
+        "Requests",
+        6000,
+    );
+    infrequent["reason"] = json!(
+        "The server does not know the storage class of an object, so its attempts on objects of \
+         this class are counted in tier 1 or tier 2."
+    );
     assert_eq!(
         bill["not_joined"]["rows"],
         json!([
@@ -1423,6 +1439,7 @@ fn the_bill_figures_of_the_fixture_are_the_ones_computed_by_hand() {
                 "GB",
                 41
             ),
+            infrequent,
             not_joined(
                 "EUC1-TimedStorage-ByteHrs",
                 "StandardStorage",
@@ -1480,7 +1497,7 @@ fn a_delivery_in_two_files_gives_the_same_tiers() {
     let mut expected = bill_golden();
     expected["bill"]["files"] = json!([
         {"file": "bill.csv", "rows": 12},
-        {"file": "second.csv", "rows": 16},
+        {"file": "second.csv", "rows": 17},
     ]);
     assert_eq!(report, expected);
 
@@ -1633,7 +1650,7 @@ fn a_bill_that_cannot_be_joined_is_refused() {
         let message = bill_refusal(bill, args);
         assert!(message.contains(problem), "{problem}\n{message}");
     };
-    // The rows end at 01:00 of 2026-12-29.
+    // The request rows end at 01:00 of 2026-12-29.
     let to = |time| with_arg(args(), "--bill-to", time);
     stdout(&ledger_with_bill(
         whole.as_bytes(),
@@ -1642,8 +1659,8 @@ fn a_bill_that_cannot_be_joined_is_refused() {
     refused(
         &whole,
         &to("2026-12-29T02:00:00Z"),
-        "the delivery holds rows up to 2026-12-29T01:00:00Z and --bill-to is \
-         2026-12-29T02:00:00Z, so it may not hold the window yet",
+        "the latest request row of tier 1 or 2 in the files ends at 2026-12-29T01:00:00Z and \
+         --bill-to is 2026-12-29T02:00:00Z, so the delivery may not hold the window yet",
     );
     for time in [FROM, "2026-12-27T23:00:00Z"] {
         refused(
@@ -1721,6 +1738,85 @@ fn a_bill_that_cannot_be_joined_is_refused() {
         &with_arg(args(), "--bill", "absent.csv"),
         "cannot use --bill absent.csv",
     );
+}
+
+/// The last row of the fixture as a tax: the request rows then end at 04:00, a
+/// storage row ends at 00:00 of the next day and the tax at 01:00 of it.
+#[test]
+fn only_a_request_row_says_that_the_window_is_delivered() {
+    let whole = fixture("bill.csv");
+    let (rows, last) = whole.trim_end().rsplit_once('\n').expect("rows");
+    assert!(last.contains(",Usage,2026-12-29T00:00:00.000Z,2026-12-29T01:00:00.000Z,"));
+    assert!(last.contains(",Requests-Tier2,"));
+    let bill = format!("{rows}\n{}\n", last.replace(",Usage,", ",Tax,"));
+    let to = |time| with_arg(bill_args("-10..0", "0..16"), "--bill-to", time);
+    let message = bill_refusal(&bill, &to("2026-12-28T07:00:00Z"));
+    assert!(
+        message.contains(
+            "the latest request row of tier 1 or 2 in the files ends at 2026-12-28T04:00:00Z and \
+             --bill-to is 2026-12-28T07:00:00Z, so the delivery may not hold the window yet"
+        ),
+        "{message}"
+    );
+    stdout(&ledger_with_bill(
+        bill.as_bytes(),
+        &to("2026-12-28T04:00:00Z"),
+    ));
+
+    let bill: String = whole
+        .lines()
+        .filter(|line| !line.contains(",Usage,") || !line.contains("Requests-Tier"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(bill.lines().count(), 9, "the header and 8 rows\n{bill}");
+    let message = bill_refusal(&bill, &bill_args("-10..0", "0..5"));
+    assert!(
+        message.contains("the files hold no request row of tier 1 or 2, of any bucket"),
+        "{message}"
+    );
+}
+
+/// The first request row of the fixture starts at 23:00 of 2026-12-27.
+#[test]
+fn a_window_does_not_start_before_the_first_request_row() {
+    let bill = fixture("bill.csv");
+    // 50 more PutObject than in the window of the pinned reports: -6 + 50.
+    let from = |time| with_arg(bill_args("44..44", "5..5"), "--bill-from", time);
+    stdout(&ledger_with_bill(
+        bill.as_bytes(),
+        &from("2026-12-27T23:00:00Z"),
+    ));
+    let message = bill_refusal(&bill, &from("2026-12-27T22:00:00Z"));
+    assert!(
+        message.contains(
+            "the earliest request row of tier 1 or 2 in the files starts at 2026-12-27T23:00:00Z \
+             and --bill-from is 2026-12-27T22:00:00Z, so a file of an earlier period may be missing"
+        ),
+        "{message}"
+    );
+}
+
+/// An empty rate, a cost, an amount and a currency of another bucket and the
+/// times of a credit are not read, so the report is the pinned one.
+#[test]
+fn a_value_that_the_join_does_not_use_cannot_refuse_the_bill() {
+    let mut bill = fixture("bill.csv");
+    for (from, to, rows) in [
+        (",400.0,0.0000054,", ",400.0,,", 1),
+        (",140.0,0.00000043,", ",140.0,odd,", 1),
+        (",0.241065,USD,", ",free,,", 1),
+        (",other-bucket,144.0,", ",other-bucket,,", 2),
+        (
+            ",Credit,2026-12-28T01:00:00.000Z,2026-12-28T02:00:00.000Z,",
+            ",Credit,,,",
+            2,
+        ),
+    ] {
+        assert_eq!(bill.matches(from).count(), rows, "{from}");
+        bill = bill.replace(from, to);
+    }
+    let output = ledger_with_bill(bill.as_bytes(), &pinned_bill_args());
+    assert_eq!(stdout(&output), fixture("bill-report.md"));
 }
 
 /// The bound that the help states. The unit tests have a file at a bound, and
@@ -1902,7 +1998,7 @@ fn the_guide_has_every_field_and_statement_of_the_bill() {
 
     let one_line = section.split_whitespace().collect::<Vec<_>>().join(" ");
     let statements = golden["bill"]["statements"].as_array().expect("statements");
-    assert_eq!(statements.len(), 4);
+    assert_eq!(statements.len(), 5);
     for statement in statements {
         let statement = statement.as_str().expect("a sentence");
         assert!(one_line.contains(statement), "{statement}");
@@ -1911,11 +2007,13 @@ fn the_guide_has_every_field_and_statement_of_the_bill() {
     let example = section.split("```markdown\n").nth(1).expect("an example");
     let example = example.split("```").next().expect("an example");
     let report = fixture("bill-report.md");
+    // One iterator for the whole example, so its lines are found in order.
+    let mut rest = report.lines();
     let mut compared = 0;
     for line in example.lines().filter(|l| !l.is_empty() && *l != "...") {
         assert!(
-            report.lines().any(|l| l == line),
-            "not in the report: {line}"
+            rest.any(|l| l == line),
+            "not in the report, or not after the line before it: {line}"
         );
         compared += 1;
     }

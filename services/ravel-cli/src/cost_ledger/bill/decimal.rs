@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn the_values_of_a_delivery_are_read_exactly() {
         for (text, units) in [
-            ("0.338877", 338_877_000_000_000_000),
+            ("0.246813", 246_813_000_000_000_000),
             ("7.776E-4", 777_600_000_000_000),
             ("3.44E-6", 3_440_000_000_000),
             ("2.09E-8", 20_900_000_000),
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn a_count_is_whole_and_fits_64_bits() {
         assert_eq!(Decimal::parse_count("144.0"), Ok(144));
-        assert_eq!(Decimal::parse_count("6.2755E4"), Ok(62_755));
+        assert_eq!(Decimal::parse_count("4.8213E4"), Ok(48_213));
         assert_eq!(Decimal::parse_count("18446744073709551615.0"), Ok(u64::MAX));
         for (text, error) in [
             ("12.5", DecimalError::Fraction),

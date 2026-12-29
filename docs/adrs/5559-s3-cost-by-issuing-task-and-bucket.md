@@ -630,7 +630,11 @@ decision 7 are not as it says, or are not said by it:
 - **Only the two request tiers are joined.** Decision 7 asks for a residual per
   usage type. Storage, transfer and any other request tier of the bucket are
   listed with their amount and dollars and have no residual, because the ledger
-  has no count in their unit, or of that tier, for the window.
+  has no count in their unit, or of that tier, for the window. Tier 1 and 2
+  requests on objects of another storage class than STANDARD have usage types of
+  their own (`Requests-SIA-Tier1`) and are listed too, for another reason: the
+  server does not know the class of an object, so it counts those attempts in tier
+  1 or 2, which pulls the residual of that tier below zero.
 - **A contributor is named by the bill or by an argument.** An operation in the
   bill that no attempt maps to is listed under its own name and is not in the
   unexplained residual. The caller names any other with `--bill-contributor`. The
@@ -638,7 +642,9 @@ decision 7 are not as it says, or are not said by it:
   exits non-zero.
 - **The caller gives the window, in whole hours.** The bill has no finer time, and
   a scrape of `ravel-server` carries none. The requests of the first and the last
-  hour that lie outside the two scrapes are in the residual.
+  hour that lie outside the two scrapes are in the residual. The command refuses a
+  window that starts before the earliest or ends after the latest `Usage` row of
+  tier 1 or 2 in the files, of any bucket, because the files may not hold it.
 
 The rest of decision 7 stands. Without `--bill` the report still ends in the line
 "no bill joined".

@@ -1583,7 +1583,8 @@ ravel-cli cost ledger --before before.prom --after after.prom \
 - `--bill-from` and `--bill-to` are the hours that are joined. The first is
   included, the second is not. Each is a whole UTC hour. When both scrapes carry
   a time, both must lie in the window. `ravel-server` writes no time, and then
-  the report says that the window was not checked.
+  the report says that the window was not checked. The request rows of the files
+  must reach both ends of the window, as said below.
 - `--bill-band-tier1` and `--bill-band-tier2` are the bands of the unexplained
   residuals, in requests. Both ends are included and may be negative. State them
   before the run.
@@ -1599,8 +1600,8 @@ Lines of this example report are left out at each `...`:
 ## Bill
 
 - window: from 2026-12-28T00:00:00Z to 2026-12-28T03:00:00Z, the end not included. The window was not checked against the scrapes, because a scrape carries no time.
-- the delivery holds rows up to 2026-12-29T01:00:00Z
-- rows used: 20. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
+- the request rows of tier 1 and 2 in the files, of any bucket: the earliest starts at 2026-12-27T23:00:00Z, the latest ends at 2026-12-29T01:00:00Z
+- rows used: 21. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
 
 ### Requests of tier1
 
@@ -1636,8 +1637,11 @@ Lines of this example report are left out at each `...`:
 ...
 
 | Usage type | Operation | Amount | Unit | Billed cost |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+|---|---|---|---|---|
+| EUC1-Requests-SIA-Tier2 | GetObject | 6 | Requests | $0.000006000 |
 | EUC1-TimedStorage-ByteHrs | StandardStorage | 0.0131506849 | GB-Mo | $0.000322191 |
+
+- EUC1-Requests-SIA-Tier2: The server does not know the storage class of an object, so its attempts on objects of this class are counted in tier 1 or tier 2.
 ```
 
 How to read a tier:
@@ -1667,13 +1671,17 @@ When an unexplained residual is outside its band, the command prints the whole
 report and then exits with a non-zero code. The error names the tier, the figure
 and the band.
 
-Four things move a residual. The report says them too:
+Five things move a residual. The report says them too:
 
 - The bill is in whole hours and holds every billed request to the bucket in
   them, from any process, so a request of another process (the CLI that qualified
   or listed the bucket, a console, a scanner) is in billed and not in counted.
 - Counted is attempts, so a request answered with a 5xx is in counted and not in
   billed, which pulls the residual below zero.
+- Requests on objects of a storage class other than STANDARD are billed under
+  usage types of their own, such as Requests-SIA-Tier1, which are listed as not
+  joined, while the ledger counts their attempts in tier 1 or tier 2, which pulls
+  the residual below zero.
 - Requests that the server sent before the first scrape or after the second,
   inside the window, are in billed and not in counted.
 - AWS can add rows for an hour after a delivery, so a residual read from a
@@ -1681,22 +1689,34 @@ Four things move a residual. The report says them too:
 
 Storage, transfer and any other request tier are listed as billed and not joined,
 one line for each usage type, operation and unit. A storage row covers a day. It
-is listed when the day starts in the window, with the usage of the whole day.
+is listed when the day starts in the window, with the usage of the whole day. A
+usage type such as `EUC1-Requests-SIA-Tier1` or `Requests-GIR-Tier2` bills
+requests on objects of the storage class it names. The report says below the
+table why it is not joined.
 
 These end the command with a non-zero exit code and no report:
 
 - a file without a column that the join reads, or with one of them twice
 - a file larger than the bound, a damaged gzip file, or the same content twice
 - no row of the bucket in any hour: the name is probably wrong
-- a delivery whose latest row ends before `--bill-to`, because it may not hold the
-  window yet. The row may be of any bucket and any kind. A storage row ends with
-  its day, so this check can pass before the last request rows are there.
+- files whose latest request row ends before `--bill-to`, because the delivery may
+  not hold the window yet
+- files whose earliest request row starts after `--bill-from`, because a file of an
+  earlier period, such as the month before, may be missing
+- files without a request row
 - a request row of the bucket that does not lie in one hour
 - a row of the bucket in the window in a currency other than USD, or a row of
   tier 1 or 2 whose unit is not `Requests`
 - a count of requests that is negative, has a fraction or does not fit 64 bits
 - a cost or an amount with a digit below 10^-18
 - attempts of an operation and kind that the command cannot map to a billed one
+
+In the checks of the window a request row is a `Usage` row of tier 1 or 2, of
+any bucket or of none. The report prints the start of the earliest and the end
+of the latest. A storage row, which ends with its day, a credit and a tax do not
+count. The check is of the two ends: hours without a row between them are not
+reported. When no bucket of the account had a request in the first or the last
+hour of the window, the window is refused too, and a shorter one is needed.
 
 ### Fields of the JSON form
 
@@ -1721,13 +1741,13 @@ an integer number of nanodollars.
 | `storage` | `complete`, `incomplete` (a sentence for each thing left out), `left_out` (the state rows that the inventory leaves out), `rows` with `storage_class`, `objects`, `bytes` and `nanodollars_per_month` (`null` when not priced), the sums `objects`, `bytes` and `nanodollars_per_month`, `priced_bytes`, `unpriced_bytes`. `null` without an inventory. |
 | `not_measured` | `item` and `reason` of each cost that the ledger leaves out |
 | `bill` | without `--bill`: `joined` (`false`) and `line` (`no bill joined`). With it: `joined` (`true`) and the fields of the next rows |
-| `bill`, with a bill | `files` (`file` and `rows` of each), `bucket`, `window` (`from`, `to`, `checked_against_scrapes`, and `check`, which says it as a sentence), `latest_usage_end` (the latest end of a row of any bucket), `rows`, `tiers`, `attempts_in_no_tier`, `not_joined`, `rounding` and `statements`, as sentences |
+| `bill`, with a bill | `files` (`file` and `rows` of each), `bucket`, `window` (`from`, `to`, `checked_against_scrapes`, and `check`, which says it as a sentence), `earliest_usage_start` and `latest_usage_end` (the start of the earliest and the end of the latest `Usage` row of tier 1 or 2 in the files, of any bucket or of none), `rows`, `tiers`, `attempts_in_no_tier`, `not_joined`, `rounding` and `statements`, as sentences |
 | `bill.rows` | how many rows of the files are where: `kept` (used), `other_buckets`, `no_bucket`, `outside_window`, `other_line_item_types` (rows of the bucket that are not usage, by type) |
 | `bill.tiers[]` | `tier`, `operations`, `billed_requests`, `counted_attempts`, `residual_requests`, `named_by_bill`, `named_by_caller`, `unexplained_requests`, `band` (`from`, `to`, `inside`), `billed_nanodollars`, `priced_nanodollars` (the counted attempts at the prices of the profile), `difference_nanodollars` |
 | `bill.tiers[].operations[]` | `operation`, `billed_requests`, `counted_attempts`, `difference_requests`, `billed_nanodollars` |
 | `bill.tiers[].named_by_bill` | `requests`, `billed_nanodollars`, and `operations` with `operation`, `requests` and `billed_nanodollars` |
 | `bill.tiers[].named_by_caller` | `requests`, and `contributors` with `text` and `requests` |
-| `bill.not_joined` | `reason`, and `rows` with `usage_type`, `operation`, `amount` (an exact decimal, as text), `pricing_unit` and `billed_nanodollars` |
+| `bill.not_joined` | `reason`, and `rows` with `usage_type`, `operation`, `amount` (an exact decimal, as text), `pricing_unit`, `billed_nanodollars` and `reason` (for a request tier of a storage class; `null` when the `reason` above the rows holds) |
 
 ## `sql explain`
 

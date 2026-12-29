@@ -589,7 +589,7 @@
     "files": [
       {
         "file": "bill.csv",
-        "rows": 28
+        "rows": 29
       }
     ],
     "bucket": "ravel-cost-fixture",
@@ -599,9 +599,10 @@
       "checked_against_scrapes": false,
       "check": "The window was not checked against the scrapes, because a scrape carries no time."
     },
+    "earliest_usage_start": "2026-12-27T23:00:00Z",
     "latest_usage_end": "2026-12-29T01:00:00Z",
     "rows": {
-      "kept": 20,
+      "kept": 21,
       "other_buckets": 3,
       "no_bucket": 1,
       "outside_window": 2,
@@ -737,28 +738,39 @@
     ],
     "attempts_in_no_tier": 31,
     "not_joined": {
-      "reason": "The ledger has no count in that unit, or of that request tier, for that window. A row that covers a day is here when the day starts in the window, with the usage of the whole day.",
+      "reason": "Where a usage type has no reason of its own, the ledger has no count in that unit, or of that request tier, for that window. A row that covers a day is here when the day starts in the window, with the usage of the whole day.",
       "rows": [
         {
           "usage_type": "EUC1-DataTransfer-In-Bytes",
           "operation": "PutObject",
           "amount": "0.915",
           "pricing_unit": "GB",
-          "billed_nanodollars": 0
+          "billed_nanodollars": 0,
+          "reason": null
         },
         {
           "usage_type": "EUC1-DataTransfer-Out-Bytes",
           "operation": "GetObject",
           "amount": "0.00000046",
           "pricing_unit": "GB",
-          "billed_nanodollars": 41
+          "billed_nanodollars": 41,
+          "reason": null
+        },
+        {
+          "usage_type": "EUC1-Requests-SIA-Tier2",
+          "operation": "GetObject",
+          "amount": "6",
+          "pricing_unit": "Requests",
+          "billed_nanodollars": 6000,
+          "reason": "The server does not know the storage class of an object, so its attempts on objects of this class are counted in tier 1 or tier 2."
         },
         {
           "usage_type": "EUC1-TimedStorage-ByteHrs",
           "operation": "StandardStorage",
           "amount": "0.0131506849",
           "pricing_unit": "GB-Mo",
-          "billed_nanodollars": 322191
+          "billed_nanodollars": 322191,
+          "reason": null
         }
       ]
     },
@@ -766,6 +778,7 @@
     "statements": [
       "The bill is in whole hours and holds every billed request to the bucket in them, from any process, so a request of another process (the CLI that qualified or listed the bucket, a console, a scanner) is in billed and not in counted.",
       "Counted is attempts, so a request answered with a 5xx is in counted and not in billed, which pulls the residual below zero.",
+      "Requests on objects of a storage class other than STANDARD are billed under usage types of their own, such as Requests-SIA-Tier1, which are listed as not joined, while the ledger counts their attempts in tier 1 or tier 2, which pulls the residual below zero.",
       "Requests that the server sent before the first scrape or after the second, inside the window, are in billed and not in counted.",
       "AWS can add rows for an hour after a delivery, so a residual read from a delivery inside the billing month is not final."
     ]

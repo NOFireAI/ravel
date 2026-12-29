@@ -308,8 +308,9 @@ fn joined_bill(out: &mut String, bill: &JoinedBill) -> std::fmt::Result {
     )?;
     writeln!(
         out,
-        "- the delivery holds rows up to {}",
-        bill.latest_usage_end
+        "- the request rows of tier 1 and 2 in the files, of any bucket: the earliest starts at \
+         {}, the latest ends at {}",
+        bill.earliest_usage_start, bill.latest_usage_end
     )?;
     let rows = &bill.rows;
     writeln!(
@@ -355,6 +356,19 @@ fn joined_bill(out: &mut String, bill: &JoinedBill) -> std::fmt::Result {
             cell(&row.pricing_unit),
             signed_dollars(row.billed_nanodollars)
         )?;
+    }
+    // One line for a usage type, which has a row for each operation and unit.
+    let reasons: BTreeMap<&str, &str> = bill
+        .not_joined
+        .rows
+        .iter()
+        .filter_map(|row| Some((row.usage_type.as_str(), row.reason?)))
+        .collect();
+    if !reasons.is_empty() {
+        writeln!(out)?;
+    }
+    for (usage_type, reason) in reasons {
+        writeln!(out, "- {}: {reason}", cell(usage_type))?;
     }
     writeln!(out, "\n### How to read the residuals\n")?;
     for statement in bill.statements {
