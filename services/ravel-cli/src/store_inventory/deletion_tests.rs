@@ -786,6 +786,32 @@ async fn a_record_that_cannot_be_read_leaves_its_objects_not_known() {
     }
 }
 
+/// The sweep takes an absent record for one it already deleted. Here the
+/// listing had it, so its data object must not pass for a current one.
+#[tokio::test]
+async fn a_record_that_is_gone_since_the_listing_leaves_its_objects_not_known() {
+    let f = fixture().await;
+    let commit = format!("{}.", writer(HOUR + 4));
+    for (offset, name) in [
+        (3, "retire.tmb"),
+        (4, commit.as_str()),
+        (5, "l1."),
+        (7, "rw."),
+    ] {
+        let key = record_key(&f, offset, name);
+        let plan = FaultPlan::empty()
+            .with_rule(Rule::new(Op::Get, ScriptedFault::NotFoundBlip).with_key_contains(&key));
+        let faulty = Arc::new(FaultStore::new(f.store.clone(), plan));
+        let counters = Arc::clone(&faulty);
+        let (report, err) = undecided(faulty).await;
+        assert_eq!(counters.fault_count(Op::Get, FaultKind::NotFoundBlip), 1);
+        let not_known = &report["deletion_state"]["not_known"];
+        assert_eq!(not_known["records"][0]["record"], key, "{name}");
+        assert!(figure(not_known).objects > 1, "{name}");
+        assert!(err.contains("gone since it was listed"), "{err}");
+    }
+}
+
 /// Without the hold set nothing of the tenant can be told apart from held, and
 /// without `sys/gc` nothing named for deletion has a side.
 #[tokio::test]
