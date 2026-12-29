@@ -2706,7 +2706,8 @@ enum ClusterCommand {
     ///
     /// Exit codes: 0 when every section that was attempted was read, 3 when
     /// the report was printed and at least one section is `unavailable` with
-    /// `store_error`, 1 for any other error, 2 for a usage error.
+    /// `store_error` or `ownership` lists `unread_signals`, 1 for any other
+    /// error, 2 for a usage error.
     Status {
         /// Emit the report as JSON, in the shape of the server's `GET
         /// /api/v1/admin/cluster`.
@@ -3936,11 +3937,12 @@ async fn run_agents(
     }
 }
 
-/// `ravel-cli cluster`. With `--tenant`, runs after `run_logged` installed the
-/// bucket's tenant-hash scheme. Returns the exit code of a printed report.
+/// `ravel-cli cluster`. Hashes `--tenant` itself, under the scheme it reads,
+/// and installs none process-wide. Returns the exit code of a printed report.
 async fn run_cluster(
     command: ClusterCommand,
     store_args: &store::StoreArgs,
+    tenancy: &TenancyArgs,
 ) -> anyhow::Result<i32> {
     use ravel_cli::cluster;
     let ClusterCommand::Status {
@@ -3952,8 +3954,19 @@ async fn run_cluster(
         max_claim_pages,
         max_claim_gets,
     } = command;
+    let store = store::build_store(store_args)?.control();
+    let tenant = match tenant {
+        Some(tenant) => {
+            let configured = tenancy::configured_scheme_from_flags(
+                tenancy.tenant_hash_key_file.as_deref(),
+                tenancy.tenant_hash_unkeyed,
+            )?;
+            Some(cluster::hash_tenant(store.as_ref(), configured, &tenant).await?)
+        }
+        None => None,
+    };
     let options = cluster::StatusOptions {
-        tenant: tenant.map(|tenant| TenantId::new(&tenant).hash()),
+        tenant,
         claim_hours,
         claim_caps: ravel_fleet::claim::ClaimListCaps {
             max_list_pages: max_claim_pages,
@@ -3963,7 +3976,6 @@ async fn run_cluster(
         query_keys: cluster::load_query_keys(fragment_key_file.as_deref())?,
         ..cluster::StatusOptions::default()
     };
-    let store = store::build_store(store_args)?.control();
     let clock = ravel_maintain::FixedClock::new(now_ns()?);
     let report = cluster::cluster_status(store.as_ref(), &clock, &options).await;
     ravel_cli::agents::emit(&mut std::io::stdout(), json, &report.status, |_| {
@@ -4032,8 +4044,12 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
     // v1-unkeyed default, so on a v2-keyed bucket it would address the wrong
     // `t/` prefix (a legal hold written where the server's sweeper never
     // looks, for example). A keyed bucket with no key configured refuses here
-    // rather than proceeding under the wrong derivation.
-    if command_hashes_tenant(&cli.command) {
+    // rather than proceeding under the wrong derivation. `cluster` resolves the
+    // scheme itself, because most of its report needs no tenant hash and is
+    // printed when `sys/tenancy` cannot be read.
+    if matches!(cli.command, Command::Cluster { .. }) {
+        // Nothing to install: `run_cluster` hashes under the scheme it reads.
+    } else if command_hashes_tenant(&cli.command) {
         let store = store::build_store(&cli.store)?.control();
         let configured = tenancy::configured_scheme_from_flags(
             cli.tenancy.tenant_hash_key_file.as_deref(),
@@ -4789,7 +4805,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             Ok(())
         }
         Command::Cluster { command } => {
-            let code = run_cluster(command, &cli.store).await?;
+            let code = run_cluster(command, &cli.store, &cli.tenancy).await?;
             if code != 0 {
                 std::process::exit(code);
             }

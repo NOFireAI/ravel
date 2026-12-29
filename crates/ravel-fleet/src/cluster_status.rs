@@ -258,7 +258,8 @@ pub struct Ownership {
     pub tenant: Option<TenantUnits>,
 }
 
-/// How evenly a live set shares a list of units.
+/// How evenly a live set shares a list of units, and the signals the list
+/// leaves out because the store failed.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnershipShare {
     /// Every member of the live set, sorted by id, those that own nothing
@@ -268,6 +269,19 @@ pub struct OwnershipShare {
     /// Absent when there is no worker or no unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub largest_over_mean: Option<f64>,
+    /// Signals of the tenant whose shard count the store failed to give, so
+    /// that `workers` counts none of their units. Omitted from the JSON when
+    /// empty. [`ownership_share`] leaves it empty; a server does not fill it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread_signals: Vec<UnreadSignal>,
+}
+
+/// One signal whose shard count the store failed to give.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadSignal {
+    #[serde(with = "text")]
+    pub signal: Signal,
+    pub error: String,
 }
 
 /// How many units one worker owns.
@@ -442,6 +456,7 @@ where
     OwnershipShare {
         workers,
         largest_over_mean,
+        unread_signals: Vec::new(),
     }
 }
 
@@ -663,6 +678,10 @@ mod tests {
                         WorkerUnits { id: B, units: 1 },
                     ],
                     largest_over_mean: Some(1.5),
+                    unread_signals: vec![UnreadSignal {
+                        signal: Signal::Spans,
+                        error: "access denied".into(),
+                    }],
                 },
                 tenant: Some(TenantUnits {
                     tenant_hash: TENANT,
@@ -776,6 +795,7 @@ mod tests {
                     share: OwnershipShare {
                         workers: vec![WorkerUnits { id: A, units: 4 }],
                         largest_over_mean: Some(1.0),
+                        unread_signals: vec![],
                     },
                     tenant: Some(TenantUnits {
                         tenant_hash: TENANT,
@@ -843,6 +863,40 @@ mod tests {
         assert_eq!(
             json(&claims),
             r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"claims":[],"past_lease_cap":5,"foreign_keys":6,"vanished":7,"truncated":false,"not_fetched":0,"list_incomplete":false}"#
+        );
+    }
+
+    /// A server's share, from [`ownership_share`], keeps the text the route has
+    /// always answered; an unread signal is a field of the section itself.
+    #[test]
+    fn unread_signals_are_omitted_when_empty_and_flat_otherwise() {
+        let mut ownership = Ownership {
+            scope: "units".into(),
+            members: OwnershipMembers::Verified,
+            cycle: None,
+            complete: false,
+            tenants_left_out: 1,
+            pairs_left_out: 1,
+            share: ownership_share(std::iter::empty::<Vec<u8>>(), &[]),
+            tenant: None,
+        };
+        let json = |ownership: &Ownership| {
+            let text = serde_json::to_string(&ok(ownership.clone())).expect("serialize");
+            let back: Section<Ownership> = serde_json::from_str(&text).expect("deserialize");
+            assert_eq!(back, ok(ownership.clone()));
+            text
+        };
+        assert_eq!(
+            json(&ownership),
+            r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"scope":"units","members":"verified","complete":false,"tenants_left_out":1,"pairs_left_out":1,"workers":[]}"#
+        );
+        ownership.share.unread_signals = vec![UnreadSignal {
+            signal: Signal::Logs,
+            error: "access denied".into(),
+        }];
+        assert_eq!(
+            json(&ownership),
+            r#"{"status":"ok","read_unix_ns":1000,"age_ns":5,"scope":"units","members":"verified","complete":false,"tenants_left_out":1,"pairs_left_out":1,"workers":[],"unread_signals":[{"signal":"logs","error":"access denied"}]}"#
         );
     }
 
@@ -963,6 +1017,7 @@ mod tests {
                     },
                 ],
                 largest_over_mean: Some(PINNED_RATIO),
+                unread_signals: vec![],
             }
         );
 
@@ -982,6 +1037,7 @@ mod tests {
                     WorkerUnits { id: B, units: 0 },
                 ],
                 largest_over_mean: None,
+                unread_signals: vec![],
             }
         );
         let one = [unit_key(&TENANT, Signal::Logs, 0)];
