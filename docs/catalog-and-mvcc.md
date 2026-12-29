@@ -4466,7 +4466,9 @@ handle.
 `Catalog::guarded_list_all` is the LIST funnel for every path except the two
 shard-scan traversals named below. Accounting is recorded in the funnel,
 never at a call site: one `AccountedOp::Get` per GET attempt and one
-`AccountedOp::List` per LIST page, both unconditional; bytes are added only
+`AccountedOp::List` per LIST page, both unconditional and both recorded when
+the request is issued, before it is awaited, so a request dropped in flight
+by a cancelled or timed-out query is counted; bytes are added only
 for a successful GET, matching `InstrumentedStore`'s convention that a
 failed request and a LIST move no bytes. `resolve`'s funnels never issue
 a HEAD.
