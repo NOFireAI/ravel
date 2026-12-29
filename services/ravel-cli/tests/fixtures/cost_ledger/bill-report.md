@@ -108,11 +108,11 @@ Complete: yes.
 
 ## Bill
 
-- file: `bill.csv`, 29 rows
+- file: `bill.csv`, 31 rows
 - bucket: `ravel-cost-fixture`
 - window: from 2026-12-28T00:00:00Z to 2026-12-28T03:00:00Z, the end not included. The window was not checked against the scrapes, because a scrape carries no time.
-- the request rows of tier 1 and 2 in the files, of any bucket: the earliest starts at 2026-12-27T23:00:00Z, the latest ends at 2026-12-29T01:00:00Z
-- rows used: 21. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
+- the Amazon S3 request rows of tier 1 or 2 in the files, of any bucket: the earliest starts at 2026-12-27T23:00:00Z, the latest ends at 2026-12-29T01:00:00Z
+- rows used: 21. Rows left out: 2 of products other than Amazon S3, 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
 
 ### Requests of tier1
 

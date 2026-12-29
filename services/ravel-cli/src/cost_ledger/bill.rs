@@ -3,8 +3,8 @@
 //!
 //! A delivery is an AWS Data Export (CUR 2.0, hourly, resource ids included) as
 //! CSV, plain or gzip, and holds the whole account. [`Export::read`] keeps the
-//! usage of one bucket in a window of whole hours and counts every row it
-//! leaves out. A file it cannot take whole is a [`BillError`]. No count and no
+//! Amazon S3 usage of one bucket in a window of whole hours and counts every row
+//! it leaves out. A file it cannot take whole is a [`BillError`]. No count and no
 //! cost is a float.
 
 mod decimal;
@@ -304,21 +304,23 @@ pub enum BillError {
          not hourly"
     )]
     NotHourly { line: u64, from: String, to: String },
-    #[error("no row of the export has the bucket {0:?} in line_item_resource_id, in any hour")]
+    #[error(
+        "no Amazon S3 row of the export has the bucket {0:?} in line_item_resource_id, in any hour"
+    )]
     NoSuchBucket(String),
     #[error(
-        "the files hold no request row of tier 1 or 2, of any bucket, so nothing says which hours \
-         they cover"
+        "the files hold no Amazon S3 request row of tier 1 or 2, of any bucket, so nothing says \
+         which hours they cover"
     )]
     NoRequestRow,
     #[error(
-        "the earliest request row of tier 1 or 2 in the files starts at {earliest} and --bill-from \
-         is {from}, so a file of an earlier period may be missing"
+        "the earliest Amazon S3 request row of tier 1 or 2 in the files, of any bucket, starts at \
+         {earliest} and --bill-from is {from}, so a file of an earlier period may be missing"
     )]
     StartsLate { earliest: String, from: String },
     #[error(
-        "the latest request row of tier 1 or 2 in the files ends at {latest} and --bill-to is \
-         {to}, so the delivery may not hold the window yet"
+        "the latest Amazon S3 request row of tier 1 or 2 in the files, of any bucket, ends at \
+         {latest} and --bill-to is {to}, so the delivery may not hold the window yet"
     )]
     NotDelivered { latest: String, to: String },
 }
@@ -328,6 +330,7 @@ struct Columns {
     line_item_type: usize,
     start: usize,
     end: usize,
+    product: usize,
     usage_type: usize,
     operation: usize,
     resource: usize,
@@ -340,6 +343,7 @@ struct Columns {
 const LINE_ITEM_TYPE: &str = "line_item_line_item_type";
 const START: &str = "line_item_usage_start_date";
 const END: &str = "line_item_usage_end_date";
+const PRODUCT: &str = "line_item_product_code";
 const USAGE_TYPE: &str = "line_item_usage_type";
 const OPERATION: &str = "line_item_operation";
 const RESOURCE: &str = "line_item_resource_id";
@@ -347,6 +351,9 @@ const AMOUNT: &str = "line_item_usage_amount";
 const COST: &str = "line_item_unblended_cost";
 const CURRENCY: &str = "line_item_currency_code";
 const UNIT: &str = "pricing_unit";
+
+/// The product code of the rows that the ledger reads.
+const AMAZON_S3: &str = "AmazonS3";
 
 impl Columns {
     fn find(header: &csv::StringRecord) -> Result<Columns, BillError> {
@@ -366,6 +373,7 @@ impl Columns {
             line_item_type: at(LINE_ITEM_TYPE)?,
             start: at(START)?,
             end: at(END)?,
+            product: at(PRODUCT)?,
             usage_type: at(USAGE_TYPE)?,
             operation: at(OPERATION)?,
             resource: at(RESOURCE)?,
@@ -446,6 +454,9 @@ pub struct UsageKey {
 /// How many rows of the files are where. Every row is in one of the counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RowCounts {
+    /// Rows of another product than Amazon S3, whatever their resource id. The
+    /// other counts are of Amazon S3 rows.
+    pub other_products: u64,
     pub kept: u64,
     pub other_buckets: u64,
     /// Rows with an empty resource id, such as an account's credits.
@@ -457,7 +468,8 @@ pub struct RowCounts {
 
 impl RowCounts {
     fn all(&self) -> u64 {
-        self.kept
+        self.other_products
+            + self.kept
             + self.other_buckets
             + self.no_bucket
             + self.outside_window
@@ -470,8 +482,8 @@ impl RowCounts {
 pub struct Export {
     /// The files with how many rows each has.
     pub files: Vec<(String, u64)>,
-    /// From the earliest start to the latest end of the usage rows of tier 1 and
-    /// 2, of any bucket or none. `None` without such a row.
+    /// From the earliest start to the latest end of the Amazon S3 request rows
+    /// of tier 1 or 2, of any bucket or none. `None` without such a row.
     pub request_hours: Option<Window>,
     pub rows: RowCounts,
     pub requests: BTreeMap<(Tier, String), Requests>,
@@ -550,6 +562,10 @@ impl Export {
         bucket: &str,
         window: Window,
     ) -> anyhow::Result<()> {
+        if row.text(columns.product) != AMAZON_S3 {
+            self.rows.other_products += 1;
+            return Ok(());
+        }
         let line_item_type = row.text(columns.line_item_type);
         let usage_type = row.text(columns.usage_type);
         let tier = Tier::of_usage_type(usage_type);

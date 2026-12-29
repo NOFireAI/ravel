@@ -589,7 +589,7 @@
     "files": [
       {
         "file": "bill.csv",
-        "rows": 29
+        "rows": 31
       }
     ],
     "bucket": "ravel-cost-fixture",
@@ -603,6 +603,7 @@
     "latest_usage_end": "2026-12-29T01:00:00Z",
     "rows": {
       "kept": 21,
+      "other_products": 2,
       "other_buckets": 3,
       "no_bucket": 1,
       "outside_window": 2,

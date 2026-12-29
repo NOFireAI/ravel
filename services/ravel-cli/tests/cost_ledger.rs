@@ -1169,12 +1169,13 @@ fn the_guide_has_every_field_and_the_figures_of_the_fixture() {
     );
 }
 
-// The bill. The window is the first three hours of 2026-12-28. The request rows
-// of the fixture delivery begin an hour before it and end at 01:00 of the next
-// day.
+// The bill. The window is the first three hours of 2026-12-28. The Amazon S3
+// request rows of the fixture delivery begin an hour before it and end at 01:00
+// of the next day. A request row of another product ends two hours later.
 
 const FROM: &str = "2026-12-28T00:00:00Z";
 const TO: &str = "2026-12-28T03:00:00Z";
+const OTHER_PRODUCT: &str = ",AmazonCloudFront,EUC1-Requests-Tier2,";
 const CONTRIBUTOR: &str = "tier2:2:store qualify, run from the operator's shell";
 
 fn bill_args<'a>(tier1: &'a str, tier2: &'a str) -> Vec<&'a str> {
@@ -1390,18 +1391,20 @@ fn the_bill_figures_of_the_fixture_are_the_ones_computed_by_hand() {
     assert_eq!(1050 + 345 + 31, 1426);
     assert_eq!(report["requests"]["total"]["attempts"], 1426);
 
-    // 6 + 10 + 5 rows of the three hours, and 29 rows in the file.
+    // 6 + 10 + 5 rows of the three hours, and 31 rows in the file. One of the two
+    // rows of another product has the bucket as its resource id, in the window.
     assert_eq!(
         bill["rows"],
         json!({
             "kept": 21,
+            "other_products": 2,
             "other_buckets": 3,
             "no_bucket": 1,
             "outside_window": 2,
             "other_line_item_types": {"Credit": 1, "Tax": 1},
         })
     );
-    assert_eq!(bill["files"], json!([{"file": "bill.csv", "rows": 29}]));
+    assert_eq!(bill["files"], json!([{"file": "bill.csv", "rows": 31}]));
     assert_eq!(bill["earliest_usage_start"], "2026-12-27T23:00:00Z");
     assert_eq!(bill["latest_usage_end"], "2026-12-29T01:00:00Z");
     // 2 * 20.9 is 41.8 nanodollars, cut once. 322,191.78 of storage.
@@ -1497,7 +1500,7 @@ fn a_delivery_in_two_files_gives_the_same_tiers() {
     let mut expected = bill_golden();
     expected["bill"]["files"] = json!([
         {"file": "bill.csv", "rows": 12},
-        {"file": "second.csv", "rows": 17},
+        {"file": "second.csv", "rows": 19},
     ]);
     assert_eq!(report, expected);
 
@@ -1650,7 +1653,7 @@ fn a_bill_that_cannot_be_joined_is_refused() {
         let message = bill_refusal(bill, args);
         assert!(message.contains(problem), "{problem}\n{message}");
     };
-    // The request rows end at 01:00 of 2026-12-29.
+    // The Amazon S3 request rows end at 01:00 of 2026-12-29.
     let to = |time| with_arg(args(), "--bill-to", time);
     stdout(&ledger_with_bill(
         whole.as_bytes(),
@@ -1659,8 +1662,8 @@ fn a_bill_that_cannot_be_joined_is_refused() {
     refused(
         &whole,
         &to("2026-12-29T02:00:00Z"),
-        "the latest request row of tier 1 or 2 in the files ends at 2026-12-29T01:00:00Z and \
-         --bill-to is 2026-12-29T02:00:00Z, so the delivery may not hold the window yet",
+        "the latest Amazon S3 request row of tier 1 or 2 in the files, of any bucket, ends at \
+         2026-12-29T01:00:00Z and --bill-to is 2026-12-29T02:00:00Z, so the delivery may not hold the window yet",
     );
     for time in [FROM, "2026-12-27T23:00:00Z"] {
         refused(
@@ -1672,7 +1675,7 @@ fn a_bill_that_cannot_be_joined_is_refused() {
     refused(
         &whole,
         &with_arg(args(), "--bill-bucket", "ravel-cost-fixtures"),
-        "no row of the export has the bucket \"ravel-cost-fixtures\"",
+        "no Amazon S3 row of the export has the bucket \"ravel-cost-fixtures\"",
     );
 
     // Line 3 is the first row of the window: 400.0 PutObject for 0.00216.
@@ -1719,6 +1722,7 @@ fn a_bill_that_cannot_be_joined_is_refused() {
         "line_item_line_item_type",
         "line_item_usage_start_date",
         "line_item_usage_end_date",
+        "line_item_product_code",
         "line_item_usage_type",
         "line_item_operation",
         "line_item_resource_id",
@@ -1753,8 +1757,8 @@ fn only_a_request_row_says_that_the_window_is_delivered() {
     let message = bill_refusal(&bill, &to("2026-12-28T07:00:00Z"));
     assert!(
         message.contains(
-            "the latest request row of tier 1 or 2 in the files ends at 2026-12-28T04:00:00Z and \
-             --bill-to is 2026-12-28T07:00:00Z, so the delivery may not hold the window yet"
+            "the latest Amazon S3 request row of tier 1 or 2 in the files, of any bucket, ends at \
+             2026-12-28T04:00:00Z and --bill-to is 2026-12-28T07:00:00Z, so the delivery may not hold the window yet"
         ),
         "{message}"
     );
@@ -1765,18 +1769,70 @@ fn only_a_request_row_says_that_the_window_is_delivered() {
 
     let bill: String = whole
         .lines()
-        .filter(|line| !line.contains(",Usage,") || !line.contains("Requests-Tier"))
+        .filter(|line| {
+            !line.contains(",Usage,")
+                || !line.contains("Requests-Tier")
+                || line.contains(OTHER_PRODUCT)
+        })
         .map(|line| format!("{line}\n"))
         .collect();
-    assert_eq!(bill.lines().count(), 9, "the header and 8 rows\n{bill}");
+    assert_eq!(bill.lines().count(), 11, "the header and 10 rows\n{bill}");
+    assert_eq!(bill.matches(OTHER_PRODUCT).count(), 2);
     let message = bill_refusal(&bill, &bill_args("-10..0", "0..5"));
     assert!(
-        message.contains("the files hold no request row of tier 1 or 2, of any bucket"),
+        message.contains("the files hold no Amazon S3 request row of tier 1 or 2, of any bucket"),
         "{message}"
     );
 }
 
-/// The first request row of the fixture starts at 23:00 of 2026-12-27.
+/// The Amazon S3 request rows of the fixture end at 01:00 of 2026-12-29 and start
+/// at 23:00 of 2026-12-27. A request row of another product beyond either end
+/// does not move it.
+#[test]
+fn a_request_row_of_another_product_does_not_deliver_the_window() {
+    let bill = fixture("bill.csv");
+    let later = "2026-12-29T02:00:00.000Z,2026-12-29T03:00:00.000Z,AmazonCloudFront,\
+                 EUC1-Requests-Tier2,";
+    assert_eq!(bill.matches(later).count(), 1);
+    let args = |name, time| with_arg(bill_args("-1000..1000", "-1000..1000"), name, time);
+    let message = bill_refusal(&bill, &args("--bill-to", "2026-12-29T03:00:00Z"));
+    assert!(
+        message.contains("of any bucket, ends at 2026-12-29T01:00:00Z and --bill-to is"),
+        "{message}"
+    );
+    let earlier = later
+        .replace("2026-12-29T02:", "2026-12-27T20:")
+        .replace("2026-12-29T03:", "2026-12-27T21:");
+    let bill = bill.replace(later, &earlier);
+    let message = bill_refusal(&bill, &args("--bill-from", "2026-12-27T20:00:00Z"));
+    assert!(
+        message.contains("of any bucket, starts at 2026-12-27T23:00:00Z and --bill-from is"),
+        "{message}"
+    );
+}
+
+/// A row of another product with the bucket as its resource id does not say that
+/// the export holds the bucket.
+#[test]
+fn a_bucket_that_only_another_product_names_is_refused() {
+    let bill = fixture("bill.csv").replace(
+        ",AmazonCloudFront,EUC1-Requests-Tier2,GetObject,ravel-cost-fixture,",
+        ",AmazonCloudFront,EUC1-Requests-Tier2,GetObject,only-elsewhere,",
+    );
+    assert_eq!(bill.matches(",only-elsewhere,").count(), 1);
+    let args = with_arg(
+        bill_args("-2000..2000", "-2000..2000"),
+        "--bill-bucket",
+        "only-elsewhere",
+    );
+    let message = bill_refusal(&bill, &args);
+    assert!(
+        message.contains("no Amazon S3 row of the export has the bucket \"only-elsewhere\""),
+        "{message}"
+    );
+}
+
+/// The first Amazon S3 request row of the fixture starts at 23:00 of 2026-12-27.
 #[test]
 fn a_window_does_not_start_before_the_first_request_row() {
     let bill = fixture("bill.csv");
@@ -1789,15 +1845,16 @@ fn a_window_does_not_start_before_the_first_request_row() {
     let message = bill_refusal(&bill, &from("2026-12-27T22:00:00Z"));
     assert!(
         message.contains(
-            "the earliest request row of tier 1 or 2 in the files starts at 2026-12-27T23:00:00Z \
-             and --bill-from is 2026-12-27T22:00:00Z, so a file of an earlier period may be missing"
+            "the earliest Amazon S3 request row of tier 1 or 2 in the files, of any bucket, starts at \
+             2026-12-27T23:00:00Z and --bill-from is 2026-12-27T22:00:00Z, so a file of an earlier period may be missing"
         ),
         "{message}"
     );
 }
 
 /// An empty rate, a cost, an amount and a currency of another bucket and the
-/// times of a credit are not read, so the report is the pinned one.
+/// times of a credit and of another product are not read, so the report is the
+/// pinned one.
 #[test]
 fn a_value_that_the_join_does_not_use_cannot_refuse_the_bill() {
     let mut bill = fixture("bill.csv");
@@ -1810,6 +1867,11 @@ fn a_value_that_the_join_does_not_use_cannot_refuse_the_bill() {
             ",Credit,2026-12-28T01:00:00.000Z,2026-12-28T02:00:00.000Z,",
             ",Credit,,,",
             2,
+        ),
+        (
+            ",2026-12-29T02:00:00.000Z,2026-12-29T03:00:00.000Z,AmazonCloudFront,",
+            ",,,AmazonCloudFront,",
+            1,
         ),
     ] {
         assert_eq!(bill.matches(from).count(), rows, "{from}");

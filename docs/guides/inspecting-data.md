@@ -1562,7 +1562,7 @@ no data PUTs and no cost per billion rows.
 
 `--bill` joins a billing export of the bucket. The report then says, for each of
 the two request tiers, how many requests AWS billed and how many attempts the
-scrapes counted, and it lists what else was billed on the bucket.
+scrapes counted, and it lists what else Amazon S3 billed on the bucket.
 
 ```sh
 ravel-cli cost ledger --before before.prom --after after.prom \
@@ -1583,8 +1583,9 @@ ravel-cli cost ledger --before before.prom --after after.prom \
 - `--bill-from` and `--bill-to` are the hours that are joined. The first is
   included, the second is not. Each is a whole UTC hour. When both scrapes carry
   a time, both must lie in the window. `ravel-server` writes no time, and then
-  the report says that the window was not checked. The request rows of the files
-  must reach both ends of the window, as said below.
+  the report says that the window was not checked. The Amazon S3 request rows of
+  tier 1 or 2 in the files, of any bucket, must reach both ends of the window, as
+  said below.
 - `--bill-band-tier1` and `--bill-band-tier2` are the bands of the unexplained
   residuals, in requests. Both ends are included and may be negative. State them
   before the run.
@@ -1600,8 +1601,8 @@ Lines of this example report are left out at each `...`:
 ## Bill
 
 - window: from 2026-12-28T00:00:00Z to 2026-12-28T03:00:00Z, the end not included. The window was not checked against the scrapes, because a scrape carries no time.
-- the request rows of tier 1 and 2 in the files, of any bucket: the earliest starts at 2026-12-27T23:00:00Z, the latest ends at 2026-12-29T01:00:00Z
-- rows used: 21. Rows left out: 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
+- the Amazon S3 request rows of tier 1 or 2 in the files, of any bucket: the earliest starts at 2026-12-27T23:00:00Z, the latest ends at 2026-12-29T01:00:00Z
+- rows used: 21. Rows left out: 2 of products other than Amazon S3, 3 of other buckets, 1 of no bucket, 2 of the bucket outside the window, and of the bucket with another line item type: Credit 1, Tax 1
 
 ### Requests of tier1
 
@@ -1643,6 +1644,10 @@ Lines of this example report are left out at each `...`:
 
 - EUC1-Requests-SIA-Tier2: The server does not know the storage class of an object, so its attempts on objects of this class are counted in tier 1 or tier 2.
 ```
+
+Only rows whose `line_item_product_code` is `AmazonS3` are joined, listed or used
+to check the window. A row of another product is counted as left out, also when
+its resource id is the bucket.
 
 How to read a tier:
 
@@ -1698,12 +1703,12 @@ These end the command with a non-zero exit code and no report:
 
 - a file without a column that the join reads, or with one of them twice
 - a file larger than the bound, a damaged gzip file, or the same content twice
-- no row of the bucket in any hour: the name is probably wrong
-- files whose latest request row ends before `--bill-to`, because the delivery may
-  not hold the window yet
-- files whose earliest request row starts after `--bill-from`, because a file of an
+- no Amazon S3 row of the bucket in any hour: the name is probably wrong
+- files whose latest Amazon S3 request row of tier 1 or 2, of any bucket, ends
+  before `--bill-to`, because the delivery may not hold the window yet
+- files whose earliest such row starts after `--bill-from`, because a file of an
   earlier period, such as the month before, may be missing
-- files without a request row
+- files without such a row
 - a request row of the bucket that does not lie in one hour
 - a row of the bucket in the window in a currency other than USD, or a row of
   tier 1 or 2 whose unit is not `Requests`
@@ -1711,12 +1716,13 @@ These end the command with a non-zero exit code and no report:
 - a cost or an amount with a digit below 10^-18
 - attempts of an operation and kind that the command cannot map to a billed one
 
-In the checks of the window a request row is a `Usage` row of tier 1 or 2, of
-any bucket or of none. The report prints the start of the earliest and the end
-of the latest. A storage row, which ends with its day, a credit and a tax do not
-count. The check is of the two ends: hours without a row between them are not
-reported. When no bucket of the account had a request in the first or the last
-hour of the window, the window is refused too, and a shorter one is needed.
+In the checks of the window a request row is an Amazon S3 `Usage` row of tier 1
+or 2, of any bucket or of none. The report prints the start of the earliest and
+the end of the latest. A storage row, which ends with its day, a credit, a tax
+and a row of another product do not count. The check is of the two ends: hours
+without a row between them are not reported. When no bucket of the account had a
+request in the first or the last hour of the window, the window is refused too,
+and a shorter one is needed.
 
 ### Fields of the JSON form
 
@@ -1741,8 +1747,8 @@ an integer number of nanodollars.
 | `storage` | `complete`, `incomplete` (a sentence for each thing left out), `left_out` (the state rows that the inventory leaves out), `rows` with `storage_class`, `objects`, `bytes` and `nanodollars_per_month` (`null` when not priced), the sums `objects`, `bytes` and `nanodollars_per_month`, `priced_bytes`, `unpriced_bytes`. `null` without an inventory. |
 | `not_measured` | `item` and `reason` of each cost that the ledger leaves out |
 | `bill` | without `--bill`: `joined` (`false`) and `line` (`no bill joined`). With it: `joined` (`true`) and the fields of the next rows |
-| `bill`, with a bill | `files` (`file` and `rows` of each), `bucket`, `window` (`from`, `to`, `checked_against_scrapes`, and `check`, which says it as a sentence), `earliest_usage_start` and `latest_usage_end` (the start of the earliest and the end of the latest `Usage` row of tier 1 or 2 in the files, of any bucket or of none), `rows`, `tiers`, `attempts_in_no_tier`, `not_joined`, `rounding` and `statements`, as sentences |
-| `bill.rows` | how many rows of the files are where: `kept` (used), `other_buckets`, `no_bucket`, `outside_window`, `other_line_item_types` (rows of the bucket that are not usage, by type) |
+| `bill`, with a bill | `files` (`file` and `rows` of each), `bucket`, `window` (`from`, `to`, `checked_against_scrapes`, and `check`, which says it as a sentence), `earliest_usage_start` and `latest_usage_end` (the start of the earliest and the end of the latest Amazon S3 request row of tier 1 or 2 in the files, of any bucket or of none), `rows`, `tiers`, `attempts_in_no_tier`, `not_joined`, `rounding` and `statements`, as sentences |
+| `bill.rows` | how many rows of the files are where: `kept` (used), `other_products` (rows of a product other than Amazon S3, whatever their resource id; the other counts are of Amazon S3 rows), `other_buckets`, `no_bucket`, `outside_window`, `other_line_item_types` (rows of the bucket that are not usage, by type) |
 | `bill.tiers[]` | `tier`, `operations`, `billed_requests`, `counted_attempts`, `residual_requests`, `named_by_bill`, `named_by_caller`, `unexplained_requests`, `band` (`from`, `to`, `inside`), `billed_nanodollars`, `priced_nanodollars` (the counted attempts at the prices of the profile), `difference_nanodollars` |
 | `bill.tiers[].operations[]` | `operation`, `billed_requests`, `counted_attempts`, `difference_requests`, `billed_nanodollars` |
 | `bill.tiers[].named_by_bill` | `requests`, `billed_nanodollars`, and `operations` with `operation`, `requests` and `billed_nanodollars` |

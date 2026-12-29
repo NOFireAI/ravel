@@ -83,8 +83,8 @@ pub struct JoinedBill {
     pub files: Vec<BillFile>,
     pub bucket: String,
     pub window: BillWindow,
-    /// The start of the earliest request row of tier 1 or 2 in the files, of any
-    /// bucket or none.
+    /// The start of the earliest Amazon S3 request row of tier 1 or 2 in the
+    /// files, of any bucket or none.
     pub earliest_usage_start: String,
     /// The end of the latest such row.
     pub latest_usage_end: String,
@@ -116,8 +116,11 @@ pub struct BillWindow {
 /// The rows of the files. The counts add up to every row.
 #[derive(Debug, Serialize)]
 pub struct BillRows {
-    /// Usage of the bucket in the window.
+    /// Amazon S3 usage of the bucket in the window.
     pub kept: u64,
+    /// Rows of another product than Amazon S3, those with the bucket as their
+    /// resource id included. The other counts are of Amazon S3 rows.
+    pub other_products: u64,
     pub other_buckets: u64,
     pub no_bucket: u64,
     pub outside_window: u64,
@@ -325,6 +328,7 @@ pub fn join(
         latest_usage_end: bill::rfc3339(request_hours.to),
         rows: BillRows {
             kept: export.rows.kept,
+            other_products: export.rows.other_products,
             other_buckets: export.rows.other_buckets,
             no_bucket: export.rows.no_bucket,
             outside_window: export.rows.outside_window,
