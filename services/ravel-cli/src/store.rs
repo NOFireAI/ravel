@@ -2,6 +2,7 @@
 //! `RAVEL_AZURE_ACCOUNT` and `RAVEL_AZURE_CONTAINER` env vars with
 //! `ravel-server`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,16 +10,20 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, Parser, ValueEnum};
 use ravel_object_store::azure::{AzureConfig, AzureStore};
 use ravel_object_store::conformance::{
-    BucketControlPlane, BucketProtectionParams, BucketProtectionReport, ConditionState,
-    ProtectionConditionId, probe_bucket_protection,
+    BucketControlPlane, BucketProbes, BucketProtectionParams, BucketProtectionReport,
+    ConditionState, ProtectionConditionId, probe_bucket_lock_and_config, probe_bucket_protection,
 };
 use ravel_object_store::gcs::{GcsConfig, GcsStore};
+use ravel_object_store::instrument::StoreOp;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::s3::{
     S3AuthMode, S3Config, S3HttpConfig, S3Store, UploadIntegrity, is_loopback_endpoint,
     resolve_s3_allow_http,
 };
-use ravel_object_store::{GetRange, KmsRoutingStore, ObjectStoreBackend, StoreMetrics};
+use ravel_object_store::{
+    ForTask, GetRange, InstrumentedStore, KmsRoutingStore, ObjectStoreBackend, StoreMetrics,
+    StoreTask,
+};
 use ravel_types::{TenantHash, TenantId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -421,9 +426,58 @@ pub struct StoreArgs {
     /// The `--azure-*` flags given, recorded with [`Self::given_s3_flags`].
     #[arg(skip)]
     given_azure_flags: Option<Vec<String>>,
+
+    /// The store `--store memory` opens in place of a new empty one. See
+    /// [`StoreArgs::set_test_store`].
+    #[cfg(feature = "test-support")]
+    #[arg(skip)]
+    test_store: Option<TestStore>,
+
+    /// Where `--store s3` counts its requests. See
+    /// [`StoreArgs::set_test_s3_metrics`].
+    #[cfg(feature = "test-support")]
+    #[arg(skip)]
+    test_s3_metrics: Option<Arc<StoreMetrics>>,
+}
+
+/// The store a test hands to [`StoreArgs::set_test_store`].
+#[cfg(feature = "test-support")]
+struct TestStore(Arc<dyn ObjectStoreBackend>);
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for TestStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestStore")
+    }
 }
 
 impl StoreArgs {
+    /// Make every `--store memory` build of these args open `store`, so a test
+    /// can run a whole command, which builds its store more than once, over
+    /// objects it seeded and read the metrics of every call.
+    #[cfg(feature = "test-support")]
+    pub fn set_test_store(&mut self, store: Arc<dyn ObjectStoreBackend>) {
+        self.test_store = Some(TestStore(store));
+    }
+
+    /// Make every `--store s3` build of these args count its requests into
+    /// `metrics`, the per-tenant stores of `--tenant-kms-config` included, so a
+    /// test can run a whole command and read them by task. A store built with a
+    /// list page size (`store qualify`) is not counted there.
+    #[cfg(feature = "test-support")]
+    pub fn set_test_s3_metrics(&mut self, metrics: Arc<StoreMetrics>) {
+        self.test_s3_metrics = Some(metrics);
+    }
+
+    /// The handle one `--store s3` build counts its requests into.
+    fn s3_metrics(&self) -> Arc<StoreMetrics> {
+        #[cfg(feature = "test-support")]
+        if let Some(metrics) = &self.test_s3_metrics {
+            return Arc::clone(metrics);
+        }
+        Arc::default()
+    }
+
     /// Parse `argv` as store flags alone and record which `--s3-*` flags were
     /// given ([`StoreArgs::record_flag_sources`]).
     pub fn try_parse_recorded<I, T>(argv: I) -> Result<Self, clap::Error>
@@ -650,31 +704,127 @@ fn instance_role_credential_conflict(args: &StoreArgs) -> Option<anyhow::Error> 
     ))
 }
 
-pub fn build_store(args: &StoreArgs) -> anyhow::Result<Arc<dyn ObjectStoreBackend>> {
-    build_store_with_list_page_size(args, None)
-}
-
-/// Same as [`build_store`], with an explicit override for the store's list
-/// page size (`None` keeps each backend's own default). Exists for `store
-/// qualify`, which must declare the exact page size it built so the
-/// conformance suite's cross-page probe can be told the real boundary to
-/// cross ([`ravel_object_store::conformance::run_conformance_suite`]).
-pub fn build_store_with_list_page_size(
-    args: &StoreArgs,
-    page_size: Option<usize>,
-) -> anyhow::Result<Arc<dyn ObjectStoreBackend>> {
-    Ok(build_store_handle(args, page_size)?.backend())
-}
-
-/// A built store that keeps the concrete [`S3Store`] when the backend is S3.
+/// The handles a command takes to the store it runs against, each tagged with
+/// the task its calls count under (ADR-5559 decision 1).
 ///
-/// The bucket-protection probes answer from the concrete type: `S3Store`
-/// reads the bucket's configuration, while the same store held as
-/// `dyn ObjectStoreBackend` reports every condition unknown. `store qualify`
-/// and `store verify-protection` take this so they reach the real answers;
-/// every other command uses [`BuiltStore::backend`].
+/// Built by consuming the untagged handle, which has no accessor, so a command
+/// that builds its store through this module has no untagged one to pass on.
+/// Which commands take which handle is listed in
+/// docs/object-store-contract.md.
 #[derive(Clone)]
-pub enum BuiltStore {
+pub struct TaskStores(Arc<dyn ObjectStoreBackend>);
+
+impl TaskStores {
+    fn new(untagged: Arc<dyn ObjectStoreBackend>) -> Self {
+        TaskStores(untagged)
+    }
+
+    /// Commands that change or read control state, and the tenancy check that
+    /// runs before a command.
+    pub fn control(&self) -> Arc<dyn ObjectStoreBackend> {
+        self.0.for_task(StoreTask::Control)
+    }
+
+    /// Commands that only read, to inspect, verify or export, whatever group
+    /// they are in: `maintain status` takes this one. A command that reads
+    /// control state takes [`TaskStores::control`].
+    pub fn harness(&self) -> Arc<dyn ObjectStoreBackend> {
+        self.0.for_task(StoreTask::Harness)
+    }
+
+    /// `catalog fold`, the catalog resolves inside it included.
+    pub fn fold(&self) -> Arc<dyn ObjectStoreBackend> {
+        self.0.for_task(StoreTask::Fold)
+    }
+
+    /// The `maintain` commands that write, their dry runs included. They derive
+    /// the handle of their compactions from this one.
+    pub fn maintenance(&self) -> Arc<dyn ObjectStoreBackend> {
+        self.0.for_task(StoreTask::Maintenance)
+    }
+
+    /// `load`, which derives the handle of `--fold-after-load` from this one.
+    pub fn ingest(&self) -> Arc<dyn ObjectStoreBackend> {
+        self.0.for_task(StoreTask::Ingest)
+    }
+
+    /// A command that runs a query. Each call takes the task of the read phase
+    /// it is in, and `unattributed` outside any phase.
+    pub fn query(&self) -> Arc<dyn ObjectStoreBackend> {
+        self.0.for_query()
+    }
+}
+
+pub fn build_store(args: &StoreArgs) -> anyhow::Result<TaskStores> {
+    let untagged = match open_store(args, None)? {
+        OpenedStore::S3 { store, .. } => store as Arc<dyn ObjectStoreBackend>,
+        OpenedStore::Other(store) => store,
+    };
+    Ok(TaskStores::new(untagged))
+}
+
+/// The store calls a command's report counted, by task and then by operation:
+/// each task with a call, and `unattributed` always. A call that returned is
+/// counted, whatever it answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TaskCalls(BTreeMap<&'static str, BTreeMap<&'static str, u64>>);
+
+impl TaskCalls {
+    /// The key a JSON report carries this under, and the first word of each
+    /// line of a text report.
+    pub const FIELD: &'static str = "store_calls_by_task";
+
+    /// One line per task, each ending in a newline.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for (task, ops) in &self.0 {
+            out.push_str(&format!("{}: task={task}", Self::FIELD));
+            for (op, calls) in ops {
+                out.push_str(&format!(" {op}={calls}"));
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Counts the calls a command makes through one handle.
+pub struct TaskCallMeter(Arc<StoreMetrics>);
+
+impl TaskCallMeter {
+    /// A handle that forwards to `store` and counts each call under the task
+    /// `store` carries, or under that of a handle derived from the returned one.
+    pub fn wrap(store: Arc<dyn ObjectStoreBackend>) -> (Arc<dyn ObjectStoreBackend>, Self) {
+        let metered = InstrumentedStore::new(store);
+        let meter = TaskCallMeter(metered.metrics());
+        (Arc::new(metered), meter)
+    }
+
+    /// The calls counted so far.
+    pub fn calls(&self) -> TaskCalls {
+        let by_op = |task| {
+            let snapshot = self.0.task_snapshot(task);
+            StoreOp::ALL
+                .map(|op| (op.name(), snapshot.op(op).calls))
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
+        TaskCalls(
+            StoreTask::ALL
+                .into_iter()
+                .map(|task| (task, by_op(task)))
+                .filter(|(task, ops)| {
+                    *task == StoreTask::Unattributed || ops.values().any(|calls| *calls > 0)
+                })
+                .map(|(task, ops)| (task.name(), ops))
+                .collect(),
+        )
+    }
+}
+
+/// The backend [`open_store`] constructed, untagged. Private to this module:
+/// [`TaskStores`] and [`BuiltStore`] are what leaves it.
+enum OpenedStore {
     S3 {
         store: Arc<S3Store>,
         /// The checksum settings the store was built with, which the store
@@ -684,13 +834,65 @@ pub enum BuiltStore {
     Other(Arc<dyn ObjectStoreBackend>),
 }
 
+/// The store `store qualify` and `store verify-protection` run against: a
+/// data-plane handle tagged `control`, and the concrete [`S3Store`] beside it
+/// when the backend is S3.
+///
+/// The bucket-protection probes answer from the concrete type: `S3Store`
+/// reads the bucket's configuration, while the same store held as
+/// `dyn ObjectStoreBackend` reports every condition unknown. Every other
+/// command takes its handle from a [`TaskStores`].
+///
+/// The concrete store is untagged and its field is private, so a caller
+/// reaches it only through the methods here. They ask it for the bucket's
+/// configuration, whose requests are counted in a block that has no task, and
+/// for a counter it keeps. A data-plane call goes through
+/// [`BuiltStore::backend`].
+#[derive(Clone)]
+pub struct BuiltStore {
+    data: Arc<dyn ObjectStoreBackend>,
+    s3: Option<ConcreteS3>,
+}
+
+#[derive(Clone)]
+struct ConcreteS3 {
+    store: Arc<S3Store>,
+    http: S3HttpConfig,
+}
+
 impl BuiltStore {
-    /// The data-plane handle every command uses.
-    pub fn backend(&self) -> Arc<dyn ObjectStoreBackend> {
-        match self {
-            BuiltStore::S3 { store, .. } => Arc::clone(store) as Arc<dyn ObjectStoreBackend>,
-            BuiltStore::Other(store) => Arc::clone(store),
+    /// `store` held through the trait alone: every bucket probe reports
+    /// unknown and the stored-checksum echo check does not run.
+    pub fn from_backend(store: Arc<dyn ObjectStoreBackend>) -> Self {
+        BuiltStore {
+            data: store.for_task(StoreTask::Control),
+            s3: None,
         }
+    }
+
+    /// The data-plane handle, tagged `control`.
+    pub fn backend(&self) -> Arc<dyn ObjectStoreBackend> {
+        Arc::clone(&self.data)
+    }
+
+    /// The object-lock and bucket-configuration probes, read from the bucket
+    /// when the backend is S3.
+    pub async fn bucket_probes(&self) -> BucketProbes {
+        match &self.s3 {
+            Some(s3) => probe_bucket_lock_and_config(s3.store.as_ref()).await,
+            None => probe_bucket_lock_and_config(self.data.as_ref()).await,
+        }
+    }
+
+    /// The checksum settings the S3 store was built with; `None` for another
+    /// backend.
+    pub fn s3_http(&self) -> Option<&S3HttpConfig> {
+        self.s3.as_ref().map(|s3| &s3.http)
+    }
+
+    /// [`S3Store::get_unverified`]; `None` for another backend.
+    pub fn s3_get_unverified(&self) -> Option<u64> {
+        self.s3.as_ref().map(|s3| s3.store.get_unverified())
     }
 }
 
@@ -864,6 +1066,9 @@ fn load_tenant_kms_config(
 /// written to `log`; nothing is written to the store and the plain store is
 /// returned.
 ///
+/// The key-epoch record is a control record, so the calls made here count
+/// under `control`.
+///
 /// Must run after the tenant-hash scheme is installed, since it hashes
 /// `tenant`.
 pub async fn build_tenant_data_store(
@@ -873,7 +1078,7 @@ pub async fn build_tenant_data_store(
     dry_run: bool,
     now_ns: i64,
     log: &mut (dyn std::io::Write + Send),
-) -> anyhow::Result<Arc<dyn ObjectStoreBackend>> {
+) -> anyhow::Result<TaskStores> {
     let Some(path) = kms_args.tenant_kms_config.as_deref() else {
         return build_store(args);
     };
@@ -886,16 +1091,19 @@ pub async fn build_tenant_data_store(
         )
     };
 
-    let store: Arc<dyn ObjectStoreBackend> = if dry_run {
+    let stores = if dry_run {
         let plain = build_store(args)?;
-        ravel_catalog::tenant_kms::check_tenant_kms_records(plain.as_ref(), &only_this_tenant)
-            .await
-            .map_err(routing_failed)?;
+        ravel_catalog::tenant_kms::check_tenant_kms_records(
+            plain.control().as_ref(),
+            &only_this_tenant,
+        )
+        .await
+        .map_err(routing_failed)?;
         plain
     } else {
         let s3 = s3_config(args)?;
         let http = args.s3_http_config();
-        let metrics = Arc::new(StoreMetrics::default());
+        let metrics = args.s3_metrics();
         let base =
             S3Store::with_http_config_and_metrics(s3.clone(), http.clone(), Arc::clone(&metrics))
                 .map_err(|err| anyhow::anyhow!("failed to build S3 store: {err}"))?;
@@ -907,14 +1115,14 @@ pub async fn build_tenant_data_store(
         ));
         ravel_catalog::tenant_kms::configure_tenant_kms_with_policy(
             kms.as_ref(),
-            kms.as_ref(),
+            kms.for_task(StoreTask::Control).as_ref(),
             &only_this_tenant,
             now_ns,
             ravel_catalog::tenant_kms::KeyChangePolicy::Refuse,
         )
         .await
         .map_err(routing_failed)?;
-        kms
+        TaskStores::new(kms)
     };
     match config.key_for(&tenant_id) {
         Some(key_arn) => writeln!(
@@ -927,19 +1135,39 @@ pub async fn build_tenant_data_store(
              the bucket's default encryption, as ravel-server's do"
         )?,
     }
-    Ok(store)
+    Ok(stores)
 }
 
-/// [`build_store_with_list_page_size`], keeping the concrete S3 store
-/// ([`BuiltStore`]).
+/// The store `store qualify` and `store verify-protection` run against, whose
+/// data-plane handle is tagged `control`, with an optional override of the list
+/// page size (`None` keeps each backend's own default). `store qualify` must
+/// declare the exact page size it built so the conformance suite's cross-page
+/// probe can be told the real boundary to cross
+/// ([`ravel_object_store::conformance::run_conformance_suite`]).
 pub fn build_store_handle(
     args: &StoreArgs,
     page_size: Option<usize>,
 ) -> anyhow::Result<BuiltStore> {
+    Ok(match open_store(args, page_size)? {
+        OpenedStore::Other(store) => BuiltStore::from_backend(store),
+        OpenedStore::S3 { store, http } => BuiltStore {
+            data: store.for_task(StoreTask::Control),
+            s3: Some(ConcreteS3 { store, http }),
+        },
+    })
+}
+
+/// Construct the backend `args` names, untagged. Private: [`build_store`] and
+/// [`build_store_handle`] tag what it returns.
+fn open_store(args: &StoreArgs, page_size: Option<usize>) -> anyhow::Result<OpenedStore> {
     match args.store_kind() {
         StoreKind::Memory => {
             refuse_given_azure_flags(args, StoreKind::Memory)?;
-            Ok(BuiltStore::Other(Arc::new(match page_size {
+            #[cfg(feature = "test-support")]
+            if let Some(TestStore(store)) = &args.test_store {
+                return Ok(OpenedStore::Other(Arc::clone(store)));
+            }
+            Ok(OpenedStore::Other(Arc::new(match page_size {
                 Some(n) => MemoryStore::with_page_size(n),
                 None => MemoryStore::new(),
             })))
@@ -948,11 +1176,13 @@ pub fn build_store_handle(
             let config = s3_config(args)?;
             let http = args.s3_http_config();
             let store = match page_size {
-                None => S3Store::with_http_config(config, http.clone()),
+                None => {
+                    S3Store::with_http_config_and_metrics(config, http.clone(), args.s3_metrics())
+                }
                 Some(n) => S3Store::with_http_config_and_page_size(config, http.clone(), n),
             }
             .map_err(|err| anyhow::anyhow!("failed to build S3 store: {err}"))?;
-            Ok(BuiltStore::S3 {
+            Ok(OpenedStore::S3 {
                 store: Arc::new(store),
                 http,
             })
@@ -961,12 +1191,12 @@ pub fn build_store_handle(
             let config = gcs_config(args, page_size)?;
             let store = GcsStore::new(config)
                 .map_err(|err| anyhow::anyhow!("failed to build GCS store: {err}"))?;
-            Ok(BuiltStore::Other(Arc::new(store)))
+            Ok(OpenedStore::Other(Arc::new(store)))
         }
         StoreKind::Azure => {
             let config = azure_config(args, page_size)?;
             let store = construct_azure_store(config)?;
-            Ok(BuiltStore::Other(Arc::new(store)))
+            Ok(OpenedStore::Other(Arc::new(store)))
         }
     }
 }
@@ -1168,8 +1398,8 @@ pub async fn read_bytes(args: &StoreArgs, key_or_path: &str) -> anyhow::Result<V
             ),
         );
     }
-    let store = build_store(args)?;
-    let outcome = store
+    let outcome = build_store(args)?
+        .harness()
         .get(key_or_path, GetRange::Full)
         .await
         .map_err(|err| anyhow::anyhow!("failed to fetch {key_or_path}: {err}"))?;
@@ -1244,9 +1474,9 @@ pub async fn verify_protection(
     store: &BuiltStore,
     expectations: ProtectionExpectations,
 ) -> VerifyProtectionOutcome {
-    match store {
-        BuiltStore::S3 { store, .. } => verify_protection_with(store.as_ref(), expectations).await,
-        BuiltStore::Other(store) => verify_protection_with(store.as_ref(), expectations).await,
+    match &store.s3 {
+        Some(s3) => verify_protection_with(s3.store.as_ref(), expectations).await,
+        None => verify_protection_with(store.data.as_ref(), expectations).await,
     }
 }
 
@@ -1618,7 +1848,8 @@ mod tests {
         let store = tokio::task::spawn_blocking(move || build_store(&args))
             .await
             .expect("join")
-            .expect("instance-role build_store must construct against the mock IMDS");
+            .expect("instance-role build_store must construct against the mock IMDS")
+            .harness();
 
         store
             .put("t/k", Bytes::from_static(b"hello"), PutOptions::default())
@@ -1725,9 +1956,8 @@ mod tests {
     /// constructor every `ravel-cli` subcommand reaches, for the refusal.
     ///
     /// Non-vacuity (prove-the-test): restore `let allow_http =
-    /// endpoint.is_some();` in [`build_store_with_list_page_size`] and the
-    /// https case builds a plaintext-capable client while both refusals
-    /// vanish.
+    /// endpoint.is_some();` in [`s3_config`] and the https case builds a
+    /// plaintext-capable client while both refusals vanish.
     #[test]
     fn s3_endpoint_scheme_decides_allow_http_and_plaintext_non_loopback_needs_the_flag() {
         // https, and real AWS with no endpoint at all: never plaintext, so a
@@ -1743,7 +1973,8 @@ mod tests {
             "no endpoint (real AWS) must not enable allow_http"
         );
         build_store(&s3_args("https://s3.us-east-1.amazonaws.com", false))
-            .expect("an https endpoint must build");
+            .expect("an https endpoint must build")
+            .harness();
 
         // Loopback plaintext: allowed, and unflagged. Every local-development
         // launcher in this repo depends on this staying true.
@@ -1787,7 +2018,8 @@ mod tests {
             "--s3-allow-http must enable plaintext to a non-loopback host"
         );
         build_store(&s3_args("http://rustfs:9000", true))
-            .expect("--s3-allow-http must let a plaintext non-loopback endpoint build");
+            .expect("--s3-allow-http must let a plaintext non-loopback endpoint build")
+            .harness();
 
         // Scheme and host name are case-insensitive, so an upper-case
         // spelling decides the same way as the lower-case one.
@@ -2024,7 +2256,9 @@ mod tests {
         with_token.extend(["--s3-session-token", "sts-token"]);
         let args = StoreArgs::try_parse_from(with_token).expect("flags parse");
         assert_eq!(args.s3_session_token.as_deref(), Some("sts-token"));
-        build_store(&args).expect("a session token must not break construction");
+        build_store(&args)
+            .expect("a session token must not break construction")
+            .harness();
 
         let mut missing_file = base.to_vec();
         missing_file.extend(["--s3-credentials-file", "/nonexistent/ravel-creds.json"]);
@@ -2045,7 +2279,9 @@ mod tests {
         let file_path = file.path().to_str().expect("temp path is valid utf-8");
         with_file.extend(["--s3-credentials-file", file_path]);
         let args = StoreArgs::try_parse_from(with_file).expect("flags parse");
-        build_store(&args).expect("a readable --s3-credentials-file must build");
+        build_store(&args)
+            .expect("a readable --s3-credentials-file must build")
+            .harness();
     }
 
     // --- store verify-protection ---
@@ -2261,7 +2497,7 @@ mod tests {
         );
         assert_eq!(unreachable.exit_code, VERIFY_PROTECTION_UNKNOWN);
 
-        let memory = BuiltStore::Other(Arc::new(MemoryStore::new()));
+        let memory = BuiltStore::from_backend(Arc::new(MemoryStore::new()));
         let outcome = verify_protection(&memory, EXPECT_ALL).await;
         assert_eq!(outcome.exit_code, VERIFY_PROTECTION_UNKNOWN);
         assert_eq!(outcome.lines[8], RETENTION_NOT_CHECKED_LINE);
@@ -2431,7 +2667,7 @@ mod tests {
         let (endpoint, fake) =
             crate::fake_s3::spawn(crate::fake_s3::Echo::Stored, &compliant_bucket()).await;
         let built = build_store_handle(&s3_args(&endpoint, false), None).expect("s3 builds");
-        assert!(matches!(built, BuiltStore::S3 { .. }));
+        assert!(built.s3_http().is_some());
 
         let expectations = ProtectionExpectations {
             expect_replication: true,
@@ -2462,7 +2698,7 @@ mod tests {
         );
         assert_eq!(outcome.exit_code, VERIFY_PROTECTION_PASS);
 
-        let through_dyn = BuiltStore::Other(built.backend());
+        let through_dyn = BuiltStore::from_backend(built.backend());
         let outcome = verify_protection(&through_dyn, expectations).await;
         assert!(
             outcome.lines[..9]
@@ -2564,8 +2800,9 @@ mod tests {
             "--s3-secret-key",
             "test",
         ];
-        let default_store =
-            build_store(&StoreArgs::try_parse_from(argv.clone()).expect("parse")).expect("build");
+        let default_store = build_store(&StoreArgs::try_parse_from(argv.clone()).expect("parse"))
+            .expect("build")
+            .harness();
         default_store
             .put(
                 "t/default",
@@ -2576,8 +2813,9 @@ mod tests {
             .expect("put");
 
         argv.extend(["--s3-upload-integrity", "off"]);
-        let off_store =
-            build_store(&StoreArgs::try_parse_from(argv).expect("parse")).expect("build");
+        let off_store = build_store(&StoreArgs::try_parse_from(argv).expect("parse"))
+            .expect("build")
+            .harness();
         off_store
             .put("t/off", Bytes::from_static(b"hello"), PutOptions::default())
             .await
@@ -2615,7 +2853,7 @@ mod tests {
         assert_eq!(args.s3_upload_integrity, S3UploadIntegrity::Crc64Nvme);
         let built = build_store_handle(&args, Some(2))
             .expect("--list-page-size 2 builds under the default upload integrity");
-        assert!(matches!(built, BuiltStore::S3 { .. }));
+        assert!(built.s3_http().is_some());
         let store = built.backend();
         for key in ["t/pages/a", "t/pages/b", "t/pages/c"] {
             store

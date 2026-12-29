@@ -1445,10 +1445,10 @@ impl Catalog {
     /// fanning out many records cannot wait on permits it already holds.
     ///
     /// The sole funnel for every GET a query issues (ADR-0044 decision 2):
-    /// `accounting` is credited one [`AccountedOp::Get`] request
-    /// unconditionally, and its bytes only on success (`got.data.len()`,
-    /// mirroring `InstrumentedStore`'s convention that a failed GET moves no
-    /// bytes). Call sites never account for themselves.
+    /// `accounting` is credited one [`AccountedOp::Get`] request when the GET
+    /// is issued, whatever it answers, and its bytes only on success
+    /// (`got.data.len()`, mirroring `InstrumentedStore`'s convention that a
+    /// failed GET moves no bytes). Call sites never account for themselves.
     ///
     /// The HTTP requests the GET issued beyond its first are added to
     /// `accounting`'s extra GET requests on success and on error (ADR-5171
@@ -1460,8 +1460,8 @@ impl Catalog {
         accounting: &QueryAccounting,
     ) -> Result<GetOutcome, StoreError> {
         let _permits = self.acquire_request_permits(key).await?;
-        let result = tallied_get(accounting, self.store().get(key, range)).await;
         accounting.record_s3_request(AccountedOp::Get);
+        let result = tallied_get(accounting, self.store().get(key, range)).await;
         if let Ok(got) = &result {
             accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
         }
@@ -1573,9 +1573,9 @@ impl Catalog {
     /// acquired per page rather than one held across the whole listing.
     ///
     /// The sole funnel for every LIST a query issues (ADR-0044 decision 2):
-    /// `accounting` is credited one [`AccountedOp::List`] request per page,
-    /// unconditionally, mirroring `InstrumentedStore`'s convention that a
-    /// LIST never moves bytes.
+    /// `accounting` is credited one [`AccountedOp::List`] request per page
+    /// when the page is issued, whatever it answers, mirroring
+    /// `InstrumentedStore`'s convention that a LIST never moves bytes.
     ///
     /// Also the sole funnel for the ADR-0050 §2 LIST-prefix assertion: every
     /// returned key must begin with `tenant`'s prefix, or this is a hard
@@ -1603,8 +1603,8 @@ impl Catalog {
             MAX_LIST_PAGES,
             |_start_after, page_token| async move {
                 let _permits = self.acquire_request_permits(prefix).await?;
-                let page = self.store().list(prefix, page_token).await;
                 accounting.record_s3_request(AccountedOp::List);
+                let page = self.store().list(prefix, page_token).await;
                 Ok(page?)
             },
             |meta: ObjectMeta| {
@@ -3838,11 +3838,11 @@ impl Catalog {
                             });
                         }
                         let _permits = self.acquire_request_permits(prefix_ref).await?;
+                        accounting.record_s3_request(AccountedOp::List);
                         let page = self
                             .store()
                             .list_after(prefix_ref, start_after.as_deref(), page_token)
                             .await;
-                        accounting.record_s3_request(AccountedOp::List);
                         lists_issued.fetch_add(1, Ordering::Relaxed);
                         Ok(page?)
                     }
@@ -4057,11 +4057,11 @@ impl Catalog {
             MAX_LIST_PAGES,
             |start_after: Option<String>, page_token| async move {
                 let _permits = self.acquire_request_permits(prefix_ref).await?;
+                accounting.record_s3_request(AccountedOp::List);
                 let page = self
                     .store()
                     .list_after(prefix_ref, start_after.as_deref(), page_token)
                     .await;
-                accounting.record_s3_request(AccountedOp::List);
                 Ok(page?)
             },
             |meta: ObjectMeta| {
@@ -4577,14 +4577,14 @@ impl Catalog {
                     });
                 }
                 let _permits = self.acquire_request_permits(prefix_ref).await?;
+                // Accounted when the page is issued, so a page still in flight
+                // when a peer shard's refusal or error drops this future is
+                // counted.
+                accounting.record_s3_request(AccountedOp::List);
                 let page = self
                     .store()
                     .list_after(prefix_ref, start_after.as_deref(), page_token)
                     .await;
-                // Accounted when the page returns, so a page still in flight
-                // when a peer shard's refusal or error drops this future is
-                // issued to the store and not counted.
-                accounting.record_s3_request(AccountedOp::List);
                 Ok(page?)
             },
             |meta: ObjectMeta| {
@@ -15142,6 +15142,153 @@ mod tests {
         );
         assert_eq!(store.gets(), 3);
         assert_eq!(snap.total_s3_requests(), 3);
+    }
+
+    /// A read funnel that charges a query's accounting itself.
+    #[derive(Debug, Clone, Copy)]
+    enum FunnelSite {
+        GuardedGet,
+        GuardedListAll,
+        LatestIngestHourForShard,
+        ListShardHours,
+        ListShardByPrefix,
+    }
+
+    impl FunnelSite {
+        const ALL: [FunnelSite; 5] = [
+            FunnelSite::GuardedGet,
+            FunnelSite::GuardedListAll,
+            FunnelSite::LatestIngestHourForShard,
+            FunnelSite::ListShardHours,
+            FunnelSite::ListShardByPrefix,
+        ];
+
+        fn store_op(self) -> Op {
+            match self {
+                FunnelSite::GuardedGet => Op::Get,
+                _ => Op::List,
+            }
+        }
+
+        /// Issue this funnel's call; `Err` carries the failure's text.
+        async fn call(self, catalog: &Catalog, accounting: &QueryAccounting) -> Result<(), String> {
+            const HOUR: u32 = 500_000;
+            let (tenant, signal) = (tenant(), Signal::Metrics);
+            let prefix = keys::commit_shard_prefix(&tenant, signal, 0).expect("prefix");
+            match self {
+                FunnelSite::GuardedGet => catalog
+                    .guarded_get(&format!("{prefix}object"), GetRange::Full, accounting)
+                    .await
+                    .map(drop)
+                    .map_err(|err| err.to_string()),
+                FunnelSite::GuardedListAll => catalog
+                    .guarded_list_all(&tenant, &prefix, accounting)
+                    .await
+                    .map(drop)
+                    .map_err(|err| err.to_string()),
+                FunnelSite::LatestIngestHourForShard => catalog
+                    .latest_ingest_hour_for_shard(&tenant, signal, 0, HOUR, accounting)
+                    .await
+                    .map(drop)
+                    .map_err(|err| err.to_string()),
+                FunnelSite::ListShardHours => catalog
+                    .list_shard_hours(&tenant, signal, 0, HOUR - 1, HOUR, accounting)
+                    .await
+                    .map(drop)
+                    .map_err(|err| err.to_string()),
+                FunnelSite::ListShardByPrefix => catalog
+                    .list_shard_by_prefix(
+                        &tenant,
+                        signal,
+                        0,
+                        HOUR - 1,
+                        HOUR,
+                        &format!("t/{}/", tenant.to_hex()),
+                        &AtomicU64::new(0),
+                        accounting,
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|err| err.to_string()),
+            }
+        }
+    }
+
+    /// GET, LIST and HEAD requests charged, then bytes.
+    fn charged(accounting: &QueryAccounting) -> [u64; 4] {
+        let snap = accounting.snapshot();
+        [
+            snap.s3_requests(AccountedOp::Get),
+            snap.s3_requests(AccountedOp::List),
+            snap.s3_requests(AccountedOp::Head),
+            snap.total_s3_bytes(),
+        ]
+    }
+
+    /// One call at every funnel, in [`FunnelSite::ALL`] order: the GET funnel
+    /// charges one GET, each of the four LIST funnels one LIST, none a byte.
+    const ONE_CALL_EACH: [[u64; 4]; 5] = [
+        [1, 0, 0, 0],
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+    ];
+
+    /// A request dropped while the store holds it was issued, so the query's
+    /// accounting counts it, once, at every funnel (issue #3976).
+    ///
+    /// FLIP: moving a funnel's `record_s3_request` below its store await reads
+    /// four zeros for that funnel.
+    #[tokio::test]
+    async fn a_request_cancelled_after_issue_is_counted_once() {
+        let mut counts = Vec::new();
+        for site in FunnelSite::ALL {
+            let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+            let gate = store.hold(site.store_op(), None, Occurrence::Always);
+            let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+            let accounting = QueryAccounting::new();
+
+            tokio::select! {
+                biased;
+                answer = site.call(&catalog, &accounting) => {
+                    panic!("{site:?} answered while its call was held: {answer:?}")
+                }
+                () = gate.wait_until_held(1) => {}
+            }
+
+            counts.push(charged(&accounting));
+        }
+        assert_eq!(counts, ONE_CALL_EACH);
+    }
+
+    /// A request the store fails is counted once, at every funnel.
+    #[tokio::test]
+    async fn a_failed_request_is_counted_once() {
+        let mut counts = Vec::new();
+        for site in FunnelSite::ALL {
+            let plan = FaultPlan::empty().with_rule(Rule::new(
+                site.store_op(),
+                ScriptedFault::Permanent("simulated refusal".into()),
+            ));
+            let store = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+            let catalog = Catalog::new(store.clone(), config(1)).expect("catalog");
+            let accounting = QueryAccounting::new();
+
+            let err = site
+                .call(&catalog, &accounting)
+                .await
+                .expect_err("the store refuses the call");
+
+            assert!(err.contains("simulated refusal"), "{site:?}: {err}");
+            assert_eq!(
+                store.fault_count(site.store_op(), FaultKind::Permanent),
+                1,
+                "{site:?}"
+            );
+            counts.push(charged(&accounting));
+        }
+        assert_eq!(counts, ONE_CALL_EACH);
     }
 
     /// A content-addressed read served from the byte cache issues no store

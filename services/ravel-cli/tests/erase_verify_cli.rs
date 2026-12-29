@@ -69,7 +69,7 @@ fn s3_store(endpoint: &str) -> std::sync::Arc<dyn ObjectStoreBackend> {
     let mut argv = vec!["ravel-cli".to_string()];
     argv.extend(s3_flags(endpoint));
     let args = store::StoreArgs::try_parse_from(argv).expect("store flags parse");
-    store::build_store(&args).expect("s3 store")
+    store::build_store(&args).expect("s3 store").harness()
 }
 
 /// Publish one L0 metrics object in shard 0 of ingest hour `hour` with events

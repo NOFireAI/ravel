@@ -3190,10 +3190,19 @@ shard=0 hour=490000 sealed=true committed_rows=23 late_rows=0 superseded_rows=12
 shard=0 eligible_outstanding_rows=0 stranded_rows=11 oldest_eligible_hour=- oldest_eligible_age_s=-
 total buckets=1 committed_rows=23 late_rows=0 superseded_rows=12 eligible_outstanding_rows=0 unsealed_rows=0 stranded_rows=11
 requests list_pages=1 get=4 bytes_read=900 cache_hits=0
+store_calls_by_task: task=harness delete=0 get=4 head=0 list=1 list_delimited=0 put=0
+store_calls_by_task: task=unattributed delete=0 get=0 head=0 list=0 list_delimited=0 put=0
 ```
 
 `--json` prints the same report as one JSON object with `buckets`, `shards`,
-`totals` and `requests`.
+`totals`, `requests` and `store_calls_by_task`. The last one, also in the
+reports of `maintain copy-census` and `catalog fold`, splits the store calls of
+the command by the task they count under
+([Object-store contract](../../object-store-contract.md)). It lists each task
+that has a call, and `unattributed` always, which is expected to be zero. The
+startup read of `sys/tenancy` runs before the count starts and is not in it.
+Neither are the calls on the tenant's key-epoch record that `catalog fold`
+makes under `--tenant-kms-config`.
 
 ### Measuring the copy census of one log bucket
 
@@ -3243,7 +3252,8 @@ The report also carries `commit_records`, `late_commit_records_excluded`,
 records) count calls and response body bytes, and `census_catalog`,
 `census_exact` and `census_what_if` count the census's GETs and their body
 bytes. LIST pages report 0 bytes, and a retry inside the store client is
-not counted. `--json` prints the report as one JSON object; without it the
+not counted. `store_calls_by_task` splits the same calls by issuing task and
+operation. `--json` prints the report as one JSON object; without it the
 command prints one line per section.
 
 ### A log object compaction cannot rewrite

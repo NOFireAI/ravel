@@ -48,7 +48,7 @@ use ravel_ingest::{
 };
 use ravel_ipcrypt::rules::TenantRules;
 use ravel_logseg::{Bitmap, ColumnarLogBatch, DynCells, DynColumn, FieldType, stream_attrs_bytes};
-use ravel_object_store::ObjectStoreBackend;
+use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask};
 use ravel_otlp::logs_limits::LogIngestLimits;
 use ravel_otlp::normalize::{prometheus_family_name, sanitize_label_name, sanitize_metric_name};
 use ravel_otlp::promcompat::format_float;
