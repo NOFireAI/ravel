@@ -215,8 +215,12 @@ impl Reading {
         })
     }
 
+    /// Whether either scrape has a series of `family` for the mode.
     pub fn in_either(&self, family: &Family) -> bool {
-        self.before.has(family.name) || self.after.has(family.name)
+        [&self.before, &self.after]
+            .into_iter()
+            .flat_map(|scrape| scrape.samples(family.name))
+            .any(|sample| sample.labels.get("mode") == Some(&self.mode))
     }
 
     /// A family that both scrapes must have, with every series of `dense` in
