@@ -736,10 +736,14 @@ async fn usage_is_recorded_on_cancel_for_promql() {
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].0, h.tenant_hash);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    // The exact spend the resolve had reached when the gate held it: the two
-    // requests it issued before its first listing. Not a lower bound. Zero here
-    // is what a guard reading an unobserved live handle records.
-    assert_eq!(usage[0].2.total_s3_requests(), 2);
+    // 3 = the catalog HEAD GET and the pending-erasure LIST, both completed,
+    // plus the shard LIST in flight when the query was dropped. Not a lower
+    // bound. Zero here is what a guard reading an unobserved live handle
+    // records.
+    assert_eq!(
+        usage[0].2.total_s3_requests(),
+        SPEND_WITH_FIRST_LIST_IN_FLIGHT
+    );
     assert_eq!(h.cost.records().len(), 0);
 }
 
@@ -771,16 +775,26 @@ async fn usage_is_recorded_on_cancel_for_analytics() {
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].0, h.tenant_hash);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    assert_eq!(usage[0].2.total_s3_requests(), 2);
+    // 3 = the catalog HEAD GET and the pending-erasure LIST, both completed,
+    // plus the shard LIST in flight when the query was dropped.
+    assert_eq!(
+        usage[0].2.total_s3_requests(),
+        SPEND_WITH_FIRST_LIST_IN_FLIGHT
+    );
     assert_eq!(h.cost.records().len(), 0);
 }
 
-/// The spend one metrics-lane resolve reaches before it issues its first
-/// listing, and its total once it finishes. The log lane's resolve has the same
+/// The total of one metrics-lane resolve against an empty tenant: the catalog
+/// HEAD GET plus [`LISTS_PER_RESOLVE`]. The log lane's resolve has the same
 /// shape, which is what lets the mixed-lane and multi-selector figures below be
 /// written as a sum of named parts rather than one opaque number.
-const SPEND_BEFORE_FIRST_LIST: u64 = 2;
-const SPEND_PER_RESOLVE: u64 = 3;
+const SPEND_PER_RESOLVE: u64 = 1 + LISTS_PER_RESOLVE;
+/// The spend of a resolve dropped while its first listing, the shard LIST, is
+/// held: the catalog HEAD GET, that LIST, which counts because the catalog
+/// records a request when it issues it, and the pending-erasure LIST, which the
+/// resolve issues alongside it and which completed. On an empty tenant those
+/// are all the requests a resolve makes.
+const SPEND_WITH_FIRST_LIST_IN_FLIGHT: u64 = SPEND_PER_RESOLVE;
 /// Every resolve issues this many listings: one bounded shard listing plus the
 /// unconditional pending-erasure listing. It is what turns "the Nth lane" into
 /// the occurrence a hold must name.
@@ -909,7 +923,12 @@ async fn usage_is_recorded_on_cancel_for_a_log_only_promql_query() {
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].0, h.tenant_hash);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    assert_eq!(usage[0].2.total_s3_requests(), SPEND_BEFORE_FIRST_LIST);
+    // 3 = the log lane's catalog HEAD GET and pending-erasure LIST, both
+    // completed, plus its shard LIST in flight when the query was dropped.
+    assert_eq!(
+        usage[0].2.total_s3_requests(),
+        SPEND_WITH_FIRST_LIST_IN_FLIGHT
+    );
     assert_eq!(h.cost.records().len(), 0);
 }
 
@@ -943,12 +962,12 @@ async fn usage_on_cancel_sums_the_metrics_and_log_lanes() {
     let usage = h.usage.records();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    // The metrics lane in full, plus what the log lane had reached when the
-    // gate held it. Either part alone is a figure a lane-at-a-time view
+    // 6 = 3 for the metrics lane in full, plus 3 for the log lane, whose shard
+    // LIST was in flight when the gate held it. Either part alone is a figure a lane-at-a-time view
     // reports.
     assert_eq!(
         usage[0].2.total_s3_requests(),
-        SPEND_PER_RESOLVE + SPEND_BEFORE_FIRST_LIST
+        SPEND_PER_RESOLVE + SPEND_WITH_FIRST_LIST_IN_FLIGHT
     );
     assert_eq!(h.cost.records().len(), 0);
 }
@@ -985,9 +1004,11 @@ async fn usage_on_cancel_sums_every_selector_of_a_series_request() {
     let usage = h.usage.records();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
+    // 9 = 3 for each of the two finished resolves, plus 3 for the third, whose
+    // shard LIST was in flight when the gate held it.
     assert_eq!(
         usage[0].2.total_s3_requests(),
-        2 * SPEND_PER_RESOLVE + SPEND_BEFORE_FIRST_LIST
+        2 * SPEND_PER_RESOLVE + SPEND_WITH_FIRST_LIST_IN_FLIGHT
     );
     assert_eq!(h.cost.records().len(), 0);
 }
@@ -1030,21 +1051,24 @@ async fn usage_on_cancel_sums_both_attempts_of_a_retry() {
     let usage = h.usage.records();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    // The discarded attempt in full, its 404'd fetch included, plus what the
-    // second attempt had reached. A view that replaces on each attempt reports
+    // 8 = 4 for the discarded attempt's resolve, 1 for its 404'd fetch, and 3
+    // for the second attempt, whose shard LIST was in flight. A view that replaces on each attempt reports
     // the second part alone.
     assert_eq!(
         usage[0].2.total_s3_requests(),
         SPEND_PER_RESOLVE_WITH_ONE_SEGMENT
             + SPEND_OF_THE_INVALIDATED_FETCH
-            + SPEND_BEFORE_FIRST_LIST
+            + SPEND_WITH_FIRST_LIST_IN_FLIGHT
     );
     // The same figure split by operation, so the sum above is checked against
-    // its parts rather than against itself: the discarded attempt's two
-    // listings and the held attempt's one, and four gets (each attempt's
-    // catalog HEAD read, the discarded attempt's one commit-record read, and
-    // its 404'd segment fetch).
-    assert_eq!(usage[0].2.s3_requests(AccountedOp::List), 3);
+    // its parts rather than against itself: each attempt's two listings (the
+    // held attempt's shard LIST in flight, its pending-erasure LIST completed),
+    // and four gets (each attempt's catalog HEAD read, the discarded attempt's
+    // one commit-record read, and its 404'd segment fetch).
+    assert_eq!(
+        usage[0].2.s3_requests(AccountedOp::List),
+        2 * LISTS_PER_RESOLVE
+    );
     assert_eq!(usage[0].2.s3_requests(AccountedOp::Get), 4);
     assert_eq!(h.cost.records().len(), 0);
 }
@@ -1055,8 +1079,8 @@ async fn usage_on_cancel_sums_both_attempts_of_a_retry() {
 /// attempt owes both attempts' spend.
 ///
 /// FLIP: make `LiveCost::install` replace the held handle instead of pushing
-/// one, and the record reads the held attempt's 2 requests (1 list, 1 get)
-/// instead of 7.
+/// one, and the record reads the held attempt's 3 requests (2 lists, 1 get)
+/// instead of 8.
 #[tokio::test]
 async fn usage_on_cancel_sums_both_attempts_of_an_exemplars_retry() {
     let plan = FaultPlan::empty().with_rule(
@@ -1087,19 +1111,23 @@ async fn usage_on_cancel_sums_both_attempts_of_an_exemplars_retry() {
     let usage = h.usage.records();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    // The discarded attempt in full, its 404'd segment GET included, plus what
-    // the second attempt had reached. As in the engine, the segment GET is
+    // 8 = 4 for the discarded attempt's resolve, 1 for its 404'd segment GET,
+    // and 3 for the second attempt, whose shard LIST was in flight. As in the engine, the segment GET is
     // billed once issued, so the 404 counts as one request.
     assert_eq!(
         usage[0].2.total_s3_requests(),
         SPEND_PER_RESOLVE_WITH_ONE_SEGMENT
             + SPEND_OF_THE_INVALIDATED_FETCH
-            + SPEND_BEFORE_FIRST_LIST
+            + SPEND_WITH_FIRST_LIST_IN_FLIGHT
     );
-    // Split by operation: the discarded attempt's two listings and the held
-    // attempt's one, and four gets (each attempt's catalog HEAD read, the
-    // discarded attempt's commit-record read, and its 404'd segment GET).
-    assert_eq!(usage[0].2.s3_requests(AccountedOp::List), 3);
+    // Split by operation: each attempt's two listings (the held attempt's shard
+    // LIST in flight, its pending-erasure LIST completed), and four gets (each
+    // attempt's catalog HEAD read, the discarded attempt's commit-record read,
+    // and its 404'd segment GET).
+    assert_eq!(
+        usage[0].2.s3_requests(AccountedOp::List),
+        2 * LISTS_PER_RESOLVE
+    );
     assert_eq!(usage[0].2.s3_requests(AccountedOp::Get), 4);
     assert_eq!(h.cost.records().len(), 0);
 }
@@ -1243,10 +1271,14 @@ async fn usage_is_recorded_on_cancel_for_exemplars() {
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].0, h.tenant_hash);
     assert_eq!(usage[0].1, UsageStatus::Canceled);
-    // The exact spend the resolve had reached when the gate held it: the two
-    // requests it issued before its first listing. Not a lower bound. Zero here
-    // would mean the drop path read a fresh handle instead of the live one.
-    assert_eq!(usage[0].2.total_s3_requests(), 2);
+    // 3 = the catalog HEAD GET and the pending-erasure LIST, both completed,
+    // plus the shard LIST in flight when the read was dropped. Not a lower
+    // bound. Zero here would mean the drop path read a fresh handle instead of
+    // the live one.
+    assert_eq!(
+        usage[0].2.total_s3_requests(),
+        SPEND_WITH_FIRST_LIST_IN_FLIGHT
+    );
     // No answer was released, so nothing folded into the completed-query cost,
     // and no error mapping ran: the usage record is the whole trace.
     assert_eq!(h.cost.records().len(), 0);
