@@ -7542,7 +7542,8 @@ Every EXACT row is also run against wrong combinations, and the tests assert
 that each one disagrees with the evaluator on a named fixture and window:
 
 - (b), keeping the staleness marker as a sample (the `Stale::Keep` branch of
-  `float_segments`, which hands the library an ordinary NaN in its place): every EXACT scalar row has a test named
+  `float_segments`, which hands the library an ordinary NaN in its place): every
+  EXACT scalar row has a test named
   `<function>_rejects_counted_staleness_marker`, and `rate`/`increase` share
   `rate_rejects_counted_staleness_marker`.
 - On the two-source fixtures, four wrong orders: the markers dropped before
