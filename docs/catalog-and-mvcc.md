@@ -919,7 +919,8 @@ and the CAS read/write helpers.
   per-part column-statistics key `parts[].column_stats.key` (field 7), and
   each part's key-index leaf keys `parts[].key_index[].key` (field 8,
   ADR-2707, in the same change as the fold's leaf writer, since a leaf HEAD
-  does not name is swept) as
+  does not name is swept), and the rollup manifest's key `rollups.key` (field
+  14, ADR-0118) with every `.rday` part key that manifest lists, as
   referenced, and deletes any
   object under the two prefixes that HEAD does not name once its
   `last_modified` age exceeds `CompactorConfig::protection_horizon_ns`. A fresh
@@ -949,10 +950,11 @@ and the CAS read/write helpers.
   what bounds the writer race is the no-anchor rule plus the pre-delete HEAD
   re-verify. A HEAD present but undecodable fails the pass without deleting, so
   a corrupt HEAD can never make the live snapshot look unreferenced. A HEAD
-  that names a rollup manifest fails the pass the same way (see "Rollup
-  objects"). The outcome splits its deletes by kind (`deleted_csnap`, `deleted_npost`,
-  `deleted_cstat`, `deleted_kidx`, and `deleted_other` for any other key under
-  the two prefixes), and the server renders them as
+  that names a rollup manifest the pass cannot use fails it the same way (see
+  "Rollup objects"). The outcome splits its deletes by kind (`deleted_csnap`,
+  `deleted_npost`, `deleted_cstat`, `deleted_kidx`, and `deleted_other` for any
+  other key under the two prefixes, `.rday` and `.rroot` included), and the
+  server renders them as
   `ravel_maintain_catalog_objects_deleted_total{kind=...}`.
 
 ### Per-part column statistics (ADR-1413)
@@ -2869,16 +2871,21 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 **What exists.** This build has the HEAD field, both codecs, the key helpers
 (`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
 activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
-production code builds, PUTs or GETs a rollup object, and nothing calls the
-gate. One path publishes a HEAD that names a manifest: the key-index rebuild
+production code builds or PUTs a rollup object, and nothing calls the gate.
+The catalog sweep and the erasure completion check, both in ravel-maintain,
+GET the manifest that a HEAD names, and no `.rday` part. One path publishes a
+HEAD that names a manifest: the key-index rebuild
 (`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
 version 3 stay when that HEAD had them
 (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`). A
 resolve accepts a HEAD that names a manifest and ignores the field
 (`a_version_three_head_serves_sealed_hours_without_listing`).
 
-**What this build does under a HEAD that names a manifest.** It does not read
-the manifest, so what would need its content stops:
+**What this build does under a HEAD that names a manifest.** The fold does not
+read the manifest, so it stops. The catalog sweep and the erasure completion
+check read it. Both run in the maintain loop of this build, and they take the
+branches below only under a HEAD that names a manifest, which no fold of this
+build writes:
 
 - A fold that would replace the HEAD refuses with
   `SnapshotFormatError::HeadNamesRollupManifest` before that attempt PUTs
@@ -2891,13 +2898,52 @@ the manifest, so what would need its content stops:
   folds them (ADR-0118 decision (d) rules 6 and 7). While folds are refused the
   HEAD keeps naming objects that a fold would have superseded or retired, so
   the data-side sweeps keep those objects too.
-- The catalog sweep fails its pass and deletes nothing under `snap/` and
-  `idx/`, whether its first HEAD read or its re-verify read finds the
-  manifest (`the_sweep_deletes_nothing_when_head_names_a_manifest`). ADR-0118
-  decision (d) rule 5 is the sweep that reads the manifest instead.
-- The erasure completion check holds back the `.done` of a bucket whose chain
-  it has to compare with the HEAD, because a rollup row holds sample values
-  (`a_head_that_names_a_rollup_manifest_blocks_completion`).
+- The catalog sweep GETs the manifest once at each of its HEAD reads, the
+  first one and the pre-delete re-verify, and keeps the manifest and every
+  `.rday` part it lists (ADR-0118 decision (d) rule 5;
+  `the_sweep_reads_a_named_manifest_once_per_head_read`,
+  `the_sweep_protects_every_object_a_named_manifest_lists`,
+  `the_reverify_read_protects_a_part_named_since_the_first_read`). An `.rday`
+  or `.rroot` that neither read names is deleted past `protection_horizon`,
+  like any other object under `idx/`.
+- When the sweep cannot use the manifest, the pass for that tenant and signal
+  deletes nothing under `snap/` and `idx/`, makes no second attempt, and ends
+  in `MaintainError::RollupManifestUnusable`, whose text names one of these
+  causes:
+
+  | `cause` | What the pass found | Test |
+  |---|---|---|
+  | `not_found` | the store does not hold the manifest | `the_sweep_deletes_nothing_when_a_named_manifest_is_not_found` |
+  | `get_failed` | any other GET failure | `the_sweep_deletes_nothing_when_a_named_manifest_cannot_be_fetched` |
+  | `size_mismatch`, `hash_mismatch` | the bytes are not of the size or the blake3 HEAD names | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_match_its_reference` |
+  | `checksum_mismatch` | a section fails its crc32c | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+  | `undecodable` | the decoder refuses it for a reason other than a checksum or a newer version | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+  | `newer_version` | a newer build wrote it | `the_sweep_deletes_nothing_when_a_named_manifest_is_of_a_newer_version` |
+  | `foreign_tenant` | its header names another tenant | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+
+- The erasure completion check GETs the manifest once per HEAD read
+  (`completion_reads_the_rollup_manifest_once_per_head_read`). It withholds a
+  request's `.done` while the manifest lists a day whose ingest-hour range
+  holds a bucket the request rewrote and one of whose coverage digests is not
+  the one that HEAD's own snapshot entries give, and while it cannot use the
+  manifest, for any cause in the table above
+  (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`,
+  `completion_is_withheld_when_the_manifest_cannot_be_read`). It does so for
+  each request a live rewrite record of a bucket without a retention tombstone
+  names, also after the superseded-input sweep deleted that rewrite's inputs
+  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). It reads neither
+  HEAD nor the manifest for a request no rewrite names
+  (`a_request_with_no_rewrite_reads_no_head_and_no_manifest`). See
+  [deletion-and-gc.md](deletion-and-gc.md).
+
+  To recompute the digest of an event hour, the check takes every entry of
+  every part HEAD names whose event-time bounds overlap the hour, less the
+  entries of an ingest hour the part's reference lists in `retired_hours`, and
+  counts equal content hashes once. An event hour is left-open and
+  right-closed (`an_event_hour_is_left_open_and_right_closed`,
+  `an_entry_of_a_retired_hour_is_no_source`,
+  `a_source_counts_once_in_every_hour_it_reaches`). A builder that picks
+  sources another way gives a digest the check reads as stale.
 
 **Keys.** Both objects are content addressed: `hash16` is the first 16 hex
 digits of the blake3 of the object's bytes

@@ -148,6 +148,8 @@ use crate::reachability::{
     SnapshotReachability, catalog_head_key,
 };
 use crate::read::verify_commit_key;
+use crate::read_gate::MaintainReadGate;
+use crate::rollup_reference::read_rollup_manifest;
 use crate::unnamed_marker::{MarkerAnchor, MarkerKind, MarkerReapOutcome};
 
 use ravel_ingest::{IDEM_MARKER_FORWARD_SKEW_TOLERANCE_HOURS, MARKER_SUFFIX};
@@ -4262,7 +4264,8 @@ pub struct CatalogSweepOutcome {
     pub deleted_cstat: usize,
     /// Of `deleted`, key-index leaves (`.kidx`).
     pub deleted_kidx: usize,
-    /// Of `deleted`, keys with none of those four suffixes.
+    /// Of `deleted`, keys with none of those four suffixes: a rollup part
+    /// (`.rday`) or manifest (`.rroot`), or a key no build writes.
     pub deleted_other: usize,
     /// Of `kept`, objects HEAD did not name, older than the protection
     /// horizon, that the [`LeaseCheck`] protects (the server passes the
@@ -4322,8 +4325,10 @@ impl CatalogSweepOutcome {
 ///   is HEAD's `parts[].key`, its optional `postings.key`, each part's
 ///   optional per-part column-statistics key (`parts[].column_stats.key`,
 ///   field 7), and each part's key-index leaf keys
-///   (`parts[].key_index[].key`, field 8). An object under the two prefixes
-///   but not in that set is
+///   (`parts[].key_index[].key`, field 8). When HEAD names a rollup manifest
+///   (field 14, ADR-0118), the pass GETs it at both HEAD reads and adds its key
+///   and the key of every `.rday` part it lists. An object under the two
+///   prefixes but not in that set is
 ///   superseded or orphaned. ADR-1413 decision 6 retired the whole-object
 ///   forms, so a legacy v1/v2 `.cstat` is named by no HEAD and is swept.
 /// - **No anchor, no sweep.** An absent HEAD sweeps nothing for the
@@ -4359,9 +4364,12 @@ impl CatalogSweepOutcome {
 ///   like every other physical delete here.
 /// - **Fail-closed on a corrupt HEAD.** A HEAD present but undecodable aborts
 ///   the pass with an error and deletes nothing, so a corrupt HEAD can never
-///   make the live snapshot look unreferenced. A HEAD that names a rollup
-///   manifest does the same: this build does not read which `.rday` parts the
-///   manifest names.
+///   make the live snapshot look unreferenced. A rollup manifest that HEAD
+///   names and the pass cannot use does the same, as
+///   [`MaintainError::RollupManifestUnusable`] with its cause: not found, a
+///   failed GET, a size or blake3 other than HEAD's, a failed checksum, a
+///   decode failure, a newer build's version, or another tenant's header. The
+///   pass does not retry the GET.
 ///
 /// Per (tenant, signal), not per shard: catalog objects carry no shard
 /// dimension, so a driver calls this once per (tenant, signal) per tick, like
@@ -4403,7 +4411,7 @@ pub async fn sweep_unreferenced_catalog_objects(
     // assertion to decode on its own. Where assertions compile out it stays
     // empty and never allocates.
     let mut gate_heads: Vec<Bytes> = Vec::new();
-    let referenced = match read_head_reference(store, tenant, signal).await? {
+    let referenced = match read_head_reference(store, &config.read_gate, tenant, signal).await? {
         HeadReference::Present { referenced, head } => {
             if ravel_invariant::EVALUATES {
                 gate_heads.push(head);
@@ -4449,7 +4457,7 @@ pub async fn sweep_unreferenced_catalog_objects(
     // these candidates. A HEAD that vanished between the two reads is again the
     // no-anchor case -- spare everything rather than delete without a HEAD.
     if !candidates.is_empty() {
-        let fresh = match read_head_reference(store, tenant, signal).await? {
+        let fresh = match read_head_reference(store, &config.read_gate, tenant, signal).await? {
             HeadReference::Present { referenced, head } => {
                 if ravel_invariant::EVALUATES {
                     gate_heads.push(head);
@@ -4520,15 +4528,15 @@ pub async fn sweep_unreferenced_catalog_objects(
 
 /// The outcome of reading the catalog HEAD for one `(tenant, signal)`.
 /// [`Self::Absent`] is the no-anchor case rule 5 must not sweep against; a
-/// present HEAD that does not decode or that names a rollup manifest is not
-/// represented here at all, because [`read_head_reference`] fails the whole
-/// pass on it (fail-closed).
+/// present HEAD that does not decode, or that names a rollup manifest the pass
+/// cannot use, is not represented here at all, because [`read_head_reference`]
+/// fails the whole pass on it (fail-closed).
 enum HeadReference {
     /// HEAD is present and decoded: the set of keys it names (every
     /// `parts[].key`, the optional `postings.key`, each part's optional
-    /// per-part column-statistics key `parts[].column_stats.key`, and each
-    /// part's key-index leaf keys `parts[].key_index[].key`), and the bytes
-    /// read.
+    /// per-part column-statistics key `parts[].column_stats.key`, each part's
+    /// key-index leaf keys `parts[].key_index[].key`, and the rollup manifest's
+    /// key with every `.rday` key the manifest lists), and the HEAD bytes read.
     Present {
         referenced: HashSet<String>,
         head: Bytes,
@@ -4542,10 +4550,12 @@ enum HeadReference {
 /// Read the catalog HEAD for one `(tenant, signal)` into a [`HeadReference`].
 /// An absent HEAD is [`HeadReference::Absent`] (the no-anchor case, swept
 /// nothing); a present but undecodable HEAD is a fail-closed error so the pass
-/// deletes nothing rather than treat a live snapshot as unreferenced. So is a
-/// HEAD that names a rollup manifest (`SnapshotHead` field 14).
+/// deletes nothing rather than treat a live snapshot as unreferenced. A HEAD
+/// that names a rollup manifest (`SnapshotHead` field 14) costs one GET of it,
+/// and a manifest the pass cannot use is a fail-closed error too.
 async fn read_head_reference(
     store: &dyn ObjectStoreBackend,
+    read_gate: &MaintainReadGate,
     tenant: &TenantHash,
     signal: Signal,
 ) -> Result<HeadReference> {
@@ -4573,18 +4583,6 @@ async fn read_head_reference(
                     )));
                 }
             };
-            // The manifest names `.rday` parts under the `idx/` prefix this
-            // pass lists, and this build does not read it, so the reference
-            // set is not known. Task R3 (#5730) replaces this with the
-            // manifest and the parts it names.
-            if let Some(rollups) = &head.rollups {
-                return Err(MaintainError::Invariant(format!(
-                    "catalog sweep: HEAD at {head_key} names rollup manifest {}, which this \
-                     build does not read; deleting nothing this pass rather than treating the \
-                     rollup objects as unreferenced",
-                    rollups.key
-                )));
-            }
             let mut referenced =
                 HashSet::with_capacity(head.parts.len() * 2 + usize::from(head.postings.is_some()));
             for part in &head.parts {
@@ -4608,6 +4606,24 @@ async fn read_head_reference(
             }
             if let Some(postings) = &head.postings {
                 referenced.insert(postings.key.clone());
+            }
+            // The `.rday` parts are named by the manifest alone.
+            if let Some(rollups) = &head.rollups {
+                let manifest = read_rollup_manifest(store, read_gate, tenant, rollups)
+                    .await?
+                    .map_err(|unusable| MaintainError::RollupManifestUnusable {
+                        head_key: head_key.clone(),
+                        manifest_key: rollups.key.clone(),
+                        unusable: Box::new(unusable),
+                    })?;
+                referenced.insert(rollups.key.clone());
+                referenced.extend(
+                    manifest
+                        .days
+                        .into_iter()
+                        .flat_map(|day| day.parts)
+                        .map(|part| part.key),
+                );
             }
             Ok(HeadReference::Present {
                 referenced,
@@ -9194,77 +9210,550 @@ mod tests {
         );
     }
 
-    /// A HEAD that names a rollup manifest names its `.rday` parts through it,
-    /// so the pass knows no complete reference set and fails, whether the
-    /// first HEAD read or the re-verify read finds it. The `.csnap` is the
-    /// control: nothing names it, and the same pass deletes it once HEAD names
-    /// no manifest.
-    #[tokio::test]
-    async fn the_sweep_deletes_nothing_when_head_names_a_manifest() {
-        let tenant = tenant();
-        let signal = Signal::Metrics;
-        let store = MemoryStore::new();
-        let config = CompactorConfig::default();
-        let clock = FixedClock::new(config.protection_horizon_ns.saturating_mul(2));
-        let idx = catalog_idx_prefix(&tenant, signal);
-        let snap = catalog_snap_prefix(&tenant, signal);
-        let part = format!("{idx}20251231.aaaa.rday");
-        let manifest = format!("{idx}20251231T00.bbbb.rroot");
-        let unreferenced = format!("{snap}20251231T00.cccc.csnap");
-        let named = format!("{snap}20251231T00.dddd.csnap");
-        let objects = [&part, &manifest, &unreferenced, &named];
-        for key in objects {
-            put_catalog_object(&store, key).await;
+    /// One rollup part of `day` holding one float sample of the series
+    /// `series_{n}`.
+    fn rollup_part(tenant: &TenantHash, day: u32, n: u8) -> ravel_catalog::EncodedRollupPart {
+        use ravel_catalog::{
+            RollupFloatRow, RollupFloatSample, RollupHourRow, RollupHourRows, RollupPart,
+            RollupSeries, RollupSeriesRows,
+        };
+        let sample = RollupFloatSample {
+            ts_ns: i64::from(day) * 24 * NS_PER_HOUR + 1,
+            value: f64::from(n),
+        };
+        let mut hours: RollupHourRows = Default::default();
+        hours[0] = Some(RollupHourRow::Float(RollupFloatRow {
+            sample_count: 1,
+            resets: 0,
+            changes: 0,
+            min: sample.value,
+            max: sample.value,
+            first: sample,
+            last: sample,
+            second_last: None,
+            reset_correction: 0.0,
+        }));
+        let mut hour_sources = vec![Vec::new(); ravel_catalog::ROLLUP_HOURS_PER_DAY];
+        hour_sources[0] = vec![[n; 32]];
+        ravel_catalog::encode_rollup_part(&RollupPart {
+            tenant_hash: tenant.0,
+            day,
+            min_ingest_hour: day * 24,
+            max_ingest_hour: day * 24,
+            hour_sources,
+            series: vec![RollupSeriesRows {
+                series: RollupSeries {
+                    series_id: ravel_types::SeriesId([n; 16]),
+                    labels: ravel_types::LabelSet::new(vec![ravel_types::Label {
+                        name: "__name__".to_string(),
+                        value: format!("series_{n}"),
+                    }])
+                    .expect("labels"),
+                },
+                hours,
+            }],
+        })
+        .expect("a valid rollup part")
+    }
+
+    /// A rollup manifest over parts of [`rollup_part`], and the reference a
+    /// HEAD that names it carries.
+    struct Rollup {
+        manifest: Bytes,
+        reference: ravel_proto::catalog::v1::SnapshotRollupRef,
+        parts: Vec<(String, Bytes)>,
+    }
+
+    impl Rollup {
+        /// Each day with the `n` of its parts, both ascending.
+        fn new(tenant: &TenantHash, days: &[(u32, &[u8])]) -> Self {
+            let empty = ravel_catalog::rollup_coverage_digest(&[]).expect("an empty list ascends");
+            let mut parts = Vec::new();
+            let days = days
+                .iter()
+                .map(|&(day, ns)| ravel_catalog::RollupDay {
+                    day,
+                    coverage_digests: [empty; ravel_catalog::ROLLUP_HOURS_PER_DAY],
+                    min_ingest_hour: day * 24,
+                    max_ingest_hour: day * 24,
+                    parts: ns
+                        .iter()
+                        .map(|&n| {
+                            let part = rollup_part(tenant, day, n);
+                            parts.push((part.part_ref.key.clone(), Bytes::from(part.bytes)));
+                            part.part_ref
+                        })
+                        .collect(),
+                })
+                .collect();
+            let encoded = ravel_catalog::encode_rollup_manifest(&ravel_catalog::RollupManifest {
+                tenant_hash: tenant.0,
+                days,
+            })
+            .expect("a valid rollup manifest");
+            let key = ravel_catalog::rollup_manifest_object_key(tenant, 100, &encoded.blake3);
+            let manifest = Bytes::from(encoded.bytes);
+            Rollup {
+                reference: rollup_reference(&key, &manifest),
+                manifest,
+                parts,
+            }
         }
+
+        async fn put(&self, store: &dyn ObjectStoreBackend) {
+            put_bytes(store, &self.reference.key, &self.manifest).await;
+            for (key, bytes) in &self.parts {
+                put_bytes(store, key, bytes).await;
+            }
+        }
+
+        fn keys(&self) -> BTreeSet<String> {
+            self.parts
+                .iter()
+                .map(|(key, _)| key.clone())
+                .chain([self.reference.key.clone()])
+                .collect()
+        }
+    }
+
+    /// The reference to `bytes` stored at `key`.
+    fn rollup_reference(key: &str, bytes: &Bytes) -> ravel_proto::catalog::v1::SnapshotRollupRef {
+        ravel_proto::catalog::v1::SnapshotRollupRef {
+            key: key.to_string(),
+            blake3: blake3::hash(bytes).as_bytes().to_vec(),
+            size: bytes.len() as u64,
+        }
+    }
+
+    async fn put_bytes(store: &dyn ObjectStoreBackend, key: &str, bytes: &Bytes) {
+        store
+            .put(key, bytes.clone(), PutOptions::default())
+            .await
+            .expect("put");
+    }
+
+    /// The bytes of the HEAD [`put_head`] writes for `csnap`, naming `rollup`.
+    async fn head_naming(
+        tenant: &TenantHash,
+        signal: Signal,
+        csnap: &str,
+        rollup: &ravel_proto::catalog::v1::SnapshotRollupRef,
+    ) -> Bytes {
+        let scratch = MemoryStore::new();
         put_head(
-            &store,
-            &tenant,
+            &scratch,
+            tenant,
             signal,
-            vec![part_ref(&named, [1; 32])],
+            vec![part_ref(csnap, [1; 32])],
             None,
         )
         .await;
-        let head_key = catalog_head_key(&tenant, signal);
-        let plain = store.get(&head_key, GetRange::Full).await.expect("HEAD");
+        let plain = scratch
+            .get(&catalog_head_key(tenant, signal), GetRange::Full)
+            .await
+            .expect("HEAD");
         let mut head = ravel_catalog::decode_head(&plain.data).expect("HEAD decodes");
-        head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
-            key: manifest.clone(),
-            blake3: vec![2; 32],
-            size: 1,
-        });
-        head.format_version = 3;
-        let naming = Bytes::from(ravel_catalog::encode_head(&head).expect("a version 3 HEAD"));
+        head.rollups = Some(rollup.clone());
+        head.format_version = ravel_catalog::head_format_version_for(&head);
+        assert_eq!(head.format_version, 3);
+        Bytes::from(ravel_catalog::encode_head(&head).expect("a version 3 HEAD"))
+    }
 
-        // HEAD names no manifest at the pass's first read and one at the
-        // re-verify read.
-        let swapping = HeadSwapStore::new(store, head_key.clone(), naming, 2);
-        for read in ["re-verify", "first"] {
-            let refused = sweep_unreferenced_catalog_objects(
-                &swapping, &clock, &config, &NoLeases, &tenant, signal,
-            )
-            .await;
-            assert!(
-                matches!(&refused, Err(MaintainError::Invariant(why)) if why.contains(&manifest)),
-                "{read}: {refused:?}"
-            );
-            for key in objects {
-                assert!(present(&swapping, key).await, "{read}: {key} deleted");
+    /// Every key under the tenant's metrics catalog.
+    async fn catalog_keys(store: &dyn ObjectStoreBackend, tenant: &TenantHash) -> BTreeSet<String> {
+        let mut keys = BTreeSet::new();
+        for prefix in [
+            catalog_snap_prefix(tenant, Signal::Metrics),
+            catalog_idx_prefix(tenant, Signal::Metrics),
+        ] {
+            let listed = ravel_object_store::list_all(store, &prefix).await;
+            keys.extend(listed.expect("LIST").into_iter().map(|meta| meta.key));
+        }
+        keys
+    }
+
+    /// A metrics catalog whose HEAD names one `.csnap` and a manifest of two
+    /// days with two parts each, every object older than the horizon, beside
+    /// three old objects nothing names and one young `.rday` nothing names.
+    struct RollupSweep {
+        store: MemoryStore,
+        tenant: TenantHash,
+        clock: FixedClock,
+        rollup: Rollup,
+        csnap: String,
+        head: Bytes,
+        /// An old `.csnap`, `.rday` and `.rroot` that nothing names.
+        unnamed: BTreeSet<String>,
+    }
+
+    impl RollupSweep {
+        async fn new() -> Self {
+            Self::over(MemoryStore::new()).await
+        }
+
+        async fn over(store: MemoryStore) -> Self {
+            let tenant = tenant();
+            let signal = Signal::Metrics;
+            let now_ns = CompactorConfig::default()
+                .protection_horizon_ns
+                .saturating_mul(2);
+            let rollup = Rollup::new(&tenant, &[(20_000, &[1, 2]), (20_001, &[1, 2])]);
+            rollup.put(&store).await;
+            assert_eq!(rollup.keys().len(), 5, "four distinct parts, one manifest");
+            let snap = catalog_snap_prefix(&tenant, signal);
+            let csnap = format!("{snap}20251231T00.dddd.csnap");
+            let old_part = rollup_part(&tenant, 20_002, 1);
+            let old_manifest = Rollup::new(&tenant, &[(20_002, &[1])]);
+            let unnamed = BTreeSet::from([
+                format!("{snap}20251231T00.cccc.csnap"),
+                old_part.part_ref.key.clone(),
+                old_manifest.reference.key.clone(),
+            ]);
+            for key in unnamed.iter().chain([&csnap]) {
+                put_catalog_object(&store, key).await;
+            }
+            let head = head_naming(&tenant, signal, &csnap, &rollup.reference).await;
+            put_bytes(&store, &catalog_head_key(&tenant, signal), &head).await;
+            store.set_clock_ms((now_ns / 1_000_000) as u64);
+            put_catalog_object(&store, &rollup_part(&tenant, 20_003, 1).part_ref.key).await;
+            RollupSweep {
+                store,
+                tenant,
+                clock: FixedClock::new(now_ns),
+                rollup,
+                csnap,
+                head,
+                unnamed,
             }
         }
-        assert_eq!(swapping.head_get_count(), 3, "two reads, then one");
 
-        swapping
-            .put(&head_key, plain.data, PutOptions::default())
+        /// One pass through the entry point the server's maintain loop calls.
+        async fn pass(&self, store: &dyn ObjectStoreBackend) -> Result<CatalogSweepOutcome> {
+            sweep_unreferenced_catalog_objects(
+                store,
+                &self.clock,
+                &CompactorConfig::default(),
+                &NoLeases,
+                &self.tenant,
+                Signal::Metrics,
+            )
             .await
-            .expect("put the HEAD without a manifest");
+        }
+
+        /// PUT a `.cstat` and a `.kidx` into `store`, as old as the objects
+        /// nothing names, and unnamed too.
+        async fn put_old_statistics(&self, store: &MemoryStore) -> [String; 2] {
+            let idx = catalog_idx_prefix(&self.tenant, Signal::Metrics);
+            let keys = ["cstat", "kidx"].map(|kind| format!("{idx}20251231T00.cccc.{kind}"));
+            store.set_clock_ms(0);
+            for key in &keys {
+                put_catalog_object(store, key).await;
+            }
+            store.set_clock_ms((self.clock.now_ns() / 1_000_000) as u64);
+            keys
+        }
+
+        async fn put_head(&self, bytes: &Bytes) {
+            let key = catalog_head_key(&self.tenant, Signal::Metrics);
+            put_bytes(&self.store, &key, bytes).await;
+        }
+
+        /// Point HEAD at `manifest` under the manifest's own key.
+        async fn replace_manifest(&self, manifest: &Bytes) {
+            let key = &self.rollup.reference.key;
+            put_bytes(&self.store, key, manifest).await;
+            let reference = rollup_reference(key, manifest);
+            let head = head_naming(&self.tenant, Signal::Metrics, &self.csnap, &reference).await;
+            self.put_head(&head).await;
+        }
+
+        /// A pass over `store` deletes no object, an old unnamed `.cstat` and
+        /// `.kidx` included, and reports `cause` as the typed outcome and in the
+        /// error's text, which the server logs.
+        async fn assert_deletes_nothing(&self, store: &dyn ObjectStoreBackend, cause: &str) {
+            let statistics = self.put_old_statistics(&self.store).await;
+            let before = catalog_keys(&self.store, &self.tenant).await;
+            let refused = self.pass(store).await.expect_err(cause);
+            let text = refused.to_string();
+            let MaintainError::RollupManifestUnusable {
+                manifest_key,
+                unusable,
+                ..
+            } = refused
+            else {
+                panic!("{cause}: {refused:?}");
+            };
+            assert_eq!(manifest_key, self.rollup.reference.key);
+            assert_eq!(unusable.cause(), cause);
+            assert!(text.contains(&format!("(cause={cause})")), "{text}");
+            assert_eq!(catalog_keys(&self.store, &self.tenant).await, before);
+            for key in &statistics {
+                assert!(before.contains(key));
+                self.store.delete(key).await.expect("delete");
+            }
+        }
+
+        /// A pass over `store` deletes the three old unnamed objects and no
+        /// other.
+        async fn assert_deletes_the_unnamed(&self, store: &dyn ObjectStoreBackend) {
+            let before = catalog_keys(&self.store, &self.tenant).await;
+            let outcome = self.pass(store).await.expect("the manifest is readable");
+            let after = catalog_keys(&self.store, &self.tenant).await;
+            let deleted: BTreeSet<String> = before.difference(&after).cloned().collect();
+            assert_eq!(deleted, self.unnamed);
+            assert_eq!(
+                (
+                    outcome.deleted,
+                    outcome.deleted_csnap,
+                    outcome.deleted_other
+                ),
+                (3, 1, 2)
+            );
+            assert_eq!(
+                outcome.kept, 7,
+                "five rollup objects, a .csnap, a young .rday"
+            );
+        }
+
+        /// Restore the manifest and HEAD that [`Self::new`] wrote; the next
+        /// pass deletes what it should.
+        async fn assert_recovers(&self) {
+            self.rollup.put(&self.store).await;
+            self.put_head(&self.head).await;
+            self.assert_deletes_the_unnamed(&self.store).await;
+        }
+    }
+
+    /// The manifest and all four parts it lists survive; the old `.csnap`,
+    /// `.rday` and `.rroot` that nothing names go and the young `.rday` stays.
+    ///
+    /// Rules out a reference set of the manifest key alone (the four parts
+    /// would go) and a pass that refuses any HEAD that names a manifest.
+    #[tokio::test]
+    async fn the_sweep_protects_every_object_a_named_manifest_lists() {
+        for store in [MemoryStore::new(), MemoryStore::with_page_size(2)] {
+            let fixture = RollupSweep::over(store).await;
+            fixture.assert_deletes_the_unnamed(&fixture.store).await;
+            for key in fixture.rollup.keys() {
+                assert!(present(&fixture.store, &key).await, "{key} is swept");
+            }
+        }
+    }
+
+    /// The pass over another signal of the same tenant is unaffected.
+    #[tokio::test]
+    async fn the_sweep_deletes_nothing_when_a_named_manifest_is_not_found() {
+        let fixture = RollupSweep::new().await;
+        let store = &fixture.store;
+        store
+            .delete(&fixture.rollup.reference.key)
+            .await
+            .expect("delete the manifest");
+        // The logs objects are stamped now, so a later clock ages them.
+        let (tenant, logs) = (fixture.tenant, Signal::Logs);
+        let snap = catalog_snap_prefix(&tenant, logs);
+        let (named, orphan) = (
+            format!("{snap}20251231T00.aaaa.csnap"),
+            format!("{snap}20251231T00.bbbb.csnap"),
+        );
+        put_catalog_object(store, &named).await;
+        put_catalog_object(store, &orphan).await;
+        put_head(store, &tenant, logs, vec![part_ref(&named, [1; 32])], None).await;
+
+        fixture.assert_deletes_nothing(store, "not_found").await;
+        let config = CompactorConfig::default();
+        let later = FixedClock::new(config.protection_horizon_ns.saturating_mul(4));
+        let outcome =
+            sweep_unreferenced_catalog_objects(store, &later, &config, &NoLeases, &tenant, logs)
+                .await
+                .expect("the logs HEAD names no manifest");
+        assert_eq!((outcome.deleted, outcome.kept), (1, 1));
+        assert!(!present(store, &orphan).await);
+
+        fixture.assert_recovers().await;
+        // Only the unusable manifest kept the statistics objects.
+        fixture.put_old_statistics(store).await;
+        let outcome = fixture.pass(store).await.expect("a readable manifest");
+        assert_eq!(
+            (outcome.deleted, outcome.deleted_cstat, outcome.deleted_kidx),
+            (2, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_deletes_nothing_when_a_named_manifest_does_not_match_its_reference() {
+        let fixture = RollupSweep::new().await;
+        let key = &fixture.rollup.reference.key;
+        let mut longer = fixture.rollup.manifest.to_vec();
+        longer.push(0);
+        let mut flipped = fixture.rollup.manifest.to_vec();
+        *flipped.last_mut().expect("bytes") ^= 1;
+        for (bytes, cause) in [(longer, "size_mismatch"), (flipped, "hash_mismatch")] {
+            put_bytes(&fixture.store, key, &Bytes::from(bytes)).await;
+            fixture.assert_deletes_nothing(&fixture.store, cause).await;
+        }
+        fixture.assert_recovers().await;
+    }
+
+    /// Each manifest here has the size and blake3 HEAD names, so only the
+    /// decode, or the check of its tenant, can refuse it.
+    #[tokio::test]
+    async fn the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode() {
+        let fixture = RollupSweep::new().await;
+        let mut flipped = fixture.rollup.manifest.to_vec();
+        *flipped.last_mut().expect("bytes") ^= 1;
+        let foreign = Rollup::new(&TenantHash([9; 16]), &[(20_000, &[1])]);
+        for (bytes, cause) in [
+            (Bytes::from_static(b"not a manifest"), "undecodable"),
+            (Bytes::from(flipped), "checksum_mismatch"),
+            (foreign.manifest, "foreign_tenant"),
+        ] {
+            fixture.replace_manifest(&bytes).await;
+            fixture.assert_deletes_nothing(&fixture.store, cause).await;
+        }
+        fixture.assert_recovers().await;
+    }
+
+    #[tokio::test]
+    async fn the_sweep_deletes_nothing_when_a_named_manifest_is_of_a_newer_version() {
+        let fixture = RollupSweep::new().await;
+        let mut newer = fixture.rollup.manifest.to_vec();
+        let version = ravel_catalog::ROLLUP_MANIFEST_MAGIC.len();
+        assert_eq!(
+            u16::from(newer[version]),
+            u16::from(ravel_catalog::ROLLUP_MANIFEST_FORMAT_VERSION)
+        );
+        newer[version] += 1;
+        fixture.replace_manifest(&Bytes::from(newer)).await;
+        fixture
+            .assert_deletes_nothing(&fixture.store, "newer_version")
+            .await;
+        fixture.assert_recovers().await;
+    }
+
+    /// The GET fails at the pass's first HEAD read, then only at the re-verify
+    /// read. Neither pass retries it.
+    #[tokio::test]
+    async fn the_sweep_deletes_nothing_when_a_named_manifest_cannot_be_fetched() {
+        for nth in [1, 2] {
+            let mut fixture = RollupSweep::new().await;
+            let plan = FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Timeout)
+                    .with_key_contains(fixture.rollup.reference.key.clone())
+                    .with_occurrence(Occurrence::Nth(nth)),
+            );
+            let inner = std::sync::Arc::new(std::mem::take(&mut fixture.store));
+            let statistics = fixture.put_old_statistics(&inner).await;
+            let store = FaultStore::new(std::sync::Arc::clone(&inner), plan);
+            let before = catalog_keys(&store, &fixture.tenant).await;
+            let refused = fixture.pass(&store).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(MaintainError::RollupManifestUnusable { unusable, .. })
+                        if unusable.cause() == "get_failed"
+                ),
+                "GET {nth}: {refused:?}"
+            );
+            assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
+            assert_eq!(catalog_keys(&store, &fixture.tenant).await, before);
+            for key in &statistics {
+                assert!(present(&store, key).await, "GET {nth}: {key} is swept");
+                inner.delete(key).await.expect("delete");
+            }
+            let before = catalog_keys(&store, &fixture.tenant).await;
+
+            let outcome = fixture.pass(&store).await.expect("the fault is gone");
+            assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
+            let after = catalog_keys(&store, &fixture.tenant).await;
+            let deleted: BTreeSet<String> = before.difference(&after).cloned().collect();
+            assert_eq!(deleted, fixture.unnamed);
+            assert_eq!(outcome.deleted, 3);
+        }
+    }
+
+    /// A deleting pass GETs the manifest once at each of its two HEAD reads
+    /// and no part: neither a third GET of the manifest nor any GET of an
+    /// `.rday` reaches the rules here, which would fail it.
+    #[tokio::test]
+    async fn the_sweep_reads_a_named_manifest_once_per_head_read() {
+        let mut fixture = RollupSweep::new().await;
+        let fail = || Rule::new(Op::Get, ScriptedFault::Timeout);
+        let manifest = fixture.rollup.reference.key.clone();
+        let plan = FaultPlan::empty()
+            .with_rule(
+                fail()
+                    .with_key_contains(manifest)
+                    .with_occurrence(Occurrence::Nth(3)),
+            )
+            .with_rule(fail().with_key_contains(".rday"));
+        let store = FaultStore::new(std::mem::take(&mut fixture.store), plan);
+        let outcome = fixture.pass(&store).await.expect("no rule fires");
+        assert_eq!(outcome.deleted, 3);
+        assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 0);
+        fixture.pass(&store).await.expect_err("the third GET");
+        assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
+    }
+
+    /// A fold lands between the pass's two HEAD reads, and its manifest lists
+    /// an old part and is itself an old object, neither named at the first
+    /// read. Both survive, and the `.csnap` nothing names goes. The first HEAD
+    /// names another manifest in one leg and none in the other.
+    ///
+    /// Rules out a pass that reads a manifest at the first HEAD read only, and
+    /// one that reads it at the second only when the first named one.
+    #[tokio::test]
+    async fn the_reverify_read_protects_a_part_named_since_the_first_read() {
+        for first_names_one in [true, false] {
+            reverify_protects_a_part(first_names_one).await;
+        }
+    }
+
+    async fn reverify_protects_a_part(first_names_one: bool) {
+        let tenant = tenant();
+        let signal = Signal::Metrics;
+        let config = CompactorConfig::default();
+        let clock = FixedClock::new(config.protection_horizon_ns.saturating_mul(2));
+        let snap = catalog_snap_prefix(&tenant, signal);
+        let csnap = format!("{snap}20251231T00.dddd.csnap");
+        let unnamed = format!("{snap}20251231T00.cccc.csnap");
+        let first = Rollup::new(&tenant, &[(20_000, &[1])]);
+        let second = Rollup::new(&tenant, &[(20_000, &[1]), (20_001, &[1])]);
+        let store = MemoryStore::new();
+        if first_names_one {
+            first.put(&store).await;
+        }
+        second.put(&store).await;
+        put_catalog_object(&store, &csnap).await;
+        put_catalog_object(&store, &unnamed).await;
+        let head_key = catalog_head_key(&tenant, signal);
+        let before = head_naming(&tenant, signal, &csnap, &first.reference).await;
+        let after = head_naming(&tenant, signal, &csnap, &second.reference).await;
+        if first_names_one {
+            put_bytes(&store, &head_key, &before).await;
+        } else {
+            put_head(
+                &store,
+                &tenant,
+                signal,
+                vec![part_ref(&csnap, [1; 32])],
+                None,
+            )
+            .await;
+        }
+
+        let swapping = HeadSwapStore::new(store, head_key, after, 2);
         let outcome = sweep_unreferenced_catalog_objects(
             &swapping, &clock, &config, &NoLeases, &tenant, signal,
         )
         .await
-        .expect("a HEAD that names no manifest");
-        assert_eq!((outcome.deleted, outcome.deleted_csnap), (3, 1));
-        assert!(present(&swapping, &named).await);
-        assert!(!present(&swapping, &unreferenced).await);
+        .expect("both manifests are readable");
+        assert_eq!(swapping.head_get_count(), 2);
+        for key in second.keys() {
+            assert!(present(&swapping, &key).await, "{key} is swept");
+        }
+        assert_eq!((outcome.deleted, outcome.deleted_csnap), (1, 1));
+        assert!(!present(&swapping, &unnamed).await);
     }
 
     const CATALOG_SWEEP_FAILS_CLOSED: &str =
@@ -10473,7 +10962,7 @@ mod tests {
     /// the served set's own resolve refuses the full chain.
     ///
     /// Flipped lines: the refused branch in
-    /// `withhold_while_head_names_superseded` removed, so a refused walk is
+    /// `gather_head_chains` removed, so a refused walk is
     /// skipped and neither request is blocked; and that branch blocking only
     /// `refused_request_ids`, so the unnamed request is left open.
     #[tokio::test]
