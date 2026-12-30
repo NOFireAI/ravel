@@ -585,6 +585,17 @@ See the entries for #5417, #5664, #5575, #5594, #5486, #5624, #5625, #5490,
   fails instead of printing a count when the manifest cannot be used. No fold
   writes a rollup manifest yet, so the line reads `ABSENT` until a release that
   builds rollups (issue #5733).
+- **RSEG 8, the next version of the metrics segment format.** This release reads
+  RSEG 7 and 8 and keeps writing 7, so installing it changes no metrics object.
+  Version 8 adds two per-series value kinds, `DELTA_SCALAR` and
+  `DELTA_HISTOGRAM`, for delta-temporality metrics. Ingest still rejects delta
+  points, so nothing writes the new kinds yet. `ravel-cli compat activate --family
+  rseg --version 8` moves the ingest, compaction, migration and erasure writers of
+  a keyed deployment to version 8. A build before this one cannot read metrics
+  written after that, so activate only once no rollback to one is planned.
+  A query that matches a delta series is refused as unsupported, and `ravel-cli
+  segment inspect` prints the version and the kind (ADR-5698 decisions 2 and 3,
+  issue #5716).
 
 ### Changed
 
