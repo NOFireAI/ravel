@@ -2173,26 +2173,27 @@ in that fold.
    listing does not hold is dropped from the manifest in the same CAS. A
    listing judges only the manifest that was read before the listing
    began: when the CAS is lost, the retry does not reuse the listing for
-   a newer manifest, it lists again or drops nothing for a missing part
-   in that fold. A dropped day is rebuilt under the builder's budget like
+   a newer manifest, it lists again. So a fold drops a day with a missing
+   part exactly when it completed a listing that began after the part
+   was deleted; a fold whose LIST failed writes its HEAD and still names
+   the day. A dropped day is rebuilt under the builder's budget like
    any unbuilt day: the missing part gets a fresh PUT, and the day's
    parts that are still stored are adopted under rule 8. The extra cost
    is one LIST walk of `idx/` per CAS attempt of each such fold
    (predicted: the pages the catalog sweep already pays for that prefix;
    task R4 measures it).
 7. **A manifest that reads and cannot be used.** The fold reads it a
-   second time. When it again fails its checksum, does not decode, or is
-   of a version this build does not know, the new HEAD names no manifest.
-   An unknown version is not carried forward: the fold changes entries,
-   and a manifest it cannot read would keep naming days whose coverage it
-   cannot compare, against rule 4 and decision (f) rule 1. A build that
-   knows the version builds again; one that does not names nothing.
-   While `rollup` has one version this cannot alternate. With a second
-   version it could, if a fold process that does not know it ran beside
-   one that does: each fold of the older one would unname the manifest
-   and each fold of the newer one rebuild it. So a later `rollup`
-   version is activated only when every fold process knows it, which is
-   the readers-first rule applied to the fold.
+   second time. When it again fails its checksum or does not decode at a
+   version this build knows, the new HEAD names no manifest, and the
+   builder builds again. A manifest whose version or magic marks it as
+   written by a newer build is different, and ADR-4233 decision 4 (H1)
+   governs it: the fold fails its cycle, writes nothing, and does not
+   unname, overwrite or rebuild over the object, as the shipped fold does
+   for a newer `.csnap`, `.npost`, `.cstat` or `.kidx`. So an older fold
+   process that meets a newer manifest makes no progress for that tenant
+   and signal until it is upgraded, and until then the catalog sweep and
+   a `.done` that needs the manifest wait under rule 5. That is the cost
+   H1 already accepts for every catalog object.
 8. **Adoption is verified.** When a create-if-absent PUT of a `.rday` or
    `.rroot` returns `AlreadyExists`, the builder reads the object and
    checks its bytes against the key's hash before it names it. Rule 3
@@ -2222,14 +2223,19 @@ in that fold.
 Rule 5 stands: while HEAD names a manifest the sweep cannot read, the
 sweep deletes nothing, for that tenant and signal, `.csnap`, `.cstat` and
 `.kidx` objects included. Rules 6 and 7 end that state at the next fold
-that writes a HEAD. The same holds for the `.done` that ADR-4747's rollup
-amendment withholds while the manifest cannot be read.
+that writes a HEAD, except for a manifest of a newer build, where it
+lasts until the fold process is upgraded. The same holds for the `.done`
+that ADR-4747's rollup amendment withholds while the manifest cannot be
+read.
 
 **The bounds, stated once.** A fold whose watermark has not advanced, and
 that holds no hour open and has no re-fold request, returns before it
 loads the snapshot and writes no HEAD (`Catalog::fold`,
 `crates/ravel-catalog/src/fold.rs`). The watermark advances by ingest
-hour. So the next fold that writes a HEAD can be about an hour away, plus
+hour. A lost manifest is unnamed by the next fold that writes a HEAD. A
+missing part is unnamed by the next fold that writes a HEAD after it
+completed a listing begun after the delete; a fold whose LIST failed
+does not count. So the next fold that counts can be about an hour away, plus
 the fold's own duration (57.5 min on the baseline), and longer while an
 operator seal or a quiet held-open range keeps the watermark still. This
 ADR gives no upper figure for that case.
@@ -2316,8 +2322,10 @@ and the three histogram rate forms a window that holds it gives no
 value, on both paths, which is what the evaluator returns for a window
 that mixes families. The other served rows return what the evaluator
 returns: `irate` and `idelta` look only at the window's last two
-histograms and give no value when those two cannot be subtracted, and
-the rest, such as `count_over_time`, `last_over_time`, `resets` and
+histograms. `idelta` gives no value when those two differ in family or
+are custom with different bounds. `irate` gives no value only for two
+custom histograms with different bounds, and treats an exponential and
+a custom one as a reset. The rest, such as `count_over_time`, `last_over_time`, `resets` and
 `changes`, return their values (`combine_histogram` and `instant_value`,
 `crates/ravel-promql/src/hour_stats/histogram.rs`). Step 9's sentence
 that such a window "gives no value" is narrowed to this.
@@ -2356,7 +2364,9 @@ tombstone lands on a source
 bucket of the day, the fold drops the day and the sweep runs. Always: a
 statement on either node returns the raw answer and no error; the day is
 in no later manifest; a HEAD-named object the store does not hold is
-named by no HEAD after two folds that write one. Sometimes: a GET of a
+named by no HEAD after two folds that each wrote a HEAD following a
+completed listing begun after the delete (a fold whose LIST the fault
+relay failed is not counted). Sometimes: a GET of a
 rollup object returns not-found, and the statement that got it carries
 the cause "rollup object absent". Any other clock jump across a sweep
 horizon keeps #4571's rule: a cache's age runs on a monotonic clock
@@ -2370,8 +2380,8 @@ properties above and removes those constants.
 
 Scenario 1's first Always changes with it. "HEAD names only parts that
 exist" becomes: a HEAD-named object the store does not hold is named by
-no HEAD after two folds that write one, and no statement fails or differs
-from raw meanwhile.
+no HEAD after two folds counted as in scenario 5 above, and no statement
+fails or differs from raw meanwhile.
 The crash of that scenario followed by an adoption is interleaving 3.
 
 `NoErasedValueServedAfterDone` is widened. The build-now amendment
@@ -2421,8 +2431,9 @@ event set under a measured budget.
 ### Residuals added
 
 11. **Raw reads, a paused sweep and a waiting `.done` after a delete.**
-    Between the delete of a named object and the next fold that writes a
-    HEAD, statements over the day read raw, and if the object is the
+    Between the delete of a named object and the fold that unnames it
+    (rule 6, and for a part only a fold with a completed listing),
+    statements over the day read raw, and if the object is the
     manifest the catalog sweep deletes nothing for the tenant and signal
     and a `.done` that needs the manifest waits. The bound is given under
     "The bounds, stated once" and is not measured.
@@ -2442,7 +2453,7 @@ event set under a measured budget.
 |---|---|
 | R2 | the third schema family state; range check on encode and row validation on decode |
 | R3 | no change to the sweep's age rule; its tests add a named manifest that is not-found (the sweep deletes nothing) beside the undecodable one |
-| R4 | decision (d) rules 6 to 8, with tests `the_fold_drops_a_manifest_the_store_lost`, `the_fold_drops_a_day_with_a_missing_part`, `a_lost_cas_does_not_reuse_the_listing`, `an_unusable_manifest_is_unnamed_after_a_second_read` and `a_damaged_object_under_the_key_is_not_adopted`, and the measured LIST cost |
+| R4 | decision (d) rules 6 to 8, with tests `the_fold_drops_a_manifest_the_store_lost`, `the_fold_drops_a_day_with_a_missing_part`, `a_lost_cas_does_not_reuse_the_listing`, `an_unusable_manifest_is_unnamed_after_a_second_read`, `a_manifest_of_a_newer_build_fails_the_fold` and `a_damaged_object_under_the_key_is_not_adopted`, and the measured LIST cost |
 | R5 | the "rollup object absent" cause and both of its paths; step (iii) with rule 11's check on raw samples and without the raw-hour reset check; the test of result 2 |
 | V2 | ten site properties and ten mutants, with the two safety properties that replace `NamedPartsExist` |
 | V3 | scenario 5 as above |
