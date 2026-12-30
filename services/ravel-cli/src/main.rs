@@ -675,8 +675,8 @@ enum Command {
         /// cursors each read a disjoint, near-even, far-apart partition of the
         /// file's row groups, and each batch is assembled from a contiguous
         /// run out of every live cursor, so one batch's rows span K different
-        /// regions of the file instead of one. Omit for automatic sizing
-        /// (`min(--shards, row-group count)`, floored at 1); an explicit value
+        /// regions of the file instead of one. Omitted, K is
+        /// `min(--shards, row-group count)`, at least 1; an explicit value
         /// is clamped to `[1, row-group count]`. `1` is exactly today's
         /// sequential read. `0` is rejected. Each cursor decodes Arrow
         /// batches of `ceil(--batch-rows / K)` rows, so the decoded Arrow
@@ -804,7 +804,7 @@ enum Command {
         /// can write different objects; and a budget derived from host memory
         /// shrinks as workers raise the memory floor, which can change the
         /// memory-derived pipeline depth. `1` builds on the decode thread
-        /// itself, the pipeline before this flag. Defaults to one worker per
+        /// itself, the pipeline before this flag. Unset, it is one worker per
         /// four available cores (`available_parallelism / 4`), at least 1,
         /// a starting point derived from the measured CPU share of a load
         /// (batch build 17.7%, flush encode 70.5%); with the budget derived
@@ -1038,28 +1038,28 @@ enum Command {
         #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
         emit_declared_stat_aggregates: bool,
         /// The bytes of built batches a logs load may hold at once (issue
-        /// #2626). Every batch is charged before it is built, at an estimate
-        /// from the previous batch's bytes per row (zero for the first batch),
-        /// and corrected to its measured in-memory size once built, so the
-        /// first batch and any batch wider than its estimate are built partly
-        /// uncharged. A batch stays charged through the decode queue, the
-        /// write window, the shard buffers and its flush; when the budget is
-        /// full the decoder waits for room. With this flag set, a batch larger
-        /// than the whole budget fails the load: the first one is refused at
-        /// start, before anything is written, naming the budget and the batch;
-        /// a later one once the writes in flight have resolved.
+        /// #2626). Unset, it is derived from host (or cgroup) memory less an
+        /// estimated memory floor. Every batch is charged before it is built,
+        /// at an estimate from the previous batch's bytes per row (zero for the
+        /// first batch), and corrected to its measured in-memory size once
+        /// built, so the first batch and any batch wider than its estimate are
+        /// built partly uncharged. A batch stays charged through the decode
+        /// queue, the write window, the shard buffers and its flush; when the
+        /// budget is full the decoder waits for room. With this flag set, a
+        /// batch larger than the whole budget fails the load: the first one is
+        /// refused at start, before anything is written, naming the budget and
+        /// the batch; a later one once the writes in flight have resolved.
         ///
-        /// Unset, it is derived from host (or cgroup) memory less an
-        /// estimated floor for what batches do not account for: 128 MiB of
-        /// process baseline, 32 MiB per read cursor and 72 MiB per concurrent
-        /// flush (`--shards` x `--max-inflight-flushes`), from the issue #2613
-        /// profiles. When host memory cannot be read, a 4 GiB fallback is used
-        /// and a warning says so. A derived budget smaller than one batch does
-        /// not fail the load: it admits one batch at a time and a warning
-        /// names the budget, its source and the floor. The summary prints the
-        /// budget, its source, the floor, the peak bytes charged (above the
-        /// budget only when one batch alone is larger) and how often the
-        /// decoder waited.
+        /// The floor under a derived value covers what batches do not account
+        /// for: 128 MiB of process baseline, 32 MiB per read cursor and 72 MiB
+        /// per concurrent flush (`--shards` x `--max-inflight-flushes`), from
+        /// the issue #2613 profiles. When host memory cannot be read, a 4 GiB
+        /// fallback is used and a warning says so. A derived budget smaller
+        /// than one batch does not fail the load: it admits one batch at a time
+        /// and a warning names the budget, its source and the floor. The
+        /// summary prints the budget, its source, the floor, the peak bytes
+        /// charged (above the budget only when one batch alone is larger) and
+        /// how often the decoder waited.
         ///
         /// On every signal the budget also bounds the derived
         /// `--pipeline-depth` (issue #2753): the depth is at most the budget
@@ -1233,13 +1233,12 @@ enum Command {
         #[arg(long, value_name = "DURATION", value_parser = ravel_cli::parse_max_ingest_lag_ns)]
         max_ingest_lag: Option<i64>,
         /// Comma-separated output columns to write a Parquet bloom filter
-        /// on (1% false-positive target), replacing the default list. The
-        /// default is, for spans, the mapping's trace id, span id and (when
-        /// set) parent span id columns; for logs, its trace id and span id
-        /// columns when the mapping sets them; for metrics, none. The single
-        /// value `none` writes no filter. A name that is not an output
-        /// column of this export is refused before the export reads
-        /// anything.
+        /// on (1% false-positive target), replacing the default list.
+        /// Omitted, the list is, for spans, the mapping's trace id, span id and
+        /// (when set) parent span id columns; for logs, its trace id and span
+        /// id columns when the mapping sets them; for metrics, none. The single
+        /// value `none` writes no filter. A name that is not an output column
+        /// of this export is refused before the export reads anything.
         #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
         parquet_bloom_columns: Option<Vec<String>>,
     },
@@ -1277,11 +1276,11 @@ enum SqlCommand {
         /// who ran it.
         #[arg(long)]
         unaudited: bool,
-        /// Inclusive start of the event-time window, RFC 3339. Defaults to
+        /// Inclusive start of the event-time window, RFC 3339. Unset, it is
         /// one hour before `--end`.
         #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
         start: Option<i64>,
-        /// End of the event-time window, RFC 3339. Defaults to now.
+        /// End of the event-time window, RFC 3339. Unset, it is now.
         #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
         end: Option<i64>,
         /// Configured shard count, used to resolve the catalog, as for
@@ -1308,7 +1307,7 @@ enum SqlCommand {
         /// `logs`, as the server's `--sql-aggregate-partition-count` sets it
         /// for its HTTP SQL endpoint. Pass the server's resolved value, which
         /// its `sql_aggregate_partition_count` startup line gives, to plan such
-        /// a statement at the same count. Unset plans every statement at the
+        /// a statement at the same count. Unset, every statement plans at the
         /// `--sql-partitions` count. Zero is refused.
         #[arg(long)]
         sql_aggregate_partitions: Option<usize>,
@@ -1893,10 +1892,10 @@ enum EraseCommand {
         /// Optional free-text operator reason.
         #[arg(long, default_value = "")]
         reason: String,
-        /// Reuse an explicit request id (UUID) instead of generating one, to
-        /// retry a prior submit idempotently under CreateIfAbsent. When the
-        /// IPCrypt policy fans the submit out to several requests, this is
-        /// the base id each request's id is derived from.
+        /// Reuse an explicit request id (UUID), to retry a prior submit
+        /// idempotently under CreateIfAbsent. Omitted, a random one is
+        /// generated. When the IPCrypt policy fans the submit out to several
+        /// requests, this is the base id each request's id is derived from.
         #[arg(long)]
         request_id: Option<String>,
         /// IPCrypt policy TOML (ADR-2993), the file ingest ran with. A
@@ -1985,7 +1984,7 @@ enum EraseCommand {
         signal: SignalArg,
         #[arg(long)]
         request_id: String,
-        /// The tenant's shard count for the served-set resolve. Defaults to
+        /// The tenant's shard count for the served-set resolve. Omitted, it is
         /// the provisioning record's current ceiling; when both are present
         /// they must agree. A count below a shard HEAD or the completion
         /// names makes the served-set check unknown.
@@ -2681,7 +2680,7 @@ enum CompatCommand {
     /// certificate, contradicted flag and watermark.
     Verify {
         /// Limit the late-write pass to one class-A family; any other family
-        /// is refused. Unset runs it for every class-A family that carries a
+        /// is refused. Unset, it runs for every class-A family that carries a
         /// certificate.
         #[arg(long)]
         family: Option<String>,
@@ -2812,7 +2811,7 @@ enum MaintainCommand {
         /// The decoded record-heap size at which a merge closes an in-progress
         /// L1 segment (a split target, not a peak-memory bound: a span merge
         /// can overshoot it by a whole trace). Applies to log and span merges.
-        /// Refused at 0. Default for log merges: derived from the host's
+        /// Refused at 0. Unset, the log target is derived from the host's
         /// memory (MemTotal capped by a cgroup memory limit) less an overhead
         /// reserve (2 GiB from 8 GiB of memory up, below it a quarter of that memory
         /// but at least 256 MiB) and the 20 GiB merge cursor budget, divided by 8,
@@ -2820,7 +2819,7 @@ enum MaintainCommand {
         /// default 300 s lease) and at 8 GiB, with a 256 MiB floor applied
         /// last; 256 MiB when the host memory cannot be read. A derived value
         /// also becomes the log stored-size cap unless --max-l1-part-bytes is
-        /// given, so log parts close on this target. Default for span merges:
+        /// given, so log parts close on this target. The span target, unset, is
         /// 256 MiB. Part boundaries depend on it, so two runs over one bucket
         /// cut the same parts only at the same value.
         #[arg(long, value_name = "BYTES")]
@@ -2878,7 +2877,7 @@ enum MaintainCommand {
         tenant: String,
         #[arg(long, value_enum)]
         signal: SignalArg,
-        /// Shard count to walk (shards `0..N`). Omit to resolve it from the
+        /// Shard count to walk (shards `0..N`). Omitted, it is read from the
         /// tenant's durable shard-count provisioning record; given together
         /// with a record, the two must agree. With neither flag nor record the
         /// command errors, naming the tenant.
@@ -2888,7 +2887,7 @@ enum MaintainCommand {
         /// each shard's oldest present hour.
         #[arg(long)]
         from_hour: Option<u32>,
-        /// Last ingest-hour bucket to consider, inclusive. Omit to stop at the
+        /// Last ingest-hour bucket to consider, inclusive. Omitted, it is the
         /// current hour.
         #[arg(long)]
         to_hour: Option<u32>,
@@ -2935,7 +2934,7 @@ enum MaintainCommand {
         /// overshoot it, e.g. by a whole trace on the RSPAN path, so size the
         /// host for path-specific overshoot). Lower it for smaller segments on a
         /// small host; raise it for fewer, larger segments. Applies to log and
-        /// span merges. Refused at 0. Default for log merges: derived from the
+        /// span merges. Refused at 0. Unset, the log target is derived from the
         /// host's memory (MemTotal capped by a cgroup memory limit) less an
         /// overhead reserve (2 GiB from 8 GiB of memory up, below it a quarter
         /// of that memory but at least 256 MiB) and the 20 GiB merge cursor budget (shared
@@ -2944,7 +2943,7 @@ enum MaintainCommand {
         /// default 300 s lease) and at 8 GiB, with a 256 MiB floor applied
         /// last; 256 MiB when the host memory cannot be read. A derived value
         /// also becomes the log stored-size cap unless --max-l1-part-bytes is
-        /// given. Default for span merges: 256 MiB. The report prints each
+        /// given. The span target, unset, is 256 MiB. The report prints each
         /// value, where it came from and which term bound it.
         #[arg(long, value_name = "BYTES")]
         l1_part_memory_target_bytes: Option<u64>,
@@ -3091,8 +3090,8 @@ enum MaintainCommand {
         /// Last ingest hour to report, inclusive.
         #[arg(long)]
         to_hour: Option<u32>,
-        /// The clock the report is evaluated at, in unix nanoseconds.
-        /// Defaults to the wall clock.
+        /// The clock the report is evaluated at, in unix nanoseconds. Unset,
+        /// it is the host's wall clock.
         #[arg(long)]
         now_ns: Option<i64>,
         /// A local JSON file mapping each record key to the counts read from
@@ -3132,8 +3131,8 @@ enum MaintainCommand {
         /// tables and `stream_order`; without it both are null.
         #[arg(long)]
         what_if: bool,
-        /// The clock the seal check uses, in unix nanoseconds. Defaults to
-        /// the wall clock.
+        /// The clock the seal check uses, in unix nanoseconds. Unset, it is
+        /// the host's wall clock.
         #[arg(long)]
         now_ns: Option<i64>,
         /// Emit the report as JSON.
@@ -3166,12 +3165,12 @@ enum MaintainCommand {
         signal: SignalArg,
         #[arg(long, default_value_t = 4)]
         shards: u32,
-        /// Target format version to raise the floor to. Defaults to the
+        /// Target format version to raise the floor to. Unset, it is the
         /// signal's current supported on-object version.
         #[arg(long)]
         target_version: Option<u32>,
-        /// Lowercase format-family identifier the floor is keyed by. Defaults
-        /// to the signal's canonical family (metrics=rseg, logs=rlog,
+        /// Lowercase format-family identifier the floor is keyed by. Unset, it
+        /// is the signal's canonical family (metrics=rseg, logs=rlog,
         /// spans=rspan).
         #[arg(long)]
         family: Option<String>,
@@ -3580,6 +3579,7 @@ enum CatalogCommand {
         /// With `--rebuild-key-index`, rebuild only this field. Refused unless
         /// the tenant declares it (`trace_id` for spans; a logs tenant's
         /// key-index columns, and `trace_id` when trace-id indexing is on).
+        /// Unset, every declared field is rebuilt.
         #[arg(long, value_name = "NAME", requires = "rebuild_key_index")]
         field: Option<String>,
         /// With `--rebuild-key-index`, the entry total one HEAD publish
@@ -3598,7 +3598,7 @@ enum CatalogCommand {
         /// also charged to the catalog's memory budget, which this command
         /// leaves unlimited, so the cap alone bounds what is kept.) A part's
         /// sections are released when
-        /// its build ends. 0 keeps none. Default: 2,000,000,000 less 88 B for
+        /// its build ends. 0 keeps none. Unset, it is 2,000,000,000 less 88 B for
         /// each pair of `--key-index-build-max-pairs` (1,296,000,000 at the
         /// default 8,000,000; 0 from 22,727,273), so the kept sections and
         /// the pairs at the 88 B upper-bound estimate fit 2 GB together.
@@ -4569,7 +4569,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             };
             let opts = ravel_cli::backlog::BacklogOptions {
                 tenant,
-                signal: signal.unwrap_or(SignalArg::Logs),
+                signal: signal.unwrap_or(ravel_cli::backlog::DEFAULT_SIGNAL),
                 signal_defaulted: signal.is_none(),
                 from_hour,
                 to_hour,
@@ -10362,135 +10362,12 @@ mod compat_cli_tests {
 }
 
 #[cfg(test)]
+mod cli_reference;
+#[cfg(test)]
 #[allow(clippy::expect_used)]
-mod cli_reference_tests {
-    //! Drift check for `docs/reference/ravel-cli-flags.md` (ADR-1040 decision
-    //! 4). The tables are rendered from `Cli`'s clap definition by the shared
-    //! renderer in `ravel-server` and compared to the committed file;
-    //! `RAVEL_UPDATE_CLI_REFERENCE=1` rewrites the file instead of asserting.
-    //!
-    //! The renderer lives in `ravel-server` (already a dev-dependency of this
-    //! crate) so the two binaries share one table format rather than
-    //! duplicating it.
-
-    // `cli_reference_is_current` and the items only it uses are compiled out
-    // of a `sql-explain` build; see that test.
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    use std::env;
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    use std::path::{Path, PathBuf};
-
-    use clap::CommandFactory;
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    use ravel_server::cli_reference::{BEGIN_MARKER, END_MARKER, splice};
-    use ravel_server::cli_reference::{count_data_rows, render_command_tree_block, user_args};
-
-    use super::Cli;
-
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    const UPDATE_ENV: &str = "RAVEL_UPDATE_CLI_REFERENCE";
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    const REGEN: &str = "RAVEL_UPDATE_CLI_REFERENCE=1 cargo test -p ravel-cli";
-
-    /// `docs/reference/ravel-cli-flags.md`, resolved from this crate's manifest
-    /// directory so the path is stable regardless of the test's working
-    /// directory.
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    fn reference_doc() -> PathBuf {
-        let manifest = env!("CARGO_MANIFEST_DIR");
-        Path::new(manifest)
-            .join("..")
-            .join("..")
-            .join("docs")
-            .join("reference")
-            .join("ravel-cli-flags.md")
-    }
-
-    /// Total user-defined arguments across the whole command tree: the global
-    /// flags plus every subcommand's own arguments, counted from the command
-    /// definition rather than from rendered text.
-    fn total_args(cmd: &clap::Command) -> usize {
-        let mut count = user_args(cmd).count();
-        for sub in cmd.get_subcommands() {
-            if sub.get_name() == "help" {
-                continue;
-            }
-            count += total_args(sub);
-        }
-        count
-    }
-
-    /// Every argument clap reports across the tree becomes exactly one rendered
-    /// row, so a generator that walked only the top level (or emitted one row)
-    /// would fail here.
-    #[test]
-    fn tree_has_one_row_per_argument() {
-        let cmd = Cli::command();
-        let expected = total_args(&cmd);
-        let block = render_command_tree_block(&cmd);
-        let rows = count_data_rows(&block);
-        assert!(
-            expected > 50,
-            "only {expected} arguments found across the ravel-cli tree, so the \
-             definition did not load"
-        );
-        assert_eq!(
-            rows, expected,
-            "the generated ravel-cli tables have {rows} rows but the command \
-             tree defines {expected} arguments"
-        );
-    }
-
-    /// The block carries a table for the global flags and a heading per
-    /// subcommand, walked rather than hard-coded.
-    #[test]
-    fn every_subcommand_has_a_heading() {
-        let cmd = Cli::command();
-        let block = render_command_tree_block(&cmd);
-        for sub in cmd.get_subcommands() {
-            if sub.get_name() == "help" {
-                continue;
-            }
-            let heading = format!("## {}\n", sub.get_name());
-            assert!(
-                block.contains(&heading),
-                "no heading for subcommand `{}` in the generated block",
-                sub.get_name()
-            );
-        }
-    }
-
-    /// The committed reference matches what the current command tree renders.
-    /// The page documents the default build, which has no `sql` subcommand, so
-    /// a `sql-explain` build skips this; the default-feature run checks it.
-    #[cfg(not(feature = "sql-explain"))]
-    #[test]
-    fn cli_reference_is_current() {
-        let cmd = Cli::command();
-        let block = render_command_tree_block(&cmd);
-
-        let path = reference_doc();
-        let doc = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-        let updated = splice(&doc, &block)
-            .unwrap_or_else(|| panic!("{} is missing the generated markers", path.display()));
-
-        if env::var(UPDATE_ENV).as_deref() == Ok("1") {
-            if updated != doc {
-                std::fs::write(&path, &updated)
-                    .unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
-                eprintln!("rewrote {}", path.display());
-            }
-            return;
-        }
-
-        assert_eq!(
-            updated, doc,
-            "docs/reference/ravel-cli-flags.md is stale. Regenerate it with:\n  \
-             {REGEN}\nMarkers: {BEGIN_MARKER} .. {END_MARKER}"
-        );
-    }
-}
+mod cli_reference_tests;
+#[cfg(test)]
+mod documented_defaults;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, dead_code)]

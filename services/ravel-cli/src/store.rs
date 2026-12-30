@@ -26,6 +26,12 @@ use ravel_object_store::{
 };
 use ravel_types::{TenantHash, TenantId};
 
+/// The backend a command runs against when `--store` is omitted.
+pub const DEFAULT_STORE_KIND: StoreKind = StoreKind::Memory;
+
+/// The region `--store s3` signs for when `--s3-region` is omitted.
+pub const DEFAULT_S3_REGION: &str = "us-east-1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StoreKind {
     Memory,
@@ -79,7 +85,7 @@ impl StoreSelection {
     /// in-process memory store.
     pub const fn defaulted_memory() -> Self {
         Self {
-            kind: StoreKind::Memory,
+            kind: DEFAULT_STORE_KIND,
             defaulted: true,
         }
     }
@@ -277,6 +283,8 @@ pub struct StoreArgs {
     #[arg(long, value_enum)]
     pub store: Option<StoreKind>,
 
+    /// Base URL `--store s3` sends requests to. Unset, it is AWS's regional
+    /// endpoint for `--s3-region`, `https://s3.<region>.amazonaws.com`.
     #[arg(long, env = "RAVEL_S3_ENDPOINT")]
     pub s3_endpoint: Option<String>,
 
@@ -405,9 +413,9 @@ pub struct StoreArgs {
     pub azure_container: Option<String>,
 
     /// Replaces `https://<account>.blob.core.windows.net` under `--store
-    /// azure`, for an emulator; the account URL, path included. Plain
-    /// `http://` is accepted only for a loopback host. Part of the backend
-    /// identity `store qualify` records.
+    /// azure`, for an emulator; the account URL, path included. Unset, it is
+    /// that URL for `--azure-account`. Plain `http://` is accepted only for a
+    /// loopback host. Part of the backend identity `store qualify` records.
     #[arg(long, hide = true, value_name = "URL")]
     pub azure_endpoint: Option<String>,
 
@@ -527,7 +535,7 @@ impl StoreArgs {
     /// The backend this invocation runs against: `--store` when given, memory
     /// otherwise.
     pub fn store_kind(&self) -> StoreKind {
-        self.store.unwrap_or(StoreKind::Memory)
+        self.store.unwrap_or(DEFAULT_STORE_KIND)
     }
 
     /// The same choice, carrying whether the operator made it, for the report
@@ -908,7 +916,7 @@ fn s3_config(args: &StoreArgs) -> anyhow::Result<S3Config> {
     let region = args
         .s3_region
         .clone()
-        .unwrap_or_else(|| "us-east-1".to_string());
+        .unwrap_or_else(|| DEFAULT_S3_REGION.to_string());
     let auth = args.s3_auth.mode();
     let (access_key_id, secret_access_key, session_token, credentials_file) = match auth {
         S3AuthMode::Static => (
@@ -1916,6 +1924,14 @@ mod tests {
                 "the error must name both conflicting flags, got: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn an_omitted_s3_region_is_the_default_region() {
+        let mut args = s3_args("http://127.0.0.1:9000", false);
+        args.s3_region = None;
+        let config = s3_config(&args).expect("a loopback endpoint builds a config");
+        assert_eq!(config.region, DEFAULT_S3_REGION);
     }
 
     /// `--store s3` flags for `endpoint`, with `--s3-allow-http` when
