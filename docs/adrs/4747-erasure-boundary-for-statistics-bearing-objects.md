@@ -284,6 +284,9 @@ below).
 (ADR-5255's count index is one more carrier; see the ADR-5255 count index
 amendment below.)
 
+(ADR-0118's metrics rollup is one more carrier; see the metrics rollup
+amendment below.)
+
 ## Decision
 
 Accepted (2026-12-01). Each subsection gives the rule and its basis. A
@@ -304,7 +307,9 @@ as four rules:
    pass asks for the refold itself. Rule 1 has a second condition: the HEAD
    read must be newer than the request's rewrites (see the fold race
    amendment below). (For a tombstoned bucket, see the fold race
-   amendment's residual 18 and the implementation correction below.)
+   amendment's residual 18 and the implementation correction below.) Rule 1
+   has a third condition, on the rollup days HEAD's manifest lists (see the
+   metrics rollup amendment below).
 2. Completion does not wait for the stale catalog objects to be swept.
    Their deletion stays in the physical stage, with a bound counted from
    `.done` (decision (e)).
@@ -759,6 +764,9 @@ what HEAD does not name (near 4134 to 4200).
 (Two rows for the count index join this table; see the ADR-5255 count
 index amendment below.)
 
+(One row for the metrics rollup joins this table; see the metrics rollup
+amendment below.)
+
 ### (f) HEAD exposure stated in the documents now
 
 **Rule.** Settled by the delegated review on #4747 (comment 7297723050).
@@ -1036,7 +1044,8 @@ considered, option 9).
   HEAD GET count above one per tenant and signal per tick is a defect (see
   the fold race amendment and the implementation correction below). A
   build with the invariant evidence on shares the pass's cache, or its
-  figure is two.
+  figure is two. (A HEAD that names a rollup manifest adds one GET; see the
+  metrics rollup amendment below.)
 - `.done` also waits for one HEAD published after the rewrite was first
   seen, and a tick that first lists a live record may read HEAD twice; the
   waits and the no-fold case are in the fold race amendment below.
@@ -2441,3 +2450,76 @@ rewrite builds, gives per token the number of erased rows that held it.
   9).
 
 Refs: #5255
+
+## Amendment (2026-12-30, ADR-0118): the metrics rollup as a carrier
+
+<!-- amendment-applies: sections="Value inventory|(a) Completion rule|(e) Stale objects after an erasure|Consequences" pointer="metrics rollup amendment" -->
+
+ADR-0118 (Accepted 2026-12-04; its amendment of 2026-12-30 schedules the
+build) defines a rollup tier for metrics: one set of parts (`.rday`) per
+tenant and UTC event day, listed by a manifest (`.rroot`) that the catalog
+HEAD names. Its decision (e) needs the rules below added to this ADR. The
+owner approved them on 2026-12-30 (#5723), with the recommended rule for a
+tombstoned bucket. No code implements any of this yet: at the date of this
+amendment no `.rday` or `.rroot` object is written or read, and the
+completion check has no rollup condition. Task #5730 implements the sweep
+and the completion check, and task #5731 the fold's builder.
+
+- **Value inventory.** The rollup part is a carrier of erased data. For
+  each series and event hour with float samples it holds the hour's minimum
+  and maximum and its first, last and second-last sample values with their
+  timestamps. For native histograms it holds the first, last and second-last
+  histograms whole, with their timestamps. These are raw values, readable
+  with no arithmetic. Its reset correction is a sum of raw values, and with
+  one reset in the hour it is one raw value. The part also holds the label
+  dictionary and series metadata of the series it covers. The manifest holds
+  days, ingest-hour ranges, digests, keys, sizes, series-id ranges and
+  offsets, and no sample value (ADR-0118 decision (a)).
+- **(a) Completion rule.** Rule 1 gains a third condition, beside the entry
+  check and the first-sight condition of the fold race amendment. All three
+  are judged on the HEAD the check read, which must be present, readable and
+  at a version different from the first-sight version of the live record at
+  the head of every chain gated for the request. `.done` is withheld while
+  the manifest that HEAD names lists a day such that:
+  1. the day's source ingest-hour range holds a bucket the request rewrote;
+     and
+  2. at least one of the day's hours has a coverage digest that differs from
+     the one recomputed from that same HEAD's own snapshot entries.
+
+  `.done` is also withheld when a manifest GET fails, as when HEAD cannot be
+  read. A HEAD that names no manifest lists no day, so the condition holds
+  for it.
+
+  The digest covers the content hashes of the entries an hour was built
+  from. Once the entry check passes, HEAD's entries hold no object the
+  request's rewrites superseded, so a day whose digests all match was not
+  built from one. By ADR-0118 decision (d) rule 4, the fold that replaces
+  the superseded entries drops the day in the same CAS, so the condition
+  should hold whenever the entry check does. It is there so that a defect in
+  the fold cannot let `.done` stand while a named rollup holds an erased
+  value (ADR-0118 decision (e) rule 4).
+
+  A request with no gated chain is unchanged: the check reads no HEAD for
+  it (fold race amendment, decision point 5), so it reads no manifest.
+  Rules 2 to 4 stand.
+- **Cost (decision (a), Consequences), predicted.** One manifest GET per HEAD
+  read that names a manifest. The recomputation needs the `.csnap` parts
+  over the day's ingest hours. The entry check already reads every part HEAD
+  names before it answers clear, once per pass through the cache (decision
+  (a), "Request budget"). The condition adds no LIST and no write.
+- **A tombstoned bucket.** No clause is added. Residual 18 stands as
+  written: a tombstoned bucket returns clear before the HEAD check, and so
+  before any manifest read. A rollup hour is served only while its coverage
+  digest matches the entries a statement resolved, so it is servable exactly
+  as long as the raw entries of that bucket are. The fold that records the
+  retired hour drops the day in the same CAS (ADR-0118, "Task A1: the
+  erasure text for ADR-4747 and the tombstoned bucket", and decision (f)
+  rule 1).
+- **(e) One row joins the table.** It follows the physical stage of the
+  `.csnap` row. Rule 2 stands: `.done` does not wait for the delete.
+
+| Stale object | Deleted by | Bound once decision (a) holds |
+|---|---|---|
+| The `.rday` parts of a dropped day, and the `.rroot` manifest that listed it | the catalog sweep, once HEAD's manifest no longer lists the parts, HEAD no longer names the old manifest, and each is older than `protection_horizon` (ADR-0118 decision (e) rule 5) | the `.csnap` row's bound, with `T_w` the object's own `last_modified`: `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked. Its exceptions are the `.csnap` row's: residuals 15 and 18, where it counts from `T_f`, and a hold over catalog keys, under which there is no bound (residual 5) |
+
+Refs: #5727, #5723, #118
