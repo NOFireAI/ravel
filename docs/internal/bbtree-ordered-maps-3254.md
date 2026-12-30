@@ -41,9 +41,11 @@ ADR-0716 layered amendment the key is the series id and the value kind, and the
 ranges are disjoint within a layer: a bucket with series that changed value kind
 gets a second layer of parts, whose ranges can overlap the first layer's.)
 
-The exemplar map at `build.rs:203` (`BTreeMap<[u8; 16], Vec<ExemplarInput>>`)
+The exemplar map in `build.rs` (`exemplars_by_build`, a
+`BTreeMap<SeriesKindKey, Vec<ExemplarInput>>` since the ADR-0716 layered
+amendment; it was keyed by the bare series id when this was measured)
 has a different consume shape: it is filled the same way, but consumed by a
-keyed `remove` per emitted series, then `keys()` over the leftovers for the
+keyed `remove` per emitted build, then `keys()` over the leftovers for the
 conservation error. Its population is the input objects' EXEMPLARS sections,
 which are optional and absent unless a sample carried an exemplar
 (docs/segment-format.md, "EXEMPLARS (kind 10) is optional"). Of the

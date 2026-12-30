@@ -9089,7 +9089,7 @@ mod tests {
     /// on.
     ///
     /// Under-carry proof: narrowing the carry-forward filter so a survivor is
-    /// dropped -- e.g. the `surviving_series` lookup changed to
+    /// dropped -- e.g. the `surviving_builds` lookup changed to
     /// exclude `gamma` -- makes this return 2 records, failing the exact-count
     /// `assert_eq!` against the 3 expected.
     #[tokio::test]
@@ -9231,13 +9231,13 @@ mod tests {
     /// carry exactly `beta`'s one exemplar.
     ///
     /// Flip-line proof: an implementation that carries everything (deleting the
-    /// whole exemplar filter in `build_rewrite`, both the `surviving_series`
+    /// whole exemplar filter in `build_rewrite`, both the `surviving_builds`
     /// guard and the per-record predicate) hands `alpha`'s exemplar -- naming a
     /// series absent from the output -- to `write_v7_with_provenance`, which
     /// fails with `WriteError::ExemplarUnknownSeries`; the rewrite then errors
     /// and the `.expect("rewrite")` below panics.
     ///
-    /// What this test does NOT pin: the `surviving_series` guard on its own.
+    /// What this test does NOT pin: the `surviving_builds` guard on its own.
     /// `alpha`'s erasing request is windowless, so the per-record predicate
     /// ([`first_dropping_request`]) already matches `alpha`'s exemplar by its
     /// own `ts_ns` and drops it even with the guard removed. The guard is only
@@ -9301,7 +9301,7 @@ mod tests {
     /// erased instant -- and the out-of-window one kept.
     ///
     /// Flip-line proof: reducing the exemplar filter in `build_rewrite` to
-    /// the series-level `surviving_series` lookup (`Some(batch) if !erased`
+    /// the series-level `surviving_builds` lookup (`Some(batch) if !erased`
     /// changed to `Some(batch)`) carries the in-window exemplar forward, because
     /// `alpha` survives; the exact `assert_eq!` below then sees
     /// `[(alpha, 20), (alpha, 40)]` against the expected `[(alpha, 40)]` and

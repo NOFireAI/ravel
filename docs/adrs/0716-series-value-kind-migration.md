@@ -329,7 +329,8 @@ Named tests, each with the assertion that fails if the claim is false:
   predicate; the migrated series is NOT matched. Asserts the rewrite
   publishes with conservation `sum(out) 200 + dropped 30 == sum(in) 230`,
   and the migrated series' 200 samples survive split across
-  kind-homogeneous outputs.
+  kind-homogeneous outputs (no longer the rule: under the layered amendment
+  a part may hold both kinds, and the 200 samples survive across two layers).
 - `erasure_rewrite_erases_both_kinds_of_matched_series` (ravel-maintain,
   #789): the predicate matches the migrated series' label set. Asserts
   dropped == 200 (both kinds), output count for the id == 0, and
@@ -425,6 +426,7 @@ Named tests, each with the assertion that fails if the claim is false:
 <!-- amendment-supersedes: phrase="Placement is not semantically visible" pointer="layered amendment" -->
 <!-- amendment-supersedes: phrase="a part boundary is forced between them" pointer="layered amendment" -->
 <!-- amendment-supersedes: phrase="emits up to M more output parts" pointer="layered amendment" -->
+<!-- amendment-supersedes: phrase="kind-homogeneous outputs" pointer="layered amendment" -->
 
 Two rules of decision 1 change, for compaction and for the erasure rewrite.
 The grouping by series and kind, the run order within a group, and every frozen
