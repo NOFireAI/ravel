@@ -46,6 +46,10 @@ pub const LIST_LIMIT_CAP: usize = 1000;
 /// Largest `agents events --limit`, the server's page cap.
 pub const EVENTS_LIMIT_CAP: u32 = ravel_agents_client::EVENTS_PAGE_CAP;
 
+/// The cursor `agents events` reads after when `--cursor` is omitted: the
+/// agent's first event is the first one printed.
+pub const FIRST_EVENT_CURSOR: u64 = 0;
+
 /// The compose file `agents dev` starts RustFS from.
 pub const DEV_COMPOSE_FILE: &str = "deploy/docker-compose/rustfs.yml";
 
@@ -500,7 +504,7 @@ pub async fn events(
         });
     }
     let after = match cursor {
-        None => 0,
+        None => FIRST_EVENT_CURSOR,
         Some(text) => text
             .parse::<u64>()
             .map_err(|_| AgentsCliError::BadCursor(text.to_string()))?,
