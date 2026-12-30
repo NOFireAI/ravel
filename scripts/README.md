@@ -66,6 +66,7 @@ connection, a pushed-but-broken main).
   `RAVEL_GATES_ALLOW_CARGO_TEST=1` runs it under `cargo test` anyway. The
   executor tier and `--dry-run` fall back to `cargo test` with one printed
   line.
+- `scripts/check_docs.py`: the documentation gate, run by `gates.sh` and CI; its rule `ADRLINK` holds each ADR's `Amends`/`Supersedes` lines to the lines back, the index row and the prose.
 - `scripts/disk-reap.sh [-y]`: reclaims disk from merged clean worktrees
   and orphaned cargo target dirs (dry run by default; `-y` applies). Run
   it when free space drops below ~20 GB, and after a land worktree's PR
