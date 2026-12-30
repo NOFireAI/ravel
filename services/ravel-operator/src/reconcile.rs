@@ -1923,6 +1923,12 @@ pub fn desired_gateway_deployment(
         args.push("--max-inflight-flushes-per-tenant".to_string());
         args.push(share.to_string());
     }
+    // Only the gateway tier buffers ingest. Unset renders nothing, so the
+    // server's own default applies; the CRD schema is what refuses 0.
+    if let Some(ceiling) = spec.gateway.max_ingest_buffer_bytes {
+        args.push("--max-ingest-buffer-bytes".to_string());
+        args.push(ceiling.to_string());
+    }
     // Only `--mode gateway` binds the OTLP and OTAP listeners, so the default
     // acknowledgement goes here alone. Unset renders nothing, so the server's
     // own default applies and the argv stays as before the field existed.
@@ -5013,6 +5019,7 @@ mod tests {
                 exposure: None,
                 max_inflight_flushes: None,
                 max_inflight_flushes_per_tenant: None,
+                max_ingest_buffer_bytes: None,
                 default_ingest_mode: None,
                 required_ingest_mode: None,
                 autoscaling: None,
@@ -5190,6 +5197,111 @@ mod tests {
                 args_of(dep)
             );
         }
+    }
+
+    /// `spec.gateway.maxIngestBufferBytes` renders `--max-ingest-buffer-bytes`
+    /// once, in decimal bytes, on the gateway Deployment and on no other
+    /// workload; unset leaves the gateway argv as it was. Both CRD sources
+    /// carry minimum 1, which is what refuses 0: serde alone accepts it.
+    #[test]
+    fn gateway_renders_max_ingest_buffer_bytes_when_set() {
+        const FLAG: &str = "--max-ingest-buffer-bytes";
+        const FIELD: &str = "maxIngestBufferBytes";
+        let count = |args: &[String]| args.iter().filter(|a| *a == FLAG).count();
+
+        let mut set = base_spec();
+        set.gateway.max_ingest_buffer_bytes = Some(268_435_456);
+        let g = args_of(&desired_gateway_deployment(&set, "prod", &ctx()));
+        assert_eq!(count(&g), 1, "set: gateway carries the flag once: {g:?}");
+        assert_eq!(
+            arg_value(&g, FLAG).as_deref(),
+            Some("268435456"),
+            "set: the value is rendered in decimal bytes: {g:?}"
+        );
+
+        let unset = base_spec();
+        assert_eq!(unset.gateway.max_ingest_buffer_bytes, None);
+        let g = args_of(&desired_gateway_deployment(&unset, "prod", &ctx()));
+        assert_eq!(count(&g), 0, "unset: gateway omits the flag: {g:?}");
+        let [expected_gateway, _, _] = base_spec_expected_args();
+        assert_eq!(g, expected_gateway, "unset: gateway argv unchanged");
+
+        let query = args_of(&desired_query_deployment(&set, "prod", &ctx()));
+        let maintain = args_of(
+            &desired_maintain_deployment(&set, "prod", &ctx())
+                .expect("no gc render error")
+                .expect("maintain enabled"),
+        );
+        let mut router_spec = ravel_native_spec(3, AffinityKeySource::AuthorizationHeader);
+        router_spec.gateway.max_ingest_buffer_bytes = Some(268_435_456);
+        let router = args_of(
+            &desired_router_deployment(&router_spec, "prod", "default", &ctx())
+                .expect("router renders")
+                .expect("ravelNative renders a router Deployment"),
+        );
+        let qualify = desired_qualify_job(&set, "prod", Some("rv-1"), None)
+            .spec
+            .expect("qualify Job spec")
+            .template
+            .spec
+            .expect("qualify pod spec")
+            .containers[0]
+            .args
+            .clone()
+            .expect("qualify args");
+        for (workload, args) in [
+            ("query", &query),
+            ("maintain", &maintain),
+            ("router", &router),
+            ("qualify", &qualify),
+        ] {
+            assert_eq!(count(args), 0, "{workload} must not carry it: {args:?}");
+        }
+
+        let generated =
+            serde_json::to_value(crate::crd::ravel_cluster_crd()).expect("serialize CRD");
+        let checked_in: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/k8s/operator/crd.yaml"
+        )))
+        .expect("crd.yaml is JSON");
+        for (source, crd) in [("ravel_cluster_crd", &generated), ("crd.yaml", &checked_in)] {
+            let tiers = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+                ["properties"];
+            assert_eq!(
+                tiers["gateway"]["properties"][FIELD]["minimum"],
+                serde_json::json!(1.0),
+                "{source}: gateway.{FIELD} must carry minimum 1"
+            );
+            for tier in ["query", "maintain"] {
+                let props = tiers[tier]["properties"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{source}: {tier} properties"));
+                assert!(!props.contains_key(FIELD), "{source}: {tier} has {FIELD}");
+            }
+        }
+
+        let parse = |gateway: Option<serde_json::Value>| {
+            let mut spec = serde_json::json!({
+                "image": "ravel:dev",
+                "shards": 4,
+                "storage": { "s3": { "bucket": "b", "credentialsSecretRef": { "name": "creds" } } }
+            });
+            if let Some(gateway) = gateway {
+                spec["gateway"] = gateway;
+            }
+            serde_json::from_value::<RavelClusterSpec>(spec)
+                .map(|spec| spec.gateway.max_ingest_buffer_bytes)
+        };
+        let with_field =
+            |value: serde_json::Value| parse(Some(serde_json::json!({ FIELD: value })));
+        assert!(with_field(serde_json::json!(-1)).is_err(), "-1 is refused");
+        assert!(
+            with_field(serde_json::json!("268435456")).is_err(),
+            "a string is refused"
+        );
+        assert_eq!(with_field(serde_json::json!(1)).expect("1 parses"), Some(1));
+        assert_eq!(parse(None).expect("no gateway block parses"), None);
     }
 
     #[test]
