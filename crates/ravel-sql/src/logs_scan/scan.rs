@@ -60,7 +60,8 @@ impl PartitionCtx {
         }
     }
 
-    /// Whether the projection estimate routes `seg` by column chunk rather
+    /// Whether the projection estimate or a `trace_id IS NOT NULL` conjunct
+    /// ([`Self::page_dir_decides_blocks`]) routes `seg` by column chunk rather
     /// than with one whole-object GET on the whole-segment fast path (issue
     /// #862). A full drain can still open such a segment whole, on its own
     /// sample's decision ([`LogScanStream::routes_ranged`]).
@@ -87,7 +88,8 @@ impl PartitionCtx {
     /// [`refuse_unreadable_version`] turns it away before any route is chosen.
     ///
     /// A segment [`Self::page_dir_decides_blocks`] names is routed by column
-    /// chunk whatever the projection's width.
+    /// chunk whatever the projection's width, so it can be in a full drain's
+    /// sample under a projection the estimate alone would read whole.
     fn open_by_column_chunk(&self, seg: &SegmentRef) -> bool {
         self.page_dir_decides_blocks(seg)
             || self
@@ -1527,7 +1529,8 @@ impl LogScanStream {
     /// A full drain with a [`DrainRoute`] claims nothing until its route is
     /// decided: the skipped partition's waker is registered with the route,
     /// and [`Self::resume_read_ahead`] tops up after the decision wakes it.
-    /// Once the decision is whole objects there is no ranged head to claim.
+    /// Once the decision is whole objects [`Self::routes_ranged`] opens every
+    /// later segment whole, so there is no ranged head to claim.
     ///
     /// Under a speculative budget each claim takes its admission first. One
     /// the budget has no room for is held back, and [`Self::resume_read_ahead`]
@@ -1613,15 +1616,15 @@ impl LogScanStream {
 
     /// Whether the whole-segment fast path opens `seg`, taken now, ranged:
     /// [`PartitionCtx::open_by_column_chunk`]'s answer, unless the full
-    /// drain's sample decided for whole objects ([`DrainRoute`]). The sample
-    /// says nothing about which segments hold a `trace_id` page, so it never
-    /// overrides [`PartitionCtx::page_dir_decides_blocks`].
+    /// drain's sample decided for whole objects ([`DrainRoute`]). That
+    /// decision holds under a `trace_id IS NOT NULL` conjunct too: the
+    /// whole-object open drops the blocks with no `trace_id` page from the
+    /// PAGE_DIR in the bytes it read, before any decode.
     fn routes_ranged(&self, seg: &SegmentRef) -> bool {
-        self.ctx.page_dir_decides_blocks(seg)
-            || (self.ctx.open_by_column_chunk(seg)
-                && self
-                    .drain_route()
-                    .is_none_or(|route| route.decision() != Some(DrainDecision::Whole)))
+        self.ctx.open_by_column_chunk(seg)
+            && self
+                .drain_route()
+                .is_none_or(|route| route.decision() != Some(DrainDecision::Whole))
     }
 
     /// Tops up read-ahead behind a segment already being drained, when an
