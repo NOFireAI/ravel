@@ -22,6 +22,7 @@ required` (or `RAVEL_AUDIT_MODE=required`) to enable it, or `best-effort`
 
 - `POST /api/v1/sql` and Flight SQL
 - `GET /api/traces/{trace_id}`
+- `GET /tempo/api/v2/traces/{trace_id}` and `GET /tempo/api/traces/{trace_id}`
 - `POST /api/v1/esql`, in a build with the `esql` feature
 - `/api/v1/query` and `/api/v1/query_range`
 - `/api/v1/labels`, `/api/v1/label_values`, and `/api/v1/series`
@@ -33,6 +34,11 @@ required` (or `RAVEL_AUDIT_MODE=required`) to enable it, or `best-effort`
 The record comes from the execution path of the server. It does not come from
 the request body or from the ticket that a client sent. A tenant cannot forge
 a record.
+
+The two `/tempo` trace routes write the record when the SQL statement ends,
+before they build the Tempo body. A trace whose rows were read but
+[do not encode](traces.md#what-a-trace-read-back-loses) is an error to the
+client and an `ok` record.
 
 When a Flight SQL stream ends, cleanly or with an error, the server waits for
 the record to be written before it sends that end to the client. Under
@@ -394,7 +400,7 @@ what else is unknown:
 
 | Record | `query.window.basis` | `query.cost.basis` | Named unknown |
 |---|---|---|---|
-| A SQL query that answered: `POST /api/v1/sql`, `GET /api/traces/{trace_id}`, or the SQL that an MCP tool call runs | `request` | `phases` | Nothing. |
+| A SQL query that answered: `POST /api/v1/sql`, `GET /api/traces/{trace_id}`, the two `/tempo` trace routes, or the SQL that an MCP tool call runs | `request` | `phases` | Nothing. |
 | An ES&vert;QL `FROM` statement that answered | `statement` | `phases` | Nothing. |
 | An ES&vert;QL `ROW` statement that answered | `none` | `pooled` | `strategy`, `budgets.report` and `budgets.exceeded`. |
 | An analytics query that was evaluated | `request` | `phases` | The objects, the erasure state, `budgets.report`, `budgets.exceeded`, and all of `result` but the key id. |
@@ -449,7 +455,7 @@ the whole set that its ticket pins. A worker writes none for its slice.
 | `query.coverage`, `query.coverage.skipped` | `complete` or `partial`, and for `partial` how many clusters did not answer. SQL, Flight SQL and ES&vert;QL read one cluster and record `complete` when they answer. Analytics, PromQL, `labels`, `label_values` and `series` record `partial` when a remote cluster was skipped, whether the answer was served with `allow_partial` or refused. |
 | `query.strategy` | How the scan was narrowed: `metadata_only`, `selective_indexed`, `exhaustive_scan` or `unclassified`, the value of `stats.io.planClass`. A `labels`, `label_values` or `series` call reads no samples and records `metadata_only`. |
 | `query.strategy.count_index` | `outcome=n` pairs for the outputs of a count-index plan, zeros left out. Absent when no such plan ran. |
-| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars` and `GET /api/traces/{trace_id}`, every PromQL, `labels`, `label_values` and `series` request over HTTP, every Flight SQL statement, and every alert rule. |
+| `query.budgets.requested` | The budgets that the caller named, before any clamp: `bytes=..,requests=..,segments=..`, with only the named ones present. On an MCP tool call these are the call's own arguments, not the ceilings that the server put in for the ones it left out. Absent when the caller named none, which is every request to `POST /api/v1/sql`, `POST /api/v1/esql`, `POST /api/v1/analytics`, `GET /api/v1/query_exemplars`, `GET /api/traces/{trace_id}` and the two `/tempo` trace routes, every PromQL, `labels`, `label_values` and `series` request over HTTP, every Flight SQL statement, and every alert rule. |
 | `query.budgets.enforced` | The three budgets that the statement ran under. A limit is a number or `unlimited`. Absent, and not named unknown, when none of the three applies: on an ES&vert;QL `ROW` statement and on the `error` record of a `CREATE` or `DROP`. An exemplars record has no `bytes`, because an exemplars read does not check that budget. The logs statement of `ravel_get_trace` runs under what the span lookup left of the call's budgets. |
 | `query.budgets.report` | The report-only I/O budgets that have a limit, as `name=limit` pairs. They refuse nothing. |
 | `query.budgets.exceeded` | The report-only budgets that the statement went past. An empty value says that all were checked and none was passed. |

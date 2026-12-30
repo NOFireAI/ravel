@@ -1157,6 +1157,16 @@ impl Params {
         self.values.get(key).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// The first parameter name, in sorted order, that `allowed` does not list.
+    #[cfg(feature = "sql")]
+    pub(crate) fn first_unlisted(&self, allowed: &[&str]) -> Option<&str> {
+        self.values
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !allowed.contains(name))
+            .min()
+    }
+
     fn require(&self, key: &'static str) -> Result<&str, ApiError> {
         self.first(key)
             .ok_or_else(|| ApiError::bad_request(format!("missing required parameter {key:?}")))

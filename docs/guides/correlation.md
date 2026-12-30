@@ -156,9 +156,14 @@ To configure the metric-to-trace link, do these steps.
 2. Find the Exemplars section in the configuration.
 3. Add an internal link.
 4. Set the label name to `trace_id`.
-5. Select the tracing data source that holds the traces.
+5. Select the Tempo data source that points at Ravel. Its URL is
+   `http://<ravel>/tempo`. See
+   [reading traces from Grafana](traces.md#read-traces-from-grafana).
 6. Save the configuration.
 
 When a user clicks an exemplar on a metric panel, Grafana reads the
-`trace_id` label and opens the trace. If the `trace_id` label is absent, the
+`trace_id` label and asks Ravel for the trace at
+`/tempo/api/v2/traces/<trace_id>`. The metric, its exemplar and the trace then
+all come from Ravel. The spans must have been sent to Ravel under the same
+tenant as the metric. If the `trace_id` label is absent, the
 exemplar carries no trace id and Grafana opens no trace.

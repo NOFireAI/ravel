@@ -110,6 +110,8 @@ pub mod sql_distrib;
 pub mod startup_retry;
 pub mod store;
 pub mod store_probe;
+#[cfg(feature = "sql")]
+pub mod tempo;
 pub mod tenancy;
 pub mod tenant;
 pub mod tenant_discovery;
@@ -4431,6 +4433,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             sweep_sql_executor = Some(state.executor.clone());
             http_router = http_router.merge(sql::router(state.clone()));
             http_router = http_router.merge(traces::router(state.clone()));
+            http_router = http_router.merge(tempo::router(state.clone()));
             #[cfg(feature = "esql")]
             {
                 http_router = http_router.merge(esql::router(state.clone()));
@@ -4449,7 +4452,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 {
                     mtls_router = mtls_router.merge(esql::router(mtls_state.clone()));
                 }
-                mtls_router = mtls_router.merge(traces::router(mtls_state));
+                mtls_router = mtls_router.merge(traces::router(mtls_state.clone()));
+                mtls_router = mtls_router.merge(tempo::router(mtls_state));
             }
             #[cfg(feature = "flight-sql")]
             {
