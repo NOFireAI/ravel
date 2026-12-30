@@ -152,8 +152,11 @@ flowchart LR
      in all three under a name built from its encoded path inside a
      sub-prefix of the reserved column prefix, which attribute
      declarations may not use (`RESERVED_COLUMN_PREFIX`,
-     `check_typed_attr_columns`); a stored attribute declaration whose
-     key starts with that sub-prefix is refused on decode. The SQL name
+     `check_typed_attr_columns`). That rule binds new declarations only: a
+     record stored before it is read, not re-validated, and stays
+     readable. If such a record holds an attribute key under the
+     sub-prefix, that one declaration is ignored when columns are
+     resolved, with a warning; the rest of the record loads. The SQL name
      reaches that identity through the declaration. So when a tenant
      drops an attribute declaration and gives its SQL name to a body
      path, the attribute's old stamps and index entries are not found
@@ -213,10 +216,27 @@ flowchart LR
    version-driven `maintain migrate` write RLOG 6 with an empty
    BODY_PATHS, and those objects stay on the fallback. They are
    converged by an explicit job, `maintain migrate --body-paths`, which
-   reads the tenant's declared body paths and rewrites every logs object
+   reads the tenant's declared body paths and rewrites a logs object
    whose BODY_PATHS lacks one of them, whatever its format version. It
    is the only maintenance path that reads the declaration, and it is
-   run by the operator after declaring a path over existing data. A
+   run by the operator after declaring a path over existing data. Its
+   limits are stated, not hidden:
+   - It refuses with a typed error unless `rlog` is active at 6. An
+     RLOG 5 output cannot carry BODY_PATHS, so the job would rewrite
+     every object on every run and change nothing.
+   - It gives currently declared paths their columns before paths it
+     only inherits from the input. An object whose rewrite would still
+     leave a declared path without a column is counted as done and
+     reported, not selected again.
+   - It uses the rewrite primitives `maintain migrate` has, with their
+     refusals. A bucket with a retention tombstone, a rewrite record
+     (ADR-1331 blocks it from every migration), a contested overlap or
+     more than one compaction record is skipped. Re-encoding compacted
+     parts stays behind the existing re-encode switch, which the job
+     does not turn on. Every skipped bucket is reported with its reason
+     and stays on the fallback; answers there stay correct.
+   So the job converges the buckets it can rewrite, and a second run
+   over those rewrites nothing. A
    BODY_PATHS entry matches on the full `(path, type)` pair: two inputs
    that list one path with different types yield two entries, each
    backfilled for every row, as per-type splitting already does for
@@ -247,6 +267,9 @@ flowchart LR
 | Namespace | an attribute `user.id` and body path `["user","id"]` in one object read as two columns, and `attrs['user.id']` returns the attribute only |
 | Backfill | compacting an input without the path and one with it yields one output that lists it, with a non-null value for every row whose body has it |
 | Backfill job | a bucket of RLOG 5 objects only, compacted, lists no path; after `maintain migrate --body-paths` every object lists the declared path and a second run rewrites nothing |
+| Backfill job, gate | with `rlog` active at 5 the job returns the typed error and rewrites no object |
+| Backfill job, skips | a bucket holding a rewrite record is skipped and reported with that reason on each run, and its objects still answer through the fallback |
+| Legacy key | a stored record with an attribute key under the body sub-prefix still loads; that declaration resolves to no column |
 | Redeclared name | an attribute column `status` is dropped and the SQL name `status` given to body path `["status"]`: no segment is pruned and no aggregate answered from the attribute's stamps, `.cstat` entries or KEY_IDX field |
 | Limit | a 65th body path and a `bytes` body path are refused at declaration with typed errors |
 | Cap | a compaction whose union of body `(path, type)` entries exceeds the column cap leaves the overflow out of BODY_PATHS, and a query on such a path returns the fallback's values |
