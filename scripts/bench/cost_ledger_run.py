@@ -743,9 +743,16 @@ def economics_figures(run):
         "none: the ledger has one row for each task and op",
     )
     lists = shards[0] + 1 if len(shards) == 1 else float("nan")
+    # First sends: the band is exact, and a retry is no listing of resolve's.
+    listed = [row for row in rows if row.get("task") == "resolve" and column_of(row.get("op", "")) == "LIST"]
+    sent = summed(rows, "attempts", ("resolve",), ("LIST",))
+    if any(not isinstance(row.get("retries"), int) for row in listed):
+        sent = []
     figure(
-        "resolve_lists_per_query", lists, lists, ratio(summed(rows, "attempts", ("resolve",), ("LIST",)), queries),
-        "--shards + 1: resolve lists each shard's hours that are not folded, and the tenant's pending erasures",
+        "resolve_lists_per_query", lists, lists,
+        ratio([n - sum(row["retries"] for row in listed) for n in sent], queries),
+        "--shards + 1: resolve lists each shard's hours that are not folded, and the tenant's pending erasures; "
+        "attempts less retries",
     )
     known = len(put) == 1 and len(get) == 1 and len(shards) == 1
     low = 1000 * lists * put[0] if known else float("nan")

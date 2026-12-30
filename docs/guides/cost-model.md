@@ -750,11 +750,11 @@ issue, named under [Background](#background).
 
 A run leaves the table of requests by task, the unit costs, the background
 share and the requests before the first scrape in its files, so a new run
-replaces those without arithmetic by hand. Three things above are not in a
-run's files: the per-cycle floor, which was read from the code and fitted on
-two runs, the count of `fold` GETs that were answered not found, and the split
-of a start's requests by task, which come from the ledger's rows and the first
-scrape.
+replaces those without arithmetic by hand. Three things above are not in
+`economics.md`. The per-cycle floor was read from the code and fitted on two
+runs. The count of `fold` GETs that were answered not found is in the rows of
+`ledger.json`, and the split of a start's requests by task is in
+`before.prom`; read both by hand.
 
 1. Dispatch `.github/workflows/cost-ledger-run.yml` with `store` set to `s3`,
    or run `scripts/bench/cost-ledger-run.sh` with the `RAVEL_S3_*` variables of
