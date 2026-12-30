@@ -203,7 +203,14 @@
 //!   checks it against its first ranged opens, as many as it has partitions
 //!   ([`DrainRoute`], ADR-2414's coverage-verdict amendment): when more than
 //!   half of them turn out to read their object whole, every segment taken
-//!   after that is decided opens whole, with no probe.
+//!   after that is decided opens whole, with no probe. A `trace_id IS NOT NULL`
+//!   conjunct overrides the estimate, not that decision: it routes every
+//!   segment above [`LogSegmentFetcher::plan_whole_object_bound`] ranged
+//!   ([`PartitionCtx::page_dir_decides_blocks`]) until the drain decides for
+//!   whole objects. After that its blocks are pruned from the PAGE_DIR in the
+//!   whole object's bytes, which saves the decode and no byte. A scan with no
+//!   such decision (no break-even, or the static deal) keeps the conjunct's
+//!   ranged route for the whole statement.
 //!   Object size does not decide WHETHER a segment joins the fast
 //!   path (it orders a full drain's queue and picks the first wave of a scan
 //!   a limit can end early, nothing more): a segment at or below the block-range
