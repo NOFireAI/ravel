@@ -2335,7 +2335,7 @@ mod with_mcp {
             &self,
             tenant_hash: ravel_types::TenantHash,
             caller_now_ns: i64,
-        ) -> Result<Vec<String>, ravel_mcp::envelope::Failure> {
+        ) -> Result<ravel_mcp::service::LogsIndexedKeys, ravel_mcp::envelope::Failure> {
             self.0.logs_indexed_keys(tenant_hash, caller_now_ns).await
         }
     }
@@ -5027,7 +5027,8 @@ mod with_mcp {
 
     /// With `index_trace_id` off the logs phase reads by window and service,
     /// so the lines of no trace and of the other trace come back too, and the
-    /// answer says the index is off.
+    /// answer says the index is off, for a tenant with no configuration record
+    /// and for one whose record leaves the setting off.
     #[tokio::test]
     async fn correlate_signals_without_the_trace_index_scopes_logs_by_service() {
         let store = memory();
@@ -5039,19 +5040,167 @@ mod with_mcp {
             &[(later + 30 * MINUTE_NS, "another service", None)],
         )
         .await;
-        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
-        assert_eq!(phase(&answer, "logs")["asked"]["mode"], "service");
-        phase_says(&answer, "logs", "index_trace_id is off");
+        for record in [false, true] {
+            if record {
+                ravel_catalog::set_tenant_config(
+                    store.as_ref(),
+                    &expected_tenant(),
+                    &ravel_catalog::TenantConfig::new(ravel_catalog::TenantLifecycleState::Active),
+                    1,
+                )
+                .await
+                .expect("tenant config written");
+            }
+            let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+            let resolve = phase(&answer, "resolve");
+            assert_eq!(resolve["found"]["logs_trace_id_indexed"], false, "{answer}");
+            assert_eq!(answer["coverage"]["complete"], true, "{answer}");
+            assert_eq!(phase(&answer, "logs")["asked"]["mode"], "service");
+            phase_says(&answer, "logs", "index_trace_id is off");
+            assert!(
+                answer["warnings"]
+                    .to_string()
+                    .contains("index_trace_id is off"),
+                "{answer}"
+            );
+            assert_eq!(
+                log_bodies(&answer),
+                ["no trace", "charge started", "other trace", "charge failed"]
+            );
+        }
+    }
+
+    /// A tenant that indexes `trace_id`, on a started server that never read
+    /// its configuration because every GET of it fails: the answer says the
+    /// configuration was not read, not that the index is off, is not complete,
+    /// and reads the logs by window and service.
+    ///
+    /// FLIP: `CacheEntry::fallback`
+    /// (`services/ravel-server/src/declared_columns.rs`) answering `Stale`
+    /// for an entry never refreshed reports the index as off.
+    #[tokio::test]
+    async fn correlate_signals_reports_an_unread_tenant_configuration_as_unknown() {
+        use ravel_object_store::fault::{FaultKind, Rule, ScriptedFault};
+
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Transient("injected".into()))
+                .with_key_contains(ravel_catalog::config_key(&expected_tenant()))
+                .with_occurrence(Occurrence::Always),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = Seeder::new(fault.inner(), TENANT, rules(CORRELATE_RULES));
+        let id = two_episodes(&seed, later).await;
+        seed.logs(
+            "billing",
+            &[(later + 30 * MINUTE_NS, "another service", None)],
+        )
+        .await;
+        seed.turn_on_index_trace_id().await;
+
+        let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+        let running = start_with(correlate_config(), fault.clone(), metrics).await;
+        let client = client_of(mcp_url(&running), TOKEN).await;
+        let before = fault.fault_count(Op::Get, FaultKind::Transient);
+        let arguments = serde_json::json!({"alert_id": id});
+        let (is_error, answer) = call(&client, "ravel_correlate_signals", arguments).await;
+        assert_eq!(is_error, Some(false), "{answer}");
         assert!(
-            answer["warnings"]
-                .to_string()
-                .contains("index_trace_id is off"),
+            fault.fault_count(Op::Get, FaultKind::Transient) > before,
+            "the call's own configuration read failed"
+        );
+
+        let resolve = phase(&answer, "resolve");
+        assert_eq!(resolve["status"], "ok", "{answer}");
+        assert_eq!(
+            resolve["found"]["logs_trace_id_indexed"],
+            serde_json::Value::Null,
             "{answer}"
+        );
+        let unread = "the tenant configuration could not be read or did not validate, and this \
+                      process holds no earlier copy of it; retry";
+        phase_says(&answer, "resolve", unread);
+        phase_says(&answer, "logs", unread);
+        assert!(!answer.to_string().contains("index_trace_id"), "{answer}");
+        assert_eq!(answer["coverage"]["complete"], false, "{answer}");
+
+        let logs = phase(&answer, "logs");
+        assert_eq!(logs["asked"]["mode"], "service");
+        assert_eq!(logs["asked"]["services"], serde_json::json!(["checkout"]));
+        assert_eq!(
+            logs["asked"]["window"],
+            range_ns(later + 5 * MINUTE_NS, later + 50 * MINUTE_NS)
         );
         assert_eq!(
             log_bodies(&answer),
             ["no trace", "charge started", "other trace", "charge failed"]
         );
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+
+    /// The same tenant once its configuration was read: 120 s later, past the
+    /// copy's 60 s horizon, the refresh fails and the tool uses the earlier
+    /// answer, reads the logs by trace id and says the copy is old.
+    ///
+    /// FLIP: `describe` (`services/ravel-server/src/service/describe.rs`)
+    /// refusing every backing but `Current` makes the index unknown.
+    #[tokio::test]
+    async fn correlate_signals_uses_the_last_read_tenant_configuration_when_a_refresh_fails() {
+        use ravel_object_store::fault::{FaultKind, ScriptedFault, Sequence};
+
+        let plan = FaultPlan::empty().with_sequence(
+            Sequence::new(Op::Get)
+                .with_key_contains(ravel_catalog::config_key(&expected_tenant()))
+                .then_passthrough()
+                .then_fault(ScriptedFault::Transient("injected".into())),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = Seeder::new(fault.inner(), TENANT, rules(CORRELATE_RULES));
+        let id = two_episodes(&seed, later).await;
+        seed.turn_on_index_trace_id().await;
+
+        let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+        let store: Arc<dyn ObjectStoreBackend> = fault.clone();
+        let (running, backend) = describe_backend(&store, metrics, correlate_config()).await;
+        let key = ravel_mcp::cursor::CursorKey::from_process_secret(
+            [0x43; ravel_mcp::cursor::CURSOR_KEY_LEN],
+        );
+        let now_ns = wall_now_ns();
+        for (at_ns, faults) in [(now_ns - 120 * NS_PER_SEC, 0), (now_ns, 1)] {
+            let envelope = ravel_mcp::tools::correlate_signals::run(
+                serde_json::json!({"alert_id": id}),
+                &describe_context(at_ns, &key),
+                &backend,
+            )
+            .await;
+            let answer = serde_json::to_value(&envelope).expect("the envelope is JSON");
+            assert_eq!(
+                fault.fault_count(Op::Get, FaultKind::Transient),
+                faults,
+                "{answer}"
+            );
+            let resolve = phase(&answer, "resolve");
+            assert_eq!(resolve["found"]["logs_trace_id_indexed"], true, "{answer}");
+            assert_eq!(
+                resolve["reasons"]
+                    .to_string()
+                    .contains("the tenant configuration could not be refreshed"),
+                faults == 1,
+                "{answer}"
+            );
+            assert_eq!(answer["coverage"]["complete"], true, "{answer}");
+            assert_eq!(phase(&answer, "logs")["asked"]["mode"], "trace_ids");
+            assert_eq!(
+                log_bodies(&answer),
+                ["charge started", "other trace", "charge failed"]
+            );
+        }
+        assert_eq!(fault.sequence_progress(0), 2);
+
+        running.shutdown().await.expect("server stops");
     }
 
     /// A `trace_id` start without a range reads the trace once and its logs
