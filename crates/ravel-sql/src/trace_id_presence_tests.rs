@@ -31,7 +31,7 @@ use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use uuid::Uuid;
 
 use crate::config::SqlConfig;
-use crate::declared::KeyIndexDeclaration;
+use crate::declared::{DeclaredColumn, DeclaredType, KeyIndexDeclaration};
 use crate::executor::SqlExecutor;
 use crate::logs_scan::METRIC_FAST_PATH_SCANS;
 use crate::memory::TenantMemoryAccountant;
@@ -75,7 +75,10 @@ fn record(ts: i64, r: Row) -> LogRecord {
         trace_id: r.trace.map(|t| [t; 16]),
         span_id: r.span.then_some([ts as u8; 8]),
         flags: 0,
-        attrs: Vec::new(),
+        attrs: vec![
+            ("note".to_string(), AttrValue::Str(r.body.to_string())),
+            ("code".to_string(), AttrValue::I64(ts)),
+        ],
     }
 }
 
@@ -239,6 +242,10 @@ impl Fixture {
             self.fetcher(setup),
             accounting.clone(),
         )
+        .with_declared_columns(vec![
+            DeclaredColumn::new("note", DeclaredType::Str),
+            DeclaredColumn::new("code", DeclaredType::I64),
+        ])
         .with_key_index(KeyIndexDeclaration {
             columns: Vec::new(),
             trace_id: setup.index_trace_id,
@@ -643,6 +650,27 @@ async fn trace_id_presence_intersects_the_window_the_key_and_a_topk() {
         assert_eq!(on.scans, vec![counts(6, 2, 2)], "{setup:?}");
         assert_eq!(off.scans, vec![counts(6, 4, 0)], "{setup:?}");
 
+        // A pushed `LIKE` plans on its own branch, and a range arm prunes
+        // blocks 0 and 1, of which only 0 has a `trace_id` page.
+        for (beside, rows, scanned, missing) in [
+            ("note LIKE '%failed%'", 7, 4, 2),
+            ("code > 4", 5, 3, 1),
+            ("code > 4 AND note LIKE '%failed%'", 5, 3, 1),
+        ] {
+            let sql = format!("SELECT ts FROM logs WHERE trace_id IS NOT NULL AND {beside}");
+            let (on, off) = f.both(setup, &sql).await;
+            assert_eq!(
+                (&on.rows, on.rows.len()),
+                (&off.rows, rows),
+                "{setup:?} {beside}"
+            );
+            assert_eq!(
+                on.scans,
+                vec![counts(6, scanned, missing)],
+                "{setup:?} {beside}"
+            );
+        }
+
         let key = "SELECT ts, trace_id FROM logs WHERE trace_id IS NOT NULL \
                    AND trace_id = X'03030303030303030303030303030303'";
         let (on, off) = f.both(setup, key).await;
@@ -715,6 +743,10 @@ proptest! {
             " AND has_word(body, 'failed')",
             " AND attrs['service.name'] = 'web'",
             " AND body LIKE '%one%'",
+            " AND note LIKE '%one%'",
+            " AND note = 'ok done'",
+            " AND code <> 3",
+            " AND code > 4",
             " AND trace_id = X'01010101010101010101010101010101'",
         ]),
     ) {
