@@ -4883,12 +4883,15 @@ under the Admin credential, the `ravel-cli` default. Every subcommand takes
 | 4 | Pending: resumable work is unfinished. `activate`'s fence walk stopped, or `certify` stopped on its budget or has a finalization waiting for a late-write pass. Rerun the same command. |
 | 5 | Refused: a precondition the operator must fix, and `sys/compat` was not changed. The reason is printed. |
 
-On this release three families have a writable version above their
-baseline: `compaction-record` (2, for `--reencode-compaction-parts`, and
-3), `rewrite-record` (2) and `didx` (1). Activating them follows the order
-in [Activating the count index](#activating-the-count-index-didx). `rseg`,
-`rlog` and `rspan` each write one version, so `compat activate` refuses
-each of them with `NotWritable` (exit 5).
+On this release four families have a writable version above their
+baseline: `rseg` (8), `compaction-record` (2, for
+`--reencode-compaction-parts`, and 3), `rewrite-record` (2) and `didx` (1).
+Activating the last three follows the order in
+[Activating the count index](#activating-the-count-index-didx). `rseg` at 8
+needs no other family first, and no data needs it yet: RSEG 8 adds the value
+kinds of delta-temporality metrics, which this release does not ingest. `rlog`
+and `rspan` each write one version, so `compat activate` refuses each of them
+with `NotWritable` (exit 5).
 
 The procedure, for family F from version N to N+1:
 
@@ -5123,10 +5126,15 @@ The procedure, for family F from version N to N+1:
    Alternatively run `ravel-cli maintain migrate` under the Maintain
    credential; see [Format migration](#format-migration) for its holds and
    exit codes. Without `--count-index-build` that command installs no
-   `sys/compat` policy and writes this build's current version.
+   `sys/compat` policy and writes the family's baseline version, so it cannot
+   carry `rseg` to 8: use the background migration for that. Do not give it
+   `--target-version 8` before the activation. On a tenant with nothing below
+   the target it raises the floor to 8, and every writer still at 7 is then
+   refused.
 
    A bucket already compacted at version N needs a `--reencode-compaction-parts`
-   run, which the background walk never does. On a store with `didx` active,
+   run, which the background walk never does. For `rseg` that run writes 7, so
+   metrics parts compacted at 7 stay until retention removes them. On a store with `didx` active,
    give a logs run `--count-index-build` as well, so that the outputs it
    re-encodes keep a count index (see
    [Keeping the count index of re-encoded parts](#keeping-the-count-index-of-re-encoded-parts)).

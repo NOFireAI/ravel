@@ -35,7 +35,7 @@ use ravel_object_store::ObjectStoreBackend;
 use ravel_proto::commit::v1::CommitRecord;
 use ravel_segment::{
     ExemplarInput, HistogramSample, IngestBounds, SegmentIdentity, SegmentVersion, SegmentWriter,
-    SeriesInputV3, SeriesValues,
+    SeriesInputV3, SeriesValues, ValueKind,
 };
 use ravel_types::{
     CommitToken, ExemplarCap, Label, LabelSet, Sample, SeriesId, Signal, TenantHash, TenantId,
@@ -72,7 +72,7 @@ use crate::generation::{
 use crate::metrics::{FlushTrigger, IngestMetrics};
 #[cfg(feature = "stage-timing")]
 use crate::stage_timing::{MetricStage, MetricStageTimings};
-use crate::value::{IngestExemplar, IngestPoint, IngestValue, ValueKind};
+use crate::value::{IngestExemplar, IngestPoint, IngestValue};
 use crate::write_gate::{GATE_DEADLINE_MESSAGE, WriteGateSlot};
 use ravel_cpu_gate::WriteSite;
 
@@ -756,6 +756,7 @@ impl FlushCtx {
                         // cross-request memo could keep one) degrades to a deep
                         // copy rather than aliasing.
                         labels: Arc::try_unwrap(accum.labels).unwrap_or_else(|arc| (*arc).clone()),
+                        value_kind: accum.values.kind(),
                         values: accum.values.into_series_values(),
                     })
                     .collect();
@@ -7351,18 +7352,17 @@ mod tests {
     }
 
     /// ADR-4233 decisions 2 to 4. The test seam lowers the RSEG baseline to
-    /// 6 and lets the policy name v8, so the build's v7 is a version above
-    /// the baseline and needs the bucket fence, and v8 is a version the
-    /// policy allows that this writer cannot encode.
+    /// 6, so the build's v7 and v8 are both versions above the baseline and
+    /// need the bucket fence.
     ///
     /// `other`'s flush is granted v7 and the only permit, and is held at its
     /// data PUT, by which point its bucket already carries the view's epoch:
     /// a fence raised after the first PUT leaves it at 0 there. `acme`'s
     /// flush opens behind it while the view names v7, and the view then moves
     /// RSEG to v8. `other`'s commit PUT is refused as moved off its granted
-    /// v7. `acme`'s flush, granted after the move, gets v8 and is refused as
-    /// unencodable with no object stored; a version chosen when the flush
-    /// opened would have been refused as moved instead.
+    /// v7. `acme`'s flush, granted after the move, gets v8 and stores an RSEG 8
+    /// object in a bucket fenced at the new epoch; a version chosen when the
+    /// flush opened would have been refused as moved instead.
     #[tokio::test]
     async fn version_chosen_at_permit_grant_and_first_activated_publish_fences_the_bucket() {
         let fault_store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
@@ -7437,21 +7437,26 @@ mod tests {
             "{other_keys:?}"
         );
 
-        let err = second
+        second
             .await
             .expect("second write task")
-            .expect_err("granted under v8, which this build cannot write");
-        assert_policy_refusal(&err, |r| {
-            matches!(
-                r,
-                ravel_catalog::CompatRefusal::ActiveVersionNotWritable { active: 8, .. }
-            )
-        });
-        assert_eq!(objects(&tenant_keys(store.as_ref(), &acme).await), 0);
-        assert_eq!(bucket_compat_epoch(store.as_ref(), &acme).await, 0);
-        assert_eq!(refused(&router).active_version_not_writable, 1);
+            .expect("granted under v8 after the move");
+        let acme_keys = tenant_keys(store.as_ref(), &acme).await;
+        assert_eq!(objects(&acme_keys), 2, "{acme_keys:?}");
+        let data_key = acme_keys
+            .iter()
+            .find(|k| k.contains("/l0/"))
+            .expect("one data object");
+        let bytes = store
+            .get(data_key, GetRange::Full)
+            .await
+            .expect("read the data object")
+            .data;
+        let at = bytes.len() - 8;
+        assert_eq!(bytes[at..at + 2], 8u16.to_le_bytes());
+        assert_eq!(bucket_compat_epoch(store.as_ref(), &acme).await, 2);
         assert_eq!(refused(&router).active_version_moved, 1);
-        assert_eq!(refused(&router).total(), 2);
+        assert_eq!(refused(&router).total(), 1);
         router.flush_all().await;
     }
 
@@ -8189,7 +8194,7 @@ mod tests {
         let compat_clock = CompatTestClock::at(BASE_NS);
         let acme = TenantId::new("acme");
         provision(store.as_ref(), &acme).await;
-        let view = compat_view(&store, &compat_clock, Some(compat_record(1, 8, 0))).await;
+        let view = compat_view(&store, &compat_clock, Some(compat_record(1, 10, 0))).await;
         let policy = crate::compat::IngestCompatPolicy::new(view, compat_clock.clone());
         let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(1 << 30));
         let router = Arc::new(
@@ -8209,11 +8214,11 @@ mod tests {
             let err = spawn_write(&router, &acme, "h0", mode)
                 .await
                 .expect("write task")
-                .expect_err("v8 is not writable");
+                .expect_err("v10 is not writable");
             assert_policy_refusal(&err, |r| {
                 matches!(
                     r,
-                    ravel_catalog::CompatRefusal::ActiveVersionNotWritable { active: 8, .. }
+                    ravel_catalog::CompatRefusal::ActiveVersionNotWritable { active: 10, .. }
                 )
             });
         }
@@ -8783,8 +8788,8 @@ mod tests {
 
     /// The floor checks at admission and at flush open compare the tenant's
     /// RSEG floor with the version the policy names, not the build's
-    /// `CURRENT`. The view names v8 over a floor of 8, so each write passes
-    /// the floor and reaches the grant, which refuses v8 as a version this
+    /// `CURRENT`. The view names v10 over a floor of 10, so each write passes
+    /// the floor and reaches the grant, which refuses v10 as a version this
     /// writer cannot encode. Compared with `CURRENT` (v7) at either check,
     /// the write is refused there as below the floor.
     #[tokio::test]
@@ -8799,7 +8804,7 @@ mod tests {
             &acme.hash(),
             Signal::Metrics,
             FormatFamily::Rseg.as_str(),
-            8,
+            10,
             ravel_catalog::FloorBasis {
                 observed_entries: 0,
                 observed_newest_created_unix_ns: 0,
@@ -8809,11 +8814,11 @@ mod tests {
             BASE_NS,
         )
         .await
-        .expect("raise the RSEG floor to 8");
-        let view = compat_view(&store, &compat_clock, Some(compat_record(1, 8, 0))).await;
+        .expect("raise the RSEG floor to 10");
+        let view = compat_view(&store, &compat_clock, Some(compat_record(1, 10, 0))).await;
         let policy = crate::compat::IngestCompatPolicy::new(view, compat_clock.clone())
-            .with_family_versions(FormatFamily::Rseg, vec![7, 8], 7);
-        assert_eq!(FormatFamily::Rseg.writable_version_under(Some(&policy)), 8);
+            .with_family_versions(FormatFamily::Rseg, vec![7, 10], 7);
+        assert_eq!(FormatFamily::Rseg.writable_version_under(Some(&policy)), 10);
         let router = compat_router(
             one_permit_one_queue(Duration::from_secs(3600)),
             &store,
@@ -8824,11 +8829,11 @@ mod tests {
         for host in ["h0", "h1"] {
             let err = strict_write(&router, &clock, host)
                 .await
-                .expect_err("v8 is not encodable");
+                .expect_err("v10 is not encodable");
             assert_policy_refusal(&err, |r| {
                 matches!(
                     r,
-                    ravel_catalog::CompatRefusal::ActiveVersionNotWritable { active: 8, .. }
+                    ravel_catalog::CompatRefusal::ActiveVersionNotWritable { active: 10, .. }
                 )
             });
         }

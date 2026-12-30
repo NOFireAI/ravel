@@ -239,6 +239,10 @@ async fn seed_l0(store: &dyn ObjectStoreBackend, w: Writer, batch: Batch) -> Str
         .map(|(id, ls, values)| SeriesInputV4 {
             series_id: id,
             labels: ls,
+            value_kind: match &values {
+                SeriesValues::Scalar(_) => ValueKind::Scalar,
+                SeriesValues::Histogram(_) => ValueKind::Histogram,
+            },
             runs: vec![
                 encode_run_v4(&id, w.created_unix_ns, w.epoch, w.seq, &values).expect("encode"),
             ],
@@ -401,7 +405,7 @@ fn later_losers() -> Vec<(Writer, Batch)> {
 fn decode_runs(obj: &Bytes) -> Vec<([u8; 16], RunView)> {
     let limits = ReaderLimits::default();
     let loc = open_from_full(obj, limits).expect("open segment");
-    let entries = decode_catalog_v5(&loc.footer, obj, limits).expect("decode catalog");
+    let entries = decode_catalog_v5(&loc.footer, loc.version, obj, limits).expect("decode catalog");
     let refs: Vec<_> = entries.iter().collect();
     let mut planned = plan_ranges_v4(&loc.footer, &refs)
         .expect("plan ranges")
@@ -413,7 +417,7 @@ fn decode_runs(obj: &Bytes) -> Vec<([u8; 16], RunView)> {
             let range = planned.next().expect("one range per run");
             let ts_page = slice(obj, range.ts_range);
             let samples: Vec<(i64, Resolved)> = match entry.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     let (mut ts, mut vals, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
                     decode_run_pages_soa(
                         &id,
@@ -431,7 +435,7 @@ fn decode_runs(obj: &Bytes) -> Vec<([u8; 16], RunView)> {
                         .map(|(t, v)| (t, Resolved::Scalar(v.to_bits())))
                         .collect()
                 }
-                ValueKind::Histogram => decode_run_histogram_pages(
+                ValueKind::Histogram | ValueKind::DeltaHistogram => decode_run_histogram_pages(
                     &id,
                     run,
                     ts_page,
@@ -845,7 +849,7 @@ async fn assert_rewrite_keeps_winners(
         assert!(
             a_live.iter().any(|(_, obj)| {
                 let loc = open_from_full(obj, ReaderLimits::default()).unwrap();
-                decode_catalog_v5(&loc.footer, obj, ReaderLimits::default())
+                decode_catalog_v5(&loc.footer, loc.version, obj, ReaderLimits::default())
                     .unwrap()
                     .iter()
                     .any(|e| e.per_sample_provenance.iter().any(Option::is_some))

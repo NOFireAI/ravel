@@ -139,6 +139,7 @@ fn section<'a>(obj: &'a [u8], footer: &Footer, kind: u32) -> &'a [u8] {
 /// The four catalog sections' stored bytes, owned so a test can corrupt them.
 struct Catalog {
     footer: Footer,
+    version: u16,
     dict: Vec<u8>,
     ids: Vec<u8>,
     idx: Vec<u8>,
@@ -147,9 +148,8 @@ struct Catalog {
 
 impl Catalog {
     fn of(obj: &[u8]) -> Self {
-        let footer = open_from_full(obj, ReaderLimits::default())
-            .expect("open")
-            .footer;
+        let loc = open_from_full(obj, ReaderLimits::default()).expect("open");
+        let footer = loc.footer;
         assert!(
             footer.sections.iter().any(|s| s.kind == SERIES_META_CHUNKS),
             "the fixture must take the chunked catalog layout"
@@ -160,12 +160,14 @@ impl Catalog {
             idx: section(obj, &footer, SERIES_IDX).to_vec(),
             chunks: section(obj, &footer, SERIES_META_CHUNKS).to_vec(),
             footer,
+            version: loc.version,
         }
     }
 
     fn unpruned(&self) -> Result<Vec<SeriesEntryV4>, SegmentError> {
         decode_catalog_v5_chunked(
             &self.footer,
+            self.version,
             &self.dict,
             &self.ids,
             &self.idx,
@@ -177,6 +179,7 @@ impl Catalog {
     fn matching(&self, equals: &[(&str, &str)]) -> Result<Vec<SeriesEntryV4>, SegmentError> {
         decode_catalog_v5_chunked_matching(
             &self.footer,
+            self.version,
             &self.dict,
             &self.ids,
             &self.idx,

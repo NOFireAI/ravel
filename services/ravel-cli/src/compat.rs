@@ -983,13 +983,6 @@ mod tests {
         }
     }
 
-    /// This build writes one rseg version, so a real `current()` refuses the
-    /// activation; a two-version release's table is simulated by widening the
-    /// rseg writable set to {7, 8}.
-    fn two_wide_rseg() -> WritableVersions {
-        WritableVersions::current().with_family(FAMILY_RSEG, vec![7, 8])
-    }
-
     #[tokio::test]
     async fn activate_refuses_without_attestation() {
         let store = store();
@@ -1000,7 +993,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(false, true),
         )
         .await
@@ -1034,12 +1027,12 @@ mod tests {
         init(store.clone(), Some(keys()), T0, init_config())
             .await
             .expect("init");
-        // The default `current()` table does not write rseg 8.
+        // An earlier release's table, which does not write rseg 8.
         let out = activate(
             store,
             Some(keys()),
             T0,
-            WritableVersions::current(),
+            WritableVersions::current().with_family(FAMILY_RSEG, vec![7]),
             activate_args(true, true),
         )
         .await
@@ -1062,7 +1055,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(true, true),
         )
         .await
@@ -1248,7 +1241,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(true, false),
         )
         .await
@@ -1283,7 +1276,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(false, false),
         )
         .await
@@ -1319,7 +1312,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(true, true),
         )
         .await

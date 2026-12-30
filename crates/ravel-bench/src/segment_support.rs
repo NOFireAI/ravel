@@ -68,6 +68,7 @@ pub fn build_segment(raw: Vec<(SeriesId, LabelSet, Vec<Sample>)>) -> WrittenSegm
         .map(|(series_id, labels, samples)| SeriesInputV3 {
             series_id,
             labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(samples),
         })
         .collect();
@@ -86,7 +87,8 @@ pub fn raw_to_v4_inputs(raw: Vec<(SeriesId, LabelSet, Vec<Sample>)>) -> Vec<Seri
     let limits = ReaderLimits::default();
     let loc = open_from_full(obj, limits).expect("open v5 for v4 inputs");
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, obj, limits).expect("decode v5 catalog for v4 inputs");
+    let entries = decode_catalog_v5(footer, loc.version, obj, limits)
+        .expect("decode v5 catalog for v4 inputs");
     let ts_sec = footer.sections.iter().find(|s| s.kind == TS_PAGES).unwrap();
     let val_sec = footer
         .sections
@@ -106,6 +108,7 @@ pub fn raw_to_v4_inputs(raw: Vec<(SeriesId, LabelSet, Vec<Sample>)>) -> Vec<Seri
             SeriesInputV4 {
                 series_id: e.entry.series_id,
                 labels: e.entry.labels.clone(),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![RunInputV4 {
                     created_unix_ns: 0,
                     writer_epoch: 0,
@@ -173,7 +176,8 @@ pub fn section_bytes<'a>(bytes: &'a [u8], footer: &Footer, kind: u32) -> &'a [u8
 pub fn decode_entries(bytes: &[u8]) -> (Footer, Vec<SeriesEntry>) {
     let limits = ReaderLimits::default();
     let loc = open_from_full(bytes, limits).expect("open segment");
-    let entries = decode_catalog_v5(&loc.footer, bytes, limits).expect("decode catalog");
+    let entries =
+        decode_catalog_v5(&loc.footer, loc.version, bytes, limits).expect("decode catalog");
     let folded = entries.into_iter().map(fold_entry).collect();
     (loc.footer, folded)
 }
@@ -186,7 +190,8 @@ pub fn decode_matching_entries(
 ) -> (Footer, Vec<SeriesEntry>) {
     let limits = ReaderLimits::default();
     let loc = open_from_full(bytes, limits).expect("open segment");
-    let entries = decode_catalog_v5(&loc.footer, bytes, limits).expect("decode catalog");
+    let entries =
+        decode_catalog_v5(&loc.footer, loc.version, bytes, limits).expect("decode catalog");
     let folded = entries
         .into_iter()
         .filter(|e| {

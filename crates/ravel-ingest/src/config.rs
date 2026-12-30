@@ -9,10 +9,9 @@ use crate::budget::IngestByteBudgetLimit;
 use crate::metrics::FlushTrigger;
 
 /// RSEG trailer version a flush emits when no activation policy is installed
-/// (ADR-4233 decision 2), and the RSEG baseline. ADR-0027 leaves v7 the only
-/// writable version (ADR-0092 bumped it from v6), so this is no longer a
-/// configurable knob; it mirrors `ravel_segment`'s `VERSION_V7` constant, and
-/// is stamped verbatim into the commit record's `segment_format_version`.
+/// (ADR-4233 decision 2), and the RSEG baseline. It mirrors `ravel_segment`'s
+/// `VERSION_V7` constant. A flush under a policy writes and stamps the version
+/// the policy grants instead, which is 8 once `rseg` is activated at 8.
 /// Changing it is a format-level ADR, not a routine edit.
 pub const SEGMENT_FORMAT_VERSION: u16 = ravel_segment::VERSION_V7;
 

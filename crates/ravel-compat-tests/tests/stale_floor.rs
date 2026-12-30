@@ -25,7 +25,7 @@ use ravel_types::Signal;
 
 use common::pipeline::{
     Flush, ManualClock, SECOND_NS, activate_request, certify_at, compactor_config, compat_keys,
-    drill, hash, init, migrate, provision, sealed_now_ns, sweep, sweep_times, v7, writable,
+    hash, init, migrate, provision, sealed_now_ns, sweep, sweep_times, v7, v8, writable,
     write_flush,
 };
 
@@ -74,7 +74,7 @@ async fn a_stale_floor_does_not_certify_while_superseded_n_inputs_remain() {
     assert_eq!(
         migrated.verification,
         Some(Verification::FloorRaised {
-            floor_version: drill()
+            floor_version: v8()
         }),
         "{migrated:?}"
     );
@@ -84,7 +84,7 @@ async fn a_stale_floor_does_not_certify_while_superseded_n_inputs_remain() {
     };
     assert_eq!(
         (floor.family.as_str(), floor.floor_version),
-        (FAMILY_RSEG, drill())
+        (FAMILY_RSEG, v8())
     );
     let basis = floor.basis.expect("migrate raises the floor with a basis");
     assert_eq!(
@@ -93,7 +93,7 @@ async fn a_stale_floor_does_not_certify_while_superseded_n_inputs_remain() {
     );
 
     let newer = Flush {
-        version: SegmentVersion::Drill,
+        version: SegmentVersion::V8,
         ts_ns: basis.observed_newest_created_unix_ns + SECOND_NS,
         ..Flush::v7(0, 0xC0, 4, 4.5)
     };
@@ -142,7 +142,7 @@ async fn a_stale_floor_does_not_certify_while_superseded_n_inputs_remain() {
     assert!(
         matches!(
             report,
-            CertifyReport::Certified { version, member_count: 2, .. } if version == drill()
+            CertifyReport::Certified { version, member_count: 2, .. } if version == v8()
         ),
         "the compaction part and the newer N+1 record, counted by the census: {report:?}"
     );

@@ -343,11 +343,11 @@ async fn compact_l1(store: &Arc<MemoryStore>) -> (u64, Vec<SeriesEntryV4>) {
             .await
             .expect("get L1 part")
             .data;
-        let footer = open_from_full(&object, ReaderLimits::default())
-            .expect("footer")
-            .footer;
-        entries
-            .extend(decode_catalog_v5(&footer, &object, ReaderLimits::default()).expect("catalog"));
+        let loc = open_from_full(&object, ReaderLimits::default()).expect("footer");
+        entries.extend(
+            decode_catalog_v5(&loc.footer, loc.version, &object, ReaderLimits::default())
+                .expect("catalog"),
+        );
     }
     (bytes, entries)
 }
@@ -671,6 +671,7 @@ async fn l1_hist_tenant(shape: HistShape) -> (Arc<MemoryStore>, u64) {
                 SeriesInputV3 {
                     series_id,
                     labels,
+                    value_kind: ravel_segment::ValueKind::Histogram,
                     values: SeriesValues::Histogram(samples),
                 }
             })

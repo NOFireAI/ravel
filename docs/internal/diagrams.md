@@ -89,7 +89,7 @@ the crash matrix is in docs/consistency-model.md.
 
 ## rseg-layout.svg
 
-The byte layout of an RSEG v7 object: the label dictionary and series ids,
+The byte layout of an RSEG v7 or v8 object: the label dictionary and series ids,
 the series-metadata catalog (or its sparse index and chunked form above the
 4096-series threshold), the timestamp, value, and histogram page containers
 with per-page headers, the protobuf footer, and the 16-byte trailer, with

@@ -725,7 +725,7 @@ async fn read_segment_exemplars(
     // is not held for the rest of the walk.
     let mut charge = BudgetCatalogCharge::new(state.catalog.memory_budget());
     let mut entries: Vec<SeriesEntryV4> =
-        match decode_catalog_v5_charged(footer, &object, limits, &mut charge) {
+        match decode_catalog_v5_charged(footer, loc.version, &object, limits, &mut charge) {
             Ok(entries) => entries,
             Err(ravel_segment::SegmentError::CatalogChargeRefused) => {
                 // `admit` records the exhaustion before it returns false, so a
@@ -1545,6 +1545,10 @@ mod tests {
             SeriesInputV3 {
                 series_id,
                 labels: label_set,
+                value_kind: match &values {
+                    SeriesValues::Scalar(_) => ravel_segment::ValueKind::Scalar,
+                    SeriesValues::Histogram(_) => ravel_segment::ValueKind::Histogram,
+                },
                 values,
             },
         )
@@ -1972,6 +1976,7 @@ mod tests {
         let series = vec![ravel_segment::SeriesInputV7 {
             series_id,
             labels: label_set,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![ravel_segment::RunInputV7 { run, provenance }],
         }];
         let written: WrittenSegment =

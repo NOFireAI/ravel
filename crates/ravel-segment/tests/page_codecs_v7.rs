@@ -112,7 +112,8 @@ fn write_path_selects_and_round_trips_the_v7_page_codecs() {
 
     let loc = open_from_full(obj, ReaderLimits::default()).expect("open object");
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, obj, ReaderLimits::default()).expect("decode catalog");
+    let entries = decode_catalog_v5(footer, loc.version, obj, ReaderLimits::default())
+        .expect("decode catalog");
 
     let ts_section = footer.sections.iter().find(|s| s.kind == TS_PAGES).unwrap();
     let val_section = footer

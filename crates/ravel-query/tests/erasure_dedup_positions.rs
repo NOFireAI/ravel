@@ -196,6 +196,7 @@ async fn publish_histogram(
         vec![SeriesInputV3 {
             series_id: SeriesId::compute(tenant_id, METRIC, &labels).expect("series id"),
             labels,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(
                 samples
                     .iter()

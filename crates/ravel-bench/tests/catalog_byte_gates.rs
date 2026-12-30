@@ -212,6 +212,7 @@ fn build_merged(raw: &[(SeriesId, LabelSet, Vec<Sample>)]) -> WrittenSegment {
             SeriesInputV4 {
                 series_id: *series_id,
                 labels: labels.clone(),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![run],
             }
         })
@@ -245,6 +246,7 @@ fn build_fragmented(raw: &[(SeriesId, LabelSet, Vec<Sample>)]) -> WrittenSegment
             SeriesInputV4 {
                 series_id: *series_id,
                 labels: labels.clone(),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs,
             }
         })
@@ -286,6 +288,7 @@ fn build_merged_with_provenance(raw: &[(SeriesId, LabelSet, Vec<Sample>)]) -> Wr
             SeriesInputV7 {
                 series_id: *series_id,
                 labels: labels.clone(),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![RunInputV7 {
                     run,
                     provenance: Some(column),
@@ -426,7 +429,8 @@ fn val_enc_name(tag: u8) -> &'static str {
 fn val_enc_histogram(seg: &WrittenSegment) -> BTreeMap<u8, usize> {
     let limits = ReaderLimits::default();
     let loc = open_from_full(&seg.bytes, limits).expect("open");
-    let entries = decode_catalog_v5(&loc.footer, &seg.bytes, limits).expect("decode catalog");
+    let entries =
+        decode_catalog_v5(&loc.footer, loc.version, &seg.bytes, limits).expect("decode catalog");
     let val_sec = loc
         .footer
         .sections

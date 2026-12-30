@@ -1,9 +1,9 @@
 //! Rollback "F certified, retired-reader release B+2 installed, roll back to
 //! B+1" (ADR-4233 decision 5: safe, B+1 reads N+1). This crate builds with the
-//! drill window {N, N+1}, so it is B+1: its reader admits both versions and
+//! RSEG window {N, N+1}, so it is B+1: its reader admits both versions and
 //! its writers carry the table {N, N+1} with baseline N. B+2 is the same store
 //! code under the writer table {N+1} with baseline N+1; its reader retires N,
-//! which the drill build cannot compile out, so B+2's reads are not exercised
+//! which this build cannot compile out, so B+2's reads are not exercised
 //! here and its startup gate is `retired_reader_refuses_without_current_certificate`.
 //!
 //! After migrate, the sweeps and certify, the family carries a certificate at
@@ -34,8 +34,8 @@ use ravel_types::Signal;
 
 use common::pipeline::{
     Flush, HOUR, HOUR_NS, ManualClock, SECOND_NS, activate_request, certify_at, compactor_config,
-    compat_keys, drill, hash, init, migrate, provision, query_hours, sealed_now_ns, sweep,
-    sweep_times, v7, writable, write_flush,
+    compat_keys, hash, init, migrate, provision, query_hours, sealed_now_ns, sweep, sweep_times,
+    v7, v8, writable, write_flush,
 };
 
 const B1_WRITES: [u16; 2] = [7, 8];
@@ -92,13 +92,13 @@ async fn publish(
         .expect("the release writes the family");
     assert_eq!(
         u32::from(granted),
-        drill(),
+        v8(),
         "a release writing {writes:?} with baseline {baseline} writes the active N+1"
     );
     write_flush(
         store,
         &Flush {
-            version: SegmentVersion::Drill,
+            version: SegmentVersion::V8,
             ..flush
         },
     )
@@ -187,7 +187,7 @@ async fn b_plus_1_after_a_rollback_from_b_plus_2_reads_and_writes_n_plus_1() {
         .await
         .expect("certify");
     assert!(
-        matches!(certified, CertifyReport::Certified { version, .. } if version == drill()),
+        matches!(certified, CertifyReport::Certified { version, .. } if version == v8()),
         "{certified:?}"
     );
 
@@ -207,7 +207,7 @@ async fn b_plus_1_after_a_rollback_from_b_plus_2_reads_and_writes_n_plus_1() {
     assert!(pass.late_writes.is_empty(), "{pass:?}");
     let entry = rseg_entry(store.as_ref()).await;
     let certificate = entry.certificate.clone().expect("a certificate");
-    assert_eq!(certificate.version, drill());
+    assert_eq!(certificate.version, v8());
     assert!(!entry.contradicted);
     assert!(entry.late_writes_verified_through_unix_ns > certificate.certified_unix_ns);
 
@@ -253,7 +253,7 @@ async fn b_plus_1_after_a_rollback_from_b_plus_2_reads_and_writes_n_plus_1() {
     let (versions, samples) = read_hour(&store, b1_at).await;
     assert!(!versions.is_empty());
     assert!(
-        versions.iter().all(|v| *v == drill()),
+        versions.iter().all(|v| *v == v8()),
         "every object B+1 reads is at N+1: {versions:?}"
     );
     let mut expected: Vec<(i64, u64)> = [&a, &b, &c, &d, &e, &f].map(sample).to_vec();

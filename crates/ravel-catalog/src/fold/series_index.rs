@@ -143,6 +143,7 @@ async fn read_entry_series_counted(
     let decoded = if chunked {
         ravel_segment::decode_catalog_v5_chunked_charged(
             footer,
+            location.version,
             bytes[0],
             bytes[1],
             bytes[2],
@@ -153,6 +154,7 @@ async fn read_entry_series_counted(
     } else {
         ravel_segment::decode_catalog_v4_charged(
             footer,
+            location.version,
             bytes[0],
             bytes[1],
             bytes[2],

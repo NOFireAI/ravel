@@ -6,7 +6,8 @@
 //! are genuine L1 objects. The parts are then made below-target the way the
 //! L0 migration tests make an input below-target: the bytes stay at the
 //! current version and the record's `segment_format_version` says one less,
-//! because only one RSEG, RLOG and RSPAN version is writable today. The record
+//! which works for all three formats although RLOG and RSPAN have one writable
+//! version each. The record
 //! is overwritten in place to do that, which only a fixture may do.
 //!
 //! Served rows are read the way a resolver picks them: the bucket's compaction
@@ -248,7 +249,7 @@ async fn rseg_rows(store: &dyn ObjectStoreBackend, rec: &CompactionRecord) -> Ve
     for part in &rec.parts {
         let obj = get_full(store, &keys::reconstruct_l1_part_key(rec, part).unwrap()).await;
         let loc = open_from_full(&obj, limits).expect("open part");
-        let entries = decode_catalog_v5(&loc.footer, &obj, limits).expect("catalog");
+        let entries = decode_catalog_v5(&loc.footer, loc.version, &obj, limits).expect("catalog");
         let refs: Vec<&SeriesEntryV4> = entries.iter().collect();
         let mut planned = plan_ranges_v4(&loc.footer, &refs)
             .expect("plan")
@@ -596,6 +597,7 @@ async fn seed_rich_metrics(store: &dyn ObjectStoreBackend) -> (String, Compactio
         SeriesInputV7 {
             series_id: keep,
             labels: keep_labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![
                 rich_run(
                     keep,
@@ -616,6 +618,7 @@ async fn seed_rich_metrics(store: &dyn ObjectStoreBackend) -> (String, Compactio
         SeriesInputV7 {
             series_id: hist,
             labels: hist_labels,
+            value_kind: ravel_segment::ValueKind::Histogram,
             runs: vec![rich_run(
                 hist,
                 300,
@@ -627,6 +630,7 @@ async fn seed_rich_metrics(store: &dyn ObjectStoreBackend) -> (String, Compactio
         SeriesInputV7 {
             series_id: plain,
             labels: plain_labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![rich_run(plain, 400, 4, scalar(&[(3_000, 3.0)]), None)],
         },
     ];
@@ -648,6 +652,7 @@ async fn seed_rich_metrics(store: &dyn ObjectStoreBackend) -> (String, Compactio
         sparse.push(SeriesInputV7 {
             series_id: id,
             labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![rich_run(id, 500, 5, scalar(&[(ts, n as f64)]), column)],
         });
     }
@@ -716,7 +721,7 @@ async fn rseg_part_contents(
         let obj = get_full(store, &keys::reconstruct_l1_part_key(rec, part).unwrap()).await;
         let loc = open_from_full(&obj, limits).expect("open part");
         let footer = &loc.footer;
-        let entries = decode_catalog_v5(footer, &obj, limits).expect("catalog");
+        let entries = decode_catalog_v5(footer, loc.version, &obj, limits).expect("catalog");
         let refs: Vec<&SeriesEntryV4> = entries.iter().collect();
         let mut planned = plan_ranges_v4(footer, &refs).expect("plan").into_iter();
         let slice = |(off, len): (u64, u64)| &obj[off as usize..(off + len) as usize];
@@ -727,7 +732,7 @@ async fn rseg_part_contents(
             for (i, run) in entry.runs.iter().enumerate() {
                 let range = planned.next().expect("a range per run");
                 let values: Vec<(i64, String)> = match entry.entry.value_kind {
-                    ValueKind::Scalar => {
+                    ValueKind::Scalar | ValueKind::DeltaScalar => {
                         let (mut scratch, mut ts, mut vals) = (Vec::new(), Vec::new(), Vec::new());
                         decode_run_pages_soa(
                             &id,
@@ -745,7 +750,7 @@ async fn rseg_part_contents(
                             .map(|(t, v)| (t, format!("{:#018x}", v.to_bits())))
                             .collect()
                     }
-                    ValueKind::Histogram => decode_run_histogram_pages(
+                    ValueKind::Histogram | ValueKind::DeltaHistogram => decode_run_histogram_pages(
                         &id,
                         run,
                         slice(range.ts_range),

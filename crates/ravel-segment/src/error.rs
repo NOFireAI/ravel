@@ -2,6 +2,8 @@
 //! returns one of these instead of panicking; every offset, length, count,
 //! and ordinal read from stored bytes is untrusted (docs/segment-format.md).
 
+use crate::format::ValueKind;
+
 /// Errors that can occur while writing a segment. Distinct from
 /// [`crate::SegmentError`] because writer failures stem from caller input
 /// (oversized fields, overflowing deltas), not from untrusted bytes.
@@ -45,8 +47,20 @@ pub enum WriteError {
 
     // --- RSEG v4 only (ADR-0018): multi-run verbatim-copy writer. v1/v2/v3
     // objects never produce these. ---
-    #[error("series has runs with more than one distinct value_kind")]
+    #[error("series has runs with more than one distinct page variant")]
     MixedValueKindInSeries,
+    /// The caller named a kind whose storage shape (scalar or histogram pages)
+    /// is not the shape of the pages it supplied.
+    #[error("series {series_id} is declared {kind} but its pages have the other storage shape")]
+    ValueKindContradictsPages { series_id: String, kind: ValueKind },
+    /// The caller asked for a version that cannot record the series' kind
+    /// ([`SegmentVersion::admits`](crate::SegmentVersion::admits)).
+    #[error("series {series_id} is {kind}, which RSEG version {version} cannot record")]
+    ValueKindNotInVersion {
+        series_id: String,
+        kind: ValueKind,
+        version: u16,
+    },
     #[error("pre-encoded run page is shorter than the 6-byte page header")]
     RunPageTooShort,
     #[error("more than u32::MAX runs in one segment")]
@@ -181,8 +195,13 @@ pub enum SegmentError {
 
     // --- RSEG v3 only (ADR-0017): SERIES_META value_kind/HIST_PAGES columns
     // and HIST_SPANS record decode. v1/v2 objects never produce these. ---
-    #[error("SERIES_META value_kind byte {0} is neither VAL_SCALAR (0) nor HIST_SPANS (1)")]
+    #[error("SERIES_META value_kind byte {0} names no value kind (0 to 3)")]
     InvalidValueKind(u8),
+    /// The byte names a kind, but not one the object's trailer version has: a
+    /// delta kind in a version 7 object. No writer produces it, so it is
+    /// corruption.
+    #[error("SERIES_META value_kind {kind} is not a kind of RSEG version {version}")]
+    ValueKindNotInVersion { kind: ValueKind, version: u16 },
     #[error("scalar-kind series has a nonzero hist_page_gap/hist_page_len")]
     ScalarSeriesHasHistPage,
     #[error("histogram-kind series has a nonzero val_page_gap/val_page_len")]

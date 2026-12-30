@@ -3170,7 +3170,7 @@ enum MaintainCommand {
         #[arg(long, default_value_t = 4)]
         shards: u32,
         /// Target format version to raise the floor to. Unset, it is the
-        /// signal's current supported on-object version.
+        /// version this command writes for the signal.
         #[arg(long)]
         target_version: Option<u32>,
         /// Lowercase format-family identifier the floor is keyed by. Unset, it
@@ -5597,16 +5597,6 @@ fn section_kind_name(kind: u32) -> &'static str {
     }
 }
 
-/// Human-readable name for a `ravel_segment::ValueKind`, matching the wire
-/// names from SERIES_META column 10 (`0 = VAL_SCALAR, 1 = HIST_SPANS`), not
-/// `ValueKind`'s Rust variant names.
-fn value_kind_name(kind: ravel_segment::ValueKind) -> &'static str {
-    match kind {
-        ravel_segment::ValueKind::Scalar => "VAL_SCALAR",
-        ravel_segment::ValueKind::Histogram => "HIST_SPANS",
-    }
-}
-
 /// Human-readable name for a `ravel_segment::ResetHint`, matching
 /// Prometheus's four reset-hint states.
 fn reset_hint_name(hint: ravel_segment::ResetHint) -> &'static str {
@@ -5757,11 +5747,11 @@ fn segment_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         );
     }
 
-    segment_inspect_v6(bytes, footer, limits)
+    segment_inspect_catalog(bytes, &location, limits)
 }
 
-/// v6 catalog decode and print (docs/segment-format.md). ADR-0047 leaves v6
-/// the only version; the run-major catalog is decoded over the whole object
+/// Catalog decode and print (docs/segment-format.md), for every version in the
+/// reader window. The run-major catalog is decoded over the whole object
 /// (folding the chunked SERIES_META, or the whole SERIES_META below the
 /// sparse threshold), and each series prints its per-run provenance and page
 /// ranges. `schema_count` is derived from the decoded label sets (distinct
@@ -5769,12 +5759,13 @@ fn segment_inspect(bytes: &[u8]) -> anyhow::Result<()> {
 /// pre-v5 inspector carried. Histogram runs decode their HIST/TS pages and
 /// print every record's full field detail. EXEMPLARS (ADR-0047) is optional
 /// and printed last, since it is object-wide rather than per series.
-fn segment_inspect_v6(
+fn segment_inspect_catalog(
     bytes: &[u8],
-    footer: &Footer,
+    location: &ravel_segment::FooterLocation,
     limits: ravel_segment::ReaderLimits,
 ) -> anyhow::Result<()> {
-    let entries = ravel_segment::decode_catalog_v5(footer, bytes, limits)
+    let footer = &location.footer;
+    let entries = ravel_segment::decode_catalog_v5(footer, location.version, bytes, limits)
         .map_err(|err| anyhow::anyhow!("failed to decode series catalog: {err}"))?;
 
     let mut schemas: Vec<Vec<String>> = Vec::new();
@@ -5812,7 +5803,7 @@ fn segment_inspect_v6(
             entry.entry.sample_count,
             entry.entry.min_ts_ns,
             entry.entry.max_ts_ns,
-            value_kind_name(entry.entry.value_kind),
+            entry.entry.value_kind.wire_name(),
             entry.runs.len(),
         );
         for (run_index, run) in entry.runs.iter().enumerate() {
@@ -5821,7 +5812,7 @@ fn segment_inspect_v6(
                 .find(|p| p.series_id == entry.entry.series_id && p.run_index == run_index)
                 .ok_or_else(|| anyhow::anyhow!("no planned range for run {run_index}"))?;
             match entry.entry.value_kind {
-                ravel_segment::ValueKind::Scalar => {
+                ravel_segment::ValueKind::Scalar | ravel_segment::ValueKind::DeltaScalar => {
                     println!(
                         "    run[{run_index}] created_unix_ns={} writer_epoch={} \
                          writer_seq={} sample_count={} ts_range=[{}, {}) val_range=[{}, {})",
@@ -5835,7 +5826,7 @@ fn segment_inspect_v6(
                         range.val_range.0.saturating_add(range.val_range.1),
                     );
                 }
-                ravel_segment::ValueKind::Histogram => {
+                ravel_segment::ValueKind::Histogram | ravel_segment::ValueKind::DeltaHistogram => {
                     println!(
                         "    run[{run_index}] created_unix_ns={} writer_epoch={} \
                          writer_seq={} sample_count={} ts_range=[{}, {}) hist_range=[{}, {})",

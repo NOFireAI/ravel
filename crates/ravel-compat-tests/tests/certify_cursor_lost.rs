@@ -22,8 +22,8 @@ use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_proto::sys::v1::CompatFamily;
 
 use common::pipeline::{
-    Flush, HOUR_NS, ManualClock, activate_request, certify_at, compactor_config, compat_keys,
-    drill, init, migrate, provision, sealed_now_ns, sweep, sweep_times, v7, writable, write_flush,
+    Flush, HOUR_NS, ManualClock, activate_request, certify_at, compactor_config, compat_keys, init,
+    migrate, provision, sealed_now_ns, sweep, sweep_times, v7, v8, writable, write_flush,
 };
 
 const SHARD_COUNT: u32 = 2;
@@ -167,7 +167,7 @@ async fn a_lost_cursor_restarts_the_census_and_rescans_the_censused_unit() {
     let s2 = s1 + HOUR_NS;
     let report = certify(store.as_ref(), s2, None).await;
     assert!(
-        matches!(report, CertifyReport::Certified { version, member_count: 2, .. } if version == drill()),
+        matches!(report, CertifyReport::Certified { version, member_count: 2, .. } if version == v8()),
         "the resumed census does not revisit shard 0: {report:?}"
     );
     let entry = rseg_entry(store.as_ref()).await;
@@ -209,7 +209,7 @@ async fn a_lost_cursor_never_certifies_a_partial_census() {
     let s3 = s2 + HOUR_NS;
     let report = certify(store.as_ref(), s3, None).await;
     assert!(
-        matches!(report, CertifyReport::Certified { version, member_count: 2, .. } if version == drill()),
+        matches!(report, CertifyReport::Certified { version, member_count: 2, .. } if version == v8()),
         "{report:?}"
     );
     let entry = rseg_entry(store.as_ref()).await;

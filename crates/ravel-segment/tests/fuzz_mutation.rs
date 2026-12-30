@@ -36,11 +36,11 @@
 use proptest::prelude::*;
 use ravel_segment::{
     Footer, HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds,
-    ReaderLimits, ResetHint, RunEntry, SegmentError, SegmentIdentity, SegmentWriter, SeriesEntryV4,
-    SeriesInputV3, SeriesValues, ValueKind, decode_catalog_v5, decode_chunk_runs,
-    decode_run_histogram_pages, decode_run_pages_soa, find_index_in_window, open_from_full,
-    parse_footer, parse_series_idx, plan_ranges_v4, verify_and_decompress_chunk_frame,
-    verify_id_window,
+    ReaderLimits, ResetHint, RunEntry, SegmentError, SegmentIdentity, SegmentVersion,
+    SegmentWriter, SeriesEntryV4, SeriesInputV3, SeriesValues, ValueKind, decode_catalog_v5,
+    decode_chunk_runs, decode_run_histogram_pages, decode_run_pages_soa, find_index_in_window,
+    open_from_full, parse_footer, parse_series_idx, plan_ranges_v4,
+    verify_and_decompress_chunk_frame, verify_id_window,
 };
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId};
 use std::sync::OnceLock;
@@ -101,7 +101,7 @@ fn find_section_range(footer: &Footer, kind: u32) -> Option<(u64, u64)> {
 fn full_decode(bytes: &[u8]) -> Result<usize, SegmentError> {
     let limits = ReaderLimits::default();
     let loc = open_from_full(bytes, limits)?;
-    let entries = decode_catalog_v5(&loc.footer, bytes, limits)?;
+    let entries = decode_catalog_v5(&loc.footer, loc.version, bytes, limits)?;
     let selected: Vec<&SeriesEntryV4> = entries.iter().collect();
     let ranges = plan_ranges_v4(&loc.footer, &selected)?;
     let mut total = 0usize;
@@ -113,7 +113,7 @@ fn full_decode(bytes: &[u8]) -> Result<usize, SegmentError> {
                 .ok_or(SegmentError::SectionOutOfBounds)?;
             let ts_bytes = range_bytes(bytes, range.ts_range)?;
             total += match entry.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     let val_bytes = range_bytes(bytes, range.val_range)?;
                     let mut scratch = Vec::new();
                     let mut timestamps = Vec::new();
@@ -130,7 +130,7 @@ fn full_decode(bytes: &[u8]) -> Result<usize, SegmentError> {
                     )?;
                     timestamps.len()
                 }
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     let hist_bytes = range_bytes(bytes, range.hist_range)?;
                     decode_run_histogram_pages(
                         &entry.entry.series_id,
@@ -209,7 +209,7 @@ fn point_probe(bytes: &[u8], target: &[u8; 16]) -> Result<ProbeOutcome, SegmentE
         .ok_or(SegmentError::SectionOutOfBounds)?;
     let frame_stored = range_bytes(bytes, (abs_frame_offset, chunk.frame_stored_len))?;
     let frame_raw = verify_and_decompress_chunk_frame(frame_stored, &chunk, limits)?;
-    let runs = decode_chunk_runs(&frame_raw, chunk.row_in_chunk, footer, limits)?;
+    let runs = decode_chunk_runs(&frame_raw, chunk.row_in_chunk, footer, loc.version, limits)?;
     Ok(ProbeOutcome::Found(runs))
 }
 
@@ -271,6 +271,12 @@ fn sample_histogram_value(seed: i32) -> HistogramValue {
 /// adapter. `n` picks the emission mode: small stays below the sparse
 /// threshold, large crosses it.
 fn v5_object(n: usize, hist_every: usize) -> Vec<u8> {
+    object_at(SegmentVersion::CURRENT, n, hist_every)
+}
+
+/// [`v5_object`] at `version`. Above version 7, every other series is recorded
+/// as delta temporality, so a version 8 seed holds all four value kinds.
+fn object_at(version: SegmentVersion, n: usize, hist_every: usize) -> Vec<u8> {
     let base = 1_600_000_000_000_000_000i64;
     let mut series = Vec::with_capacity(n);
     for i in 0..n {
@@ -304,22 +310,42 @@ fn v5_object(n: usize, hist_every: usize) -> Vec<u8> {
         series.push(SeriesInputV3 {
             series_id: SeriesId(id),
             labels: ls,
+            value_kind: match (&values, version > SegmentVersion::V7 && i % 2 == 1) {
+                (SeriesValues::Scalar(_), false) => ValueKind::Scalar,
+                (SeriesValues::Scalar(_), true) => ValueKind::DeltaScalar,
+                (SeriesValues::Histogram(_), false) => ValueKind::Histogram,
+                (SeriesValues::Histogram(_), true) => ValueKind::DeltaHistogram,
+            },
             values,
         });
     }
-    SegmentWriter::write_histograms(series, identity(), bounds())
-        .expect("write v5 seed")
-        .bytes
-        .to_vec()
+    SegmentWriter::write_histograms_with_exemplars_at(
+        version,
+        series,
+        identity(),
+        bounds(),
+        Vec::new(),
+    )
+    .expect("write v5 seed")
+    .bytes
+    .to_vec()
 }
 
-/// Two real v5 objects: one below the 4096 sparse-emission threshold (the
+/// Four real objects, two at version 7 and the same two shapes at version 8
+/// with delta kinds: one below the 4096 sparse-emission threshold (the
 /// v4-shaped whole catalog under a version-5 trailer) and one above it (the
 /// SERIES_IDX + chunked SERIES_META sparse form), each with histogram runs
 /// mixed in. Built once and cached.
 fn v5_seeds() -> &'static [Vec<u8>] {
     static SEEDS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-    SEEDS.get_or_init(|| vec![v5_object(64, 3), v5_object(4096, 7)])
+    SEEDS.get_or_init(|| {
+        vec![
+            v5_object(64, 3),
+            v5_object(4096, 7),
+            object_at(SegmentVersion::V8, 64, 3),
+            object_at(SegmentVersion::V8, 4096, 7),
+        ]
+    })
 }
 
 fn seed_count() -> usize {
@@ -345,8 +371,8 @@ fn sparse_seed_present_id() -> [u8; 16] {
     *ID.get_or_init(|| {
         let limits = ReaderLimits::default();
         let loc = open_from_full(sparse_seed(), limits).expect("sparse seed opens");
-        let entries =
-            decode_catalog_v5(&loc.footer, sparse_seed(), limits).expect("sparse seed decodes");
+        let entries = decode_catalog_v5(&loc.footer, loc.version, sparse_seed(), limits)
+            .expect("sparse seed decodes");
         entries[entries.len() / 2].entry.series_id.0
     })
 }
@@ -363,6 +389,19 @@ fn mutate(bytes: &[u8], bit: usize, do_truncate: bool, truncate_to: usize) -> Ve
         out.truncate(truncate_to % out.len());
     }
     out
+}
+
+#[test]
+fn the_version_8_seeds_hold_all_four_value_kinds() {
+    for bytes in &v5_seeds()[2..] {
+        let loc = open_from_full(bytes, ReaderLimits::default()).expect("v8 seed opens");
+        assert_eq!(loc.version, 8);
+        let entries = decode_catalog_v5(&loc.footer, loc.version, bytes, ReaderLimits::default())
+            .expect("v8 seed decodes");
+        for kind in ValueKind::ALL {
+            assert!(entries.iter().any(|e| e.entry.value_kind == kind), "{kind}");
+        }
+    }
 }
 
 #[test]

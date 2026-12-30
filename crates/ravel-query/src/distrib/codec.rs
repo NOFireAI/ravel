@@ -1517,15 +1517,9 @@ pub fn encode_segment_identity(seg: &SegmentRef) -> pb::SegmentIdentity {
         part_index,
         content_hash: seg.content_hash.to_vec(),
         object_size: seg.object_size,
-        // The version every current segment is written at, read from the
-        // reader's supported-version window rather than from a version
-        // constant: `SegmentRef` carries no per-segment format version, so the
-        // identity names the version this build writes, and that value must
-        // follow a version bump instead of being restamped by hand (ADR-0092
-        // decision 7). Shipping the real version rather than a meaningless
-        // hardcoded 0 gives the reconstruct-and-verify path the version to
-        // check the fetched footer against.
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        // The segment's own version, from the ref: a snapshot can hold both
+        // versions of the reader's window.
+        segment_format_version: seg.segment_format_version,
     }
 }
 
@@ -3720,7 +3714,7 @@ mod tests {
                 input_set_hash: [6u8; 32],
                 part_index: 4,
             },
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let identity = encode_segment_identity(&seg);
@@ -3729,7 +3723,7 @@ mod tests {
         assert_eq!(identity.part_index, 4);
         assert_eq!(
             identity.segment_format_version,
-            u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             "the shipped identity names the real RSEG version, not a hardcoded 0"
         );
         assert_eq!(identity_content_hash(&identity).expect("hash"), [5u8; 32]);
@@ -3742,47 +3736,36 @@ mod tests {
         );
     }
 
-    /// The stamped `segment_format_version` must be the version this build
-    /// writes, derived from the reader's supported-version window, not a
-    /// hand-maintained copy of a version constant (ADR-0092 decision 7).
-    ///
-    /// The assertion names no version literal, so it keeps holding when the
-    /// RSEG version moves: at a bump, a site that stamped the old constant
-    /// would ship a fragment identity naming a version no object carries,
-    /// silently, since the field is a plain `uint32` on the wire.
+    /// The identity names each segment's own version, for every version in the
+    /// reader's window, not one version for all of them.
     #[test]
-    fn segment_identity_version_follows_supported_versions() {
+    fn segment_identity_names_each_segments_own_version() {
         use ravel_catalog::SegmentLevel;
         use uuid::Uuid;
-        let seg = SegmentRef {
-            data_object_key: "k".to_string(),
-            object_size: 1,
-            min_event_ts_ns: 0,
-            max_event_ts_ns: 0,
-            ingest_hour_bucket: 1,
-            sample_count: 0,
-            series_count: 0,
-            shard: 0,
-            content_hash: [1u8; 32],
-            writer_id: Uuid::from_u128(1),
-            writer_epoch: 1,
-            writer_seq: 1,
-            created_unix_ns: 0,
-            level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
-            declared_column_stats: Default::default(),
-        };
-        let stamped = encode_segment_identity(&seg).segment_format_version;
-        assert_eq!(
-            stamped,
-            u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
-            "the fragment identity must stamp the version this build writes"
-        );
-        let as_u16 = u16::try_from(stamped).expect("a trailer version fits in u16");
-        assert!(
-            ravel_segment::SUPPORTED_VERSIONS.contains(as_u16),
-            "the stamped version must be one this build's reader accepts"
-        );
+        for version in ravel_segment::SegmentVersion::WINDOW {
+            let seg = SegmentRef {
+                data_object_key: "k".to_string(),
+                object_size: 1,
+                min_event_ts_ns: 0,
+                max_event_ts_ns: 0,
+                ingest_hour_bucket: 1,
+                sample_count: 0,
+                series_count: 0,
+                shard: 0,
+                content_hash: [1u8; 32],
+                writer_id: Uuid::from_u128(1),
+                writer_epoch: 1,
+                writer_seq: 1,
+                created_unix_ns: 0,
+                level: SegmentLevel::L0,
+                segment_format_version: u32::from(version.number()),
+                declared_column_stats: Default::default(),
+            };
+            assert_eq!(
+                encode_segment_identity(&seg).segment_format_version,
+                u32::from(version.number())
+            );
+        }
     }
 
     fn sample_claims() -> FragmentClaims {

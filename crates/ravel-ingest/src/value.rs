@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use ravel_segment::{ExemplarInput, HistogramCounts, HistogramSample, HistogramValue};
+use ravel_segment::{ExemplarInput, HistogramCounts, HistogramSample, HistogramValue, ValueKind};
 use ravel_types::{Exemplar, Label, LabelSet, Sample, SeriesId};
 
 /// Bytes one buffered scalar sample contributes to the object a flush writes,
@@ -183,16 +183,11 @@ impl IngestExemplar {
     }
 }
 
-/// Which shape a series' points carry (`value_kind`): homogeneous per series for its
-/// whole life in a segment, so a shard buffer rejects a series that
-/// receives both kinds within one flush.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValueKind {
-    Scalar,
-    Histogram,
-}
-
 impl IngestValue {
+    /// The `value_kind` this point is stored under: one per series for its
+    /// whole life in a segment, so a shard buffer rejects a series that
+    /// receives two within one flush. Ingest admits no delta temporality, so
+    /// this is never a delta kind.
     pub(crate) fn kind(&self) -> ValueKind {
         match self {
             IngestValue::Scalar(_) => ValueKind::Scalar,

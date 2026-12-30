@@ -33,8 +33,8 @@ use ravel_segment::{ReaderLimits, SegmentVersion, open_from_full};
 use ravel_types::Signal;
 
 use common::pipeline::{
-    Flush, ManualClock, SECOND_NS, T_REQ_NS, activate_request, certify_at, compat_keys, drill,
-    hash, init, sealed_now_ns, v7, writable, write_flush,
+    Flush, ManualClock, SECOND_NS, T_REQ_NS, activate_request, certify_at, compat_keys, hash, init,
+    sealed_now_ns, v7, v8, writable, write_flush,
 };
 
 const H_NS: i64 = COMPAT_VIEW_HORIZON_NS;
@@ -43,7 +43,7 @@ const P_NS: i64 = DEFAULT_MAX_FLUSH_LIFETIME_NS;
 fn segment_version(granted: u16) -> SegmentVersion {
     match u32::from(granted) {
         v if v == v7() => SegmentVersion::V7,
-        v if v == drill() => SegmentVersion::Drill,
+        v if v == v8() => SegmentVersion::V8,
         other => panic!("granted a version outside the window: {other}"),
     }
 }
@@ -144,7 +144,7 @@ async fn a_straddling_publish_lands_at_n_and_a_grant_past_h_encodes_n_plus_one()
         .expect("a grant after activated + H");
     assert_eq!(
         u32::from(granted),
-        drill(),
+        v8(),
         "granted after activated + H, encodes at N+1"
     );
     let late_grant = Flush {
@@ -155,7 +155,7 @@ async fn a_straddling_publish_lands_at_n_and_a_grant_past_h_encodes_n_plus_one()
     let late_grant = write_flush(store.as_ref(), &late_grant).await;
     assert_eq!(
         trailer_version(store.as_ref(), &late_grant.data_key).await,
-        drill()
+        v8()
     );
 
     let activation_term = activation + H_NS + P_NS + T_REQ_NS;

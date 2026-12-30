@@ -170,6 +170,7 @@ async fn publish_histogram_segment(
             SeriesInputV3 {
                 series_id: SeriesId::compute(tenant_id, METRIC, &labels).expect("series id"),
                 labels,
+                value_kind: ravel_segment::ValueKind::Histogram,
                 values: SeriesValues::Histogram(vec![HistogramSample {
                     ts_ns: TS_A,
                     value: one_bucket_histogram(),

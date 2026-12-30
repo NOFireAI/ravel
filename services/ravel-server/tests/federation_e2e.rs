@@ -220,6 +220,7 @@ async fn publish_histogram_series(
     let inputs = vec![SeriesInputV3 {
         series_id: SeriesId::compute(tenant, METRIC, &label_set).expect("series id"),
         labels: label_set,
+        value_kind: ravel_segment::ValueKind::Histogram,
         values: SeriesValues::Histogram(vec![HistogramSample {
             ts_ns: base_ns,
             value,

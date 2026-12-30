@@ -75,7 +75,9 @@ The command shows what one segment contains.
 
 ![RSEG layout](../diagrams/rseg-layout.svg)
 
-Every segment is RSEG v7. Ravel supports one segment version at a time.
+A segment is RSEG version 7 or 8, and `version:` in the output says which. Ravel
+writes 7 until an operator activates 8
+([Rolling a format bump](operations/maintenance.md#rolling-a-format-bump)).
 
 ```sh
 ravel-cli segment inspect \
@@ -168,7 +170,8 @@ Field by field:
   schema, resolved through `LABEL_DICT`. `ravel-cli` derives this from the
   decoded per-series label sets.
 - `series`: one line per series: id, resolved labels, sample count,
-  event-timestamp bounds, `value_kind` (`VAL_SCALAR` or `HIST_SPANS`), and
+  event-timestamp bounds, `value_kind` (`VAL_SCALAR`, `HIST_SPANS`, and in a
+  version 8 segment also `DELTA_SCALAR` or `DELTA_HISTOGRAM`), and
   `run_count`. Each series then prints one `run[N]` line per run:
   - Each `run[N]` line gives its provenance (`created_unix_ns`,
     `writer_epoch`, `writer_seq`), its sample count, and the **absolute** byte
@@ -178,7 +181,7 @@ Field by field:
     does before it fetches the bytes.
   - An L0 flush produces one run per series. A compacted object can carry
     several.
-- Every `HIST_SPANS` run is followed by one `hist[N]:` line per decoded
+- Every run of a histogram kind (`HIST_SPANS`, `DELTA_HISTOGRAM`) is followed by one `hist[N]:` line per decoded
   histogram sample. Each line gives `scale`, `zero_threshold`, `sum` (`none`
   if absent), and `reset_hint`, then `count_kind` (`INT`/`FLOAT`) with
   `zero_count`/`count`, then the spans (`(offset, length)` pairs) and bucket

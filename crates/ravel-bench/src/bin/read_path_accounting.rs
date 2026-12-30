@@ -444,8 +444,8 @@ async fn rseg_point_lookup(
         .await;
         let frame =
             verify_and_decompress_chunk_frame(&stored, &chunk, limits).expect("chunk frame");
-        let runs =
-            decode_chunk_runs(&frame, chunk.row_in_chunk, &footer, limits).expect("chunk runs");
+        let runs = decode_chunk_runs(&frame, chunk.row_in_chunk, &footer, loc.version, limits)
+            .expect("chunk runs");
         fetch_run_pages(store, key, &footer, &runs).await;
         return 1;
     }
@@ -455,8 +455,15 @@ async fn rseg_point_lookup(
     let label_dict = get_section(store, key, &footer, section_kind::LABEL_DICT).await;
     let series_ids = get_section(store, key, &footer, section_kind::SERIES_IDS).await;
     let series_meta = get_section(store, key, &footer, section_kind::SERIES_META).await;
-    let entries = decode_catalog_v4(&footer, &label_dict, &series_ids, &series_meta, limits)
-        .expect("decode v4 catalog");
+    let entries = decode_catalog_v4(
+        &footer,
+        loc.version,
+        &label_dict,
+        &series_ids,
+        &series_meta,
+        limits,
+    )
+    .expect("decode v4 catalog");
     match entries.iter().find(|e| e.entry.series_id.0 == target_id) {
         Some(entry) => {
             plan_and_fetch_pages(store, key, &footer, std::slice::from_ref(&entry)).await;
@@ -493,6 +500,7 @@ async fn rseg_matcher(
         let meta_chunks = get_section(store, key, &footer, section_kind::SERIES_META_CHUNKS).await;
         let all = decode_catalog_v5_chunked(
             &footer,
+            loc.version,
             &label_dict,
             &series_ids,
             &series_idx,
@@ -507,6 +515,7 @@ async fn rseg_matcher(
         let series_meta = get_section(store, key, &footer, section_kind::SERIES_META).await;
         decode_catalog_matching_v4(
             &footer,
+            loc.version,
             &label_dict,
             &series_ids,
             &series_meta,
@@ -529,7 +538,7 @@ async fn rseg_full_scan(store: &dyn ObjectStoreBackend, key: &str, limits: Reade
     let bytes = &full.data;
     let loc = ravel_segment::open_from_full(bytes, limits).expect("open full");
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, bytes, limits).expect("decode v5 catalog");
+    let entries = decode_catalog_v5(footer, loc.version, bytes, limits).expect("decode v5 catalog");
     // Touch page ranges so a full scan really plans over every series.
     let selected: Vec<&SeriesEntryV4> = entries.iter().collect();
     let planned = plan_ranges_v4(footer, &selected).expect("plan ranges");

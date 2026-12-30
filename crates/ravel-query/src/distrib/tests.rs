@@ -195,7 +195,7 @@ async fn write_segment_prov(
         writer_seq,
         created_unix_ns,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     }
 }
@@ -740,6 +740,7 @@ async fn write_l1_merged_provenance(store: &MemoryStore) -> SegmentRef {
     let series = vec![SeriesInputV7 {
         series_id,
         labels: label_set,
+        value_kind: ravel_segment::ValueKind::Scalar,
         runs: vec![RunInputV7 { run, provenance }],
     }];
     let written =
@@ -768,7 +769,7 @@ async fn write_l1_merged_provenance(store: &MemoryStore) -> SegmentRef {
             input_set_hash,
             part_index: 0,
         },
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     }
 }
@@ -2862,6 +2863,7 @@ fn histogram_series_distributed_equals_local_bitwise() {
             vec![SeriesInputV3 {
                 series_id,
                 labels: label_set,
+                value_kind: ravel_segment::ValueKind::Histogram,
                 values: SeriesValues::Histogram(vec![
                     HistogramSample {
                         ts_ns: NS,
@@ -2900,7 +2902,7 @@ fn histogram_series_distributed_equals_local_bitwise() {
             writer_seq: 0,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let snapshot = Snapshot {
@@ -3016,6 +3018,7 @@ fn erased_histogram_series_is_dropped_before_the_wire() {
             vec![SeriesInputV3 {
                 series_id,
                 labels: label_set,
+                value_kind: ravel_segment::ValueKind::Histogram,
                 values: SeriesValues::Histogram(vec![HistogramSample {
                     ts_ns: NS,
                     value: hist,
@@ -3048,7 +3051,7 @@ fn erased_histogram_series_is_dropped_before_the_wire() {
             writer_seq: 0,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let snapshot = Snapshot {
@@ -4503,6 +4506,7 @@ async fn write_histogram_segment(store: &MemoryStore) -> SegmentRef {
         vec![SeriesInputV3 {
             series_id,
             labels: label_set,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(vec![HistogramSample {
                 ts_ns: NS,
                 value: hist,
@@ -4535,7 +4539,7 @@ async fn write_histogram_segment(store: &MemoryStore) -> SegmentRef {
         writer_seq: 0,
         created_unix_ns: 0,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     }
 }

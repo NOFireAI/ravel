@@ -136,6 +136,7 @@ fn hist_series_v3(metric: &str, samples: Vec<HistogramSample>) -> SeriesInputV3 
     SeriesInputV3 {
         series_id,
         labels: label_set,
+        value_kind: ravel_segment::ValueKind::Histogram,
         values: SeriesValues::Histogram(samples),
     }
 }
@@ -148,6 +149,7 @@ fn scalar_series_v3(metric: &str, samples: &[(i64, f64)]) -> SeriesInputV3 {
     SeriesInputV3 {
         series_id,
         labels: label_set,
+        value_kind: ravel_segment::ValueKind::Scalar,
         values: SeriesValues::Scalar(
             samples
                 .iter()
@@ -230,7 +232,7 @@ async fn write_rseg_segment_under(tenant: TenantHash) -> (Arc<MemoryStore>, Segm
         writer_seq: 1,
         created_unix_ns: 123,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     };
     (store, seg_ref)
@@ -778,9 +780,9 @@ async fn corrupted_page_hit_behind_clean_footer_fails_closed() {
         .get(&seg_ref.data_object_key, GetRange::Full)
         .await
         .expect("read whole object directly from the store");
-    let footer =
+    let (footer, version) =
         match open_from_suffix(&object.data, object.total_size, limits).expect("parse footer") {
-            FooterOutcome::Ready(loc) => loc.footer,
+            FooterOutcome::Ready(loc) => (loc.footer, loc.version),
             FooterOutcome::NeedRange { .. } => {
                 panic!("a whole-object suffix must resolve the footer directly")
             }
@@ -801,7 +803,8 @@ async fn corrupted_page_hit_behind_clean_footer_fails_closed() {
         ..(section(SECTION_SERIES_IDS).offset + section(SECTION_SERIES_IDS).len) as usize];
     let meta = &object.data[section(SECTION_SERIES_META).offset as usize
         ..(section(SECTION_SERIES_META).offset + section(SECTION_SERIES_META).len) as usize];
-    let entries = decode_catalog_v4(&footer, dict, ids, meta, limits).expect("decode catalog");
+    let entries =
+        decode_catalog_v4(&footer, version, dict, ids, meta, limits).expect("decode catalog");
     let scalar: Vec<_> = entries
         .iter()
         .filter(|e| e.entry.value_kind == ValueKind::Scalar)

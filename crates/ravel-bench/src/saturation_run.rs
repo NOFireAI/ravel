@@ -105,6 +105,7 @@ pub fn series(
     Ok(SeriesInputV3 {
         series_id: SeriesId::compute(tenant, metric, &labels)?,
         labels,
+        value_kind: ravel_segment::ValueKind::Scalar,
         values: SeriesValues::Scalar(samples),
     })
 }

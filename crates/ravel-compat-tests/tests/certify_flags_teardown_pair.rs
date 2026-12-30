@@ -6,7 +6,7 @@
 //! its commit record at graceful stop, after the fence. Certify's time gate
 //! opens hours after the fence, past any drill run, so this test replays
 //! that pair on a `MemoryStore` with an injected clock instead: `sys/compat`
-//! activates RSEG at the drill version (8) with the fence walk complete, the
+//! activates RSEG at version 8 with the fence walk complete, the
 //! bucket is provisioned and fenced, and the pair is written by the current
 //! RSEG 7 writer under the keys v0.33.0's flush uses.
 
@@ -29,7 +29,7 @@ use ravel_object_store::{ObjectStoreBackend, PutOptions};
 use ravel_proto::sys::v1::{CompatFamily, CompatRecord};
 use ravel_segment::{
     IngestBounds, SegmentIdentity, SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues,
-    VERSION_DRILL,
+    VERSION_V8,
 };
 use ravel_types::{
     Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash, TenantId,
@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 const SECOND_NS: i64 = 1_000_000_000;
 const HOUR_NS: i64 = 3_600 * SECOND_NS;
-/// The second run's fence, 2026-11-16T23:00:20Z: RSEG activated at the drill
+/// The second run's fence, 2026-11-16T23:00:20Z: RSEG activated at version 8
 /// version and every bucket fenced then.
 const FENCED_NS: i64 = 1_794_870_020 * SECOND_NS;
 /// The RSEG version v0.33.0 writes.
@@ -71,7 +71,7 @@ fn new_store() -> MemoryStore {
     MemoryStore::with_page_size(2)
 }
 
-/// `sys/compat` with RSEG active at the drill version, activated and with
+/// `sys/compat` with RSEG active at version 8, activated and with
 /// its fence walk complete at the fence, and metrics provisioned at one
 /// shard and fenced to the activation epoch.
 async fn drill_bucket(store: &dyn ObjectStoreBackend) -> TenantHash {
@@ -84,7 +84,7 @@ async fn drill_bucket(store: &dyn ObjectStoreBackend) -> TenantHash {
             baseline_release_minor: 33,
             families: vec![CompatFamily {
                 family: FAMILY_RSEG.to_string(),
-                active_write_version: u32::from(VERSION_DRILL),
+                active_write_version: u32::from(VERSION_V8),
                 activated_epoch: 1,
                 activated_unix_ns: FENCED_NS,
                 activated_by: "certify_flags_teardown_pair".to_string(),
@@ -145,6 +145,7 @@ async fn write_teardown_flush(
     let series = vec![SeriesInputV3 {
         series_id: SeriesId::compute(&tenant(), "drill_rw_gauge", &labels).expect("series id"),
         labels,
+        value_kind: ravel_segment::ValueKind::Scalar,
         values: SeriesValues::Scalar(vec![Sample {
             ts_ns: event_ns,
             value: 1.0,
@@ -246,7 +247,7 @@ async fn certify_drill(store: &dyn ObjectStoreBackend, now_ns: i64) -> CertifyRe
         &compat_keys(),
         now_ns,
         FAMILY_RSEG,
-        u32::from(VERSION_DRILL),
+        u32::from(VERSION_V8),
         timings(),
         None,
     )
@@ -281,7 +282,7 @@ async fn rseg_entry(store: &dyn ObjectStoreBackend) -> CompatFamily {
         .expect("rseg entry")
 }
 
-/// (a) With the teardown pair in the bucket, certify at the drill version
+/// (a) With the teardown pair in the bucket, certify at version 8
 /// does not certify: the census reports the pair's RSEG 7 as Contradicted
 /// and writes no certificate.
 #[tokio::test]
@@ -344,7 +345,7 @@ async fn certify_certifies_the_bucket_without_the_pair() {
                 version,
                 member_count: 0,
                 ..
-            } if version == u32::from(VERSION_DRILL)
+            } if version == u32::from(VERSION_V8)
         ),
         "{report:?}"
     );

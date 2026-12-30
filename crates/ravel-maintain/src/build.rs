@@ -1,4 +1,4 @@
-//! Whole-bucket catalog group-by and run-merged rewrite into RSEG v7 parts.
+//! Whole-bucket catalog group-by and run-merged rewrite into RSEG parts.
 //! Every input catalog's series is grouped into one `BTreeMap` keyed by series
 //! id and value kind (all inputs' per-series metadata resident at once), then
 //! put in emission order; this is a group-by-then-iterate, not a bounded-window
@@ -67,9 +67,8 @@
 //! moot: a multi-run series is decoded and re-encoded regardless of version, and
 //! a single-run series whose input is a migrate key takes the
 //! decode-and-re-encode path ([`reencode_run_to_current_version`]) instead of
-//! the verbatim copy. Under RSEG v7's single-version window `migrate_keys` is
-//! empty in practice (a below-v7 input is unreadable), so the distinction only
-//! affects the single-run verbatim fast path.
+//! the verbatim copy. `migrate_keys` holds the RSEG 7 inputs of a run that writes
+//! RSEG 8, so the distinction only affects the single-run verbatim fast path.
 //!
 //! Page fetch mechanics: pages are fetched in windows, not one blocking GET per
 //! page. A fetch window is a run of consecutive series whose INPUT page bytes
@@ -151,8 +150,8 @@ const COALESCE_GAP: u64 = 64 * 1024;
 /// (`SegmentVersion::CURRENT`), stamped into each part's
 /// `CompactionPart.segment_format_version`. Under a policy the run takes the
 /// family's active version once at its start instead (ADR-4233 decision 3),
-/// so this is not "the version this build writes" in general. Today the
-/// window is `single(VERSION_V7)`, so this is 7.
+/// so this is not "the version this build writes" in general. It is 7, the
+/// `rseg` baseline.
 pub const OUTPUT_FORMAT_VERSION: u32 = ravel_segment::SegmentVersion::CURRENT.number() as u32;
 
 /// One built (not yet published) L1 part: its content-addressed key, its
@@ -199,7 +198,7 @@ pub enum PartPut {
     AlreadyExisted,
 }
 
-/// Merge all inputs into size-capped run-merged RSEG v7 parts. `catalogs` MUST
+/// Merge all inputs into size-capped run-merged RSEG parts. `catalogs` MUST
 /// be aligned with `inputs` (both in canonical input order): the alignment is
 /// what makes run tie-breaking by canonical input position deterministic, which
 /// in turn fixes each merged sample's provenance in-page index.
@@ -585,8 +584,10 @@ fn decoded_series_bytes(series: &SeriesPages) -> u64 {
         [first, ..] => first.run.kind,
     };
     let per_sample = match kind {
-        ValueKind::Scalar => std::mem::size_of::<(Sample, SampleProvenance)>(),
-        ValueKind::Histogram => {
+        ValueKind::Scalar | ValueKind::DeltaScalar => {
+            std::mem::size_of::<(Sample, SampleProvenance)>()
+        }
+        ValueKind::Histogram | ValueKind::DeltaHistogram => {
             std::mem::size_of::<(ravel_segment::HistogramSample, SampleProvenance)>()
         }
     } as u64;
@@ -801,6 +802,15 @@ fn materialize_series(series: SeriesPages, limits: ReaderLimits) -> Result<Serie
             )));
         }
     };
+    // The kind is stored once for the whole series, so a run of another kind
+    // would be restamped. Grouping by `SeriesKindKey` never yields one.
+    if let Some(other) = runs.iter().find(|r| r.run.kind != kind) {
+        return Err(MaintainError::Invariant(format!(
+            "series {} has a {} run in a {kind} build",
+            series_id.to_hex(),
+            other.run.kind
+        )));
+    }
 
     // Single-run fast path: no decode/merge, no provenance column.
     if let [only] = runs.as_slice() {
@@ -820,8 +830,10 @@ fn materialize_series(series: SeriesPages, limits: ReaderLimits) -> Result<Serie
             )?
         } else {
             let value_page = match run.kind {
-                ValueKind::Scalar => RunValuePageV4::Scalar(page.to_vec()),
-                ValueKind::Histogram => RunValuePageV4::Histogram(page.to_vec()),
+                ValueKind::Scalar | ValueKind::DeltaScalar => RunValuePageV4::Scalar(page.to_vec()),
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
+                    RunValuePageV4::Histogram(page.to_vec())
+                }
             };
             RunInputV4 {
                 created_unix_ns: run.created_unix_ns,
@@ -837,6 +849,7 @@ fn materialize_series(series: SeriesPages, limits: ReaderLimits) -> Result<Serie
         return Ok(SeriesInputV7 {
             series_id,
             labels,
+            value_kind: kind,
             runs: vec![RunInputV7 {
                 run: run_v4,
                 provenance: None,
@@ -850,12 +863,15 @@ fn materialize_series(series: SeriesPages, limits: ReaderLimits) -> Result<Serie
     // then run order then in-page order -- deterministic), and re-encode into
     // one run carrying the per-sample provenance column.
     let (run_v4, provenance) = match kind {
-        ValueKind::Scalar => merge_scalar_runs(&series_id, &runs, limits)?,
-        ValueKind::Histogram => merge_histogram_runs(&series_id, &runs, limits)?,
+        ValueKind::Scalar | ValueKind::DeltaScalar => merge_scalar_runs(&series_id, &runs, limits)?,
+        ValueKind::Histogram | ValueKind::DeltaHistogram => {
+            merge_histogram_runs(&series_id, &runs, limits)?
+        }
     };
     Ok(SeriesInputV7 {
         series_id,
         labels,
+        value_kind: kind,
         runs: vec![RunInputV7 {
             run: run_v4,
             provenance: Some(provenance),
@@ -1353,7 +1369,7 @@ fn reencode_run_to_current_version(
         hist_page: (0, 0),
     };
     let values = match run.kind {
-        ValueKind::Scalar => {
+        ValueKind::Scalar | ValueKind::DeltaScalar => {
             let mut scratch = Vec::new();
             let mut timestamps = Vec::new();
             let mut vals = Vec::new();
@@ -1374,7 +1390,7 @@ fn reencode_run_to_current_version(
                 .collect();
             SeriesValues::Scalar(samples)
         }
-        ValueKind::Histogram => {
+        ValueKind::Histogram | ValueKind::DeltaHistogram => {
             let samples =
                 decode_run_histogram_pages(series_id, &entry, ts_page, value_page, limits)?;
             SeriesValues::Histogram(samples)

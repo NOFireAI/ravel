@@ -20,7 +20,7 @@ use ravel_cpu_gate::CpuGateError;
 use ravel_object_store::StoreError;
 
 use crate::QueryError;
-use crate::fetcher::{FetchError, unsupported_version_message};
+use crate::fetcher::{FetchError, unsupported_value_kind_message, unsupported_version_message};
 use crate::http::json::ApiResponse;
 use crate::http::params::ParamError;
 use crate::http::tenant::AuthError;
@@ -124,6 +124,12 @@ impl From<&QueryError> for ApiError {
         if let QueryError::Fetch(FetchError::UnsupportedVersion { version, .. }) = e {
             tracing::warn!(error = %e, "query read an object outside the reader window");
             return ApiError::Unsupported(unsupported_version_message(*version));
+        }
+        // A delta series this build stores but does not evaluate (ADR-5698
+        // decision 3): the same 422 class, naming the kind.
+        if let QueryError::Fetch(FetchError::UnsupportedValueKind { kind, .. }) = e {
+            tracing::warn!(error = %e, "query matched a series whose value kind it does not evaluate");
+            return ApiError::Unsupported(unsupported_value_kind_message(*kind));
         }
         match e {
             QueryError::Parse(_)
@@ -263,7 +269,7 @@ fn redacted_storage_message(err: &QueryError) -> Option<&'static str> {
             // Handled in `From<QueryError>` ahead of this function: its message
             // carries the version and is not one of the fixed strings.
             // Matched only for exhaustiveness.
-            FetchError::UnsupportedVersion { .. } => None,
+            FetchError::UnsupportedVersion { .. } | FetchError::UnsupportedValueKind { .. } => None,
         },
         // An over-wide-window refusal carries only counts and is
         // safe to show; like the budget errors it is not a storage fault, so
@@ -1458,6 +1464,13 @@ mod tests {
                 })
             },
             || {
+                QueryError::Fetch(FetchError::UnsupportedValueKind {
+                    key: LEAKY_KEY.to_string(),
+                    series_id: ravel_types::SeriesId([7; 16]),
+                    kind: ravel_segment::ValueKind::DeltaScalar,
+                })
+            },
+            || {
                 QueryError::Catalog(CatalogError::MemoryExhausted(
                     ravel_memory::MemoryExhausted {
                         requested: 4096,
@@ -1848,6 +1861,11 @@ mod tests {
                 key: LEAKY_KEY.to_string(),
                 version: 9,
             }),
+            QueryError::Fetch(FetchError::UnsupportedValueKind {
+                key: LEAKY_KEY.to_string(),
+                series_id: ravel_types::SeriesId([7; 16]),
+                kind: ravel_segment::ValueKind::DeltaScalar,
+            }),
             QueryError::Eval(ravel_promql::Error::Unsupported {
                 construct: "x".to_string(),
             }),
@@ -1862,7 +1880,7 @@ mod tests {
                 label: "1bad".to_string(),
             }),
         ];
-        assert_eq!(cases.len(), 6);
+        assert_eq!(cases.len(), 7);
 
         let mut mismatches = Vec::new();
         for err in cases {

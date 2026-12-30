@@ -113,7 +113,7 @@ async fn write_segment(
         writer_seq: seq,
         created_unix_ns: seq as i64,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     }
 }

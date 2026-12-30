@@ -503,11 +503,7 @@ pub type SeriesKindKey = ([u8; 16], u8);
 impl SeriesPlan {
     /// This plan's [`SeriesKindKey`].
     pub fn merge_key(&self) -> SeriesKindKey {
-        let kind_byte = match self.kind {
-            ValueKind::Scalar => 0,
-            ValueKind::Histogram => 1,
-        };
-        (self.series_id.0, kind_byte)
+        (self.series_id.0, self.kind.to_byte())
     }
 }
 
@@ -764,6 +760,7 @@ pub async fn load_catalog_from_object(
         loc.version,
     )?;
     let sparse = catalog_is_sparse(&loc)?;
+    let version = loc.version;
     let footer = loc.footer;
     let sections = if sparse {
         // Sparse decode needs the whole object. An L0 flush of 4096+ series is
@@ -809,6 +806,7 @@ pub async fn load_catalog_from_object(
         .run(ReadSite::Compaction, bytes as u64, move || {
             let series = decode_catalog_plans(
                 &footer,
+                version,
                 sections,
                 created_unix_ns,
                 writer_epoch,
@@ -853,6 +851,7 @@ impl CatalogSections {
 /// stamping each [`RunPlan`] with the given provenance.
 fn decode_catalog_plans(
     footer: &ravel_segment::Footer,
+    version: u16,
     sections: CatalogSections,
     created_unix_ns: i64,
     writer_epoch: u64,
@@ -860,9 +859,9 @@ fn decode_catalog_plans(
     limits: ReaderLimits,
 ) -> Result<Vec<SeriesPlan>> {
     let entries = match sections {
-        CatalogSections::Sparse(whole) => decode_catalog_v5(footer, &whole, limits)?,
+        CatalogSections::Sparse(whole) => decode_catalog_v5(footer, version, &whole, limits)?,
         CatalogSections::Dense { dict, ids, meta } => {
-            decode_catalog_v4(footer, &dict, &ids, &meta, limits)?
+            decode_catalog_v4(footer, version, &dict, &ids, &meta, limits)?
         }
     };
 
@@ -881,8 +880,8 @@ fn decode_catalog_plans(
                 MaintainError::Invariant("plan_ranges_v4 produced fewer ranges than runs".into())
             })?;
             let page_abs = match kind {
-                ValueKind::Scalar => range.val_range,
-                ValueKind::Histogram => range.hist_range,
+                ValueKind::Scalar | ValueKind::DeltaScalar => range.val_range,
+                ValueKind::Histogram | ValueKind::DeltaHistogram => range.hist_range,
             };
             runs.push(RunPlan {
                 created_unix_ns,

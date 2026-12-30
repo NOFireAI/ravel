@@ -12,8 +12,15 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use bytes::Bytes;
+use ravel_catalog::compat::{
+    COMPAT_FORMAT_VERSION, CompatClock, CompatKeys, CompatView, FAMILY_COMPACTION_RECORD,
+    FAMILY_RSEG, activate_family, create_compat,
+};
+use ravel_catalog::{AbsentPolicy, validate_or_adopt};
 use ravel_commit::keys;
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
@@ -25,7 +32,84 @@ use ravel_segment::{
 use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantHash, TenantId};
 use uuid::Uuid;
 
-use ravel_maintain::Bucket;
+use ravel_maintain::{Bucket, CompactorConfig, MaintainCompatPolicy};
+use ravel_proto::sys::v1 as sysproto;
+
+/// Now, on the clock of a store [`activate_rseg`] set up.
+const COMPAT_NOW_NS: i64 = 1_800_000_000_000_000_000;
+
+#[derive(Debug)]
+struct StillClock(AtomicI64);
+
+impl CompatClock for StillClock {
+    fn now_unix_ns(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn compat_keys() -> CompatKeys {
+    CompatKeys::from_file_keys(&[[7; 32]]).expect("one key")
+}
+
+/// Create `sys/compat` at RSEG 7 and compaction record 1, provision the
+/// tenant's metrics shards, then activate RSEG one step at a time up to
+/// `rseg` and the compaction record at 2 (the re-encode writes no other).
+pub async fn activate_rseg(store: &dyn ObjectStoreBackend, rseg: u16) {
+    let family = |name: &str, version: u32| sysproto::CompatFamily {
+        family: name.to_string(),
+        active_write_version: version,
+        ..Default::default()
+    };
+    create_compat(
+        store,
+        &compat_keys(),
+        sysproto::CompatRecord {
+            format_version: COMPAT_FORMAT_VERSION,
+            baseline_release_major: 0,
+            baseline_release_minor: 34,
+            families: vec![
+                family(FAMILY_RSEG, u32::from(VERSION_V7)),
+                family(FAMILY_COMPACTION_RECORD, 1),
+            ],
+            max_publish_lifetime_ns: NS_PER_HOUR,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("create sys/compat");
+    validate_or_adopt(
+        store,
+        &tenant_hash(),
+        Signal::Metrics,
+        SHARD + 1,
+        1,
+        AbsentPolicy::CreateFromConfig,
+    )
+    .await
+    .expect("provision");
+    let mut steps: Vec<(&str, u32)> = (VERSION_V7 + 1..=rseg)
+        .map(|v| (FAMILY_RSEG, u32::from(v)))
+        .collect();
+    steps.push((FAMILY_COMPACTION_RECORD, 2));
+    for (name, version) in steps {
+        activate_family(store, &compat_keys(), name, version, "test", COMPAT_NOW_NS)
+            .await
+            .expect("activate");
+    }
+}
+
+/// A config whose write versions come from the `sys/compat` in `store`, read
+/// through a real [`CompatView`] with this build's own family table.
+pub async fn compat_config(store: Arc<dyn ObjectStoreBackend>) -> CompactorConfig {
+    let clock = Arc::new(StillClock(AtomicI64::new(COMPAT_NOW_NS)));
+    let view = CompatView::new(store, compat_keys(), clock.clone());
+    view.refresh().await.expect("refresh the view");
+    CompactorConfig {
+        compat_policy: Some(MaintainCompatPolicy::new(view, clock)),
+        reencode_writer_enabled: true,
+        ..CompactorConfig::default()
+    }
+}
 
 const LABEL_DICT: u32 = 1;
 const TS_PAGES: u32 = 3;
@@ -187,7 +271,7 @@ pub fn build_v5_l0_on(
     let limits = ReaderLimits::default();
     let loc = open_from_full(obj, limits).expect("open segment");
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, obj, limits).expect("decode catalog");
+    let entries = decode_catalog_v5(footer, loc.version, obj, limits).expect("decode catalog");
     let ts_sec = footer.sections.iter().find(|s| s.kind == TS_PAGES).unwrap();
     let val_sec = footer
         .sections
@@ -208,6 +292,7 @@ pub fn build_v5_l0_on(
             SeriesInputV4 {
                 series_id: e.entry.series_id,
                 labels: e.entry.labels.clone(),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![RunInputV4 {
                     created_unix_ns: provenance.0,
                     writer_epoch: provenance.1,
@@ -295,7 +380,7 @@ pub fn read_scalar_samples(obj: &[u8]) -> BTreeMap<[u8; 16], Vec<(i64, u64)>> {
     let limits = ReaderLimits::default();
     let loc = open_from_full(obj, limits).expect("open segment");
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, obj, limits).expect("decode catalog");
+    let entries = decode_catalog_v5(footer, loc.version, obj, limits).expect("decode catalog");
     let refs: Vec<&SeriesEntryV4> = entries.iter().collect();
     let planned = plan_ranges_v4(footer, &refs).expect("plan ranges");
 
@@ -866,7 +951,8 @@ pub async fn record_run_counts(
         let key = keys::reconstruct_l1_part_key(record, part).expect("part key");
         let bytes = get_full(store, &key).await;
         let loc = open_from_full(&bytes, limits).expect("open part");
-        let entries = decode_catalog_v5(&loc.footer, &bytes, limits).expect("decode part catalog");
+        let entries = decode_catalog_v5(&loc.footer, loc.version, &bytes, limits)
+            .expect("decode part catalog");
         for entry in &entries {
             *out.entry(entry.entry.series_id.0).or_default() += entry.runs.len();
         }

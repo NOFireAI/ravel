@@ -1,6 +1,8 @@
 //! Constants and small binary-layout facts from docs/segment-format.md.
 //! Kept in one place so writer and reader can't drift apart.
 
+use crate::error::SegmentError;
+
 /// Trailer magic bytes, last 4 bytes of every RSEG object.
 pub const MAGIC: [u8; 4] = *b"RSG1";
 
@@ -43,9 +45,10 @@ pub const VERSION_V5: u16 = 5;
 #[allow(dead_code)]
 pub const VERSION_V6: u16 = 6;
 
-/// RSEG v7 trailer version (docs/segment-format.md, ADR-0092). ADR-0027's
-/// single-supported-version rule leaves this the only readable and writable
-/// version: the v6 run-major grammar (the v5 grammar plus two optional
+/// RSEG v7 trailer version (docs/segment-format.md, ADR-0092): the older of
+/// the two versions this build reads and writes, and the one every writer
+/// emits until `rseg` is activated at [`VERSION_V8`] (ADR-4233 decision 2). It
+/// is the v6 run-major grammar (the v5 grammar plus two optional
 /// sparse-catalog sections, SERIES_IDX (kind 8) and chunked SERIES_META
 /// (kind 9, replacing the kind 6 whole-section form when present), plus the
 /// optional EXEMPLARS section (kind 10)) with three additions from ADR-0092:
@@ -61,17 +64,24 @@ pub const VERSION_V6: u16 = 6;
 ///
 /// The sparse sections are emitted only when the output object carries
 /// [`V5_SPARSE_THRESHOLD`] or more series; below that the object omits them and
-/// uses the whole SERIES_META. Written by every writer.
+/// uses the whole SERIES_META.
 pub const VERSION_V7: u16 = 7;
 
+/// RSEG v8 trailer version (docs/segment-format.md, ADR-5698 decision 2): v7
+/// with the SERIES_META `value_kind` domain widened from {0, 1} to {0, 1, 2,
+/// 3} ([`ValueKind`]), so a series can be recorded as delta temporality. No
+/// other byte of the layout changes. Written only once an operator activates
+/// `rseg` at 8.
+pub const VERSION_V8: u16 = 8;
+
 /// The drill version (ADR-4233 decision 9), present only with the test-only
-/// `format-drill` feature: v7's bytes with the trailer version raised by one.
-/// It exists so dispatch, activation, fencing and migration can run against
-/// two real versions without bumping a production one.
+/// `format-drill` feature: the newest real version's bytes with the trailer
+/// version raised by one. It exists so the release after the newest real
+/// version can be rehearsed without bumping a production one.
 /// `scripts/guards/check-release-profile.sh` refuses the feature in the
 /// published-image build.
 #[cfg(feature = "format-drill")]
-pub const VERSION_DRILL: u16 = VERSION_V7 + 1;
+pub const VERSION_DRILL: u16 = VERSION_V8 + 1;
 
 /// One RSEG trailer version this build admits: a token that exists only for a
 /// version inside the reader window ([`SegmentVersion::WINDOW`]), and the type
@@ -87,10 +97,12 @@ pub const VERSION_DRILL: u16 = VERSION_V7 + 1;
 /// silent acceptance of a version nothing knows how to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SegmentVersion {
-    /// RSEG v7 ([`VERSION_V7`]), the current production version.
+    /// RSEG v7 ([`VERSION_V7`]), the version writers emit by default.
     V7,
-    /// The `format-drill` test version ([`VERSION_DRILL`]): v7's grammar under
-    /// a trailer version one higher. Validated by the v7 rule set.
+    /// RSEG v8 ([`VERSION_V8`]): v7's grammar, plus the two delta value kinds.
+    V8,
+    /// The `format-drill` test version ([`VERSION_DRILL`]): v8's grammar under
+    /// a trailer version one higher.
     #[cfg(feature = "format-drill")]
     Drill,
 }
@@ -103,22 +115,25 @@ impl SegmentVersion {
     /// are all functions of this slice, none of them carrying a version literal
     /// of its own.
     ///
-    /// Adding N-1 at a bump is one line here. The const assertions below hold
-    /// the window to ADR-0066's shape: non-empty, at most two wide, and
-    /// contiguous, so it can never reach past N-1 or skip a version.
+    /// The const assertions below hold the window to ADR-0066's shape:
+    /// non-empty, at most two production versions wide, and contiguous, so it
+    /// can never reach past N-1 or skip a version.
     #[cfg(not(feature = "format-drill"))]
-    pub const WINDOW: &'static [SegmentVersion] = &[SegmentVersion::V7];
+    pub const WINDOW: &'static [SegmentVersion] = &[SegmentVersion::V8, SegmentVersion::V7];
 
-    /// The reader window under the test-only `format-drill` feature: the drill
-    /// version and v7, so two real versions exist in tests (ADR-4233
-    /// decision 9).
+    /// The reader window under the test-only `format-drill` feature: the
+    /// production window with the drill version on top (ADR-4233 decision 9),
+    /// so it is one wider than a release build's.
     #[cfg(feature = "format-drill")]
-    pub const WINDOW: &'static [SegmentVersion] = &[SegmentVersion::Drill, SegmentVersion::V7];
+    pub const WINDOW: &'static [SegmentVersion] = &[
+        SegmentVersion::Drill,
+        SegmentVersion::V8,
+        SegmentVersion::V7,
+    ];
 
-    /// The version a writer emits when its caller names none: the current
-    /// production version. ADR-4233 decision 2 has a release emit the older of
-    /// two window versions until the newer is activated, so this is never the
-    /// drill version; without `format-drill` it is the window's only version.
+    /// The version a writer emits when its caller names none, and the `rseg`
+    /// baseline: ADR-4233 decision 2 has a release emit the older of two window
+    /// versions until the newer is activated.
     pub const CURRENT: SegmentVersion = SegmentVersion::V7;
 
     /// This version's trailer number. An exhaustive match, so a new variant
@@ -126,6 +141,7 @@ impl SegmentVersion {
     pub const fn number(self) -> u16 {
         match self {
             SegmentVersion::V7 => VERSION_V7,
+            SegmentVersion::V8 => VERSION_V8,
             #[cfg(feature = "format-drill")]
             SegmentVersion::Drill => VERSION_DRILL,
         }
@@ -147,7 +163,126 @@ impl SegmentVersion {
         }
         None
     }
+
+    /// Whether an object of this version may hold a series of `kind`. Version
+    /// 7 has only the two cumulative kinds (ADR-5698 decision 2). The reader
+    /// and the writer both ask here, so neither admits a kind the other
+    /// refuses.
+    pub const fn admits(self, kind: ValueKind) -> bool {
+        match self {
+            SegmentVersion::V7 => !kind.is_delta(),
+            SegmentVersion::V8 => true,
+            #[cfg(feature = "format-drill")]
+            SegmentVersion::Drill => true,
+        }
+    }
 }
+
+/// A series' value kind in one object: how its samples are stored (scalar or
+/// histogram pages) and their temporality (cumulative or delta). It is the
+/// `value_kind` byte of SERIES_META block 3 (docs/segment-format.md), and the
+/// discriminants are those bytes: ordering by kind is ordering by encoding.
+///
+/// A crate that needs only one of the two properties asks
+/// [`ValueKind::is_histogram`] or [`ValueKind::is_delta`] instead of comparing
+/// with a variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ValueKind {
+    /// `VAL_SCALAR`: `f64` samples that are not delta temporality (a
+    /// cumulative counter, or a gauge).
+    Scalar = 0,
+    /// `HIST_SPANS`: native histogram samples that are not delta temporality.
+    Histogram = 1,
+    /// `DELTA_SCALAR`: `f64` samples, each the change over its own interval.
+    /// Version 8 and later only.
+    DeltaScalar = 2,
+    /// `DELTA_HISTOGRAM`: native histogram samples, each the change over its
+    /// own interval. Version 8 and later only.
+    DeltaHistogram = 3,
+}
+
+impl ValueKind {
+    /// Every kind, in encoding-byte order.
+    pub const ALL: [ValueKind; 4] = [
+        ValueKind::Scalar,
+        ValueKind::Histogram,
+        ValueKind::DeltaScalar,
+        ValueKind::DeltaHistogram,
+    ];
+
+    /// The SERIES_META `value_kind` byte.
+    pub const fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    /// The kind a SERIES_META `value_kind` byte names, or
+    /// [`SegmentError::InvalidValueKind`]. Says nothing about whether the
+    /// object's version admits the kind: that is [`SegmentVersion::admits`].
+    pub const fn from_byte(byte: u8) -> Result<ValueKind, SegmentError> {
+        match byte {
+            0 => Ok(ValueKind::Scalar),
+            1 => Ok(ValueKind::Histogram),
+            2 => Ok(ValueKind::DeltaScalar),
+            3 => Ok(ValueKind::DeltaHistogram),
+            other => Err(SegmentError::InvalidValueKind(other)),
+        }
+    }
+
+    /// Whether this kind's samples are native histograms (HIST_PAGES) rather
+    /// than `f64` values (VAL_PAGES).
+    pub const fn is_histogram(self) -> bool {
+        match self {
+            ValueKind::Scalar | ValueKind::DeltaScalar => false,
+            ValueKind::Histogram | ValueKind::DeltaHistogram => true,
+        }
+    }
+
+    /// Whether this kind's samples are delta temporality.
+    pub const fn is_delta(self) -> bool {
+        match self {
+            ValueKind::Scalar | ValueKind::Histogram => false,
+            ValueKind::DeltaScalar | ValueKind::DeltaHistogram => true,
+        }
+    }
+
+    /// The name docs/segment-format.md gives the encoding byte.
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            ValueKind::Scalar => "VAL_SCALAR",
+            ValueKind::Histogram => "HIST_SPANS",
+            ValueKind::DeltaScalar => "DELTA_SCALAR",
+            ValueKind::DeltaHistogram => "DELTA_HISTOGRAM",
+        }
+    }
+}
+
+impl std::fmt::Display for ValueKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.wire_name())
+    }
+}
+
+/// Decodes one SERIES_META `value_kind` byte of an object at `version`. The
+/// one place a stored byte becomes a [`ValueKind`], shared by the
+/// whole-section and the chunked catalog decoders.
+pub(crate) fn decode_value_kind(
+    byte: u8,
+    version: SegmentVersion,
+) -> Result<ValueKind, SegmentError> {
+    let kind = ValueKind::from_byte(byte)?;
+    if !version.admits(kind) {
+        return Err(SegmentError::ValueKindNotInVersion {
+            kind,
+            version: version.number(),
+        });
+    }
+    Ok(kind)
+}
+
+/// How many versions [`SegmentVersion::WINDOW`] may hold: N and N-1
+/// (ADR-0066 decision 1), plus the drill version in a `format-drill` build.
+const MAX_WINDOW_LEN: usize = if cfg!(feature = "format-drill") { 3 } else { 2 };
 
 /// Shape guards on the window itself (ADR-0066 decision 1). A window that is
 /// empty, wider than N/N-1, or non-contiguous fails the build rather than
@@ -160,7 +295,7 @@ const _: () = {
         "the RSEG reader window must admit at least the current version"
     );
     assert!(
-        SegmentVersion::WINDOW.len() <= 2,
+        SegmentVersion::WINDOW.len() <= MAX_WINDOW_LEN,
         "ADR-0066 decision 1 caps the reader window at N and N-1"
     );
     let mut i = 1;
@@ -180,11 +315,10 @@ const _: () = {
 /// The set of RSEG trailer versions this build's reader accepts (ADR-0066
 /// decision 1: "N/N-1 window, readers first"). Writers emit a caller-chosen
 /// [`SegmentVersion`] inside the window, [`SegmentVersion::CURRENT`] when the
-/// caller names none (ADR-4233 decision 2); readers accept the current version
-/// and, once a version bump lands, the other one. The window is at most two
-/// versions wide by construction and never accepts anything below the
-/// immediately preceding version, so a retired version (RSEG v1-v6) stays
-/// rejected.
+/// caller names none (ADR-4233 decision 2); readers accept every version in the
+/// window. A release build's window is at most two versions wide by construction
+/// and never accepts anything below the immediately preceding version, so a
+/// retired version (RSEG v1-v6) stays rejected.
 ///
 /// This is a projection of [`SegmentVersion::WINDOW`], not a second declaration
 /// of it: membership is membership in that slice, so this and the structural
@@ -250,7 +384,7 @@ impl SupportedVersions {
         false
     }
 
-    /// How many versions the window admits (1 today, 2 across a bump).
+    /// How many versions the window admits.
     pub const fn len(&self) -> usize {
         self.window.len()
     }
@@ -267,12 +401,9 @@ impl SupportedVersions {
     }
 }
 
-/// RSEG's supported-version window. Today it resolves to the single current
-/// version [`VERSION_V7`] (ADR-0027's single-version state persists after the
-/// v7 bump, which deleted the v6 read and write paths in the same change,
-/// ADR-0092 decision 7); the machinery carries ADR-0066's two-wide shape ready
-/// for the first post-release bump. The test-only `format-drill` feature widens
-/// it to [`VERSION_DRILL`] and [`VERSION_V7`].
+/// RSEG's supported-version window: [`VERSION_V8`] and [`VERSION_V7`]
+/// (ADR-5698 decision 3). The test-only `format-drill` feature adds
+/// [`VERSION_DRILL`] on top.
 pub const SUPPORTED_VERSIONS: SupportedVersions = SupportedVersions::over(SegmentVersion::WINDOW);
 
 /// Series-count threshold at or above which `SegmentWriter::write_v5` emits
@@ -416,6 +547,7 @@ mod tests {
         assert_eq!(VERSION_V5, 5);
         assert_eq!(VERSION_V6, 6);
         assert_eq!(VERSION_V7, 7);
+        assert_eq!(VERSION_V8, 8);
         assert_eq!(MAGIC, *b"RSG1");
         assert_eq!(section_kind::LABEL_DICT, 1);
         assert_eq!(section_kind::SERIES_TABLE, 2);
@@ -442,29 +574,39 @@ mod tests {
     /// the reader's accepted set is byte-for-byte the pre-ADR-0066 behaviour:
     /// v7 accepted, everything else (including the now-retired v6 and a
     /// hypothetical v8) rejected. Only the window's shape is new machinery.
-    /// Without `format-drill` the window is one version wide, so the drill
-    /// version is outside it.
+    /// Without `format-drill` the window is v8 and v7, newest first, and
+    /// nothing else; the writers' default stays v7, so v8 is written only when
+    /// a caller asks for it by name.
     #[cfg(not(feature = "format-drill"))]
     #[test]
-    fn todays_window_accepts_only_the_current_version() {
-        assert_eq!(SUPPORTED_VERSIONS.len(), 1);
-        assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION_V7);
+    fn production_window_is_v8_and_v7() {
+        let versions: Vec<SegmentVersion> = SUPPORTED_VERSIONS.versions().collect();
+        assert_eq!(versions, [SegmentVersion::V8, SegmentVersion::V7]);
+        assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION_V8);
         assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION_V7);
-        assert!(SUPPORTED_VERSIONS.contains(VERSION_V7));
         assert!(!SUPPORTED_VERSIONS.contains(VERSION_V6));
-        assert!(!SUPPORTED_VERSIONS.contains(VERSION_V7 + 1));
-        assert!(SegmentVersion::from_number(VERSION_V7 + 1).is_none());
+        assert!(!SUPPORTED_VERSIONS.contains(VERSION_V8 + 1));
+        assert!(SegmentVersion::from_number(VERSION_V8 + 1).is_none());
         assert!(!SUPPORTED_VERSIONS.contains(0));
+        assert_eq!(SegmentVersion::CURRENT, SegmentVersion::V7);
     }
 
-    /// Under `format-drill` the window is the drill version and v7, newest
-    /// first, and nothing else; the writers' default stays v7.
+    /// Under `format-drill` the window is the production window with the drill
+    /// version on top; the writers' default stays v7.
     #[cfg(feature = "format-drill")]
     #[test]
-    fn drill_window_is_the_drill_version_and_v7() {
-        assert_eq!(VERSION_DRILL, VERSION_V7 + 1);
+    fn drill_window_is_the_drill_version_over_v8_and_v7() {
+        assert_eq!(VERSION_DRILL, 9);
+        assert_eq!(VERSION_DRILL, VERSION_V8 + 1);
         let versions: Vec<SegmentVersion> = SUPPORTED_VERSIONS.versions().collect();
-        assert_eq!(versions, [SegmentVersion::Drill, SegmentVersion::V7]);
+        assert_eq!(
+            versions,
+            [
+                SegmentVersion::Drill,
+                SegmentVersion::V8,
+                SegmentVersion::V7
+            ]
+        );
         assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION_DRILL);
         assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION_V7);
         assert!(!SUPPORTED_VERSIONS.contains(VERSION_V6));
@@ -472,8 +614,47 @@ mod tests {
         assert_eq!(SegmentVersion::CURRENT, SegmentVersion::V7);
     }
 
+    /// The encoding byte of every kind, the byte's way back, and the two
+    /// properties other crates ask for. Every byte outside 0 to 3 names no
+    /// kind. A change here changes a persistent format.
+    #[test]
+    fn value_kind_bytes_and_properties_are_pinned() {
+        let table = [
+            (ValueKind::Scalar, 0u8, false, false, "VAL_SCALAR"),
+            (ValueKind::Histogram, 1, true, false, "HIST_SPANS"),
+            (ValueKind::DeltaScalar, 2, false, true, "DELTA_SCALAR"),
+            (ValueKind::DeltaHistogram, 3, true, true, "DELTA_HISTOGRAM"),
+        ];
+        assert_eq!(table.map(|row| row.0), ValueKind::ALL);
+        for (kind, byte, histogram, delta, name) in table {
+            assert_eq!(kind.to_byte(), byte);
+            assert_eq!(ValueKind::from_byte(byte), Ok(kind));
+            assert_eq!(kind.is_histogram(), histogram, "{kind}");
+            assert_eq!(kind.is_delta(), delta, "{kind}");
+            assert_eq!(kind.to_string(), name);
+        }
+        for byte in 4..=u8::MAX {
+            assert_eq!(
+                ValueKind::from_byte(byte),
+                Err(SegmentError::InvalidValueKind(byte))
+            );
+        }
+    }
+
+    /// Version 7 admits the two cumulative kinds, every later version all
+    /// four.
+    #[test]
+    fn only_versions_after_7_admit_delta_kinds() {
+        for version in SUPPORTED_VERSIONS.versions() {
+            for kind in ValueKind::ALL {
+                let expected = !kind.is_delta() || version.number() > VERSION_V7;
+                assert_eq!(version.admits(kind), expected, "{version:?} {kind}");
+            }
+        }
+    }
+
     /// The window keeps ADR-0066 decision 1's shape: non-empty, at most two
-    /// versions wide, contiguous, newest first, and holding the version
+    /// production versions wide, contiguous, newest first, and holding the version
     /// writers emit by default. The const assertions beside
     /// [`SegmentVersion::WINDOW`] already fail the build on these; this states
     /// them where a reader of the test list can see the policy, and adds the tie
@@ -481,8 +662,7 @@ mod tests {
     #[test]
     fn the_window_keeps_the_n_and_prev_shape() {
         let window = SUPPORTED_VERSIONS;
-        assert!(!window.is_empty() && window.len() <= 2, "N/N-1 at most");
-        assert!(!window.is_empty());
+        assert!(!window.is_empty() && window.len() <= MAX_WINDOW_LEN);
         assert_eq!(SegmentVersion::CURRENT.number(), VERSION_V7);
         assert!(window.contains(SegmentVersion::CURRENT.number()));
 

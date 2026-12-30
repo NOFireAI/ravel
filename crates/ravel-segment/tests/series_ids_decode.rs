@@ -69,11 +69,12 @@ fn series_ids_decode_alone_to_the_catalogs_ids() {
         ids,
         vec![SeriesId([1; 16]), SeriesId([2; 16]), SeriesId([3; 16])]
     );
-    let catalog: Vec<SeriesId> = decode_catalog_v5(&loc.footer, &obj, ReaderLimits::default())
-        .expect("decode catalog")
-        .iter()
-        .map(|e| e.entry.series_id)
-        .collect();
+    let catalog: Vec<SeriesId> =
+        decode_catalog_v5(&loc.footer, loc.version, &obj, ReaderLimits::default())
+            .expect("decode catalog")
+            .iter()
+            .map(|e| e.entry.series_id)
+            .collect();
     assert_eq!(ids, catalog);
 
     let mut flipped = obj[start..end].to_vec();

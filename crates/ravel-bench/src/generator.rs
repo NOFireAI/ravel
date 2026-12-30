@@ -342,6 +342,7 @@ pub fn generate_histograms(config: &WorkloadConfig) -> Result<Vec<SeriesInputV3>
         out.push(SeriesInputV3 {
             series_id,
             labels,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(vec![HistogramSample {
                 ts_ns: config.start_ts_ns,
                 value: representative_histogram_value(&mut rng),

@@ -1,28 +1,24 @@
-# RSEG v7: Ravel Segment Format (metrics)
+# RSEG v7 and v8: Ravel Segment Format (metrics)
 
-Persistent contract. ADR-0027 leaves exactly one supported version until the
-v1.0 release: v7. Any change to the layout bumps the version and
-retires the previous one in the same change (an ADR plus a version bump, never
-an in-place edit under the same number). v7 (ADR-0092) retired v6 read and
-write support in the same change that introduced it, so a stray v6 object is
-rejected, never half-parsed.
+Persistent contract. This build reads versions 7 and 8 and writes version 7
+until an operator activates version 8 (ADR-5698 decision 3, ADR-4233). Any
+change to the layout bumps the version (an ADR plus a version bump, never an
+in-place edit under the same number). Version 8 is version 7 with a wider
+`value_kind` domain; see [Versions 7 and 8](#versions-7-and-8).
 
-**Upgrade and rollback posture at HEAD.** The reader admits exactly one
-version, and a format bump deletes the previous reader in the same change, so a
-bump is a non-rollbackable, forward-only data-migration event. Once any object
-at the new version exists, a build that predates the bump cannot read it: it
-fails closed with a typed `UnsupportedVersion`, and retention's version hold
-declines to delete it but cannot make it readable. The irreversible step is the
-first write at the new version; before it, a rollback to the earlier build is
-safe. The N/N-1 reader window described below is machinery the code carries for
-the v1.0 release, not a posture any released build has had: ADR-0531 fixes the
-format-lifecycle activation milestone at v1.0, which is distinct from the
-software's first public release at 0.9.0 and has not shipped. Before v1.0 a
-format change may break backward compatibility outright, so plan every format
-bump as forward-only until v1.0 ships.
+**Upgrade and rollback posture at HEAD.** Installing this build changes no
+object: it keeps writing version 7, which the build before it reads, so a
+rollback is safe. The step that ends that is `ravel-cli compat activate
+--family rseg --version 8`, which only a keyed deployment can run. Once an
+RSEG 8 object exists, a build whose window stops at 7 fails closed on it with
+a typed `UnsupportedVersion`, and retention's version hold declines to delete
+it but cannot make it readable. See
+[Rollback versus downgrade](compatibility.md#rollback-versus-downgrade) and
+the operator procedure in
+[Rolling a format bump](guides/operations/maintenance.md#rolling-a-format-bump).
 
 **Which versions the reader admits.** The reader admits exactly the versions in
-`ravel_segment::SUPPORTED_VERSIONS`, which today is the single version 7. That
+`ravel_segment::SUPPORTED_VERSIONS`, which are versions 8 and 7. That
 window is a projection of one slice, `SegmentVersion::WINDOW`; the trailer gate
 and the structural validator both resolve a raw trailer number against it
 through one function, and the validator selects its rule set by an exhaustive
@@ -32,7 +28,7 @@ version is outside the window fails closed with the typed
 `SegmentError::UnsupportedVersion(v)`, carrying the version it declared, before
 the footer crc is checked and before any layout-dependent byte is touched.
 
-<!-- reader-supported-versions: ravel_segment = 7 -->
+<!-- reader-supported-versions: ravel_segment = 8, 7 -->
 <!-- The marker above is checked against ravel_segment::SUPPORTED_VERSIONS by
      scripts/check_format_version_docs.py; keep it in step with the number in
      this paragraph when the reader window changes. -->
@@ -47,41 +43,43 @@ leaves the tombstone in place, and counts the hold, because a peer on the other
 side of a rolling upgrade (or the build a rollback returns to) reads that object
 normally. A corrupt object is swept as usual.
 
-**Version lifecycle and migration (ADR-0066, normative).** RSEG is a Class A
-bulk data-object format. Until the v1.0 release (ADR-0531), ADR-0027's
-single-supported-version rule above stands, a bump is forward-only, and the
-N/N-1 window is not opened. From v1.0 onward the supported-version window
-becomes N/N-1: the writer always emits the current version N, and the reader
-accepts N and N-1. The window is single-sourced as
-`ravel_segment::SUPPORTED_VERSIONS`, and the writer, reader gate,
-`audit-versions`, and the `migrate` job all read it. Rollout is
-readers-before-writers: a release that writes N+1 requires a fleet already
-reading N+1. Old-version objects converge to the current version three ways, in
-preference order: retention ages them out; compaction and the `maintain migrate`
-job rewrite them (`ravel-maintain` decodes an input recorded below the current
-output version and re-encodes its pages at the current version -- a real
-decode-and-re-encode, not a verbatim page copy -- conserving the sample count
-exactly, ADR-0066 decision 5); and the migrate job then verifies and raises the
-per-(tenant, signal) format floor. Support for reading N-1 is deleted only once
-every bucket's recorded floor is >= N, in a separate change that cites those
-floors.
+**Version lifecycle and migration (ADR-0066 and ADR-4233, normative).** RSEG is
+a Class A bulk data-object format. The window is at most N/N-1 in a release
+build, readers first: the release that introduces N reads both versions and
+keeps writing N-1 until `compat activate` names N for the `rseg` family in
+`sys/compat`. Every production writer takes its version from that record: the
+ingest flush, compaction, `migrate` and its part re-encode, and the erasure
+rewrite. A process with no `sys/compat` policy (an unkeyed deployment, and the
+`ravel-cli` load and maintenance commands) writes `SegmentVersion::CURRENT`,
+which is 7. The window is single-sourced as `ravel_segment::SUPPORTED_VERSIONS`;
+the reader gate and `audit-versions` read it. Old-version objects converge to
+the active version three ways, in preference order: retention ages them out;
+compaction rewrites them; and the migration job rewrites the rest.
+`ravel-maintain` decodes an input recorded below the version the run writes and
+re-encodes its pages at that version, a real decode-and-re-encode and not a
+verbatim page copy, conserving the sample count exactly (ADR-0066 decision 5).
+The migration then verifies and raises the per-(tenant, signal) format floor. An
+input recorded above the version a run writes is refused, not rewritten down.
+Support for reading N-1 is deleted only by a later release, on an
+uncontradicted certificate for N (ADR-4233 decision 7).
 
 **Writer version and the test-only drill window (ADR-4233 decisions 2 and 9).**
-The window can be two versions wide, and a writer emits the version its caller
+A writer emits the version its caller
 chooses inside it: `write_histograms_with_exemplars_at`,
 `write_v5_with_exemplars_at` and `write_v7_with_provenance_at` take a
 `SegmentVersion`, which can only name a version in the window, while the
 entry points without a version argument emit `SegmentVersion::CURRENT` (7)
 and, for the pinned fixed inputs, the same bytes they wrote before the version
 parameter existed. The `format-drill` cargo feature, off by default,
-adds the drill version 8, which is version 7's bytes with only the trailer
+adds the drill version 9, which is version 8's bytes with only the trailer
 version raised and the footer crc recomputed over it; it widens the window to
-{8, 7}, the reader admits both and validates 8 with version 7's rule set.
+{9, 8, 7}, the reader admits all three and validates 9 with version 8's rule
+set.
 The feature exists only for compatibility tests: no default feature set
 includes it, and `scripts/guards/check-release-profile.sh` refuses it in the
 published-image build (the root `Dockerfile` and `publish-images.yml`) and in
-any default or non-dev feature set. Without it the window is version 7 alone and an object
-stamped 8 fails with `UnsupportedVersion(8)`. Tests, in sentence order
+any default or non-dev feature set. Without it the window is {8, 7} and an
+object stamped 9 fails with `UnsupportedVersion(9)`. Tests, in sentence order
 (module `writer::tests` unless named):
 `writer_emits_each_window_version_and_reader_admits_both_under_format_drill`,
 `default_entry_points_emit_the_current_version`, and
@@ -89,7 +87,7 @@ stamped 8 fails with `UnsupportedVersion(8)`. Tests, in sentence order
 in `tests/golden_bytes_v7.rs`; the same drill test and
 `random_batches_round_trip_at_both_window_versions`; the guard's
 `format-drill` cases in `scripts/guards/check-release-profile.test.sh`;
-`default_build_window_is_v7_alone_and_refuses_the_drill_version` and
+`default_build_window_is_v8_and_v7_and_refuses_the_drill_version` and
 `random_batches_under_the_drill_version_are_refused_without_format_drill`.
 
 Parsers treat every offset, length, and count as untrusted input:
@@ -119,7 +117,38 @@ protobuf-style LEB128; signed values use zigzag.
 > An object with no merged runs and no page landing on a new encoding differs
 > from its v6 equivalent only in the trailer's version field and the two
 > page-level rules above. This document is the self-contained specification of
-> v7; earlier versions live only in those ADRs.
+> v7 and v8; earlier versions live only in those ADRs.
+
+### Versions 7 and 8
+
+Version 8 (ADR-5698 decision 2) widens the domain of the SERIES_META
+`value_kind` byte, and changes nothing else in the layout:
+
+| `value_kind` | Name | Pages | Version 7 | Version 8 |
+|---|---|---|---|---|
+| 0 | `VAL_SCALAR` | VAL | yes | yes |
+| 1 | `HIST_SPANS` | HIST | yes | yes |
+| 2 | `DELTA_SCALAR` | VAL | no | yes |
+| 3 | `DELTA_HISTOGRAM` | HIST | no | yes |
+
+Kinds 0 and 1 are cumulative or instantaneous series; kinds 2 and 3 are series
+of delta temporality. `ravel_segment::ValueKind` is the one definition of the
+numbers.
+
+- A version 7 object that holds kind 2 or 3 is rejected with the typed
+  `SegmentError::ValueKindNotInVersion`, never read as kind 0 or 1. A byte above
+  3 is `SegmentError::InvalidValueKind` at either version.
+- A writer asked for version 7 refuses a series of kind 2 or 3 with a typed
+  error, before it produces a byte.
+- An object with no series of kind 2 or 3 has the same bytes at both versions
+  except for the trailer's version field, byte `n-8` of an object of `n` bytes
+  (its high byte, `n-7`, is 0 at both), and the footer crc32c over it, bytes
+  `n-12` to `n-9`
+  (`v8_object_without_delta_series_differs_from_v7_only_in_version_field`). The
+  object's content hash, which its commit record holds, differs with them.
+- No writer in this build produces kind 2 or 3: ingest rejects delta points, and
+  a rewrite only carries a kind its input already has. A query that matches a
+  series of kind 2 or 3 is refused as unsupported and names the kind.
 
 ![RSEG object byte layout](diagrams/rseg-layout.svg)
 
@@ -133,7 +162,7 @@ protobuf-style LEB128; signed values use zigzag.
 | trailer (16 bytes):                        |
 |   footer_len:   u32                        |
 |   footer_crc32c:u32                        |
-|   version:      u16   (= 7)                |
+|   version:      u16   (= 7 or 8)           |
 |   signal:       u8    (1 = metrics)        |
 |   reserved:     u8    (= 0)                |
 |   magic:        [u8;4] = "RSG1"            |
@@ -154,7 +183,7 @@ lets a 16-byte probe tell an unadmitted version from corruption.
 
 1. Reject objects smaller than 16 bytes as Corrupted.
 2. Suffix-GET 64 KiB (or the whole object if smaller). Verify magic, then the
-   version against `SUPPORTED_VERSIONS` (version 7 only today), then signal and
+   version against `SUPPORTED_VERSIONS` (versions 7 and 8), then signal and
    reserved. A version outside the window is `UnsupportedVersion`, never
    Corrupted.
 3. Require `footer_len > 0` and `16 + footer_len <= total_size`; otherwise
@@ -297,7 +326,9 @@ then 16 column blocks, in exactly this order, each framed as
   2 value_ord:         series-major: for each series, name_count(schema)
                        value ordinals in schema name order
   3 value_kind:        series-major, count * u8   (0 = VAL_SCALAR,
-                       1 = HIST_SPANS; fixed for a series' whole run list)
+                       1 = HIST_SPANS; from version 8 also
+                       2 = DELTA_SCALAR, 3 = DELTA_HISTOGRAM; fixed for a
+                       series' whole run list)
   4 run_count:         series-major, count * varint (> 0)
   5 run_created_delta: run-major, run_total * varint
                        (run.created_unix_ns - footer.base_created_unix_ns)
@@ -309,10 +340,10 @@ then 16 column blocks, in exactly this order, each framed as
  10 run_ts_span:       run-major, run_total * varint  (max_ts_ns - min_ts_ns)
  11 ts_page_gap:       run-major, run_total * varint  (always 0)
  12 ts_page_len:       run-major, run_total * varint
- 13 val_page_gap:      run-major, run_total * varint  (0 for HIST_SPANS runs)
- 14 val_page_len:      run-major, run_total * varint  (0 for HIST_SPANS runs)
+ 13 val_page_gap:      run-major, run_total * varint  (0 for histogram runs)
+ 14 val_page_len:      run-major, run_total * varint  (0 for histogram runs)
  15 hist_page_gap:     run-major, run_total * varint  (always 0)
- 16 hist_page_len:     run-major, run_total * varint  (0 for VAL_SCALAR runs)
+ 16 hist_page_len:     run-major, run_total * varint  (0 for scalar runs)
 ```
 
 "Series-major" means one entry per series, positionally matching SERIES_IDS.
@@ -331,8 +362,17 @@ Semantics and validation (all violations Corrupted, never panics):
   no longer coincide).
 - `run_total` MUST equal the sum of `run_count`. Every `run_count[i]` > 0.
 - `value_kind[i]` fixes the kind for every run of series `i`: a histogram
-  series' runs all have `val_page_len == 0` and non-zero `hist_page_len`; a
-  scalar series' runs are the mirror image. Violating either is Corrupted.
+  series' runs (kinds 1 and 3) all have `val_page_len == 0` and non-zero
+  `hist_page_len`; a scalar series' runs (kinds 0 and 2) are the mirror image.
+  Violating either is Corrupted. A byte outside the object version's domain is
+  rejected with the typed errors in [Versions 7 and 8](#versions-7-and-8), and
+  the writer refuses a series whose kind does not match the shape of its pages.
+- The `value_kind` block is covered by the crc32c of the section that holds it:
+  SERIES_META's in the whole-section form. In the sparse form the kind is in a
+  SERIES_META_CHUNKS chunk frame, covered by that section's crc32c and by the
+  frame's own, which SERIES_IDX records. The reader verifies the section or the
+  frame it fetched before it parses a kind out of it. The trailer version, which
+  selects the domain, is covered by `footer_crc32c`.
 - Timestamp bounds reconstruct per run: `min_ts_ns = footer.min_event_ts_ns
   + run_min_ts_delta`, `max_ts_ns = min_ts_ns + run_ts_span`; provenance:
   `created_unix_ns = footer.base_created_unix_ns + run_created_delta`. All
@@ -672,6 +712,12 @@ custom boundaries via `custom_values`), `zero_count`/`zero_threshold`,
 of `(offset, run of counts)` spans. Int/float duality: all counts are u64
 absolutes or all f64 absolutes for one sample, never mixed. `min`/`max` and
 exemplars are not carried.
+
+A delta native histogram sample (kind 3) is written with `reset_hint` GAUGE,
+which is what Prometheus uses for a histogram that is not a counter. The
+producer of the sample sets it. The segment writer stores the hint it is given
+and does not check it against the kind, and a reader takes the temporality from
+`value_kind`, not from the hint.
 
 ```
 one histogram record:

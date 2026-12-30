@@ -1,5 +1,5 @@
 //! Concurrent migrate, ingest, compaction and a late N write inside H
-//! (ADR-4233 decision 9). After activation of the drill version N+1, four
+//! (ADR-4233 decision 9). After activation of version N+1 (RSEG 8), four
 //! tasks run against one store, interleaved at store-call granularity by a
 //! seeded scheduler: `migrate` of the family, a compaction of the hour, an
 //! ingest publish at N+1, and a late publish at N -- a raw N flush standing
@@ -36,9 +36,9 @@ use ravel_types::Signal;
 use uuid::Uuid;
 
 use common::pipeline::{
-    Flush, HOUR, ManualClock, activate_request, certify_at, compactor_config, compat_keys, drill,
+    Flush, HOUR, ManualClock, activate_request, certify_at, compactor_config, compat_keys,
     encode_flush, hash, init, migrate, provision, query_hour, sealed_now_ns, sweep, sweep_times,
-    v7, writable, write_flush,
+    v7, v8, writable, write_flush,
 };
 use common::sched::{Task, block_on, drive};
 use common::tap::{TapStore, Write};
@@ -64,7 +64,7 @@ fn flushes() -> [Flush; 4] {
         flush(SEED_A, SegmentVersion::V7, 1.0),
         flush(SEED_B, SegmentVersion::V7, 2.0),
         flush(LATE, SegmentVersion::V7, 3.0),
-        flush(INGEST, SegmentVersion::Drill, 4.0),
+        flush(INGEST, SegmentVersion::V8, 4.0),
     ]
 }
 
@@ -332,7 +332,7 @@ async fn one_seed(seed: u64, tally: &mut Tally) {
         None => {
             tally.certified += 1;
             assert!(
-                matches!(report, CertifyReport::Certified { version, .. } if version == drill()),
+                matches!(report, CertifyReport::Certified { version, .. } if version == v8()),
                 "{context}: the late write was compacted, nothing below N+1 is left, so \
                  certify certifies; got {report:?}"
             );

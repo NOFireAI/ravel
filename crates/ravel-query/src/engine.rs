@@ -8531,6 +8531,7 @@ mod prefetch_tests {
         let series = vec![SeriesInputV3 {
             series_id,
             labels: labels(metric),
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(vec![HistogramSample { ts_ns, value }]),
         }];
         let writer_id = Uuid::new_v4();

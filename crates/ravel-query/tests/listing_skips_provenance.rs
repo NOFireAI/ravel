@@ -238,17 +238,16 @@ async fn objects(store: &Arc<MemoryStore>) -> Vec<Object> {
             .await
             .expect("get object")
             .data;
-        let footer = open_from_full(&object, ReaderLimits::default())
-            .expect("footer")
-            .footer;
-        let flagged = decode_catalog_v5(&footer, &object, ReaderLimits::default())
+        let loc = open_from_full(&object, ReaderLimits::default()).expect("footer");
+        let flagged = decode_catalog_v5(&loc.footer, loc.version, &object, ReaderLimits::default())
             .expect("catalog")
             .iter()
             .flat_map(|e| &e.per_sample_provenance)
             .flatten()
             .map(|column| column.len() as u64)
             .sum();
-        let catalog_sections = footer
+        let catalog_sections = loc
+            .footer
             .sections
             .iter()
             .filter(|s| {
