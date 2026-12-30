@@ -723,6 +723,20 @@ fn parse_ingest_hold_queued_flushes(value: &str) -> Result<u64, String> {
 /// by `sql_spill_merge_fan_in_default_matches_ravel_sql`.
 pub const DEFAULT_SQL_SPILL_MERGE_FAN_IN: usize = 2;
 
+/// Default `--shards`.
+pub const DEFAULT_SHARDS: u32 = 4;
+
+/// The region `--store s3` uses without `--s3-region`.
+pub const DEFAULT_S3_REGION: &str = "us-east-1";
+
+/// The claim the tenant id is read from with OIDC enabled and no
+/// `--oidc-tenant-claim`.
+pub const DEFAULT_OIDC_TENANT_CLAIM: &str = "tenant";
+
+/// The header the client-certificate identity is read from with
+/// `--mtls-enabled` and no `--mtls-header`.
+pub const DEFAULT_MTLS_HEADER: &str = "x-ravel-client-cert-cn";
+
 /// [`SqlSpillSettings::nofile_soft`] until `main` installs the limit it read
 /// at start: Linux's default soft `RLIMIT_NOFILE`, the compiled-in
 /// `ravel_sql::DEFAULT_NOFILE_SOFT`. Mirrored here (ravel-sql is an optional
@@ -1305,7 +1319,7 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "memory")]
     pub store: StoreKind,
 
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = DEFAULT_SHARDS)]
     pub shards: u32,
 
     #[command(flatten)]
@@ -3304,7 +3318,8 @@ pub struct QueryArgs {
 
     /// One saved object-store round trip is worth this many saved transfer
     /// bytes; a property of the store and the instance, not of the RLOG data
-    /// format.
+    /// format. Unset, it is derived from `--logs-fetch-policy` and the store
+    /// cost profile (`--store-cost-profile`).
     ///
     /// ADR-0904 decision 1, threaded into
     /// `ravel_query::EngineConfig::logs_request_cost_bytes` and from there into
@@ -3455,7 +3470,8 @@ pub struct QueryArgs {
     /// or the specific new flags without it. Prefer the specific flags for new
     /// configuration; this one remains for existing deployments' unit files.
     /// Sizing any of the four is a memory-vs-latency trade against the host's
-    /// cores and the store's request budget.
+    /// cores and the store's request budget. Omitted, it is derived from the
+    /// host's cores.
     ///
     /// Omitted, the value is DERIVED from the host
     /// ([`resolve_performance_defaults`], ADR-0088 as amended by issue #1141):
@@ -4440,7 +4456,10 @@ pub struct CacheArgs {
     /// branch (gateway mode is the one exception: a gateway claims no budget,
     /// and this flag does not change that), and is still subject to the same
     /// startup refusal as a derived budget: a budget the resolved cache
-    /// ceilings reach or exceed is refused, not clamped.
+    /// ceilings reach or exceed is refused, not clamped. Unset, the budget is
+    /// derived at startup from the cgroup memory limit, `MemTotal` and the
+    /// available memory, less an overhead reserve, and is unlimited when
+    /// memory is unknown.
     ///
     /// The escape hatch for a co-resident process this one cannot see: the
     /// available-memory derivation reads `MemAvailable` once at startup, so
@@ -9704,7 +9723,7 @@ impl Cli {
                         .auth
                         .oidc_tenant_claim
                         .clone()
-                        .unwrap_or_else(|| "tenant".to_string()),
+                        .unwrap_or_else(|| DEFAULT_OIDC_TENANT_CLAIM.to_string()),
                     refresh_interval: Duration::from_secs(
                         self.auth.oidc_jwks_refresh_interval_secs,
                     ),
@@ -9788,7 +9807,7 @@ impl Cli {
                 .auth
                 .mtls_header
                 .clone()
-                .unwrap_or_else(|| "x-ravel-client-cert-cn".to_string());
+                .unwrap_or_else(|| DEFAULT_MTLS_HEADER.to_string());
             if header.is_empty() {
                 anyhow::bail!("--mtls-header must be non-empty");
             }
@@ -12749,7 +12768,7 @@ impl Cli {
         self.object_store
             .s3_region
             .clone()
-            .unwrap_or_else(|| "us-east-1".to_string())
+            .unwrap_or_else(|| DEFAULT_S3_REGION.to_string())
     }
 
     /// The HTTP client config `--store s3` builds its store with:
