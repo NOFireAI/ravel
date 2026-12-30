@@ -400,7 +400,8 @@ deterministic-bytes rule every sibling envelope holds, which is what makes
 content addressing idempotent across independent folders.
 
 This is an additive object kind plus one additive `SnapshotHead` field.
-**No frozen contract changes in place and no format version bump**: the
+**No frozen contract changes in place and no format version bump** (for
+field 12 this is corrected by the HEAD version correction below): the
 key layout gains a suffix under an existing prefix (the ADR-0849 §1
 additive pattern), `catalog.proto` gains additive messages and field 12,
 `sys.proto` gains additive field 13. ADR-0029's additive-section policy is
@@ -942,3 +943,29 @@ forms at `SnapshotPartRef.column_stats` (field 7), carries the same `size`
 field, its field 3. This section changes no field number and no proto.
 
 Refs: #4866, #1600, #118
+
+## Correction (2026-12-30, #4876): field 12 raises the HEAD version
+
+<!-- amendment-applies: sections="4a. Envelope" pointer="HEAD version correction" -->
+<!-- amendment-supersedes: phrase="No frozen contract changes in place and no format version bump" pointer="HEAD version correction" -->
+
+Section 4a counts `SnapshotHead` field 12 among the additions that need no
+format version bump. ADR-4233 decides otherwise for a HEAD, and it governs:
+"a HEAD change always bumps the HEAD version" (hazard H2). An older build
+that rebuilds a HEAD it can read would drop a field it does not know.
+
+- **Field 12.** A HEAD that carries field 12 is written at a higher HEAD
+  `format_version` than one that does not. The version is a function of
+  content, the way `head_format_version_for` in
+  `crates/ravel-catalog/src/snapshot_format/head.rs` already derives version
+  2 from `retired_hours`: a HEAD without field 12 keeps the version its other
+  content requires. The task that implements field 12 picks the number.
+- **What stands.** "No format version bump" holds for the new object kind
+  (`.magg`, which starts at its own version 1) and for the key suffix under
+  an existing prefix. Section 4a's sentence on `sys.proto` is not revisited
+  here.
+
+Field 12 is not implemented: `proto/ravel/catalog.proto` does not declare it.
+This section changes no proto and no code.
+
+Refs: #4876, #5701

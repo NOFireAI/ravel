@@ -88,7 +88,8 @@ fixes the decisions.
     (default 1 h) and never publish it afterward; orphan GC only considers
     objects older than grace + max_flush_lifetime and re-verifies
     commit-record absence immediately before each delete. GC protection
-    horizon >= max_query_duration + grace. Store NotFound on a pinned
+    horizon >= max_query_duration + grace (three terms now, see the GC
+    horizon correction below). Store NotFound on a pinned
     segment surfaces as SnapshotInvalidated; the frontend re-resolves and
     retries once.
 
@@ -124,3 +125,22 @@ fixes the decisions.
 - docs/catalog-and-mvcc.md, docs/segment-format.md,
   docs/object-store-contract.md, docs/consistency-model.md updated in
   place; they remain the normative contracts.
+
+## Correction (2026-12-30, #3013): the GC horizon has three terms
+
+<!-- amendment-supersedes: phrase="horizon >= max_query_duration + grace" pointer="GC horizon correction" -->
+
+Item 11 states the GC protection horizon with two terms. The constraint is:
+
+    protection_horizon >= max_query_duration + grace + clock_skew_allowance
+
+The two-term form leaves out the clock skew between the sweeper and a reader.
+A sweeper whose clock leads reaches the end of the horizon early in true
+time, so the horizon has to budget for the skew.
+`GcConfigValues::satisfies_constraint` in
+`crates/ravel-maintain/src/gc_config.rs` checks the three-term form.
+
+`docs/catalog-and-mvcc.md` is normative for the constraint. No ADR made this
+change, so this file gains no `Amended-by` line for it.
+
+Refs: #3013, #5701

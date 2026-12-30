@@ -1,6 +1,6 @@
 # ADR-3694: long-range metrics, routed before the probe and bounded on the read
 
-Status: Proposed. Issue: #3694 (epic).
+Status: Accepted (2026-11-13). Issue: #3694 (epic).
 Date: 2026-11-05
 Builds on: ADR-0020 (metric index: the `__name__` postings and the
 rejection this ADR revisits), ADR-2707 (exact-key index: the `.kidx` leaf
@@ -12,7 +12,8 @@ scheduled), ADR-0092 (run-merged L1 and the RSEG v7 page codecs),
 ADR-0103 (aggregation pushdown narrowed to `count_over_time`), ADR-0927
 (MetricsBench contract and its `history` profile), ADR-0064 (selective
 subject erasure). Amends ADR-0020 (rejected alternative 5, the label
-index) and nothing else. Changes no persistent format: the metrics label
+index) and nothing else (it also amends ADR-0593 decision 6, see the L2
+trigger correction below). Changes no persistent format: the metrics label
 index reuses the `.kidx` leaf object and `SnapshotPartRef.key_index`
 (field 8) as docs/catalog-and-mvcc.md "Per-part key-index leaves"
 specifies, the RSEG v7 layout is read as it is, and no proto field is
@@ -406,7 +407,8 @@ series-group cut.
 ADR-0593's implementation is not scheduled by this ADR. It is scheduled
 by an amendment when the wave 0 `history` baseline shows, on
 `mb_long_range_7d_avg`, that resolve plus plan plus probe GETs are at
-least 40 % of the statement's GETs after decisions 1 to 3 (predicted
+least 40 % of the statement's GETs after decisions 1 to 3 (this trigger is
+withdrawn, see the L2 trigger correction below) (predicted
 trigger; the parts' fullness and the object count per covering hour are
 stamped beside it). When scheduled, the task list is ADR-0593's four
 follow-ups in order, with two additions this ADR requires: the
@@ -440,7 +442,8 @@ differential test, not a rollup object. For each `*_over_time` function,
 the native-histogram paths, the matrix states exact (bit-identical to the
 evaluator from per-hour sufficient statistics, with the statistic named),
 exact under a condition (window aligned to hour boundaries, no staleness
-marker inside the window, no counter reset), or raw only, and the test
+marker inside the window, no counter reset; the condition that holds is in
+the matrix, see the L2 trigger correction below), or raw only, and the test
 pins every "exact" row against the evaluator on fixtures that include
 NaN, signed zero, staleness markers, resets and schema changes. `count_over_time`
 is the one row known exact today (ADR-0103). A persistent rollup object,
@@ -478,7 +481,8 @@ raw whatever the matrix says.
   single large call still exceeds the budget.
 - **Implementing L2 now.** No Ravel long-range measurement exists, the
   record version collision is unresolved, and ADR-0593's erasure
-  precondition is undesigned; the trigger in decision 6 is the stated
+  precondition is undesigned; the trigger in decision 6 (withdrawn, see the
+  L2 trigger correction below) is the stated
   path.
 - **Adopting a value codec in this epic.** The retained bytes are mostly
   timestamps, and any new `enc` is a version bump with a wipe-or-migrate
@@ -523,7 +527,7 @@ row and restates row 3.
 
 | check | target | miss | source |
 |---|---|---|---|
-| 1. `history` baseline on Ravel (wave 0): the three `long_range` statements and `mb_full_range_avg_over_time`, steady-state and cold, with GETs and bytes per phase, parts per covering hour, part fullness, object event-time spread | recorded; `mb_long_range_7d_avg` under 120 s; resolve plus plan plus probe share of GETs recorded as decision 6's trigger input | a timeout, or a missing stamp | predicted |
+| 1. `history` baseline on Ravel (wave 0): the three `long_range` statements and `mb_full_range_avg_over_time`, steady-state and cold, with GETs and bytes per phase, parts per covering hour, part fullness, object event-time spread | recorded; `mb_long_range_7d_avg` under 120 s; resolve plus plan plus probe share of GETs recorded as decision 6's trigger input (withdrawn, see the L2 trigger correction below) | a timeout, or a missing stamp | predicted |
 | 2. one-series `count_over_time` (`samples.0`), cold, unfolded, after decision 1 | probe GETs = objects qualified (14,000 to 15,300) plus holders; probe wire bytes at most objects x dictionary bytes plus holders x 530 KB, where dictionary bytes is measured first and under 100 KB; `segmentsPrunedByDictionary` = objects minus holders; answer 357 | probe bytes above 2 GB, or any other answer | predicted; E8 measured 7.63 GB, #3511 comment 6565071955 |
 | 3. R6 `mb_single_counter_rate`, folded with leaves | leaf GETs at most 2 x covering parts; objects opened = holders (about 360 of 2,899) (restated to value holders by the Stage 1 acceptance amendment below); probe wire under 200 MB; `segmentsPrunedByLabelIndex` = 2,899 minus holders; result hash equal to the unrouted run | over 600 objects opened or over 500 MB | predicted; R6 measured 2,899 opened and 1,031 MB, release metricsbench-r6-20261105 |
 | 4. R6 `mb_fanout_total_rate` and the two `full_range` instant statements, folded with leaves | objects opened and bytes within 2 % of the unrouted run (every object holds the name); no statement over 5 % slower; result hashes equal | over 5 % slower or any extra GET | predicted; R6 figures in the Stage 0 table |
@@ -1061,3 +1065,31 @@ this section records the change against the amendment it corrects.
   bounds allow.
 
 Refs: #4118, #4195
+
+## Correction (2026-12-30, #4867): the L2 trigger is ADR-0593's, and decision 8's condition is the matrix's
+
+<!-- amendment-applies: sections="6. L2 is scheduled on a measured trigger, after the `history` baseline|8. Exact acceleration is a matrix and an oracle, and no lossy tier ships|Rejected alternatives|Acceptance (pre-registered; a figure outside its band is a miss, investigated before the epic closes)" pointer="L2 trigger correction" -->
+<!-- amendment-supersedes: phrase="least 40 % of the statement's GETs after decisions 1 to 3" pointer="L2 trigger correction" -->
+<!-- amendment-supersedes: phrase="index) and nothing else" pointer="L2 trigger correction" -->
+
+The owner decided the points below on 2026-12-30.
+
+- **Status.** This ADR is Accepted, dated 2026-11-13, the day its epic closed
+  with decisions 1 to 3 shipped.
+- **The second trigger is withdrawn.** Decision 6 schedules L2 when resolve
+  plus plan plus probe GETs are at least 40 % of a statement's GETs. That
+  share was never measured. ADR-0593's gate governs the scheduling of L2: L1
+  bytes above 80 % of L0 bytes, which
+  `crates/ravel-bench/src/bin/compaction_bench.rs` reports. ADR-0593 decision
+  5 stands unchanged, and this ADR does not amend it.
+- **What survives of decision 6.** Its two additions to the implementation
+  order of ADR-0593 decision 6: the `CompactionRecord` version collision is
+  resolved first, and an L2 part keeps `max_run_span_hours`. They are the
+  whole of what this ADR amends in ADR-0593.
+- **Decision 8's condition.** The parenthesis after "exact under a
+  condition" names conditions expected before the matrix existed. The
+  conditions are in the "Exact acceleration matrix" section of
+  `docs/query-engine.md`. For `increase` and `rate` the condition is at most
+  one counter reset inside each hour segment.
+
+Refs: #4867, #5701

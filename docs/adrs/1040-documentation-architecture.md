@@ -228,6 +228,9 @@ standard library, matching the checkers already in `scripts/`. It checks:
     is documented in `docs/guides/observability.md`, and every metric
     family named there renders in `metrics.rs` (normalizing histogram
     `_bucket`, `_count`, and `_sum` suffixes).
+12. Every relation one decision record declares to another is declared at
+    both ends and named in the index (rule `ADRLINK`; see the ADR link
+    amendment below).
 
 ADR-1658 adds a claims rule, run by `scripts/check-doc-claims.py` beside
 this gate.
@@ -392,3 +395,23 @@ new findings.
 
 `docs/internal/` is not a graveyard. It is indexed, and its pages keep the
 same currency rule as the rest of the tree.
+
+## Amendment (2026-12-30, ADR-5696): the ADRLINK rule
+
+<!-- amendment-applies: sections="D3. A docs gate that fails the build" pointer="ADR link amendment" -->
+
+D3's list gains rule 12, `ADRLINK`, decided by ADR-5696 decision 4. It reads
+the header of every decision record and the index, and fails on: a relation
+declared at one end only, or naming a record that does not exist; an index
+status cell whose status word or date differs from the record's, or that
+leaves out a record named in its `Amended-by` or `Superseded-by` line; a
+record superseded whole whose status is not Superseded; a relation stated in
+header or index prose with no structured line; a record without exactly one
+`Amends:` line; and a count of pairs below the floor written in the script.
+The status cell of ADR-2023's row is frozen by an owner decision, so the rule
+does not require it to name that record's amenders.
+
+`scripts/gates.sh` runs `scripts/check_docs.py` from this change on, so a
+local merge gate sees every rule of the list.
+
+Refs: #5701
