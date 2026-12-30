@@ -137,8 +137,8 @@ string, and on POST, the body. `/api/v1/sql`, `/api/v1/esql` and
 | GET | `/api/traces/{trace_id}` | path `trace_id`, plus optional `start`, `end`, `timeout`, `min_commit_token` (`<token>` or `spans:<token>`) | The `/api/v1/sql` response for every span of the trace: Arrow IPC stream or JSON, per `Accept` | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query` | `sql` |
 | GET | `/tempo/api/echo` | none | `text/plain; charset=utf-8`: `echo` and a newline | 200, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/status/buildinfo` | none | JSON: `version` (Ravel's own), and `revision`, `branch`, `buildUser`, `buildDate`, `goVersion`, all empty | 200, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
-| GET | `/tempo/api/v2/traces/{trace_id}` | path `trace_id` (1 to 32 hex characters), plus optional `start`, `end` | The OTLP trace under `trace` and an empty `metrics`: protobuf on `Accept: application/protobuf`, otherwise JSON | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
-| GET | `/tempo/api/traces/{trace_id}` | as for the v2 route | The bare OTLP trace: protobuf on `Accept: application/protobuf`, otherwise JSON with top-level `batches` | 200, 400, 401, 404, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/traces/{trace_id}` | path `trace_id` (1 to 32 hex characters), plus optional `start`, `end` | The OTLP trace under `trace` and an empty `metrics`: protobuf or JSON, per [`Accept`](#tempo-routes) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/traces/{trace_id}` | as for the v2 route | The bare OTLP trace: protobuf, or JSON with top-level `batches`, per [`Accept`](#tempo-routes) | 200, 400, 401, 404, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | POST | `/mcp` | One MCP JSON-RPC message (revision `2026-07-28` or `2025-11-25`) | JSON or `text/event-stream`, per revision; a tool result carries the result envelope | 200, 400, 401, 403, 405, 413, 500 | Yes | `all`, `query` | `mcp` |
 | GET | `/api/v1/agents/health` | none | JSON: `feature`, `mode`, `activation_concurrency`, `poll_concurrency`, `memory_budget_bytes` and the five `quotas` as `--agents-*` set them | 200 | No | `all`, `query`, and only with `--agents`; also on the mTLS listener | `agents` |
 | POST | `/api/v1/agents/create` | JSON: `agent` (`kind`, `key`) | JSON: `agent_id`, `incarnation`, `created` | 200, 401, 403, 404, 413, 422, 500, 503 | Yes, `agents` | `all`, `query`, only with `--agents`; also on the mTLS listener | `agents` |
@@ -432,9 +432,13 @@ limits, deadline and query audit record.
   do not filter rows. Without `start`, the lookup reads every span the tenant
   retains.
 - Any other query parameter is 400 `bad_data` with the parameter's name.
-- A body is protobuf when `Accept` names `application/protobuf`, and JSON for
-  any other `Accept`. The JSON is protobuf's own mapping: ids in base64,
-  64-bit integers as strings.
+- `Accept` selects the body. `application/protobuf` gives protobuf, alone or
+  beside other media types. `application/vnd.grafana.llm` is refused with a
+  400 `bad_data` that names it, whatever stands beside it. Any other `Accept`,
+  or none, gives JSON. A media type with `q=0` counts as not named; no other
+  `q` value changes the choice.
+- The JSON is protobuf's own mapping: ids in base64, 64-bit integers as
+  strings.
 - The v2 protobuf body holds the trace in field 1 and the metrics message in
   field 2.
 - An error body is the JSON error envelope, whatever `Accept` says.
@@ -442,7 +446,7 @@ limits, deadline and query audit record.
 | Trace the tenant does not hold | Status | Body |
 | --- | --- | --- |
 | v2, `Accept: application/protobuf` | 200 | an empty trace and an empty metrics message, four bytes |
-| v2, any other `Accept` | 200 | `{"trace":{},"metrics":{}}` |
+| v2, an `Accept` that gives JSON | 200 | `{"trace":{},"metrics":{}}` |
 | v1 | 404 | none |
 
 Tempo's search and tag routes are not served and return 404. See
