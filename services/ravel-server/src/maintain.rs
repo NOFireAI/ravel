@@ -5309,7 +5309,8 @@ fn canonical_erasure_request_id(id: &str) -> String {
 /// snapshot resolve and the fold run -- and then judges every gathered bucket
 /// through [`ravel_maintain::erasure_rewrite::judge_erasure_completion`] and
 /// one cache: at most one HEAD GET a pass, read after the last gather, and
-/// none when no gathered bucket has a gated chain. A request is
+/// none when no gathered bucket has a gated chain and no live rewrite names
+/// a pending request in a bucket without a tombstone. A request is
 /// recorded in `pass.catalog_blocked` if any in-scope bucket blocks it: it
 /// still serves it (a live L0 record, a live compaction part, or a live
 /// sibling rewrite that does not name it, overlapping its window), HEAD still
@@ -5327,7 +5328,8 @@ fn canonical_erasure_request_id(id: &str) -> String {
 /// a record first listed on a pass cannot complete on it, and an absent HEAD
 /// never completes such a request, so it waits for a fold of the pair to
 /// publish a new HEAD; with no fold of the pair it stays pending until an
-/// operator's fold writes one. A request with no gated chain is not held. The
+/// operator's fold writes one. A request with no gated chain is not held by
+/// this first-sight condition; the rollup condition can still hold it. The
 /// state is per `(tenant, signal)`, in memory only, and dropped by
 /// [`run_tick_with_refold`] on a tick where this process does not own shard 0
 /// of the pair, and here when nothing is pending. A failed listing or gather

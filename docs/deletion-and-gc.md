@@ -1078,7 +1078,8 @@ marker (ADR-2993, erasure amendment):
   It covers a fold that listed the hour before the rewrite record existed and
   publishes its HEAD, naming the superseded inputs, after the pass read an
   older one. So, outside such a bucket, the pass that first lists a rewrite
-  record never completes its request, an absent HEAD never completes it, and
+  record never completes its request, an absent HEAD never completes a
+  request with a gated chain, and
   the request waits for a fold of its tenant and signal to write a new HEAD.
   The amendment's waits, summed from the defaults and not measured: for an
   hour above HEAD's watermark, at most about 25 min after the earliest

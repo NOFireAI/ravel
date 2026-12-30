@@ -2648,6 +2648,15 @@ exempt from the third condition. No persistent format changes.
      applied is not named by a second rewrite of the bucket when the rows left
      do not reach its window. Once the sweep deletes the first record, no live
      record names the request there, and the condition is not judged for it in
-     that bucket.
+     that bucket. Two more cases, found by reading and pinned by no test:
+     when the first rewrite left no part and its inputs are already swept,
+     the hold lapses in the pass that publishes the second rewrite, before
+     the first record is deleted; and a later windowed request for a subject
+     that an earlier request already erased is named by no record, because
+     no surviving row reaches its window, so its `.done` is written while
+     the earlier request, still held, keeps the subject out of queries.
+     Each needs a stale day or an unreadable manifest to still be named,
+     which no fold can cause yet, since no fold writes a manifest. Issue
+     #5798 closes all three before the builder (#5790) lands.
 
 Refs: #5730, #5723
