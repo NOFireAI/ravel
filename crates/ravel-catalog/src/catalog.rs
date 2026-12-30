@@ -8262,6 +8262,7 @@ mod tests {
             folder_id: Uuid::new_v4().into_bytes().to_vec(),
             created_unix_ns: 0,
             shard_generation_count: 1,
+            rollups: None,
         }
         .into()
     }
@@ -10224,6 +10225,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -10324,6 +10326,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 2,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         inner
@@ -13267,6 +13270,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -13438,6 +13442,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -13694,6 +13699,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -15631,6 +15637,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         // Fields 11 and 13 are `reserved` (ADR-1413 decision 6, #1600) and have
         // no struct field to set; wire-inject them raw so this HEAD is exactly
@@ -15840,6 +15847,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -15987,6 +15995,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         // Field 13 no longer exists on the generated struct, so a stale
         // whole-tenant ref (as an old, pre-#1600 HEAD would carry) is
@@ -16155,6 +16164,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -16353,6 +16363,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let stale_field_13 = ravel_proto::catalog::v1::SnapshotColumnStatsPartRef {
             key: v2_key.clone(),
@@ -16546,6 +16557,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let stale_field_11 = ravel_proto::catalog::v1::SnapshotColumnStatsPartRef {
             key: v1_key.clone(),

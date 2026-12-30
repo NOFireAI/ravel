@@ -127,6 +127,10 @@ pub enum SnapshotFormatError {
         "head format_version {format_version} does not match its content, which requires {required}"
     )]
     HeadVersionContentMismatch { format_version: u32, required: u32 },
+    #[error("head rollups ref blake3 must be 32 bytes, got {0}")]
+    BadRollupRefBlake3Len(usize),
+    #[error("head rollups ref has an empty key")]
+    EmptyRollupRefKey,
     #[error("head part[{index}] min_hour {min_hour} exceeds its watermark_hour {watermark}")]
     PartRefRangeInverted {
         index: usize,
@@ -347,6 +351,16 @@ pub enum SnapshotFormatError {
         field: &'static str,
         version: u32,
     },
+    /// The HEAD a fold would replace names a rollup manifest (`SnapshotHead`
+    /// field 14, ADR-0118), which this build's fold cannot carry forward: it
+    /// computes no day's source coverage, so its HEAD would unname every
+    /// rollup. The fold refuses the cycle instead (ADR-4233 decision 4, H1).
+    /// Task R4 (#5731) replaces this refusal with ADR-0118 decision (d) rules
+    /// 6 and 7.
+    #[error(
+        "HEAD names rollup manifest {manifest_key:?}, which this build's fold cannot carry forward; fold with a build that maintains rollups (the fold must not publish a HEAD that drops the manifest)"
+    )]
+    HeadNamesRollupManifest { manifest_key: String },
 }
 
 /// The highest `SnapshotEntry.level` `part.rs`'s entry validation accepts
@@ -394,7 +408,9 @@ impl SnapshotFormatError {
             SnapshotFormatError::ColumnStatsUnknownDeclaredType { declared_type, .. } => {
                 *declared_type > MAX_DECLARED_TYPE
             }
-            SnapshotFormatError::NewerPart { .. } => true,
+            // Only a build newer than this one names a manifest.
+            SnapshotFormatError::NewerPart { .. }
+            | SnapshotFormatError::HeadNamesRollupManifest { .. } => true,
 
             SnapshotFormatError::TooSmall { .. }
             | SnapshotFormatError::BadMagic
@@ -434,6 +450,8 @@ impl SnapshotFormatError {
             | SnapshotFormatError::RetiredHoursNotAscending { .. }
             | SnapshotFormatError::RetiredHourOutsidePart { .. }
             | SnapshotFormatError::HeadVersionContentMismatch { .. }
+            | SnapshotFormatError::BadRollupRefBlake3Len(_)
+            | SnapshotFormatError::EmptyRollupRefKey
             | SnapshotFormatError::PartRefRangeInverted { .. }
             | SnapshotFormatError::PartsNotSortedByMinHour { .. }
             | SnapshotFormatError::PartRangesOverlap { .. }
@@ -602,7 +620,7 @@ mod tests {
         let newer = [
             SnapshotFormatError::UnsupportedVersion(VERSION + 1),
             SnapshotFormatError::UnsupportedLevel(MAX_ENTRY_LEVEL + 1),
-            SnapshotFormatError::UnsupportedHeadVersion(3),
+            SnapshotFormatError::UnsupportedHeadVersion(4),
             SnapshotFormatError::PostingsUnsupportedVersion(POSTINGS_VERSION + 1),
             SnapshotFormatError::ColumnStatsUnsupportedVersion(column_stats_max + 1),
             SnapshotFormatError::ColumnStatsUnknownDeclaredType {

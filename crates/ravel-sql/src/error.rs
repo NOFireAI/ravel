@@ -1424,7 +1424,7 @@ mod tests {
         // Newer-format-version cases, including the unsupported-version case each
         // decode fault carries in its source: retryable, 503.
         let unavailable = [
-            SqlError::Catalog(CatalogError::UnsupportedHeadVersion { format_version: 3 }),
+            SqlError::Catalog(CatalogError::UnsupportedHeadVersion { format_version: 4 }),
             SqlError::Catalog(CatalogError::SnapshotFormat(
                 SnapshotFormatError::UnsupportedVersion(2),
             )),
@@ -1490,7 +1490,7 @@ mod tests {
 
         let unavailable = [
             SnapshotFormatError::UnsupportedVersion(2),
-            SnapshotFormatError::UnsupportedHeadVersion(3),
+            SnapshotFormatError::UnsupportedHeadVersion(4),
             SnapshotFormatError::PostingsUnsupportedVersion(2),
             SnapshotFormatError::ColumnStatsUnsupportedVersion(4),
             SnapshotFormatError::UnsupportedLevel(2),
@@ -1709,13 +1709,13 @@ mod tests {
     fn newer_version_head_through_column_stats_is_unavailable() {
         let loader = SqlError::ColumnStats(LoadColumnStatsError::HeadCorrupt {
             key: LEAKY_KEY.to_string(),
-            source: SnapshotFormatError::UnsupportedHeadVersion(3),
+            source: SnapshotFormatError::UnsupportedHeadVersion(4),
         });
         assert_eq!(loader.client_message(), MSG_UNAVAILABLE);
         assert_eq!(loader.class(), ErrorClass::Unavailable);
         assert_redacted(&loader.client_message());
         let catalog = SqlError::Catalog(CatalogError::SnapshotFormat(
-            SnapshotFormatError::UnsupportedHeadVersion(3),
+            SnapshotFormatError::UnsupportedHeadVersion(4),
         ));
         assert_eq!(loader.client_message(), catalog.client_message());
 

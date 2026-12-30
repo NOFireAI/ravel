@@ -12,12 +12,12 @@ in the maintenance guide.
 ## Terms
 
 - **Family.** A persisted format whose write version is governed through
-  `sys/compat`. `KNOWN_FAMILIES` in `ravel_catalog::compat` names thirteen:
+  `sys/compat`. `KNOWN_FAMILIES` in `ravel_catalog::compat` names fourteen:
   the data families `rseg`, `rlog` and `rspan`; the catalog families
   `catalog-head`, `csnap`, `npost`, `cstat` and `kidx`; the record
   families `commit-record`, `compaction-record`, `rewrite-record` and
-  `retention-tombstone`; and `didx`, the derived-index container of
-  ADR-5255.
+  `retention-tombstone`; `didx`, the derived-index container of ADR-5255;
+  and `rollup`, the metrics rollup part and manifest of ADR-0118.
 - **Baseline release.** The first release that ships the `sys/compat`
   writer policy together with `ravel-cli` commands that create and
   activate `sys/compat` (ADR-4233 decision 1 and its baseline-release
@@ -32,8 +32,8 @@ in the maintenance guide.
   activation: the value `compat init` records for it, and the value every
   writer emits while `sys/compat` is absent. A baseline of 0 means "write
   nothing": `compat init` records no entry for such a family
-  (`BASELINE_ZERO_FAMILIES`; on `main`, `didx` alone), and a missing entry
-  reads as active at 0 (ADR-4233, ADR-5255 amendment).
+  (`BASELINE_ZERO_FAMILIES`; on `main`, `didx` and `rollup`), and a missing
+  entry reads as active at 0 (ADR-4233, ADR-5255 amendment).
 - **Active version.** The family's `active_write_version` in `sys/compat`.
 - **Activation.** The one-step raise of a family's active version and of
   the store-wide `compat_epoch`, followed by the fence walk (ADR-4233
@@ -83,11 +83,13 @@ public beside it; a constant marked crate-private is not public at all.
 | Derived-index container (count index, kind 1) | `<signal>/cidx/…cidx` | container {1}, kind {1}, count-index grammar {1} | nothing at the baseline 0; at 1, compaction and `migrate` write an index for an RLOG output whose builder finished, when `count_index_build` is on, which `ravel-server` sets by default and `ravel-cli` sets only for `maintain migrate --reencode-compaction-parts --count-index-build` (ADR-5255 decision 12) | derived; converges as A does, by retention and rewrites (ADR-5255) | `didx` | `ravel_catalog::compat::FAMILY_DIDX`, `DIDX_CONTAINER_VERSIONS`, `BASELINE_ZERO_FAMILIES`; `ravel_codec::didx::CONTAINER_VERSIONS`, `CONTAINER_VERSION_1`, `COUNT_INDEX_KIND`, `COUNT_INDEX_GRAMMAR_VERSION` |
 | Erasure request, completion | `del/` | {1} | 1, whatever `rewrite-record`'s active version: the writers stamp `FORMAT_VERSION` | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION` |
 | Retention tombstone | `retire.tmb` | {1} | 1 | C, immutable | `retention-tombstone` | `ravel_commit::record::TOMBSTONE_FORMAT_VERSION` |
-| Catalog HEAD | `catalog/<signal>/HEAD` | {1,2} | by content: 2 only when a part ref carries a retired hour | B | `catalog-head` | `ravel_catalog::HEAD_FORMAT_VERSIONS`, `HEAD_FORMAT_VERSION_1`, `HEAD_FORMAT_VERSION_2` |
+| Catalog HEAD | `catalog/<signal>/HEAD` | {1,2,3} | by content: 2 only when a part ref carries a retired hour; 3 is the version of a HEAD that names a rollup manifest, and no fold of this build names one | B | `catalog-head` | `ravel_catalog::HEAD_FORMAT_VERSIONS`, `HEAD_FORMAT_VERSION_1`, `HEAD_FORMAT_VERSION_2`, `HEAD_FORMAT_VERSION_3`, `HEAD_FOLD_MAX_WRITE_VERSION` |
 | `.csnap` part | catalog part | {1} | 1 | B | `csnap` | `ravel_catalog::VERSION` |
 | `.npost` part | catalog part | {1} | 1 | B | `npost` | `POSTINGS_VERSION`, crate-private in `ravel-catalog`'s `snapshot_format` |
 | `.cstat` object | catalog part | {3} | 3 | B | `cstat` | `COLUMN_STATS_ACCEPTED_READ_VERSIONS`, crate-private in `ravel-catalog`'s `snapshot_format` |
 | `.kidx` leaf | catalog part | {1,2,3}: 1 for every signal but logs, 2 for every signal, 3 for metrics only | 2 | B | `kidx` | `ravel_catalog::KEY_INDEX_LEAF_FORMAT_VERSION`, `KEY_INDEX_LEAF_FORMAT_VERSION_1`, `KEY_INDEX_LEAF_FORMAT_VERSION_3`, `KEY_INDEX_LEAF_FORMAT_VERSIONS_KNOWN` |
+| `.rday` rollup part | `catalog/m/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_PART_FORMAT_VERSION`; `ravel_catalog::compat::FAMILY_ROLLUP`, `ROLLUP_FAMILY_VERSIONS` |
+| `.rroot` rollup manifest | `catalog/m/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_MANIFEST_FORMAT_VERSION` |
 | `sys/compat` | `sys/compat` | {1} | 1 | C, CAS-mutable | none | `ravel_catalog::compat::COMPAT_FORMAT_VERSION`, `COMPAT_MIN_READ_VERSION`, `COMPAT_MAX_READ_VERSION` |
 | Provisioning record | `t/<h>/<signal>/prov` | {1,2,3,4} | 3; 4 when it carries `compat_epoch` or `compat_fenced_unix_ns`, or was already at 4 | C, CAS-mutable | none | `ravel_catalog::PROVISIONING_FORMAT_VERSION`, `PROVISIONING_FENCED_FORMAT_VERSION`, `PROVISIONING_MIN_READ_VERSION`, `PROVISIONING_MAX_READ_VERSION` |
 | Tenant config | `t/<h>/config` | {1,2,3,4} | 2; 3 and 4 behind the storage-layout opt-in | C, CAS-mutable | none | `ravel_catalog::TENANT_CONFIG_FORMAT_VERSION`, `TENANT_CONFIG_MIN_READ_VERSION`, `TENANT_CONFIG_MAX_READ_VERSION`, `TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION`, `TENANT_CONFIG_KEY_INDEX_WRITER_VERSION` |
@@ -125,7 +127,7 @@ protocol version, so the table's row for the protocol is unchanged.
 
 ## Regimes by family
 
-Every family follows one of five regimes. A new version of any family is
+Every family follows one of six regimes. A new version of any family is
 activated, never just deployed: installing a build that can write N+1 does
 not change what it writes.
 
@@ -135,32 +137,35 @@ not change what it writes.
 | Class B, catalog | `csnap`, `npost`, `cstat`, `kidx`, `catalog-head` | at or below the active version, which is a ceiling | no certificate; the release that drops a catalog version rebuilds parts below its window from commit records on its first fold |
 | Content-versioned ceiling | `catalog-head`, `compaction-record`, `rewrite-record` | the version the object's content needs, at or below the active version | as for the family's class; the record families' older readers are never retired, since a record is never rewritten (ADR-5255 decision 6 keeps the rewrite record's version-1 reader) |
 | Ceiling with no certificate and no rebuild | `didx` | the active container version, or nothing: with writable set {0, 1}, an answer of 0 or a refusal writes no index | no certificate and no rebuild, because the fold cannot rebuild an index from commit records; a release that drops a container version leaves those indexes `incompatible`, and their outputs scan until retention or a rewrite replaces them (ADR-5255 decision 6) |
+| Read, not written | `rollup` | nothing: this build has no writer. `rollup_gate` answers whether a rollup may be built and named, true only with `rollup` at 1 and `catalog-head` at 3, and no production code calls it | nothing to retire |
 | Immutable record, single version | `commit-record`, `retention-tombstone` | the active version | never: an immutable record is never rewritten, so its older versions never converge |
 
-The ceiling rule (ADR-4233 ceiling amendment): for a ceiling family a
-writer refuses when the active version is not one its build can write, and
-otherwise emits what its content needs, at or below the active one. The
-fold checks every catalog family this way before it reads anything,
-against the highest version a fold of that signal can emit, and refuses
-the whole cycle, writing nothing, when that version is above the active
-one or the active version is outside its read set. So the fold accepts as
-active any version it reads at or above the one it writes: for `kidx`,
-which it writes at 2, that is 2 and 3. Compaction and `migrate` treat
-`compaction-record` as a ceiling: a plain compaction writes version 1
-records whatever the active version, or version 3 when the record names a
-count index, which it does only when the ceiling the run started with is 3
-or more and `didx` answers 1. The `didx` answer is asked at the record's
-publish and is not one of the run's families: an answer of 0, a refusal,
-no installed policy or a ceiling below 3 publishes the record without the
-index, at the version its other content needs, and does not fail the run
-(ADR-5255 writer-scope amendment). A `--reencode-compaction-parts`
-run, which writes version 2, is refused unless `compaction-record` is
-active at 2 or 3. The erasure rewrite treats `rewrite-record` as a ceiling:
-it writes version 1 records whatever the active version, because it builds
-no count index yet, and it is refused when `rewrite-record` is active
-at a version this build cannot write. A run that takes its record family
-as a ceiling owes a bucket no fence for that family. A
-`--reencode-compaction-parts` run that starts its own compat run takes
+The ceiling rule (ADR-4233 ceiling amendment): for a ceiling family a writer
+refuses when the active version is not one its build can write, and
+otherwise emits what its content needs, at or below the active one. The fold
+checks every catalog family this way before it reads anything, against the
+highest version a fold of that signal can emit, and refuses the whole cycle,
+writing nothing, when that version is above the active one or the active
+version is outside its read set. So the fold accepts as active any version
+it reads at or above the one it writes: for `kidx`, which it writes at 2,
+that is 2 and 3, and for `catalog-head`, which it writes at 2 at most, also
+2 and 3
+(`a_build_that_reads_head_three_still_folds_below_catalog_head_three`).
+Compaction and `migrate` treat `compaction-record` as a ceiling: a plain
+compaction writes version 1 records whatever the active version, or version
+3 when the record names a count index, which it does only when the ceiling
+the run started with is 3 or more and `didx` answers 1. The `didx` answer is
+asked at the record's publish and is not one of the run's families: an
+answer of 0, a refusal, no installed policy or a ceiling below 3 publishes
+the record without the index, at the version its other content needs, and
+does not fail the run (ADR-5255 writer-scope amendment). A
+`--reencode-compaction-parts` run, which writes version 2, is refused unless
+`compaction-record` is active at 2 or 3. The erasure rewrite treats
+`rewrite-record` as a ceiling: it writes version 1 records whatever the
+active version, because it builds no count index yet, and it is refused when
+`rewrite-record` is active at a version this build cannot write. A run that
+takes its record family as a ceiling owes a bucket no fence for that family.
+A `--reencode-compaction-parts` run that starts its own compat run takes
 `compaction-record` as a written family instead, so once that family is
 active above 1 the run raises the fence of a bucket fenced below the
 family's `activated_epoch` to that epoch before its first PUT, as any run
@@ -169,30 +174,53 @@ writing above a baseline does. Inside an outer run that took
 fence for the family.
 
 `compat activate` takes a narrower set, the versions this build writes
-(`WritableVersions::current`), and refuses any other with `NotWritable`.
-On `main` that set is each family's baseline alone, except
-`compaction-record` {1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so
-activating `kidx` at 3 is refused although a fold would accept 3 as active.
-Outside the `format-drill` test feature no class A family has a version
-above its baseline to activate. `compat activate` refuses version 0 for
-any family (`ZeroTarget`). For a baseline-0 family the record has no entry
-for, it inserts the entry at version 1; for any other family without an
-entry it refuses `FamilyNotInRecord`. Two activations need another family
-first, and refuse `PrerequisiteNotActive` otherwise, naming the missing
-step as a full `compat activate --family F --version N` command (ADR-5255
-decision 6): `rewrite-record` at 2 needs `compaction-record` active at 3
-or more, and `didx` at 1 needs `compaction-record` active at 3 or more and
-`rewrite-record` at 2 or more. From a store at the baseline the order is
-therefore `compaction-record` 2, then 3, then `rewrite-record` 2, then
-`didx` 1. `rewrite-record` 2 waits for `compaction-record` 3 because a
-build older than the release that introduced `didx` writes only
-`rewrite-record` 1, so with `rewrite-record` active at 2 it would refuse
-every erasure rewrite (`ActiveVersionNotWritable`). The binary-rollback
-limit therefore starts at `compaction-record` 3, as ADR-5255 decision 6
-states. Both checks run inside the `sys/compat` CAS that writes
-the activation. A build from before
-`didx` keeps the entry when it activates another family: its update edits
-entries in place, and `sys/compat`'s monotone check refuses a removal.
+(`WritableVersions::current`), and refuses any other with `NotWritable`. On
+`main` that set is each family's baseline alone, except `compaction-record`
+{1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so activating `kidx` or
+`catalog-head` at 3 is refused although a fold would accept 3 as active. The
+set of `rollup` is empty, since this build has no writer, so activating it
+is refused as well. Outside the `format-drill` test feature no class A
+family has a version above its baseline to activate. `compat activate`
+refuses version 0 for any family (`ZeroTarget`). For a baseline-0 family the
+record has no entry for, it inserts the entry at version 1; for any other
+family without an entry it refuses `FamilyNotInRecord`. Three activations
+need another family first, and refuse `PrerequisiteNotActive` otherwise,
+naming the missing step as a full `compat activate --family F --version N`
+command (ADR-5255 decision 6): `rewrite-record` at 2 needs
+`compaction-record` active at 3 or more, and `didx` at 1 needs
+`compaction-record` active at 3 or more and `rewrite-record` at 2 or more.
+From a store at the baseline the order is therefore `compaction-record` 2,
+then 3, then `rewrite-record` 2, then `didx` 1. The third is `rollup` at 1,
+which needs `catalog-head` active at 3
+(`rollup_family_starts_at_zero_and_needs_catalog_head_three`), the only HEAD
+version that can name a rollup manifest. `rewrite-record` 2 waits for
+`compaction-record` 3 because a build older than the release that introduced
+`didx` writes only `rewrite-record` 1, so with `rewrite-record` active at 2
+it would refuse every erasure rewrite (`ActiveVersionNotWritable`). The
+binary-rollback limit therefore starts at `compaction-record` 3, as ADR-5255
+decision 6 states. Both checks run inside the `sys/compat` CAS that writes
+the activation. A build from before `didx` keeps the entry when it activates
+another family: its update edits entries in place, and `sys/compat`'s
+monotone check refuses a removal. The same holds for `rollup` and a build
+from before it: a record naming a family the build does not know is read,
+and the entry is carried through its own activations
+(`a_family_this_build_does_not_know_is_tolerated`).
+
+### Order for the rollup formats
+
+Readers first, then activations, then a writer (ADR-0118):
+
+1. Deploy, everywhere, a build that reads HEAD version 3 and both rollup
+   objects, and whose catalog sweep and erasure completion check read the
+   manifest a HEAD names. This build has the first half only: under a HEAD
+   that names a manifest its folds refuse, its catalog sweep deletes nothing
+   and its erasure completions wait
+   ([catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)).
+2. Activate `catalog-head` at 3. This build's `compat activate` refuses it
+   (`NotWritable`), because its folds write 2 at most; the release that ships
+   the writer raises that.
+3. Activate `rollup` at 1.
+4. Turn the writer on. No release has one.
 
 ## Reader and writer versions under `sys/compat`
 
@@ -335,6 +363,56 @@ binary cannot read, not the binary install.
 | F activated, roll back to a pre-baseline release | no, outside the contract | excluded by the termination prerequisite; the fences make its admission, folds, maintenance under `m`, `l` and `s`, queries and alert evaluation fail closed on fenced buckets, and nothing stops its other paths (see [Residuals](#residuals)) |
 | F certified, B+2 installed, roll back to B+1 | yes, a rollback | B+1 reads N+1 |
 | `compaction-record` activated at 3, roll back to a build that cannot write version 3 | no; roll forward only | the older build cannot write the active version and refuses compaction publishes (`ActiveVersionNotWritable`), whether or not a version 3 record exists; once one exists it also refuses to read it. `compat activate` prints this limit when it activates 3 (ADR-5255 decision 6) |
+| a HEAD is at version 3, roll back to a build that reads 1 and 2 only | no, a downgrade | see "Rolling back from HEAD version 3" below |
+
+### Rolling back from HEAD version 3
+
+ADR-0118 residual 8 leaves this statement to this page. A build that reads
+HEAD versions 1 and 2 only refuses a version 3 HEAD as
+`UnsupportedHeadVersion`. On the metrics of a tenant whose HEAD is at 3 it
+then behaves as a build does on any HEAD newer than it reads: queries fall
+back to listing the commit records
+(`corrupt_head_falls_back_to_full_listing`), the fold refuses and does not
+overwrite the HEAD (`newer_format_head_fails_loudly_and_never_clobbers`), and
+the retention and catalog sweeps delete nothing
+(`sweep_blocked_fail_closed_when_head_undecodable`,
+`catalog_sweep_corrupt_head_deletes_nothing`).
+
+This build reads version 3 and does not take a HEAD back below it. While a
+tenant's metrics HEAD names a rollup manifest:
+
+- its folds refuse to replace the HEAD and write nothing
+  (`a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`);
+- its catalog sweep deletes nothing
+  (`the_sweep_deletes_nothing_when_head_names_a_manifest`), and an erasure
+  completion that has to compare a chain with the HEAD waits
+  (`a_head_that_names_a_rollup_manifest_blocks_completion`);
+- its key-index rebuild writes the HEAD back at version 3
+  (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`).
+
+Two states stand in the way of a build that reads 1 and 2 only, and the
+second one cannot be undone:
+
+- **The HEADs.** `ravel-cli catalog inspect` prints each HEAD's
+  `format_version`. No command removes the manifest reference from a HEAD. A
+  fold that finds no HEAD object rebuilds one from the commit records, and
+  that one names no manifest (the end of
+  `a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`). So
+  an operator who has to leave version 3 stops whatever names rollups,
+  deletes the tenant's `catalog/m/HEAD` object, and runs a fold.
+- **The activation.** `catalog-head` stays at 3, since no command lowers a
+  version. A build whose HEAD read set is {1, 2} refuses every fold, of every
+  signal, while 3 is active, because 3 is outside its read set
+  (`ActiveVersionNotWritable`). So once `catalog-head` is active at 3 there is
+  no supported rollback to such a build: roll back only to one that reads
+  version 3. This build's folds accept 3 as active and write 1 or 2
+  (`a_build_that_reads_head_three_still_folds_below_catalog_head_three`).
+
+No release writes a manifest yet, and `rollup_gate` is closed to a writer
+that asks it until `catalog-head` is active at 3
+(`rollup_gate_is_closed_below_catalog_head_three`). Before that activation no
+HEAD is at 3, provided every writer asks the gate, and rolling back needs no
+step for the HEADs.
 
 Activation never lowers a version, and no command lowers one. A deleted or
 rolled-back `sys/compat` is restored from bucket versioning.

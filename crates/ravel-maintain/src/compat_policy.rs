@@ -30,7 +30,7 @@ use futures::lock::Mutex as AsyncMutex;
 use prost::Message;
 use ravel_catalog::compat::{
     CompatClock, CompatRefusal, CompatView, FAMILY_COMMIT_RECORD, FAMILY_COMPACTION_RECORD,
-    FAMILY_DIDX, FAMILY_REWRITE_RECORD, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN,
+    FAMILY_DIDX, FAMILY_REWRITE_RECORD, FAMILY_RLOG, FAMILY_ROLLUP, FAMILY_RSEG, FAMILY_RSPAN,
 };
 use ravel_catalog::{CompatFenceOutcome, provisioning_key, raise_compat_fence};
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
@@ -100,6 +100,8 @@ impl FamilyVersions {
                     .collect(),
                 baseline: 0,
             }),
+            // Baseline 0, "write nothing", and this build has no rollup writer.
+            FAMILY_ROLLUP => Some(FamilyVersions::single(0)),
             FAMILY_COMMIT_RECORD => Some(FamilyVersions::single(record_version(
                 ravel_commit::record::FORMAT_VERSION,
             ))),
@@ -1044,6 +1046,8 @@ mod tests {
         assert_eq!((rewrite.writable, rewrite.baseline), (vec![1, 2], 1));
         let didx = FamilyVersions::for_family(FAMILY_DIDX).expect("didx");
         assert_eq!((didx.writable, didx.baseline), (vec![0, 1], 0));
+        let rollup = FamilyVersions::for_family(FAMILY_ROLLUP).expect("rollup");
+        assert_eq!((rollup.writable, rollup.baseline), (vec![0], 0));
         for family in MAINTAIN_FAMILIES {
             let versions = FamilyVersions::for_family(family).expect("known family");
             assert!(versions.writable.contains(&versions.baseline), "{family}");

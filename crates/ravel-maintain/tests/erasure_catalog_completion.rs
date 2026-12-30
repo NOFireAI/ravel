@@ -701,6 +701,45 @@ async fn an_unreadable_head_or_part_blocks_fail_closed() {
     );
 }
 
+/// A HEAD that names no superseded entry but names a rollup manifest blocks
+/// the request, with no hour to refold: a rollup row holds sample values and
+/// this build does not read the manifest. The same HEAD without the manifest
+/// is clear.
+///
+/// Rules out a check that reads the snapshot entries alone.
+#[tokio::test]
+async fn a_head_that_names_a_rollup_manifest_blocks_completion() {
+    let signal = Signal::Metrics;
+    let mem = Arc::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    seed_two_hours(mem.as_ref(), signal).await;
+    let bucket = old_bucket_for(signal);
+    let request = pending_in(signal, request_id_n(0), victim(signal));
+    let pending = std::slice::from_ref(&request);
+    fold_head(&mem, signal, created, 1, None).await;
+    run_rewrite_in(mem.as_ref(), &clock, &bucket, pending).await;
+    refold(&mem, signal, created + 3 * NS_PER_HOUR, 2, &[OLD_HOUR]).await;
+    let clear = complete(mem.as_ref(), &clock, &bucket, pending).await;
+    assert_clear(&clear, "a HEAD that names no manifest");
+
+    let mut head = read_head(mem.as_ref(), signal).await;
+    head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
+        key: "manifest".to_string(),
+        blake3: vec![7; 32],
+        size: 1,
+    });
+    head.format_version = ravel_catalog::head_format_version_for(&head);
+    let bytes = ravel_catalog::encode_head(&head).expect("a version 3 HEAD");
+    mem.put(&head_key_for(signal), bytes.into(), PutOptions::default())
+        .await
+        .expect("put HEAD 3");
+    let blocked = complete(mem.as_ref(), &clock, &bucket, pending).await;
+    assert_eq!(blocked.blocked, ids(&[&request]));
+    assert_eq!(blocked.blocked_by_head, ids(&[&request]));
+    assert_eq!(blocked.refold_hours, BTreeSet::new());
+}
+
 // --- T2 ---------------------------------------------------------------------
 
 /// The single snapshot part covers both the rewritten hour and another old

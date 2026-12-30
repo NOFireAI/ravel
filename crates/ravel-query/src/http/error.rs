@@ -700,7 +700,7 @@ mod tests {
         // Newer-format-version cases, including the unsupported-version case each
         // decode fault carries in its source: retryable 503 unavailable.
         let unavailable: Vec<fn() -> QueryError> = vec![
-            || QueryError::Catalog(CatalogError::UnsupportedHeadVersion { format_version: 3 }),
+            || QueryError::Catalog(CatalogError::UnsupportedHeadVersion { format_version: 4 }),
             || {
                 QueryError::Catalog(CatalogError::SnapshotFormat(
                     SnapshotFormatError::UnsupportedVersion(2),
@@ -776,7 +776,7 @@ mod tests {
 
         let unavailable: Vec<fn() -> SnapshotFormatError> = vec![
             || SnapshotFormatError::UnsupportedVersion(2),
-            || SnapshotFormatError::UnsupportedHeadVersion(3),
+            || SnapshotFormatError::UnsupportedHeadVersion(4),
             || SnapshotFormatError::PostingsUnsupportedVersion(2),
             || SnapshotFormatError::ColumnStatsUnsupportedVersion(4),
             || SnapshotFormatError::UnsupportedLevel(2),

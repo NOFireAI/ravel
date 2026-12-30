@@ -412,8 +412,9 @@ fn attach(head: &SnapshotHead, built: &[BuiltPart]) -> (SnapshotHead, u64) {
         );
         attached += 1;
     }
-    // Every part keeps its `retired_hours`, so the version is the one the
-    // carried content requires.
+    // Every part keeps its `retired_hours` and HEAD its `rollups`, neither of
+    // which a leaf changes, so the version is the one the carried content
+    // requires.
     next.format_version = snapshot_format::head_format_version_for(&next);
     (next, attached)
 }
@@ -1608,6 +1609,40 @@ mod tests {
                 .count();
             assert_eq!(cas, want.len(), "one HEAD CAS per batch");
         }
+    }
+
+    /// The rebuild copies HEAD, changing no entry, so what a manifest covers is
+    /// unchanged and the reference to it stays, with the version it requires.
+    #[tokio::test]
+    async fn rebuild_key_index_keeps_the_rollup_reference_and_head_version_three() {
+        let store = recording_store();
+        let (catalog, _) = two_entry_parts(&store, 2).await;
+        let mut before = read_signal_head(store.as_ref(), Signal::Logs).await;
+        before.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
+            key: "manifest".to_string(),
+            blake3: vec![7; 32],
+            size: 1,
+        });
+        before.format_version = 3;
+        let bytes = Bytes::from(snapshot_format::encode_head(&before).expect("encode"));
+        store
+            .put(&head_key(Signal::Logs), bytes, PutOptions::default())
+            .await
+            .expect("put HEAD 3");
+
+        let report = catalog
+            .rebuild_key_index(&tenant(), Signal::Logs, &KeyIndexRebuildOptions::default())
+            .await
+            .expect("rebuild");
+        assert_eq!(report.parts_rebuilt, 2, "{report:?}");
+        let after = read_signal_head(store.as_ref(), Signal::Logs).await;
+        assert_eq!(after.format_version, 3);
+        let mut expected = before;
+        for (part, now) in expected.parts.iter_mut().zip(&after.parts) {
+            assert_eq!((part.key_index.len(), now.key_index.len()), (0, 1));
+            part.key_index = now.key_index.clone();
+        }
+        assert_eq!(after, expected, "HEAD as it was plus one leaf ref per part");
     }
 
     /// Three parts of two entries, `--batch-entries 4`: batch 1 is parts 1

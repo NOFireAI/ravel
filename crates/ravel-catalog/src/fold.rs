@@ -45,14 +45,14 @@ use crate::error::CatalogError;
 use crate::head_identity::canonical_head_digest;
 use crate::provisioning::{DEFAULT_SCAN_SLACK_HOURS, ShardGeneration, scan_count};
 use crate::snapshot_format::{
-    self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSIONS,
-    KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEncodeError,
-    KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexLeafSummary, KeyIndexSlice,
-    NamePostings, NewerPartVersion, PartLimits, SnapshotFormatError, choose_slice_cut,
-    column_stats_segments_concat, encode_key_index_leaf, encoded_entry_len,
-    key_index_leaf_format_version, key_index_leaf_prefix_range, key_index_leaf_version_accepted,
-    key_index_leaf_version_is_newer, select_key_index_slice, split_key_index_entries,
-    verify_key_index_leaf_frames,
+    self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_1,
+    HEAD_FORMAT_VERSIONS, KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3,
+    KeyIndexLeafEncodeError, KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits,
+    KeyIndexLeafSummary, KeyIndexSlice, NamePostings, NewerPartVersion, PartLimits,
+    SnapshotFormatError, choose_slice_cut, column_stats_segments_concat, encode_key_index_leaf,
+    encoded_entry_len, key_index_leaf_format_version, key_index_leaf_prefix_range,
+    key_index_leaf_version_accepted, key_index_leaf_version_is_newer, select_key_index_slice,
+    split_key_index_entries, verify_key_index_leaf_frames,
 };
 use crate::tenant_config::DeclaredTypedColumn;
 
@@ -714,6 +714,39 @@ fn column_stats_object_key(
     )
 }
 
+/// The key of a rollup part (`.rday`) of UTC event day `day` (unix days):
+/// `idx/<day>.<hash16>.rday` with the day as `YYYYMMDD` and `hash16` the first
+/// 16 hex digits of `blake3`, the hash of the object's bytes (ADR-0118
+/// decision (a)). Always under the metrics catalog. No production caller yet.
+pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) -> String {
+    let start = keys::ingest_hour_string(day.saturating_mul(24));
+    let date = start.split('T').next().unwrap_or_default();
+    format!(
+        "t/{}/catalog/{}/idx/{date}.{}.rday",
+        tenant.to_hex(),
+        Signal::Metrics.key_prefix(),
+        hex_encode(&blake3[..8])
+    )
+}
+
+/// The key of a rollup manifest (`.rroot`) of a HEAD whose watermark hour is
+/// `watermark_hour`: `idx/<watermark>.<hash16>.rroot`, `hash16` as in
+/// [`rollup_part_object_key`]. Always under the metrics catalog. No production
+/// caller yet.
+pub fn rollup_manifest_object_key(
+    tenant: &TenantHash,
+    watermark_hour: u32,
+    blake3: &[u8; 32],
+) -> String {
+    format!(
+        "t/{}/catalog/{}/idx/{}.{}.rroot",
+        tenant.to_hex(),
+        Signal::Metrics.key_prefix(),
+        keys::ingest_hour_string(watermark_hour),
+        hex_encode(&blake3[..8])
+    )
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1035,8 +1068,10 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 
 /// The highest version of `family` a fold of `signal` can emit. HEAD carries
 /// a version that follows its content (2 only when a part ref carries a
-/// retired hour), so the highest one is what an active version has to be at
-/// or above. Every other catalog family has one write version per signal:
+/// retired hour), so the highest one, [`HEAD_FOLD_MAX_WRITE_VERSION`], is what
+/// an active version has to be at or above. It is not the highest version this
+/// build reads: the fold names no rollup manifest, so it writes no version 3
+/// HEAD. Every other catalog family has one write version per signal:
 /// the fold stamps a key-index leaf [`KEY_INDEX_LEAF_FORMAT_VERSION`], except
 /// that a metrics fold with [`CatalogConfig::metrics_label_index`] and
 /// [`CatalogConfig::metrics_series_index`] both on also writes the
@@ -1046,9 +1081,7 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 /// fold. `None` for a family the fold does not write.
 pub fn fold_write_version(family: &str, _signal: Signal) -> Option<u16> {
     let version = match family {
-        compat::FAMILY_CATALOG_HEAD => {
-            HEAD_FORMAT_VERSIONS.iter().copied().max().unwrap_or(0) as u64
-        }
+        compat::FAMILY_CATALOG_HEAD => u64::from(HEAD_FOLD_MAX_WRITE_VERSION),
         compat::FAMILY_CSNAP => u64::from(snapshot_format::VERSION),
         compat::FAMILY_NPOST => u64::from(snapshot_format::POSTINGS_VERSION),
         compat::FAMILY_CSTAT => snapshot_format::COLUMN_STATS_ACCEPTED_READ_VERSIONS
@@ -5223,6 +5256,23 @@ impl Catalog {
                 }
             };
 
+            // Every path past this point can end in a HEAD that replaces this
+            // one, and `new_head` below names no manifest.
+            if let HeadState::Valid { head, .. } = &head_state
+                && let Some(rollups) = &head.rollups
+            {
+                tracing::error!(
+                    tenant = %tenant.to_hex(),
+                    signal = ?signal,
+                    manifest_key = %rollups.key,
+                    "HEAD names a rollup manifest this build's fold cannot carry forward; refusing to fold"
+                );
+                return Err(SnapshotFormatError::HeadNamesRollupManifest {
+                    manifest_key: rollups.key.clone(),
+                }
+                .into());
+            }
+
             // `_previous_charge` holds the previous parts' decode
             // reservations for the rest of this attempt, as long as `entries`
             // holds what they charge for. `previous_parts_attempted` counts
@@ -6687,6 +6737,9 @@ impl Catalog {
                 folder_id: folder_id.into_bytes().to_vec(),
                 created_unix_ns: now_ns,
                 shard_generation_count,
+                // No previous HEAD that names a manifest gets here: the fold
+                // refuses it before it loads the snapshot.
+                rollups: None,
             };
             new_head.format_version = snapshot_format::head_format_version_for(&new_head);
             let head_bytes = snapshot_format::encode_head(&new_head)?;
@@ -12491,6 +12544,205 @@ pub(crate) mod tests {
         assert!(!keys.iter().any(|key| key.ends_with(".kidx")), "{keys:?}");
     }
 
+    /// This build reads HEAD 3 and folds none, so a policy with `catalog-head`
+    /// at 2 allows every HEAD the fold writes: version 1, and version 2 once
+    /// an hour retires.
+    #[tokio::test]
+    async fn a_build_that_reads_head_three_still_folds_below_catalog_head_three() {
+        assert!(HEAD_FORMAT_VERSIONS.contains(&3));
+        for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
+            assert_eq!(
+                fold_write_version(compat::FAMILY_CATALOG_HEAD, signal),
+                Some(2)
+            );
+        }
+
+        let store = OpLogStore::empty();
+        declare_user_id_key_index(store.as_ref()).await;
+        publish_retire_fixture(store.as_ref()).await;
+        let now = now_at_seal(DAY_D + 25);
+        for active in [2, 3] {
+            let mut versions = BASELINE_CATALOG_VERSIONS;
+            versions[0] = (compat::FAMILY_CATALOG_HEAD, active);
+            let view =
+                refreshed_compat_view(Arc::new(MemoryStore::new()), now, Some(&versions)).await;
+            let catalog = Catalog::new(store.clone(), kidx_config())
+                .expect("catalog")
+                .with_compat_policy(Some(view));
+            let allowed = catalog
+                .fold_compat_versions(Signal::Logs, now)
+                .unwrap_or_else(|refusal| panic!("catalog-head {active}: {refusal}"));
+            // The active version is a ceiling; the fold still writes at most 2.
+            assert_eq!(allowed[0], (compat::FAMILY_CATALOG_HEAD, 2), "{active}");
+        }
+
+        // The clock is fixed at `now`, within the view's horizon of every fold.
+        let policed = async |hour: u32| {
+            let now = now_at_seal(hour);
+            let view = refreshed_compat_view(
+                Arc::new(MemoryStore::new()),
+                now,
+                Some(&BASELINE_CATALOG_VERSIONS),
+            )
+            .await;
+            let catalog = Catalog::new(store.clone(), kidx_config())
+                .expect("catalog")
+                .with_compat_policy(Some(view));
+            let report = catalog
+                .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
+                .await
+                .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
+            assert!(!report.no_op, "hour {hour}");
+            read_signal_head(store.as_ref(), Signal::Logs).await
+        };
+        let first = policed(DAY_D + 25).await;
+        assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1);
+
+        publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
+        publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
+        let second = policed(DAY_D + 26).await;
+        assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2);
+    }
+
+    /// Names a rollup manifest in the stored logs HEAD, so it is version 3,
+    /// and returns the stored bytes.
+    async fn name_a_manifest_in_head(store: &MemoryStore) -> Bytes {
+        let mut head = read_signal_head(store, Signal::Logs).await;
+        head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
+            key: "manifest".to_string(),
+            blake3: vec![7; 32],
+            size: 1,
+        });
+        head.format_version = head_format_version_for(&head);
+        assert_eq!(head.format_version, 3);
+        let bytes = Bytes::from(snapshot_format::encode_head(&head).expect("a version 3 HEAD"));
+        store
+            .put(
+                &head_object_key(&tenant(), Signal::Logs),
+                bytes.clone(),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put HEAD 3");
+        bytes
+    }
+
+    /// Every way a fold can replace a HEAD that decodes: a new hour to seal,
+    /// a refold request at the same watermark, a commit found in an hour an
+    /// operator seal holds open, and a rebuild because a previous part is
+    /// gone. Each has an entry to add, so a fold without the refusal
+    /// publishes. A fold with nothing to do stays a no-op, and with HEAD
+    /// deleted the next fold rebuilds one that names no manifest.
+    #[tokio::test]
+    async fn a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Path {
+            Advance,
+            RefoldOnly,
+            HeldOpen,
+            Rebuild,
+        }
+        for path in [
+            Path::Advance,
+            Path::RefoldOnly,
+            Path::HeldOpen,
+            Path::Rebuild,
+        ] {
+            let store = OpLogStore::empty();
+            declare_user_id_key_index(store.as_ref()).await;
+            publish_retire_fixture(store.as_ref()).await;
+            let catalog = Catalog::new(store.clone(), kidx_config()).expect("catalog");
+            let fold = async |now: i64, refold: &[u32], seal_through: Option<u32>| {
+                catalog
+                    .fold_with_seal_through(
+                        &tenant(),
+                        Signal::Logs,
+                        Uuid::new_v4(),
+                        now,
+                        &[],
+                        None,
+                        &RefoldRequest::from_hours(refold.iter().copied()),
+                        seal_through,
+                    )
+                    .await
+            };
+            let sealed = now_at_seal(DAY_D + 25);
+            let held = (path == Path::HeldOpen).then_some(DAY_D + 26);
+            fold(sealed, &[], held).await.expect("first fold");
+
+            let stored = name_a_manifest_in_head(&store.inner).await;
+            let idle = fold(sealed, &[], None).await.expect("nothing to fold");
+            assert!(idle.no_op, "{path:?}: {idle:?}");
+
+            let late_hour = match path {
+                Path::RefoldOnly => DAY_D + 25,
+                _ => DAY_D + 26,
+            };
+            publish_user_id_logs(&store.inner, 5, late_hour, &[60], 2, 0, true).await;
+            if path == Path::Rebuild {
+                let part = read_signal_head(&store.inner, Signal::Logs).await.parts[0].clone();
+                store.inner.delete(&part.key).await.expect("delete a part");
+            }
+            let (now, refold) = match path {
+                Path::Advance | Path::Rebuild => (now_at_seal(DAY_D + 26), &[][..]),
+                Path::RefoldOnly => (sealed, &[DAY_D + 25][..]),
+                Path::HeldOpen => (sealed, &[][..]),
+            };
+            store.clear();
+            let refused = fold(now, refold, None).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(CatalogError::SnapshotFormat(
+                        SnapshotFormatError::HeadNamesRollupManifest { manifest_key }
+                    )) if manifest_key == "manifest"
+                ),
+                "{path:?}: {refused:?}"
+            );
+            let puts = store.puts.lock().expect("lock").clone();
+            assert_eq!(puts, Vec::<String>::new(), "{path:?}: no PUT");
+            let head_key = head_object_key(&tenant(), Signal::Logs);
+            let after = store.inner.get(&head_key, GetRange::Full).await;
+            assert_eq!(
+                after.expect("HEAD").data,
+                stored,
+                "{path:?}: HEAD unchanged"
+            );
+
+            // The fold this fixture sets up does write once HEAD is out of the
+            // way, so the refusal is what kept the store as it was.
+            store.inner.delete(&head_key).await.expect("delete HEAD");
+            let rebuilt = fold(now_at_seal(DAY_D + 26), &[], None).await;
+            assert!(rebuilt.expect("a fold with no HEAD").rebuilt, "{path:?}");
+            let head = read_signal_head(&store.inner, Signal::Logs).await;
+            assert_eq!(head.rollups, None, "{path:?}");
+            assert_eq!(head.format_version, HEAD_FORMAT_VERSION_1, "{path:?}");
+            let entries = head_entries(&store.inner, &head).await;
+            assert_eq!(
+                entries.len(),
+                5,
+                "{path:?}: every commit is in the new HEAD"
+            );
+        }
+    }
+
+    #[test]
+    fn rollup_keys_name_their_day_or_hour_and_the_hash_prefix() {
+        let mut blake3 = [0xab; 32];
+        blake3[7] = 0x01;
+        blake3[8] = 0xff;
+        // Literal, so a change of the frozen key layout fails here. 2024-02-29
+        // is day 19782.
+        assert_eq!(
+            rollup_part_object_key(&tenant(), 19_782, &blake3),
+            "t/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd/catalog/m/idx/20240229.ababababababab01.rday"
+        );
+        assert_eq!(
+            rollup_manifest_object_key(&tenant(), 19_782 * 24 + 13, &blake3),
+            "t/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd/catalog/m/idx/20240229T13.ababababababab01.rroot"
+        );
+    }
+
     struct FixedCompatClock(i64);
 
     impl compat::CompatClock for FixedCompatClock {
@@ -12710,7 +12962,7 @@ pub(crate) mod tests {
         // first and returns `UnsupportedHeadVersion`.
         let head_key = head_object_key(&tenant(), Signal::Metrics);
         let newer_head = SnapshotHead {
-            format_version: 3,
+            format_version: 4,
             ..Default::default()
         };
         let newer_bytes = newer_head.encode_to_vec();
@@ -12733,7 +12985,7 @@ pub(crate) mod tests {
             matches!(
                 err,
                 CatalogError::UnsupportedHeadVersion { format_version }
-                    if format_version == 3
+                    if format_version == 4
             ),
             "expected UnsupportedHeadVersion, got {err:?}"
         );
@@ -12870,7 +13122,7 @@ pub(crate) mod tests {
 
         let head_key = head_object_key(&tenant(), Signal::Metrics);
         let newer_bytes = SnapshotHead {
-            format_version: 3,
+            format_version: 4,
             watermark_hour: 10,
             ..Default::default()
         }
@@ -12894,7 +13146,7 @@ pub(crate) mod tests {
             matches!(
                 err,
                 CatalogError::UnsupportedHeadVersion { format_version }
-                    if format_version == 3
+                    if format_version == 4
             ),
             "expected UnsupportedHeadVersion, got {err:?}"
         );

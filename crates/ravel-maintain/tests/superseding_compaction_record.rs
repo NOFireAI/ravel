@@ -433,6 +433,7 @@ async fn put_head_with(store: &dyn ObjectStoreBackend, entries: Vec<SnapshotEntr
         created_unix_ns: 0,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     store
         .put(

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc af36e09eedb3c10ef78abf0d4f1c1ab4d72f4eb426f8ad81aaedc5a3868a1152 # a rollup object accepted with a section checksum or the row rules skipped

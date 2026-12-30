@@ -461,6 +461,7 @@ async fn put_head_naming(store: &dyn ObjectStoreBackend, record: &CompactionReco
         created_unix_ns: 1,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     store
         .put(
@@ -504,6 +505,7 @@ fn reach_with_header_refs(
         created_unix_ns: 1,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     let part = DecodedPart {
         header: SnapshotPartHeader {

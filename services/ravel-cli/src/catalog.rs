@@ -2830,6 +2830,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = ravel_catalog::encode_head(&head).expect("encode head");
         store
@@ -2940,6 +2941,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -3706,6 +3708,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(

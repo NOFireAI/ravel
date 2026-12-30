@@ -4359,7 +4359,9 @@ impl CatalogSweepOutcome {
 ///   like every other physical delete here.
 /// - **Fail-closed on a corrupt HEAD.** A HEAD present but undecodable aborts
 ///   the pass with an error and deletes nothing, so a corrupt HEAD can never
-///   make the live snapshot look unreferenced.
+///   make the live snapshot look unreferenced. A HEAD that names a rollup
+///   manifest does the same: this build does not read which `.rday` parts the
+///   manifest names.
 ///
 /// Per (tenant, signal), not per shard: catalog objects carry no shard
 /// dimension, so a driver calls this once per (tenant, signal) per tick, like
@@ -4518,8 +4520,9 @@ pub async fn sweep_unreferenced_catalog_objects(
 
 /// The outcome of reading the catalog HEAD for one `(tenant, signal)`.
 /// [`Self::Absent`] is the no-anchor case rule 5 must not sweep against; a
-/// present but undecodable HEAD is not represented here at all, because
-/// [`read_head_reference`] fails the whole pass on it (fail-closed).
+/// present HEAD that does not decode or that names a rollup manifest is not
+/// represented here at all, because [`read_head_reference`] fails the whole
+/// pass on it (fail-closed).
 enum HeadReference {
     /// HEAD is present and decoded: the set of keys it names (every
     /// `parts[].key`, the optional `postings.key`, each part's optional
@@ -4539,7 +4542,8 @@ enum HeadReference {
 /// Read the catalog HEAD for one `(tenant, signal)` into a [`HeadReference`].
 /// An absent HEAD is [`HeadReference::Absent`] (the no-anchor case, swept
 /// nothing); a present but undecodable HEAD is a fail-closed error so the pass
-/// deletes nothing rather than treat a live snapshot as unreferenced.
+/// deletes nothing rather than treat a live snapshot as unreferenced. So is a
+/// HEAD that names a rollup manifest (`SnapshotHead` field 14).
 async fn read_head_reference(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
@@ -4569,6 +4573,18 @@ async fn read_head_reference(
                     )));
                 }
             };
+            // The manifest names `.rday` parts under the `idx/` prefix this
+            // pass lists, and this build does not read it, so the reference
+            // set is not known. Task R3 (#5730) replaces this with the
+            // manifest and the parts it names.
+            if let Some(rollups) = &head.rollups {
+                return Err(MaintainError::Invariant(format!(
+                    "catalog sweep: HEAD at {head_key} names rollup manifest {}, which this \
+                     build does not read; deleting nothing this pass rather than treating the \
+                     rollup objects as unreferenced",
+                    rollups.key
+                )));
+            }
             let mut referenced =
                 HashSet::with_capacity(head.parts.len() * 2 + usize::from(head.postings.is_some()));
             for part in &head.parts {
@@ -7471,6 +7487,7 @@ mod tests {
             created_unix_ns: 0,
             postings,
             shard_generation_count: 1,
+            rollups: None,
         };
         let bytes = ravel_catalog::encode_head(&head).expect("valid HEAD encodes");
         store
@@ -7536,6 +7553,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let bytes = ravel_catalog::encode_head(&head).expect("valid HEAD encodes");
         let stale_ref = SnapshotColumnStatsPartRef {
@@ -9048,6 +9066,7 @@ mod tests {
                 created_unix_ns: 0,
                 postings: None,
                 shard_generation_count: 1,
+                rollups: None,
             };
             Bytes::from(ravel_catalog::encode_head(&head).expect("valid swapped HEAD"))
         };
@@ -9173,6 +9192,79 @@ mod tests {
             present(&store, &part).await,
             "no object is deleted when the HEAD cannot be decoded"
         );
+    }
+
+    /// A HEAD that names a rollup manifest names its `.rday` parts through it,
+    /// so the pass knows no complete reference set and fails, whether the
+    /// first HEAD read or the re-verify read finds it. The `.csnap` is the
+    /// control: nothing names it, and the same pass deletes it once HEAD names
+    /// no manifest.
+    #[tokio::test]
+    async fn the_sweep_deletes_nothing_when_head_names_a_manifest() {
+        let tenant = tenant();
+        let signal = Signal::Metrics;
+        let store = MemoryStore::new();
+        let config = CompactorConfig::default();
+        let clock = FixedClock::new(config.protection_horizon_ns.saturating_mul(2));
+        let idx = catalog_idx_prefix(&tenant, signal);
+        let snap = catalog_snap_prefix(&tenant, signal);
+        let part = format!("{idx}20251231.aaaa.rday");
+        let manifest = format!("{idx}20251231T00.bbbb.rroot");
+        let unreferenced = format!("{snap}20251231T00.cccc.csnap");
+        let named = format!("{snap}20251231T00.dddd.csnap");
+        let objects = [&part, &manifest, &unreferenced, &named];
+        for key in objects {
+            put_catalog_object(&store, key).await;
+        }
+        put_head(
+            &store,
+            &tenant,
+            signal,
+            vec![part_ref(&named, [1; 32])],
+            None,
+        )
+        .await;
+        let head_key = catalog_head_key(&tenant, signal);
+        let plain = store.get(&head_key, GetRange::Full).await.expect("HEAD");
+        let mut head = ravel_catalog::decode_head(&plain.data).expect("HEAD decodes");
+        head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
+            key: manifest.clone(),
+            blake3: vec![2; 32],
+            size: 1,
+        });
+        head.format_version = 3;
+        let naming = Bytes::from(ravel_catalog::encode_head(&head).expect("a version 3 HEAD"));
+
+        // HEAD names no manifest at the pass's first read and one at the
+        // re-verify read.
+        let swapping = HeadSwapStore::new(store, head_key.clone(), naming, 2);
+        for read in ["re-verify", "first"] {
+            let refused = sweep_unreferenced_catalog_objects(
+                &swapping, &clock, &config, &NoLeases, &tenant, signal,
+            )
+            .await;
+            assert!(
+                matches!(&refused, Err(MaintainError::Invariant(why)) if why.contains(&manifest)),
+                "{read}: {refused:?}"
+            );
+            for key in objects {
+                assert!(present(&swapping, key).await, "{read}: {key} deleted");
+            }
+        }
+        assert_eq!(swapping.head_get_count(), 3, "two reads, then one");
+
+        swapping
+            .put(&head_key, plain.data, PutOptions::default())
+            .await
+            .expect("put the HEAD without a manifest");
+        let outcome = sweep_unreferenced_catalog_objects(
+            &swapping, &clock, &config, &NoLeases, &tenant, signal,
+        )
+        .await
+        .expect("a HEAD that names no manifest");
+        assert_eq!((outcome.deleted, outcome.deleted_csnap), (3, 1));
+        assert!(present(&swapping, &named).await);
+        assert!(!present(&swapping, &unreferenced).await);
     }
 
     const CATALOG_SWEEP_FAILS_CLOSED: &str =
@@ -9734,6 +9826,7 @@ mod tests {
             created_unix_ns: 1,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
