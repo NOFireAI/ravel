@@ -1,12 +1,17 @@
 //! The merge of one series' runs, pinned by bit pattern.
 //!
 //! `shared_merge_golden.txt` holds the engine's merged output for each fixture
-//! below, recorded before the merge moved out of this crate (issue #5789).
+//! below, recorded before the merge moved to ravel-segment (issue #5789). The
+//! engine's merge, its streaming fold and the public entry point
+//! `ravel_promql::series_merge::merge_series` must each still produce it.
 
 use std::fmt::Write as _;
 
+use proptest::prelude::*;
+use ravel_promql::series_merge::{MergedSeries, RunValues, SourceRun, merge_series};
 use ravel_promql::{FloatHistogram, HistogramSample};
-use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint};
+use ravel_segment::merge::RunMergeError;
+use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint, ValueKind};
 use ravel_types::{LabelSet, Sample, SeriesId};
 
 use super::*;
@@ -63,7 +68,7 @@ fn priorities(
     )
 }
 
-/// Samples of the named series 0 of every call of a fold shape.
+/// The run of series 0 in every call of the fold's shape C.
 fn shape_c_series() -> Vec<SeriesRun> {
     run_fold_support::shape_c()
         .expect("shape C")
@@ -403,8 +408,11 @@ fn render(name: &str, samples: &[Sample], histograms: &[HistogramSample]) -> Str
     out
 }
 
-/// The engine's own merges over the fixture, one segment per run.
-fn engine_output(fixture: &Fixture) -> String {
+/// Scalar and histogram runs, one segment per run, as the fetcher returns
+/// them.
+type Fetched = (Vec<Vec<FetchedSeriesSoa>>, Vec<Vec<FetchedHistogramSeries>>);
+
+fn fetched(fixture: &Fixture) -> Fetched {
     let provenance = |priorities: &RunPriorities| match priorities {
         RunPriorities::RunWide(prefix) => (*prefix, None),
         RunPriorities::PerSample(column) => ((0, 0, 0), Some(column.clone())),
@@ -443,6 +451,12 @@ fn engine_output(fixture: &Fixture) -> String {
             }]
         })
         .collect();
+    (scalar, histogram)
+}
+
+/// The engine's own merges over the fixture.
+fn engine_output(fixture: &Fixture) -> String {
+    let (scalar, histogram) = fetched(fixture);
     let samples = merge_soa_runs(scalar, usize::MAX, usize::MAX)
         .expect("scalar merge")
         .pop()
@@ -456,6 +470,58 @@ fn engine_output(fixture: &Fixture) -> String {
     render(&fixture.name, &samples, &histograms)
 }
 
+/// The engine's streaming fold over the fixture, one absorb per run.
+fn fold_output(fixture: &Fixture) -> String {
+    let budget = Arc::new(ravel_memory::MemoryBudget::unlimited());
+    let (scalar, histogram) = fetched(fixture);
+    let mut fold = ScalarFold::new(Arc::clone(&budget), usize::MAX);
+    for call in scalar {
+        fold.absorb(call).expect("absorb");
+    }
+    let samples = fold
+        .into_series(usize::MAX, &mut Vec::new())
+        .expect("finish")
+        .pop()
+        .map(|s| s.samples)
+        .unwrap_or_default();
+    let mut fold = HistogramFold::new(budget, usize::MAX);
+    for call in histogram {
+        fold.absorb(call).expect("absorb");
+    }
+    let histograms = fold
+        .into_series(usize::MAX, &mut Vec::new())
+        .expect("finish")
+        .pop()
+        .map(|s| s.samples)
+        .unwrap_or_default();
+    render(&fixture.name, &samples, &histograms)
+}
+
+/// The fixture's runs as the public entry point takes them.
+fn source_runs(fixture: &Fixture) -> Vec<SourceRun> {
+    let scalar = fixture.scalar.iter().map(|r| SourceRun {
+        kind: ValueKind::Scalar,
+        timestamps: r.timestamps.clone(),
+        values: RunValues::Scalar(r.values.clone()),
+        priorities: r.priorities.clone(),
+    });
+    let histogram = fixture.histogram.iter().map(|r| SourceRun {
+        kind: ValueKind::Histogram,
+        timestamps: r.timestamps.clone(),
+        values: RunValues::Histogram(r.values.clone()),
+        priorities: r.priorities.clone(),
+    });
+    scalar.chain(histogram).collect()
+}
+
+fn shared_output(name: &str, runs: Vec<SourceRun>) -> String {
+    let MergedSeries {
+        samples,
+        histograms,
+    } = merge_series(runs).expect("shared merge");
+    render(name, &samples, &histograms)
+}
+
 /// The recorded output of the fixture called `name`.
 fn golden(name: &str) -> String {
     let header = format!("fixture {name}\n");
@@ -467,11 +533,6 @@ fn golden(name: &str) -> String {
 
 #[test]
 fn the_shared_merge_equals_the_engine_merge_on_every_dedup_fixture() {
-    if let Ok(out) = std::env::var("RECORD_GOLDEN") {
-        let text: String = fixtures().iter().map(engine_output).collect();
-        std::fs::write(out, text).expect("record");
-        return;
-    }
     let fixtures = fixtures();
     assert_eq!(
         GOLDEN.matches("fixture ").count(),
@@ -479,11 +540,137 @@ fn the_shared_merge_equals_the_engine_merge_on_every_dedup_fixture() {
         "each fixture is recorded once"
     );
     for fixture in &fixtures {
-        assert_eq!(
-            engine_output(fixture),
-            golden(&fixture.name),
-            "engine, {}",
-            fixture.name
+        let name = &fixture.name;
+        let want = golden(name);
+        let runs = source_runs(fixture);
+        assert_eq!(shared_output(name, runs.clone()), want, "shared, {name}");
+        let reversed = runs.into_iter().rev().collect();
+        assert_eq!(shared_output(name, reversed), want, "reversed, {name}");
+        assert_eq!(engine_output(fixture), want, "engine, {name}");
+        assert_eq!(fold_output(fixture), want, "fold, {name}");
+    }
+}
+
+/// Every error of the shared merge reaches a query as the variant and message
+/// it had when the merge was the engine's own.
+#[test]
+fn the_shared_merge_errors_keep_their_query_error() {
+    let cases = [
+        (
+            RunMergeError::NonMonotonicSamples { prev: 5, next: 3 },
+            "NonMonotonicSamples { prev: 5, next: 3 }",
+            "decoded segment run is not ascending by timestamp: 5 was followed by 3",
+        ),
+        (
+            RunMergeError::PrioritySampleCountMismatch {
+                priorities: 2,
+                samples: 3,
+            },
+            "PrioritySampleCountMismatch { priorities: 2, samples: 3 }",
+            "run carries 2 per-sample dedup priorities but 3 samples; the column must be \
+             parallel to the samples",
+        ),
+        (
+            RunMergeError::TooManySamples { count: 4, max: 3 },
+            "TooManySamples { count: 4, max: 3 }",
+            "query matched 4 samples, exceeding the limit of 3",
+        ),
+    ];
+    for (error, variant, message) in cases {
+        let error = QueryError::from(error);
+        assert_eq!(format!("{error:?}"), variant);
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+/// Small integers, so value ties are common, and the bit patterns the order
+/// must keep apart: negative zero, NaN payloads of either sign and the marker.
+fn value_strategy() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        6 => (-3i8..=3).prop_map(f64::from),
+        1 => Just(-0.0f64),
+        1 => Just(f64::from_bits(0x7ff8_0000_0000_0001)),
+        1 => Just(f64::from_bits(0x7ff8_0000_dead_beef)),
+        1 => Just(f64::from_bits(0xfff8_0000_0000_0001)),
+        3 => Just(f64::from_bits(STALE_NAN_BITS)),
+    ]
+}
+
+/// One source's run over a few timestamps, duplicates included, with run-wide
+/// or per-sample provenance that ties often.
+fn source_strategy() -> impl Strategy<Value = (Vec<i64>, Vec<f64>, RunPriorities)> {
+    (
+        (0i64..3, 0u64..2, 0u64..2),
+        prop::collection::vec((0i64..8, value_strategy(), 0i64..3, 0u32..3), 0..10),
+        any::<bool>(),
+    )
+        .prop_map(|(prefix, mut samples, per_sample)| {
+            samples.sort_by_key(|s| s.0);
+            let column: Vec<SamplePriority> = samples
+                .iter()
+                .map(|s| SamplePriority {
+                    created_unix_ns: s.2,
+                    writer_epoch: prefix.1,
+                    writer_seq: prefix.2,
+                    in_page_index: s.3,
+                })
+                .collect();
+            (
+                samples.iter().map(|s| s.0).collect(),
+                samples.iter().map(|s| s.1).collect(),
+                priorities(per_sample.then_some(column), prefix.0, prefix.1, prefix.2),
+            )
+        })
+}
+
+/// The distinct timestamps of `runs`, ascending.
+fn distinct<'a>(runs: impl Iterator<Item = &'a Vec<i64>>) -> Vec<i64> {
+    let set: std::collections::BTreeSet<i64> = runs.flatten().copied().collect();
+    set.into_iter().collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// The streaming fold and the shared merge give the same samples for a
+    /// series of up to four sources per kind, by bit pattern, and those
+    /// samples are strictly ascending over exactly the timestamps the sources
+    /// hold.
+    #[test]
+    fn the_streaming_fold_and_the_shared_merge_agree(
+        scalar in prop::collection::vec(source_strategy(), 0..=4),
+        histogram in prop::collection::vec(source_strategy(), 0..=4),
+    ) {
+        let fixture = Fixture {
+            name: "random".to_string(),
+            scalar: scalar
+                .into_iter()
+                .map(|(timestamps, values, priorities)| SeriesRun {
+                    timestamps,
+                    values,
+                    priorities,
+                })
+                .collect(),
+            histogram: histogram
+                .into_iter()
+                .map(|(timestamps, sums, priorities)| HistogramSeriesRun {
+                    timestamps,
+                    values: sums
+                        .into_iter()
+                        .map(|sum| histogram_merge_tests::histogram_value(Some(sum), 0.0))
+                        .collect(),
+                    priorities,
+                })
+                .collect(),
+        };
+        let merged = merge_series(source_runs(&fixture)).expect("shared merge");
+        prop_assert_eq!(
+            render(&fixture.name, &merged.samples, &merged.histograms),
+            fold_output(&fixture)
         );
+        let got: Vec<i64> = merged.samples.iter().map(|s| s.ts_ns).collect();
+        prop_assert_eq!(got, distinct(fixture.scalar.iter().map(|r| &r.timestamps)));
+        let got: Vec<i64> = merged.histograms.iter().map(|s| s.ts_ns).collect();
+        prop_assert_eq!(got, distinct(fixture.histogram.iter().map(|r| &r.timestamps)));
     }
 }

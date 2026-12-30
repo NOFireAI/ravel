@@ -4131,7 +4131,7 @@ fn run_priority_column(
     provenance: &[Option<Vec<SampleProvenance>>],
     run_index: usize,
 ) -> Option<Vec<SamplePriority>> {
-    provenance.get(run_index).and_then(Clone::clone)
+    provenance.get(run_index).cloned().flatten()
 }
 
 /// The per-sample priority column for an L0 emission unit (one series, runs
