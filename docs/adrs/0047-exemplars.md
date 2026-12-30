@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Ravel ingests OpenTelemetry metrics, logs, and traces, and it can correlate

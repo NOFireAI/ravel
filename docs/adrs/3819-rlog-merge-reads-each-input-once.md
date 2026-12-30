@@ -4,6 +4,9 @@
 - Date: 2026-11-04
 - Refs: #3819, #3492, #3802, #2861, ADR-0018, ADR-0032, ADR-0065, ADR-0699, ADR-0979, ADR-2135
 
+Amends: ADR-0032, ADR-0065
+Amended-by: ADR-3853
+
 ## Context
 
 An RLOG L0 to L1 merge reads each input row group once per stream it carries.

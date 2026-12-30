@@ -7,6 +7,8 @@ the same tenant (#2773, P1 and P1b comments). The hot path did not change
 between the two commits. Every `file:line` citation below is read at main
 154c9477f.
 
+Amends: none
+
 Statement sets named once and used throughout: **I** = {q2, q3, q4, q8,
 q30}, the integer scans; **S** = {q11, q12, q13, q25, q26, q27}, the
 declared-string scans; **L** = {q21, q22, q23, q24}, the `LIKE`

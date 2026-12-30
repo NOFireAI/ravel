@@ -2,6 +2,10 @@
 
 Status: Accepted
 
+Amends: ADR-1696 (the kind environment's upload integrity setting), ADR-1727 (the launchers that create a bucket), ADR-4158 (D8, the contract job's backends)
+Amended-by: ADR-0050, ADR-0106, ADR-1731
+Superseded-by: ADR-0065 (the single-replica maintain pin and Recreate)
+
 Deployment and operations tooling only: no change to any frozen contract
 (RSEG layout, proto schemas, series identity, commit tokens, object key
 layout) and no change to ingest or query semantics.

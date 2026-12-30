@@ -4,6 +4,8 @@ Status: Accepted (2026-10-14).
 Implemented: the declared-column resolver and extractors in
 `crates/ravel-sql/src/logs_pushdown.rs`.
 
+Amends: none
+
 ## Context
 
 RLOG persists two pruning primitives that the SQL pushdown path never

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0051 (dividing a fleet-wide cap by the replica count), ADR-0055 (the Gateway role's admission-snapshot write)
+Amended-by: ADR-0069
+
 ADR-0051 shipped `AdmissionController` -- active-series, active-stream,
 byte-rate, and series-creation-rate caps -- enforced entirely per
 process. A tenant routed across N ingest replicas gets N times the

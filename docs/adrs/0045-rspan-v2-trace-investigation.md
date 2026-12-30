@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0041
+Amended-by: ADR-0054, ADR-2904
+
 ## Context
 
 RSPAN v1 (ADR-0041) got the two hard decisions right. Records sort by

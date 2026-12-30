@@ -7,6 +7,8 @@ Issue: #2983.
 Builds on: ADR-2904 (cross-signal SQL statements), ADR-2707 (exact-key
 index). Amends nothing.
 
+Amends: none
+
 ## Context
 
 ADR-2904 lets one SQL statement join two signal tables, for example

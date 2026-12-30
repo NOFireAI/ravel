@@ -7,6 +7,9 @@ persistent format and no query answer. It adds an admission scope to the
 query read cache, turns it on in the searchbench adapter, and amends
 ADR-4991 decision 3.
 
+Amends: ADR-4991 (decision 3)
+Amended-by: ADR-5173
+
 ## Context
 
 ADR-4991 decision 3 is titled "data off, metadata on". It gives as its

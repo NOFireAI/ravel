@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0027
+
 Amended by ADR-0027: v3 as a readable version is retired, while the
 histogram value model and HIST_PAGES sections decided here continue in
 v5. This ADR records the decision, the internal value model, the

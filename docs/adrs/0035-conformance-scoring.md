@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Builds on ADR-0007/ADR-0021 (the PromQL differential approach and
 full-evaluator scope), ADR-0013/ADR-0033 (the DataFusion SQL surface), and
 the accepted-divergence records ADR-0025 and ADR-0030.

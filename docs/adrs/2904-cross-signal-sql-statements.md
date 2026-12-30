@@ -3,10 +3,10 @@
 Status: Accepted
 Date: 2026-10-11
 Epic: #2904
-Amends: ADR-0033 ("One SQL endpoint, two tables, exactly one registered per
-session", and the premise of Rejected alternative C), ADR-0045 decision 5,
-ADR-1101 decision 1, ADR-2040 D6 (a Parquet table beside a signal table).
-Each carries an amendment section pointing here.
+
+Amends: ADR-0033 ("One SQL endpoint, two tables, exactly one registered per session", and the premise of Rejected alternative C), ADR-0045 (decision 5), ADR-1101 (decision 1), ADR-1374 (the one-table rule of the SQL tools), ADR-2040 (D6, a Parquet table beside a signal table)
+
+Each amended ADR carries an amendment section pointing here.
 
 ## Context
 

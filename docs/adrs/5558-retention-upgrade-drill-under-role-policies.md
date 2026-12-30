@@ -5,6 +5,8 @@ which was struck on 2026-12-28. Epic #5558. The number is the
 epic issue number. It changes no persistent format and no retention rule. It adds one
 alert rule and one dashboard panel to the shipped set.
 
+Amends: none
+
 ## Context
 
 The engineering review of 2026-12-25 puts this first: prove that expired,

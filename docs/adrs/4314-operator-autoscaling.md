@@ -4,6 +4,8 @@
 - Date: 2026-11-16
 - Refs: #4314, ADR-0065, ADR-1693, ADR-3718
 
+Amends: none
+
 ## Context
 
 Every Ravel compute process is disposable and needs no leader or quorum

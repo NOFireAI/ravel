@@ -5,6 +5,9 @@
 - Refs: #4158, ADR-0002, ADR-0008, ADR-0034, ADR-0050, ADR-0055, ADR-0072,
   ADR-1685, ADR-2040, ADR-2637, ADR-3456
 
+Amends: none
+Amended-by: ADR-0034
+
 ## Context
 
 Object storage is Ravel's only durable store. The commit protocol (ADR-0002)

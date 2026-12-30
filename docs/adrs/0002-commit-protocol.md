@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Superseded-by: ADR-0010 (the publish sequence's verify step and the v1 commit token)
+
 ## Context
 
 An uploaded data object must not be visible until published, retries must be

@@ -4,6 +4,9 @@
 - Date: 2026-11-05
 - Refs: #3853, #3819, #3854, #3855, #3856, #3492, ADR-0018, ADR-0032, ADR-0046, ADR-0065, ADR-0699, ADR-0979, ADR-1029, ADR-1702, ADR-2135, ADR-3492, ADR-3819
 
+Amends: ADR-0032 (the input read concurrency default), ADR-0060 (decision 1, `ravel-server`'s log writer), ADR-0065, ADR-0109, ADR-0979, ADR-1702 (compaction encodes on idle cores leave the read gate), ADR-3819
+Amended-by: ADR-5213
+
 ## Context
 
 ADR-3819 made the RLOG L0 to L1 merge read each input once by holding the

@@ -7,6 +7,9 @@ adds a request tally to `ravel-object-store`, one counter to
 additive field to a wire message under `proto/`. It amends ADR-0927
 decision 8 and ADR-4991's cost reporting.
 
+Amends: ADR-0927 (decision 8), ADR-4991 (cost reporting)
+Amended-by: ADR-5259
+
 ## Context
 
 ADR-0927 decision 8 says every request figure in this repository is a

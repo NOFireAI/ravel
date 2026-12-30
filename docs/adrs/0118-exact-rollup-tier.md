@@ -1,8 +1,10 @@
 # ADR-0118: an exact rollup tier for long-range metrics, bound to the acceleration matrix
 
-Status: Accepted (2026-12-04). Ticket #118, epic #4749. It amends no ADR
-as it stands; decision (e) needs an amendment to ADR-4747 (task A1),
-approved by the owner on its own.
+Status: Accepted (2026-12-04). Ticket #118, epic #4749. Its 2026-12-30 amendment changes ADR-5060 decision 9, and the amendment
+to ADR-4747 that decision (e) needs (task A1) landed in ADR-4747 on
+2026-12-30.
+
+Amends: ADR-4747 (the rollup as a carrier and in the completion rule), ADR-5060 (decision 9, when the rollup tier is built)
 
 Builds on ADR-3694 (decision 8: exact acceleration is a matrix and an
 oracle, no lossy tier; decision 6: the L2 trigger), the exact acceleration

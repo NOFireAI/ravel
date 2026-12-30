@@ -4,6 +4,9 @@
 - Date: 2026-09-26
 - Refs: #2014, #1463, #1196, ADR-1196, ADR-0996, ADR-0904, #1707
 
+Amends: ADR-0996, ADR-1196
+Superseded-by: ADR-2023
+
 ## Context
 
 ADR-1196 kept `cost-based` as the default logs fetch policy. At the reference

@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 PromQL range-vector semantics (lookback, staleness, counter resets, native

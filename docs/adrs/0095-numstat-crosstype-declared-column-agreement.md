@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Migration class: A (bulk data objects), ADR-0066 decision 4. Convergence is
 by retention and re-ingest only. The pre-release regime of ADR-0027 applies:
 exactly one supported RLOG trailer version, and v2 read and write support is

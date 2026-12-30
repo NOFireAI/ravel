@@ -4,8 +4,9 @@ Status: Accepted. The 2026-10-14 amendments at the end were approved by
 the maintainer in their revised text on 2026-10-14.
 Date: 2026-10-10
 Epic: #2793
-Amends: ADR-0076 decision 4 (adds a second axis; the aged flush stays the
-default)
+
+Amends: ADR-0076 (decision 4: a second axis, the aged flush stays the default)
+Amended-by: ADR-5361
 
 ## Context
 

@@ -2,6 +2,9 @@
 
 Status: accepted
 
+Amends: none
+Supersedes: ADR-0039 (decision 2's empty-`data` claim, for two reserved family names)
+
 ## Context
 
 Issue #1103. README.md:63-65 states that logs are queryable over SQL only

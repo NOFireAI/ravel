@@ -2,6 +2,10 @@
 
 Status: Accepted (amended 2026-09-02, see "Amended 2026-09-02" below)
 
+Amends: none
+Amended-by: ADR-2023, ADR-2414, ADR-3326
+Superseded-by: ADR-1195 (the GET-concurrency default that also sets the SQL partition count)
+
 ## Context
 
 Several budgets that decide whether a large analytical query completes

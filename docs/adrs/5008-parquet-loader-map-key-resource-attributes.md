@@ -6,6 +6,8 @@ identity, its hash and `shard_for_log` stay as they are. It adds one optional
 key to the `ravel-cli load --mapping` TOML and uses it in the searchbench
 adapter's mapping.
 
+Amends: none
+
 ## Context
 
 The searchbench 1B run (#4994, run `searchbench-20261209T040223Z-87510-16629`)

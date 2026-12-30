@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0062 (section 2d's audit-prefix transcription)
+Amended-by: ADR-0106, ADR-1727
+
 Amended by ADR-1727: the startup probes answer affirmatively on
 S3-compatible backends, the fatal set grows to the contract's required
 conditions, and two gauges (`conditions_failed`, `conditions_unknown`) join

@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #117. Amends ADR-1294 (the one-alert-per-rule
 premise in its Context). Amended 2026-09-26 (unique rule id amendment).
 
+Amends: ADR-1294 (the one-alert-per-rule premise in its Context)
+
 ## Context
 
 A PromQL alert rule evaluates to an instant vector, one entry per matched

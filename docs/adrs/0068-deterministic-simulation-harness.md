@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-3331
+
 ## Context
 
 Ravel already has most of the substrate deterministic simulation needs,

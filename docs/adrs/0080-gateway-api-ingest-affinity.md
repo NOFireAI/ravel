@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 `spec.gateway.ingestAffinity` today has exposure (hostnames, TLS, HTTP/gRPC

@@ -2,6 +2,10 @@
 
 Status: Accepted (superseded at first public release by ADR-0066)
 
+Amends: ADR-0017 (v3 as a readable version), ADR-0018 (v4 support), ADR-0026 (which versions the reader accepts)
+Amended-by: ADR-0531
+Superseded-by: ADR-0066 (at first public release, the single-supported-version policy)
+
 > ADR-0066 decision 1 supersedes this ADR's single-supported-version policy
 > *at, and only at, first public release* -- exactly the expiry this ADR's
 > own decision 7 anticipated. Until first release the single-version policy

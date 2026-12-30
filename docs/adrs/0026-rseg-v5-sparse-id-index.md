@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0018 (the compaction output version)
+Amended-by: ADR-0027
+
 Amended by ADR-0027: the reader accepts v5 only and all writers, L0
 included, emit v5. This ADR records the decision; docs/segment-format.md
 gains its "RSEG v5 amendment" section when the implementation lands, and

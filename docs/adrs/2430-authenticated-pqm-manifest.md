@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-10-08, issue #2430)
 
+Amends: ADR-2040
+
 This changes a persistent format: the `.pqm` manifest protobuf gains a field
 under an ADR-0066 Class C format-version bump, rolled out readers-first. It is
 never an in-place format edit.

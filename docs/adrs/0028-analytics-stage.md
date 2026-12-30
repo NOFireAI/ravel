@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Sibling constraints: ADR-0007 (PromQL differential gate) and ADR-0022
 (SQL floating aggregate exactness) are why neither existing query surface
 hosts this capability.

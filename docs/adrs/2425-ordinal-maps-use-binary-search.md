@@ -5,6 +5,8 @@ No persistent format changes. Every object an encoder produces stays
 byte-identical; this decision touches only how an encoder resolves an id to an
 ordinal while it builds the object.
 
+Amends: none
+
 ## Context
 
 Five functions build a map from a 128-bit id to a `u32` ordinal, probe it, and

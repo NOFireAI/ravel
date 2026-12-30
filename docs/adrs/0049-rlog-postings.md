@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Superseded-by: ADR-0849 (the global-inverted-index rejection only)
+
 ## Context
 
 Attribute equality is the most common predicate in log search, and Ravel

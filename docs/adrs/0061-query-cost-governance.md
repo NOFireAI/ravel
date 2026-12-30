@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: ADR-0055 (the role table, `admission/query/*`)
+
 ## Context
 
 ADR-0044 gave every query a `QueryAccounting` handle

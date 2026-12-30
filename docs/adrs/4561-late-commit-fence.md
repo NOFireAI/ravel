@@ -5,6 +5,9 @@ follow-ups and residuals below are tracked in #4750. The full analysis, with
 `file:line` citations on the checkout it was written against, is
 `antithesis/design-4561-late-commit-fence.md`.
 
+Amends: ADR-0018 (decision 1), ADR-1029, ADR-2708 (D3), ADR-4326 (decision 3, the late-commit fence mutant)
+Amended-by: ADR-3130, ADR-5060
+
 Migration classes touched (ADR-0066 decision 4): none. No persistent format,
 proto schema, series identity, commit token or object key changes. The rule
 reads the `last_modified` the store already returns on every listing.

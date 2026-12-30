@@ -4,6 +4,8 @@ Status: Accepted (2026-09-16). Amends ADR-0071 (the "dedicated fragment
 listener and per-tenant fragment capabilities" amendment, decisions 1 to 3).
 Issues #1689 and #1690.
 
+Amends: ADR-0071 (the dedicated fragment listener amendment, decisions 1 to 3)
+
 ## Context
 
 ADR-0071 has two distributed lanes. The PromQL lane dials a worker's

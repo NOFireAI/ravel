@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: ADR-0018 (verbatim run preservation)
+
 Migration class: A (bulk data objects), ADR-0066 decision 4. Convergence is
 by retention, by rewrite-on-touch, and by the `maintain migrate` job. The
 pre-release regime of ADR-0027 applies: exactly one supported version, and

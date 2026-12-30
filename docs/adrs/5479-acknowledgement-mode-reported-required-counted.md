@@ -6,6 +6,8 @@ built). Epic #5479. The number is the epic issue
 number. It changes no persistent format and no flush rule. It amends
 ADR-5361 decisions 1 and 3 and one of its Consequences.
 
+Amends: ADR-5361 (decisions 1 and 3, one Consequence)
+
 ## Context
 
 ADR-5361 made buffered the acknowledgement for an OTLP or OTAP request that

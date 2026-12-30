@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 Refs: #120
 
 ## Context

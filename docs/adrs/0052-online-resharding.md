@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0010 (section 9), ADR-0050 (section 5, the provisioning record's immutability)
+Amended-by: ADR-1642
+
 Depends on the durable per-(tenant, signal) provisioning record
 (ADR-0050 section 5). That record was specified but not yet implemented
 at the time of writing; this ADR extends its design rather than

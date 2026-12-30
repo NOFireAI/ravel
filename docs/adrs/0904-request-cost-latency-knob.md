@@ -7,6 +7,9 @@ and `services/ravel-server/src/query.rs`; decision 5's opens-by-shape
 counters stop at `QueryAccounting` and are not in the server's per-query
 stats (`accounting_stats_json` in `services/ravel-server/src/query.rs`).
 
+Amends: none
+Amended-by: ADR-2414
+
 Refs: epic #904. Builds on ADR-0107 (block-range logs fetch) and ADR-0088
 (operator-configurable query budgets); interacts with issue #862/#887 (the
 whole-segment fast path's projection-aware routing).

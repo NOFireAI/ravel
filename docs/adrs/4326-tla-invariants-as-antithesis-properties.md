@@ -8,6 +8,9 @@
   #4330 amendment below), ADR-0002, ADR-0020, ADR-0052,
   ADR-0064, ADR-0065
 
+Amends: ADR-1113 (D8, the traceability columns)
+Amended-by: ADR-4561
+
 ## Context
 
 `formal/tla` proves seven protocol designs in small models. Its 202

@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 We need S3, MinIO, and later GCS/Azure adapters with conditional creation,

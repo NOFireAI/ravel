@@ -4,6 +4,8 @@
 - Date: 2026-10-30
 - Refs: #3513, #3492, #3476, #1236, ADR-1170, ADR-1199, ADR-3492
 
+Amends: ADR-1170 (decision 3's hard carves)
+
 ## Context
 
 ADR-3492 decision 0 attributed the GETs the logs benchmark's stored-rows poll

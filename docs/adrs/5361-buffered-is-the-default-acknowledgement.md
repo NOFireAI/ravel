@@ -6,6 +6,9 @@ and its edges. It changes no persistent format and no flush rule. It amends
 ADR-2793 decision 1, which gave a request without a mode header the strict
 mode.
 
+Amends: ADR-2793 (decision 1)
+Amended-by: ADR-5479
+
 ## Context
 
 An OTLP or OTAP request picks its acknowledgement with the header

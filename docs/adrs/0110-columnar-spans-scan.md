@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+Amends: none
+
 ## Context
 
 ADR-0099 removed the columnar to rows to columnar pivot from the logs and

@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 ADR-0076 decision 2 makes per-tenant shard count an operator-facing cost

@@ -5,6 +5,8 @@ deduplication" consequence) and adds one key shape under the `idem/` prefix
 of the object key layout (docs/catalog-and-mvcc.md); migration class C,
 CAS-mutable, under ADR-0066 decision 4 and its R1 amendment.
 
+Amends: ADR-0089 (the "no deduplication" consequence)
+
 ## Context
 
 `ravel-cli load` re-ingests a whole file after a failure. The command's own

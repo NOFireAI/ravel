@@ -8,6 +8,9 @@ decisions 5 and 7, and ADR-2467. Code references are to main at `455bf2a76`,
 except the services/ravel-server ones in "Today's path" and decisions 2 and
 5, which the server wiring amendment re-points to the code after #5223.
 
+Amends: ADR-0069, ADR-0109 (decisions 5 and 7), ADR-2467, ADR-2708 (decision 2), ADR-3492, ADR-3853 (the idle tier's admission)
+Amended-by: ADR-5200
+
 Stage 0 was pre-registered on #5213 (comments 7732045184 and 7732742407)
 and reported in comment 7734732453.
 

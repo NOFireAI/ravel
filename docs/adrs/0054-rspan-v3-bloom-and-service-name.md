@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: ADR-0045 (RSPAN trailer version numbering)
+
 ## Context
 
 ADR-0045 decision 2 specified two things for "RSPAN v2": a per-block bloom

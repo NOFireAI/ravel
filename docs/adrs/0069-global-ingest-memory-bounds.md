@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0057 (the idle-tenant premise of sections 1 and 5), ADR-0084 (the uncharged inflate)
+Amended-by: ADR-5200, ADR-5213
+
 ## Context
 
 Ravel's memory model is configuration-bounded per tenant and per query,

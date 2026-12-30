@@ -4,6 +4,8 @@ Status: Accepted (2026-10-21). Builds on ADR-0071 (distributed read fan-out)
 and ADR-1689 (slice capability and fragment listener consolidation). Issue
 #1918.
 
+Amends: none
+
 ## Context
 
 Every distributed query process publishes one heartbeat record at

@@ -4,6 +4,9 @@ Status: Accepted (2026-10-14).
 Implemented: `TopKLateMaterialization` and `LogsRowFetchExec` in
 `crates/ravel-sql/src/late_materialization.rs`.
 
+Amends: none
+Amended-by: ADR-5060 (when implemented)
+
 The number is issue #774's, the ticket that produced this ADR, rather than
 epic #680's. The README's rule ("the number is the GitHub issue number of
 the epic that produced it") exists so parallel sessions cannot collide on a

@@ -4,6 +4,9 @@ Status: Accepted (2026-10-11). Issue: #2867 (epic). Owner-approved proposal:
 "Ravel development speed: structural changes" (2026-10-11), compiled from
 six sessions' own epics.
 
+Amends: none
+Amended-by: ADR-4034
+
 ## Context
 
 Over 2026-10-10 and 2026-10-11 the sessions working this repository

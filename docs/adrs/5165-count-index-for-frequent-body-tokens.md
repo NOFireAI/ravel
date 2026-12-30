@@ -4,6 +4,8 @@ Status: Accepted (2026-12-15). Issue #5165, under epic #5060. The number is
 the issue number. Amends ADR-5060 decision 3 (the index's direction) and
 decision 4 (coverage). No persistent format changes.
 
+Amends: ADR-5060 (decisions 3 and 4)
+
 This ADR authorizes one measurement, S1b, and records what it is measured
 against. Nothing a production process reads or writes changes. The structure
 measured holds exact per-block row counts for the frequent body tokens of one

@@ -2,6 +2,9 @@
 
 Status: Proposed
 
+Amends: none
+Amended-by: ADR-2509, ADR-5060 (when implemented)
+
 ## Context
 
 Issue #1199.

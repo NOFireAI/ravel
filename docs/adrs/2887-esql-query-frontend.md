@@ -4,6 +4,8 @@
 - Refs: #2887, ADR-0013, ADR-0022, ADR-0023, ADR-0035, ADR-0044, ADR-0090,
   ADR-0097, ADR-0954, ADR-1374, ADR-2040
 
+Amends: none
+
 ## Context
 
 Users who run Elasticsearch write ES|QL: a piped language in which each

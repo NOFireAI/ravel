@@ -9,6 +9,10 @@ attempts and `range_amplification` are not built, so decision 4's bands for
 those and three other figures have no producer
 (`crates/ravel-bench/src/cost_report_source.rs`).
 
+Amends: none
+Amended-by: ADR-2014, ADR-2023, ADR-2066, ADR-2414
+Superseded-by: ADR-1196 (the concurrency default of `latency-first`)
+
 Refs: epic #996. Builds on ADR-0904 (request-cost/latency knob, landed:
 `EngineConfig::logs_request_cost_bytes`, `--logs-request-cost-bytes`),
 ADR-0107 (block-range logs fetch), ADR-0699 decision 5 (fetch projection),

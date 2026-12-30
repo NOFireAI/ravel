@@ -2,6 +2,9 @@
 
 Status: Proposed
 
+Amends: none
+Amended-by: ADR-1685
+
 ## Context
 
 A flush pins its identity at flush open (ADR-0067): a shard actor reads the

@@ -2,6 +2,9 @@
 
 Status: proposed
 
+Amends: none
+Amended-by: ADR-2708
+
 ## Context
 
 Two independent measurements agree that the metrics ingest path is bound by

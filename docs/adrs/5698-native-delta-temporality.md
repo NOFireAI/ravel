@@ -6,6 +6,8 @@ version. It depends on ADR-0716 (accepted with this ADR; issues #716 and
 #789, both open and not built): that ADR has to be built before any delta
 point is accepted. This ADR does not restate its decisions.
 
+Amends: ADR-0016 (when implemented)
+
 ## Context
 
 Ravel rejects every OTLP Sum, Histogram and ExponentialHistogram whose
@@ -109,6 +111,7 @@ flowchart LR
    `format-drill` test version is defined as the newest real version plus
    one, so it moves from 8 to 9. ADR-3694 (Proposed) mentions a possible
    RSEG 8 for a value encoding; whichever is accepted second takes 9.
+   (ADR-3694 is Accepted, see the ADR-3694 status correction below.)
 
 4. **A series may change temporality, so ADR-0716 lands first.** Ingest
    keeps its per-buffer rule: one kind per series per buffer,
@@ -276,3 +279,13 @@ flowchart LR
   interpolate across them. The query guide states it.
 - Found while researching, not fixed here: the rejection text says "sums"
   when it fires for histograms (`crates/ravel-otlp/src/limits.rs:218`).
+
+## Correction (2026-12-30, #5701): ADR-3694 is Accepted, not Proposed
+
+<!-- amendment-applies: sections="Decision" pointer="ADR-3694 status correction" -->
+
+This is the ADR-3694 status correction. Decision 3 calls ADR-3694
+"Proposed". Its status is Accepted, dated 2026-11-13. The rest of the
+sentence stands.
+
+Refs: #5701

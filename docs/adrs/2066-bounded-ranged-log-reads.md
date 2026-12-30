@@ -7,6 +7,8 @@
 - Date: 2026-09-27
 - Refs: #2066, #2023, #1506, ADR-0107, ADR-0699, ADR-0996, ADR-1196, ADR-2014, ADR-2023
 
+Amends: ADR-0996
+
 ## Context
 
 Ravel reads a log object in one of two shapes. `cost-based`, the default,

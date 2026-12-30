@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Ravel ingests metrics today only via OTLP (gauge and cumulative sum) and

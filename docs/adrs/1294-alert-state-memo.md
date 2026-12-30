@@ -2,6 +2,9 @@
 
 Status: Proposed
 
+Amends: none
+Amended-by: ADR-0117
+
 ## Context
 
 The alert evaluator (`services/ravel-server/src/alerting.rs`) runs one tick
