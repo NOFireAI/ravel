@@ -9635,6 +9635,29 @@ mod tests {
         }
     }
 
+    /// A deleting pass GETs the manifest once at each of its two HEAD reads
+    /// and no part: neither a third GET of the manifest nor any GET of an
+    /// `.rday` reaches the rules here, which would fail it.
+    #[tokio::test]
+    async fn the_sweep_reads_a_named_manifest_once_per_head_read() {
+        let mut fixture = RollupSweep::new().await;
+        let fail = || Rule::new(Op::Get, ScriptedFault::Timeout);
+        let manifest = fixture.rollup.reference.key.clone();
+        let plan = FaultPlan::empty()
+            .with_rule(
+                fail()
+                    .with_key_contains(manifest)
+                    .with_occurrence(Occurrence::Nth(3)),
+            )
+            .with_rule(fail().with_key_contains(".rday"));
+        let store = FaultStore::new(std::mem::take(&mut fixture.store), plan);
+        let outcome = fixture.pass(&store).await.expect("no rule fires");
+        assert_eq!(outcome.deleted, 3);
+        assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 0);
+        fixture.pass(&store).await.expect_err("the third GET");
+        assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
+    }
+
     /// A fold lands between the pass's two HEAD reads, and its manifest lists
     /// an old part and is itself an old object, neither named at the first
     /// read. Both survive, and the `.csnap` nothing names goes.

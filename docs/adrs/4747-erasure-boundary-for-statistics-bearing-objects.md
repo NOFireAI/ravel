@@ -767,8 +767,10 @@ what HEAD does not name (near 4134 to 4200).
 (Two rows for the count index join this table; see the ADR-5255 count
 index amendment below.)
 
-(One row for the metrics rollup joins this table; see the metrics rollup
-amendment below.)
+(One row for the metrics rollup joins this table, and the `.csnap`, `.cstat`
+and `.kidx` row gains an exception while HEAD names a rollup manifest that
+cannot be read; see the metrics rollup amendment and the rollup hold
+correction below.)
 
 ### (f) HEAD exposure stated in the documents now
 
@@ -2466,7 +2468,9 @@ owner approved them on 2026-12-30 (#5723), with the recommended rule for a
 tombstoned bucket. No code implements any of this yet: at the date of this
 amendment no `.rday` or `.rroot` object is written or read, and the
 completion check has no rollup condition. Task #5730 implements the sweep
-and the completion check, and task #5731 the fold's builder.
+and the completion check, and task #5731 the fold's builder. (What ends each
+hold the third condition adds, and which signal shows it: see the rollup hold
+correction below.)
 
 - **Value inventory.** The rollup part is a carrier of erased data. For
   each series and event hour that holds only float samples it holds the
@@ -2536,3 +2540,60 @@ and the completion check, and task #5731 the fold's builder.
 | The `.rday` parts of a dropped day, the `.rroot` manifest that listed it, and a `.rday` part built but never named | the catalog sweep, once HEAD's manifest does not list the part, HEAD does not name the manifest, and each is older than `protection_horizon` (ADR-0118 decision (e) rule 5) | the `.csnap` row's bound, with `T_w` the object's own `last_modified`: `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked. Its exceptions are the `.csnap` row's: residuals 15 and 18, where it counts from `T_f`, and a hold over catalog keys, under which there is no bound (residual 5). One more comes with the rollup and covers every row the catalog sweep deletes, this one and the `.csnap`, `.cstat` and `.kidx` row alike: while HEAD names a manifest that cannot be read, that sweep deletes nothing, so none of them has a bound until the manifest is readable or replaced (ADR-0118 decision (d) rule 5) |
 
 Refs: #5727, #5723, #118
+
+## Correction (2026-12-30, #5730): what ends a rollup hold, and the exception on the `.csnap` row
+
+<!-- amendment-applies: sections="(e) Stale objects after an erasure|Amendment (2026-12-30, ADR-0118): the metrics rollup as a carrier" pointer="rollup hold correction" -->
+
+Task #5730 implements the third condition of the metrics rollup amendment and
+the sweep of ADR-0118 decision (d) rule 5. This section adds what that
+amendment left out and corrects the pointer under decision (e)'s table. It
+changes no decision and no persistent format.
+
+1. **What ends each hold.** The third condition can withhold `.done` in two
+   ways, and the amendment does not say what ends either.
+   - *A stale day.* The hold ends at the first pass that reads a HEAD whose
+     manifest lists no day that is stale over the bucket, or that names no
+     manifest. The fold that drops or rebuilds the day publishes it (ADR-0118
+     decision (d) rule 4, task #5731). A refold of the bucket's hour is not
+     what the hold waits for: HEAD's entries are the rewritten ones by then,
+     so the check queues no hour. Until #5731 lands nothing ends it, and
+     nothing starts it either: no fold writes a HEAD that names a manifest,
+     and the fold refuses to replace one.
+   - *A manifest that cannot be read.* The hold ends when the manifest is
+     readable, or when HEAD names another one that is, or none. For a manifest
+     that a newer build wrote, that takes a build that reads its version.
+2. **Which signal shows it.** Both holds count on
+   `ravel_maintain_erasure_requests_blocked_by_head`, and in a process with no
+   scheduled fold on
+   `ravel_maintain_erasure_requests_without_refold_route_total`, because the
+   check puts the request in `BucketErasureCompletion::blocked_by_head`. The
+   gauge does not tell the causes apart. A WARN line does, one for each
+   request and cause a pass finds: `erasure completion withheld by the rollup
+   manifest the catalog HEAD names`, with `cause` `stale_rollup_day` or
+   `rollup_manifest_unreadable`
+   (`a_rollup_hold_logs_its_cause_once_a_pass`).
+3. **What counts as a manifest that cannot be read.** The amendment names a
+   failed GET, a manifest that does not decode and a failed checksum or
+   version check. The code adds three: bytes whose size or blake3 is not the
+   one HEAD's reference states, and a header that names another tenant. The
+   sweep and the completion check use the same list
+   (`RollupManifestUnusable`, `crates/ravel-maintain/src/rollup_reference.rs`).
+4. **The exception on the older row.** The pointer under decision (e)'s table
+   said that one row joins it. The amendment's row also states an exception to
+   the row for the `.csnap` part, its `.cstat` and its `.kidx` leaves: while
+   HEAD names a manifest that cannot be read, the catalog sweep deletes
+   nothing for that tenant and signal, so that row has no bound either until
+   the manifest is readable or replaced. The pointer now says so.
+5. **How the check recomputes a digest.** Neither ADR states it in full. The
+   sources of an event hour are the entries of every part HEAD names whose
+   event-time bounds overlap `(start, start + 1 h]`, less the entries of an
+   ingest hour the part's reference lists in `retired_hours`, with equal
+   content hashes counted once, since a coverage digest takes a strictly
+   ascending list. The builder of #5731 has to pick its sources the same way:
+   a difference makes a day stale and withholds `.done`.
+6. **The predicted cost holds.** One manifest GET per HEAD read, no GET of a
+   `.csnap` part beyond the entry check's own, and no LIST, PUT or DELETE
+   (`completion_reads_the_rollup_manifest_once_per_head_read`).
+
+Refs: #5730, #5723
