@@ -431,7 +431,15 @@ echo '{"total": {"objects": 1}}'
 EOF
 # Ahead of the real ones in PATH: a sleep of 0.1 s, so that the 120 s bound of a
 # stop is 12 s here, and a python3 that cannot compute bill hours.
-mkdir "$TMP/fast" "$TMP/no-bill-bin"
+mkdir "$TMP/fast" "$TMP/no-bill-bin" "$TMP/judge-ok-bin"
+# A python3 whose judge passes whatever the run holds, so that the exit code of
+# a run is that of its economics.
+cat > "$TMP/judge-ok-bin/python3" << EOF
+#!/usr/bin/env bash
+[ "\${2:-}" != judge ] || exit 0
+exec "$(command -v python3)" "\$@"
+EOF
+chmod +x "$TMP/judge-ok-bin/python3"
 cat > "$TMP/fast/sleep" << EOF
 #!/usr/bin/env bash
 exec "$(command -v sleep)" 0.1
@@ -471,7 +479,7 @@ came_out() {
   cat "$TMP/$1/out"
   return "$(cat "$TMP/$1/code")"
 }
-for name in whole early stubborn no-bill; do
+for name in whole early stubborn no-bill judge-ok; do
   mkdir "$TMP/$name"
   printf good > "$TMP/$name/mode"
 done
@@ -485,6 +493,7 @@ RUNS+=("$!")
 wait "${RUNS[@]}"
 # It ends before it starts a server, so it can have the port of a finished run.
 whole early "${FREE[0]}"
+whole judge-ok "${FREE[1]}" "$TMP/judge-ok-bin"
 
 # The row passes only when the script itself ran ravel-cli cost ledger.
 expect "a run goes on to the judge" 1 "| ledger_exit_markdown | 0 | 0 | pass |" came_out whole
@@ -542,6 +551,8 @@ if [ -s "$TMP/whole/run/economics.md" ] && [ -s "$TMP/whole/run/economics.json" 
 else
   bad "a run leaves its economics"
 fi
+expect "a run whose judge passes fails on its economics" 1 "| resolve_lists_per_query | 5 | none | FAIL: missing |" \
+  came_out judge-ok
 expect "a run with no region profile says so" 1 "COST_LEDGER_REGION_PROFILE is not set" came_out stubborn
 if [ ! -e "$TMP/stubborn/run/profile-region.toml" ] && ! grep -q region "$TMP/stubborn/run/exits.tsv"; then
   ok "a run with no region profile is priced once"
@@ -575,7 +586,11 @@ def ledger(name, put, get, attempts=1297):
     return {
         "profile": {"name": name, "put_class_nanodollars": put, "get_class_nanodollars": get},
         "requests": {
-            "rows": [{"task": t, "op": o, "attempts": n, "request_nanodollars": 0 if c is None else (200 if o == "list" and t == "resolve" else n) * cost[c]}
+            # The ingest puts hold two aborts of multipart uploads, which bill
+            # nothing and are no data object's attempt.
+            "rows": [{"task": t, "op": o, "attempts": n + 2 * (o == "put"),
+                      "attempts_by_kind": {"whole": n, "multipart_abort": 2} if o == "put" else {"whole": n},
+                      "request_nanodollars": 0 if c is None else (200 if o == "list" and t == "resolve" else n) * cost[c]}
                      for t, o, n, c in rows],
             "total": {"attempts": attempts, "nanodollars": 3251200, "retries": 0,
                       "failed_calls_by_class": {"not_found": 549}},
@@ -593,9 +608,10 @@ def ledger(name, put, get, attempts=1297):
 write("run.txt", "run: canned\nserver: --mode all%s --metrics-tenant-labels\n" % ("" if how == "shards" else " --shards 4"))
 write("ledger.json", json.dumps(ledger("reference", 5000, 400)))
 write("before.prom", "".join(
-    'ravel_store_attempts_total{mode="all",op="%s",task="%s",kind="whole"} %d\n' % row
-    for row in (("put", "control", 3), ("list", "resolve", 2), ("multipart_part", "ingest", 1), ("get", "resolve", 10),
-                ("head", "control", 1), ("delete", "maintenance", 4), ("multipart_abort", "ingest", 6))))
+    'ravel_store_attempts_total{mode="all",op="%s",task="%s",kind="%s"} %d\n' % row
+    for row in (("put", "control", "whole", 3), ("list", "resolve", "whole", 2), ("put", "ingest", "multipart_part", 1),
+                ("get", "resolve", "range", 10), ("head", "control", "whole", 1), ("delete", "maintenance", "whole", 4),
+                ("put", "ingest", "multipart_abort", 6))))
 if how.startswith("region"):
     write("profile-region.toml", "")
     if how != "region-absent":
@@ -658,7 +674,7 @@ expect "a second ledger of other scrapes fails" 1 "| region_attempts_less_profil
 econ
 cp "$FIXTURE/report.json" "$TMP/econ/ledger.json"
 "$RUN" economics "$TMP/econ" > /dev/null 2>&1 || true
-for row in "resolve_lists_per_query | 5 | 0.200 | FAIL: outside the band" "ingest_attempts_per_data_put | 2 to 4 | 2.282 | pass" \
+for row in "resolve_lists_per_query | 5 | 0.200 | FAIL: outside the band" "ingest_attempts_per_data_put | 2 to 4 | 2.280 | pass" \
   "request_rows_repeated | 0 | 0 | pass"; do
   if grep -qF "| $row |" "$TMP/econ/economics.md"; then
     ok "in ravel-cli's own report: $row"

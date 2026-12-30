@@ -639,7 +639,10 @@ def judge(args):
 
 ATTEMPTS = "ravel_store_attempts_total"
 # The ops that bill nothing; every other op bills in one of the two tiers.
-FREE_OPS = ("delete", "multipart_abort")
+FREE_OPS = ("delete",)
+# An attempt of this kind bills nothing either; the server counts it under the
+# op "put".
+FREE_KIND = "multipart_abort"
 TIER2_OPS = ("get", "head")
 # GETs of resolve and plan that one query may add to its listings. Predicted:
 # the two runs behind the guide sent 2.4 a query.
@@ -685,9 +688,14 @@ def summed(rows, key, tasks=None, ops=None):
     ledger has no request rows at all: a task that sent nothing has no row."""
     if not rows:
         return []
+
+    def value(row):
+        free = (row.get("attempts_by_kind") or {}).get(FREE_KIND) or 0
+        return (row.get(key) or 0) - (free if key == "attempts" else 0)
+
     return [
         sum(
-            row.get(key) or 0
+            value(row)
             for row in rows
             if (tasks is None or row.get("task") in tasks) and (ops is None or column_of(row.get("op", "")) in ops)
         )
@@ -707,7 +715,7 @@ def startup(run):
     lines = samples(text_of(run, "before.prom"), ATTEMPTS)
     for labels, value in lines:
         tier = tier_of(labels.get("op", ""))
-        if tier:
+        if tier and labels.get("kind") != FREE_KIND:
             found[tier] += int(value)
     return found if lines else {}
 
@@ -800,7 +808,7 @@ def economics_tables(run, ledger):
             "| %s | %s |%s" % (task or "all", " | ".join("%d" % n for n in counts), "".join(" %s |" % money(c) for c in costs))
         )
         data["tasks"].append({"task": task or "all", "attempts": counts, "request_nanodollars": [c[:1] for c in costs]})
-    out += ["", "The counts are attempts. An op that bills nothing (%s) is in no column." % ", ".join(FREE_OPS), ""]
+    out += ["", "The counts are attempts. A delete and the abort of a multipart upload bill nothing and are in no column.", ""]
 
     out += ["## Unit costs", "", "| Unit |" + head, "|---|" + rule]
     data["unit_costs"] = {}

@@ -58,7 +58,8 @@
 #                    a store cost profile with the prices of the bucket's region
 #                    [unset]; scripts/bench/cost-profiles/ has those of
 #                    eu-central-1. The run is then priced a second time, into
-#                    ledger-region.json and ledger-region.md
+#                    ledger-region.json and ledger-region.md. Of bill: the
+#                    profile of the join [that of the run in DIR]
 #   COST_LEDGER_BILL_FROM, COST_LEDGER_BILL_TO
 #                    of bill: the hours to join [the lines of DIR/run.txt]
 #   COST_LEDGER_BILL_BAND_TIER1, COST_LEDGER_BILL_BAND_TIER2
@@ -238,7 +239,8 @@ bill_join() {
     || refuse "$dir/run.txt has no bill hours: set COST_LEDGER_BILL_FROM and COST_LEDGER_BILL_TO"
   profile=$dir/profile.toml
   if [ -f "$dir/profile-region.toml" ]; then profile=$dir/profile-region.toml; fi
-  [ -f "$profile" ] || refuse "$dir has no profile.toml"
+  profile=${COST_LEDGER_REGION_PROFILE:-$profile}
+  [ -f "$profile" ] || refuse "no profile at $profile"
   if [ -f "$dir/qualify.log" ]; then
     band1=1000..2300
     band2=-5..500

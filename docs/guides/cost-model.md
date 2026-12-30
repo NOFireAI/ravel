@@ -586,8 +586,8 @@ difference with [`ravel-cli cost ledger`](inspecting-data.md#cost-ledger). The
 figures below are from GitHub Actions run 52573695004 of
 `.github/workflows/cost-ledger-run.yml`, dispatched with `store` set to `s3`
 on 2026-12-29, against S3 in eu-central-1.
-[Repeating the measurement](#repeating-the-measurement) has the steps that
-produce each table below from a new run.
+[Repeating the measurement](#repeating-the-measurement) has the steps of a new
+run, and says which of the tables below it produces.
 
 The workload: 100 log requests of 640 records and 100 metric requests of 500
 series, sent in 9.9 seconds to a server with `--shards 4` and the shipped
@@ -703,11 +703,13 @@ $0.004527400 at the profile's prices. That is more than everything the run
 sent between its scrapes.
 
 Of those requests, 833 LISTs and 722 GETs carry the task `resolve`, and no
-query had been sent yet: they are the cache warmup, which visits
-every tenant prefix in the bucket, the 25 that this server did not serve
-included. As with the idle floor, the figure is that of this bucket and grows
-with its tenant prefixes. A deployment that restarts its processes often pays
-it each time.
+query had been sent yet: they are the cache warmup, which goes
+through the tenant prefixes of the bucket, those that this server did not
+serve included. The warmup stops at a deadline of 10 seconds, and in this run
+it reached it. So the figure is what the warmup sent in 10 seconds on this
+bucket, not what a warmup of all 26 prefixes sends, and it follows the speed
+of the store. A deployment that restarts its processes often pays it each
+time.
 
 ### The bill
 
@@ -746,8 +748,13 @@ issue, named under [Background](#background).
 
 ### Repeating the measurement
 
-Every figure of this section comes from files that one run leaves, so a new
-run replaces them without arithmetic by hand.
+A run leaves the table of requests by task, the unit costs, the background
+share and the requests before the first scrape in its files, so a new run
+replaces those without arithmetic by hand. Three things above are not in a
+run's files: the per-cycle floor, which was read from the code and fitted on
+two runs, the count of `fold` GETs that were answered not found, and the split
+of a start's requests by task, which come from the ledger's rows and the first
+scrape.
 
 1. Dispatch `.github/workflows/cost-ledger-run.yml` with `store` set to `s3`,
    or run `scripts/bench/cost-ledger-run.sh` with the `RAVEL_S3_*` variables of
@@ -760,10 +767,13 @@ run replaces them without arithmetic by hand.
    the ledger and do not depend on how long the run lasted: the listings of one
    query's resolve (`--shards` + 1), the request cost of 1,000 queries, the
    share of it that is listings, and the attempts of ingest for each data
-   object. It also checks that the ledger has no row twice. The run fails when one is outside its band, so a change that adds a
-   request to every query or every flush fails here before a bill shows it.
-   The other tables are the ones of this section: requests by task, the unit
-   costs, the background share, and the requests before the first scrape.
+   object. It also checks that the ledger has no row twice. The run fails
+   when one is outside its band. The first band is exact, so a change that
+   adds a listing to every query's resolve fails here before a bill shows it.
+   The other bands are wider: one more GET for each query, or one more request
+   for each data object, stays inside them. The other tables are requests by
+   task, the unit costs, the background share, and the requests before the
+   first scrape.
 4. Price with the region's rates. The script prices a second time when
    `COST_LEDGER_REGION_PROFILE` names a
    [store cost profile](operations/configuration.md); the workflow passes
@@ -776,7 +786,9 @@ run replaces them without arithmetic by hand.
    the billing export and runs `scripts/bench/cost-ledger-run.sh bill`, which
    calls `cost ledger --bill` over the hours in `run.txt`. The job fails when
    what is left of a residual is outside its band. The bands are in the
-   script's header; they are predictions until the first join. Join only hours
+   script's header; they are predictions until the first join. The export has
+   to be one that overwrites its files with each delivery: the job refuses a
+   month that holds files in more than one directory. Join only hours
    in which nothing else used the bucket: the weekly bench does, on its
    schedule.
 
