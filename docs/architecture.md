@@ -88,9 +88,11 @@ Write payloads normalise to the shape that OTLP produces and enter the same
 router call, so there is no second flush or commit path.
 
 The query surfaces are the Prometheus-compatible `/api/v1/*` routes,
-`POST /api/v1/sql`, the `GET /api/traces/<trace_id>` lookup and the two
-Tempo-compatible trace routes, `GET /tempo/api/v2/traces/<trace_id>` and
-`GET /tempo/api/traces/<trace_id>` (all behind the `sql` cargo feature),
+`POST /api/v1/sql`, the `GET /api/traces/<trace_id>` lookup and the
+Tempo-compatible routes for a trace (`GET /tempo/api/v2/traces/<trace_id>` and
+`GET /tempo/api/traces/<trace_id>`), for search (`GET /tempo/api/search`) and
+for tag values (`GET /tempo/api/v2/search/tag/<tag>/values`), all behind the
+`sql` cargo feature,
 Flight SQL (`flight-sql`), `POST /api/v1/esql` (`esql`),
 `POST /api/v1/analytics`, and the MCP server at `POST /mcp` (`mcp`, with
 `--mcp`). The Prometheus-compatible routes also serve the

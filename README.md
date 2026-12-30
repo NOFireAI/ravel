@@ -144,8 +144,9 @@ Wait if:
   downsampled rollups, so a wide query reads every raw hour it covers.
 - You depend on LogQL, TraceQL, or the Jaeger UI. Ravel serves PromQL and
   SQL, and it has no Jaeger API. A Grafana Tempo data source can open a trace
-  by its id ([how](docs/guides/traces.md#read-traces-from-grafana)), but
-  search and tags are not served.
+  and search with Grafana's builder
+  ([how](docs/guides/traces.md#read-traces-from-grafana)), but TraceQL beyond
+  the builder's equality and duration filters is refused.
 - You need write acknowledgement in single-digit milliseconds and no
   acknowledged loss in a crash or a storage outage at once. Strict
   acknowledgement, which guarantees the second, pays an object-store round trip;
@@ -183,6 +184,7 @@ surfaces also need a runtime flag.
 | SQL, `POST /api/v1/sql` | metrics, logs, traces, alerts, audit | `sql` | yes | none |
 | Trace lookup, `GET /api/traces/<trace_id>` | traces | `sql` | yes | none |
 | Tempo-compatible trace lookup, `GET /tempo/api/v2/traces/<trace_id>` | traces | `sql` | yes | none |
+| Tempo-compatible search and tags, `GET /tempo/api/search`, `GET /tempo/api/v2/search/...` | traces | `sql` | yes | none |
 | Flight SQL, gRPC | metrics, logs, traces, alerts, audit | `flight-sql` | yes | none |
 | Parquet tables over SQL | Parquet files in a granted location | `sql` | yes | `--parquet-profiles` |
 | ES&vert;QL, `POST /api/v1/esql` | logs | `esql` | no | none |
