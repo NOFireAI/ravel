@@ -24,7 +24,7 @@ PUTs/day = 2 x tenants x signals x shards x replicas x (86400 / age_threshold_s)
 ```
 
 A subset of size `S` replaces `replicas` with `S` in that product for that
-tenant. At 10 replicas and the default subset of 2<!-- pin-allow: operator CRD default, pinned by #5705 -->, that is a
+tenant. At 10 replicas and the default subset of 2<!-- pin: crd:spec.gateway.ingestAffinity.subsetSize -->, that is a
 **5x reduction** in flush PUTs for every tenant. There is no latency cost:
 each replica still acknowledges a strict write when its own commit PUT
 returns.
@@ -498,7 +498,7 @@ spec:
       tlsSecretName: ingest-tls
 ```
 
-Everything else defaults: enabled, backend `ingressNginx`, subset size 2<!-- pin-allow: operator CRD default, pinned by #5705 -->,
+Everything else defaults: enabled, backend `ingressNginx`, subset size 2<!-- pin: crd:spec.gateway.ingestAffinity.subsetSize -->,
 key = the `Authorization` header, and a second Ingress for OTLP/gRPC.
 
 The Ravel-native backend, recommended for new deployments:
@@ -524,26 +524,26 @@ spec:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `enabled` | boolean | `true` <!-- pin-allow: operator CRD default, pinned by #5705 --> | `false` deletes the rendered objects and returns to the pre-affinity render. The incident switch. |
-| `backend` | enum | `ingressNginx` <!-- pin-allow: operator CRD default, pinned by #5705 --> | `ingressNginx` (deprecated) or `ravelNative`. Omitting it keeps the backend an existing CR already runs. |
-| `routerImage` | string | none <!-- pin-allow: operator CRD default, pinned by #5705 --> | The `ravel-ingest-router` container image. **Required** when `backend: ravelNative` (it is a different binary from `spec.image`); unset there degrades the router with reason `RouterImageMissing`. No effect under `ingressNginx`. |
-| `subsetSize` | integer | `2` <!-- pin-allow: operator CRD default, pinned by #5705 --> | Replicas per tenant. Must be at least 1. |
-| `key.source` | enum | `authorizationHeader` <!-- pin-allow: operator CRD default, pinned by #5705 --> | `authorizationHeader`, `header`, `mtlsSubject`, or `canonicalTenant`. `canonicalTenant` requires `backend: ravelNative` (rejected on `ingressNginx`). |
-| `key.headerName` | string | none <!-- pin-allow: operator CRD default, pinned by #5705 --> | Required when `key.source` is `header`. Constrained to `^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`. |
-| `ingressClassName` | string | none <!-- pin-allow: operator CRD default, pinned by #5705 --> | **Legacy `ingressNginx` only.** Omit to use the cluster's default IngressClass. |
-| `hosts` | list | `[]` <!-- pin-allow: operator CRD default, pinned by #5705 --> | **Legacy `ingressNginx` only.** Empty renders one host-less rule matching any host that reaches the controller. |
-| `tlsSecretName` | string | none <!-- pin-allow: operator CRD default, pinned by #5705 --> | **Legacy `ingressNginx` only.** Renders `spec.tls`. Effectively required, see below. No Gateway API equivalent. |
-| `grpc` | boolean | `true` <!-- pin-allow: operator CRD default, pinned by #5705 --> | **Legacy `ingressNginx` only.** Also render an Ingress for OTLP/gRPC on port 4317. (Gateway API exposure has its own `exposure.gatewayApi.grpc`.) |
-| `annotations` | map | `{}` <!-- pin-allow: operator CRD default, pinned by #5705 --> | **Legacy `ingressNginx` only.** Merged onto both Ingress objects, *before* the affinity annotations, which therefore always win. |
+| `enabled` | boolean | `true` <!-- pin: crd:spec.gateway.ingestAffinity.enabled --> | `false` deletes the rendered objects and returns to the pre-affinity render. The incident switch. |
+| `backend` | enum | `ingressNginx` <!-- pin: crd:spec.gateway.ingestAffinity.backend --> | `ingressNginx` (deprecated) or `ravelNative`. Omitting it keeps the backend an existing CR already runs. |
+| `routerImage` | string | none <!-- pin-allow: no default: unset under ravelNative, the router is degraded --> | The `ravel-ingest-router` container image. **Required** when `backend: ravelNative` (it is a different binary from `spec.image`); unset there degrades the router with reason `RouterImageMissing`. No effect under `ingressNginx`. |
+| `subsetSize` | integer | `2` <!-- pin: crd:spec.gateway.ingestAffinity.subsetSize --> | Replicas per tenant. Must be at least 1. |
+| `key.source` | enum | `authorizationHeader` <!-- pin: crd:spec.gateway.ingestAffinity.key.source --> | `authorizationHeader`, `header`, `mtlsSubject`, or `canonicalTenant`. `canonicalTenant` requires `backend: ravelNative` (rejected on `ingressNginx`). |
+| `key.headerName` | string | none <!-- pin-allow: no default: the field is required when key.source is header --> | Required when `key.source` is `header`. Constrained to `^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`. |
+| `ingressClassName` | string | none <!-- pin-allow: no default: unset, the cluster's default IngressClass applies --> | **Legacy `ingressNginx` only.** Omit to use the cluster's default IngressClass. |
+| `hosts` | list | `[]` <!-- pin: crd:spec.gateway.ingestAffinity.hosts --> | **Legacy `ingressNginx` only.** Empty renders one host-less rule matching any host that reaches the controller. |
+| `tlsSecretName` | string | none <!-- pin-allow: no default: unset, nothing is rendered --> | **Legacy `ingressNginx` only.** Renders `spec.tls`. Effectively required, see below. No Gateway API equivalent. |
+| `grpc` | boolean | `true` <!-- pin: crd:spec.gateway.ingestAffinity.grpc --> | **Legacy `ingressNginx` only.** Also render an Ingress for OTLP/gRPC on port 4317. (Gateway API exposure has its own `exposure.gatewayApi.grpc`.) |
+| `annotations` | map | `{}` <!-- pin: crd:spec.gateway.ingestAffinity.annotations --> | **Legacy `ingressNginx` only.** Merged onto both Ingress objects, *before* the affinity annotations, which therefore always win. |
 
 `spec.gateway.exposure.gatewayApi` (independent of `ingestAffinity`):
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `gatewayRef.name` | string | required <!-- pin-allow: operator CRD default, pinned by #5705 --> | Name of the existing `Gateway` the routes attach to via `parentRefs`. |
-| `gatewayRef.namespace` | string | this CR's namespace <!-- pin-allow: operator CRD default, pinned by #5705 --> | Namespace of the `Gateway`. Omitted resolves to the `RavelCluster`'s own namespace. |
-| `hostnames` | list | `[]` <!-- pin-allow: operator CRD default, pinned by #5705 --> | Hostnames the routes answer on. Empty renders routes with no `hostnames`, matching every hostname the parent `Gateway`'s listeners accept. |
-| `grpc` | boolean | `true` <!-- pin-allow: operator CRD default, pinned by #5705 --> | Also render a `GRPCRoute` (OTLP/gRPC, port 4317). |
+| `gatewayRef.name` | string | required <!-- pin-allow: no default: the field is required --> | Name of the existing `Gateway` the routes attach to via `parentRefs`. |
+| `gatewayRef.namespace` | string | this CR's namespace <!-- pin-allow: derived: the namespace of the RavelCluster --> | Namespace of the `Gateway`. Omitted resolves to the `RavelCluster`'s own namespace. |
+| `hostnames` | list | `[]` <!-- pin: crd:spec.gateway.exposure.gatewayApi.hostnames --> | Hostnames the routes answer on. Empty renders routes with no `hostnames`, matching every hostname the parent `Gateway`'s listeners accept. |
+| `grpc` | boolean | `true` <!-- pin: crd:spec.gateway.exposure.gatewayApi.grpc --> | Also render a `GRPCRoute` (OTLP/gRPC, port 4317). |
 
 ### Managed objects
 
@@ -640,7 +640,7 @@ backend):
 
 ## Sizing the subset
 
-Start at the default of 2<!-- pin-allow: operator CRD default, pinned by #5705 -->. Raise it only for a measured reason.
+Start at the default of 2<!-- pin: crd:spec.gateway.ingestAffinity.subsetSize -->. Raise it only for a measured reason.
 
 - **The saving is `replicas / subsetSize`.** A move from 2 to 4 halves the
   saving. Raise it only as far as the throughput of a tenant requires.

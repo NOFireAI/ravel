@@ -1525,11 +1525,12 @@ def check_adrlink(repo):
 
 # The number of pin markers the tree holds. Raise it when pins are added; a
 # drop below it means the rule stopped reading them.
-PIN_FLOOR = 308
+PIN_FLOOR = 360
 
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",
     "docs/reference/ravel-cli-defaults.tsv",
+    "docs/reference/ravel-operator-defaults.tsv",
 )
 _PIN_DOCS = frozenset({
     "docs/consistency-model.md",
@@ -1899,7 +1900,7 @@ def check_pin(repo):
         if error:
             findings.append(Finding(rel, "PIN", error))
         for key in rows.keys() & manifest.keys():
-            findings.append(Finding(rel, "PIN", f"{key} is in both manifests"))
+            findings.append(Finding(rel, "PIN", f"{key} is in more than one manifest"))
         manifest.update(rows)
     readable = not findings
 

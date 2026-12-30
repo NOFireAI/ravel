@@ -158,6 +158,9 @@ list every page by kind.
 - [reference/ravel-cli-defaults.tsv](reference/ravel-cli-defaults.tsv): the
   same defaults and the loader and maintenance constants the guides state, as
   key, value, unit and source, generated and checked the same way.
+- [reference/ravel-operator-defaults.tsv](reference/ravel-operator-defaults.tsv):
+  the `RavelCluster` field defaults the guides state, in the same form,
+  generated and checked by a `ravel-operator` test.
 - [sql-conformance.md](sql-conformance.md): every SQL construct Ravel
   claims, classified as supported, intentionally rejected, or unclassified,
   generated from the conformance suite's recorded verdicts.

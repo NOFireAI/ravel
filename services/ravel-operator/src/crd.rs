@@ -979,7 +979,7 @@ impl Default for ProbesSpec {
     }
 }
 
-fn default_dedicated_health_port() -> bool {
+pub(crate) fn default_dedicated_health_port() -> bool {
     true
 }
 
@@ -1388,7 +1388,7 @@ pub struct ShardOverridesSpec {
 /// default 60s refresh interval `C` (ADR-0052 section 3).
 pub const MIN_RESHARD_LEAD_HOURS: u32 = 2;
 
-fn default_reshard_lead_hours() -> u32 {
+pub(crate) fn default_reshard_lead_hours() -> u32 {
     MIN_RESHARD_LEAD_HOURS
 }
 
@@ -1696,15 +1696,15 @@ pub struct Condition {
     pub message: String,
 }
 
-fn default_region() -> String {
+pub(crate) fn default_region() -> String {
     "us-east-1".to_string()
 }
 
-fn default_replicas() -> i32 {
+pub(crate) fn default_replicas() -> i32 {
     1
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
