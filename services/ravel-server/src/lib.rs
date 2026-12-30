@@ -2810,7 +2810,8 @@ pub async fn start_with_ipcrypt(
 
 /// [`start`] with the ADR-5647 admin listener bound on `admin_listener`, as
 /// `--admin-listener` binds it; [`Running::admin_addr`] is the bound address.
-/// [`start`] binds none.
+/// [`start`] binds none. An address that collides with another listener in
+/// `config` is refused before anything is bound or spawned.
 pub async fn start_with_admin_listener(
     config: ServerConfig,
     store: Arc<dyn ObjectStoreBackend>,
@@ -2831,6 +2832,36 @@ pub async fn start_with_admin_listener(
     .await
 }
 
+/// The `--admin-listener` address check of `Cli::validate`, over the listener
+/// addresses `config` holds. The `--listen-health` address is not one of them:
+/// the caller of a `start` variant binds that listener itself.
+fn check_admin_listener(
+    config: &ServerConfig,
+    admin_listener: Option<SocketAddr>,
+) -> anyhow::Result<()> {
+    let Some(admin_listener) = admin_listener else {
+        return Ok(());
+    };
+    config::check_admin_listener_address(
+        admin_listener,
+        &[
+            ("--listen-http", Some(config.listen_http)),
+            ("--listen-grpc", Some(config.listen_grpc)),
+            (
+                "--mtls-listener",
+                config.mtls_listener.as_ref().map(|mtls| mtls.addr),
+            ),
+            (
+                "--fragment-listener",
+                config
+                    .distrib
+                    .as_ref()
+                    .map(|distrib| distrib.fragment_listener.addr),
+            ),
+        ],
+    )
+}
+
 /// [`start_with_heartbeat_and_ipcrypt`] with a runtime heartbeat of its own,
 /// which stops when the [`Running`] is dropped.
 async fn start_beating(
@@ -2842,6 +2873,8 @@ async fn start_beating(
     ipcrypt: Arc<ipcrypt::IpcryptPolicy>,
     admin_listener: Option<SocketAddr>,
 ) -> anyhow::Result<Running> {
+    // Ahead of the heartbeat task, so a refusal has spawned nothing.
+    check_admin_listener(&config, admin_listener)?;
     let heartbeat = health_listener::Heartbeat::new(Arc::new(SystemClock));
     let task = AbortOnDrop(heartbeat.spawn());
     let mut running = start_with_heartbeat_and_ipcrypt(
@@ -2939,6 +2972,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     admin_listener: Option<SocketAddr>,
     startup_retry: startup_retry::StartupRetry,
 ) -> anyhow::Result<Running> {
+    check_admin_listener(&config, admin_listener)?;
     validate_idle_flush_byte_floor(&config)?;
     // The same checks, in the same order, as `Cli::validate`.
     validate_flush_delay_order(config.max_flush_delay, config.max_flush_delay_idle)?;

@@ -664,14 +664,14 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
 
     let config = ServerConfig {
         mode: cli.mode,
-        listen_http: cli.listen_http,
-        listen_grpc: cli.listen_grpc,
+        listen_http: cli.listeners.listen_http,
+        listen_grpc: cli.listeners.listen_grpc,
         shard_count: cli.shards,
         max_inflight_flushes: flush_concurrency.max_inflight_flushes,
-        max_inflight_flushes_per_tenant: cli.max_inflight_flushes_per_tenant,
-        flush_object_backstop_multiple: cli.flush_object_backstop_multiple,
+        max_inflight_flushes_per_tenant: cli.ingest_flush.max_inflight_flushes_per_tenant,
+        flush_object_backstop_multiple: cli.ingest_flush.flush_object_backstop_multiple,
         max_queued_flushes: flush_concurrency.max_queued_flushes,
-        adaptive_flush_delay: cli.adaptive_flush_delay,
+        adaptive_flush_delay: cli.ingest_flush.adaptive_flush_delay,
         max_flush_delay: flush_cadence.max_flush_delay,
         max_flush_delay_idle: flush_cadence.max_flush_delay_idle,
         min_flush_bytes: flush_cadence.min_flush_bytes,
@@ -763,7 +763,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
             .parse_ingest_concurrency_limit()
             .context("failed to parse --max-inflight-ingest-requests")?,
         max_pending_strict_acks: ravel_server::config::check_max_pending_strict_acks(
-            cli.max_pending_strict_acks,
+            cli.ingest_flush.max_pending_strict_acks,
         )?,
         ingest_buffer_budget_limit: cli
             .parse_ingest_buffer_budget()
@@ -784,7 +784,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
             .context("failed to parse --shutdown-timeout")?,
         drain_settle_interval: ravel_server::DEFAULT_DRAIN_SETTLE_INTERVAL,
         max_ingest_lag,
-        strict_flush_policy: cli.strict_flush_policy,
+        strict_flush_policy: cli.ingest_flush.strict_flush_policy,
         default_ingest_mode: cli.process_ingest_mode(),
     };
 
@@ -798,7 +798,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
     let heartbeat =
         ravel_server::health_listener::Heartbeat::new(Arc::new(ravel_ingest::SystemClock));
     let heartbeat_task = heartbeat.spawn();
-    let health_listener = match cli.listen_health {
+    let health_listener = match cli.listeners.listen_health {
         Some(addr) => {
             let listener =
                 ravel_server::health_listener::HealthListener::bind(addr, heartbeat.clone())?;
@@ -829,7 +829,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
         heartbeat,
         ipcrypt_policy,
         cli.logs_direct_decode(),
-        cli.admin_listener,
+        cli.listeners.admin_listener,
         startup_retry,
     )
     .await?;

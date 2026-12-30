@@ -877,12 +877,12 @@ endpoints and tenant hashes. Where you bind it is the only access control:
 - Do not publish it through the load balancer, Service or Ingress that carries
   tenant traffic.
 
-Startup refuses an `--admin-listener` equal to the address of
+Startup refuses an `--admin-listener` that has the same non-zero port as
 `--listen-http`, `--listen-grpc`, `--mtls-listener`, `--fragment-listener` or
-`--listen-health`. The check compares IP address and port for equality. It
-does not catch an unspecified address and a loopback address on the same port,
-such as `0.0.0.0:9000` and `127.0.0.1:9000`; on Linux that pair fails later,
-when the second listener binds.
+`--listen-health` when the two IP addresses are equal, or when they are of the
+same family and either is unspecified, such as `0.0.0.0:9000` and
+`127.0.0.1:9000`. An IPv4 address and an IPv6 address on one port, such as
+`127.0.0.1:9000` and `[::]:9000`, pass this check and are left to the bind.
 
 The handler answers from memory and issues no object-store request, so a
 reader that polls it adds no storage cost.
