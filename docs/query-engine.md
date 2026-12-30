@@ -945,10 +945,13 @@ statement have one each, and a scan that is executed again starts a new one.
   object ends with the limit unfilled. The object that fills the limit is
   then read while every other partition reads its own. So such a scan loses
   the time the budget saved it as well as the opens and the bytes, and can
-  take as long as it does at 0 requests, or longer. At 0 requests, when the
-  GET permits are not fewer than the partitions, the wave costs it one round
-  trip of one object of at most 4 MiB. With a budget, or with fewer permits
-  than partitions, its added time has no such bound. A
+  take as long as it does at 0 requests, or longer. At 0 requests, with GET
+  permits not fewer than the partitions and no other scan holding them, a
+  partition first waits for the reads of one object of at most 4 MiB. That is
+  one GET when the object is read whole. A ranged read takes a footer probe
+  and then its ranges, and an object with an `attrs_raw` page can be read
+  again. With a budget, or with fewer permits free than partitions, its
+  added time has no such bound. A
   scan with a limit hint whose wave object is read in ranges opens the next
   objects of that partition with it when they are read in ranges too, up to
   its prefetch share, as read-ahead does behind any ranged open. A scan on
