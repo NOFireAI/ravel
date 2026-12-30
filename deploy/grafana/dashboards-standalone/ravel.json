@@ -1274,7 +1274,7 @@
       "id": 20,
       "type": "timeseries",
       "title": "Workers and units",
-      "description": "Live maintenance workers, the units they own, the units that stalled, and the L0 records still waiting to be folded in.",
+      "description": "Live maintenance workers, the units they own, the units that stalled, and the L0 records still waiting to be folded in. Every process reports the whole live set it sees, so the max and min lines differ while processes disagree about the live set.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1317,8 +1317,17 @@
             "type": "prometheus",
             "uid": "${ds}"
           },
-          "legendFormat": "workers live",
-          "expr": "sum(ravel_maintain_workers_live)"
+          "legendFormat": "workers live (max)",
+          "expr": "max(ravel_maintain_workers_live)"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "workers live (min)",
+          "expr": "min(ravel_maintain_workers_live)"
         },
         {
           "refId": "B",
@@ -1353,7 +1362,7 @@
       "id": 21,
       "type": "timeseries",
       "title": "Tenant coverage",
-      "description": "Tenants discovered against tenants actually maintained. A gap means some tenant's retention, compaction and GC are not running at all.",
+      "description": "Tenants discovered against tenants actually maintained. A gap means some tenant's retention, compaction and GC are not running at all. Every process reports counts for the whole cluster, so the max and min lines of one count differ while processes disagree about it.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1398,8 +1407,17 @@
             "type": "prometheus",
             "uid": "${ds}"
           },
-          "legendFormat": "discovered",
-          "expr": "sum(ravel_maintain_tenants_discovered)"
+          "legendFormat": "discovered (max)",
+          "expr": "max(ravel_maintain_tenants_discovered)"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "discovered (min)",
+          "expr": "min(ravel_maintain_tenants_discovered)"
         },
         {
           "refId": "B",
@@ -1407,8 +1425,17 @@
             "type": "prometheus",
             "uid": "${ds}"
           },
-          "legendFormat": "maintained",
-          "expr": "sum(ravel_maintain_tenants_maintained)"
+          "legendFormat": "maintained (max)",
+          "expr": "max(ravel_maintain_tenants_maintained)"
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "maintained (min)",
+          "expr": "min(ravel_maintain_tenants_maintained)"
         },
         {
           "refId": "C",
