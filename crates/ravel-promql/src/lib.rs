@@ -33,6 +33,7 @@ mod matchers;
 mod plan;
 pub mod redact;
 mod selector_cache;
+pub mod series_merge;
 mod source;
 pub mod testsource;
 

@@ -17,6 +17,10 @@
 //! output is the same whatever order objects complete in, and the same as
 //! the two merges produce over the whole pool.
 //!
+//! The order, the sample it keeps at a duplicate timestamp and the merge of
+//! two levels are [`ravel_segment::merge`]'s. This module holds what is the
+//! engine's: the per-series accumulator, its caps and its memory charge.
+//!
 //! The fold charges its containers by capacity (issue #4530, ADR-4523
 //! decision 6): each level's and each spine's buffer, the `by_series` and
 //! `prefix_ids` tables, the prefix Vec and each label set's strings. It
@@ -30,97 +34,15 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use ravel_promql::{HistogramSeriesData, SeriesData};
-use ravel_segment::{HistogramCounts, HistogramValue};
+use ravel_segment::HistogramValue;
+use ravel_segment::merge::{
+    FoldValue, FoldedSample, ProvenancePrefix, RunPriorities, merge_into, merged_len, push_sample,
+};
 use ravel_types::{Label, LabelSet, Sample, SeriesId};
 
-use super::{RunPriorities, histogram_sort_key, histogram_value_to_float, is_greater};
+use super::histogram_value_to_float;
 use crate::error::QueryError;
 use crate::fetcher::{FetchError, FetchedHistogramSeries, FetchedSeriesSoa};
-
-/// `(created_unix_ns, writer_epoch, writer_seq)`: the part of a sample's
-/// dedup key its object shares. The fold stores it once per distinct value.
-type ProvenancePrefix = (i64, u64, u64);
-
-/// A sample value the fold can rank and charge.
-pub(super) trait FoldValue: Clone {
-    /// Whether `(a_priority, a)` is served over `(b_priority, b)` at one
-    /// `(series, ts)` slot.
-    fn serves_over(
-        a_priority: (i64, u64, u64, u32),
-        a: &Self,
-        b_priority: (i64, u64, u64, u32),
-        b: &Self,
-    ) -> bool;
-
-    /// Heap bytes the value holds beyond its inline size.
-    fn heap_len(&self) -> u64;
-}
-
-impl FoldValue for f64 {
-    fn serves_over(
-        a_priority: (i64, u64, u64, u32),
-        a: &Self,
-        b_priority: (i64, u64, u64, u32),
-        b: &Self,
-    ) -> bool {
-        is_greater(
-            &super::Candidate {
-                value: *a,
-                priority: a_priority,
-            },
-            &super::Candidate {
-                value: *b,
-                priority: b_priority,
-            },
-        )
-    }
-
-    fn heap_len(&self) -> u64 {
-        0
-    }
-}
-
-impl FoldValue for HistogramValue {
-    /// [`histogram_is_greater`](super::histogram_is_greater)'s order, which
-    /// compares the priority first and the structural key only on a priority
-    /// tie, so the key is built only then.
-    fn serves_over(
-        a_priority: (i64, u64, u64, u32),
-        a: &Self,
-        b_priority: (i64, u64, u64, u32),
-        b: &Self,
-    ) -> bool {
-        match a_priority.cmp(&b_priority) {
-            std::cmp::Ordering::Equal => histogram_sort_key(a) > histogram_sort_key(b),
-            ordering => ordering == std::cmp::Ordering::Greater,
-        }
-    }
-
-    fn heap_len(&self) -> u64 {
-        let spans = self.positive_spans.len() + self.negative_spans.len();
-        let buckets = match &self.counts {
-            HistogramCounts::Int {
-                positive, negative, ..
-            } => positive.len() + negative.len(),
-            HistogramCounts::Float {
-                positive, negative, ..
-            } => positive.len() + negative.len(),
-        };
-        let custom = self.custom_values.as_ref().map_or(0, Vec::len);
-        (spans * std::mem::size_of::<ravel_segment::HistogramSpan>()
-            + (buckets + custom) * std::mem::size_of::<u64>()) as u64
-    }
-}
-
-/// One held sample: its timestamp, value, and dedup priority, the priority's
-/// shared prefix stored as an index into the fold's prefix table.
-#[derive(Debug, Clone)]
-struct FoldedSample<V> {
-    ts: i64,
-    prefix: u32,
-    in_page_index: u32,
-    value: V,
-}
 
 /// One series' held samples, as a few sorted runs, each holding at most one
 /// sample per timestamp. Each run holds more than twice as many samples as the
@@ -633,20 +555,7 @@ impl<V: FoldValue> RunFold<V> {
                 in_page_index,
                 value,
             };
-            match level.last_mut() {
-                Some(last) if ts < last.ts => {
-                    return Err(QueryError::NonMonotonicSamples {
-                        prev: last.ts,
-                        next: ts,
-                    });
-                }
-                Some(last) if ts == last.ts => {
-                    if self.sample_serves_over(&sample, last) {
-                        *last = sample;
-                    }
-                }
-                _ => level.push(sample),
-            }
+            push_sample(&self.prefixes, level, sample)?;
         }
         Ok(())
     }
@@ -782,10 +691,6 @@ impl<V: FoldValue> RunFold<V> {
         self.prefixes.push(prefix);
         self.prefix_ids.insert(prefix, id);
         Ok(id)
-    }
-
-    fn sample_serves_over(&self, a: &FoldedSample<V>, b: &FoldedSample<V>) -> bool {
-        serves_over(&self.prefixes, a, b)
     }
 
     /// The bytes this fold holds reserved. Until
@@ -1188,150 +1093,6 @@ fn grow_table<K: Eq + Hash, T>(
     Ok(())
 }
 
-fn priority<V>(prefixes: &[ProvenancePrefix], s: &FoldedSample<V>) -> (i64, u64, u64, u32) {
-    let (created, epoch, seq) =
-        prefixes
-            .get(s.prefix as usize)
-            .copied()
-            .unwrap_or((i64::MIN, 0, 0));
-    (created, epoch, seq, s.in_page_index)
-}
-
-fn serves_over<V: FoldValue>(
-    prefixes: &[ProvenancePrefix],
-    a: &FoldedSample<V>,
-    b: &FoldedSample<V>,
-) -> bool {
-    V::serves_over(
-        priority(prefixes, a),
-        &a.value,
-        priority(prefixes, b),
-        &b.value,
-    )
-}
-
-/// The samples [`merge_into`] keeps from `a` and `b`, two sorted runs of
-/// one sample per timestamp: both lengths less the timestamps they share,
-/// which can only lie where their spans overlap.
-fn merged_len<V>(a: &[FoldedSample<V>], b: &[FoldedSample<V>]) -> usize {
-    let total = a.len() + b.len();
-    let (Some(a_first), Some(a_last), Some(b_first), Some(b_last)) =
-        (a.first(), a.last(), b.first(), b.last())
-    else {
-        return total;
-    };
-    let lo = a_first.ts.max(b_first.ts);
-    let hi = a_last.ts.min(b_last.ts);
-    if lo > hi {
-        return total;
-    }
-    let window = |run: &[FoldedSample<V>]| -> (usize, usize) {
-        (first_at_least(run, lo), first_after(run, hi))
-    };
-    let ((mut i, a_end), (mut j, b_end)) = (window(a), window(b));
-    let mut shared = 0usize;
-    while i < a_end && j < b_end {
-        let (Some(x), Some(y)) = (a.get(i), b.get(j)) else {
-            break;
-        };
-        match x.ts.cmp(&y.ts) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                shared += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    total - shared
-}
-
-/// The first index of sorted `run` whose timestamp is at least `lo`. A
-/// level's overlap with the next lies at its end, so the search gallops back
-/// from there rather than bisecting the whole level, which touches cold
-/// cache lines across it.
-fn first_at_least<V>(run: &[FoldedSample<V>], lo: i64) -> usize {
-    if run.first().is_none_or(|s| s.ts >= lo) {
-        return 0;
-    }
-    // Every sample in `run[found..]` is at or after `lo`.
-    let mut found = run.len();
-    let mut step = 1usize;
-    loop {
-        let probe = found.saturating_sub(step);
-        match run.get(probe) {
-            Some(s) if s.ts >= lo => {
-                found = probe;
-                step = step.saturating_mul(2);
-            }
-            _ => {
-                let span = run.get(probe..found).unwrap_or_default();
-                return probe + span.partition_point(|s| s.ts < lo);
-            }
-        }
-    }
-}
-
-/// The first index of sorted `run` whose timestamp is after `hi`, galloping
-/// forward from its start, where a level's overlap with the one before lies.
-fn first_after<V>(run: &[FoldedSample<V>], hi: i64) -> usize {
-    if run.last().is_none_or(|s| s.ts <= hi) {
-        return run.len();
-    }
-    // Every sample in `run[..found]` is at or before `hi`.
-    let mut found = 0usize;
-    let mut step = 1usize;
-    loop {
-        let bound = found.saturating_add(step).min(run.len());
-        match run.get(bound - 1) {
-            Some(s) if s.ts <= hi => {
-                found = bound;
-                step = step.saturating_mul(2);
-            }
-            _ => {
-                let span = run.get(found..bound).unwrap_or_default();
-                return found + span.partition_point(|s| s.ts <= hi);
-            }
-        }
-    }
-}
-
-/// Merges two sorted runs of one sample per timestamp into `out`, sized by
-/// the caller for [`merged_len`] samples, keeping the sample served over
-/// the other where both hold a timestamp, and adds the heap bytes of every
-/// sample it drops to `dropped`.
-fn merge_into<V: FoldValue>(
-    prefixes: &[ProvenancePrefix],
-    a: Vec<FoldedSample<V>>,
-    b: Vec<FoldedSample<V>>,
-    out: &mut Vec<FoldedSample<V>>,
-    dropped: &mut u64,
-) {
-    let mut a = a.into_iter().peekable();
-    let mut b = b.into_iter().peekable();
-    loop {
-        let take_a = match (a.peek(), b.peek()) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(x), Some(y)) if x.ts != y.ts => x.ts < y.ts,
-            (Some(x), Some(y)) => {
-                let a_wins = serves_over(prefixes, x, y);
-                let loser = if a_wins { b.next() } else { a.next() };
-                if let Some(loser) = loser {
-                    *dropped = dropped.saturating_add(loser.value.heap_len());
-                }
-                a_wins
-            }
-        };
-        let next = if take_a { a.next() } else { b.next() };
-        if let Some(sample) = next {
-            out.push(sample);
-        }
-    }
-}
-
 /// Test and bench support only (issue #4530, ADR-4523 decision 6, R5): the
 /// scalar fold driven from outside the crate, the pre-registered fold shapes,
 /// the hash-table size formula and an observer of the fold's charge after
@@ -1678,7 +1439,8 @@ pub mod support {
 pub(super) mod tests {
     use proptest::prelude::*;
     use ravel_promql::FloatHistogram;
-    use ravel_segment::{HistogramSpan, ResetHint};
+    use ravel_segment::merge::{first_after, first_at_least};
+    use ravel_segment::{HistogramCounts, HistogramSpan, ResetHint};
     use ravel_types::Label;
 
     use super::super::{merge_histogram_soa_runs, merge_soa_runs};

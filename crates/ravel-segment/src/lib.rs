@@ -13,6 +13,7 @@ mod format;
 mod gorilla;
 mod histogram;
 mod identity;
+pub mod merge;
 mod reader;
 mod sparse;
 mod ts_delta;
