@@ -921,7 +921,8 @@ one segment" has no meaning.
 Per `(content_hash, name, declared_type)` the reader resolves exactly one
 value, by cases. Only the stamp side joins by content hash: the shipped
 `.cstat` side joins by the fold's own entry identity, as the .cstat
-carrier amendment below states. Only entries that passed the statistics validity
+carrier amendment below states (no longer so: see the keying correction
+below). Only entries that passed the statistics validity
 predicate participate at all: an invalid entry is absent from the union
 (no coverage), never one side of a conflict.
 
@@ -1511,7 +1512,7 @@ Refs: #873
 
 ## Correction (2026-12-30, #5776): a `.cstat` record is looked up by content hash first
 
-<!-- amendment-applies: sections="Amendment: the .cstat carrier joins by entry identity and STR extrema stay .cstat-only" pointer="keying correction" -->
+<!-- amendment-applies: sections="Amendment: the .cstat carrier joins by entry identity and STR extrema stay .cstat-only|4. Read side: union of carriers, behind the existing gate" pointer="keying correction" -->
 
 This is the keying correction. The amendment of 2026-09-03 says the `.cstat`
 side joins by the fold's entry identity (ingest hour bucket, shard, writer
@@ -1528,6 +1529,11 @@ One more sentence of that amendment went with the old keying: that a
 compacted segment "carries the nil writer id, matches no `.cstat` entry, and
 falls back to a scan". A content hash names L0 and L1 entries alike
 (ADR-0942), so a compacted segment can match a record.
+
+Decision 4 repeats the amendment's claim ("Only the stamp side joins by
+content hash") and is corrected with it. Its paragraph above that sentence,
+that both carriers for one segment resolve through the same content hash,
+describes the reader again.
 
 The amendment's statement that both lookups start from one resolved segment
 reference still holds. The union of carriers it describes was retired by the
