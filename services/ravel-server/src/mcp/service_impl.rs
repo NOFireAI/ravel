@@ -1361,10 +1361,15 @@ fn rule_metrics(rule: &Rule) -> AlertRule {
     }
 }
 
-/// `matchers` as a PromQL selector.
+/// `matchers` as a PromQL selector, the metric first: the planner puts the
+/// name of `a{b="c"}` after its other matchers.
 fn selector_text(matchers: &[LabelMatcher]) -> String {
-    let terms: Vec<String> = matchers
+    let (metric, others): (Vec<_>, Vec<_>) = matchers
         .iter()
+        .partition(|matcher| matcher.name == "__name__");
+    let terms: Vec<String> = metric
+        .into_iter()
+        .chain(others)
         .map(|matcher| {
             let op = match matcher.op {
                 MatchOp::Eq => "=",
