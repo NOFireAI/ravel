@@ -1918,9 +1918,9 @@ erasure or the builder rides alone.
 |---|---|---|
 | 1 | R1 (ravel-promql), A1 (ADR-4747 text), V1 (formal) | no shared file; none needs another |
 | 2 | R2 (ravel-catalog, proto) | format boundary, alone |
-| 3 | R5 (ravel-query), R7 (ravel-cli) | both need R2 only; R5's promql seam is R1's, already landed |
-| 4 | R3 (ravel-maintain) | erasure completion and sweep, alone |
-| 5 | R4 (ravel-catalog) | the builder, alone |
+| 3 | R3 (ravel-maintain) | erasure completion and sweep, alone |
+| 4 | R4 (ravel-catalog) | the builder, alone |
+| 5 | R5 (ravel-query), R7 (ravel-cli) | R5's tests read days the real fold built, so it follows R4; its promql seam is R1's, already landed |
 | 6 | R6 (ravel-server) | wiring, flags, the end-to-end test |
 | 7 | V2 (ravel-invariant and three crates) | cross-crate, alone |
 | 8 | V3 (antithesis), R8 (metricsbench) | no shared file |
