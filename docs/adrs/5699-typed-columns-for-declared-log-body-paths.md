@@ -266,7 +266,7 @@ flowchart LR
 | Body untouched | `body` bytes of an RLOG 6 object with declared paths equal those of the same records written as RLOG 5 |
 | Namespace | an attribute `user.id` and body path `["user","id"]` in one object read as two columns, and `attrs['user.id']` returns the attribute only |
 | Backfill | compacting an input without the path and one with it yields one output that lists it, with a non-null value for every row whose body has it |
-| Backfill job | a bucket of RLOG 5 objects only, compacted, lists no path; after `maintain migrate --body-paths` every object lists the declared path and a second run rewrites nothing |
+| Backfill job | an uncompacted bucket of objects written before the declaration lists no path; after `maintain migrate --body-paths` every object lists the declared path and a second run rewrites nothing. The same bucket once compacted is rewritten only with the re-encode switch on, and is skipped and reported with it off |
 | Backfill job, gate | with `rlog` active at 5 the job returns the typed error and rewrites no object |
 | Backfill job, skips | a bucket holding a rewrite record is skipped and reported with that reason on each run, and its objects still answer through the fallback |
 | Legacy key | a stored record with an attribute key under the body sub-prefix still loads; that declaration resolves to no column |
