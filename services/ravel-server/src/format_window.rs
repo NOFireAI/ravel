@@ -620,6 +620,7 @@ mod tests {
             folder_id: vec![0x33; 16],
             created_unix_ns: 0,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -864,7 +865,7 @@ mod tests {
         let t = tenant("acme");
         seed(&store, &t, Signal::Metrics, &[&[current(Signal::Metrics)]]).await;
         let mut head = read_head(&store, &t, Signal::Metrics).await;
-        head.format_version = 3;
+        head.format_version = 4;
         store
             .put(
                 &crate::fold::head_key(&t, Signal::Metrics),

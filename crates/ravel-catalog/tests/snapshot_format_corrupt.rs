@@ -520,6 +520,7 @@ fn base_head() -> SnapshotHead {
         folder_id: vec![0x33; 16],
         created_unix_ns: 1_000,
         shard_generation_count: 1,
+        rollups: None,
     }
 }
 
@@ -591,10 +592,10 @@ fn head_decode_error() {
 #[test]
 fn head_unsupported_version() {
     let mut head = base_head();
-    head.format_version = 3;
+    head.format_version = 4;
     let bytes = head.encode_to_vec();
     let err = decode_head(&bytes).expect_err("decode must fail");
-    assert_eq!(err, SnapshotFormatError::UnsupportedHeadVersion(3));
+    assert_eq!(err, SnapshotFormatError::UnsupportedHeadVersion(4));
 }
 
 #[test]

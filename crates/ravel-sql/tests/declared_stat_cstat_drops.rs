@@ -573,6 +573,7 @@ async fn install_head_and_stats(store: &dyn ObjectStoreBackend, segments: &[Colu
         created_unix_ns: 0,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     store
         .put(

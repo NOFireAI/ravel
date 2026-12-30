@@ -239,6 +239,7 @@ fn arb_head() -> impl Strategy<Value = SnapshotHead> {
                     folder_id: folder_id.clone(),
                     created_unix_ns,
                     shard_generation_count: 1,
+                    rollups: None,
                 };
                 head.format_version = head_format_version_for(&head);
                 head

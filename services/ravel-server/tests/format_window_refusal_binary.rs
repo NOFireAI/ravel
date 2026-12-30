@@ -143,6 +143,7 @@ async fn seeded_bucket() -> (String, Arc<fake_s3::FakeS3>) {
         folder_id: vec![0x33; 16],
         created_unix_ns: 0,
         shard_generation_count: 1,
+        rollups: None,
     };
     put(store.as_ref(), &part_key, part).await;
     put(

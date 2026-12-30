@@ -7979,6 +7979,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -8087,6 +8088,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -8192,6 +8194,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -8297,6 +8300,7 @@ mod tests {
                 created_unix_ns: 0,
                 postings: None,
                 shard_generation_count: 1,
+                rollups: None,
             };
             store
                 .put(
