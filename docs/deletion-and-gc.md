@@ -64,7 +64,7 @@ its next batch.
 They are recorded once, deployment-wide, in the durable object `sys/gc` at the
 bucket root (ADR-0050 section 4 and its sys/gc version 2 amendment). Format
 version 1 records no `head_cache_ttl`, and readers take the compiled default
-(30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->); format version 2 records it (ADR-1133 decision 4). A build reads both
+(30 s<!-- pin: const:catalog.head_cache_ttl -->); format version 2 records it (ADR-1133 decision 4). A build reads both
 and refuses any other version. The first process to touch a fresh bucket bootstraps
 `sys/gc` from the maintain defaults via `CreateIfAbsent` (the defaults satisfy
 `protection_horizon >= max_query_duration + grace + clock_skew_allowance` by

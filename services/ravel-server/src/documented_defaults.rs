@@ -320,7 +320,68 @@ fn resolved_flags() -> Vec<DocumentedDefault> {
     ]
 }
 
+/// The `const:` rows, in one group per crate family.
 fn named_constants() -> Vec<DocumentedDefault> {
+    [shared_constants(), catalog_constants()].concat()
+}
+
+fn catalog_constants() -> Vec<DocumentedDefault> {
+    vec![
+        constant!(
+            "catalog.flush_bound_slack_hours",
+            count,
+            ravel_catalog::FLUSH_BOUND_SLACK_HOURS
+        ),
+        constant!(
+            "catalog.head_cache_capacity",
+            count,
+            ravel_catalog::DEFAULT_HEAD_CACHE_CAPACITY
+        ),
+        constant!(
+            "catalog.head_cache_ttl",
+            duration_ns,
+            ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS
+        ),
+        constant!(
+            "catalog.max_list_requests",
+            count,
+            ravel_catalog::DEFAULT_MAX_CATALOG_LIST_REQUESTS
+        ),
+        constant!(
+            "catalog.prefix_list_crossover_requests",
+            count,
+            ravel_catalog::DEFAULT_PREFIX_LIST_CROSSOVER_REQUESTS
+        ),
+        constant!(
+            "catalog.resolve_prefix_concurrency",
+            count,
+            ravel_catalog::DEFAULT_RESOLVE_PREFIX_CONCURRENCY
+        ),
+        constant!(
+            "compat.refresh_interval",
+            duration,
+            ravel_catalog::DEFAULT_COMPAT_REFRESH_INTERVAL
+        ),
+        constant!(
+            "fold.bucket_concurrency",
+            count,
+            ravel_catalog::CatalogConfig::default().fold_bucket_concurrency
+        ),
+        constant!(
+            "fold.frontier_reconcile_max_hours",
+            count,
+            ravel_catalog::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS
+        ),
+        constant!(
+            "fold.metrics_label_index_max_ratio",
+            RatioPpm,
+            i128::from(ravel_catalog::DEFAULT_METRICS_LABEL_INDEX_MAX_RATIO_PPM),
+            from ravel_catalog::DEFAULT_METRICS_LABEL_INDEX_MAX_RATIO_PPM
+        ),
+    ]
+}
+
+fn shared_constants() -> Vec<DocumentedDefault> {
     vec![
         constant!(
             "clock_skew_allowance",

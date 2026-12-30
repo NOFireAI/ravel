@@ -3965,7 +3965,7 @@ a newer one.
 `sys/gc` format version 2 records the HEAD cache TTL that every query-mode
 server process is held to. A fresh bucket is still bootstrapped at version 1,
 which records none. Against version 1, a query-mode server process is held to
-the compiled default of 30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->.
+the compiled default of 30 s<!-- pin: const:catalog.head_cache_ttl -->.
 
 The upgrade is one-way. A build that reads only version 1 refuses a version 2
 object, and nothing writes version 1 back. In order:

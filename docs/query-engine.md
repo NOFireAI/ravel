@@ -3309,7 +3309,7 @@ request's prefix is its key's parent path, so a commit record is bounded by
 its shard-hour commit prefix, a snapshot's parts by the one `snap/`
 directory they share, its postings and column stats by their `idx/`
 directory, and a LIST by the prefix it lists (the keying is stated below and
-amended on ADR-1733). It defaults to 128<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_RESOLVE_PREFIX_CONCURRENCY -->, the figure measured below, and has
+amended on ADR-1733). It defaults to 128<!-- pin: const:catalog.resolve_prefix_concurrency -->, the figure measured below, and has
 no CLI flag:
 it is a property of what one S3 prefix sustains, not of the host. Its
 semaphores are created on first use for a prefix and dropped once no

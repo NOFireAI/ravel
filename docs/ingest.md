@@ -362,7 +362,7 @@ ingest-hour bucket just after it. The read side keeps the retiring generation's
 count in the scan set for `S = ceil(max_flush_delay + max_flush_lifetime + max
 clock skew)` hours past the successor's activation
 (`ravel_catalog::DEFAULT_SCAN_SLACK_HOURS`, `S = 3` with today's defaults:
-`ravel_catalog::FLUSH_BOUND_SLACK_HOURS` = 2 <!-- pin-allow: no manifest key: ravel_catalog::FLUSH_BOUND_SLACK_HOURS --> from flush timing plus
+`ravel_catalog::FLUSH_BOUND_SLACK_HOURS` = 2 <!-- pin: const:catalog.flush_bound_slack_hours --> from flush timing plus
 `ravel_catalog::TOLERATED_CLOCK_SKEW_HOURS` = 1 of tolerated inter-writer clock
 skew), so a straggler that lands within `S` hours of the activation is
 still scanned and returned, for any writer whose clock skew stays within
