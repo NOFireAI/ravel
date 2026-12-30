@@ -1,8 +1,8 @@
 //! Shared fixture and arms for the compaction grouping benches (issue #3254).
 //!
 //! Each arm reproduces the shape of `build_parts`'s `by_series` stage in
-//! `src/build.rs`: insert every `(series_id, (input_idx, plan))` in canonical
-//! input order, then drain the groups in ascending series-id order and consume
+//! `src/build.rs`: insert every `(merge_key, (input_idx, plan))` in canonical
+//! input order, then drain the groups in ascending key order and consume
 //! each one (the mixed-kind check and a read of every contribution). Every arm
 //! returns an order-sensitive checksum, so two arms agree only when they drain
 //! the same groups in the same order with the same contribution order.
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use ravel_maintain::read::SeriesPlan;
+use ravel_maintain::read::{SeriesKindKey, SeriesPlan};
 use ravel_segment::ValueKind;
 use ravel_types::SeriesId;
 
@@ -130,18 +130,18 @@ fn consume(acc: &mut u64, id: &[u8; 16], contributions: Contributions<'_>) {
 
 /// Arm A: `std::collections::BTreeMap`, the code as it is in `build.rs`.
 pub fn arm_std_btree(inputs: &[Vec<SeriesPlan>], tick: &mut impl FnMut()) -> u64 {
-    let mut by_series: BTreeMap<[u8; 16], Contributions<'_>> = BTreeMap::new();
+    let mut by_series: BTreeMap<SeriesKindKey, Contributions<'_>> = BTreeMap::new();
     for (idx, input) in inputs.iter().enumerate() {
         for series in input {
             by_series
-                .entry(series.series_id.0)
+                .entry(series.merge_key())
                 .or_default()
                 .push((idx, series));
             tick();
         }
     }
     let mut acc = 0u64;
-    for (id, contributions) in by_series {
+    for ((id, _), contributions) in by_series {
         consume(&mut acc, &id, contributions);
         tick();
     }
@@ -151,25 +151,25 @@ pub fn arm_std_btree(inputs: &[Vec<SeriesPlan>], tick: &mut impl FnMut()) -> u64
 /// Arm C: `HashMap`, then the keys collected into a `Vec`, sorted, and the
 /// groups removed in that order. The key `Vec` and the sort are charged here.
 pub fn arm_hash_sort(inputs: &[Vec<SeriesPlan>], tick: &mut impl FnMut()) -> u64 {
-    let mut by_series: HashMap<[u8; 16], Contributions<'_>> = HashMap::new();
+    let mut by_series: HashMap<SeriesKindKey, Contributions<'_>> = HashMap::new();
     for (idx, input) in inputs.iter().enumerate() {
         for series in input {
             by_series
-                .entry(series.series_id.0)
+                .entry(series.merge_key())
                 .or_default()
                 .push((idx, series));
             tick();
         }
     }
-    let mut keys: Vec<[u8; 16]> = by_series.keys().copied().collect();
+    let mut keys: Vec<SeriesKindKey> = by_series.keys().copied().collect();
     keys.sort_unstable();
     tick();
     let mut acc = 0u64;
-    for id in keys {
+    for key in keys {
         let contributions = by_series
-            .remove(&id)
+            .remove(&key)
             .unwrap_or_else(|| panic!("a collected key is in the map"));
-        consume(&mut acc, &id, contributions);
+        consume(&mut acc, &key.0, contributions);
         tick();
     }
     acc

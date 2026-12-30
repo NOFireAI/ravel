@@ -2143,10 +2143,18 @@ under the most the reader's catalog decode accepts under its default limits,
 so the reader does not refuse a published segment on either of the two. The
 reader's page and section size limits are not checked this way. The check on the two bounds
 runs before a series is added, so a series that would take the segment over
-the bound closes the segment first. Segments split only between series, so a
-single series that is over the bound on its own cannot be placed. The
-bucket's compaction is then refused before its first page fetch with this
-error, where the quantity is `flagged provenance samples` or `runs`:
+the bound closes the segment first. One segment can hold scalar series and
+native histogram series together. A series that changed value kind within the
+hour, from scalar to native histogram or back, is placed as one series per kind,
+and its two kinds go to different segments whatever their size: the scalar
+samples of every such series are written with the unchanged series, and the
+histogram samples follow in a further segment. A bucket with such series
+therefore gets one extra segment boundary, however many of them there are, and a
+bucket without any gets none. Segments split only between series in that sense, so a
+single series that is over the bound on its own in one kind cannot be placed. The
+bucket's compaction is then refused
+before its first page fetch with this error, where the quantity is
+`flagged provenance samples` or `runs`:
 
 ```text
 RSEG compaction refused: series <series_id> alone carries <count> <quantity>, over the <bound> one part may hold under the reader's default limits; parts split only between series, so nothing is written or published and the L0 inputs stay live

@@ -85,6 +85,10 @@ every frozen format stay exactly as they are.
 
 ### 1. Maintenance groups by (series_id, value_kind)
 
+> Changed by the layered amendment (2026-12-30) at the end of this file:
+> the emission order, the boundary rule and the exemplar placement below are
+> replaced. The grouping by series and kind stands.
+
 `build_parts` and the erasure rewrite's grouping key change from
 `series_id` to `(series_id, value_kind)`, with `value_kind` ordered by its
 frozen encoding byte (Scalar = 0 before Histogram = 1) so the BTreeMap
@@ -96,8 +100,9 @@ each object's own stored run order (the existing tie-break rule, ADR-0018
 A migrated series therefore yields two `SeriesBuild`s. Because an RSEG
 object's catalog rejects a duplicate `series_id`, the part planner never
 places both builds in the same output object: when consecutive builds
-share a `series_id`, a part boundary is forced between them, whatever the
-size-driven boundary would have done. Each output object remains a valid
+share a `series_id`, a part boundary is forced between them (replaced: see
+the layered amendment), whatever the size-driven boundary would have
+done. Each output object remains a valid
 current-version RSEG with a sorted, unique `SERIES_IDS` column and one
 `value_kind` per series entry; the `Invariant` error for mixed kinds
 within one grouped build is retained as a defense against a genuinely
@@ -112,11 +117,14 @@ that pair is #676's decision, not this one.
 
 Exemplars stay grouped by bare `series_id` and are assigned to exactly one
 of the series' builds (the first in emission order, the scalar build when
-both kinds are present). Placement is not semantically visible -- exemplar
-reads union across live objects by series id -- and `exemplar_total`
-conservation is unchanged.
+both kinds are present). Placement is not semantically visible (wrong: see the
+layered amendment) -- exemplar reads union across live objects by series
+id -- and `exemplar_total` conservation is unchanged.
 
 ### 2. The erasure rewrite inherits the same rule
+
+> The layered amendment (2026-12-30) at the end of this file replaces the
+> boundary rule and the exemplar placement this section inherits.
 
 `erasure_rewrite.rs` adopts the identical `(series_id, value_kind)`
 grouping and forced-boundary rule. Erasure predicates match on labels
@@ -288,6 +296,9 @@ revisiting this ADR since it changes no durable behavior.
 
 ## Acceptance criteria
 
+> The layered amendment (2026-12-30) at the end of this file adds tests to
+> this list.
+
 Named tests, each with the assertion that fails if the claim is false:
 
 - `compaction_merges_kind_migrated_series` (ravel-maintain): inputs are
@@ -374,13 +385,17 @@ Named tests, each with the assertion that fails if the claim is false:
 
 ## Consequences
 
+> The layered amendment (2026-12-30) at the end of this file replaces the
+> cost of M extra parts for M migrated series stated below.
+
 - Compaction and erasure stop failing on migrated series; #716 and #789
   close with a code change confined to `ravel-maintain`'s grouping plus
   the ingest error mapping. Existing stalled work self-heals on the first
   post-deploy maintenance cycle with no migration job and no operator
   runbook step.
 - A bucket containing M migrated series emits up to M more output parts
-  per compaction than the size-driven baseline. Mixed series are
+  (replaced: see the layered amendment) per compaction than the
+  size-driven baseline. Mixed series are
   migration events, expected rare per bucket; the marginal cost is one
   extra PUT and one extra catalog entry per migrated series per
   compaction, and the acceptance test pins the exact split (2 parts for 1
@@ -403,3 +418,140 @@ Named tests, each with the assertion that fails if the claim is false:
   counter stays 0 -- and the ADR-0104 stage-timing bench is the check).
 - #676 remains open and becomes the single owner of mixed-kind read
   semantics, with a stable storage contract under it.
+
+## Amendment (2026-12-30): layered emission and exemplars placed by source kind
+
+<!-- amendment-applies: sections="1. Maintenance groups by (series_id, value_kind)|2. The erasure rewrite inherits the same rule|Acceptance criteria|Consequences" pointer="layered amendment" -->
+<!-- amendment-supersedes: phrase="Placement is not semantically visible" pointer="layered amendment" -->
+<!-- amendment-supersedes: phrase="a part boundary is forced between them" pointer="layered amendment" -->
+<!-- amendment-supersedes: phrase="emits up to M more output parts" pointer="layered amendment" -->
+
+Two rules of decision 1 change, for compaction and for the erasure rewrite.
+The grouping by series and kind, the run order within a group, and every frozen
+format stay as they are.
+
+### Layered emission
+
+The builds of one series id are numbered 0, 1, 2 and so on in the order of
+their kind's encoding byte. That number is the build's rank, and layer r is the
+set of all builds of rank r. Layer 0 is emitted first, in ascending series id
+order, then layer 1 in ascending series id order, and so on
+(`order_by_layer`, `crates/ravel-maintain/src/read.rs`).
+
+A part boundary is forced between two layers and nowhere else. Within a layer,
+compaction's boundaries stay driven by the stored size and the reader bound.
+The erasure rewrite has no other boundary, so it writes one part per layer. It
+ranks the builds that still have a sample after the erasure, so a series that
+keeps one kind is in layer 0 whichever kind that is.
+
+A layer holds each series id at most once, so no object holds a series id
+twice. Kind is not what separates parts: one object may hold scalar series and
+histogram series, as it could before this ADR. A bucket in which no series
+changed kind has layer 0 only, and gets the parts it got before this ADR, with
+the same contents in the same order. Today's two kinds give at most two layers
+and so at most one forced boundary, whatever the number of migrated series.
+
+### Why not the two simpler boundary rules
+
+**A boundary per migrated series** is what decision 1 stated: builds in
+`(series_id, value_kind)` order, and a boundary between the two builds of each
+migrated series. The part key carries a four-digit part index, and
+`format_part_index` (`crates/ravel-commit/src/keys.rs`) refuses an index above
+9999. About 10,000 migrated series in one shard-hour, which is what a fleet that
+changes the kind of all its series in one hour produces, needed an index the key
+cannot carry. Compaction then failed on every pass, after it had PUT the parts
+before that one. A bucket whose size alone needs more than 10,000 parts still
+fails.
+
+**A boundary where the kind changes**, with every scalar build before every
+histogram build, bounds the number of boundaries too, but it splits every bucket
+that holds both kinds, migrated series or not:
+
+- Each such shard-hour gets one more sealed segment, which counts against
+  `max_segments` and against the cap on the parts that cache warming takes.
+- It changes the object that a mixed bucket compacts to. The
+  `l1_listing_charge` test of `ravel-bench`, whose fixture has native
+  histograms and no migrated series, pins one part and its byte counts, and
+  failed.
+- It narrows the event-time bounds of the parts. A histogram exemplar earlier
+  than the bucket's first histogram sample was readable through the bounds that
+  the scalar samples gave the shared part, and the histogram part alone could be
+  pruned from the same query.
+
+### Exemplars go to the build of their source kind
+
+An input object records one kind per series, so every exemplar has a source
+kind: the kind its own input records for the series it names. The exemplar goes
+to the build of that series in that kind, whichever layer that build is in.
+
+Decision 1 gave all of a migrated series' exemplars to its first build and said
+that no reader could see the difference. That was wrong. A part's
+`min_event_ts_ns` and `max_event_ts_ns` come from its sample runs and ignore
+its exemplars (`crates/ravel-segment/src/writer.rs`), the catalog leaves out a
+part whose bounds miss the query window
+(`crates/ravel-catalog/src/catalog.rs`), and an exemplar query reads only the
+parts that are left. With scalars at 1000 to 1099, histograms at 2000 to 2049
+and an exemplar at 2000 from the histogram input, the old rule put the exemplar
+in the part bounded 1000 to 1099, so a query over 2000 to 2049 found it before
+compaction and lost it afterwards, with no error.
+
+An erasure rewrite can erase every sample of an exemplar's source kind and not
+the exemplar itself. Then:
+
+- If another build of the same series survives, the exemplar goes to the
+  surviving build of the lowest rank, so it is kept. The bounds of that part
+  come from other samples, so the exemplar can fall outside them, and a query
+  that does not also overlap the bounds misses it. That is the limit that
+  `services/ravel-server/src/exemplars.rs` documents for any exemplar outside
+  its object's event bounds. It existed before this ADR, and this amendment does
+  not make part bounds cover exemplars.
+- If no build of the series survives, the exemplar is dropped and counted as
+  dropped. No output part can carry an exemplar of a series it does not hold.
+
+An exemplar that a request matches is erased in every case. An exemplar of a
+series that its own input does not list is a corrupt input, which the reader
+already refuses when it decodes the object. Behind that check, compaction and
+the erasure rewrite both refuse it with the same `Invariant` error, and the
+rewrite does not count it as a drop.
+
+### Standing cost
+
+A bucket with migrated series gets one extra part per extra layer, which is one
+extra part with today's two kinds. A layer over the stored-size target still
+splits on size. Parts of one layer cover disjoint, ascending
+series id ranges, and the ranges of two parts of different layers can overlap,
+which amends decision 3 of ADR-0018. No reader depends on the ranges of all
+parts of one output being disjoint: the catalog orders parts by `part_index` and
+prunes them by event time, and does not read `first_series_id` or
+`last_series_id` to do either. A bucket without migrated series pays nothing.
+
+### Tests
+
+- `unmigrated_mixed_kind_bucket_compacts_to_the_same_parts_as_before`: scalar
+  and histogram series, none migrated, give exactly 1 part with both kinds and
+  sorted, unique ids, and a histogram exemplar that only the scalars' time range
+  covers stays readable. `erasure_over_unmigrated_mixed_kind_bucket_writes_one_part`
+  asserts the one part of the rewrite.
+- `compaction_of_many_migrated_series_forces_one_boundary_per_layer`: 500
+  migrated series give exactly 2 parts, each series once in its scalar kind and
+  then once in its histogram kind, and
+  `erasure_over_many_migrated_series_writes_one_part_per_layer` asserts the same
+  of the rewrite.
+- `layers_rank_one_id_by_kind_byte`, `layers_mix_kinds_and_keep_ids_ascending`
+  and `layers_of_unmigrated_series_have_no_boundary`: the order and the boundary
+  positions, with kind bytes 0 to 3.
+- `compaction_keeps_histogram_era_exemplar_in_the_part_that_covers_its_time`
+  and `erasure_keeps_histogram_era_exemplar_in_the_part_that_covers_its_time`:
+  the example above. The exemplar is in the part with the histogram build, the
+  bounds of that part contain 2000, the part with the scalar build holds no
+  exemplar, and a catalog resolve of 2000 to 2049 reaches the exemplar before
+  and after.
+- `erasure_moves_an_unerased_exemplar_to_a_surviving_build_when_its_own_kind_is_fully_erased`:
+  the moved exemplars are in the output and not in the drop count, one outside
+  the part's bounds is missed by a query around it, and a series of one kind
+  drops them.
+- `erasure_with_an_exemplar_for_an_unknown_series_is_a_typed_error`.
+- `prop_mixed_kind_compaction_conserves_per_kind_multisets` generates exemplars
+  too, and asserts that each one is in the build of its source kind, that the
+  parts are in layered order, and that there is 1 part plus one per extra layer
+  when the sizes force nothing more.

@@ -1,13 +1,14 @@
 //! Ravel maintenance: the L0-to-L1 compactor.
 //!
 //! A compactor is a disposable process that rewrites a sealed ingest-hour
-//! bucket's many small L0 segments into a handful of large RSEG v5 L1 parts,
-//! without ever decoding a sample: it copies each series' TS/VAL/HIST pages
-//! verbatim and lets query-time merge remain the single implementation of the
-//! dedup total order. Object storage is the only
-//! durable state; every step is idempotent and re-runnable from a bare LIST.
+//! bucket's many small L0 segments into a handful of large L1 parts. For
+//! metrics it merges each series' runs into one run that carries every sample
+//! with its dedup key, and leaves duplicates to the query-time merge, which
+//! stays the single implementation of the dedup total order. Object storage is
+//! the only durable state; every step is idempotent and re-runnable from a bare
+//! LIST.
 //!
-//! # Pipeline (one bucket)
+//! # Pipeline (one metrics bucket)
 //!
 //! 1. [`compact::compact_bucket`] gates on the seal rule and trigger
 //!    ([`bucket::Bucket::is_sealed`]), then:
@@ -17,11 +18,13 @@
 //! 3. [`read::load_input_catalog`] decodes each input's catalog to per-run
 //!    absolute page ranges (only metadata retained);
 //! 4. [`build::build_parts`] groups every input catalog's series into one
-//!    whole-bucket `BTreeMap` keyed by series id, then iterates it in id
-//!    order, fetching and copying verbatim pages into size-capped v5 parts
-//!    (a group-by-then-iterate; only the page bytes stream, and every
-//!    completed part's bytes are retained until publish for convergence
-//!    repair);
+//!    whole-bucket `BTreeMap` keyed by series id and value kind, then builds
+//!    size-capped parts from it, in series-id order. A series that has a
+//!    second value kind gets that kind's build in a later part (ADR-0716). A
+//!    build with one input run has its pages copied verbatim when that input is
+//!    at the current output version, and is decoded and re-encoded when it is
+//!    older; a build with more runs is decoded, merged and re-encoded. Each part
+//!    is PUT when it closes and its bytes are released then;
 //! 5. [`publish::publish_record`] publishes the [`CompactionRecord`] with
 //!    `CreateIfAbsent`, converging on any racing winner.
 //!

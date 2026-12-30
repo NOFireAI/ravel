@@ -2385,8 +2385,9 @@ mod tests {
             let series_id = entry.entry.series_id;
             for run in &entry.runs {
                 let range = planned.next().expect("a range per run");
-                assert!(
-                    matches!(entry.entry.value_kind, ValueKind::Scalar),
+                assert_eq!(
+                    entry.entry.value_kind,
+                    ValueKind::Scalar,
                     "helper only handles scalar series"
                 );
                 let ts =

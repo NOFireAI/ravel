@@ -1,7 +1,18 @@
 //! Whole-bucket catalog group-by and run-merged rewrite into RSEG v7 parts.
 //! Every input catalog's series is grouped into one `BTreeMap` keyed by series
-//! id (all inputs' per-series metadata resident at once), then iterated in id
-//! order; this is a group-by-then-iterate, not a bounded-window k-way merge.
+//! id and value kind (all inputs' per-series metadata resident at once), then
+//! put in emission order; this is a group-by-then-iterate, not a bounded-window
+//! k-way merge.
+//!
+//! A series whose value kind differs across inputs is one build per kind
+//! (ADR-0716 decision 1). Runs merge within a kind only, so a scalar and a
+//! histogram sample at one timestamp both reach the output, and "a series"
+//! below means one such build. Builds are emitted in layers
+//! (`order_by_layer` in `read.rs`): the lowest kind of every series id first,
+//! then the second kind of each id that has one. A part closes between two
+//! layers, so it holds a series id at most once, and it can hold series of
+//! different kinds. A bucket in which no series changed kind is one layer. An
+//! exemplar goes to the build of the kind its own input records for the series.
 //!
 //! Since ADR-0092 decision 1, L1 compaction is a rewrite, not a re-layout. Per
 //! series, every contributing run's pages are decoded, the samples are merged in
@@ -21,9 +32,11 @@
 //! the part carries -- pages, SERIES_IDS, SERIES_META (including the per-sample
 //! provenance columns), LABEL_DICT, EXEMPLARS -- so what the split rule counts
 //! is the object it is about to write; see `PartSizeEstimate`. Input page bytes
-//! are retained only as a fetch-buffer bound (the window below). A series' runs never straddle a part and part
-//! id-ranges are disjoint, since series are emitted in ascending id order and a
-//! part is a contiguous id range. Each finished part is a whole object written
+//! are retained only as a fetch-buffer bound (the window below). A series' runs
+//! of one kind never straddle a part. Within one layer, series are emitted in
+//! ascending id order, so that layer's parts cover disjoint, ascending id
+//! ranges; the ranges of two parts of different layers can overlap. Each
+//! finished part is a whole object written
 //! with a single `CreateIfAbsent` PUT (no multipart), and its encoded bytes are
 //! released the moment that PUT succeeds (ADR-0979 decision 3), so the returned
 //! `Vec` carries part metadata only and the retained-parts memory term does not
@@ -32,7 +45,7 @@
 //! ([`crate::publish::verify_already_existed_parts`]) instead of being repaired
 //! from a retained copy.
 //!
-//! Two criteria decide a part boundary. The first is the stored-size estimate
+//! Two criteria size a part. The first is the stored-size estimate
 //! above, checked after a series is added. The second is what the reader will
 //! decode: a part's flagged provenance samples (the samples of its run-merged
 //! runs) and its run total are each kept at or under the most the reader's
@@ -44,7 +57,8 @@
 //! part over it closes the part first. A single series that is over the bound
 //! on its own cannot be split, since the check is between series; the bucket
 //! fails with [`MaintainError::SeriesOverPartReaderBound`] before its first
-//! page fetch and stays at L0.
+//! page fetch and stays at L0. Whatever the sizes, a part also closes between
+//! two layers.
 //!
 //! Format-migration note (ADR-0066 decision 5): an input recorded *below* the
 //! current output version (its commit record's `segment_format_version` is older
@@ -66,7 +80,7 @@
 //! run concurrently under a bounded semaphore + a `buffer_unordered` window, so
 //! a bucket's page fetch collapses from k RTT toward ceil(k/parallelism) RTT on
 //! real object storage. Each window's series are materialized (decoded, merged,
-//! re-encoded) in ascending id order and the window's fetched buffers are then
+//! re-encoded) in emission order and the window's fetched buffers are then
 //! dropped, so peak fetch buffering is one window's worth. A part accumulates
 //! re-encoded series across windows until its estimated STORED bytes reach
 //! `max_l1_part_bytes`, or the next series would take it over the reader
@@ -109,7 +123,10 @@ use crate::bucket::Bucket;
 use crate::compat_policy::CompatRun;
 use crate::config::{CompactorConfig, MergeCharges};
 use crate::error::{MaintainError, Result};
-use crate::read::{InputCatalog, InputRecord, RunPlan, SeriesPlan};
+use crate::read::{
+    InputCatalog, InputRecord, RunPlan, SeriesKindKey, SeriesPlan, group_by_series_and_kind,
+    order_by_layer,
+};
 use crate::request_ledger::{
     RequestLedger, RequestPhase, note_get, note_part_put_retry, note_put, request_timer,
 };
@@ -236,8 +253,12 @@ pub async fn build_parts(
         );
     }
 
-    // Every input's exemplars, grouped by the series they name, in canonical
-    // input order then each object's own stored order (ADR-0047 decision 3).
+    // Every input's exemplars, grouped by the build that takes them: the series
+    // they name, in the kind their own input records for it. A part's time
+    // bounds come from its samples alone and the catalog prunes on them, so an
+    // exemplar beside the other kind's samples could be pruned from a query over
+    // its own time. Each group is in canonical input order then each object's own
+    // stored order (ADR-0047 decision 3).
     // The records are MOVED out of the catalogs (`std::mem::take`), not cloned:
     // `read.rs` argues the retained exemplars fit the catalog-metadata memory
     // bound, and that holds for one copy, not the originals plus a full clone
@@ -246,31 +267,19 @@ pub async fn build_parts(
     // re-caps, or re-sorts them, and two inputs each carrying an exemplar for
     // the same (series, ts) both stay. `exemplar_total` is what the per-part
     // assignment below must conserve.
-    let mut exemplars_by_series: BTreeMap<[u8; 16], Vec<ExemplarInput>> = BTreeMap::new();
+    let mut exemplars_by_build: BTreeMap<SeriesKindKey, Vec<ExemplarInput>> = BTreeMap::new();
     let mut exemplar_total = 0usize;
     for catalog in &mut catalogs {
         for e in std::mem::take(&mut catalog.exemplars) {
+            let key = catalog.exemplar_merge_key(&e.series_id)?;
             exemplar_total += 1;
-            exemplars_by_series
-                .entry(e.series_id.0)
-                .or_default()
-                .push(e);
+            exemplars_by_build.entry(key).or_default().push(e);
         }
     }
 
-    // Group every series across every input by id, carrying the input index
-    // so pages can be fetched from the right object. Inserting in canonical
-    // input order means each id's contribution list is already in canonical
-    // input order, which is the run tie-break rule.
-    let mut by_series: BTreeMap<[u8; 16], Vec<(usize, &SeriesPlan)>> = BTreeMap::new();
-    for (idx, catalog) in catalogs.iter().enumerate() {
-        for series in &catalog.series {
-            by_series
-                .entry(series.series_id.0)
-                .or_default()
-                .push((idx, series));
-        }
-    }
+    // Group every series across every input by id and value kind, carrying the
+    // input index so pages can be fetched from the right object.
+    let by_series = group_by_series_and_kind(&catalogs)?;
     let object_keys: Vec<&str> = catalogs.iter().map(|c| c.object_key.as_str()).collect();
     let by_series_bytes = by_series
         .values()
@@ -282,30 +291,19 @@ pub async fn build_parts(
     charges.add_plan_index(by_series_bytes);
 
     // Flatten the group-by into an ordered per-series build plan (metadata
-    // only, no page bytes). This is the exact series-then-run emission order
-    // the sequential path used, with each run's predicted page-byte size
-    // (`ts_abs` len + `page_abs` len) precomputed from the catalog so part
-    // boundaries are chosen without fetching a single page.
+    // only, no page bytes), with each build's input page-byte size (`ts_abs`
+    // len + `page_abs` len over its runs) precomputed from the catalog so fetch
+    // windows are chosen without fetching a single page.
     let mut builds: Vec<SeriesBuild> = Vec::with_capacity(by_series.len());
-    for (_id, contributions) in by_series {
+    for (key, contributions) in by_series {
+        let Some(&(_, first)) = contributions.first() else {
+            continue;
+        };
         let mut runs: Vec<(&str, &RunPlan)> = Vec::new();
-        let mut labels: Option<&LabelSet> = None;
-        let mut kind: Option<ValueKind> = None;
-        let mut series_id = None;
         let mut page_bytes: u64 = 0;
 
         for (input_idx, plan) in contributions {
             let object_key = object_keys[input_idx];
-            if labels.is_none() {
-                labels = Some(&*plan.labels);
-                kind = Some(plan.kind);
-                series_id = Some(plan.series_id);
-            } else if kind != Some(plan.kind) {
-                return Err(MaintainError::Invariant(format!(
-                    "series {} has mixed value kinds across inputs",
-                    plan.series_id.to_hex()
-                )));
-            }
             for run in &plan.runs {
                 page_bytes = page_bytes
                     .saturating_add(run.ts_abs.1)
@@ -314,12 +312,10 @@ pub async fn build_parts(
             }
         }
 
-        let (Some(labels), Some(series_id)) = (labels, series_id) else {
-            continue;
-        };
         builds.push(SeriesBuild {
-            series_id,
-            labels,
+            key,
+            series_id: first.series_id,
+            labels: &first.labels,
             runs,
             page_bytes,
         });
@@ -333,6 +329,8 @@ pub async fn build_parts(
     // once is the upper bound of the instant the last entry moved.
     charges.add_plan_index(builds_bytes);
     charges.release_plan_index(by_series_bytes);
+    // The indexes in `builds` where a part boundary is forced.
+    let layer_starts = order_by_layer(&mut builds, |build| build.key);
 
     // A series over the reader bound on its own refuses the bucket here,
     // before any page is fetched or any part written.
@@ -386,12 +384,13 @@ pub async fn build_parts(
     // Accumulate consecutive series into a fetch window until their INPUT page
     // bytes reach the cap (the fetch-buffer bound; the last series closes the
     // final window). Fetch that window's pages (coalesced + concurrent),
-    // materialize each series in ascending id order into a run-merged
+    // materialize each series in emission order into a run-merged
     // `SeriesInputV7`, close the pending part before a series that would take
-    // it over the reader bound, and flush a part whenever the pending part's
-    // stored-size estimate reaches the target. A single series whose own stored
-    // bytes exceed the target becomes its own part. Series stay in ascending id
-    // order throughout, so every part is a contiguous, disjoint id range.
+    // it over the reader bound or that starts a layer, and flush a part whenever
+    // the pending part's stored-size estimate reaches the target. A single
+    // series whose own stored bytes exceed the target becomes its own part.
+    // `builds` is in (layer, id) order, so every part is a contiguous id range
+    // of one layer.
     let mut window_start = 0usize;
     let mut window_input_bytes: u64 = 0;
     for i in 0..builds.len() {
@@ -412,7 +411,7 @@ pub async fn build_parts(
             .flat_map(|buffers| buffers.iter().map(|(_, b)| b.len() as u64))
             .sum();
         charges.fetched(window_raw_bytes);
-        for build in window {
+        for (index, build) in (window_start..).zip(window) {
             // Decode, merge and re-encode on the read gate (ADR-1702), one job
             // per series, sized by the series' input page bytes. The job owns
             // its pages, so nothing it reads is released while it waits.
@@ -440,7 +439,8 @@ pub async fn build_parts(
                 )));
             }
             if !pending.is_empty()
-                && !reader_bounds.admits(pending_estimate.reader_load().plus(load))
+                && (layer_starts.binary_search(&index).is_ok()
+                    || !reader_bounds.admits(pending_estimate.reader_load().plus(load)))
             {
                 close_part(
                     &output,
@@ -454,7 +454,7 @@ pub async fn build_parts(
             }
             pending_estimate.push_series(&series_v7);
             pending.push(series_v7);
-            if let Some(mut records) = exemplars_by_series.remove(&build.series_id.0) {
+            if let Some(mut records) = exemplars_by_build.remove(&build.key) {
                 exemplars_assigned += records.len();
                 pending_estimate.push_exemplars(&records);
                 pending_exemplars.append(&mut records);
@@ -499,9 +499,9 @@ pub async fn build_parts(
     // samples (the only count the commit record carries), so it cannot see
     // this; the check belongs where the assignment happens.
     if exemplars_assigned != exemplar_total {
-        let orphaned: Vec<String> = exemplars_by_series
+        let orphaned: Vec<String> = exemplars_by_build
             .keys()
-            .map(|id| hex::encode(&id[..8]))
+            .map(|(id, _)| hex::encode(&id[..8]))
             .collect();
         return Err(MaintainError::Invariant(format!(
             "exemplar conservation violated: {exemplar_total} input exemplars, \
@@ -568,10 +568,10 @@ async fn close_part(
     Ok(())
 }
 
-/// Per-entry heap a `BTreeMap<[u8; 16], Vec<_>>` pays beyond the vector's own
-/// buffer: the key, the vector header, and a share of the node's edges and
+/// Per-entry heap a `BTreeMap<SeriesKindKey, Vec<_>>` pays beyond the vector's
+/// own buffer: the key, the vector header, and a share of the node's edges and
 /// length fields. An estimate for the merge-memory accounting only.
-const BTREE_ENTRY_BYTES: usize = 16 + 24 + 16;
+const BTREE_ENTRY_BYTES: usize = std::mem::size_of::<SeriesKindKey>() + 24 + 16;
 
 /// Decoded heap one series' merge holds at once: the merged
 /// `(sample, provenance)` vector over every contributing run's samples. Zero
@@ -579,16 +579,16 @@ const BTREE_ENTRY_BYTES: usize = 16 + 24 + 16;
 /// histogram samples are charged at their own in-memory sizes; a histogram's
 /// bucket vectors are not counted.
 fn decoded_series_bytes(series: &SeriesPages) -> u64 {
-    if let [only] = series.runs.as_slice()
-        && !only.migrate
-    {
-        return 0;
-    }
-    let per_sample = match series.runs.first().map(|r| r.run.kind) {
-        Some(ValueKind::Histogram) => {
+    let kind = match series.runs.as_slice() {
+        [] => return 0,
+        [only] if !only.migrate => return 0,
+        [first, ..] => first.run.kind,
+    };
+    let per_sample = match kind {
+        ValueKind::Scalar => std::mem::size_of::<(Sample, SampleProvenance)>(),
+        ValueKind::Histogram => {
             std::mem::size_of::<(ravel_segment::HistogramSample, SampleProvenance)>()
         }
-        _ => std::mem::size_of::<(Sample, SampleProvenance)>(),
     } as u64;
     series
         .runs
@@ -604,12 +604,13 @@ fn note_encoded_part(charges: &mut MergeCharges<'_>, part: &BuiltPart) {
     charges.set_writer(part.bytes.as_ref().map_or(0, |b| b.len() as u64));
 }
 
-/// One output series' merge plan without its page bytes: identity, borrowed
-/// labels, and its ordered runs (each tagged with the input object to fetch
-/// from), plus the total INPUT page bytes those runs contribute to a fetch
-/// window (the fetch-buffer bound; part sizing is on the output's stored-size
-/// estimate).
+/// One output series' merge plan for one value kind, without its page bytes:
+/// identity, borrowed labels, and its ordered runs (each tagged with the input
+/// object to fetch from), plus the total INPUT page bytes those runs contribute
+/// to a fetch window (the fetch-buffer bound; part sizing is on the output's
+/// stored-size estimate).
 struct SeriesBuild<'a> {
+    key: SeriesKindKey,
     series_id: SeriesId,
     labels: &'a LabelSet,
     runs: Vec<(&'a str, &'a RunPlan)>,

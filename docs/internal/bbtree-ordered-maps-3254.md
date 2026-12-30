@@ -36,7 +36,10 @@ ordered drain: every group is moved out once, in ascending id order, and the
 consume loop reads each contribution (input index, plan kind, runs) and
 drops the `Vec`. Inserting in canonical input order is what puts each
 group's contributions in canonical input order, the run tie-break rule; the
-drain order is what makes parts contiguous, disjoint id ranges.
+drain order is what makes parts contiguous, disjoint id ranges. (Since the
+ADR-0716 layered amendment the key is the series id and the value kind, and the
+ranges are disjoint within a layer: a bucket with series that changed value kind
+gets a second layer of parts, whose ranges can overlap the first layer's.)
 
 The exemplar map at `build.rs:203` (`BTreeMap<[u8; 16], Vec<ExemplarInput>>`)
 has a different consume shape: it is filled the same way, but consumed by a
