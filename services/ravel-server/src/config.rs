@@ -1372,7 +1372,7 @@ pub struct Cli {
     /// How often each tenant's fold task wakes up to check for newly sealed
     /// hours, in seconds. Read only in the modes that run that task, and
     /// refused at startup in the two that do not. Zero is refused at startup.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = crate::fold::DEFAULT_FOLD_INTERVAL.as_secs())]
     pub fold_interval_secs: u64,
 
     /// Builds per-part key-index leaves (ADR-2707 decision 4) in every fold
@@ -1913,7 +1913,8 @@ pub struct ObjectStoreArgs {
     /// endpoint or the emulator (ADR-4158 decision D3). Recorded in the
     /// backend identity as `az://<account>/<container>@<endpoint>`. An
     /// `https://` endpoint, or a loopback `http://` one, is accepted; every
-    /// other value is refused.
+    /// other value is refused. Unset, it is
+    /// `https://<account>.blob.core.windows.net` for `--azure-account`.
     #[arg(long = "azure-endpoint", value_name = "URL", hide = true)]
     pub azure_endpoint: Option<String>,
 
@@ -1934,6 +1935,8 @@ pub struct ObjectStoreArgs {
     #[arg(long = "gcs-endpoint", value_name = "URL", hide = true)]
     pub gcs_endpoint: Option<String>,
 
+    /// Base URL `--store s3` sends requests to. Unset, it is AWS's regional
+    /// endpoint for `--s3-region`, `https://s3.<region>.amazonaws.com`.
     #[arg(long, env = "RAVEL_S3_ENDPOINT")]
     pub s3_endpoint: Option<String>,
 
@@ -2223,9 +2226,9 @@ pub struct MaintainCpuArgs {
     pub maintain_unit_cpu_idle_cores: bool,
 
     /// Run the CPU-bound steps of a compaction unit held on its CPU share on
-    /// the maintenance CPU pool's low-priority threads (issue #5350). On by
-    /// default (issue #5417) in a process that runs the maintenance loop:
-    /// `--maintain-unit-cpu-low-priority=false` turns it off, and the flag
+    /// the maintenance CPU pool's low-priority threads (issue #5350).
+    /// Omitted, it is on (issue #5417) in a process that runs the maintenance
+    /// loop: `--maintain-unit-cpu-low-priority=false` turns it off, and the flag
     /// with no value means `true`. `--maintain-unit-cpu-budget` without this
     /// flag turns it off too; startup refuses `true` given with
     /// `--maintain-unit-cpu-budget`. With it off and
@@ -2485,7 +2488,7 @@ pub struct MaintainScratchArgs {
     /// a unit only when 300 percent of them is free, the two-level merge when
     /// 130 percent is. A directory given here that cannot be created stops
     /// startup, and so does the flag in a process that does not run the
-    /// maintenance loop. Omitted in a process that runs it, the process uses
+    /// maintenance loop. Omitted, a process that runs that loop uses
     /// `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex
     /// digits, under the system temporary directory, best effort: it is
     /// created owner-only (0700) by a create that fails if anything is at the
@@ -2523,9 +2526,9 @@ pub struct MaintainScratchArgs {
     /// directory past the cap stops before that write and is refused under
     /// `ravel_maintain_compaction_refused_total{reason="scratch_headroom"}`.
     /// The scatter route is admitted the same way, and refuses the unit to
-    /// the two-level merge instead of counting it. Omitted with a configured
-    /// directory, the volume's free bytes alone decide. Omitted with the
-    /// default directory, the cap is half the bytes available to this user
+    /// the two-level merge instead of counting it. Omitted, the volume's
+    /// free bytes alone decide for a configured directory, and for the
+    /// default directory the cap is half the bytes available to this user
     /// on the directory's filesystem at startup (statvfs `f_bavail` times
     /// `f_frsize`, divided by 2, rounded down), logged with the directory.
     /// Zero, or a value with no directory to cap (with
@@ -3078,7 +3081,7 @@ pub struct LimitsArgs {
     pub max_concurrent_queries: Option<u64>,
 
     /// Per-query cap on total S3 requests a single query may issue (ADR-0073
-    /// decision 3, ADR-0075, ADR-1306). Omitted (the default): the cap is
+    /// decision 3, ADR-0075, ADR-1306). Omitted, the cap is
     /// DERIVED from `--shards`, the ingest flush cadence, and the seal margin
     /// of the catalog this process actually folds and resolves with
     /// (`ravel_query::derive_max_s3_requests_for`), so it covers the worst
@@ -3693,7 +3696,7 @@ pub struct IngestFlushArgs {
 
     /// How many of a shard's `--max-inflight-flushes` permits one tenant's
     /// flushes may hold or wait on at once, for all three ingest pipelines
-    /// (ADR-2708 D3). Unset resolves to `max(1, --max-inflight-flushes - 1)`,
+    /// (ADR-2708 D3). Unset, it is `max(1, --max-inflight-flushes - 1)`,
     /// so one stalled tenant leaves at least one permit free for the shard's
     /// other tenants whenever there is more than one. A trigger from a tenant
     /// at its share is deferred and counted on
@@ -4545,7 +4548,7 @@ pub struct CacheArgs {
     #[arg(long, value_name = "BYTES")]
     pub column_stats_cache_max_bytes: Option<u64>,
 
-    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; default 2% of the memory budget and at least 90000000 bytes, or 10% of a memory budget below 900000000 bytes; none when the memory budget is unknown.
+    /// Process-wide byte budget of the catalog's commit-record and compaction-record caches, over every tenant; unset, 2% of the memory budget and at least 90000000 bytes, or 10% of a memory budget below 900000000 bytes; none when the memory budget is unknown.
     ///
     /// One budget covers both caches of every tenant (ADR-3513, process-wide
     /// budget amendment). A tenant's caches grow as its queries need, charged
@@ -4576,7 +4579,7 @@ pub struct CacheArgs {
     #[arg(long, value_name = "BYTES")]
     pub catalog_record_cache_max_bytes: Option<u64>,
 
-    /// Per-tenant ceiling on the catalog's commit-record and compaction-record caches, 45 MB or more; unset, no per-tenant ceiling under the process-wide budget.
+    /// Per-tenant ceiling on the catalog's commit-record and compaction-record caches, 45 MB or more; unset, no per-tenant ceiling under the process-wide budget, and at most 45 MB per actively queried tenant in a process without that budget.
     ///
     /// Each cache gets at most half of it. The per-tenant entry bound is the
     /// capacity derived from `--shards` and `--max-flush-delay`, held between
@@ -4833,7 +4836,7 @@ pub struct LoadGateArgs {
     )]
     pub ingest_hold_max_wait: Duration,
 
-    /// Close the memory gate once the host's available memory has been below this many bytes for --memory-gate-close-after-samples consecutive samples (64 MiB or more); default min(max(512 MiB, 2% of host memory), host memory / 8).
+    /// Close the memory gate once the host's available memory has been below this many bytes for --memory-gate-close-after-samples consecutive samples (64 MiB or more); unset, min(max(512 MiB, 2% of host memory), host memory / 8).
     ///
     /// Every `--memory-gate-interval-ms` the `ravel-memory-gate` sampler
     /// reads `MemAvailable` from `/proc/meminfo` and, under a finite cgroup
@@ -4862,7 +4865,7 @@ pub struct LoadGateArgs {
     )]
     pub memory_gate_min_available_bytes: Option<u64>,
 
-    /// Force a jemalloc purge while the host's available memory is below this many bytes; must be above --memory-gate-min-available-bytes, default min(twice it, host memory / 4).
+    /// Force a jemalloc purge while the host's available memory is below this many bytes; must be above --memory-gate-min-available-bytes; unset, min(twice it, host memory / 4).
     ///
     /// Below this floor the sampler returns every arena's unused dirty and
     /// muzzy pages to the operating system and re-reads before deciding the
@@ -5219,7 +5222,7 @@ pub struct DistribArgs {
     /// (issue #1724). Under `--distributed-query` this process publishes one
     /// endpoint in its `sys/query/workers` heartbeat record: the fragment
     /// endpoint, the dedicated `--fragment-listener` both distributed lanes
-    /// dial. It defaults to the address that listener actually bound, which is
+    /// dial. Unset, it is the address that listener actually bound, which is
     /// unusable to a peer when the listener binds a wildcard: no process can
     /// dial `0.0.0.0` or `::`. Startup refuses that combination unless this
     /// flag supplies a routable host.
@@ -14323,7 +14326,10 @@ mod tests {
 
         for needle in [
             format!("{budget_mb} MB or more"),
-            "unset, no per-tenant ceiling under the process-wide budget".to_owned(),
+            format!(
+                "unset, no per-tenant ceiling under the process-wide budget, and at most \
+                 {budget_mb} MB per actively queried tenant in a process without that budget"
+            ),
         ] {
             assert!(
                 short.contains(&needle),
@@ -14613,7 +14619,7 @@ mod tests {
         let floor = ravel_catalog::RECORD_CACHE_FLOOR_BYTES_PER_CACHE;
         let tenant_floor = floor * ravel_catalog::RECORD_CACHES_PER_TENANT;
         let short_needle = format!(
-            "default {}% of the memory budget and at least {min} bytes, or {}% of a memory \
+            "unset, {}% of the memory budget and at least {min} bytes, or {}% of a memory \
              budget below {} bytes; none when the memory budget is unknown",
             ravel_catalog::RECORD_CACHE_PROCESS_MEMORY_PERCENT,
             ravel_catalog::RECORD_CACHE_PROCESS_MAX_MEMORY_PERCENT,

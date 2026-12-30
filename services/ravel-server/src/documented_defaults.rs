@@ -51,9 +51,11 @@ macro_rules! constant {
 /// flags. Each one's help states the rule.
 const DERIVED_FLAGS: &[&str] = &[
     "advertise-fragment-endpoint",
+    "azure-endpoint",
     "cache-max-bytes",
     "catalog-cache-max-bytes",
     "catalog-record-cache-max-bytes",
+    "catalog-record-cache-max-bytes-per-tenant",
     "catalog-resolve-concurrency",
     "column-stats-cache-max-bytes",
     "cpu-gate-read-permits",
@@ -75,6 +77,7 @@ const DERIVED_FLAGS: &[&str] = &[
     "memory-gate-min-available-bytes",
     "memory-gate-purge-available-bytes",
     "promql-fetch-fanout",
+    "s3-endpoint",
     "sql-aggregate-partition-count",
     "sql-max-query-bytes",
     "sql-partition-count",
@@ -94,10 +97,8 @@ const UNSET_FLAGS: &[&str] = &[
     "alertmanager-url",
     "azure-account",
     "azure-container",
-    "azure-endpoint",
     "cache-bulk-scan-min-bytes",
     "cache-dir",
-    "catalog-record-cache-max-bytes-per-tenant",
     "flush-put-retry-max-attempts",
     "fragment-key-file",
     "fragment-listener",
@@ -133,8 +134,6 @@ const UNSET_FLAGS: &[&str] = &[
     "s3-access-key",
     "s3-bucket",
     "s3-credentials-file",
-    "s3-endpoint",
-    "s3-instance-metadata-endpoint",
     "s3-kms-key",
     "s3-secret-key",
     "s3-session-token",
@@ -295,6 +294,11 @@ fn resolved_flags() -> Vec<DocumentedDefault> {
             "remote-cluster-soft-timeout",
             duration,
             ravel_query::distrib::DEFAULT_REMOTE_SOFT_TIMEOUT
+        ),
+        resolved!(
+            "s3-instance-metadata-endpoint",
+            text,
+            ravel_object_store::s3::DEFAULT_IMDS_ENDPOINT
         ),
         resolved!("s3-region", text, crate::config::DEFAULT_S3_REGION),
         resolved!("scrub-period", duration, crate::scrub::DEFAULT_SCRUB_PERIOD),

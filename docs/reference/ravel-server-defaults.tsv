@@ -102,6 +102,7 @@ server:--query-diagnostics-slow-threshold	10000000000	ns	clap
 server:--remote-cluster-soft-timeout	10000000000	ns	ravel_query::distrib::DEFAULT_REMOTE_SOFT_TIMEOUT
 server:--required-ingest-mode	none	text	clap
 server:--s3-auth	static	text	clap
+server:--s3-instance-metadata-endpoint	http://169.254.169.254	text	ravel_object_store::s3::DEFAULT_IMDS_ENDPOINT
 server:--s3-max-whole-read-bytes	67108864	bytes	clap
 server:--s3-region	us-east-1	text	ravel_server::config::DEFAULT_S3_REGION
 server:--s3-request-stored-checksum	true	text	clap
