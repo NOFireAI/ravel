@@ -53,7 +53,10 @@ needs one. What still covers a late commit:
   `EnvEvents = {"late", "erase"}`, every invariant checked, searched to the end
   at 4832513 distinct states and depth 37 with no violation, in 1 min 59 s when
   first run by hand and 2 min 55 s through `scripts/check-tla.sh positive`.
-  `bands.tsv` pins its count and the positive lane runs it in CI.
+  `bands.tsv` pins its count and the positive lane runs it in CI. On the
+  hosted runner, with `RAVEL_TLA_WORKERS=auto`, it took 131 s of the lane's
+  300 s and gave the same count (Actions run 52719982889, job
+  `tla-models (rollup)`, 2026-12-30); smoke took 14 s there and live 25 s.
 
 A late commit together with a crash, a tombstone or a record in the unsealed hour
 has not been searched to the end.

@@ -108,11 +108,15 @@ Three statements needed a reading:
 - `NoErasedValueServedAfterDone`: covers every statement resolved after `.done`,
   including one whose reader cached its HEAD before `.done`. A statement resolved
   before `.done` is outside it, even when it answers later. This is wider than
-  ADR-0118's wording, which limits the invariant to "a reader with a HEAD read
-  after" `.done`, and it changes one of the ADR's claims: the ADR says removing
-  any one guard leaves the invariant true, and here removing the reader's
-  pending test alone breaks it ([results.md](results.md)). The ADR text is not
-  changed by this area; an amendment to ADR-0118 owes the correction.
+  ADR-0118, which covers only "a reader with a HEAD read after" `.done`. For
+  that narrower form the ADR names three guards and says removing any one of
+  them leaves the invariant true, and [results.md](results.md) agrees: the
+  digest check, the fold's drop and the completion check each hold it when one
+  is removed. The model widens the invariant to a HEAD cached before `.done`,
+  and the wider form needs a fourth guard, the reader's pending test: removing
+  it alone breaks the wider form, in a trace that needs such a cached HEAD. So
+  the ADR's sentence is true of what it covers, and what an amendment to
+  ADR-0118 owes is the wider scope and the fourth guard.
 
 ## Liveness
 
