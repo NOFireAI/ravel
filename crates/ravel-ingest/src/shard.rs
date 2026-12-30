@@ -11093,7 +11093,10 @@ mod tests {
                 other_kind,
                 "{err:?}"
             );
-            assert_eq!(router.metrics_snapshot().acked_rows.lost_by_cause, [0; 11]);
+            assert_eq!(
+                router.metrics_snapshot().acked_rows.lost_by_cause,
+                [0; AckedLossCause::ALL.len()]
+            );
             send(&["b", "x", "y"], WriteMode::Buffered)
                 .await
                 .expect("acknowledged at enqueue");

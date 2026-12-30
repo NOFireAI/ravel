@@ -1659,6 +1659,14 @@ impl AckedRowHandles {
             counters.record_shutdown_overrun(signal);
         }
     }
+
+    /// Counts the rows lost because the listener join was abandoned and the
+    /// shard actors were not joined, with one ERROR line per signal (#5555).
+    fn record_listener_join_abandoned(&self) {
+        for (signal, counters) in self.counters() {
+            counters.record_listener_join_abandoned(signal);
+        }
+    }
 }
 
 /// Attempt to flush a router's buffers. Does nothing for a signal this process
@@ -1903,6 +1911,7 @@ impl Running {
             log_ingest_router.as_ref(),
             span_ingest_router.as_ref(),
         );
+        let acked_rows_drain = acked_rows.clone();
 
         // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
@@ -1939,7 +1948,7 @@ impl Running {
             // runs within the overall budget. A listener error is parked and
             // surfaced by the caller only after the whole drain has run, never
             // in place of it.
-            match tokio::time::timeout(
+            let listener_join_abandoned = match tokio::time::timeout(
                 listener_join_budget(shutdown_timeout),
                 join_listeners(listener_tasks),
             )
@@ -1949,13 +1958,17 @@ impl Running {
                     if let Ok(mut slot) = listener_err_writer.lock() {
                         *slot = Some(err);
                     }
+                    false
                 }
-                Ok(Ok(())) => {}
-                Err(_) => tracing::warn!(
-                    "listener join exceeded its shutdown sub-budget; abandoning the join and \
-                     proceeding to drain (the ingest flush already completed)"
-                ),
-            }
+                Ok(Ok(())) => false,
+                Err(_) => {
+                    tracing::warn!(
+                        "listener join exceeded its shutdown sub-budget; abandoning the join and \
+                         proceeding to drain (the ingest flush already completed)"
+                    );
+                    true
+                }
+            };
 
             // Stop the idle-tenant sweep, which holds a strong clone of each
             // ingest router; releasing those clones is what lets the best-effort
@@ -1980,10 +1993,15 @@ impl Running {
                 drain_router(log_ingest_router, "log"),
                 drain_router(span_ingest_router, "span"),
             );
-            shard_actors_joined.store(
-                metrics_joined && log_joined && span_joined,
-                Ordering::SeqCst,
-            );
+            let all_actors_joined = metrics_joined && log_joined && span_joined;
+            shard_actors_joined.store(all_actors_joined, Ordering::SeqCst);
+
+            // #5555: when the listener join was abandoned and the shard actors
+            // were not joined, rows acknowledged after the last flush are lost
+            // with the process. Count them now, before the drain returns.
+            if listener_join_abandoned && !all_actors_joined {
+                acked_rows_drain.record_listener_join_abandoned();
+            }
 
             fold_tasks.shutdown().await;
             maintenance_tasks.shutdown().await;
