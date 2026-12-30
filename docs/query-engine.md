@@ -10192,3 +10192,18 @@ share one byte short of two parts.
 See docs/guides/caching.md for CLI flags, metrics, and known gaps, and
 docs/adrs/0046-read-cache-tier.md for the funnel/keying/eviction design
 and its rejected alternatives.
+
+## Delta value kinds are refused until they are evaluated (ADR-5698)
+
+RSEG 8 can hold delta scalar and delta histogram series. This build stores
+them and does not evaluate them. When the pushed-down matchers of a fetch
+select a delta series in a segment, the fetch fails with
+`FetchError::UnsupportedValueKind`, naming the object, the series and the
+kind, and the HTTP layer answers 422 with a message that names the kind.
+PromQL, alert evaluation, SQL `samples`, distributed workers and
+`ravel-cli export` share this one check, so none of them returns a delta
+sample as a cumulative one. The check runs on what the matchers select, not
+on what the statement finally returns: a SQL `series_id` filter is applied
+after the fetch, so a statement can be refused for a delta series it would
+have filtered out. No production path writes a delta series yet; ADR-5698
+decision 7 states how they will be evaluated.

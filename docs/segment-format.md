@@ -59,7 +59,11 @@ compaction rewrites them; and the migration job rewrites the rest.
 re-encodes its pages at that version, a real decode-and-re-encode and not a
 verbatim page copy, conserving the sample count exactly (ADR-0066 decision 5).
 The migration then verifies and raises the per-(tenant, signal) format floor. An
-input recorded above the version a run writes is refused, not rewritten down.
+input recorded above the version a run writes is refused by compaction and by
+the migration, not rewritten down. The erasure rewrite has no such check: a
+run writing 7 rewrites an RSEG 8 input that holds no delta series as RSEG 7,
+with no loss, and fails with a typed error, leaving the erasure pending, when
+the input holds a delta series.
 Support for reading N-1 is deleted only by a later release, on an
 uncontradicted certificate for N (ADR-4233 decision 7).
 

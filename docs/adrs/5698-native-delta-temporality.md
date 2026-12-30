@@ -97,11 +97,13 @@ flowchart LR
    which stays 7: delta needs a keyed deployment. An unkeyed server rejects
    delta with its own text that says so, and does not point the operator
    at an activation command that would refuse. An RSEG 8 object with no delta series is byte-identical
-   to its RSEG 7 form apart from the version field. Retiring the RSEG 7
+   to its RSEG 7 form apart from the version field (and the footer crc32c
+   that covers it; see the RSEG 8 as-built amendment below). Retiring the RSEG 7
    reader is a later release, on a certificate. The producers are the ones
    docs/compatibility.md lists for `rseg` (ingest flush, compaction,
    `maintain migrate`, the erasure rewrite). All of them already read the
-   version from the policy. All of them need one more change: the segment
+   version from the policy (the server-side ones do; `ravel-cli` does not,
+   see the RSEG 8 as-built amendment below). All of them need one more change: the segment
    writer derives `value_kind` from the page variant today (histogram
    page, or not), and its series and run inputs carry no kind, so a
    rewriter that passed a delta series through unchanged would stamp it
@@ -265,7 +267,8 @@ flowchart LR
   weigh.
 - docs/segment-format.md, docs/compatibility.md (inventory row for 8),
   docs/query-engine.md and the ravel-cli inspectors change with the format
-  task. The format bump carries a changelog fragment naming metrics.
+  task. The format bump carries a changelog fragment naming metrics. What
+  the format task found is in the RSEG 8 as-built amendment below.
 - Migration class A. No rewrite is needed: an RSEG 7 object is valid
   forever under the two-version window and converges by retention and
   rewrite on touch.
@@ -295,3 +298,46 @@ decisions 2 and 3 say, and a later value-encoding ADR takes the next free
 version.
 
 Refs: #5701
+
+## Amendment (2026-12-30, #5716): RSEG 8 as built
+
+<!-- amendment-applies: sections="Decision|Consequences" pointer="RSEG 8 as-built amendment" -->
+
+This is the RSEG 8 as-built amendment. The format task (#5716) built
+decisions 2 and 3 and found four things the text above states wrongly or
+leaves out.
+
+The bytes. Decision 3 says an RSEG 8 object with no delta series is
+byte-identical to its RSEG 7 form apart from the version field. Two byte
+ranges differ: the version byte in the trailer and the footer crc32c, which
+covers it. Nothing else does, in the dense or the sparse form; the test
+`v8_object_without_delta_series_differs_from_v7_only_in_version_field`
+asserts the exact ranges.
+
+The producers. Decision 3 says every `rseg` producer already reads its
+version from the policy. The server-side producers do. `ravel-cli` load,
+compact and migrate install no `sys/compat` policy for metrics and write 7
+after activation, which is the documented rule for a process with no
+policy. A bucket holding both versions reads correctly. `ravel-cli`
+compaction refuses a bucket with an RSEG 8 input rather than write it down.
+
+Parts already compacted. A metrics part compacted at 7 has no production
+path to 8: the background walk never re-encodes parts, and the command
+that does writes 7. Such parts leave by retention. So certifying `rseg` 8,
+the step that lets a later release retire the RSEG 7 reader, waits for
+retention to remove them. Delta ingest does not wait for it: activation is
+enough.
+
+Reads before the query tasks. Until #5718 and #5719 land, a delta series
+is refused and not read as a cumulative one. One refusal point in the
+segment fetcher covers PromQL, alert evaluation, SQL `samples`,
+distributed workers and `ravel-cli export`; the answer is a 422 that names
+the kind. The refusal covers every series the pushed-down matchers select
+in a segment, so a statement can be refused for a delta series it would
+not have returned. Label and series listings, cache warming and exemplar
+reads still list a delta series, because they read no samples.
+
+Two gaps are left open as their own issues: an explicit
+`migrate --target-version 8` on a signal with no live data can raise the
+format floor above what a policy-less writer writes, and the erasure
+rewrite does not refuse an input above the version it writes.

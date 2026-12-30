@@ -1180,8 +1180,8 @@ pub struct RewriteBuild {
 /// Series are grouped by id and value kind, as compaction groups them
 /// (ADR-0716 decision 2). A request matches on labels, which a series' kinds
 /// share, so it drops matching samples of every kind. The output is one part
-/// per layer of the surviving builds ([`order_by_layer`]): one part, and a
-/// second one only when some series survives in two kinds.
+/// per layer of the surviving builds ([`order_by_layer`]): one part, and one
+/// more for each further kind some series survives in.
 ///
 /// Every surviving sample keeps its dedup key, taken from where `provenance`
 /// says: each output run carries its input run's triple and, when the input
