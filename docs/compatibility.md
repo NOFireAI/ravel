@@ -88,8 +88,8 @@ public beside it; a constant marked crate-private is not public at all.
 | `.npost` part | catalog part | {1} | 1 | B | `npost` | `POSTINGS_VERSION`, crate-private in `ravel-catalog`'s `snapshot_format` |
 | `.cstat` object | catalog part | {3} | 3 | B | `cstat` | `COLUMN_STATS_ACCEPTED_READ_VERSIONS`, crate-private in `ravel-catalog`'s `snapshot_format` |
 | `.kidx` leaf | catalog part | {1,2,3}: 1 for every signal but logs, 2 for every signal, 3 for metrics only | 2 | B | `kidx` | `ravel_catalog::KEY_INDEX_LEAF_FORMAT_VERSION`, `KEY_INDEX_LEAF_FORMAT_VERSION_1`, `KEY_INDEX_LEAF_FORMAT_VERSION_3`, `KEY_INDEX_LEAF_FORMAT_VERSIONS_KNOWN` |
-| `.rday` rollup part | `catalog/metrics/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_PART_FORMAT_VERSION`; `ravel_catalog::compat::FAMILY_ROLLUP`, `ROLLUP_FAMILY_VERSIONS` |
-| `.rroot` rollup manifest | `catalog/metrics/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_MANIFEST_FORMAT_VERSION` |
+| `.rday` rollup part | `catalog/m/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_PART_FORMAT_VERSION`; `ravel_catalog::compat::FAMILY_ROLLUP`, `ROLLUP_FAMILY_VERSIONS` |
+| `.rroot` rollup manifest | `catalog/m/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_MANIFEST_FORMAT_VERSION` |
 | `sys/compat` | `sys/compat` | {1} | 1 | C, CAS-mutable | none | `ravel_catalog::compat::COMPAT_FORMAT_VERSION`, `COMPAT_MIN_READ_VERSION`, `COMPAT_MAX_READ_VERSION` |
 | Provisioning record | `t/<h>/<signal>/prov` | {1,2,3,4} | 3; 4 when it carries `compat_epoch` or `compat_fenced_unix_ns`, or was already at 4 | C, CAS-mutable | none | `ravel_catalog::PROVISIONING_FORMAT_VERSION`, `PROVISIONING_FENCED_FORMAT_VERSION`, `PROVISIONING_MIN_READ_VERSION`, `PROVISIONING_MAX_READ_VERSION` |
 | Tenant config | `t/<h>/config` | {1,2,3,4} | 2; 3 and 4 behind the storage-layout opt-in | C, CAS-mutable | none | `ravel_catalog::TENANT_CONFIG_FORMAT_VERSION`, `TENANT_CONFIG_MIN_READ_VERSION`, `TENANT_CONFIG_MAX_READ_VERSION`, `TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION`, `TENANT_CONFIG_KEY_INDEX_WRITER_VERSION` |
@@ -212,8 +212,9 @@ Readers first, then activations, then a writer (ADR-0118):
 
 1. Deploy, everywhere, a build that reads HEAD version 3 and both rollup
    objects, and whose catalog sweep and erasure completion check read the
-   manifest a HEAD names. This build has the first half only: its sweep would
-   delete a named manifest and its parts
+   manifest a HEAD names. This build has the first half only: under a HEAD
+   that names a manifest its folds refuse, its catalog sweep deletes nothing
+   and its erasure completions wait
    ([catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)).
 2. Activate `catalog-head` at 3. This build's `compat activate` refuses it
    (`NotWritable`), because its folds write 2 at most; the release that ships
@@ -377,24 +378,41 @@ the retention and catalog sweeps delete nothing
 (`sweep_blocked_fail_closed_when_head_undecodable`,
 `catalog_sweep_corrupt_head_deletes_nothing`).
 
-Two states have to be undone before such a build can run, and only one can be:
+This build reads version 3 and does not take a HEAD back below it. While a
+tenant's metrics HEAD names a rollup manifest:
 
-- **The HEADs.** Stop whatever names rollups, and let a build that reads
-  version 3 and names none publish one more fold of each tenant's metrics.
-  That fold writes the HEAD at version 1 or 2, without field 14
-  (`a_build_that_reads_head_three_still_folds_below_catalog_head_three`). A
-  fold with nothing new to seal publishes no HEAD and leaves it at 3. Check
-  the `format_version` that `ravel-cli catalog inspect` prints before rolling
-  back.
+- its folds refuse to replace the HEAD and write nothing
+  (`a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`);
+- its catalog sweep deletes nothing
+  (`the_sweep_deletes_nothing_when_head_names_a_manifest`), and an erasure
+  completion that has to compare a chain with the HEAD waits
+  (`a_head_that_names_a_rollup_manifest_blocks_completion`);
+- its key-index rebuild writes the HEAD back at version 3
+  (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`).
+
+Two states stand in the way of a build that reads 1 and 2 only, and the
+second one cannot be undone:
+
+- **The HEADs.** `ravel-cli catalog inspect` prints each HEAD's
+  `format_version`. No command removes the manifest reference from a HEAD. A
+  fold that finds no HEAD object rebuilds one from the commit records, and
+  that one names no manifest (the end of
+  `a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`). So
+  an operator who has to leave version 3 stops whatever names rollups,
+  deletes the tenant's `catalog/m/HEAD` object, and runs a fold.
 - **The activation.** `catalog-head` stays at 3, since no command lowers a
   version. A build whose HEAD read set is {1, 2} refuses every fold, of every
-  signal, while 3 is active, because 3 is outside its read set. So once
-  `catalog-head` is active at 3 there is no supported rollback to such a
-  build: roll back only to one that reads version 3. Its folds accept 3 as
-  active and write 1 or 2.
+  signal, while 3 is active, because 3 is outside its read set
+  (`ActiveVersionNotWritable`). So once `catalog-head` is active at 3 there is
+  no supported rollback to such a build: roll back only to one that reads
+  version 3. This build's folds accept 3 as active and write 1 or 2
+  (`a_build_that_reads_head_three_still_folds_below_catalog_head_three`).
 
-Before `catalog-head` is activated at 3 no HEAD is at 3, provided every
-writer asks `rollup_gate`, and rolling back needs no step.
+No release writes a manifest yet, and `rollup_gate` is closed to a writer
+that asks it until `catalog-head` is active at 3
+(`rollup_gate_is_closed_below_catalog_head_three`). Before that activation no
+HEAD is at 3, provided every writer asks the gate, and rolling back needs no
+step for the HEADs.
 
 Activation never lowers a version, and no command lowers one. A deleted or
 rolled-back `sys/compat` is restored from bucket versioning.

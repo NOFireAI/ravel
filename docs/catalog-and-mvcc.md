@@ -30,8 +30,8 @@ t/<tenant_hash>/catalog/<signal>/HEAD                                    head po
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.npost         name postings (immutable)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.cstat         column statistics (immutable; ADR-0850, ADR-0942, ADR-1413)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.kidx          per-part key-index leaf (immutable; ADR-2707)
-t/<tenant_hash>/catalog/metrics/idx/<day>.<hash16>.rday                  rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; no writer yet, see "Rollup objects")
-t/<tenant_hash>/catalog/metrics/idx/<watermark>.<hash16>.rroot           rollup manifest (immutable; ADR-0118; no writer yet, see "Rollup objects")
+t/<tenant_hash>/catalog/m/idx/<day>.<hash16>.rday                        rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; no writer yet, see "Rollup objects")
+t/<tenant_hash>/catalog/m/idx/<watermark>.<hash16>.rroot                 rollup manifest (immutable; ADR-0118; no writer yet, see "Rollup objects")
 t/<tenant_hash>/pq/grants                                               Parquet table location grants record (CAS whole-record replace, format_version 1; ADR-2040 D1)
 t/<tenant_hash>/pq/t/<table>/v/<version:020>.pqm                        Parquet table manifest version (CreateIfAbsent, immutable, newest version is the table; ADR-2040 D1)
 t/<tenant_hash>/ag/<agent_id>/head                                      Ravel Agents HEAD (CreateIfAbsent once, then CAS whole-record replace, format_version 1, never deleted; the ADR-0066 R1 CAS-mutable exception per ADR-3331 decision 3; ADR-3331 decision 2)
@@ -948,8 +948,9 @@ and the CAS read/write helpers.
   `last_modified`, so an object's age does not bound the fold that may adopt it;
   what bounds the writer race is the no-anchor rule plus the pre-delete HEAD
   re-verify. A HEAD present but undecodable fails the pass without deleting, so
-  a corrupt HEAD can never make the live snapshot look unreferenced. The
-  outcome splits its deletes by kind (`deleted_csnap`, `deleted_npost`,
+  a corrupt HEAD can never make the live snapshot look unreferenced. A HEAD
+  that names a rollup manifest fails the pass the same way (see "Rollup
+  objects"). The outcome splits its deletes by kind (`deleted_csnap`, `deleted_npost`,
   `deleted_cstat`, `deleted_kidx`, and `deleted_other` for any other key under
   the two prefixes), and the server renders them as
   `ravel_maintain_catalog_objects_deleted_total{kind=...}`.
@@ -2868,18 +2869,30 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 **What exists.** This build has the HEAD field, both codecs, the key helpers
 (`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
 activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
-production code builds, names, PUTs or GETs a rollup, and nothing calls the
-gate. A resolve accepts a HEAD that names a manifest and ignores the field
-(`a_version_three_head_serves_sealed_hours_without_listing`). A fold that
-publishes over such a HEAD writes one without field 14, since it recomputes
-no day's source coverage
-(`a_build_that_reads_head_three_still_folds_below_catalog_head_three`).
+production code builds, PUTs or GETs a rollup object, and nothing calls the
+gate. One path publishes a HEAD that names a manifest: the key-index rebuild
+(`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
+version 3 stay when that HEAD had them
+(`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`). A
+resolve accepts a HEAD that names a manifest and ignores the field
+(`a_version_three_head_serves_sealed_hours_without_listing`).
 
-**Not protected yet.** The catalog sweep's reference set (`read_head_reference`
-in `crates/ravel-maintain/src/sweep.rs`) and the erasure completion check do
-not read field 14. A manifest or a part that a HEAD named would be swept
-under this build once it passed the protection horizon. No HEAD may name a
-manifest until both read it (ADR-0118 task R3).
+**What this build does under a HEAD that names a manifest.** It does not read
+the manifest, so what would need its content stops:
+
+- A fold that would replace the HEAD refuses with
+  `SnapshotFormatError::HeadNamesRollupManifest` before it PUTs anything, and
+  the HEAD stays as it was. A fold with nothing to do stays a no-op
+  (`a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`).
+  New ingest hours stay unsealed until a build that carries the field forward
+  folds them (ADR-0118 decision (d) rules 6 and 7).
+- The catalog sweep fails its pass and deletes nothing under `snap/` and
+  `idx/`, whether its first HEAD read or its re-verify read finds the
+  manifest (`the_sweep_deletes_nothing_when_head_names_a_manifest`). ADR-0118
+  decision (d) rule 5 is the sweep that reads the manifest instead.
+- The erasure completion check holds back the `.done` of a bucket whose chain
+  it has to compare with the HEAD, because a rollup row holds sample values
+  (`a_head_that_names_a_rollup_manifest_blocks_completion`).
 
 **Keys.** Both objects are content addressed: `hash16` is the first 16 hex
 digits of the blake3 of the object's bytes
@@ -2973,6 +2986,14 @@ so every byte of a part is under a checksum
 form. The labels include `__name__`. A series with no row in the day is not
 stored.
 
+The dictionary stores a string once however many labels name it, so a small
+part can expand to far more memory than its own size. A part's labels may
+expand to at most 256 MiB (`ROLLUP_MAX_EXPANDED_LABEL_BYTES`), each label
+charged its name and value bytes plus 48. The decoder checks the sum before
+it allocates a series' labels, and the encoder refuses the same parts
+(`LabelsTooLarge`, `labels_that_expand_past_the_ceiling_are_refused`,
+`the_label_ceiling_is_exact_on_both_sides`).
+
 A **float row** is 84 bytes (`a_float_row_is_84_bytes`):
 
 ```
@@ -3030,6 +3051,10 @@ row, and a violation is a typed `RollupRowDefect` naming the hour. Decision
 
 - the sample count is at least 1, and the reset count and the changes count
   are each at most the sample count minus 1;
+- a float row's reset count is at most its changes count, because a value
+  below the one before it differs from it
+  (`more_float_resets_than_changes_is_refused`). A histogram row has no such
+  rule: a reset hint can mark a reset between equal histograms;
 - every timestamp lies in the event hour, left-open and right-closed:
   `(start, start + 1 h]`;
 - the second-last sample is present exactly when the sample count is at least
@@ -3045,6 +3070,10 @@ row, and a violation is a typed `RollupRowDefect` naming the hour. Decision
   above 0 and its family is not mixed-family;
 - custom bounds are present and strictly increasing, and every stored
   histogram is of the row's family, custom bounds compared by bits;
+- a mixed-family row of three samples or fewer stores every histogram of the
+  hour, so it is refused when they are all of one family. With more samples
+  the row does not show it and is accepted
+  (`a_mixed_family_row_whose_histograms_are_of_one_family_is_refused`);
 - the minimum scale is at most every stored histogram's scale, equals the
   lowest of them when the hour holds three samples or fewer, and is -53
   exactly for the custom and mixed-family rows;
