@@ -1711,7 +1711,9 @@ async fn twelve() -> Fixture {
 #[tokio::test]
 async fn a_limited_scan_opens_one_wave_of_its_smallest_objects() {
     let small = twelve().await;
-    let queues = [[2, 4, 8], [7, 1, 9], [0, 6, 10], [5, 3, 11]].map(|queue| small.keys_at(&queue));
+    // The queues of partitions 0 to 3, three objects each.
+    let deal = [2, 4, 8, 7, 1, 9, 0, 6, 10, 5, 3, 11];
+    let queues = [0, 1, 2, 3].map(|p| small.keys_at(&deal[p * 3..][..3]));
     let alone = small.keys_at(&[2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
     let large = ranked(40, |seg| (seg * 7 + 3) % 40).await;
