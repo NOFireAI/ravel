@@ -7,9 +7,9 @@
 //! `ExemplarsOutcome`) defined in that same crate. `ravel-mcp` cannot import
 //! any of the four: #1381 makes `ravel-server` depend on `ravel-mcp`, so the
 //! reverse import would cycle. [`QueryBackend`] is the port side of that
-//! adapter pair instead: one trait of eleven methods, each mirroring the
+//! adapter pair instead: one trait of twelve methods, each mirroring the
 //! `QueryService` operation its doc names, that #1381 implements for the
-//! real `QueryService`. Seven of the eleven take the exact request type
+//! real `QueryService`. Seven of the twelve take the exact request type
 //! `QueryService` takes, from `ravel_query` (`InstantRequest`,
 //! `RangeRequest`, `MetadataRequest`) or `ravel_sql` (`SqlRequest`), both
 //! existing dependencies of this crate. `analytics` and `exemplars` take
@@ -17,7 +17,8 @@
 //! is the one unreachable pair; #1381's adapter is where that JSON becomes a
 //! real `AnalyticsRequest`/`ExemplarsRequest`. `trace_lookup` and
 //! `describe_data` take this crate's own [`TraceLookupRequest`] and
-//! [`DescribeRequest`].
+//! [`DescribeRequest`], and `alert_rule`, which mirrors no `QueryService`
+//! operation, answers from the rules the process loaded.
 //!
 //! Every method but three returns the D4 envelope directly (`Result<Envelope,
 //! Failure>`) rather than each operation's native outcome type. Turning a
@@ -38,6 +39,7 @@
 //! No method has a body: this module only names the shape #1381's adapter
 //! must implement and #1380/#1382's tool bodies must call.
 
+use ravel_query::EffectiveBudgets;
 use ravel_query::erasure::ErasurePredicate;
 use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
 use ravel_types::accounting::QueryAccountingSnapshot;
@@ -135,16 +137,40 @@ pub struct DescribedCoverage {
     pub max_event_ts_ns: i64,
 }
 
-/// One `ravel_get_trace` lookup, validated.
+/// One trace lookup, validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceLookupRequest {
     pub trace_id: [u8; 16],
     /// The caller's window, kept exactly. `None` is the no-window lookup,
     /// which reads every span the tenant retains.
     pub window: Option<ravel_types::TimeRange>,
+    /// The scan budgets this one lookup runs under, for a tool that makes
+    /// several. `None` is the call's own.
+    pub budgets: Option<EffectiveBudgets>,
 }
 
-/// The eleven operations the tool layer calls, each mirroring the
+/// What the serving process knows of the rule an alert names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertRule {
+    /// This server gives its MCP route no alert rules, so nothing is known.
+    NotServed,
+    /// The process loaded no rule of this id for the tenant.
+    NotLoaded,
+    Sql,
+    /// A PromQL rule whose expression is a scalar: its alert names no series.
+    Scalar,
+    /// A PromQL rule whose query does not parse.
+    Unparsed,
+    Promql {
+        /// The metric names the query's selectors name literally, distinct,
+        /// in the order the query names them.
+        metric_names: Vec<String>,
+        /// The names of the labels the rule itself puts on its alerts.
+        label_names: Vec<String>,
+    },
+}
+
+/// The operations the tool layer calls, each but `alert_rule` mirroring the
 /// `QueryService` operation its doc names.
 ///
 /// The lint allow is intentional: this trait is a crate-internal seam with
@@ -205,7 +231,8 @@ pub trait QueryBackend {
     ) -> Result<Envelope, Failure>;
 
     /// Mirrors `QueryService::exemplars`. Same reachability note as
-    /// `analytics`.
+    /// `analytics`. It stops before the caps: one row per matched series,
+    /// every exemplar of it in the window, whose trace ids the tool collects.
     async fn exemplars(
         &self,
         tenant_hash: TenantHash,
@@ -261,6 +288,12 @@ pub trait QueryBackend {
         tenant_hash: TenantHash,
         request: &DescribeRequest,
     ) -> Result<DescribeOutcome, Failure>;
+
+    /// The alert rule `rule_id` of the tenant, as this process loaded it.
+    /// Reads no store.
+    fn alert_rule(&self, _tenant_hash: TenantHash, _rule_id: &str) -> AlertRule {
+        AlertRule::NotServed
+    }
 
     /// What remains of the one deadline that bounds every call this backend
     /// makes for a tool call, or `None` when each call gets the whole

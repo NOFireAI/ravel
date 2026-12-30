@@ -17,15 +17,19 @@
 //! are already one per series, and `ravel_analyze_timeseries` caps them and
 //! labels the result a heuristic. `trace_lookup` stops before the caps too,
 //! because `ravel_get_trace` labels each span's parent over the rows that
-//! survive the byte cap, and only the tool can order those two steps.
-//! Nothing else: the admission permit, the
+//! survive the byte cap, and only the tool can order those two steps, and
+//! `exemplars` stops there because `ravel_correlate_signals` reads the trace
+//! ids of every series before it caps anything. Two reads go beside the
+//! service: `alert_rule` answers from the alert rules this process loaded,
+//! and `time_left` from the call's deadline. Nothing else: the admission permit, the
 //! deadline clamp, the cost record, the usage guard, the audit submission, the
 //! partial-coverage gate, and the error redaction all live inside the service
 //! layer. Each service call takes its own permit and releases it when it
 //! returns. Every tool makes one service call except `ravel_search_logs` with
-//! predicates, which reads the declared columns before its statement and so
-//! takes two permits one after the other, never two at once (ADR-1374
-//! decision 7 as amended 2026-11-03). Admission never waits: the service
+//! predicates, which reads the declared columns before its statement,
+//! `ravel_get_trace` with `include_logs`, and `ravel_correlate_signals`,
+//! which makes one per read. Such a tool takes its permits one after the
+//! other, never two at once (ADR-1374 decision 7 as amended 2026-11-03). Admission never waits: the service
 //! layer's `try_admit` rejects at the ceiling. So taking a permit here as
 //! well would hold it while the service layer asks for its own, and on a
 //! deployment whose ceiling is 1 every tool call would fail as
@@ -56,9 +60,11 @@
 //! names each of them in `warnings` instead, and an empty string there is
 //! never a value the caller has to interpret.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ravel_alerting::{Rule, RuleQuery};
 use ravel_analytics::{AnalyticsError, ChangeKind, ChangePointParams, SummaryParams};
 use ravel_catalog::MetricKind;
 use ravel_mcp::budget::McpEffectiveBudgets;
@@ -66,13 +72,13 @@ use ravel_mcp::catalog::AnalyzeOp;
 use ravel_mcp::draft::{Draft, EstimateComponent, ExplainColumn, ExplainOutcome, cursor_signal};
 use ravel_mcp::envelope::{AnyJson, Cell, Column, Data, Envelope, Failure, FailureClass, Row};
 use ravel_mcp::service::{
-    DescribeOutcome, DescribeRequest, DescribedColumn, DescribedCoverage, DescribedFamily,
-    QueryBackend, TraceLookupRequest,
+    AlertRule, DescribeOutcome, DescribeRequest, DescribedColumn, DescribedCoverage,
+    DescribedFamily, QueryBackend, TraceLookupRequest,
 };
 use ravel_mcp::tools::analyze_timeseries::{
     AnalyticsCall, CHANGE_POINT_MIN_POINTS, SUMMARY_MIN_POINTS,
 };
-use ravel_promql::{RangeMatrix, RangeValue, Value as PromValue};
+use ravel_promql::{MatchOp, RangeMatrix, RangeValue, Value as PromValue};
 use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
 use ravel_query::{PhaseAccountingSnapshot, QueryPhase, QueryStats, RequestBudgets};
 use ravel_types::{CommitToken, Signal, TenantHash};
@@ -88,6 +94,9 @@ use crate::service::{AnalyticsRequest, ExemplarsRequest, QueryService, ServiceEr
 use crate::traces::TraceLookup;
 
 use super::envelope::{self as d4, Spend};
+
+/// Alert rules by tenant, as `--alert-rules-file` loads them.
+pub type AlertRules = Arc<HashMap<TenantHash, Vec<Rule>>>;
 
 /// The three phase boundaries a progress-tracking client is told about
 /// (ADR-1374 decision 7).
@@ -110,6 +119,8 @@ pub struct ServiceBackend {
     /// `Some` when the caller submits one engine's record itself
     /// ([`Self::holding_sql_audit`], [`Self::holding_describe_audit`]).
     held_audit: Option<HeldAudit>,
+    /// The alert rules this process loaded, when the adapter was given them.
+    alert_rules: Option<AlertRules>,
 }
 
 /// The one engine whose record a backend holds back, and the record of the
@@ -133,7 +144,15 @@ impl ServiceBackend {
             call_deadline: None,
             audit_call: None,
             held_audit: None,
+            alert_rules: None,
         }
+    }
+
+    /// Answer `alert_rule` from `rules`, the alert rules this process loaded.
+    /// Without them the port answers [`AlertRule::NotServed`].
+    pub fn with_alert_rules(mut self, rules: Option<AlertRules>) -> Self {
+        self.alert_rules = rules;
+        self
     }
 
     /// Record `requested`, the caller's own query budgets, as
@@ -836,7 +855,7 @@ impl QueryBackend for ServiceBackend {
         tenant_hash: TenantHash,
         request: &AnyJson,
     ) -> Result<Envelope, Failure> {
-        let args: ExemplarsArgs = args_of(request, "ravel_get_trace")?;
+        let args: ExemplarsArgs = args_of(request, "ravel_correlate_signals")?;
         let native = ExemplarsRequest {
             query: args.query.clone(),
             start_ns: args.start_ns,
@@ -863,7 +882,7 @@ impl QueryBackend for ServiceBackend {
         envelope.data = d4::json_rows_data("series", series);
         let stats = serde_json::to_value(&outcome.stats).unwrap_or(serde_json::Value::Null);
         d4::spend_from_stats_json(&mut envelope, &self.budgets, &stats);
-        Ok(d4::finish(envelope, &self.budgets))
+        Ok(envelope)
     }
 
     async fn sql_execute(
@@ -908,7 +927,7 @@ impl QueryBackend for ServiceBackend {
         tenant_hash: TenantHash,
         request: &TraceLookupRequest,
     ) -> Result<Envelope, Failure> {
-        let query = &self.budgets.query;
+        let query = request.budgets.unwrap_or(self.budgets.query);
         let lookup = TraceLookup {
             trace_id: request.trace_id,
             start_ns: request.window.map(|window| window.start_ns),
@@ -938,6 +957,16 @@ impl QueryBackend for ServiceBackend {
         envelope.scope.signal = "traces".to_string();
         envelope.scope.table = "spans".to_string();
         Ok(envelope)
+    }
+
+    fn alert_rule(&self, tenant_hash: TenantHash, rule_id: &str) -> AlertRule {
+        let Some(rules) = &self.alert_rules else {
+            return AlertRule::NotServed;
+        };
+        rules
+            .get(&tenant_hash)
+            .and_then(|rules| rules.iter().find(|rule| rule.rule_id == rule_id))
+            .map_or(AlertRule::NotLoaded, rule_metrics)
     }
 
     fn time_left(&self) -> Option<Duration> {
@@ -1189,6 +1218,36 @@ impl ServiceBackend {
             .map(ravel_sql::MinCommitToken::encode)
             .collect();
         envelope
+    }
+}
+
+/// What an alert rule's query reads and which labels the rule adds.
+fn rule_metrics(rule: &Rule) -> AlertRule {
+    let query = match &rule.query {
+        RuleQuery::Sql(_) => return AlertRule::Sql,
+        RuleQuery::Promql(query) => query,
+    };
+    let Ok(expr) = ravel_promql::complexity_guard::parse_guarded(query) else {
+        return AlertRule::Unparsed;
+    };
+    if expr.value_type().to_string() == "scalar" {
+        return AlertRule::Scalar;
+    }
+    // The evaluation instant moves only the planned ranges, not the matchers.
+    let Ok(selectors) = ravel_promql::plan_selectors(query, 0, 0) else {
+        return AlertRule::Unparsed;
+    };
+    let mut metric_names: Vec<String> = selectors
+        .into_iter()
+        .flat_map(|selector| selector.matchers)
+        .filter(|matcher| matcher.name == "__name__" && matcher.op == MatchOp::Eq)
+        .map(|matcher| matcher.value)
+        .collect();
+    metric_names.sort();
+    metric_names.dedup();
+    AlertRule::Promql {
+        metric_names,
+        label_names: rule.labels.iter().map(|(name, _)| name.clone()).collect(),
     }
 }
 
