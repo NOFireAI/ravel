@@ -82,14 +82,16 @@ connection, a pushed-but-broken main).
   not by"); before a second participle it does not ("amended but not
   superseded by" states the amendment).
   Its rule `PIN` holds each default a document states to the generated
-  manifests, `docs/reference/ravel-server-defaults.tsv` and
-  `docs/reference/ravel-cli-defaults.tsv`. It reads `docs/guides/`,
+  manifests, `docs/reference/ravel-server-defaults.tsv`,
+  `docs/reference/ravel-cli-defaults.tsv` and
+  `docs/reference/ravel-operator-defaults.tsv`. It reads `docs/guides/`,
   `docs/consistency-model.md`, `docs/ingest.md`, `docs/catalog-and-mvcc.md`,
   `docs/deletion-and-gc.md`, `docs/query-engine.md`,
   `docs/object-store-contract.md` and `docs/reference/mcp.md`.
   - **Markers.** `<!-- pin: KEY -->` goes directly after the figure, on its
     line, and names a manifest key (`server:--shards`,
-    `cli:cluster status:--claim-hours`, `const:clock_skew_allowance`).
+    `cli:cluster status:--claim-hours`, `const:clock_skew_allowance`,
+    `crd:spec.gateway.replicas`).
     `<!-- pin-allow: REASON -->` says why a default has no pin. A marker that
     is wrapped, malformed, in a heading or inside a code span is a finding,
     and so is an unknown key or an empty reason. Leave no blank between the
@@ -107,8 +109,8 @@ connection, a pushed-but-broken main).
     headings and generated blocks are not read.
   - **Reasons.** Start with one of: `no manifest key: <const or flag>`,
     `derived: <rule>`, `not a default of this system: <whose>`,
-    `example value`, `historical: <what>`, `operator CRD default, pinned by
-    #5705`, `disputed: <both figures>`. The script requires a reason, not a
+    `no default: <what an unset field does, or that it is required or retired>`, `example value`,
+    `historical: <what>`, `disputed: <both figures>`. The script requires a reason, not a
     class, and it cannot tell that a key exists for an allowed figure; the
     reviewer checks both.
   - **How a figure is read.** The value is compared exactly, in the unit of

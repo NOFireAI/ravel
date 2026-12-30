@@ -42,6 +42,8 @@ PIN_MANIFEST_FILES = {
             "const:encode_bytes_per_second\t100000000\tbytes")),
     "docs/reference/ravel-cli-defaults.tsv":
         PIN_HEADER + "cli:cluster status:--claim-hours\t72\tcount\tx\n",
+    "docs/reference/ravel-operator-defaults.tsv":
+        PIN_HEADER + "crd:spec.ingest.subsetSize\t2\tcount\tx\n",
 }
 
 
@@ -939,7 +941,7 @@ class TestPin(RepoCase):
             "The default is 9 <!-- pin-allow: -->.\n")[0])
 
     def test_allow_reason_is_not_prose_for_the_other_rules(self):
-        reason = "<!-- pin-allow: operator CRD default, pinned by #5705 -->"
+        reason = "<!-- pin-allow: no manifest key: the flag of #5705 -->"
         found = self.findings({
             self.PAGE: f"The default is 9 {reason}.\n", **PIN_MANIFEST_FILES})
         self.assertEqual(self.rules(found, "TRACKER"), [])
@@ -962,9 +964,10 @@ class TestPin(RepoCase):
         self.assertEqual(self.floor(text, 2), ["1 pins, below the floor of 2"])
 
     def test_missing_or_unreadable_manifest_fails(self):
-        server, cli = check_docs.PIN_MANIFESTS
+        server, cli, operator = check_docs.PIN_MANIFESTS
         page = {self.PAGE: "The default is 4 <!-- pin: server:--shards -->.\n"}
-        found = self.findings({**page, server: PIN_MANIFEST_FILES[server]})
+        found = self.findings({
+            **page, server: PIN_MANIFEST_FILES[server], operator: PIN_MANIFEST_FILES[operator]})
         self.assertEqual([(f.path, f.key) for f in self.rules(found, "PIN")],
                          [(cli, "cannot read the manifest: FileNotFoundError")])
         for body in ("", "key\tvalue\n", PIN_HEADER, PIN_HEADER + "a\tfour\tcount\tx\n",
@@ -972,6 +975,20 @@ class TestPin(RepoCase):
                      PIN_MANIFEST_FILES[server]):
             found = self.findings({**page, **PIN_MANIFEST_FILES, cli: body})
             self.assertIn(cli, [f.path for f in self.rules(found, "PIN")], repr(body))
+
+    def test_crd_key_is_read_from_the_operator_manifest(self):
+        mark = "<!-- pin: crd:spec.ingest.subsetSize -->"
+        self.assertEqual(self.pin(f"The default is 2 {mark}.\n"), [])
+        self.assertOne(self.pin(f"The default is 3 {mark}.\n"),
+                       "crd:spec.ingest.subsetSize: 3 is not the default")
+
+    def test_missing_operator_manifest_fails(self):
+        operator = "docs/reference/ravel-operator-defaults.tsv"
+        mark = "<!-- pin: crd:spec.ingest.subsetSize -->"
+        others = {k: v for k, v in PIN_MANIFEST_FILES.items() if k != operator}
+        found = self.findings({self.PAGE: f"The default is 2 {mark}.\n", **others})
+        self.assertEqual([(f.path, f.key) for f in self.rules(found, "PIN")],
+                         [(operator, "cannot read the manifest: FileNotFoundError")])
 
     def test_out_of_scope_page_is_not_read(self):
         bad = "The default is 9, and 5 <!-- pin: server:--shards -->.\n"
