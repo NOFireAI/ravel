@@ -246,7 +246,7 @@ that ingests logs with both logs defaults moved.
 | Most that a crash loses, in charged bytes | 512 MiB, part of it rows already stored | 512 MiB of rows not stored | `crates/ravel-ingest/src/budget.rs:137` |
 | Most that a crash loses, in input time, full outage | 5.9 s | 5.9 s | predicted: arithmetic, 536.9 MB / 90.97 MB/s |
 | The same when C refused | 2.2 to 2.6 s | up to 5.9 s | predicted: arithmetic on 204 to 241 MB, measured 2026-12-27; first pass, inputs lost |
-| Full outage (every upload hangs) ridden with no refusal by the byte budget | 5.4 s. At 8 permits the flush-backlog hold can act sooner, from about 4.8 s: it makes a request wait up to 1 s and then refuses it. Which of the two refuses first is not modelled | 5.4 to 5.5 s | predicted: arithmetic, (536.9 MB less the quiet level) / 90.97 MB/s. The 4.8 s is an estimate and no model run: 2.25 s to fill the share and two backstop rounds of 1.28 s, after which the fixture model has 28 flushes holding a permit and 8 backstop flushes, 36 against the hold's limit of 32 |
+| Full outage (every upload hangs) ridden with no refusal by the byte budget | 5.4 s. At 8 permits the flush-backlog hold acts sooner: it makes a request wait up to 1 s and then refuses it. Measured 2026-12-30: first refusal by the hold 6 s into a full outage, in two of two cuts that filled the buffer ("Not established") | 5.4 to 5.5 s | predicted: arithmetic, (536.9 MB less the quiet level) / 90.97 MB/s. The 4.8 s is an estimate and no model run: 2.25 s to fill the share and two backstop rounds of 1.28 s, after which the fixture model has 28 flushes holding a permit and 8 backstop flushes, 36 against the hold's limit of 32 |
 | One shard that completes nothing: time to the first refusal, if admission continues while the shard is stalled | 5.4 s | 22.0 s | predicted: arithmetic, a quarter of the input rate. Not measured: in the one stall of this shape (arm A) admission stopped about 4 s in with no refusal, at 0.75 of the ceiling. Fixture T1's "today" run and cell S measure which of the two happens |
 | A request that arrives at a full buffer | refused after its body is read: 429 on HTTP, `RESOURCE_EXHAUSTED` on OTLP gRPC and OTAP. A gzip body can be refused part way through its inflate | the same | `services/ravel-server/src/ingest_admission.rs:978`, `services/ravel-server/src/otap_grpc.rs:353-361`, `services/ravel-server/src/ingest_decode.rs:320-342` |
 
@@ -740,7 +740,8 @@ are updated in the same change: ADR-4314 names it as a signal for a user's
 own scaler (`docs/adrs/4314-operator-autoscaling.md:69-73`), and the Grafana
 dashboard plots it against the limit
 (`deploy/grafana/dashboards-standalone/ravel.json:372`). The changelog says
-that a threshold on it fires later. The series below are new.
+that a threshold on it fires later. The series below are new with this ADR;
+the first one has landed (task 1a).
 
 | Series | Type | Meaning | Where |
 |---|---|---|---|
@@ -1604,7 +1605,14 @@ The other fixtures store the object after the hold.
   hold: at the shares measured on C it has at most 49 open in 200 runs
   against a limit of 64, and a deferred trigger in 6 of them.
 - Whether the flush-backlog hold or the byte budget refuses first in a full
-  outage at 8 permits. The 4.8 s for the hold is an estimate.
+  outage at 16 permits. At 8 permits it is the hold. The outage test of issue
+  #5691 (2026-12-30, one server on default flags, one log tenant, about
+  150,000 lines/s, one run of each of two faults) had the first refusal by the
+  hold 6 s into the cut in both, with 36 and 35 flushes queued against its
+  limit of 32 and the buffer at 93 and 83 percent. The byte budget refused
+  nothing during either cut (comment 8236099751 on issue #5567). In an earlier
+  cut with no answer, writes hung with the buffer at 35 percent and no refusal
+  (issue #5817).
 - The rate at which a four-shard node reaches the loaded state of ADR-3718.
   Cell K finds it.
 - Whether a hold limit of 64 for logs still separates a loaded node from a
