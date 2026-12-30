@@ -3,6 +3,7 @@
 Status: Accepted
 
 Amends: none
+Amended-by: ADR-0087
 
 ## Context
 
@@ -255,6 +256,8 @@ declared type until #277 lands (decision 1).
    Cost is zero under ADR-0087's existing rule: any query referencing
    `attrs` at all already pulls every dynamic column, so a declared
    key's page is decoded regardless of whether the map also carries it.
+   (That cost is not zero, and the rule it rests on is replaced: see the
+   ADR-0087 cost amendment below.)
 7. **A declared column reads NULL for a row whose decoded `AttrValue`
    variant does not match its declared type — no cast, ever** — with
    one exception for `bytes` that closes a real storage-location
@@ -345,7 +348,8 @@ flowchart TD
   tenants who adopt typed columns after already querying attributes
   through the map. The `alerts` precedent already keeps both; matching
   it costs nothing extra to decode and avoids a breaking change this
-  ADR has no reason to force.
+  ADR has no reason to force. (The decode cost is not nothing: see the
+  ADR-0087 cost amendment below. The breaking-change reason stands.)
 - **Rewrite `attrs['k']` to transparently prefer the typed column when
   `k` is declared.** Rejected for this ADR: couples schema declaration
   to pushdown/pruning decisions that belong to #278, and the planner
@@ -460,3 +464,26 @@ narrow, disclosed visibility widening, over either reimplementing
 validation in `ravel-server` (a second, driftable source of truth for
 what a valid declared-column list is) or leaving `crates/ravel-catalog`
 untouched at the cost of that duplication.
+
+## Amendment (2026-12-30, #5776): decision 6's cost claim is overtaken by ADR-0087
+
+<!-- amendment-applies: sections="Decision|Rejected alternatives" pointer="ADR-0087 cost amendment" -->
+
+This is the ADR-0087 cost amendment. Decision 6 keeps declared keys in
+`attrs` and says the cost is zero, because under ADR-0087's rule of that
+time a query naming `attrs` at all pulled every dynamic column. ADR-0087's
+amendment of 2026-09-14 ("per-key `attrs['k']` projection is now in scope")
+measured that cost and replaced the rule: on 40 objects, 200,000 rows and 33
+record attributes, `attrs['attr_3']` decoded 84,691 stored page bytes
+against 3,531 for the declared column, 1070.7 ms against 4.8 ms. When
+every reference to `attrs` above the scan is a `get_field` with a literal
+key, the scan now resolves only those keys' columns plus `attrs_raw`. Any
+other use of `attrs` keeps the whole-map behaviour.
+
+What stands: declared keys stay in `attrs` too, and the rejection of
+dropping them from the map, on its breaking-change reason. What does not:
+the two sentences that say this is free, in decision 6 and in that
+rejected alternative. ADR-0087 carries the measurement and the rule; this
+section only points there.
+
+Refs: #5776

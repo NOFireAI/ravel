@@ -1253,7 +1253,7 @@ def check_adrindex(repo):
 
 # The number of declared links the tree holds. Raise it when links are added;
 # a drop below it means the rule stopped reading them.
-ADRLINK_PAIR_FLOOR = 267
+ADRLINK_PAIR_FLOOR = 268
 
 # ADR-2023's status cell is frozen by owner ruling (ADR-5696, frozen row
 # amendment). Only the names of its Amended-by line are exempt.

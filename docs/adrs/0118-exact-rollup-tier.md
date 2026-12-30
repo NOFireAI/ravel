@@ -85,7 +85,8 @@ stands: this ADR proposes no lossy tier.
 
 Decision 6 (near 402 to 415) schedules ADR-0593's L2 only when resolve plus
 plan plus probe GETs are at least 40 % of `mb_long_range_7d_avg`'s GETs
-"after decisions 1 to 3". #3694 comment 6704570952 (2026-11-07, run
+"after decisions 1 to 3" (since withdrawn: see the L2 trigger correction
+below). #3694 comment 6704570952 (2026-11-07, run
 mb-h1-20261106T123918Z-78d8e8fa3, L0, no compaction) recorded that share as
 1.00 (2 resolve GETs and 17,460 plan GETs, 3,986 MB, no probe or scan) on a
 statement graded incorrect at 113 ULP. The comment calls 1.00 "Decision
@@ -1117,7 +1118,8 @@ buckets it waits for; the owner approves both on their own
    window does, so the tier is predicted to save almost nothing on them
    (decision (g)); ADR-3694 decision 6's trigger was recorded only on an
    L0 run whose answer was graded incorrect, and whether it is met is not
-   established; no 30-day window and no aligned window has been measured at
+   established (the trigger is withdrawn: see the L2 trigger correction
+   below); no 30-day window and no aligned window has been measured at
    L1. **Recommendation:** approve the design, and build nothing of the
    tier yet. Run task P1 (the matrix's missing fixture, useful whatever the
    answer) and task M1 (the pre-registered measurement of aligned and
@@ -1196,7 +1198,8 @@ Each was re-read at the place cited. None is fixed by this ADR.
    per time range and reports the other reading here.
 4. **ADR-3694's status.** Its status line reads "Status: Proposed" (near
    3), while its epic #3694 closed on 2026-11-13 (from the dispatch brief;
-   not re-read on GitHub).
+   not re-read on GitHub). (Resolved since: see the L2 trigger correction
+   below.)
 5. **ADR-0913's status.** The file says "Status: Accepted (2026-08-30)"
    (`docs/adrs/0913-declared-exact-materialisation.md` near 3), while its
    index row in `docs/adrs/README.md` says Proposed.
@@ -1223,7 +1226,8 @@ Each was re-read at the place cited. None is fixed by this ADR.
 10. **Two L2 triggers.** ADR-0593 decision 5 makes "the bench's 80% gate"
     (L1 bytes above 80 % of L0 bytes, near 49 and 114) the trigger for
     scheduling L2; ADR-3694 decision 6 (near 404 to 408) schedules it on a
-    40 % share of resolve, plan and probe GETs. On the baseline L1 is 59.9
+    40 % share of resolve, plan and probe GETs (resolved since: see the L2
+    trigger correction below). On the baseline L1 is 59.9
     % of L0 (derived), so the first gate is not met there.
 11. **ADR-0913's HEAD field 11.** Section 2a says field 12 takes "the
     `SnapshotColumnStatsRef` shape at field 11" and that "fields 9 and 11"
@@ -2522,3 +2526,24 @@ by the owner.
     "rollup object absent" count is the signal an operator has.
 
 Refs: #5723, #5779
+
+## Correction (2026-12-30, #5776): ADR-3694's 40 % L2 trigger is withdrawn
+
+<!-- amendment-applies: sections="What ADR-3694 decided|Contradictions found, reported and not fixed|Open owner questions" pointer="L2 trigger correction" -->
+
+This is the L2 trigger correction. Three passages give ADR-3694 decision
+6's trigger, a 40 % share of resolve, plan and probe GETs, as a live rule:
+"What ADR-3694 decided", item 10 of the contradictions list, and the
+evidence listed under open owner question 1. All three describe ADR-3694 as
+it read when this ADR was written. The trigger has since been withdrawn
+(#4867, owner ruling of 2026-12-30; ADR-3694 carries its own L2 trigger
+correction): ADR-0593's gate, L1 bytes above 80 % of L0 bytes, alone governs
+when L2 is scheduled. Contradiction 10 is therefore resolved. So is
+contradiction 4: ADR-3694's status line now reads Accepted (2026-11-13).
+
+The trigger was one piece of the evidence for the first answer to owner
+question 1, "build nothing of the tier yet". That answer was replaced on
+2026-12-30 ("Owner question 1 is answered again: build now"). Decisions (a)
+to (g) do not use the 40 % figure.
+
+Refs: #5776
