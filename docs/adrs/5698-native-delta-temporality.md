@@ -285,7 +285,13 @@ flowchart LR
 <!-- amendment-applies: sections="Decision" pointer="ADR-3694 status correction" -->
 
 This is the ADR-3694 status correction. Decision 3 calls ADR-3694
-"Proposed". Its status is Accepted, dated 2026-11-13. The rest of the
-sentence stands.
+"Proposed". Its status is Accepted, dated 2026-11-13.
+
+That acceptance claims no RSEG version. ADR-3694 adopts no value encoding:
+it says a candidate that passes "is proposed in its own ADR with an RSEG v8
+bump", and no such ADR exists. So "whichever is accepted second takes 9"
+does not move this ADR to 9. This ADR takes RSEG 8, as its header and
+decisions 2 and 3 say, and a later value-encoding ADR takes the next free
+version.
 
 Refs: #5701
