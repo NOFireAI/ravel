@@ -321,6 +321,13 @@
                         "nullable": true,
                         "type": "integer"
                       },
+                      "maxIngestBufferBytes": {
+                        "description": "Ceiling, in bytes, on what one gateway pod buffers for ingest across\nall tenants and signals (`--max-ingest-buffer-bytes`). At the ceiling\nthe pod refuses new writes with a retryable status (HTTP 429, gRPC\n`RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's\nestimated bytes, on the acknowledged rows a crash of that pod can lose\nin buffered mode. Omit to render no flag and keep `ravel-server`'s own\ndefault of 512 MiB (536870912). The CRD schema enforces a minimum of 1\nat admission: 0 removes the ceiling on the server, and that is not\noffered here. A gateway reserves no memory for the ceiling and the\noperator does not compare the two, so the pod's memory limit has to\ncover it. Gateway-only, like `maxInflightFlushes`.",
+                        "format": "uint64",
+                        "minimum": 1.0,
+                        "nullable": true,
+                        "type": "integer"
+                      },
                       "replicas": {
                         "default": 1,
                         "description": "Replica count for the gateway Deployment.",

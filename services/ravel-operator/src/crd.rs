@@ -533,6 +533,20 @@ pub struct GatewaySpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_inflight_flushes_per_tenant: Option<u32>,
 
+    /// Ceiling, in bytes, on what one gateway pod buffers for ingest across
+    /// all tenants and signals (`--max-ingest-buffer-bytes`). At the ceiling
+    /// the pod refuses new writes with a retryable status (HTTP 429, gRPC
+    /// `RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's
+    /// estimated bytes, on the acknowledged rows a crash of that pod can lose
+    /// in buffered mode. Omit to render no flag and keep `ravel-server`'s own
+    /// default of 512 MiB (536870912). The CRD schema enforces a minimum of 1
+    /// at admission: 0 removes the ceiling on the server, and that is not
+    /// offered here. A gateway reserves no memory for the ceiling and the
+    /// operator does not compare the two, so the pod's memory limit has to
+    /// cover it. Gateway-only, like `maxInflightFlushes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ingest_buffer_bytes: Option<u64>,
+
     /// The acknowledgement an OTLP or OTAP request gets when it names no mode
     /// (`--default-ingest-mode`). See [`DefaultIngestMode`], whose doc is the
     /// schema description. Omit to render no flag.
@@ -565,6 +579,7 @@ impl Default for GatewaySpec {
             exposure: None,
             max_inflight_flushes: None,
             max_inflight_flushes_per_tenant: None,
+            max_ingest_buffer_bytes: None,
             default_ingest_mode: None,
             required_ingest_mode: None,
             autoscaling: None,
@@ -1773,7 +1788,8 @@ fn inject_shards_immutability(crd: &mut CustomResourceDefinition) {
 /// must be positive: `spec.shards`, `spec.gateway.replicas`,
 /// `spec.query.replicas`, `spec.maintain.replicas`,
 /// `spec.gateway.maxInflightFlushes`,
-/// `spec.gateway.maxInflightFlushesPerTenant`, `spec.maintain.intervalSecs`,
+/// `spec.gateway.maxInflightFlushesPerTenant`,
+/// `spec.gateway.maxIngestBufferBytes`, `spec.maintain.intervalSecs`,
 /// `spec.maintain.fold.intervalSecs`, and `spec.maintain.scratch.sizeGi`.
 ///
 /// Without this, `shards: 0` or a negative replica count passes CRD validation
@@ -1820,11 +1836,17 @@ fn inject_minimum_bounds(crd: &mut CustomResourceDefinition) {
         // pod crashloop.
         // A zero per-tenant share would defer every flush trigger, which
         // ravel-server refuses at startup.
+        // `--max-ingest-buffer-bytes 0` starts, but it removes the ceiling on
+        // buffered ingest bytes, which the operator does not offer.
         if let Some(gateway_props) = spec_props
             .get_mut("gateway")
             .and_then(|g| g.properties.as_mut())
         {
-            for field in ["maxInflightFlushes", "maxInflightFlushesPerTenant"] {
+            for field in [
+                "maxInflightFlushes",
+                "maxInflightFlushesPerTenant",
+                "maxIngestBufferBytes",
+            ] {
                 if let Some(bound) = gateway_props.get_mut(field) {
                     bound.minimum = Some(1.0);
                 }
