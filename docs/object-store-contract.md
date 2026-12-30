@@ -2511,8 +2511,9 @@ first send of a request in a store call, `retry` for a resend inside that call,
 `unknown` for one sent outside any mark. `ravel-server` renders it as
 `ravel_store_attempt_seconds`, with one observation for each request:
 
-- A PUT is timed until its answer, a GET until its response headers, so reading
-  a GET's body is not in it.
+- Every request is timed until its response headers. Reading a GET's body is
+  not in it, and neither is the body of a multipart completion, which is
+  counted under `put` and can carry its result, or an error, after a 200.
 - A response with an error status and a request that failed are observed like
   any other, and a request dropped while open is observed with the time it was
   open.
