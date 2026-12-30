@@ -1958,14 +1958,15 @@ fn row_groups(indices: &[usize], page_dir: &PageDir) -> Vec<Vec<usize>> {
 /// predicate-free before this runs (see [`LogsScanExec::whole_segment_fast_path`]),
 /// so every block survives and the block-index list is unused here.
 ///
-/// `order` holds snapshot indices: [`size_order`] for a scan a limit can end
-/// early, [`topk_visit_order`] for any other. A unit's ordinal is its snapshot
-/// index, not its place in `order`.
+/// `order` holds snapshot indices, from [`topk_visit_order`]. A unit's ordinal
+/// is its snapshot index, not its place in `order`.
 ///
 /// Only a fast-path scan with a pushed fetch, a limit hint or a confirmed
 /// TopK is dealt this way, since each needs a fixed per-partition order or
 /// must not open a segment early; a full-drain scan takes
-/// [`full_drain_units`] from a shared queue instead (issue #5335).
+/// [`full_drain_units`] from a shared queue instead (issue #5335). A scan a
+/// limit can end early opens its [`first_wave`] ahead of this deal
+/// ([`wave_then_share`]).
 pub(super) fn owned_whole_segments(
     segments: &[SegmentRef],
     order: &[usize],
@@ -1991,6 +1992,63 @@ pub(super) fn owned_whole_segments(
     work
 }
 
+/// The most bytes an object of the [`first_wave`] may hold (ADR-5480, first
+/// wave amendment).
+pub(super) const FIRST_WAVE_MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The first wave of a fast-path scan that a limit can end early (ADR-5480,
+/// first wave amendment): the `k` relevant segments with the smallest
+/// `object_size`, ties by snapshot index, as snapshot indices in that order.
+/// Empty when one of them is larger than `max_object_bytes`. A larger segment
+/// outside those `k` changes nothing.
+pub(super) fn first_wave(
+    segments: &[SegmentRef],
+    ts_min: i64,
+    ts_max: i64,
+    k: usize,
+    max_object_bytes: u64,
+) -> Vec<usize> {
+    let mut smallest: Vec<(u64, usize)> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, seg)| LogSegmentFetcher::ts_range_relevant(seg, ts_min, ts_max))
+        .map(|(idx, seg)| (seg.object_size, idx))
+        .collect();
+    if k < smallest.len() {
+        smallest.select_nth_unstable(k);
+        smallest.truncate(k);
+    }
+    if smallest.iter().any(|&(size, _)| size > max_object_bytes) {
+        return Vec::new();
+    }
+    smallest.sort_unstable();
+    smallest.into_iter().map(|(_, idx)| idx).collect()
+}
+
+/// `partition`'s queue under `wave` ([`first_wave`]): the wave's segment of
+/// size rank `partition`, when it has one, and then the partition's share of
+/// the snapshot order ([`owned_whole_segments`]) without the wave's segments.
+/// An empty wave leaves that share as it is. A partition past the wave whose
+/// whole share is in it owns nothing.
+pub(super) fn wave_then_share(
+    segments: &[SegmentRef],
+    wave: &[usize],
+    ts_min: i64,
+    ts_max: i64,
+    partition: usize,
+    n: usize,
+) -> VecDeque<OwnedSeg> {
+    let order = topk_visit_order(segments, None);
+    let mut work = owned_whole_segments(segments, &order, ts_min, ts_max, partition, n);
+    work.retain(|unit| !wave.contains(&unit.ordinal));
+    if let Some(&seg_idx) = wave.get(partition)
+        && let Some(seg) = segments.get(seg_idx)
+    {
+        work.push_front(whole_segment_unit(seg, seg_idx));
+    }
+    work
+}
+
 /// The full-drain fast path's units (issue #5335): every ts-relevant segment
 /// once, as one whole-segment unit, largest `object_size` first, ties by
 /// snapshot index ascending. Published once per round into the shared
@@ -2000,7 +2058,8 @@ pub(super) fn owned_whole_segments(
 ///
 /// Only a fast-path scan with no pushed fetch, no limit hint and no
 /// confirmed TopK publishes these; every other fast-path scan keeps the
-/// static deal of [`owned_whole_segments`].
+/// static deal of [`owned_whole_segments`], behind a [`first_wave`] when a
+/// limit can end it early.
 pub(super) fn full_drain_units(
     segments: &[SegmentRef],
     ts_min: i64,
@@ -2046,7 +2105,8 @@ pub(super) fn whole_segment_unit(seg: &SegmentRef, seg_idx: usize) -> OwnedSeg {
 /// The order a scan deals its segments to partitions in, as snapshot indices.
 ///
 /// Snapshot order without a confirmed TopK threshold; on the fast path a scan
-/// a limit can end early takes [`size_order`] instead. With an ascending one
+/// a limit can end early opens its [`first_wave`] ahead of it. With an
+/// ascending one
 /// (ADR-2677 decision 6, [`LogsScanExec::active_topk`]; a descending one is
 /// ordered by [`topk_visit_order`]),
 /// ascending `min_event_ts_ns`, ties broken by snapshot index: each partition
@@ -2066,19 +2126,6 @@ pub(super) fn visit_order(segments: &[SegmentRef], by_min_ts: bool) -> Vec<usize
         order.sort_by_key(|&i| (segments[i].min_event_ts_ns, i));
     }
     order
-}
-
-/// The order the fast path deals a scan that a limit can end early in, as
-/// snapshot indices: ascending `object_size`, ties by snapshot index
-/// (ADR-5480, size order amendment).
-pub(super) fn size_order(segments: &[SegmentRef]) -> Vec<usize> {
-    let mut keyed: Vec<(u64, usize)> = segments
-        .iter()
-        .enumerate()
-        .map(|(idx, seg)| (seg.object_size, idx))
-        .collect();
-    keyed.sort_unstable();
-    keyed.into_iter().map(|(_, idx)| idx).collect()
 }
 
 /// The publication order of the planned route: [`topk_visit_order`] in the
@@ -6273,16 +6320,14 @@ mod give_way_tests {
 mod full_drain_units_tests {
     //! Issue #5335: [`full_drain_units`] publishes every ts-relevant segment
     //! once, largest `object_size` first, ties by snapshot index, and the
-    //! shared [`UnitQueue`] hands them out in that order. ADR-5480's size
-    //! order amendment: [`size_order`] is the reverse of that order in size,
-    //! with the same ties, and [`owned_whole_segments`] deals it.
+    //! shared [`UnitQueue`] hands them out in that order.
 
     use super::*;
     use proptest::prelude::*;
     use ravel_catalog::SegmentLevel;
     use uuid::Uuid;
 
-    fn seg(i: usize, object_size: u64, min: i64, max: i64) -> SegmentRef {
+    pub(super) fn seg(i: usize, object_size: u64, min: i64, max: i64) -> SegmentRef {
         SegmentRef {
             data_object_key: format!("t/drain{i}.rlog"),
             object_size,
@@ -6303,7 +6348,7 @@ mod full_drain_units_tests {
         }
     }
 
-    fn ordinals(units: &VecDeque<OwnedSeg>) -> Vec<usize> {
+    pub(super) fn ordinals(units: &VecDeque<OwnedSeg>) -> Vec<usize> {
         units.iter().map(|unit| unit.ordinal).collect()
     }
 
@@ -6334,45 +6379,6 @@ mod full_drain_units_tests {
         }
         assert_eq!(taken, [1, 4, 3, 0, 5], "segment 2 is outside the window");
         assert!(queue.is_empty());
-    }
-
-    /// Smallest `object_size` first, the equal sizes in snapshot order, and
-    /// the deal of it: relevant segment `j` of that order to partition
-    /// `j % n`, the segment outside the window dealt to none and not counted,
-    /// and every unit named by its snapshot index. The smallest object holds
-    /// the most rows.
-    ///
-    /// Fails against ties by descending index, against sorting by
-    /// `sample_count`, and against a unit named by its place in the order.
-    #[test]
-    fn size_order_deals_smallest_first_ties_by_snapshot_index() {
-        let mut segments = vec![
-            seg(0, 10, 0, 9),
-            seg(1, 40, 10, 19),
-            seg(2, 7, 1_000, 1_009),
-            seg(3, 20, 20, 29),
-            seg(4, 40, 30, 39),
-            seg(5, 5, 40, 49),
-        ];
-        segments[5].sample_count = 1_000;
-        let order = size_order(&segments);
-        assert_eq!(order, [5, 2, 0, 3, 1, 4]);
-        for (n, shares) in [
-            (1, vec![vec![5, 0, 3, 1, 4]]),
-            (2, vec![vec![5, 3, 4], vec![0, 1]]),
-            (3, vec![vec![5, 1], vec![0, 4], vec![3]]),
-        ] {
-            for (p, share) in shares.iter().enumerate() {
-                let units = owned_whole_segments(&segments, &order, 0, 100, p, n);
-                assert_eq!(ordinals(&units), *share, "partition {p} of {n}");
-                for unit in &units {
-                    assert_eq!(
-                        unit.seg.data_object_key, segments[unit.ordinal].data_object_key,
-                        "the ordinal is the snapshot index"
-                    );
-                }
-            }
-        }
     }
 
     /// `take_next_if` takes the head only when the test accepts it, and a
@@ -6422,9 +6428,9 @@ mod full_drain_units_tests {
     proptest! {
         /// Every relevant segment is published exactly once, in descending
         /// size with ties by snapshot index, and none outside the window,
-        /// whatever the sizes; and every partition count's static deal, of
-        /// the snapshot order and of the size order, covers the same
-        /// segments, so the assignments own the same set of segments.
+        /// whatever the sizes; and every partition count's static deal
+        /// covers the same segments, so the two assignments own the same set
+        /// of segments.
         #[test]
         fn every_relevant_segment_once_in_descending_size(
             spec in prop::collection::vec((0u64..8, 0i64..40, 0i64..8), 0..40),
@@ -6454,20 +6460,213 @@ mod full_drain_units_tests {
                 );
             }
             let snapshot: Vec<usize> = (0..segments.len()).collect();
-            let by_size = size_order(&segments);
-            for pair in by_size.windows(2) {
-                let key = |idx: usize| (segments[idx].object_size, idx);
-                prop_assert!(key(pair[0]) < key(pair[1]), "{:?}", pair);
+            let mut dealt: Vec<usize> = (0..n)
+                .flat_map(|p| {
+                    ordinals(&owned_whole_segments(&segments, &snapshot, ts_min, ts_max, p, n))
+                })
+                .collect();
+            dealt.sort_unstable();
+            prop_assert_eq!(&dealt, &relevant, "the static deal owns the same set");
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_wave_tests {
+    //! ADR-5480, first wave amendment: [`first_wave`] picks the wave of a scan
+    //! that a limit can end early, and [`wave_then_share`] deals it.
+
+    use super::full_drain_units_tests::{ordinals, seg};
+    use super::*;
+    use proptest::prelude::*;
+
+    const WINDOW: (i64, i64) = (0, 999);
+
+    /// Partitions, a wave, and the queue each partition gets.
+    type Deal<'a> = (usize, &'a [usize], Vec<Vec<usize>>);
+
+    /// 13 segments, the last and smallest outside [`WINDOW`]. Segments 4 and 9
+    /// tie, and the largest objects hold the fewest rows.
+    fn fixture_a() -> Vec<SegmentRef> {
+        let sizes = [20, 90, 80, 70, 40, 30, 60, 95, 10, 40, 85, 75, 5];
+        let mut segments: Vec<SegmentRef> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| {
+                let min = i as i64 * 10;
+                let mut segment = seg(i, size, min, min + 9);
+                segment.sample_count = 1_000 - 10 * size;
+                segment
+            })
+            .collect();
+        (segments[12].min_event_ts_ns, segments[12].max_event_ts_ns) = (1_000, 1_009);
+        segments
+    }
+
+    /// Every partition's queue at `n`, as snapshot indices.
+    fn queues(segments: &[SegmentRef], wave: &[usize], n: usize) -> Vec<Vec<usize>> {
+        (0..n)
+            .map(|p| {
+                let units = wave_then_share(segments, wave, WINDOW.0, WINDOW.1, p, n);
+                for unit in &units {
+                    assert_eq!(
+                        unit.seg.data_object_key, segments[unit.ordinal].data_object_key,
+                        "the ordinal is the snapshot index"
+                    );
+                }
+                ordinals(&units)
+            })
+            .collect()
+    }
+
+    /// The `k` smallest relevant segments in size rank order, or nothing when
+    /// one of those `k` is over the cap.
+    ///
+    /// Fails against ties by descending index (segment 9 before 4), against a
+    /// rank by `sample_count`, against a wave cut at `k` before the window is
+    /// applied (segment 12), against no cap, against a wave cut at the first
+    /// object over it, against a cap on the wave's summed bytes (100 at `k` 4,
+    /// above the cap of 45), and against a cap that also tests the next
+    /// smallest (`k` 2 at cap 25).
+    #[test]
+    fn the_first_wave_is_the_k_smallest_each_under_the_cap_or_none() {
+        let segments = fixture_a();
+        let cases: [(usize, u64, &[usize]); 8] = [
+            (4, 45, &[8, 0, 5, 4]),
+            (5, 45, &[8, 0, 5, 4, 9]),
+            (2, 45, &[8, 0]),
+            (1, 45, &[8]),
+            (4, 39, &[]),
+            (2, 25, &[8, 0]),
+            (4, 25, &[]),
+            (12, 95, &[8, 0, 5, 4, 9, 6, 3, 11, 2, 10, 1, 7]),
+        ];
+        for (k, cap, expected) in cases {
+            let wave = first_wave(&segments, WINDOW.0, WINDOW.1, k, cap);
+            assert_eq!(wave, expected, "k {k}, cap {cap}");
+            assert!(!wave.contains(&12), "segment 12 is outside the window");
+        }
+    }
+
+    /// A partition opens the wave segment of its rank and then its snapshot
+    /// share without the wave.
+    ///
+    /// Fails against the wave at the front of one order dealt `j % n`, against
+    /// a wave segment left in its snapshot share, and against a unit named by
+    /// its place in the wave.
+    #[test]
+    fn a_partition_opens_its_wave_segment_then_its_snapshot_share() {
+        let segments = fixture_a();
+        let every = [8, 0, 5, 4, 9, 6, 3, 11, 2, 10, 1, 7];
+        let cases: [Deal; 7] = [
+            (
+                4,
+                &[8, 0, 5, 4],
+                vec![vec![8], vec![0, 1, 9], vec![5, 2, 6, 10], vec![4, 3, 7, 11]],
+            ),
+            (
+                4,
+                &[8, 0],
+                vec![vec![8, 4], vec![0, 1, 5, 9], vec![2, 6, 10], vec![3, 7, 11]],
+            ),
+            (
+                4,
+                &[],
+                vec![vec![0, 4, 8], vec![1, 5, 9], vec![2, 6, 10], vec![3, 7, 11]],
+            ),
+            (1, &[8], vec![vec![8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]]),
+            (
+                2,
+                &[8, 0],
+                vec![vec![8, 2, 4, 6, 10], vec![0, 1, 3, 5, 7, 9, 11]],
+            ),
+            (
+                3,
+                &[8, 0, 5],
+                vec![vec![8, 3, 6, 9], vec![0, 1, 4, 7, 10], vec![5, 2, 11]],
+            ),
+            (12, &every, every.iter().map(|&idx| vec![idx]).collect()),
+        ];
+        for (n, wave, expected) in cases {
+            assert_eq!(
+                first_wave(&segments, WINDOW.0, WINDOW.1, wave.len(), u64::MAX),
+                wave,
+                "the wave of {} at {n}",
+                wave.len()
+            );
+            assert_eq!(queues(&segments, wave, n), expected, "{wave:?} at {n}");
+        }
+        let snapshot = topk_visit_order(&segments, None);
+        for (p, queue) in queues(&segments, &[], 4).iter().enumerate() {
+            let share = owned_whole_segments(&segments, &snapshot, WINDOW.0, WINDOW.1, p, 4);
+            assert_eq!(*queue, ordinals(&share), "partition {p} with no wave");
+        }
+
+        // As many segments as partitions and a narrower wave: the partitions
+        // whose share is in the wave and that get none of it own nothing.
+        let segments: Vec<SegmentRef> = [30, 40, 10, 20]
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| seg(i, size, 0, 9))
+            .collect();
+        let wave = first_wave(&segments, WINDOW.0, WINDOW.1, 2, 45);
+        assert_eq!(wave, [2, 3]);
+        assert_eq!(
+            queues(&segments, &wave, 4),
+            [vec![2, 0], vec![3, 1], vec![], vec![]]
+        );
+    }
+
+    proptest! {
+        /// Whatever the sizes, the window, the partitions, the wave's width
+        /// and the cap: every relevant segment is in one queue and no other
+        /// segment is in any, a partition below the wave's length starts with
+        /// the wave's segment of its rank, and what follows is its share of
+        /// the snapshot order without the wave.
+        #[test]
+        fn the_wave_deal_owns_every_relevant_segment_once(
+            spec in prop::collection::vec((0u64..8, 0i64..40, 0i64..8), 0..40),
+            window in (0i64..40, 0i64..48),
+            (n, k) in (1usize..=8).prop_flat_map(|n| (Just(n), 1..=n)),
+            cap in 0u64..9,
+        ) {
+            let segments: Vec<SegmentRef> = spec
+                .iter()
+                .enumerate()
+                .map(|(i, &(size, min, len))| seg(i, size, min, min + len))
+                .collect();
+            let (ts_min, ts_max) = (window.0, window.0 + window.1);
+            let relevant: Vec<usize> = (0..segments.len())
+                .filter(|&i| LogSegmentFetcher::ts_range_relevant(&segments[i], ts_min, ts_max))
+                .collect();
+            let mut ranked = relevant.clone();
+            ranked.sort_by_key(|&i| (segments[i].object_size, i));
+            ranked.truncate(k);
+            if ranked.iter().any(|&i| segments[i].object_size > cap) {
+                ranked.clear();
             }
-            for order in [snapshot, by_size] {
-                let mut dealt: Vec<usize> = (0..n)
-                    .flat_map(|p| {
-                        ordinals(&owned_whole_segments(&segments, &order, ts_min, ts_max, p, n))
-                    })
+            let wave = first_wave(&segments, ts_min, ts_max, k, cap);
+            prop_assert_eq!(&wave, &ranked);
+
+            let snapshot: Vec<usize> = (0..segments.len()).collect();
+            let mut dealt = Vec::new();
+            for p in 0..n {
+                let queue = ordinals(&wave_then_share(&segments, &wave, ts_min, ts_max, p, n));
+                let first = wave.get(p).copied();
+                if first.is_some() {
+                    prop_assert_eq!(queue.first().copied(), first);
+                }
+                let share =
+                    owned_whole_segments(&segments, &snapshot, ts_min, ts_max, p, n);
+                let share: Vec<usize> = ordinals(&share)
+                    .into_iter()
+                    .filter(|idx| !wave.contains(idx))
                     .collect();
-                dealt.sort_unstable();
-                prop_assert_eq!(&dealt, &relevant, "the static deal owns the same set");
+                prop_assert_eq!(&queue[usize::from(first.is_some())..], &share[..]);
+                dealt.extend(queue);
             }
+            dealt.sort_unstable();
+            prop_assert_eq!(dealt, relevant, "each relevant segment in one queue");
         }
     }
 }
