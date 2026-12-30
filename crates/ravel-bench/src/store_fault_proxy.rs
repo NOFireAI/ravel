@@ -256,6 +256,12 @@ pub struct Report {
     pub classes: Vec<ClassReport>,
     pub puts_in_no_class: u64,
     pub other_requests: u64,
+    /// Requests the upstream gave no answer to, so that the proxy made the 502
+    /// itself, whether or not a rule acted on them.
+    pub upstream_errors: u64,
+    /// Answers whose head came from the upstream and whose body failed before
+    /// its end while it was passed on.
+    pub upstream_bodies_cut: u64,
 }
 
 /// A request's place in its class.
@@ -287,6 +293,8 @@ pub struct Tracker {
     puts_by_key: HashMap<Vec<u8>, u64>,
     puts_in_no_class: u64,
     other_requests: u64,
+    upstream_errors: u64,
+    upstream_bodies_cut: u64,
 }
 
 impl Tracker {
@@ -297,6 +305,8 @@ impl Tracker {
             puts_by_key: HashMap::new(),
             puts_in_no_class: 0,
             other_requests: 0,
+            upstream_errors: 0,
+            upstream_bodies_cut: 0,
         }
     }
 
@@ -368,6 +378,8 @@ impl Tracker {
                 .collect(),
             puts_in_no_class: self.puts_in_no_class,
             other_requests: self.other_requests,
+            upstream_errors: self.upstream_errors,
+            upstream_bodies_cut: self.upstream_bodies_cut,
         }
     }
 }
@@ -684,8 +696,9 @@ impl Proxy {
     }
 
     /// Send the request upstream and return its answer, or a 502 when there is
-    /// none. The send runs in a task of its own, so it goes to its end, and
-    /// the log line gets the upstream's status, when the client leaves.
+    /// none. The send runs in a task of its own, so it goes to its end, the log
+    /// line gets the upstream's status and a missing answer is counted, when
+    /// the client leaves.
     async fn forward(
         self: &Arc<Self>,
         parts: Parts,
@@ -697,6 +710,7 @@ impl Proxy {
             let target = format!("{} {}", parts.method, parts.uri.path());
             let answer = proxy.send(parts, body).await;
             if let Err(problem) = &answer {
+                proxy.lock().tracker.upstream_errors += 1;
                 tracing::warn!("{target}: no answer from the upstream: {problem}");
             }
             if let Some(held) = held {
@@ -708,12 +722,19 @@ impl Proxy {
             answer.ok()
         });
         match send.await {
-            Ok(Some(response)) => response,
-            _ => empty_response(StatusCode::BAD_GATEWAY.as_u16()),
+            Ok(Some(response)) => return response,
+            Ok(None) => {}
+            // The task panicked, so it did not reach its own count.
+            Err(_) => self.lock().tracker.upstream_errors += 1,
         }
+        empty_response(StatusCode::BAD_GATEWAY.as_u16())
     }
 
-    async fn send(&self, parts: Parts, body: Vec<u8>) -> Result<Response<ProxyBody>, String> {
+    async fn send(
+        self: &Arc<Self>,
+        parts: Parts,
+        body: Vec<u8>,
+    ) -> Result<Response<ProxyBody>, String> {
         let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let text = format!("{}{target}", self.upstream);
         let url = reqwest::Url::parse(&text).map_err(|e| e.to_string())?;
@@ -730,6 +751,11 @@ impl Proxy {
         let answer: Response<reqwest::Body> =
             answer.map_err(|e| error_chain(&e.without_url()))?.into();
         let (upstream, body) = answer.into_parts();
+        let proxy = Arc::clone(self);
+        let body = body.map_err(move |e| {
+            proxy.lock().tracker.upstream_bodies_cut += 1;
+            e
+        });
         let mut response = Response::new(body.boxed());
         *response.status_mut() = upstream.status;
         *response.headers_mut() = end_to_end(upstream.headers);

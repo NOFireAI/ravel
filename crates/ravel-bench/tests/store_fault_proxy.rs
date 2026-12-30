@@ -26,7 +26,7 @@ use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 const BUCKET: &str = "drill";
 const MINUTE_MS: u64 = 60_000;
@@ -216,6 +216,11 @@ fn counts(report: &Value, rule: usize) -> [u64; 5] {
         "answered_2xx_before_end",
     ]
     .map(|figure| class[figure].as_u64().expect(figure))
+}
+
+/// `(upstream_errors, upstream_bodies_cut)` of a report.
+fn upstream_failures(report: &Value) -> [u64; 2] {
+    ["upstream_errors", "upstream_bodies_cut"].map(|figure| report[figure].as_u64().expect(figure))
 }
 
 async fn eventually<F: Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
@@ -487,6 +492,8 @@ async fn the_log_and_the_report_agree_with_the_client() {
         ("classes", 1),
         ("puts_in_no_class", 1),
         ("other_requests", 1),
+        ("upstream_errors", 1),
+        ("upstream_bodies_cut", 1),
         ("rule", 4),
         ("class_size", 4),
         ("held_count", 4),
@@ -499,7 +506,9 @@ async fn the_log_and_the_report_agree_with_the_client() {
         let found = text.matches(&format!("\"{figure}\":")).count();
         assert_eq!(found, times, "{figure}");
     }
-    assert_eq!(report.as_object().unwrap().len(), 6);
+    assert_eq!(report.as_object().unwrap().len(), 8);
+    let last = r#""other_requests":1,"upstream_errors":0,"upstream_bodies_cut":0}"#;
+    assert!(text.ends_with(last), "{text}");
     assert_eq!(report["classes"][0].as_object().unwrap().len(), 8);
 
     let line = lines[0].as_object().unwrap();
@@ -814,6 +823,7 @@ async fn a_target_the_url_client_would_rewrite_is_refused_and_not_sent() {
     stream.read_to_string(&mut answer).await.unwrap();
     assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
     assert_eq!(h.fake.requests().len(), 0);
+    assert_eq!(upstream_failures(&h.report().await), [1, 0]);
 }
 
 const LARGE_BYTES: usize = 64 << 20;
@@ -858,30 +868,30 @@ async fn a_held_request_is_counted_at_once_and_logged_when_its_client_leaves() {
     assert_eq!(counts(&h.report().await, 0), [2, 2, 2, 2, 0]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_client_that_leaves_after_the_hold_does_not_stop_the_forward() {
-    // An upstream that answers its one request when told to.
+/// A proxy with a held PUT of `t/k` that it has forwarded and whose client has
+/// left since, and the upstream's side of that forward, still unanswered.
+async fn forward_whose_client_left() -> (ProxyHandle, SharedLog, TcpStream) {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", upstream.local_addr().unwrap());
     let rules = json!([rule("", "any", 0, json!("forward"))]);
     let (proxy, log) = start_proxy(&url, &rules, None).await;
-    let admin = |path: &str| format!("http://{}{path}", proxy.admin_addr());
-    let armed = client().post(admin("/arm")).send().await.unwrap();
-    assert_eq!(armed.status(), 200);
-
+    arm(&proxy).await;
     let mut leaving = TcpStream::connect(proxy.store_addr()).await.unwrap();
     leaving.write_all(&raw_put("t/k")).await.unwrap();
     let (mut from_proxy, _) = upstream.accept().await.unwrap();
-    let mut received = Vec::new();
-    while !received.ends_with(&body_of("t/k")) {
-        assert_ne!(from_proxy.read_buf(&mut received).await.unwrap(), 0);
-    }
+    read_request(&mut from_proxy, &body_of("t/k")).await;
     leaving.shutdown().await.unwrap();
     // The proxy closes its side once it has seen the client leave.
     let mut nothing = Vec::new();
     let _ = leaving.read_to_end(&mut nothing).await;
     assert_eq!(nothing, b"");
     assert_eq!(log.text(), "");
+    (proxy, log, from_proxy)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_after_the_hold_does_not_stop_the_forward() {
+    let (proxy, log, mut from_proxy) = forward_whose_client_left().await;
     from_proxy
         .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
         .await
@@ -891,21 +901,19 @@ async fn a_client_that_leaves_after_the_hold_does_not_stop_the_forward() {
     let report = serde_json::to_value(proxy.stop().0).unwrap();
     // The proxy had no one to answer.
     assert_eq!(counts(&report, 0), [1, 1, 1, 1, 0]);
+    assert_eq!(upstream_failures(&report), [0, 0]);
 }
 
 /// No answer from the upstream: refused, and a TLS handshake that fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upstream_error_is_a_502_and_is_logged_as_one() {
     let fake = FakeGcs::start(BUCKET).await.expect("fake");
-    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused = format!("http://{}", unused.local_addr().unwrap());
-    drop(unused);
+    let (_bound, refused) = refusing_upstream();
     for upstream in [refused, fake.endpoint().replace("http:", "https:")] {
         let rules = json!([rule("t/held/", "any", 0, json!("forward"))]);
         let (proxy, log) = start_proxy(&upstream, &rules, None).await;
         let http = client();
-        let armed = http.post(format!("http://{}/arm", proxy.admin_addr()));
-        assert_eq!(armed.send().await.unwrap().status(), 200);
+        arm(&proxy).await;
         for key in ["t/held/1", "t/free/1"] {
             let url = format!("http://{}/{BUCKET}/{key}", proxy.store_addr());
             let answer = http.put(url).body("x").send().await.expect("an answer");
@@ -920,6 +928,118 @@ async fn an_upstream_error_is_a_502_and_is_logged_as_one() {
         assert_eq!(report["puts_in_no_class"], 1);
     }
     assert_eq!(fake.requests().len(), 0);
+}
+
+/// The base URL of an address that refuses connections. The socket is bound
+/// and does not listen, so nothing else gets the port while it is kept.
+fn refusing_upstream() -> (TcpSocket, String) {
+    let bound = TcpSocket::new_v4().unwrap();
+    bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", bound.local_addr().unwrap());
+    (bound, url)
+}
+
+/// Send one request to `proxy` and read its answer to the end; the status, and
+/// whether the whole body came.
+async fn exchange(proxy: &ProxyHandle, method: &str, key: &str) -> (u16, bool) {
+    let url = format!("http://{}/{BUCKET}/{key}", proxy.store_addr());
+    let request = client().request(method.parse().unwrap(), url);
+    let answer = request.send().await.expect("an answer");
+    let answered = answer.status().as_u16();
+    (answered, answer.bytes().await.is_ok())
+}
+
+async fn arm(proxy: &ProxyHandle) {
+    let url = format!("http://{}/arm", proxy.admin_addr());
+    assert_eq!(client().post(url).send().await.unwrap().status(), 200);
+}
+
+/// Six requests no rule acts on and two that one holds and forwards, one PUT
+/// of the six before the arming, each answered 502; the two figures of
+/// upstream failures and the log's outcomes.
+async fn failures_of_six_free_and_two_held(upstream: &str) -> ([u64; 2], Vec<Value>) {
+    let half = with_share(rule("t/half/", "any", 0, json!("forward")), 1, 2);
+    let (proxy, log) = start_proxy(upstream, &json!([half]), Some(1)).await;
+    assert_eq!(exchange(&proxy, "PUT", "t/half/0").await, (502, true));
+    arm(&proxy).await;
+    for (method, key) in [
+        ("GET", "t/half/0"),
+        ("DELETE", "t/half/0"),
+        ("PUT", "t/free/1"),
+        ("PUT", "t/half/1"),
+        ("PUT", "t/half/2"),
+        ("PUT", "t/half/3"),
+        ("PUT", "t/half/4"),
+    ] {
+        assert_eq!(exchange(&proxy, method, key).await, (502, true), "{key}");
+    }
+    let report = serde_json::to_value(proxy.stop().0).unwrap();
+    // Two of the class of four are held, so six of the eight are not.
+    assert_eq!(counts(&report, 0)[..2], [4, 2]);
+    assert_eq!(report["puts_in_no_class"], 2);
+    assert_eq!(report["other_requests"], 2);
+    let outcomes = log.lines().iter().map(|l| l["outcome"].clone()).collect();
+    (upstream_failures(&report), outcomes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_502_the_proxy_made_is_counted_and_none_of_the_upstreams() {
+    let (_bound, refusing) = refusing_upstream();
+    let refused = failures_of_six_free_and_two_held(&refusing).await;
+    assert_eq!(refused, ([6 + 2, 0], vec![json!("upstream_error"); 2]));
+
+    // The same requests to an upstream that answers each with a 502.
+    let fake = FakeGcs::start(BUCKET).await.expect("fake");
+    fake.fail_next(502, 8);
+    let answered = failures_of_six_free_and_two_held(fake.endpoint()).await;
+    assert_eq!(answered, ([0, 0], vec![json!(502); 2]));
+    assert_eq!(fake.requests().len(), 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_healthy_upstream_has_no_error_and_no_body_cut() {
+    let rules = json!([rule("t/held/", "any", 0, json!("forward"))]);
+    let h = Harness::armed(rules, None).await;
+    for key in ["t/held/1", "t/free/1"] {
+        assert_eq!(h.put(key).await.status, Some(StatusCode::OK));
+        assert_eq!(exchange(&h.proxy, "GET", key).await, (200, true));
+    }
+    assert_eq!(upstream_failures(&h.report().await), [0, 0]);
+}
+
+/// Read one request, whose body is `body`, from `stream`.
+async fn read_request(stream: &mut TcpStream, body: &[u8]) {
+    let mut received = Vec::new();
+    while !(received.windows(4).any(|w| w == b"\r\n\r\n") && received.ends_with(body)) {
+        assert_ne!(stream.read_buf(&mut received).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstream_that_fails_after_the_client_left_is_counted() {
+    let (proxy, log, from_proxy) = forward_whose_client_left().await;
+    drop(from_proxy);
+    eventually("the log line", async || !log.text().is_empty()).await;
+    assert_eq!(log.lines()[0]["outcome"], "upstream_error");
+    let report = serde_json::to_value(proxy.stop().0).unwrap();
+    assert_eq!(upstream_failures(&report), [1, 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_whose_body_is_cut_is_counted_apart_from_a_missing_answer() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", upstream.local_addr().unwrap());
+    let (proxy, _) = start_proxy(&url, &json!([]), None).await;
+    let half_an_answer = async {
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        read_request(&mut stream, b"").await;
+        let half = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n01234";
+        stream.write_all(half).await.unwrap();
+    };
+    let (got, ()) = tokio::join!(exchange(&proxy, "GET", "t/k"), half_an_answer);
+    assert_eq!(got, (200, false), "a 200 with a body that is not whole");
+    let report = serde_json::to_value(proxy.stop().0).unwrap();
+    assert_eq!(upstream_failures(&report), [0, 1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1170,4 +1290,5 @@ fn the_binary_ends_on_sigterm_with_the_report_last() {
     assert_eq!(lines[1]["seed"], 3);
     assert_eq!(counts(&lines[1], 0), [1, 1, 1, 1, 0]);
     assert_eq!(counts(&lines[1], 1), [1, 1, 1, 1, 0]);
+    assert_eq!(upstream_failures(&lines[1]), [0, 0]);
 }

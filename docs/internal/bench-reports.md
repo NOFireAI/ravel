@@ -1930,8 +1930,9 @@ warning on stderr names its method, its path and the error
 (`an_upstream_error_is_a_502_and_is_logged_as_one`). The same holds for a
 request whose target the URL client would rewrite, such as one with a `..`
 segment; it is not sent
-(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). The proxy
-sets no time limit of its own on a request and does not send one again.
+(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). Both are
+counted in `upstream_errors` of the report. The proxy sets no time limit of its
+own on a request and does not send one again.
 
 A request body is read whole into memory before it is forwarded; a response body
 is streamed. So each open request holds at most its own request body. The
@@ -2046,7 +2047,9 @@ before the client gets the answer:
 A client that leaves after the hold does not stop the forward: the request goes
 upstream to its end and the line has the upstream's status
 (`a_client_that_leaves_after_the_hold_does_not_stop_the_forward`). A request
-that no rule acted on has no line, also when the upstream gave no answer.
+that no rule acted on has no line, also when the upstream gave no answer; the
+report counts it in `upstream_errors`
+(`every_502_the_proxy_made_is_counted_and_none_of_the_upstreams`).
 
 ### The report
 
@@ -2060,6 +2063,8 @@ One JSON object, the same from `GET /report` and at the end:
 | `classes` | one entry per rule, below |
 | `puts_in_no_class` | whole-object PUTs that met no rule, those before the arming included |
 | `other_requests` | every other request passed through |
+| `upstream_errors` | requests the upstream gave no answer to, so that the proxy made the 502 itself |
+| `upstream_bodies_cut` | answers whose head came from the upstream and whose body failed before its end while the proxy passed it on |
 
 | Field of a class | What it is |
 |---|---|
@@ -2075,6 +2080,25 @@ has no log line yet
 (`a_held_request_is_counted_at_once_and_logged_when_its_client_leaves`). A
 request held at SIGTERM is in the last report and gets no line, so the lines can
 be fewer than the sum of the held counts by the requests open at the end.
+
+`upstream_errors` and `upstream_bodies_cut` are faults that no rule asked for. A
+drill's checker must treat a run where either is not 0 as void. Both are always
+in the report, 0 included.
+
+- `upstream_errors` covers every request, those a rule held or did not hold,
+  those in no class and those before the arming. A 502 that the upstream itself
+  sent is not in it
+  (`every_502_the_proxy_made_is_counted_and_none_of_the_upstreams`). A request
+  whose client has left is counted too
+  (`an_upstream_that_fails_after_the_client_left_is_counted`), and so is one
+  whose target the URL client would rewrite.
+- `upstream_bodies_cut` is apart from it: such a request got the upstream's
+  status, and is not in `upstream_errors`
+  (`an_answer_whose_body_is_cut_is_counted_apart_from_a_missing_answer`). A body
+  that nobody reads to its failure, because the client left first, is not
+  counted.
+
+A request whose forward is still open when the report is made is in neither.
 
 ### Refusals
 
