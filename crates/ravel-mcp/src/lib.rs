@@ -2,7 +2,7 @@
 //!
 //! This crate owns the result envelope, the cursor and evidence-reference
 //! codec, the effective-budget clamp, the compact text renderer, the
-//! nine-tool catalog, and the dispatch that routes a catalog name to its
+//! ten-tool query catalog, and the dispatch that routes a catalog name to its
 //! tool body. It touches no transport and no object storage: the adapter
 //! that mounts these tools on `rmcp::StreamableHttpService` lives in
 //! `ravel-server`, and the store reads a tool body needs go through the

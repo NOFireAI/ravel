@@ -316,7 +316,7 @@ impl Cell {
         }
     }
 
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         match self {
             Cell::Null => Value::Null,
             Cell::Bool(b) => Value::Bool(*b),

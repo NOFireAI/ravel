@@ -1,4 +1,5 @@
-//! The D2 nine-tool catalog (ADR-1374).
+//! The query tool catalog: the nine D2 tools of ADR-1374 and
+//! `ravel_correlate_signals` (ADR-5697 decision 7).
 //!
 //! Every tool advertises the same shallow envelope shape as its output
 //! schema (see [`envelope_output_schema`] for why it is shallow rather than
@@ -37,9 +38,7 @@ pub struct FindLabelsInput {
     pub label_name: Option<String>,
     pub filter: Option<String>,
     pub time_range: TimeRange,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB. A label list is bounded by its own page, but the page is
-    /// still what a caller may need to make smaller.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
 }
@@ -48,9 +47,7 @@ pub struct FindLabelsInput {
 pub struct ExplainQueryInput {
     pub query: String,
     pub time_range: TimeRange,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB. An explain returns a plan and an effective schema, both of
-    /// which grow with the statement.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
 }
@@ -77,12 +74,11 @@ pub struct QuerySqlInput {
     pub max_bytes_scanned: Option<u64>,
     pub max_store_requests: Option<u32>,
     pub max_segments: Option<u32>,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
     pub cursor: Option<String>,
-    /// Not served by this build: any value is refused as `unsupported`.
+    /// Refused as `unsupported`.
     pub evidence_ref: Option<String>,
 }
 
@@ -96,11 +92,9 @@ pub struct QueryPromqlInput {
     /// A duration with a unit, such as `30s`. The step and every time must be
     /// a whole millisecond.
     pub step: Option<String>,
-    /// Set alone for an instant evaluation. Exactly one of this or the
-    /// `time_range`/`step` pair must be present.
+    /// Set alone for an instant evaluation, without `time_range` and `step`.
     pub evaluation_time: Option<String>,
-    /// Absent means no consent: a partial-coverage result is refused rather
-    /// than the whole call failing to deserialize.
+    /// Absent means no consent: a partial-coverage result is refused.
     #[serde(default)]
     pub allow_partial_coverage: bool,
     /// Series rows returned; default 200, ceiling 5,000.
@@ -108,11 +102,10 @@ pub struct QueryPromqlInput {
     pub max_bytes_scanned: Option<u64>,
     pub max_store_requests: Option<u32>,
     pub max_segments: Option<u32>,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
-    /// Not served by this build: any value is refused as `unsupported`.
+    /// Refused as `unsupported`.
     pub evidence_ref: Option<String>,
 }
 
@@ -158,12 +151,11 @@ pub struct SearchLogsInput {
     pub max_bytes_scanned: Option<u64>,
     pub max_store_requests: Option<u32>,
     pub max_segments: Option<u32>,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
     pub cursor: Option<String>,
-    /// Not served by this build: any value is refused as `unsupported`.
+    /// Refused as `unsupported`.
     pub evidence_ref: Option<String>,
 }
 
@@ -171,7 +163,7 @@ pub struct SearchLogsInput {
 pub struct GetTraceInput {
     /// 32 hex characters, either case.
     pub trace_id: String,
-    /// Optional. Omitted, the lookup reads every span the tenant retains.
+    /// Omitted, the lookup reads every span the tenant retains.
     pub time_range: Option<TimeRange>,
     /// With `true`, the log records that carry trace_id in time_range
     /// (required) come back in `logs`.
@@ -181,12 +173,34 @@ pub struct GetTraceInput {
     pub max_bytes_scanned: Option<u64>,
     pub max_store_requests: Option<u32>,
     pub max_segments: Option<u32>,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
-    /// Not served by this build: any value is refused as `unsupported`.
+    /// Refused as `unsupported`.
     pub evidence_ref: Option<String>,
+}
+
+/// Exactly one of `alert_id`, `trace_id` or `service` starts a correlation.
+/// The body refuses any other combination, since a schema cannot state it in
+/// the bytes `tools/list` has.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct CorrelateSignalsInput {
+    pub alert_id: Option<String>,
+    pub trace_id: Option<String>,
+    /// Needs time_range.
+    pub service: Option<String>,
+    pub time_range: Option<TimeRange>,
+    /// Default 5, cap 20.
+    pub max_traces: Option<u32>,
+    /// Default 100, cap 5,000.
+    pub max_logs: Option<u32>,
+    /// Spans returned; default 200, ceiling 5,000.
+    pub max_rows: Option<u32>,
+    pub max_bytes_scanned: Option<u64>,
+    pub max_store_requests: Option<u32>,
+    pub max_segments: Option<u32>,
+    pub max_response_bytes: Option<u64>,
+    pub deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -206,12 +220,10 @@ pub struct AnalyzeTimeseriesInput {
     pub op: AnalyzeOp,
     /// Series rows returned; default 200, ceiling 5,000.
     pub max_rows: Option<u32>,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB. An analysis runs a PromQL range evaluation underneath, so it
-    /// takes the same deadline and response bound the evaluation would.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
-    /// Not served by this build: any value is refused as `unsupported`.
+    /// Refused as `unsupported`.
     pub evidence_ref: Option<String>,
 }
 
@@ -221,8 +233,7 @@ pub struct AnalyzeTimeseriesInput {
 pub struct AgentInput {
     pub kind: String,
     pub key: String,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
 }
@@ -238,8 +249,7 @@ pub struct AgentSendInput {
     /// Becomes the send's request id: a repeat with the same key answers the
     /// same operation and accepts nothing new.
     pub idempotency_key: String,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
 }
@@ -248,8 +258,7 @@ pub struct AgentSendInput {
 pub struct AgentOperationInput {
     /// The handle a send answered.
     pub operation: String,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
 }
@@ -264,8 +273,7 @@ pub struct AgentEventsInput {
     pub operation: Option<String>,
     /// Events per page; default 200, at most 1,000.
     pub max_rows: Option<u32>,
-    /// Bounds the whole serialized envelope; default 512 KiB, floored at
-    /// 256 KiB.
+    /// Envelope cap; default 512 KiB, floor 256 KiB.
     pub max_response_bytes: Option<u64>,
     pub deadline_ms: Option<u64>,
 }
@@ -304,9 +312,9 @@ const ENVELOPE_BLOCKS: [&str; 14] = [
 /// with a use for the fully nested, per-block schema (a doc generator, a
 /// client-side validator) can ask for it directly. `tools/list` cannot: the
 /// derived schema serializes to 5,146 B, and D2 bounds the whole
-/// `tools/list` response to under 24,576 B for nine tools plus their input
+/// `tools/list` response to under 24,576 B for the query tools plus their input
 /// schemas, descriptions, and annotations, so attaching it to every one of
-/// the nine tools (46 KiB before anything else) blows that budget by
+/// the ten tools (51 KiB before anything else) blows that budget by
 /// roughly 2x on the output schemas alone. Every block's own shape is
 /// already normative in `docs/reference/mcp.md#the-envelope` and in
 /// `ravel_mcp::envelope`; leaving each block open here is the same
@@ -331,9 +339,7 @@ fn envelope_output_schema() -> Arc<JsonObject> {
     schema.insert("type".to_string(), Value::String("object".to_string()));
     schema.insert(
         "description".to_string(),
-        Value::String(
-            "The D4 result envelope. See docs/reference/mcp.md#the-envelope.".to_string(),
-        ),
+        Value::String("docs/reference/mcp.md#the-envelope".to_string()),
     );
     schema.insert("properties".to_string(), Value::Object(properties));
     schema.insert("required".to_string(), Value::Array(required));
@@ -383,13 +389,13 @@ pub fn agents_tool_catalog() -> Vec<Tool> {
         tool::<AgentInput>(
             "ravel_agent_describe",
             "Describe agent",
-            "Ravel Agents: an agent's identity, state version, open turn and \
+            "An agent's identity, state version, open turn and \
              inbox depth, without its state",
         ),
         annotated_tool::<AgentSendInput>(
             "ravel_agent_send",
             "Send to agent",
-            "Ravel Agents: accept one input into an agent's inbox and return \
+            "Accept one input into an agent's inbox and return \
              its operation. A repeat with the same idempotency_key returns the \
              same operation and accepts nothing new",
             send_annotations(),
@@ -397,30 +403,30 @@ pub fn agents_tool_catalog() -> Vec<Tool> {
         tool::<AgentOperationInput>(
             "ravel_agent_operation",
             "Agent operation",
-            "Ravel Agents: an operation's status, and the effect blocking it",
+            "An operation's status, and the effect blocking it",
         ),
         tool::<AgentInput>(
             "ravel_agent_state",
             "Agent state",
-            "Ravel Agents: an agent's state at its current version, open turn \
+            "An agent's state at its current version, open turn \
              and inbox",
         ),
         tool::<AgentEventsInput>(
             "ravel_agent_events",
             "Agent events",
-            "Ravel Agents: an agent's events in order, one page after the \
+            "An agent's events in order, one page after the \
              cursor",
         ),
         tool::<AgentInput>(
             "ravel_agent_blocked_effects",
             "Blocked effects",
-            "Ravel Agents: an agent's effects in doubt and the reconcile \
+            "An agent's effects in doubt and the reconcile \
              request that unblocks each",
         ),
     ]
 }
 
-/// The nine D2 tools, in the fixed order the reference doc
+/// The ten query tools, in the fixed order the reference doc
 /// (docs/reference/mcp.md) lists them.
 pub fn tool_catalog() -> Vec<Tool> {
     vec![
@@ -465,13 +471,19 @@ pub fn tool_catalog() -> Vec<Tool> {
             "Get trace",
             "Every span of one trace id, ordered by start time, with \
              __ravel_depth and __ravel_parent (root, present, missing, \
-             not_returned, cycle). time_range is optional; without it every \
-             span the tenant retains is read",
+             not_returned, cycle)",
         ),
         tool::<AnalyzeTimeseriesInput>(
             "ravel_analyze_timeseries",
             "Analyze timeseries",
             "change_point or summary over a PromQL range result",
+        ),
+        tool::<CorrelateSignalsInput>(
+            "ravel_correlate_signals",
+            "Correlate signals",
+            "From exactly one of alert_id, trace_id or service to exemplars, \
+             traces and logs. Reports each phase's cost and what it found or \
+             why it was skipped",
         ),
     ]
 }
@@ -485,14 +497,14 @@ mod tests {
 
     use crate::envelope::{Envelope, Status};
 
-    /// The exact serialized size of the nine-tool `tools/list` response.
+    /// The exact serialized size of the ten-tool `tools/list` response.
     ///
     /// Pinned rather than bounded: the D2 budget is what the figure must
     /// stay under, but a schema change that moves it is a change to what
     /// every client parses on every reconnect, and it should be read in a
     /// diff rather than absorbed silently anywhere under the bound. Update
     /// it in the same commit as the schema change that moves it.
-    const TOOLS_LIST_SERIALIZED_LEN: usize = 16_177;
+    const TOOLS_LIST_SERIALIZED_LEN: usize = 17_011;
 
     /// D2 bounds `tools/list` so the catalog itself never competes with a
     /// data response for the response-size budget.
@@ -506,7 +518,7 @@ mod tests {
     #[test]
     fn tools_list_serializes_inside_band() {
         let tools = tool_catalog();
-        assert_eq!(tools.len(), 9, "D2 names exactly nine tools");
+        assert_eq!(tools.len(), 10, "nine D2 tools and ravel_correlate_signals");
         let result = ListToolsResult::with_all_items(tools);
         let bytes = serde_json::to_vec(&result).expect("tools/list serializes");
         assert_eq!(bytes.len(), TOOLS_LIST_SERIALIZED_LEN);
@@ -672,11 +684,12 @@ mod tests {
         const SHARED_BUDGET_KEYS: [&str; 2] = ["deadline_ms", "max_response_bytes"];
         const UNSCANNED_ROW_KEYS: [&str; 3] = ["deadline_ms", "max_response_bytes", "max_rows"];
 
-        let expected: [(&str, &[&str]); 7] = [
+        let expected: [(&str, &[&str]); 8] = [
             ("ravel_query_sql", &ROW_BUDGET_KEYS),
             ("ravel_query_promql", &ROW_BUDGET_KEYS),
             ("ravel_search_logs", &ROW_BUDGET_KEYS),
             ("ravel_get_trace", &ROW_BUDGET_KEYS),
+            ("ravel_correlate_signals", &ROW_BUDGET_KEYS),
             ("ravel_find_labels", &SHARED_BUDGET_KEYS),
             ("ravel_explain_query", &SHARED_BUDGET_KEYS),
             ("ravel_analyze_timeseries", &UNSCANNED_ROW_KEYS),
@@ -771,7 +784,7 @@ mod tests {
     }
 
     /// D2's three flat properties of the whole catalog, asserted for all
-    /// nine tools at once: the `readOnlyHint: true`, `destructiveHint:
+    /// ten tools at once: the `readOnlyHint: true`, `destructiveHint:
     /// false`, `openWorldHint: false` annotations, the `ravel_` name prefix,
     /// and the order the reference doc lists the tools in (a client renders
     /// `tools/list` in the order it arrives, so the order is part of what is
@@ -783,7 +796,7 @@ mod tests {
     /// the ADR does not.
     #[test]
     fn every_tool_is_read_only_idempotent_and_ravel_prefixed_in_catalog_order() {
-        const CATALOG_ORDER: [&str; 9] = [
+        const CATALOG_ORDER: [&str; 10] = [
             "ravel_capabilities",
             "ravel_describe_data",
             "ravel_find_labels",
@@ -793,6 +806,7 @@ mod tests {
             "ravel_search_logs",
             "ravel_get_trace",
             "ravel_analyze_timeseries",
+            "ravel_correlate_signals",
         ];
 
         let catalog = tool_catalog();
@@ -863,11 +877,11 @@ mod tests {
     }
 
     /// The exact serialized size of `tools/list` with the six Ravel Agents
-    /// tools merged after the nine, as a server built with `mcp` and
+    /// tools merged after the ten, as a server built with `mcp` and
     /// `agents` and run with both enabled answers it. Pinned for the same
     /// reason as [`TOOLS_LIST_SERIALIZED_LEN`], under the same D2 budget
     /// (ADR-3331 decision 10).
-    const COMBINED_TOOLS_LIST_SERIALIZED_LEN: usize = 24_066;
+    const COMBINED_TOOLS_LIST_SERIALIZED_LEN: usize = 24_462;
 
     const _: () = assert!(
         COMBINED_TOOLS_LIST_SERIALIZED_LEN < 24_576,

@@ -138,7 +138,7 @@ fn row(name: &str, value: Value) -> Row {
 
 /// The effective ceilings this call resolved to, in the same spelling the
 /// envelope's `budget.effective` block uses.
-fn budget_ceilings(ctx: &ToolContext<'_>) -> Value {
+pub(super) fn budget_ceilings(ctx: &ToolContext<'_>) -> Value {
     let budgets = &ctx.budgets;
     json!({
         "max_rows": budgets.max_rows,
@@ -274,7 +274,7 @@ mod tests {
             .clone();
         assert_eq!(rows[0][1]["revisions"], json!(["2026-07-28", "2025-11-25"]));
         // Served and catalogued are separate lists, and the exact split is
-        // what this build does: nine bodies, and no declared name that
+        // what this build does: ten bodies, and no declared name that
         // refuses every call.
         assert_eq!(
             rows[1][1]["enabled"],
@@ -287,7 +287,8 @@ mod tests {
                 "ravel_query_promql",
                 "ravel_search_logs",
                 "ravel_get_trace",
-                "ravel_analyze_timeseries"
+                "ravel_analyze_timeseries",
+                "ravel_correlate_signals"
             ])
         );
         assert_eq!(rows[1][1]["catalogued"], json!([]));

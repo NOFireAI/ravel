@@ -1,5 +1,5 @@
 //! A real `ravel_server::start` server with `--mcp` on, an rmcp client for
-//! it, and a fixture tenant every one of the nine read tools has data in: one
+//! it, and a fixture tenant every one of the ten read tools has data in: one
 //! metrics segment (metric `m`, series `k="quad"` and `k="flat"`) and one logs
 //! object, both in ingest hour 0, read through a window of the first hour.
 //! Included with `#[path]` by the MCP protocol, escape-route and audit tests;
@@ -283,9 +283,9 @@ pub fn window() -> Value {
     json!({"start_ns": "0", "end_ns": (3_600 * NS_PER_SEC).to_string()})
 }
 
-/// One fixture call for each of the nine read tools, in catalog order. Each
+/// One fixture call for each of the ten read tools, in catalog order. Each
 /// answers `ok` over [`seed_fixture`]'s tenant.
-pub fn nine_tool_calls() -> Vec<(&'static str, Value)> {
+pub fn read_tool_calls() -> Vec<(&'static str, Value)> {
     vec![
         ("ravel_capabilities", json!({})),
         ("ravel_describe_data", json!({"signal": "metrics"})),
@@ -322,6 +322,10 @@ pub fn nine_tool_calls() -> Vec<(&'static str, Value)> {
             json!({"time_range": window(), "has_word": "timeout"}),
         ),
         ("ravel_get_trace", json!({"trace_id": ABSENT_TRACE_HEX})),
+        (
+            "ravel_correlate_signals",
+            json!({"trace_id": ABSENT_TRACE_HEX}),
+        ),
     ]
 }
 

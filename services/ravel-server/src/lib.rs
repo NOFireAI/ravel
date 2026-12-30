@@ -4689,7 +4689,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             {
                 settings.agents = agents_router.clone();
             }
-            http_router = http_router.merge(mcp::router(query_service.clone(), settings)?);
+            http_router = http_router.merge(mcp::router_with_alert_rules(
+                query_service.clone(),
+                settings,
+                config.alerting.rules.clone(),
+            )?);
         }
         #[cfg(feature = "agents")]
         if let Some(router) = agents_router {
@@ -4753,7 +4757,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 {
                     settings.agents = mtls_agents_router.clone();
                 }
-                mtls_router = mtls_router.merge(mcp::router(mtls_query_service.clone(), settings)?);
+                mtls_router = mtls_router.merge(mcp::router_with_alert_rules(
+                    mtls_query_service.clone(),
+                    settings,
+                    config.alerting.rules.clone(),
+                )?);
             }
             #[cfg(feature = "agents")]
             if let Some(router) = mtls_agents_router {

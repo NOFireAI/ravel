@@ -1,5 +1,5 @@
 //! Drift check for the tool catalog in `docs/reference/mcp.md`. Two blocks are
-//! rendered from what `tools/list` advertises, one for the nine query tools and
+//! rendered from what `tools/list` advertises, one for the ten query tools and
 //! one for the six Ravel Agents tools, and compared to the committed page;
 //! `RAVEL_UPDATE_MCP_REFERENCE=1` rewrites the page instead of asserting.
 //!

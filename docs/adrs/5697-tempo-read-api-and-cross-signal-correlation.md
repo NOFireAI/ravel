@@ -1,10 +1,11 @@
 # ADR-5697: Tempo-compatible trace read API and cross-signal correlation
 
 Status: Accepted (2026-12-30). Partly implemented: the probe and
-trace-by-id routes of decisions 1 and 2 (#5711) and the SQL window half of
-decision 6 (#5709). Not implemented: search and tags (decisions 3 and 4),
-the `exemplars` table (5), the block prune of decision 6, and the MCP
-tool (7).
+trace-by-id routes of decisions 1 and 2 (#5711), both halves of decision 6
+(the SQL window rule, #5709, and the block prune, #5710), and the MCP tool
+of decision 7 (#5712), mounted with the process's own alert rules (the
+shipped-tool amendment below). Not implemented: search and tags (decisions 3 and 4) and the
+`exemplars` table (5).
 Date: 2026-12-30
 Issue: #5697.
 Builds on: ADR-2707 (exact-key index), ADR-3692 (key routing and key
@@ -218,7 +219,8 @@ Join key transfer is not in this ADR. ADR-2983 already decides it and
 ### 7. MCP tool `ravel_correlate_signals`
 
 (The round-two amendment below fixes the alert window, the logs window
-and the eval case.)
+and the eval case. The shipped-tool amendment below keeps the first 6 hours
+of a long window and records what shipped.)
 
 One call, one of three starting points, one answer.
 
@@ -527,13 +529,17 @@ window.
 
 ### The alert window is one episode
 
+(The shipped-tool amendment below keeps the first 6 hours of a long window,
+not the last.)
+
 An `alert_id` is a hash of the rule and its labels, so it is the same
 across every firing. Step 1 does not read all transitions of the id. It
 takes one episode: the latest run of pending and firing transitions, from
 the first transition after the previous resolved one to the next resolved
 one, or to now. With `time_range`, it is the latest episode that overlaps
 the range. The window is 15 minutes before the episode's first transition
-to its end, cut to at most 6 hours ending at the episode's end, and the
+to its end, cut to at most 6 hours ending at the episode's end (replaced by
+the shipped-tool amendment below), and the
 answer states the window used and whether it was cut.
 
 ### The logs window for a `trace_id` start
@@ -574,3 +580,109 @@ refusal, with its expectation in `benchmarks/mcp-eval/expected/D3.json`.
 The MCP SQL tools still refuse a statement that names two tables, so D3
 stays as it is. The tool gets a new case in the same journey, with its
 own corpus and expected files.
+
+## Amendment (#5712): the shipped-tool amendment, a long window keeps its first 6 hours
+
+<!-- amendment-applies: sections="7. MCP tool `ravel_correlate_signals`|Amendment (review of #5706, round two): windows, the cost figure, reserved keys" pointer="shipped-tool amendment" -->
+<!-- amendment-supersedes: phrase="cut to at most 6 hours ending at the episode's end" pointer="shipped-tool amendment" -->
+
+`ravel_correlate_signals` ships in
+`crates/ravel-mcp/src/tools/correlate_signals.rs`. This records one changed
+rule and the choices the decision left open.
+
+### The cut keeps the onset
+
+A window over 6 hours is cut to its first 6 hours, not its last. A person
+who answers an alert needs what happened around the onset: the exemplars,
+traces and logs from when the condition began to hold. The last 6 hours of
+a day-long episode show a system that has been broken for 18 hours. The
+answer still states the window and that it was cut.
+
+### How transitions are read
+
+- The read is bounded by `time_range`, or by the 24 hours before the call.
+  An alert with no transition there is an answer that names the bound, not
+  a failure.
+- When that read holds no resolved transition before the episode, and did not
+  stop at its cap of 1,000 transitions, a second read takes the alert's one latest transition before the bound. An alert
+  that has fired for longer than the bound is found from it. The read runs
+  under half of the budget left, and the resolve phase states its requests.
+  The request budget is checked after the catalog resolve returns, so on an
+  alert with a long unfolded history the listing can pass that half before
+  the read is refused; the spend is charged and later phases check what is
+  left.
+- The onset counts as seen only when the episode's first transition follows
+  a resolved one, or nothing is stored before the bound. Otherwise the answer
+  says that the window may start late, and why.
+
+### Where the rule comes from
+
+Alert rules are not stored. Each process loads them from its own
+`--alert-rules-file`, and an alert record carries the `rule_id` and labels
+but not the query. So the exemplar selector depends on the process that
+answers. The tool asks its backend for the rule, and says which case holds
+when there is no selector:
+
+1. a SQL rule
+2. a scalar rule
+3. a rule id that is not among the loaded rules
+4. a query that does not parse
+5. a route that was mounted without rules
+
+`ravel_server::start` mounts the route on both listeners with
+`ravel_server::mcp::router_with_alert_rules` and `config.alerting.rules`, so
+the fifth case is one for an embedder that calls `ravel_server::mcp::router`.
+A query process started without the rules file is in the third case, even
+while another process evaluates the rule.
+
+The selector uses the metric names the rule's query states literally. The
+answer names each selector that states none, and each whose other matchers
+were left out.
+
+### The service label
+
+Decision 7 names four labels and does not say how `job` is compared. OTLP
+ingest writes `job` as `<service.namespace>/<service.name>`, and spans and
+logs carry the plain name. So a `job` that holds a slash is compared
+verbatim, and when that matches nothing, by the part after the last slash.
+The answer states the label, the forms searched and the one that matched.
+
+### Budget and audit
+
+One budget covers the call: each step runs under what the steps before it
+left, the exemplar step included. The exemplar read checks
+`max_store_requests` and `max_bytes_scanned` before each segment it fetches,
+and `max_segments`, over the sealed segments, once before the first. The
+catalog resolve before them is counted and not refused midway.
+
+- A budget the caller named, or the deadline, ends the call's later steps
+  when a read meets it, and the answer names the step.
+- A limit of the server's own on the exemplar read (a budget the caller did
+  not name, or the cap of 100,000 matched exemplars) does not. The answer
+  names the limit and its value, the read is charged what it spent, and step
+  3 searches by service. A memory or listing limit carries no value, and the
+  answer then has the refusal's own text.
+- The dotted labels of the alert cannot be part of the exemplar read's
+  selector, so exemplars of other series count toward the 100,000, and the
+  answer says so when that cap is met.
+
+Each read writes its own audit record under the call's one `query.id`, as
+ADR-1374's call-identity amendment has it for a tool with several service
+calls.
+
+### Size and cost
+
+`tools/list` went from 16,177 to 17,011 bytes with the query tools, and from
+24,066 to 24,462 bytes with the agents tools, against the 24,576-byte cap.
+The repeated descriptions of `max_response_bytes` and `evidence_ref`, and a
+few others, were shortened to pay for the new entry.
+
+The three twins of "The pre-registered figure for step 4" ran on a
+`MemoryStore` tenant of 24 small log objects, one trace each, folded with
+key-index leaves. At 1, 5 and 20 ids the logs step and the literal list each
+opened exactly 1, 5 and 20 objects, and the logs step issued no more store
+requests and moved no more than 1.1 times the wire bytes
+(`correlate_signals_logs_phase_costs_no_more_than_its_sql_twin` in
+`services/ravel-server/tests/mcp_e2e.rs`). The wire-byte band on the Stage 0
+corpus is still unmeasured, so the cost at 5 and 20 ids on real storage
+stays unknown.

@@ -39,6 +39,6 @@ mod auth;
 mod envelope;
 mod service_impl;
 
-pub use adapter::{McpSettings, router};
+pub use adapter::{McpSettings, router, router_with_alert_rules};
 pub use auth::AuthenticatedTenant;
-pub use service_impl::ServiceBackend;
+pub use service_impl::{AlertRules, ServiceBackend};

@@ -242,7 +242,12 @@ async fn feature_off_build_serves_no_mcp_route() {
 }
 
 #[cfg(feature = "mcp")]
+#[path = "support/correlate.rs"]
+mod correlate_support;
+
+#[cfg(feature = "mcp")]
 mod with_mcp {
+    use super::correlate_support::*;
     use super::*;
 
     use ravel_mcp::budget::{McpBudgetConfig, McpEffectiveBudgets, McpRequestBudgets};
@@ -330,7 +335,7 @@ mod with_mcp {
                 .expect("the client reaches the server");
 
         let tools = client.list_all_tools().await.expect("tools/list answers");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
 
         let before = total_store_calls(&metrics);
         let result = client
@@ -2131,7 +2136,7 @@ mod with_mcp {
         running.shutdown().await.expect("server stops");
     }
 
-    const NS_PER_SEC: i64 = 1_000_000_000;
+    const NS_PER_SEC: i64 = SECOND_NS;
 
     fn wall_now_ns() -> i64 {
         let since_epoch = std::time::SystemTime::now()
@@ -2275,8 +2280,9 @@ mod with_mcp {
             &self,
             tenant_hash: ravel_types::TenantHash,
             request: &ravel_mcp::envelope::AnyJson,
-        ) -> Result<ravel_mcp::envelope::Envelope, ravel_mcp::envelope::Failure> {
-            self.0.exemplars(tenant_hash, request).await
+            budgets: &ravel_query::EffectiveBudgets,
+        ) -> Result<ravel_mcp::envelope::Envelope, ravel_mcp::service::ExemplarsFailure> {
+            self.0.exemplars(tenant_hash, request, budgets).await
         }
 
         async fn sql_execute(
@@ -4543,5 +4549,1102 @@ mod with_mcp {
 
         client.cancel().await.expect("client stops");
         running.shutdown().await.expect("server stops");
+    }
+
+    // ravel_correlate_signals (ADR-5697 decision 7).
+
+    type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+    /// The config of a process started with `--mcp` and [`CORRELATE_RULES`] as
+    /// its alert rules.
+    fn correlate_config() -> ServerConfig {
+        let mut config = server_config(mcp_on());
+        config.alerting.rules = rules(CORRELATE_RULES);
+        config
+    }
+
+    /// A client of the MCP route at `url`, authenticated by `token`.
+    async fn client_of(url: String, token: &str) -> Client {
+        let transport = StreamableHttpClientTransport::from_config(
+            StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+        );
+        ().serve_with_lifecycle(transport, current_revision())
+            .await
+            .expect("the client reaches the route")
+    }
+
+    /// One call of `name` on a fresh `ravel_server::start` server over
+    /// `store`, so no earlier call has warmed a cache.
+    async fn call_once(
+        config: ServerConfig,
+        store: &Arc<dyn ObjectStoreBackend>,
+        name: &'static str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+        let running = start_with(config, Arc::clone(store), metrics).await;
+        let client = client_of(mcp_url(&running), TOKEN).await;
+        let (is_error, answer) = call(&client, name, arguments).await;
+        assert_eq!(is_error, Some(false), "{answer}");
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+        answer
+    }
+
+    async fn correlate_once(
+        store: &Arc<dyn ObjectStoreBackend>,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        call_once(
+            correlate_config(),
+            store,
+            "ravel_correlate_signals",
+            arguments,
+        )
+        .await
+    }
+
+    fn memory() -> Arc<dyn ObjectStoreBackend> {
+        Arc::new(MemoryStore::new())
+    }
+
+    fn seeder(store: &Arc<dyn ObjectStoreBackend>) -> Seeder<'_> {
+        Seeder::new(store.as_ref(), TENANT, rules(CORRELATE_RULES))
+    }
+
+    /// A tenant with two episodes of one alert, six hours apart. The later
+    /// one is pending at `later + 20 min`, firing at 25 and resolved at 50,
+    /// so its window is `later + 5 min` to `later + 50 min`. Each episode has
+    /// its own exemplar, trace and log line; a second service has an exemplar
+    /// in the later window.
+    async fn two_episodes(seed: &Seeder<'_>, later: i64) -> String {
+        use ravel_alerting::AlertState::{Firing, Pending, Resolved};
+        let earlier = later - 6 * HOUR_NS;
+        let id = seed
+            .alert(
+                LATENCY_RULE,
+                &CHECKOUT,
+                &[
+                    (earlier + 20 * MINUTE_NS, Pending),
+                    (earlier + 25 * MINUTE_NS, Firing),
+                    (earlier + 50 * MINUTE_NS, Resolved),
+                    (later + 20 * MINUTE_NS, Pending),
+                    (later + 25 * MINUTE_NS, Firing),
+                    (later + 50 * MINUTE_NS, Resolved),
+                ],
+            )
+            .await;
+        seed.exemplars(&CHECKOUT, &[(earlier + 30 * MINUTE_NS, TRACE_OLD)])
+            .await;
+        seed.exemplars(&CHECKOUT, &[(later + 30 * MINUTE_NS, TRACE_NEW)])
+            .await;
+        seed.exemplars(
+            &[("service.name", "billing"), ("route", "/pay")],
+            &[(later + 31 * MINUTE_NS, TRACE_OTHER)],
+        )
+        .await;
+        seed.spans(
+            "checkout",
+            "op",
+            &[(TRACE_OLD, 1, earlier + 30 * MINUTE_NS, 1_000, false)],
+        )
+        .await;
+        seed.spans(
+            "checkout",
+            "op",
+            &[
+                (TRACE_NEW, 1, later + 30 * MINUTE_NS, 3_000, false),
+                (TRACE_NEW, 2, later + 30 * MINUTE_NS + 1_000, 1_000, false),
+                (TRACE_NEW, 3, later + 30 * MINUTE_NS + 2_000, 500, true),
+                (TRACE_OTHER, 1, later + 31 * MINUTE_NS, 9_000, false),
+            ],
+        )
+        .await;
+        seed.logs(
+            "checkout",
+            &[(earlier + 30 * MINUTE_NS, "old trace", Some(TRACE_OLD))],
+        )
+        .await;
+        seed.logs(
+            "checkout",
+            &[
+                (later + 29 * MINUTE_NS, "no trace", None),
+                (later + 30 * MINUTE_NS, "charge started", Some(TRACE_NEW)),
+                (later + 31 * MINUTE_NS, "other trace", Some(TRACE_OTHER)),
+                (later + 32 * MINUTE_NS, "charge failed", Some(TRACE_NEW)),
+                (later + 55 * MINUTE_NS, "after the window", Some(TRACE_NEW)),
+            ],
+        )
+        .await;
+        id
+    }
+
+    /// From an alert to its exemplar's trace and that trace's logs, through
+    /// the `POST /mcp` that `ravel_server::start` mounts with the process's
+    /// alert rules: the ids, the spans, the log rows, the window and every
+    /// phase's store requests are exact.
+    ///
+    /// FLIP: `mcp::router(query_service.clone(), settings)` at the primary
+    /// mount in `services/ravel-server/src/lib.rs` skips the exemplars phase.
+    /// FLIP: a selector that keeps the rule's own `severity` label matches no
+    /// series, so there is no exemplar and the traces come from a search.
+    /// FLIP: a window over every transition of the id starts at the earlier
+    /// episode and finds its trace.
+    /// FLIP: a logs phase that reads by window and service while the index is
+    /// on returns the lines of no trace and of the other one.
+    #[tokio::test]
+    async fn correlate_signals_from_alert_reaches_trace_and_logs() {
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = seeder(&store);
+        let id = two_episodes(&seed, later).await;
+        seed.turn_on_index_trace_id().await;
+
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(answer["status"], "ok", "{answer}");
+        assert_eq!(answer["coverage"]["complete"], true, "{answer}");
+
+        let window = range_ns(later + 5 * MINUTE_NS, later + 50 * MINUTE_NS);
+        let resolve = phase(&answer, "resolve");
+        assert_eq!(resolve["found"]["window"], window, "{answer}");
+        assert_eq!(answer["scope"]["time_range"], window);
+        assert_eq!(resolve["found"]["window_cut"], false);
+        assert_eq!(resolve["found"]["onset_seen"], true);
+        assert_eq!(resolve["found"]["service"], "checkout");
+        assert_eq!(resolve["found"]["service_label"], "service.name");
+        assert_eq!(resolve["found"]["service_compared"], "verbatim");
+        assert_eq!(resolve["found"]["transitions"], 3);
+
+        let exemplars = phase(&answer, "exemplars");
+        assert_eq!(
+            exemplars["asked"]["selector"],
+            "{__name__=\"latency_seconds\",route=\"/pay\"}"
+        );
+        assert_eq!(
+            exemplars["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW)])
+        );
+
+        assert_eq!(phase(&answer, "traces")["asked"]["mode"], "lookup");
+        assert_eq!(span_names(&answer), ["op-1", "op-2", "op-3"]);
+        for span in correlated(&answer, "traces", "span") {
+            assert_eq!(span["trace_id"], hex_id(TRACE_NEW));
+        }
+
+        assert_eq!(phase(&answer, "logs")["asked"]["mode"], "trace_ids");
+        assert_eq!(log_bodies(&answer), ["charge started", "charge failed"]);
+
+        let requests = phase_requests(&answer);
+        assert_eq!(requests, [24, 9, 7, 5], "{answer}");
+        assert_eq!(
+            answer["budget"]["actual"]["store_requests"],
+            requests.iter().sum::<u64>()
+        );
+        for name in ["resolve", "exemplars", "traces", "logs"] {
+            assert!(
+                phase(&answer, name)["wire_bytes"].as_u64() > Some(0),
+                "{name} read bytes: {answer}"
+            );
+        }
+    }
+
+    /// The mTLS listener's route has the alert rules too: the same alert
+    /// reaches the same trace and logs there.
+    ///
+    /// FLIP: `mcp::router(mtls_query_service.clone(), settings)` at the mTLS
+    /// mount in `services/ravel-server/src/lib.rs` skips the exemplars phase.
+    #[tokio::test]
+    async fn correlate_signals_reads_exemplars_through_the_mtls_listener() {
+        const MTLS_TOKEN: &str = "mtls-token";
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = seeder(&store);
+        let id = two_episodes(&seed, later).await;
+        seed.turn_on_index_trace_id().await;
+        let mut config = correlate_config();
+        config.mtls_listener = Some(ravel_server::MtlsListenerConfig {
+            addr: "127.0.0.1:0".parse().expect("valid loopback addr"),
+            resolver: ravel_server::tenant::build_resolver(
+                HashMap::from([(MTLS_TOKEN.to_string(), TenantId::new(TENANT))]),
+                false,
+            ),
+        });
+        let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+        let running = start_with(config, Arc::clone(&store), metrics).await;
+        let addr = running.mtls_addr.expect("the mTLS listener is bound");
+        let client = client_of(format!("http://{addr}/mcp"), MTLS_TOKEN).await;
+        let (is_error, answer) = call(
+            &client,
+            "ravel_correlate_signals",
+            serde_json::json!({"alert_id": id}),
+        )
+        .await;
+        assert_eq!(is_error, Some(false), "{answer}");
+        assert_eq!(
+            phase(&answer, "exemplars")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW)]),
+            "{answer}"
+        );
+        assert_eq!(span_names(&answer), ["op-1", "op-2", "op-3"]);
+        assert_eq!(log_bodies(&answer), ["charge started", "charge failed"]);
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+
+    /// The two episodes of one alert id are never merged: without a range the
+    /// later one answers (above), and a range over the earlier one gives that
+    /// one alone.
+    #[tokio::test]
+    async fn correlate_signals_time_range_picks_the_episode_inside_it() {
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let earlier = later - 6 * HOUR_NS;
+        let seed = seeder(&store);
+        let id = two_episodes(&seed, later).await;
+        seed.turn_on_index_trace_id().await;
+        let answer = correlate_once(
+            &store,
+            serde_json::json!({
+                "alert_id": id, "time_range": range_ns(earlier, earlier + HOUR_NS),
+            }),
+        )
+        .await;
+        assert_eq!(
+            phase(&answer, "resolve")["found"]["window"],
+            range_ns(earlier + 5 * MINUTE_NS, earlier + 50 * MINUTE_NS)
+        );
+        assert_eq!(
+            phase(&answer, "exemplars")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_OLD)])
+        );
+        assert_eq!(log_bodies(&answer), ["old trace"]);
+    }
+
+    /// An episode of eight hours is cut to the first six hours of its window,
+    /// which keeps the exemplar at the onset and drops the one near the end.
+    #[tokio::test]
+    async fn correlate_signals_cuts_a_long_episode_to_its_first_six_hours() {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        let store = memory();
+        let onset = this_hour_ns().await - 10 * HOUR_NS + 20 * MINUTE_NS;
+        let seed = seeder(&store);
+        let id = seed
+            .alert(
+                LATENCY_RULE,
+                &CHECKOUT,
+                &[(onset, Firing), (onset + 8 * HOUR_NS, Resolved)],
+            )
+            .await;
+        seed.exemplars(&CHECKOUT, &[(onset, TRACE_NEW)]).await;
+        seed.exemplars(&CHECKOUT, &[(onset + 7 * HOUR_NS, TRACE_OLD)])
+            .await;
+        seed.turn_on_index_trace_id().await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        let start = onset - 15 * MINUTE_NS;
+        let resolve = phase(&answer, "resolve");
+        assert_eq!(
+            resolve["found"]["window"],
+            range_ns(start, start + 6 * HOUR_NS)
+        );
+        assert_eq!(resolve["found"]["window_cut"], true);
+        phase_says(&answer, "resolve", "was cut to its first 6 hours");
+        assert_eq!(
+            phase(&answer, "exemplars")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW)])
+        );
+    }
+
+    /// An alert that began to fire 30 hours ago and never resolved has no
+    /// transition in the 24 hours before the call. It is found from its one
+    /// latest transition before them, the answer says that the window may
+    /// start late, and the resolve phase states what the extra read cost.
+    ///
+    /// FLIP: `transition_before` answering `Before::Nothing` without a read
+    /// (`crates/ravel-mcp/src/tools/correlate_signals.rs`) answers `empty`.
+    #[tokio::test]
+    async fn correlate_signals_finds_an_episode_open_for_over_a_day() {
+        use ravel_alerting::AlertState::Firing;
+        let store = memory();
+        let onset = this_hour_ns().await - 30 * HOUR_NS + 20 * MINUTE_NS;
+        let seed = seeder(&store);
+        let id = seed
+            .alert(LATENCY_RULE, &CHECKOUT, &[(onset, Firing)])
+            .await;
+        seed.exemplars(&CHECKOUT, &[(onset, TRACE_NEW)]).await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        let resolve = phase(&answer, "resolve");
+        let start = onset - 15 * MINUTE_NS;
+        assert_eq!(
+            resolve["found"]["window"],
+            range_ns(start, start + 6 * HOUR_NS),
+            "{answer}"
+        );
+        assert_eq!(resolve["found"]["onset_seen"], false);
+        phase_says(&answer, "resolve", "already firing before the alerts read");
+        assert_eq!(
+            resolve["found"]["earlier_transition_requests"], 6,
+            "{answer}"
+        );
+        assert_eq!(phase_requests(&answer)[0], 16, "{answer}");
+        assert_eq!(
+            phase(&answer, "exemplars")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW)])
+        );
+    }
+
+    /// A SQL rule's alert names no metric: the exemplars phase says so and
+    /// reads nothing, and the traces come from a search of the service, the
+    /// one with an error first, then the longest.
+    #[tokio::test]
+    async fn correlate_signals_from_a_sql_rule_alert_searches_the_service() {
+        use ravel_alerting::AlertState::Firing;
+        let store = memory();
+        let hour = this_hour_ns().await - HOUR_NS;
+        let seed = seeder(&store);
+        let id = seed
+            .alert("ErrorLogs", &[], &[(hour + 20 * MINUTE_NS, Firing)])
+            .await;
+        let at = hour + 21 * MINUTE_NS;
+        seed.spans(
+            "checkout",
+            "op",
+            &[
+                (TRACE_OLD, 1, at, 5_000, false),
+                (TRACE_OTHER, 1, at, 9_000, false),
+                (TRACE_NEW, 1, at, 1_000, true),
+            ],
+        )
+        .await;
+        seed.logs(
+            "checkout",
+            &[
+                (at, "of the failed trace", Some(TRACE_NEW)),
+                (at + 1, "of the third trace", Some(TRACE_OLD)),
+            ],
+        )
+        .await;
+        seed.turn_on_index_trace_id().await;
+        let answer =
+            correlate_once(&store, serde_json::json!({"alert_id": id, "max_traces": 2})).await;
+        let exemplars = phase(&answer, "exemplars");
+        assert_eq!(exemplars["status"], "skipped", "{answer}");
+        assert_eq!(exemplars["store_requests"], 0);
+        phase_says(&answer, "exemplars", "rule ErrorLogs is a SQL rule");
+        let traces = phase(&answer, "traces");
+        assert_eq!(traces["asked"]["mode"], "search");
+        assert_eq!(
+            traces["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW), hex_id(TRACE_OTHER)])
+        );
+        assert_eq!(correlated(&answer, "traces", "trace").len(), 2);
+        assert_eq!(log_bodies(&answer), ["of the failed trace"]);
+    }
+
+    /// No exemplar in the window: the phase is `empty`, the search fallback
+    /// runs, and both are stated.
+    #[tokio::test]
+    async fn correlate_signals_without_exemplars_falls_back_to_a_search() {
+        use ravel_alerting::AlertState::Firing;
+        let store = memory();
+        let hour = this_hour_ns().await - HOUR_NS;
+        let seed = seeder(&store);
+        let id = seed
+            .alert(LATENCY_RULE, &CHECKOUT, &[(hour + 20 * MINUTE_NS, Firing)])
+            .await;
+        seed.spans(
+            "checkout",
+            "op",
+            &[(TRACE_NEW, 1, hour + 21 * MINUTE_NS, 1_000, false)],
+        )
+        .await;
+        seed.turn_on_index_trace_id().await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(phase(&answer, "exemplars")["status"], "empty", "{answer}");
+        phase_says(&answer, "exemplars", "no exemplar with a trace id");
+        let traces = phase(&answer, "traces");
+        assert_eq!(traces["asked"]["mode"], "search");
+        assert_eq!(
+            traces["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW)])
+        );
+        assert_eq!(phase(&answer, "logs")["status"], "empty");
+        phase_says(&answer, "logs", "no log record matches");
+    }
+
+    /// With `index_trace_id` off the logs phase reads by window and service,
+    /// so the lines of no trace and of the other trace come back too, and the
+    /// answer says the index is off.
+    #[tokio::test]
+    async fn correlate_signals_without_the_trace_index_scopes_logs_by_service() {
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = seeder(&store);
+        let id = two_episodes(&seed, later).await;
+        seed.logs(
+            "billing",
+            &[(later + 30 * MINUTE_NS, "another service", None)],
+        )
+        .await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(phase(&answer, "logs")["asked"]["mode"], "service");
+        phase_says(&answer, "logs", "index_trace_id is off");
+        assert!(
+            answer["warnings"]
+                .to_string()
+                .contains("index_trace_id is off"),
+            "{answer}"
+        );
+        assert_eq!(
+            log_bodies(&answer),
+            ["no trace", "charge started", "other trace", "charge failed"]
+        );
+    }
+
+    /// A `trace_id` start without a range reads the trace once and its logs
+    /// from 5 minutes before the first span to 5 minutes after the last ends;
+    /// an id with no span has no window, so its logs phase is skipped.
+    #[tokio::test]
+    async fn correlate_signals_from_a_trace_takes_its_logs_window_from_the_spans() {
+        let store = memory();
+        let at = this_hour_ns().await - 2 * HOUR_NS + 30 * MINUTE_NS;
+        let seed = seeder(&store);
+        seed.spans(
+            "checkout",
+            "op",
+            &[
+                (TRACE_NEW, 1, at, 1_000, false),
+                (TRACE_NEW, 2, at + MINUTE_NS, 2_000, false),
+            ],
+        )
+        .await;
+        let (start, end) = (at - 5 * MINUTE_NS, at + 6 * MINUTE_NS + 2_000);
+        seed.logs(
+            "checkout",
+            &[
+                (start - 1, "too early", Some(TRACE_NEW)),
+                (start, "first", Some(TRACE_NEW)),
+                (end - 1, "last", Some(TRACE_NEW)),
+                (end, "too late", Some(TRACE_NEW)),
+            ],
+        )
+        .await;
+        seed.turn_on_index_trace_id().await;
+
+        let found =
+            correlate_once(&store, serde_json::json!({"trace_id": hex_id(TRACE_NEW)})).await;
+        assert_eq!(phase(&found, "exemplars")["status"], "skipped", "{found}");
+        assert_eq!(correlated(&found, "traces", "span").len(), 2);
+        assert_eq!(
+            phase(&found, "logs")["asked"]["window"],
+            range_ns(start, end)
+        );
+        assert_eq!(log_bodies(&found), ["first", "last"]);
+
+        let unknown =
+            correlate_once(&store, serde_json::json!({"trace_id": hex_id(TRACE_OTHER)})).await;
+        assert_eq!(phase(&unknown, "traces")["status"], "empty");
+        phase_says(&unknown, "traces", "no stored span has this trace id");
+        assert_eq!(phase(&unknown, "logs")["status"], "skipped");
+        phase_says(&unknown, "logs", "no window to read logs in");
+    }
+
+    /// A `service` start searches that service's spans in the range, errors
+    /// first, and reads the logs of the traces it found: the traces, their
+    /// figures and the log rows are exact, and another service's are absent.
+    ///
+    /// FLIP: `search_traces` without its `service_name` condition returns the
+    /// trace of `billing` first.
+    #[tokio::test]
+    async fn correlate_signals_from_a_service_returns_its_traces_and_their_logs() {
+        const BILLING: [u8; 16] = [0xb1; 16];
+        let store = memory();
+        let hour = this_hour_ns().await - 2 * HOUR_NS;
+        let at = hour + 10 * MINUTE_NS;
+        let seed = seeder(&store);
+        seed.spans(
+            "checkout",
+            "op",
+            &[
+                (TRACE_OLD, 1, at, 9_000, false),
+                (TRACE_NEW, 1, at, 4_000, false),
+                (TRACE_NEW, 2, at + 10, 1_000, true),
+            ],
+        )
+        .await;
+        seed.spans("billing", "op", &[(BILLING, 1, at, 50_000, true)])
+            .await;
+        seed.logs(
+            "checkout",
+            &[
+                (at, "old", Some(TRACE_OLD)),
+                (at + 1, "new", Some(TRACE_NEW)),
+                (at + 2, "no trace", None),
+            ],
+        )
+        .await;
+        seed.logs("billing", &[(at + 3, "billing", Some(BILLING))])
+            .await;
+        seed.turn_on_index_trace_id().await;
+        let window = range_ns(hour, hour + HOUR_NS);
+        let answer = correlate_once(
+            &store,
+            serde_json::json!({"service": "checkout", "time_range": window}),
+        )
+        .await;
+        assert_eq!(answer["status"], "ok", "{answer}");
+        assert_eq!(answer["scope"]["time_range"], window);
+        assert_eq!(phase(&answer, "exemplars")["status"], "skipped");
+        let traces: Vec<serde_json::Value> = correlated(&answer, "traces", "trace")
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            traces,
+            [
+                serde_json::json!({
+                    "trace_id": hex_id(TRACE_NEW), "errored": "1", "longest_ns": "4000", "spans": "2",
+                }),
+                serde_json::json!({
+                    "trace_id": hex_id(TRACE_OLD), "errored": "0", "longest_ns": "9000", "spans": "1",
+                }),
+            ]
+        );
+        assert_eq!(
+            phase(&answer, "traces")["found"]["service_matched"],
+            "checkout"
+        );
+        assert_eq!(phase(&answer, "logs")["asked"]["mode"], "trace_ids");
+        assert_eq!(log_bodies(&answer), ["old", "new"]);
+    }
+
+    /// The labels OTLP ingest gives a gauge whose resource has these service
+    /// attributes, without `__name__`.
+    fn otlp_labels(service: &str, namespace: Option<&str>) -> Vec<(String, String)> {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+            number_data_point,
+        };
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+
+        let attribute = |key: &str, value: &str| KeyValue {
+            key: key.to_string(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(value.to_string())),
+            }),
+            ..Default::default()
+        };
+        let mut attributes = vec![attribute("service.name", service)];
+        attributes.extend(namespace.map(|name| attribute("service.namespace", name)));
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes,
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "latency_seconds".to_string(),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![attribute("route", "/pay")],
+                                time_unix_nano: 1,
+                                value: Some(number_data_point::Value::AsDouble(2.0)),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let normalized = ravel_otlp::normalize_metrics(
+            &TenantId::new(TENANT),
+            request,
+            &ravel_otlp::IngestLimits::default(),
+            &ravel_ipcrypt::rules::TenantRules::none(),
+            1,
+        );
+        assert_eq!(normalized.points.len(), 1, "{:?}", normalized.rejected);
+        normalized.points[0]
+            .labels
+            .iter()
+            .filter(|label| label.name != "__name__")
+            .map(|label| (label.name.clone(), label.value.clone()))
+            .collect()
+    }
+
+    /// An alert over a series OTLP ingest produced carries `job` and no
+    /// `service.name`. The service comes from `job`, the answer says so, and
+    /// a namespaced one finds the spans and logs of its service by the part
+    /// after the slash, after the verbatim value matched nothing.
+    ///
+    /// FLIP: `Service::forms` giving only the verbatim value finds no trace
+    /// for the namespaced job.
+    #[tokio::test]
+    async fn correlate_signals_from_an_otlp_job_label_finds_its_service() {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        for (namespace, job, searched) in [
+            (None, "checkout", serde_json::json!(["checkout"])),
+            (
+                Some("shop"),
+                "shop/checkout",
+                serde_json::json!(["shop/checkout", "checkout"]),
+            ),
+        ] {
+            let labels = otlp_labels("checkout", namespace);
+            let labels: Vec<(&str, &str)> = labels
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(labels, [("job", job), ("route", "/pay")]);
+
+            let store = memory();
+            let hour = this_hour_ns().await - 2 * HOUR_NS;
+            let at = hour + 21 * MINUTE_NS;
+            let seed = seeder(&store);
+            let id = seed
+                .alert(
+                    LATENCY_RULE,
+                    &labels,
+                    &[(hour + 20 * MINUTE_NS, Firing), (hour + HOUR_NS, Resolved)],
+                )
+                .await;
+            seed.spans("checkout", "op", &[(TRACE_NEW, 1, at, 1_000, false)])
+                .await;
+            seed.logs("checkout", &[(at, "charge", None)]).await;
+
+            let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+            let resolve = phase(&answer, "resolve");
+            assert_eq!(resolve["found"]["service"], job, "{answer}");
+            assert_eq!(resolve["found"]["service_label"], "job");
+            assert_eq!(
+                phase(&answer, "exemplars")["asked"]["selector"],
+                format!("{{__name__=\"latency_seconds\",job=\"{job}\",route=\"/pay\"}}")
+            );
+            let traces = phase(&answer, "traces");
+            assert_eq!(traces["asked"]["services"], searched);
+            assert_eq!(traces["found"]["service_matched"], "checkout");
+            assert_eq!(
+                traces["found"]["trace_ids"],
+                serde_json::json!([hex_id(TRACE_NEW)])
+            );
+            assert_eq!(
+                phase(&answer, "logs")["found"]["service_matched"],
+                "checkout"
+            );
+            assert_eq!(log_bodies(&answer), ["charge"]);
+
+            // With an exemplar the trace is looked up, whatever the job.
+            seed.exemplars(&labels, &[(at, TRACE_NEW)]).await;
+            let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+            assert_eq!(phase(&answer, "traces")["asked"]["mode"], "lookup");
+            assert_eq!(span_names(&answer), ["op-1"]);
+        }
+    }
+
+    /// Two starts, or none, is `invalid_argument` before any store call. A
+    /// server started with no alert rules says that the alert's rule is not
+    /// loaded, skips the exemplars and searches the service, and so does one
+    /// whose rules do not hold the alert's rule id.
+    #[tokio::test]
+    async fn correlate_signals_on_the_started_route_refuses_and_names_its_missing_rules() {
+        let (store, metrics) = instrumented_memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = seeder(&store);
+        let id = two_episodes(&seed, later).await;
+        seed.turn_on_index_trace_id().await;
+        let running = start_with(
+            server_config(mcp_on()),
+            Arc::clone(&store),
+            Arc::clone(&metrics),
+        )
+        .await;
+        let client = client_of(mcp_url(&running), TOKEN).await;
+
+        let before = total_store_calls(&metrics);
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({"alert_id": id, "trace_id": hex_id(TRACE_NEW)}),
+        ] {
+            let (is_error, refused) = call(&client, "ravel_correlate_signals", arguments).await;
+            assert_eq!(is_error, Some(true), "{refused}");
+            assert_eq!(refused["failure"]["class"], "invalid_argument");
+            assert!(
+                refused["failure"]["message"]
+                    .to_string()
+                    .contains("exactly one of alert_id, trace_id or service"),
+                "{refused}"
+            );
+        }
+        assert_eq!(total_store_calls(&metrics), before);
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+
+        let mut other_rules = server_config(mcp_on());
+        other_rules.alerting.rules = rules(&CORRELATE_RULES.replace(LATENCY_RULE, "Renamed"));
+        for config in [server_config(mcp_on()), other_rules] {
+            let answer = call_once(
+                config,
+                &store,
+                "ravel_correlate_signals",
+                serde_json::json!({"alert_id": id}),
+            )
+            .await;
+            let exemplars = phase(&answer, "exemplars");
+            assert_eq!(exemplars["status"], "skipped", "{answer}");
+            assert_eq!(exemplars["store_requests"], 0);
+            phase_says(
+                &answer,
+                "exemplars",
+                "rule HighLatency is not among the alert rules this server loaded",
+            );
+            assert_eq!(phase(&answer, "traces")["asked"]["mode"], "search");
+        }
+    }
+
+    /// The metrics objects of the later window of [`many_exemplar_objects`].
+    const EXEMPLAR_OBJECTS: usize = 10;
+
+    /// One closed episode that follows a resolved transition, so the resolve
+    /// phase reads no earlier one, with [`EXEMPLAR_OBJECTS`] metrics objects,
+    /// one trace and one log line in its window. The metrics are folded:
+    /// `max_segments` counts sealed segments alone.
+    async fn many_exemplar_objects(store: &Arc<dyn ObjectStoreBackend>) -> (String, Vec<String>) {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        let now_hour = this_hour_ns().await;
+        let hour = now_hour - 4 * HOUR_NS;
+        let seed = seeder(store);
+        let id = seed
+            .alert(
+                LATENCY_RULE,
+                &CHECKOUT,
+                &[
+                    (hour + MINUTE_NS, Resolved),
+                    (hour + 20 * MINUTE_NS, Firing),
+                    (hour + 50 * MINUTE_NS, Resolved),
+                ],
+            )
+            .await;
+        let at = hour + 30 * MINUTE_NS;
+        let mut objects = Vec::new();
+        for index in 0..EXEMPLAR_OBJECTS {
+            objects.push(
+                seed.exemplars(&CHECKOUT, &[(at + index as i64, TRACE_NEW)])
+                    .await,
+            );
+        }
+        seed.spans("checkout", "op", &[(TRACE_NEW, 1, at, 1_000, false)])
+            .await;
+        seed.logs("checkout", &[(at, "charge", Some(TRACE_NEW))])
+            .await;
+        seed.turn_on_index_trace_id().await;
+        fold(
+            Arc::clone(store),
+            TENANT,
+            ravel_types::Signal::Metrics,
+            now_hour,
+            EXEMPLAR_OBJECTS as u64,
+        )
+        .await;
+        (id, objects)
+    }
+
+    /// The exemplar read stops at the budgets its caller named, for requests,
+    /// bytes and segments, before it fetches the object that would pass them.
+    /// The call then stops and says which phase used the budget up.
+    ///
+    /// FLIP: `exemplars_within` in `ServiceBackend::exemplars`
+    /// (`services/ravel-server/src/mcp/service_impl.rs`) called with the
+    /// engine's own ceilings reads all ten objects in each case.
+    #[tokio::test]
+    async fn correlate_signals_stops_the_exemplar_read_at_the_callers_budget() {
+        let memory = memory();
+        let (id, objects) = many_exemplar_objects(&memory).await;
+
+        let free = correlate_once(&memory, serde_json::json!({"alert_id": id})).await;
+        let figure = |answer: &serde_json::Value, name: &str, key: &str| {
+            phase(answer, name)[key].as_u64().expect("a count")
+        };
+        let resolve = |key| figure(&free, "resolve", key);
+        let exemplars = |key| figure(&free, "exemplars", key);
+        assert_eq!(exemplars("segments_read"), EXEMPLAR_OBJECTS as u64);
+        let per_object = memory
+            .head(&objects[0])
+            .await
+            .expect("the object is there")
+            .size;
+
+        // Room for all but three of the ten GETs; for the resolve and four and
+        // a half objects, so the fifth is fetched and the sixth is not; for
+        // half of the segments.
+        let requests = resolve("store_requests") + exemplars("store_requests") - 3;
+        let catalog_bytes = exemplars("wire_bytes") - EXEMPLAR_OBJECTS as u64 * per_object;
+        let bytes = resolve("wire_bytes") + catalog_bytes + 4 * per_object + per_object / 2;
+        let segments = resolve("segments_read") + EXEMPLAR_OBJECTS as u64 / 2;
+        for (budget, value, read, says) in [
+            ("max_store_requests", requests, 7, "store requests"),
+            ("max_bytes_scanned", bytes, 5, "bytes scanned"),
+            ("max_segments", segments, 0, "segments"),
+        ] {
+            let store = RecordingStore::over(Arc::clone(&memory));
+            let recorded: Arc<dyn ObjectStoreBackend> = store.clone();
+            let mut arguments = serde_json::json!({"alert_id": id});
+            arguments[budget] = serde_json::json!(value);
+            let answer = correlate_once(&recorded, arguments).await;
+            assert_eq!(
+                store.read_of(&objects).len(),
+                read,
+                "{budget} {value}: {answer}"
+            );
+            assert_eq!(
+                phase(&answer, "exemplars")["status"],
+                "failed",
+                "{budget}: {answer}"
+            );
+            phase_says(&answer, "exemplars", says);
+            for name in ["traces", "logs"] {
+                assert_eq!(phase(&answer, name)["status"], "skipped", "{budget}");
+                phase_says(
+                    &answer,
+                    name,
+                    "the exemplars phase used up the call's budget",
+                );
+            }
+            assert_eq!(answer["coverage"]["complete"], false, "{budget}");
+            if budget == "max_store_requests" {
+                assert_eq!(answer["budget"]["actual"]["store_requests"], value);
+            }
+        }
+    }
+
+    /// The server's own limit on the exemplar read does not end the call: a
+    /// window of more metrics segments than `--max-segments` allows is refused
+    /// before a data object is read, the answer names the limit and its value,
+    /// and the traces come from the service search.
+    ///
+    /// FLIP: `Correlation::exemplars_failed` calling `failed` for every
+    /// failure (`crates/ravel-mcp/src/tools/correlate_signals.rs`) skips the
+    /// traces and logs phases.
+    #[tokio::test]
+    async fn correlate_signals_searches_the_service_past_the_servers_segment_limit() {
+        let memory = memory();
+        let (id, objects) = many_exemplar_objects(&memory).await;
+        let store = RecordingStore::over(Arc::clone(&memory));
+        let recorded: Arc<dyn ObjectStoreBackend> = store.clone();
+        let mut config = correlate_config();
+        config.query_budgets.max_segments = 9;
+        let answer = call_once(
+            config,
+            &recorded,
+            "ravel_correlate_signals",
+            serde_json::json!({"alert_id": id}),
+        )
+        .await;
+        assert!(store.read_of(&objects).is_empty(), "{answer}");
+        let exemplars = phase(&answer, "exemplars");
+        assert_eq!(exemplars["status"], "failed", "{answer}");
+        phase_says(
+            &answer,
+            "exemplars",
+            "the server's own limit, max_segments of 9, refused the exemplar read",
+        );
+        assert!(
+            exemplars["store_requests"].as_u64() > Some(0),
+            "the refused read's catalog requests are charged: {answer}"
+        );
+        assert_eq!(
+            answer["budget"]["actual"]["store_requests"],
+            phase_requests(&answer).iter().sum::<u64>()
+        );
+        assert_eq!(phase(&answer, "traces")["asked"]["mode"], "search");
+        assert_eq!(
+            phase(&answer, "traces")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW)])
+        );
+        assert_eq!(log_bodies(&answer), ["charge"]);
+        assert_eq!(answer["coverage"]["complete"], false);
+    }
+
+    /// The cap on the exemplars one read may match is the server's too. A
+    /// second service's series matches the selector, which cannot carry
+    /// `service.name`, so its exemplars count toward the cap and the answer
+    /// says so.
+    ///
+    /// FLIP: `ServiceBackend::server_limit` not recognising the refusal's
+    /// message reports `a memory or listing limit`.
+    #[tokio::test]
+    async fn correlate_signals_searches_the_service_past_the_exemplar_cap() {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        let store = memory();
+        let hour = this_hour_ns().await - 2 * HOUR_NS;
+        let at = hour + 30 * MINUTE_NS;
+        let seed = seeder(&store);
+        let id = seed
+            .alert(
+                LATENCY_RULE,
+                &CHECKOUT,
+                &[
+                    (hour + 20 * MINUTE_NS, Firing),
+                    (hour + 50 * MINUTE_NS, Resolved),
+                ],
+            )
+            .await;
+        let billing: Vec<(i64, [u8; 16])> = (0..100_001).map(|n| (at + n, TRACE_OTHER)).collect();
+        seed.exemplars(&[("service.name", "billing"), ("route", "/pay")], &billing)
+            .await;
+        seed.spans("checkout", "op", &[(TRACE_NEW, 1, at, 1_000, false)])
+            .await;
+        seed.logs("checkout", &[(at, "charge", Some(TRACE_NEW))])
+            .await;
+        seed.turn_on_index_trace_id().await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(phase(&answer, "exemplars")["status"], "failed", "{answer}");
+        phase_says(&answer, "exemplars", "max_exemplars of 100000");
+        phase_says(
+            &answer,
+            "exemplars",
+            "the read cannot match service.name, so exemplars of other series counted",
+        );
+        assert_eq!(phase(&answer, "traces")["asked"]["mode"], "search");
+        assert_eq!(log_bodies(&answer), ["charge"]);
+    }
+
+    /// The log objects of the twin test, one trace each.
+    const TWIN_OBJECTS: usize = 24;
+
+    /// The logs phase against its SQL twin, the literal `trace_id IN` list of
+    /// the same ids over the same window, at 1, 5 and 20 ids. The tenant's 24
+    /// log objects are folded with key-index leaves and hold one trace each,
+    /// so N ids are in N objects: each side opens exactly those N, and the
+    /// tool issues no more store requests and moves at most 1.1 times the wire
+    /// bytes. Each side runs on its own server after one logs describe, which
+    /// the tool's resolve phase also makes, so neither is warmer.
+    ///
+    /// FLIP: a logs phase that reads by window and service, as with
+    /// `TraceIndex::On` answered as `Off` in `Correlation::trace_index`
+    /// (`crates/ravel-mcp/src/tools/correlate_signals.rs`), opens all 24.
+    #[tokio::test]
+    async fn correlate_signals_logs_phase_costs_no_more_than_its_sql_twin() {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        let memory = memory();
+        // Far enough back that a fold at the current hour seals it.
+        let now_hour = this_hour_ns().await;
+        let hour = now_hour - 4 * HOUR_NS;
+        let seed = seeder(&memory);
+        let id = seed
+            .alert(
+                LATENCY_RULE,
+                &CHECKOUT,
+                &[
+                    (hour + 20 * MINUTE_NS, Firing),
+                    (hour + 50 * MINUTE_NS, Resolved),
+                ],
+            )
+            .await;
+        let exemplars: Vec<(i64, [u8; 16])> = (0..TWIN_OBJECTS)
+            .map(|index| {
+                let ts_ns = hour + 25 * MINUTE_NS + index as i64 * NS_PER_SEC;
+                (ts_ns, [index as u8 + 1; 16])
+            })
+            .collect();
+        seed.exemplars(&CHECKOUT, &exemplars).await;
+        let spans: Vec<Span> = exemplars
+            .iter()
+            .map(|&(ts_ns, id)| (id, 1, ts_ns, 1_000, false))
+            .collect();
+        seed.spans("checkout", "op", &spans).await;
+        let mut objects = Vec::new();
+        for (index, (ts_ns, id)) in exemplars.iter().enumerate() {
+            objects.push(
+                seed.logs("checkout", &[(*ts_ns, &format!("line {index}"), Some(*id))])
+                    .await,
+            );
+        }
+        seed.turn_on_index_trace_id().await;
+        fold(
+            Arc::clone(&memory),
+            TENANT,
+            ravel_types::Signal::Logs,
+            now_hour,
+            TWIN_OBJECTS as u64,
+        )
+        .await;
+        let window = range_ns(hour + 5 * MINUTE_NS, hour + 50 * MINUTE_NS);
+
+        for n in [1usize, 5, 20] {
+            // The newest exemplars first, so the last N objects.
+            let holders: Vec<usize> = (TWIN_OBJECTS - n..TWIN_OBJECTS).collect();
+            let tool_store = RecordingStore::over(Arc::clone(&memory));
+            let recorded: Arc<dyn ObjectStoreBackend> = tool_store.clone();
+            let answer = correlate_once(
+                &recorded,
+                serde_json::json!({"alert_id": id, "max_traces": n}),
+            )
+            .await;
+            let hexes: Vec<String> = exemplars
+                .iter()
+                .rev()
+                .take(n)
+                .map(|(_, id)| hex_id(*id))
+                .collect();
+            let logs = phase(&answer, "logs");
+            assert_eq!(
+                tool_store.read_of(&objects),
+                holders,
+                "{n} ids open their own objects alone: {logs}"
+            );
+            assert_eq!(logs["asked"]["trace_ids"], serde_json::json!(hexes));
+            assert_eq!(logs["asked"]["window"], window);
+
+            let twin_store = RecordingStore::over(Arc::clone(&memory));
+            let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+            let running = start_with(correlate_config(), twin_store.clone(), metrics).await;
+            let client = client_of(mcp_url(&running), TOKEN).await;
+            call(
+                &client,
+                "ravel_describe_data",
+                serde_json::json!({"signal": "logs"}),
+            )
+            .await;
+            let list: Vec<String> = hexes.iter().map(|hex| format!("X'{hex}'")).collect();
+            let (is_error, twin) = call(
+                &client,
+                "ravel_query_sql",
+                serde_json::json!({
+                    "query": format!(
+                        "SELECT * FROM logs WHERE trace_id IN ({}) ORDER BY ts, observed_ts",
+                        list.join(", ")
+                    ),
+                    "time_range": window,
+                }),
+            )
+            .await;
+            assert_eq!(is_error, Some(false), "{twin}");
+            client.cancel().await.expect("client stops");
+            running.shutdown().await.expect("server stops");
+            assert_eq!(twin_store.read_of(&objects), holders, "{n} ids: {twin}");
+
+            assert_eq!(correlated(&answer, "logs", "log").len(), n, "{answer}");
+            assert_eq!(twin["data"]["row_count"], n, "{twin}");
+            let twin = &twin["budget"]["actual"];
+            let figure = |value: &serde_json::Value| value.as_u64().expect("a count");
+            let tool =
+                ["segments_read", "store_requests", "wire_bytes"].map(|key| figure(&logs[key]));
+            let sql =
+                ["segments_read", "store_requests", "bytes_scanned"].map(|key| figure(&twin[key]));
+            println!("twin n={n} tool={tool:?} sql={sql:?} [segments, requests, wire bytes]");
+            assert_eq!(tool[0], n as u64, "{logs}");
+            assert_eq!(sql[0], n as u64, "{twin}");
+            assert!(tool[1] <= sql[1], "{n} ids: {logs} against {twin}");
+            assert!(sql[2] > 0, "{twin}");
+            assert!(
+                tool[2] * 10 <= sql[2] * 11,
+                "{n} ids: {logs} against {twin}"
+            );
+        }
     }
 }
