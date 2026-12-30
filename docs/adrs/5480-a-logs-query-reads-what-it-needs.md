@@ -859,8 +859,9 @@ second loss" below gives it by case.
 
 **Why each part.**
 
-- *One wave.* Q82's gain was the first opens. Each further wave adds a round
-  trip to a statement the wave does not fill.
+- *One wave.* Q82's gain was the first opens. Each further wave adds the
+  reads of one more object in a partition to a statement the wave does not
+  fill.
 - *The snapshot share is kept, not dealt again.* A deal that puts the wave at
   the front of one order and deals that order `j mod n` moves 376 of this
   tenant's 395 segments to another partition at 32 partitions. This rule
@@ -933,35 +934,44 @@ What the wave keeps:
 
 - *Q82.* Its first 32 opens are the size order's, so the replay gives it the
   size order's figures.
-- *A bound.* With at least as many GET permits as partitions, a partition
-  waits for one round trip of one object of at most `S` before its snapshot
-  share. With fewer permits the first object of its snapshot share can also
-  wait for a permit behind the first objects of partitions `k` to `n - 1`,
-  and no bound is stated: see "More partitions than permits" below. In the
-  replay's model the round trip is at most 0.15 s
-  for a 4 MiB object while 32 objects share the link, and 0.19 s with the
-  decode cost doubled. A wider wave leaves each object less of the link: a
-  wave of 64 objects of 4 MiB takes 0.23 s there. The largest wave object of
-  this tenant is 2.79 MB, and a wave of 32 objects of that size takes 0.11
-  s. This tenant's own wave is mostly smaller objects, and its largest loss
-  in the table above is 0.044 s. Under the budget a partition that
-  is not among the first admitted waits for the lift as well, which comes
-  when the first wave object is read to its end.
-- *The second loss has a bound in time, one round trip, with the budget off
-  and at least as many GET permits as partitions. With the budget on, which
-  is the default, or with fewer permits, it has none.* The second loss
+- *A bound, with conditions.* With the budget off, GET permits not fewer than
+  the partitions, and no other scan holding them, a partition first waits for
+  the reads of one object of at most `S`, and then goes on to its snapshot
+  share. That is one GET when the object is read whole. A ranged read takes a
+  footer probe and then its ranges, and an object with an `attrs_raw` page can
+  be read again. The permits are the whole process's, so another statement or
+  another scan can hold some. With fewer permits than partitions the first
+  object of its snapshot share can also wait for a permit behind the first
+  objects of partitions `k` to `n - 1`, and no bound is stated: see "More
+  partitions than permits" below. The replay reads a wave object with a single
+  whole-object GET. In its model that GET takes at most 0.15 s for a 4 MiB
+  object while 32 objects share the link, and 0.19 s with the decode cost
+  doubled. A wider wave leaves each object less of the link: a wave of 64
+  objects of 4 MiB takes 0.23 s there. The largest wave object of this tenant
+  is 2.79 MB, and a wave of 32 objects of that size takes 0.11 s. This tenant's
+  own wave is mostly smaller objects, and its largest loss in the table above
+  is 0.044 s. Under the budget a partition that is not among the first admitted
+  waits for the lift as well, which comes when the first wave object is read to
+  its end.
+- *The second loss is bounded by the reads of one object of at most `S` with
+  the budget off, GET permits not fewer than the partitions, and no other scan
+  holding them. With the budget on, which is the default, or with fewer
+  permits free, it has no bound.* The second loss
   is a statement whose every row matches, over many objects of a few rows
   each. In each partition's queue the wave puts one object ahead of the
   object the snapshot order opens first. What that costs depends on the
   budget, in opens, in bytes and in time.
   - With the budget off, every partition opens its wave object and then the
     first object of its snapshot share: 64 opens against 32 in the replay,
-    which is `k` more. With at least as many GET permits as partitions the
-    statement waits one round trip more, for one
-    object of at most `S`. That is the bound, and it is in seconds: at most
-    0.15 s in the replay's model at 32 partitions, as "A bound" has it. The
-    first table below has 0.030 s in every row, which is that round trip
-    for a wave object of 1,700 bytes, the cheapest wave the rule allows.
+    which is `k` more. With GET permits not fewer than the partitions, and
+    no other scan holding them, each partition first waits for the reads of
+    one object of at most `S`. That is one GET when the object is read whole.
+    A ranged read takes a footer probe and then its ranges, and an object
+    with an `attrs_raw` page can be read again. The replay has the
+    single whole-object GET alone: at most 0.15 s in its model at 32
+    partitions, as "A bound, with conditions" has it. The first table below
+    has 0.030 s in every row, which is that GET for a wave object of 1,700
+    bytes, the cheapest wave the rule allows.
   - With the budget on, the snapshot order answers such a statement from
     its first admitted units: as many of 8 as fit under 64 MiB together, and
     at least one. The first one read to its end fills the limit, and the
@@ -1047,17 +1057,18 @@ What the wave keeps:
 
   No release carries the budget: `v0.40.0`, the newest tag, has neither its
   flags nor its changelog fragment. That release opens an object in every
-  partition at the start, as `main` does with the budget off, so the bound
-  of one round trip holds against it for a server that runs with the budget
-  off and with at least as many GET permits as partitions. What the wave
-  loses under the default budget is first a saving that
-  no release has shipped. Beside that release, the wave under the default
-  budget is from 0.050 s faster to 0.094 s slower in the two tables above,
-  by the sizes of the wave objects and of the first snapshot objects. The
-  figures are for a pushed fetch. Under a limit
-  hint a unit read to its end lifts the budget whatever it returned, so the
-  snapshot order keeps its 8 opens only when the limit fills before its
-  first unit ends, and the wave can cost such a scan the same.
+  partition at the start, as `main` does with the budget off. So against it the
+  wave costs a partition the reads of one object of at most `S` on a server
+  that runs with the budget off and GET permits not fewer than the partitions,
+  while no other scan holds them: one GET when the object is read whole. It can
+  be more when the object is read in ranges or has an `attrs_raw` page. What
+  the wave loses under the default budget is first a saving that no release has
+  shipped. Beside that release, the wave under the default budget is from 0.050
+  s faster to 0.094 s slower in the two tables above, by the sizes of the wave
+  objects and of the first snapshot objects. The figures are for a pushed
+  fetch. Under a limit hint a unit read to its end lifts the budget whatever it
+  returned, so the snapshot order keeps its 8 opens only when the limit fills
+  before its first unit ends, and the wave can cost such a scan the same.
 - *The budget's slow tries go when `k` equals `n`.* With the budget on, the
   first unit admitted holds the others until it is drained. In the old order
   that unit can be a large object: 4 of run R9's 20 old-order tries of Q901
@@ -1074,13 +1085,16 @@ What it gives up:
 - *Any gain where one of the `k` smallest objects is over `S`.* The wave is
   whole or absent. This tenant has 42 objects of at most 4 MiB: its 43rd
   smallest is 4.21 MB and its 64th 7.84 MB. So it has a wave while `k` is at
-  most 42. A server that derives `--sql-partition-count` and
-  `--store-get-concurrency` has both at twice its cores, so on this tenant
-  it has a wave up to 21 cores and none from 22. At 64 partitions with 64
-  permits, which is what 32 cores derive, Q82 reads what it read before
-  PR #5601. The 64-partition cells of runs R9 and R10 have 32 permits, so
-  they have a wave of 32 and say nothing about that server. Run R10 reports
-  one part with 64 permits.
+  most 42. On a store that is not a loopback endpoint, a server with 4 or more
+  cores derives both `--sql-partition-count` and `--store-get-concurrency` at
+  twice its cores, so this tenant has a wave up to 21 cores and none from 22.
+  On a loopback endpoint the derived partition count stops at 32, so the wave
+  stays. At 64 partitions with 64 permits, which is what 32 cores derive on a
+  store that is not a loopback endpoint, Q82 reads what it read before
+  PR #5601. On a loopback endpoint 32 cores derive 32 partitions and 64
+  permits, and Q82 has a wave of 32. The 64-partition cells of runs R9 and R10
+  have 32 permits, so they have a wave of 32 and say nothing about a server
+  with 64 of each. Run R10 reports one part with 64 permits.
 - *The budget's saving for a statement that its first admitted unit fills,
   where the wave does not fill it.* Under the default budget, against `main`
   before PR #5601, such a statement opens 40 to 64 objects in the replay at
@@ -1095,7 +1109,8 @@ What it gives up:
   second loss" above says when the opens are fewer and when they are more.
   No run measures this, run R10 included.
 - *A ratio under 1.10 for a statement the snapshot order answers in under
-  0.1 s.* With the budget off the wave costs a round trip: in the replay
+  0.1 s.* With the budget off the wave costs a partition the reads of its
+  wave object. In the replay, where that is a single whole-object GET, it is
   0.030 s for wave objects of 1,700 bytes and 0.150 s for wave objects of 4
   MiB at 32 partitions. In the replay of the second loss that is up to 1.36
   of the snapshot order for the first and up to 1.97 for the second, over
@@ -1103,8 +1118,11 @@ What it gives up:
   first table of the second loss is 1.37 to 2.79, and from its second
   tenant on it is over the 1.40 of run R10's band for Q901. With wave
   objects of 4 MiB it is 2.01 to 2.74 at 32 partitions and up to 3.5 at
-  64. The bound is in seconds, and it holds only
-  with the budget off and at least as many GET permits as partitions.
+  64. The bound is the reads of one object of at most `S`, not a ratio, and
+  it holds only with the budget off, GET permits not fewer than the
+  partitions, and no other scan holding them. Those reads are one GET when the
+  object is read whole, and can be more when it is read in ranges or has an
+  `attrs_raw` page.
 - *The 0 of 28.* That count is partly the luck of this snapshot order. Over
   eight rotations and eight random orders of the objects, in two models and
   with the budget off, 28 to 52 of 360 ratios pass 1.10 and the worst is 1.23
@@ -1113,8 +1131,9 @@ What it gives up:
 
 **More partitions than permits.** Run R9's 64-partition cells ran with 32
 permits. There the deal does not decide which objects open first, the
-permits do, under every order, the snapshot order included. The bound of one
-round trip does not hold there, and none is stated in its place. A permit is
+permits do, under every order, the snapshot order included. The bound of the
+reads of one wave object does not hold there, and none is stated in its
+place. A permit is
 held across the GET. After the wave the first snapshot objects of partitions
 `k` to `n - 1` hold the permits, and those of the wave's partitions queue
 behind them. The replay at 64 partitions and 32 permits, over the 28 cases
@@ -1203,8 +1222,8 @@ the ranged case.
   the replay that wave puts Q901's shape at 1.18 to 1.25 and 3 to 5 of 17
   sources over 1.10, and on a tenant whose 32 smallest objects reach 7.63 MB
   it puts 8 to 17 of 45 cases over 1.10.
-- *Hold read-ahead behind a wave segment.* It would add a round trip to a
-  hint scan on the ranged route, which no run measures.
+- *Hold read-ahead behind a wave segment.* It would add the wait for the wave
+  segment's reads to a hint scan on the ranged route, which no run measures.
 
 **Not established.** The wave on real storage. The cost of a scan with a
 limit hint in the replay, which fits Q901 only with the decode cost doubled.
@@ -1260,8 +1279,8 @@ that the issues stay open until the owner has read the readout, and that the
 wave is not withdrawn on it. A count above old + 48 has two possible causes.
 The wave was wider than the rule. Or partitions from `k` up, which have no
 wave object, opened further objects of their snapshot share while the others
-waited a round trip. The records hold counts and bytes and no list of the
-objects opened. So the readout sets the added GETs beside the added scan
+waited for the reads of theirs. The records hold counts and bytes and no list
+of the objects opened. So the readout sets the added GETs beside the added scan
 bytes and says which cause they point to, or that they do not separate the
 two: the 33rd to 64th smallest objects are 3.09 to 7.84 MB each, and this
 tenant's median object is 38.2 MB. The width of the wave is pinned by the
@@ -1383,7 +1402,9 @@ before PR #5601. The issue of condition 3 is opened with the pull request
 that builds this, by whoever opens that pull request, under the title "A
 limited logs scan has no first wave when one of its k smallest objects is
 over 4 MiB". It states that case and this tenant's figures: 42 objects of at
-most 4 MiB, so no wave from 22 cores up with derived settings. Run R10's
+most 4 MiB, so no wave from 22 cores up with derived settings on a store that
+is not a loopback endpoint. On a loopback endpoint the derived partition count
+stops at 32, so the wave stays. Run R10's
 pre-registration names it by number. After the run the four lines of the
 reported part are posted on it as a comment, and the readout links that
 comment. What the reported part reads does not hold the two issues open. If

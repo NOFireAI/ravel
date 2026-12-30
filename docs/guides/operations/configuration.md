@@ -2338,13 +2338,15 @@ all the waiting partitions start at once.
 - It delays opens. It does not refuse a query or shorten its result.
 - A scan the budget applies to that needs no plan pass at all (`fastPathScans`
   in `stats.pruning` counts such scans) opens one wave of its smallest objects
-  first, one in each partition, and then goes on in snapshot order. The wave
-  is as wide as the smaller of `--sql-partition-count` and
+  first, at most one in each partition, and then goes on in snapshot order. The
+  wave is as wide as the smaller of `--sql-partition-count` and
   `--store-get-concurrency`. The scan uses it only when each of those objects
   is at most 4 MiB. With a larger one among them it starts in snapshot order.
-  This holds at 0 requests too, and no flag changes it. One of those small
-  objects that is read to its end before the limit is full starts the
-  waiting partitions, as any object does. A query that one large object
+  No setting turns it off directly, and it holds at 0 requests too.
+  `--sql-partition-count` and `--store-get-concurrency` set its width, and with
+  it whether that many of the smallest objects are all at most 4 MiB. One of
+  those small objects that is read to its end before the limit is full starts
+  the waiting partitions, as any object does. A query that one large object
   would have answered inside the first 8 opens then opens an object in every
   partition and reads them together. It can take as long, and move as many
   bytes, as it does at 0 requests, or more.

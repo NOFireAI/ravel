@@ -55,7 +55,7 @@ use ravel_object_store::{
     PageToken, PutOptions, PutOutcome, StoreError,
 };
 use ravel_proto::commit::v1::{ErasurePredicateMatcher, ErasureRequest};
-use ravel_query::{BlockRangeFetcher, EngineConfig, LogSegmentFetcher, SegmentFetcher};
+use ravel_query::{BlockRangeFetcher, EngineConfig, GetLimiter, LogSegmentFetcher, SegmentFetcher};
 use ravel_sql::{
     DeclaredColumn, DeclaredType, SpanSegmentFetcher, SqlConfig, SqlError, SqlExecutor, SqlOutcome,
     SqlRequest, StaticDeclaredColumns, stats_json,
@@ -318,6 +318,9 @@ impl Fixture {
         logs = logs
             .with_block_range_threshold(BOUND)
             .with_max_concurrent_gets(setup.permits);
+        if let Some(limiter) = &setup.limiter {
+            logs = logs.with_get_limiter(Arc::clone(limiter));
+        }
         if setup.cache {
             let limits = CacheLimits::new(64 << 20, 16_384, 64 << 20);
             logs = logs.with_cache(Arc::new(Cache::new(limits)));
@@ -383,6 +386,9 @@ struct Setup {
     /// The GET permits: 256 unless set, more than any scan here has
     /// partitions, so only the scan bounds the GETs in flight.
     permits: usize,
+    /// The limiter the GETs draw on, one of `permits` that nothing else holds
+    /// unless set.
+    limiter: Option<Arc<GetLimiter>>,
 }
 
 impl Setup {
@@ -396,6 +402,7 @@ impl Setup {
             memory: None,
             probe: None,
             permits: 256,
+            limiter: None,
         }
     }
 
@@ -1796,10 +1803,14 @@ async fn a_limited_scan_opens_one_wave_of_its_smallest_objects() {
 /// objects are the four smallest, and partitions 4 and 6 follow with the first
 /// object of their snapshot share. The shares of partitions 5 and 7 lie in the
 /// wave, so those own nothing, and the statement still reads each object once
-/// and ends.
+/// and ends. With 4 of 8 permits held elsewhere while the scan's streams are
+/// built, the wave is the 8 smallest: 4 of them open, and the rest when those
+/// permits come back.
 ///
 /// Fails against a wave of one object a partition whatever the permits, which
-/// puts objects 10, 3, 8 and 1 on partitions 4 to 7.
+/// puts objects 10, 3, 8 and 1 on partitions 4 to 7, and against a wave as
+/// wide as the permits free at that moment, which puts objects 4 and 6 on
+/// partitions 4 and 6 in the last case.
 #[tokio::test]
 async fn the_wave_is_no_wider_than_the_get_permits() {
     let fixture = twelve().await;
@@ -1827,6 +1838,28 @@ async fn the_wave_is_no_wider_than_the_get_permits() {
         let first = held.in_flight().await;
         let smallest = fixture.keys_at(&[2, 7, 0, 5, 10, 3, 8, 1]);
         assert_eq!(set(&first), set(&smallest), "{sql}");
+        assert_eq!(held.finish().await.objects_read_whole_once(), 12, "{sql}");
+
+        let limiter = Arc::new(GetLimiter::new(8).expect("8 permits"));
+        let mut elsewhere = Vec::new();
+        for _ in 0..4 {
+            elsewhere.push(limiter.acquire().await.expect("a free permit"));
+        }
+        let shared = Setup {
+            limiter: Some(Arc::clone(&limiter)),
+            ..setup(8)
+        };
+        let held = Held::start(&fixture, &sql, &shared, FaultPlan::empty());
+        let first = held.in_flight().await;
+        assert_eq!(first.len(), 4, "{sql}: 4 of 8 permits are held elsewhere");
+        assert_eq!(limiter.available_permits(), 0, "{sql}");
+        drop(elsewhere);
+        let first = held.in_flight().await;
+        assert_eq!(
+            set(&first),
+            set(&smallest),
+            "{sql}: the wave has the configured width, not the free one"
+        );
         assert_eq!(held.finish().await.objects_read_whole_once(), 12, "{sql}");
     }
 }

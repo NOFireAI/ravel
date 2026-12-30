@@ -1276,9 +1276,9 @@ early by a limit it did not take as a fetch or a hint now reads the
 largest objects first, before it stops. Partition 0 still records the
 rows outside the query window. The declared partition count and the
 conjuncts that decide whether a scan takes the fast path are unchanged;
-object size orders a full drain's queue and decides nothing else. (It also
-orders some limited scans now: see the size order amendment below, which the
-first wave amendment below replaces.)
+object size orders a full drain's queue and decides nothing else in the
+assignment. (It also orders some limited scans now: see the size order
+amendment below, which the first wave amendment below replaces.)
 
 Before this change, the heaviest partition of the measured full scan was
 dealt 1.43 times the mean partition's bytes (issue #5335 comment
@@ -1381,7 +1381,7 @@ of a full drain, the visit order of a confirmed TopK, and the snapshot order
 of a scan whose limit is at least the rows its segments hold. What goes: the
 `j % n` deal over a size order. Object size orders a full drain's queue and
 picks at most `k` first units of a scan that a limit can end early; it
-decides nothing else.
+decides nothing else in the assignment.
 
 Partitions no longer own equal numbers of units. A partition whose snapshot
 share lies in the wave owns only its wave segment. With fewer permits than
