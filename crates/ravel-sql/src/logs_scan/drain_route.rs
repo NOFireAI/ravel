@@ -16,10 +16,16 @@ use ravel_query::{CoverageVerdict, CoverageVerdictSink};
 /// How a decided drain opens the segments it takes from then on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DrainDecision {
-    /// Every segment the projection estimate routes ranged is opened whole,
-    /// with no probe.
+    /// Every segment [`PartitionCtx::open_by_column_chunk`] routes ranged,
+    /// for the projection estimate or for a `trace_id IS NOT NULL` conjunct,
+    /// is opened whole, with no probe.
+    ///
+    /// [`PartitionCtx::open_by_column_chunk`]: super::scan::PartitionCtx::open_by_column_chunk
     Whole,
-    /// Every segment keeps the route the projection estimate gives it.
+    /// Every segment keeps the route [`PartitionCtx::open_by_column_chunk`]
+    /// gives it.
+    ///
+    /// [`PartitionCtx::open_by_column_chunk`]: super::scan::PartitionCtx::open_by_column_chunk
     PerSegment,
 }
 
@@ -137,6 +143,8 @@ impl DrainRoute {
 /// A partition's hold on one sample segment while it opens it, a retried open
 /// included. Dropping it ends the open: one that reported no verdict counts
 /// as ranged, so a failed or abandoned open cannot leave the route undecided.
+/// An open whose every block was pruned has no page to weigh, reports none and
+/// counts as ranged the same way.
 pub(super) struct SampleOpen {
     route: Arc<DrainRoute>,
     ordinal: usize,

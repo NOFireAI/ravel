@@ -1455,7 +1455,9 @@ impl SlicePushdown {
     /// The logs subset of `pushdown`: `ts_lo`, `ts_hi`, the prune
     /// predicates the layout can carry, and the exact-key equalities. A prune
     /// predicate outside the layout is dropped, which only widens what the
-    /// worker reads; the content and row filter channels are not carried.
+    /// worker reads; the content and row filter channels are not carried, nor
+    /// is `requires_trace_id`, which every ticket version's layout has no
+    /// place for: a worker then also reads the blocks with no `trace_id` page.
     pub fn logs(pushdown: &LogsPushdown) -> Self {
         SlicePushdown(SlicePushdownKind::Logs(LogsPushdown {
             ts_lo: pushdown.ts_lo,
@@ -1470,6 +1472,7 @@ impl SlicePushdown {
             key_equals: pushdown.key_equals.clone(),
             key_in: pushdown.key_in.clone(),
             row_filters: Vec::new(),
+            requires_trace_id: false,
         }))
     }
 
@@ -2176,6 +2179,7 @@ fn read_pushdown(cur: &mut Cursor<'_>, version: u8) -> Result<SlicePushdown, Fli
                 key_equals,
                 key_in,
                 row_filters: Vec::new(),
+                requires_trace_id: false,
             })))
         }
         other => Err(FlightTicketError::InvalidPushdownTag(other)),
@@ -3884,6 +3888,7 @@ mod tests {
             key_equals: Vec::new(),
             key_in: None,
             row_filters: Vec::new(),
+            requires_trace_id: false,
         })
     }
 
@@ -4024,6 +4029,25 @@ mod tests {
         assert_eq!(carried, Some(pushdown));
     }
 
+    /// `requires_trace_id` is not carried: the ticket's bytes, version byte
+    /// included, are those of the same pushdown without it, so every worker
+    /// that reads that ticket reads this one.
+    #[test]
+    fn requires_trace_id_changes_no_ticket_byte() {
+        let key = test_key();
+        let plain = sample_logs_pushdown();
+        let mut required = plain.as_logs().expect("logs block").clone();
+        required.requires_trace_id = true;
+        let carried = SlicePushdown::logs(&required);
+        assert_eq!(carried, plain);
+        let encode = |p: &SlicePushdown| {
+            sample_ticket()
+                .encode_with_pushdown(&key, Some(p))
+                .expect("encode")
+        };
+        assert_eq!(encode(&carried), encode(&plain));
+    }
+
     /// A prune-only `NumNotEq` arm is not carried (ADR-0095, prune-only
     /// not-equal amendment): the logs constructor drops it, the ticket encodes
     /// at the same version and bytes as without it, and every other prune arm
@@ -4098,6 +4122,7 @@ mod tests {
             key_equals: sample_key_equals(),
             key_in: None,
             row_filters: Vec::new(),
+            requires_trace_id: false,
         });
         let carried = logs.as_logs().expect("logs block");
         assert!(carried.content.is_empty());
@@ -4279,6 +4304,7 @@ mod tests {
             key_equals: Vec::new(),
             key_in: None,
             row_filters: Vec::new(),
+            requires_trace_id: false,
         }));
         assert!(matches!(
             sample_ticket().encode_with_pushdown(&test_key(), Some(&pushdown)),
@@ -5045,6 +5071,7 @@ mod tests {
                     key_equals,
                     key_in,
                     row_filters: Vec::new(),
+                    requires_trace_id: false,
                 });
                 (pushdown, version)
             };
