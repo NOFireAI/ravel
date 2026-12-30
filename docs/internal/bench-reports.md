@@ -1906,7 +1906,7 @@ the last line of stdout and exits 0
 written (`a_log_that_cannot_be_written_is_an_error_at_the_stop`), or the log did
 not drain at the stop
 (`a_log_that_never_drains_is_an_error_at_the_stop_with_the_report`), it prints
-the report and then exits 1.
+the report and then exits 1. "The log" has the one exception, a stalled stdout.
 
 `POST /arm` sets time zero and answers `{"time_zero_unix_ms": ...}`; a second
 one is refused with 409, and any other admin request but `GET /report` is a 404
@@ -2071,12 +2071,12 @@ rule acted on, and none for any other.
 
 At the stop the proxy waits up to 5 s for the queued lines to be written. When
 that is not enough the report is still made, with an error that says the log did
-not drain, and the lines not written by then are lost when the process exits
+not drain, and lines not written by then can be lost when the process exits
 (`a_log_that_never_drains_is_an_error_at_the_stop_with_the_report`).
 
 A drill should pass `--log`. Without it the log and the report share stdout, and
 when stdout is stalled the report at the end cannot be printed either: the
-process blocks on it and does not exit.
+process blocks on it and does not exit while the stall lasts.
 
 The warnings on stderr do not go through that thread. A stalled stderr can still
 delay requests, once an upstream failure has a warning to write.
