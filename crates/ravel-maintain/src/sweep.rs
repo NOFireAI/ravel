@@ -9388,12 +9388,15 @@ mod tests {
 
     impl RollupSweep {
         async fn new() -> Self {
+            Self::over(MemoryStore::new()).await
+        }
+
+        async fn over(store: MemoryStore) -> Self {
             let tenant = tenant();
             let signal = Signal::Metrics;
             let now_ns = CompactorConfig::default()
                 .protection_horizon_ns
                 .saturating_mul(2);
-            let store = MemoryStore::new();
             let rollup = Rollup::new(&tenant, &[(20_000, &[1, 2]), (20_001, &[1, 2])]);
             rollup.put(&store).await;
             assert_eq!(rollup.keys().len(), 5, "four distinct parts, one manifest");
@@ -9437,6 +9440,19 @@ mod tests {
             .await
         }
 
+        /// PUT a `.cstat` and a `.kidx` into `store`, as old as the objects
+        /// nothing names, and unnamed too.
+        async fn put_old_statistics(&self, store: &MemoryStore) -> [String; 2] {
+            let idx = catalog_idx_prefix(&self.tenant, Signal::Metrics);
+            let keys = ["cstat", "kidx"].map(|kind| format!("{idx}20251231T00.cccc.{kind}"));
+            store.set_clock_ms(0);
+            for key in &keys {
+                put_catalog_object(store, key).await;
+            }
+            store.set_clock_ms((self.clock.now_ns() / 1_000_000) as u64);
+            keys
+        }
+
         async fn put_head(&self, bytes: &Bytes) {
             let key = catalog_head_key(&self.tenant, Signal::Metrics);
             put_bytes(&self.store, &key, bytes).await;
@@ -9451,9 +9467,11 @@ mod tests {
             self.put_head(&head).await;
         }
 
-        /// A pass over `store` deletes no object and reports `cause` as the
-        /// typed outcome and in the error's text, which the server logs.
+        /// A pass over `store` deletes no object, an old unnamed `.cstat` and
+        /// `.kidx` included, and reports `cause` as the typed outcome and in the
+        /// error's text, which the server logs.
         async fn assert_deletes_nothing(&self, store: &dyn ObjectStoreBackend, cause: &str) {
+            let statistics = self.put_old_statistics(&self.store).await;
             let before = catalog_keys(&self.store, &self.tenant).await;
             let refused = self.pass(store).await.expect_err(cause);
             let text = refused.to_string();
@@ -9469,6 +9487,10 @@ mod tests {
             assert_eq!(unusable.cause(), cause);
             assert!(text.contains(&format!("(cause={cause})")), "{text}");
             assert_eq!(catalog_keys(&self.store, &self.tenant).await, before);
+            for key in &statistics {
+                assert!(before.contains(key));
+                self.store.delete(key).await.expect("delete");
+            }
         }
 
         /// A pass over `store` deletes the three old unnamed objects and no
@@ -9509,10 +9531,12 @@ mod tests {
     /// would go) and a pass that refuses any HEAD that names a manifest.
     #[tokio::test]
     async fn the_sweep_protects_every_object_a_named_manifest_lists() {
-        let fixture = RollupSweep::new().await;
-        fixture.assert_deletes_the_unnamed(&fixture.store).await;
-        for key in fixture.rollup.keys() {
-            assert!(present(&fixture.store, &key).await, "{key} is swept");
+        for store in [MemoryStore::new(), MemoryStore::with_page_size(2)] {
+            let fixture = RollupSweep::over(store).await;
+            fixture.assert_deletes_the_unnamed(&fixture.store).await;
+            for key in fixture.rollup.keys() {
+                assert!(present(&fixture.store, &key).await, "{key} is swept");
+            }
         }
     }
 
@@ -9547,6 +9571,13 @@ mod tests {
         assert!(!present(store, &orphan).await);
 
         fixture.assert_recovers().await;
+        // Only the unusable manifest kept the statistics objects.
+        fixture.put_old_statistics(store).await;
+        let outcome = fixture.pass(store).await.expect("a readable manifest");
+        assert_eq!(
+            (outcome.deleted, outcome.deleted_cstat, outcome.deleted_kidx),
+            (2, 1, 1)
+        );
     }
 
     #[tokio::test]
@@ -9612,6 +9643,7 @@ mod tests {
                     .with_occurrence(Occurrence::Nth(nth)),
             );
             let inner = std::sync::Arc::new(std::mem::take(&mut fixture.store));
+            let statistics = fixture.put_old_statistics(&inner).await;
             let store = FaultStore::new(std::sync::Arc::clone(&inner), plan);
             let before = catalog_keys(&store, &fixture.tenant).await;
             let refused = fixture.pass(&store).await;
@@ -9625,6 +9657,11 @@ mod tests {
             );
             assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
             assert_eq!(catalog_keys(&store, &fixture.tenant).await, before);
+            for key in &statistics {
+                assert!(present(&store, key).await, "GET {nth}: {key} is swept");
+                inner.delete(key).await.expect("delete");
+            }
+            let before = catalog_keys(&store, &fixture.tenant).await;
 
             let outcome = fixture.pass(&store).await.expect("the fault is gone");
             assert_eq!(store.fault_count(Op::Get, FaultKind::Timeout), 1);
@@ -9660,11 +9697,19 @@ mod tests {
 
     /// A fold lands between the pass's two HEAD reads, and its manifest lists
     /// an old part and is itself an old object, neither named at the first
-    /// read. Both survive, and the `.csnap` nothing names goes.
+    /// read. Both survive, and the `.csnap` nothing names goes. The first HEAD
+    /// names another manifest in one leg and none in the other.
     ///
-    /// Rules out a pass that reads a manifest at the first HEAD read only.
+    /// Rules out a pass that reads a manifest at the first HEAD read only, and
+    /// one that reads it at the second only when the first named one.
     #[tokio::test]
     async fn the_reverify_read_protects_a_part_named_since_the_first_read() {
+        for first_names_one in [true, false] {
+            reverify_protects_a_part(first_names_one).await;
+        }
+    }
+
+    async fn reverify_protects_a_part(first_names_one: bool) {
         let tenant = tenant();
         let signal = Signal::Metrics;
         let config = CompactorConfig::default();
@@ -9675,14 +9720,27 @@ mod tests {
         let first = Rollup::new(&tenant, &[(20_000, &[1])]);
         let second = Rollup::new(&tenant, &[(20_000, &[1]), (20_001, &[1])]);
         let store = MemoryStore::new();
-        first.put(&store).await;
+        if first_names_one {
+            first.put(&store).await;
+        }
         second.put(&store).await;
         put_catalog_object(&store, &csnap).await;
         put_catalog_object(&store, &unnamed).await;
         let head_key = catalog_head_key(&tenant, signal);
         let before = head_naming(&tenant, signal, &csnap, &first.reference).await;
         let after = head_naming(&tenant, signal, &csnap, &second.reference).await;
-        put_bytes(&store, &head_key, &before).await;
+        if first_names_one {
+            put_bytes(&store, &head_key, &before).await;
+        } else {
+            put_head(
+                &store,
+                &tenant,
+                signal,
+                vec![part_ref(&csnap, [1; 32])],
+                None,
+            )
+            .await;
+        }
 
         let swapping = HeadSwapStore::new(store, head_key, after, 2);
         let outcome = sweep_unreferenced_catalog_objects(

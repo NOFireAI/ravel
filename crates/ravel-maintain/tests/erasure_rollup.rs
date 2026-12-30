@@ -3,9 +3,10 @@
 //!
 //! A rollup row holds sample values, so a request's `.done` waits while the
 //! manifest of the HEAD the check read lists a day that is stale over a bucket
-//! the request rewrote, and while that manifest cannot be read. No fold in this
-//! build writes a manifest, so each test encodes the objects and publishes the
-//! HEAD edition that names them itself.
+//! the request rewrote, and while that manifest cannot be read, whether or not
+//! an input its rewrites superseded is still in the store. No fold in this build
+//! writes a manifest, so each test encodes the objects and publishes the HEAD
+//! edition that names them itself.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
@@ -18,9 +19,10 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use common::*;
 use ravel_catalog::{
-    ROLLUP_HOURS_PER_DAY, RollupDay, RollupFloatRow, RollupFloatSample, RollupHourRow,
-    RollupHourRows, RollupManifest, RollupPart, RollupSeries, RollupSeriesRows, decode_rollup_part,
-    encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest, rollup_manifest_object_key,
+    ROLLUP_HOURS_PER_DAY, ROLLUP_MANIFEST_MAGIC, RollupDay, RollupFloatRow, RollupFloatSample,
+    RollupHourRow, RollupHourRows, RollupManifest, RollupPart, RollupSeries, RollupSeriesRows,
+    decode_rollup_part, encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest,
+    rollup_manifest_object_key, rollup_part_object_key,
 };
 use ravel_commit::{erasure, keys, signal};
 use ravel_maintain::erasure_rewrite::{
@@ -43,7 +45,7 @@ use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotHead, SnapshotRollupRef};
 use ravel_proto::commit::v1::{
     ErasureCompletion, ErasurePredicateMatcher, ErasureRequest, RetentionTombstone,
 };
-use ravel_types::{LabelSet, SeriesId, Signal};
+use ravel_types::{LabelSet, SeriesId, Signal, TenantHash};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
@@ -58,7 +60,7 @@ const OTHER_HOUR: u32 = OLD_HOUR - 48;
 /// The value of the erased sample. No other sample has it.
 const ERASED: f64 = 987_654.25;
 
-const HELD_LINE: &str = "erasure completion withheld by the rollup manifest";
+const HELD_LINE: &str = "erasure completion withheld by ";
 
 /// The pinned-query window (ADR-1133) zeroed, so the superseded-input sweep
 /// waits for the protection horizon alone.
@@ -331,6 +333,24 @@ async fn put_manifest(
     reference
 }
 
+/// PUT `bytes` at `key` and return the reference that names them.
+async fn put_naming(store: &dyn ObjectStoreBackend, key: &str, bytes: Bytes) -> SnapshotRollupRef {
+    let reference = SnapshotRollupRef {
+        key: key.to_string(),
+        blake3: blake3::hash(&bytes).as_bytes().to_vec(),
+        size: bytes.len() as u64,
+    };
+    put(store, key, bytes).await;
+    reference
+}
+
+/// `manifest` with its envelope version one higher.
+fn newer_version(manifest: &Bytes) -> Bytes {
+    let mut newer = manifest.to_vec();
+    newer[ROLLUP_MANIFEST_MAGIC.len()] += 1;
+    newer.into()
+}
+
 /// The bytes of `head` naming `rollups`.
 fn edition(head: &SnapshotHead, rollups: Option<&SnapshotRollupRef>) -> Bytes {
     let mut head = head.clone();
@@ -392,6 +412,47 @@ impl Rewritten {
         }
         let after = fold(&mem, sealed_now_ns() + 3 * NS_PER_HOUR, 2, hours).await;
         Rewritten { mem, before, after }
+    }
+}
+
+/// An instant past the protection horizon of every rewrite of [`Rewritten`].
+fn past_horizon() -> i64 {
+    sealed_now_ns() + cfg().protection_horizon_ns + NS_PER_HOUR
+}
+
+impl Rewritten {
+    /// Run the superseded-input sweep past the horizon, and check that the one
+    /// input of each of `hours` is gone: its commit record and its data object.
+    async fn sweep_inputs(&self, hours: &[u32]) {
+        let mem = self.mem.as_ref();
+        let inputs: Vec<String> = entries_of(mem, &self.before)
+            .await
+            .iter()
+            .filter(|entry| hours.contains(&entry.ingest_hour_bucket))
+            .map(data_key)
+            .collect();
+        assert_eq!(inputs.len(), hours.len());
+        let swept = sweep_superseded(
+            mem,
+            &FixedClock::new(past_horizon()),
+            &cfg(),
+            &NoLeases,
+            &tenant_hash(),
+            SIGNAL,
+            SHARD,
+        )
+        .await
+        .expect("superseded sweep");
+        assert_eq!(
+            (swept.records_deleted, swept.data_deleted),
+            (hours.len(), hours.len())
+        );
+        for key in inputs {
+            assert!(
+                matches!(mem.head(&key).await, Err(StoreError::NotFound)),
+                "{key} is still stored"
+            );
+        }
     }
 }
 
@@ -620,6 +681,30 @@ async fn completion_is_withheld_when_the_manifest_cannot_be_read() {
     let undecodable = complete(mem, &bucket, requests).await;
     assert_held(&undecodable, &[&request], unreadable, "undecodable");
 
+    // Each of these has the size and blake3 its reference names.
+    let mut flipped = good.to_vec();
+    *flipped.last_mut().unwrap() ^= 1;
+    let foreign = TenantHash([9; 16]);
+    let mut day = build_day(mem, &world.after, day_of(OLD_HOUR)).await;
+    for part in &mut day.parts {
+        part.key = rollup_part_object_key(&foreign, day.day, &part.blake3);
+    }
+    let foreign = encode_rollup_manifest(&RollupManifest {
+        tenant_hash: foreign.0,
+        days: vec![day],
+    })
+    .expect("a valid manifest of another tenant");
+    for (bytes, cause) in [
+        (newer_version(&good), "newer version"),
+        (flipped.into(), "checksum mismatch"),
+        (foreign.bytes.into(), "foreign tenant"),
+    ] {
+        let naming = put_naming(mem, &manifest.key, bytes).await;
+        put(mem, &head_key(), edition(&world.after, Some(&naming))).await;
+        let refused = complete(mem, &bucket, requests).await;
+        assert_held(&refused, &[&request], unreadable, cause);
+    }
+
     put(mem, &manifest.key, good).await;
     put(mem, &head_key(), edition(&world.after, Some(&manifest))).await;
     let rule = Rule::new(Op::Get, ScriptedFault::Timeout).with_key_contains(manifest.key.clone());
@@ -745,6 +830,23 @@ async fn completion_reads_the_rollup_manifest_once_per_head_read() {
     );
 }
 
+/// PUT a retention tombstone in the bucket of `hour`.
+async fn put_tombstone(store: &dyn ObjectStoreBackend, hour: u32) {
+    let tombstone = RetentionTombstone {
+        format_version: 1,
+        tenant_hash: tenant_hash().0.to_vec(),
+        signal: signal::to_proto(SIGNAL) as i32,
+        shard: SHARD,
+        ingest_hour_bucket: hour,
+        retired_at_ns: 0,
+        retention_window_ns: 0,
+        record_count_observed: 0,
+    };
+    let key = keys::retention_tombstone_key_for(&tombstone).unwrap();
+    let bytes = ravel_commit::record::encode_tombstone(&tombstone);
+    put(store, &key, bytes).await;
+}
+
 /// The bucket was rewritten and then retired. HEAD names a manifest the store
 /// does not hold, which withholds the request until the tombstone lands; then
 /// the bucket is clear and neither HEAD nor the manifest is read.
@@ -764,26 +866,275 @@ async fn a_tombstoned_bucket_completes_without_reading_the_manifest() {
         "before the tombstone",
     );
 
-    let tombstone = RetentionTombstone {
-        format_version: 1,
-        tenant_hash: tenant_hash().0.to_vec(),
-        signal: signal::to_proto(SIGNAL) as i32,
-        shard: SHARD,
-        ingest_hour_bucket: OLD_HOUR,
-        retired_at_ns: 0,
-        retention_window_ns: 0,
-        record_count_observed: 0,
-    };
-    let key = keys::retention_tombstone_key_for(&tombstone).unwrap();
-    put(
-        mem,
-        &key,
-        ravel_commit::record::encode_tombstone(&tombstone),
-    )
-    .await;
+    put_tombstone(mem, OLD_HOUR).await;
     let store = CountingStore::new(world.mem.clone());
     assert_clear(&complete(&store, &bucket, requests).await, "retired");
     assert_eq!(store.gets_matching("/catalog/"), BTreeMap::new());
+}
+
+/// The manifest lists the day built before the rewrite. The superseded-input
+/// sweep, which does not read the manifest, deletes the rewrite's inputs, so the
+/// next pass has no chain to gate. `.done` still waits, until a HEAD without the
+/// day is published.
+///
+/// Rules out a check that judges the manifest only for a request with a gated
+/// chain.
+#[tokio::test]
+async fn the_rollup_hold_outlives_the_superseded_inputs_stale_day() {
+    let request = pending(0, "victim");
+    let requests = std::slice::from_ref(&request);
+    let id = request.request.request_id.clone();
+    let hours = [OLD_HOUR];
+    let world = Rewritten::new(&hours, requests).await;
+    let mem = world.mem.as_ref();
+    let stale = build_day(mem, &world.before, day_of(OLD_HOUR)).await;
+    let part = stale.parts[0].key.clone();
+    assert!(holds_erased(mem, &part).await, "the part holds the value");
+    publish(mem, &world.after, vec![stale]).await;
+    let held = (false, HashMap::from([(id, RollupHold::StaleDay)]));
+
+    let mut sights = ErasureFirstSights::default();
+    let now = past_horizon();
+    let with_inputs = erasure_pass(mem, &mut sights, now, &hours, &request).await;
+    assert_eq!(with_inputs, held);
+    world.sweep_inputs(&hours).await;
+    let without_inputs = erasure_pass(mem, &mut sights, now, &hours, &request).await;
+    assert_eq!(without_inputs, held, "the inputs are gone");
+    assert_held(
+        &complete(mem, &bucket_at(OLD_HOUR), requests).await,
+        &[&request],
+        RollupHold::StaleDay,
+        "the per-call entry point",
+    );
+    assert!(named_by_head(mem).await.contains(&part));
+
+    let recent = build_day(mem, &world.after, day_of(HOUR)).await;
+    publish(mem, &world.after, vec![recent]).await;
+    let released = erasure_pass(mem, &mut sights, now, &hours, &request).await;
+    assert_eq!(released, (true, HashMap::new()));
+    assert!(!named_by_head(mem).await.contains(&part));
+}
+
+/// As above under a manifest the check cannot use, whose day is current: one
+/// the store does not hold, and one of a newer version. A readable manifest
+/// whose digests match releases the request.
+#[tokio::test]
+async fn the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest() {
+    let request = pending(0, "victim");
+    let requests = std::slice::from_ref(&request);
+    let id = request.request.request_id.clone();
+    let held = (false, HashMap::from([(id, RollupHold::ManifestUnreadable)]));
+    let hours = [OLD_HOUR];
+    let now = past_horizon();
+    for newer in [false, true] {
+        let world = Rewritten::new(&hours, requests).await;
+        let mem = world.mem.as_ref();
+        let day = build_day(mem, &world.after, day_of(OLD_HOUR)).await;
+        let manifest = publish(mem, &world.after, vec![day]).await;
+        let good = get_full(mem, &manifest.key).await;
+        if newer {
+            let naming = put_naming(mem, &manifest.key, newer_version(&good)).await;
+            put(mem, &head_key(), edition(&world.after, Some(&naming))).await;
+        } else {
+            mem.delete(&manifest.key).await.unwrap();
+        }
+
+        let mut sights = ErasureFirstSights::default();
+        let with_inputs = erasure_pass(mem, &mut sights, now, &hours, &request).await;
+        assert_eq!(with_inputs, held, "newer version: {newer}");
+        world.sweep_inputs(&hours).await;
+        let without_inputs = erasure_pass(mem, &mut sights, now, &hours, &request).await;
+        assert_eq!(without_inputs, held, "inputs gone, newer version: {newer}");
+
+        put(mem, &manifest.key, good).await;
+        put(mem, &head_key(), edition(&world.after, Some(&manifest))).await;
+        let released = erasure_pass(mem, &mut sights, now, &hours, &request).await;
+        assert_eq!(released, (true, HashMap::new()), "newer version: {newer}");
+    }
+}
+
+/// With no superseded input left, a HEAD that does not decode, and one of a
+/// newer version, withhold the request with a cause of their own, and so does a
+/// snapshot part that is missing when a listed day has to be compared. An absent
+/// HEAD and one that names no manifest hold nothing.
+#[tokio::test]
+async fn an_undecodable_head_withholds_done_for_an_ungated_request() {
+    let request = pending(0, "victim");
+    let requests = std::slice::from_ref(&request);
+    let world = Rewritten::new(&[OLD_HOUR], requests).await;
+    let (mem, bucket) = (world.mem.as_ref(), bucket_at(OLD_HOUR));
+    world.sweep_inputs(&[OLD_HOUR]).await;
+    assert_clear(&complete(mem, &bucket, requests).await, "no manifest");
+
+    let mut newer = world.after.clone();
+    newer.format_version = 4;
+    let newer = Bytes::from(prost::Message::encode_to_vec(&newer));
+    for (head, what) in [
+        (Bytes::from_static(b"not a HEAD"), "undecodable"),
+        (newer, "newer version"),
+    ] {
+        assert!(ravel_catalog::decode_head(&head).is_err(), "{what}");
+        put(mem, &head_key(), head).await;
+        let store = CountingStore::new(world.mem.clone());
+        let held = complete(&store, &bucket, requests).await;
+        assert_held(&held, &[&request], RollupHold::HeadUnreadable, what);
+        assert_eq!(
+            store.gets_matching("/catalog/"),
+            BTreeMap::from([(head_key(), 1)]),
+            "{what}"
+        );
+    }
+
+    let day = build_day(mem, &world.after, day_of(OLD_HOUR)).await;
+    publish(mem, &world.after, vec![day]).await;
+    assert_clear(&complete(mem, &bucket, requests).await, "a current day");
+    mem.delete(&world.after.parts[0].key).await.unwrap();
+    assert_held(
+        &complete(mem, &bucket, requests).await,
+        &[&request],
+        RollupHold::HeadUnreadable,
+        "a missing snapshot part",
+    );
+
+    mem.delete(&head_key()).await.unwrap();
+    assert_clear(&complete(mem, &bucket, requests).await, "no HEAD");
+}
+
+/// Gather and judge each of `hours` for `requests` through one cache, as the
+/// server's pass does.
+async fn judge_all(
+    store: &dyn ObjectStoreBackend,
+    hours: &[u32],
+    requests: &[PendingErasureRequest],
+) -> Vec<BucketErasureCompletion> {
+    let clock = FixedClock::new(past_horizon());
+    let mut sights = ErasureFirstSights::default();
+    let mut gathered = Vec::new();
+    for &hour in hours {
+        let bucket = bucket_at(hour);
+        let one = gather_erasure_completion(
+            &mut sights,
+            store,
+            &clock,
+            &cfg(),
+            &NoLeases,
+            &bucket,
+            requests,
+        )
+        .await
+        .expect("gather");
+        gathered.push(one);
+    }
+    let mut reach = SnapshotReachability::new();
+    let mut judged = Vec::new();
+    for one in &gathered {
+        judged.push(
+            judge_erasure_completion(&mut reach, &mut sights, store, one)
+                .await
+                .expect("judge"),
+        );
+    }
+    judged
+}
+
+/// A request whose window reaches no record is pending beside one that rewrote
+/// a bucket. HEAD names a manifest the store does not hold, so a read of it
+/// would withhold, and the request is clear in every bucket with no catalog
+/// request at all, whether or not the other request's inputs are still stored.
+#[tokio::test]
+async fn a_request_with_no_rewrite_reads_no_head_and_no_manifest() {
+    let rewrote = pending(0, "victim");
+    let mut idle = pending(1, "victim2");
+    (idle.request.window_start_ns, idle.request.window_end_ns) = (1, 2);
+    let hours = [OLD_HOUR, HOUR];
+    let world = Rewritten::new(&[OLD_HOUR], std::slice::from_ref(&rewrote)).await;
+    let mem = world.mem.as_ref();
+    let day = build_day(mem, &world.after, day_of(OLD_HOUR)).await;
+    let manifest = publish(mem, &world.after, vec![day]).await;
+    mem.delete(&manifest.key).await.unwrap();
+
+    for swept in [false, true] {
+        if swept {
+            world.sweep_inputs(&[OLD_HOUR]).await;
+        }
+        let requests = std::slice::from_ref(&idle);
+        let store = CountingStore::new(world.mem.clone());
+        for out in judge_all(&store, &hours, requests).await {
+            assert_clear(&out, "the server's path");
+        }
+        for hour in hours {
+            assert_clear(
+                &complete(&store, &bucket_at(hour), requests).await,
+                "per call",
+            );
+        }
+        assert_eq!(store.gets_matching("/catalog/"), BTreeMap::new(), "{swept}");
+        let both = [rewrote.clone(), idle.clone()];
+        assert_held(
+            &complete(mem, &bucket_at(OLD_HOUR), &both).await,
+            &[&rewrote],
+            RollupHold::ManifestUnreadable,
+            "only the request that rewrote the bucket",
+        );
+    }
+}
+
+/// Two requests rewrote three buckets and no superseded input is left. A pass
+/// costs one GET of HEAD and one of the manifest, plus one of each snapshot part
+/// only when the manifest lists a day over a rewritten bucket. It costs one GET
+/// of HEAD alone when HEAD names no manifest, and none once each bucket holds a
+/// retention tombstone. It issues no other catalog request.
+///
+/// Rules out a read of HEAD or the manifest per request or per bucket, and a
+/// digest computed for a day no judged request rewrote a bucket of.
+#[tokio::test]
+async fn a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get() {
+    let requests = [pending(0, "victim"), pending(1, "victim2")];
+    let hours = [OLD_HOUR, OLD_HOUR + 1, OLD_HOUR + 2];
+    let world = Rewritten::new(&hours, &requests).await;
+    let mem = world.mem.as_ref();
+    world.sweep_inputs(&hours).await;
+    let current = build_day(mem, &world.after, day_of(OLD_HOUR)).await;
+    let recent = build_day(mem, &world.after, day_of(HOUR)).await;
+    assert!(recent.min_ingest_hour > OLD_HOUR + 2);
+    let parts: Vec<String> = world.after.parts.iter().map(|p| p.key.clone()).collect();
+    assert!(!parts.is_empty());
+
+    let once = |keys: Vec<String>| -> BTreeMap<String, u64> {
+        keys.into_iter().map(|key| (key, 1)).collect()
+    };
+    let requests = &requests;
+    let catalog_gets = |what: &'static str| {
+        let store = CountingStore::new(world.mem.clone());
+        async move {
+            for out in judge_all(&store, &hours, requests).await {
+                assert_clear(&out, what);
+            }
+            assert_eq!(store.lists_matching("/catalog/"), BTreeMap::new(), "{what}");
+            assert_eq!(store.puts_matching(""), BTreeMap::new(), "{what}");
+            assert_eq!(store.deletes_matching(""), BTreeMap::new(), "{what}");
+            store.gets_matching("/catalog/")
+        }
+    };
+
+    let manifest = publish(mem, &world.after, vec![current, recent.clone()]).await;
+    let mut expected = vec![head_key(), manifest.key];
+    expected.extend(parts);
+    assert_eq!(catalog_gets("a day over the buckets").await, once(expected));
+
+    let manifest = publish(mem, &world.after, vec![recent]).await;
+    assert_eq!(
+        catalog_gets("a day over another bucket").await,
+        once(vec![head_key(), manifest.key])
+    );
+
+    put(mem, &head_key(), edition(&world.after, None)).await;
+    assert_eq!(catalog_gets("no manifest").await, once(vec![head_key()]));
+
+    for hour in hours {
+        put_tombstone(mem, hour).await;
+    }
+    assert_eq!(catalog_gets("retired").await, BTreeMap::new());
 }
 
 /// Everything the global subscriber wrote. A thread's own subscriber could
@@ -879,6 +1230,19 @@ async fn a_rollup_hold_logs_its_cause_once_a_pass() {
     put(mem, &head_key(), edition(&world.after, None)).await;
     pass().await;
     assert_eq!(log.take_held(id), Vec::<String>::new());
+
+    // With no superseded input left only the rollup condition reads HEAD.
+    world.sweep_inputs(&hours).await;
+    put(mem, &head_key(), Bytes::from_static(b"not a HEAD")).await;
+    log.take_held(id);
+    pass().await;
+    let lines = log.take_held(id);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let cause = "cause=\"catalog_head_unreadable\"";
+    assert!(
+        lines[0].contains(" WARN ") && lines[0].contains(cause),
+        "{lines:?}"
+    );
 }
 
 /// One erasure pass at `now_ns` over `hours`, through the calls the server's
