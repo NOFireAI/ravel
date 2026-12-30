@@ -6,6 +6,9 @@ ADR-0913 (declared exact materialisations, whose `.magg` state binds to the
 snapshot part at `SnapshotHead` field 12), and ADR-0066 (format migration
 machinery, decision 4's Class A-D convergence model). Issue #942.
 
+Amends: ADR-0850 (the join key and L1 coverage)
+Amended-by: ADR-1413
+
 ## Context
 
 ADR-0850 shipped exact per-object column statistics as `.cstat` objects

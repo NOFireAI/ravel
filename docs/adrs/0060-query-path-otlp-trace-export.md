@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-3853
+
 ## Context
 
 ADR-0044 decision 5 put `tracing` spans on the query path: `catalog_resolve`,

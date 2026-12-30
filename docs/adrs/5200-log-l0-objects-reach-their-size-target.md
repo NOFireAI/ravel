@@ -10,6 +10,8 @@ spans are unchanged. It amends ADR-0069, ADR-0109 and ADR-5213 where they
 require the columnar charge to equal the row path's. Code references are to
 main at `1ace227e8`.
 
+Amends: ADR-0069 (the columnar charge), ADR-0109 (the columnar charge), ADR-2614 (the columnar charge), ADR-5213 (the columnar charge)
+
 Stage 0 was measured in three passes, all reported on #5200: a cluster run
 at default flags (comment 7869867927), a bench pass on the trigger and the
 memory backstop (comment 7871231117) and a bench pass on stored bytes and

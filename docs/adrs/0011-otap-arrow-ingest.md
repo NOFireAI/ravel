@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Arrow-based ingest promises lower CPU per point than OTLP protobuf,

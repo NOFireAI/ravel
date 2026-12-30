@@ -5,6 +5,8 @@ Status: Accepted. Amends ADR-0022 (decision 3's grouped execution path for
 arm). Sibling to ADR-0023, whose float min/max UDAF shares the mechanism
 decided here. Issue #825.
 
+Amends: ADR-0022 (decision 3's grouped execution path), ADR-0094 (decision 1's classification)
+
 ## Context
 
 ### The measurement

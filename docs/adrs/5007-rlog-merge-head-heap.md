@@ -5,6 +5,8 @@ the epic issue number. This ADR changes no persistent format and no merge
 output byte. It changes how the logs compaction merge finds its next row, so
 that its cost per row stops growing with the bucket's input count.
 
+Amends: none
+
 ## Context
 
 In the searchbench 1B load (#4994), `maintain compact-tenant` was 10,685.7 s

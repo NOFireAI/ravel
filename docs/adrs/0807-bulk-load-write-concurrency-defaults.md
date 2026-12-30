@@ -3,6 +3,9 @@
 Status: Proposed. Decisions 3 and 5 are superseded by the amendment at the end
 of this file (issue #800); decisions 1, 2 and 4 stand as written.
 
+Amends: none
+Amended-by: ADR-2707, ADR-3217
+
 ## Context
 
 The `ravel-cli load` bulk path decodes a Parquet file and writes RLOG objects

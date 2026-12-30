@@ -4,6 +4,8 @@ Status: Accepted (2026-11-20). Epic #4523. Approved by the owner, together
 with decision 2 (keep `rust-version` at 1.97) and the box in decision 4
 (c6a.metal, with a c7i.metal-24xl only if the branch-sampling check fails).
 
+Amends: none
+
 Migration classes touched (ADR-0066 decision 4): none. No persistent format,
 proto schema, series identity, commit token or object key changes. No wire
 change, no DataFusion or Arrow upgrade, no global allocator change.

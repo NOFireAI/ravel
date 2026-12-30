@@ -2,6 +2,9 @@
 
 Status: Accepted (2026-09-14)
 
+Amends: ADR-0071
+Amended-by: ADR-2708
+
 ## Context
 
 ADR-0071 gave a coordinator a `--remote-cluster` flag carrying one bearer

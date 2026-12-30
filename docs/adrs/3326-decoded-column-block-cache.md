@@ -6,6 +6,9 @@ program, workstream E). No persistent format change: the cache holds
 in-process copies of what the reader already decodes from immutable
 objects, and nothing it holds is written anywhere.
 
+Amends: ADR-0088 (the tenant ceiling), ADR-1170 (which refusals move the catalog's evictions counter), ADR-1702 (the decoded caches' eviction under pressure), ADR-2633 (section 3, the eviction pass on a host-memory refusal)
+Amended-by: ADR-2677, ADR-5480
+
 ## Context
 
 On `main` 909aac68c the hot ClickBench sweep spends most of its server CPU

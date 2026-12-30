@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+Amends: none
+
 Split out of ADR-0022 (floating aggregate exactness): ADR-0022 admits
 `avg` via a custom UDAF with its own internal summation, but does not
 touch the already-shipping, already-gated `sum` aggregate. This ADR takes

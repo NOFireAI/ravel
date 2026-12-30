@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Metric routing, dedup, indexing, and PromQL grouping all need a stable series

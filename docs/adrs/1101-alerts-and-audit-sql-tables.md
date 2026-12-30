@@ -2,6 +2,9 @@
 
 Status: Accepted (2026-09-03)
 
+Amends: none
+Amended-by: ADR-2904, ADR-5060
+
 ## Context
 
 Every alert state transition and every audited query is written to object

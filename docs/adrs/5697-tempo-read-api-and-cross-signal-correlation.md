@@ -9,6 +9,8 @@ ADR-1374 (MCP server), ADR-0039 (Prometheus HTTP API compatibility).
 Amends nothing. Ships the tool ADR-1374 lists as Phase 2
 (`ravel_correlate_signals`) and leaves ADR-2983 as it stands.
 
+Amends: none
+
 ## Context
 
 Ravel stores spans, logs, metrics and exemplars in one bucket. A user who

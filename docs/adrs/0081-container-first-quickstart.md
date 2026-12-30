@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: ADR-0037 (the multi-architecture deferral), ADR-0084 (decision 6's regression test)
+
 ## Context
 
 Ravel's documented first run is `make demo`. That target declares `demo: build`,

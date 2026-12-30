@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-10-01; revised 2026-10-02 after review; amended 2026-10-02, three times)
 
+Amends: ADR-0050 (the `sys/gc` record), ADR-0066 (the `GcConfig` read set)
+
 ## Context
 
 Two sweeps physically delete objects a catalog HEAD once named:

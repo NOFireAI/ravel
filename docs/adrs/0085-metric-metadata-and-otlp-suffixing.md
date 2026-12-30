@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: ADR-0055 (the role table, `t/<hash>/m/meta`)
+
 ## Context
 
 `GET /api/v1/metadata` (`crates/ravel-query/src/http/compat.rs:76-82`) always

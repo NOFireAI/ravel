@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0055 (the role table, `del/**`), ADR-0077 (the Tier 2 erasure bound)
+Amended-by: ADR-0063, ADR-0873, ADR-1029, ADR-2677, ADR-2707, ADR-4628, ADR-4747
+
 ## Context
 
 This ADR covers three gaps: no selective or per-subject deletion (the

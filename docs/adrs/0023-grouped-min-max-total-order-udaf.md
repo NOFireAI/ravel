@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Builds on ADR-0013 and its exactness regime. Sibling decision: ADR-0022
 covers the `avg`/`stddev` exactness exclusion; this ADR decides grouped
 MIN/MAX total-order semantics only.

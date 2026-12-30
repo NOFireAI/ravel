@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0081, ADR-0086
+
 ## Context
 
 The root `Dockerfile` (ADR-0034 decision 5) and its CI companion

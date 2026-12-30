@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 PromQL compatibility must match evaluation semantics, not just syntax. Writing

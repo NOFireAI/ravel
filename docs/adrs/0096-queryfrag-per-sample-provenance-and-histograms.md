@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: ADR-0071 (Distributed read fan-out and cross-cluster federation).
+Amends: ADR-0071 (distributed read fan-out and cross-cluster federation)
 
 Migration class: N/A. `ravel.queryfrag.v1` is a transient RPC wire contract,
 not a durable object format — none of ADR-0066 decision 4's classes (A-D)

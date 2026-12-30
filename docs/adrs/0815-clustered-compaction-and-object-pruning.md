@@ -2,6 +2,9 @@
 
 Status: Proposed.
 
+Amends: none
+Amended-by: ADR-2135
+
 The number is issue #815's, the ticket that produced this ADR, per the
 README's issue-number rule.
 

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: ADR-0042 (decision 1), ADR-0055 (sections 1 and 3, the audit deny-delete; the role table, `t/<hash>/enc`)
+Amended-by: ADR-0072, ADR-2509
+
 ## Context
 
 ### Encryption: what ADR-0042 promises vs what runs

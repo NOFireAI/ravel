@@ -9,6 +9,9 @@ overflow; it sums exactly in `i128` and fails the query when the final
 total is out of range, which keeps the partition independence the Context
 section attributes to wrapping.
 
+Amends: none
+Amended-by: ADR-0022, ADR-0825
+
 ## Context
 
 `crates/ravel-sql/src/session.rs`'s module doc states the current

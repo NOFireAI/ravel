@@ -9,6 +9,8 @@ term covers. When built it amends ADR-1170 (available-memory amendment) and
 ADR-2633 (host available memory amendment, decisions 1 and 6). Code
 references are to main at `cd4e22208`.
 
+Amends: ADR-1170 (the available-memory amendment), ADR-2633 (the host available memory amendment, decisions 1 and 6)
+
 Stage 0 (a profiled baseline) is skipped: the epic makes no performance
 claim. The three evidence blocks on #4714 are the baseline, and "Acceptance
 on a real host" below states the figures the fix has to reproduce.

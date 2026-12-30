@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-3853, ADR-5200, ADR-5213
+
 ## Context
 
 `ravel-cli load --parquet` (ADR-0089) reads a columnar file and writes a

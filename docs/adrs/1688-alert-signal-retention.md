@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #1688. Consumes the retention contract
 ADR-1294 froze for issue #1438.
 
+Amends: none
+
 ## Context
 
 `Signal::Alerts` is written like any other signal and maintained like none.

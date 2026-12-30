@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #1733. Relates to ADR-1195, which it
 leaves unchanged.
 
+Amends: none
+
 ## Context
 
 `Catalog` bounds its resolve-path object-store requests with one semaphore

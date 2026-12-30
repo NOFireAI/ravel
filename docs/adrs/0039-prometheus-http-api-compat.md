@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Superseded-by: ADR-1103 (decision 2's empty-`data` claim, for two reserved family names)
+
 ## Context
 
 Ravel's PromQL query surface is further along than README.md

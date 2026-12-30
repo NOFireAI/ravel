@@ -9,6 +9,8 @@ one existing rule it tightens: `ag` becomes a reserved Parquet table name
 tools; D9: the MCP guide's path) and ADR-0068 (a second simulation driver
 family). Epic #3331.
 
+Amends: ADR-0068 (a second simulation driver family), ADR-1374 (D2, D7 and D9)
+
 Source documents: `ravel-agents-implementation-plan.md` and
 `ravel-agents-claude-prompt.md` (26 October 2026). Their baseline was
 0473fbf2; this ADR is written against bbf69ed7 (`origin/main` on

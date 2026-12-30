@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 This work remediates five maintenance gaps: legal hold is dead code in

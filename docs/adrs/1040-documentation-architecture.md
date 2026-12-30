@@ -2,7 +2,8 @@
 
 Status: Proposed
 
-Amended-by: ADR-5696
+Amends: none
+Amended-by: ADR-1658, ADR-5696
 
 ## Context
 
@@ -227,6 +228,10 @@ standard library, matching the checkers already in `scripts/`. It checks:
     is documented in `docs/guides/observability.md`, and every metric
     family named there renders in `metrics.rs` (normalizing histogram
     `_bucket`, `_count`, and `_sum` suffixes).
+12. Every relation one decision record declares to another is declared at
+    both ends and named in the index, except that ADR-2023's index row need
+    not name its `Amended-by` ADRs (rule `ADRLINK`; see the ADR link
+    amendment below).
 
 ADR-1658 adds a claims rule, run by `scripts/check-doc-claims.py` beside
 this gate.
@@ -391,3 +396,27 @@ new findings.
 
 `docs/internal/` is not a graveyard. It is indexed, and its pages keep the
 same currency rule as the rest of the tree.
+
+## Amendment (2026-12-30, ADR-5696): the ADRLINK rule
+
+<!-- amendment-applies: sections="D3. A docs gate that fails the build" pointer="ADR link amendment" -->
+
+D3's list gains rule 12, `ADRLINK`, decided by ADR-5696 decision 4. It reads
+the header of every decision record and the index, and fails on: a relation
+declared at one end only, or naming a record that does not exist; an index
+status cell whose status word or first date differs from the record's, or that
+leaves out a record named in its `Amended-by` or `Superseded-by` line; a
+record superseded whole whose status is not Superseded; a supersession that is
+whole at one end and scoped at the other; header or index prose in which
+"amends", "supersedes", "amended by" or "superseded by" is followed, in the
+same sentence, by a record's number with no structured line for that pair; a
+record without exactly one `Amends:` line; and a count of pairs below the
+floor written in the script. No other verb is read: "Replaces ADR-0091" and
+"amending ADR-0055's table" pass. ADR-2023's row is frozen by owner ruling:
+only the names of its `Amended-by` line are exempt (ADR-5696, frozen row
+amendment).
+
+`scripts/gates.sh` runs `scripts/check_docs.py` from this change on, so a
+local merge gate sees every rule of the list.
+
+Refs: #5701

@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Two `promql-difftest` subquery corpus mismatches, found once the harness
 ran against the real pinned Prometheus binary
 (subquery.txt's `error_subquery_grid_exceeds_the_point_cap` and

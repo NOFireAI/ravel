@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Both SQL scans decode columnar data, rebuild it as rows, and then rebuild

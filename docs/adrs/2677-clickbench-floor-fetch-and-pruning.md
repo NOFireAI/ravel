@@ -9,6 +9,9 @@ need a format change (exact per-block value summaries, a trigram filter,
 time-clustered compaction output) are gated here on an offline selectivity
 measurement and get their own ADR only if they clear it.
 
+Amends: ADR-0063 (a re-fold request on a no-op fold), ADR-0064 (a re-fold request on a no-op fold), ADR-2023 (decisions 1 and 3), ADR-2509 (how the listing wall time is read), ADR-3326 (serve-if-fits for a limited scan)
+Amended-by: ADR-5173, ADR-5480
+
 ## Context
 
 Ravel's upstream ClickBench entry (RustFS on gp2, c6a.4xlarge) ranks on the

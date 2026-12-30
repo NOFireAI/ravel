@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-2040
+
 ## Context
 
 S3 is Ravel's only durable backend, so every byte a query reads costs a

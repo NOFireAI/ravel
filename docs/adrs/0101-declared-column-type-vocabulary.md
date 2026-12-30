@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 ADR-0090 shipped declared typed attribute columns with exactly four types —

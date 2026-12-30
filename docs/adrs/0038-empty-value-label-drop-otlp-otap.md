@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 `SeriesId::compute` (ADR-0005, `crates/ravel-types/src/lib.rs`) hashes every

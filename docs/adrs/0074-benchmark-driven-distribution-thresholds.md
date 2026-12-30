@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 ADR-0071 gave the distributed read fan-out a cost gate. Before a query is

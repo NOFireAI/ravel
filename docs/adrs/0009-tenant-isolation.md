@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Multi-tenancy is defense-in-depth: authenticated resolution, scoped physical

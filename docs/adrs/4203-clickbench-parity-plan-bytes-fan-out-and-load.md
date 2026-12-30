@@ -5,6 +5,9 @@
 - Refs: #4203, #3714, #3217, #3231, #3081, #3072, ADR-0102, ADR-0107,
   ADR-0109, ADR-2614, ADR-3217
 
+Amends: ADR-1195 (the loopback caps on derived counts)
+Amended-by: ADR-1195
+
 ## Context
 
 On the ClickBench entry (v0.32.0, 222 objects, 8.33 GB, loopback s3s-fs on

@@ -8,6 +8,8 @@ epic #680. Issue #676 (PromQL range-function semantics over a mixed-kind
 read) was split out of this decision and is addressed in "Interaction with
 `#676`" below.
 
+Amends: ADR-0018 (decision 3, the disjoint series-id ranges)
+
 ## Context
 
 A metric series can change value kind over its lifetime: a scalar float

@@ -4,6 +4,8 @@
 - Date: 2026-11-08
 - Refs: #3985, #3899, #1402, ADR-0954, ADR-0102, ADR-3565
 
+Amends: ADR-0954 (which statements reach the refusal retry)
+
 ## Context
 
 ClickBench row 18 (SQL index 17) is

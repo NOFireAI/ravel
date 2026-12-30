@@ -6,6 +6,10 @@ Status: Accepted. Section 6's write-once qualification record superseded
 `sys/qualification` re-recordable once per bucket per suite version and guards
 the replacing write with `CasVersion`. The rest stands.
 
+Amends: ADR-0010 (item 13's deployment-keyed hash claim), ADR-0034 (decision 3, the store qualification run)
+Amended-by: ADR-0052, ADR-1133
+Superseded-by: ADR-1302 (section 6's write-once qualification record)
+
 ## Context
 
 One consistent pattern runs across the isolation and startup surface:
@@ -52,7 +56,8 @@ is the one decision here that gets structurally harder with every byte
 ingested.
 
 **The GC protection constraint lives in three unlinked configs.** `protection_horizon >= max_query_duration
-+ grace` protects every pinned reader from the GC sweeper, and it lives
++ grace` (three terms now, see the GC horizon correction below)
+protects every pinned reader from the GC sweeper, and it lives
 in three unlinked per-process configs: the maintain sweep config
 (crates/ravel-maintain/src/config.rs:83-86, a doc comment saying "must
 satisfy"), the query deadline (crates/ravel-query/src/config.rs,
@@ -238,7 +243,7 @@ deployment-wide values: `protection_horizon_ns`, `grace_ns`,
 bucket bootstrap via `CreateIfAbsent` (from the maintain defaults, which
 already satisfy the constraint) and mutated only by `ravel-cli gc-config
 set`, which enforces `protection_horizon >= max_query_duration + grace`
-at write time and swaps with `CasVersion`.
+(three terms now, see the GC horizon correction below) at write time and swaps with `CasVersion`.
 
 Format version 2 adds `head_cache_ttl_ns` and a query-mode check against
 it; see the sys/gc version 2 amendment below.
@@ -489,3 +494,26 @@ combined `all` mode; each reads `sys/gc` at startup and refuses to start on
 a format version it does not know) and every `ravel-cli` binary that reads
 `sys/gc` runs a build that reads version 2 before `gc-config set
 --head-cache-ttl` is run. The flip is one-way.
+
+## Correction (2026-12-30, #3013): the GC horizon has three terms
+
+<!-- amendment-applies: sections="Context|4. The GC constraint is validated once, durably, in `sys/gc`" pointer="GC horizon correction" -->
+<!-- amendment-supersedes: phrase="protection_horizon >= max_query_duration + grace" pointer="GC horizon correction" -->
+
+The Context and section 4 state the GC protection horizon with two terms. The
+constraint is:
+
+    protection_horizon >= max_query_duration + grace + clock_skew_allowance
+
+The two-term form leaves out the clock skew between the sweeper and a reader.
+A sweeper whose clock leads reaches the end of the horizon early in true
+time, so the horizon has to budget for the skew.
+`GcConfigValues::satisfies_constraint` in
+`crates/ravel-maintain/src/gc_config.rs` checks the three-term form.
+`clock_skew_allowance` is not a field of `sys/gc`: the caller supplies it
+from its own configuration.
+
+`docs/catalog-and-mvcc.md` is normative for the constraint. No ADR made this
+change, so this file gains no `Amended-by` line for it.
+
+Refs: #3013, #5701

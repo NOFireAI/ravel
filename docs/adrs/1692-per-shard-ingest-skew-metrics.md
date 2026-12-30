@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #1692. Amends ADR-0044 rejected
 alternative 6 and the permitted-label list in ADR-0044 section 4.
 
+Amends: ADR-0044 (rejected alternative 6, the permitted-label list in section 4)
+
 ## Context
 
 ADR-0044 rejected per-shard metrics (rejected alternative 6): "shard count

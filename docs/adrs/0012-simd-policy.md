@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Telemetry databases invite hand-written SIMD: codecs, checksums, hashing,

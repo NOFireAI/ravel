@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0026, ADR-0027, ADR-0092, ADR-0593, ADR-0716, ADR-4561
+
 Amended by ADR-0026 (v5 replaces v4 as the compaction output) and
 ADR-0027 (v4 support removed pre-release). The compaction design itself
 stands. This ADR records the decision; docs/consistency-model.md,
@@ -199,7 +202,8 @@ record must be durable before any input record is removed.
 6. **Superseded-input deletion.** A separate sweep, anchored on the
    compaction record's own created_unix_ns: when
    `now >= record.created_unix_ns + protection_horizon` (horizon >=
-   max_query_duration + grace, unchanged from consistency-model), delete
+   max_query_duration + grace, unchanged from consistency-model; three
+   terms now, see the GC horizon correction below), delete
    the input commit records, then the input data objects. Crash between
    the two leaves record-less data objects that the orphan GC rule
    (ADR-0010 §11: age gate plus commit-record absence re-verified
@@ -305,6 +309,28 @@ whole second, and a pass plans the bucket only once its own clock and the
 store's observed clock are at least `C(H) + 60 s`. A later record is served
 and kept, never an input. The rule, its switch and its residuals are
 ADR-4561.
+
+## Correction (2026-12-30, #3013): the GC horizon has three terms
+
+<!-- amendment-applies: sections="Decision" pointer="GC horizon correction" -->
+<!-- amendment-supersedes: phrase="max_query_duration + grace, unchanged from consistency-model" pointer="GC horizon correction" -->
+
+Decision 6 states the GC protection horizon with two terms. The constraint is:
+
+    protection_horizon >= max_query_duration + grace + clock_skew_allowance
+
+The two-term form leaves out the clock skew between the sweeper and a reader.
+A sweeper whose clock leads reaches the end of the horizon early in true
+time, so the horizon has to budget for the skew.
+`GcConfigValues::satisfies_constraint` in
+`crates/ravel-maintain/src/gc_config.rs` checks the three-term form.
+
+Decision 6 also calls its form "unchanged from consistency-model". That no
+longer holds: the two-term form is not the one the normative documents state.
+`docs/catalog-and-mvcc.md` is normative for the constraint. No ADR made this
+change, so this file gains no `Amended-by` line for it.
+
+Refs: #3013, #5701
 
 ## Amendment (2026-12-30, ADR-0716): disjoint id ranges hold within a layer
 

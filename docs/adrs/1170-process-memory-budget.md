@@ -8,6 +8,9 @@ and the fetchers under `crates/ravel-query/src/`, decisions 3 and 4 in
 reserve is not built (`MEMORY_OVERHEAD_RESERVE_BYTES` is a provisional
 2 GiB placeholder pending the #1256 calibration run).
 
+Amends: ADR-1702 (the decode-refusal and eviction-skip amendments' sentences that no deployment reaches them)
+Amended-by: ADR-0022, ADR-2023, ADR-2414, ADR-2633, ADR-3326, ADR-3513, ADR-4714
+
 ## Context
 
 Issue #1170, the design gate that epic #1191 names as its last item.

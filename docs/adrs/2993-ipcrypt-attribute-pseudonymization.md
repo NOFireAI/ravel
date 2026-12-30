@@ -4,6 +4,8 @@ Status: Accepted (2026-10-16)
 Date: 2026-10-15
 Epic: #2993
 
+Amends: none
+
 ## Context
 
 Telemetry carries client and peer IP addresses in attribute values:

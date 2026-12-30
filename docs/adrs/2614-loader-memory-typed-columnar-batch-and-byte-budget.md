@@ -6,6 +6,9 @@ same input and settings. This decision changes the loader's in-memory
 representation of a batch, how many copies of it are alive at once, and what
 bounds them.
 
+Amends: none
+Amended-by: ADR-2707, ADR-5200
+
 ## Context
 
 `ravel-cli load` holds about 32 KB of resident memory per row of

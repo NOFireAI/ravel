@@ -7,6 +7,9 @@ Partly implemented: decisions 1 to 4 are in
 (`docs/guides/caching.md` gives no cache sizing derived from measured
 block-range working sets).
 
+Amends: none
+Amended-by: ADR-1195, ADR-3072 (when implemented)
+
 ## Context
 
 Every RLOG logs scan issues one whole-object `GET` per candidate segment

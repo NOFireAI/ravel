@@ -4,6 +4,8 @@
 - Date: 2026-11-12
 - Refs: #4143, #4132, #4133, #4072, ADR-3565, ADR-0954, ADR-1195
 
+Amends: ADR-0954 (string group keys in the bucketed retry), ADR-3565 (item 3)
+
 ## Context
 
 A SQL statement refused for memory gets one retry. When the final aggregate is

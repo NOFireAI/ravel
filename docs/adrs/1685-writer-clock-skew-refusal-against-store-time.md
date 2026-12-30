@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #1685. Amends ADR-1307 (the flush-open
 check gains a lag bound beside the monotonic floor).
 
+Amends: ADR-1307 (the flush-open check)
+
 ## Context
 
 A fold seals an ingest hour from the folder's own clock.

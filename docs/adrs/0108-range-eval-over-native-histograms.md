@@ -2,6 +2,8 @@
 
 Status: proposed
 
+Amends: none
+
 ## Context
 
 Native histograms flow end to end on the instant path: ingest admits them

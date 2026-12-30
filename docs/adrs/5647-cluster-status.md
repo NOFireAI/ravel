@@ -7,6 +7,8 @@ format changes: no proto field, no object key, no IAM grant. Phase 2 of the
 issue (new heartbeat fields) is out of scope and needs its own ADR.
 Epic #5647.
 
+Amends: none
+
 ## Context
 
 Nothing says which servers form a Ravel deployment. `/metrics` has

@@ -3,6 +3,10 @@
 Status: Accepted
 Not implemented: no source file cites it.
 
+Amends: none
+Supersedes: ADR-0049 (the global-inverted-index rejection only)
+Amended-by: ADR-2707, ADR-5255
+
 ## Context
 
 Ravel's read cost has a floor that no amount of CPU work removes. Measured on

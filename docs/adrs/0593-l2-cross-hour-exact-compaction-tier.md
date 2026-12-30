@@ -6,6 +6,9 @@ scheduled. Issue #593. Amends ADR-0018 (its "Compaction across multiple hours
 record mechanism. Touches a frozen format (the `CompactionRecord` reader
 floor); migration class C under ADR-0066 decision 4, readers before writers.
 
+Amends: ADR-0018 (the sentence that L2 is out of scope)
+Amended-by: ADR-3694
+
 ## Context
 
 ADR-0018 compacts one sealed bucket at a time, `(tenant, signal, shard,

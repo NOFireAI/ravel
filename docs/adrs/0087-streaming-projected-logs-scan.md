@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 The logs SQL scan (`crates/ravel-sql/src/logs_scan.rs`) reads a query

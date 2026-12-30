@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Superseded-by: ADR-0025 (the empty allowlist, for five named entries)
+
 ## Context
 
 ADR-0007 decided the approach: promql-parser for parsing, our own

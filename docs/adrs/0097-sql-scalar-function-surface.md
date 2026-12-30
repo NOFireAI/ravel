@@ -2,6 +2,9 @@
 
 Status: proposed
 
+Amends: ADR-0033 (the "dependency surface did not grow" sentence)
+Amended-by: ADR-2040
+
 ## Context
 
 ADR-0022 decision 2 makes one promise about how the SQL function surface is

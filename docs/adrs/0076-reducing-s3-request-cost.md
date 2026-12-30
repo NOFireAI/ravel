@@ -2,6 +2,10 @@
 
 Status: Accepted
 
+Amends: none
+Supersedes: ADR-0067 (decision 3's delay figures)
+Amended-by: ADR-1737, ADR-2793
+
 ## Context
 
 Request charges, not storage, dominate Ravel's bill. An independent review

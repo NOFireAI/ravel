@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 Issue #114. ADR-0020's delete-blocker fix has two halves: the physical sweep

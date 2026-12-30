@@ -226,7 +226,8 @@ and no git range:
   starts with the first word of the file's status (Proposed, Accepted or
   Superseded), carries the file's date when the file's status line has one,
   and names every ADR in the file's `Amended-by` and `Superseded-by` lines.
-  This is #4870's check, kept.
+  This is #4870's check, kept. (One row is exempt from part of this: see the
+  frozen row amendment below.)
 - **Whole supersession.** A file with a `Superseded-by` line that carries
   no parenthesised scope has the status word Superseded.
 - **No stragglers.** A header or index row that says "amends", "amended
@@ -350,3 +351,20 @@ The loader sentence is corrected to describe the derived depth, with
 - Acceptance figures, each printed once and asserted: 0 blank Default
   cells; 0 asymmetric pairs; 0 index rows that differ; every in-scope
   default row pinned or allowed, with the allow count reported.
+
+## Amendment (2026-12-30, #5701): ADR-2023's index row does not name its amenders
+
+<!-- amendment-applies: sections="4. ADR relationships are declared in a fixed form, both ways" pointer="frozen row amendment" -->
+
+This is the frozen row amendment. Decision 4 says the index status cell
+names every ADR in the file's `Amended-by` line, with no exception.
+ADR-2023's row is frozen by owner ruling, so it does not name ADR-2414 and
+ADR-2677, which amend that ADR.
+
+Only the names of ADR-2023's `Amended-by` line are exempt. Its status word,
+the names of a `Superseded-by` line and the lines on both ADRs are checked as
+for any other row. A row's date is compared only when the file's status line
+carries one. ADR-2023's does not, so the date in its row is not checked. The
+exemption list is `ADRLINK_FROZEN_ROWS` in `scripts/check_docs.py`.
+
+Refs: #5701

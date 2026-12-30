@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-11-22). Epic #4583. Refs #4375. Approved by the owner.
 
+Amends: none
+
 Migration classes touched (ADR-0066 decision 4): none. No persistent format,
 proto schema, series identity, commit token or object key changes. Tests,
 one test-only example (`crates/ravel-sim/examples/print_master_seed.rs`,

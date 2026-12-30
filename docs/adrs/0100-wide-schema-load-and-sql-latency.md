@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Nothing in the tree loads a wide dataset (order 100+ distinct attribute

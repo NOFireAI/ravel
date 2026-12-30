@@ -4,6 +4,8 @@ Status: Accepted (2026-09-16). Issues #1751 and #1712. Amends ADR-0089 (scope
 widened from the logs signal to metrics and spans; a Parquet export added as
 the inverse of load).
 
+Amends: ADR-0089 (scope)
+
 ## Context
 
 ADR-0089 gave Ravel one bulk path in: `ravel-cli load --parquet` into the

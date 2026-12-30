@@ -4,6 +4,8 @@ Status: Accepted (2026-09-10). Issue: #1586. Replaces ADR-0091, which is
 deleted rather than marked superseded, along with the integration it
 governed.
 
+Amends: none
+
 ## Context
 
 Ravel had a third-party AI review integration, and ADR-0091 existed because
