@@ -624,6 +624,16 @@ async fn publish_spans_segment(
     tenant: &TenantId,
     records: &[SpanRecord],
 ) {
+    publish_spans_segment_as(store, tenant, Uuid::from_u128(1), records).await;
+}
+
+/// [`publish_spans_segment`] as `writer_id`, so one tenant can hold several.
+async fn publish_spans_segment_as(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantId,
+    writer_id: Uuid,
+    records: &[SpanRecord],
+) {
     let tenant_hash = tenant.hash();
     let identity = ObjectIdentity {
         tenant_hash: tenant_hash.0,
@@ -648,7 +658,7 @@ async fn publish_spans_segment(
         tenant_hash,
         signal: Signal::Spans,
         shard: 0,
-        writer_id: Uuid::from_u128(1),
+        writer_id,
         writer_epoch: 1,
         writer_seq: 1,
         object_size: bytes.len() as u64,
@@ -679,6 +689,10 @@ async fn publish_spans_segment(
 async fn executor_with_spans(records: &[SpanRecord]) -> SqlExecutor {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     publish_spans_segment(store.as_ref(), &tenant(), records).await;
+    executor_over(store)
+}
+
+fn executor_over(store: Arc<dyn ObjectStoreBackend>) -> SqlExecutor {
     let catalog =
         Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
     SqlExecutor::new(
@@ -745,6 +759,88 @@ async fn a_defaulted_window_widens_for_one_trace_on_every_entry_point() {
             .await
             .expect(&case);
         assert_eq!(snapshot.segments.len(), segments, "pinned: {case}");
+    }
+}
+
+/// A defaulted trace lookup that bounds its own time starts at that bound on
+/// each entry point: the smallest over its scans, inclusive, and time zero as
+/// soon as one scan has none. The segments cover [100, 200] and [5000, 6000].
+#[tokio::test]
+async fn a_defaulted_window_starts_at_the_statements_own_lower_bound() {
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    let now_ns = 100 * HOUR_NS;
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    for (writer, record) in [
+        (1, span([7; 16], 1, 100, 200, "early")),
+        (2, span([7; 16], 2, 5_000, 6_000, "late")),
+    ] {
+        publish_spans_segment_as(
+            store.as_ref(),
+            &tenant(),
+            Uuid::from_u128(writer),
+            &[record],
+        )
+        .await;
+    }
+    let executor = executor_over(store);
+    let scan = |bound: &str| {
+        format!(
+            "SELECT span_id FROM spans WHERE trace_id = X'{}'{bound}",
+            "07".repeat(16)
+        )
+    };
+    let late = scan(" AND start_ts >= to_timestamp_nanos(5000)");
+    let early = scan(" AND start_ts >= to_timestamp_nanos(100)");
+    for (sql, start_ns, segments, rows) in [
+        (late.clone(), 5_000, 1, 1),
+        (early.clone(), 100, 2, 2),
+        // The early segment's last end is 200: kept at 200, dropped at 201.
+        (scan(" AND end_ts >= to_timestamp_nanos(200)"), 200, 2, 2),
+        (scan(" AND end_ts > to_timestamp_nanos(200)"), 201, 1, 1),
+        (scan(" AND start_ts <= to_timestamp_nanos(100)"), 0, 2, 1),
+        (scan(" AND start_ts >= to_timestamp_nanos(-5)"), 0, 2, 2),
+        // One hour past the window's end: the start stops at the end.
+        (
+            scan(&format!(
+                " AND start_ts >= to_timestamp_nanos({})",
+                now_ns + HOUR_NS
+            )),
+            now_ns,
+            0,
+            0,
+        ),
+        (format!("{late} UNION ALL {early}"), 100, 2, 3),
+        (format!("{early} UNION ALL {late}"), 100, 2, 3),
+        (format!("{late} UNION ALL {}", scan("")), 0, 2, 3),
+        (format!("{} UNION ALL {late}", scan("")), 0, 2, 3),
+    ] {
+        let req = ravel_sql::SqlRequest {
+            window: TimeRange {
+                start_ns: now_ns - HOUR_NS,
+                end_ns: now_ns,
+            },
+            window_defaulted: true,
+            now_ns,
+            ..sql_request(&sql)
+        };
+        let settled = executor
+            .settle_window(tenant().hash(), ravel_sql::SqlCapabilities::default(), &req)
+            .await;
+        assert_eq!(
+            (settled.window.start_ns, settled.window.end_ns),
+            (start_ns, now_ns),
+            "window: {sql}"
+        );
+        let ran = executor.execute(tenant().hash(), &req).await.expect(&sql);
+        assert_eq!(ran.stats.segments, segments, "execute: {sql}");
+        assert_eq!(ran.output.num_rows(), rows, "rows: {sql}");
+        let explained = executor.explain(tenant().hash(), &req).await.expect(&sql);
+        assert_eq!(explained.segments_resolved, segments, "explain: {sql}");
+        let (snapshot, _) = executor
+            .resolve_snapshot(tenant().hash(), &req, &QueryAccounting::new())
+            .await
+            .expect(&sql);
+        assert_eq!(snapshot.segments.len(), segments, "pinned: {sql}");
     }
 }
 

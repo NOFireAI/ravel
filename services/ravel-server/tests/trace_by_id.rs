@@ -532,6 +532,119 @@ async fn sql_trace_id_equality_without_a_window_returns_every_span() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// A scan of [`TRACE`] with `bound` appended to its `WHERE` clause.
+fn trace_scan(bound: &str) -> String {
+    format!("SELECT span_id FROM spans WHERE trace_id = '{TRACE_HEX}'{bound}")
+}
+
+/// ` AND start_ts >= <ns>`.
+fn starts_at_or_after(ns: i64) -> String {
+    format!(" AND start_ts >= to_timestamp_nanos({ns})")
+}
+
+/// Runs each statement with no window and asserts its exact `span_id`s and the
+/// window start its audit record names.
+async fn assert_windowless_reads(
+    store: Arc<dyn ObjectStoreBackend>,
+    cases: &[(String, Vec<[u8; 8]>, i64)],
+) {
+    let running = start(store.clone(), false).await;
+    let base = format!("http://{}", running.http_addr);
+    for (sql, expected, _) in cases {
+        let ids = sql_span_ids(&base, sql, &[]).await;
+        assert_eq!(ids, want(expected), "{sql}");
+    }
+    let records = query_audit_records(store.as_ref(), &TenantId::new(TENANT)).await;
+    assert_eq!(records.len(), cases.len(), "one record a statement");
+    for (sql, _, start_ns) in cases {
+        let row = records
+            .iter()
+            .find(|row| attr(row, "query.text") == Some(sql.as_str()))
+            .unwrap_or_else(|| panic!("no audit record of {sql}"));
+        assert_eq!(
+            attr(row, "query.window_start_ns"),
+            Some(start_ns.to_string().as_str()),
+            "{sql}"
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// A trace lookup with no window that bounds `start_ts` itself reads from that
+/// bound, not from time zero: later than the one-hour default's start, and
+/// earlier than it.
+#[tokio::test]
+async fn sql_trace_id_with_a_start_ts_bound_keeps_the_lookup_bounded() {
+    let (store, now) = seeded().await;
+    let half_hour_ago = now - NS_PER_HOUR / 2;
+    let two_hours_ago = now - 2 * NS_PER_HOUR;
+    let cases = [half_hour_ago, two_hours_ago].map(|bound| {
+        (
+            trace_scan(&starts_at_or_after(bound)),
+            vec![RECENT_SPAN],
+            bound,
+        )
+    });
+    assert_windowless_reads(store, &cases).await;
+}
+
+/// A bound that admits the old spans returns every span, hours before the
+/// one-hour default's start; over several scans the smallest bound decides.
+#[tokio::test]
+async fn sql_trace_id_with_a_start_ts_bound_before_the_old_spans_returns_every_span() {
+    let (store, now) = seeded().await;
+    let old = now - 5 * NS_PER_HOUR;
+    let from_old = trace_scan(&starts_at_or_after(old));
+    let from_recent = trace_scan(&starts_at_or_after(now - NS_PER_HOUR / 2));
+    let both = vec![OLD_SPANS[0], OLD_SPANS[1], RECENT_SPAN, RECENT_SPAN];
+    assert_windowless_reads(
+        store,
+        &[
+            (
+                format!("{from_old} ORDER BY span_id"),
+                EVERY_SPAN.to_vec(),
+                old,
+            ),
+            (
+                format!("{from_old} UNION ALL {from_recent} ORDER BY span_id"),
+                both.clone(),
+                old,
+            ),
+            (
+                format!("{from_recent} UNION ALL {from_old} ORDER BY span_id"),
+                both,
+                old,
+            ),
+        ],
+    )
+    .await;
+}
+
+/// One pinned scan without a lower bound starts the whole statement at zero.
+#[tokio::test]
+async fn sql_trace_id_union_with_one_unbounded_scan_starts_at_zero() {
+    let (store, now) = seeded().await;
+    let bounded = trace_scan(&starts_at_or_after(now - NS_PER_HOUR / 2));
+    let unbounded = trace_scan("");
+    let both = vec![OLD_SPANS[0], OLD_SPANS[1], RECENT_SPAN, RECENT_SPAN];
+    assert_windowless_reads(
+        store,
+        &[
+            (
+                format!("{bounded} UNION ALL {unbounded} ORDER BY span_id"),
+                both.clone(),
+                0,
+            ),
+            (
+                format!("{unbounded} UNION ALL {bounded} ORDER BY span_id"),
+                both,
+                0,
+            ),
+        ],
+    )
+    .await;
+}
+
 /// A bound the caller gave is kept beside a `trace_id` equality: `start`
 /// alone, both bounds, and `end` alone, whose start stays one hour before it.
 #[tokio::test]
