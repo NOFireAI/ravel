@@ -249,8 +249,8 @@ The MCP server lets an AI client, such as a coding assistant, query your
 telemetry. The MCP server ships behind the `mcp` cargo feature and the
 runtime `--mcp` flag, both off by default. The published image has the
 feature, so there you pass only the flag, plus `--mcp-allowed-origins` when the
-listener is reachable from outside localhost. All nine tools are served,
-`ravel_capabilities`, `ravel_describe_data` and seven more, and every tool is
+listener is reachable from outside localhost. All ten tools are served,
+`ravel_capabilities`, `ravel_describe_data` and eight more, and every tool is
 read-only. The [MCP server guide](docs/guides/mcp-server.md) shows how to
 connect a client.
 

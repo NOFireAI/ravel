@@ -48,6 +48,7 @@
 #[cfg(feature = "sql")]
 pub mod describe;
 pub mod error;
+mod exemplar_budget;
 pub(crate) mod receipt;
 #[cfg(test)]
 mod tests;
@@ -64,6 +65,7 @@ use ravel_maintain::QueryReceipt;
 use ravel_maintain::receipt::WindowBasis;
 use ravel_maintain::receipt::{BudgetFigures, ReceiptOutcome, Refusal};
 use ravel_maintain::{AuditSubject, QueryAuditSink, QueryStatus};
+use ravel_object_store::ObjectStoreBackend;
 use ravel_promql::Value;
 use ravel_query::http::service as core;
 use ravel_query::http::{
@@ -71,7 +73,9 @@ use ravel_query::http::{
     MetadataRequest, QueryControls, QueryUsageSink, RangeOutcome, RangeRequest, TenantResolver,
     UsageStatus,
 };
-use ravel_query::{Coverage, EffectiveBudgets, QueryAdmissionController, QueryEngine, QueryStats};
+use ravel_query::{
+    Coverage, EffectiveBudgets, QueryAdmissionController, QueryEngine, QueryStats, RequestBudgets,
+};
 use ravel_tenant_resolve::Principal;
 use ravel_types::accounting::{
     CostEstimate, QueryAccounting, QueryAccountingSnapshot, QueryCostRecorder,
@@ -391,6 +395,15 @@ impl QueryService {
         self
     }
 
+    /// This service, recording usage through `sink` in place of the process's.
+    /// The MCP adapter sets one that forwards to the process's and keeps the
+    /// last read's spend, which a failed read's error does not carry.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn with_usage_sink(mut self, sink: Arc<dyn QueryUsageSink>) -> Self {
+        self.controls.usage_sink = sink;
+        self
+    }
+
     /// The subject [`Self::with_audit_subject`] set, for a transport that
     /// submits its own audit events through [`Self::controls`].
     pub fn audit_subject(&self) -> Option<&AuditSubject> {
@@ -630,6 +643,37 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &ExemplarsRequest,
     ) -> Result<ExemplarsOutcome, ServiceError> {
+        self.exemplars_run(tenant_hash, request, None).await
+    }
+
+    /// [`Self::exemplars`] under `budgets`, clamped to the engine's limits.
+    /// The segment count is checked once, before the first segment is
+    /// fetched, as every query surface checks it. Requests and bytes are
+    /// checked before each segment fetch, and again when the read ends.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn exemplars_within(
+        &self,
+        tenant_hash: TenantHash,
+        request: &ExemplarsRequest,
+        budgets: &EffectiveBudgets,
+    ) -> Result<ExemplarsOutcome, ServiceError> {
+        self.exemplars_run(tenant_hash, request, Some(budgets))
+            .await
+    }
+
+    /// The cap on the exemplars one read may match, when this process serves
+    /// exemplars.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn max_exemplars(&self) -> Option<usize> {
+        self.exemplars.as_ref().map(|state| state.max_exemplars)
+    }
+
+    async fn exemplars_run(
+        &self,
+        tenant_hash: TenantHash,
+        request: &ExemplarsRequest,
+        budgets: Option<&EffectiveBudgets>,
+    ) -> Result<ExemplarsOutcome, ServiceError> {
         let state = self
             .exemplars
             .as_ref()
@@ -647,13 +691,41 @@ impl QueryService {
         // completed one records the attempt that produced its result, as
         // `stats` reports it, the same split PromQL and SQL make.
         let live = LiveCost::new();
-        let guard = self
-            .controls
-            .usage_guard(tenant_hash, Arc::new(live.clone()));
+        let mut state = state.clone();
+        let store = budgets.map(|budgets| {
+            let budgets = RequestBudgets {
+                max_bytes_scanned: Some(budgets.max_bytes_scanned),
+                max_store_requests: Some(budgets.max_store_requests),
+                max_segments: Some(budgets.max_segments),
+            }
+            .clamp(&state.engine_config);
+            state.engine_config = budgets.applied_to(&state.engine_config);
+            let store = Arc::new(exemplar_budget::BudgetedStore::new(
+                Arc::clone(&state.store),
+                live.clone(),
+                budgets,
+            ));
+            state.store = Arc::clone(&store) as Arc<dyn ObjectStoreBackend>;
+            store
+        });
+        let spent: Arc<dyn LiveUsage> = match &store {
+            Some(store) => Arc::clone(store) as Arc<dyn LiveUsage>,
+            None => Arc::new(live.clone()),
+        };
+        let guard = self.controls.usage_guard(tenant_hash, Arc::clone(&spent));
 
-        let collected =
-            crate::exemplars::collect_within_deadline(state, tenant_hash, request, deadline, &live)
-                .await;
+        let collected = crate::exemplars::collect_within_deadline(
+            &state,
+            tenant_hash,
+            request,
+            deadline,
+            &live,
+        )
+        .await;
+        let collected = match &store {
+            Some(store) => store.settle(collected),
+            None => collected,
+        };
 
         let status = finish_usage(guard, &collected, |(_, stats)| {
             (stats.spend(), core::zero_estimate())
@@ -663,16 +735,17 @@ impl QueryService {
         let run = receipt::Run::over_request(
             self.controls.requested_budgets.as_ref(),
             BudgetFigures {
-                // An exemplar read never checks the scanned-bytes budget.
-                bytes: None,
+                // Without budgets of its own, an exemplar read never checks
+                // the scanned-bytes budget.
+                bytes: ceilings.bytes.filter(|_| budgets.is_some()),
                 ..ceilings
             },
         );
         let receipt = match &collected {
-            Ok(_) => run.answered(&live.snapshot()),
+            Ok(_) => run.answered(&spent.snapshot()),
             Err(err) => run.without_result(
                 err.receipt_outcome(),
-                Some(receipt::figures(&live.snapshot())),
+                Some(receipt::figures(&spent.snapshot())),
             ),
         };
 

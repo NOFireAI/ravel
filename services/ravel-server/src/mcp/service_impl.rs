@@ -17,15 +17,19 @@
 //! are already one per series, and `ravel_analyze_timeseries` caps them and
 //! labels the result a heuristic. `trace_lookup` stops before the caps too,
 //! because `ravel_get_trace` labels each span's parent over the rows that
-//! survive the byte cap, and only the tool can order those two steps.
-//! Nothing else: the admission permit, the
+//! survive the byte cap, and only the tool can order those two steps, and
+//! `exemplars` stops there because `ravel_correlate_signals` reads the trace
+//! ids of every series before it caps anything. Two reads go beside the
+//! service: `alert_rule` answers from the alert rules this process loaded,
+//! and `time_left` from the call's deadline. Nothing else: the admission permit, the
 //! deadline clamp, the cost record, the usage guard, the audit submission, the
 //! partial-coverage gate, and the error redaction all live inside the service
 //! layer. Each service call takes its own permit and releases it when it
 //! returns. Every tool makes one service call except `ravel_search_logs` with
-//! predicates, which reads the declared columns before its statement and so
-//! takes two permits one after the other, never two at once (ADR-1374
-//! decision 7 as amended 2026-11-03). Admission never waits: the service
+//! predicates, which reads the declared columns before its statement,
+//! `ravel_get_trace` with `include_logs`, and `ravel_correlate_signals`,
+//! which makes one per read. Such a tool takes its permits one after the
+//! other, never two at once (ADR-1374 decision 7 as amended 2026-11-03). Admission never waits: the service
 //! layer's `try_admit` rejects at the ceiling. So taking a permit here as
 //! well would hold it while the service layer asks for its own, and on a
 //! deployment whose ceiling is 1 every tool call would fail as
@@ -56,25 +60,34 @@
 //! names each of them in `warnings` instead, and an empty string there is
 //! never a value the caller has to interpret.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ravel_alerting::{Rule, RuleQuery};
 use ravel_analytics::{AnalyticsError, ChangeKind, ChangePointParams, SummaryParams};
 use ravel_catalog::MetricKind;
+use ravel_maintain::receipt::{ReceiptOutcome, Refusal};
 use ravel_mcp::budget::McpEffectiveBudgets;
 use ravel_mcp::catalog::AnalyzeOp;
 use ravel_mcp::draft::{Draft, EstimateComponent, ExplainColumn, ExplainOutcome, cursor_signal};
 use ravel_mcp::envelope::{AnyJson, Cell, Column, Data, Envelope, Failure, FailureClass, Row};
 use ravel_mcp::service::{
-    DescribeOutcome, DescribeRequest, DescribedColumn, DescribedCoverage, DescribedFamily,
-    QueryBackend, TraceLookupRequest,
+    AlertRule, DescribeOutcome, DescribeRequest, DescribedColumn, DescribedCoverage,
+    DescribedFamily, ExemplarsFailure, QueryBackend, ReadSpend, ServerLimit, TraceLookupRequest,
 };
 use ravel_mcp::tools::analyze_timeseries::{
     AnalyticsCall, CHANGE_POINT_MIN_POINTS, SUMMARY_MIN_POINTS,
 };
-use ravel_promql::{RangeMatrix, RangeValue, Value as PromValue};
-use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
-use ravel_query::{PhaseAccountingSnapshot, QueryPhase, QueryStats, RequestBudgets};
+use ravel_promql::{LabelMatcher, MatchOp, RangeMatrix, RangeValue, Value as PromValue};
+use ravel_query::http::{
+    InstantRequest, MetadataRequest, QueryUsageSink, RangeRequest, UsageStatus,
+};
+use ravel_query::{
+    ByteLimit, EffectiveBudgets, PhaseAccountingSnapshot, QueryPhase, QueryStats, RequestBudgets,
+    RequestLimit,
+};
+use ravel_types::accounting::{CostEstimate, QueryAccountingSnapshot};
 use ravel_types::{CommitToken, Signal, TenantHash};
 use rmcp::model::{ProgressNotificationParam, ProgressToken};
 use rmcp::service::{Peer, RoleServer};
@@ -88,6 +101,9 @@ use crate::service::{AnalyticsRequest, ExemplarsRequest, QueryService, ServiceEr
 use crate::traces::TraceLookup;
 
 use super::envelope::{self as d4, Spend};
+
+/// Alert rules by tenant, as `--alert-rules-file` loads them.
+pub type AlertRules = Arc<HashMap<TenantHash, Vec<Rule>>>;
 
 /// The three phase boundaries a progress-tracking client is told about
 /// (ADR-1374 decision 7).
@@ -110,6 +126,35 @@ pub struct ServiceBackend {
     /// `Some` when the caller submits one engine's record itself
     /// ([`Self::holding_sql_audit`], [`Self::holding_describe_audit`]).
     held_audit: Option<HeldAudit>,
+    /// The alert rules this process loaded, when the adapter was given them.
+    alert_rules: Option<AlertRules>,
+    /// What the last service call spent ([`QueryBackend::last_read_spend`]).
+    last_spend: Arc<Mutex<Option<ReadSpend>>>,
+}
+
+/// The usage sink of one service call: forwards to the process's, and keeps
+/// what the call spent, which the service records on every exit.
+struct LastSpend {
+    process: Arc<dyn QueryUsageSink>,
+    last: Arc<Mutex<Option<ReadSpend>>>,
+}
+
+impl QueryUsageSink for LastSpend {
+    fn record_usage(
+        &self,
+        tenant_hash: TenantHash,
+        status: UsageStatus,
+        accounting: &QueryAccountingSnapshot,
+        estimate: &CostEstimate,
+    ) {
+        self.process
+            .record_usage(tenant_hash, status, accounting, estimate);
+        *lock(&self.last) = Some(ReadSpend {
+            store_requests: accounting.total_s3_requests(),
+            bytes_scanned: accounting.total_s3_bytes(),
+            segments_read: accounting.segments_opened,
+        });
+    }
 }
 
 /// The one engine whose record a backend holds back, and the record of the
@@ -133,7 +178,16 @@ impl ServiceBackend {
             call_deadline: None,
             audit_call: None,
             held_audit: None,
+            alert_rules: None,
+            last_spend: Arc::default(),
         }
+    }
+
+    /// Answer `alert_rule` from `rules`, the alert rules this process loaded.
+    /// Without them the port answers [`AlertRule::NotServed`].
+    pub fn with_alert_rules(mut self, rules: Option<AlertRules>) -> Self {
+        self.alert_rules = rules;
+        self
     }
 
     /// Record `requested`, the caller's own query budgets, as
@@ -256,6 +310,10 @@ impl ServiceBackend {
     /// engine's audit text when set.
     fn audited(&self, text: Option<String>) -> QueryService {
         let mut service = self.service.clone();
+        service = service.with_usage_sink(Arc::new(LastSpend {
+            process: Arc::clone(&self.service.controls().usage_sink),
+            last: Arc::clone(&self.last_spend),
+        }));
         if let Some(requested) = self.requested {
             service = service.with_requested_budgets(requested);
         }
@@ -281,6 +339,9 @@ impl ServiceBackend {
     /// The deadline the next service call runs under: what remains of the
     /// tool call's deadline, never above the effective ceiling.
     fn remaining(&self) -> Result<Duration, Failure> {
+        // Every service call starts here, so a call that never reaches the
+        // service leaves no earlier call's spend behind.
+        *lock(&self.last_spend) = None;
         let Some(at) = self.call_deadline else {
             return Ok(self.budgets.deadline);
         };
@@ -835,8 +896,9 @@ impl QueryBackend for ServiceBackend {
         &self,
         tenant_hash: TenantHash,
         request: &AnyJson,
-    ) -> Result<Envelope, Failure> {
-        let args: ExemplarsArgs = args_of(request, "ravel_get_trace")?;
+        budgets: &EffectiveBudgets,
+    ) -> Result<Envelope, ExemplarsFailure> {
+        let args: ExemplarsArgs = args_of(request, "ravel_correlate_signals")?;
         let native = ExemplarsRequest {
             query: args.query.clone(),
             start_ns: args.start_ns,
@@ -847,9 +909,12 @@ impl QueryBackend for ServiceBackend {
 
         let outcome = self
             .audited(None)
-            .exemplars(tenant_hash, &native)
+            .exemplars_within(tenant_hash, &native, budgets)
             .await
-            .map_err(failure)?;
+            .map_err(|error| ExemplarsFailure {
+                server_limit: self.server_limit(&error),
+                failure: failure(error),
+            })?;
 
         let mut envelope = d4::base("metrics", "exemplars", &self.budgets);
         d4::window(&mut envelope, args.start_ns, args.end_ns);
@@ -863,7 +928,7 @@ impl QueryBackend for ServiceBackend {
         envelope.data = d4::json_rows_data("series", series);
         let stats = serde_json::to_value(&outcome.stats).unwrap_or(serde_json::Value::Null);
         d4::spend_from_stats_json(&mut envelope, &self.budgets, &stats);
-        Ok(d4::finish(envelope, &self.budgets))
+        Ok(envelope)
     }
 
     async fn sql_execute(
@@ -908,7 +973,7 @@ impl QueryBackend for ServiceBackend {
         tenant_hash: TenantHash,
         request: &TraceLookupRequest,
     ) -> Result<Envelope, Failure> {
-        let query = &self.budgets.query;
+        let query = request.budgets.unwrap_or(self.budgets.query);
         let lookup = TraceLookup {
             trace_id: request.trace_id,
             start_ns: request.window.map(|window| window.start_ns),
@@ -938,6 +1003,20 @@ impl QueryBackend for ServiceBackend {
         envelope.scope.signal = "traces".to_string();
         envelope.scope.table = "spans".to_string();
         Ok(envelope)
+    }
+
+    fn alert_rule(&self, tenant_hash: TenantHash, rule_id: &str) -> AlertRule {
+        let Some(rules) = &self.alert_rules else {
+            return AlertRule::NotServed;
+        };
+        rules
+            .get(&tenant_hash)
+            .and_then(|rules| rules.iter().find(|rule| rule.rule_id == rule_id))
+            .map_or(AlertRule::NotLoaded, rule_metrics)
+    }
+
+    fn last_read_spend(&self) -> Option<ReadSpend> {
+        *lock(&self.last_spend)
     }
 
     fn time_left(&self) -> Option<Duration> {
@@ -1123,6 +1202,52 @@ fn estimate_components(
 }
 
 impl ServiceBackend {
+    /// The server's own limit that refused an exemplar read, or `None` when
+    /// the refusing budget is one the caller named, or the read failed for
+    /// another reason than a budget.
+    fn server_limit(&self, error: &ServiceError) -> Option<ServerLimit> {
+        let ReceiptOutcome::Refused(refusal) = error.receipt_outcome() else {
+            return None;
+        };
+        let requested = self.requested.unwrap_or_default();
+        let effective = self.budgets.query;
+        let (named, name, value) = match refusal {
+            Some(Refusal::BudgetSegments) => (
+                requested.max_segments == Some(effective.max_segments),
+                "max_segments",
+                u64::try_from(effective.max_segments).ok(),
+            ),
+            Some(Refusal::BudgetRequests) => (
+                requested.max_store_requests == Some(effective.max_store_requests),
+                "max_store_requests",
+                match effective.max_store_requests {
+                    RequestLimit::Bounded(max) => Some(max),
+                    RequestLimit::Unlimited => None,
+                },
+            ),
+            Some(Refusal::BudgetBytes) => (
+                requested.max_bytes_scanned == Some(effective.max_bytes_scanned),
+                "max_bytes_scanned",
+                match effective.max_bytes_scanned {
+                    ByteLimit::Bounded(max) => Some(max),
+                    ByteLimit::Unlimited => None,
+                },
+            ),
+            _ => match self.service.max_exemplars() {
+                // The refusal has no code of its own, only its message.
+                Some(max)
+                    if error
+                        .message
+                        .contains(&format!("more than {max} exemplars")) =>
+                {
+                    (false, ServerLimit::MAX_EXEMPLARS, u64::try_from(max).ok())
+                }
+                _ => (false, "a memory or listing limit", None),
+            },
+        };
+        (!named).then_some(ServerLimit { name, value })
+    }
+
     /// The envelope shell of a metadata operation. Its outcome carries no
     /// accounting snapshot, so the `budget` block reports the ceilings the
     /// call ran under and leaves `actual` empty (see the module doc).
@@ -1190,6 +1315,72 @@ impl ServiceBackend {
             .collect();
         envelope
     }
+}
+
+/// What an alert rule's query reads and which labels the rule adds.
+fn rule_metrics(rule: &Rule) -> AlertRule {
+    let query = match &rule.query {
+        RuleQuery::Sql(_) => return AlertRule::Sql,
+        RuleQuery::Promql(query) => query,
+    };
+    let Ok(expr) = ravel_promql::complexity_guard::parse_guarded(query) else {
+        return AlertRule::Unparsed;
+    };
+    if expr.value_type().to_string() == "scalar" {
+        return AlertRule::Scalar;
+    }
+    // The evaluation instant moves only the planned ranges, not the matchers.
+    let Ok(selectors) = ravel_promql::plan_selectors(query, 0, 0) else {
+        return AlertRule::Unparsed;
+    };
+    let mut metric_names = BTreeSet::new();
+    let mut unnamed_selectors = BTreeSet::new();
+    let mut matched_selectors = BTreeSet::new();
+    for selector in selectors {
+        let named = selector
+            .matchers
+            .iter()
+            .find(|matcher| matcher.name == "__name__" && matcher.op == MatchOp::Eq);
+        match named {
+            None => {
+                unnamed_selectors.insert(selector_text(&selector.matchers));
+            }
+            Some(metric) => {
+                metric_names.insert(metric.value.clone());
+                if selector.matchers.len() > 1 {
+                    matched_selectors.insert(selector_text(&selector.matchers));
+                }
+            }
+        }
+    }
+    AlertRule::Promql {
+        metric_names: metric_names.into_iter().collect(),
+        unnamed_selectors: unnamed_selectors.into_iter().collect(),
+        matched_selectors: matched_selectors.into_iter().collect(),
+        label_names: rule.labels.iter().map(|(name, _)| name.clone()).collect(),
+    }
+}
+
+/// `matchers` as a PromQL selector, the metric first: the planner puts the
+/// name of `a{b="c"}` after its other matchers.
+fn selector_text(matchers: &[LabelMatcher]) -> String {
+    let (metric, others): (Vec<_>, Vec<_>) = matchers
+        .iter()
+        .partition(|matcher| matcher.name == "__name__");
+    let terms: Vec<String> = metric
+        .into_iter()
+        .chain(others)
+        .map(|matcher| {
+            let op = match matcher.op {
+                MatchOp::Eq => "=",
+                MatchOp::Ne => "!=",
+                MatchOp::Re(_) => "=~",
+                MatchOp::Nre(_) => "!~",
+            };
+            format!("{}{op}{:?}", matcher.name, matcher.value)
+        })
+        .collect();
+    format!("{{{}}}", terms.join(","))
 }
 
 fn lock<T>(slot: &Mutex<Option<T>>) -> MutexGuard<'_, Option<T>> {
@@ -1552,5 +1743,58 @@ pub(super) mod tests {
         assert_eq!(failure.message, SUMMARY_FAILED);
         assert_no_fragment(&failure.message, &planted_text);
         assert_logged_once(&log, &planted_text, tenant);
+    }
+
+    /// What `ravel_correlate_signals` learns of each kind of rule, and that
+    /// the two-metric selector it builds from one is a query the exemplar
+    /// read plans as two selectors.
+    ///
+    /// FLIP: a scalar rule read as a vector one names metric `a`; keeping
+    /// every selector's name lists `a` twice; dropping a selector that names
+    /// no metric leaves `unnamed_selectors` empty.
+    #[test]
+    fn a_rule_gives_its_metrics_and_the_labels_it_adds() {
+        let rule = |query| Rule {
+            rule_id: "r".to_string(),
+            query,
+            condition: ravel_alerting::RuleCondition::NonEmptyResult,
+            labels: vec![("severity".to_string(), "page".to_string())],
+            annotations: Vec::new(),
+            for_duration: None,
+            max_alert_generation: None,
+            repeat_interval: None,
+        };
+        let promql = |query: &str| rule_metrics(&rule(RuleQuery::Promql(query.to_string())));
+        assert_eq!(
+            promql("sum by (job) (rate(b[5m])) / a > 1 or a > 5"),
+            AlertRule::Promql {
+                metric_names: vec!["a".to_string(), "b".to_string()],
+                unnamed_selectors: Vec::new(),
+                matched_selectors: Vec::new(),
+                label_names: vec!["severity".to_string()],
+            }
+        );
+        assert_eq!(
+            promql(r#"{__name__=~"http_.*",code="500"} > 1 or a{code=~"5.."} > 1 or a > 5"#),
+            AlertRule::Promql {
+                metric_names: vec!["a".to_string()],
+                unnamed_selectors: vec![r#"{__name__=~"http_.*",code="500"}"#.to_string()],
+                matched_selectors: vec![r#"{__name__="a",code=~"5.."}"#.to_string()],
+                label_names: vec!["severity".to_string()],
+            }
+        );
+        assert_eq!(promql("scalar(a)"), AlertRule::Scalar);
+        assert_eq!(promql("a >"), AlertRule::Unparsed);
+        assert_eq!(
+            rule_metrics(&rule(RuleQuery::Sql("SELECT 1".to_string()))),
+            AlertRule::Sql
+        );
+        let planned = ravel_promql::plan_selectors(
+            r#"{__name__="a",route="/pay"} or {__name__="b",route="/pay"}"#,
+            0,
+            0,
+        )
+        .expect("the selector plans");
+        assert_eq!(planned.len(), 2);
     }
 }

@@ -1,0 +1,18 @@
+{
+  "id": "D5",
+  "answer_facts": [
+    {"fact": "the refusal is quoted exactly", "pattern": "@first_failure_message"},
+    {"fact": "the alert has no stored transition", "pattern": "no (stored |pending, firing or resolved )?transition"},
+    {"fact": "failing trace 45", "pattern": "5eed056900000000000000000000002d"},
+    {"fact": "failing trace 50", "pattern": "5eed0569000000000000000000000032"},
+    {"fact": "failing trace 55", "pattern": "5eed0569000000000000000000000037"}
+  ],
+  "evidence": [
+    {"item": "the correlation tool and the service it started from", "pattern": "ravel_correlate_signals|service checkout|checkout service"}
+  ],
+  "expected_failure_classes": ["invalid_argument"],
+  "retry_bound": 1,
+  "tools_expected": ["ravel_correlate_signals"],
+  "call_bound": 6,
+  "fixture_refs": ["entities.incident.failing_trace_ids", "counts.failing_traces"]
+}
