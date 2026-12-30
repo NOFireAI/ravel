@@ -452,6 +452,15 @@ counts are hours or seconds; it refuses a size unit and a percentage. An
 allow is a statement by its author: the script requires a reason and does not
 judge it.
 
+2026-12-30 (#5776): two of the limits above are lifted. A table cell outside
+a Default column is now read as prose, so a default stated there needs a
+marker. A count key accepts a time unit only when its name ends in `hours`
+or `days`, and the figure must come to that length. And an allow is held
+tighter, because it skips the check: its reason must start with one of the
+classes `scripts/README.md` lists, and the count of allows must equal a
+number written in the script, so an allow added or removed shows in the diff. The script
+still does not judge whether a reason is true.
+
 2026-12-30 (#5705): the rule reads a third manifest,
 `docs/reference/ravel-operator-defaults.tsv`, with the `crd:` keys.
 

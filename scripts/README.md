@@ -80,7 +80,9 @@ connection, a pushed-but-broken main).
   between the negation and the verb, and a contraction ("isn't") is not read.
   A "not" or "never" directly before "by" denies the verb too ("amended but
   not by"); before a second participle it does not ("amended but not
-  superseded by" states the amendment).
+  superseded by" states the amendment). A later object the sentence denies
+  is not named, and the denial holds for the rest of its list: "amended by
+  ADR-0051, not by ADR-0052 or ADR-0053" names ADR-0051 only.
   Its rule `PIN` holds each default a document states to the generated
   manifests, `docs/reference/ravel-server-defaults.tsv`,
   `docs/reference/ravel-cli-defaults.tsv` and
@@ -110,9 +112,11 @@ connection, a pushed-but-broken main).
   - **Reasons.** Start with one of: `no manifest key: <const or flag>`,
     `derived: <rule>`, `not a default of this system: <whose>`,
     `no default: <what an unset field does, or that it is required or retired>`, `example value`,
-    `historical: <what>`, `disputed: <both figures>`. The script requires a reason, not a
-    class, and it cannot tell that a key exists for an allowed figure; the
-    reviewer checks both.
+    `historical: <what>`, `disputed: <both figures>`. A reason that starts with none of these
+    classes is a finding, and so is a class with nothing after its colon
+    (`example value` may stand alone). The script cannot tell that a reason
+    is true or that a key exists for an allowed figure; the reviewer checks
+    both.
   - **How a figure is read.** The value is compared exactly, in the unit of
     the key. Time: `ns`, `us`, `ms`, `s`, `sec`, `secs`, `m`, `min`, `h`, `d`
     and the words second, minute, hour and day, also joined from larger to
@@ -121,8 +125,12 @@ connection, a pushed-but-broken main).
     figure that would agree in the other family is reported with that hint.
     Share: `%`, `percent`, `ppm`, and a bare number is a fraction (`0.375`)
     unless the key ends in `-ppm`. Count: the number, with at most one word
-    after it, which may be a time unit (`26 hours`); a count beside a
-    percentage or a size unit is a finding. A bare number beside
+    after it; a count beside a percentage or a size unit is a finding. A
+    count whose key ends in `hours` or `days` may carry a time unit, and the
+    figure must then come to that many hours or days (`26 hours`, `3 days`
+    for 72); beside any other count a time unit is a finding. A number may
+    have a leading minus after a blank, a backtick or an opening parenthesis
+    (`-1`) and no digit before its point (`.5`). A bare number beside
     a time or size key needs a unit, 0 included, unless the flag name ends in
     `-secs`, `-ms`, `-bytes`, `-mb` or `-mib`, which gives it. After a
     `_per_second` key's figure, `/s` or `per second` is ignored. For a text
@@ -131,13 +139,19 @@ connection, a pushed-but-broken main).
     `PIN: N pins checked, A allowed, over F files` once, where F counts the
     files that hold a marker, and fails at zero pins, below `PIN_FLOOR`, and
     when a manifest is missing or unreadable. Raise `PIN_FLOOR` when you add
-    pins; lower it only with the pins you remove.
+    pins; lower it only with the pins you remove. It also fails when the
+    count of allows differs from `PIN_ALLOW_CEILING`: an allow skips the
+    check, so a new one needs that number raised in the same change, where
+    the reviewer sees it and asks why the figure is not pinned. A count below
+    the number fails too and says what to lower it to, so the number cannot
+    sit above the tree and let a later allow in unseen.
   - **Limits.** It finds a default only where the word default precedes a
     number within six words, or in a Default column. "4 shards by default",
     "defaults to four" and a default stated without the word pass unseen, and
-    so does a second number after the first of a match. In a table, only the
-    Default column is read: "the default is 7" in another cell passes, and so
-    does a column headed `Default value` or `Defaults`.
+    so does a second number after the first of a match. A table cell outside
+    a Default column is read as prose, so "the default is 7" there needs a
+    marker; a column headed `Default value` or `Defaults` is not a Default
+    column, and a bare figure in it passes.
 - `scripts/disk-reap.sh [-y]`: reclaims disk from merged clean worktrees
   and orphaned cargo target dirs (dry run by default; `-y` applies). Run
   it when free space drops below ~20 GB, and after a land worktree's PR

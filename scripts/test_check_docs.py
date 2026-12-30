@@ -62,6 +62,8 @@ class RepoCase(unittest.TestCase):
         check_docs.ADRLINK_PAIR_FLOOR = 0  # a fixture tree holds few records
         self._saved_pin_floor = check_docs.PIN_FLOOR
         check_docs.PIN_FLOOR = 0
+        self._saved_allow_ceiling = check_docs.PIN_ALLOW_CEILING
+        check_docs.PIN_ALLOW_CEILING = None
         check_docs.REPO_ROOT = self.root
         check_docs.BASELINE_PATH = os.path.join(self.root, "scripts", "docs_lint_baseline.txt")
 
@@ -70,6 +72,7 @@ class RepoCase(unittest.TestCase):
         check_docs.BASELINE_PATH = self._saved_baseline
         check_docs.ADRLINK_PAIR_FLOOR = self._saved_floor
         check_docs.PIN_FLOOR = self._saved_pin_floor
+        check_docs.PIN_ALLOW_CEILING = self._saved_allow_ceiling
         shutil.rmtree(self.root, ignore_errors=True)
 
     def write(self, files):
@@ -549,6 +552,28 @@ class TestAdrLink(RepoCase):
             self.keys({**records, "0003": self.PLAIN + "\n\nNot amended by ADR-0001; amends ADR-0002."}),
             [("0003", "ADR-0003 prose states Amends: ADR-0002, no structured line")])
 
+    def test_a_denied_object_after_a_stated_one_is_not_named(self):
+        records = {"0001": self.PLAIN, "0002": self.PLAIN}
+        want = [("0003", "ADR-0003 prose states Amended-by: ADR-0001, no structured line")]
+        records["0004"] = self.PLAIN
+        for tail in (", not by ADR-0002", " and never by ADR-0002", ", but not ADR-0002",
+                     ", not by ADR-0002 or ADR-0004", ", not by ADR-0002, ADR-0004",
+                     ", not by [ADR-0002](0002-x.md) or [ADR-0004](0004-x.md)"):
+            with self.subTest(tail=tail):
+                self.assertEqual(self.keys(
+                    {**records, "0003": self.PLAIN + f"\n\nAmended by ADR-0001{tail}."}), want)
+        # A denial inside a parenthesis ends with it.
+        for text in ("Amended by ADR-0001 (not ADR-0002), ADR-0004.",
+                     "Amended by ADR-0001 (the seal rule, not ADR-0002's cursor) and ADR-0004."):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    [k for _, k in self.keys({**records, "0003": self.PLAIN + "\n\n" + text})],
+                    ["ADR-0003 prose states Amended-by: ADR-0001, no structured line",
+                     "ADR-0003 prose states Amended-by: ADR-0004, no structured line"])
+        # Without the denial both are named.
+        self.assertEqual(len(self.keys(
+            {**records, "0003": self.PLAIN + "\n\nAmended by ADR-0001 and ADR-0002."})), 2)
+
     def test_frozen_row_still_names_its_superseder(self):
         records = {"2023": self.PLAIN + "\nSuperseded-by: ADR-0002 (d1)",
                    "0002": self.PLAIN + "\nSupersedes: ADR-2023 (d1)"}
@@ -813,10 +838,31 @@ class TestPin(RepoCase):
 
     def test_count_takes_a_time_unit_and_refuses_a_size_unit(self):
         mark = "<!-- pin: cli:cluster status:--claim-hours -->"
-        self.assertEqual(self.pin(f"It defaults to 72 hours {mark}.\n"), [])
+        for good in ("72 hours", "72h", "3 days", "72"):
+            self.assertEqual(self.pin(f"It defaults to {good} {mark}.\n"), [], good)
         for bad in ("72 MiB", "72 bytes", "72 GB"):
             self.assertOne(self.pin(f"It defaults to {bad} {mark}.\n"),
                            "beside a count", "72 count")
+
+    def test_count_of_hours_checks_the_time_unit_beside_it(self):
+        mark = "<!-- pin: cli:cluster status:--claim-hours -->"
+        for bad in ("72 min", "72 s", "72 days", "71 hours"):
+            self.assertOne(self.pin(f"It defaults to {bad} {mark}.\n"),
+                           "is not the default", "72 count")
+        # A count whose name gives no time unit takes none.
+        self.assertOne(self.pin("It defaults to 4 hours <!-- pin: server:--shards -->.\n"),
+                       "beside a count", "4 count")
+
+    def test_negative_and_pointed_numbers_are_numbers(self):
+        for text in ("The default is -1.\n", "The default is .5 of it.\n",
+                     "The default is -.5 of it.\n", "The default is `-1`.\n",
+                     "The default (-1) stands.\n"):
+            self.assertOne(self.pin(text), "has no pin or allow")
+        # A hyphen inside a word or a range is not a minus sign.
+        self.assertOne(self.pin("The default is 4-way.\n"), "default 4-way has no pin")
+        self.assertOne(
+            self.pin("It defaults to -1 <!-- pin: server:--shards -->.\n"),
+            "-1 is not the default")
 
     def test_rate_key_ignores_per_second(self):
         for rate in ("100 MB/s", "100 MB per second"):
@@ -873,9 +919,19 @@ class TestPin(RepoCase):
         self.assertEqual(self.pin(
             head + "| `--x` | 9 | m <!-- pin-allow: example value --> |\n"), [])
 
-    def test_table_without_a_default_column_is_not_read(self):
+    def test_cell_outside_a_default_column_is_read_as_prose(self):
+        head = "| Flag | Value |\n|---|---|\n"
+        self.assertOne(self.pin(head + "| `--shards` | default 9 |\n"),
+                       "line 3:", "default 9 has no pin or allow")
         self.assertEqual(self.pin(
-            "| Flag | Value |\n|---|---|\n| `--shards` | default 9 |\n"), [])
+            head + "| `--shards` | default 4 <!-- pin: server:--shards --> |\n"), [])
+        self.assertEqual(self.pin(head + "| `--shards` | 9 |\n"), [])
+        # Beside a Default column too, and the Default cell itself is not prose.
+        head = "| Flag | Default | Meaning |\n|---|---|---|\n"
+        pinned = "| `--shards` | 4 <!-- pin: server:--shards --> | "
+        self.assertOne(self.pin(head + pinned + "the default is 9 |\n"),
+                       "default 9 has no pin or allow")
+        self.assertEqual(self.pin(head + pinned + "a default of some kind |\n"), [])
 
     def test_default_header_may_carry_one_word_before_it(self):
         row = "|---|---|\n| shards | 9 |\n"
@@ -962,6 +1018,31 @@ class TestPin(RepoCase):
         text = "The default is 4 <!-- pin: server:--shards -->.\n"
         self.assertEqual(self.floor(text, 1), [])
         self.assertEqual(self.floor(text, 2), ["1 pins, below the floor of 2"])
+
+    def test_allow_ceiling(self):
+        text = ("One default is 4 <!-- pin: server:--shards -->.\n\n"
+                "One default is 9 <!-- pin-allow: example value -->.\n\n"
+                "One default is 8 <!-- pin-allow: derived: cores -->.\n")
+        check_docs.PIN_ALLOW_CEILING = 2
+        self.assertEqual(self.floor(text, 1), [])
+        check_docs.PIN_ALLOW_CEILING = 1
+        keys = self.floor(text, 1)
+        self.assertOne(keys, "2 allows, above the ceiling of 1", "PIN_ALLOW_CEILING")
+        # A count below it fails too, or the number could drift above the tree.
+        check_docs.PIN_ALLOW_CEILING = 3
+        self.assertOne(self.floor(text, 1), "2 allows, below the ceiling of 3",
+                       "lower PIN_ALLOW_CEILING to 2")
+
+    def test_allow_reason_starts_with_a_known_class(self):
+        for good in ("example value", "example value: a share an operator may set",
+                     "derived: max(1, cores - 1)", "no manifest key: a::B",
+                     "no default: the field is required", "historical: an earlier default",
+                     "not a default of this system: ingress-nginx", "disputed: 4 and 8"):
+            self.assertEqual(self.pin(f"The default is 9 <!-- pin-allow: {good} -->.\n"), [], good)
+        for bad in ("x", "see the code", "derived", "derived:", "Derived: cores",
+                    "example values", "operator CRD default, pinned by #5705"):
+            self.assertOne(self.pin(f"The default is 9 <!-- pin-allow: {bad} -->.\n"),
+                           "pin-allow reason starts with no known class")
 
     def test_missing_or_unreadable_manifest_fails(self):
         server, cli, operator = check_docs.PIN_MANIFESTS
