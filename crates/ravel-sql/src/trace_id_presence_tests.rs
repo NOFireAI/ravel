@@ -4,8 +4,9 @@
 
 #![allow(clippy::expect_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::catalog::TableProvider;
 use datafusion::common::ScalarValue;
@@ -19,9 +20,11 @@ use ravel_logseg::key_index::KeyType;
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogReader, RlogWriter, stream_attrs_bytes};
-use ravel_object_store::instrument::InstrumentedStore;
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use ravel_object_store::{
+    Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, ObjectMeta, ObjectStoreBackend,
+    PageToken, PutOptions, PutOutcome, StoreError,
+};
 use ravel_query::PhaseAccounting;
 use ravel_query::{
     BlockRangeFetcher, EngineConfig, LogSegmentFetcher, SegmentFetcher, SpanSegmentFetcher,
@@ -40,6 +43,47 @@ use crate::{CeilingBreach, LogsTableProvider, SessionPrincipal, TenantDelegating
 
 const TENANT: TenantHash = TenantHash([7u8; 16]);
 const COL_TRACE_ID: u32 = 6;
+
+/// A [`MemoryStore`] that records the key and range of every GET, in order.
+#[derive(Default)]
+struct RecordingStore {
+    inner: MemoryStore,
+    gets: Mutex<Vec<(String, GetRange)>>,
+}
+
+#[async_trait]
+impl ObjectStoreBackend for RecordingStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        self.inner.put(key, data, opts).await
+    }
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.gets
+            .lock()
+            .expect("lock")
+            .push((key.to_string(), range.clone()));
+        self.inner.get(key, range).await
+    }
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
 
 /// One record: its service, and whether it carries a trace id and a span id.
 #[derive(Clone, Copy, Debug)]
@@ -121,19 +165,22 @@ const SETUPS: [Setup; 8] = [
 ];
 
 struct Fixture {
-    store: Arc<InstrumentedStore<MemoryStore>>,
+    store: Arc<RecordingStore>,
     segments: Vec<SegmentRef>,
     /// Per object, per block: whether PAGE_DIR lists a `trace_id` page.
     trace_pages: Vec<Vec<bool>>,
+    /// Per object: the byte range of its BLOCKS section.
+    blocks_sections: Vec<std::ops::Range<u64>>,
     index_trace_id: bool,
 }
 
 impl Fixture {
     /// One object per entry of `objects`, `per_block` records to a block.
     async fn new(objects: &[Vec<Row>], per_block: usize, index_trace_id: bool) -> Self {
-        let store = Arc::new(InstrumentedStore::new(MemoryStore::new()));
+        let store = Arc::new(RecordingStore::default());
         let mut segments = Vec::new();
         let mut trace_pages = Vec::new();
+        let mut blocks_sections = Vec::new();
         let mut ts = 0i64;
         for (n, rows) in objects.iter().enumerate() {
             let cfg = RlogConfig {
@@ -162,6 +209,11 @@ impl Fixture {
             let bytes = w.finish().expect("finish");
             let dirs = RlogReader::new(&bytes, &cfg).expect("open").directories();
             trace_pages.push(trace_page_blocks(dirs.page_dir()));
+            let footer = ravel_logseg::footer::open(&bytes).expect("footer");
+            let section = footer
+                .section(ravel_logseg::footer::kind::BLOCKS)
+                .expect("BLOCKS");
+            blocks_sections.push(section.offset..section.offset + section.len);
             let key = format!("logs/presence-{n}.rlog");
             segments.push(SegmentRef {
                 data_object_key: key.clone(),
@@ -190,6 +242,7 @@ impl Fixture {
             store,
             segments,
             trace_pages,
+            blocks_sections,
             index_trace_id,
         }
     }
@@ -233,24 +286,85 @@ impl Fixture {
             .with_block_range_threshold(1)
     }
 
+    /// The fetcher the cost tests read through: every object is above the plan
+    /// bound, the coverage crossover is the default one, the 64-byte probe
+    /// holds no whole tail section, and no gap is bridged. `break_even` is the
+    /// projection break-even, which a full drain needs to decide its route
+    /// from its sample.
+    fn default_coverage_fetcher(&self, route: Route, break_even: Option<u64>) -> LogSegmentFetcher {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&self.store) as _;
+        self.fetcher(setup(route, false, self.index_trace_id))
+            .with_block_range(
+                BlockRangeFetcher::new(store)
+                    .with_suffix_len(64)
+                    .with_coalesce_gap(0),
+            )
+            .with_block_range_threshold(1)
+            .with_projection_break_even_bytes(break_even)
+    }
+
+    /// The wire bytes of `get` when it reads any BLOCKS byte, `None` when it
+    /// reads the footer or directories alone.
+    fn block_read(&self, (key, range): &(String, GetRange)) -> Option<u64> {
+        let n = self
+            .segments
+            .iter()
+            .position(|seg| seg.data_object_key == *key)
+            .expect("a fixture object");
+        let size = self.segments[n].object_size;
+        let (start, end) = match *range {
+            GetRange::Full => (0, size),
+            GetRange::Range(start, end) => (start, end.min(size)),
+            GetRange::Suffix(len) => (size.saturating_sub(len), size),
+        };
+        let blocks = &self.blocks_sections[n];
+        (start < blocks.end && blocks.start < end).then_some(end - start)
+    }
+
+    /// The first `planned` of `gets` are the plan's, which ends before the
+    /// scan starts. The rest are split by what they read, because the SQL scan
+    /// charges its probe and its block reads to one accounting handle.
+    fn phase_gets(&self, gets: &[(String, GetRange)], planned: usize) -> PhaseGets {
+        let block_reads = |gets: &[(String, GetRange)]| {
+            gets.iter()
+                .filter(|get| self.block_read(get).is_some())
+                .count()
+        };
+        let (plan, rest) = gets.split_at(planned);
+        let scan = block_reads(rest);
+        PhaseGets {
+            plan: planned,
+            plan_block_reads: block_reads(plan),
+            probe: rest.len() - scan,
+            scan,
+        }
+    }
+
     async fn run(&self, setup: Setup, prune: bool, sql: &str) -> Run {
+        self.run_through(self.fetcher(setup), setup, prune, sql)
+            .await
+    }
+
+    async fn run_through(
+        &self,
+        fetcher: LogSegmentFetcher,
+        setup: Setup,
+        prune: bool,
+        sql: &str,
+    ) -> Run {
         assert_eq!(setup.index_trace_id, self.index_trace_id);
+        self.store.gets.lock().expect("lock").clear();
         let accounting = PhaseAccounting::new();
-        let provider = LogsTableProvider::new(
-            self.snapshot(),
-            TENANT,
-            self.fetcher(setup),
-            accounting.clone(),
-        )
-        .with_declared_columns(vec![
-            DeclaredColumn::new("note", DeclaredType::Str),
-            DeclaredColumn::new("code", DeclaredType::I64),
-        ])
-        .with_key_index(KeyIndexDeclaration {
-            columns: Vec::new(),
-            trace_id: setup.index_trace_id,
-        })
-        .with_trace_id_presence_prune(prune);
+        let provider = LogsTableProvider::new(self.snapshot(), TENANT, fetcher, accounting.clone())
+            .with_declared_columns(vec![
+                DeclaredColumn::new("note", DeclaredType::Str),
+                DeclaredColumn::new("code", DeclaredType::I64),
+            ])
+            .with_key_index(KeyIndexDeclaration {
+                columns: Vec::new(),
+                trace_id: setup.index_trace_id,
+            })
+            .with_trace_id_presence_prune(prune);
         let mut config = SqlConfig::default();
         config.engine.sql_partition_count = Some(match setup.route {
             Route::Fast => 1,
@@ -293,10 +407,27 @@ impl Fixture {
             }
         }
         rows.sort();
+        let gets = self.store.gets.lock().expect("lock").clone();
+        assert_eq!(
+            gets.len() as u64,
+            accounting.pooled_snapshot().s3_requests(AccountedOp::Get),
+            "every GET is accounted"
+        );
+        let planned = accounting.plan().snapshot().s3_requests(AccountedOp::Get) as usize;
         Run {
             rows,
             scans: scan_counts(&plan),
             fast_path_scans: metric_total(&plan, METRIC_FAST_PATH_SCANS),
+            opens: (
+                metric_total(&plan, "fast_path_ranged_segments"),
+                metric_total(&plan, "fast_path_whole_object_segments"),
+            ),
+            phase_gets: self.phase_gets(&gets, planned),
+            scan_bytes: gets[planned..]
+                .iter()
+                .filter_map(|get| self.block_read(get))
+                .sum(),
+            gets,
             get_bytes: accounting.pooled_snapshot().s3_bytes(AccountedOp::Get),
         }
     }
@@ -334,7 +465,57 @@ struct Run {
     /// One entry per `LogsScanExec`, in plan order.
     scans: Vec<ScanCounts>,
     fast_path_scans: usize,
+    /// Fast-path segments opened (ranged, whole).
+    opens: (usize, usize),
+    phase_gets: PhaseGets,
+    /// Wire bytes, as transferred, of the scan's GETs that read BLOCKS.
+    scan_bytes: u64,
+    /// Every GET's key and range, in order.
+    gets: Vec<(String, GetRange)>,
     get_bytes: u64,
+}
+
+impl Run {
+    /// The ranges read of object `n`, in order.
+    fn gets_of(&self, n: usize) -> Vec<&GetRange> {
+        let key = format!("logs/presence-{n}.rlog");
+        self.gets
+            .iter()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, range)| range)
+            .collect()
+    }
+}
+
+/// GET requests per phase of one statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhaseGets {
+    plan: usize,
+    /// The plan GETs that read any BLOCKS byte.
+    plan_block_reads: usize,
+    /// GETs of a footer or directories.
+    probe: usize,
+    /// GETs that read any BLOCKS byte, a whole-object GET included.
+    scan: usize,
+}
+
+/// The GETs of a statement that has no plan phase.
+const fn gets(probe: usize, scan: usize) -> PhaseGets {
+    PhaseGets {
+        plan: 0,
+        plan_block_reads: 0,
+        probe,
+        scan,
+    }
+}
+
+const fn planned(plan: usize, plan_block_reads: usize, probe: usize, scan: usize) -> PhaseGets {
+    PhaseGets {
+        plan,
+        plan_block_reads,
+        probe,
+        scan,
+    }
 }
 
 fn scan_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<ScanCounts> {
@@ -471,6 +652,31 @@ async fn the_executor_reaches_the_trace_id_presence_prune() {
         .expect("collect");
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 7);
     assert_eq!(scan_counts(&plan), vec![counts(6, 4, 2)]);
+
+    // `ravel-cli sql explain --analyze` prints this string.
+    let analyzed = executor
+        .plan_pinned(
+            TENANT,
+            f.snapshot(),
+            "SELECT ts FROM logs WHERE trace_id IS NOT NULL",
+            &QueryAccounting::new(),
+            &[],
+        )
+        .await
+        .expect("plan")
+        .execute_analyzed()
+        .await
+        .expect("analyzed");
+    assert_eq!(analyzed.rows, 7);
+    let scan = analyzed
+        .plan_with_metrics
+        .lines()
+        .find(|line| line.trim_start().starts_with("LogsScanExec"))
+        .expect("a scan line");
+    assert!(
+        scan.contains("blocks_pruned_without_trace_id=2,") && scan.contains("blocks_scanned=4,"),
+        "{scan}"
+    );
 }
 
 /// A segment no block of which has a `trace_id` page has no block opened, and
@@ -527,7 +733,7 @@ impl Fixture {
         let seg = &self.segments[0];
         let object = self
             .store
-            .get(&seg.data_object_key, ravel_object_store::GetRange::Full)
+            .get(&seg.data_object_key, GetRange::Full)
             .await
             .expect("get");
         let footer = ravel_logseg::footer::open(&object.data).expect("footer");
@@ -535,6 +741,178 @@ impl Fixture {
             .section(ravel_logseg::footer::kind::BLOCKS)
             .expect("BLOCKS");
         seg.object_size - blocks.len + 64
+    }
+}
+
+/// `blocks` two-record blocks, the first `traced` of them with trace ids.
+fn blocks(traced: usize, blocks: usize) -> Vec<Row> {
+    (0..2 * blocks)
+        .map(|i| row((i < 2 * traced).then_some(1), true))
+        .collect()
+}
+
+/// Six objects. The first is the largest, so a full drain takes it first and
+/// it is the sample of a one-partition drain.
+fn one_larger(first: Vec<Row>, rest: Vec<Row>) -> Vec<Vec<Row>> {
+    let mut objects = vec![rest; 6];
+    objects[0] = first;
+    objects
+}
+
+const WIDE: &str = "SELECT * FROM logs WHERE trace_id IS NOT NULL";
+const FAST: Setup = setup(Route::Fast, true, false);
+const PLANNED: Setup = setup(Route::Planned, true, false);
+
+impl Fixture {
+    /// `sql` with the prune on and off, through
+    /// [`Self::default_coverage_fetcher`].
+    async fn cost(&self, setup: Setup, break_even: Option<u64>, sql: &str) -> (Run, Run) {
+        let fetcher = || self.default_coverage_fetcher(setup.route, break_even);
+        let on = self.run_through(fetcher(), setup, true, sql).await;
+        let off = self.run_through(fetcher(), setup, false, sql).await;
+        assert_eq!(on.rows, off.rows, "{setup:?} {sql}");
+        (on, off)
+    }
+}
+
+/// Every block has trace ids, so the conjunct can prune nothing. The drain's
+/// one sample open reads its directories and then the whole object, which
+/// decides the drain for whole objects; each of the other five objects is one
+/// whole GET with no probe, the request the statement issues without the
+/// prune.
+///
+/// Fails against a conjunct that overrides the decision: every object pays the
+/// sample's directory reads.
+#[tokio::test]
+async fn a_conjunct_that_prunes_nothing_costs_one_sample_open() {
+    let f = Fixture::new(&one_larger(blocks(9, 9), blocks(8, 8)), 2, false).await;
+    let (on, off) = f.cost(FAST, Some(1), WIDE).await;
+    assert_eq!(off.phase_gets, gets(0, 6));
+    assert_eq!(off.opens, (0, 6));
+    assert_eq!(on.phase_gets, gets(4, 6));
+    assert_eq!(on.opens, (1, 5));
+    assert_eq!(on.scan_bytes, off.scan_bytes);
+    assert_eq!(on.scans, vec![counts(49, 49, 0)]);
+    assert_eq!(on.gets_of(0).last(), Some(&&GetRange::Full));
+    for n in 1..6 {
+        assert_eq!(on.gets_of(n), [&GetRange::Full], "object {n}");
+        assert_eq!(off.gets_of(n), [&GetRange::Full], "object {n}");
+    }
+
+    // A narrow projection is ranged with or without the conjunct.
+    let narrow = "SELECT ts FROM logs WHERE trace_id IS NOT NULL";
+    let (on, off) = f.cost(FAST, Some(1), narrow).await;
+    assert_eq!(on.phase_gets, gets(24, 24));
+    assert_eq!(on.gets, off.gets);
+
+    // With no break-even the drain takes no sample, so no decision ends the
+    // conjunct's ranged opens and each object pays the directory reads.
+    let (on, off) = f.cost(FAST, None, WIDE).await;
+    assert_eq!(off.phase_gets, gets(0, 6));
+    assert_eq!(on.phase_gets, gets(24, 6));
+    assert_eq!(on.opens, (6, 0));
+}
+
+/// Objects with prunable blocks. The largest object is the drain's sample.
+///
+/// When it is mixed its crossover places a range, the drain keeps ranged
+/// opens, and an object with no trace id moves no block byte. When it has
+/// trace ids in every block the drain decides for whole objects, and the
+/// objects after it are pruned at decode: the same bytes as without the
+/// prune, and the same blocks opened as on the ranged route.
+///
+/// The second case fails against a whole open that drops the prune once the
+/// drain is decided: the rows are equal and all 44 blocks are opened.
+#[tokio::test]
+async fn prunable_objects_cost_fewer_scan_bytes_or_fewer_decodes() {
+    let rest = [blocks(0, 8), blocks(4, 8), blocks(0, 8), blocks(4, 8)];
+
+    let mixed_first = [&[blocks(4, 12)], &rest[..]].concat();
+    let f = Fixture::new(&mixed_first, 2, false).await;
+    let (on, off) = f.cost(FAST, Some(1), WIDE).await;
+    assert_eq!(off.phase_gets, gets(0, 5));
+    assert_eq!(on.phase_gets, gets(20, 3));
+    assert_eq!(on.opens, (5, 0));
+    assert_eq!(on.scans, vec![counts(44, 12, 32)]);
+    assert_eq!(off.scans, vec![counts(44, 44, 0)]);
+    assert!(
+        on.scan_bytes < off.scan_bytes,
+        "{} pruned scan bytes, {} unpruned",
+        on.scan_bytes,
+        off.scan_bytes
+    );
+
+    let traced_first = [&[blocks(12, 12)], &rest[..]].concat();
+    let f = Fixture::new(&traced_first, 2, false).await;
+    let (on, off) = f.cost(FAST, Some(1), WIDE).await;
+    assert_eq!(off.phase_gets, gets(0, 5));
+    assert_eq!(on.phase_gets, gets(4, 5));
+    assert_eq!(on.opens, (1, 4));
+    assert_eq!(on.scans, vec![counts(44, 20, 24)]);
+    assert_eq!(off.scans, vec![counts(44, 44, 0)]);
+    assert_eq!(on.scan_bytes, off.scan_bytes);
+
+    // A sample open that keeps no block reports no crossover, so the drain
+    // keeps ranged opens although every other object is then read whole.
+    let empty_first = [blocks(0, 12), blocks(8, 8), blocks(8, 8)];
+    let f = Fixture::new(&empty_first, 2, false).await;
+    let (on, off) = f.cost(FAST, Some(1), WIDE).await;
+    assert_eq!(off.phase_gets, gets(0, 3));
+    assert_eq!(on.phase_gets, gets(12, 2));
+    assert_eq!(on.opens, (3, 0));
+    assert_eq!(on.scans, vec![counts(28, 16, 12)]);
+}
+
+/// On the planned route the conjunct plans an object from its directories.
+/// A window that clips the object is otherwise planned by reading the blocks
+/// it may touch.
+#[tokio::test]
+async fn the_planned_route_plans_the_conjunct_without_block_reads() {
+    let f = Fixture::new(&[blocks(4, 8)], 2, false).await;
+    for (window, on_gets, off_gets) in [
+        ("", planned(4, 0, 0, 2), planned(4, 0, 2, 2)),
+        (
+            " AND ts <= to_timestamp_nanos(15)",
+            planned(4, 0, 0, 2),
+            planned(4, 1, 0, 0),
+        ),
+    ] {
+        let sql = format!("{WIDE}{window}");
+        let (on, off) = f.cost(PLANNED, Some(1), &sql).await;
+        assert_eq!(
+            (on.phase_gets, off.phase_gets),
+            (on_gets, off_gets),
+            "{sql}"
+        );
+        assert_eq!(on.scans[0].scanned, 4, "{sql}");
+    }
+}
+
+/// A statement without the conjunct issues the same requests with the prune
+/// on and off, and the per-phase counts it issued before the prune existed.
+#[tokio::test]
+async fn a_statement_without_the_conjunct_issues_the_same_requests() {
+    let f = Fixture::new(&one_larger(blocks(5, 10), blocks(4, 8)), 2, false).await;
+    for (setup, sql, want) in [
+        (FAST, "SELECT * FROM logs", gets(0, 6)),
+        (FAST, "SELECT ts FROM logs", gets(24, 24)),
+        (
+            FAST,
+            "SELECT * FROM logs WHERE trace_id IS NULL",
+            gets(0, 6),
+        ),
+        (PLANNED, "SELECT * FROM logs", planned(24, 0, 25, 25)),
+        (PLANNED, "SELECT ts FROM logs", planned(24, 0, 25, 25)),
+        (
+            PLANNED,
+            "SELECT ts FROM logs WHERE ts <= to_timestamp_nanos(90)",
+            planned(28, 4, 25, 24),
+        ),
+    ] {
+        let (on, off) = f.cost(setup, Some(1), sql).await;
+        assert_eq!(on.phase_gets, want, "{setup:?} {sql}");
+        assert_eq!(off.phase_gets, want, "{setup:?} {sql}");
+        assert_eq!(on.gets, off.gets, "{setup:?} {sql}");
     }
 }
 

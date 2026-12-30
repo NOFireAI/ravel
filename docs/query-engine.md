@@ -1066,9 +1066,16 @@ otherwise each keeps the route the estimate gives it. A segment taken past the
 sample before the decision opens ranged and does not wait. Without a
 projection break-even (`byte-minimal`, `latency-first`, `request-minimal`, an
 explicit `--logs-request-cost-bytes`) and on the static deal, every segment
-keeps the estimate's route. A top-level `trace_id IS NOT NULL` overrides both
-the estimate and the decision: every object above `plan_whole_object_bound`
-opens ranged, so its PAGE_DIR is read before any block.
+keeps the estimate's route. A top-level `trace_id IS NOT NULL` overrides the
+estimate but not the decision. Every object above `plan_whole_object_bound`
+counts as routed ranged, so it can be in the sample, and opens ranged until the
+drain decides for whole objects. From then on it is opened whole, with no
+probe, and its blocks without a `trace_id` page are dropped before the decode,
+from the PAGE_DIR in the bytes already read. A sample open that pruned blocks
+weighs only the pages of the blocks it kept, and one that kept no block reports
+no crossover and so counts as ranged. A scan that takes no such decision (no
+projection break-even, or the static deal) opens every object above the bound
+ranged under this conjunct.
 
 `LogsScanExec` publishes
 `fast_path_ranged_segments` and `fast_path_whole_object_segments` so
@@ -7916,14 +7923,27 @@ never drop a true result):
   block where some rows carry one is kept, and the filter, which stays
   `Inexact`, drops its other rows above the scan. The drop intersects with the
   ts window, the other prune arms, a KEY_IDX arm and a TopK threshold. Under
-  `OR` or `NOT`, and as `trace_id IS NULL`, the conjunct prunes nothing. It does
-  not change which route the scan takes. An object above
-  `plan_whole_object_bound` is opened by range whatever the projection's width,
-  so one with no `trace_id` page at all costs its footer and directories and no
-  BLOCKS byte. A wide projection therefore pays those reads per object before
-  its block reads, where without the conjunct it may read the object whole. An
-  object at or under the bound is still fetched whole, and the drop saves only
-  the decode. `LogsScanExec` counts the blocks dropped this way as
+  `OR` or `NOT`, and as `trace_id IS NULL`, the conjunct prunes nothing. The
+  prune does not choose between the whole-segment fast path and the planned
+  path, and an object at or under `plan_whole_object_bound` is still fetched
+  whole, so there the drop saves only the decode. For an object above the bound
+  it changes how the object is read:
+  - On the fast path the object is opened by range whatever the projection's
+    width, until a full drain decides for whole objects ("Which read shape
+    each assigned segment takes", above). One with no `trace_id` page then costs its footer
+    and directories and no BLOCKS byte. A wide projection pays those reads
+    before its block reads, where without the conjunct it may read the object
+    whole. After the decision the object costs the one whole-object GET it
+    costs without the conjunct, and the drop saves only the decode. A scan
+    with no such decision pays the footer and directory reads on every object
+    above the bound.
+  - On the planned path the object is planned from its tail sections, with no
+    BLOCKS byte read by the plan, unless another predicate is one the tail
+    sections do not decide. Without the conjunct, a window that clips the
+    object, and no other predicate, has the plan read the blocks the window
+    may touch.
+
+  `LogsScanExec` counts the blocks dropped this way as
   `blocks_pruned_without_trace_id`, which `ravel-cli sql explain --analyze`
   prints. Tests: `crates/ravel-sql/src/trace_id_presence_tests.rs`.
 - A predicate on a **declared typed column** (ADR-0093). `extract_logs` resolves

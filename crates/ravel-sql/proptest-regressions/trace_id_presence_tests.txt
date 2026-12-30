@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c93a67690fbbb4e6fc85a8e9eafbef19656a5e21be45db941cacf20560868e01 # shrinks to objects = [[Row { service: "api", trace: None, span: false, body: "request failed" }]], per_block = 1, setup = Setup { route: Fast, ranged: true, index_trace_id: true }, beside = " AND trace_id = X'01010101010101010101010101010101'"
