@@ -1128,6 +1128,18 @@ impl QueryBackend for ServiceBackend {
             accounting: data.accounting,
         })
     }
+
+    async fn logs_indexed_keys(
+        &self,
+        tenant_hash: TenantHash,
+        caller_now_ns: i64,
+    ) -> Result<Vec<String>, Failure> {
+        let deadline = self.remaining()?;
+        self.audited(None)
+            .logs_indexed_keys(tenant_hash, caller_now_ns, deadline)
+            .await
+            .map_err(failure)
+    }
 }
 
 /// The matcher set a metadata call reads, as its audit text: the selectors
