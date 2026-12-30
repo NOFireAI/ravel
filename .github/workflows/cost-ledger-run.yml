@@ -53,8 +53,6 @@ concurrency:
 
 permissions:
   contents: read
-  # The bill job downloads the artifact of the run it joins.
-  actions: read
 
 jobs:
   run:
@@ -188,6 +186,10 @@ jobs:
     name: bill of run ${{ inputs.bill_of_run }}
     if: ${{ inputs.bill_of_run }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # To download the artifact of the run it joins.
+      actions: read
     # Predicted, not measured: a cold release build of ravel-cli is nearly all of
     # it. Set a real p90 from the first green runs.
     # budget: p90 30 min on 2026-12-30
@@ -250,6 +252,13 @@ jobs:
             aws s3 cp "$EXPORT/BILLING_PERIOD=$period/" "$BILL/$period/" --recursive \
               --exclude '*' --include '*.csv.gz' --only-show-errors
           done
+          # An export that keeps each delivery has them in directories of
+          # their own, and a join of two deliveries adds their rows up.
+          nested=$(find "$BILL" -mindepth 3 -name '*.csv.gz' | wc -l)
+          if [ "$nested" -ne 0 ]; then
+            echo "::error::the export holds more than one delivery of a month; the join needs an export that overwrites"
+            exit 1
+          fi
           files=$(find "$BILL" -name '*.csv.gz' | wc -l)
           echo "bill files of the months ${periods[*]}: $files"
           if [ "$files" -eq 0 ]; then
