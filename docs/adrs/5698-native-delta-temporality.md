@@ -1,0 +1,253 @@
+# ADR-5698: Delta-temporality metrics are stored as they arrive, with temporality recorded per series per object
+
+Status: Accepted (2026-12-30); not built. Epic #5698. The number is the epic issue number. It bumps
+RSEG to version 8 (class A, family `rseg`) and the queryfrag protocol
+version. It depends on ADR-0716 (accepted with this ADR; issues #716 and
+#789, both open and not built): that ADR has to be built before any delta
+point is accepted. This ADR does not restate its decisions.
+
+## Context
+
+Ravel rejects every OTLP Sum, Histogram and ExponentialHistogram whose
+aggregation temporality is not cumulative
+(`crates/ravel-otlp/src/normalize.rs:674,704,732`;
+`crates/ravel-otap/src/normalize.rs:3005,3586`). The whole metric is
+dropped, the response is HTTP 200 with `partial_success`, and the points are
+counted under `ravel_admission_rejected_total{reason="structural"}`.
+`docs/guides/ingest.md` calls the restriction permanent and sends the
+operator to the SDK temporality preference or to the collector's
+`deltatocumulative` processor.
+
+The recorded reason is ADR-0016's: converting delta to cumulative needs
+state that survives across requests, and ingest keeps none. That reason
+rules out conversion. It does not rule out storing the delta points. A
+delta point is self-contained: it is the increase over its own interval, so
+no earlier point is needed to interpret it, and no reset detection is
+needed after a restart. The `deltatocumulative` processor is exactly the
+cross-request state that Ravel's ingest avoids, moved into the operator's
+collector, where it also pins every series to one collector instance.
+
+What the tree has today:
+
+- No place records temporality. Series identity is tenant, name and labels
+  (ADR-0005: type is metadata, not identity). RSEG 7 has one `value_kind`
+  byte per series per object, 0 scalar or 1 histogram, and readers reject
+  any other value (`crates/ravel-segment/src/reader.rs`,
+  `SegmentError::InvalidValueKind`). `m/meta` holds type, help and unit per
+  metric family, best effort and latest write wins, so no query answer may
+  rest on it.
+- PromQL `rate`, `increase`, `irate` and `resets` assume cumulative samples
+  (`crates/ravel-promql/src/functions/rate.rs`, `histogram.rs`). The
+  kernels see samples only; `SeriesData` carries labels and samples.
+  `sum_over_time` already sums floats and native histograms.
+- OTLP `start_time_unix_nano` is dropped on every metric path.
+- Duplicate samples at one `(series, ts)` are resolved at query time: the
+  greatest `(created, epoch, seq, in-page index)` wins, then value bits
+  (`crates/ravel-query/src/dedup_order.rs`).
+- Compaction fails a bucket in which one series has two value kinds across
+  inputs (`crates/ravel-maintain/src/build.rs`, "mixed value kinds").
+  ADR-0716 fixes that by grouping on `(series_id, value_kind)`.
+- No downsampling exists. ADR-0118 designs a rollup whose `rate` and
+  `increase` rows assume cumulative data.
+
+This epic makes no performance claim, so the deliver-epic Stage 0 profile
+is skipped. The bands below are correctness bands.
+
+## Decision
+
+```mermaid
+flowchart LR
+  SDK[OTLP or OTAP delta point] --> N[normalize: keep value, ts = time_unix_nano]
+  N -->|"rseg active below 8"| R[reject: UnsupportedTemporality]
+  N -->|"rseg active at 8 or more"| B[shard buffer, kind = delta scalar or delta histogram]
+  B --> S[RSEG 8: value_kind 2 or 3 per series]
+  S --> C[compaction groups by series_id and value_kind]
+  S --> Q[scan: every run carries its kind]
+  Q --> P[PromQL: rate and increase sum the points in the window]
+  Q --> L[SQL samples: temporality column]
+```
+
+1. **Delta points are stored unchanged.** A delta Sum point, a delta
+   classic Histogram (exploded to `_bucket`, `_sum`, `_count` as ADR-0016
+   does) and a delta ExponentialHistogram (a native histogram) are stored
+   with the value they carry and the timestamp `time_unix_nano`. Nothing is
+   accumulated, at ingest or anywhere else. Unspecified temporality stays
+   rejected. Naming is unchanged: a monotonic delta Sum gets the same
+   `_total` suffix as a cumulative one. A non-monotonic delta Sum is stored
+   as a delta scalar with no suffix.
+
+2. **Temporality lives in RSEG `value_kind`.** RSEG 8 is RSEG 7 with the
+   `value_kind` domain widened from {0, 1} to {0 scalar, 1 histogram,
+   2 delta scalar, 3 delta histogram}. No other byte changes. Temporality
+   is then durable, per series, per object, under the checksum that already
+   covers SERIES_META. Series identity does not change, and the object key
+   layout does not change. A delta native histogram sample is written with
+   `reset_hint` GAUGE, which is what Prometheus uses for a histogram that
+   is not a counter; the kind, not the hint, is what the query engine reads.
+
+3. **RSEG 8 follows ADR-4233, class A.** The release that introduces it
+   reads and writes {7, 8}, keeps writing 7 until `compat activate`, and
+   every `rseg` producer takes its version from `sys/compat`. Ingest
+   accepts delta only while the active `rseg` version is 8 or more. Below
+   that it rejects as today, and the rejection text says that activation is
+   what is missing. An RSEG 8 object with no delta series is byte-identical
+   to its RSEG 7 form apart from the version field. Retiring the RSEG 7
+   reader is a later release, on a certificate. The producers are the ones
+   docs/compatibility.md lists for `rseg` (ingest flush, compaction,
+   `maintain migrate`, the erasure rewrite); none of them needs a change
+   beyond reading the version from the policy, which they do today. The
+   `format-drill` test version is defined as the newest real version plus
+   one, so it moves from 8 to 9. ADR-3694 (Proposed) mentions a possible
+   RSEG 8 for a value encoding; whichever is accepted second takes 9.
+
+4. **A series may change temporality, so ADR-0716 lands first.** Ingest
+   keeps its per-buffer rule: one kind per series per buffer,
+   `WriteError::SeriesValueKindMismatch` otherwise, with the four kinds
+   distinct. Across flushes a series can change kind. Today that fails
+   compaction for the bucket (#716) and the erasure rewrite (#789), so one
+   SDK reconfiguration would stop both. ADR-0716 fixes them by grouping on
+   `(series_id, value_kind)`; its rule is written over the kind's encoding
+   byte and holds for four values as it does for two. This epic's first
+   wave is #716 and #789, and no task that accepts delta is dispatched
+   before they are on main. If those two cannot land, this epic is
+   blocked, not redesigned around them.
+
+5. **Duplicates.** Dedup is per `(series, kind, ts)`, in the existing
+   provenance order. ADR-0716 gives storage that contract ("no dedup
+   across kinds"); the query-time fold (`crates/ravel-query`,
+   `sample_fold.rs` and `dedup_order.rs`) was not verified to key on kind,
+   and a cumulative scalar and a delta scalar are both an f64, so the
+   query task must make the kind part of the key and pin it with a test
+   that puts both kinds at one timestamp. A retried request carries the same points at the same timestamps,
+   so a retry changes no query answer; this is the property delta ingest
+   needs and the existing dedup already gives it. Two different delta
+   values at one `(series, ts)` come from two writers sharing one identity,
+   which the OpenTelemetry single-writer rule forbids; one of them is
+   served and the other is not. Ingest counts the case where it can see it,
+   inside one shard buffer, in
+   `ravel_ingest_delta_timestamp_collisions_total`. A collision across two
+   flushes is not counted, and the ingest guide says so.
+
+6. **Start time is not stored.** A delta point's value is attributed to its
+   timestamp. `increase` over a window is the sum of the points whose
+   timestamps fall in the window. Storing `start_time_unix_nano` would add
+   a column to every delta sample to support interval splitting at window
+   edges, which Prometheus-style evaluation does not do for cumulative data
+   either.
+
+7. **PromQL semantics over a delta series.**
+   - `increase(m[r])`: the sum of the samples in the window, in timestamp
+     order. No extrapolation.
+   - `rate(m[r])`: that sum divided by the range in seconds.
+   - `irate(m[r])`: the last sample divided by the seconds between the last
+     two samples; no result with fewer than two samples.
+   - `resets`: 0. `changes`, `delta`, `deriv`, `idelta`, `*_over_time` and
+     instant selectors operate on the stored values, as for a gauge.
+   - Native histograms follow the same rules through histogram addition.
+     `histogram_quantile` is unchanged, because it takes the output of the
+     rate.
+   - A window that holds both cumulative and delta samples of one series
+     yields no result for that series at that step, with a warning
+     annotation that names the series. This is the rule Prometheus applies
+     to a window that mixes floats and histograms. It closes #676 for the
+     temporality case only.
+   A selector that matches some cumulative and some delta series evaluates
+   each series by its own kind.
+
+8. **The kind travels with the run, not the series.** One series can hold
+   both temporalities inside one window (decision 7), so a single field
+   per series cannot describe it. `SeriesData` holds its samples as runs
+   that each name their kind, and a worker emits one `SeriesFrame` or
+   `HistogramFrame` per `(series, kind)` with the temporality in a new
+   field of the frame. A reader that ignored the field would
+   compute last minus first over delta samples, so this is not an additive
+   field under the no-bump rule: the queryfrag protocol version is raised,
+   and a worker holding a delta series answers an older coordinator with
+   Unsupported.
+
+9. **SQL.** The `samples` table gains a `temporality` column (`cumulative`
+   or `delta`). Without it a SQL sum over a mixed tenant is silently wrong.
+
+10. **OTAP parity.** OTAP accepts delta Sum and delta Histogram under the
+    same gate. ExponentialHistogram stays rejected on OTAP at any
+    temporality, as today. `label_projection.rs` charges label bytes for
+    delta metrics in the same change that normalize accepts them. Remote
+    Write carries no temporality and is unchanged.
+
+11. **Compaction does not aggregate.** It merges delta runs as it merges
+    cumulative ones. Summing aligned intervals into coarser points is
+    downsampling; it belongs to ADR-0118, whose rollup rows for `rate` and
+    `increase` need a delta case before that tier is built. This ADR
+    records that requirement and builds nothing for it.
+
+### Bands the acceptance tests pin
+
+| Claim | Assertion |
+|---|---|
+| `increase` over n delta points | bit-identical to the f64 sum of the n values in timestamp order |
+| Retry | the same delta request sent twice gives the same answer as sent once |
+| Restart | a server restart between two delta points changes no answer and logs no reset |
+| Temporality change | a bucket with one series in kinds 0 and 2 compacts, and sample conservation holds |
+| Gate | with `rseg` active at 7, a delta request is rejected and no RSEG 8 object is written |
+| Reachability | a delta Sum sent to the OTLP HTTP endpoint of `ravel-server` is returned by `/api/v1/query` with `increase` |
+
+## Rejected alternatives
+
+- **Convert delta to cumulative at ingest.** It needs per-series running
+  totals that survive a restart and are shared by every ingest replica.
+  That is state outside object storage, which the invariants forbid, or a
+  read of the series' last value on every write.
+- **A reserved label such as `__temporality__="delta"`.** It needs no RSEG
+  change, and a temporality change becomes a new series. It lost because
+  it puts type into identity against ADR-0005, it shows up in every
+  `by`/`without` and join, and an older query node would ignore the label
+  and return a cumulative rate over delta data with no error. With
+  `value_kind` an older reader fails closed on `InvalidValueKind`.
+- **A family-level flag in `m/meta`.** That record is best effort and
+  latest write wins, and it is per family, while temporality can differ
+  per series and over time.
+- **A new SERIES_META column next to `value_kind`.** It changes the layout
+  rather than a value domain, and it would need its own grouping rule in
+  compaction, where ADR-0716's `(series_id, value_kind)` key already
+  separates the kinds.
+- **Reuse `reset_hint` GAUGE as the marker.** It exists only for native
+  histograms, and `histogram_rate` computes last minus first under it.
+- **Store start time.** See decision 6.
+- **Sum aligned intervals at compaction.** See decision 11; it also makes
+  compaction lossy for data whose intervals are not aligned.
+- **Add the mixed-window increases together.** A cumulative segment and a
+  delta segment of one series in one window can be added, but the boundary
+  sample's meaning depends on which SDK instance wrote it, and Prometheus
+  gives no precedent. A visible gap for at most one range after a change
+  is the exact answer.
+
+## Consequences
+
+- Operators can drop `deltatocumulative` after activating RSEG 8.
+  `docs/guides/ingest.md`, the README support matrix, ADR-0016's
+  cumulative-only sentence, `deploy/otel/collector-config.yaml` and
+  `docs/guides/observability.md` change in the tasks that change the
+  behaviour.
+- ADR-0016 is Accepted, so its cumulative-only sentence is changed by an
+  amendment section in that file with a pointer marker
+  (docs/adrs/README.md, "Amending an ADR"), in the task that accepts delta
+  histograms.
+- #676 stays open for the float and histogram mix. Decision 7 settles the
+  mixed window for temporality only, with the same rule #676 is asked to
+  weigh.
+- docs/segment-format.md, docs/compatibility.md (inventory row for 8),
+  docs/query-engine.md and the ravel-cli inspectors change with the format
+  task. The format bump carries a changelog fragment naming metrics.
+- Migration class A. No rewrite is needed: an RSEG 7 object is valid
+  forever under the two-version window and converges by retention and
+  rewrite on touch.
+- Fuzz and property tests cover RSEG 7 and 8, with corrupt `value_kind`
+  bytes above 3 and delta kinds presented under version 7.
+- The dozen tests that pin today's rejection
+  (`crates/ravel-otlp/src/normalize.rs`, `crates/ravel-otap/tests/`,
+  `services/ravel-server/src/ingest.rs`) are rewritten to pin the gate.
+- A delta series sampled less often than the query range leaves windows
+  with no points and therefore no result, where a cumulative series would
+  interpolate across them. The query guide states it.
+- Found while researching, not fixed here: the rejection text says "sums"
+  when it fires for histograms (`crates/ravel-otlp/src/limits.rs:218`).
