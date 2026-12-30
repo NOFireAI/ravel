@@ -123,7 +123,14 @@ owns a `(tenant, signal, shard)` unit:
 - **The answering process.** A process does not read its own row from the
   bucket. It lists itself as live even while its heartbeat writes fail. To see
   whether its record reaches the bucket, ask another process that holds the
-  same key file, or run the command.
+  same key file, or run the command. The gauge `ravel_maintain_workers_live`
+  has the same limit. On `/metrics`, failed ticks show in
+  `ravel_maintain_heartbeat_write_failures_total` and
+  `ravel_maintain_registry_read_failures_total`. Three shipped alerts read
+  these series: `RavelMaintainHeartbeatWritesFailing`,
+  `RavelMaintainRegistryReadsFailing` and `RavelMaintainWorkersDisagree`.
+  [Heartbeat writes fail](troubleshooting.md#heartbeat-writes-fail) says which
+  faults they miss.
 - **Which units.** `ownership` covers the `(tenant, signal, shard)` units of
   the discovery loop. The query-audit shard, the alerts shard, the reap of
   query worker keys and the `sys/compat` late-write keys also have owners, and
