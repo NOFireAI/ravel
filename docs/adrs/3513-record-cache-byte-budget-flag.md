@@ -4,7 +4,7 @@
 - Date: 2026-10-30
 - Refs: #3513, #3492, #3476, #1236, ADR-1170, ADR-1199, ADR-3492
 
-Amends: none
+Amends: ADR-1170 (decision 3's hard carves)
 
 ## Context
 

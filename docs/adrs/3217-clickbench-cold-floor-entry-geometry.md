@@ -10,7 +10,7 @@ ADR-0699 amendment with no trailer bump (the basis is quoted in decision
 4). Every other decision is an entry-script change, a loader flag or a
 tenant setting the v5 format already carries.
 
-Amends: none
+Amends: ADR-0699 (the section order)
 
 ## Context
 

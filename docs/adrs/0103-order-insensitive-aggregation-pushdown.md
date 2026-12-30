@@ -3,6 +3,7 @@
 Status: Accepted (amends ADR-0071)
 
 Amends: ADR-0071
+Amended-by: ADR-4802 (when task Q6 lands)
 
 ## Context
 

@@ -5,6 +5,7 @@ one-hour span the per-shard allowance is sized from). No frozen format
 changes; no migration class applies.
 
 Amends: ADR-0075 (decision 1)
+Amended-by: ADR-5060 (when implemented)
 
 ## Context
 

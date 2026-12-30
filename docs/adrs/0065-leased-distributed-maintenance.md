@@ -2,7 +2,8 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0055 (the role templates, `sys/maintain/`)
+Supersedes: ADR-0034 (the single-replica maintain pin and Recreate)
 Amended-by: ADR-1693, ADR-3130, ADR-3819, ADR-3853
 
 ## Context

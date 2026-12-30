@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-0954, ADR-2040
+Amended-by: ADR-0022, ADR-0954, ADR-2040
 
 ## Context
 

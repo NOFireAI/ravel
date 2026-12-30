@@ -4,6 +4,7 @@ Status: Accepted (2026-09-16). Issue #1696. No frozen format changes; no
 migration class applies.
 
 Amends: none
+Amended-by: ADR-5259
 
 ## Context
 

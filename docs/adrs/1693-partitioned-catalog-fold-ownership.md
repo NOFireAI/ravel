@@ -4,7 +4,8 @@ Status: Accepted (2026-09-16). Issue #1693. Amends ADR-0065 decision 2 (the
 ownership rule now also gates the ADR-0020 catalog fold) and changes which
 modes run the scheduled fold.
 
-Amends: ADR-0065 (decision 2)
+Amends: ADR-0055 (the scheduled fold's role), ADR-0063 (which process requests a re-fold), ADR-0065 (decision 2)
+Amended-by: ADR-3130
 
 ## Context
 

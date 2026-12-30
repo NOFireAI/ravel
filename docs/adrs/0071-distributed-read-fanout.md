@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-0096, ADR-0103, ADR-1295, ADR-1689
+Amended-by: ADR-0096, ADR-0103, ADR-1295, ADR-1689, ADR-4802
 
 Amended by ADR-0096: per-sample dedup provenance columns on `Run` and
 `HistogramRun`, typed histogram records, and a `PROTOCOL_VERSION` bump to

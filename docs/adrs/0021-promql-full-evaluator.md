@@ -3,6 +3,7 @@
 Status: Accepted
 
 Amends: none
+Superseded-by: ADR-0025 (the empty allowlist, for five named entries)
 
 ## Context
 

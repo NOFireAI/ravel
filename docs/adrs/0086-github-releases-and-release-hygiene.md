@@ -2,7 +2,7 @@
 
 Status: accepted
 
-Amends: none
+Amends: ADR-0037 (the public-mirror topology)
 
 ## Context
 

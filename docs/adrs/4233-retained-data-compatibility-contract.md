@@ -4,7 +4,7 @@ Status: Accepted (2026-11-15). Epic #4233. Approved through the owner's
 delegation to an adversarial review, which approved it in its fourth round.
 
 Amends: ADR-0066 (decision 1), ADR-0531 (decisions 1 and 2, the rollback stance), ADR-0913 (section 4a), ADR-1029 (a claim at an unknown format version), ADR-1746 (decision 2), ADR-2708 (the alert fold's out-of-window object)
-Amended-by: ADR-5255
+Amended-by: ADR-3130, ADR-5255
 
 Amends ADR-0531 decisions 1 and 2 and its rollback stance, ADR-0066 decision
 1 (version lifecycle policy), and ADR-1746 decision 2 (what evidence permits

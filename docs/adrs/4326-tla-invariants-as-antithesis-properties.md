@@ -8,7 +8,7 @@
   #4330 amendment below), ADR-0002, ADR-0020, ADR-0052,
   ADR-0064, ADR-0065
 
-Amends: none
+Amends: ADR-1113 (D8, the traceability columns)
 
 ## Context
 

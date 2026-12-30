@@ -3,6 +3,7 @@
 Status: Accepted (2026-09-04)
 
 Amends: none
+Amended-by: ADR-4326
 
 ## Context
 

@@ -4,7 +4,7 @@ Status: Accepted
 
 Amends: none
 Supersedes: ADR-0002 (the publish sequence's verify step and the v1 commit token)
-Amended-by: ADR-0050
+Amended-by: ADR-0050, ADR-0052
 
 ## Context
 

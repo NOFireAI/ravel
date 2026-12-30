@@ -7,6 +7,7 @@ the metadata-only execution path proved by
 `crates/ravel-sql/tests/logs_count_from_stats.rs`. Issue #850, epic #849.
 
 Amends: none
+Amended-by: ADR-1413
 
 ## Context
 

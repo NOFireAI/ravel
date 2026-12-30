@@ -9,7 +9,7 @@ fetches. Code references are to the tree at `ec16c82`; the issue's trace
 was written at `67dfcf6f2`, which is not an object in the checkout this ADR
 was written from, so every line below was re-read at `ec16c82`.
 
-Amends: ADR-0102 (the predicate-free fast path under a `ts` TopK), ADR-2677 (Plan task T7, the partition-count rule)
+Amends: ADR-0102 (the predicate-free fast path under a `ts` TopK), ADR-2677 (Plan task T7, the partition-count rule), ADR-4991 (the LIMIT leak check), ADR-5087 (decision 4)
 
 The design is staged. **Stage A** is what this ADR decides and decomposes
 into tasks: the TopK bound is tested against each existing planned unit

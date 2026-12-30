@@ -9,7 +9,7 @@ and version-3 reader are no longer current
 and ADR-2135).
 
 Amends: none
-Amended-by: ADR-2135
+Amended-by: ADR-2135, ADR-3217
 
 Issue: #699. Refs #680, #693, #698, ADR-0087, ADR-0102, ADR-0107, ADR-0029,
 ADR-0066, ADR-0010.

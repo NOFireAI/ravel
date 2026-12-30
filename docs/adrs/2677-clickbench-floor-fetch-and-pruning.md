@@ -9,7 +9,7 @@ need a format change (exact per-block value summaries, a trigram filter,
 time-clustered compaction output) are gated here on an offline selectivity
 measurement and get their own ADR only if they clear it.
 
-Amends: ADR-2023 (decisions 1 and 3)
+Amends: ADR-0063 (a re-fold request on a no-op fold), ADR-0064 (a re-fold request on a no-op fold), ADR-2023 (decisions 1 and 3)
 Amended-by: ADR-5173, ADR-5480
 
 ## Context

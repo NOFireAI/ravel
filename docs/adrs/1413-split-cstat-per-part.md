@@ -3,7 +3,7 @@
 Status: Accepted (2026-09-08). Epic: #1413. Supersedes nothing; extends
 ADR-0850 and ADR-0942.
 
-Amends: none
+Amends: ADR-0850 (HEAD field 11, the whole-object `.cstat`), ADR-0913 (HEAD field 11's retirement), ADR-0942 (HEAD field 13, the whole-object `.cstat`)
 
 Amended (2026-09-08): decisions 3 and 4 below are revised. The original
 per-part bound (`entry_count x declared_column_count x 54,712`) refused

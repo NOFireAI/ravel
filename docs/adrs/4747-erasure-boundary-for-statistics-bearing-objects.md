@@ -7,7 +7,7 @@ stamp, the compaction record part stamp, the snapshot entry stamp in a
 leaf. It answers #1848, #4716 item 4 and #4729 together, because each of
 their decisions depends on the others.
 
-Amends: none
+Amends: ADR-0063 (a re-fold request on a fold that does not advance), ADR-0064 (sections 4, 6 and 7, completion waits for the catalog HEAD), ADR-4628 (the `BOOL` zero count, a stamp's erasure bound)
 Amended-by: ADR-5255
 
 Builds on ADR-0064 (selective subject erasure), ADR-0873 (the

@@ -2,8 +2,8 @@
 
 Status: Accepted
 
-Amends: none
-Amended-by: ADR-2509
+Amends: ADR-0042 (decision 1), ADR-0055 (sections 1 and 3, the audit deny-delete)
+Amended-by: ADR-0072, ADR-2509
 
 ## Context
 

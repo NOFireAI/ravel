@@ -4,6 +4,7 @@ Status: Accepted
 
 Amends: none
 Amended-by: ADR-1731
+Superseded-by: ADR-0065 (the single-replica maintain pin and Recreate)
 
 Deployment and operations tooling only: no change to any frozen contract
 (RSEG layout, proto schemas, series identity, commit tokens, object key

@@ -6,7 +6,7 @@ heartbeat payload and the live-set admission rule). Changes the frozen `WorkerHe
 message in `proto/ravel/sys.proto` (additive field, `format_version` 1 to 2).
 Issue #3130, epic #1918.
 
-Amends: ADR-0065 (decision 1)
+Amends: ADR-0055 (maintenance in `--mode all`), ADR-0063 (maintenance in `--mode all`), ADR-0065 (decision 1), ADR-1693 (decision 3, maintenance in `--mode all`), ADR-4233 (maintenance in `--mode all`)
 
 ## Context
 

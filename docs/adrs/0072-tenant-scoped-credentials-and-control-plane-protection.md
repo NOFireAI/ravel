@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0062 (section 2d's audit-prefix transcription)
 Amended-by: ADR-1727
 
 Amended by ADR-1727: the startup probes answer affirmatively on

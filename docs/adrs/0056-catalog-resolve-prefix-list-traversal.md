@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0044 (decision 3)
 Amended-by: ADR-2509
 
 ## Context

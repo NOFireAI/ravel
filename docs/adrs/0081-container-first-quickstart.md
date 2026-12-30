@@ -2,7 +2,7 @@
 
 Status: accepted
 
-Amends: none
+Amends: ADR-0084 (decision 6's regression test)
 
 ## Context
 

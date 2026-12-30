@@ -3,7 +3,7 @@
 Status: Accepted.
 
 Amends: none
-Amended-by: ADR-0954, ADR-3072 (when implemented), ADR-5173, ADR-5480
+Amended-by: ADR-0954, ADR-2414, ADR-3072 (when implemented), ADR-5173, ADR-5480
 
 Decision 1 was Deferred after a review pass found its original
 fetch-granularity premise (flattening `candidate_blocks` before partitions

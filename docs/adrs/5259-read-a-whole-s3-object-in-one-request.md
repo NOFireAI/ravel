@@ -5,7 +5,7 @@ number. This ADR changes no persistent format and no query answer. It
 changes how many HTTP requests the S3 adapter issues for a whole-object
 read. It adds no timeout and no retry of its own.
 
-Amends: none
+Amends: ADR-1696 (the bound of a verified whole read), ADR-5171 (the whole-read bound)
 
 ## Context
 

@@ -9,7 +9,7 @@ reserve is not built (`MEMORY_OVERHEAD_RESERVE_BYTES` is a provisional
 2 GiB placeholder pending the #1256 calibration run).
 
 Amends: none
-Amended-by: ADR-2023, ADR-2414, ADR-2633, ADR-4714
+Amended-by: ADR-2023, ADR-2414, ADR-2633, ADR-3326, ADR-3513, ADR-4714
 
 ## Context
 

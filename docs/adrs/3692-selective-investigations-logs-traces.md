@@ -20,6 +20,7 @@ slice ticket gains a version (12) for the key-set section; versions 8 to
 11 are unchanged.
 
 Amends: ADR-2707 (decision 4's tail build, decision 5's ceiling remainder and `P_max`, the leaf build switch amendment, the spans probe's first read)
+Amended-by: ADR-3939
 
 ## Context
 

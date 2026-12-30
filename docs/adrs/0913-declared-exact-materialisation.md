@@ -6,7 +6,7 @@ ADR-0090/ADR-0101 (declared typed columns), and ADR-0044 (per-query cost
 accounting). The exactness rules lean on ADR-0022/ADR-0023/ADR-0024/ADR-0825.
 
 Amends: none
-Amended-by: ADR-4233
+Amended-by: ADR-1413, ADR-4233
 
 ## Context
 

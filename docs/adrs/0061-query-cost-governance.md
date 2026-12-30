@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0055 (the role table, `admission/query/*`)
 
 ## Context
 

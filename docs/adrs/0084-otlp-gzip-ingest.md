@@ -3,6 +3,7 @@
 Status: accepted
 
 Amends: none
+Amended-by: ADR-0069, ADR-0081
 
 ## Context
 

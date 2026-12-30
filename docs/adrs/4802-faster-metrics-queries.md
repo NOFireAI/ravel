@@ -3,7 +3,7 @@
 Status: Accepted (2026-12-02). Epic #4802. The number is the epic issue
 number. This ADR changes no code and no format.
 
-Amends: none
+Amends: ADR-0071 (a metrics SQL slice's pruning and a pushed slice's budgets), ADR-0103 (when task Q6 lands)
 
 Builds on ADR-0071 (distributed read fan-out), ADR-0103 and its
 `_over_time` narrowing (worker-side `count_over_time`), ADR-0044 (per-query

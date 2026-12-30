@@ -11,6 +11,7 @@
 
 Amends: ADR-0107 (the RLOG permit pool)
 Supersedes: ADR-0088 (the GET-concurrency default that also sets the SQL partition count)
+Amended-by: ADR-0954
 
 ## Context
 

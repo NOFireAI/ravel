@@ -8,6 +8,7 @@ query read cache, turns it on in the searchbench adapter, and amends
 ADR-4991 decision 3.
 
 Amends: ADR-4991 (decision 3)
+Amended-by: ADR-5173
 
 ## Context
 

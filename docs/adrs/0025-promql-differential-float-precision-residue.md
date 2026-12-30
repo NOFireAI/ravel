@@ -3,6 +3,7 @@
 Status: Accepted
 
 Amends: none
+Supersedes: ADR-0021 (the empty allowlist, for five named entries)
 
 Written after fixing three of the four failure classes surfaced once
 `promql-difftest` first ran against a real, correctly-checksummed pinned

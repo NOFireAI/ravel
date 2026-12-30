@@ -2,8 +2,8 @@
 
 Status: Accepted
 
-Amends: none
-Amended-by: ADR-2707
+Amends: ADR-0055 (the role table, `del/**`)
+Amended-by: ADR-2677, ADR-2707, ADR-4628, ADR-4747
 
 ## Context
 

@@ -1249,8 +1249,8 @@ def check_adrindex(repo):
 # a drop below it means the rule stopped reading them.
 ADRLINK_PAIR_FLOOR = 147
 
-# Rows whose status cell the owner froze (ADR-5696 decision 5): the cell does
-# not name the file's amenders, so that one comparison is skipped for them.
+# ADR-2023's status cell is frozen by owner ruling (ADR-5696, frozen row
+# amendment). Only the names of its Amended-by line are exempt.
 ADRLINK_FROZEN_ROWS = frozenset({"2023"})
 
 _ADR_INVERSE = {
@@ -1261,8 +1261,9 @@ _ADR_INVERSE = {
 }
 _ADR_LINK_LINE_RE = re.compile(r"^(Amends|Supersedes|Amended-by|Superseded-by):(.*)$")
 _ADR_ENTRY_RE = re.compile(r"ADR-(\d{3,4})(?:\s+\(((?:[^()]|\([^()]*\))+)\))?\s*(?:,\s*|$)")
-_ADR_STATUS_RE = re.compile(r"^(?:-\s+)?Status:\s*([A-Za-z]+)(?:\s+\((\d{4}-\d{2}-\d{2})\b)?")
-_ADR_CELL_RE = re.compile(r"([A-Za-z]+)(?:\s+\((\d{4}-\d{2}-\d{2})\b)?")
+_ADR_STATUS_RE = re.compile(r"^(?:-\s+)?Status:\s*([A-Za-z]+)")
+_ADR_CELL_RE = re.compile(r"([A-Za-z]+)")
+_ADR_DATE_RE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
 _ADR_STATUS_WORDS = ("proposed", "accepted", "superseded")
 _ADR_ROW_RE = re.compile(r"^\|\s*\[(\d{3,4})\]\(")
 _ADR_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
@@ -1283,6 +1284,13 @@ _ADR_OBJECT_END_RE = re.compile(
     r"|\band (?:adds|adopts|builds|changes|extends|leaves|takes|touches)\b", re.I)
 _ADR_NUM_RE = re.compile(r"\bADR-(\d{3,4})\b")
 _ADR_BARE_NUM_RE = re.compile(r"(?:\bADR-|(?<![\w#-]))(\d{4})(?![\w-])")
+# A comma list of record numbers after "amended by" or "superseded by" in a
+# status cell. Each number may be a link and may carry a parenthesised note.
+_ADR_CELL_ITEM = r"\[?(?:ADR-)?\d{4}(?![\w-])(?:\]\([^()]*\))?(?:\s+\([^()]*\))?"
+_ADR_CELL_NAMES_RE = re.compile(
+    r"\b(amended|superseded)(?:\s+[^\s.;]+){0,5}?\s+by\s+"
+    rf"({_ADR_CELL_ITEM}(?:(?:,\s*and|,|\s+and)\s+{_ADR_CELL_ITEM})*)", re.I)
+_ADR_CELL_NUM_RE = re.compile(r"(?:^|,|\band)\s*\[?(?:ADR-)?(\d{4})(?![\w-])")
 
 
 def adr_header(text):
@@ -1374,8 +1382,19 @@ def adr_index_rows(text):
     return rows
 
 
-def _adr_cell_names(cell, number):
-    return any(m.group(1) == number for m in _ADR_BARE_NUM_RE.finditer(cell))
+def _adr_cell_names(cell):
+    """The (kind, number) pairs a status cell names after "amended by" or "superseded by"."""
+    names = set()
+    for m in _ADR_CELL_NAMES_RE.finditer(cell):
+        items = re.sub(r"\([^()]*\)", "", m.group(2))
+        names.update((f"{m.group(1).capitalize()}-by", n)
+                     for n in _ADR_CELL_NUM_RE.findall(items))
+    return names
+
+
+def _adr_first_date(text):
+    m = _ADR_DATE_RE.search(text)
+    return m.group(0) if m else None
 
 
 def _check_adr_index_cell(num, header, links, cell, add):
@@ -1384,7 +1403,7 @@ def _check_adr_index_cell(num, header, links, cell, add):
     if status is None or status.group(1).lower() not in _ADR_STATUS_WORDS:
         add("status line does not start with Proposed, Accepted or Superseded")
         return
-    word, date = status.group(1).lower(), status.group(2)
+    word, date = status.group(1).lower(), _adr_first_date(status.string)
     if word != "superseded":
         for other, scope in links["Superseded-by"].items():
             if scope is None:
@@ -1394,13 +1413,14 @@ def _check_adr_index_cell(num, header, links, cell, add):
     m = _ADR_CELL_RE.match(cell)
     if m is None or m.group(1).lower() != word:
         add(f"index status cell does not start with {word}")
-    elif date and m.group(2) != date:
+    elif date and _adr_first_date(cell) != date:
         add(f"index status cell does not carry the date {date}")
-    if num in ADRLINK_FROZEN_ROWS:
-        return
+    names = _adr_cell_names(cell)
     for kind in ("Amended-by", "Superseded-by"):
+        if kind == "Amended-by" and num in ADRLINK_FROZEN_ROWS:
+            continue
         for other in links[kind]:
-            if not _adr_cell_names(cell, other):
+            if (kind, other) not in names:
                 add(f"index status cell does not name {other} ({kind})")
 
 
@@ -1446,7 +1466,7 @@ def check_adrlink(repo):
 
         for kind, entries in links[num].items():
             inverse = _ADR_INVERSE[kind]
-            for other in entries:
+            for other, scope in entries.items():
                 if kind in ("Amends", "Supersedes"):
                     pairs.add((kind, num, other))
                 else:
@@ -1455,6 +1475,9 @@ def check_adrlink(repo):
                     add(f"{kind}: ADR-{other} (no such record)")
                 elif num not in links[other][inverse]:
                     add(f"missing {inverse}: ADR-{num}", records[other][0])
+                elif kind == "Supersedes" and (scope is None) != (links[other][inverse][num] is None):
+                    whole, part = (num, other) if scope is None else (other, num)
+                    add(f"supersession of ADR-{other} is whole in ADR-{whole}, scoped in ADR-{part}")
 
         title, cell = rows.get(num, ("", None))
         _check_adr_index_cell(num, header, links[num], cell, add)

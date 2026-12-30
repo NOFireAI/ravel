@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-2904
+Amended-by: ADR-0097, ADR-2904
 
 Builds on ADR-0013 (Arrow/DataFusion SQL integration), ADR-0029 (RLOG v1
 log segment), the log-storage design's query phase, and log storage

@@ -7,6 +7,7 @@ snapshot part at `SnapshotHead` field 12), and ADR-0066 (format migration
 machinery, decision 4's Class A-D convergence model). Issue #942.
 
 Amends: none
+Amended-by: ADR-1413
 
 ## Context
 

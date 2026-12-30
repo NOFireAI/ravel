@@ -8,7 +8,8 @@ ADR-0825 (exact `i128` integer `avg`) and ADR-4233 (the retained-data
 compatibility contract). Depends on issue #4651, a planner change with no
 format change, for Q2 and Q29.
 
-Amends: none
+Amends: ADR-0064 (declared-column stamps carry subject values)
+Amended-by: ADR-4747
 
 Migration classes touched (ADR-0066 decision 4): class C for three additive
 fields on `DeclaredColumnMinMax`, the message `CommitRecord` field 20 and
