@@ -149,8 +149,8 @@ flowchart LR
    - The sum below is the compensated fold `sum_over_time` uses
      (`kahan_sum_inc`, `functions/over_time.rs`), so `increase(m[r])` and
      `sum_over_time(m[r])` return the same bits over one delta window.
-   - `rate`, `increase` and `irate` over a subquery whose inner samples
-     are delta return a typed Unsupported error. A subquery reduces its
+   - `rate`, `increase`, `irate` and `resets` over a subquery whose inner
+     samples are delta return a typed Unsupported error. A subquery reduces its
      inner expression to floats on a step grid, which loses the kind and
      can repeat one delta point at several steps; native histograms in a
      subquery are refused today for the same kind of reason.
@@ -179,7 +179,7 @@ flowchart LR
    `HistogramFrame` per `(series, kind)` with the temporality in a new
    field of the frame. A reader that ignored the field would
    compute last minus first over delta samples, so this is not an additive
-   field under the no-bump rule: the queryfrag protocol version is raised,
+   field under the no-bump rule: the queryfrag protocol version is raised.
    The version check is an exact match and does not look at the data
    (`check_protocol_version`, `crates/ravel-query/src/distrib/codec.rs`),
    so during the rollout slice exchange between a coordinator and a worker
@@ -206,7 +206,7 @@ flowchart LR
 | Claim | Assertion |
 |---|---|
 | `increase` over n delta points | bit-identical to `sum_over_time` over the same window (the compensated fold, in timestamp order) |
-| Subquery | `rate`, `increase` and `irate` over a subquery with delta inner samples return the typed Unsupported error |
+| Subquery | `rate`, `increase`, `irate` and `resets` over a subquery with delta inner samples return the typed Unsupported error |
 | Kind kept by rewriters | each output series of compaction, `maintain migrate` and the erasure rewrite has its input's `value_kind`, for kinds 2 and 3 |
 | Unkeyed deployment | a delta request to an unkeyed server is rejected with the keyed-deployment text and writes no RSEG 8 object |
 | Retry | the same delta request sent twice gives the same answer as sent once |
