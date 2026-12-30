@@ -42,8 +42,8 @@ The renderer can attach only these label keys: `tenant_hash`, `signal`,
 `mode`, `op`, `error_kind`, `workload_class`, `level`, `reason`, `shard`,
 `cache`, `tier`, `intent`, `kind`, `outcome`, `allocator`, `stat`,
 `component`, `class`, `carrier`, `gate`, `site`, `worker`, `family`,
-`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, and `task`, thirty
-in all; a build with the `agents` feature adds `list` and `cap`, which the
+`variant`, `phase`, `source`, `cause`, `stage`, `ack_mode`, `task`, and
+`sent`, thirty-one in all; a build with the `agents` feature adds `list` and `cap`, which the
 [Ravel Agents capacity](#ravel-agents-capacity) section names. Some keys
 split more than one family:
 
@@ -127,8 +127,9 @@ See `deploy/README.md` for where to import it.
 ### Object store (`ravel_store_*`)
 
 Labels on the per-operation families: `mode` and `op` on all of them; `task`
-on every one but the latency histogram; `kind` on the attempts counter only;
-`error_kind` on the error counter only.
+on every one but the two histograms; `kind` on the attempts counter only;
+`error_kind` on the error counter only; `sent` on the request histogram
+(`ravel_store_attempt_seconds`) only, which carries `mode`, `op` and `sent`.
 
 | Metric | Meaning |
 |---|---|
@@ -138,13 +139,14 @@ on every one but the latency histogram; `kind` on the attempts counter only;
 | `ravel_store_errors_total` | Object-store call failures, by operation, task and error kind. |
 | `ravel_store_bytes_total` | Bytes returned by a successful get or offered by a put, by operation and task. |
 | `ravel_store_latency_seconds` | Object-store call latency histogram, by operation, summed over task. |
+| `ravel_store_attempt_seconds` | Histogram of the time each HTTP request sent to the store was open, by operation and `sent`: one observation for each request. A PUT is timed until its answer, a GET until its response headers, so reading a GET's body is not in it. A response with an error status, a request that failed and a request dropped while open are observed too, the last with the time it was open. `sent` is `first` for the first send of a request in a store call, `retry` for a resend inside that call, and `unknown` for a request that cannot be told either way. The count under `retry`, by operation, is the resends that `ravel_store_retries_total` counts, summed over task. A flush that `ravel-ingest` retries is a new store call, so its first request shows under `first`. |
 | `ravel_store_retries_total` | HTTP requests sent because an earlier one of the same request failed, by operation and task. Read retries here, not from attempts minus calls: a chunked read and a multipart write also send more than one request for a call. No series for a store that does not count it. |
 | `ravel_store_cancelled_total` | Calls dropped before they completed, by operation and task. Not in `ravel_store_calls_total`: that counter plus this one is the calls issued. No series for a store that does not count it. |
 | `ravel_store_wire_bytes_sent_total` | Request-body bytes sent, by operation and task, once per attempt that offered them. Headers are not counted. No series for a store that does not count it. |
 | `ravel_store_wire_bytes_received_total` | Response-body bytes read, by operation and task, listing pages and error bodies included. Headers are not counted. No series for a store that does not count it. |
 
-The `op` label carries one value per object-store operation. The latency
-histogram renders one `_bucket` series per bound with an `le` label, plus a
+The `op` label carries one value per object-store operation. Each histogram
+renders one `_bucket` series per bound with an `le` label, plus a
 `_sum` and a `_count` series. The `+Inf` bucket equals the `_count`.
 
 The `task` label names what issued the call: `ingest`, `compaction`,
