@@ -225,6 +225,10 @@ ravel-agents-runtime = { path = "../../crates/ravel-agents-runtime", version = "
 # Flight service codegen for the `flight-sql` feature: arrow 59's arrow-flight,
 # the same arrow major datafusion carries.
 arrow-flight = { workspace = true, optional = true }
+# The `/tempo` routes of the `sql` feature: `arrow` reads the `spans` batches
+# (the pin datafusion carries), `base64` spells ids in the JSON trace.
+arrow = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 
 # ADR-4326 assertion and mutant macros. The Antithesis SDK pin lives in
 # ravel-invariant; the `antithesis` feature below reaches it through that crate.
@@ -263,8 +267,9 @@ otap = ["dep:ravel-otap"]
 
 # `POST /api/v1/sql`. Off by default: enabling it links datafusion into the
 # server binary, and the SQL surface is opt-in per deployment
-# (ADR-0013 structural isolation).
-sql = ["dep:ravel-sql"]
+# (ADR-0013 structural isolation). `arrow` and `base64` serve the `/tempo`
+# routes (ADR-5697), which read the `spans` batches and spell ids in base64.
+sql = ["dep:ravel-sql", "dep:arrow", "dep:base64"]
 
 # Flight SQL on the gRPC listener. Implies `sql`: both surfaces execute through
 # ravel-sql, so there is no deployment that wants Flight without it

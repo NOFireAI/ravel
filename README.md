@@ -143,7 +143,9 @@ Wait if:
 - Your dashboards span months of high-cardinality metrics. Ravel keeps no
   downsampled rollups, so a wide query reads every raw hour it covers.
 - You depend on LogQL, TraceQL, or the Jaeger UI. Ravel serves PromQL and
-  SQL, and it has no Jaeger or Tempo API.
+  SQL, and it has no Jaeger API. A Grafana Tempo data source can open a trace
+  by its id ([how](docs/guides/traces.md#read-traces-from-grafana)), but
+  search and tags are not served.
 - You need write acknowledgement in single-digit milliseconds and no
   acknowledged loss in a crash or a storage outage at once. Strict
   acknowledgement, which guarantees the second, pays an object-store round trip;
