@@ -46,8 +46,9 @@ durable and drops its WAL entry on that basis. A commit token still comes
 back in `x-ravel-commit-token`; RW2 responses additionally carry
 `X-Prometheus-Remote-Write-Samples-Written` (and the histogram- and
 exemplar-written counterparts, currently always 0). Malformed input is
-400; shard backpressure and retryable store failures are mapped to a
-retryable 5xx with `Retry-After`.
+400, and so is a request that gives one series two value kinds in one shard
+buffer ("Shard actor" below); shard backpressure and retryable store failures
+are mapped to a retryable 5xx with `Retry-After`.
 
 IngestRouter owns `shard_count` shard handles. It groups points by
 `shard_for(series_id, shard_count)` and sends one message per shard:
@@ -731,6 +732,31 @@ Loop over `select!`:
   (hash collision) rejects the point with a typed error and increments
   the series_id_collisions counter instead of silently merging
   (ADR-0005 fail-loud rule).
+  The same pass checks each point's value kind (scalar or native histogram)
+  against the kind its series_id already has in the buffer or earlier in the
+  message (ADR-0716 decision 5). The check covers one shard buffer lifetime,
+  which is one flush and one segment, because a segment stores one kind per
+  series. A mismatch refuses the whole message on that shard with
+  `WriteError::SeriesValueKindMismatch`, leaves the buffer as it was, and
+  increments the same series_id_collisions counter. The ingest endpoints
+  answer it with HTTP 400 (OTLP/HTTP, Remote Write) or `INVALID_ARGUMENT`
+  (OTLP/gRPC, an OTAP batch status), also when a sibling shard of the same
+  write committed; the message then ends by saying that part of the request
+  was committed. When several shards fail, the answer is the first retryable
+  shard error in shard order, or the first shard error when none is retryable
+  (`Submitted::acks`). A sender that drops the batch on a mismatch loses the
+  refused shard's whole message, including the points of unrelated series that
+  route to that shard. A buffered write is acknowledged before the merge, so
+  its sender does not see the refusal: its rows are dropped and counted under
+  `ravel_ingest_acknowledged_rows_lost_total{cause="merge_refused"}`. Ingest
+  keeps no record of a series' kind across flushes: a series that changes kind
+  between two flushes is accepted, and both writes are durable, each in its
+  own segment (test `ingest_accepts_kind_change_across_flushes`). So a refused
+  batch that holds one kind and met the other in the buffer would be accepted
+  after that buffer's next flush, unless the other kind arrived there again
+  first, and is lost when its sender drops it on the 400, a loss ADR-0716
+  decision 5 accepts; a batch that holds both kinds itself is refused on every
+  resend.
   A `WriteMode::StrictArrival` write (ADR-2793 decision 2) has the same ack
   contract as a strict one, and its flush opens on arrival rather than on the
   age tick. When the size trigger did not fire and the tenant has no flush in
@@ -2776,7 +2802,7 @@ Counters recorded today:
   flush's terminal outcome). Zero for buffered-mode and for flushes with no
   strict waiter, so this is an ack-outcome counter, not a flush-outcome one.
 - `series_id_collisions`: batches rejected fail-loud on an ADR-0005 series-id
-  collision.
+  collision or on a value-kind mismatch (ADR-0716 decision 5).
 - `shard_deaths`: shard-actor deaths observed by the router. What a death means
   differs by signal. The metrics router respawns, so `IngestMetrics` counts
   every death including each respawned incarnation and the figure can exceed

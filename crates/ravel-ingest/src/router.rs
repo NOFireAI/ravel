@@ -91,16 +91,26 @@ enum SubmittedState {
     },
 }
 
+/// One shard's failed part of a strict write, as [`Submitted::acks`] weighs it.
+struct ShardFailure {
+    error: WriteError,
+    /// The (shard, incarnation) whose ack was dropped unanswered; `None` for
+    /// an error the shard itself returned.
+    death: Option<(u32, u64)>,
+}
+
 impl Submitted<'_> {
     /// Awaits every involved shard's strict ack within the `ack_deadline`
     /// duration captured at submit; the clock starts at the first poll of
     /// this future, so [`IngestRouter::write`], which polls it at once,
     /// keeps the deadline it always had.
     /// Returns a receipt with one token per shard that acked durable, maps a
-    /// deadline elapse to [`WriteError::AckTimeout`], and otherwise applies
-    /// the same partial-write classification `write` always has (issue
-    /// #1130/#296). A buffered submit's `acks()` returns the empty receipt
-    /// immediately: there was never anything to await.
+    /// deadline elapse to [`WriteError::AckTimeout`], and otherwise answers a
+    /// write that failed on any shard with its first retryable shard error in
+    /// shard order, or with its first shard error when none is retryable,
+    /// wrapped in [`WriteError::PartialWrite`] when a sibling shard committed
+    /// (issue #1130/#296). A buffered submit's `acks()` returns the empty
+    /// receipt immediately: there was never anything to await.
     pub async fn acks(self) -> Result<WriteReceipt, WriteError> {
         let router = self.router;
         let (ack_shards, ack_rxs, ack_deadline, set, tenant_hash, _permit) = match self.state {
@@ -125,30 +135,38 @@ impl Submitted<'_> {
             .map_err(|_| WriteError::AckTimeout)?;
 
         // Every ack resolved. Scan them all: collect every shard that acked a
-        // durable commit (issue #1130), and record the first failure in shard
-        // order so the returned classification and the death side effect match
-        // the pre-split behavior. A shard whose ack failed to resolve
-        // (`RecvError`: the actor panicked mid-flush) is NOT a durable write
-        // and contributes no token; its (shard, incarnation) is remembered so
-        // the death is observed against the exact incarnation this write sent
-        // on.
+        // durable commit (issue #1130), and choose the error that answers for
+        // the request: the first retryable shard error in shard order, or the
+        // first shard error when none is retryable. A client drops the whole
+        // batch on a non-retryable answer, and with it the rows of the shard
+        // whose failure a resend would have repaired. `AckTimeout` above
+        // replaces every shard result and is itself retryable, so it agrees
+        // with this rule.
+        //
+        // A shard whose ack failed to resolve (`RecvError`: the actor panicked
+        // mid-flush) is NOT a durable write and contributes no token; its
+        // (shard, incarnation) travels with the error so the death is observed
+        // against the exact incarnation this write sent on.
         let mut durable = Vec::with_capacity(joined.len());
-        let mut first_error: Option<WriteError> = None;
-        let mut dead_shard: Option<(u32, u64)> = None;
+        let mut failure: Option<ShardFailure> = None;
         for ((shard, incarnation), result) in ack_shards.into_iter().zip(joined) {
-            match result {
-                Ok(Ok(token)) => durable.push(token),
-                Ok(Err(shard_error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(shard_error);
-                    }
+            let candidate = match result {
+                Ok(Ok(token)) => {
+                    durable.push(token);
+                    continue;
                 }
-                Err(_) => {
-                    if first_error.is_none() {
-                        first_error = Some(WriteError::ShardUnavailable);
-                        dead_shard = Some((shard, incarnation));
-                    }
-                }
+                Ok(Err(error)) => ShardFailure { error, death: None },
+                Err(_) => ShardFailure {
+                    error: WriteError::ShardUnavailable,
+                    death: Some((shard, incarnation)),
+                },
+            };
+            let answers = match &failure {
+                None => true,
+                Some(held) => !held.error.is_retryable() && candidate.error.is_retryable(),
+            };
+            if answers {
+                failure = Some(candidate);
             }
         }
 
@@ -192,12 +210,16 @@ impl Submitted<'_> {
             ])
         );
 
-        if let Some(inner) = first_error {
-            // Observe the death only when the first failure in shard order is
-            // a dropped ack (a resolved shard-level error is not a death).
-            // This counts the death once for this incarnation and respawns
-            // the shard within its budget, or condemns it past the budget.
-            if let Some((shard, incarnation)) = dead_shard {
+        if let Some(ShardFailure {
+            error: inner,
+            death,
+        }) = failure
+        {
+            // Observe the death only when the answering failure is a dropped
+            // ack (a resolved shard-level error is not a death). This counts
+            // the death once for this incarnation and respawns the shard
+            // within its budget, or condemns it past the budget.
+            if let Some((shard, incarnation)) = death {
                 router.observe_shard_death(shard, &set[shard as usize], incarnation);
             }
             // Carry the durably-acked sibling tokens only when there are any;

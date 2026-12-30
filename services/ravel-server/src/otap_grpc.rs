@@ -348,7 +348,11 @@ fn write_reply(
         Err(IngestRequestError::Write(err)) => {
             // Same retry classification the OTLP gRPC path applies: a
             // retryable write is RESOURCE_EXHAUSTED/UNAVAILABLE-shaped
-            // backpressure, anything else is an internal fault. The
+            // backpressure, a value-kind mismatch (ADR-0716 decision 5) is
+            // the client's INVALID_ARGUMENT, anything else is an internal
+            // fault. An OTAP batch carries scalar points only, so it meets the
+            // mismatch when the shard buffer already holds a histogram for
+            // the series from another write. The
             // buffer-budget shed (ADR-0069), including the label-projection
             // charge (ADR-2708 D2), is specifically RESOURCE_EXHAUSTED,
             // matching the byte-rate rejection.
@@ -357,6 +361,7 @@ fn write_reply(
                 | ravel_ingest::WriteError::DeferralCapReached
                 | ravel_ingest::WriteError::PendingAckLimitReached => StatusCode::ResourceExhausted,
                 _ if err.is_retryable() => StatusCode::Unavailable,
+                _ if err.is_series_value_kind_mismatch() => StatusCode::InvalidArgument,
                 _ => StatusCode::Internal,
             };
             (nack(batch_id, code, err.to_string()), false)
@@ -949,6 +954,61 @@ mod tests {
             terminate,
             "a refusal after an earlier payload of the batch decoded ends the stream"
         );
+    }
+
+    /// ADR-0716 decision 5 on OTAP. An OTAP batch holds scalar points only, so
+    /// the other kind comes from an OTLP histogram still in the shard buffer:
+    /// the batch is nacked `INVALID_ARGUMENT`, the stream stays open, and only
+    /// the histogram point is counted as buffered.
+    #[tokio::test]
+    async fn a_scalar_batch_for_a_buffered_histogram_series_is_invalid_argument() {
+        use crate::otlp_http::tests::{
+            assert_names_the_kind_mismatch, value_kind_mismatch_request,
+        };
+        use ravel_otap::encode::{DataPointRow, MetricKind, MetricRow, MetricsStreamEncoder};
+        use ravel_otap::stream::{StreamConfig, StreamState};
+
+        let ingest = ingest_state();
+        let tenant = TenantId::new("acme");
+        let now = crate::otlp_http::now_ns();
+        let mut histogram = value_kind_mismatch_request();
+        let metrics = &mut histogram.resource_metrics[0].scope_metrics[0].metrics;
+        metrics.remove(0);
+        let name = metrics[0].name.clone();
+        crate::ingest::handle_export(&ingest, tenant.clone(), WriteMode::Buffered, histogram, now)
+            .await
+            .expect("the histogram is buffered");
+
+        let batch = MetricsStreamEncoder::new("a9")
+            .expect("encoder")
+            .encode_batch(
+                0,
+                &[MetricRow {
+                    name,
+                    kind: MetricKind::Gauge,
+                    data_points: vec![DataPointRow {
+                        time_unix_nano: now,
+                        value: 1.0,
+                        flags: 0,
+                        exemplars: vec![],
+                        attrs: vec![],
+                    }],
+                }],
+            )
+            .expect("encode a gauge batch");
+        let decoded = StreamState::new(StreamConfig::default())
+            .decode(batch)
+            .expect("decode the batch back");
+        let written = write_batch(&ingest, &tenant, WriteMode::Strict, &decoded, now).await;
+        let (status, teardown) = write_reply(3, written);
+        assert_eq!(
+            (status.batch_id, status.status_code, teardown),
+            (3, StatusCode::InvalidArgument as i32, false)
+        );
+        assert_names_the_kind_mismatch(&status.status_message);
+        let snap = ingest.router.metrics_snapshot();
+        assert_eq!(snap.series_id_collisions, 1);
+        assert_eq!(snap.buffered_points_total, 1, "only the histogram point");
     }
 
     /// `(skew, structural)` for the tenant's Metrics rows of the

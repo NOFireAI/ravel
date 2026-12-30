@@ -2635,7 +2635,9 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
         write_header(
             out,
             "ravel_ingest_collisions_total",
-            "Batches rejected for a series or stream identity collision, by signal.",
+            "Batches rejected for a series or stream identity collision, or because one series \
+             had both scalar and histogram points in one shard buffer (signal=\"metrics\"), by \
+             signal.",
             "counter",
         );
         for pipeline in with_collisions {

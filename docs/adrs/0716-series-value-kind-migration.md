@@ -1,8 +1,9 @@
 # ADR-0716: Series value-kind migration: kind-scoped merge in maintenance; identity and the ingest contract unchanged
 
 Status: Accepted (2026-12-30), as the prerequisite of ADR-5698. Decisions 1
-to 3 are implemented as the layered amendment below changes them (#5753);
-decision 5 is not built (#5715).
+to 3 are implemented as the layered amendment below changes them (#5753).
+Decision 5 is implemented as the ingest answer amendment below corrects it
+(#5715).
 Issue #716 (compaction), issue #789 (selective erasure),
 epic #680. Issue #676 (PromQL range-function semantics over a mixed-kind
 read) was split out of this decision and is addressed in "Interaction with
@@ -180,6 +181,10 @@ there is no data migration, no rewrite pass, and no operator action:
   respectively; both are rejected below partly for that cost.)
 
 ### 5. The ingest contract: scope stated, mapping fixed, no new rejection
+
+> Corrected by the ingest answer amendment (2026-12-30) at the end of this
+> file: OTLP/HTTP answered 400 before this decision, and a retryable failure on
+> another shard answers ahead of the mismatch.
 
 The per-buffer homogeneity check stays exactly as strong as it is -- it
 guards the per-object format invariant and stays atomic and pre-mutation.
@@ -561,3 +566,28 @@ prunes them by event time, and does not read `first_series_id` or
   too, and asserts that each one is in the build of its source kind, that the
   parts are in layered order, and that there is 1 part plus one per extra layer
   when the sizes force nothing more.
+
+## Amendment (2026-12-30): the ingest answer to a value-kind mismatch
+
+<!-- amendment-applies: sections="5. The ingest contract: scope stated, mapping fixed, no new rejection" pointer="ingest answer amendment" -->
+
+Two statements of decision 5 are corrected (#5715). The mapping itself, HTTP
+400 and `INVALID_ARGUMENT`, stands.
+
+**OTLP/HTTP already answered 400.** Decision 5 says the mismatch was answered
+with HTTP 500 or gRPC `INTERNAL`, without naming an exception. That was true of
+Remote Write, OTLP/gRPC and OTAP. The OTLP/HTTP metrics handler
+(`export_metrics`, `services/ravel-server/src/otlp_http.rs`) already answered
+400 to every non-retryable write error, so its status does not change.
+
+**A retryable shard failure answers first.** Decision 5 does not say what
+answers a strict write that fails on more than one shard. The router returned
+the first shard error in shard order, so with the new mapping a mismatch on a
+low shard turned a retryable failure on a higher one into a 400: the sender
+dropped the batch, and with it points that a resend could have stored. The
+answer is now the first retryable shard error in shard order, or the first
+shard error when none is retryable (`Submitted::acks`,
+`crates/ravel-ingest/src/router.rs`). The mismatch therefore answers 400 or
+`INVALID_ARGUMENT` only when no shard of the write failed retryably. This is the
+metrics router's rule; the logs and spans routers still return the first shard
+error in shard order.
