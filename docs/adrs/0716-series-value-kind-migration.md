@@ -1,6 +1,8 @@
 # ADR-0716: Series value-kind migration: kind-scoped merge in maintenance; identity and the ingest contract unchanged
 
-Status: Accepted (2026-12-30), as the prerequisite of ADR-5698; not built.
+Status: Accepted (2026-12-30), as the prerequisite of ADR-5698. Decisions 1
+to 3 are implemented as the layered amendment below changes them (#5753);
+decision 5 is not built (#5715).
 Issue #716 (compaction), issue #789 (selective erasure),
 epic #680. Issue #676 (PromQL range-function semantics over a mixed-kind
 read) was split out of this decision and is addressed in "Interaction with
