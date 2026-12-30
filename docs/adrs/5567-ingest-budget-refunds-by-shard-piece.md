@@ -12,10 +12,10 @@ The measurements and most line citations are from before PR #5678 (issue
 retries a retryable store error of its two PUT calls until its deadline: one
 hour after its permit was granted, cut at one hour after the end of its
 ingest hour. Every statement here about a flush that meets a failing store is
-for the code after that change. Lines are cited at `7a5f7367a`, before it.
-They have moved since in the three shard files,
-`crates/ravel-ingest/src/config.rs`, `services/ravel-server/src/config.rs`
-and `docs/ingest.md`.
+for the code after that change. Lines are cited at `7a5f7367a`, before it, and
+can have moved since in any file. Most have in the server's `config.rs`,
+`metrics.rs` and `lib.rs`, in the operator's `crd.rs`, in the shard files and
+in `docs/ingest.md`. Read a citation at that commit.
 
 **Owner decisions.** The text below cites them by number. Rulings are in the
 comments of 2026-12-30 on issue #5567 (8205447380, corrected by 8234207934).
@@ -211,8 +211,10 @@ The rows at risk are the rows whose commit record is not published. In a
 stall only the byte ceiling bounds them: the 2 s flush delay bounds when a
 flush is triggered, the pending-ack budget is for strict writes, and the
 deferral cap is 3,559.8 s (`crates/ravel-ingest/src/config.rs:1162-1168`).
-No document states the ceiling as that bound, and because of the refund rule
-the gauge reads more than the rows at risk.
+The row of `spec.gateway.maxIngestBufferBytes` in `docs/guides/kubernetes.md`
+states the ceiling as that bound; `docs/ingest.md` and
+`docs/consistency-model.md` do not. Because of the refund rule the gauge
+reads more than the rows at risk.
 
 ### What is not known
 
@@ -671,10 +673,10 @@ what is true of the code as it is:
 - Who can set it. An operator who starts the server sets the ceiling from
   the expression above to get a limit in seconds.
   `--max-ingest-buffer-bytes` has no environment variable
-  (`services/ravel-server/src/config.rs:3853`). The Ravel operator renders
-  no such flag and its CRD has no pass-through for arguments or
-  environment, so until task 8b lands an operator-managed cluster runs at
-  512 MiB and cannot change it. Ingest there runs in `--mode gateway`,
+  (`services/ravel-server/src/config.rs:3853`). On a cluster managed by the
+  Ravel operator, `spec.gateway.maxIngestBufferBytes` sets it (task 8b,
+  landed); unset, the server's 512 MiB applies. Ingest there runs in
+  `--mode gateway`,
   which derives no memory budget and reserves nothing for the ceiling
   (`services/ravel-server/src/config.rs:7571-7578`); the pod's memory limit
   has to cover it.
@@ -749,14 +751,14 @@ that a threshold on it fires later. The series below are new.
 | `ravel_ingest_buffer_bytes_peak_1m` | gauge | Highest reading of `ravel_ingest_buffer_bytes` in the last 60 s | the budget keeps a second high-water mark that `note_peak` raises (`budget.rs:238-241`); a 1 s ticker in the server takes it, resets it to the current gauge, and exports the largest of the last 60 values |
 
 Retries inside the store client are read from the connector's own mark: the
-count of `ravel_store_attempt_seconds{sent="retry"}`. ADR-5559 decision 2
-(Accepted, not implemented) says that attempts less calls is not a retry
-count and decides a `retries` family by task and operation
-(`docs/adrs/5559-s3-cost-by-issuing-task-and-bucket.md:150-153`). The two
-sit together like this. The histogram's `sent="retry"` count for an
-operation is the same event as that family summed over tasks, and the task
-that lands second adds a test that the two agree. The histogram takes no
-`task` label. `ravel_ingest_flush_store_requests_total` is ingest's own
+count of `ravel_store_attempt_seconds{sent="retry"}`, and
+`ravel_store_retries_total`, the family of ADR-5559 decision 2 by task and
+operation. Attempts less calls is not a retry count. The histogram's
+`sent="retry"` count for an operation is the same event as that family
+summed over tasks. Both have landed, and
+`attempt_histogram_retry_count_equals_the_retries_family`
+(`crates/ravel-object-store/src/gcs/tests.rs`) checks that they agree on
+GCS. The histogram takes no `task` label. `ravel_ingest_flush_store_requests_total` is ingest's own
 count by signal and PUT; ADR-5559 decision 3 counts ingest's data PUTs by
 signal and flush trigger, and this counter does not replace that. There is
 no count of store calls by signal and PUT today:
@@ -797,10 +799,8 @@ default moves, so the drill and every later event have them.
 
 The ceiling is the trade between riding a stall out and losing less in a
 crash. Where the server's flags can be set it is the operator's to move. On
-a cluster managed by the Ravel operator it cannot be moved today: the
-operator renders no `--max-ingest-buffer-bytes`, its CRD has no
-pass-through, and the flag has no environment variable (decision 4). Task
-8b adds `spec.gateway.maxIngestBufferBytes`, which renders the flag on the
+a cluster managed by the Ravel operator, `spec.gateway.maxIngestBufferBytes`
+(task 8b, landed) renders the flag on the
 gateway Deployment when set and admits a positive byte count; `0`, which
 removes the ceiling, is not offered through the operator. The flag exists
 in every server image, so the field has no image-version condition.
@@ -997,7 +997,7 @@ server with probability 0.29 and on at least one of three with 0.64.
 | M | logs at 140,000 lines/s into one `--mode all` pod with a 4 GiB memory limit. M0: no fault, 10 min, today's settings. M1: every PUT that starts in a 7 s window is held to its end, today's settings. M2: the same with `piece` and 16 permits. M1, M2 and M3 run with `--ingest-hold-max-wait 0`, stamped as the one flag off its default. The cell measures memory at a full ceiling, and at 8 permits the flush-backlog hold would pause admission from about 4.8 s of a full outage, before the ceiling at 5.4 s, and could leave M1 void on every run. M3: every PUT of one shard that starts in a 25 s window is held to its end, `piece` and 16, the state that only decision 1 reaches (by arithmetic one shard fills the ceiling at 22 s, if admission continues; a call that starts in the first 4.8 s passes the 20 s request timeout once, ingest sends it again within 0.1 s, and the resent call starts inside the window and is held too) | M1 28 to 31; M2 60 to 63; M3 30 to 32: the 15 or 16 PUT requests that start in the first 4.8 s, and one more for each of them, sent after its `Timeout` between 20 s and 24.9 s. The count of `Timeout` answers is reported beside it and is 15 or 16 | M1: working set less the budget's bytes between 789 and 1,158 MiB | M2 and M3: between 813 and 1,603 MiB | in M1, M2 and M3 the ceiling is shown full, or the leg is void: `ravel_ingest_buffer_bytes_peak_1m` is at or above the limit less one request (1.30 MB), or `ravel_ingest_buffer_shed_total` rose. A leg in which either outcome of `ravel_ingest_head_hold_total` rose was run with the hold on: it is void and is reported with that counter. A void leg is run once more. If M3 is void twice because the ceiling was not shown full, it is not run a third time: its peak gauge and the lines admitted by second are reported, the gate is judged on M0, M1 and M2, and the owner is told that the state only decision 1 reaches was not measured (owner decision 2). The figure that is judged, read every second: W less B. W is the working set of the server container from its cgroup, `memory.current` less `inactive_file` of `memory.stat`, which the kubelet reports as `container_memory_working_set_bytes`; the proxy is in another container. B is `ravel_memory_reserved_bytes{component="sql"}` plus `ravel_memory_reserved_bytes{component="fetch"}`, plus `ravel_cache_resident_bytes` for each cache the budget carves (the sample with no `tier` label, or the one with `tier="ram"`; never `tier="disk"`), plus `ravel_decoded_cache_resident_bytes`, less `ravel_memory_handoff_overlap_bytes`, which is inside the fetch component and can be inside the read cache's bytes as well, so it is taken off B once. That gauge overstates the overlap, so the figure errs high, toward a miss. The figure of a leg is its highest value over the seconds in which `ravel_ingest_buffer_bytes` is at or above the limit less one request, and for M0 its highest value in the 10 min. It is at or under 1,024 MiB in every leg that is not void; 0 kills, reported beside it. `ravel_process_allocator_bytes{stat="resident"}` is reported beside W and is not judged. Leg M3 reports, in every run, the lines admitted by second and the three mailbox series of cell S. Taking a cache off W that the budget does not carve would err toward a pass, so task 9d lists the `cache` labels that ADR-1170's carve covers, from the code, in the band file, and only those are in B. The legs run no query, so every term of B is expected near zero; each is reported. Leg M3 also reports both outcomes of `ravel_ingest_head_hold_total` by second | predicted: the low figure is the 256 MiB baseline, the ceiling at one resident byte for a charged byte (not measured for logs) and the encoded objects of the open flushes; the high figure adds ADR-2708's modelled limit on encode-side memory (`docs/adrs/2708-due-diligence-p1-fixes.md:182-187`). The reserve is `crates/ravel-maintain/src/config.rs:1232`. The series of B are at `services/ravel-server/src/metrics.rs:4698-4731`, `:5078` and `:9431`; the server exports no working set, and its one process figure is the allocator's (`:9649-9663`), which leaves out what the allocator does not count. The 1.30 MB and "run once more" are predicted: chosen. M3's count is predicted: arithmetic, 15 windows at 12.46 flushes a second over four shards fill in 4.82 s, and 20 s more is 24.8 s, inside the 25 s window (`crates/ravel-object-store/src/s3.rs:279`, `docs/object-store-contract.md:299-303`, `crates/ravel-ingest/src/log_shard.rs:2045-2059`) |
 | H | two tenants, only one tenant's keys hang with share 0.50 (10 in every 20), 60 s | half of the stalled tenant's PUT requests; no count is planned, because the cell is not modelled | not modelled | not modelled | none; the healthy tenant's refusals and the stalled tenant's unwritten rows are reported | predicted: no model |
 | SS | cell R1's fault with the refund by piece set by flag at 8 logs permits, once without and once with `--store-scheduling`. Cell R2's fault is run the same way and reported | as R1 and R2 | not run here: cell R1's "today" arm is the comparison | no refusal by the byte budget in 200 model runs; 878 deferred; 29 (27 to 32) flushes open against the hold's limit of 32, and above it in 3 of 200 model runs (0 of the first 20) for at most 0.3 s, with no stretch of the 1 s a refusal needs. So the refused outcome of the hold is expected at 0 on every server, and the admitted outcome rises in about 1.5 percent of server-runs. In the R2 arm 8 of 200 runs have a stretch of 1 s or more | the refused outcome of `ravel_ingest_head_hold_total` does not rise on 3 of 3 servers in both R1 arms; the admitted outcome, the held seconds and the highest `ravel_ingest_queued_flushes{signal="logs"}` are reported. The drill has no OTAP sender. The hold's refused count is the refusal itself on HTTP and OTLP gRPC, and it stands in for a closed OTAP stream, which the cell does not observe. The refused requests and the client's dropped lines are reported beside those of cell R1's "today" arm | predicted: generative replay with a synthetic fault, 20 and 200 seeds. The replay does not model the hold, and the arm with `--store-scheduling` is not modelled |
-| K | healthy store, no fault in the proxy, the hold on. Two configurations: `--shards 2`, which ADR-3718 traced (hold limit 16 at 8 permits, 32 at 16), and the default `--shards 4` (32 and 64). Two arms in each, set by flag and stamped: 8 logs permits with `--ingest-budget-refund request`, and 16 with `piece`, which is what ships (test B2). The cell is defined by a state and not by a rate. The 8-permit arm at a rate is in one of three states over its 10 min, and the three leave no gap. It is not loaded when fewer than half of the seconds have at least 10 deferred triggers, or when `ravel_ingest_queued_flushes{signal="logs"}` is at or above shards x 7 in fewer than half of the seconds. Otherwise it is collapsed when the queue is above shards x 8 in at least half of the seconds, and loaded when it is not. The loaded rate `L` of a configuration is the lowest fixed rate, from 160,000 lines/s upward in steps of 20,000 after a start burst of the generator's full queue, at which the 8-permit arm is loaded. If the arm goes from not loaded to collapsed between two adjacent rates, the step between them is halved, at most 3 times (to 2,500 lines/s). If no rate the generator reaches loads the node, the pod's CPU limit is lowered a core at a time, at most 3 times, and the ladder is run again. When both searches end with no loaded rate in a configuration, the cell stops for that configuration and the owner rules on gate K with the traces of the nearest rate on each side (owner decision 2). Then: both arms for 10 min at `L`, both at 140,000 lines/s, and one run at `L` less 10,000 with the 8-permit arm's settings and `--ingest-hold-max-wait 0` as the node's reference | 0 | at 8 permits on two shards ADR-3718 traced the loaded state at 160,000: the queue at its cap (15 to 16 of 16) and 15 to 27 deferred triggers a second, against 0 to 0.1 a second at 140,000; healthy nodes had 6.4 cores busy and collapsed ones 8.0. On four shards the state was not traced. In run R2 at 140,000 on four shards the flushes open at once were 2.7 at the mean and 8 or 9 at most against a limit of 32, A and D deferred no trigger from 10:52Z to 10:59Z, and the server pods used 2.55 to 2.63 cores. So a four-shard node is not expected to be loaded at 160,000, and `L` there is not predicted | not modelled: ADR-3718's plant has no permits in it | the 8-permit arm at `L` is loaded as the Fault cell defines it, or the cell is void for that configuration and proves nothing. Reported beside it: the highest queue value of the 10 min (ADR-3718 saw 15 to 16 of 16), the share of seconds with at least 10 deferred triggers (ADR-3718 saw 60 to 63 percent), and the cores busy beside 6.4 and 8.0. Then, in each configuration: the stored rate of the 16-permit arm at `L` is at least 0.95 of the node's stored rate at `L` less 10,000 with the hold off, and at least 0.95 of its own 8-permit arm; at 140,000 the server is clean in both arms; the hold's refused count in the 16-permit arm is no higher than in the 8-permit arm. The queue depth and the deferred triggers a second of the 8-permit arm are pre-registered and reported beside the stored rates | `docs/adrs/3718-cpu-aware-ingest-admission.md:341-347` for the two-shard node and its cores, `:466` for the 0.95 bar and `:496-503` for the loaded state; measured 2026-12-27 for the open flushes of run R2, computed again from the logs with a script, and for the cores and deferred triggers, taken from the run's query results (a different image and basis than ADR-3718's cores); the 10 deferred triggers in a second are ADR-3718's own rule (`:496-498`); shards x 7 is read in the code: a lone tenant at its share is deferred before the queue cap is tested, so it has 7 spawned flushes a shard, 14 of 16 on two shards and 28 of 32 on four, and only backstop flushes take the queue higher (`crates/ravel-ingest/src/log_shard.rs:3368-3389`, `:3396`); the drill has one tenant. predicted: chosen for the 10 min, the half of the seconds in each of the three tests, "above shards x 8" as the mark of the collapsed state (ADR-3718 saw 40 to 51 against a cap of 16), the steps, the 3 halvings and the 3 CPU steps, `L` less 10,000 in place of ADR-3718's 150,000 against 160,000, the second 0.95 and the comparison of refused counts |
+| K | healthy store, no fault in the proxy, the hold on. Two configurations: `--shards 2`, which ADR-3718 traced (hold limit 16 at 8 permits, 32 at 16), and the default `--shards 4` (32 and 64). Two arms in each, set by flag and stamped: 8 logs permits with `--ingest-budget-refund request`, and 16 with `piece`, which is what ships (test B2). The cell is defined by a state and not by a rate. The 8-permit arm at a rate is in one of three states over its 10 min, and the three leave no gap. It is not loaded when fewer than half of the seconds have at least 10 deferred triggers, or when `ravel_ingest_queued_flushes{signal="logs"}` is at or above shards x 7 in fewer than half of the seconds. Otherwise it is collapsed when the queue is above shards x 8 in at least half of the seconds, and loaded when it is not. The loaded rate `L` of a configuration is the lowest fixed rate, from 160,000 lines/s upward in steps of 20,000 after a start burst of the generator's full queue, at which the 8-permit arm is loaded. If the arm goes from not loaded to collapsed between two adjacent rates, the step between them is halved, at most 3 times (to 2,500 lines/s). If no rate the generator reaches loads the node, the pod's CPU limit is lowered a core at a time, at most 3 times, and the ladder is run again. When both searches end with no loaded rate in a configuration, the cell stops for that configuration and the owner rules on gate K with the traces of the nearest rate on each side (owner decision 2). Then: both arms for 10 min at `L`, both at 140,000 lines/s, and one run at `L` less 10,000 with the 8-permit arm's settings and `--ingest-hold-max-wait 0` as the node's reference | 0 | at 8 permits on two shards ADR-3718 traced the loaded state at 160,000: the queue at its cap (15 to 16 of 16) and 15 to 27 deferred triggers a second, against 0 to 0.1 a second at 140,000; healthy nodes had 6.4 cores busy and collapsed ones 8.0. On four shards the state was not traced. In run R2 at 140,000 on four shards the flushes open at once were 2.7 at the mean and 8 or 9 at most against a limit of 32, A and D deferred no trigger from 10:52Z to 10:59Z, and the server pods used 2.55 to 2.63 cores. So a four-shard node is not expected to be loaded at 160,000, and `L` there is not predicted | not modelled: ADR-3718's plant has no permits in it | the 8-permit arm at `L` is loaded as the Fault cell defines it, or the cell is void for that configuration and proves nothing. Reported beside it: the highest queue value of the 10 min (ADR-3718 saw 15 to 16 of 16), the share of seconds with at least 10 deferred triggers (ADR-3718 saw 60 to 63 percent), and the cores busy beside 6.4 and 8.0. Then, in each configuration: the stored rate of the 16-permit arm at `L` is at least 0.95 of the node's stored rate at `L` less 10,000 with the hold off, and at least 0.95 of its own 8-permit arm; at 140,000 the server is clean in both arms; the hold's refused count in the 16-permit arm is no higher than in the 8-permit arm. The queue depth and the deferred triggers a second of the 8-permit arm are pre-registered and reported beside the stored rates | `docs/adrs/3718-cpu-aware-ingest-admission.md:341-347` for the two-shard node and its cores, `:466` for the 0.95 bar and `:496-503` for the loaded state; measured 2026-12-27 for the open flushes of run R2, computed again from the logs with a script, and for the cores and deferred triggers, taken from the run's query results (a different image and basis than ADR-3718's cores); the 10 deferred triggers in a second are chosen for this cell: they were the rule of ADR-3718's first image (`:496-498`), and the shipped hold needs 1 (`services/ravel-server/src/ingest_hold.rs:39`), so a node with 1 to 9 a second can be held while this cell calls it not loaded; shards x 7 is read in the code: a lone tenant at its share is deferred before the queue cap is tested, so it has 7 spawned flushes a shard, 14 of 16 on two shards and 28 of 32 on four, and only backstop flushes take the queue higher (`crates/ravel-ingest/src/log_shard.rs:3368-3389`, `:3396`); the drill has one tenant. predicted: chosen for the 10 min, the half of the seconds in each of the three tests, "above shards x 8" as the mark of the collapsed state (ADR-3718 saw 40 to 51 against a cap of 16), the steps, the 3 halvings and the 3 CPU steps, `L` less 10,000 in place of ADR-3718's 150,000 against 160,000, the second 0.95 and the comparison of refused counts |
 
 Cell M has no metrics leg: the metrics default does not move in this ADR
 (decision 3). The follow-up that proposes the move names a generator and a
@@ -1247,9 +1247,10 @@ are open at once, so more requests are open at once and more are sent each
 second to a store that fails every PUT (the cost table above). No request
 is dropped that is not dropped today, and the commit PUT still starts only
 after the data PUT has succeeded. Every outcome of a store call is handled
-by today's code. The TLA commit model has nothing to add for this ADR; one
-action for a create that lands late is added as a check of today's
-exposure (task list).
+by today's code. The TLA commit model has nothing to add for this ADR. Task
+13 added one action, a create that lands late, to check today's exposure. It
+found an invariant violation in today's design, which is not caused by this
+ADR ("Reported, not changed").
 
 ## What the benefit rests on, and what it does not show
 
@@ -1458,12 +1459,13 @@ A deployment that may lose no acknowledged write runs
   The startup line says which rule each router resolved and why. Cell SS
   and the owner's ruling 7 decide whether task 10x changes that.
 - On an operator-managed cluster the permits go back to 8 with
-  `spec.gateway.maxInflightFlushes: 8`, which also returns the logs router
-  to the request rule. `spec.gateway.ingestBudgetRefund: request` returns
-  the rule alone. That field needs a server image that knows the flag.
-- On an operator-managed cluster the ceiling is 512 MiB and cannot be
-  changed until task 8b lands. Ingest there runs in `--mode gateway`, which
-  reserves no memory for the ceiling.
+  `spec.gateway.maxInflightFlushes: 8`. Until task 10x lands that also
+  returns the logs router to the request rule.
+  `spec.gateway.ingestBudgetRefund: request` returns the rule, before and
+  after task 10x. That field needs a server image that knows the flag.
+- On an operator-managed cluster `spec.gateway.maxIngestBufferBytes` sets the
+  ceiling. Ingest there runs in `--mode gateway`, which reserves no memory
+  for it.
 - The rule and the logs permits are resolved in the server, and
   `IngestConfig::default()` keeps `Request` and 8 permits. So the tests of
   `ravel-ingest` that assert the gauge while one of several shards is held
@@ -1500,22 +1502,29 @@ every signal, which after task 11 are 16 and 15 on logs:
 `spec.gateway.maxInflightFlushes` and `maxInflightFlushesPerTenant`), the
 field docs in `services/ravel-operator/src/crd.rs:519` and `:525-532` with
 the regenerated `deploy/k8s/operator/crd.yaml`,
-`docs/guides/ingest-affinity.md:48` ("default 7 of 8"),
-`docs/guides/ingest.md:304-305` ("default 7 of 8"),
-`docs/ingest.md:974`, `:2421` and `:2422`, and the row of
-`--max-inflight-flushes` in `docs/reference/ravel-server-flags.md`. Each
+`docs/guides/ingest-affinity.md` (the share, and both defaults again under
+the operator fields), `docs/guides/ingest.md`, `docs/consistency-model.md`
+(the paragraph on a stalled prefix), `docs/ingest.md:974`, `:2421` and
+`:2422`, and the row of `--max-inflight-flushes` in
+`docs/reference/ravel-server-flags.md`. Each
 then says 8 for metrics and spans, and for logs 16, or 8 under
 `--store-scheduling` or under a hold override below decision 2's
-threshold. The list is checked and not remembered: task 11's acceptance runs a search of
-the documents outside `docs/adrs` and `docs/internal` for the three
-strings that state the old share default, and it has to return nothing.
+threshold. The list is checked and not remembered. Most of these texts carry
+a pin marker between the figure and the words around it, so a search for the
+prose finds nothing even today. Task 11's acceptance searches the documents
+outside `docs/adrs` and `docs/internal` for the markers
+`derived: max(1, --max-inflight-flushes - 1)` and
+`pin: server:--max-inflight-flushes`, and for the plain text
+`max(1, N - 1)`, and every hit has to state the logs figure as well.
 `docs/ingest.md:103-104` also gains the sentence on what a deployment with
 `--ingest-hold-queued-flushes` set gets.
 
 ## Task decomposition
 
 One behaviour change a pull request. Documents land with the behaviour they
-describe. Each task's issue has its crates, files, dependencies and risks.
+describe. Each task's issue, opened when the task starts, has its crates,
+files, dependencies and risks, and the full text of an acceptance test that
+the table only names.
 Tasks 1a, 8b, 9a and 13 have landed (#5692, #5693, #5694, #5695).
 
 | # | Task | Acceptance tests |
@@ -1540,7 +1549,7 @@ Tasks 1a, 8b, 9a and 13 have landed (#5692, #5693, #5694, #5695).
 | 10x | The logs router resolves `ShardPiece` under 16 permits too, in the scope the owner's ruling 7 sets (every server, or a server that does not serve OTAP). Only after cell SS, the third arm of the drill and that ruling. It rewrites the measured sentence when it changes what a default start resolves | D1x, C2a8 |
 | 11 | Logs default 16, with the documents, the three texts that state 32, the texts that state a permit default of 8 and a share default of 7 for every signal, and the amendments to ADR-2708 and ADR-3718 | B2 |
 | 12 | The measured sentence in `docs/ingest.md`, for the settings that ship, from one of three stamps | the figures of cells O and N4 from the drill arm named, and the two startup lines that show the shipped image resolves the settings of that arm |
-| 13 | One TLA action: a create of a published flush's key that lands at a later step | TLC passes the existing invariants; a violation is a finding against today's code |
+| 13 | One TLA action: a create of a published flush's key that lands at a later step | TLC passes the existing invariants; a violation is a finding against today's code. Result: `PlanLeavesLateRecordsOut` is violated, issue #5747 |
 
 There is no task that removes the switch (decision 1).
 
@@ -1623,8 +1632,9 @@ The other fixtures store the object after the hold.
 - Whether the writer image of run R2 reaches the rates of cell K, and
   whether two instances of it can send as two tenants (cell H). Task 9d
   checks both on the drill cluster before the first cell.
-- What a reader does with a commit record whose data object is absent, or
-  that was put back after the sweep deleted it.
+- What a query that carries the commit's own token does with a commit record
+  whose data object is absent. A code read on issue #5747 covers the other
+  readers, with no test behind it.
 - On the hand-back paths of metrics and spans, whether an allocation is
   shared across targets.
 - Whether the server writes a log line for a refusal on every transport
@@ -1660,8 +1670,14 @@ The other fixtures store the object after the hold.
   new per-request histogram covers the call.
 - The issue text says 503, 15 s scrapes and 32 slots. The code and the
   samples give 429, 20 s and 28.
-- `docs/ingest.md:984` and `:1078` still speak of four permits. They are in
-  the section that task 11 rewrites.
+- A create of a commit record that the store applies after compaction and the
+  sweep have deleted that record brings it back. Task 13's model run finds
+  `PlanLeavesLateRecordsOut` violated at depth 7, and the other fourteen
+  invariants hold
+  (`formal/tla/catalog/counterexamples/late-recreate-plan-leaves-late-records-out.md`).
+  By the constants read in the code the create has to land about 25 hours
+  after it was sent. It is issue #5747, and decision 6 needs it settled
+  before any second request.
 - ADR-2708 writes its limit on encode-side memory as held "while the rows'
   charge is still outstanding"
   (`docs/adrs/2708-due-diligence-p1-fixes.md:182-187`). The code read here
