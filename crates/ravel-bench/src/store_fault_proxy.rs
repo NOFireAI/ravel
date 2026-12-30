@@ -355,7 +355,9 @@ impl Tracker {
                     rule: i,
                     class_size: class.size,
                     held_count: class.held,
-                    held_lowest: rule.share.map_or(class.size, |s| lowest_held(s, class.size)),
+                    held_lowest: rule
+                        .share
+                        .map_or(class.size, |s| lowest_held(s, class.size)),
                     held_highest: rule
                         .share
                         .map_or(class.size, |s| highest_held(s, class.size)),
@@ -725,9 +727,8 @@ impl Proxy {
             *request.body_mut() = Some(body.into());
         }
         let answer = self.client.execute(request).await;
-        let answer: Response<reqwest::Body> = answer
-            .map_err(|e| error_chain(&e.without_url()))?
-            .into();
+        let answer: Response<reqwest::Body> =
+            answer.map_err(|e| error_chain(&e.without_url()))?.into();
         let (upstream, body) = answer.into_parts();
         let mut response = Response::new(body.boxed());
         *response.status_mut() = upstream.status;
