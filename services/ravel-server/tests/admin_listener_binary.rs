@@ -121,9 +121,8 @@ fn get(addr: SocketAddr, path: &str) -> String {
 #[test]
 fn the_binary_serves_the_route_and_says_it_takes_no_credential() {
     let mut child = Command::new(BINARY)
-        // Equal addresses are refused, port 0 included, so this one differs
-        // from the two below in its IP.
-        .args(["--admin-listener", "0.0.0.0:0"])
+        // Equal to the two below: port 0 collides with nothing.
+        .args(["--admin-listener", "127.0.0.1:0"])
         .args(["--listen-http", "127.0.0.1:0"])
         .args(["--listen-grpc", "127.0.0.1:0"])
         .args(["--mode", "gateway", "--tenant-hash-unkeyed"])

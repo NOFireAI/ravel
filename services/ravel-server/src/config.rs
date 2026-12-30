@@ -8850,6 +8850,40 @@ fn parse_advertised_port(raw: &str, port: &str) -> anyhow::Result<u16> {
     Ok(parsed)
 }
 
+/// Refuses an `--admin-listener` address that would collide at bind with one
+/// of `others`, each the flag and address of another listener: the same
+/// non-zero port, and either the same IP address or, within one address
+/// family, an unspecified address on either side. Addresses of different
+/// families are left to the bind, because whether `[::]` also takes an IPv4
+/// address depends on the host's `IPV6_V6ONLY` setting.
+pub(crate) fn check_admin_listener_address(
+    admin: SocketAddr,
+    others: &[(&str, Option<SocketAddr>)],
+) -> anyhow::Result<()> {
+    for &(flag, other) in others {
+        let Some(other) = other else { continue };
+        // The kernel picks a distinct port for each port 0.
+        if admin.port() == 0 || admin.port() != other.port() {
+            continue;
+        }
+        let relation = if admin.ip() == other.ip() {
+            "equal"
+        } else if admin.is_ipv4() == other.is_ipv4()
+            && (admin.ip().is_unspecified() || other.ip().is_unspecified())
+        {
+            "overlap"
+        } else {
+            continue;
+        };
+        anyhow::bail!(
+            "--admin-listener '{admin}' must not {relation} {flag} '{other}': the cluster status \
+             route takes no credential (ADR-5647 decision 1), so it binds its own address. Bind \
+             --admin-listener to a different address."
+        );
+    }
+    Ok(())
+}
+
 /// The dedicated TLS fragment listener's resolved configuration (ADR-0071
 /// amendment decision 1). The three PEM blobs are read from the operator's
 /// `--fragment-tls-{cert,key,ca}` files once at startup: `tls_cert_pem`/
@@ -12275,23 +12309,16 @@ impl Cli {
         // The admin route takes no credential (ADR-5647 decision 1), so it must
         // not share an address with a listener that serves anyone else.
         if let Some(admin_listener) = self.listeners.admin_listener {
-            let others = [
-                ("--listen-http", Some(self.listeners.listen_http)),
-                ("--listen-grpc", Some(self.listeners.listen_grpc)),
-                ("--mtls-listener", self.auth.mtls_listener),
-                ("--fragment-listener", self.distrib.fragment_listener),
-                ("--listen-health", self.listeners.listen_health),
-            ];
-            for (flag, other) in others {
-                if other == Some(admin_listener) {
-                    anyhow::bail!(
-                        "--admin-listener '{admin_listener}' must not equal {flag} \
-                         '{admin_listener}': the cluster status route takes no credential \
-                         (ADR-5647 decision 1), so it binds its own address. Bind \
-                         --admin-listener to a different address."
-                    );
-                }
-            }
+            check_admin_listener_address(
+                admin_listener,
+                &[
+                    ("--listen-http", Some(self.listeners.listen_http)),
+                    ("--listen-grpc", Some(self.listeners.listen_grpc)),
+                    ("--mtls-listener", self.auth.mtls_listener),
+                    ("--fragment-listener", self.distrib.fragment_listener),
+                    ("--listen-health", self.listeners.listen_health),
+                ],
+            )?;
         }
 
         // The health listener binds its own socket before `start`, so an alias
@@ -25939,8 +25966,78 @@ mod tests {
             .expect("a distinct --listen-health address must validate");
     }
 
-    /// Refused for its own five neighbours, each named, and accepted beside
-    /// them on an address of its own.
+    /// Each pair of addresses against each of the five other listener flags,
+    /// with the refusal's relation, or `None` where both can bind or the bind
+    /// decides.
+    #[test]
+    fn admin_listener_address_table() {
+        const FLAGS: [&str; 5] = [
+            "--listen-http",
+            "--listen-grpc",
+            "--mtls-listener",
+            "--fragment-listener",
+            "--listen-health",
+        ];
+        let table = [
+            ("127.0.0.1:9000", "127.0.0.1:9000", Some("equal")),
+            ("0.0.0.0:9000", "0.0.0.0:9000", Some("equal")),
+            ("[::1]:9000", "[::1]:9000", Some("equal")),
+            ("0.0.0.0:9000", "127.0.0.1:9000", Some("overlap")),
+            ("127.0.0.1:9000", "0.0.0.0:9000", Some("overlap")),
+            ("[::]:9000", "[::1]:9000", Some("overlap")),
+            ("[::1]:9000", "[::]:9000", Some("overlap")),
+            ("127.0.0.1:9000", "127.0.0.2:9000", None),
+            ("127.0.0.1:9000", "127.0.0.1:9001", None),
+            ("0.0.0.0:9000", "127.0.0.1:9001", None),
+            ("127.0.0.1:0", "127.0.0.1:0", None),
+            ("0.0.0.0:0", "127.0.0.1:0", None),
+            ("0.0.0.0:9000", "[::1]:9000", None),
+            ("[::]:9000", "127.0.0.1:9000", None),
+        ];
+        let mut wrong = Vec::new();
+        for (admin, other, relation) in table {
+            for colliding in FLAGS {
+                // The flags beside the one under test hold addresses of their
+                // own, so only that flag can be the one named.
+                let others: Vec<_> = FLAGS
+                    .iter()
+                    .zip(9100u16..)
+                    .map(|(&flag, port)| {
+                        let addr = if flag == colliding {
+                            other.parse().expect("other address")
+                        } else {
+                            SocketAddr::from(([127, 0, 0, 9], port))
+                        };
+                        (flag, Some(addr))
+                    })
+                    .collect();
+                let got =
+                    check_admin_listener_address(admin.parse().expect("admin address"), &others)
+                        .err()
+                        .map(|err| err.to_string());
+                let want = relation.map(|relation| {
+                    format!(
+                        "--admin-listener '{admin}' must not {relation} {colliding} '{other}': \
+                         the cluster status route takes no credential (ADR-5647 decision 1), so \
+                         it binds its own address. Bind --admin-listener to a different address."
+                    )
+                });
+                if got != want {
+                    wrong.push(format!("{admin} beside {colliding} {other}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        check_admin_listener_address(
+            "127.0.0.1:9000".parse().expect("address"),
+            &FLAGS.map(|flag| (flag, None)),
+        )
+        .expect("a listener that is not configured collides with nothing");
+    }
+
+    /// `validate` hands the check all five other listeners: each is refused
+    /// by name for an equal and for an overlapping address, and an address of
+    /// its own is accepted beside them.
     #[test]
     fn admin_listener_must_not_equal_any_other_listener() {
         let key = fragment_key_tmp();
@@ -25966,16 +26063,20 @@ mod tests {
             ("--fragment-listener", "127.0.0.1:4319"),
             ("--listen-health", "127.0.0.1:4316"),
         ] {
-            let msg = cli(&[&all[..], &[addr]].concat())
-                .validate()
-                .expect_err("a shared address must refuse startup")
-                .to_string();
-            assert!(
-                msg.contains(&format!(
-                    "--admin-listener '{addr}' must not equal {flag} '{addr}'"
-                )),
-                "{msg}"
-            );
+            let port = addr.rsplit(':').next().expect("a port");
+            let wildcard = format!("0.0.0.0:{port}");
+            for (admin, relation) in [(addr, "equal"), (wildcard.as_str(), "overlap")] {
+                let msg = cli(&[&all[..], &[admin]].concat())
+                    .validate()
+                    .expect_err("a colliding address must refuse startup")
+                    .to_string();
+                assert!(
+                    msg.contains(&format!(
+                        "--admin-listener '{admin}' must not {relation} {flag} '{addr}'"
+                    )),
+                    "{msg}"
+                );
+            }
         }
         let own = cli(&[&all[..], &["127.0.0.1:4322"]].concat());
         own.validate().expect("an address of its own validates");
