@@ -1684,10 +1684,15 @@ on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
       segment of the window when (i) sent the statement raw.
     - (iii) The raw hours are opened, and step 7's checks on raw samples
       run: the kind rule and the reset count of a raw hour.
-    - (iv) When (iii) sends the statement raw as a whole, admission runs
-      over every segment of the window before any further segment is
-      opened. A statement refused there fails with the refusal it gets
-      today, and the samples already read are dropped.
+    - (iv) When (iii) sends the statement raw as a whole, the statement
+      starts again as a raw statement. Admission runs over every segment
+      of the window, and then every segment is read for the whole
+      window, the ones opened at (ii) included: a segment is cut by
+      ingest hour, so one opened for an edge hour can hold samples of an
+      hour that was on the rollup until (iii), and at (ii) only its
+      edge-hour samples were taken. The samples kept from (ii) are not
+      merged into the second read. A statement refused at (iv) fails
+      with the refusal it gets today.
 
     So a statement that ends up raw is refused exactly when it is refused
     today, after it has opened at most the segments (ii) admitted. The
@@ -1698,9 +1703,14 @@ on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
     of raw hours. Rollup objects are read by the coordinator alone and
     charged to the `rollup` phase. A worker never reads a rollup. The
     gate runs where admission runs under rule 13, at (ii) and again at
-    (iv). Slices dispatched after (ii) finish, and their samples are
-    kept, because those hours stay raw; the gate at (iv) decides only how
-    the remaining segments are fetched.
+    (iv). At (iv) the statement is distributed, or not, as a raw
+    statement over its whole window, and the results of slices
+    dispatched after (ii) are dropped, for the reason rule 13 (iv)
+    gives. Task R5's test
+    `one_segment_spans_a_two_reset_edge_hour_and_a_rollup_hour` holds
+    this: one segment overlaps an edge hour with two resets and the
+    whole hour beside it, and the answer with the reader on equals the
+    answer with it off, bit for bit.
 
 Step 7's open point stands. Task R1's fixture decides whether an hour with
 two or more resets is read raw beside rollup hours, or sends the statement
@@ -1851,8 +1861,25 @@ Invariants, each named for what this ADR decides:
 | `NamedPartsExist` | (d) rule 5 | every part of a manifest named by HEAD, or by a reader's HEAD cached within the protection horizon, exists in the store |
 | `RetiredDayNeverRenamed` | (f) rule 1 | a day with a retired source bucket is in no later manifest |
 
-Each of the nine is decided by one guard, and its negative configuration
-is the model with that guard removed. A tenth, `NoErasedValueServedAfterDone`
+Seven of the nine are decided by one guard each, and the negative
+configuration of each is the model with that guard removed. Two are a
+second check behind the fold, and a correct fold never lets them fail:
+
+- `DoneImpliesNoStaleDayNamed`. `ChangedHourDropsDay` already keeps a
+  stale day out of every HEAD, and decision (e) rule 4 says the manifest
+  check exists for a fold defect. Its negative configuration switches off
+  both the fold's drop and the completion check's manifest read.
+- `RollupHourMatchesResolvedEntries`. A reader resolves hours at or below
+  the HEAD watermark from the parts of the same HEAD that names the
+  manifest, so there the digests agree whenever `ChangedHourDropsDay`
+  holds. They can differ, with a correct fold, in two situations: a
+  source entry in an ingest hour above the watermark, which resolve
+  lists from the store (a day built under the settle override, or a
+  late record in a bucket the fold has not yet reached), and the listing
+  fallback when a snapshot part cannot be read. The model has the first.
+  Its negative configuration removes the reader's digest check alone.
+
+A tenth, `NoErasedValueServedAfterDone`
 (after `.done`, no hour a reader with a HEAD read after it takes from a
 rollup was computed from a superseded entry), is checked by TLC and has
 no negative configuration of its own: three guards stand in front of it
@@ -1874,9 +1901,9 @@ version).
 is one `always` property in `crates/ravel-invariant`, placed at the site
 of its guard, with a `sometimes` property that shows the guarded branch
 was reached, and one mutant under `antithesis-mutants`. A process runs at
-most one mutant (`RAVEL_ANTITHESIS_MUTANT`), and each mutant below
-falsifies its own property alone. The rows follow the order of the
-invariant table:
+most one mutant (`RAVEL_ANTITHESIS_MUTANT`). Each mutant below falsifies
+its own property alone, except `rollup-done-skips-manifest`, whose case
+follows the table. The rows follow the order of the invariant table:
 
 | Property | Reached when | Mutant |
 |---|---|---|
@@ -1889,6 +1916,25 @@ invariant table:
 | a RAW ONLY row issues no `rollup` request | `sum_over_time` on a tenant with rollups | `rollup-serve-raw-only-row` |
 | a part named by HEAD is never deleted | the sweep deletes an unnamed part | `rollup-sweep-ignores-manifest` |
 | the builder names no day with a retired source bucket | a build refused for a retired bucket | `rollup-rebuild-retired-day` |
+
+`rollup-done-skips-manifest` changes behaviour only when a HEAD names a
+stale day, which a correct fold never writes. In the workload it is
+falsified by a pair: the fold worker's process runs
+`rollup-fold-keeps-stale-day` and the process that runs the erasure
+completion check runs `rollup-done-skips-manifest`. Scenario 3 pins the
+two roles to different processes for that run. In task V2 the crate test
+`completion_withholds_done_on_a_hand_built_stale_head`
+(`crates/ravel-maintain/tests/erasure_rollup.rs`) shows the property go
+false under the mutant over a HEAD the test builds by hand, and that
+test is also where its reached-branch property is hit outside the
+paired run.
+
+`rollup-skip-coverage-check` is reached only in the two situations named
+under the invariant table. Scenario 2 produces both. The test plan row
+`late_commit_makes_the_day_raw_until_rebuilt` places its late record in
+one of them: for a record in a bucket at or below the watermark no
+statement sees stale hours, because the fold that first shows the record
+to a reader drops the day in the same CAS.
 
 `NoErasedValueServedAfterDone` has no site and no mutant. The workload's
 driver checks it end to end in scenario 3 (ADR-4326 decision 1), and this
@@ -1914,14 +1960,20 @@ comparison is by bit pattern; there is no tolerance. Scenarios:
    exist; both builds of one coverage write one key. Sometimes: an
    unnamed part is swept.
 2. Late commits land in a sealed source bucket while one query node's
-   HEAD cache is stale. Always: a token statement returns the late
+   HEAD cache is stale. So that a reader sees a record the manifest does
+   not cover, the run also builds a day under the settle override and
+   then writes a record of that day into an ingest hour above the HEAD
+   watermark, and it makes one snapshot part unreadable so that resolve
+   falls back to listing. Always: a token statement returns the late
    sample; a statement whose snapshot holds the late record, read
    against a manifest whose digest for an hour does not cover that
    record, reads that hour raw. Sometimes: a day is dropped, rebuilt and served again.
 3. An erasure is requested while a day over the erased series is being
    built. Always: no statement returns an erased value after `.done`
    from either node; `.done` is never written with a stale day named.
-   Sometimes: a build is refused for a pending request.
+   Sometimes: a build is refused for a pending request. For the paired
+   mutant run, one maintain process is pinned as the fold worker and the
+   other as the erasure worker.
 4. Counters with one reset and with two resets inside an hour, NaN
    payloads, `-0.0`, staleness markers that win and lose a timestamp,
    over three days, with unaligned windows. Always: the reader-on answer
