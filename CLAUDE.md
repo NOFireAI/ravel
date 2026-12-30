@@ -330,7 +330,7 @@ exit code or an escape hatch, and before you change the script.
   clone is refused with exit 64.
 - `scripts/affected-tests.sh [-n] -p CRATE ...`: tests for the named
   crates and their dependents; `-n` prints the set without running.
-- `scripts/check_docs.py`: the documentation gate; rule `ADRLINK` checks that ADR `Amends`/`Supersedes` lines are declared on both ADRs and in the index.
+- `scripts/check_docs.py`: the documentation gate; rule `ADRLINK` checks that ADR `Amends`/`Supersedes` lines are declared on both ADRs and in the index, and rule `PIN` holds every default a guide or spec states to the generated manifests under `docs/reference/` through a `<!-- pin: KEY -->` or `<!-- pin-allow: REASON -->` marker (`scripts/README.md` has the syntax).
 - `scripts/disk-reap.sh [-y]`: reclaims merged worktrees and orphaned
   target dirs (dry run by default). Run it below about 20 GB free.
 - `scripts/fleet-watch-loop.sh <watch-url>`: the only watcher to arm under
