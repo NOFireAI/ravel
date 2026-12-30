@@ -1898,13 +1898,15 @@ curl http://127.0.0.1:9001/report
 | `--upstream` | base URL every request is forwarded to, `http` or `https` |
 | `--rules` | the rule file; a file holding `[]` gives a proxy that only forwards |
 | `--seed` | seed of the held positions; required when a rule has a `share` |
-| `--log` | a new file for the log; stdout when omitted |
+| `--log` | a new file for the log; stdout when omitted, which a drill should not do (see "The log") |
 
 It prints the two bound addresses on stderr. On SIGTERM it prints the report as
 the last line of stdout and exits 0
 (`the_binary_ends_on_sigterm_with_the_report_last`). If a log line could not be
-written it exits 1 after the report
-(`a_log_that_cannot_be_written_is_an_error_at_the_stop`).
+written (`a_log_that_cannot_be_written_is_an_error_at_the_stop`), or the log did
+not drain at the stop
+(`a_log_that_never_drains_is_an_error_at_the_stop_with_the_report`), it prints
+the report and then exits 1. "The log" has the one exception, a stalled stdout.
 
 `POST /arm` sets time zero and answers `{"time_zero_unix_ms": ...}`; a second
 one is refused with 409, and any other admin request but `GET /report` is a 404
@@ -2030,8 +2032,9 @@ to 23.
 
 ### The log
 
-One JSON line per request a rule acted on, written when its outcome is known and
-before the client gets the answer:
+One JSON line per request a rule acted on. The line is queued when the request's
+outcome is known, before the client gets the answer, and written shortly after,
+so a reader can see the answer before the line:
 
 | Field | What it is |
 |---|---|
@@ -2058,6 +2061,25 @@ upstream to its end and the line has the upstream's status
 that no rule acted on has no line, also when the upstream gave no answer; the
 report counts it in `upstream_errors`
 (`every_502_the_proxy_made_is_counted_and_none_of_the_upstreams`).
+
+One thread, which does nothing else, writes the log. It writes and flushes one
+line at a time, in the order the requests ended, and no request waits for it: a
+log that stalls delays no answer
+(`a_stalled_log_stalls_no_request_and_loses_no_line`). The queue in front of the
+thread has no cap. What bounds it is that it gets one line for each request a
+rule acted on, and none for any other.
+
+At the stop the proxy waits up to 5 s for the queued lines to be written. When
+that is not enough the report is still made, with an error that says the log did
+not drain, and lines not written by then can be lost when the process exits
+(`a_log_that_never_drains_is_an_error_at_the_stop_with_the_report`).
+
+A drill should pass `--log`. Without it the log and the report share stdout, and
+when stdout is stalled the report at the end cannot be printed either: the
+process blocks on it and does not exit while the stall lasts.
+
+The warnings on stderr do not go through that thread. A stalled stderr can still
+delay requests, once an upstream failure has a warning to write.
 
 ### The report
 
