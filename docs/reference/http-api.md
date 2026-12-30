@@ -1086,7 +1086,7 @@ of two maintaining servers, for a tenant with one shard per signal:
     "age_ns": 0,
     "id": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8",
     "mode": "maintain",
-    "version": "0.40.0",
+    "version": "0.41.0",
     "started_unix_ns": 1798498860000000000,
     "uptime_ns": 3600000000000
   },
