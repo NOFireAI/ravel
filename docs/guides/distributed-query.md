@@ -804,13 +804,16 @@ decoder that holds the full cap. What multiplies that cap differs by path.
 Size a coordinator from the path that it runs:
 
 - A **local fan-out** runs two nested bounded stages. The engine fetches up to
-  `promql_fetch_fanout` selectors at once (default 8<!-- pin-allow: derived: max(8, 2 x cores) on ravel-server, whose floor is ravel_query::DEFAULT_FETCH_CONCURRENCY -->, from
-  `DEFAULT_FETCH_CONCURRENCY`). Each of those dispatches up to
+  `promql_fetch_fanout` selectors at once. On `ravel-server` that is
+  `max(8, 2 x cores)` unless set: 8 on a host of up to 4 cores, 32 on a
+  16-core host. Each of those dispatches up to
   `max_parallel_slices` slices at once (default 8<!-- pin: server:--max-parallel-slices -->). The in-flight decoder
-  count is the product: 64 at the defaults, not 8<!-- pin-allow: derived: promql_fetch_fanout x max_parallel_slices -->. One such query therefore
-  holds up to 64 times the per-slice byte cap in wire bytes, 14741225472 bytes
-  (about 13.7 GiB). It holds more after those bytes are decoded into the
-  in-memory series shapes. A lower value for either setting bounds this path.
+  count is the product. On a host of up to 4 cores that is 64, and one such
+  query holds up to 64 times the per-slice byte cap in wire bytes,
+  14741225472 bytes (about 13.7 GiB). On a 16-core host it is 256, and
+  58964901888 bytes (about 54.9 GiB). It holds more after those bytes are
+  decoded into the in-memory series shapes. A lower value for either setting
+  bounds this path.
 - A **federated query** is not bounded by `max_parallel_slices`.
   `Federation::fetch` spawns one task per configured remote cluster. All tasks
   are in flight together, each with its own decoder at the full ceiling. One
