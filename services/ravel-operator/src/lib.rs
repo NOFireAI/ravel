@@ -21,6 +21,8 @@
 pub mod autoscaling;
 pub mod controller;
 pub mod crd;
+#[cfg(test)]
+mod documented_defaults;
 pub mod health;
 pub mod metrics;
 pub mod pod_identity;
