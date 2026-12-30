@@ -1,22 +1,31 @@
 //! The exact-acceleration operator matrix of ADR-3694 decision 8, as a
-//! differential test against the evaluator as it stands. Nothing here is
-//! library code: every per-hour statistic and every combination is computed in
-//! this file from the raw fixture samples, and the combined value is compared
-//! with `Evaluator::instant` over the same window by bit pattern.
+//! differential test of `ravel_promql::hour_stats` against the evaluator as it
+//! stands: the library computes every hour row and every combination of the
+//! served rows, and the result is compared with `Evaluator::instant` over the
+//! same window by bit pattern. What this file computes itself is the RAW ONLY
+//! rows' statistics, which the library does not hold, and the wrong
+//! combinations the served rows are shown to reject.
 //!
 //! A window `(eval - range, eval]` is split into hour segments
 //! `(kH, (k+1)H]`, left-open like the matrix window itself; when the window is
-//! not hour-aligned its partial edge hours are summarised from the raw samples
-//! inside the window with the same statistic. The verdict of each row lives in
-//! the "Exact acceleration matrix" section of `docs/query-engine.md`, which
-//! names the test pinning it.
+//! not hour-aligned its partial edge hours go to the combination as raw
+//! samples, and are also summarised with the same statistic. The verdict of
+//! each row lives in the "Exact acceleration matrix" section of
+//! `docs/query-engine.md`, which names the test pinning it.
 #![allow(clippy::expect_used)]
 
-use ravel_promql::Evaluator;
+use proptest::prelude::*;
 use ravel_promql::histogram::{
     CUSTOM_BUCKETS_SCALE, FloatHistogram, ResetHint, Span, histogram_quantile, sum_histograms,
 };
+use ravel_promql::hour_stats::{
+    CombineRefusal, CombinedValue, FloatHourRow, FloatRow, FloatSegment, HISTOGRAM_FORMS,
+    HistogramForm, HistogramHourRow, HistogramSegment, HourRow, RollupVerdict, combine_float,
+    combine_histogram, hour_of, hour_row,
+};
 use ravel_promql::testsource::TestSource;
+use ravel_promql::{Evaluator, HistogramSample, RangeWindow};
+use ravel_types::Sample;
 
 const MIN_NS: i64 = 60_000_000_000;
 const HOUR_NS: i64 = 60 * MIN_NS;
@@ -25,6 +34,9 @@ const HOUR_NS: i64 = 60 * MIN_NS;
 const STALE_BITS: u64 = 0x7ff0_0000_0000_0002;
 const NAN_A: u64 = 0x7ff8_0000_0000_0001;
 const NAN_B: u64 = 0x7ff8_0000_0000_beef;
+/// What [`Stale::Keep`] puts in a marker's place: a NaN the library takes for
+/// a sample. No fixture holds it.
+const KEPT_MARKER: u64 = 0x7ff8_0000_0000_dead;
 
 fn stale() -> f64 {
     f64::from_bits(STALE_BITS)
@@ -60,6 +72,20 @@ impl Window {
 
     fn eval_ms(self) -> i64 {
         self.eval_min * 60_000
+    }
+
+    fn range_window(self) -> RangeWindow {
+        RangeWindow {
+            start_ns: self.start_ns(),
+            end_ns: self.end_ns(),
+            range_ns: self.range_ns(),
+            eval_ts_ns: self.end_ns(),
+        }
+    }
+
+    /// Whether the window holds the whole hour segment `hour`.
+    fn holds_hour(self, hour: i64) -> bool {
+        self.start_ns() <= hour * HOUR_NS && (hour + 1) * HOUR_NS <= self.end_ns()
     }
 }
 
@@ -256,101 +282,76 @@ fn fixture(name: &str) -> Fixture {
         .expect("known fixture")
 }
 
-/// Whether the staleness marker is dropped while segmenting, as the
-/// evaluator's matrix selection does, or kept as a sample (mutant (b)).
+/// Whether the staleness markers reach the library as markers, which it drops,
+/// or as ordinary NaN samples, which it counts (mutant (b)).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stale {
     Drop,
     Keep,
 }
 
-/// The window's samples, split into left-open hour segments in time order.
-fn hour_segments<T: Clone>(
-    samples: &[(i64, T)],
-    w: Window,
-    is_stale: impl Fn(&T) -> bool,
-    stale: Stale,
-) -> Vec<Vec<(i64, T)>> {
+/// The window's samples, split into left-open hour segments in time order,
+/// each with its hour.
+fn hour_segments<T: Clone>(samples: &[(i64, T)], w: Window) -> Vec<(i64, Vec<(i64, T)>)> {
     let mut segments: Vec<(i64, Vec<(i64, T)>)> = Vec::new();
     for (ts, v) in samples {
         if *ts <= w.start_ns() || *ts > w.end_ns() {
             continue;
         }
-        if stale == Stale::Drop && is_stale(v) {
-            continue;
-        }
-        let hour = (*ts - 1).div_euclid(HOUR_NS);
+        let hour = hour_of(*ts);
         match segments.last_mut() {
             Some((h, seg)) if *h == hour => seg.push((*ts, v.clone())),
             _ => segments.push((hour, vec![(*ts, v.clone())])),
         }
     }
-    segments.into_iter().map(|(_, seg)| seg).collect()
+    segments
 }
 
-fn float_segments(samples: &[(i64, f64)], w: Window, stale: Stale) -> Vec<Vec<(i64, f64)>> {
-    hour_segments(samples, w, |v| v.to_bits() == STALE_BITS, stale)
+fn float_segments(samples: &[(i64, f64)], w: Window, stale: Stale) -> Vec<(i64, Vec<Sample>)> {
+    hour_segments(samples, w)
+        .into_iter()
+        .map(|(hour, seg)| {
+            let seg = seg
+                .into_iter()
+                .map(|(ts_ns, v)| {
+                    let kept = stale == Stale::Keep && v.to_bits() == STALE_BITS;
+                    Sample {
+                        ts_ns,
+                        value: if kept { f64::from_bits(KEPT_MARKER) } else { v },
+                    }
+                })
+                .collect();
+            (hour, seg)
+        })
+        .collect()
 }
 
-/// Every per-hour statistic the float rows read. Each row's combination reads
-/// only the fields its matrix row names.
-#[derive(Clone, Debug)]
-struct FloatHour {
-    n: usize,
-    first: (i64, f64),
-    last: (i64, f64),
-    /// The sample before `last`, when the hour holds two or more.
-    before_last: Option<(i64, f64)>,
-    /// The evaluator's own `min_over_time` fold over the hour.
-    min: f64,
-    /// The evaluator's own `max_over_time` fold over the hour.
-    max: f64,
-    /// Adjacent pairs inside the hour with `b < a`.
-    resets: u64,
-    /// Adjacent pairs inside the hour with `b != a`, two NaNs being equal.
-    changes: u64,
-    /// The `a` of every in-hour reset pair, summed in time order.
-    correction: Option<f64>,
-}
-
-impl FloatHour {
-    fn of(seg: &[(i64, f64)]) -> FloatHour {
-        let n = seg.len();
-        let mut min = seg[0].1;
-        let mut max = seg[0].1;
-        for &(_, v) in seg {
-            if v < min || min.is_nan() {
-                min = v;
-            }
-            if v > max || max.is_nan() {
-                max = v;
-            }
-        }
-        let mut resets = 0;
-        let mut changes = 0;
-        let mut correction: Option<f64> = None;
-        for pair in seg.windows(2) {
-            let (a, b) = (pair[0].1, pair[1].1);
-            if b < a {
-                resets += 1;
-                correction = Some(correction.map_or(a, |c| c + a));
-            }
-            if b != a && !(a.is_nan() && b.is_nan()) {
-                changes += 1;
-            }
-        }
-        FloatHour {
-            n,
-            first: seg[0],
-            last: seg[n - 1],
-            before_last: n.checked_sub(2).map(|i| seg[i]),
-            min,
-            max,
-            resets,
-            changes,
-            correction,
-        }
+/// The library's row of one hour segment, partial edge hours included. `None`
+/// for a segment that holds only markers.
+fn float_row(hour: i64, seg: &[Sample]) -> Option<FloatHourRow> {
+    match hour_row(hour, seg, &[]).expect("one merged hour") {
+        None => None,
+        Some(HourRow::Float(row)) => Some(row),
+        other => panic!("expected a float row, got {other:?}"),
     }
+}
+
+fn float_rows(samples: &[(i64, f64)], w: Window, stale: Stale) -> Vec<FloatHourRow> {
+    float_segments(samples, w, stale)
+        .iter()
+        .filter_map(|(hour, seg)| float_row(*hour, seg))
+        .collect()
+}
+
+/// Rows whose reset count claims the condition holds, so the library combines
+/// them although it may not.
+fn witness_ignored(rows: Vec<FloatHourRow>) -> Vec<FloatHourRow> {
+    rows.into_iter()
+        .map(|row| FloatHourRow {
+            resets: row.resets.min(1),
+            ..row
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -371,28 +372,31 @@ enum Float {
 }
 
 impl Float {
+    fn row(self) -> FloatRow {
+        match self {
+            Float::Count => FloatRow::CountOverTime,
+            Float::Min => FloatRow::MinOverTime,
+            Float::Max => FloatRow::MaxOverTime,
+            Float::Last => FloatRow::LastOverTime,
+            Float::Present => FloatRow::PresentOverTime,
+            Float::Absent => FloatRow::AbsentOverTime,
+            Float::Resets => FloatRow::Resets,
+            Float::Changes => FloatRow::Changes,
+            Float::Irate => FloatRow::Irate,
+            Float::Idelta => FloatRow::Idelta,
+            Float::Delta => FloatRow::Delta,
+            Float::Rate => FloatRow::Rate,
+            Float::Increase => FloatRow::Increase,
+        }
+    }
+
     fn query(self, w: Window) -> String {
-        let name = match self {
-            Float::Count => "count_over_time",
-            Float::Min => "min_over_time",
-            Float::Max => "max_over_time",
-            Float::Last => "last_over_time",
-            Float::Present => "present_over_time",
-            Float::Absent => "absent_over_time",
-            Float::Resets => "resets",
-            Float::Changes => "changes",
-            Float::Irate => "irate",
-            Float::Idelta => "idelta",
-            Float::Delta => "delta",
-            Float::Rate => "rate",
-            Float::Increase => "increase",
-        };
-        format!("{name}(m[{}m])", w.range_min)
+        format!("{}(m[{}m])", self.row().function(), w.range_min)
     }
 }
 
-/// How the hours are combined: the combination the matrix documents, or one of
-/// the wrong ones each EXACT row is shown to reject.
+/// How the hours are combined: by the library, or by one of the wrong
+/// combinations each EXACT row is shown to reject.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Combine {
     Exact,
@@ -425,138 +429,85 @@ fn eval_float(samples: &[(i64, f64)], query: &str, w: Window) -> Option<f64> {
     result.first().map(|s| s.value)
 }
 
-fn combine_float(f: Float, hours: &[FloatHour], w: Window, how: Combine) -> Option<f64> {
-    if f == Float::Absent {
-        return hours.is_empty().then_some(1.0);
-    }
+/// The library's combination of hour rows.
+fn combine_rows(f: Float, rows: &[FloatHourRow], w: Window) -> Result<Option<f64>, CombineRefusal> {
+    let segments: Vec<FloatSegment> = rows.iter().map(FloatSegment::Row).collect();
+    combine_float(f.row(), &segments, w.range_window())
+}
+
+/// The library's combination as a reader calls it: rows for the window's whole
+/// hours, raw samples for its partial edge hours.
+fn combine_with_raw_edges(
+    f: Float,
+    fx: &Fixture,
+    w: Window,
+) -> Result<Option<f64>, CombineRefusal> {
+    let hours = float_segments(&fx.samples, w, Stale::Drop);
+    let rows: Vec<Option<FloatHourRow>> = hours
+        .iter()
+        .map(|(hour, seg)| w.holds_hour(*hour).then(|| float_row(*hour, seg)).flatten())
+        .collect();
+    let segments: Vec<FloatSegment> = hours
+        .iter()
+        .zip(&rows)
+        .map(|((_, seg), row)| match row {
+            Some(row) => FloatSegment::Row(row),
+            None => FloatSegment::Raw(seg),
+        })
+        .collect();
+    combine_float(f.row(), &segments, w.range_window())
+}
+
+/// A wrong combination of the library's hour rows.
+fn combine_wrongly(f: Float, hours: &[FloatHourRow], w: Window, how: Combine) -> Option<f64> {
     let last_hour = hours.last()?;
-    match f {
-        Float::Count => Some(if how == Combine::Reassociate {
-            hours.iter().fold(0.0, |acc, h| acc + h.n as f64)
-        } else {
-            hours.iter().map(|h| h.n).sum::<usize>() as f64
-        }),
-        Float::Min | Float::Max => {
-            let values = hours
-                .iter()
-                .map(|h| if f == Float::Min { h.min } else { h.max });
-            if how == Combine::TotalOrder {
-                return if f == Float::Min {
-                    values.min_by(f64::total_cmp)
-                } else {
-                    values.max_by(f64::total_cmp)
-                };
-            }
-            let mut acc = hours[0].min;
-            if f == Float::Max {
-                acc = hours[0].max;
-            }
-            for v in values {
-                let better = if f == Float::Min { v < acc } else { v > acc };
-                if better || acc.is_nan() {
-                    acc = v;
-                }
-            }
-            Some(acc)
+    match (f, how) {
+        (Float::Count, Combine::Reassociate) => {
+            Some(hours.iter().fold(0.0, |acc, h| acc + h.sample_count as f64))
         }
-        Float::Last => Some(last_hour.last.1),
-        Float::Present => Some(1.0),
-        Float::Resets | Float::Changes => {
-            let mut total = 0u64;
-            for (k, h) in hours.iter().enumerate() {
-                total += if f == Float::Resets {
-                    h.resets
-                } else {
-                    h.changes
-                };
-                if k == 0 || how == Combine::DropBoundaryPairs {
-                    continue;
-                }
-                let (a, b) = (hours[k - 1].last.1, h.first.1);
-                let counted = if f == Float::Resets {
-                    b < a
-                } else {
-                    b != a && !(a.is_nan() && b.is_nan())
-                };
-                if counted {
-                    total += 1;
-                }
-            }
-            Some(total as f64)
+        (Float::Min, Combine::TotalOrder) => hours.iter().map(|h| h.min).min_by(f64::total_cmp),
+        (Float::Max, Combine::TotalOrder) => hours.iter().map(|h| h.max).max_by(f64::total_cmp),
+        (Float::Resets, Combine::DropBoundaryPairs) => {
+            Some(hours.iter().map(|h| h.resets).sum::<u64>() as f64)
         }
-        Float::Irate | Float::Idelta => {
-            let last = last_hour.last;
-            let previous = match last_hour.before_last {
-                Some(p) => p,
-                None if how == Combine::FinalHourOnly || hours.len() < 2 => return None,
-                None => hours[hours.len() - 2].last,
-            };
-            let is_rate = f == Float::Irate;
-            let mut result = if is_rate && last.1 < previous.1 {
-                last.1
-            } else {
-                last.1 - previous.1
-            };
-            let interval_ns = last.0 - previous.0;
-            if interval_ns == 0 {
-                return None;
-            }
-            if is_rate {
-                result /= ns_to_seconds(interval_ns);
-            }
-            Some(result)
+        (Float::Changes, Combine::DropBoundaryPairs) => {
+            Some(hours.iter().map(|h| h.changes).sum::<u64>() as f64)
         }
-        Float::Delta | Float::Rate | Float::Increase => {
+        (Float::Irate | Float::Idelta, Combine::FinalHourOnly) => {
+            combine_rows(f, std::slice::from_ref(last_hour), w).expect("one row")
+        }
+        (Float::Delta | Float::Rate | Float::Increase, _) => {
             let is_counter = f != Float::Delta;
-            let is_rate = f == Float::Rate;
-            let first = hours[0].first;
-            let last = last_hour.last;
-            let n: usize = hours.iter().map(|h| h.n).sum();
-            let result = if how == Combine::Reassociate {
-                telescoped(hours, is_counter)
-            } else if how == Combine::CorrectionsOnce {
-                corrections_once(hours, is_counter)
-            } else {
-                let mut result = last.1 - first.1;
-                if is_counter {
-                    // The evaluator compares the window's first sample with 0.0.
-                    if first.1 < 0.0 {
-                        result += 0.0;
-                    }
-                    for (k, h) in hours.iter().enumerate() {
-                        if k > 0 && h.first.1 < hours[k - 1].last.1 {
-                            result += hours[k - 1].last.1;
-                        }
-                        if let Some(c) = h.correction {
-                            result += c;
-                        }
-                    }
-                }
-                result
+            let n = hours.iter().map(|h| h.sample_count).sum();
+            let result = match how {
+                Combine::Reassociate => telescoped(hours, is_counter),
+                Combine::CorrectionsOnce => corrections_once(hours, is_counter),
+                _ => panic!("{how:?} is no mutant of {f:?}"),
             };
-            extrapolate(first, last, n, result, w, is_counter, is_rate)
+            let (first, last) = (hours[0].first, last_hour.last);
+            extrapolate(first, last, n, result, w, is_counter, f == Float::Rate)
         }
-        Float::Absent => None,
+        _ => panic!("{how:?} is no mutant of {f:?}"),
     }
 }
 
 /// Mutant (a) for the extrapolated-rate rows: each hour's own increase plus
 /// the gap from the previous hour, summed across hours.
-fn telescoped(hours: &[FloatHour], is_counter: bool) -> f64 {
+fn telescoped(hours: &[FloatHourRow], is_counter: bool) -> f64 {
     let mut total = 0.0;
     for (k, h) in hours.iter().enumerate() {
-        let mut inc = h.last.1 - h.first.1;
+        let mut inc = h.last.value - h.first.value;
         if k > 0 {
-            let prev = hours[k - 1].last.1;
-            let gap = if is_counter && h.first.1 < prev {
-                h.first.1
+            let prev = hours[k - 1].last.value;
+            let gap = if is_counter && h.first.value < prev {
+                h.first.value
             } else {
-                h.first.1 - prev
+                h.first.value - prev
             };
             inc += gap;
         }
-        if is_counter && let Some(c) = h.correction {
-            inc += c;
+        if is_counter && h.resets > 0 {
+            inc += h.reset_correction;
         }
         total += inc;
     }
@@ -565,9 +516,9 @@ fn telescoped(hours: &[FloatHour], is_counter: bool) -> f64 {
 
 /// Mutant (a), second form: last minus first, plus the total of every reset
 /// correction in the window.
-fn corrections_once(hours: &[FloatHour], is_counter: bool) -> f64 {
-    let first = hours[0].first.1;
-    let mut result = hours[hours.len() - 1].last.1 - first;
+fn corrections_once(hours: &[FloatHourRow], is_counter: bool) -> f64 {
+    let first = hours[0].first.value;
+    let mut result = hours[hours.len() - 1].last.value - first;
     if !is_counter {
         return result;
     }
@@ -576,11 +527,12 @@ fn corrections_once(hours: &[FloatHour], is_counter: bool) -> f64 {
     }
     let mut total: Option<f64> = None;
     for (k, h) in hours.iter().enumerate() {
-        if k > 0 && h.first.1 < hours[k - 1].last.1 {
-            let a = hours[k - 1].last.1;
+        if k > 0 && h.first.value < hours[k - 1].last.value {
+            let a = hours[k - 1].last.value;
             total = Some(total.map_or(a, |t| t + a));
         }
-        if let Some(c) = h.correction {
+        if h.resets > 0 {
+            let c = h.reset_correction;
             total = Some(total.map_or(c, |t| t + c));
         }
     }
@@ -591,11 +543,12 @@ fn corrections_once(hours: &[FloatHour], is_counter: bool) -> f64 {
 }
 
 /// The boundary extrapolation of `extrapolated_rate` (`functions/rate.rs`),
-/// fed from the combined first sample, last sample and sample count.
+/// fed from the combined first sample, last sample and sample count, for the
+/// mutants of `delta`, `rate` and `increase`.
 fn extrapolate(
-    first: (i64, f64),
-    last: (i64, f64),
-    n: usize,
+    first: Sample,
+    last: Sample,
+    n: u64,
     mut result: f64,
     w: Window,
     is_counter: bool,
@@ -604,19 +557,19 @@ fn extrapolate(
     if n < 2 {
         return None;
     }
-    let sampled_interval = ns_to_seconds(last.0 - first.0);
+    let sampled_interval = ns_to_seconds(last.ts_ns - first.ts_ns);
     if sampled_interval == 0.0 {
         return None;
     }
-    let mut duration_to_start = ns_to_seconds(first.0 - w.start_ns());
-    let mut duration_to_end = ns_to_seconds(w.end_ns() - last.0);
+    let mut duration_to_start = ns_to_seconds(first.ts_ns - w.start_ns());
+    let mut duration_to_end = ns_to_seconds(w.end_ns() - last.ts_ns);
     let average = sampled_interval / (n - 1) as f64;
     let threshold = average * 1.1;
     if duration_to_start >= threshold {
         duration_to_start = average / 2.0;
     }
-    if is_counter && result > 0.0 && first.1 >= 0.0 {
-        let duration_to_zero = sampled_interval * (first.1 / result);
+    if is_counter && result > 0.0 && first.value >= 0.0 {
+        let duration_to_zero = sampled_interval * (first.value / result);
         if duration_to_zero < duration_to_start {
             duration_to_start = duration_to_zero;
         }
@@ -635,7 +588,7 @@ fn extrapolate(
 /// Window-factor-only variant of [`extrapolate`] for native histograms, which
 /// skip the counter zero-floor clamp in Ravel (`histogram_extrapolated_rate`;
 /// v3.13.1 applies it to native histograms too, #4852).
-fn histogram_factor(first_ns: i64, last_ns: i64, n: usize, w: Window, is_rate: bool) -> f64 {
+fn histogram_factor(first_ns: i64, last_ns: i64, n: u64, w: Window, is_rate: bool) -> f64 {
     let sampled_interval = ns_to_seconds(last_ns - first_ns);
     let duration_to_start = ns_to_seconds(first_ns - w.start_ns());
     let duration_to_end = ns_to_seconds(w.end_ns() - last_ns);
@@ -681,19 +634,28 @@ fn bits(v: Option<f64>) -> Option<u64> {
 }
 
 fn combined(f: Float, fx: &Fixture, w: Window, stale: Stale, how: Combine) -> Option<f64> {
-    let hours: Vec<FloatHour> = float_segments(&fx.samples, w, stale)
-        .iter()
-        .map(|seg| FloatHour::of(seg))
-        .collect();
-    combine_float(f, &hours, w, how)
+    let hours = float_rows(&fx.samples, w, stale);
+    let value = if how == Combine::Exact {
+        combine_rows(f, &hours, w).expect("the row's condition holds")
+    } else {
+        combine_wrongly(f, &hours, w, how)
+    };
+    // The kept marker is reported under its own bits.
+    value.map(|v| {
+        if v.to_bits() == KEPT_MARKER {
+            f64::from_bits(STALE_BITS)
+        } else {
+            v
+        }
+    })
 }
 
 /// "At most one counter reset inside each hour segment": the condition under
 /// which the summed in-hour correction equals the evaluator's sequential one.
 fn one_reset_per_hour(fx: &Fixture, w: Window) -> bool {
-    float_segments(&fx.samples, w, Stale::Drop)
+    float_rows(&fx.samples, w, Stale::Drop)
         .iter()
-        .all(|seg| FloatHour::of(seg).resets <= 1)
+        .all(|row| row.resets <= 1)
 }
 
 /// Compares the combination with the evaluator on every fixture and window
@@ -716,6 +678,13 @@ fn assert_float_row_exact(f: Float, holds: impl Fn(&Fixture, Window) -> bool) ->
                 got, expected,
                 "{f:?} on {} over {}: combined {got:x?}, evaluator {expected:x?}",
                 fx.name, w.label
+            );
+            assert_eq!(
+                combine_with_raw_edges(f, &fx, w).map(bits),
+                Ok(expected),
+                "{f:?} on {} over {}: raw edge hours",
+                fx.name,
+                w.label
             );
             if expected.is_some() {
                 produced += 1;
@@ -1023,19 +992,24 @@ fn rate_exact_with_one_reset_per_hour() {
     assert!(assert_float_row_exact(Float::Rate, one_reset_per_hour) > 0);
 }
 
+/// Asserts that the library refuses the window's rows, and returns the bits
+/// their combination gives with the witness ignored.
+fn refused_then_forced(f: Float, fx: &Fixture, w: Window) -> Option<u64> {
+    let rows = float_rows(&fx.samples, w, Stale::Drop);
+    assert_eq!(
+        combine_rows(f, &rows, w),
+        Err(CombineRefusal::ConditionFailed)
+    );
+    bits(combine_rows(f, &witness_ignored(rows), w).expect("the witness claims one reset"))
+}
+
 #[test]
 fn increase_condition_fails_on_two_resets_in_one_hour() {
     let fx = fixture("two_resets_one_hour");
     let w = window("(0m,120m]");
     assert!(!one_reset_per_hour(&fx, w));
     let expected = bits(eval_float(&fx.samples, &Float::Increase.query(w), w));
-    let got = bits(combined(
-        Float::Increase,
-        &fx,
-        w,
-        Stale::Drop,
-        Combine::Exact,
-    ));
+    let got = refused_then_forced(Float::Increase, &fx, w);
     assert_eq!(expected, Some(0x4024_01dc_a01d_ca00));
     assert_eq!(got, Some(0x4024_01dc_a01d_ca01));
 }
@@ -1045,7 +1019,7 @@ fn rate_condition_fails_on_two_resets_in_one_hour() {
     let fx = fixture("two_resets_one_hour");
     let w = window("(0m,120m]");
     let expected = bits(eval_float(&fx.samples, &Float::Rate.query(w), w));
-    let got = bits(combined(Float::Rate, &fx, w, Stale::Drop, Combine::Exact));
+    let got = refused_then_forced(Float::Rate, &fx, w);
     assert_eq!(expected, Some(0x3f56_c38a_61fb_357b));
     assert_eq!(got, Some(0x3f56_c38a_61fb_357c));
 }
@@ -1087,14 +1061,11 @@ fn increase_rejects_corrections_summed_once() {
     );
     // Before extrapolation: the evaluator adds 30.0 then 9.1 to last minus
     // first; the mutant adds their sum once.
-    let hours: Vec<FloatHour> = float_segments(
+    let hours = float_rows(
         &fixture("reset_at_window_start").samples,
         window("(0m,180m]"),
         Stale::Drop,
-    )
-    .iter()
-    .map(|seg| FloatHour::of(seg))
-    .collect();
+    );
     assert_eq!(
         ((7.7_f64 - 30.0) + 30.0 + 9.1).to_bits(),
         0x4030_cccc_cccc_cccc
@@ -1151,9 +1122,9 @@ fn rate_rejects_counted_staleness_marker() {
 // ---- RAW ONLY rows ------------------------------------------------------------
 
 fn rounding_hours() -> Vec<Vec<f64>> {
-    float_segments(&rounding_samples(), window("(0m,180m]"), Stale::Drop)
+    hour_segments(&rounding_samples(), window("(0m,180m]"))
         .iter()
-        .map(|seg| seg.iter().map(|&(_, v)| v).collect())
+        .map(|(_, seg)| seg.iter().map(|&(_, v)| v).collect())
         .collect()
 }
 
@@ -1244,7 +1215,7 @@ fn regression_sums(seg: &[(i64, f64)], anchor_ns: i64) -> [f64; 5] {
 
 fn regression_from_hours(anchor_ns: i64) -> (f64, f64) {
     let mut s = [0.0; 5];
-    for seg in float_segments(&rounding_samples(), window("(0m,180m]"), Stale::Drop) {
+    for (_, seg) in hour_segments(&rounding_samples(), window("(0m,180m]")) {
         let h = regression_sums(&seg, anchor_ns);
         for (total, part) in s.iter_mut().zip(h) {
             *total += part;
@@ -1363,9 +1334,8 @@ const FLOAT_ROWS: [Float; 13] = [
 
 const STALE_DEDUP_WINDOWS: [&str; 2] = ["(0m,180m]", "(25m,50m]"];
 
-fn row_name(f: Float) -> String {
-    let query = f.query(WINDOWS[0]);
-    query[..query.find('(').expect("function call")].to_string()
+fn row_name(f: Float) -> &'static str {
+    f.row().function()
 }
 
 fn stale_dedup_fixture(name: &str) -> &'static StaleDedupFixture {
@@ -1486,6 +1456,13 @@ fn staleness_marker_dropped_after_cross_source_dedup() {
                     got, expected,
                     "{f:?} on {} over {}: combined {got:x?}, evaluator {expected:x?}",
                     fx.name, w.label
+                );
+                assert_eq!(
+                    combine_with_raw_edges(f, &fx, w).map(bits),
+                    Ok(expected),
+                    "{f:?} on {} over {}: raw edge hours",
+                    fx.name,
+                    w.label
                 );
             }
         }
@@ -1830,88 +1807,6 @@ fn hist_fixture(name: &str) -> HistFixture {
         .expect("known fixture")
 }
 
-/// The schema family of a run of histograms: exponential, custom with one set
-/// of bounds (compared by bit pattern, as `custom_bounds_match` does), or a
-/// mix of either. `histogram_rate` returns no value for a mixed window.
-#[derive(Clone, Debug, PartialEq)]
-enum Family {
-    Exponential,
-    Custom(Vec<u64>),
-    Mixed,
-}
-
-impl Family {
-    fn of(h: &FloatHistogram) -> Family {
-        if h.uses_custom_buckets() {
-            Family::Custom(h.custom_values.iter().map(|v| v.to_bits()).collect())
-        } else {
-            Family::Exponential
-        }
-    }
-
-    fn join(self, other: Family) -> Family {
-        if self == other { self } else { Family::Mixed }
-    }
-}
-
-/// Per-hour statistic for the native-histogram rows.
-struct HistHour {
-    n: usize,
-    first: (i64, FloatHistogram),
-    last: (i64, FloatHistogram),
-    /// The sample before `last`, when the hour holds two or more.
-    before_last: Option<(i64, FloatHistogram)>,
-    min_scale: i32,
-    family: Family,
-    /// Adjacent pairs inside the hour that `detect_reset` calls a reset.
-    resets: usize,
-    /// Adjacent pairs inside the hour that are not `equals`.
-    changes: usize,
-    /// The earlier histogram of every in-hour reset pair, summed in time order.
-    correction: Option<FloatHistogram>,
-}
-
-impl HistHour {
-    fn of(seg: &[(i64, FloatHistogram)]) -> HistHour {
-        let mut resets = 0;
-        let mut changes = 0;
-        let mut correction: Option<FloatHistogram> = None;
-        for pair in seg.windows(2) {
-            let prev = &pair[0].1;
-            if !pair[1].1.equals(prev) {
-                changes += 1;
-            }
-            if pair[1].1.detect_reset(prev) {
-                resets += 1;
-                correction = Some(match correction {
-                    None => prev.clone(),
-                    Some(c) => {
-                        let scale = c.scale.min(prev.scale);
-                        let mut c = c.copy_to_scale(scale).expect("one schema family");
-                        c.add_assign(&prev.copy_to_scale(scale).expect("one schema family"));
-                        c
-                    }
-                });
-            }
-        }
-        HistHour {
-            n: seg.len(),
-            first: seg[0].clone(),
-            last: seg[seg.len() - 1].clone(),
-            before_last: seg.len().checked_sub(2).map(|i| seg[i].clone()),
-            min_scale: seg.iter().map(|(_, h)| h.scale).min().unwrap_or(i32::MAX),
-            family: seg
-                .iter()
-                .map(|(_, h)| Family::of(h))
-                .reduce(Family::join)
-                .expect("non-empty segment"),
-            resets,
-            changes,
-            correction,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hist {
     Count,
@@ -1929,24 +1824,31 @@ enum Hist {
 }
 
 impl Hist {
+    fn form(self) -> HistogramForm {
+        match self {
+            Hist::Count => HistogramForm::CountOfIncrease,
+            Hist::Sum => HistogramForm::SumOfRate,
+            Hist::Quantile => HistogramForm::Quantile90OfRate,
+            Hist::Delta => HistogramForm::Delta,
+            Hist::Irate => HistogramForm::Irate,
+            Hist::Idelta => HistogramForm::Idelta,
+            Hist::Resets => HistogramForm::Resets,
+            Hist::Changes => HistogramForm::Changes,
+            Hist::CountOverTime => HistogramForm::CountOverTime,
+            Hist::PresentOverTime => HistogramForm::PresentOverTime,
+            Hist::AbsentOverTime => HistogramForm::AbsentOverTime,
+            Hist::LastOverTime => HistogramForm::LastOverTime,
+        }
+    }
+
     fn query(self, w: Window) -> String {
-        let name = match self {
-            Hist::Count => return format!("histogram_count(increase(h[{}m]))", w.range_min),
-            Hist::Sum => return format!("histogram_sum(rate(h[{}m]))", w.range_min),
-            Hist::Quantile => {
-                return format!("histogram_quantile(0.9, rate(h[{}m]))", w.range_min);
-            }
-            Hist::Delta => "delta",
-            Hist::Irate => "irate",
-            Hist::Idelta => "idelta",
-            Hist::Resets => "resets",
-            Hist::Changes => "changes",
-            Hist::CountOverTime => "count_over_time",
-            Hist::PresentOverTime => "present_over_time",
-            Hist::AbsentOverTime => "absent_over_time",
-            Hist::LastOverTime => "last_over_time",
-        };
-        format!("{name}(h[{}m])", w.range_min)
+        let range = format!("h[{}m]", w.range_min);
+        let name = self.form().table_name();
+        if name.contains("h[w]") {
+            name.replace("h[w]", &range)
+        } else {
+            format!("{name}({range})")
+        }
     }
 }
 
@@ -2003,11 +1905,93 @@ fn float_bits(out: Option<Out>) -> u64 {
     }
 }
 
-fn hist_hours(fx: &HistFixture, w: Window) -> Vec<HistHour> {
-    hour_segments(&fx.samples, w, |_| false, Stale::Drop)
-        .iter()
-        .map(|seg| HistHour::of(seg))
+/// The window's hour segments, the fixture's markers on the float channel left
+/// out of the histogram samples as the evaluator's histogram selection does.
+fn hist_segments(fx: &HistFixture, w: Window) -> Vec<(i64, Vec<HistogramSample>)> {
+    hour_segments(&fx.samples, w)
+        .into_iter()
+        .map(|(hour, seg)| {
+            let seg = seg
+                .into_iter()
+                .map(|(ts_ns, value)| HistogramSample { ts_ns, value })
+                .collect();
+            (hour, seg)
+        })
         .collect()
+}
+
+/// The library's row of one hour segment, given the fixture's markers of that
+/// hour too.
+fn hist_row(fx: &HistFixture, hour: i64, seg: &[HistogramSample]) -> HistogramHourRow {
+    let markers: Vec<Sample> = fx
+        .markers
+        .iter()
+        .filter(|&&ts| hour_of(ts) == hour)
+        .map(|&ts_ns| Sample {
+            ts_ns,
+            value: stale(),
+        })
+        .collect();
+    match hour_row(hour, &markers, seg).expect("one merged hour") {
+        Some(HourRow::Histogram(row)) => *row,
+        other => panic!("expected a histogram row, got {other:?}"),
+    }
+}
+
+fn hist_hours(fx: &HistFixture, w: Window) -> Vec<HistogramHourRow> {
+    hist_segments(fx, w)
+        .iter()
+        .map(|(hour, seg)| hist_row(fx, *hour, seg))
+        .collect()
+}
+
+/// [`witness_ignored`] for histogram rows.
+fn hist_witness_ignored(rows: Vec<HistogramHourRow>) -> Vec<HistogramHourRow> {
+    rows.into_iter()
+        .map(|row| HistogramHourRow {
+            resets: row.resets.min(1),
+            ..row
+        })
+        .collect()
+}
+
+fn combined_out(value: Option<CombinedValue>) -> Option<Out> {
+    value.map(|v| match v {
+        CombinedValue::Float(v) => float_out(v),
+        CombinedValue::Histogram(h) => Out::Hist(HistBits::of(&h)),
+    })
+}
+
+/// The library's combination of hour rows.
+fn combine_hist_rows(
+    f: Hist,
+    rows: &[HistogramHourRow],
+    w: Window,
+) -> Result<Option<Out>, CombineRefusal> {
+    let segments: Vec<HistogramSegment> = rows.iter().map(HistogramSegment::Row).collect();
+    combine_histogram(f.form(), &segments, w.range_window()).map(combined_out)
+}
+
+/// [`combine_with_raw_edges`] for histogram rows.
+fn combine_hist_with_raw_edges(
+    f: Hist,
+    fx: &HistFixture,
+    w: Window,
+) -> Result<Option<Out>, CombineRefusal> {
+    let hours = hist_segments(fx, w);
+    let rows: Vec<Option<HistogramHourRow>> = hours
+        .iter()
+        .map(|(hour, seg)| w.holds_hour(*hour).then(|| hist_row(fx, *hour, seg)))
+        .collect();
+    let segments: Vec<HistogramSegment> = hours
+        .iter()
+        .zip(&rows)
+        .map(|((_, seg), row)| match row {
+            Some(row) => HistogramSegment::Row(row),
+            None => HistogramSegment::Raw(seg),
+        })
+        .collect();
+    combine_histogram(f.form(), &segments, w.range_window()).map(combined_out)
 }
 
 fn add_to(total: Option<FloatHistogram>, h: FloatHistogram) -> FloatHistogram {
@@ -2020,130 +2004,36 @@ fn add_to(total: Option<FloatHistogram>, h: FloatHistogram) -> FloatHistogram {
     }
 }
 
-fn combine_hist(f: Hist, hours: &[HistHour], w: Window, how: Combine) -> Option<Out> {
-    if f == Hist::AbsentOverTime {
-        return hours.is_empty().then(|| float_out(1.0));
+fn combine_hist(f: Hist, hours: &[HistogramHourRow], w: Window, how: Combine) -> Option<Out> {
+    if how == Combine::Exact {
+        return combine_hist_rows(f, hours, w).expect("the row's condition holds");
     }
-    let last_hour = hours.last()?;
-    match f {
-        Hist::CountOverTime => Some(float_out(hours.iter().map(|h| h.n).sum::<usize>() as f64)),
-        Hist::PresentOverTime => Some(float_out(1.0)),
-        Hist::LastOverTime => Some(Out::Hist(HistBits::of(&last_hour.last.1))),
-        Hist::Resets | Hist::Changes => {
-            let mut total = 0;
-            for (k, h) in hours.iter().enumerate() {
-                total += if f == Hist::Resets {
-                    h.resets
-                } else {
-                    h.changes
-                };
-                if k == 0 {
-                    continue;
-                }
-                let (a, b) = (&hours[k - 1].last.1, &h.first.1);
-                let counted = if f == Hist::Resets {
-                    b.detect_reset(a)
-                } else {
-                    !b.equals(a)
-                };
-                if counted {
-                    total += 1;
-                }
-            }
-            Some(float_out(total as f64))
-        }
-        Hist::Irate | Hist::Idelta => {
-            let previous = match &last_hour.before_last {
-                Some(p) => p,
-                None => &hours.get(hours.len().checked_sub(2)?)?.last,
-            };
-            instant_hist(previous, &last_hour.last, f == Hist::Irate)
-                .map(|h| Out::Hist(HistBits::of(&h)))
-        }
-        _ => windowed_rate(f, hours, w, how),
-    }
+    rate_wrongly(f, hours, w, how)
 }
 
-/// `instant_value_hist` (`functions/rate.rs`) over the window's last two
-/// histograms.
-fn instant_hist(
-    previous: &(i64, FloatHistogram),
-    last: &(i64, FloatHistogram),
-    is_rate: bool,
-) -> Option<FloatHistogram> {
-    let interval_ns = last.0 - previous.0;
-    if interval_ns == 0 {
-        return None;
-    }
-    let (previous, last) = (&previous.1, &last.1);
-    let mismatch = previous.uses_custom_buckets() != last.uses_custom_buckets();
-    if mismatch && !is_rate {
-        return None;
-    }
-    if !mismatch && last.uses_custom_buckets() && !last.custom_bounds_match(previous) {
-        return None;
-    }
-    let mut result = last.clone();
-    if !(is_rate && (mismatch || last.detect_reset(previous))) {
-        let scale = previous.scale.min(last.scale);
-        result = result.copy_to_scale(scale).expect("one schema family");
-        result.sub_assign(&previous.copy_to_scale(scale).expect("one schema family"));
-    }
-    result.counter_reset_hint = ResetHint::Gauge;
-    if is_rate {
-        result.div(ns_to_seconds(interval_ns));
-    }
-    Some(result)
-}
-
-/// The windowed reduction of `histogram_rate` plus the extrapolation factor of
-/// `histogram_extrapolated_rate`, rebuilt from the hour statistics, for
-/// `delta` and the three `rate`/`increase` rows. `how` is `Exact`, or one of
-/// the two forms of mutant (a): `Reassociate` (telescoped) or
-/// `CorrectionsOnce`.
-fn windowed_rate(f: Hist, hours: &[HistHour], w: Window, how: Combine) -> Option<Out> {
+/// The three `rate`/`increase` rows under a form of mutant (a): `Reassociate`
+/// (telescoped) or `CorrectionsOnce`.
+fn rate_wrongly(f: Hist, hours: &[HistogramHourRow], w: Window, how: Combine) -> Option<Out> {
     let first = &hours.first()?.first;
     let last = &hours.last()?.last;
-    let n: usize = hours.iter().map(|h| h.n).sum();
-    if n < 2 || ns_to_seconds(last.0 - first.0) == 0.0 {
+    let n: u64 = hours.iter().map(|h| h.sample_count).sum();
+    if n < 2 || ns_to_seconds(last.ts_ns - first.ts_ns) == 0.0 || !one_family(hours) {
         return None;
     }
-    let family = hours
-        .iter()
-        .map(|h| h.family.clone())
-        .reduce(Family::join)?;
-    if family == Family::Mixed {
-        return None;
-    }
-    let is_counter = f != Hist::Delta;
     let scale = hours.iter().map(|h| h.min_scale).min()?;
     let mut reduced = if how == Combine::Reassociate {
         telescoped_hist(hours, scale)?
     } else {
-        let mut reduced = last.1.copy_to_scale(scale).expect("one schema family");
-        reduced.sub_assign(&first.1.copy_to_scale(scale).expect("one schema family"));
+        let mut reduced = last.value.copy_to_scale(scale).expect("one schema family");
+        reduced.sub_assign(&first.value.copy_to_scale(scale).expect("one schema family"));
         let mut once: Option<FloatHistogram> = None;
         for (k, h) in hours.iter().enumerate() {
-            if !is_counter {
-                break;
-            }
-            let boundary = (k > 0 && h.first.1.detect_reset(&hours[k - 1].last.1)).then(|| {
-                hours[k - 1]
-                    .last
-                    .1
-                    .copy_to_scale(scale)
-                    .expect("one schema family")
-            });
-            let in_hour = h
-                .correction
-                .as_ref()
-                .map(|c| c.copy_to_scale(scale).expect("one schema family"));
-            for c in boundary.into_iter().chain(in_hour) {
-                if how == Combine::CorrectionsOnce {
-                    once = Some(add_to(once, c));
-                } else {
-                    reduced.add_assign(&c);
-                }
+            let boundary = (k > 0)
+                .then(|| &hours[k - 1].last.value)
+                .filter(|a| h.first.value.detect_reset(a));
+            for c in boundary.into_iter().chain(&h.reset_correction) {
+                let c = c.copy_to_scale(scale).expect("one schema family");
+                once = Some(add_to(once, c));
             }
         }
         if let Some(t) = once {
@@ -2152,34 +2042,57 @@ fn windowed_rate(f: Hist, hours: &[HistHour], w: Window, how: Combine) -> Option
         reduced
     };
     reduced.counter_reset_hint = ResetHint::Gauge;
-    let is_rate = matches!(f, Hist::Sum | Hist::Quantile);
-    reduced.mul(histogram_factor(first.0, last.0, n, w, is_rate));
-    Some(match f {
-        Hist::Count => float_out(reduced.observation_count()),
-        Hist::Sum => float_out(reduced.observation_sum()),
-        Hist::Quantile => float_out(histogram_quantile(0.9, &reduced)),
-        _ => Out::Hist(HistBits::of(&reduced)),
-    })
+    let is_rate = f != Hist::Count;
+    reduced.mul(histogram_factor(first.ts_ns, last.ts_ns, n, w, is_rate));
+    Some(float_out(match f {
+        Hist::Count => reduced.observation_count(),
+        Hist::Sum => reduced.observation_sum(),
+        Hist::Quantile => histogram_quantile(0.9, &reduced),
+        _ => panic!("{how:?} is no mutant of {f:?}"),
+    }))
+}
+
+/// Whether the hours hold one schema family between them.
+fn one_family(hours: &[HistogramHourRow]) -> bool {
+    hours.iter().all(|h| h.family.matches(&hours[0].family))
 }
 
 /// Mutant (a) for the histogram rows: each hour's own increase plus the gap
 /// from the previous hour, summed across hours.
-fn telescoped_hist(hours: &[HistHour], scale: i32) -> Option<FloatHistogram> {
+fn telescoped_hist(hours: &[HistogramHourRow], scale: i32) -> Option<FloatHistogram> {
     let mut total = None;
     for (k, h) in hours.iter().enumerate() {
-        let mut inc = h.last.1.copy_to_scale(scale).expect("one schema family");
-        inc.sub_assign(&h.first.1.copy_to_scale(scale).expect("one schema family"));
+        let mut inc = h
+            .last
+            .value
+            .copy_to_scale(scale)
+            .expect("one schema family");
+        inc.sub_assign(
+            &h.first
+                .value
+                .copy_to_scale(scale)
+                .expect("one schema family"),
+        );
         if k > 0 {
-            let prev = &hours[k - 1].last.1;
-            if h.first.1.detect_reset(prev) {
-                inc.add_assign(&h.first.1.copy_to_scale(scale).expect("one schema family"));
+            let prev = &hours[k - 1].last.value;
+            if h.first.value.detect_reset(prev) {
+                inc.add_assign(
+                    &h.first
+                        .value
+                        .copy_to_scale(scale)
+                        .expect("one schema family"),
+                );
             } else {
-                let mut gap = h.first.1.copy_to_scale(scale).expect("one schema family");
+                let mut gap = h
+                    .first
+                    .value
+                    .copy_to_scale(scale)
+                    .expect("one schema family");
                 gap.sub_assign(&prev.copy_to_scale(scale).expect("one schema family"));
                 inc.add_assign(&gap);
             }
         }
-        if let Some(c) = &h.correction {
+        if let Some(c) = &h.reset_correction {
             inc.add_assign(&c.copy_to_scale(scale).expect("one schema family"));
         }
         total = Some(add_to(total, inc));
@@ -2213,16 +2126,20 @@ fn eval_hist(fx: &HistFixture, f: Hist, w: Window) -> Option<Out> {
 
 /// The condition of the `rate`/`increase` rows: at most one histogram reset
 /// inside each hour segment.
-fn one_hist_reset_per_hour(hours: &[HistHour]) -> bool {
+fn one_hist_reset_per_hour(hours: &[HistogramHourRow]) -> bool {
     hours.iter().all(|h| h.resets <= 1)
 }
 
-fn every_hour(_: &[HistHour]) -> bool {
+fn every_hour(_: &[HistogramHourRow]) -> bool {
     true
 }
 
 /// [`assert_float_row_exact`] for the histogram rows of one kind.
-fn assert_hist_row_exact(f: Hist, kind: Kind, holds: impl Fn(&[HistHour]) -> bool) -> usize {
+fn assert_hist_row_exact(
+    f: Hist,
+    kind: Kind,
+    holds: impl Fn(&[HistogramHourRow]) -> bool,
+) -> usize {
     let mut produced = 0;
     for fx in hist_fixtures().into_iter().filter(|fx| fx.kind == kind) {
         let mut covered = 0;
@@ -2237,6 +2154,13 @@ fn assert_hist_row_exact(f: Hist, kind: Kind, holds: impl Fn(&[HistHour]) -> boo
                 got, expected,
                 "{f:?} on {} over {}: combined, then evaluator",
                 fx.name, w.label
+            );
+            assert_eq!(
+                combine_hist_with_raw_edges(f, &fx, w).as_ref(),
+                Ok(&expected),
+                "{f:?} on {} over {}: raw edge hours, then evaluator",
+                fx.name,
+                w.label
             );
             if expected.is_some() {
                 produced += 1;
@@ -2397,12 +2321,12 @@ fn hour_sum_disagreements(kind: Kind, avg: bool) -> Vec<(&'static str, &'static 
             let expected = eval_hist_query(&fx, &query, w)
                 .first()
                 .and_then(|s| s.histogram.as_ref().map(HistBits::of));
-            let segments = hour_segments(&fx.samples, w, |_| false, Stale::Drop);
+            let segments = hour_segments(&fx.samples, w);
             let hour_sums: Vec<FloatHistogram> = segments
                 .iter()
-                .filter_map(|seg| sum_histograms(seg.iter().map(|(_, h)| h)))
+                .filter_map(|(_, seg)| sum_histograms(seg.iter().map(|(_, h)| h)))
                 .collect();
-            let n: usize = segments.iter().map(Vec::len).sum();
+            let n: usize = segments.iter().map(|(_, seg)| seg.len()).sum();
             let combined = (hour_sums.len() == segments.len())
                 .then(|| sum_histograms(hour_sums.iter()))
                 .flatten()
@@ -2488,16 +2412,37 @@ fn float_only_range_functions_drop_histogram_windows() {
         |w| format!("deriv(h[{}m])", w.range_min),
     ];
     let mut kinds = Vec::new();
+    let mut no_value_forms = std::collections::HashSet::new();
     for fx in hist_fixtures() {
         for &w in WINDOWS {
             for query in &queries {
                 let q = query(w);
                 assert!(eval_hist_query(&fx, &q, w).is_empty(), "{q} on {}", fx.name);
             }
+            let rows = hist_hours(&fx, w);
+            let segments: Vec<HistogramSegment> = rows.iter().map(HistogramSegment::Row).collect();
+            for (form, verdict) in HISTOGRAM_FORMS {
+                if *verdict == RollupVerdict::NoValue {
+                    let got = combine_histogram(*form, &segments, w.range_window());
+                    assert_eq!(got, Ok(None), "{form:?} on {}", fx.name);
+                    no_value_forms.insert(*form);
+                }
+            }
         }
         kinds.push(fx.kind);
     }
     assert!(kinds.contains(&Kind::Exponential) && kinds.contains(&Kind::Custom));
+    assert_eq!(no_value_forms.len(), queries.len());
+}
+
+/// [`refused_then_forced`] for histogram rows.
+fn hist_refused_then_forced(f: Hist, hours: &[HistogramHourRow], w: Window) -> u64 {
+    assert_eq!(
+        combine_hist_rows(f, hours, w),
+        Err(CombineRefusal::ConditionFailed)
+    );
+    let forced = hist_witness_ignored(hours.to_vec());
+    float_bits(combine_hist_rows(f, &forced, w).expect("the witness claims one reset"))
 }
 
 #[test]
@@ -2512,7 +2457,7 @@ fn histogram_rows_condition_fails_on_two_resets_in_one_hour() {
         assert_eq!(hours[0].resets, 2);
         for f in [Hist::Count, Hist::Sum, Hist::Quantile] {
             let expected = float_bits(eval_hist(&fx, f, w));
-            let got = float_bits(combine_hist(f, &hours, w, Combine::Exact));
+            let got = hist_refused_then_forced(f, &hours, w);
             found.push((fx.name, f, expected, got));
         }
     }
@@ -2570,7 +2515,7 @@ fn custom_histogram_rows_condition_fails_on_two_resets_in_one_hour() {
     let mut found = Vec::new();
     for f in [Hist::Count, Hist::Sum, Hist::Quantile] {
         let expected = float_bits(eval_hist(&fx, f, w));
-        let got = float_bits(combine_hist(f, &hours, w, Combine::Exact));
+        let got = hist_refused_then_forced(f, &hours, w);
         found.push((f, expected, got));
     }
     assert_eq!(
@@ -2596,12 +2541,8 @@ fn histogram_rows_exact_where_the_window_mixes_schemas_or_bounds() {
         for (label, want_value) in [(mixed, false), (single, true)] {
             let w = window(label);
             let hours = hist_hours(&fx, w);
-            let family = hours
-                .iter()
-                .map(|h| h.family.clone())
-                .reduce(Family::join)
-                .expect("non-empty window");
-            assert_eq!(family == Family::Mixed, !want_value, "{} {label}", fx.name);
+            assert!(!hours.is_empty());
+            assert_eq!(one_family(&hours), want_value, "{} {label}", fx.name);
             for f in [Hist::Count, Hist::Sum, Hist::Quantile, Hist::Delta] {
                 let expected = eval_hist(&fx, f, w);
                 assert_eq!(expected.is_some(), want_value, "{f:?} {} {label}", fx.name);
@@ -2697,9 +2638,409 @@ fn schema_change_fixture_exercises_both_scale_directions() {
     let scales: Vec<i32> = hours.iter().map(|h| h.min_scale).collect();
     assert_eq!(scales, vec![0, 1, 0]);
     // The 60m -> 70m scale increase is a reset across the boundary.
-    assert!(hours[1].first.1.detect_reset(&hours[0].last.1));
+    assert!(hours[1].first.value.detect_reset(&hours[0].last.value));
     assert_eq!(
         hours.iter().map(|h| h.resets).collect::<Vec<_>>(),
         vec![0, 1, 0]
     );
+}
+
+// ---- A raw hour with two resets beside hours read from rows -------------------
+
+/// One reset inside `(0m,60m]`, two inside `(60m,120m]`, and one across the
+/// 120m boundary.
+fn two_resets_beside_rollups() -> Vec<(i64, f64)> {
+    at(&[
+        (20, 4.7),
+        (40, 9.6),
+        (50, 0.4),
+        (60, 2.9),
+        (70, 3.1),
+        (80, 7.17),
+        (90, 0.7),
+        (100, 0.1),
+        (110, 0.3),
+        (120, 1.3),
+        (130, 0.9),
+        (150, 2.3),
+        (170, 5.9),
+    ])
+}
+
+#[test]
+fn raw_hour_with_two_resets_beside_rollup_hours() {
+    let w = window("(0m,180m]");
+    let samples = two_resets_beside_rollups();
+    let hours = float_segments(&samples, w, Stale::Drop);
+    let rows = float_rows(&samples, w, Stale::Drop);
+    assert_eq!(
+        rows.iter().map(|r| r.resets).collect::<Vec<_>>(),
+        vec![1, 2, 0]
+    );
+    let segments = [
+        FloatSegment::Row(&rows[0]),
+        FloatSegment::Raw(&hours[1].1),
+        FloatSegment::Row(&rows[2]),
+    ];
+    let mut found = Vec::new();
+    for f in [Float::Increase, Float::Rate] {
+        let expected = bits(eval_float(&samples, &f.query(w), w)).expect("a value");
+        let mixed = combine_float(f.row(), &segments, w.range_window());
+        assert_eq!(mixed.map(bits), Ok(Some(expected)), "{f:?}");
+        // The same hour as a row is refused, and its summed correction gives
+        // other bits.
+        assert_eq!(
+            combine_rows(f, &rows, w),
+            Err(CombineRefusal::ConditionFailed)
+        );
+        let forced = combine_rows(f, &witness_ignored(rows.clone()), w).expect("one reset claimed");
+        found.push((f, expected, bits(forced).expect("a value")));
+    }
+
+    assert_eq!(
+        found,
+        vec![
+            (
+                Float::Increase,
+                0x4036_2227_983c_131d,
+                0x4036_2227_983c_131e
+            ),
+            (Float::Rate, 0x3f60_c9e2_1c3e_4152, 0x3f60_c9e2_1c3e_4153),
+        ]
+    );
+
+    // The six histogram rows under the condition, over the same resets.
+    let mut summed_differs = Vec::new();
+    for (kind, make) in [
+        (
+            Kind::Exponential,
+            (|c| hist(0, 1, &[c, c, 1.0], c)) as fn(f64) -> FloatHistogram,
+        ),
+        (Kind::Custom, |c| {
+            custom(&CUSTOM_BOUNDS, &[0.1, c / 2.0, c], c * 1.1)
+        }),
+    ] {
+        let fx = HistFixture {
+            name: "two_resets_beside_rollups",
+            kind,
+            samples: samples.iter().map(|&(ts, c)| (ts, make(c))).collect(),
+            markers: Vec::new(),
+        };
+        let hours = hist_segments(&fx, w);
+        let rows = hist_hours(&fx, w);
+        assert_eq!(
+            rows.iter().map(|r| r.resets).collect::<Vec<_>>(),
+            vec![1, 2, 0]
+        );
+        let segments = [
+            HistogramSegment::Row(&rows[0]),
+            HistogramSegment::Raw(&hours[1].1),
+            HistogramSegment::Row(&rows[2]),
+        ];
+        for f in [Hist::Count, Hist::Sum, Hist::Quantile] {
+            let expected = eval_hist(&fx, f, w);
+            assert!(expected.is_some(), "{f:?} {kind:?}");
+            let mixed = combine_histogram(f.form(), &segments, w.range_window()).map(combined_out);
+            assert_eq!(mixed.as_ref(), Ok(&expected), "{f:?} {kind:?}");
+            if hist_refused_then_forced(f, &rows, w) != float_bits(expected) {
+                summed_differs.push((kind, f));
+            }
+        }
+    }
+    assert_eq!(
+        summed_differs,
+        vec![
+            (Kind::Exponential, Hist::Count),
+            (Kind::Exponential, Hist::Sum),
+            (Kind::Custom, Hist::Sum),
+            (Kind::Custom, Hist::Quantile),
+        ]
+    );
+}
+
+// ---- Random samples -------------------------------------------------------------
+
+const ROWS_UNDER_CONDITION: [Float; 2] = [Float::Increase, Float::Rate];
+const HIST_ROWS: [Hist; 12] = [
+    Hist::Count,
+    Hist::Sum,
+    Hist::Quantile,
+    Hist::Delta,
+    Hist::Irate,
+    Hist::Idelta,
+    Hist::Resets,
+    Hist::Changes,
+    Hist::CountOverTime,
+    Hist::PresentOverTime,
+    Hist::AbsentOverTime,
+    Hist::LastOverTime,
+];
+const HIST_ROWS_UNDER_CONDITION: [Hist; 3] = [Hist::Count, Hist::Sum, Hist::Quantile];
+
+fn sample_value() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        12 => (0u32..200).prop_map(|v| f64::from(v) * 0.1),
+        2 => any::<f64>(),
+        1 => prop::sample::select(vec![
+            0.0,
+            -0.0,
+            nan_a(),
+            nan_b(),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]),
+        1 => Just(stale()),
+    ]
+}
+
+fn sample_histogram() -> impl Strategy<Value = FloatHistogram> {
+    let bucket = || (0u32..60).prop_map(|v| f64::from(v) * 0.1);
+    let hint = prop_oneof![
+        8 => Just(ResetHint::Unknown),
+        1 => Just(ResetHint::Yes),
+        1 => Just(ResetHint::No),
+    ];
+    (
+        0u32..40,
+        [bucket(), bucket(), bucket()],
+        sample_value(),
+        hint,
+    )
+        .prop_map(|(shape, counts, sum, counter_reset_hint)| {
+            let h = match shape {
+                0 => custom(&CUSTOM_BOUNDS, &counts, sum),
+                1..=8 => hist(1, 1, &counts, sum),
+                _ => hist(0, 1, &counts, sum),
+            };
+            FloatHistogram {
+                counter_reset_hint,
+                ..h
+            }
+        })
+}
+
+/// Samples at whole milliseconds of the first `hours` hours, in time order,
+/// the last one drawn kept at a timestamp drawn twice.
+fn deduplicated<T: std::fmt::Debug>(
+    hours: i64,
+    value: impl Strategy<Value = T>,
+) -> impl Strategy<Value = Vec<(i64, T)>> {
+    // A coarse grid makes shared timestamps and hour-boundary samples common.
+    let ts_ms = prop_oneof![
+        (1..=hours * 60).prop_map(|minute| minute * 60_000),
+        1..=hours * 3_600_000,
+    ];
+    prop::collection::vec((ts_ms, value), 0..24).prop_map(|drawn| {
+        let merged: std::collections::BTreeMap<i64, T> = drawn.into_iter().collect();
+        merged
+            .into_iter()
+            .map(|(ms, v)| (ms * 1_000_000, v))
+            .collect()
+    })
+}
+
+/// A window of whole minutes inside `(0m,240m]`.
+fn random_window() -> impl Strategy<Value = Window> {
+    (1i64..=240)
+        .prop_flat_map(|eval_min| (Just(eval_min), 1..=eval_min))
+        .prop_map(|(eval_min, range_min)| Window {
+            label: "random",
+            eval_min,
+            range_min,
+        })
+}
+
+const ONE_HOUR: Window = Window {
+    label: "(0m,60m]",
+    eval_min: 60,
+    range_min: 60,
+};
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// One hour's row answers every float row as the evaluator does, and the
+    /// rows under the condition refuse exactly the hours in which the
+    /// evaluator counts two or more resets.
+    #[test]
+    fn single_hour_float_rows_equal_the_evaluator(
+        samples in deduplicated(1, sample_value()),
+    ) {
+        let w = ONE_HOUR;
+        let rows = float_rows(&samples, w, Stale::Drop);
+        let resets = eval_float(&samples, &Float::Resets.query(w), w).unwrap_or(0.0);
+        for f in FLOAT_ROWS {
+            let got = combine_rows(f, &rows, w).map(bits);
+            if resets >= 2.0 && ROWS_UNDER_CONDITION.contains(&f) {
+                prop_assert_eq!(got, Err(CombineRefusal::ConditionFailed), "{:?}", f);
+            } else {
+                let expected = bits(eval_float(&samples, &f.query(w), w));
+                prop_assert_eq!(got, Ok(expected), "{:?}", f);
+            }
+        }
+    }
+
+    #[test]
+    fn single_hour_histogram_rows_equal_the_evaluator(
+        samples in deduplicated(1, sample_histogram()),
+    ) {
+        let w = ONE_HOUR;
+        let fx = random_hist_fixture(samples);
+        let rows = hist_hours(&fx, w);
+        let resets = match eval_hist(&fx, Hist::Resets, w) {
+            Some(Out::Float(b)) => f64::from_bits(b),
+            _ => 0.0,
+        };
+        for f in HIST_ROWS {
+            let got = combine_hist_rows(f, &rows, w);
+            if resets >= 2.0 && HIST_ROWS_UNDER_CONDITION.contains(&f) {
+                prop_assert_eq!(got, Err(CombineRefusal::ConditionFailed), "{:?}", f);
+            } else {
+                prop_assert_eq!(got, Ok(eval_hist(&fx, f, w)), "{:?}", f);
+            }
+        }
+    }
+
+    /// Any split of a window's hours between rows and raw samples gives the
+    /// evaluator's bits, as long as an hour with two or more resets is raw for
+    /// the rows under the condition.
+    #[test]
+    fn hours_from_rows_and_raw_samples_equal_the_evaluator(
+        samples in deduplicated(4, sample_value()),
+        histograms in deduplicated(4, sample_histogram()),
+        w in random_window(),
+        read_raw in prop::array::uniform4(any::<bool>()),
+    ) {
+        let from_row = |hour: i64| w.holds_hour(hour) && !read_raw[hour as usize];
+
+        let hours = float_segments(&samples, w, Stale::Drop);
+        for f in FLOAT_ROWS {
+            let conditional = ROWS_UNDER_CONDITION.contains(&f);
+            let rows: Vec<Option<FloatHourRow>> = hours
+                .iter()
+                .map(|(hour, seg)| {
+                    float_row(*hour, seg)
+                        .filter(|row| from_row(*hour) && !(conditional && row.resets > 1))
+                })
+                .collect();
+            let segments: Vec<FloatSegment> = hours
+                .iter()
+                .zip(&rows)
+                .map(|((_, seg), row)| {
+                    row.as_ref().map_or(FloatSegment::Raw(seg), FloatSegment::Row)
+                })
+                .collect();
+            let got = combine_float(f.row(), &segments, w.range_window()).map(bits);
+            let expected = bits(eval_float(&samples, &f.query(w), w));
+            prop_assert_eq!(got, Ok(expected), "{:?}", f);
+        }
+
+        let fx = random_hist_fixture(histograms);
+        let hours = hist_segments(&fx, w);
+        for f in HIST_ROWS {
+            let conditional = HIST_ROWS_UNDER_CONDITION.contains(&f);
+            let rows: Vec<Option<HistogramHourRow>> = hours
+                .iter()
+                .map(|(hour, seg)| {
+                    Some(hist_row(&fx, *hour, seg))
+                        .filter(|row| from_row(*hour) && !(conditional && row.resets > 1))
+                })
+                .collect();
+            let segments: Vec<HistogramSegment> = hours
+                .iter()
+                .zip(&rows)
+                .map(|((_, seg), row)| {
+                    row.as_ref().map_or(HistogramSegment::Raw(seg), HistogramSegment::Row)
+                })
+                .collect();
+            let got = combine_histogram(f.form(), &segments, w.range_window()).map(combined_out);
+            prop_assert_eq!(got, Ok(eval_hist(&fx, f, w)), "{:?}", f);
+        }
+    }
+}
+
+fn random_hist_fixture(samples: Vec<(i64, FloatHistogram)>) -> HistFixture {
+    HistFixture {
+        name: "random",
+        kind: Kind::Exponential,
+        samples,
+        markers: Vec::new(),
+    }
+}
+
+// ---- The verdict lists against the document -------------------------------------
+
+/// The matrix table of `docs/query-engine.md` whose header starts with
+/// `header`, as the cells of each row.
+fn matrix_table(header: &str) -> Vec<Vec<&'static str>> {
+    let doc = include_str!("../../../docs/query-engine.md");
+    let (_, section) = doc
+        .split_once("\n## Exact acceleration matrix\n")
+        .expect("the matrix section");
+    let section = section.split("\n## ").next().expect("a first part");
+    let mut lines = section.lines().skip_while(|line| !line.starts_with(header));
+    assert!(lines.next().is_some(), "no table with header {header}");
+    lines
+        .skip(1)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+        .collect()
+}
+
+/// The backquoted names of a table cell.
+fn quoted(cell: &str) -> Vec<&str> {
+    cell.split('`').skip(1).step_by(2).collect()
+}
+
+fn verdict_of(cell: &str) -> RollupVerdict {
+    match cell {
+        "EXACT" => RollupVerdict::Served,
+        "EXACT UNDER CONDITION" => RollupVerdict::ServedUnderCondition,
+        "RAW ONLY" => RollupVerdict::RawOnly,
+        "NO VALUE" => RollupVerdict::NoValue,
+        other => panic!("unknown verdict {other}"),
+    }
+}
+
+#[test]
+fn float_rows_match_the_matrix_table() {
+    let table = matrix_table("| Function | Verdict |");
+    assert_eq!(table.len(), 20);
+    let documented: Vec<(&str, RollupVerdict)> = table
+        .iter()
+        .flat_map(|cells| {
+            quoted(cells[0])
+                .into_iter()
+                .map(|name| (name, verdict_of(cells[1])))
+        })
+        .collect();
+    let listed: Vec<(&str, RollupVerdict)> = FloatRow::ALL
+        .iter()
+        .map(|row| (row.function(), row.verdict()))
+        .collect();
+    assert_eq!(listed, documented);
+}
+
+#[test]
+fn histogram_forms_match_the_matrix_table() {
+    let table = matrix_table("| Function | Kind | Verdict |");
+    assert_eq!(table.len(), 29);
+    for kind in ["exponential", "custom"] {
+        let mut documented: Vec<(&str, RollupVerdict)> = table
+            .iter()
+            .filter(|cells| cells[1] == kind || cells[1] == "both")
+            .flat_map(|cells| {
+                quoted(cells[0])
+                    .into_iter()
+                    .map(|name| (name, verdict_of(cells[2])))
+            })
+            .collect();
+        let mut listed: Vec<(&str, RollupVerdict)> = HISTOGRAM_FORMS
+            .iter()
+            .map(|(form, verdict)| (form.table_name(), *verdict))
+            .collect();
+        documented.sort_unstable_by_key(|(name, _)| *name);
+        listed.sort_unstable_by_key(|(name, _)| *name);
+        assert_eq!(listed, documented, "{kind}");
+    }
 }
