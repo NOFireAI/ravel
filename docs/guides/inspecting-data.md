@@ -60,7 +60,7 @@ t/3f2a.../m/l0/0000/6a9c....rseg shard=0 samples=120 series=3 min_event_ts_ns=17
 ```
 
 The command resolves the same catalog snapshot that a query resolves, over
-the last `--hours` hours (default 1) and `--shards` shards (default 4).
+the last `--hours` hours (default 1<!-- pin: cli:catalog list:--hours -->) and `--shards` shards (default 4<!-- pin: cli:catalog list:--shards -->).
 `--shards` must match the shard count that the writer used, which is `4` for
 `make demo`.
 
@@ -1049,8 +1049,8 @@ its hash:
 `lease_expired=true` marks a claim whose lease has run out. Completed claims are
 listed too, with `state=completed`.
 
-Two limits bound the cost: `--max-claim-pages` (100 by default) and
-`--max-claim-gets` (1000 by default). The report says when it is not the whole
+Two limits bound the cost: `--max-claim-pages` (default 100<!-- pin: cli:cluster status:--max-claim-pages -->) and
+`--max-claim-gets` (default 1000<!-- pin: cli:cluster status:--max-claim-gets -->). The report says when it is not the whole
 answer:
 
 - `truncated` and `not_fetched`: that many recent claims were listed and not
@@ -1819,7 +1819,7 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   `--start` equal to `--end` is accepted and `--start` after `--end` is
   refused.
 - `--shards` and `--max-ingest-lag` resolve the catalog as they do for
-  `export`. `--deadline` (default `30s`) bounds the resolve, the plan and,
+  `export`. `--deadline` (default `30s`<!-- pin-allow: no manifest key: cli:sql explain:--deadline, a flag of the sql-explain feature build only -->) bounds the resolve, the plan and,
   with `--analyze`, the run. The steps before them, the read of the bucket's
   tenancy scheme, the tenant-presence check and the read of the tenant's
   config record, are not bounded by it.

@@ -90,7 +90,7 @@ A transient store error on this read is not a refusal. A transient store
 error is a timeout, a throttle (a 429 or 503 answer) or another error the
 store marks retryable, such as a dropped connection. The server retries it,
 like every other store read that startup refuses on, and logs one warning
-per retry. `--startup-store-deadline` (default `15s`, measured from process
+per retry. `--startup-store-deadline` (default `15s`<!-- pin: server:--startup-store-deadline -->, measured from process
 start) bounds the retries, not a read's first attempt. The first attempt runs
 until it answers or the store's own request timeout (20 s by default) and
 retries give up, so a slow but healthy store still starts. Each retry runs
@@ -680,7 +680,7 @@ shard-actor death on either pipeline condemns the shard immediately. See
 
 **Store reachability.** This condition recovers without operator action. Each
 process runs one background probe that reads the fixed `sys/tenancy` object
-every `--store-probe-interval`. The default is `30s`, with jitter so that
+every `--store-probe-interval`. The default is `30s`<!-- pin: server:--store-probe-interval -->, with jitter so that
 replicas do not probe in lockstep.
 
 - After **four consecutive** failed probes, `/readyz` and its Prometheus
@@ -719,7 +719,7 @@ nothing consumes `/readyz`:
 
 On SIGTERM the server first flips readiness to draining. Then it flushes and
 joins every ingest shard actor, and exits. `--shutdown-timeout` (default
-`25s`) bounds the drain.
+`25s`<!-- pin: server:--shutdown-timeout -->) bounds the drain.
 
 The drain protects buffered-mode ingest data on a rolling update. If the
 process is killed before the drain finishes, the unflushed buffers are lost.

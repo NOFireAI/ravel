@@ -237,7 +237,7 @@ global sort reads it through a partition concatenation
 (`CoalescePartitionsExec`), projections and cooperative wrappers only gets a
 per-partition top-`k` sort below the global one, so the global sort reads
 `k` rows per partition instead of every batch the scan emits. It applies
-when `k` is at most `partition_topk_max_limit` (default 1024; `None` turns
+when `k` is at most `partition_topk_max_limit` (default 1024<!-- pin-allow: no manifest key: ravel_sql::config::DEFAULT_PARTITION_TOPK_MAX_LIMIT -->; `None` turns
 it off), since each partition holds its own `k`-row heap.
 
 Every other filter stays `Inexact`. An `attrs['k'] = 'v'` equality and
@@ -490,7 +490,7 @@ with its GETs and bytes, one fixture per outcome, the straddling and edge
 block cases, the three `.dreq` placements, the stale index after a reaped
 `.dreq`, the `NeedMore` read, a SKIP_IDX block count that differs from
 OBJECTS on both the straddling and the wholly-inside verify path (the
-straddling ones at the default threshold and at 0), an OBJECTS order that
+straddling ones at the default threshold and at 0<!-- pin-allow: example value: the second threshold the test runs at -->), an OBJECTS order that
 differs from the snapshot's, a skip entry with `min_ts > max_ts`, a
 snapshot `input_set_hash` that differs from the header's, the SKIP_IDX
 GETs and bytes of a straddling object read whole and read ranged, the
@@ -1021,7 +1021,7 @@ compares whole object sizes against, and this is the same comparison with the
 projection moved into the saving: at a projected fraction of 0 the two are the
 same test. Note that `--logs-block-range-threshold` pins BOTH the funnel's
 routing threshold and that crossover, so under `byte-minimal` and
-`latency-first` at its 512 KiB default the effective break-even is 512 KiB of
+`latency-first` at its default of 512 KiB <!-- pin: server:--logs-block-range-threshold --> the effective break-even is 512 KiB of
 saving, not the request-cost-derived 9.0 MiB (five times 1,887,437 bytes). The
 server's unset `--logs-fetch-policy` is `cost-based`, except against a loopback
 S3 endpoint, where it is `latency-first` (ADR-2677 decision 7).
@@ -2732,7 +2732,7 @@ series rather than one per object that holds each.
   rewrite record, erasure request, HEAD, snapshot part or postings) whose
   stored bytes fail to decode at a format version this build covers, carry a
   format version below the lowest it supports, or leave an enum field unset
-  (proto3's default 0) where a value is required, an erasure request or
+  (proto3's default 0<!-- pin-allow: not a default of this system: proto3 -->) where a value is required, an erasure request or
   rewrite record naming a signal this build does not know, a provisioning
   record that fails to decode, is misfiled, carries a corrupt shard-generation
   or format-floor history, or carries a format version below the lowest this
@@ -2785,11 +2785,11 @@ per selector; `EngineConfig::default()` is 1024, ravel-server sets
 unset), max concurrent GETs (8, applied both across selectors and across
 one selector's own segments), max matched series and max samples
 (ravel-server's `--max-series` and `--max-samples`, default
-`DEFAULT_MAX_SERIES` 10,000 and `DEFAULT_MAX_SAMPLES` 10,000,000 when
+`DEFAULT_MAX_SERIES` 10,000 <!-- pin: server:--max-series --> and `DEFAULT_MAX_SAMPLES` 10,000,000 <!-- pin: server:--max-samples --> when
 unset, resolved in `resolve_performance_defaults`), max range-evaluation
 points per query (11,000, matching the Prometheus
-resolution limit), wall deadline (server maximum, default
-30 s). The `timeout` param can only lower the deadline: values above the
+resolution limit), wall deadline (server maximum
+`--gc-max-query-duration`, default 660 s<!-- pin: server:--gc-max-query-duration -->; `EngineConfig::default()` is 30 s). The `timeout` param can only lower the deadline: values above the
 server maximum are clamped to it. Exceeding a budget returns a
 Prometheus-style error, never a partial silent result.
 
@@ -3309,7 +3309,7 @@ request's prefix is its key's parent path, so a commit record is bounded by
 its shard-hour commit prefix, a snapshot's parts by the one `snap/`
 directory they share, its postings and column stats by their `idx/`
 directory, and a LIST by the prefix it lists (the keying is stated below and
-amended on ADR-1733). It defaults to 128, the figure measured below, and has
+amended on ADR-1733). It defaults to 128<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_RESOLVE_PREFIX_CONCURRENCY -->, the figure measured below, and has
 no CLI flag:
 it is a property of what one S3 prefix sustains, not of the host. Its
 semaphores are created on first use for a prefix and dropped once no
@@ -3498,7 +3498,7 @@ Their cost is bounded instead by a per-query S3 request budget
 (`EngineConfig::max_s3_requests`, derived from the deployment's shard count,
 ingest flush cadence and catalog seal margin by `derive_max_s3_requests_for`
 rather than a flat constant -- ADR-0075 decisions 1-2, ADR-1306 decisions 1
-and 3; the derived default is 385,700 at the default 4 shards and the 2s
+and 3; the derived default is 385,700 <!-- pin: const:max_s3_requests --> at the default 4 <!-- pin: server:--shards --> shards and the 2s <!-- pin: server:--max-flush-delay -->
 flush cadence ADR-0076 decision 4 sets), checked
 incrementally at the same points `max_bytes_scanned` already is, and reported
 as `RequestBudgetExceeded` (HTTP 422) when tripped. A running server does not
@@ -3598,7 +3598,7 @@ configured seal margin, plus the
 `healthy_tail_max` unsealed at the instant it runs, then lets the tail grow for
 one interval, and the HEAD a resolve reads may be one TTL older again, so a
 fold that is keeping up can show up to that sum. At the defaults it is
-8,400 + 300 + 30 = 8,730 s. `EngineConfig` carries all three
+8,400 <!-- pin-allow: derived: healthy_tail_max + fold_interval + head_cache_ttl --> + 300 + 30 = 8,730 s. `EngineConfig` carries all three
 (`seal_margin`, `fold_interval`, `head_cache_ttl`). `ravel-server` fills them
 from what this process is actually running, in the one place it turns a
 `ServerConfig` into an `EngineConfig`
@@ -3655,7 +3655,7 @@ truncating the result
 (`services/ravel-server/tests/recent_hours_reachability_e2e.rs`).
 
 Per-tenant max bytes scanned (`ByteLimit`, default `Unlimited`; ADR-0061
-decision 1) bounds the total S3 bytes one query may fetch
+decision 1<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->) bounds the total S3 bytes one query may fetch
 across every segment its shared snapshot resolves to, protecting against a
 selector that passes the count caps but whose covering segments are large.
 It is checked once per completed segment fetch, inside the two fetch
@@ -3701,7 +3701,7 @@ whose every individual node sits safely under 11,000 points can still
 multiply that cost across nesting levels and re-evaluations.
 `ravel_promql::Evaluator` therefore also charges a shared, cross-level
 evaluation budget (`Evaluator::with_max_total_eval_points`, default
-`DEFAULT_MAX_TOTAL_EVAL_POINTS` = 1,000,000 grid points): every subquery
+`DEFAULT_MAX_TOTAL_EVAL_POINTS` = 1,000,000 <!-- pin-allow: no manifest key: ravel_promql::eval::DEFAULT_MAX_TOTAL_EVAL_POINTS --> grid points): every subquery
 grid evaluation, at any nesting depth and however many times an enclosing
 grid step re-triggers it, debits this one query-wide counter, and
 exhausting it returns `Error::EvalBudgetExhausted` before the excess work
@@ -3721,7 +3721,7 @@ and fold whichever error surfaces first, the evaluator's own or the outer
 timeout's, into the same `QueryError::DeadlineExceeded`.
 
 A subquery that omits its own step (`expr[5m:]`) defaults to
-`EngineConfig::default_evaluation_interval` (60 s, matching Prometheus'
+`EngineConfig::default_evaluation_interval` (60 s<!-- pin-allow: no manifest key: ravel_query::config::DEFAULT_EVALUATION_INTERVAL -->, matching Prometheus'
 global `evaluation_interval` default). Subquery grids are epoch-aligned:
 the grid start is the smallest multiple of the step (measured from Unix
 time zero) that is strictly greater than `end - range`, left-open like
@@ -8307,8 +8307,8 @@ own tier-1 probe's cost over the statement's window, is not probed and
 counts in `partsOverTierOne`, not `partsUncovered`. Each segment is charged
 by `TierOneCost` from its `object_size`: 1 GET when tier 1 reads it whole in
 one GET without a KEY_IDX probe (at or under the logs fetcher's
-`block_range_threshold`, 512 KiB by default and capped there for the
-charge, or the spans fetcher's `trace_probe_bytes`, 8 KiB by default), 2
+`block_range_threshold`, default 512 KiB <!-- pin: server:--logs-block-range-threshold --> and capped there for the
+charge, or the spans fetcher's `trace_probe_bytes`, default 8 KiB<!-- pin-allow: no manifest key: ravel_query::span_fetcher::DEFAULT_TRACE_PROBE_BYTES -->), 2
 otherwise, ADR-2707 decision 5's
 conservative per-object probe cost (ADR-3692's per-segment tier-1 cost
 amendment;
@@ -8720,7 +8720,7 @@ columns nobody looks at until ten rows have been chosen.
 
 `TopKLateMaterialization` is a physical optimizer rule (installed by
 `build_session` when `SqlConfig::late_materialization_extra_columns` is `Some`,
-which it is by default at 8) that splits such a plan in two. It fires only on a
+which it is by default at 8<!-- pin-allow: no manifest key: ravel_sql::DEFAULT_LATE_MATERIALIZATION_EXTRA_COLUMNS -->) that splits such a plan in two. It fires only on a
 `SortExec` that has a `fetch`, does not preserve partitioning, reaches a
 `LogsScanExec` through nothing but filters and schema-preserving plumbing, and
 projects more than the threshold's worth of columns beyond what its filter and
@@ -8902,7 +8902,7 @@ A residual `FilterExec` between the TopK and the scan (a `WHERE x <> ''`
 the scan cannot evaluate) coalesces its output up to
 `datafusion.execution.batch_size` rows before the TopK sees any of it, so
 the threshold appears only once that many rows have passed the filter. The
-writer's default block holds 8192 records, the same as the default batch
+writer's default block holds 8192 <!-- pin-allow: no manifest key: ravel_logseg::RlogConfig::default().block_target_records --> records, the same as the default batch
 size, so with the defaults a filtered TopK sees rows about once per block.
 
 `TopKLateMaterialization` runs after DataFusion's filter pushdown, so it
@@ -9109,7 +9109,7 @@ oversights.
 
 `FirstGroupsLimit` is a physical optimizer rule (installed by `build_session`
 right after `BoundedTopKAggregate` when `SqlConfig::bounded_groups_max_limit`
-is above 0; the default is 1024 and ravel-server has no flag for it) that
+is above 0; the default is 1024 <!-- pin-allow: no manifest key: ravel_sql::config::DEFAULT_BOUNDED_GROUPS_MAX_LIMIT --> and ravel-server has no flag for it) that
 stops a `GROUP BY ... LIMIT n` with no `ORDER BY` from building every group
 in its final aggregate to return `n` rows. It places a `FirstGroupsExec`,
 shown by `EXPLAIN` as `FirstGroupsExec: n=<bound>`, as the direct child of a
@@ -9159,7 +9159,7 @@ ADR-0954 refusal-retry.
 
 `TopKeysAggregateLimit` is a physical optimizer rule (installed by
 `build_session` right after `FirstGroupsLimit` when
-`SqlConfig::bounded_top_keys_max_limit` is above 0; the default is 1024 and
+`SqlConfig::bounded_top_keys_max_limit` is above 0; the default is 1024 <!-- pin-allow: no manifest key: ravel_sql::config::DEFAULT_BOUNDED_TOP_KEYS_MAX_LIMIT --> and
 ravel-server has no flag for it) that stops a `GROUP BY ... ORDER BY <group
 key> LIMIT n` from building every group in its final aggregate to return `n`
 rows. It replaces a final-stage `AggregateExec` (`FinalPartitioned`, `Final`,
@@ -9263,7 +9263,7 @@ vary with scheduling, and above 32 MiB without it. The memory envelope
 measured 4.7 to 6.2 MB with the rule and 107 to 134 MB without it, asserted
 below 16 MiB and above 32 MiB. Each `TopKeys[`
 consumer's own peak measured 0.9 to 1.0 MB, and the test asserts it below
-`(2n + batch size) × 256` bytes, 2,102,272 at the default batch of 8192:
+`(2n + batch size) × 256` bytes, 2,102,272 at the default batch of 8192<!-- pin-allow: not a default of this system: DataFusion, its batch_size -->:
 the exec holds at most `2n` groups plus one batch's keys. The partial stage
 and the exchange still carry every group.
 
@@ -9319,7 +9319,7 @@ above leaves that transient out.
 
 #### The decoded column-block cache (ADR-3326)
 
-`--decoded-cache-max-bytes` (default `0`, off) sizes a process-wide cache of
+`--decoded-cache-max-bytes` (default 0 bytes<!-- pin: server:--decoded-cache-max-bytes -->, off) sizes a process-wide cache of
 decoded RLOG columns, `ravel_logseg::decoded_cache::DecodedColumnCache`. At
 `0` no cache is built and every response and counter is what it is without
 the flag.
@@ -10068,7 +10068,7 @@ each stays inside its share: a metric part whose catalog sections lie
 outside its footer tail reads more than it reserved, and the pass can end
 above its ceiling (see Bounds). The whole-part warm's reads are unchanged: it still reads an
 object at or under 512 KiB in one whole-object GET keyed `(0, object_size)`,
-and at the default thresholds (`logs_block_range_threshold` 512 KiB, so
+and at the default thresholds (`logs_block_range_threshold` 512 KiB<!-- pin: server:--logs-block-range-threshold -->, so
 `plan_whole_object_bound` is at least 512 KiB) that is the key the query
 path reads for such an object, which it opens whole without a probe.
 

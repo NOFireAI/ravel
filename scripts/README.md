@@ -81,6 +81,61 @@ connection, a pushed-but-broken main).
   A "not" or "never" directly before "by" denies the verb too ("amended but
   not by"); before a second participle it does not ("amended but not
   superseded by" states the amendment).
+  Its rule `PIN` holds each default a document states to the generated
+  manifests, `docs/reference/ravel-server-defaults.tsv` and
+  `docs/reference/ravel-cli-defaults.tsv`. It reads `docs/guides/`,
+  `docs/consistency-model.md`, `docs/ingest.md`, `docs/catalog-and-mvcc.md`,
+  `docs/deletion-and-gc.md`, `docs/query-engine.md`,
+  `docs/object-store-contract.md` and `docs/reference/mcp.md`.
+  - **Markers.** `<!-- pin: KEY -->` goes directly after the figure, on its
+    line, and names a manifest key (`server:--shards`,
+    `cli:cluster status:--claim-hours`, `const:clock_skew_allowance`).
+    `<!-- pin-allow: REASON -->` says why a default has no pin. A marker that
+    is wrapped, malformed, in a heading or inside a code span is a finding,
+    and so is an unknown key or an empty reason. Leave no blank between the
+    figure and the marker when punctuation follows, or the page shows it.
+  - **What needs one.** Every data row of a table with a column headed
+    `Default`, `Default (...)` or one word and `default` (`Shipped default`):
+    a pin in that cell, or an allow anywhere in
+    the row. In prose, every "default" or "defaults" followed in its sentence
+    by a number, where the number is one of the next six words. The paragraph
+    is joined first, so a wrapped sentence is one sentence. Each match needs
+    its own marker, after its number and before the next match; a pin beside
+    another number does not cover it. A word joined to a hyphen, a dot or a
+    colon (`--default-ingest-mode`) is not the word "default". Issue
+    references, ADR numbers and dotted versions are not numbers. Fenced code,
+    headings and generated blocks are not read.
+  - **Reasons.** Start with one of: `no manifest key: <const or flag>`,
+    `derived: <rule>`, `not a default of this system: <whose>`,
+    `example value`, `historical: <what>`, `operator CRD default, pinned by
+    #5705`, `disputed: <both figures>`. The script requires a reason, not a
+    class, and it cannot tell that a key exists for an allowed figure; the
+    reviewer checks both.
+  - **How a figure is read.** The value is compared exactly, in the unit of
+    the key. Time: `ns`, `us`, `ms`, `s`, `sec`, `secs`, `m`, `min`, `h`, `d`
+    and the words second, minute, hour and day, also joined from larger to
+    smaller (`25 h 5 min`, `25h5m`). Size: `byte`, `bytes`, `kB`, `MB` and
+    `GB` in powers of 1000, `KiB`, `MiB` and `GiB` in powers of 1024; a
+    figure that would agree in the other family is reported with that hint.
+    Share: `%`, `percent`, `ppm`, and a bare number is a fraction (`0.375`)
+    unless the key ends in `-ppm`. Count: the number, with at most one word
+    after it, which may be a time unit (`26 hours`); a count beside a
+    percentage or a size unit is a finding. A bare number beside
+    a time or size key needs a unit, 0 included, unless the flag name ends in
+    `-secs`, `-ms`, `-bytes`, `-mb` or `-mib`, which gives it. After a
+    `_per_second` key's figure, `/s` or `per second` is ignored. For a text
+    key the nearest code span before the marker is the value.
+  - **Count line and floor.** It prints
+    `PIN: N pins checked, A allowed, over F files` once, where F counts the
+    files that hold a marker, and fails at zero pins, below `PIN_FLOOR`, and
+    when a manifest is missing or unreadable. Raise `PIN_FLOOR` when you add
+    pins; lower it only with the pins you remove.
+  - **Limits.** It finds a default only where the word default precedes a
+    number within six words, or in a Default column. "4 shards by default",
+    "defaults to four" and a default stated without the word pass unseen, and
+    so does a second number after the first of a match. In a table, only the
+    Default column is read: "the default is 7" in another cell passes, and so
+    does a column headed `Default value` or `Defaults`.
 - `scripts/disk-reap.sh [-y]`: reclaims disk from merged clean worktrees
   and orphaned cargo target dirs (dry run by default; `-y` applies). Run
   it when free space drops below ~20 GB, and after a land worktree's PR

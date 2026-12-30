@@ -71,11 +71,11 @@ threshold:
 
 | Axis | Flag | Default |
 |---|---|---|
-| Estimated store bytes | `--distribute-bytes-threshold` | 256 MiB (268435456) |
-| Segment count | `--distribute-segments-threshold` | 256 |
+| Estimated store bytes | `--distribute-bytes-threshold` | 256 MiB <!-- pin: server:--distribute-bytes-threshold --> (268435456) |
+| Segment count | `--distribute-segments-threshold` | 256 <!-- pin: server:--distribute-segments-threshold --> |
 
 A query below both thresholds runs the fully local path, byte-identical to a
-build without the flag. A third flag, `--max-parallel-slices` (default 8),
+build without the flag. A third flag, `--max-parallel-slices` (default 8<!-- pin: server:--max-parallel-slices -->),
 caps how many slices one query fans out into. It therefore caps how many
 concurrent remote fetches the query can start.
 
@@ -185,8 +185,8 @@ dedicated fragment listener.
 
 | Flag | Default | Caps the concurrent inbound fetches of |
 |---|---|---|
-| `--max-inflight-fragments` | 32 | `Pinned` (intra-cluster) slices, served for other coordinators in the same cluster |
-| `--max-inflight-federated-resolves` | 8 | `Resolve` (cross-cluster federation) slices, served for peer-cluster coordinators |
+| `--max-inflight-fragments` | 32 <!-- pin: server:--max-inflight-fragments --> | `Pinned` (intra-cluster) slices, served for other coordinators in the same cluster |
+| `--max-inflight-federated-resolves` | 8 <!-- pin: server:--max-inflight-federated-resolves --> | `Resolve` (cross-cluster federation) slices, served for peer-cluster coordinators |
 
 Over either cap a request queues. It is not rejected.
 
@@ -597,7 +597,7 @@ and every result stream in cleartext, and startup logs a security warning that
 names the remote.
 
 `--remote-cluster-soft-timeout` sets the default bound for every remote
-(default 10 s) as a humantime duration (`10s`, `500ms`). A remote that does
+(default 10 s<!-- pin: server:--remote-cluster-soft-timeout -->) as a humantime duration (`10s`, `500ms`). A remote that does
 not answer within its bound is treated as unavailable.
 
 Ravel validates every one of these at startup, not at the first federated
@@ -804,10 +804,10 @@ decoder that holds the full cap. What multiplies that cap differs by path.
 Size a coordinator from the path that it runs:
 
 - A **local fan-out** runs two nested bounded stages. The engine fetches up to
-  `promql_fetch_fanout` selectors at once (default 8, from
+  `promql_fetch_fanout` selectors at once (default 8<!-- pin-allow: derived: max(8, 2 x cores) on ravel-server, whose floor is ravel_query::DEFAULT_FETCH_CONCURRENCY -->, from
   `DEFAULT_FETCH_CONCURRENCY`). Each of those dispatches up to
-  `max_parallel_slices` slices at once (default 8). The in-flight decoder
-  count is the product: 64 at the defaults, not 8. One such query therefore
+  `max_parallel_slices` slices at once (default 8<!-- pin: server:--max-parallel-slices -->). The in-flight decoder
+  count is the product: 64 at the defaults, not 8<!-- pin-allow: derived: promql_fetch_fanout x max_parallel_slices -->. One such query therefore
   holds up to 64 times the per-slice byte cap in wire bytes, 14741225472 bytes
   (about 13.7 GiB). It holds more after those bytes are decoded into the
   in-memory series shapes. A lower value for either setting bounds this path.

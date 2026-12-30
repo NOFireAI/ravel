@@ -35,7 +35,7 @@ protects anything is legal hold (ADR-0042 decision 2), and the "legal hold"
 and "lease check" preconditions below are that check. The first four rules anchor on
 durable timestamps (never wall-clock at sweep time); `protection_horizon
 >= max_query_duration + grace + clock_skew_allowance` and `grace`
-(default 24 h) are shared across those four. The fifth rule (idempotency
+(default 24 h<!-- pin: const:gc.grace -->) are shared across those four. The fifth rule (idempotency
 marker) anchors on the marker's own `<ingest_hour>` instead, and its own age
 gate carries a forward-skew tolerance the other four don't need (see below the
 table).
@@ -64,7 +64,7 @@ its next batch.
 They are recorded once, deployment-wide, in the durable object `sys/gc` at the
 bucket root (ADR-0050 section 4 and its sys/gc version 2 amendment). Format
 version 1 records no `head_cache_ttl`, and readers take the compiled default
-(30 s); format version 2 records it (ADR-1133 decision 4). A build reads both
+(30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->); format version 2 records it (ADR-1133 decision 4). A build reads both
 and refuses any other version. The first process to touch a fresh bucket bootstraps
 `sys/gc` from the maintain defaults via `CreateIfAbsent` (the defaults satisfy
 `protection_horizon >= max_query_duration + grace + clock_skew_allowance` by
@@ -110,7 +110,7 @@ protection_horizon >= max_query_duration + grace + clock_skew_allowance
 
 is exactly that budget. The `clock_skew_allowance` is not stored in `sys/gc`:
 it is a per-process input to the constraint, supplied from the sweeper's
-`CompactorConfig::clock_skew_allowance_ns` (default 5 min), and each process
+`CompactorConfig::clock_skew_allowance_ns` (default 5 min<!-- pin: cli:gc-config set:--clock-skew-allowance -->), and each process
 that deletes validates its own value against the stored ones (point 2 below).
 A stored copy would not bind a sweeper configured with another value. The fence is
 enforced at two choke points, and needs both to be sound against the sweeper
@@ -158,7 +158,7 @@ the running process's own `CompactorConfig::max_compaction_lifetime_ns` and
 `clock_skew_allowance_ns`, beside `validate_maintain_skew` in both
 `maintain::spawn` and `ravel-cli maintain sweep`, and a violation
 (`GcConfigError::MaintainCompactionLifetimeUncovered`) refuses before any
-delete. The defaults (a 25 h 5 min horizon against a 1 h 20 min bound) pass.
+delete. The defaults (a 25 h 5 min <!-- pin: const:gc.default_protection_horizon --> horizon against a 1 h 20 min bound) pass.
 
 Because both fences hold, a skew-uncovered horizon can neither be written nor
 run against. The horizon on its own does not keep a pinned reader safe: it is
@@ -443,11 +443,11 @@ window would still call a Hit.
   every maintain tick.** That listing is the one phase of a
   pass that cannot be hour-scoped (L0 data keys carry no ingest-hour
   component), so it would otherwise re-list the whole shard's `l0/`
-  data prefix on every maintain tick (default 300 s) even though rules 2 and
+  data prefix on every maintain tick (default 300 s<!-- pin: server:--maintain-interval-secs -->) even though rules 2 and
   3 already list only the tick's zone-scoped hours. `ravel-maintain`'s
   per-tick sweep runs candidate selection only on the tick a full sweep
   is due -- the same cadence memo (`MaintainMemo::full_sweep_due`,
-  `interior_reverify_ns`, default 6 h) that already governs when rules 2 and
+  `interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->) that already governs when rules 2 and
   3 fall back to their own unscoped pass. Every other tick skips candidate
   selection entirely: no LIST of the `l0/` data prefix, and that pass's
   orphan and breaker figures (deleted, quarantined, quarantine-refused, and
@@ -462,7 +462,7 @@ window would still call a Hit.
   refreshed once per full-sweep interval rather than reset to zero by every
   tick in between. Publishing the zeros would silently disable the
   `orphans_present > 0 for 12h` alert
-  (`docs/guides/operations/troubleshooting.md`), since on the defaults 71 of
+  (`docs/guides/operations/troubleshooting.md`), since on the defaults 71 <!-- pin-allow: derived: all but one of the 72 ticks of 5 min in one 6 h full-sweep interval --> of
   every 72 ticks skip the rule. The per-pass counters
   (`orphans_quarantined`, `orphans_quarantine_refused`, `quarantine_reaped`,
   and the breaker-trip counter) are unaffected: a skipped pass adds zero,
@@ -476,7 +476,7 @@ window would still call a Hit.
   horizon later by at most one full-sweep interval and never earlier.
 - The mass-orphan circuit breaker (ADR-0048 decision 4) trips when a
   pass's surviving candidate count is at least `orphan_breaker_min_count`
-  (default 50) AND exceeds `orphan_breaker_max_ratio` (default 0.10) of
+  (default 50<!-- pin: const:gc.orphan_breaker_min_count -->) AND exceeds `orphan_breaker_max_ratio` (default 0.10<!-- pin: const:gc.orphan_breaker_max_ratio -->) of
   the shard's listed data objects; both conditions must hold, so a tiny
   shard's small orphan count never trips on ratio alone, and a genuinely
   mass orphan population trips regardless of shard size. This shape (many
@@ -496,7 +496,7 @@ window would still call a Hit.
   deleted); and partial restoration, where an operator restores some but
   not all of the missing records and the remaining candidate count crosses
   below `orphan_breaker_min_count` (55 orphans trips; restoring 6 leaves
-  49 candidates, under the default floor of 50, so the pass stops tripping
+  49 candidates, under the default floor of 50<!-- pin: const:gc.orphan_breaker_min_count -->, so the pass stops tripping
   and deletes the other 49 before they were restored). An operator relying
   on the breaker to hold a shard open until every missing record is back
   is relying on a guarantee the code does not provide: the only durable
@@ -554,11 +554,11 @@ prefix and a separate reaper deletes it only after a second horizon:
 - **The reaper is the only place orphan-GC'd data is physically deleted.**
   It lists `quarantine/t/<tenant_hash>/<signal>/l0/<shard>/`, and for each
   object whose embedded timestamp is more than `quarantine_horizon_ns`
-  (default 7 days) behind the clock, deletes it. A key whose `/q<ns>`
+  (default 7 days<!-- pin: const:gc.quarantine_horizon -->) behind the clock, deletes it. A key whose `/q<ns>`
   segment cannot be parsed is skipped, never deleted (fail-closed: an
   unreadable age is treated as not-yet-expired). It runs on the same pass as
   orphan GC's candidate selection, so on the full-sweep cadence
-  (`interior_reverify_ns`, default 6 h) rather than on every maintain tick,
+  (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->) rather than on every maintain tick,
   whole-shard like orphan GC itself (quarantine keys are not hour-bucketed),
   and is stateless and idempotent.
 - **A tripped breaker holds the reaper.** A pass whose mass-orphan breaker
@@ -811,7 +811,7 @@ maintenance tick.
   commit prefix, skips a record whose ingest hour already proves it is not
   expired, and deletes an expired, past-horizon record's commit record before
   the data object it names, so no reference ever dangles. The window is
-  `alert_retention_window_ns` (`--alert-retention`, default 90 days), an age on
+  `alert_retention_window_ns` (`--alert-retention`, default 90 days<!-- pin: server:--alert-retention -->), an age on
   the transition's own timestamp.
 - **Each alert identity's current-state record is kept whatever its age.** The
   keep set is read from the tenant's alert state memo: its watermark hour and
@@ -1038,10 +1038,10 @@ marker (ADR-2993, erasure amendment):
   (ADR-0065).** The rewrite pass runs on the Maintain worker that owns each
   `(tenant_hash, signal, shard)` unit under ADR-0065's rendezvous-hash
   ownership. A dead or wedged owner's units are taken over by a live sibling
-  within `3 * H` (heartbeat interval `H`, default 60 s, so ~3 min), and even
+  within `3 * H` (heartbeat interval `H`, default 60 s<!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL -->, so ~3 min), and even
   a terminal *interior*-zone bucket, where a subject's historical data
   most often sits, is re-verified at least every `maintain_interior_reverify`
-  (default 6 h), or immediately when erasure's rewrite orders drive it out of
+  (default 6 h<!-- pin: server:--maintain-interior-reverify -->), or immediately when erasure's rewrite orders drive it out of
   terminal state through ADR-0065's `invalidate` hook. So every in-scope
   bucket is revisited on a cadence far tighter than the 72 h
   `erasure_rewrite_deadline`; the deadline is the outer alarm, not the
@@ -1307,7 +1307,7 @@ marker (ADR-2993, erasure amendment):
   older than the window or is gone, at the earliest one window after a
   deleting pass first found the chain unnamed (ADR-1133). For a chain in an
   interior hour, which the superseded-input sweep reaches only on the full
-  sweep (`interior_reverify_ns`, default 6 h), that takes up to two full-sweep
+  sweep (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->), that takes up to two full-sweep
   intervals past the chain's horizon: one to write the marker and one to
   delete once it has aged. The `.dreq` carries the subject identifier, so this
   delays the end of its retention, not only the physical delete.
@@ -1510,7 +1510,7 @@ into them. An operator with erasure obligations must budget them deliberately.
   `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is
   when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the
   stale object's `last_modified`, `S` is one sweep interval (default
-  5 min), and `R` is the locked version's retain-until. For a `.done`
+  5 min<!-- pin: server:--maintain-interval-secs -->), and `R` is the locked version's retain-until. For a `.done`
   written under the HEAD conditions of the completion check in "The stages
   in detail", the HEAD that stops naming the objects the request's
   rewrites superseded is written before the `.done`, so the bound counts

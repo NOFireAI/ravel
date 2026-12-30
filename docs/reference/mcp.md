@@ -833,7 +833,7 @@ match over the strings that the call is about to return.
   `missing_argument`.
 
 The page cap that follows the filter is the byte cap. This tool advertises
-no `max_rows`. `max_response_bytes` bounds a page, 512 KiB by default with a
+no `max_rows`. `max_response_bytes` bounds a page, default 512 KiB <!-- pin-allow: no manifest key: ravel_mcp::budget::DEFAULT_MAX_RESPONSE_BYTES --> with a
 256 KiB floor. Every string that matches the filter and fits inside the byte
 cap is on the page.
 
@@ -1413,18 +1413,18 @@ failure.
 
 | Budget | Default | Ceiling or floor | Caller can lower |
 | --- | --- | --- | --- |
-| `deadline_ms` | set by the server | server ceiling | yes |
-| `max_rows` | 200 | ceiling 5,000 | yes |
-| `max_bytes_scanned` | server ceiling | server ceiling | yes |
-| `max_store_requests` | server ceiling | server ceiling | yes |
-| `max_segments` | server ceiling | server ceiling | yes |
-| `max_response_bytes` | 512 KiB | floor 256 KiB | yes, raised to the floor if lower |
-| `max_response_bytes` ceiling | 4 MiB | fixed; the server builds its MCP budget configuration from defaults and has no setting to lower it | no; a larger request clamps to it |
-| cursor or evidence token length | 1 MiB | fixed | no; a longer token is refused unread |
-| `presentation.cursor` in the envelope | 4 KiB | fixed | no; a cursor over its bound is dropped, as an `internal` failure on an otherwise-successful result and as a counted drop with a warning on one that already failed; `ravel_query_sql` mints none over it and ends the page `ok_bounded` |
-| metric families per `ravel_describe_data` page | 100 | fixed | no |
-| segments admitted for `ravel_find_labels` resolution | 2,000 | fixed | no |
-| tokens in a SQL statement | 1,000 | fixed | no; a statement over it is refused before it is parsed, as `validation` |
+| `deadline_ms` | set by the server <!-- pin-allow: derived: the server deadline ceiling --> | server ceiling | yes |
+| `max_rows` | 200 <!-- pin-allow: no manifest key: ravel_mcp::budget::DEFAULT_MAX_ROWS --> | ceiling 5,000 | yes |
+| `max_bytes_scanned` | server ceiling <!-- pin-allow: derived: the server ceiling --> | server ceiling | yes |
+| `max_store_requests` | server ceiling <!-- pin-allow: derived: the server ceiling --> | server ceiling | yes |
+| `max_segments` | server ceiling <!-- pin-allow: derived: the server ceiling --> | server ceiling | yes |
+| `max_response_bytes` | 512 KiB <!-- pin-allow: no manifest key: ravel_mcp::budget::DEFAULT_MAX_RESPONSE_BYTES --> | floor 256 KiB | yes, raised to the floor if lower |
+| `max_response_bytes` ceiling | 4 MiB <!-- pin-allow: no manifest key: ravel_mcp::budget::MAX_RESPONSE_BYTES_CEILING --> | fixed; the server builds its MCP budget configuration from defaults and has no setting to lower it | no; a larger request clamps to it |
+| cursor or evidence token length | 1 MiB <!-- pin-allow: no manifest key: ravel_mcp::cursor::MAX_TOKEN_BYTES --> | fixed | no; a longer token is refused unread |
+| `presentation.cursor` in the envelope | 4 KiB <!-- pin-allow: no manifest key: ravel_mcp::envelope::CURSOR_BOUND --> | fixed | no; a cursor over its bound is dropped, as an `internal` failure on an otherwise-successful result and as a counted drop with a warning on one that already failed; `ravel_query_sql` mints none over it and ends the page `ok_bounded` |
+| metric families per `ravel_describe_data` page | 100 <!-- pin-allow: no manifest key: ravel_mcp::tools::describe_data::FAMILIES_PER_PAGE --> | fixed | no |
+| segments admitted for `ravel_find_labels` resolution | 2,000 <!-- pin-allow: no manifest key: ravel_mcp::tools::find_labels::LABEL_RESOLUTION_SEGMENTS --> | fixed | no |
+| tokens in a SQL statement | 1,000 <!-- pin-allow: no manifest key: ravel_sql::complexity_guard::MAX_STATEMENT_COMPLEXITY --> | fixed | no; a statement over it is refused before it is parsed, as `validation` |
 
 The effective budget for a call is the smaller of the server's ceiling and
 the value the caller sent, or the default when the caller sent none. The
