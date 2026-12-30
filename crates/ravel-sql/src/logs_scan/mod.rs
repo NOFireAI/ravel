@@ -1848,9 +1848,9 @@ impl LeafDecodeBudget for PoolLeafBudget {
 }
 
 /// [`LogQuery::is_block_predicate_free`] for route selection, reading a prune
-/// list of only `NumNotEq` and `TraceIdPresent` arms as empty ([`prune_is_rewrite_neutral`]) and a
-/// content list of only `Contains` and `BodyMatch` arms as empty
-/// ([`content_is_route_neutral`]).
+/// list of only `NumNotEq` and `TraceIdPresent` arms as empty
+/// ([`prune_is_rewrite_neutral`]) and a content list of only `Contains` and
+/// `BodyMatch` arms as empty ([`content_is_route_neutral`]).
 ///
 /// Neither list may move a scan onto the planned route. A `NumNotEq` arm
 /// saves less decode than a plan pass costs in wall time, and a `Contains` or
@@ -2291,11 +2291,12 @@ impl BlockMetrics {
     }
 
     /// Accumulates one segment's *whole-segment* prune totals: `blocks_total`,
-    /// `blocks_pruned_without_trace_id` and `blocks_pruned_by_postings` (the drop across the postings step
-    /// alone, `blocks_after_skip` minus `blocks_after_postings`, so it credits
-    /// POSTINGS with nothing the skip index or the bloom did; `saturating_sub`
-    /// because a degraded postings section leaves the two counts equal rather
-    /// than ordered by construction).
+    /// `blocks_pruned_without_trace_id` and `blocks_pruned_by_postings` (the
+    /// drop across the postings step alone, `blocks_after_skip` minus
+    /// `blocks_after_postings`, so it credits POSTINGS with nothing the skip
+    /// index or the bloom did; `saturating_sub` because a degraded postings
+    /// section leaves the two counts equal rather than ordered by
+    /// construction).
     ///
     /// On the striped path this is recorded once per relevant segment by
     /// partition 0 during planning (ADR-0102), never per partition: several
@@ -3084,11 +3085,25 @@ impl LogsScanExec {
     ///   overstates the answer. Fail closed.
     ///
     /// The projection is irrelevant to the count, so it is not consulted.
-    /// `LogsPushdown` has exactly these six fields (`ts_lo`, `ts_hi`,
-    /// `content`, `prune`, `key_equals`, `row_filters`); each is covered here,
-    /// and `erasure` comes from the resolved snapshot rather than the pushdown.
+    /// `LogsPushdown::requires_trace_id` reaches this scan as a
+    /// [`Predicate::TraceIdPresent`] arm of the prune list, so the prune check
+    /// covers it; `erasure` comes from the resolved snapshot rather than the
+    /// pushdown.
     fn stats_are_exact(&self) -> bool {
         self.prune.is_empty() && self.metadata_rewrite_stats_are_exact()
+    }
+
+    /// Whether a [`Predicate::TraceIdPresent`] arm is all that keeps
+    /// [`Self::stats_are_exact`] from holding. The committed counts are then an
+    /// upper bound on the rows this scan emits, reported as `Inexact` so a join
+    /// or a filter above it still has a size to estimate from.
+    fn stats_are_a_trace_id_presence_bound(&self) -> bool {
+        !self.prune.is_empty()
+            && self
+                .prune
+                .iter()
+                .all(|p| matches!(p, Predicate::TraceIdPresent))
+            && self.metadata_rewrite_stats_are_exact()
     }
 
     /// [`Self::stats_are_exact`] for the metadata-only aggregate rewrite
@@ -3265,8 +3280,8 @@ impl LogsScanExec {
     ///
     /// [`Self::metadata_rewrite_stats_are_exact`] runs first: no pending
     /// erasure, no content predicate, row filter or key predicate, no prune
-    /// arm other than `NumNotEq`, and a ts bound that clips no touched
-    /// segment. A clipped segment's contribution cannot be derived from any
+    /// arm other than `NumNotEq` and `TraceIdPresent`, and a ts bound that
+    /// clips no touched segment. A clipped segment's contribution cannot be derived from any
     /// whole-segment figure, so that check is what makes a clipping bound
     /// safe. Then each touched segment's count comes from one carrier
     /// ([`resolve_segment_figure`], ADR-4628 decision 5): the stamp when one
@@ -3452,8 +3467,8 @@ impl LogsScanExec {
     ///   carries no block-level predicate
     ///   ([`LogQuery::is_block_predicate_free`]: no content, prune-only,
     ///   stream-attribute, pending-erasure, or exact-key arm), a prune list of
-    ///   only `NumNotEq` arms and a content list of only `Contains` and
-    ///   `BodyMatch` arms excepted ([`route_predicate_free`]), and
+    ///   only `NumNotEq` and `TraceIdPresent` arms and a content list of only
+    ///   `Contains` and `BodyMatch` arms excepted ([`route_predicate_free`]), and
     /// - every relevant segment has a well-formed span (`min <= max`) and is
     ///   fully CONTAINED in the window
     ///   (`ts_min <= seg.min && seg.max <= ts_max`). Containment is
@@ -4100,6 +4115,10 @@ impl ExecutionPlan for LogsScanExec {
     ///
     /// A pushed `fetch` narrows all of this to what the scan emits under it,
     /// as [`Self::apply_fetch_to_statistics`] describes.
+    ///
+    /// Under a prune list of only [`Predicate::TraceIdPresent`] arms the same
+    /// figures are reported `Inexact`: the scan may drop blocks, so they bound
+    /// what it emits.
     fn statistics_from_inputs(
         &self,
         _input_stats: &[Arc<Statistics>],
@@ -4118,7 +4137,8 @@ impl ExecutionPlan for LogsScanExec {
         }
 
         let mut stats = Statistics::new_unknown(&self.schema());
-        if partition.is_none() && self.stats_are_exact() {
+        let presence_bound = self.stats_are_a_trace_id_presence_bound();
+        if partition.is_none() && (presence_bound || self.stats_are_exact()) {
             // Sum in u64 with checked addition; overflow of either the sum or
             // the usize conversion falls back to Absent rather than a wrong
             // count or a panic.
@@ -4185,6 +4205,9 @@ impl ExecutionPlan for LogsScanExec {
 
             if let Some(fetch) = self.fetch {
                 self.apply_fetch_to_statistics(&mut stats, fetch);
+            }
+            if presence_bound {
+                stats = stats.to_inexact();
             }
         }
         Ok(Arc::new(stats))

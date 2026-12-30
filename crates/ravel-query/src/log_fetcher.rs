@@ -391,10 +391,10 @@ impl LogQuery {
     /// neither BLOOM nor POSTINGS for it and drops no block for it, so for such
     /// a query the reader's survivors are its skip step's, `candidate_blocks`
     /// over the ts window and the numeric prune arms, less the blocks PAGE_DIR
-    /// lists no `trace_id` page for when that arm is present. The scan still evaluates
-    /// the arm per row. Pending erasure and KEY_IDX arms are not consulted:
-    /// erasure filters rows inside surviving blocks, and the KEY_IDX probe
-    /// narrows the blocks read, never the reader's survivor list.
+    /// lists no `trace_id` page for when that arm is present. The scan still
+    /// evaluates the arm per row. Pending erasure and KEY_IDX arms are not
+    /// consulted: erasure filters rows inside surviving blocks, and the KEY_IDX
+    /// probe narrows the blocks read, never the reader's survivor list.
     ///
     /// Destructures `Self` by name for the reason
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does: a
@@ -463,11 +463,12 @@ impl LogQuery {
     /// [`plan_has_word_only`](Self::plan_has_word_only) defines them, every
     /// prune-only arm is one the skip index, PAGE_DIR or POSTINGS decides (a
     /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`], a
-    /// [`Predicate::TraceIdPresent`] or an [`Predicate::Equals`] on an attribute: a declared `Str`/`Bytes`
-    /// column's equality, or `attrs['k'] = 'v'`), and the query carries at
-    /// least one block-decision arm: a `has_word` content arm, a prune-only
-    /// arm, a stream-attribute arm (resolved through STREAM_DIR) or a KEY_IDX
-    /// arm. The content list may be empty.
+    /// [`Predicate::TraceIdPresent`] or an [`Predicate::Equals`] on an
+    /// attribute: a declared `Str`/`Bytes` column's equality, or `attrs['k'] =
+    /// 'v'`), and the query carries at least one block-decision arm: a
+    /// `has_word` content arm, a prune-only arm, a stream-attribute arm
+    /// (resolved through STREAM_DIR) or a KEY_IDX arm. The content list may be
+    /// empty.
     ///
     /// For such a query `RlogReader::scan_blocks` reads SKIP_IDX, PAGE_DIR,
     /// STREAM_DIR and FIELD_DIR, BLOOM only for a `has_word` content arm,

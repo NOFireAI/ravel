@@ -7,7 +7,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::util::display::array_value_to_string;
-use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::catalog::TableProvider;
+use datafusion::common::ScalarValue;
+use datafusion::common::stats::Precision;
+use datafusion::logical_expr::{col, lit};
+use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, collect};
 use proptest::prelude::*;
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
 use ravel_logseg::key_index::KeyType;
@@ -28,6 +32,7 @@ use uuid::Uuid;
 use crate::config::SqlConfig;
 use crate::declared::KeyIndexDeclaration;
 use crate::executor::SqlExecutor;
+use crate::logs_scan::METRIC_FAST_PATH_SCANS;
 use crate::memory::TenantMemoryAccountant;
 use crate::session::{SessionTable, SpillDecision, build_session};
 use crate::{CeilingBreach, LogsTableProvider, SessionPrincipal, TenantDelegatingPool};
@@ -78,7 +83,8 @@ fn record(ts: i64, r: Row) -> LogRecord {
 enum Route {
     /// One partition per segment: the whole-segment fast path.
     Fast,
-    /// More partitions than segments: the planned path.
+    /// More partitions than segments: the planned path for an object above
+    /// the plan bound. One at or under it still takes the fast path.
     Planned,
 }
 
@@ -275,6 +281,7 @@ impl Fixture {
         Run {
             rows,
             scans: scan_counts(&plan),
+            fast_path_scans: metric_total(&plan, METRIC_FAST_PATH_SCANS),
             get_bytes: accounting.pooled_snapshot().s3_bytes(AccountedOp::Get),
         }
     }
@@ -311,6 +318,7 @@ struct Run {
     rows: Vec<String>,
     /// One entry per `LogsScanExec`, in plan order.
     scans: Vec<ScanCounts>,
+    fast_path_scans: usize,
     get_bytes: u64,
 }
 
@@ -330,6 +338,20 @@ fn scan_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<ScanCounts> {
         out.extend(scan_counts(child));
     }
     out
+}
+
+/// `name` summed over every scan of `plan`.
+fn metric_total(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+    let own = plan
+        .metrics()
+        .filter(|_| plan.name() == "LogsScanExec")
+        .and_then(|m| m.sum_by_name(name))
+        .map_or(0, |v| v.as_usize());
+    own + plan
+        .children()
+        .into_iter()
+        .map(|child| metric_total(child, name))
+        .sum::<usize>()
 }
 
 fn counts(total: usize, scanned: usize, without_trace_id: usize) -> ScanCounts {
@@ -379,6 +401,20 @@ async fn trace_id_is_not_null_prunes_blocks_without_a_trace_id_page() {
         assert_eq!(on.rows.len(), 7, "{setup:?}");
         assert_eq!(on.scans, vec![counts(6, 4, 2)], "{setup:?}: pruned");
         assert_eq!(off.scans, vec![counts(6, 6, 0)], "{setup:?}: unpruned");
+        let fast = usize::from(setup.route == Route::Fast || !setup.ranged);
+        assert_eq!(
+            (on.fast_path_scans, off.fast_path_scans),
+            (fast, fast),
+            "{setup:?}: the conjunct does not change the route"
+        );
+        let (on, off) = f
+            .both(
+                setup,
+                "SELECT count(*) FROM logs WHERE trace_id IS NOT NULL",
+            )
+            .await;
+        assert_eq!((on.rows, off.rows), (vec!["7".into()], vec!["7".into()]));
+        assert_eq!(on.scans, vec![counts(6, 4, 2)], "{setup:?}: count");
     }
 }
 
@@ -549,6 +585,42 @@ async fn a_trace_id_self_join_opens_fewer_blocks_on_both_sides() {
     }
 }
 
+/// The scan's row count stays a size estimate under the prune: `Inexact`, at
+/// the committed count, where the same scan without the arm reports `Exact`.
+/// An exact figure here would let a `count(*)` answer from it.
+#[tokio::test]
+async fn a_scan_under_the_prune_reports_its_committed_rows_as_inexact() {
+    let f = Fixture::new(&[six_blocks()], 2, false).await;
+    let provider = LogsTableProvider::new(
+        f.snapshot(),
+        TENANT,
+        f.fetcher(false),
+        PhaseAccounting::new(),
+    );
+    let ctx = datafusion::prelude::SessionContext::new();
+    let present = col("trace_id").is_not_null();
+    for (filters, want) in [
+        (vec![], Precision::Exact(12)),
+        (vec![present.clone()], Precision::Inexact(12)),
+        (
+            vec![
+                present,
+                col("ts").gt(lit(ScalarValue::TimestampNanosecond(Some(6), None))),
+            ],
+            Precision::Absent,
+        ),
+    ] {
+        let scan = provider
+            .scan(&ctx.state(), None, &filters, None)
+            .await
+            .expect("scan");
+        let stats = scan
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .expect("statistics");
+        assert_eq!(stats.num_rows, want, "{filters:?}");
+    }
+}
+
 /// The prune intersects the ones beside it. Block 4 is ruled out by the
 /// window, blocks 1 and 3 by the missing page, and with `trace_id` indexed the
 /// key arm leaves the one block holding the id.
@@ -575,11 +647,23 @@ async fn trace_id_presence_intersects_the_window_the_key_and_a_topk() {
         );
         assert_eq!(on.scans[0].without_trace_id, 2, "{setup:?}");
 
-        let topk = "SELECT ts, trace_id FROM logs WHERE trace_id IS NOT NULL \
-                    ORDER BY ts DESC LIMIT 3";
-        let (on, off) = f.both(setup, topk).await;
-        assert_eq!((&on.rows, on.rows.len()), (&off.rows, 3), "{setup:?}");
-        assert!(on.scans[0].scanned <= 4, "{setup:?}: {:?}", on.scans);
+        // `*` is wide enough to be read back by row ref for the rows kept, so
+        // a block position must resolve through the pruned survivor list.
+        for select in ["ts, trace_id", "*"] {
+            for order in ["ASC", "DESC"] {
+                let topk = format!(
+                    "SELECT {select} FROM logs WHERE trace_id IS NOT NULL \
+                     ORDER BY ts {order} LIMIT 3"
+                );
+                let (on, off) = f.both(setup, &topk).await;
+                assert_eq!(
+                    (&on.rows, on.rows.len()),
+                    (&off.rows, 3),
+                    "{setup:?} {topk}"
+                );
+                assert!(on.scans[0].scanned <= 4, "{setup:?} {topk}: {:?}", on.scans);
+            }
+        }
     }
 }
 

@@ -385,19 +385,20 @@ fn open_segment_subset(
 
 /// Fetch one whole segment's object in a single GET and open its pruned,
 /// column-projected scan over all of its blocks (#693 part 3, deliverable 1).
-/// Used on the predicate-free full-window whole-segment path, where the
-/// segment is assigned to exactly one partition and the plan phase prunes no
-/// block, so a whole-object read is optimal for a projection wide enough to
-/// want most of the object's bytes ([`PartitionCtx::open_by_column_chunk`]) and
-/// no plan phase or suffix probe is needed. A prune list holding only
-/// `NumNotEq` and `TraceIdPresent` arms also takes this path; the open then drops the blocks whose
-/// skip-index stats or missing `trace_id` page rule an arm out, and the caller takes the survivor list
-/// from [`LogSegmentScan::survivor_block_indices`]. So does a content list
-/// holding only `Contains` and `BodyMatch` arms: `ctx.query` carries it into
-/// the open, the reader evaluates it per row of every block, and the caller
-/// takes the survivor list the same way. Also used for a segment at or under
-/// the plan bound (ADR-2677 decision 2), which has one owner and no plan: the
-/// open prunes blocks from the directory the whole read holds, and the caller takes
+/// Used on the predicate-free full-window whole-segment path, where the segment
+/// is assigned to exactly one partition and the plan phase prunes no block, so
+/// a whole-object read is optimal for a projection wide enough to want most of
+/// the object's bytes ([`PartitionCtx::open_by_column_chunk`]) and no plan
+/// phase or suffix probe is needed. A prune list holding only `NumNotEq` and
+/// `TraceIdPresent` arms also takes this path; the open then drops the blocks
+/// whose skip-index stats or missing `trace_id` page rule an arm out, and the
+/// caller takes the survivor list from
+/// [`LogSegmentScan::survivor_block_indices`]. So does a content list holding
+/// only `Contains` and `BodyMatch` arms: `ctx.query` carries it into the open,
+/// the reader evaluates it per row of every block, and the caller takes the
+/// survivor list the same way. Also used for a segment at or under the plan
+/// bound (ADR-2677 decision 2), which has one owner and no plan: the open
+/// prunes blocks from the directory the whole read holds, and the caller takes
 /// the survivor list from [`LogSegmentScan::survivor_block_indices`].
 fn open_segment_whole(
     ctx: Arc<PartitionCtx>,
@@ -430,16 +431,16 @@ fn open_segment_whole(
 /// coalesced range per surviving `(row group, projected column)` instead of
 /// every byte of the object.
 ///
-/// Taken when [`LogScanStream::routes_ranged`] judges the skipped bytes
-/// worth the extra round trips. It passes the SAME [`ColumnSelection`] the
-/// decode uses, which is what ADR-0699 decision 5 requires of a version-4 fetch,
-/// and no block-index subset: the plan phase pruned no block of this segment,
-/// so the ranged read's candidate set is the whole segment and the rows it
-/// yields are the rows [`open_segment_whole`] would have yielded. Under a
-/// prune list of only `NumNotEq` and `TraceIdPresent` arms the open itself
-/// drops the blocks an arm rules out, in both entry points alike, and records the survivor list; a
-/// content list of only `Contains` and `BodyMatch` arms is evaluated per row
-/// by the reader in both alike.
+/// Taken when [`LogScanStream::routes_ranged`] judges the skipped bytes worth
+/// the extra round trips. It passes the SAME [`ColumnSelection`] the decode
+/// uses, which is what ADR-0699 decision 5 requires of a version-4 fetch, and
+/// no block-index subset: the plan phase pruned no block of this segment, so
+/// the ranged read's candidate set is the whole segment and the rows it yields
+/// are the rows [`open_segment_whole`] would have yielded. Under a prune list
+/// of only `NumNotEq` and `TraceIdPresent` arms the open itself drops the
+/// blocks an arm rules out, in both entry points alike, and records the
+/// survivor list; a content list of only `Contains` and `BodyMatch` arms is
+/// evaluated per row by the reader in both alike.
 ///
 /// `verdict` is where the open reports its coverage verdict, for a segment in
 /// its full drain's sample ([`DrainRoute`]).
@@ -1410,8 +1411,9 @@ pub(super) struct RowRefRange {
 /// its own open pruned to, so it resolves like a planned one.
 ///
 /// The whole-segment fast path has no plan-phase survivor list. When its query
-/// carries a prune or content list (only `NumNotEq` prune arms and `Contains`
-/// and `BodyMatch` content arms reach it, `route_predicate_free`), the open's
+/// carries a prune or content list (only `NumNotEq` and `TraceIdPresent` prune
+/// arms and `Contains` and `BodyMatch` content arms reach it,
+/// `route_predicate_free`), the open's
 /// own survivor list is passed, so it resolves like an unplanned segment.
 /// Otherwise it passes `None`, and late materialization resolves the row-ref
 /// as a position among the blocks its own reopen keeps. The two agree only while the open has pruned no block

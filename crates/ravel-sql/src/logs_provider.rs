@@ -618,6 +618,9 @@ impl TableProvider for LogsTableProvider {
     ///   the same conditions (ADR-0093, I64 equality amendment); its prune arm
     ///   and key still narrow the blocks read
     ///   (`prune_channel_filters_stay_inexact`).
+    /// - `trace_id IS NOT NULL` sets [`LogsPushdown::requires_trace_id`], which
+    ///   drops whole blocks only, so it is `Inexact`: a kept block can hold
+    ///   rows without a trace id.
     /// - Everything else -- an `attrs['k'] = 'v'` equality, every other
     ///   declared typed column predicate (ADR-0093) -- goes to the prune-only
     ///   [`LogsPushdown::prune`] channel. `open_scan` passes that channel
