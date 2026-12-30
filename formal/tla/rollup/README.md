@@ -14,8 +14,8 @@ with `Delete`.
 ## Status: checked by TLC as a design
 
 TLC has run every configuration of this area. [results.md](results.md) has the
-figures, and `bands.tsv` pins the distinct-state counts of the three passing
-configurations: smoke, live and exhaustive.
+figures, and `bands.tsv` pins the distinct-state counts of the four passing
+configurations: smoke, live, exhaustive and `positive/late-commit.cfg`.
 
 The ADR's code does not exist yet, so this is a model of a design. This area has
 no `traceability.md` and no `antithesis-mutants.tsv`; issue #5735 adds both.
@@ -107,7 +107,12 @@ Three statements needed a reading:
   has read it.
 - `NoErasedValueServedAfterDone`: covers every statement resolved after `.done`,
   including one whose reader cached its HEAD before `.done`. A statement resolved
-  before `.done` is outside it, even when it answers later.
+  before `.done` is outside it, even when it answers later. This is wider than
+  ADR-0118's wording, which limits the invariant to "a reader with a HEAD read
+  after" `.done`, and it changes one of the ADR's claims: the ADR says removing
+  any one guard leaves the invariant true, and here removing the reader's
+  pending test alone breaks it ([results.md](results.md)). The ADR text is not
+  changed by this area; an amendment to ADR-0118 owes the correction.
 
 ## Liveness
 
@@ -202,6 +207,8 @@ defaults, and nothing refuses a configuration that breaks it.
   rule 2 and (f) rule 3 are not modelled. The builder's refusals for a pending
   erasure and a retired bucket are.
 - Naming a day is a HEAD write of its own, not part of a fold's edition.
+- The completion check's manifest read never fails. ADR-4747's rule that `.done`
+  is withheld when the manifest cannot be read is not modelled.
 - The build reads HEAD and PUTs the part in one step. The fold reads HEAD and
   lists the store in one step. The erasure rewrite publishes in one step. A
   statement's resolve reads the cached HEAD, the unsealed hour and the `.dreq` in
