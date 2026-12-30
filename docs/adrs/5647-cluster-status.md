@@ -93,8 +93,8 @@ the address of another listener (`--listen-http`, `--listen-grpc`,
 ADR-0050 decision 1, where a listener misconfiguration is a refusal and not a
 warning. A non-loopback address is accepted, because a Kubernetes pod has to
 bind one to be reached, and the server logs one line at start that names the
-address and says the route takes no credential. (The check is for an equal
-address only: see the as-built amendment below.)
+address and says the route takes no credential. (The check also covers
+addresses that overlap without being equal: see the as-built amendment below.)
 
 Every mode accepts the flag. What a process can answer depends on its mode
 (decision 2).
@@ -391,10 +391,14 @@ This is the as-built amendment. The route, its listener and the read-only
 readers in `ravel-fleet` are built (#5651), and so is `ravel-cli cluster
 status` (#5652). The decisions stand. These points correct or complete their text.
 
-- **Decision 1.** Startup refuses an `--admin-listener` whose IP address and
-  port equal those of another listener. It does not catch two addresses that
-  overlap without being equal, such as `0.0.0.0:9000` and `127.0.0.1:9000`. On
-  Linux that pair fails when the second listener binds.
+- **Decision 1.** Startup refuses an `--admin-listener` that has the same
+  non-zero port as another listener when the two IP addresses are equal, or
+  when they are of one address family and either is the unspecified address,
+  such as `0.0.0.0:9000` beside `127.0.0.1:9000` (#5673; as first built, the
+  check was for an equal address only). Port 0 on either side is not refused.
+  An IPv4 address beside an IPv6 address on one port is left to the bind. The
+  check compares configured addresses, so it also refuses an overlap with a
+  listener that the process's mode does not bind.
 - **Decision 2.** The command has no server to describe and no unit list of
   its own, so it adds two reasons to the fixed list. Its `responder` is
   `unavailable` with reason `no_server`. Its `ownership` is `unavailable` with

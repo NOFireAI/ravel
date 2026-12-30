@@ -3756,7 +3756,8 @@ pub struct IngestFlushArgs {
 }
 
 /// Ingest admission, the buffer byte budget and the flush cadence and
-/// concurrency, apart from the ingest flags kept on [`Cli`] itself.
+/// concurrency. The flush timing and acknowledgement flags are in
+/// [`IngestFlushArgs`].
 #[derive(Debug, clap::Args)]
 pub struct IngestArgs {
     /// The process-wide in-flight ingest-request ceiling: the
