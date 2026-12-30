@@ -2088,6 +2088,9 @@ Refs: #5723, #118, #4821, #5060
 
 <!-- amendment-applies: sections="(a) The rollup object|(b) Eligibility|(c) No silent approximation|(d) Build, supersession and sweep|(e) Erasure and legal hold|Residuals|Test plan|Amendment (2026-12-30, #5723): the tier is built now, with the rules the read path needs and a verification plan" pointer="absent-object amendment" -->
 
+(Four statements of this amendment are corrected, and rule 8 gains one
+case, in the model correction below.)
+
 Epic #5723. Wave 1 of the build found one hole in this ADR and settled
 three points it had left to task R1. This amendment closes the hole and
 records the three. It changes no object layout, no matrix row, no band of
@@ -2460,3 +2463,62 @@ event set under a measured budget.
 | V4 (new) | `formal/tla/rollup/`: the three properties in place of `NamedPartsExist`, the absent-object read and the fold's drop as actions, the new negative configuration, the three sweep assumption constants removed, a watermark that advances (V1's does not move, and the new liveness property needs it to), and the full event set in `exhaustive.cfg` under a measured budget. After V1; it shares no file with R2 and rides in wave 2 |
 
 Refs: #5723, #5726, #5728
+
+## Correction (2026-12-30, #5779): what the model of the absent-object amendment found
+
+<!-- amendment-applies: sections="Amendment (2026-12-30, #5723): a named rollup object the store no longer holds, and three results of task R1" pointer="model correction" -->
+
+Task V4 modelled the amendment above with the sweep as shipped
+(`formal/tla/rollup/`). All ten safety properties hold. The model
+corrects four statements and finds one case rule 8 does not cover. Like
+the amendment, this was decided by the session that runs the epic and not
+by the owner.
+
+1. **The liveness property.** "A HEAD-named object the store does not
+   hold is eventually named by no HEAD" is false as worded. The sweep
+   deletes a `.rroot`, one builder's CAS names the day, and a second
+   builder of the same coverage PUTs the `.rroot` again: the object is
+   back, with the same bytes because the key is their hash, and the day
+   stays named (`unenrolled/absent-object-restored.cfg`). The property is
+   `AbsentObjectEventuallyUnnamed`: such an object is eventually named by
+   no HEAD, or the store holds it again. Workload scenarios 1 and 5 take
+   the same wording.
+2. **Rule 8's "so it ends".** It ends only when less than a
+   `protection_horizon` passes between the PUT of an object and the CAS
+   that names it. Otherwise the round can repeat without end: a builder
+   PUTs the objects, the sweep deletes one before the CAS names it, the
+   fold drops the day, and a builder starts again
+   (`unenrolled/heal-cycle.cfg`). A builder names what it PUT in its next
+   HEAD edition, about an hour later against a default horizon of
+   25 h 5 min, so a fresh PUT is far inside the bound. What can exceed it
+   in every round is HEAD editions more than a horizon apart, from a
+   watermark that does not move or a stalled fold, or adopted objects
+   older than the horizon that lose the race with the sweep each time.
+   Statements read raw throughout and no safety property fails. No rule
+   is added. The bound is stated here and in residual 14.
+3. **Rule 8, one case added.** The builder's read of an object after
+   `AlreadyExists` can return not-found, because the sweep deleted it in
+   between. The builder then PUTs it again, create-if-absent, and treats
+   the outcome as it would the first PUT: created is a fresh object, and
+   `AlreadyExists` is verified again.
+4. **Two figures.** With the three guards of the narrower erasure
+   property removed and the pending test in place, TLC finds a violation
+   17 states in, not 16. The 14 states for the pending test alone stand
+   (`formal/tla/rollup/results.md`, measured 2026-12-30).
+5. **The exhaustive configuration.** The paragraph that says
+   `exhaustive.cfg` leaves the late commit out describes task V1's model.
+   V4's holds all four events and one crash and ends with no violation at
+   26,562,507 distinct states (`formal/tla/rollup/bands.tsv`, measured
+   2026-12-30 in one run with 2 workers, under a 5,400 s budget). The
+   nightly workflow's first run of it is its first on a hosted runner.
+   The sentence "Task V1's model lands with `NamedPartsExist`" is history
+   for the same reason: V4 replaced that invariant and removed the three
+   sweep assumption constants.
+
+### Residual added
+
+14. **The heal has no end if naming always comes a horizon late.** See
+    point 2. Nothing detects the repetition; the `rollup` block's
+    "rollup object absent" count is the signal an operator has.
+
+Refs: #5723, #5779
