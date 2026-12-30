@@ -5037,10 +5037,12 @@ impl SqlExecutor {
 
     /// `req` with the window it resolves over. A request whose
     /// [`SqlRequest::window_defaulted`] is unset is returned as it is.
-    /// Otherwise the window starts at time zero, `end` kept, when the
-    /// statement is a lookup of one trace ([`Self::reads_one_trace`]), and
-    /// stays the transport's default for any other statement. The returned
-    /// request has the flag unset, so settling twice plans once.
+    /// Otherwise the window's end is kept, and its start moves when the
+    /// statement is a lookup of one trace ([`Self::one_trace_start`]): to the
+    /// statement's own lower time bound, no lower than time zero and no higher
+    /// than the window's end, or to time zero when it has none. Any other
+    /// statement keeps the transport's default. The returned request has the
+    /// flag unset, so settling twice plans once.
     ///
     /// Every entry point that resolves a [`SqlRequest`] settles it first. A
     /// caller that reports the window, as an audit record does, settles the
@@ -5056,60 +5058,72 @@ impl SqlExecutor {
         }
         let mut settled = req.clone();
         settled.window_defaulted = false;
-        if self
-            .reads_one_trace(tenant_hash, capabilities, &req.sql)
+        if let Some(start_ns) = self
+            .one_trace_start(tenant_hash, capabilities, &req.sql)
             .await
         {
-            settled.window.start_ns = 0;
+            settled.window.start_ns = start_ns.max(0).min(req.window.end_ns);
         }
         Cow::Owned(settled)
     }
 
-    /// Whether `sql` names the `spans` table and no other, and every scan of
-    /// it pins `trace_id` to one id ([`SpansPushdown::trace_id`]), read off
-    /// the filters the optimized plan hands each scan. A `trace_id` set of two
-    /// or more ids does not count. No I/O. `false` for a statement the
-    /// read-only gate refuses, or that fails to plan or to optimize: the run
-    /// that follows reports that error.
+    /// The time a lookup of one trace starts at, or `None` when `sql` is not
+    /// one. It is a lookup when it names the `spans` table and no other, and
+    /// every scan of it pins `trace_id` to one id
+    /// ([`SpansPushdown::trace_id`]), read off the filters the optimized plan
+    /// hands each scan. A `trace_id` set of two or more ids does not count. No
+    /// I/O. `None` for a statement the read-only gate refuses, or that fails
+    /// to plan or to optimize: the run that follows reports that error.
+    ///
+    /// The start is the smallest [`SpansPushdown::ts_lo`] over the scans, or
+    /// zero when any scan has none. It drops no segment holding a matching
+    /// span. `ts_lo` is inclusive and comes from lower bounds on `start_ts` or
+    /// `end_ts`; ingest rejects a span that ends before it starts, so either
+    /// implies `end_ts >= ts_lo`. A span segment's `max_event_ts_ns` is its
+    /// largest `end_ts`, and the resolve keeps a segment whose
+    /// `max_event_ts_ns` is at or after the window's start.
     ///
     /// [`SpansPushdown::trace_id`]: crate::SpansPushdown::trace_id
-    async fn reads_one_trace(
+    /// [`SpansPushdown::ts_lo`]: crate::SpansPushdown::ts_lo
+    async fn one_trace_start(
         &self,
         tenant_hash: TenantHash,
         capabilities: SqlCapabilities,
         sql: &str,
-    ) -> bool {
+    ) -> Option<i64> {
         if validate_query(sql).is_err() || refuse_unreadable_table_reference(sql).is_err() {
-            return false;
+            return None;
         }
         let Ok(tables) = Statement::Sql(sql).tables() else {
-            return false;
+            return None;
         };
         if tables.signals != [TargetSignal::Spans] || !tables.others.is_empty() {
-            return false;
+            return None;
         }
         let Some(ctx) =
             self.empty_table_session(tenant_hash, capabilities, TargetSignal::Spans, &[])
         else {
-            return false;
+            return None;
         };
         let Ok(plan) = ctx.state().create_logical_plan(sql).await else {
-            return false;
+            return None;
         };
         let Ok(optimized) = ctx.state().optimize(&plan) else {
-            return false;
+            return None;
         };
-        let mut scans = 0_usize;
-        let mut pinned = 0_usize;
-        // Never errors: the closure only counts and returns a recursion verb.
+        let mut every_scan_pinned = true;
+        let mut start_ns: Option<i64> = None;
+        // Never errors: the closure only folds and returns a recursion verb.
         let _ = optimized.apply_with_subqueries(|node| {
             if let LogicalPlan::TableScan(scan) = node {
-                scans += 1;
-                pinned += usize::from(extract_spans(&scan.filters).trace_id.is_some());
+                let pushed = extract_spans(&scan.filters);
+                every_scan_pinned &= pushed.trace_id.is_some();
+                let lo = pushed.ts_lo.unwrap_or(0);
+                start_ns = Some(start_ns.map_or(lo, |cur| cur.min(lo)));
             }
             Ok(TreeNodeRecursion::Continue)
         });
-        scans > 0 && scans == pinned
+        start_ns.filter(|_| every_scan_pinned)
     }
 
     /// One `Catalog::resolve` per signal table the query's `FROM` clause
