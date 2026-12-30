@@ -134,10 +134,11 @@ impl PartitionCtx {
     /// partition-0-at-planning rule).
     ///
     /// Here the owning partition is the recorder. [`owned_whole_segments`]
-    /// assigns relevant segment `j` whole to partition `j % n`, and a full
-    /// drain's queue ([`full_drain_units`]) hands each relevant segment to
-    /// exactly one taker, so the caller
-    /// below runs exactly once per relevant segment across the whole query, not
+    /// assigns relevant segment `j` whole to partition `j % n`,
+    /// [`wave_then_share`] moves each segment of a first wave from that share
+    /// to the one partition that opens it first, and a full drain's queue
+    /// ([`full_drain_units`]) hands each relevant segment to exactly one
+    /// taker, so the caller below runs exactly once per relevant segment across the whole query, not
     /// once per partition. Both routes it guards fetch blocks bytes (whole
     /// object or coalesced column-chunk ranges), so the object is touched in the
     /// counter's sense and not merely probed; and both are reached only after
@@ -5404,8 +5405,8 @@ mod fast_path_prefetch_tests {
 
     /// Issue #5335: a fast-path scan with a pushed fetch, a limit hint or a
     /// confirmed `ts` TopK keeps the static deal. The limits here are above
-    /// the scan's rows, so no scan is dealt in [`size_order`]. Partition 0, polled to its
-    /// end before any other, opens exactly relevant segment `j` with
+    /// the scan's rows, so no scan opens a first wave. Partition 0, polled to
+    /// its end before any other, opens exactly relevant segment `j` with
     /// `j % n == 0`, in snapshot order (which is also ascending minimum `ts`
     /// here, the TopK's visit order), and each other partition then opens
     /// exactly its own share.
@@ -5460,16 +5461,66 @@ mod fast_path_prefetch_tests {
         }
     }
 
-    /// ADR-5480, size order amendment: a pushed fetch or a limit hint one row
-    /// below the scan's rows is dealt in [`size_order`], and the same fetch
-    /// beside a confirmed `ts` TopK, or one row more, is not. No speculative
-    /// budget is installed. Each partition drains its share in the order of
-    /// the deal, and reports each open under the segment's snapshot index.
+    /// The snapshot indices of `segments` from the smallest object to the
+    /// largest, ties by snapshot index.
+    fn by_size(segments: &[SegmentRef]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..segments.len()).collect();
+        order.sort_by_key(|&idx| (segments[idx].object_size, idx));
+        order
+    }
+
+    /// Each partition's queue when `order` is dealt `j % n`.
+    fn dealt(order: &[usize], n: usize) -> Vec<Vec<usize>> {
+        (0..n)
+            .map(|p| order.iter().copied().skip(p).step_by(n).collect())
+            .collect()
+    }
+
+    /// Each partition's queue behind `wave`: the wave's segment `p`, and then
+    /// partition `p`'s share of the snapshot order without the wave.
+    fn behind_the_wave(wave: &[usize], count: usize, n: usize) -> Vec<Vec<usize>> {
+        let snapshot: Vec<usize> = (0..count).collect();
+        let mut queues = dealt(&snapshot, n);
+        for (p, queue) in queues.iter_mut().enumerate() {
+            queue.retain(|idx| !wave.contains(idx));
+            queue.splice(..0, wave.get(p).copied());
+        }
+        queues
+    }
+
+    /// Drains `scan` partition by partition and asserts that each opens its
+    /// queue of `queues`, in that order, each open reported under the
+    /// segment's snapshot index.
+    async fn assert_opens(
+        scan: LogsScanExec,
+        segments: &[SegmentRef],
+        queues: &[Vec<usize>],
+        case: &str,
+    ) {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(scan);
+        let drained = drain_in_partition_order(&plan, queues.len()).await;
+        for (p, (rows, queue)) in drained.iter().zip(queues).enumerate() {
+            let slots: Vec<usize> = queue
+                .iter()
+                .map(|&idx| (segments[idx].min_event_ts_ns / SPAN) as usize)
+                .collect();
+            assert_eq!(*rows, rows_of(&slots), "{case}, partition {p}");
+            let mut opened = queue.clone();
+            opened.sort_unstable();
+            assert_eq!(opened_by(plan.as_ref(), p), opened, "{case}, partition {p}");
+        }
+    }
+
+    /// ADR-5480, first wave amendment: under a pushed fetch or a limit hint
+    /// one row below the scan's rows, partition `p` opens the `p`-th smallest
+    /// segment and then its share of the snapshot order without the wave. The
+    /// same fetch beside a confirmed `ts` TopK, or one row more, opens no
+    /// wave. No speculative budget is installed.
     ///
-    /// Fails against a unit that carries its place in the order as its
+    /// Fails against a unit that carries its place in the wave as its
     /// ordinal, and against a predicate that does not ask for a TopK.
     #[tokio::test]
-    async fn a_limit_below_the_rows_is_dealt_smallest_first() {
+    async fn a_limit_below_the_rows_opens_the_wave_then_the_snapshot_share() {
         use datafusion::physical_expr::expressions::Column;
         use datafusion::physical_plan::PhysicalExpr;
         use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
@@ -5483,10 +5534,16 @@ mod fast_path_prefetch_tests {
             // a few bytes. Rotated, the snapshot order is not that order.
             segments.rotate_left(1);
             let snapshot: Vec<usize> = (0..count).collect();
-            let by_size = size_order(&segments);
-            let slot = |idx: usize| (segments[idx].min_event_ts_ns / SPAN) as usize;
-            let by_ts = topk_visit_order(&segments, Some(Descending));
-            assert!(by_size != snapshot && by_ts != snapshot && by_ts != by_size);
+            let by_size = by_size(&segments);
+            let waved = behind_the_wave(&by_size[..n], count, n);
+            let in_order = dealt(&snapshot, n);
+            let by_ts = dealt(&topk_visit_order(&segments, Some(Descending)), n);
+            let queues = [&waved, &dealt(&by_size, n), &in_order, &by_ts];
+            for (i, a) in queues.iter().enumerate() {
+                for b in &queues[i + 1..] {
+                    assert_ne!(a, b, "the fixture tells the orders apart");
+                }
+            }
             let base = || exec(&store, &segments, n, 4, PhaseAccounting::new());
             let ts: Arc<dyn PhysicalExpr> =
                 Arc::new(Column::new("ts", crate::logs_schema::LOG_COL_TS));
@@ -5500,32 +5557,78 @@ mod fast_path_prefetch_tests {
             let rows = count * BLOCKS as usize;
             let fetch = |limit| base().sibling(Some(limit), None);
             let shapes = [
-                ("fetch", fetch(rows - 1), &by_size),
-                (
-                    "limit hint",
-                    base().with_limit_hint(Some(rows - 1)),
-                    &by_size,
-                ),
-                ("fetch of every row", fetch(rows), &snapshot),
+                ("fetch", fetch(rows - 1), &waved),
+                ("limit hint", base().with_limit_hint(Some(rows - 1)), &waved),
+                ("fetch of every row", fetch(rows), &in_order),
                 (
                     "confirmed TopK and a fetch",
                     base().sibling(Some(rows - 1), Some(topk)),
                     &by_ts,
                 ),
             ];
-            for (shape, scan, order) in shapes {
-                let plan: Arc<dyn ExecutionPlan> = Arc::new(scan);
-                let drained = drain_in_partition_order(&plan, n).await;
-                for (p, rows) in drained.iter().enumerate() {
-                    let case = format!("{shape}, partition {p} of {n}");
-                    let mut share: Vec<usize> = order.iter().copied().skip(p).step_by(n).collect();
-                    let slots: Vec<usize> = share.iter().map(|&idx| slot(idx)).collect();
-                    assert_eq!(*rows, rows_of(&slots), "{case}");
-                    share.sort_unstable();
-                    assert_eq!(opened_by(plan.as_ref(), p), share, "{case}");
+            for (shape, scan, queues) in shapes {
+                assert_opens(scan, &segments, queues, &format!("{shape} at {n}")).await;
+            }
+        }
+    }
+
+    /// One of the `k` smallest objects over the cap leaves the snapshot deal.
+    /// An object outside those `k` over it does not, also when it is among the
+    /// `n` smallest and the permits are fewer than the partitions.
+    ///
+    /// Fails against no cap, against a wave cut at the first object over it,
+    /// against a cap on the wave's summed bytes, and against one tested on the
+    /// `n` smallest.
+    #[tokio::test]
+    async fn a_scan_with_no_wave_is_dealt_in_snapshot_order() {
+        let count = 12;
+        let (store, mut segments) = fixture_of(count, None, FaultPlan::empty()).await;
+        segments.rotate_left(1);
+        let by_size = by_size(&segments);
+        let size = |rank: usize| segments[by_size[rank]].object_size;
+        let snapshot: Vec<usize> = (0..count).collect();
+        for (n, permits) in [(2, 4), (3, 4), (3, 2)] {
+            let k = n.min(permits);
+            assert!(
+                size(k - 1) < size(k),
+                "the {k} smallest are smaller than the next: {} and {}",
+                size(k - 1),
+                size(k)
+            );
+            let waved = behind_the_wave(&by_size[..k], count, n);
+            let in_order = dealt(&snapshot, n);
+            assert!(waved.iter().zip(&in_order).take(k).all(|(a, b)| a != b));
+            for (cap, queues) in [
+                (size(k) - 1, &waved),
+                (size(k - 1), &waved),
+                (size(k - 1) - 1, &in_order),
+            ] {
+                let base = || {
+                    exec(&store, &segments, n, permits, PhaseAccounting::new())
+                        .with_first_wave_max_object_bytes(cap)
+                };
+                let limit = Some(count * BLOCKS as usize - 1);
+                for (shape, scan) in [
+                    ("fetch", base().sibling(limit, None)),
+                    ("limit hint", base().with_limit_hint(limit)),
+                ] {
+                    let case = format!("{shape} at {n}, {permits} permits, cap {cap}");
+                    assert_opens(scan, &segments, queues, &case).await;
                 }
             }
         }
+    }
+
+    /// A scan built with no call of the test setter carries the cap a server
+    /// runs with.
+    #[tokio::test]
+    async fn the_default_cap_is_four_mebibytes() {
+        assert_eq!(FIRST_WAVE_MAX_OBJECT_BYTES, 4_194_304);
+        let (store, segments) = fixture(None).await;
+        let scan = exec(&store, &segments, 2, 4, PhaseAccounting::new());
+        assert_eq!(scan.first_wave_max_object_bytes, 4_194_304);
+        let sibling = scan.sibling(Some(1), None);
+        assert_eq!(sibling.first_wave_max_object_bytes, 4_194_304);
     }
 
     /// Issue #5335, a stream dropped mid-scan: what a partition claimed from

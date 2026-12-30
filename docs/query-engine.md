@@ -824,16 +824,23 @@ in a single `GetRange::Full`. A scan with no pushed fetch, no limit hint and
 no confirmed TopK takes its segments from one shared queue, largest object
 first, each partition taking the next when it finishes one; any other scan on
 this path deals relevant segment `j` to partition `j % n` (ADR-0102, full
-drain amendment). The deal is taken in one of three orders. A scan that a
-`LIMIT` can end early, one whose pushed fetch or limit hint is below the summed
-catalog row counts of its relevant segments and which has no confirmed TopK,
-takes ascending `object_size`, ties by snapshot index, so the first objects are
-cheap to rule out when they hold no match (ADR-5480, size order amendment;
-`a_limited_scan_opens_its_smallest_objects_first`). A confirmed TopK takes its
-visit order, and a scan whose limit is at least those rows takes the snapshot
-order (`a_scan_no_limit_can_end_early_keeps_its_order`). A unit names its
-segment by the snapshot index in every order
-(`size_order_deals_smallest_first_ties_by_snapshot_index`). Assigning
+drain amendment). A confirmed TopK deals its visit order, and every other
+such scan the snapshot order. A scan that a `LIMIT` can end early, one whose
+pushed fetch or limit hint is below the summed catalog row counts of its
+relevant segments and which has no confirmed TopK, opens one wave of small
+objects ahead of that deal. With `k` the smaller of the partition count and
+the GET permits, the `k` smallest relevant segments by `object_size`, ties by
+snapshot index, are the wave when each is at most 4 MiB: the segment of size
+rank `j` is the first unit of partition `j`. Each partition then takes its
+share of the snapshot order without the wave's segments. If one of the `k` is
+over 4 MiB there is no wave (ADR-5480, first wave amendment;
+`a_limited_scan_opens_one_wave_of_its_smallest_objects`,
+`the_wave_is_no_wider_than_the_get_permits`,
+`a_scan_with_no_wave_is_dealt_in_snapshot_order`). A scan whose limit is at
+least those rows has no wave
+(`a_scan_no_limit_can_end_early_keeps_its_order`). A unit names its segment
+by the snapshot index in every case
+(`a_partition_opens_its_wave_segment_then_its_snapshot_share`). Assigning
 whole segments removes both probe classes the plan-then-stripe
 path pays above the block-range threshold (the plan-phase footer probe and the
 per-open scan-side re-probe), which on the 8424-object ClickBench tenant
@@ -914,15 +921,41 @@ statement have one each, and a scan that is executed again starts a new one.
   above keeps, so the budget is lifted without a check. Every waiting
   partition then starts, and no later open of the scan is bound
   (`low_yield_expands_and_matches_oracle`).
-- **Which objects come first.** On the whole-segment fast path, the smallest:
-  the scans the budget may bind are the ones dealt in ascending `object_size`,
-  and they are at 0 requests too
-  (`a_limited_scan_opens_its_smallest_objects_first`). Which rows a `LIMIT`
-  without an `ORDER BY` returns depends on that order. A scan whose matches
-  sit only in large objects reads the small ones first and finds nothing in
-  them. A scan whose every row matches opens as many small objects as it takes
-  to hold the limit, where one large object could have filled it. A scan on the
-  planned route keeps that route's order.
+- **Which objects come first.** On the whole-segment fast path, one wave of
+  the smallest. The scans the budget may bind are the ones that can open a
+  first wave: they open one when each of their `k` smallest objects is at
+  most 4 MiB, at 0 requests too
+  (`a_limited_scan_opens_one_wave_of_its_smallest_objects`,
+  `a_scan_with_no_wave_is_dealt_in_snapshot_order`). With the budget
+  on, the objects admitted first are those of the partitions that ask first,
+  which need not be the 8 smallest. Which rows a `LIMIT` without an
+  `ORDER BY` returns depends on the wave. A scan that the wave does not fill
+  has one object of at most 4 MiB ahead of the snapshot share in each of
+  `k` partitions. At 0 requests that is one open more in each of those
+  partitions before it reaches the object the snapshot order gave it first
+  (`a_scan_whose_every_row_matches_opens_at_most_one_wave_more`). With a
+  budget, a wave object read to its end before the limit fills lifts the
+  budget as any unit does. A scan that the snapshot order ended inside its
+  first 8 opens then opens the rest of the wave and goes on through each
+  partition's snapshot share until an object fills the limit. On the test's
+  fixture, where each partition's first snapshot object fills it, that is at
+  most `n + k` objects, with `n` the partition count
+  (`a_wave_object_that_leaves_the_fetch_unfilled_lifts_the_budget`). On
+  other data it can be fewer, and it can be more when a partition's snapshot
+  object ends with the limit unfilled. The object that fills the limit is
+  then read while every other partition reads its own. So such a scan loses
+  the time the budget saved it as well as the opens and the bytes, and can
+  take as long as it does at 0 requests, or longer. At 0 requests, with GET
+  permits not fewer than the partitions and no other scan holding them, a
+  partition first waits for the reads of one object of at most 4 MiB. That is
+  one GET when the object is read whole. A ranged read takes a footer probe
+  and then its ranges, and an object with an `attrs_raw` page can be read
+  again. With a budget, or with fewer permits free than partitions, its
+  added time has no such bound. A
+  scan with a limit hint whose wave object is read in ranges opens the next
+  objects of that partition with it when they are read in ranges too, up to
+  its prefetch share, as read-ahead does behind any ranged open. A scan on
+  the planned route keeps that route's order.
 - **Order of waits.** A partition takes its segment, then the admission, then its turn
   in the fetch-memory fan-out, so one that waits for an admission holds no
   turn and no reserved bytes. When a segment is refused fetch memory a second
@@ -1298,9 +1331,10 @@ partition:
   `a_pushed_fetch_and_a_confirmed_topk_do_not_alternate`).
   The predicate-free whole-segment fast path publishes no alternating
   units: it keeps its `j % n` deal under a fetch, a limit hint or a
-  confirmed TopK (smallest object first when a limit can end the scan early,
-  in the TopK's visit order under a confirmed TopK, in snapshot order
-  otherwise), and a full drain takes its segments from a largest-first
+  confirmed TopK (in the TopK's visit order under a confirmed TopK, in
+  snapshot order otherwise, with one wave of small objects ahead of it when a
+  limit can end the scan early), and a full drain takes its segments from a
+  largest-first
   queue that is never reversed and counts nothing. Rows without an `ORDER BY` can come back in a different
   order from one execution to the next, and so can the rows of a statement
   whose answer depends on which rows the scan yields first, each set a
@@ -8700,8 +8734,9 @@ direction: an `ASC NULLS FIRST` TopK, an aggregate's `min(ts)` bound, or a
 hash join's build-side bounds can all lead with `ts`, and none of them is a
 threshold this skip can serve. Such a scan orders and pipelines exactly as without
 the filter: the fast path takes largest object first in a full drain, and
-smallest first when a limit can end the scan early, with its open
-pipelining, and the planned route keeps snapshot visit order without a
+one wave of small objects ahead of the snapshot order when a limit can end
+the scan early, with its open pipelining, and the planned route keeps
+snapshot visit order without a
 read cache, while with one (and no pushed fetch) it publishes in reverse
 visit order on alternate executions (the "A repeated scan alternates its
 publication direction" bullet under

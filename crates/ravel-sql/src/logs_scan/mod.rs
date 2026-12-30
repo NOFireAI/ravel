@@ -164,18 +164,18 @@
 //!     unread segments never change a completed answer.
 //!   - **Every other fast-path scan: the static deal.** With a pushed fetch, a
 //!     limit hint or a confirmed TopK, relevant segment `j` of an order goes
-//!     to partition `j % n` ([`owned_whole_segments`]), as before. A scan
-//!     that a limit can end early ([`LogsScanExec::limit_can_end_early`])
-//!     takes ascending `object_size`, ties by snapshot index
-//!     ([`size_order`]), so the first objects are cheap to rule out when they
-//!     hold no match (ADR-5480's size order amendment). The others take their
-//!     visit order ([`topk_visit_order`]). A fetch stops a partition at its
-//!     first rows, so which rows it returns must not depend on how fast its
-//!     siblings take segments; a limit hint and a TopK read their segments in
-//!     an order chosen to stop or skip early, and a TopK must not open a
-//!     segment before the threshold that could skip it is read. A limit that
-//!     can end the scan early also paces the first opens ([`speculative`]),
-//!     which leaves the deal as it is.
+//!     to partition `j % n` ([`owned_whole_segments`]), as before. The order
+//!     is the scan's visit order ([`topk_visit_order`]). A scan that a limit
+//!     can end early ([`LogsScanExec::limit_can_end_early`]) opens one wave
+//!     of its smallest objects ahead of that deal, at most one a partition,
+//!     when each is at most [`FIRST_WAVE_MAX_OBJECT_BYTES`] ([`first_wave`],
+//!     [`wave_then_share`]; ADR-5480's first wave amendment). A fetch stops a
+//!     partition at its first rows, so which rows it returns must not depend
+//!     on how fast its siblings take segments; a limit hint and a TopK read
+//!     their segments in an order chosen to stop or skip early, and a TopK
+//!     must not open a segment before the threshold that could skip it is
+//!     read. A limit that can end the scan early also paces the first opens
+//!     ([`speculative`]), which leaves the deal as it is.
 //!
 //!   The assignment changes which partition opens a segment, not how: every
 //!   relevant segment is still opened exactly once, through the read route
@@ -205,8 +205,8 @@
 //!   half of them turn out to read their object whole, every segment taken
 //!   after that is decided opens whole, with no probe.
 //!   Object size does not decide WHETHER a segment joins the fast
-//!   path (it orders a full drain's queue and the deal of a scan a limit
-//!   can end early, nothing more): a segment at or below the block-range
+//!   path (it orders a full drain's queue and picks the first wave of a scan
+//!   a limit can end early, nothing more): a segment at or below the block-range
 //!   threshold is read whole by both entries, on the same
 //!   `(0, object_size)` cache key, so it joins the assignment without changing
 //!   what is read (#739 -- as a query-wide conjunct the threshold let one small
@@ -1574,10 +1574,14 @@ pub struct LogsScanExec {
     speculative: Option<SpeculativeBudget>,
     /// The [`Admission`] of each execution of this node.
     admissions: Arc<AdmissionRounds>,
-    /// [`size_order`] of [`Self::segments`], sorted by the first partition
+    /// The [`first_wave`] of [`Self::segments`], chosen by the first partition
     /// that needs it and read by the rest. Shared with this node's siblings,
-    /// which hold the same segments.
-    size_order: Arc<std::sync::OnceLock<Vec<usize>>>,
+    /// which hold the same segments, window, partition count, GET limiter and
+    /// [`Self::first_wave_max_object_bytes`].
+    first_wave: Arc<std::sync::OnceLock<Vec<usize>>>,
+    /// The cap on each object of [`Self::first_wave`]:
+    /// [`FIRST_WAVE_MAX_OBJECT_BYTES`], unless a test lowers it.
+    first_wave_max_object_bytes: u64,
     /// Inclusive ts bounds for the fetch's [`LogQuery`].
     ts_min: i64,
     ts_max: i64,
@@ -1700,8 +1704,9 @@ pub struct LogsScanExec {
     /// ([`fast_path_verdict_future`]), and the plan pass that a limit below
     /// the sub-bound segments' rows needs no plan of them
     /// ([`skips_sub_bound_plans`]). A hint below the rows of the relevant
-    /// segments also puts the scan under the speculative budget and deals its
-    /// whole segments smallest first ([`Self::limit_can_end_early`]). Pinned by
+    /// segments also puts the scan under the speculative budget and lets its
+    /// whole segments start with a [`first_wave`]
+    /// ([`Self::limit_can_end_early`]). Pinned by
     /// `the_hint_does_not_truncate_a_scan_whose_filter_drops_most_rows` and
     /// `a_like_limit_scan_skips_the_verdict_and_a_topk_keeps_it` in
     /// `tests/logs_limit_hint.rs`, and by
@@ -2602,6 +2607,16 @@ impl LogsScanExec {
         self
     }
 
+    /// This scan with the cap on each object of its first wave set to
+    /// `max_object_bytes`. It takes a wave cell of its own, since the nodes it
+    /// shared one with keep their cap.
+    #[cfg(test)]
+    pub(crate) fn with_first_wave_max_object_bytes(mut self, max_object_bytes: u64) -> Self {
+        self.first_wave_max_object_bytes = max_object_bytes;
+        self.first_wave = Arc::default();
+        self
+    }
+
     /// Record how many segments the provider skipped by declared-column
     /// statistics before building this scan (ADR-2121 D1), and publish the
     /// figure as the `segments_pruned_by_stats` counter on this scan's metric
@@ -2757,7 +2772,7 @@ impl LogsScanExec {
     /// every field of [`LogsScanExec`] is named here explicitly, so a field
     /// added to the struct later without a matching line here is a compile
     /// error, not a silently-dropped one. `counts`, `routes`, `units`,
-    /// `prefetch_pool`, `admissions`, `size_order` and `metrics` are shared
+    /// `prefetch_pool`, `admissions`, `first_wave` and `metrics` are shared
     /// with `self` rather than rebuilt: the optimizer replaces `self` with the
     /// returned plan, so `self` is never executed and nothing is
     /// double-counted or double-planned.
@@ -2773,7 +2788,8 @@ impl LogsScanExec {
             prefetch_pool: Arc::clone(&self.prefetch_pool),
             speculative: self.speculative,
             admissions: Arc::clone(&self.admissions),
-            size_order: Arc::clone(&self.size_order),
+            first_wave: Arc::clone(&self.first_wave),
+            first_wave_max_object_bytes: self.first_wave_max_object_bytes,
             ts_min: self.ts_min,
             ts_max: self.ts_max,
             content: Arc::clone(&self.content),
@@ -2967,7 +2983,8 @@ impl LogsScanExec {
             prefetch_pool: Arc::new(PrefetchPool::new(declared_partitions)),
             speculative: None,
             admissions: Arc::new(AdmissionRounds::new(declared_partitions)),
-            size_order: Arc::default(),
+            first_wave: Arc::default(),
+            first_wave_max_object_bytes: FIRST_WAVE_MAX_OBJECT_BYTES,
             ts_min,
             ts_max,
             content,
@@ -3540,7 +3557,7 @@ impl LogsScanExec {
     /// [`SegmentRef::sample_count`] of its relevant segments, and no confirmed
     /// TopK. A larger limit needs every read. It decides which scans the
     /// speculative budget binds ([`Self::admission`]) and which fast-path
-    /// scans are dealt smallest object first ([`size_order`]).
+    /// scans open a [`first_wave`] ahead of their deal.
     fn limit_can_end_early(&self) -> bool {
         if self.active_topk().is_some() {
             return false;
@@ -4253,7 +4270,7 @@ impl ExecutionPlan for LogsScanExec {
                 // ([`full_drain_units`]). The other shapes keep the
                 // static deal: they need a fixed per-partition order, or
                 // must not open a segment early. One a limit can end early
-                // is dealt smallest object first.
+                // opens its first wave ahead of that deal.
                 let full_drain = self.fetch.is_none()
                     && self.limit_hint.is_none()
                     && self.active_topk().is_none();
@@ -4261,21 +4278,34 @@ impl ExecutionPlan for LogsScanExec {
                     (VecDeque::new(), Some(self.units.join(partition)))
                 } else {
                     let n = self.target_partitions.max(1).min(relevant.max(1));
-                    let visit;
-                    let order = if ends_early {
-                        self.size_order.get_or_init(|| size_order(&self.segments))
+                    let work = if ends_early {
+                        let wave = self.first_wave.get_or_init(|| {
+                            first_wave(
+                                &self.segments,
+                                self.ts_min,
+                                self.ts_max,
+                                n.min(self.fetcher.get_limiter_permits()),
+                                self.first_wave_max_object_bytes,
+                            )
+                        });
+                        wave_then_share(
+                            &self.segments,
+                            wave,
+                            self.ts_min,
+                            self.ts_max,
+                            partition,
+                            n,
+                        )
                     } else {
-                        visit = topk_visit_order(&self.segments, self.topk_direction());
-                        &visit
+                        owned_whole_segments(
+                            &self.segments,
+                            &topk_visit_order(&self.segments, self.topk_direction()),
+                            self.ts_min,
+                            self.ts_max,
+                            partition,
+                            n,
+                        )
                     };
-                    let work = owned_whole_segments(
-                        &self.segments,
-                        order,
-                        self.ts_min,
-                        self.ts_max,
-                        partition,
-                        n,
-                    );
                     (work, None)
                 };
                 // No partition owns a segment outside the ts range, so
