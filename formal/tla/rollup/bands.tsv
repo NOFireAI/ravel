@@ -1,11 +1,12 @@
-# Measured 2026-12-30 (results.md). Each cfg gave the same distinct count with 1
-# worker and with 2, the VIEW of smoke.cfg and exhaustive.cfg included, so the
-# count is pinned exactly, with no margin. Depth is waived with '-': the count is
-# worker-independent, but TLC's reported depth is not, and CI runs with
-# RAVEL_TLA_WORKERS=auto. positive/late-commit.cfg is the exception: it was
-# measured twice with 2 workers and not with 1. It uses the same VIEW.
-cfg	min_distinct	max_distinct	min_depth	max_depth
-smoke.cfg	474445	474445	-	-
-live.cfg	21093	21093	-	-
-exhaustive.cfg	7308446	7308446	-	-
-positive/late-commit.cfg	4832513	4832513	-	-
+# Measured 2026-12-30 (results.md). smoke.cfg, live.cfg and
+# positive/late-commit.cfg each gave the same distinct count with 1 worker and
+# with 2, VIEW and SYMMETRY included, so the count is pinned exactly, with no
+# margin. exhaustive.cfg was run to the end once, by TLC directly, with 2 workers
+# and not with 1: 2541 s. Its budget_s is that time with room for a slower host.
+# Depth is waived with '-': TLC's reported depth depends on the workers, and CI
+# runs with RAVEL_TLA_WORKERS=auto.
+cfg	min_distinct	max_distinct	min_depth	max_depth	budget_s
+smoke.cfg	517279	517279	-	-
+live.cfg	241743	241743	-	-
+exhaustive.cfg	26562507	26562507	-	-	5400
+positive/late-commit.cfg	705466	705466	-	-

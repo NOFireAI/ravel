@@ -1,9 +1,10 @@
 # Rollup lifecycle TLA+ model
 
 A TLA+ model of the life of one exact metrics rollup day, as
-[ADR-0118](../../../docs/adrs/0118-exact-rollup-tier.md) decides it (task V1,
-issue #5728, epic #5723): the build, the HEAD write that names the day, the fold
-that drops it, erasure, retention, the catalog sweep and a read.
+[ADR-0118](../../../docs/adrs/0118-exact-rollup-tier.md) decides it, its
+absent-object amendment included (issues #5728 and #5779, epic #5723): the build,
+the HEAD write that names the day, the fold that drops it, erasure, retention, the
+catalog sweep and a read.
 
 `RollupLifecycle.tla` is the spec; `MCRollupLifecycle.tla` is the model-checking
 entry point that extends it. The spec instantiates the shared
@@ -22,20 +23,24 @@ no `traceability.md` and no `antithesis-mutants.tsv`; issue #5735 adds both.
 
 ## What this model claims
 
-The claim is bounded: the invariants below hold for the finite instance each
-`.cfg` states, under the assumptions below. It is not a proof for other sizes and
-says nothing about the Rust code. The three assumptions about the sweep do not
-hold for the shipped one. With any one assumption off, TLC finds a violation.
+The claim is bounded: the properties below hold for the finite instance each
+`.cfg` states, under one assumption, the bound on a cached HEAD's life. It is not
+a proof for other sizes and says nothing about the Rust code.
+
+The sweep is modelled as shipped. Its age gate counts from the object's PUT, it
+does not spare an object a builder has adopted, and its re-verify and its delete
+are two steps. HEAD, and a reader's cached HEAD, can therefore name an object the
+store does not hold. The properties hold with that.
 
 ## What the model contains
 
-- Two shards, one event day of two hours, two sealed ingest hours and one
-  unsealed ingest hour above the HEAD watermark, two series (`keep`, `erased`),
-  and five records: `a1` (both series), `a1r` (its erasure rewrite), `l1` (a
-  late record in a sealed bucket), `b2` (the record retention retires) and `u3`
-  (a record in the unsealed hour).
-- One HEAD, which holds the entries of the sealed hours, the retired buckets,
-  and at most one rollup day through one manifest.
+- Two shards, one event day of two hours, two sealed ingest hours and a third
+  that is unsealed at the start, two series (`keep`, `erased`), and five records:
+  `a1` (both series), `a1r` (its erasure rewrite), `l1` (a late record in a sealed
+  bucket), `b2` (the record retention retires) and `u3` (a record in the unsealed
+  hour).
+- One HEAD, which holds a watermark, the entries of the hours up to it, the
+  retired buckets, and at most one rollup day through one manifest.
 - Fold workers that fold, build and crash; one erasure completion check; one
   catalog sweep; the sweep of the erasure request; one reader with a cached HEAD.
 - A coverage digest modelled as the entry set it hashes.
@@ -48,35 +53,55 @@ hold for the shipped one. With any one assumption off, TLC finds a violation.
   `.dreq`. It ends when the sweep removes the `.dreq`, once the `.done` exists and
   is a horizon old.
 
+The watermark advances. `HourEnds` ends an ingest hour, and a fold uses the ended
+hour up: a fold that finds none returns without a step, writes no HEAD and looks
+for no object. The first advance seals hour 3 and folds `u3` when it is there. An
+advance after that seals hours that hold nothing of the day, so the modelled
+watermark stays at 3. A configuration without `unsealed` starts there.
+
 | Step | Actions | Existing function its future code extends |
 |---|---|---|
 | build | `BuildPutPart`, `BuildPutManifest`, `BuildReadHead`, `BuildCas`, `Crash` | `Catalog::fold` in `crates/ravel-catalog/src/fold.rs` |
-| fold supersession, and the fold that records a retired hour | `FoldRead`, `FoldCas` | `Catalog::fold` in `crates/ravel-catalog/src/fold.rs` |
+| fold supersession, the fold that records a retired hour, and the drop of an absent object ((d) rule 6) | `HourEnds`, `FoldRead`, `FoldList`, `FoldCas` | `Catalog::fold` in `crates/ravel-catalog/src/fold.rs` |
 | late commit, commit in the unsealed hour | `LateCommit`, `UnsealedCommit` | none: these are existing commits, seen by the fold and by resolve |
 | erasure | `RequestErasure`, `PublishRewrite`, `CompletionRead`, `CompletionWrite` | `bucket_erasure_completion_with_reach` and `judge_erasure_completion` in `crates/ravel-maintain/src/erasure_rewrite.rs` |
 | removal of the request | `SweepRequest` | none: `sweep_erasure_requests` in `crates/ravel-maintain/src/sweep.rs` is unchanged |
 | retention | `Tombstone` | none: `retention_sweep_bucket` in `crates/ravel-maintain/src/retention.rs` is unchanged |
-| catalog sweep | `SweepList`, `SweepVerify`, `SweepDelete` | `sweep_unreferenced_catalog_objects` and `read_head_reference` in `crates/ravel-maintain/src/sweep.rs` |
+| catalog sweep | `SweepVerify`, `SweepDelete` | `sweep_unreferenced_catalog_objects` and `read_head_reference` in `crates/ravel-maintain/src/sweep.rs` |
 | read | `RefreshCache`, `Resolve`, `ReadManifestAndChoose`, `EndStatement` | `prefetch_metric_plans` and `resolve_bounded` in `crates/ravel-query/src/engine.rs` |
+
+`FoldRead` reads HEAD, GETs the manifest and lists the entries. A manifest that is
+not found leaves the next HEAD without one. `FoldList` then lists the `.rday` keys
+and drops the day when its part is missing. `FoldCas` writes. An object can be
+deleted or PUT between any two of them. A worker that loses its CAS starts again
+at `FoldRead`, so no listing judges a manifest read after it.
 
 ## Invariants
 
 An invariant over a read uses `stmt`, which holds what the statement's own steps
 observed. The one over the completion check uses `check`, which holds the HEAD
-the check read. Each invariant but the last has one negative configuration.
+the check read, and the one over the sweep uses `sweep`, which holds the days that
+the HEAD it re-verified against names. Each invariant but the last has one
+negative configuration.
 
 | Invariant | Guard it depends on | Negative configuration |
 |---|---|---|
-| `RollupHourMatchesResolvedEntries` | the digest comparison in `TakesRollup` | `reader-skips-digest-check` |
-| `TokenStatementReadsRaw` | the token test in `TakesRollup` | `reader-ignores-token` |
-| `PendingErasureReadsRaw` | the pending test in `TakesRollup` | `reader-ignores-pending-erasure` |
+| `RollupHourMatchesResolvedEntries` | the digest comparison in `WantedHours` | `reader-skips-digest-check` |
+| `TokenStatementReadsRaw` | the token test in `AsksRollup` | `reader-ignores-token` |
+| `PendingErasureReadsRaw` | the pending test in `AsksRollup` | `reader-ignores-pending-erasure` |
 | `DoneImpliesNoStaleDayNamed` | the drop in `FoldRead` and the manifest test in `CompletionRead` | `completion-skips-manifest` (both off) |
 | `ChangedHourDropsDay` | the drop in `FoldRead` | `fold-keeps-stale-day` |
-| `OneSourcePerHour` | the edge-hour test in `TakesRollup` | `edge-hour-also-from-rollup` |
-| `RawOnlyRowReadsRaw` | the row test in `TakesRollup` | `raw-only-row-served` |
-| `NamedPartsExist` | the reference set in `Sweepable` | `sweep-ignores-manifest` |
+| `OneSourcePerHour` | the edge-hour test in `WantedHours` | `edge-hour-also-from-rollup` |
+| `RawOnlyRowReadsRaw` | the row test in `AsksRollup` | `raw-only-row-served` |
+| `SweepDeletesOnlyUnnamed` | the reference set in `SweepVerify` | `sweep-ignores-manifest` |
+| `AbsentObjectReadsRaw` | the not-found test in `ReadManifestAndChoose` | `reader-serves-past-absent-part` |
 | `RetiredDayNeverRenamed` | the retired test in `BuildPutPart` | `builder-rebuilds-retired-day` |
-| `NoErasedValueServedAfterDone` | the pending test in `TakesRollup`; and one of the drop in `FoldRead`, the manifest test in `CompletionRead` and the digest comparison in `TakesRollup` | none of its own |
+| `NoErasedValueServedAfterDone` | the pending test in `AsksRollup`; and one of the drop in `FoldRead`, the manifest test in `CompletionRead` and the digest comparison in `WantedHours` | none of its own |
+
+`reader-serves-past-absent-part.cfg` corresponds to the runtime mutant
+`rollup-reader-serves-past-absent-part`. The model holds one part of the day. With
+the switch on, that part stands for one of several: it is not found, and the
+reader keeps the hours it has from the others.
 
 `NoErasedValueServedAfterDone` rests on different guards at two times:
 
@@ -97,7 +122,7 @@ on a shorter trace. [results.md](results.md) has the run of every combination.
 fold switch breaks that invariant by itself, before `.done` is written, and it
 would be the one reported.
 
-Three statements needed a reading:
+Four statements needed a reading:
 
 - `PendingErasureReadsRaw`: pending means pending in the statement's own
   resolve, as decision (b) step 3 says: a listed `.dreq`, with or without its
@@ -107,82 +132,77 @@ Three statements needed a reading:
   has read it.
 - `NoErasedValueServedAfterDone`: covers every statement resolved after `.done`,
   including one whose reader cached its HEAD before `.done`. A statement resolved
-  before `.done` is outside it, even when it answers later. This is wider than
-  ADR-0118, which covers only "a reader with a HEAD read after" `.done`. For
-  that narrower form the ADR names three guards and says removing any one of
-  them leaves the invariant true, and [results.md](results.md) agrees: the
-  digest check, the fold's drop and the completion check each hold it when one
-  is removed. The model widens the invariant to a HEAD cached before `.done`,
-  and the wider form needs a fourth guard, the reader's pending test: removing
-  it alone breaks the wider form, in a trace that needs such a cached HEAD. So
-  the ADR's sentence is true of what it covers, and what an amendment to
-  ADR-0118 owes is the wider scope and the fourth guard.
+  before `.done` is outside it, even when it answers later.
+- `SweepDeletesOnlyUnnamed`: the HEAD the sweep read before the delete is the one
+  of its re-verify. A HEAD that names the object after that read does not violate
+  the invariant. That is interleaving 3 of the amendment.
 
 ## Liveness
 
-`StaleDayEventuallyDroppedAndSwept`: a day HEAD names whose coverage differs from
-the sealed entries in the store is later in no manifest, with both its objects
-deleted. `FairSpec` assumes weak fairness of:
+`live.cfg` checks two properties under `FairSpec`:
 
-- `FoldRead` and `FoldCas` of each worker;
+- `StaleDayEventuallyDroppedAndSwept`: a day HEAD names whose coverage differs
+  from the sealed entries in the store is later in no manifest, with both its
+  objects deleted.
+- `AbsentObjectEventuallyUnnamed`: an object HEAD names and the store does not
+  hold is later unnamed, or held again.
+
+The amendment words the second one without "or held again", and in that form it is
+false (`unenrolled/absent-object-restored.cfg`). Two builders work on one
+coverage. The sweep deletes the `.rroot` before the first one's CAS, which then
+names the absent object. The second one's PUT of the same `.rroot` finds no object
+and creates it. HEAD now names an object the store holds, and no fold has a reason
+to unname it. The day is whole and nothing wrong is served.
+
+`FairSpec` assumes weak fairness of:
+
+- `FoldRead`, `FoldList` and `FoldCas` of each worker;
 - `BuildPutManifest`, `BuildReadHead` and `BuildCas` of each worker, because a
-  build is part of the fold process and a build that stalls forever would keep
-  its objects from the sweep;
-- `SweepList`, `SweepVerify` and `SweepDelete` (`SweepVerify` is never enabled in
-  `live.cfg`, where the re-verify is part of the delete);
+  build is part of the fold process;
+- `HourEnds`, because a fold needs the watermark to advance. Without it the second
+  property is false (`unenrolled/live-still-watermark.cfg`): HEAD names an absent
+  object and no fold writes another HEAD;
+- `SweepVerify` and `SweepDelete`;
 - `Tick`, because no object passes the age gate if time stops.
 
-Starting a build has no fairness. A record in the unsealed hour does not make a
-day stale here, because no fold reads that hour.
+Starting a build has no fairness, and `live.cfg` allows two builds. A safety
+configuration has no bound on them.
 
-## Three assumptions ADR-0118 does not state
+### The heal can repeat
 
-`NamedPartsExist` needs all three. They are assumptions that the design does not
-yet guarantee. ADR-0118 states none of them, and the shipped sweep keeps none of
-them. Task R3 (#5730, the sweep) and task R4 (#5731, the builder) owe the rules
-that make them hold or make their failure harmless. An ADR-0118 amendment that
-settles them is being written separately.
+Rule 8 of the amendment says of a dropped day whose surviving objects are swept
+once more that "the part is PUT fresh, so it ends". It ends only when less than a
+horizon passes between the PUT of an object and the CAS that names it. The design
+does not state that bound. Without it (`unenrolled/heal-cycle.cfg`) the cycle has
+no end: a builder PUTs the objects, a horizon passes, the sweep deletes one, the
+CAS names it, the fold drops the day, and a builder starts again. Statements read
+raw all the time, and no safety invariant fails.
 
-Each is a constant, TRUE in every configuration the harness runs. `unenrolled/`
-holds one configuration with each FALSE, and TLC finds `NamedPartsExist` violated
-in all three. The harness does not read that directory.
+## The three interleavings of the amendment
 
-1. **`AgeFromUnnaming`: the age gate counts from the HEAD write that stopped
-   naming the object.** Decision (e) rule 5 says a dropped object is deleted
-   "once it is older than `protection_horizon`". The shipped sweep takes that age
-   from `last_modified` (`object_age_ns` in `sweep.rs`), which is the time of the
-   PUT. Counted that way (`unenrolled/sweep-age-from-put.cfg`):
-   a day is built and named, and its part is older than the horizon; a reader
-   caches HEAD; a fold drops the day; the sweep deletes the part at once; the
-   reader's HEAD is inside the horizon and names a part that is gone.
-2. **`SweepSparesInFlight`: the sweep keeps an object a live worker has PUT, or
-   adopted through `AlreadyExists`, and not yet named.** Without it
-   (`unenrolled/sweep-races-in-flight-build.cfg`): a worker PUTs the part; the
-   horizon passes; the worker PUTs the manifest and reads HEAD; the sweep finds
-   the part old and unnamed and deletes it; the worker's CAS succeeds, because the
-   sweep does not write HEAD; HEAD names a missing part. The comment on
-   `sweep_unreferenced_catalog_objects` already says its age gate is not a writer
-   interlock.
-3. **`SweepVerifyDeleteAtomic`: nothing happens between the sweep's re-verify of
-   an object and its delete.** The shipped sweep reads HEAD again and then
-   deletes, and the comment on `sweep_unreferenced_catalog_objects` says that the
-   window between the two is open and that no age gate closes it. With the two
-   steps apart (`unenrolled/sweep-delete-after-verify.cfg`, the other two
-   assumptions TRUE): a worker PUTs the part and crashes; the horizon passes; the
-   sweep lists the part and re-verifies it, old, unnamed and in no live worker's
-   hands; a worker builds the same coverage and adopts the part through
-   `AlreadyExists`, PUTs the manifest, reads HEAD and wins its CAS; the sweep's
-   delete lands; HEAD names a missing part.
+Each was a violation of the withdrawn invariant `NamedPartsExist` in the first
+version of this model. Each is still reached, which one probe in `unenrolled/`
+shows:
+
+| Interleaving | Probe | What follows |
+|---|---|---|
+| 1, a reader's cached HEAD | `probe-cached-head` | the statement gets not-found and reads raw; the current HEAD does not name the object |
+| 2, an object swept before the CAS that names it | `probe-unnamed-object-swept` | statements read raw; the next fold that counts unnames it |
+| 3, a CAS between the re-verify and the delete | `probe-delete-after-verify` | as 2 |
+
+`AbsentObjectReadsRaw` covers the read in all three, and
+`AbsentObjectEventuallyUnnamed` covers the end of 2 and 3.
 
 ## The cached HEAD's life
 
-`NoErasedValueServedAfterDone` needs one more bound, the constant
+`NoErasedValueServedAfterDone` needs one bound, the constant
 `CacheLifeBelowHorizon`: no statement resolves from a cached HEAD as old as the
-protection horizon. It is TRUE in every configuration the harness runs. With it
-FALSE (`unenrolled/cached-head-outlives-horizon.cfg`): a reader caches a HEAD
-that names a day; an erasure completes; the horizon passes and the sweep removes
-the `.dreq`; the reader resolves from its old HEAD, sees no pending erasure, and
-takes the erased value from the old day.
+protection horizon. The amendment states it as an assumption. It is TRUE in every
+configuration the harness runs. With it FALSE
+(`unenrolled/cached-head-outlives-horizon.cfg`): a reader caches a HEAD that names
+a day; an erasure completes; the horizon passes and the sweep removes the `.dreq`;
+the reader resolves from its old HEAD, sees no pending erasure, and takes the
+erased value from the old day.
 
 The real bound is the distance between two settings:
 
@@ -195,30 +215,78 @@ The real bound is the distance between two settings:
   by default (`DEFAULT_PROTECTION_HORIZON_NS` in
   `crates/ravel-maintain/src/config.rs`).
 
-ADR-0118 does not state that the first must be below the second. No check in
-`gc_config.rs` compares them either: `sys/gc` accepts a recorded `head_cache_ttl`
-above its `protection_horizon`. So the bound holds with a wide margin at the
-defaults, and nothing refuses a configuration that breaks it.
+No check in `gc_config.rs` compares them: `sys/gc` accepts a recorded
+`head_cache_ttl` above its `protection_horizon`. The bound holds with a wide
+margin at the defaults, and nothing refuses a configuration that breaks it
+(residual 12 of the ADR).
+
+## Reductions
+
+These make the searches end. None changes a safety verdict.
+
+In every configuration:
+
+- A HEAD that names no manifest is not cached, and a cached HEAD too old to
+  resolve from is dropped. A statement over either takes nothing from a rollup.
+- A statement takes the cached HEAD with it. A reader writes nothing, so a second
+  statement over one cached HEAD does what it does in a behaviour without the
+  first.
+- A statement has at most one of a token, a raw-only row and an edge hour. Each
+  alone is enough to read raw.
+
+Under the constant `Reduced`, which every safety configuration sets and `live.cfg`
+does not:
+
+- An ingest hour has always ended. `HourEnds` can always run just before a fold.
+- A CAS that wins sends every worker that holds the old version back to idle. All
+  such a worker could still do is lose its own CAS.
+- The sweep leaves a dead object alone, and `View` drops it: an object of a
+  coverage that no HEAD can have again and that no HEAD, worker, statement or
+  sweep step names.
+
+In `View`, for safety only:
+
+- Version numbers become one question, whether a worker's version is still HEAD's.
+- Of the HEAD the completion check read, only the verdict of
+  `DoneImpliesNoStaleDayNamed` stays, which is its only reader.
+- An answered statement, or one that can only read raw, keeps nothing but itself.
+  The rest of such a state is also reached without the statement.
+
+`SYMMETRY` treats the two workers as alike. [results.md](results.md) has a
+comparison with the model without these reductions.
 
 ## What the model simplifies
 
 - One day of two event hours, one tenant, one HEAD. The manifest lists one day
-  and the day has one part.
-- The watermark does not move, so the unsealed hour is never folded.
+  and the day has one part. So a dropped day leaves HEAD without a manifest, where
+  the design writes a manifest of the days that are left.
+- No object is damaged. Rule 7 of decision (d), a manifest that reads and cannot
+  be used, is not modelled, and neither is a manifest of a newer build. Rule 8,
+  the check of an adopted object's bytes, is not checked: `AlreadyExists` is
+  success.
+- A GET or a LIST does not fail. A GET that fails with anything but not-found
+  fails the fold, which is no step here. A failed LIST would let a fold write a
+  HEAD that still names a day with a missing part.
+- The listing of the `.rday` keys is one step. With one part, a longer traversal
+  sees that key at one moment of it, which is the same thing.
+- A fold whose edition equals HEAD in all that the model holds ends without a
+  write. The design writes the advanced watermark, and a worker that holds the
+  old version then loses its CAS.
+- An early re-fold request and a held-open hour, which let a fold write a HEAD
+  without an advance, are not modelled.
 - The listing fallback for an unreadable snapshot part is not modelled. The
   digest mismatch of a correct fold comes only from the unsealed hour.
 - A day is buildable at any time: the seal, compaction and settle rules of (d)
   rule 2 and (f) rule 3 are not modelled. The builder's refusals for a pending
   erasure and a retired bucket are.
-- Naming a day is a HEAD write of its own, not part of a fold's edition.
-- The completion check's manifest read never fails. ADR-4747's rule that `.done`
-  is withheld when the manifest cannot be read is not modelled.
-- The build reads HEAD and PUTs the part in one step. The fold reads HEAD and
-  lists the store in one step. The erasure rewrite publishes in one step. A
-  statement's resolve reads the cached HEAD, the unsealed hour and the `.dreq` in
-  one step.
-- The sweep's re-verify judges the age and the in-flight test again, as well as
-  HEAD's reference set. The shipped re-verify reads HEAD only.
+- Naming a day is a HEAD write of its own, not part of a fold's edition, and does
+  not wait for an advance.
+- The build reads HEAD and PUTs the part in one step. The fold reads HEAD, GETs
+  the manifest and lists the entries in one step. The erasure rewrite publishes in
+  one step. A statement's resolve reads the cached HEAD, the unsealed hour and the
+  `.dreq` in one step, and its GETs of the manifest and the part are one step.
+- The sweep's first listing is not a step. Only this sweep deletes a rollup
+  object, so an object that was old enough when listed still is at the re-verify.
 - There is one erasure request per behaviour. The sweep removes its `.dreq` on
   the `.done` and the horizon alone; the other conditions of
   `sweep_erasure_requests`, which only keep a `.dreq` for longer, are not
@@ -230,4 +298,4 @@ defaults, and nothing refuses a configuration that breaks it.
 - A statement's token, matrix row and window are drawn at its last step. No
   earlier step reads them.
 - While an answered statement waits to end, the other actions wait. Ending is
-  enabled there and changes only the statement.
+  enabled there and changes only the reader.
