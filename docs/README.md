@@ -55,8 +55,9 @@ list every page by kind.
   `samples`, `logs`, `spans`, `alerts` and `audit` tables, and the HTTP
   status codes.
 - [guides/traces.md](guides/traces.md): fetching one trace with
-  `GET /api/traces/<trace_id>`, querying spans over the `spans` table, which
-  predicates prune, and what an incomplete trace is.
+  `GET /api/traces/<trace_id>` or, from Grafana, the two `/tempo` trace
+  routes, querying spans over the `spans` table, which predicates prune, and
+  what an incomplete trace is.
 - [guides/correlation.md](guides/correlation.md): how an exemplar links a
   metric sample to its trace, from storage and the admission cap to the
   exemplar query and the Grafana link.
