@@ -6,6 +6,7 @@ decision (e) needs an amendment to ADR-4747 (task A1),
 approved by the owner on its own.
 
 Amends: ADR-5060 (decision 9, when the rollup tier is built)
+Amended-by: ADR-5255
 
 Builds on ADR-3694 (decision 8: exact acceleration is a matrix and an
 oracle, no lossy tier; decision 6: the L2 trigger), the exact acceleration

@@ -11,7 +11,7 @@ carrier). Touches two frozen contracts (the commit-family protobufs under
 `proto/ravel/catalog.proto`), so the format-change skill's procedure governs
 and this ADR is its first step.
 
-Amends: none
+Amends: ADR-0064 (declared-column stamps carry subject values), ADR-2121 (D1, the stamp-versus-entry rule)
 
 Partly implemented: decisions 1, 3, 5 and 6, decision 2 for the stamp, and
 decision 4 as amended are in `proto/ravel/commit.proto`,

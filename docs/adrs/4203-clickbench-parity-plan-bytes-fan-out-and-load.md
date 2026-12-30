@@ -5,7 +5,8 @@
 - Refs: #4203, #3714, #3217, #3231, #3081, #3072, ADR-0102, ADR-0107,
   ADR-0109, ADR-2614, ADR-3217
 
-Amends: none
+Amends: ADR-1195 (the loopback caps on derived counts)
+Amended-by: ADR-1195
 
 ## Context
 

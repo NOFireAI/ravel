@@ -3,6 +3,7 @@
 Status: proposed
 
 Amends: ADR-0033 (the "dependency surface did not grow" sentence)
+Amended-by: ADR-2040
 
 ## Context
 

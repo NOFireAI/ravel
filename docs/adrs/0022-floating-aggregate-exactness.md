@@ -10,7 +10,7 @@ refused. Amended by the integer sum amendment below: `sum` over integer
 input is a checked UDAF that fails the query on overflow instead of
 returning a wrapped total.
 
-Amends: ADR-0013 (the v1 aggregate subset), ADR-0094 (integer `sum` wrapping in the Context)
+Amends: ADR-0013 (the v1 aggregate subset), ADR-0094 (integer `sum` wrapping in the Context), ADR-1170 (the aggregate memory estimate's width for q33)
 Amended-by: ADR-0825
 
 Companion to ADR-0013; amends the v1 aggregate subset it defines. Grouped

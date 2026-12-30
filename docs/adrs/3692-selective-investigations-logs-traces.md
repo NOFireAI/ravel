@@ -19,7 +19,7 @@ docs/catalog-and-mvcc.md "Per-part key-index leaves" specifies. The Flight
 slice ticket gains a version (12) for the key-set section; versions 8 to
 11 are unchanged.
 
-Amends: ADR-2707 (decision 4's tail build, decision 5's ceiling remainder and `P_max`, the leaf build switch amendment, the spans probe's first read)
+Amends: ADR-2707 (decision 4's tail build, decision 5's ceiling remainder and `P_max`, the leaf build switch amendment, the spans probe's first read), ADR-2983 (the set arm of the receiving scans), ADR-3694 (the leaf switch is on by default)
 Amended-by: ADR-3939
 
 ## Context

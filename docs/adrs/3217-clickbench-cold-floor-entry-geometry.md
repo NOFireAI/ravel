@@ -10,7 +10,7 @@ ADR-0699 amendment with no trailer bump (the basis is quoted in decision
 4). Every other decision is an entry-script change, a loader flag or a
 tenant setting the v5 format already carries.
 
-Amends: ADR-0699 (the section order)
+Amends: ADR-0699 (the section order), ADR-0807 (the derived pipeline depth with an explicit target), ADR-2707 (decision 9, the derived depth with an explicit target)
 
 ## Context
 

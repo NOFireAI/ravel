@@ -6,7 +6,7 @@ Builds on: ADR-3692 (decision 5, the #3704 and pass-end slice amendments,
 the Stage 1 amendment), ADR-0063 (hour-range parts, sealing policy, the
 rejected delta log), ADR-2707 (per-part key-index leaves).
 
-Amends: ADR-0063 (the sealing policy, for a tenant and signal folded with the leaf switch on only), ADR-3692 (the leaf build's read of previous leaves)
+Amends: ADR-0063 (the sealing policy, for a tenant and signal folded with the leaf switch on only), ADR-2707 (the leaf build switch default), ADR-3692 (the leaf build's read of previous leaves), ADR-3694 (metrics parts seal at the UTC day)
 
 ## Context
 

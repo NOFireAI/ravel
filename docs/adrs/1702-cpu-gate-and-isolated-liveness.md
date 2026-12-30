@@ -6,7 +6,7 @@ frozen format changes; no migration class applies. Adds three server flags
 and one operator CRD field.
 
 Amends: none
-Amended-by: ADR-3326, ADR-3492, ADR-3853
+Amended-by: ADR-1170, ADR-3326, ADR-3492, ADR-3853
 
 
 ## Context

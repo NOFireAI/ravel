@@ -8,6 +8,7 @@ Builds on: ADR-2904 (cross-signal SQL statements), ADR-2707 (exact-key
 index). Amends nothing.
 
 Amends: none
+Amended-by: ADR-3692
 
 ## Context
 

@@ -4,7 +4,7 @@
 - Date: 2026-09-27
 - Refs: #2040, ADR-0013, ADR-0022, ADR-0027, ADR-0029, ADR-0046, ADR-0064, ADR-0066, ADR-0071, ADR-0089, ADR-0094, ADR-0097, ADR-0109, ADR-0954, ADR-1374, ADR-2023
 
-Amends: ADR-0013 (for Parquet tables), ADR-0046 (a pinned key for external Parquet objects)
+Amends: ADR-0013 (for Parquet tables), ADR-0046 (a pinned key for external Parquet objects), ADR-0055 (the role table, the Parquet table keys), ADR-0097 (the empty object-store registry), ADR-1374 (the empty object-store registry)
 Amended-by: ADR-2430, ADR-2637, ADR-2904
 
 ## Context

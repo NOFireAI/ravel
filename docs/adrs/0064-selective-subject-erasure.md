@@ -2,8 +2,8 @@
 
 Status: Accepted
 
-Amends: ADR-0055 (the role table, `del/**`)
-Amended-by: ADR-2677, ADR-2707, ADR-4628, ADR-4747
+Amends: ADR-0055 (the role table, `del/**`), ADR-0077 (the Tier 2 erasure bound)
+Amended-by: ADR-0063, ADR-0873, ADR-1029, ADR-2677, ADR-2707, ADR-4628, ADR-4747
 
 ## Context
 

@@ -5,6 +5,7 @@ idle-aware age trigger gains an opt-in third tier) and ADR-0076 decision 4
 (the flush-cadence set gains one knob that defaults to off).
 
 Amends: ADR-0051 (section 7), ADR-0076 (decision 4)
+Amended-by: ADR-1642
 
 ## Context
 

@@ -9,6 +9,7 @@
   ADR-0064, ADR-0065
 
 Amends: ADR-1113 (D8, the traceability columns)
+Amended-by: ADR-4561
 
 ## Context
 

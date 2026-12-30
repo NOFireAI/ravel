@@ -3,6 +3,7 @@
 Status: Accepted
 
 Amends: ADR-0058 (decision 5)
+Amended-by: ADR-0064
 
 ## Context
 

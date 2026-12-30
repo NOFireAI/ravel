@@ -9,9 +9,9 @@
 - Amended: the aggregate partition amendment (2026-12-25, issue #5398),
   built (#5503, measured on #5398, comment 8075080173).
 
-Amends: ADR-0107 (the RLOG permit pool)
+Amends: ADR-0107 (the RLOG permit pool), ADR-2414 (the coverage-verdict sample size), ADR-4203 (the loopback cap also holds the aggregate partition count)
 Supersedes: ADR-0088 (the GET-concurrency default that also sets the SQL partition count)
-Amended-by: ADR-0954
+Amended-by: ADR-0954, ADR-4203
 
 ## Context
 

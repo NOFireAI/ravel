@@ -8,8 +8,8 @@ and the fetchers under `crates/ravel-query/src/`, decisions 3 and 4 in
 reserve is not built (`MEMORY_OVERHEAD_RESERVE_BYTES` is a provisional
 2 GiB placeholder pending the #1256 calibration run).
 
-Amends: none
-Amended-by: ADR-2023, ADR-2414, ADR-2633, ADR-3326, ADR-3513, ADR-4714
+Amends: ADR-1702 (decision 6, catalog decodes are charged to the shared budget)
+Amended-by: ADR-0022, ADR-2023, ADR-2414, ADR-2633, ADR-3326, ADR-3513, ADR-4714
 
 ## Context
 

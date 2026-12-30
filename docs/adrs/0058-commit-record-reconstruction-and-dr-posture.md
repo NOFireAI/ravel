@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: ADR-0055 (the Admin role's grants)
-Amended-by: ADR-0077
+Amended-by: ADR-0077, ADR-3130
 
 Amended by ADR-0077: decision 5's disaster-recovery document graduates
 from an honest statement of absence to a normative DR runbook (tiers,

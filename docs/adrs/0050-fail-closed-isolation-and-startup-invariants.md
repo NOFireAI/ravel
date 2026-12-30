@@ -6,7 +6,7 @@ Status: Accepted. Section 6's write-once qualification record superseded
 `sys/qualification` re-recordable once per bucket per suite version and guards
 the replacing write with `CasVersion`. The rest stands.
 
-Amends: ADR-0010 (item 13's deployment-keyed hash claim)
+Amends: ADR-0010 (item 13's deployment-keyed hash claim), ADR-0034 (decision 3, the store qualification run)
 Amended-by: ADR-0052, ADR-1133
 Superseded-by: ADR-1302 (section 6's write-once qualification record)
 

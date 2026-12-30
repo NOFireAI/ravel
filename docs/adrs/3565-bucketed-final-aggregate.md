@@ -5,7 +5,7 @@
 - Refs: #3565, #3231, #1402, ADR-0013, ADR-0102, ADR-0825
 
 Amends: none
-Amended-by: ADR-4143
+Amended-by: ADR-0954, ADR-4143
 
 ## Context
 

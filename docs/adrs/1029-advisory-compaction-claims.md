@@ -2,8 +2,8 @@
 
 Status: Accepted (2026-09-01, PR #1031; see the 2026-09-28 amendment)
 
-Amends: none
-Amended-by: ADR-4233, ADR-4561
+Amends: ADR-0064 (decision 3 point 5, the compaction fence)
+Amended-by: ADR-2135, ADR-4233, ADR-4561
 
 ## Context
 

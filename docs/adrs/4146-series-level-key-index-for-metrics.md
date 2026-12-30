@@ -15,7 +15,7 @@ second entry kind and one additive header field (decision 5). It changes
 no RSEG byte, no series identity, no object key prefix and no HEAD
 `format_version`.
 
-Amends: none
+Amends: ADR-4233 (the `.kidx` read set)
 
 ## Context
 

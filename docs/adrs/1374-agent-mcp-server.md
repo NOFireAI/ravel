@@ -6,7 +6,7 @@ Epic: #1374
 Reviewed revision: `2b8c2a51ddcd844e3362ad4513d314c01fa35b6f`
 
 Amends: none
-Amended-by: ADR-2904, ADR-3331, ADR-5060
+Amended-by: ADR-2040, ADR-2904, ADR-3331, ADR-5060
 
 **Amendment (2026-09-08, #1468).** Three changes. D4 adds the
 `missing_argument` failure class, already used in the Time paragraph. D4 and

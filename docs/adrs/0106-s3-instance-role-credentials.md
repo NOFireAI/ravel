@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0034 (decision 2, `storage.s3.auth`), ADR-0072 (decision 1, the credentials file's writer)
 
 ## Context
 

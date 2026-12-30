@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-0051, ADR-0057, ADR-0058, ADR-0061, ADR-0062, ADR-0064, ADR-0065, ADR-1693, ADR-3130
+Amended-by: ADR-0051, ADR-0057, ADR-0058, ADR-0061, ADR-0062, ADR-0064, ADR-0065, ADR-0066, ADR-0072, ADR-0085, ADR-1693, ADR-2040, ADR-3130, ADR-5255
 
 This is one of the highest-leverage structural fixes in the isolation
 posture, with a wide blast radius: the control-plane objects ADR-0050

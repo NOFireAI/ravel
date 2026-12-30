@@ -7,6 +7,7 @@ requests a statement issues and when a queued audit batch is flushed, never
 what is written.
 
 Amends: ADR-0056 (the runtime LIST cap), ADR-0062 (section 2), ADR-1199 (the serial-depth contrast)
+Amended-by: ADR-2677
 
 ## Context
 

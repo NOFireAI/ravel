@@ -7,7 +7,7 @@ the metadata-only execution path proved by
 `crates/ravel-sql/tests/logs_count_from_stats.rs`. Issue #850, epic #849.
 
 Amends: none
-Amended-by: ADR-1413
+Amended-by: ADR-0942, ADR-1413
 
 ## Context
 
@@ -73,7 +73,9 @@ tuple `fold::entry_identity` already uses to key a `SnapshotEntry`
 reader joins by that tuple, not by ordinal position. This is more robust
 than ordinal binding (survives a snapshot's segment list being
 reordered, filtered, or partially stale by one entry) at the cost of one
-hash-map build per query, which is negligible next to a network GET.
+hash-map build per query, which is negligible next to a network GET. (The
+key is now the data object's content hash: see the content-hash join
+amendment below.)
 
 ### `attrs_raw` overflow does not threaten exactness
 
@@ -95,6 +97,9 @@ which is exactly the existing "live object lacking statistics" fallback
 gate from the safety lemma below, not a new special case.
 
 ### L1 segments are not covered
+
+(They are covered since ADR-0942: see the content-hash join amendment below.
+This section describes the first cut.)
 
 This cut computes `ColumnStatsSegment` records for L0 entries only
 (`entries.iter().filter(|e| e.level == 0)` at `fold.rs:1513`). Removing
@@ -198,7 +203,8 @@ Additive fields/messages only, no renumbering:
   column and a `sum` that disagrees with the column's own dictionary.
 - `ColumnStatsSegment { ingest_hour_bucket, shard, writer_id,
   writer_epoch, writer_seq, columns }`: the per-segment join key plus its
-  columns' stats.
+  columns' stats. (The join key moved to the content hash: see the
+  content-hash join amendment below.)
 
 `declared_type` is a plain `uint32` carrying
 `ravel.sys.v1.TypedAttrColumnType` as `i32`, the same convention
@@ -263,7 +269,8 @@ FIELD_DIR entry for a configured column) drops only that segment's
 within it — rather than failing the whole build. This is strictly safer
 than all-or-nothing here: it maximizes how much of a fold's work still
 answers metadata-only queries instead of forcing every segment back to
-full scans because one segment was awkward.
+full scans because one segment was awkward. (The build covers L1 entries
+too: see the content-hash join amendment below.)
 
 For each L0 entry, for each tenant-declared column: resolve
 `FieldDir::column(name, declared_type)`; if absent, emit no `ColumnStat`
@@ -294,7 +301,8 @@ without a postings ref.
 A new `Catalog` method fetches, validates (hash match, part-binding
 match against the resolved `Snapshot`'s parts, format version), and
 decodes the referenced `.cstat` object, returning a structure joined
-against `Snapshot.segments` by identity tuple. `ravel-sql` fetches this
+against `Snapshot.segments` by identity tuple (by content hash since the
+content-hash join amendment below). `ravel-sql` fetches this
 alongside the existing async `Snapshot` resolution, before physical
 planning, and threads the (optional) result synchronously through
 `LogsTableProvider`/`LogsScanExec` construction the same way `Snapshot`
@@ -358,7 +366,8 @@ condition is snapshot-wide) back to the scan path:
   snapshot's covered parts (a stale stats object bound to a superseded
   part set).
 - A live segment in the resolved snapshot has no matching
-  `ColumnStatsSegment` (L1 segment, or an L0 segment folded before
+  `ColumnStatsSegment` (L1 segment, until the content-hash join
+  amendment below, or an L0 segment folded before
   stats existed, or a segment the builder skipped after a decode
   failure), or has a matching segment with no `ColumnStat` for the
   queried column (never declared for that tenant at the time, or the
@@ -421,7 +430,8 @@ answer incorrectly.
   `segment_identity`, or ADR-0913's snapshot-part binding, is real design
   work. Deferred to a follow-up; the current cut degrades safely (fallback
   to scan) rather than incorrectly. See the "L1 segments are not covered"
-  section above.
+  section above. (ADR-0942 did that work: see the content-hash join
+  amendment below.)
 
 ## Consequences
 
@@ -438,8 +448,34 @@ answer incorrectly.
   as required by proto3 field-addition semantics.
 - L1-covered snapshots (any compacted history) fall back to scanning
   the L1 segments' contribution to a metadata-only query; this is a
-  known, intentional coverage gap, not a silent wrong answer.
+  known, intentional coverage gap, not a silent wrong answer. (ADR-0942
+  closed it: see the content-hash join amendment below.)
 - `ravel-catalog` gains a new dependency on `ravel-logseg` (for
   `RlogReader`/`ColumnSelection`/`FieldDir` at fold time) — a new edge
   in the crate graph, verified acyclic (`ravel-logseg` has no dependency
   back on `ravel-catalog`).
+
+## Amendment (2026-12-30, #5701): ADR-0942 replaces the join key and covers L1
+
+<!-- amendment-applies: sections="Why a sibling artifact, not a `SegmentRef`/`Snapshot` field|L1 segments are not covered|1. New protobuf types (`proto/ravel/catalog.proto`)|4. Fold-time build (`crates/ravel-catalog/src/fold.rs`)|5. Reader side (`ravel-catalog` → `ravel-sql`)|Safety lemma|Rejected alternatives|Consequences" pointer="content-hash join amendment" -->
+
+This is the content-hash join amendment. It records a change ADR-0942
+(Accepted 2026-08-30) decided and this ADR did not point to. It decides
+nothing new.
+
+- **The join key.** This ADR joins a `ColumnStatsSegment` to its segment by
+  the five-field tuple (`ingest_hour_bucket, shard, writer_id, writer_epoch,
+  writer_seq`). ADR-0942 keys the record by the data object's content hash,
+  carried in the `writer_id` slot at 32 bytes. `LoadedColumnStats::stat_for`
+  in `crates/ravel-catalog/src/column_stats_resolve.rs` looks that key up
+  first. The tuple is left as the key of the retired version 1 records.
+- **L1 coverage.** This ADR builds records for L0 entries only. Under
+  ADR-0942 the build takes L1 entries too, pinned by
+  `fetch_segment_column_stats_covers_l1_entry` in
+  `crates/ravel-catalog/src/column_stats_build.rs`. The two open shapes listed
+  under "L1 segments are not covered" are settled by that decision.
+
+ADR-1413 later moved the records into one object per snapshot part and kept
+the content hash as the key.
+
+Refs: #5701

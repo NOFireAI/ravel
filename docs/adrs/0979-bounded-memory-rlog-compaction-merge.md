@@ -7,7 +7,7 @@ D5's `--merge-cursor-budget-bytes` flag is not built
 (`services/ravel-cli/src/main.rs` has the other three flags only) (superseded: see the 2026-12-16 flag amendment below, the flag is built on `compact-tenant`).
 
 Amends: none
-Amended-by: ADR-3853
+Amended-by: ADR-2135, ADR-3853
 
 Extends ADR-0032 (RLOG L0→L1 compaction) and the ADR-0065 decision-4 memory
 model as amended by issues #711 (memory split target), #748 (row-group fetch,

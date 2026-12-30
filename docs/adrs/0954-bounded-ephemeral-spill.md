@@ -2,7 +2,8 @@
 
 Status: Accepted (2026-08-30)
 
-Amends: ADR-0013 (the "spilling stays disabled" clause), ADR-0102 (decision 3), ADR-1195 (the first-attempt partition floor, item 2)
+Amends: ADR-0013 (the "spilling stays disabled" clause), ADR-0102 (decision 3), ADR-1195 (the first-attempt partition floor, item 2), ADR-2414 (spill by default, and spill of a `Sort` over an aggregate), ADR-3565 (decision 3, bucket spill for the refusal retry)
+Amended-by: ADR-3985, ADR-4143
 
 Amends ADR-0013 (the "spilling stays disabled" clause) and ADR-0102
 decision 3,

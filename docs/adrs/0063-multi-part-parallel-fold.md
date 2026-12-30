@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0064 (section 4, a targeted re-fold)
 Amended-by: ADR-1693, ADR-2677, ADR-3130, ADR-3939, ADR-4747
 
 ## Context

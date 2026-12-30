@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: ADR-0044 (section 4, an eighth permitted label), ADR-0055 (the idempotency-marker lookup)
-Amended-by: ADR-0057, ADR-0066, ADR-1737
+Amended-by: ADR-0057, ADR-0066, ADR-1737, ADR-2708
 
 ## Context
 

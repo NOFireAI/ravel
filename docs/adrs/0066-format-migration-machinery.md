@@ -2,9 +2,9 @@
 
 Status: Accepted
 
-Amends: ADR-0051 (section 3)
+Amends: ADR-0051 (section 3), ADR-0055 (the role table, `sys/auth` and `t/<hash>/config`)
 Supersedes: ADR-0027 (at first public release, the single-supported-version policy)
-Amended-by: ADR-0531, ADR-1331, ADR-1746, ADR-4233
+Amended-by: ADR-0531, ADR-1133, ADR-1331, ADR-1746, ADR-2135, ADR-2707, ADR-3130, ADR-4233
 
 ## Context
 

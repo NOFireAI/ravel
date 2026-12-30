@@ -17,7 +17,7 @@ stale-view hold is bounded by the flush lifetime" below). Supersedes ADR-0067
 decision 2. Issues #1292, #1641, #1740, #1916, #2410, #2438, #2429, #2465,
 #2600, #1921, and #4363.
 
-Amends: none
+Amends: ADR-0052 (section 4, the writer's scan-set check), ADR-1737 (the slack test)
 Supersedes: ADR-0067 (decision 2)
 Amended-by: ADR-2708
 

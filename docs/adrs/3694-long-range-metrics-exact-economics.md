@@ -13,7 +13,9 @@ ADR-0103 (aggregation pushdown narrowed to `count_over_time`), ADR-0927
 (MetricsBench contract and its `history` profile), ADR-0064 (selective
 subject erasure). Amends ADR-0020 (rejected alternative 5, the label
 index) and nothing else (it also amends ADR-0593 decision 6, see the L2
-trigger correction below, and ADR-2707 decision 13, see Consequences). Changes no persistent format: the metrics label
+trigger correction below, ADR-2707 decision 13, see Consequences, and the
+per-segment catalog term of ADR-0075 and ADR-1306, see their issue #3862
+amendments). Changes no persistent format: the metrics label
 index reuses the `.kidx` leaf object and `SnapshotPartRef.key_index`
 (field 8) as docs/catalog-and-mvcc.md "Per-part key-index leaves"
 specifies, the RSEG v7 layout is read as it is, and no proto field is
@@ -21,7 +23,8 @@ added or renumbered. The one codec question this epic opens (decision 7)
 ends in a report; an adopted encoding would be its own ADR and an RSEG
 version bump under the format-change procedure.
 
-Amends: ADR-0020, ADR-0593 (decision 6), ADR-2707 (decision 13)
+Amends: ADR-0020, ADR-0075 (the per-segment catalog term), ADR-0593 (decision 6), ADR-1306 (the per-segment catalog term), ADR-2707 (decision 13)
+Amended-by: ADR-3692, ADR-3939
 
 ## Context
 

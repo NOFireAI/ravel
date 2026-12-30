@@ -2,7 +2,7 @@
 
 Status: Accepted (2026-09-16). Amends ADR-0059 decision 1. Issue #1686.
 
-Amends: ADR-0059 (decision 1)
+Amends: ADR-0059 (decision 1), ADR-1696 (follow-up task 4)
 
 ## Context
 

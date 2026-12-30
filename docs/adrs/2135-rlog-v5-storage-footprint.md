@@ -11,7 +11,7 @@ Amends ADR-0815 decision 2's field shape (`TenantConfigRecord.clustering_key`)
 and leaves its other decisions unimplemented and unchanged; ADR-0815 carries an
 amendment section pointing here. See "Relationship to ADR-0815".
 
-Amends: ADR-0029 (sort order, encoding choice, BLOOM layout), ADR-0699 (row-group dictionaries), ADR-0815 (decision 2's field shape)
+Amends: ADR-0029 (sort order, encoding choice, BLOOM layout), ADR-0066 (`TenantConfigRecord` version 3), ADR-0699 (row-group dictionaries), ADR-0815 (decision 2's field shape), ADR-0979 (D3, the part-split settings a repair needs), ADR-1029 (decision 3, the lease startup check)
 Amended-by: ADR-3492
 
 ## Context

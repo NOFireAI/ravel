@@ -2,7 +2,7 @@
 
 Status: accepted
 
-Amends: none
+Amends: ADR-0055 (the role table, `t/<hash>/m/meta`)
 
 ## Context
 
