@@ -67,10 +67,14 @@ identity is in the hour again, with the stamp of the moment it lands. It has
 no guard on the fold seal, the maintenance seal, the tombstone, HEAD or the
 clock, and none on the fence. The data object is not modelled apart from its
 commit record: an L0 entry stands for both, so a data object that lands
-again with no commit record is not visible to any reader in this model. With
+again with no commit record is not visible to any reader in this model. The
+opposite half-state is not modelled either, and it is the one the code
+reaches: the late create is the commit record PUT alone, after the sweep
+deleted the data object, so the code's store holds a commit record that
+points at a missing object while the model's action puts both back. With
 the switch on, `PlanLeavesLateRecordsOut` is violated and the other
 invariants of `positive/plan-leaves-late-record-out.cfg` hold at that
-config's bounds; see
+config's bounds, under that abstraction; see
 `counterexamples/late-recreate-plan-leaves-late-records-out.md`.
 
 ## Named safety invariants

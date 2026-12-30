@@ -9,8 +9,10 @@ MUST be violated: it proves `DoLateRecreate` fires on a swept identity at
 those bounds, so the finding recorded in
 `late-recreate-plan-leaves-late-records-out.md` and the run beside it that
 passes the other fourteen invariants are runs in which the action did work.
-Every other config of the area sets `LateRecreate = FALSE`, where the action
-is disabled.
+Every config other than the three added with this action (this probe,
+`negative/late-recreate-fence-off-nonvacuity.cfg` and
+`counterexamples/late-recreate-plan-leaves-late-records-out.cfg`) sets
+`LateRecreate = FALSE`, where the action is disabled.
 
 Violated invariant: `NoLateRecreate` (probe, TLC exit 12).
 
@@ -34,14 +36,17 @@ states found, depth 7 of search, exit 12.
 
 `relanded` gains what the create added to the store (`{r} \ l0[H]`), not a
 flag that the action ran. Three wrong models of the action were each run
-through `scripts/check-tla.sh negative -a catalog`, and each made this probe
-fail its expectation (TLC exit 0, no violation):
+through `scripts/check-tla.sh negative -a catalog`. Two made this probe
+fail its expectation (TLC exit 0, no violation), and the fence-off probe
+with it:
 
 - the action guarded by `r \in l0[H]`, so the create lands only while the
   key exists and adds nothing;
 - the action guarded by `~FoldSealed(H)`, as `DoCommit` is. At these bounds
   the sweep cannot run before the fold seal: the compaction publishes no
   earlier than the maintenance seal (clock 1), the sweep no earlier than
-  `ProtectionHorizon` after that (clock 2), and clock 2 is the fold seal;
-- for the fence-off probe, the action guarded by `~PlanTakesLateRecord`
-  (see `late-recreate-fence-off-nonvacuity.md`).
+  `ProtectionHorizon` after that (clock 2), and clock 2 is the fold seal.
+
+The third, the action guarded by `~PlanTakesLateRecord`, does not fail this
+probe, which runs with the fence on. It fails only the fence-off probe (see
+`late-recreate-fence-off-nonvacuity.md`).
