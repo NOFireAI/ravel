@@ -337,7 +337,7 @@ same.
 Version-id permanent deletes are **never** replicated. A compromised primary
 credential therefore cannot purge the replica through the replication
 channel. This property lets the cross-account replica stand in for a bucket
-default retention at level 1.
+default retention at level 1<!-- pin-allow: not a default of this system: the number is a retention level of this guide -->.
 
 ## The two `E_v` windows
 
@@ -560,7 +560,7 @@ per-object retention.
 
 Check object retention by hand against the retention configuration of the
 bucket. That configuration is the retention mechanism that you run, or the
-bucket default retention at level 2. Use the `get-object-lock-configuration`,
+bucket default retention at level 2<!-- pin-allow: not a default of this system: the number is a retention level of this guide -->. Use the `get-object-lock-configuration`,
 `list-object-versions` and `get-object-retention` commands in the checklist
 above. The `get-object-retention` and `list-object-versions` commands also
 need `s3:GetObjectRetention` and `s3:ListBucketVersions`.
@@ -861,7 +861,7 @@ restore:
    2. Fetch the current version and compare it byte for byte with the good
       one.
    3. Make sure that the new current version carries retention under your
-      retention posture. That posture is the bucket default at level 2, or
+      retention posture. That posture is the bucket default at level 2<!-- pin-allow: not a default of this system: the number is a retention level of this guide -->, or
       the next run of your retention mechanism otherwise. Use the commands in
       the platform-CLI verification checklist.
 

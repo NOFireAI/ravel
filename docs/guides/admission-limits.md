@@ -105,7 +105,7 @@ concurrency of one tenant.
 
 ### Active-series and active-stream default
 
-The active-series and active-stream default is 200,000. The exact two-epoch
+The active-series and active-stream default is 200,000<!-- pin-allow: no manifest key: ravel_ingest::admission::AdmissionLimits::DEFAULT_MAX_ACTIVE_SERIES and DEFAULT_MAX_ACTIVE_STREAMS -->. The exact two-epoch
 tracker costs 35-56 bytes per live entry. That measurement counts
 hashbrown's power-of-two table sizing at 7/8 load and allocator headroom.
 
@@ -297,7 +297,7 @@ archive, set `--max-ingest-lag`:
 ravel-server --max-ingest-lag 720h ...
 ```
 
-- The default is `2h`.
+- The default is `2h`<!-- pin: server:--max-ingest-lag -->.
 - The value is a humantime duration (for example `2h`, `720h`, `30d`). A
   zero duration is rejected.
 - The change takes effect at startup. It reaches every network ingest
@@ -341,7 +341,7 @@ caps off the hot path on a fixed interval. It reads the usage of every
 sibling from object storage and adjusts the number that its local check
 compares against.
 
-- `--admission-reconcile-interval` sets the interval (default 10s).
+- `--admission-reconcile-interval` sets the interval (default 10s<!-- pin: server:--admission-reconcile-interval -->).
 - A zero or unparseable duration fails startup.
 - Reconciliation runs only in the ingest-serving modes (`all`, `gateway`).
 
@@ -368,8 +368,8 @@ and costs more reconciliation requests. A longer interval does the reverse.
 ## Flush cadence
 
 The flush cadence tunes PUT cost and rejects nothing. The shipped defaults
-are `--max-flush-delay` 2 s, `--max-flush-delay-idle` 40 s, and
-`--min-flush-bytes` 256 KiB. All three apply to all three ingest pipelines
+are `--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->, `--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->, and
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->. All three apply to all three ingest pipelines
 (metrics, logs, spans).
 
 The fast 2 s age trigger fires only in two cases: the flush window holds a
@@ -432,4 +432,4 @@ and their traffic.
   [ADR-0057](../adrs/0057-fleet-global-admission-reconciliation.md).
 - The query bytes-scanned budget and the concurrent-query ceiling are
   ADR-0061.
-- The flush-cadence defaults are ADR-0076 decision 4.
+- The flush-cadence defaults are ADR-0076 decision 4<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->.

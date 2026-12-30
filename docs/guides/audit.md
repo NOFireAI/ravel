@@ -345,12 +345,12 @@ one replica holds the lease of a tenant, they are at most, for that tenant:
 records per day = rules * 86400 / --alert-eval-interval-secs
 ```
 
-At the default interval of 60 seconds that is 1,440 records per rule per day.
+At the default interval of 60 seconds <!-- pin: server:--alert-eval-interval-secs --> that is 1,440 records per rule per day.
 The real number is lower, because the evaluator waits for the interval, plus up
 to 10% jitter, after each tick ends. A second replica adds none while the other
 holds the lease. The records are on the query-audit shard with every other
 query record and expire with them, after `--audit-retention`. At its default of
-90 days, one rule keeps up to 129,600 records, and 100 rules keep up to
+90 days<!-- pin: server:--audit-retention -->, one rule keeps up to 129,600 records, and 100 rules keep up to
 12,960,000. A write is two PUT requests, the data object and its commit record.
 Records of one tenant that are queued together share a write, so a tick with
 fast queries makes fewer writes than it has rules. When each query takes longer
@@ -534,7 +534,7 @@ Ravel does not prevent this.
 spans. It does not rewrite the digests on audit records that exist. A value
 that a statement returned and that was erased later stays confirmable against
 the old record for as long as Ravel keeps that record: the query-audit
-retention, `--audit-retention`, which is 90 days by default and forever at `0`.
+retention, `--audit-retention`, by default 90 days<!-- pin: server:--audit-retention -->, and forever at `0`.
 The same holds for a holder of the token key who can read the bucket.
 
 #### The result digest

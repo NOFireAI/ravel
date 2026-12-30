@@ -72,9 +72,9 @@ that happened, whether or not the shard still trips now.
 A trip means that both of these conditions held on that pass:
 
 - The pass found at least `orphan_breaker_min_count` orphan candidates
-  (default 50).
+  (default 50<!-- pin: const:gc.orphan_breaker_min_count -->).
 - The candidates were more than `orphan_breaker_max_ratio` of the shard's
-  listed L0 objects (default 10%).
+  listed L0 objects (default 10%<!-- pin: const:gc.orphan_breaker_max_ratio -->).
 
 The pass deleted nothing and halted. The other two sweep rules,
 superseded-input and unreferenced-L1, still ran. They are anchored on durable
@@ -93,7 +93,7 @@ missing:
   objects.
 - **Partial restoration.** You restore some of the missing records and the
   remaining count falls below the floor. 55 orphans trips. If you restore 6,
-  49 remain, under the default floor of 50. The next pass does not trip and
+  49 remain, under the default floor of 50<!-- pin: const:gc.orphan_breaker_min_count -->. The next pass does not trip and
   deletes the other 49 before you restore them.
 
 Relying on the breaker to hold a shard open until every record is back is
@@ -144,8 +144,8 @@ breaker tripped.
 "Most recent pass" means the most recent pass that ran the orphan rule:
 
 - Orphan candidate selection runs on the full-sweep cadence
-  (`interior_reverify_ns`, default 6 h), not on every maintain tick (default
-  300 s).
+  (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->), not on every maintain tick (default
+  300 s<!-- pin: server:--maintain-interval-secs -->).
 - The ticks in between skip the rule and report nothing about orphans. They
   leave the gauge unchanged and do not reset it to zero.
 - The gauge is refreshed once per full-sweep interval, so a value can be up
@@ -174,12 +174,12 @@ reports the L0 record count of that bucket against what is present.
 nothing.
 
 **Action.** Investigate before `grace + max_flush_lifetime` elapses (25 h on
-the defaults: 24 h plus 1 h). If records are missing, follow
+the defaults: 24 h <!-- pin: const:gc.grace --> plus 1 h<!-- pin: const:max_flush_lifetime -->). If records are missing, follow
 [commit records were deleted out of band](#commit-records-were-deleted-out-of-band).
 
 Twelve hours is approximately half the grace window. One normal
 abandoned-flush cleanup between passes does not page, and real loss alarms
-with hours to spare. Twelve hours is also longer than the default 6 h
+with hours to spare. Twelve hours is also longer than the default 6 h <!-- pin: server:--maintain-interior-reverify -->
 full-sweep interval that refreshes the gauge, so a sustained alert window
 always spans at least one orphan pass. If you raise `interior_reverify_ns`,
 keep the alert window longer than it, or the window can close on a single
@@ -212,7 +212,7 @@ against the repair:
 - After the orphan grace horizon, the sweeper moves the objects out of the
   live keyspace to a `quarantine/` prefix. `commit reconstruct` does not look
   there.
-- After `quarantine_horizon_ns` (default 7 days), a second reaper deletes the
+- After `quarantine_horizon_ns` (default 7 days<!-- pin: const:gc.quarantine_horizon -->), a second reaper deletes the
   quarantine copy. The object is then gone permanently.
 
 `ravel-cli commit reconstruct` does the recovery. It rebuilds the commit
@@ -310,7 +310,7 @@ tell this case apart from data that was never written.
 
 **Symptom.** An OTLP or OTAP export returns 2xx with no
 `x-ravel-commit-token` header, and a query right after it does not see the
-data. The data appears later, at the default flush settings up to about 40 s
+data. The data appears later, at the default flush settings up to about 40 s <!-- pin: server:--max-flush-delay-idle -->
 after the write (up to 1 h with `--idle-flush-byte-floor` set).
 
 **Cause.** The request named no acknowledgement mode, so it got the server's
@@ -1466,7 +1466,7 @@ the key. `ravel_scrub_marker_held_ticks` climbing toward 6 precedes a
 stays nonzero.
 
 **Cause.** Buckets seal faster than they cross `min_compaction_inputs`
-(default 2), so more L0 segments pile up uncompacted than the compactor
+(default 2<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_MIN_COMPACTION_INPUTS -->), so more L0 segments pile up uncompacted than the compactor
 clears. A small, transient count is normal: a bucket with fewer than
 `min_compaction_inputs` records waits for its next writer flush before it can
 compact.
@@ -1475,11 +1475,11 @@ compact.
 
 - The gauge is a per-process total, summed over every tenant and shard that
   the process maintains.
-- It is republished once per maintenance cycle (default 300 s), after the
+- It is republished once per maintenance cycle (default 300 s<!-- pin: server:--maintain-interval-secs -->), after the
   cycle covers all of them. A mid-cycle scrape reads the complete total of
   the previous cycle, not a partial sum.
 - Buckets that the interior memo skipped (`interior_reverify_ns`, default
-  6 h) still contribute their last-known count. So the figure is the whole
+  6 h<!-- pin: server:--maintain-interior-reverify -->) still contribute their last-known count. So the figure is the whole
   pending population on every cycle, not only what that cycle re-read.
 - With several maintain replicas, sum the gauge across them. Each replica
   owns a disjoint share of the units.
@@ -1565,7 +1565,7 @@ another symptom in this section is present:
 **Symptom.**
 `min_over_time(ravel_maintain_retention_lag_seconds{signal=~"metrics|logs|spans"}[6h]) > 90300`
 (with a `for: 6h` in the alert). 90300 s is one `protection_horizon` on the
-defaults (25 h 5 min). Substitute your own.
+defaults (25 h 5 min<!-- pin: const:gc.default_protection_horizon -->). Substitute your own.
 
 **Cause.** The physical sweep of retention falls behind. The oldest
 expired-but-still-present bucket for the signal sat past its retention

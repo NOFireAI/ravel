@@ -466,6 +466,10 @@ def analyze_markdown(rel, repo):
             for is_img, target in _LINK_RE.findall(line):
                 _link_and_anchor(rel, src_dir, is_img, target, scope, repo, findings)
 
+        # A pin marker is not shown to the reader, and its reason may name an
+        # issue or a source constant.
+        line = _PIN_COMMENT_RE.sub("", line)
+
         # Scope-gated prose rules. A generated table's vocabulary is the
         # code's vocabulary, held to the same posture as its citations: the
         # gate does not ask for a doc comment to be reworded to satisfy it.
@@ -1521,7 +1525,7 @@ def check_adrlink(repo):
 
 # The number of pin markers the tree holds. Raise it when pins are added; a
 # drop below it means the rule stopped reading them.
-PIN_FLOOR = 1
+PIN_FLOOR = 305
 
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",
@@ -1798,6 +1802,7 @@ def pin_prose_matches(text):
 
 def _check_pin_prose(block, beside, add):
     matches = pin_prose_matches(block.text)
+    figures = pin_figures(block.text)
     for i, (_, number, end) in enumerate(matches):
         # A marker may stand after the full stop, with only blanks between.
         while end < len(block.text) and block.text[end].isspace():
@@ -1805,10 +1810,12 @@ def _check_pin_prose(block, beside, add):
         if i + 1 < len(matches):
             end = min(end, matches[i + 1][0])
         line = block.line_at(number)
+        fig_end = next((f.end for f in figures if f.start == number), number + 1)
         for m, kind, body in block.markers:
             if not number < m.start() < end:
                 continue
-            if kind == "pin-allow" and block.line_at(m.start()) == line:
+            if kind == "pin-allow" and block.line_at(m.start()) in (
+                    line, block.line_at(fig_end - 1)):
                 break
             fig = beside[m.start()]
             if kind == "pin" and fig is not None and fig.start == number:
@@ -1819,9 +1826,10 @@ def _check_pin_prose(block, beside, add):
 
 
 def pin_blocks(repo, rel):
-    """Yield ("prose", block), ("cell", block, wanted) or ("heading", line) for a page.
+    """Yield ("prose", block), ("row", cells, columns) or ("heading", line) for a page.
 
-    `wanted` is True for the cell of a Default column. Fenced code and
+    `cells` is one block per table cell and `columns` the indexes of the
+    Default columns, empty on a row that needs no marker. Fenced code and
     generated blocks are left out.
     """
     lines = repo.read(rel).split("\n")
@@ -1863,10 +1871,8 @@ def pin_blocks(repo, rel):
             columns = {n for n, c in enumerate(rows[0])
                        if has_header and re.fullmatch(r"\W*default\W*(?:\(.*\))?\W*", c, re.I)}
             for n, row in enumerate(rows):
-                data = has_header and n > 1
-                for col in range(max(len(row), max(columns, default=-1) + 1)):
-                    cell = row[col] if col < len(row) else ""
-                    yield ("cell", _PinBlock(cell, i + 1 + n), data and col in columns)
+                cells = [_PinBlock(cell, i + 1 + n) for cell in row]
+                yield ("row", cells, columns if n > 1 else set())
             i = end
             continue
         elif stripped and not is_heading:
@@ -1901,19 +1907,25 @@ def check_pin(repo):
             findings.append(Finding(path, "PIN", f"line {line}: {key}"))
 
         here = pins + allows
-        for kind, block, *wanted in pin_blocks(repo, rel):
+        for kind, item, *columns in pin_blocks(repo, rel):
             if kind == "heading":
-                add(block, "a marker in a heading is not read")
+                add(item, "a marker in a heading is not read")
                 continue
-            pins += sum(k == "pin" for _, k, _ in block.markers)
-            allows += sum(k == "pin-allow" for _, k, _ in block.markers)
+            blocks = item if kind == "row" else [item]
+            kinds = [[k for _, k, _ in block.markers] for block in blocks]
+            pins += sum(k.count("pin") for k in kinds)
+            allows += sum(k.count("pin-allow") for k in kinds)
             if not readable:
                 continue
-            beside = _check_pin_markers(block, manifest, add)
-            if kind == "prose":
-                _check_pin_prose(block, beside, add)
-            elif wanted[0] and not block.markers:
-                add(block.line, "Default cell has no pin or allow")
+            for block in blocks:
+                beside = _check_pin_markers(block, manifest, add)
+                if kind == "prose":
+                    _check_pin_prose(block, beside, add)
+            # A pin counts only in the Default cell; an allow covers the row.
+            if columns and columns[0] and not any(
+                    "pin-allow" in k or ("pin" in k and n in columns[0])
+                    for n, k in enumerate(kinds)):
+                add(blocks[0].line, "the row's default has no pin or allow")
         files += pins + allows > here
     if pins == 0:
         findings.append(Finding("scripts/check_docs.py", "PIN", "no pin was read"))

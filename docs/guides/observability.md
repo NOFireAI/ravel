@@ -544,7 +544,7 @@ How the family renders:
   every generation at that index.
 - Each gateway or `all` process adds `6 * signals * shards` series to its
   scrape when no tenant's shard count differs from the configured one. Three
-  signals and the `--shards` default of 4 make 72. The count grows when a
+  signals and the `--shards` default of 4 <!-- pin: server:--shards --> make 72. The count grows when a
   tenant resharded above the default records activity on a higher index.
 
 See [the per-shard skew section of the ingest
@@ -929,10 +929,10 @@ seconds:
 
 | Term | Default | Seconds |
 |---|---|---|
-| `max_flush_lifetime` | 1 hour | 3600 |
-| `clock_skew_allowance` | 5 minutes | 300 |
-| `fold_safety_margin` | 15 minutes | 900 |
-| **Sum** | **1 h 20 min** | **4800** |
+| `max_flush_lifetime` | 1 hour <!-- pin: const:max_flush_lifetime --> | 3600 |
+| `clock_skew_allowance` | 5 minutes <!-- pin: const:clock_skew_allowance --> | 300 |
+| `fold_safety_margin` | 15 minutes <!-- pin: const:fold.safety_margin --> | 900 |
+| **Sum** | **1 h 20 min** <!-- pin-allow: derived: max_flush_lifetime + clock_skew_allowance + fold_safety_margin --> | **4800** |
 
 A healthy fold never seals the last 3600 + 300 + 900 = 4800 seconds. A fold
 that has not succeeded for longer than that leaves history unsealed that the
@@ -941,7 +941,7 @@ three settings.
 
 The headroom at the defaults:
 
-- `fold_interval` defaults to 5 minutes and the loop adds up to 10% jitter,
+- `fold_interval` defaults to 5 minutes <!-- pin: server:--fold-interval-secs --> and the loop adds up to 10% jitter,
   so the sleep between two cycles is at most 330 seconds.
 - 4800 is about 14 missed ticks of margin over that sleep ceiling. No single
   slow cycle, restart, or rolling deploy reaches it.
@@ -1301,7 +1301,7 @@ rule, for the reasons that [What `0` means](#what-0-means) gives.
 
 The threshold:
 
-- `132` is `K * interval * 1.1`. The default probe interval is 30s, the probe
+- `132` is `K * interval * 1.1`. The default probe interval is 30s<!-- pin: server:--store-probe-interval -->, the probe
   sleeps a jittered interval that adds up to 10%, and `K` is 4, so
   `4 * 30 * 1.1 = 132`.
 - `132` scales with `--store-probe-interval`. For a non-default interval,
@@ -1327,7 +1327,7 @@ The `for: 5m` window:
 - `RavelStoreUnreachable` pages for the outage. It carries no `for:`, so it
   fires as soon as `ravel_store_reachable` flips to 0, on the `K`th
   consecutive failed cycle (`K` is 4). At the default interval that is about
-  `4 * 33 = 132s` after the outage starts. It is at most `4 * 233 = 932s`,
+  `4 * 33 = 132s` <!-- pin-allow: derived: 4 failed cycles x 33 s, the probe interval plus 10% jitter --> after the outage starts. It is at most `4 * 233 = 932s`,
   when every one of those cycles runs its full retry budget before it fails.
 - Do not shrink `for:` on the strength of the 33s sleep-only ceiling. A
   `for: 1m` pages on every ordinary store outage, with the wrong cause.
@@ -1748,8 +1748,8 @@ A zero on `ravel_maintain_orphans_withheld` or
 `ravel_maintain_orphans_present` does not mean that a prior trip was
 resolved. Each gauge is the count of the last completed orphan pass. Only a
 sweep that ran the orphan rule refreshes them. That sweep runs on the
-full-sweep cadence (`interior_reverify_ns`, default 6 h), not on the maintain
-tick (default 300 s). The ticks in between leave both gauges at the values of
+full-sweep cadence (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->), not on the maintain
+tick (default 300 s<!-- pin: server:--maintain-interval-secs -->). The ticks in between leave both gauges at the values of
 the last completed pass.
 
 The three quarantine series are counters. Each counts what a sweep pass did,
@@ -1831,7 +1831,7 @@ by retention; a retention tombstone alone does not end it. See
 #### Pending L0 records
 
 `ravel_maintain_l0_records_pending` is a per-process total. One maintenance
-cycle (default 300 s) sums every sealed bucket of every `(tenant, shard)`
+cycle (default 300 s<!-- pin: server:--maintain-interval-secs -->) sums every sealed bucket of every `(tenant, shard)`
 that this process owns, and publishes the result when the cycle has covered
 all of them. A scrape that lands mid-cycle reads the complete total of the
 previous cycle, never a partial sum.
@@ -1860,7 +1860,7 @@ counters and against the age of
 
 This gauge does not follow the full-sweep cadence of the orphan gauges. A
 below-threshold bucket in the interior zone is skipped on the ticks between
-re-verifies (`interior_reverify_ns`, default 6 h). The memo carries the
+re-verifies (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->). The memo carries the
 last-known L0 record count of the bucket, and the skipped bucket still
 contributes that count. Every cycle therefore publishes the whole pending
 population. The count from a skipped bucket is as old as its last re-verify.
@@ -2243,7 +2243,7 @@ groups:
             cycle between panics.
 ```
 
-The staleness threshold is `1800s`: 30 minutes, or six default 5m maintain
+The staleness threshold is `1800s`: 30 minutes, or six default 5m <!-- pin: server:--maintain-interval-secs --> maintain
 intervals. It is lower than the fold rule's `4800s`, which is sized to the
 unsealed-span budget. Here any lapse of a few cycles means that retention and
 GC have stopped.
@@ -2450,7 +2450,7 @@ groups:
             warn logs, which name the tenant.
 ```
 
-The `600s` staleness threshold is ten default 60s evaluation intervals. It is
+The `600s` staleness threshold is ten default 60s <!-- pin: server:--alert-eval-interval-secs --> evaluation intervals. It is
 tighter than the maintenance group's `1800s` because the alert loop's interval
 is five times shorter (60s against the 300s maintain default).
 
@@ -2945,8 +2945,8 @@ diagnostics endpoint instead.
 The bucket upper bounds, in seconds and inclusive, are 0.005, 0.025, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the deadline
 the MetricsBench harness runs with. The server's default deadline is
-660 s (11 minutes, `--gc-max-query-duration` unset), so at the default a
-stage longer than 120 s, such as the stage in flight when a query runs into
+660 s <!-- pin: server:--gc-max-query-duration --> (11 minutes, `--gc-max-query-duration` unset), so at the default a
+stage longer than 120 s<!-- pin-allow: no manifest key: the highest finite bucket bound of ravel_query_stage_seconds -->, such as the stage in flight when a query runs into
 that deadline, counts only in `+Inf`; `_sum` still carries its time.
 
 Every query observes all eight stages once, a stage it did not reach
@@ -2964,7 +2964,7 @@ The 99th percentile of the fetch stage of queries that timed out:
 histogram_quantile(0.99, sum by (le) (rate(ravel_query_stage_seconds_bucket{stage="fetch",outcome="timeout"}[5m])))
 ```
 
-At the default deadline this reads at most 120, because a fetch that ran into
+At the default deadline this reads at most 120<!-- pin-allow: no manifest key: the highest finite bucket bound of ravel_query_stage_seconds -->, because a fetch that ran into
 the deadline counts only in `+Inf`.
 
 | Metric | Labels | HELP text |
@@ -3115,7 +3115,7 @@ never be projected and needs no retry.
 ### Ravel Agents capacity
 
 How close agents are to the lifetime caps that make them refuse work
-(`docs/agents.md`, "Wire", Fill). At the agent kernel's default limits an agent refuses its 1,025th
+(`docs/agents.md`, "Wire", Fill). At the agent kernel's default limits an agent refuses its 1,025th <!-- pin-allow: derived: --agents-max-receipts + 1 -->
 message of an incarnation, because receipts never expire; its results,
 events and timers lists stop at 512 sealed pages of 64 entries; and its
 HEAD stops at 256 KiB. Each of these refusals is `budget_exceeded` with
@@ -3508,7 +3508,7 @@ message, and is at most 16 KiB.
 
 The process that ran the query keeps the record in a bounded ring in its
 memory. The ring has one slot per 16 KiB of `--query-diagnostics-max-bytes`,
-rounded down: the default, 8 MiB, holds 512 records, and `0` keeps none.
+rounded down: the default, 8 MiB<!-- pin: server:--query-diagnostics-max-bytes -->, holds 512 records, and `0` keeps none.
 When the ring is full, the oldest record of the tenant holding the most
 records is evicted, ties going to the tenant whose oldest record is older. A
 single tenant therefore sees oldest-first eviction. With several, a tenant
@@ -3531,7 +3531,7 @@ has the status codes and the response shape.
 
 A record whose status is `error`, `timeout` or `canceled`, and an `ok` record
 whose `timings.wallMs` is at or above `--query-diagnostics-slow-threshold`
-(default `10s`; `0s` logs every `ok` query), is logged at `INFO` on the
+(default `10s`<!-- pin: server:--query-diagnostics-slow-threshold -->; `0s` logs every `ok` query), is logged at `INFO` on the
 `tracing` target `ravel_server::query_diagnostics`, with the message
 `promql query diagnostic`. A value the record holds as JSON `null` is
 written as the word `null`.
