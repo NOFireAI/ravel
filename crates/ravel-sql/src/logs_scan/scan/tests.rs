@@ -151,6 +151,50 @@ async fn read_ahead_stays_within_budget_at_any_partition_count() {
     }
 }
 
+/// As many segments as partitions and half as many GET permits, the two
+/// smallest objects last in the snapshot order: partitions 0 and 1 open one of
+/// those and then their own segment, and partitions 2 and 3, whose segments
+/// are the wave, own nothing. Under a limit hint, and under a fetch one row
+/// short of the scan's rows, which no partition reaches, every row comes back
+/// with the budget off and on, and each segment is opened once.
+///
+/// Fails against a wave as wide as the partitions (partitions 2 and 3 then own
+/// a segment). A partition that owns nothing and never ends is the failure the
+/// timeout is for.
+#[tokio::test]
+async fn a_partition_that_owns_nothing_ends_and_every_row_comes_back() {
+    for budget in [(0, 0), (1, u64::MAX)] {
+        for fetch in [None, Some(15)] {
+            let case = format!("budget {budget:?}, fetch {fetch:?}");
+            let (store, mut segments): (Store, _) = fixture_of(4, None, FaultPlan::empty()).await;
+            segments.rotate_left(2);
+            let sizes: Vec<u64> = segments.iter().map(|seg| seg.object_size).collect();
+            assert!(
+                sizes[2] < sizes[3] && sizes[3] < sizes[0].min(sizes[1]),
+                "{sizes:?}"
+            );
+            let plan = limited(ranged_fetcher(&store, 2), &segments, 4, budget, fetch);
+            let tasks: Vec<_> = (0..4)
+                .map(|p| tokio::spawn(drain(execute(&plan, p))))
+                .collect();
+            let mut rows = Vec::new();
+            for task in tasks {
+                rows.push(task.await.expect("no panic"));
+            }
+            // Snapshot index `i` holds the rows of slot `(i + 2) % 4`.
+            let expected = [rows_of(&[0, 2]), rows_of(&[1, 3]), vec![], vec![]];
+            assert_eq!(rows, expected, "{case}");
+            assert_eq!(metric_total(plan.as_ref(), "segments_opened"), 4, "{case}");
+            let lifted = usize::from(budget.0 > 0);
+            assert_eq!(
+                metric_total(plan.as_ref(), "speculative_budget_lifted"),
+                lifted,
+                "{case}"
+            );
+        }
+    }
+}
+
 /// How the partition that holds the one admission leaves.
 #[derive(Clone, Copy, Debug)]
 enum Exit {
@@ -258,8 +302,9 @@ async fn a_filled_fetch_hands_no_admission_on() {
 #[tokio::test]
 async fn the_lift_wakes_a_partition_whose_read_ahead_was_held_back() {
     let (store, mut segments): (Store, _) = fixture_of(4, Some(1), FaultPlan::empty()).await;
-    // Segments 2 and 3 reopen too, so that they are no smaller than segment 1
-    // and the size order is the snapshot order.
+    // Segments 2 and 3 reopen too, so that they are no smaller than segment 1:
+    // the first wave is segments 0 and 1, and partition `p` opens `p` and then
+    // `p + 2`.
     for seq in [2, 3] {
         let bytes = bytes::Bytes::from(object(seq, true));
         segments[seq].object_size = bytes.len() as u64;
@@ -268,7 +313,14 @@ async fn the_lift_wakes_a_partition_whose_read_ahead_was_held_back() {
             .await
             .expect("put");
     }
-    assert_eq!(size_order(&segments), [0, 1, 2, 3]);
+    let wave = first_wave(
+        &segments,
+        i64::MIN,
+        i64::MAX,
+        2,
+        FIRST_WAVE_MAX_OBJECT_BYTES,
+    );
+    assert_eq!(wave, [0, 1]);
     let gate = store.hold(Op::Get, None, Occurrence::Always);
     let plan = limited(ranged_fetcher(&store, 8), &segments, 2, (3, u64::MAX), None);
     let release = |seq: usize| {
