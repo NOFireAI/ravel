@@ -38,6 +38,16 @@
 //! prune and applies the row test itself after the same column decode, so
 //! statements 1 to 3 on A time the reader's own row test in its place.
 //!
+//! Statement 1 on A differs from the SQL path in one more way. `Equals` on a
+//! string attribute passed as the content predicate turns on bloom pruning,
+//! so the reader decodes only the blocks the bloom filter keeps. The SQL
+//! path sends a declared string equality through the prune channel, which
+//! feeds POSTINGS and does not read the bloom filter, and this fixture has
+//! no POSTINGS. Through SQL every block of layout A would be decoded, so
+//! statement 1's A figure is lower, and its ratio higher, than the SQL path
+//! would give on this fixture. The report's `s1_blocks_read_a` shows how
+//! many blocks the bench decoded.
+//!
 //! # Limits
 //!
 //! The object is in memory: no request and no wire byte is timed. No Arrow
