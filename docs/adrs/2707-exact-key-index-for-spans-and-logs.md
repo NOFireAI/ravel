@@ -707,7 +707,8 @@ required today) becomes optional; the HTTP endpoint returns the SQL row
 shape as JSON. A SQL statement that pins `trace_id = X` and whose
 request gave no explicit window resolves the same way instead of the
 one-hour request default; a statement with time bounds keeps them.
-(That SQL-endpoint half is deferred: see the T5 delivery amendment below.)
+(T5 deferred that SQL-endpoint half, see the T5 delivery amendment below;
+#5709 delivered it, see the SQL window rule amendment below.)
 
 ### 13. Metrics are out of scope, with a named follow-up
 
@@ -910,7 +911,7 @@ cache state) and stamped into the report.
 | T2 loader defaults for every signal, trigger mix and warning on every report, ADR-2614 amendment | 9 | ravel-cli, ravel-ingest (visibility) | no |
 | T3 ranged trace reads (`block_run_span` on the range reader) and the spans read cache | 7, 10 | ravel-rspan, ravel-query, ravel-server | no |
 | T4 fragments carry the pushdown: the ticket plumbing for the trace id, time bounds and declared comparisons (the `KeyEquals` arm does not exist yet; its ticket field and the worker's probe path ride T11) | 11 | ravel-sql | no |
-| T5 `GET /api/traces/<id>`, `ravel_get_trace` without a range, the SQL window rule (deferred, see the T5 delivery amendment below) | 12 | ravel-server, ravel-sql | no |
+| T5 `GET /api/traces/<id>`, `ravel_get_trace` without a range, the SQL window rule (deferred by T5, see the T5 delivery amendment below; delivered by #5709, see the SQL window rule amendment below) | 12 | ravel-server, ravel-sql | no |
 | T6 KEY_IDX grammar in ravel-codec, fuzz and property tests; `Section.prefix_len = 7` on logseg.proto and rspan.proto (additive) | 1 | ravel-codec, proto | yes (grammar, additive footer field) |
 | T7 RSPAN v5: mandatory kind 4, reader, writer, compactor constant, inspector, doc marker flip | 2 | ravel-rspan, ravel-maintain, ravel-cli | yes |
 | T8 RLOG kind 9, tenant declaration (sys.proto, R1 readers first), compactor and erasure rewrite carry the recovered field set, inspector | 3, 6 | ravel-logseg, ravel-catalog (config), ravel-maintain, ravel-cli | yes |
@@ -947,6 +948,8 @@ endpoint passes `start: 0`, as the traces guide says. Two behaviours
 decision 12 left open are now fixed by the shipped code: on the HTTP route
 `start` and `end` choose which objects are read and filter no rows, as on
 the SQL endpoint, while the MCP tool's time range also filters rows.
+(#5709 has since delivered the SQL half, so a trace lookup no longer needs
+`start: 0`: see the SQL window rule amendment below.)
 
 ## Amendment (issue #2759): T8 leaves an unmergeable field uncovered instead of refusing the merge
 
@@ -1610,3 +1613,31 @@ leaves per advance. The decision, its measured basis and what it leaves
 unmeasured are in ADR-3692's leaf-default amendment.
 
 Refs: #3927, #3939
+
+## Amendment (issue #5709): the SQL endpoint resolves a trace lookup without the one-hour default
+
+<!-- amendment-applies: sections="12. `GET /api/traces/<trace_id>` and MCP `ravel_get_trace` without a time range|Plan|Amendment (issue #2756): T5 delivered the endpoint and the tool, not the SQL window rule" pointer="SQL window rule amendment" -->
+
+Date: 2026-12-30. The half of decision 12 that T5 deferred is delivered. A
+statement sent to `POST /api/v1/sql` with neither `start` nor `end` no
+longer takes the one-hour request default when `spans` is the only table it
+names and every scan of it in the optimized plan pins `trace_id` to one id.
+`SqlExecutor::settle_window` picks its window before the resolve:
+
+- The start is the smallest lower time bound over the scans, no lower than
+  time zero and no higher than the window's end. The bound is the one the
+  spans pushdown extracts from `start_ts` and `end_ts` conjuncts.
+- The start is time zero when any scan has no such bound.
+- The end stays the request's end. An upper bound in the statement does not
+  move it.
+
+Starting at the bound drops no segment that holds a matching span: ingest
+rejects a span that ends before it starts, so a lower bound on either column
+is a lower bound on `end_ts`, and a span segment's `max_event_ts_ns` is its
+largest `end_ts`.
+
+A request that gives either bound keeps its window. A `trace_id` list of two
+or more distinct ids, and a statement that names a second table, keep the
+one-hour default. Flight SQL keeps it for every statement.
+
+Refs: #5709, #2934
