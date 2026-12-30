@@ -4,8 +4,10 @@
 //! describes the rule file, the log and the report.
 //!
 //! Exit codes: 0 after SIGTERM with the report printed; 1 when the rules, the
-//! upstream, an address or the log file is refused, or when a log line could
-//! not be written (the report is printed then too); 2 on a usage error.
+//! upstream, an address or the log file is refused, when a log line could not be
+//! written, or when the log did not drain at the stop (the report is printed
+//! first in the last two cases, unless the log is a stdout that is stalled); 2
+//! on a usage error.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -98,7 +100,7 @@ async fn run(args: Args) -> Result<(), String> {
     writeln!(std::io::stdout(), "{line}").map_err(|e| format!("print the report: {e}"))?;
     match log_error {
         None => Ok(()),
-        Some(e) => Err(format!("a log line was not written: {e}")),
+        Some(e) => Err(format!("the log is not complete: {e}")),
     }
 }
 
