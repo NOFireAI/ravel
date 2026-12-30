@@ -2,10 +2,11 @@
 
 > The `POST /mcp` route exists in builds compiled with the `mcp` cargo
 > feature, and is mounted when `--mcp` is passed; both are off by default.
-> All nine tools are served: `ravel_capabilities`, `ravel_describe_data`,
+> All ten tools are served: `ravel_capabilities`, `ravel_describe_data`,
 > `ravel_find_labels`, `ravel_explain_query`, `ravel_query_sql`,
-> `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace` and
-> `ravel_analyze_timeseries`. `ravel_capabilities` lists them in
+> `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`,
+> `ravel_analyze_timeseries` and `ravel_correlate_signals`.
+> `ravel_capabilities` lists them in
 > `tools.enabled`; its `tools.catalogued` list, for a declared name a build
 > does not serve, is empty.
 
@@ -61,7 +62,7 @@ No arguments.
 | `deadline_ms` | integer | no |  |
 | `filter` | string | no |  |
 | `label_name` | string | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. A label list is bounded by its own page, but the page is still what a caller may need to make smaller. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `selector` | string | no |  |
 
 #### `ravel_explain_query`
@@ -75,7 +76,7 @@ No arguments.
 | `query` | string | yes |  |
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. An explain returns a plan and an effective schema, both of which grow with the statement. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_query_sql`
 
@@ -89,9 +90,9 @@ No arguments.
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `cursor` | string | no |  |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Rows returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
@@ -105,12 +106,12 @@ No arguments.
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `query` | string | yes |  |
-| `allow_partial_coverage` | boolean | no | Absent means no consent: a partial-coverage result is refused rather than the whole call failing to deserialize. |
+| `allow_partial_coverage` | boolean | no | Absent means no consent: a partial-coverage result is refused. |
 | `deadline_ms` | integer | no |  |
-| `evaluation_time` | string | no | Set alone for an instant evaluation. Exactly one of this or the `time_range`/`step` pair must be present. |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evaluation_time` | string | no | Set alone for an instant evaluation, without `time_range` and `step`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Series rows returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
@@ -128,10 +129,10 @@ No arguments.
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `cursor` | string | no |  |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `has_word` | string | no | Rows whose body holds these words as a run of whole tokens. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Rows returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
@@ -142,21 +143,21 @@ No arguments.
 #### `ravel_get_trace`
 
 - Title: Get trace
-- Description: Every span of one trace id, ordered by start time, with __ravel_depth and __ravel_parent (root, present, missing, not_returned, cycle). time_range is optional; without it every span the tenant retains is read
+- Description: Every span of one trace id, ordered by start time, with __ravel_depth and __ravel_parent (root, present, missing, not_returned, cycle)
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `trace_id` | string | yes | 32 hex characters, either case. |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `include_logs` | boolean | no | With `true`, the log records that carry trace_id in time_range (required) come back in `logs`. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Spans returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
-| `time_range` | object {`end_ns`: string, `start_ns`: string} | no | Optional. Omitted, the lookup reads every span the tenant retains. |
+| `time_range` | object {`end_ns`: string, `start_ns`: string} | no | Omitted, the lookup reads every span the tenant retains. |
 
 #### `ravel_analyze_timeseries`
 
@@ -171,9 +172,30 @@ No arguments.
 | `step` | string | yes | A duration with a unit, such as `30s`. The step and every time must be a whole millisecond. |
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. An analysis runs a PromQL range evaluation underneath, so it takes the same deadline and response bound the evaluation would. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Series rows returned; default 200, ceiling 5,000. |
+
+#### `ravel_correlate_signals`
+
+- Title: Correlate signals
+- Description: From exactly one of alert_id, trace_id or service to exemplars, traces and logs. Reports each phase's cost and what it found or why it was skipped
+- Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `alert_id` | string | no |  |
+| `deadline_ms` | integer | no |  |
+| `max_bytes_scanned` | integer | no |  |
+| `max_logs` | integer | no | Default 100, cap 5,000. |
+| `max_response_bytes` | integer | no |  |
+| `max_rows` | integer | no | Spans returned; default 200, ceiling 5,000. |
+| `max_segments` | integer | no |  |
+| `max_store_requests` | integer | no |  |
+| `max_traces` | integer | no | Default 5, cap 20. |
+| `service` | string | no | Needs time_range. |
+| `time_range` | object {`end_ns`: string, `start_ns`: string} | no |  |
+| `trace_id` | string | no |  |
 
 <!-- END GENERATED MCP TOOLS -->
 
@@ -193,6 +215,7 @@ bounds and failure classes.
 | `ravel_search_logs` | Compiled to one SQL `SELECT` over `logs`. The shared attributes of a group are listed once per group. See [Searching logs](#searching-logs) | `data` (`__ravel_group`, `__ravel_group_attrs`, then the `logs` columns), `scope` (`predicates_applied`, `order_by`), `visibility`, `presentation`, `budget` | `max_rows` 200, ceiling 5,000; `max_response_bytes` 512 KiB default, 256 KiB floor | `unauthorized`, `missing_argument`, `invalid_argument`, `validation`, `unsupported` (an `evidence_ref`; the compiled statement refused as on `ravel_query_sql`), `budget_exceeded` (as on `ravel_query_sql`), `deadline`, `unavailable`, `snapshot_invalidated`, `cursor_expired`, `cursor_invalid`, `internal` |
 | `ravel_get_trace` | Rows of the `spans` table, each with its depth in the span tree and whether its parent was returned. With `time_range`, only spans that start inside it are returned. See [Span tree](#span-tree). With `include_logs`, the trace's log records too; see [Logs leg](#logs-leg) | `data` (`__ravel_depth`, `__ravel_parent`, then the `spans` columns), `scope`, `presentation`, `budget`, and with `include_logs` `logs` | `max_rows` 200, ceiling 5,000; past it the result is cut, with status `ok_bounded`, `presentation.row_cap_hit` set and no cursor; `max_response_bytes` 512 KiB default, 256 KiB floor | `unauthorized`, `invalid_argument`, `unsupported` (an `evidence_ref`; a statement refused as on `ravel_query_sql`), `budget_exceeded` (as on `ravel_query_sql`), `deadline`, `unavailable`, `internal` |
 | `ravel_analyze_timeseries` | One row per series, reported as a heuristic. `max_bytes_scanned`, `max_segments` and `max_store_requests` are refused with `unsupported`. See [Analyzing a series](#analyzing-a-series) | `data`, `scope` (the range, the step alignment, the lookback), `coverage`, `accuracy` (`exact: false`, naming the heuristic), `presentation`, `budget` | `max_rows` 200 series, ceiling 5,000; past it the result is `ok_bounded` with no cursor; at most 1,000 matched series; a range of at most 11,000 steps; `max_response_bytes` 512 KiB default, 256 KiB floor; every row reports the method's minimum point count | `unauthorized` (the credential resolves to no tenant), `missing_argument` (no `query`, `time_range`, `step` or `op`), `invalid_argument` (a range refused as on `ravel_query_promql`, an unknown `op`, an empty `query`, a query that does not evaluate to a range vector), `validation` (the evaluator refused the query, such as an ambiguous match, an invalid regular expression, or a subquery resolution over its point limit), `unsupported` (an `evidence_ref`, or a per-call `max_bytes_scanned`, `max_segments` or `max_store_requests`; a stored object outside this build's reader window), `budget_exceeded` (more than 1,000 matched series, with `failure.counter` `series`; a budget or memory refusal of the evaluation, or a window too wide to resolve; see [Failure classes](#failure-classes)), `deadline` (the call's deadline elapsed), `unavailable` (a storage fault, partial coverage, the server at its concurrent-query limit, an audit event not made durable), `snapshot_invalidated` (the snapshot was invalidated under the evaluation), `internal` (corrupt stored data, an analysis that failed, a call the tool cannot serialize) |
+| `ravel_correlate_signals` | Exactly one of `alert_id`, `trace_id` or `service`; `service` needs `time_range`. Runs four phases, `resolve`, `exemplars`, `traces` and `logs`, and reports each one. See [Correlating signals](#correlating-signals) | `data` (`phase`, `kind`, `value`), `scope` (the window), `coverage`, `accuracy`, `presentation`, `budget` | `max_traces` 5, cap 20; `max_logs` 100, ceiling 5,000; `max_rows` 200 spans, ceiling 5,000; `max_response_bytes` 512 KiB default, 256 KiB floor; no cursor | `unauthorized`, `missing_argument` (`service` without `time_range`), `invalid_argument` (two starts or none, a malformed id, a zero count, an `evidence_ref`), and any class of the alerts read or the logs describe in the `resolve` phase. A later phase that fails is a `failed` phase row, not a failed call |
 
 `ravel_capabilities` and `ravel_describe_data` return metadata only. No tool
 emits an `evidence` block in this build, and no tool redeems an
@@ -323,9 +346,9 @@ and served.
 
 ### Ravel Agents tools
 
-Six more tools join `tools/list`, after the nine above, only when the server
+Six more tools join `tools/list`, after the ten above, only when the server
 is built with both the `mcp` and `agents` features and run with both `--mcp`
-and `--agents`. In every other build or run `tools/list` is the nine-tool
+and `--agents`. In every other build or run `tools/list` is the ten-tool
 catalog, byte for byte. Each call runs in process through the agents client
 route it names, with the MCP request's own headers, so the route's resolver
 and its `agents` capability check decide it: a principal without the
@@ -350,7 +373,7 @@ them.
 #### `ravel_agent_describe`
 
 - Title: Describe agent
-- Description: Ravel Agents: an agent's identity, state version, open turn and inbox depth, without its state
+- Description: An agent's identity, state version, open turn and inbox depth, without its state
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -358,12 +381,12 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_agent_send`
 
 - Title: Send to agent
-- Description: Ravel Agents: accept one input into an agent's inbox and return its operation. A repeat with the same idempotency_key returns the same operation and accepts nothing new
+- Description: Accept one input into an agent's inbox and return its operation. A repeat with the same idempotency_key returns the same operation and accepts nothing new
 - Annotations: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -373,25 +396,25 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `payload` | any JSON | no | The handler's input, any JSON value. |
 
 #### `ravel_agent_operation`
 
 - Title: Agent operation
-- Description: Ravel Agents: an operation's status, and the effect blocking it
+- Description: An operation's status, and the effect blocking it
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `operation` | string | yes | The handle a send answered. |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_agent_state`
 
 - Title: Agent state
-- Description: Ravel Agents: an agent's state at its current version, open turn and inbox
+- Description: An agent's state at its current version, open turn and inbox
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -399,12 +422,12 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_agent_events`
 
 - Title: Agent events
-- Description: Ravel Agents: an agent's events in order, one page after the cursor
+- Description: An agent's events in order, one page after the cursor
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -413,14 +436,14 @@ them.
 | `kind` | string | yes |  |
 | `cursor` | string | no | Resume after this cursor; omitted reads from the oldest event. |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Events per page; default 200, at most 1,000. |
 | `operation` | string | no | Only this operation's events. |
 
 #### `ravel_agent_blocked_effects`
 
 - Title: Blocked effects
-- Description: Ravel Agents: an agent's effects in doubt and the reconcile request that unblocks each
+- Description: An agent's effects in doubt and the reconcile request that unblocks each
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -428,7 +451,7 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 <!-- END GENERATED MCP AGENTS TOOLS -->
 
@@ -441,8 +464,8 @@ them.
 | `ravel_agent_events` | One page of the agent's events in `event_seq` order, optionally one operation's | `POST /api/v1/agents/events` | `max_rows` 200, at most 1,000; a full or byte-capped page carries `presentation.cursor`, the last event it kept | `unauthorized`, `invalid_argument`, `cursor_expired` (with a `restart_from_oldest_cursor` next step), `deadline`, `unavailable`, `internal` |
 | `ravel_agent_blocked_effects` | Effects in doubt, each with the inspector's text and the two reconcile requests that unblock it | `GET /api/v1/agents/effects` | `max_response_bytes` 512 KiB default, 256 KiB floor | `unauthorized`, `invalid_argument`, `deadline`, `unavailable`, `internal` |
 
-The `tools/list` result is 16,177 bytes with the nine tools and 24,066
-bytes with all fifteen, against a budget of 24,576 bytes. A test pins both
+The `tools/list` result is 17,011 bytes with the ten tools and 24,462
+bytes with all sixteen, against a budget of 24,576 bytes. A test pins both
 figures exactly.
 
 ### Explaining a statement
@@ -801,6 +824,75 @@ The scan budgets `max_bytes_scanned`, `max_segments` and
 service call takes no per-request scan budget; the deadline and the query
 engine's configured limits bound the read, as on `POST /api/v1/analytics`.
 
+### Correlating signals
+
+`ravel_correlate_signals` goes from one start to its traces and logs. It
+runs four phases in order, and each phase is one row of `data` whether it
+ran or not.
+
+| Phase | What it reads |
+| --- | --- |
+| `resolve` | For `alert_id`, the alert's stored transitions: in `time_range` when the call has one, otherwise in the 24 hours before the call. For every start, whether the tenant's logs index `trace_id`. |
+| `exemplars` | For an `alert_id` start, the exemplars of the alert's series in the window. The distinct trace ids, newest exemplar first, up to `max_traces`. |
+| `traces` | With trace ids, one lookup per id. Without, a search of the service's spans in the window: traces with an error span first, then by longest span, up to `max_traces`. `asked.mode` is `lookup` or `search`. |
+| `logs` | One `logs` statement: `trace_id IN (<the ids>)` in the window, up to `max_logs` rows, earliest first. It is not a join. |
+
+**The window.** An alert's id is the same each time it fires, so the call
+takes one episode: the last run of pending and firing transitions in the
+read, up to the resolved one. The window starts 15 minutes before the
+episode's first transition and ends at the resolved one, or where the read
+ends when there is none. A window over 6 hours is cut to its first 6 hours,
+with `found.window_cut` set and a warning. When the read holds only the end
+of an episode, `reasons` says that the onset is before the read. A `service`
+start, and a `trace_id` start with a `time_range`, use that range. A
+`trace_id` start without one looks the trace up over every span the tenant
+retains, and reads logs from 5 minutes before the earliest span to 5
+minutes after the latest span ends.
+
+With a window, a lookup returns only the spans that start inside it.
+
+**The service** of an alert is the first present of its labels
+`service.name`, `service_name`, `service` and `job`. It is compared with the
+stored `service.name` as it is: a `job` of the form `namespace/name` matches
+no span or log of service `name`.
+
+**The exemplar selector** comes from the alert's rule: the metric names in
+its PromQL query, and the alert's labels without the ones the rule adds. A
+label whose name PromQL cannot write, such as `service.name`, is matched
+against the returned series and listed in `asked.series_labels`. The phase is
+`skipped`, with the reason, when the rule is a SQL rule or a scalar one, when
+no loaded rule has the alert's rule id, or when the server gave its MCP route
+no rules. **The last is what `ravel-server` does in this build**, whatever
+`--alert-rules-file` it runs with: an alert start there reaches its traces
+through the service search.
+
+**Without a `trace_id` index** (`index_trace_id` off) the logs phase reads by
+window and `service.name` instead, and says so in its `reasons` and in
+`warnings`.
+
+`data` has three columns, `phase`, `kind` and `value`:
+
+| `kind` | `value` |
+| --- | --- |
+| `phase` | `status` (`ok`, `empty`, `skipped` or `failed`), `asked`, `found`, `reasons`, `store_requests`, `wire_bytes`, `segments_read`. The three figures are null on a `failed` phase, whose failed read reports no cost. |
+| `span` | one span from a lookup, keyed by `spans` column, nulls left out |
+| `trace` | one trace from a search: `trace_id`, `errored` (`1` or `0`), `longest_ns`, `spans` |
+| `log` | one log record, keyed by `logs` column, nulls left out |
+
+The four `phase` rows come first, then spans or traces, then logs, so the
+byte cap drops logs first. Nanosecond instants in `asked` and `found`, and every
+integer column of a span, trace or log, are JSON strings; counts are
+numbers.
+
+The call has one budget and one deadline. Each phase runs under what the
+phases before it left, and a phase with nothing left is `skipped` and says
+which budget ran out. The exemplar read is the exception: it takes no
+per-request scan budget, so it runs under the server's ceilings, and its
+spend is subtracted for the phases after it. A phase that fails for its
+budget or the deadline stops the later ones. `budget.actual` sums the
+finished reads, and `coverage.complete` is `false` when a phase failed or
+found no budget left.
+
 ### Which list `ravel_find_labels` returns
 
 | Arguments | List |
@@ -889,6 +981,7 @@ where the tool applied one:
 | Answer | `presentation.max_rows` | `budget.effective.max_rows` |
 | --- | --- | --- |
 | `ravel_query_sql`, `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`, `ravel_analyze_timeseries` | the call's effective `max_rows` | the same value |
+| `ravel_correlate_signals` | the call's effective `max_rows`, which counts spans; `max_logs` counts log rows | the same value |
 | `ravel_capabilities`, `ravel_find_labels`, `ravel_explain_query` | 0 | absent |
 | `ravel_describe_data` | 100, its metric families per page; the table, column and indexed key rows are not counted against it | absent |
 | any refused or failed call | 0 | absent |
@@ -932,7 +1025,8 @@ every such record of an MCP call carries:
 The record's body reads `mcp:<tool> query <status>`. A call that makes two
 service calls writes two records under one `query.id`: `ravel_search_logs`
 with `predicates` checks its keys with a `describe_data` call, then runs its
-SQL page. `ravel_find_labels` records its matcher set as `query.text`: the
+SQL page. `ravel_correlate_signals` writes one record per read it makes, each
+trace lookup included, all under the call's one `query.id`. `ravel_find_labels` records its matcher set as `query.text`: the
 selectors as the caller sent them, joined by `; ` as the HTTP routes join
 them, or `{}` when the call names no selector. Text redaction under `--audit-text redacted` follows
 `query.engine_language`, so an MCP SQL statement is redacted as SQL.
@@ -1011,6 +1105,13 @@ fewer or smaller rows.
 | The row cap stopped the result | `ok_bounded` or `ok_page` | `raise_max_rows`, also naming the tool's way to fewer rows; with `max_rows` at its 5,000 ceiling, `narrow_time_range` instead |
 | The byte cap shortened cells and dropped no row | `ok`, no cursor, unless the page carries a cursor from its source | `read_full_cells`: below the configured `max_response_bytes` ceiling, raise `max_response_bytes`, naming that ceiling; at it, the cells cannot be returned in full. Either way, the tool's own way to read more of the cell, where it has one |
 | Nothing | `ok` | none |
+
+`ravel_correlate_signals` has three caps and names a step for each one that
+cut something: `ravel_get_trace` for spans over `max_rows`,
+`ravel_search_logs` for log rows over `max_logs`, and
+`raise_max_response_bytes` for the byte cap. Each also names raising the cap,
+unless the cap is at its ceiling; with the byte cap at its ceiling the step
+is `lower_max_logs`.
 
 A step never advises raising a cap that did not bind, or one already at
 its ceiling. A result whose only cut is shortened cells is complete: no
@@ -1381,7 +1482,7 @@ build. What each tool does with an `evidence_ref` argument today:
 | Tool | An `evidence_ref` argument |
 | --- | --- |
 | `ravel_query_sql`, `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`, `ravel_analyze_timeseries` | Listed in the input schema, and refused with `unsupported` |
-| `ravel_capabilities`, `ravel_describe_data`, `ravel_explain_query`, `ravel_find_labels`, and the six Ravel Agents tools | Not in the input schema, and refused with `invalid_argument` |
+| `ravel_capabilities`, `ravel_describe_data`, `ravel_explain_query`, `ravel_find_labels`, `ravel_correlate_signals`, and the six Ravel Agents tools | Not in the input schema, and refused with `invalid_argument` |
 
 The refusal comes before the tool reads anything, with no rows. A JSON
 `null` is an absent argument and is not refused.

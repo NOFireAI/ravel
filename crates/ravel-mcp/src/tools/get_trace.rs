@@ -763,7 +763,11 @@ fn request(args: Value) -> Result<Call, Failure> {
         _ => None,
     };
     Ok(Call {
-        lookup: TraceLookupRequest { trace_id, window },
+        lookup: TraceLookupRequest {
+            trace_id,
+            window,
+            budgets: None,
+        },
         logs,
     })
 }
@@ -790,7 +794,7 @@ fn logs_call(trace_id: &[u8; 16], window: ravel_types::TimeRange) -> LogsCall {
     }
 }
 
-fn parse_trace_id(raw: &str) -> Result<[u8; 16], Failure> {
+pub(super) fn parse_trace_id(raw: &str) -> Result<[u8; 16], Failure> {
     let invalid_id = || invalid(format!("trace_id {raw:?} is not 32 hexadecimal characters"));
     let bytes = raw.as_bytes();
     if bytes.len() != 32 {

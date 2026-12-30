@@ -330,7 +330,7 @@ mod with_mcp {
                 .expect("the client reaches the server");
 
         let tools = client.list_all_tools().await.expect("tools/list answers");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
 
         let before = total_store_calls(&metrics);
         let result = client
@@ -4543,5 +4543,1044 @@ mod with_mcp {
 
         client.cancel().await.expect("client stops");
         running.shutdown().await.expect("server stops");
+    }
+
+    // ravel_correlate_signals (ADR-5697 decision 7).
+
+    const MINUTE_NS: i64 = 60 * NS_PER_SEC;
+    const HOUR_NS: i64 = 60 * MINUTE_NS;
+    const LATENCY_RULE: &str = "HighLatency";
+    const TRACE_OLD: [u8; 16] = [0x0d; 16];
+    const TRACE_OTHER: [u8; 16] = [0xcd; 16];
+
+    /// Two rules of [`TENANT`]: one PromQL rule that adds a `severity` label
+    /// to its series' labels, and one SQL rule, whose alert carries only the
+    /// rule's own labels.
+    const CORRELATE_RULES: &str = r#"{
+      "rules": [
+        {
+          "tenant": "acme",
+          "rule_id": "HighLatency",
+          "promql": "latency_seconds > 1",
+          "condition": {"type": "threshold", "op": "gt", "value": 1},
+          "labels": {"severity": "page"}
+        },
+        {
+          "tenant": "acme",
+          "rule_id": "ErrorLogs",
+          "sql": "SELECT body FROM logs WHERE severity_num >= 17",
+          "condition": {"type": "non_empty_result"},
+          "labels": {"severity": "page", "service": "checkout"}
+        }
+      ]
+    }"#;
+
+    /// The start of the current hour, waiting out the hour's last seconds so
+    /// a test's calls all resolve inside one hour and list the same buckets.
+    async fn this_hour_ns() -> i64 {
+        loop {
+            let now_ns = wall_now_ns();
+            let into = now_ns.rem_euclid(HOUR_NS);
+            if into < HOUR_NS - 40 * NS_PER_SEC {
+                return now_ns - into;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// The writer, extent and row count of one object [`put_object`] commits.
+    struct ObjectSpec {
+        signal: ravel_types::Signal,
+        shard: u32,
+        writer_seq: u64,
+        rows: u64,
+        min_ts_ns: i64,
+        max_ts_ns: i64,
+        format_version: u32,
+    }
+
+    fn object_writer() -> uuid::Uuid {
+        uuid::Uuid::from_u128(5_697)
+    }
+
+    /// Put one data object and its commit record, in the ingest hour of its
+    /// earliest row.
+    async fn put_object(store: &dyn ObjectStoreBackend, spec: ObjectSpec, bytes: bytes::Bytes) {
+        use ravel_commit::publish::RetryPolicy;
+        use ravel_commit::record::NewCommitRecord;
+        use ravel_commit::{keys, publish, record};
+
+        let rec = record::build(NewCommitRecord {
+            tenant_hash: expected_tenant(),
+            signal: spec.signal,
+            shard: spec.shard,
+            writer_id: object_writer(),
+            writer_epoch: 1,
+            writer_seq: spec.writer_seq,
+            object_size: bytes.len() as u64,
+            content_hash: *blake3::hash(&bytes).as_bytes(),
+            sample_count: spec.rows,
+            series_count: 1,
+            min_event_ts_ns: spec.min_ts_ns,
+            max_event_ts_ns: spec.max_ts_ns,
+            min_ingest_ts_ns: spec.min_ts_ns,
+            max_ingest_ts_ns: spec.max_ts_ns,
+            segment_format_version: spec.format_version,
+            created_unix_ns: spec.min_ts_ns,
+            ingest_hour_bucket: u32::try_from(spec.min_ts_ns / HOUR_NS).expect("an hour bucket"),
+        })
+        .expect("valid commit record");
+        store
+            .put(
+                &keys::reconstruct_data_key(&rec).expect("data key"),
+                bytes,
+                ravel_object_store::PutOptions::default(),
+            )
+            .await
+            .expect("put data object");
+        publish::publish(store, &rec, &RetryPolicy::default())
+            .await
+            .expect("publish");
+    }
+
+    fn correlate_rules() -> HashMap<ravel_types::TenantHash, Vec<ravel_alerting::Rule>> {
+        ravel_server::alerting::parse_rules(CORRELATE_RULES).expect("the rules parse")
+    }
+
+    /// Write one transition record per `(ts_ns, state)` of the alert `rule_id`
+    /// raises for a series carrying `series_labels`, and return its id. The
+    /// labels are merged the way the evaluator merges them.
+    async fn publish_alert(
+        store: &dyn ObjectStoreBackend,
+        rule_id: &str,
+        series_labels: &[(&str, &str)],
+        transitions: &[(i64, ravel_alerting::AlertState)],
+    ) -> String {
+        let rules = correlate_rules();
+        let rule = rules[&expected_tenant()]
+            .iter()
+            .find(|rule| rule.rule_id == rule_id)
+            .expect("the rule is in the file");
+        let mut labels = rule.labels.clone();
+        labels.extend(
+            series_labels
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        );
+        let instance = ravel_alerting::AlertInstance::new(rule_id, labels);
+        for (index, (ts_ns, state)) in transitions.iter().enumerate() {
+            let writer_seq = index as u64 + 1;
+            let alert = ravel_alerting::build_instance_transition_record(
+                rule, &instance, *state, 0, *ts_ns,
+            );
+            let bytes = ravel_alerting::encode_record_object(
+                &alert,
+                ravel_logseg::RlogConfig::default(),
+                ravel_logseg::ObjectIdentity {
+                    tenant_hash: expected_tenant().0,
+                    shard: ravel_server::alerting::ALERT_SHARD,
+                    writer_id: object_writer().into_bytes(),
+                    writer_epoch: 1,
+                    writer_seq,
+                },
+            )
+            .expect("encode the transition");
+            let spec = ObjectSpec {
+                signal: ravel_types::Signal::Alerts,
+                shard: ravel_server::alerting::ALERT_SHARD,
+                writer_seq,
+                rows: 1,
+                min_ts_ns: *ts_ns,
+                max_ts_ns: *ts_ns,
+                format_version: u32::from(ravel_ingest::LOG_SEGMENT_FORMAT_VERSION),
+            };
+            put_object(store, spec, bytes::Bytes::from(bytes)).await;
+        }
+        hex_id(instance.alert_id.0)
+    }
+
+    /// One metrics object: a `latency_seconds` series of `service` with one
+    /// sample and one exemplar per `(ts_ns, trace_id)`.
+    async fn publish_exemplars(
+        store: &dyn ObjectStoreBackend,
+        writer_seq: u64,
+        service: &str,
+        exemplars: &[(i64, [u8; 16])],
+    ) {
+        use ravel_segment::{
+            ExemplarInput, IngestBounds, SegmentIdentity, SegmentWriter, SeriesInputV3,
+            SeriesValues,
+        };
+        use ravel_types::{Label, LabelSet, Sample, SeriesId};
+
+        let label = |name: &str, value: &str| Label {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let labels = LabelSet::new(vec![
+            label("__name__", "latency_seconds"),
+            label("route", "/pay"),
+            label("service.name", service),
+        ])
+        .expect("valid labels");
+        let series_id =
+            SeriesId::compute(&TenantId::new(TENANT), "latency_seconds", &labels).expect("id");
+        let mut samples: Vec<Sample> = exemplars
+            .iter()
+            .map(|&(ts_ns, _)| Sample { ts_ns, value: 2.0 })
+            .collect();
+        samples.sort_by_key(|sample| sample.ts_ns);
+        let (min_ts_ns, max_ts_ns) = (samples[0].ts_ns, samples[samples.len() - 1].ts_ns);
+        let written = SegmentWriter::write_histograms_with_exemplars(
+            vec![SeriesInputV3 {
+                series_id,
+                labels,
+                values: SeriesValues::Scalar(samples),
+            }],
+            SegmentIdentity {
+                tenant_hash: expected_tenant().0,
+                shard: 0,
+                writer_id: object_writer().to_string(),
+                writer_epoch: 1,
+                writer_seq,
+            },
+            IngestBounds {
+                min_ingest_ts_ns: min_ts_ns,
+                max_ingest_ts_ns: max_ts_ns,
+            },
+            exemplars
+                .iter()
+                .map(|&(ts_ns, trace_id)| ExemplarInput {
+                    series_id,
+                    ts_ns,
+                    value: 2.0,
+                    trace_id,
+                    span_id: [0x01; 8],
+                    attrs: Vec::new(),
+                })
+                .collect(),
+        )
+        .expect("write the segment");
+        let spec = ObjectSpec {
+            signal: ravel_types::Signal::Metrics,
+            shard: 0,
+            writer_seq,
+            rows: written.summary.sample_count,
+            min_ts_ns,
+            max_ts_ns,
+            format_version: 6,
+        };
+        put_object(store, spec, written.bytes).await;
+    }
+
+    /// `(trace_id, span number, start_ts_ns, duration_ns, error)`.
+    type ServiceSpan = ([u8; 16], u8, i64, i64, bool);
+
+    /// One RSPAN object of service `checkout`.
+    async fn publish_service_spans(
+        store: &dyn ObjectStoreBackend,
+        writer_seq: u64,
+        spans: &[ServiceSpan],
+    ) {
+        let mut writer = ravel_rspan::RspanWriter::new(
+            ravel_rspan::RspanConfig::default(),
+            ravel_rspan::ObjectIdentity {
+                tenant_hash: expected_tenant().0,
+                shard: 0,
+                writer_id: object_writer().into_bytes(),
+                writer_epoch: 1,
+                writer_seq,
+            },
+        );
+        for &(trace_id, number, start_ts_ns, duration_ns, error) in spans {
+            writer.push(ravel_rspan::SpanRecord {
+                trace_id,
+                span_id: [number; 8],
+                parent_span_id: (number > 1).then_some([1; 8]),
+                name: format!("op-{number}"),
+                start_ts_ns,
+                end_ts_ns: start_ts_ns + duration_ns,
+                status_code: if error {
+                    ravel_rspan::StatusCode::Error
+                } else {
+                    ravel_rspan::StatusCode::Ok
+                },
+                status_message: None,
+                attrs: vec![("service.name".to_string(), "checkout".to_string())],
+            });
+        }
+        let bytes = writer.finish().expect("finish the rspan object");
+        let spec = ObjectSpec {
+            signal: ravel_types::Signal::Spans,
+            shard: 0,
+            writer_seq,
+            rows: spans.len() as u64,
+            min_ts_ns: spans.iter().map(|span| span.2).min().expect("a span"),
+            max_ts_ns: spans
+                .iter()
+                .map(|span| span.2 + span.3)
+                .max()
+                .expect("a span"),
+            format_version: u32::from(ravel_ingest::SPAN_SEGMENT_FORMAT_VERSION),
+        };
+        put_object(store, spec, bytes::Bytes::from(bytes)).await;
+    }
+
+    /// `(ts_ns, body, trace_id)`.
+    type ServiceLog<'a> = (i64, &'a str, Option<[u8; 16]>);
+
+    /// One RLOG object of `service`, with the `trace_id` key index ingest
+    /// writes for a tenant that has `index_trace_id` on.
+    async fn publish_service_logs(
+        store: &dyn ObjectStoreBackend,
+        writer_seq: u64,
+        service: &str,
+        logs: &[ServiceLog<'_>],
+    ) {
+        use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
+
+        let resource = vec![(
+            "service.name".to_string(),
+            AttrValue::Str(service.to_string()),
+        )];
+        let mut writer = RlogWriter::new(
+            RlogConfig::default(),
+            ravel_logseg::ObjectIdentity {
+                tenant_hash: expected_tenant().0,
+                shard: 0,
+                writer_id: object_writer().into_bytes(),
+                writer_epoch: 1,
+                writer_seq,
+            },
+        )
+        .with_key_index_fields(vec![(
+            "trace_id".to_string(),
+            ravel_logseg::key_index::KeyType::Id16,
+        )]);
+        for &(ts_ns, body, trace_id) in logs {
+            writer
+                .push(LogRecord {
+                    stream_id: ravel_types::logstream::log_stream_id(
+                        &resource,
+                        "scope",
+                        "1.0",
+                        &[],
+                    ),
+                    stream_attrs: stream_attrs_bytes(&resource, "scope", "1.0", &[]),
+                    ts_ns,
+                    observed_ts_ns: ts_ns,
+                    severity_num: 9,
+                    severity_text: "INFO".into(),
+                    body: body.into(),
+                    trace_id,
+                    span_id: None,
+                    flags: 0,
+                    attrs: Vec::new(),
+                })
+                .expect("push a log record");
+        }
+        let bytes = writer.finish().expect("finish the rlog object");
+        let spec = ObjectSpec {
+            signal: ravel_types::Signal::Logs,
+            shard: 0,
+            writer_seq,
+            rows: logs.len() as u64,
+            min_ts_ns: logs.iter().map(|log| log.0).min().expect("a log"),
+            max_ts_ns: logs.iter().map(|log| log.0).max().expect("a log"),
+            format_version: u32::from(ravel_ingest::LOG_SEGMENT_FORMAT_VERSION),
+        };
+        put_object(store, spec, bytes::Bytes::from(bytes)).await;
+    }
+
+    async fn turn_on_index_trace_id(store: &dyn ObjectStoreBackend) {
+        let mut config =
+            ravel_catalog::TenantConfig::new(ravel_catalog::TenantLifecycleState::Active);
+        config
+            .set_index_trace_id(true, ravel_catalog::StorageLayoutWrite::ReadersRolledOut)
+            .expect("the writer opted in");
+        ravel_catalog::set_tenant_config(store, &expected_tenant(), &config, wall_now_ns())
+            .await
+            .expect("tenant config written");
+    }
+
+    type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
+
+    /// A started server, and a client of `POST /mcp` mounted from that
+    /// server's own query service by `router_with_alert_rules`, with
+    /// [`CORRELATE_RULES`] loaded.
+    struct Correlator {
+        running: ravel_server::Running,
+        client: Client,
+        listener: tokio::task::JoinHandle<()>,
+    }
+
+    impl Correlator {
+        async fn start(store: Arc<dyn ObjectStoreBackend>) -> Correlator {
+            let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
+            let running = start_server(store, metrics, mcp_on()).await;
+            let service = running
+                .query_service
+                .clone()
+                .expect("query mode has a query service");
+            let settings = ravel_server::mcp::McpSettings {
+                allowed_origins: Vec::new(),
+                max_body_bytes: 64 * 1024,
+                engine_config: ravel_query::EngineConfig::default(),
+                budget_config: McpBudgetConfig::default(),
+                protection_horizon_ns: ravel_maintain::GcConfigValues::maintain_defaults()
+                    .protection_horizon_ns,
+                clock: Arc::new(ravel_ingest::SystemClock),
+                agents: None,
+            };
+            let router = ravel_server::mcp::router_with_alert_rules(
+                service,
+                settings,
+                Arc::new(correlate_rules()),
+            )
+            .expect("the router mounts");
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind a loopback port");
+            let url = format!("http://{}/mcp", socket.local_addr().expect("an address"));
+            let listener = tokio::spawn(async move {
+                axum::serve(socket, router).await.expect("serve the route");
+            });
+            let transport = StreamableHttpClientTransport::from_config(
+                StreamableHttpClientTransportConfig::with_uri(url).auth_header(TOKEN),
+            );
+            let client =
+                ().serve_with_lifecycle(transport, current_revision())
+                    .await
+                    .expect("the client reaches the route");
+            Correlator {
+                running,
+                client,
+                listener,
+            }
+        }
+
+        async fn correlate(&self, arguments: serde_json::Value) -> serde_json::Value {
+            let (is_error, answer) = call(&self.client, "ravel_correlate_signals", arguments).await;
+            assert_eq!(is_error, Some(false), "{answer}");
+            answer
+        }
+
+        async fn stop(self) {
+            self.client.cancel().await.expect("client stops");
+            self.listener.abort();
+            self.running.shutdown().await.expect("server stops");
+        }
+    }
+
+    /// One call of the tool on a fresh server over `store`.
+    async fn correlate_once(
+        store: &Arc<dyn ObjectStoreBackend>,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        let correlator = Correlator::start(Arc::clone(store)).await;
+        let answer = correlator.correlate(arguments).await;
+        correlator.stop().await;
+        answer
+    }
+
+    fn memory() -> Arc<dyn ObjectStoreBackend> {
+        Arc::new(MemoryStore::new())
+    }
+
+    /// The `value` cells of the rows of `phase` and `kind`.
+    fn correlated<'a>(
+        answer: &'a serde_json::Value,
+        phase: &str,
+        kind: &str,
+    ) -> Vec<&'a serde_json::Value> {
+        answer["data"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .filter(|row| row[0] == phase && row[1] == kind)
+            .map(|row| &row[2])
+            .collect()
+    }
+
+    fn phase<'a>(answer: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        let rows = correlated(answer, name, "phase");
+        assert_eq!(rows.len(), 1, "one {name} phase row in {answer}");
+        rows[0]
+    }
+
+    fn phase_says(answer: &serde_json::Value, name: &str, says: &str) {
+        let reasons = phase(answer, name)["reasons"].to_string();
+        assert!(reasons.contains(says), "{name}: {says:?} not in {reasons}");
+    }
+
+    fn log_bodies(answer: &serde_json::Value) -> Vec<&str> {
+        correlated(answer, "logs", "log")
+            .iter()
+            .map(|log| log["body"].as_str().expect("a body"))
+            .collect()
+    }
+
+    fn hex_id(id: [u8; 16]) -> String {
+        id.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn range_ns(start_ns: i64, end_ns: i64) -> serde_json::Value {
+        serde_json::json!({"start_ns": start_ns.to_string(), "end_ns": end_ns.to_string()})
+    }
+
+    const CHECKOUT: [(&str, &str); 2] = [("service.name", "checkout"), ("route", "/pay")];
+
+    /// A tenant with two episodes of one alert, six hours apart. The later
+    /// one is pending at `later + 20 min`, firing at 25 and resolved at 50,
+    /// so its window is `later + 5 min` to `later + 50 min`. Each episode has
+    /// its own exemplar, trace and log line; a second service has an exemplar
+    /// in the later window.
+    async fn two_episodes(store: &dyn ObjectStoreBackend, later: i64) -> String {
+        use ravel_alerting::AlertState::{Firing, Pending, Resolved};
+        let earlier = later - 6 * HOUR_NS;
+        let id = publish_alert(
+            store,
+            LATENCY_RULE,
+            &CHECKOUT,
+            &[
+                (earlier + 20 * MINUTE_NS, Pending),
+                (earlier + 25 * MINUTE_NS, Firing),
+                (earlier + 50 * MINUTE_NS, Resolved),
+                (later + 20 * MINUTE_NS, Pending),
+                (later + 25 * MINUTE_NS, Firing),
+                (later + 50 * MINUTE_NS, Resolved),
+            ],
+        )
+        .await;
+        publish_exemplars(
+            store,
+            1,
+            "checkout",
+            &[(earlier + 30 * MINUTE_NS, TRACE_OLD)],
+        )
+        .await;
+        publish_exemplars(store, 2, "checkout", &[(later + 30 * MINUTE_NS, TRACE_T)]).await;
+        publish_exemplars(
+            store,
+            3,
+            "billing",
+            &[(later + 31 * MINUTE_NS, TRACE_OTHER)],
+        )
+        .await;
+        publish_service_spans(
+            store,
+            1,
+            &[(TRACE_OLD, 1, earlier + 30 * MINUTE_NS, 1_000, false)],
+        )
+        .await;
+        publish_service_spans(
+            store,
+            2,
+            &[
+                (TRACE_T, 1, later + 30 * MINUTE_NS, 3_000, false),
+                (TRACE_T, 2, later + 30 * MINUTE_NS + 1_000, 1_000, false),
+                (TRACE_T, 3, later + 30 * MINUTE_NS + 2_000, 500, true),
+                (TRACE_OTHER, 1, later + 31 * MINUTE_NS, 9_000, false),
+            ],
+        )
+        .await;
+        publish_service_logs(
+            store,
+            1,
+            "checkout",
+            &[(earlier + 30 * MINUTE_NS, "old trace", Some(TRACE_OLD))],
+        )
+        .await;
+        publish_service_logs(
+            store,
+            2,
+            "checkout",
+            &[
+                (later + 29 * MINUTE_NS, "no trace", None),
+                (later + 30 * MINUTE_NS, "charge started", Some(TRACE_T)),
+                (later + 31 * MINUTE_NS, "other trace", Some(TRACE_OTHER)),
+                (later + 32 * MINUTE_NS, "charge failed", Some(TRACE_T)),
+                (later + 55 * MINUTE_NS, "after the window", Some(TRACE_T)),
+            ],
+        )
+        .await;
+        id
+    }
+
+    /// From an alert to its exemplar's trace and that trace's logs, through
+    /// `POST /mcp`: the ids, the spans, the log rows, the window and every
+    /// phase's store requests are exact.
+    ///
+    /// FLIP: a selector that keeps the rule's own `severity` label matches no
+    /// series, so there is no exemplar and the traces come from a search.
+    /// FLIP: a window over every transition of the id starts at the earlier
+    /// episode and finds its trace.
+    /// FLIP: a logs phase that reads by window and service while the index is
+    /// on returns the lines of no trace and of the other one.
+    #[tokio::test]
+    async fn correlate_signals_from_alert_reaches_trace_and_logs() {
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let id = two_episodes(store.as_ref(), later).await;
+        turn_on_index_trace_id(store.as_ref()).await;
+
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(answer["status"], "ok", "{answer}");
+        assert_eq!(answer["coverage"]["complete"], true, "{answer}");
+
+        let window = range_ns(later + 5 * MINUTE_NS, later + 50 * MINUTE_NS);
+        let resolve = phase(&answer, "resolve");
+        assert_eq!(resolve["found"]["window"], window, "{answer}");
+        assert_eq!(answer["scope"]["time_range"], window);
+        assert_eq!(resolve["found"]["window_cut"], false);
+        assert_eq!(resolve["found"]["service"], "checkout");
+        assert_eq!(resolve["found"]["transitions"], 3);
+
+        let exemplars = phase(&answer, "exemplars");
+        assert_eq!(
+            exemplars["asked"]["selector"],
+            "{__name__=\"latency_seconds\",route=\"/pay\"}"
+        );
+        assert_eq!(
+            exemplars["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_T)])
+        );
+
+        assert_eq!(phase(&answer, "traces")["asked"]["mode"], "lookup");
+        let spans: Vec<(&serde_json::Value, &serde_json::Value)> =
+            correlated(&answer, "traces", "span")
+                .iter()
+                .map(|span| (&span["trace_id"], &span["name"]))
+                .collect();
+        let trace = serde_json::json!(hex_id(TRACE_T));
+        let names = ["op-1", "op-2", "op-3"].map(|name| serde_json::json!(name));
+        assert_eq!(
+            spans,
+            [
+                (&trace, &names[0]),
+                (&trace, &names[1]),
+                (&trace, &names[2])
+            ]
+        );
+
+        assert_eq!(phase(&answer, "logs")["asked"]["mode"], "trace_ids");
+        assert_eq!(log_bodies(&answer), ["charge started", "charge failed"]);
+
+        let requests = ["resolve", "exemplars", "traces", "logs"].map(|name| {
+            phase(&answer, name)["store_requests"]
+                .as_u64()
+                .expect("a count")
+        });
+        assert_eq!(requests, [24, 9, 7, 5], "{answer}");
+        assert_eq!(
+            answer["budget"]["actual"]["store_requests"],
+            requests.iter().sum::<u64>()
+        );
+        for name in ["resolve", "exemplars", "traces", "logs"] {
+            assert!(
+                phase(&answer, name)["wire_bytes"].as_u64() > Some(0),
+                "{name} read bytes: {answer}"
+            );
+        }
+    }
+
+    /// The two episodes of one alert id are never merged: without a range the
+    /// later one answers (above), and a range over the earlier one gives that
+    /// one alone.
+    #[tokio::test]
+    async fn correlate_signals_time_range_picks_the_episode_inside_it() {
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let earlier = later - 6 * HOUR_NS;
+        let id = two_episodes(store.as_ref(), later).await;
+        turn_on_index_trace_id(store.as_ref()).await;
+        let answer = correlate_once(
+            &store,
+            serde_json::json!({
+                "alert_id": id, "time_range": range_ns(earlier, earlier + HOUR_NS),
+            }),
+        )
+        .await;
+        assert_eq!(
+            phase(&answer, "resolve")["found"]["window"],
+            range_ns(earlier + 5 * MINUTE_NS, earlier + 50 * MINUTE_NS)
+        );
+        assert_eq!(
+            phase(&answer, "exemplars")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_OLD)])
+        );
+        assert_eq!(log_bodies(&answer), ["old trace"]);
+    }
+
+    /// An episode of eight hours is cut to the first six hours of its window,
+    /// which keeps the exemplar at the onset and drops the one near the end.
+    #[tokio::test]
+    async fn correlate_signals_cuts_a_long_episode_to_its_first_six_hours() {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        let store = memory();
+        let onset = this_hour_ns().await - 10 * HOUR_NS + 20 * MINUTE_NS;
+        let id = publish_alert(
+            store.as_ref(),
+            LATENCY_RULE,
+            &CHECKOUT,
+            &[(onset, Firing), (onset + 8 * HOUR_NS, Resolved)],
+        )
+        .await;
+        publish_exemplars(store.as_ref(), 1, "checkout", &[(onset, TRACE_T)]).await;
+        publish_exemplars(
+            store.as_ref(),
+            2,
+            "checkout",
+            &[(onset + 7 * HOUR_NS, TRACE_OLD)],
+        )
+        .await;
+        turn_on_index_trace_id(store.as_ref()).await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        let start = onset - 15 * MINUTE_NS;
+        let resolve = phase(&answer, "resolve");
+        assert_eq!(
+            resolve["found"]["window"],
+            range_ns(start, start + 6 * HOUR_NS)
+        );
+        assert_eq!(resolve["found"]["window_cut"], true);
+        phase_says(&answer, "resolve", "was cut to its first 6 hours");
+        assert_eq!(
+            phase(&answer, "exemplars")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_T)])
+        );
+    }
+
+    /// A SQL rule's alert names no metric: the exemplars phase says so and
+    /// reads nothing, and the traces come from a search of the service, the
+    /// one with an error first, then the longest.
+    #[tokio::test]
+    async fn correlate_signals_from_a_sql_rule_alert_searches_the_service() {
+        use ravel_alerting::AlertState::Firing;
+        let store = memory();
+        let hour = this_hour_ns().await - HOUR_NS;
+        let id = publish_alert(
+            store.as_ref(),
+            "ErrorLogs",
+            &[],
+            &[(hour + 20 * MINUTE_NS, Firing)],
+        )
+        .await;
+        let at = hour + 21 * MINUTE_NS;
+        publish_service_spans(
+            store.as_ref(),
+            1,
+            &[
+                (TRACE_OLD, 1, at, 5_000, false),
+                (TRACE_OTHER, 1, at, 9_000, false),
+                (TRACE_T, 1, at, 1_000, true),
+            ],
+        )
+        .await;
+        publish_service_logs(
+            store.as_ref(),
+            1,
+            "checkout",
+            &[
+                (at, "of the failed trace", Some(TRACE_T)),
+                (at + 1, "of the third trace", Some(TRACE_OLD)),
+            ],
+        )
+        .await;
+        turn_on_index_trace_id(store.as_ref()).await;
+        let answer =
+            correlate_once(&store, serde_json::json!({"alert_id": id, "max_traces": 2})).await;
+        let exemplars = phase(&answer, "exemplars");
+        assert_eq!(exemplars["status"], "skipped", "{answer}");
+        assert_eq!(exemplars["store_requests"], 0);
+        phase_says(&answer, "exemplars", "rule ErrorLogs is a SQL rule");
+        let traces = phase(&answer, "traces");
+        assert_eq!(traces["asked"]["mode"], "search");
+        assert_eq!(
+            traces["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_T), hex_id(TRACE_OTHER)])
+        );
+        assert_eq!(correlated(&answer, "traces", "trace").len(), 2);
+        assert_eq!(log_bodies(&answer), ["of the failed trace"]);
+    }
+
+    /// No exemplar in the window: the phase is `empty`, the search fallback
+    /// runs, and both are stated.
+    #[tokio::test]
+    async fn correlate_signals_without_exemplars_falls_back_to_a_search() {
+        use ravel_alerting::AlertState::Firing;
+        let store = memory();
+        let hour = this_hour_ns().await - HOUR_NS;
+        let id = publish_alert(
+            store.as_ref(),
+            LATENCY_RULE,
+            &CHECKOUT,
+            &[(hour + 20 * MINUTE_NS, Firing)],
+        )
+        .await;
+        publish_service_spans(
+            store.as_ref(),
+            1,
+            &[(TRACE_T, 1, hour + 21 * MINUTE_NS, 1_000, false)],
+        )
+        .await;
+        turn_on_index_trace_id(store.as_ref()).await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(phase(&answer, "exemplars")["status"], "empty", "{answer}");
+        phase_says(&answer, "exemplars", "no exemplar with a trace id");
+        let traces = phase(&answer, "traces");
+        assert_eq!(traces["asked"]["mode"], "search");
+        assert_eq!(
+            traces["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_T)])
+        );
+        assert_eq!(phase(&answer, "logs")["status"], "empty");
+        phase_says(&answer, "logs", "no log record matches");
+    }
+
+    /// With `index_trace_id` off the logs phase reads by window and service,
+    /// so the lines of no trace and of the other trace come back too, and the
+    /// answer says the index is off.
+    #[tokio::test]
+    async fn correlate_signals_without_the_trace_index_scopes_logs_by_service() {
+        let store = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let id = two_episodes(store.as_ref(), later).await;
+        publish_service_logs(
+            store.as_ref(),
+            3,
+            "billing",
+            &[(later + 30 * MINUTE_NS, "another service", None)],
+        )
+        .await;
+        let answer = correlate_once(&store, serde_json::json!({"alert_id": id})).await;
+        assert_eq!(phase(&answer, "logs")["asked"]["mode"], "service");
+        phase_says(&answer, "logs", "index_trace_id is off");
+        assert!(
+            answer["warnings"]
+                .to_string()
+                .contains("index_trace_id is off"),
+            "{answer}"
+        );
+        assert_eq!(
+            log_bodies(&answer),
+            ["no trace", "charge started", "other trace", "charge failed"]
+        );
+    }
+
+    /// A `trace_id` start without a range reads the trace once and its logs
+    /// from 5 minutes before the first span to 5 minutes after the last ends;
+    /// an id with no span has no window, so its logs phase is skipped. Both
+    /// through the route `ravel_server::start` mounts.
+    #[tokio::test]
+    async fn correlate_signals_from_a_trace_takes_its_logs_window_from_the_spans() {
+        let (store, metrics) = instrumented_memory();
+        let at = this_hour_ns().await - 2 * HOUR_NS + 30 * MINUTE_NS;
+        publish_service_spans(
+            store.as_ref(),
+            1,
+            &[
+                (TRACE_T, 1, at, 1_000, false),
+                (TRACE_T, 2, at + MINUTE_NS, 2_000, false),
+            ],
+        )
+        .await;
+        let (start, end) = (at - 5 * MINUTE_NS, at + 6 * MINUTE_NS + 2_000);
+        publish_service_logs(
+            store.as_ref(),
+            1,
+            "checkout",
+            &[
+                (start - 1, "too early", Some(TRACE_T)),
+                (start, "first", Some(TRACE_T)),
+                (end - 1, "last", Some(TRACE_T)),
+                (end, "too late", Some(TRACE_T)),
+            ],
+        )
+        .await;
+        turn_on_index_trace_id(store.as_ref()).await;
+        let running = start_server(store, metrics, mcp_on()).await;
+        let client =
+            ().serve_with_lifecycle(transport(&running), current_revision())
+                .await
+                .expect("the client reaches the server");
+
+        let (_, found) = call(
+            &client,
+            "ravel_correlate_signals",
+            serde_json::json!({"trace_id": hex_id(TRACE_T)}),
+        )
+        .await;
+        assert_eq!(phase(&found, "exemplars")["status"], "skipped", "{found}");
+        assert_eq!(correlated(&found, "traces", "span").len(), 2);
+        assert_eq!(
+            phase(&found, "logs")["asked"]["window"],
+            range_ns(start, end)
+        );
+        assert_eq!(log_bodies(&found), ["first", "last"]);
+
+        let (is_error, unknown) = call(
+            &client,
+            "ravel_correlate_signals",
+            serde_json::json!({"trace_id": hex_id(TRACE_OTHER)}),
+        )
+        .await;
+        assert_eq!(is_error, Some(false), "{unknown}");
+        assert_eq!(phase(&unknown, "traces")["status"], "empty");
+        phase_says(&unknown, "traces", "no stored span has this trace id");
+        assert_eq!(phase(&unknown, "logs")["status"], "skipped");
+        phase_says(&unknown, "logs", "no window to read logs in");
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+
+    /// Two starts, or none, is `invalid_argument` before any store call, and
+    /// the route `ravel_server::start` mounts has no alert rules: an alert
+    /// start there skips the exemplars phase and says why.
+    #[tokio::test]
+    async fn correlate_signals_on_the_started_route_refuses_and_names_its_missing_rules() {
+        let (store, metrics) = instrumented_memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let id = two_episodes(store.as_ref(), later).await;
+        turn_on_index_trace_id(store.as_ref()).await;
+        let mut config = server_config(mcp_on());
+        config.alerting.rules = Arc::new(correlate_rules());
+        let running = start_with(config, store, Arc::clone(&metrics)).await;
+        let client =
+            ().serve_with_lifecycle(transport(&running), current_revision())
+                .await
+                .expect("the client reaches the server");
+
+        let before = total_store_calls(&metrics);
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({"alert_id": id, "trace_id": hex_id(TRACE_T)}),
+        ] {
+            let (is_error, refused) = call(&client, "ravel_correlate_signals", arguments).await;
+            assert_eq!(is_error, Some(true), "{refused}");
+            assert_eq!(refused["failure"]["class"], "invalid_argument");
+            assert!(
+                refused["failure"]["message"]
+                    .to_string()
+                    .contains("exactly one of alert_id, trace_id or service"),
+                "{refused}"
+            );
+        }
+        assert_eq!(total_store_calls(&metrics), before);
+
+        let (_, answer) = call(
+            &client,
+            "ravel_correlate_signals",
+            serde_json::json!({"alert_id": id}),
+        )
+        .await;
+        assert_eq!(phase(&answer, "exemplars")["status"], "skipped", "{answer}");
+        phase_says(
+            &answer,
+            "exemplars",
+            "does not give its MCP route the alert rules",
+        );
+        assert_eq!(phase(&answer, "traces")["asked"]["mode"], "search");
+
+        client.cancel().await.expect("client stops");
+        running.shutdown().await.expect("server stops");
+    }
+
+    /// The logs phase against its SQL twin, the literal `trace_id IN` list of
+    /// the same ids over the same window, at 1, 5 and 20 ids on a tenant of 24
+    /// log objects with one trace each: no more store requests, no more
+    /// objects opened, and the same number of rows. Each side runs on its own
+    /// server after one logs describe, which the tool's resolve phase also
+    /// makes, so neither is warmer. No fold ran, so each side opens all 24
+    /// objects to probe their key index.
+    ///
+    /// FLIP: a logs phase that reads by window and service asks for no trace
+    /// ids and returns all 24 lines.
+    #[tokio::test]
+    async fn correlate_signals_logs_phase_costs_no_more_than_its_sql_twin() {
+        use ravel_alerting::AlertState::{Firing, Resolved};
+        let store = memory();
+        let hour = this_hour_ns().await - 2 * HOUR_NS;
+        let id = publish_alert(
+            store.as_ref(),
+            LATENCY_RULE,
+            &CHECKOUT,
+            &[
+                (hour + 20 * MINUTE_NS, Firing),
+                (hour + 50 * MINUTE_NS, Resolved),
+            ],
+        )
+        .await;
+        let traces: Vec<[u8; 16]> = (1..=24).map(|n| [n; 16]).collect();
+        let at = |index: usize| hour + 25 * MINUTE_NS + index as i64 * NS_PER_SEC;
+        let exemplars: Vec<(i64, [u8; 16])> = traces
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (at(index), *id))
+            .collect();
+        publish_exemplars(store.as_ref(), 1, "checkout", &exemplars).await;
+        let spans: Vec<ServiceSpan> = exemplars
+            .iter()
+            .map(|&(ts_ns, id)| (id, 1, ts_ns, 1_000, false))
+            .collect();
+        publish_service_spans(store.as_ref(), 1, &spans).await;
+        for (index, (ts_ns, id)) in exemplars.iter().enumerate() {
+            publish_service_logs(
+                store.as_ref(),
+                index as u64 + 1,
+                "checkout",
+                &[(*ts_ns, &format!("line {index}"), Some(*id))],
+            )
+            .await;
+        }
+        turn_on_index_trace_id(store.as_ref()).await;
+        let window = range_ns(hour + 5 * MINUTE_NS, hour + 50 * MINUTE_NS);
+
+        for n in [1usize, 5, 20] {
+            let answer =
+                correlate_once(&store, serde_json::json!({"alert_id": id, "max_traces": n})).await;
+            let newest: Vec<[u8; 16]> = traces.iter().rev().take(n).copied().collect();
+            let hexes: Vec<String> = newest.iter().copied().map(hex_id).collect();
+            let logs = phase(&answer, "logs");
+            assert_eq!(logs["asked"]["trace_ids"], serde_json::json!(hexes));
+            assert_eq!(logs["asked"]["window"], window);
+
+            let twin_server = Correlator::start(Arc::clone(&store)).await;
+            call(
+                &twin_server.client,
+                "ravel_describe_data",
+                serde_json::json!({"signal": "logs"}),
+            )
+            .await;
+            let list: Vec<String> = hexes.iter().map(|hex| format!("X'{hex}'")).collect();
+            let (is_error, twin) = call(
+                &twin_server.client,
+                "ravel_query_sql",
+                serde_json::json!({
+                    "query": format!(
+                        "SELECT * FROM logs WHERE trace_id IN ({}) ORDER BY ts, observed_ts",
+                        list.join(", ")
+                    ),
+                    "time_range": window,
+                }),
+            )
+            .await;
+            assert_eq!(is_error, Some(false), "{twin}");
+            twin_server.stop().await;
+
+            assert_eq!(correlated(&answer, "logs", "log").len(), n, "{answer}");
+            assert_eq!(twin["data"]["row_count"], n, "{twin}");
+            let twin = &twin["budget"]["actual"];
+            let figure = |value: &serde_json::Value| value.as_u64().expect("a count");
+            assert_eq!(figure(&twin["segments_read"]), 24, "{twin}");
+            assert!(
+                figure(&logs["segments_read"]) <= figure(&twin["segments_read"]),
+                "{n} ids: {logs} against {twin}"
+            );
+            assert!(
+                figure(&logs["store_requests"]) <= figure(&twin["store_requests"]),
+                "{n} ids: {logs} against {twin}"
+            );
+        }
     }
 }

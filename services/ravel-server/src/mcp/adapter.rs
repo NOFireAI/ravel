@@ -56,7 +56,7 @@ use crate::service::QueryService;
 
 use super::auth::{self, AuthenticatedTenant, McpAuth};
 use super::envelope as d4;
-use super::service_impl::{ProgressReporter, ServiceBackend};
+use super::service_impl::{AlertRules, ProgressReporter, ServiceBackend};
 
 /// The one path this adapter serves. D7 mounts no GET stream and no DELETE:
 /// every message is a POST, and the two revisions this build speaks need
@@ -82,7 +82,7 @@ pub struct McpSettings {
     /// The listener's Ravel Agents client routes, when the server runs with
     /// `--agents`. Present, the six agents tools join `tools/list` and their
     /// calls are served through these routes in process (ADR-3331 decision
-    /// 10); absent, `tools/list` is the nine-tool catalog alone.
+    /// 10); absent, `tools/list` is the query catalog alone.
     pub agents: Option<Router>,
 }
 
@@ -104,7 +104,30 @@ struct McpRoute {
 /// Fails only if the OS entropy source cannot produce this process's cursor
 /// key, which is a deployment that cannot mint a cursor at all and so must
 /// not start.
+///
+/// The route has no alert rules, so `ravel_correlate_signals` skips the
+/// exemplars phase of an alert start and says why; see
+/// [`router_with_alert_rules`].
 pub fn router(service: QueryService, settings: McpSettings) -> anyhow::Result<Router> {
+    mount(service, settings, None)
+}
+
+/// [`router`], with the alert rules this process loaded. They tell
+/// `ravel_correlate_signals` which metrics an alert's rule reads and which
+/// labels the rule adds.
+pub fn router_with_alert_rules(
+    service: QueryService,
+    settings: McpSettings,
+    alert_rules: AlertRules,
+) -> anyhow::Result<Router> {
+    mount(service, settings, Some(alert_rules))
+}
+
+fn mount(
+    service: QueryService,
+    settings: McpSettings,
+    alert_rules: Option<AlertRules>,
+) -> anyhow::Result<Router> {
     let handler = RavelMcp {
         service: service.clone(),
         engine_config: settings.engine_config,
@@ -113,6 +136,7 @@ pub fn router(service: QueryService, settings: McpSettings) -> anyhow::Result<Ro
         clock: settings.clock,
         cursor_key: cursor_key()?,
         agents: settings.agents,
+        alert_rules,
     };
 
     // `max_request_body_bytes` repeats the cap `auth` already enforces, so a
@@ -195,6 +219,7 @@ struct RavelMcp {
     clock: Arc<dyn Clock>,
     cursor_key: &'static CursorKey,
     agents: Option<Router>,
+    alert_rules: Option<AlertRules>,
 }
 
 impl ServerHandler for RavelMcp {
@@ -282,7 +307,8 @@ impl ServerHandler for RavelMcp {
                 .with_requested_budgets(requested)
                 .with_call_start(started)
                 .with_progress(progress)
-                .with_audit_call(&request.name, &query_id);
+                .with_audit_call(&request.name, &query_id)
+                .with_alert_rules(self.alert_rules.clone());
         if HELD_AUDIT_TOOLS.contains(&request.name.as_ref()) {
             backend = backend.holding_sql_audit();
         } else if request.name == HELD_DESCRIBE_TOOL {
