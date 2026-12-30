@@ -611,9 +611,9 @@ fn subject_surface_requests(
             404,
             1,
         ),
-        // The tenant holds one recent trace, so the search makes both its
-        // reads, and one that matches nothing makes the first alone.
-        ("tempo_search", get("/tempo/api/search", Vec::new()), 200, 2),
+        // The tenant holds one recent trace, so the search makes its
+        // three reads, and one that matches nothing makes the first alone.
+        ("tempo_search", get("/tempo/api/search", Vec::new()), 200, 3),
         (
             "tempo_search_empty",
             get(
