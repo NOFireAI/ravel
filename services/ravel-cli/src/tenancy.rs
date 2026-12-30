@@ -16,7 +16,8 @@ use prost::Message;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::sys::v1 as sysproto;
 use ravel_types::{
-    ConfiguredScheme, MarkerScheme, TenantHashScheme, resolve_scheme_against_marker,
+    ConfiguredScheme, MarkerScheme, SchemeResolutionError, TenantHashScheme,
+    resolve_scheme_against_marker,
 };
 
 /// Format version this build understands for the `sys/tenancy` marker, matching
@@ -59,6 +60,40 @@ const FRESH_BUCKET_NEEDS_KEY: &str = "this is a fresh bucket and the tenant hash
      default, but no --tenant-hash-key-file was configured: pass --tenant-hash-key-file to key \
      the bucket, or --tenant-hash-unkeyed to opt out permanently";
 
+/// Why [`resolve_scheme`] or [`resolve_scheme_for_write`] gave no scheme.
+///
+/// Each message already holds the text of the error it wraps, so no variant
+/// reports a `source`: a printed error chain would repeat that text.
+#[derive(Debug, thiserror::Error)]
+pub enum SchemeError {
+    /// The GET of `sys/tenancy` failed for another reason than its absence.
+    #[error("failed to fetch sys/tenancy: {0}")]
+    Unread(StoreError),
+    #[error(
+        "--tenant-hash-key-file was given, but this bucket has no sys/tenancy marker (it is a \
+         pre-ADR-0050 or not-yet-bootstrapped bucket, which is unkeyed): refusing to hash tenants \
+         under a key this bucket is not pinned to. Drop the key file to inspect it unkeyed."
+    )]
+    KeyWithoutMarker,
+    #[error("{}", FRESH_BUCKET_NEEDS_KEY)]
+    FreshBucketNeedsKey,
+    #[error("sys/tenancy failed to decode: {0}")]
+    Decode(prost::DecodeError),
+    #[error(
+        "sys/tenancy declares format_version {0}, but this build only understands version \
+         {MARKER_FORMAT_VERSION}: refusing to hash tenants rather than misread a future marker \
+         format"
+    )]
+    UnsupportedVersion(u32),
+    #[error("sys/tenancy records an unknown scheme value {0}")]
+    UnknownScheme(i32),
+    #[error("sys/tenancy records SCHEME_UNSPECIFIED, which is never a valid marker")]
+    UnspecifiedScheme,
+    /// The marker and the configured scheme disagree.
+    #[error("{0}")]
+    Refused(SchemeResolutionError),
+}
+
 /// Resolve the tenant-hash scheme the CLI must hash tenants under, reading the
 /// bucket's real `sys/tenancy` marker and validating the configured scheme
 /// against it through the same fail-closed decision the server uses at startup
@@ -80,7 +115,7 @@ const FRESH_BUCKET_NEEDS_KEY: &str = "this is a fresh bucket and the tenant hash
 pub async fn resolve_scheme(
     store: &dyn ObjectStoreBackend,
     configured: ConfiguredScheme,
-) -> anyhow::Result<TenantHashScheme> {
+) -> Result<TenantHashScheme, SchemeError> {
     resolve_scheme_inner(store, configured, false).await
 }
 
@@ -97,7 +132,7 @@ pub async fn resolve_scheme(
 pub async fn resolve_scheme_for_write(
     store: &dyn ObjectStoreBackend,
     configured: ConfiguredScheme,
-) -> anyhow::Result<TenantHashScheme> {
+) -> Result<TenantHashScheme, SchemeError> {
     resolve_scheme_inner(store, configured, true).await
 }
 
@@ -105,52 +140,39 @@ async fn resolve_scheme_inner(
     store: &dyn ObjectStoreBackend,
     configured: ConfiguredScheme,
     refuse_unspecified_on_fresh_bucket: bool,
-) -> anyhow::Result<TenantHashScheme> {
+) -> Result<TenantHashScheme, SchemeError> {
     let outcome = match store.get("sys/tenancy", GetRange::Full).await {
         Ok(outcome) => outcome,
         Err(StoreError::NotFound) => {
             return match configured {
-                ConfiguredScheme::Keyed(_) => anyhow::bail!(
-                    "--tenant-hash-key-file was given, but this bucket has no sys/tenancy marker \
-                     (it is a pre-ADR-0050 or not-yet-bootstrapped bucket, which is unkeyed): \
-                     refusing to hash tenants under a key this bucket is not pinned to. Drop the \
-                     key file to inspect it unkeyed."
-                ),
+                ConfiguredScheme::Keyed(_) => Err(SchemeError::KeyWithoutMarker),
                 ConfiguredScheme::Unspecified if refuse_unspecified_on_fresh_bucket => {
-                    anyhow::bail!(FRESH_BUCKET_NEEDS_KEY)
+                    Err(SchemeError::FreshBucketNeedsKey)
                 }
                 ConfiguredScheme::Unkeyed | ConfiguredScheme::Unspecified => {
                     Ok(TenantHashScheme::V1Unkeyed)
                 }
             };
         }
-        Err(err) => anyhow::bail!("failed to fetch sys/tenancy: {err}"),
+        Err(err) => return Err(SchemeError::Unread(err)),
     };
 
-    let marker = sysproto::TenancyMarker::decode(outcome.data.as_ref())
-        .map_err(|err| anyhow::anyhow!("sys/tenancy failed to decode: {err}"))?;
+    let marker =
+        sysproto::TenancyMarker::decode(outcome.data.as_ref()).map_err(SchemeError::Decode)?;
     if marker.format_version != MARKER_FORMAT_VERSION {
-        anyhow::bail!(
-            "sys/tenancy declares format_version {}, but this build only understands version {}: \
-             refusing to hash tenants rather than misread a future marker format",
-            marker.format_version,
-            MARKER_FORMAT_VERSION
-        );
+        return Err(SchemeError::UnsupportedVersion(marker.format_version));
     }
-    let marker_scheme = match sysproto::TenantHashScheme::try_from(marker.scheme).map_err(|_| {
-        anyhow::anyhow!(
-            "sys/tenancy records an unknown scheme value {}",
-            marker.scheme
-        )
-    })? {
+    let marker_scheme = match sysproto::TenantHashScheme::try_from(marker.scheme)
+        .map_err(|_| SchemeError::UnknownScheme(marker.scheme))?
+    {
         sysproto::TenantHashScheme::V1Unkeyed => MarkerScheme::V1Unkeyed,
         sysproto::TenantHashScheme::V2Keyed => MarkerScheme::V2Keyed,
         sysproto::TenantHashScheme::SchemeUnspecified => {
-            anyhow::bail!("sys/tenancy records SCHEME_UNSPECIFIED, which is never a valid marker")
+            return Err(SchemeError::UnspecifiedScheme);
         }
     };
     resolve_scheme_against_marker(marker_scheme, &marker.key_fingerprint, &configured)
-        .map_err(|err| anyhow::anyhow!("{err}"))
+        .map_err(SchemeError::Refused)
 }
 
 /// `tenancy resolve` (issue #1180): hash `tenant` under an already-resolved
@@ -498,6 +520,102 @@ mod tests {
             scheme.hash(&tenant),
             TenantHashScheme::V1Unkeyed.hash(&tenant)
         );
+    }
+
+    /// Every [`SchemeError`] variant, by its whole text. The chain form
+    /// (`{:#}`) is the same text, so a command that returns the error prints
+    /// no "Caused by".
+    #[tokio::test]
+    async fn every_scheme_failure_has_its_exact_text() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault,
+        };
+
+        let marker = |format_version, scheme| {
+            sysproto::TenancyMarker {
+                format_version,
+                scheme,
+                key_fingerprint: Vec::new(),
+                created_unix_ns: 1_000,
+            }
+            .encode_to_vec()
+        };
+        let keyed = || ConfiguredScheme::Keyed(Box::new([0x55u8; 32]));
+        let unspecified = || ConfiguredScheme::Unspecified;
+        let v1 = sysproto::TenantHashScheme::V1Unkeyed as i32;
+        for (stored, configured, text) in [
+            (
+                None,
+                keyed(),
+                "--tenant-hash-key-file was given, but this bucket has no sys/tenancy marker (it \
+                 is a pre-ADR-0050 or not-yet-bootstrapped bucket, which is unkeyed): refusing to \
+                 hash tenants under a key this bucket is not pinned to. Drop the key file to \
+                 inspect it unkeyed.",
+            ),
+            (
+                None,
+                unspecified(),
+                "this is a fresh bucket and the tenant hash is keyed by default, but no \
+                 --tenant-hash-key-file was configured: pass --tenant-hash-key-file to key the \
+                 bucket, or --tenant-hash-unkeyed to opt out permanently",
+            ),
+            (
+                Some(vec![0x07]),
+                unspecified(),
+                "sys/tenancy failed to decode: failed to decode Protobuf message: invalid wire \
+                 type value: 7",
+            ),
+            (
+                Some(marker(2, v1)),
+                unspecified(),
+                "sys/tenancy declares format_version 2, but this build only understands version \
+                 1: refusing to hash tenants rather than misread a future marker format",
+            ),
+            (
+                Some(marker(1, 9)),
+                unspecified(),
+                "sys/tenancy records an unknown scheme value 9",
+            ),
+            (
+                Some(marker(1, 0)),
+                unspecified(),
+                "sys/tenancy records SCHEME_UNSPECIFIED, which is never a valid marker",
+            ),
+            (
+                Some(marker(1, v1)),
+                keyed(),
+                "sys/tenancy pins this bucket to v1-unkeyed, but this process is configured for \
+                 v2-keyed: refusing to open a parallel namespace",
+            ),
+        ] {
+            let store = MemoryStore::new();
+            if let Some(bytes) = stored {
+                store
+                    .put("sys/tenancy", bytes.into(), PutOptions::default())
+                    .await
+                    .expect("put marker");
+            }
+            let err = resolve_scheme_for_write(&store, configured)
+                .await
+                .expect_err(text);
+            assert_eq!(err.to_string(), text);
+            assert_eq!(format!("{:#}", anyhow::Error::from(err)), text);
+        }
+
+        let store = FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Get, ScriptedFault::Transient("outage".to_string()))
+                    .with_key_contains("sys/tenancy"),
+            ),
+        );
+        let err = resolve_scheme(&store, unspecified())
+            .await
+            .expect_err("a failed GET");
+        assert_eq!(store.fault_count(Op::Get, FaultKind::Transient), 1);
+        let text = "failed to fetch sys/tenancy: transient error: outage";
+        assert_eq!(err.to_string(), text);
+        assert_eq!(format!("{:#}", anyhow::Error::from(err)), text);
     }
 
     /// Issue #1180: `tenancy resolve` prints exactly `t/<hash>/`, computed
