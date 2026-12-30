@@ -854,7 +854,9 @@ fn a_damaged_part_envelope_or_header_is_refused() {
     ));
 
     type Header = ravel_proto::catalog::v1::RollupPartHeader;
-    let edits: [(fn(&mut Header), RollupFormatError); 9] = [
+    type HeaderEdit = fn(&mut Header);
+    type HeaderCase = (HeaderEdit, RollupFormatError);
+    let edits: [HeaderCase; 9] = [
         (
             |h| h.format_version = 2,
             RollupFormatError::HeaderVersionMismatch {

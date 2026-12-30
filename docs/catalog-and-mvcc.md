@@ -2881,11 +2881,16 @@ resolve accepts a HEAD that names a manifest and ignores the field
 the manifest, so what would need its content stops:
 
 - A fold that would replace the HEAD refuses with
-  `SnapshotFormatError::HeadNamesRollupManifest` before it PUTs anything, and
-  the HEAD stays as it was. A fold with nothing to do stays a no-op
+  `SnapshotFormatError::HeadNamesRollupManifest` before that attempt PUTs
+  anything, and the HEAD stays as it was. An attempt that started from a HEAD
+  with no manifest, PUT its parts and then lost its CAS to a HEAD that names
+  one refuses on the retry; the parts it PUT stay unnamed. A fold with nothing
+  to do stays a no-op
   (`a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`).
   New ingest hours stay unsealed until a build that carries the field forward
-  folds them (ADR-0118 decision (d) rules 6 and 7).
+  folds them (ADR-0118 decision (d) rules 6 and 7). While folds are refused the
+  HEAD keeps naming objects that a fold would have superseded or retired, so
+  the data-side sweeps keep those objects too.
 - The catalog sweep fails its pass and deletes nothing under `snap/` and
   `idx/`, whether its first HEAD read or its re-verify read finds the
   manifest (`the_sweep_deletes_nothing_when_head_names_a_manifest`). ADR-0118
