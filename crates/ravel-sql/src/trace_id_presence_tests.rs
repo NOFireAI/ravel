@@ -490,7 +490,7 @@ async fn a_segment_with_no_trace_id_page_is_read_no_further_than_its_directories
         })
         .collect();
     for index_trace_id in [false, true] {
-        let f = Fixture::new(&[rows.clone()], 2, index_trace_id).await;
+        let f = Fixture::new(std::slice::from_ref(&rows), 2, index_trace_id).await;
         for route in [Route::Fast, Route::Planned] {
             let setup = Setup {
                 route,
@@ -585,7 +585,7 @@ async fn a_trace_id_self_join_opens_fewer_blocks_on_both_sides() {
                 AND a.attrs['service.name'] = 'frontend' AND has_word(a.body, 'failed') \
                 AND b.attrs['service.name'] = 'payment'";
     for setup in SETUPS {
-        let f = Fixture::new(&[rows.clone()], 2, setup.index_trace_id).await;
+        let f = Fixture::new(std::slice::from_ref(&rows), 2, setup.index_trace_id).await;
         assert_eq!((f.blocks(), f.blocks_without_trace_page()), (8, 4));
         for (select, answer) in [
             ("a.ts, b.ts, a.trace_id", 2),
