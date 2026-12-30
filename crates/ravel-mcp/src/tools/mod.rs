@@ -176,9 +176,9 @@ mod tests {
     use crate::catalog::tool_catalog;
     use crate::cursor::CURSOR_KEY_LEN;
     use crate::envelope::{AnyJson, Failure};
-    use crate::service::{AlertRule, QueryBackend};
-    use ravel_query::EngineConfig;
+    use crate::service::{AlertRule, ExemplarsFailure, QueryBackend, ReadSpend};
     use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
+    use ravel_query::{EffectiveBudgets, EngineConfig};
     use ravel_types::TenantId;
 
     /// A backend that answers nothing. `dispatch` must not reach it for any
@@ -250,8 +250,12 @@ mod tests {
             &self,
             _tenant_hash: TenantHash,
             _request: &AnyJson,
-        ) -> Result<Envelope, Failure> {
-            Err(unreached("exemplars"))
+            _budgets: &EffectiveBudgets,
+        ) -> Result<Envelope, ExemplarsFailure> {
+            Err(ExemplarsFailure {
+                failure: unreached("exemplars"),
+                server_limit: None,
+            })
         }
 
         async fn sql_execute(
@@ -334,8 +338,13 @@ mod tests {
         /// this failure instead of popping `sql`.
         pub(crate) sql_failure: std::cell::RefCell<Option<Failure>>,
         pub(crate) exemplars:
-            std::cell::RefCell<std::collections::VecDeque<Result<Envelope, Failure>>>,
-        pub(crate) exemplified: std::cell::RefCell<Vec<AnyJson>>,
+            std::cell::RefCell<std::collections::VecDeque<Result<Envelope, ExemplarsFailure>>>,
+        pub(crate) exemplified: std::cell::RefCell<Vec<(AnyJson, EffectiveBudgets)>>,
+        /// When set, `describe_data` records its request and answers this
+        /// failure instead of popping `describe`.
+        pub(crate) describe_failure: std::cell::RefCell<Option<Failure>>,
+        /// What `last_read_spend` answers.
+        pub(crate) failed_spend: Option<ReadSpend>,
         /// What `alert_rule` answers, by rule id; any other id is not loaded.
         pub(crate) rules: std::collections::HashMap<String, AlertRule>,
         /// What `time_left` answers.
@@ -425,12 +434,19 @@ mod tests {
             &self,
             _tenant_hash: TenantHash,
             request: &AnyJson,
-        ) -> Result<Envelope, Failure> {
+            budgets: &EffectiveBudgets,
+        ) -> Result<Envelope, ExemplarsFailure> {
             let Some(answer) = self.exemplars.borrow_mut().pop_front() else {
                 panic!("exemplars must not be reached");
             };
-            self.exemplified.borrow_mut().push(request.clone());
+            self.exemplified
+                .borrow_mut()
+                .push((request.clone(), *budgets));
             answer
+        }
+
+        fn last_read_spend(&self) -> Option<ReadSpend> {
+            self.failed_spend
         }
 
         fn alert_rule(&self, _tenant_hash: TenantHash, rule_id: &str) -> AlertRule {
@@ -496,6 +512,10 @@ mod tests {
             _tenant_hash: TenantHash,
             request: &crate::service::DescribeRequest,
         ) -> Result<crate::service::DescribeOutcome, Failure> {
+            if let Some(failure) = self.describe_failure.borrow_mut().take() {
+                self.described.borrow_mut().push(request.clone());
+                return Err(failure);
+            }
             let Some(outcome) = self.describe.borrow_mut().pop_front() else {
                 panic!("describe_data must not be reached");
             };

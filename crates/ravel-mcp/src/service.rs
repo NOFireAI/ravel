@@ -18,7 +18,8 @@
 //! real `AnalyticsRequest`/`ExemplarsRequest`. `trace_lookup` and
 //! `describe_data` take this crate's own [`TraceLookupRequest`] and
 //! [`DescribeRequest`], and `alert_rule`, which mirrors no `QueryService`
-//! operation, answers from the rules the process loaded.
+//! operation, answers from the rules the process loaded. `last_read_spend`
+//! and `time_left` report on the calls already made.
 //!
 //! Every method but three returns the D4 envelope directly (`Result<Envelope,
 //! Failure>`) rather than each operation's native outcome type. Turning a
@@ -163,11 +164,56 @@ pub enum AlertRule {
     Unparsed,
     Promql {
         /// The metric names the query's selectors name literally, distinct,
-        /// in the order the query names them.
+        /// in byte order.
         metric_names: Vec<String>,
+        /// The query's selectors that name no metric literally, such as
+        /// `{__name__=~"http_.*"}`, in PromQL, distinct, in byte order.
+        unnamed_selectors: Vec<String>,
+        /// The query's selectors that name a metric literally and match other
+        /// labels too, in PromQL, distinct, in byte order.
+        matched_selectors: Vec<String>,
         /// The names of the labels the rule itself puts on its alerts.
         label_names: Vec<String>,
     },
+}
+
+/// What one read spent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadSpend {
+    pub store_requests: u64,
+    pub bytes_scanned: u64,
+    pub segments_read: u64,
+}
+
+/// A limit of the server's own, not of the call's budgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerLimit {
+    pub name: &'static str,
+    /// `None` for a limit whose value only the failure's message states.
+    pub value: Option<u64>,
+}
+
+impl ServerLimit {
+    /// The cap on the exemplars one read may match.
+    pub const MAX_EXEMPLARS: &'static str = "max_exemplars";
+}
+
+/// A failed exemplar read.
+#[derive(Debug, Clone)]
+pub struct ExemplarsFailure {
+    pub failure: Failure,
+    /// Set when the server's own limit refused the read, `None` when a budget
+    /// the caller named did or the read failed for another reason.
+    pub server_limit: Option<ServerLimit>,
+}
+
+impl From<Failure> for ExemplarsFailure {
+    fn from(failure: Failure) -> Self {
+        ExemplarsFailure {
+            failure,
+            server_limit: None,
+        }
+    }
 }
 
 /// The operations the tool layer calls, each but `alert_rule` mirroring the
@@ -233,11 +279,14 @@ pub trait QueryBackend {
     /// Mirrors `QueryService::exemplars`. Same reachability note as
     /// `analytics`. It stops before the caps: one row per matched series,
     /// every exemplar of it in the window, whose trace ids the tool collects.
+    /// The read is refused once it passes one of `budgets`, checked before
+    /// each segment it fetches.
     async fn exemplars(
         &self,
         tenant_hash: TenantHash,
         request: &AnyJson,
-    ) -> Result<Envelope, Failure>;
+        budgets: &EffectiveBudgets,
+    ) -> Result<Envelope, ExemplarsFailure>;
 
     /// Mirrors `QueryService::sql_execute_at`, stopping before the result is
     /// capped: the tool finishes the [`Draft`] with [`Draft::finish_page`].
@@ -293,6 +342,12 @@ pub trait QueryBackend {
     /// Reads no store.
     fn alert_rule(&self, _tenant_hash: TenantHash, _rule_id: &str) -> AlertRule {
         AlertRule::NotServed
+    }
+
+    /// What the last read spent, for a tool to charge when that read failed.
+    /// `None` when it reported nothing, as for a read refused before it ran.
+    fn last_read_spend(&self) -> Option<ReadSpend> {
+        None
     }
 
     /// What remains of the one deadline that bounds every call this backend

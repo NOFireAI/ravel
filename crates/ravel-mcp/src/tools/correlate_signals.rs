@@ -26,10 +26,11 @@
 //!
 //! # The budget
 //!
-//! The call has one budget and one deadline. Each phase runs under what the
-//! phases before it left, and a phase with nothing left is skipped and says
-//! so. The exemplar read takes no caller budget: it runs under the engine's
-//! own ceilings and its spend is subtracted afterwards.
+//! The call has one budget and one deadline. Each read runs under what the
+//! reads before it left, and a phase with nothing left is skipped and says
+//! so. A failed read is charged what it reports as spent. A failure for a
+//! budget the caller named, or for the deadline, stops the later phases; an
+//! exemplar read the server's own limit refused does not.
 
 use std::collections::BTreeMap;
 
@@ -44,7 +45,10 @@ use crate::catalog::CorrelateSignalsInput;
 use crate::envelope::{
     AnyJson, Budget, Cell, Column, Data, Envelope, Failure, FailureClass, NextStep, Row,
 };
-use crate::service::{AlertRule, DescribeRequest, QueryBackend, TraceLookupRequest};
+use crate::service::{
+    AlertRule, DescribeRequest, ExemplarsFailure, QueryBackend, ReadSpend, ServerLimit,
+    TraceLookupRequest,
+};
 
 use super::ToolContext;
 use super::capabilities::{budget_ceilings, refused};
@@ -73,7 +77,11 @@ const MAX_TRACES_CEILING: u32 = 20;
 const DEFAULT_MAX_LOGS: u32 = 100;
 
 /// The label a service is read from, first present wins.
-const SERVICE_LABELS: [&str; 4] = ["service.name", "service_name", "service", "job"];
+const SERVICE_LABELS: [&str; 4] = ["service.name", "service_name", "service", JOB];
+
+/// The label OTLP ingest makes of `service.name`, as `<namespace>/<name>` when
+/// the resource has a `service.namespace`.
+const JOB: &str = "job";
 
 /// The attribute-map prefix an alert transition stores its labels under.
 const LABEL_PREFIX: &str = "label.";
@@ -217,6 +225,14 @@ impl Spend {
         }
     }
 
+    fn reported(read: ReadSpend) -> Spend {
+        Spend {
+            requests: read.store_requests,
+            bytes: read.bytes_scanned,
+            segments: read.segments_read,
+        }
+    }
+
     fn add(&mut self, other: Spend) {
         self.requests = self.requests.saturating_add(other.requests);
         self.bytes = self.bytes.saturating_add(other.bytes);
@@ -252,6 +268,21 @@ impl Spend {
     }
 }
 
+/// Half of `left`, at least one of each.
+fn half(left: &EffectiveBudgets) -> EffectiveBudgets {
+    EffectiveBudgets {
+        max_bytes_scanned: match left.max_bytes_scanned {
+            ByteLimit::Bounded(max) => ByteLimit::Bounded((max / 2).max(1)),
+            ByteLimit::Unlimited => ByteLimit::Unlimited,
+        },
+        max_store_requests: match left.max_store_requests {
+            RequestLimit::Bounded(max) => RequestLimit::Bounded((max / 2).max(1)),
+            RequestLimit::Unlimited => RequestLimit::Unlimited,
+        },
+        max_segments: (left.max_segments / 2).max(1),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhaseStatus {
     Ok,
@@ -269,6 +300,9 @@ struct Phase {
     found: Map<String, Value>,
     reasons: Vec<String>,
     spend: Spend,
+    /// Whether `spend` holds every read the phase made: false once one failed
+    /// without reporting its cost.
+    measured: bool,
 }
 
 impl Phase {
@@ -280,6 +314,7 @@ impl Phase {
             found: Map::new(),
             reasons: Vec::new(),
             spend: Spend::default(),
+            measured: true,
         }
     }
 
@@ -303,13 +338,13 @@ impl Phase {
     }
 
     fn row(self) -> Row {
-        let (status, measured) = match self.status {
-            PhaseStatus::Ok => ("ok", true),
-            PhaseStatus::Empty => ("empty", true),
-            PhaseStatus::Skipped => ("skipped", true),
-            // The failed read's own cost is not in its error.
-            PhaseStatus::Failed => ("failed", false),
+        let status = match self.status {
+            PhaseStatus::Ok => "ok",
+            PhaseStatus::Empty => "empty",
+            PhaseStatus::Skipped => "skipped",
+            PhaseStatus::Failed => "failed",
         };
+        let measured = self.measured;
         let figure = |n: u64| if measured { json!(n) } else { Value::Null };
         let mut value = Map::new();
         value.insert("status".to_string(), json!(status));
@@ -337,13 +372,75 @@ struct Target {
     /// The correlation window. `None` for a trace start without a
     /// `time_range`, and for an alert with no transition in the bound.
     window: Option<TimeRange>,
-    service: Option<String>,
+    service: Option<Service>,
     trace_id: Option<[u8; 16]>,
     /// The alert and its rule, for the exemplar selector.
     alert: Option<Alert>,
-    trace_id_indexed: bool,
+    trace_index: TraceIndex,
     /// Set when the start named nothing the later phases could read.
     nothing: Option<String>,
+}
+
+/// Whether the tenant's logs index `trace_id`.
+#[derive(Debug, Default)]
+enum TraceIndex {
+    #[default]
+    Off,
+    On,
+    /// The describe did not answer, and why.
+    Unknown(String),
+}
+
+/// The service the start names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Service {
+    name: String,
+    /// The alert label it was read from; `None` for a `service` start.
+    label: Option<&'static str>,
+}
+
+impl Service {
+    /// The names spans and logs are searched by, in order: the value as it
+    /// is, then for a `job` of the form `<namespace>/<name>` the name.
+    fn forms(&self) -> Vec<&str> {
+        let mut forms = vec![self.name.as_str()];
+        if self.label == Some(JOB)
+            && let Some((_, name)) = self.name.rsplit_once('/')
+            && !name.is_empty()
+        {
+            forms.push(name);
+        }
+        forms
+    }
+
+    fn compared(&self) -> &'static str {
+        match self.forms().len() {
+            1 => "verbatim",
+            _ => "verbatim, then the part after the last slash",
+        }
+    }
+}
+
+/// Say which form of `service` a search matched.
+fn matched(phase: &mut Phase, service: &Service, form: &str) {
+    phase.found("service_matched", json!(form));
+    if form != service.name {
+        phase.reasons.push(format!(
+            "nothing matched service {:?} verbatim; {form:?}, the part of the {JOB} label after \
+             its last slash, matched, and the part before it was not compared",
+            service.name
+        ));
+    }
+}
+
+/// What is stored of the alert before the bound of the alerts read.
+#[derive(Debug)]
+enum Before {
+    /// The alerts read already shows the episode's onset.
+    NotRead,
+    Nothing,
+    Last(Transition),
+    Unknown(String),
 }
 
 #[derive(Debug)]
@@ -359,6 +456,8 @@ struct FoundTraces {
     ids: Vec<[u8; 16]>,
     /// The earliest span start and the latest span end.
     span_bounds: Option<(i64, i64)>,
+    /// Whether spans were left unread, so `span_bounds` may be too narrow.
+    cut: bool,
     service: Option<String>,
 }
 
@@ -413,6 +512,24 @@ impl<B: QueryBackend> Correlation<'_, B> {
         }
     }
 
+    /// Charge a failed read what the backend says it spent, or warn that its
+    /// cost is missing.
+    fn charge_failed(&mut self, phase: &mut Phase) {
+        if let Some(spend) = self.backend.last_read_spend() {
+            self.charge(phase, Spend::reported(spend));
+            return;
+        }
+        phase.measured = false;
+        let what = match phase.status {
+            PhaseStatus::Failed => "the",
+            _ => "a read of the",
+        };
+        self.warnings.push(format!(
+            "{what} {} phase failed: its cost is not in budget.actual",
+            phase.name
+        ));
+    }
+
     /// Record a failed read. A budget or deadline failure stops the phases
     /// after this one; any other leaves them to run.
     fn failed(&mut self, phase: &mut Phase, failure: Failure) {
@@ -428,10 +545,34 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 phase.name
             ));
         }
-        self.warnings.push(format!(
-            "the {} phase failed: its cost is not in budget.actual",
-            phase.name
+        self.charge_failed(phase);
+    }
+
+    /// Record a failed exemplar read. One the server's own limit refused
+    /// leaves the later phases to run, on what is left of the budget.
+    fn exemplars_failed(&mut self, phase: &mut Phase, failed: ExemplarsFailure, apart: &[&str]) {
+        let Some(limit) = failed.server_limit else {
+            return self.failed(phase, failed.failure);
+        };
+        self.complete = false;
+        phase.status = PhaseStatus::Failed;
+        let named = match limit.value {
+            Some(value) => format!("{} of {value}", limit.name),
+            None => limit.name.to_string(),
+        };
+        phase.reasons.push(format!(
+            "the server's own limit, {named}, refused the exemplar read, so the call goes on \
+             without exemplar trace ids: {}",
+            failed.failure.message
         ));
+        if limit.name == ServerLimit::MAX_EXEMPLARS && !apart.is_empty() {
+            phase.reasons.push(format!(
+                "the read cannot match {}, so exemplars of other series counted toward that \
+                 limit",
+                apart.join(", ")
+            ));
+        }
+        self.charge_failed(phase);
     }
 
     async fn sql(
@@ -468,13 +609,6 @@ impl<B: QueryBackend> Correlation<'_, B> {
             window: self.call.time_range,
             ..Target::default()
         };
-        let describe = DescribeRequest {
-            signal: Signal::Logs,
-            after_name: None,
-            limit: 1,
-            resolve_at_ns: self.ctx.now_ns,
-            caller_now_ns: self.ctx.now_ns,
-        };
         match &self.call.start {
             Start::Alert(id) => {
                 phase.asked("alert_id", json!(id));
@@ -486,7 +620,10 @@ impl<B: QueryBackend> Correlation<'_, B> {
             }
             Start::Service(service) => {
                 phase.asked("service", json!(service));
-                target.service = Some(service.clone());
+                target.service = Some(Service {
+                    name: service.clone(),
+                    label: None,
+                });
             }
         }
         if let Some(range) = self.call.time_range {
@@ -495,27 +632,111 @@ impl<B: QueryBackend> Correlation<'_, B> {
         if target.nothing.is_some() {
             return Ok((phase, target));
         }
-        let described = self
-            .backend
-            .describe_data(self.ctx.tenant_hash, &describe)
-            .await?;
-        self.charge(
-            &mut phase,
-            Spend {
-                requests: described.accounting.total_s3_requests(),
-                bytes: described.accounting.total_s3_bytes(),
-                segments: 0,
+        target.trace_index = self.trace_index(&mut phase).await;
+        phase.found(
+            "logs_trace_id_indexed",
+            match target.trace_index {
+                TraceIndex::On => json!(true),
+                TraceIndex::Off => json!(false),
+                TraceIndex::Unknown(_) => Value::Null,
             },
         );
-        target.trace_id_indexed = described.indexed_keys.iter().any(|key| key == TRACE_ID);
-        phase.found("logs_trace_id_indexed", json!(target.trace_id_indexed));
         if let Some(window) = target.window {
             phase.found("window", range_json(window));
         }
         if let Some(service) = &target.service {
-            phase.found("service", json!(service));
+            phase.found("service", json!(service.name));
+            phase.found("service_label", json!(service.label));
+            phase.found("service_compared", json!(service.compared()));
         }
         Ok((phase, target))
+    }
+
+    /// Ask whether the tenant's logs index `trace_id`. A describe that does
+    /// not answer costs the call this fact, not what it resolved.
+    async fn trace_index(&mut self, phase: &mut Phase) -> TraceIndex {
+        let request = DescribeRequest {
+            signal: Signal::Logs,
+            after_name: None,
+            limit: 1,
+            resolve_at_ns: self.ctx.now_ns,
+            caller_now_ns: self.ctx.now_ns,
+        };
+        let why = match self.left() {
+            Err(reason) => reason,
+            Ok(_) => match self
+                .backend
+                .describe_data(self.ctx.tenant_hash, &request)
+                .await
+            {
+                Ok(described) => {
+                    self.charge(
+                        phase,
+                        Spend {
+                            requests: described.accounting.total_s3_requests(),
+                            bytes: described.accounting.total_s3_bytes(),
+                            segments: 0,
+                        },
+                    );
+                    return match described.indexed_keys.iter().any(|key| key == TRACE_ID) {
+                        true => TraceIndex::On,
+                        false => TraceIndex::Off,
+                    };
+                }
+                Err(failure) => {
+                    self.complete = false;
+                    self.charge_failed(phase);
+                    failure.message
+                }
+            },
+        };
+        phase.reasons.push(format!(
+            "the logs describe did not answer, so whether logs index trace_id is not known: {why}"
+        ));
+        TraceIndex::Unknown(why)
+    }
+
+    /// The alert's latest transition before `bound_ns`, one record. It runs
+    /// under half of what is left, so a long history leaves the later phases
+    /// a budget.
+    async fn transition_before(&mut self, id: &str, bound_ns: i64, phase: &mut Phase) -> Before {
+        if bound_ns <= 0 {
+            return Before::Nothing;
+        }
+        let budgets = match self.left() {
+            Ok(left) => half(&left),
+            Err(reason) => return Before::Unknown(reason),
+        };
+        let range = TimeRange {
+            start_ns: 0,
+            end_ns: bound_ns,
+        };
+        phase.asked("earlier_transition_read", range_json(range));
+        let already = phase.spend.requests;
+        let statement =
+            transitions_statement(id, " AND \"state\" IN ('pending', 'firing', 'resolved')", 1);
+        let before = match self.sql(statement, range, 1, &budgets).await {
+            Ok(mut read) => {
+                self.took(phase, &mut read);
+                match transitions(&read.data).pop() {
+                    Some(last) => Before::Last(last),
+                    None => Before::Nothing,
+                }
+            }
+            Err(failure) => {
+                self.complete = false;
+                self.charge_failed(phase);
+                Before::Unknown(failure.message)
+            }
+        };
+        phase.found(
+            "earlier_transition_requests",
+            match phase.measured {
+                true => json!(phase.spend.requests - already),
+                false => Value::Null,
+            },
+        );
+        before
     }
 
     async fn resolve_alert(
@@ -532,28 +753,43 @@ impl<B: QueryBackend> Correlation<'_, B> {
             end_ns: now_ns.saturating_add(1),
         });
         phase.asked("alerts_read", range_json(bound));
-        let statement = format!(
-            "SELECT \"ts_ns\", \"rule_id\", \"state\", \"attrs\" FROM alerts \
-             WHERE \"alert_id\" = {} ORDER BY \"ts_ns\" DESC, \"writer_epoch\" DESC, \
-             \"writer_seq\" DESC, \"writer_id\" DESC LIMIT {MAX_TRANSITIONS}",
-            render_literal(&Literal::Text(id.to_string()))
-        );
         let budgets = self.ctx.budgets.query;
         let mut read = self
-            .sql(statement, bound, MAX_TRANSITIONS, &budgets)
+            .sql(
+                transitions_statement(id, "", MAX_TRANSITIONS),
+                bound,
+                MAX_TRANSITIONS,
+                &budgets,
+            )
             .await?;
         self.took(phase, &mut read);
 
-        let mut transitions = transitions(&read.data);
-        let read_cut = transitions.len() >= MAX_TRANSITIONS;
-        transitions.reverse();
-        let Some(episode) = latest_episode(&transitions, read_cut) else {
+        let mut held = transitions(&read.data);
+        let read_cut = held.len() >= MAX_TRANSITIONS;
+        held.reverse();
+        let mut latest = latest_episode(&held);
+        let before = match &latest {
+            Some(episode) if episode.after_resolved || read_cut => Before::NotRead,
+            _ => self.transition_before(id, bound.start_ns, phase).await,
+        };
+        if let Before::Last(last) = &before
+            && last.state != "resolved"
+        {
+            held.insert(0, last.clone());
+            latest = latest_episode(&held);
+        }
+        let Some(episode) = latest else {
             let bound_text = match self.call.time_range {
                 Some(_) => "in time_range",
                 None => "in the 24 hours before this call",
             };
+            let earlier = match before {
+                Before::Last(_) => ", and its latest one before that is resolved".to_string(),
+                Before::Unknown(why) => format!("; whether it has one before that: {why}"),
+                Before::Nothing | Before::NotRead => ", and none before that".to_string(),
+            };
             phase.empty(format!(
-                "alert {id} has no pending, firing or resolved transition {bound_text}"
+                "alert {id} has no pending, firing or resolved transition {bound_text}{earlier}"
             ));
             target.window = None;
             target.nothing = Some(format!("no transition of the alert was found {bound_text}"));
@@ -563,6 +799,7 @@ impl<B: QueryBackend> Correlation<'_, B> {
             ));
             return Ok(());
         };
+        let late = late_start(&episode, &before, read_cut);
 
         let open_end = now_ns.min(self.call.time_range.map_or(now_ns, |range| range.end_ns));
         let end_ns = episode.end_ns.unwrap_or(open_end).max(episode.start_ns);
@@ -590,12 +827,11 @@ impl<B: QueryBackend> Correlation<'_, B> {
                     .to_string(),
             );
         }
-        if !episode.onset_seen {
-            phase.reasons.push(
-                "the episode's onset is before the alerts read, so the window starts from the \
-                 first transition the read holds; an earlier time_range shows the onset"
-                    .to_string(),
-            );
+        phase.found("onset_seen", json!(late.is_none()));
+        if let Some(why) = late {
+            phase
+                .reasons
+                .push(format!("the window may start after the onset: {why}"));
         }
         target.window = Some(window);
         target.service = service_of(&episode.labels);
@@ -630,14 +866,16 @@ impl<B: QueryBackend> Correlation<'_, B> {
             Ok(selector) => selector,
             Err(reason) => return (phase.skipped(reason), Vec::new()),
         };
+        phase.reasons.extend(selector.unused.iter().cloned());
         phase.asked("selector", json!(selector.query));
         if !selector.kept_apart.is_empty() {
             phase.asked("series_labels", json!(selector.kept_apart));
         }
         phase.asked("window", range_json(window));
-        if let Err(reason) = self.left() {
-            return (phase.skipped(reason), Vec::new());
-        }
+        let budgets = match self.left() {
+            Ok(budgets) => budgets,
+            Err(reason) => return (phase.skipped(reason), Vec::new()),
+        };
         if window.start_ns >= window.end_ns {
             phase.empty("the window is empty");
             return (phase, Vec::new());
@@ -648,10 +886,15 @@ impl<B: QueryBackend> Correlation<'_, B> {
             "start_ns": window.start_ns,
             "end_ns": window.end_ns - 1,
         }));
-        let mut read = match self.backend.exemplars(self.ctx.tenant_hash, &request).await {
+        let mut read = match self
+            .backend
+            .exemplars(self.ctx.tenant_hash, &request, &budgets)
+            .await
+        {
             Ok(read) => read,
-            Err(failure) => {
-                self.failed(&mut phase, failure);
+            Err(failed) => {
+                let apart: Vec<&str> = selector.kept_apart.keys().map(String::as_str).collect();
+                self.exemplars_failed(&mut phase, failed, &apart);
                 return (phase, Vec::new());
             }
         };
@@ -738,6 +981,7 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 }
             };
             self.took(&mut phase, &mut read);
+            found.cut |= read.presentation.row_cap_hit;
             let spans = objects(&read.data);
             let mut trace = Map::new();
             trace.insert(TRACE_ID.to_string(), json!(hex(id)));
@@ -766,6 +1010,7 @@ impl<B: QueryBackend> Correlation<'_, B> {
         }
         phase.found("traces", Value::Array(per_trace));
         phase.found("spans", json!(kept as u64 + omitted));
+        found.cut |= omitted > 0;
         if omitted > 0 {
             self.rows_omitted += omitted;
             phase.reasons.push(format!(
@@ -797,34 +1042,49 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 found,
             );
         };
-        phase.asked("service", json!(service));
         phase.asked("window", range_json(window));
         phase.asked("order", json!("errors first, then longest span"));
-        let budgets = match self.left() {
-            Ok(budgets) => budgets,
-            Err(reason) => return (phase.skipped(reason), found),
-        };
         let max_traces = self.call.max_traces;
-        let statement = format!(
-            "SELECT \"trace_id\", MAX(CASE WHEN \"status_code\" = 2 THEN 1 ELSE 0 END) AS \
-             \"errored\", MAX(\"duration_ns\") AS \"longest_ns\", COUNT(*) AS \"spans\" \
-             FROM spans WHERE \"service_name\" = {} GROUP BY \"trace_id\" \
-             ORDER BY \"errored\" DESC, \"longest_ns\" DESC, \"trace_id\" LIMIT {max_traces}",
-            render_literal(&Literal::Text(service.clone()))
-        );
-        let mut read = match self.sql(statement, window, max_traces, &budgets).await {
-            Ok(read) => read,
-            Err(failure) => {
-                self.failed(&mut phase, failure);
-                return (phase, found);
+        let mut asked = Vec::new();
+        for form in service.forms() {
+            let budgets = match self.left() {
+                Ok(budgets) => budgets,
+                Err(reason) if asked.is_empty() => return (phase.skipped(reason), found),
+                Err(reason) => {
+                    phase
+                        .reasons
+                        .push(format!("service {form:?} was not searched: {reason}"));
+                    break;
+                }
+            };
+            asked.push(form);
+            phase.asked("services", json!(asked));
+            let statement = format!(
+                "SELECT \"trace_id\", MAX(CASE WHEN \"status_code\" = 2 THEN 1 ELSE 0 END) AS \
+                 \"errored\", MAX(\"duration_ns\") AS \"longest_ns\", COUNT(*) AS \"spans\" \
+                 FROM spans WHERE \"service_name\" = {} GROUP BY \"trace_id\" \
+                 ORDER BY \"errored\" DESC, \"longest_ns\" DESC, \"trace_id\" LIMIT {max_traces}",
+                render_literal(&Literal::Text(form.to_string()))
+            );
+            let mut read = match self.sql(statement, window, max_traces, &budgets).await {
+                Ok(read) => read,
+                Err(failure) => {
+                    self.failed(&mut phase, failure);
+                    return (phase, found);
+                }
+            };
+            self.took(&mut phase, &mut read);
+            for trace in objects(&read.data) {
+                if let Some(id) = text(&trace, TRACE_ID).and_then(|raw| parse_trace_id(&raw).ok()) {
+                    found.ids.push(id);
+                }
+                self.rows.push(item("traces", "trace", trace));
             }
-        };
-        self.took(&mut phase, &mut read);
-        for trace in objects(&read.data) {
-            if let Some(id) = text(&trace, TRACE_ID).and_then(|raw| parse_trace_id(&raw).ok()) {
-                found.ids.push(id);
+            if !found.ids.is_empty() {
+                matched(&mut phase, service, form);
+                found.service = Some(form.to_string());
+                break;
             }
-            self.rows.push(item("traces", "trace", trace));
         }
         phase.found("trace_ids", hex_list(&found.ids));
         if found.ids.is_empty() {
@@ -837,6 +1097,106 @@ impl<B: QueryBackend> Correlation<'_, B> {
             ));
         }
         (phase, found)
+    }
+
+    /// Read the logs of `condition` in `window` into the answer. `None` when
+    /// the read failed, which `phase` then says.
+    async fn read_logs(
+        &mut self,
+        phase: &mut Phase,
+        condition: &str,
+        window: TimeRange,
+        budgets: &EffectiveBudgets,
+    ) -> Option<usize> {
+        let max_logs = self.call.max_logs;
+        let statement =
+            format!("SELECT * FROM logs WHERE {condition} ORDER BY \"ts\", \"observed_ts\"");
+        let mut read = match self.sql(statement, window, max_logs, budgets).await {
+            Ok(read) => read,
+            Err(failure) => {
+                self.failed(phase, failure);
+                return None;
+            }
+        };
+        self.took(phase, &mut read);
+        let mut logs = objects(&read.data);
+        let omitted = logs.len().saturating_sub(max_logs) as u64;
+        logs.truncate(max_logs);
+        phase.found("logs", json!(logs.len()));
+        if omitted > 0 {
+            self.rows_omitted += omitted;
+            phase.reasons.push(format!(
+                "more logs match than max_logs {max_logs}; the earliest are returned"
+            ));
+            let raise = raise_step("max_logs", max_logs);
+            self.next_steps.push(step(
+                "ravel_search_logs",
+                &format!(
+                    "more logs match than max_logs; page through them with ravel_search_logs \
+                     over the logs phase's window{raise}"
+                ),
+            ));
+        }
+        let kept = logs.len();
+        self.rows
+            .extend(logs.into_iter().map(|log| item("logs", "log", log)));
+        Some(kept)
+    }
+
+    /// The logs of the service in `window`, for a tenant whose logs are not
+    /// known to index `trace_id`.
+    async fn logs_by_service(
+        &mut self,
+        mut phase: Phase,
+        target: &Target,
+        found: &FoundTraces,
+        window: TimeRange,
+    ) -> Phase {
+        // A span's own service name settles which form of the alert's label
+        // is the stored one.
+        let forms: Vec<&str> = match (&target.service, &found.service) {
+            (Some(service), Some(stored)) if service.forms().contains(&stored.as_str()) => {
+                vec![stored]
+            }
+            (Some(service), _) => service.forms(),
+            (None, Some(stored)) => vec![stored],
+            (None, None) => return phase.skipped("there is no service to read logs by"),
+        };
+        let mut asked = Vec::new();
+        for form in forms {
+            let budgets = match self.left() {
+                Ok(budgets) => budgets,
+                Err(reason) if asked.is_empty() => return phase.skipped(reason),
+                Err(reason) => {
+                    phase
+                        .reasons
+                        .push(format!("service {form:?} was not searched: {reason}"));
+                    break;
+                }
+            };
+            asked.push(form);
+            phase.asked("services", json!(asked));
+            let condition = format!(
+                "attrs['service.name'] = {}",
+                render_literal(&Literal::Text(form.to_string()))
+            );
+            match self
+                .read_logs(&mut phase, &condition, window, &budgets)
+                .await
+            {
+                None => return phase,
+                Some(0) => {}
+                Some(_) => {
+                    match &target.service {
+                        Some(service) => matched(&mut phase, service, form),
+                        None => phase.found("service_matched", json!(form)),
+                    }
+                    return phase;
+                }
+            }
+        }
+        phase.empty("no log record matches in the window");
+        phase
     }
 
     async fn logs(&mut self, target: &Target, found: &FoundTraces) -> (Phase, Option<TimeRange>) {
@@ -860,78 +1220,61 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 None,
             );
         };
-        let condition = if target.trace_id_indexed {
-            phase.asked("mode", json!("trace_ids"));
-            if found.ids.is_empty() {
-                self.next_steps.push(step(
-                    "ravel_search_logs",
-                    "no trace id was found to read logs by; search the window's logs with \
-                     ravel_search_logs",
-                ));
-                return (
-                    phase.skipped("no trace id was found to read logs by"),
-                    Some(window),
-                );
-            }
-            phase.asked("trace_ids", hex_list(&found.ids));
-            logs_by_trace_ids(&found.ids)
-        } else {
-            let reason = "logs do not index trace_id for this tenant (index_trace_id is off), so \
-                          logs are read by window and service, not by trace id";
-            phase.asked("mode", json!("service"));
-            phase.reasons.push(reason.to_string());
-            self.warnings.push(reason.to_string());
-            let Some(service) = target.service.as_ref().or(found.service.as_ref()) else {
-                return (
-                    phase.skipped("there is no service to read logs by"),
-                    Some(window),
-                );
-            };
-            phase.asked("service", json!(service));
-            format!(
-                "attrs['service.name'] = {}",
-                render_literal(&Literal::Text(service.clone()))
-            )
-        };
+        if target.window.is_none() && found.cut {
+            phase.reasons.push(
+                "the span list was cut, so this window, taken from the spans read, may be short"
+                    .to_string(),
+            );
+            self.next_steps.push(step(
+                TOOL,
+                "the logs window came from a cut span list; pass time_range to set it, or raise \
+                 max_rows",
+            ));
+        }
         phase.asked("window", range_json(window));
+        let unindexed = match &target.trace_index {
+            TraceIndex::On => None,
+            TraceIndex::Off => Some(
+                "logs do not index trace_id for this tenant (index_trace_id is off), so logs are \
+                 read by window and service, not by trace id"
+                    .to_string(),
+            ),
+            TraceIndex::Unknown(why) => Some(format!(
+                "whether logs index trace_id is not known, so logs are read by window and \
+                 service, not by trace id: {why}"
+            )),
+        };
+        if let Some(reason) = unindexed {
+            phase.asked("mode", json!("service"));
+            phase.reasons.push(reason.clone());
+            self.warnings.push(reason);
+            let phase = self.logs_by_service(phase, target, found, window).await;
+            return (phase, Some(window));
+        }
+        phase.asked("mode", json!("trace_ids"));
+        if found.ids.is_empty() {
+            self.next_steps.push(step(
+                "ravel_search_logs",
+                "no trace id was found to read logs by; search the window's logs with \
+                 ravel_search_logs",
+            ));
+            return (
+                phase.skipped("no trace id was found to read logs by"),
+                Some(window),
+            );
+        }
+        phase.asked("trace_ids", hex_list(&found.ids));
         let budgets = match self.left() {
             Ok(budgets) => budgets,
             Err(reason) => return (phase.skipped(reason), Some(window)),
         };
-        let max_logs = self.call.max_logs;
-        let statement =
-            format!("SELECT * FROM logs WHERE {condition} ORDER BY \"ts\", \"observed_ts\"");
-        let mut read = match self.sql(statement, window, max_logs, &budgets).await {
-            Ok(read) => read,
-            Err(failure) => {
-                self.failed(&mut phase, failure);
-                return (phase, Some(window));
-            }
-        };
-        self.took(&mut phase, &mut read);
-        let mut logs = objects(&read.data);
-        let omitted = logs.len().saturating_sub(max_logs) as u64;
-        logs.truncate(max_logs);
-        phase.found("logs", json!(logs.len()));
-        if omitted > 0 {
-            self.rows_omitted += omitted;
-            phase.reasons.push(format!(
-                "more logs match than max_logs {max_logs}; the earliest are returned"
-            ));
-            let raise = raise_step("max_logs", max_logs);
-            self.next_steps.push(step(
-                "ravel_search_logs",
-                &format!(
-                    "more logs match than max_logs; page through them with ravel_search_logs \
-                     over the logs phase's window{raise}"
-                ),
-            ));
-        }
-        if logs.is_empty() {
+        let condition = logs_by_trace_ids(&found.ids);
+        let kept = self
+            .read_logs(&mut phase, &condition, window, &budgets)
+            .await;
+        if kept == Some(0) {
             phase.empty("no log record matches in the window");
         }
-        self.rows
-            .extend(logs.into_iter().map(|log| item("logs", "log", log)));
         (phase, Some(window))
     }
 
@@ -1008,6 +1351,17 @@ fn logs_by_trace_ids(ids: &[[u8; 16]]) -> String {
     format!("\"trace_id\" IN ({})", literals.join(", "))
 }
 
+/// The read of `id`'s transitions, newest first. `filter` is appended to the
+/// `WHERE` clause.
+fn transitions_statement(id: &str, filter: &str, limit: usize) -> String {
+    format!(
+        "SELECT \"ts_ns\", \"rule_id\", \"state\", \"attrs\" FROM alerts \
+         WHERE \"alert_id\" = {}{filter} ORDER BY \"ts_ns\" DESC, \"writer_epoch\" DESC, \
+         \"writer_seq\" DESC, \"writer_id\" DESC LIMIT {limit}",
+        render_literal(&Literal::Text(id.to_string()))
+    )
+}
+
 /// One stored transition of the alert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Transition {
@@ -1024,8 +1378,10 @@ struct Episode {
     start_ns: i64,
     /// `None` while no resolved transition closed it.
     end_ns: Option<i64>,
-    /// Whether the read held the transition that opened it.
-    onset_seen: bool,
+    /// Whether a resolved transition is right before the first one.
+    after_resolved: bool,
+    /// Whether the first transition is itself a resolved one.
+    opener_missing: bool,
     transitions: usize,
     rule_id: String,
     labels: BTreeMap<String, String>,
@@ -1055,12 +1411,10 @@ fn transitions(data: &Data) -> Vec<Transition> {
         .collect()
 }
 
-/// The last episode in `transitions`, oldest first. `read_cut` says the read
-/// stopped before the oldest transition, so an episode that starts with the
-/// first row may have started earlier.
-fn latest_episode(transitions: &[Transition], read_cut: bool) -> Option<Episode> {
+/// The last episode in `transitions`, oldest first.
+fn latest_episode(transitions: &[Transition]) -> Option<Episode> {
     let mut latest: Option<Episode> = None;
-    for (index, transition) in transitions.iter().enumerate() {
+    for transition in transitions {
         let resolved = match transition.state.as_str() {
             "pending" | "firing" => false,
             "resolved" => true,
@@ -1075,11 +1429,13 @@ fn latest_episode(transitions: &[Transition], read_cut: bool) -> Option<Episode>
                 open.rule_id.clone_from(&transition.rule_id);
                 open.labels.clone_from(&transition.labels);
             }
-            _ => {
+            closed => {
+                let after_resolved = closed.is_some();
                 latest = Some(Episode {
                     start_ns: transition.ts_ns,
                     end_ns,
-                    onset_seen: !resolved && !(read_cut && index == 0),
+                    after_resolved,
+                    opener_missing: resolved,
                     transitions: 1,
                     rule_id: transition.rule_id.clone(),
                     labels: transition.labels.clone(),
@@ -1088,6 +1444,34 @@ fn latest_episode(transitions: &[Transition], read_cut: bool) -> Option<Episode>
         }
     }
     latest
+}
+
+/// Why the episode may have begun before its first transition here, or `None`
+/// when that one is known to be the onset: it follows a resolved one, or
+/// nothing is stored before it.
+fn late_start(episode: &Episode, before: &Before, read_cut: bool) -> Option<String> {
+    if episode.opener_missing {
+        return Some("the alerts read holds only the episode's resolved transition".to_string());
+    }
+    if episode.after_resolved {
+        return None;
+    }
+    match before {
+        Before::Last(last) if last.state == "resolved" => None,
+        Before::Last(last) => Some(format!(
+            "the alert was already {} before the alerts read, and only its latest transition \
+             there was read",
+            last.state
+        )),
+        Before::Nothing => None,
+        Before::NotRead if read_cut => Some(format!(
+            "the alerts read stopped at {MAX_TRANSITIONS} transitions"
+        )),
+        Before::NotRead => Some("no transition before the alerts read was read".to_string()),
+        Before::Unknown(why) => Some(format!(
+            "the transition before the alerts read is not known: {why}"
+        )),
+    }
 }
 
 /// The correlation window of an episode, and whether it was cut. The cut
@@ -1110,11 +1494,14 @@ fn episode_window(start_ns: i64, end_ns: i64) -> (TimeRange, bool) {
     )
 }
 
-fn service_of(labels: &BTreeMap<String, String>) -> Option<String> {
-    SERVICE_LABELS
-        .iter()
-        .find_map(|name| labels.get(*name).filter(|value| !value.is_empty()))
-        .cloned()
+fn service_of(labels: &BTreeMap<String, String>) -> Option<Service> {
+    SERVICE_LABELS.iter().find_map(|label| {
+        let name = labels.get(*label).filter(|value| !value.is_empty())?;
+        Some(Service {
+            name: name.clone(),
+            label: Some(label),
+        })
+    })
 }
 
 /// The exemplar read's query, and the labels it cannot state.
@@ -1124,6 +1511,8 @@ struct Selector {
     /// Labels whose names are not PromQL identifiers, such as
     /// `service.name`. They are matched against the returned series instead.
     kept_apart: BTreeMap<String, String>,
+    /// What of the rule's query the selector leaves out.
+    unused: Vec<String>,
 }
 
 /// The selector for the series that raised `alert`: its labels without those
@@ -1131,11 +1520,18 @@ struct Selector {
 /// none.
 fn selector(alert: &Alert) -> Result<Selector, String> {
     let rule_id = &alert.rule_id;
-    let (metric_names, added) = match &alert.rule {
+    let (metric_names, unnamed, narrowed, added) = match &alert.rule {
         AlertRule::Promql {
             metric_names,
+            unnamed_selectors,
+            matched_selectors,
             label_names,
-        } => (metric_names, label_names),
+        } => (
+            metric_names,
+            unnamed_selectors,
+            matched_selectors,
+            label_names,
+        ),
         AlertRule::Sql => {
             return Err(format!(
                 "rule {rule_id} is a SQL rule, which names no metric to read exemplars for"
@@ -1185,13 +1581,33 @@ fn selector(alert: &Alert) -> Result<Selector, String> {
         })
         .collect();
     if terms.is_empty() {
+        let listed = match unnamed.is_empty() {
+            true => String::new(),
+            false => format!(": {}", unnamed.join(", ")),
+        };
         return Err(format!(
-            "the query of rule {rule_id} names no metric to read exemplars for"
+            "the query of rule {rule_id} names no metric literally to read exemplars for{listed}"
+        ));
+    }
+    let mut unused = Vec::new();
+    if !unnamed.is_empty() {
+        unused.push(format!(
+            "no exemplar was read for these selectors of rule {rule_id}, which name no metric \
+             literally: {}",
+            unnamed.join(", ")
+        ));
+    }
+    if !narrowed.is_empty() {
+        unused.push(format!(
+            "the matchers of rule {rule_id} were not applied, so exemplars of series the rule \
+             does not read can be here: {}",
+            narrowed.join(", ")
         ));
     }
     Ok(Selector {
         query: terms.join(" or "),
         kept_apart,
+        unused,
     })
 }
 
@@ -1493,6 +1909,8 @@ mod tests {
     fn promql_rule() -> AlertRule {
         AlertRule::Promql {
             metric_names: vec!["latency".to_string()],
+            unnamed_selectors: Vec::new(),
+            matched_selectors: Vec::new(),
             label_names: vec!["severity".to_string()],
         }
     }
@@ -1548,31 +1966,62 @@ mod tests {
             transition(62, "suppressed"),
             transition(70, "resolved"),
         ];
-        let latest = latest_episode(&all, false).expect("an episode");
+        let latest = latest_episode(&all).expect("an episode");
         assert_eq!(latest.start_ns, 60 * MINUTE_NS);
         assert_eq!(latest.end_ns, Some(70 * MINUTE_NS));
         assert_eq!(latest.transitions, 3);
-        assert!(latest.onset_seen);
+        assert_eq!(late_start(&latest, &Before::NotRead, false), None);
 
-        let open = latest_episode(&all[..5], false).expect("an episode");
+        let open = latest_episode(&all[..5]).expect("an episode");
         assert_eq!((open.start_ns, open.end_ns), (60 * MINUTE_NS, None));
 
-        let first = latest_episode(&all[..3], false).expect("an episode");
+        let first = latest_episode(&all[..3]).expect("an episode");
         assert_eq!(first.start_ns, 0);
         assert_eq!(first.end_ns, Some(10 * MINUTE_NS));
     }
 
-    /// FLIP: a resolved transition with no opener read as a full episode, or
-    /// a cut read's first row read as the onset, reports `onset_seen`.
+    /// The onset is known only when the episode follows a resolved transition
+    /// or nothing is stored before the read.
+    ///
+    /// FLIP: `late_start` answering `None` for any episode that opens with
+    /// `firing` fails the cut read, the open one and the unknown one.
     #[test]
     fn an_episode_whose_onset_was_not_read_says_so() {
-        let tail = latest_episode(&[transition(5, "resolved")], false).expect("an episode");
-        assert!(!tail.onset_seen);
+        let episode = |state| latest_episode(&[transition(5, state)]).expect("an episode");
+        let tail = episode("resolved");
         assert_eq!(tail.end_ns, Some(5 * MINUTE_NS));
-        let cut = latest_episode(&[transition(5, "firing")], true).expect("an episode");
-        assert!(!cut.onset_seen);
-        assert_eq!(latest_episode(&[transition(5, "suppressed")], false), None);
-        assert_eq!(latest_episode(&[], false), None);
+        let firing = episode("firing");
+        let resolved = Before::Last(transition(1, "resolved"));
+        let open = Before::Last(transition(1, "pending"));
+        let unknown = Before::Unknown("no budget".to_string());
+        for (episode, before, cut, says) in [
+            (
+                &tail,
+                &Before::Nothing,
+                false,
+                "only the episode's resolved",
+            ),
+            (
+                &firing,
+                &Before::NotRead,
+                true,
+                "stopped at 1000 transitions",
+            ),
+            (
+                &firing,
+                &open,
+                false,
+                "already pending before the alerts read",
+            ),
+            (&firing, &unknown, false, "is not known: no budget"),
+        ] {
+            let why = late_start(episode, before, cut).expect("a late start");
+            assert!(why.contains(says), "{why}");
+        }
+        assert_eq!(late_start(&firing, &Before::Nothing, false), None);
+        assert_eq!(late_start(&firing, &resolved, false), None);
+        assert_eq!(latest_episode(&[transition(5, "suppressed")]), None);
+        assert_eq!(latest_episode(&[]), None);
     }
 
     /// FLIP: cutting to the last six hours gives a window that ends at the
@@ -1608,6 +2057,8 @@ mod tests {
         };
         let rule = AlertRule::Promql {
             metric_names: vec!["a".to_string(), "b:c".to_string()],
+            unnamed_selectors: Vec::new(),
+            matched_selectors: Vec::new(),
             label_names: vec!["severity".to_string()],
         };
         assert_eq!(
@@ -1617,6 +2068,7 @@ mod tests {
                         {__name__=\"b:c\",route=\"/p\\\"a\\\\y\"}"
                     .to_string(),
                 kept_apart: labels(&[("service.name", "checkout")]),
+                unused: Vec::new(),
             })
         );
         for (rule, says) in [
@@ -1634,23 +2086,51 @@ mod tests {
 
     #[test]
     fn the_service_is_the_first_present_label() {
+        let service = |name: &str, label| {
+            Some(Service {
+                name: name.to_string(),
+                label: Some(label),
+            })
+        };
         let all = [
             ("job", "j"),
             ("service", "s"),
             ("service_name", "n"),
             ("service.name", "d"),
         ];
-        for (index, (_, value)) in all.iter().enumerate() {
+        for (index, (label, value)) in all.iter().enumerate() {
             assert_eq!(
                 service_of(&labels(&all[..=index])),
-                Some((*value).to_string())
+                service(value, label),
+                "{label}"
             );
         }
         assert_eq!(
             service_of(&labels(&[("service.name", ""), ("job", "j")])),
-            Some("j".to_string())
+            service("j", "job")
         );
         assert_eq!(service_of(&labels(&[("host", "h")])), None);
+    }
+
+    /// Only a `job` is split at its last slash, and only after its own value.
+    #[test]
+    fn only_a_job_with_a_namespace_has_a_second_form() {
+        let forms = |label, name: &str| {
+            let service = Service {
+                name: name.to_string(),
+                label,
+            };
+            service
+                .forms()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(forms(Some("job"), "a/b/pay"), ["a/b/pay", "pay"]);
+        assert_eq!(forms(Some("job"), "pay"), ["pay"]);
+        assert_eq!(forms(Some("job"), "pay/"), ["pay/"]);
+        assert_eq!(forms(Some("service.name"), "a/pay"), ["a/pay"]);
+        assert_eq!(forms(None, "a/pay"), ["a/pay"]);
     }
 
     /// The whole alert path: each phase's statement, window and spend.
@@ -1685,7 +2165,7 @@ mod tests {
         };
         let exemplified = stub.exemplified.borrow();
         assert_eq!(
-            exemplified[0].0,
+            exemplified[0].0.0,
             json!({
                 "query": "{__name__=\"latency\",route=\"/pay\"}",
                 "start_ns": window.start_ns,
@@ -1726,8 +2206,8 @@ mod tests {
     /// Each phase runs under what the ones before it left, and a phase with
     /// nothing left is skipped by name.
     ///
-    /// FLIP: handing every phase the call's own budget gives the lookup 9
-    /// requests, and runs a logs read the stub has no answer for.
+    /// FLIP: handing every phase the call's own budget gives the exemplar
+    /// read and the lookup 9 requests each, and runs a logs read the stub has no answer for.
     #[test]
     fn the_phases_share_one_budget() {
         let key = key();
@@ -1742,6 +2222,10 @@ mod tests {
         )));
         stub.trace.borrow_mut().push_back(Ok(spans(&[(1, 2)])));
         let envelope = block_on(run(json!({"alert_id": ALERT}), &ctx, &stub));
+        assert_eq!(
+            stub.exemplified.borrow()[0].1.max_store_requests,
+            RequestLimit::Bounded(6)
+        );
         let traced = stub.traced.borrow();
         assert_eq!(
             traced[0].budgets.map(|budgets| budgets.max_store_requests),
@@ -1753,20 +2237,34 @@ mod tests {
         assert!(!envelope.coverage.complete);
     }
 
-    /// A budget failure in one phase stops the later ones and keeps what the
-    /// earlier ones found; its own cost is unknown, not zero.
+    /// A budget the caller named, run out in one phase, stops the later ones;
+    /// the server's own limit on the exemplar read does not: the call names
+    /// it, charges what the read spent and searches the service.
     ///
-    /// FLIP: letting the later phases run reaches a stub with no answer.
+    /// FLIP: `exemplars_failed` calling `failed` for every failure skips the
+    /// traces of the second case.
+    /// FLIP: `failed` not setting `stopped` reaches, in the first case, a stub
+    /// with no answer.
     #[test]
     fn a_phase_out_of_budget_is_named_and_stops_the_rest() {
-        let stub = stub(true);
-        stub.sql.borrow_mut().push_back(alerts(&[(60, "firing")]));
-        stub.exemplars.borrow_mut().push_back(Err(Failure {
-            class: FailureClass::BudgetExceeded,
-            message: "too many bytes".to_string(),
-            counter: None,
-        }));
-        let envelope = call(json!({"alert_id": ALERT}), &stub);
+        let refused = |message: &str, server_limit| {
+            Err(ExemplarsFailure {
+                failure: Failure {
+                    class: FailureClass::BudgetExceeded,
+                    message: message.to_string(),
+                    counter: None,
+                },
+                server_limit,
+            })
+        };
+
+        let named = stub(true);
+        named.sql.borrow_mut().push_back(alerts(&[(60, "firing")]));
+        named
+            .exemplars
+            .borrow_mut()
+            .push_back(refused("too many bytes", None));
+        let envelope = call(json!({"alert_id": ALERT}), &named);
         assert_ne!(envelope.status, Status::Error);
         assert!(envelope.coverage.partial);
         assert_eq!(phase(&envelope, "resolve")["store_requests"], json!(3));
@@ -1774,6 +2272,14 @@ mod tests {
         assert_eq!(exemplars["status"], json!("failed"));
         assert_eq!(exemplars["store_requests"], Value::Null);
         assert!(reasons(&exemplars).contains("too many bytes"));
+        assert!(
+            envelope
+                .warnings
+                .iter()
+                .any(|w| w.contains("exemplars phase failed: its cost is not in budget.actual")),
+            "{:?}",
+            envelope.warnings
+        );
         for name in ["traces", "logs"] {
             let phase = phase(&envelope, name);
             assert_eq!(phase["status"], json!("skipped"), "{name}");
@@ -1781,6 +2287,332 @@ mod tests {
                 reasons(&phase).contains("the exemplars phase used up"),
                 "{name}"
             );
+        }
+
+        let limited = Stub {
+            failed_spend: Some(ReadSpend {
+                store_requests: 7,
+                bytes_scanned: 70,
+                segments_read: 5,
+            }),
+            ..stub(true)
+        };
+        limited
+            .sql
+            .borrow_mut()
+            .extend([alerts(&[(60, "firing")]), searched(&[ONE]), logs(1)]);
+        limited.exemplars.borrow_mut().push_back(refused(
+            "query matched more than 100000 exemplars",
+            Some(ServerLimit {
+                name: ServerLimit::MAX_EXEMPLARS,
+                value: Some(100_000),
+            }),
+        ));
+        let envelope = call(json!({"alert_id": ALERT}), &limited);
+        let exemplars = phase(&envelope, "exemplars");
+        assert_eq!(exemplars["status"], json!("failed"));
+        assert_eq!(exemplars["store_requests"], json!(7));
+        let said = reasons(&exemplars);
+        assert!(said.contains("max_exemplars of 100000"), "{said}");
+        assert!(said.contains("cannot match service.name"), "{said}");
+        let traces = phase(&envelope, "traces");
+        assert_eq!(traces["asked"]["mode"], json!("search"));
+        assert_eq!(traces["found"]["trace_ids"], json!([hex(&ONE)]));
+        assert_eq!(phase(&envelope, "logs")["status"], json!("ok"));
+        assert!(envelope.coverage.partial);
+        assert_eq!(
+            envelope.budget.actual.0,
+            json!({"store_requests": 13, "bytes_scanned": 670, "segments_read": 8})
+        );
+        assert!(
+            !envelope.warnings.iter().any(|w| w.contains("its cost")),
+            "{:?}",
+            envelope.warnings
+        );
+    }
+
+    /// What a search of the spans answers.
+    fn searched(ids: &[[u8; 16]]) -> Draft {
+        let rows = ids.iter().map(|id| vec![Cell::Str(hex(id))]).collect();
+        draft(table(&["trace_id"], rows, 2))
+    }
+
+    /// An alerts answer of one row whose only series label is `job`.
+    fn job_alert(job: &str) -> Draft {
+        let Value::Object(attrs) = json!({"label.job": job}) else {
+            panic!("an object");
+        };
+        let row = vec![
+            Cell::Int(i128::from(60 * MINUTE_NS)),
+            Cell::Str("NotLoaded".to_string()),
+            Cell::Str("firing".to_string()),
+            Cell::Map(attrs),
+        ];
+        draft(table(&["ts_ns", "rule_id", "state", "attrs"], vec![row], 3))
+    }
+
+    /// A namespaced `job` is searched as it is, then by the part after its
+    /// last slash, for spans and, with no trace index, for logs; the form that
+    /// matched is stated.
+    ///
+    /// FLIP: `Service::forms` giving the verbatim value alone finds no trace;
+    /// giving the short form first asks for it before the verbatim one.
+    #[test]
+    fn a_namespaced_job_is_tried_verbatim_and_then_without_its_namespace() {
+        let namespaced = stub(false);
+        namespaced.sql.borrow_mut().extend([
+            job_alert("shop/checkout"),
+            searched(&[]),
+            searched(&[ONE]),
+            logs(1),
+        ]);
+        let envelope = call(json!({"alert_id": ALERT}), &namespaced);
+        let resolve = phase(&envelope, "resolve");
+        assert_eq!(resolve["found"]["service"], json!("shop/checkout"));
+        assert_eq!(resolve["found"]["service_label"], json!("job"));
+        assert_eq!(
+            resolve["found"]["service_compared"],
+            json!("verbatim, then the part after the last slash")
+        );
+        let traces = phase(&envelope, "traces");
+        assert_eq!(
+            traces["asked"]["services"],
+            json!(["shop/checkout", "checkout"])
+        );
+        assert_eq!(traces["found"]["service_matched"], json!("checkout"));
+        assert!(reasons(&traces).contains("was not compared"), "{traces:?}");
+        let logs = phase(&envelope, "logs");
+        assert_eq!(logs["asked"]["services"], json!(["checkout"]));
+        assert_eq!(logs["found"]["service_matched"], json!("checkout"));
+        let executed = namespaced.executed.borrow();
+        assert!(executed[1].request.sql.contains("= 'shop/checkout'"));
+        assert!(executed[2].request.sql.contains("= 'checkout'"));
+
+        let verbatim = stub(true);
+        verbatim.sql.borrow_mut().extend([
+            job_alert("shop/checkout"),
+            searched(&[ONE]),
+            super::tests::logs(1),
+        ]);
+        let envelope = call(json!({"alert_id": ALERT}), &verbatim);
+        let traces = phase(&envelope, "traces");
+        assert_eq!(traces["found"]["service_matched"], json!("shop/checkout"));
+        assert_eq!(reasons(&traces), "[]");
+    }
+
+    /// An alert already firing when the read starts is found from the one
+    /// transition before it; one that resolved before it is not.
+    ///
+    /// FLIP: `transition_before` never asked answers `empty` for the first.
+    /// FLIP: a resolved earlier transition taken as an episode answers a
+    /// window for the second.
+    #[test]
+    fn an_episode_open_before_the_read_is_found_from_one_earlier_transition() {
+        let range = json!({
+            "start_ns": (90 * MINUTE_NS).to_string(),
+            "end_ns": (100 * MINUTE_NS).to_string(),
+        });
+        let args = json!({"alert_id": ALERT, "time_range": range});
+        let open = stub(true);
+        open.sql
+            .borrow_mut()
+            .extend([alerts(&[]), alerts(&[(60, "firing")]), searched(&[])]);
+        open.exemplars
+            .borrow_mut()
+            .push_back(Ok(table(&["series"], Vec::new(), 4)));
+        let envelope = call(args.clone(), &open);
+        let resolve = phase(&envelope, "resolve");
+        assert_eq!(resolve["status"], json!("ok"));
+        assert_eq!(
+            resolve["found"]["window"],
+            range_json(TimeRange {
+                start_ns: 45 * MINUTE_NS,
+                end_ns: 100 * MINUTE_NS,
+            })
+        );
+        assert_eq!(resolve["found"]["onset_seen"], json!(false));
+        assert!(reasons(&resolve).contains("already firing before the alerts read"));
+        assert_eq!(resolve["found"]["earlier_transition_requests"], json!(3));
+        assert_eq!(resolve["store_requests"], json!(6));
+        let earlier = &open.executed.borrow()[1].request;
+        assert!(earlier.sql.ends_with("LIMIT 1"), "{}", earlier.sql);
+        assert_eq!(
+            (earlier.window.start_ns, earlier.window.end_ns),
+            (0, 90 * MINUTE_NS)
+        );
+
+        let resolved = stub(true);
+        resolved
+            .sql
+            .borrow_mut()
+            .extend([alerts(&[]), alerts(&[(60, "resolved")])]);
+        let envelope = call(args.clone(), &resolved);
+        let resolve = phase(&envelope, "resolve");
+        assert_eq!(resolve["status"], json!("empty"));
+        assert!(reasons(&resolve).contains("its latest one before that is resolved"));
+
+        for (earlier, seen) in [("resolved", true), ("pending", false)] {
+            let stub = stub(true);
+            stub.sql.borrow_mut().extend([
+                alerts(&[(95, "firing")]),
+                alerts(&[(60, earlier)]),
+                searched(&[]),
+            ]);
+            stub.exemplars
+                .borrow_mut()
+                .push_back(Ok(table(&["series"], Vec::new(), 4)));
+            let envelope = call(args.clone(), &stub);
+            let resolve = phase(&envelope, "resolve");
+            assert_eq!(resolve["found"]["onset_seen"], json!(seen), "{earlier}");
+        }
+    }
+
+    /// A failed logs describe costs the call the index fact, not the episode:
+    /// the logs are read by service, and the failure is named.
+    ///
+    /// FLIP: `resolve` returning the describe's failure refuses the call.
+    #[test]
+    fn a_failed_logs_describe_keeps_the_resolved_episode() {
+        let stub = stub(true);
+        *stub.describe_failure.borrow_mut() = Some(Failure {
+            class: FailureClass::Unavailable,
+            message: "store down".to_string(),
+            counter: None,
+        });
+        stub.sql
+            .borrow_mut()
+            .extend([alerts(&[(100, "resolved"), (60, "firing")]), logs(1)]);
+        stub.exemplars.borrow_mut().push_back(Ok(table(
+            &["series"],
+            vec![exemplar_series("checkout", &[(ONE, 1.0)])],
+            4,
+        )));
+        stub.trace.borrow_mut().push_back(Ok(spans(&[(1, 2)])));
+        let envelope = call(json!({"alert_id": ALERT}), &stub);
+        assert_eq!(envelope.failure.as_ref().map(|f| &f.message), None);
+        let resolve = phase(&envelope, "resolve");
+        assert_eq!(resolve["found"]["rule_id"], json!(RULE));
+        assert_eq!(resolve["found"]["logs_trace_id_indexed"], Value::Null);
+        assert!(reasons(&resolve).contains("store down"));
+        let logs = phase(&envelope, "logs");
+        assert_eq!(logs["asked"]["mode"], json!("service"));
+        assert!(reasons(&logs).contains("is not known"), "{logs:?}");
+        assert!(reasons(&logs).contains("store down"), "{logs:?}");
+        assert!(!envelope.coverage.complete);
+    }
+
+    /// The describe is not run once the alerts read used up the budget.
+    ///
+    /// FLIP: `trace_index` calling the backend without `left` pops the stub's
+    /// describe answer.
+    #[test]
+    fn the_logs_describe_runs_only_on_what_is_left() {
+        let key = key();
+        let mut ctx = test_context(&key);
+        ctx.budgets.query.max_store_requests = RequestLimit::Bounded(3);
+        let stub = stub(true);
+        stub.sql.borrow_mut().push_back(alerts(&[(60, "firing")]));
+        let envelope = block_on(run(json!({"alert_id": ALERT}), &ctx, &stub));
+        assert!(stub.described.borrow().is_empty());
+        let resolve = phase(&envelope, "resolve");
+        assert_eq!(resolve["found"]["rule_id"], json!(RULE));
+        assert!(reasons(&resolve).contains("max_store_requests"));
+        for name in ["exemplars", "traces", "logs"] {
+            assert_eq!(phase(&envelope, name)["status"], json!("skipped"), "{name}");
+        }
+    }
+
+    /// A failed read that reports its spend is charged for it.
+    ///
+    /// FLIP: `charge_failed` only warning leaves `budget.actual` at 0.
+    #[test]
+    fn a_failed_read_is_charged_what_it_reports() {
+        let key = key();
+        let mut ctx = test_context(&key);
+        ctx.budgets.query.max_store_requests = RequestLimit::Bounded(1_000);
+        let stub = Stub {
+            failed_spend: Some(ReadSpend {
+                store_requests: 40,
+                bytes_scanned: 1,
+                segments_read: 1,
+            }),
+            ..stub(false)
+        };
+        let window = TimeRange {
+            start_ns: 0,
+            end_ns: 10,
+        };
+        stub.trace.borrow_mut().push_back(Err(Failure {
+            class: FailureClass::Unavailable,
+            message: "store down".to_string(),
+            counter: None,
+        }));
+        let envelope = block_on(run(
+            json!({"trace_id": hex(&ONE), "time_range": range_json(window)}),
+            &ctx,
+            &stub,
+        ));
+        let traces = phase(&envelope, "traces");
+        assert_eq!(traces["status"], json!("failed"));
+        assert_eq!(traces["store_requests"], json!(40));
+        assert_eq!(envelope.budget.actual.0["store_requests"], json!(40));
+        assert!(
+            !envelope.warnings.iter().any(|w| w.contains("its cost")),
+            "{:?}",
+            envelope.warnings
+        );
+    }
+
+    /// The selectors the tool cannot use, and the matchers it does not apply,
+    /// are named in the answer.
+    ///
+    /// FLIP: `selector` leaving `unused` empty fails both.
+    #[test]
+    fn the_parts_of_the_rule_the_selector_leaves_out_are_named() {
+        let regex = r#"{__name__=~"http_.*"}"#.to_string();
+        let narrowed = r#"{__name__="latency",code="500"}"#.to_string();
+        let alert = |metric_names| Alert {
+            rule_id: RULE.to_string(),
+            rule: AlertRule::Promql {
+                metric_names,
+                unnamed_selectors: vec![regex.clone()],
+                matched_selectors: vec![narrowed.clone()],
+                label_names: Vec::new(),
+            },
+            labels: BTreeMap::new(),
+        };
+        let unused = selector(&alert(vec!["latency".to_string()]))
+            .expect("a selector")
+            .unused;
+        assert!(unused[0].contains(&regex), "{unused:?}");
+        assert!(unused[1].contains(&narrowed), "{unused:?}");
+        assert!(unused[1].contains("were not applied"), "{unused:?}");
+        let none = selector(&alert(Vec::new())).expect_err("no metric");
+        assert!(none.contains(&regex), "{none}");
+    }
+
+    /// A logs window taken from a cut span list is said to be short, with the
+    /// way to set it.
+    ///
+    /// FLIP: `FoundTraces::cut` never set leaves the reason out.
+    #[test]
+    fn a_logs_window_from_a_cut_span_list_says_it_may_be_short() {
+        let key = key();
+        let mut ctx = test_context(&key);
+        ctx.budgets.max_rows = 2;
+        for (rows, cut) in [(3, true), (2, false)] {
+            let stub = stub(true);
+            let all: Vec<(i64, i64)> = (0..rows).map(|n| (n, n + 1)).collect();
+            stub.trace.borrow_mut().push_back(Ok(spans(&all)));
+            stub.sql.borrow_mut().push_back(logs(1));
+            let envelope = block_on(run(json!({"trace_id": hex(&ONE)}), &ctx, &stub));
+            let said = reasons(&phase(&envelope, "logs"));
+            assert_eq!(said.contains("may be short"), cut, "{said}");
+            let stepped = envelope
+                .next_steps
+                .iter()
+                .any(|step| step.detail.contains("pass time_range to set it"));
+            assert_eq!(stepped, cut, "{:?}", envelope.next_steps);
         }
     }
 
@@ -1827,7 +2659,7 @@ mod tests {
             .iter()
             .map(|step| step.action.as_str())
             .collect();
-        assert_eq!(actions, ["ravel_get_trace", "ravel_search_logs"]);
+        assert_eq!(actions, ["ravel_get_trace", TOOL, "ravel_search_logs"]);
     }
 
     /// A byte cut takes logs before spans, and leaves the four phase rows.
