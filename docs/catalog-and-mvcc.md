@@ -2871,36 +2871,93 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 **What exists.** This build has the HEAD field, both codecs, the key helpers
 (`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
 activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
-production code builds or PUTs a rollup object, and nothing calls the gate.
+production code builds a rollup part or a first manifest, and nothing calls the
+gate. The one rollup object a production path PUTs is a manifest with fewer
+days than the one HEAD already names, by a fold (below).
 The catalog sweep and the erasure completion check, both in ravel-maintain,
 GET the manifest that a HEAD names, and no `.rday` part. `ravel-cli catalog
 inspect` GETs the manifest and the header of each part it lists, and
 `ravel-cli erase status` GETs the manifest when a legal hold reaches the
-catalog. One path publishes a
-HEAD that names a manifest: the key-index rebuild
+catalog. Two paths publish a
+HEAD that names a manifest, and only over one that already did. The fold
+carries the manifest forward as described below. The key-index rebuild
 (`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
 version 3 stay when that HEAD had them
 (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`). A
 resolve accepts a HEAD that names a manifest and ignores the field
 (`a_version_three_head_serves_sealed_hours_without_listing`).
 
-**What this build does under a HEAD that names a manifest.** The fold does not
-read the manifest, so it stops. The catalog sweep and the erasure completion
-check read it. Both run in the maintain loop of this build, and they take the
-branches below only under a HEAD that names a manifest, which no fold of this
-build writes:
+**What this build does under a HEAD that names a manifest.** The fold, the
+catalog sweep and the erasure completion check read the manifest. They take the
+branches below only under a HEAD that names one, and no code path of this build
+names a first one:
 
-- A fold that would replace the HEAD refuses with
-  `SnapshotFormatError::HeadNamesRollupManifest` before that attempt PUTs
-  anything, and the HEAD stays as it was. An attempt that started from a HEAD
-  with no manifest, PUT its parts and then lost its CAS to a HEAD that names
-  one refuses on the retry; the parts it PUT stay unnamed. A fold with nothing
-  to do stays a no-op
-  (`a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`).
-  New ingest hours stay unsealed until a build that carries the field forward
-  folds them (ADR-0118 decision (d) rules 6 and 7). While folds are refused the
-  HEAD keeps naming objects that a fold would have superseded or retired, so
-  the data-side sweeps keep those objects too.
+- A fold that writes a HEAD carries the manifest forward and leaves out the
+  days it can no longer vouch for (ADR-0118 decision (d) rules 4, 6 and 7,
+  decision (f) rule 1), whether it seals a new hour, runs a refold request,
+  finds a commit in a held-open hour or rebuilds over an unreadable part
+  (`every_fold_that_replaces_head_carries_its_manifest`). A fold that writes no
+  HEAD reads no manifest (`a_fold_with_nothing_to_do_reads_no_manifest`), and
+  one that finds no HEAD, or one that does not decode, names none. Per CAS
+  attempt, before the attempt's first PUT, the fold GETs the manifest and
+  checks its size and blake3 against HEAD's reference:
+
+  | What the fold finds | What it does | Test |
+  |---|---|---|
+  | the store does not hold the manifest | the new HEAD names none | `the_fold_drops_a_manifest_the_store_lost` |
+  | bytes that are not the ones HEAD names, that fail a checksum or that do not decode | reads the manifest once more; if that read is unusable too, the new HEAD names none | `an_unusable_manifest_is_unnamed_after_a_second_read`, `a_manifest_damaged_in_one_read_is_carried` |
+  | a manifest a newer build wrote, or one that lists a part of a newer version | fails the cycle with `SnapshotFormatError::NewerPart` and writes nothing | `a_manifest_of_a_newer_build_fails_the_fold` |
+  | any other GET failure | fails the cycle with `CatalogError::Store` and writes nothing | `a_manifest_get_failure_fails_the_fold` |
+  | a header that names another tenant | counts an isolation breach, fails the cycle and writes nothing | `a_manifest_of_another_tenant_fails_the_fold` |
+  | a usable manifest, and a `sys/compat` policy with `catalog-head` active below 3 | fails the cycle and writes nothing | `carrying_a_manifest_needs_catalog_head_three_and_other_folds_do_not` |
+
+  With a usable manifest in hand it lists `idx/`, then builds the new snapshot,
+  and drops a day from the manifest when any of these holds:
+
+  - the listing does not hold one of the day's `.rday` parts
+    (`the_fold_drops_a_day_with_a_missing_part`). A listing judges only the
+    manifest read before it began: an attempt that loses its CAS reads HEAD and
+    the manifest and lists again (`a_lost_cas_does_not_reuse_the_listing`). A
+    listing that fails drops nothing and fails nothing
+    (`a_failed_list_drops_nothing`);
+  - the new HEAD lists in `retired_hours` an hour inside the day's source
+    ingest-hour range
+    (`a_retired_hour_in_the_source_range_drops_a_day_whose_digests_match`);
+  - one of the day's 24 coverage digests is not the one the new HEAD's own
+    entries give (`a_changed_hour_drops_its_day_in_the_same_cas`,
+    `a_retired_source_bucket_drops_the_day`).
+
+  With no day dropped the new HEAD carries the old reference and the fold PUTs
+  no rollup object (`a_fold_carries_an_unchanged_manifest_forward`). With some
+  dropped it PUTs a manifest of the others, create-if-absent, before the HEAD
+  CAS, and names that one. With the last one dropped the new HEAD names none and
+  is version 1 or 2 again
+  (`dropping_the_last_day_leaves_head_naming_no_manifest`). The dropped days'
+  parts and the old manifest are left in the store, unnamed, for the catalog
+  sweep. An attempt that started from a HEAD with no manifest and lost its CAS
+  to one that names one applies all of this on the retry
+  (`a_fold_that_loses_its_cas_to_a_head_that_names_a_manifest_carries_it`).
+
+  When the PUT returns `AlreadyExists` the fold GETs the object and compares its
+  blake3 (rule 8). A match is named. Other bytes are not named and not
+  overwritten, and the new HEAD then names no manifest
+  (`a_damaged_manifest_under_the_key_is_not_adopted`). A GET that finds nothing
+  leads to another PUT, at most four in all, after which the cycle fails
+  (`a_verify_read_that_finds_nothing_puts_again`). Any other store error on the
+  PUT or on that GET fails the cycle.
+
+  The cost is one manifest GET and one LIST walk of `idx/` per CAS attempt of a
+  fold that writes a HEAD over one that names a manifest. `FoldReport` counts
+  each kind in a field of its own, and in its request totals
+  (`the_rollup_requests_of_a_fold_are_pinned_by_case`; one attempt, `P` pages
+  under `idx/`):
+
+  | Case | `rollup_manifest_gets` | `rollup_list_requests` | `rollup_manifest_puts` | `rollup_verify_gets` |
+  |---|---|---|---|---|
+  | no manifest named | 0 | 0 | 0 | 0 |
+  | carried unchanged | 1 | P | 0 | 0 |
+  | some days dropped | 1 | P | 1 | 0, or 1 when the key is taken |
+  | manifest not found | 1 | 0 | 0 | 0 |
 - The catalog sweep GETs the manifest once at each of its HEAD reads, the
   first one and the pre-delete re-verify, and keeps the manifest and every
   `.rday` part it lists (ADR-0118 decision (d) rule 5;
@@ -2939,14 +2996,19 @@ build writes:
   (`a_request_with_no_rewrite_reads_no_head_and_no_manifest`). See
   [deletion-and-gc.md](deletion-and-gc.md).
 
-  To recompute the digest of an event hour, the check takes every entry of
-  every part HEAD names whose event-time bounds overlap the hour, less the
-  entries of an ingest hour the part's reference lists in `retired_hours`, and
-  counts equal content hashes once. An event hour is left-open and
-  right-closed (`an_event_hour_is_left_open_and_right_closed`,
-  `an_entry_of_a_retired_hour_is_no_source`,
-  `a_source_counts_once_in_every_hour_it_reaches`). A builder that picks
-  sources another way gives a digest the check reads as stale.
+**Which entries an event hour is computed from.** One function answers this for
+the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`
+(`the_completion_check_uses_the_catalog_coverage_helper`). It takes every entry
+of every part HEAD names, whatever its shard, whose event-time bounds overlap
+the hour, less the entries of an ingest hour the part's reference lists in
+`retired_hours`, and counts equal content hashes once
+(`sources_are_an_ascending_set_over_every_part_and_shard`,
+`an_entry_of_a_retired_hour_is_no_source`). An event hour `k` is left-open and
+right-closed, `(kH, (k+1)H]`: an entry whose maximum event time is exactly `kH`
+is no source of it, and one whose minimum event time is exactly `(k+1)H` is
+(`the_hour_boundary_is_left_open`). That is the resolver's own closed overlap
+test applied to `[kH + 1 ns, (k+1)H]`. A builder that picks sources another way
+gives a digest both readers take as stale.
 
 **Keys.** Both objects are content addressed: `hash16` is the first 16 hex
 digits of the blake3 of the object's bytes

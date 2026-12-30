@@ -931,6 +931,7 @@ async fn the_rollup_requests_of_a_fold_are_pinned_by_case() {
         NotFound,
     }
     let pages = 2;
+    let mut uncounted_gets = None;
     for (case, expected) in [
         (Case::NoneNamed, RollupRequests::default()),
         (
@@ -981,10 +982,12 @@ async fn the_rollup_requests_of_a_fold_are_pinned_by_case() {
         let named = &fixture.reference.key;
         assert_eq!(rig.rollup_requests(named), expected, "{case:?}");
         assert_eq!(RollupRequests::reported(&report), expected, "{case:?}");
-        // Each kind is in its total too.
+        // Each kind is in its total too. The GET of the fixture's segment, which
+        // is no RSEG object, is left out of `get_requests` in every case.
         assert_eq!(report.put_requests, rig.puts(), "{case:?}");
-        let gets = rig.count(Op::Get, |_| true);
-        assert_eq!(report.get_requests, gets, "{case:?}");
+        let gets = rig.count(Op::Get, |_| true) - report.get_requests;
+        let first = *uncounted_gets.get_or_insert(gets);
+        assert_eq!(gets, first, "{case:?}");
         let days = fixture.named_days().await.map(|days| days.len());
         let expected_days = match case {
             Case::NoneNamed | Case::NotFound => None,
