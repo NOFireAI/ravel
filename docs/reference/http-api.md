@@ -139,6 +139,9 @@ string, and on POST, the body. `/api/v1/sql`, `/api/v1/esql` and
 | GET | `/tempo/api/status/buildinfo` | none | JSON: `version` (Ravel's own), and `revision`, `branch`, `buildUser`, `buildDate`, `goVersion`, all empty | 200, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/v2/traces/{trace_id}` | path `trace_id` (1 to 32 hex characters), plus optional `start`, `end` | The OTLP trace under `trace` and an empty `metrics`: protobuf or JSON, per [`Accept`](#tempo-routes) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/traces/{trace_id}` | as for the v2 route | The bare OTLP trace: protobuf, or JSON with top-level `batches`, per [`Accept`](#tempo-routes) | 200, 400, 401, 404, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/search` | Optional `q`, or `tags`, `minDuration`, `maxDuration`; `limit`, `spss`, `start`, `end` | JSON: [`traces`, `metrics`](#tempo-search) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/search/tags` | Optional `limit`, `start`, `end` | JSON: [`scopes`, `metrics`](#tempo-tags) | 200, 400, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/search/tag/{tag}/values` | path `tag`, plus optional `limit`, `tag`, `q`, `start`, `end` | JSON: [`tagValues`, `metrics`](#tempo-tags) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | POST | `/mcp` | One MCP JSON-RPC message (revision `2026-07-28` or `2025-11-25`) | JSON or `text/event-stream`, per revision; a tool result carries the result envelope | 200, 400, 401, 403, 405, 413, 500 | Yes | `all`, `query` | `mcp` |
 | GET | `/api/v1/agents/health` | none | JSON: `feature`, `mode`, `activation_concurrency`, `poll_concurrency`, `memory_budget_bytes` and the five `quotas` as `--agents-*` set them | 200 | No | `all`, `query`, and only with `--agents`; also on the mTLS listener | `agents` |
 | POST | `/api/v1/agents/create` | JSON: `agent` (`kind`, `key`) | JSON: `agent_id`, `incarnation`, `created` | 200, 401, 403, 404, 413, 422, 500, 503 | Yes, `agents` | `all`, `query`, only with `--agents`; also on the mTLS listener | `agents` |
@@ -449,9 +452,157 @@ limits, deadline and query audit record.
 | v2, an `Accept` that gives JSON | 200 | `{"trace":{},"metrics":{}}` |
 | v1 | 404 | none |
 
-Tempo's search and tag routes are not served and return 404. See
-[reading traces from Grafana](../guides/traces.md#read-traces-from-grafana)
+See [reading traces from Grafana](../guides/traces.md#read-traces-from-grafana)
 for what a trace read back loses.
+
+#### Tempo search
+
+`GET /tempo/api/search` finds the traces that hold at least one span matching
+a filter.
+
+| Parameter | Value | Default |
+| --- | --- | --- |
+| `q` | A TraceQL filter, as the table below has it | every span matches |
+| `tags` | Legacy: `key=value` pairs separated by spaces, a value in double quotes when it holds a space. All of them must hold | none |
+| `minDuration`, `maxDuration` | Legacy: a duration each, compared with the span's own duration, both ends included | none |
+| `limit` | Traces to return, 1 to 1,000 | 20 <!-- pin-allow: a request parameter, no server flag --> |
+| `spss` | Matching spans to list per trace, 1 to 100 | 3 <!-- pin-allow: a request parameter, no server flag --> |
+| `start`, `end` | Unix seconds. A span is in the window when it starts at or after `start` and before `end` | `end` is now, `start` is one hour before `end` |
+
+In `tags`, the keys `service.name`, `name` and `status` are the fields
+`resource.service.name`, `name` and `status` of `q`. Every other key is an
+attribute.
+
+`q` is one pair of braces that is empty, or that holds conditions joined with
+`&&`. Spaces around operators are optional.
+
+| Condition | Matches a span when |
+| --- | --- |
+| `resource.service.name = "v"` | its service name is `v` |
+| `name = "v"` | its name is `v` |
+| `status = error`, `status = ok`, `status = unset` | it has that status |
+| `duration > 100ms`, also `>=`, `<`, `<=` | its duration compares so. The units are `ns`, `us`, `ms`, `s`, `m` and `h`, and they add up: `1m30s` |
+| `span.<key> = "v"`, `resource.<key> = "v"`, `.<key> = "v"` | its stored attribute `<key>` is the string `v`. The three spellings [mean the same](../guides/traces.md#search-from-grafana) |
+| `(c \|\| c \|\| ...)` | one of the equalities `c` holds. Every `c` names the same field, spelled the same way |
+
+A string takes the escapes `\"`, `\\`, `\n`, `\r` and `\t`.
+
+Everything else is 400 `bad_data`, before any object-store read. The message
+names the construct and its position in bytes from the start of the decoded
+value, counted from 0:
+`parameter "q": unsupported at byte 5: the operator "!="`.
+
+| Refused | Examples |
+| --- | --- |
+| Other operators | `!=`, `=~`, `!~`, `duration = 1s`, `status > error`, `!(...)` |
+| Other values | `span.http.status_code = 200`, `span.cached = true`, `nil`, a string in backquotes, a duration without a unit |
+| Other fields | `kind`, `rootName`, `trace:id`, `event:name`, `span."quoted key"` |
+| `\|\|` across different fields, or outside parentheses | `{(name="a" \|\| status=ok)}`, `{name="a" \|\| name="b"}` |
+| Other groups | a group inside a group, `&&` in a group, a duration in a group |
+| Anything after the closing brace | `{} \| rate()`, `{} \| count() > 2`, `{} >> {}`, `{} && {}` |
+| Text that is not a filter | a bare trace id, an empty `q` |
+
+These are 400 `bad_data` too:
+
+- `q` together with a legacy parameter
+- a parameter that the table does not list, or one given twice
+- a `limit` or `spss` outside its range
+- a `start` after `end`
+- a query with more conditions than one SQL statement may hold
+
+```json
+{
+  "traces": [
+    {
+      "traceID": "00112233445566778899aabbccddeeff",
+      "rootServiceName": "checkout",
+      "rootTraceName": "POST /checkout",
+      "startTimeUnixNano": "1798596770163155968",
+      "durationMs": 800,
+      "spanSet": {"spans": ["..."], "matched": 1},
+      "spanSets": [
+        {
+          "spans": [
+            {
+              "spanID": "1111111111111111",
+              "name": "POST /checkout",
+              "startTimeUnixNano": "1798596770163155968",
+              "durationNanos": "800000000",
+              "attributes": [
+                {"key": "service.name", "value": {"stringValue": "checkout"}}
+              ]
+            }
+          ],
+          "matched": 1
+        }
+      ]
+    }
+  ],
+  "metrics": {
+    "attributeScopes": "merged",
+    "defaultWindow": "1h",
+    "phases": [
+      {"phase": "newest", "requests": 7, "wireBytes": 2262},
+      {"phase": "match", "requests": 5, "wireBytes": 1974},
+      {"phase": "roots", "requests": 5, "wireBytes": 1974}
+    ]
+  }
+}
+```
+
+- When more traces match than `limit`, those with the newest matching spans
+  are returned, and the lower trace id on a tie. The response lists them by
+  start time, newest first.
+- `traceID` has all 32 digits. Tempo strips leading zeros.
+- `matched` counts every matching span of the trace in the window. `spans`
+  lists the earliest `spss` of them. `spanSet` and the one entry of `spanSets`
+  are the same.
+- `attributes` holds the status, the service name and the attributes that the
+  filter names, and is absent when it names none.
+- The root fields, `startTimeUnixNano` and `durationMs` come from the spans of
+  the trace inside the window. A trace whose root span is outside it has no
+  `rootServiceName` and no `rootTraceName`. Of several root spans, the one
+  that starts first gives the root fields, and the lower span id on a tie.
+- `serviceStats` is not returned.
+- `metrics.defaultWindow` is present when the request gave no `start`.
+- `metrics.phases` has the object-store requests of each read and the bytes
+  they transferred. `newest` finds the traces, `match` lists their matching
+  spans, and `roots` reads the root spans, the time bounds and the `matched`
+  counts. `match` and `roots` are absent when nothing matched.
+
+The three reads share the server's query deadline and its request and byte
+budgets. Each writes its own query audit record. A read over a budget or over
+the per-query SQL memory ceiling is a 422.
+
+#### Tempo tags
+
+`GET /tempo/api/v2/search/tags` returns a fixed list: `duration`, `name` and
+`status` under the scope `intrinsic`, `service.name` under `resource`, and
+nothing under `span`. The names of stored attributes are not listed. `limit`,
+`start` and `end` are checked and do not change the list.
+
+`GET /tempo/api/v2/search/tag/{tag}/values` returns
+`{"type": ..., "value": ...}` objects under `tagValues`:
+
+| `tag` | Values |
+| --- | --- |
+| `resource.service.name`, `name` | The distinct values in the window, sorted, with type `string` |
+| `status` | `error`, `ok` and `unset`, with type `keyword`. No object is read |
+| anything else | None. `metrics.note` says that the tag's values are not enumerated. No object is read |
+
+- `q` is a filter as [search](#tempo-search) takes it. Only spans that match
+  it give values. A `q` outside the subset is a 400 on every tag.
+- `limit` is 1 to 5,000 on both tag routes, and 1,000 when absent. When more
+  values exist, `metrics.truncated` is `true`.
+- `start` and `end` are as for search, and are checked on every tag. For
+  `resource.service.name` and `name`, `metrics.defaultWindow` is present when
+  the request gave no `start`. For any other tag no window is read, and it is
+  absent.
+- A `tag` parameter must repeat the tag of the path.
+- A parameter that is not listed here, or one given twice, is a 400.
+
+Tempo's v1 tag routes, `/tempo/api/search/tags` and
+`/tempo/api/search/tag/{tag}/values`, are not served and return 404.
 
 ### `/mcp`
 
