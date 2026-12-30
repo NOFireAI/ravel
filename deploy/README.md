@@ -70,7 +70,7 @@ both files against a `/metrics` body rendered by a running server:
 - It extracts the metric names from every dashboard target's PromQL and
   asserts each one appears on a `# TYPE` line, and that every one of the 46
   names the rules alert on is graphed by some panel. The 6 rows, 39 panels,
-  122 targets and 128 names are pinned as literals.
+  125 targets and 128 names are pinned as literals.
 
 The dashboard check covers metric names only. It does not validate the
 PromQL around them, the label matchers inside a selector, the panel layout,
