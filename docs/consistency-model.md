@@ -40,7 +40,10 @@ value read as that value. A request with no mode header and a non-empty
 without the header gets the server's `--default-ingest-mode`
 (`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered` unless an operator sets
 it. Under that default a crash can lose acknowledged rows, at the default flush
-settings about 2 s plus the flush for a buffer with at least 256 KiB of
+settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
+`--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->,
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->)
+about 2 s plus the flush for a buffer with at least 256 KiB of
 estimated object bytes, and about 40 s plus the flush for a smaller one. With
 `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
 before its flush opens (buffered mode below has the exact window).
@@ -50,7 +53,7 @@ complete within its time budget (buffered mode below lists the cases).
 on each request, is the setting for no acknowledged loss in a crash or a storage
 outage, with the guarantee strict mode states below. With
 `--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE`, default `none`;
-ADR-5479 decision 3) every OTLP and OTAP request is strict: one that the rules
+ADR-5479 decision 3<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->) every OTLP and OTAP request is strict: one that the rules
 above would leave buffered is accepted and acknowledged as strict, under the
 process `--strict-flush-policy`. Prometheus Remote Write reads no mode header,
 ignores both flags, and is always strict. OTAP reads the header and the key
@@ -119,7 +122,7 @@ request without a mode header or an idempotency key, and per request with the
   sub-floor hold, one effective flush tick short of `max_flush_lifetime`, so an
   acknowledged buffered row in such a buffer may sit in process memory for up
   to `max_flush_lifetime` (1 h) before its flush even opens, plus the flush's
-  own time. The flag defaults to 0, which disables the tier: unless an
+  own time. The flag defaults to 0 bytes<!-- pin: server:--idle-flush-byte-floor -->, which disables the tier: unless an
   operator sets it, no buffer takes the hold and the buffered window stays
   bounded by the 40 s idle delay as above. Setting it is a choice to accept
   the one-hour window for tenants below the floor in exchange for their PUT
@@ -184,7 +187,7 @@ request without a mode header or an idempotency key, and per request with the
   others. Rows that arrive while the listeners close wait for a second flush of
   each signal, which starts only when all three have ended.
 - A stalled prefix holds at most `max_inflight_flushes_per_tenant` of its
-  shard's permits (default `max(1, N - 1)` of 8), so a co-resident tenant's
+  shard's permits (default `max(1, N - 1)` <!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> of 8), so a co-resident tenant's
   flush normally takes a free permit and does not queue behind the stall at
   all. Only stalls on several tenants of one shard at once, or a deployment
   run at `--max-inflight-flushes 1`, queue it. Loss from a stalled co-resident
@@ -200,7 +203,7 @@ request without a mode header or an idempotency key, and per request with the
   between two attempts while the store keeps answering with a retryable error,
   or the store answers with a non-retryable error. `abandoned_retry_exhausted`
   counts each, and any strict waiter is acked with the retryable `Abandoned`
-  (503). `max_flush_lifetime` defaults to 3600 s and is not operator-tunable from the
+  (503). `max_flush_lifetime` defaults to 3600 s <!-- pin: const:max_flush_lifetime --> and is not operator-tunable from the
   server. `put_retry_max_attempts` can add a limit on the number of retries
   after the first attempt of each PUT; its default, `u32::MAX`, means no count
   limit. `ravel-server` sets it from `--flush-put-retry-max-attempts` and keeps
@@ -450,11 +453,11 @@ refused rows are lost after the acknowledgement and counted under the
   L0 object.
 - Visibility latency = flush delay + flush-permit wait + data PUT + commit
   PUT. The flush delay is a configurable operator budget
-  (`--max-flush-delay`), default 2 s in strict mode (ADR-0076 decision 4);
+  (`--max-flush-delay`), default 2 s <!-- pin: server:--max-flush-delay --> in strict mode (ADR-0076 decision 4);
   a buffered write with no strict waiter in its buffer waits for
   `--max-flush-delay-idle` (40 s by default) while the buffer holds less
   than `--min-flush-bytes` (256 KiB) of estimated object bytes, so a small
-  write under the default `buffered` mode can take about 40 s to become
+  write under the default `buffered` mode can take about 40 s <!-- pin: server:--max-flush-delay-idle --> to become
   visible;
   the p99 visibility target under target load tracks that budget, not a fixed
   sub-second constant. Under the `arrival` strict flush policy
@@ -582,8 +585,11 @@ durable-sibling count at `warn` with the tenant hash instead, and the bulk
   durable-token list; a resume from that list re-ingests those rows. The Strict
   ack contract above is intact (the router still returns a token only for a shard
   that durably committed); the gap is between that ack and the loader's resume
-  aid. See ADR-0807, which keeps the loader default at `--pipeline-depth 1`, where
-  the gap cannot arise.
+  aid. See ADR-0807. At `--pipeline-depth 1` the gap cannot arise. That is not what an
+  unset flag gives: the default is derived, `ceil(250,000 x --shards / --batch-rows)` <!-- pin-allow: derived: ceil(250,000 x --shards / --batch-rows) plus a quarter, bounded by memory and the cap -->
+  batches plus a quarter of it, lowered to what the `--load-memory-bytes` budget
+  holds, at least 1 and at most 1,024<!-- pin: const:load.max_derived_pipeline_depth -->.
+  With `--target-bytes 1` the quarter is not added.
 
 ### Opt-in client idempotency key (logs and spans)
 
@@ -630,7 +636,7 @@ them at `warn` for operators instead.
 
 **Replay contract.** A retry that supplies the same key first consults the
 marker by GETting its exact key for each ingest hour of the dedup window,
-newest first (default 24 h, shared with `ravel-maintain`'s sweep so the read
+newest first (default 24 h<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS -->, shared with `ravel-maintain`'s sweep so the read
 path and the sweep agree on the window, plus one hour of forward clock-skew
 tolerance), stopping at the first marker found.
 On a hit inside the window the retry skips layer-3/4 admission (structural
@@ -691,8 +697,8 @@ and no stronger; it does not promise a single stored copy per record.
   discoverable; queries bound their listing by `max_ingest_lag` plus catalog
   snapshots for anything older.
 - Admission bounds event-time skew (ADR-0010 §8): points with
-  `event_ts > ingest_ts + max_future_skew` (default 10 m) or
-  `event_ts < ingest_ts - max_ingest_lag` (default 2 h) are rejected with a
+  `event_ts > ingest_ts + max_future_skew` (default 10 m<!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_future_skew_ns -->) or
+  `event_ts < ingest_ts - max_ingest_lag` (default 2 h<!-- pin: server:--max-ingest-lag -->) are rejected with a
   partial-success reason. These bounds are what make the catalog listing
   window sound. Logs and spans enforce the same bounds at admission
   (ADR-0051 §4); spans bound `end_ts` by both edges (`max_future_skew` on the
@@ -753,7 +759,7 @@ and no stronger; it does not promise a single stored copy per record.
   violating the paired-bound rule above, because it does not touch the listing
   side. A bulk-loaded record buckets by the flush-open wall clock, not its
   event time, so it lands in today's ingest-hour bucket regardless of how old
-  the event is; the listing window's future bound (`now + max_future_skew`)
+  the event is; the listing window's future bound (`now + clock_skew_allowance`)
   still reaches that bucket, so a query with a normal `start`/`end` window
   (compared against event-range overlap) discovers it. Future skew stays
   enforced on this path for exactly the reason above: a far-future event
@@ -772,7 +778,7 @@ query sees. Guarantees:
   sealed early by an operator-asserted seal (below) is the one bounded
   exception: until the seal margin alone seals it, a commit published into it
   is visible from the next fold tick on, not immediately. The scheduled fold
-  ticks every `--fold-interval-secs` (300 s by default, plus up to 10% jitter)
+  ticks every `--fold-interval-secs` (default 300 s<!-- pin: server:--fold-interval-secs -->, plus up to 10% jitter)
   and skips a tick while HEAD is younger than that interval, so the wait is
   at most about two intervals.
 - Every index failure mode (HEAD or snapshot part missing, corrupt, stale, or
@@ -868,7 +874,7 @@ each degraded path resolves) is in docs/catalog-and-mvcc.md.
 
 ## Recent-hours read path
 
-`max_segments` (default 1,000,000) caps only the sealed, below-watermark set a
+`max_segments` (default 1,000,000) <!-- pin: const:max_segments --> caps only the sealed, below-watermark set a
 resolve extracts from snapshot parts. Recent segments listed live above the
 fold watermark and token-resolved segments from an explicit
 `min_commit_token` are exempt from that cap, so a hot tenant's open hour and a
@@ -1078,15 +1084,15 @@ logical-exclusion, physical-removal shape as every other deletion. Query
 exclusion is immediate and cache-tight: no query whose snapshot resolves after
 the request ack returns matching records, from store or any cache tier, and
 in-flight queries drain within the query deadline, the engine's enforced query
-timeout, 11 min by default. That deadline is a distinct quantity from
-`max_query_duration`, the GC protection budget it fits under, 1 h by default:
+timeout, 11 min <!-- pin: const:query_deadline --> by default. That deadline is a distinct quantity from
+`max_query_duration`, the GC protection budget it fits under, 1 h <!-- pin: const:gc.max_query_duration --> by default:
 the first is what the engine cancels a query at, the second is how long the
 sweeps keep an input readable for a query that pinned it. Sizing a drain
 window uses the first. The erasure stage bounds are a guarantee, not a target:
 
 | Stage | Guarantee | Worst-case bound (defaults) |
 |---|---|---|
-| Query exclusion | No query whose snapshot resolves after the request ack returns matching records, from store or any cache tier | immediate; all in-flight queries drain within the query deadline, the engine's enforced query timeout, 11 min by default, validated at startup against `max_query_duration`, the GC protection budget it fits under, 1 h by default |
+| Query exclusion | No query whose snapshot resolves after the request ack returns matching records, from store or any cache tier | immediate; all in-flight queries drain within the query deadline, the engine's enforced query timeout, 11 min <!-- pin: const:query_deadline --> by default, validated at startup against `max_query_duration`, the GC protection budget it fits under, 1 h <!-- pin: const:gc.max_query_duration --> by default |
 | Rewrite complete (`.done`) | Every record that existed when the request was acknowledged is gone from every live commit-record segment a snapshot resolves, verified through the catalog resolver, and the catalog HEAD of the tenant and signal that the check read names no snapshot entry for an object the request's rewrites superseded; for a request that has a rewrite, that HEAD is also present at a version different from the HEAD this maintain process first read after it listed each live rewrite record heading a chain of a bucket where a chain the check gates holds the request, other requests' records included, so an absent HEAD never completes such a request; both HEAD conditions skip a bucket holding a retention tombstone, which the check passes before it reads HEAD; when the check has to read HEAD or a HEAD-named snapshot part and cannot, `.done` is withheld. A bucket still open at the ack is covered once it seals: completion waits for that seal and the rewrite that follows it rather than excluding the bucket. Records ingested after the ack are outside the request's scope. Snapshot entries, part headers, and name postings hold no string label or attribute value, so they are free of matching string values, and derived datasets are a query-time stage with nothing durable, so they are free of matching records; the per-part `.cstat` column-statistics objects are the exception the pass does not cover, because for a tenant with a `STR` or `BYTES` typed attribute column they hold that subject's own column value, and for a tenant with an `I64` or `BOOL` typed attribute column they hold that column's exact min and max, its per-value dictionary with a count per value (kept only for a segment with at most 10,000 distinct values, and droppable to fit the object's byte ceiling), and for `I64` its exact sum, from which that subject's value can be read verbatim or recovered, so a compliance lock on the catalog family costs an erasure obligation there rather than only a reclamation delay (object store contract, "Required bucket configuration", "A lock on the catalog family"); HEAD's copy of the key-index slice bounds, each inner bound an indexed `key8`, that key less one, or a cut between two keys that narrows each to an interval, is another carrier the pass does not cover, kept on every HEAD version until that version is removed (same section). The guarantee covers numeric values too (ADR-4628, question 6a; ADR-0064, declared-column stamp amendment): a retained stamp on a commit record, a compaction record or a snapshot entry holds the min and max of each declared `I64` and `BOOL` column and can hold its sum and zero count too, and a sum can recover an erased value, so the same catalog-keyspace `R` modifier applies to a tenant with any declared `I64` or `BOOL` column, through its replaced `.csnap` parts, with the bound the contract states for `.cstat`; a locked commit or compaction record's stamp goes with the record, inside `max(bound + E_v, R)` | `erasure_rewrite_deadline`, default 72 h; a pending request older than this raises an alarm metric. The wait for a bucket open at the ack is bounded by `max_ingest_lag` + one bucket span + `max_flush_lifetime` + `clock_skew_allowance` (4 h 5 min with defaults), well inside that deadline. A request whose rewrites superseded an object the HEAD the check read still names also waits until a fold re-lists that hour (docs/catalog-and-mvcc.md, "Fold reconcile pass"). The erasure pass queues that hour for the scheduled fold of the pair, in the same maintain process, on every pass that finds it, and one fold re-lists at most 168 queued hours (`frontier_reconcile_max_hours`), so N such hours take about N / 168 folds, a wait the terms above do not include. In a maintain process with no scheduled fold (`--disable-fold`), the wait for an hour outside the fold's reconcile window lasts until the retention-frontier band reaches the hour, an operator fold names it (`ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour`) or an operator rebuilds HEAD, and with no fold of that hour the request stays pending past the deadline |
 | Physical bytes gone from the bucket | Superseded inputs swept. A pre-rewrite part's `.cstat` is on a separate path: it stays referenced, and so unsweepable, while the live HEAD still names that part | `.done` + `protection_horizon` (default `max_query_duration` + `grace` + `clock_skew_allowance` = 1 h + 24 h + 5 min) + up to two full-sweep intervals (`interior_reverify_ns`, default 6 h each, ADR-1133). The superseded-input sweep reaches an interior hour only on the full sweep, not on every maintain tick: the first full sweep past the horizon writes the input's unnamed-since marker, and the delete waits for the first full sweep at which that marker is older than the pinned-query window (`max_query_duration` + `head_cache_ttl` + 4 * `clock_skew_allowance` = 1 h + 30 s + 20 min), which with defaults is the next one. In general that second term is one full-sweep interval plus the window rounded up to a whole number of full-sweep intervals. With defaults, about four and a half days end to end (72 h + 25 h 5 min + 12 h). Retention is not on this cadence: a tombstoned bucket awaiting its sweep is re-evaluated every maintain tick, so its delete trails the window by at most one tick. A scoped compliance lock on a superseded input's commit record does not stop the sweep's delete, which lands as a delete marker; the locked version stays in storage until both its retain-until `R` (a time) has passed and noncurrent-version expiry has fired, `E_v` after the delete, so that record's physical-removal bound is `max(bound + E_v, R)`. For a tenant with a `STR` or `BYTES` typed attribute column, or with an `I64` or `BOOL` one, the stale `.cstat`, with its `.csnap` part and `.kidx` leaves, is deleted by the catalog sweep once HEAD no longer names it and it is older than `protection_horizon`. For a `.done` written under the completion check's HEAD conditions, the HEAD that stops naming the request's superseded objects is written before the `.done`, so this path ends by `max(T_done, T_w + protection_horizon) + S`, plus `E_v` on a versioned bucket, where `T_done` is the `.done`'s `completed_unix_ns`, `T_w` the stale object's `last_modified` and `S` one interval of the catalog sweep, which runs on each maintain tick (5 min by default), not a full-sweep interval. No bound counted from `.done` is stated for an hour whose bucket holds a retention tombstone, which the check passes before it reads HEAD (ADR-4747, fold race amendment, Residuals item 18), or for a `.done` written without the HEAD conditions (the paragraph after this table); for those the bound counted from the reconcile stands, `max(T_f, T_w + protection_horizon) + S`, plus `E_v` on a versioned bucket, where `T_f` is when the fold reconciles that hour (or HEAD is rebuilt). There is none while a legal hold covers catalog keys (ADR-4747 decision (c)), and the path is open-ended under a Maintain IAM policy predating the catalog deny narrowing, which refuses the sweep's first catalog delete every pass; the bound under a lock and the IAM ceiling are in the object store contract's "Required bucket configuration", "A lock on the catalog family" |
 | Physical bytes gone from query-node disk caches | Non-durable local copies aged out | sweep + disk-tier entry max-age (24 h); or immediately, by deleting cache directories (ADR-0046: a node with its cache directory deleted mid-flight answers every query correctly) |

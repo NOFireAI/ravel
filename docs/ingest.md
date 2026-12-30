@@ -57,7 +57,7 @@ IngestRouter owns `shard_count` shard handles. It groups points by
 ShardMsg::Write { tenant, points: Vec<NormalizedPoint>, ack: Option<oneshot::Sender<Result<CommitToken, WriteError>>> }
 ```
 
-Channel: `tokio::sync::mpsc` bounded (default 256 messages per shard).
+Channel: `tokio::sync::mpsc` bounded (default 256 <!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().channel_depth --> messages per shard).
 `send` awaiting on a full channel IS a backpressure mechanism; the gateway
 holds the request open while it awaits. A stalled flush no longer fills this
 channel, though: in all three pipelines the actor never parks on the flush
@@ -70,7 +70,7 @@ its ceiling.
 
 What actually bounds gateway memory is a process-wide in-flight
 ingest-request ceiling, `--max-inflight-ingest-requests`
-(default 1024, 0 disables it). One `tokio::sync::Semaphore`, shared across
+(default 1024<!-- pin: server:--max-inflight-ingest-requests -->, 0 disables it). One `tokio::sync::Semaphore`, shared across
 every OTLP metrics/logs/traces and Remote Write handler, on both the public
 and mTLS listeners and both the HTTP and gRPC transports. A request that does
 not get a permit is shed immediately, never queued: HTTP 429 with
@@ -101,14 +101,14 @@ can also be a per-tenant share refusal (ADR-2708 D3). A router's queued count
 can exceed its cap with no backlog, since a tenant with no flush in flight on
 a shard, and a buffer past its memory or object backstop, spawn past the cap.
 A router's bound is its own queued-flush cap, its shard count times
-`--max-queued-flushes` (32 at the defaults of 4 shards and 8), unless `--ingest-hold-queued-flushes` is set, which replaces
+`--max-queued-flushes` (32 at the defaults of 4 <!-- pin: server:--shards --> shards and 8<!-- pin: server:--max-queued-flushes -->), unless `--ingest-hold-queued-flushes` is set, which replaces
 every router's bound. Routers are not summed against one bound: the
 `ravel_ingest_queued_flushes` gauge is that sum, and a node ingesting several
 signals can carry more queued flushes than any one router's bound with no
 router over its own. A request that
 arrives while the node is not congested goes on at once. One that arrives
 while it is congested waits, keeping its in-flight permit, re-reading the flag
-every 10 ms for up to `--ingest-hold-max-wait` (default 1s, at most 20s, the
+every 10 ms for up to `--ingest-hold-max-wait` (default 1s<!-- pin: server:--ingest-hold-max-wait -->, at most 20s, the
 listener-join share of the default `--shutdown-timeout`): it goes on if the
 congestion clears in time, and is refused otherwise. A refusal goes through
 the same `refuse_from_head` path and the same drain caps as the in-flight shed
@@ -192,7 +192,7 @@ inside its own deadline is not cut off; a 16 MiB body fits in it at about
 it waits for a frame.
 
 The strict acknowledgement wait has its own process-wide bound,
-`--max-pending-strict-acks` (default 8,192, 0 disables it): one budget shared
+`--max-pending-strict-acks` (default 8,192<!-- pin: server:--max-pending-strict-acks -->, 0 disables it): one budget shared
 by the metrics, logs and traces routers counts the strict and strict-arrival
 requests from admission to their ack. On OTLP HTTP, Remote Write and the unary
 OTLP gRPC services, the same admission layer takes a strict request's slot on
@@ -264,7 +264,7 @@ generation-versioned per (tenant, signal) in the provisioning record
 generation's set and routes subsequent writes to it while the old set keeps
 draining and flushing under its original shard indices; no data is moved or
 re-keyed. A router routes on its cached generation view while it is younger than
-the refresh interval `C` (default 60s); once older, it re-reads the provisioning
+the refresh interval `C` (default 60s<!-- pin-allow: no manifest key: ravel_ingest::generation::DEFAULT_REFRESH_INTERVAL_NS -->); once older, it re-reads the provisioning
 record before routing and fails the flush closed (typed error, the
 `ravel_ingest_stale_provisioning_flushes_total` counter) if that re-read cannot
 complete, so it never routes on a stale view. Operators append a generation with
@@ -362,7 +362,7 @@ ingest-hour bucket just after it. The read side keeps the retiring generation's
 count in the scan set for `S = ceil(max_flush_delay + max_flush_lifetime + max
 clock skew)` hours past the successor's activation
 (`ravel_catalog::DEFAULT_SCAN_SLACK_HOURS`, `S = 3` with today's defaults:
-`ravel_catalog::FLUSH_BOUND_SLACK_HOURS` = 2 from flush timing plus
+`ravel_catalog::FLUSH_BOUND_SLACK_HOURS` = 2 <!-- pin-allow: no manifest key: ravel_catalog::FLUSH_BOUND_SLACK_HOURS --> from flush timing plus
 `ravel_catalog::TOLERATED_CLOCK_SKEW_HOURS` = 1 of tolerated inter-writer clock
 skew), so a straggler that lands within `S` hours of the activation is
 still scanned and returned, for any writer whose clock skew stays within
@@ -691,7 +691,7 @@ Single task per shard. No locks on the hot path; all state actor-local:
   and every attribute's key and value bytes, plus 64 fixed bytes. Both are
   upper bounds on the stored object, because the writers dictionary-encode or
   intern repeated keys and compress their blocks. Measured on 2026-12-08 for
-  logs: one server in the default mode and configuration (4 shards, 8 MiB
+  logs: one server in the default mode and configuration (4 <!-- pin-allow: historical: the configuration of a measured run --> shards, 8 MiB
   `target_bytes`, 2 s flush delay) on an 8-vCPU host writing to GCS, under
   120,000 lines per second of OTLP/HTTP logs with 1,221 streams and 29.13
   attributes per record. Thirty consecutive L0 objects of one shard held
@@ -709,7 +709,7 @@ Single task per shard. No locks on the hot path; all state actor-local:
 Loop over `select!`:
 - message received: merge points, push `ack` to waiters (strict) or reply
   immediately (buffered), flush if `flush_est_bytes >= target_bytes` (default
-  8 MiB), which is an estimate of the object this flush would write, not of
+  8 MiB<!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().target_bytes -->), which is an estimate of the object this flush would write, not of
   the memory the buffer holds. A memory backstop fires the same flush when
   `est_bytes` reaches `max(target_bytes, min(64 MiB, ceiling / 8))`, where
   `ceiling` is the configured `--max-ingest-buffer-bytes`, so a tenant whose
@@ -781,14 +781,14 @@ Loop over `select!`:
   tenant count per reap and nothing per write.
 - flush tick (interval `min(flush_tick, max_flush_delay / 4)`, where the
   quarter delay is raised to a 25 ms floor, ADR-3492 decision 6; `flush_tick`
-  defaults to 200 ms, so the interval is 200 ms at the default 2 s
+  defaults to 200 ms<!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().flush_tick -->, so the interval is 200 ms at the default 2 s <!-- pin: server:--max-flush-delay -->
   `max_flush_delay`, 100 ms at 400 ms and 25 ms at 100 ms or less, while a
   `flush_tick` configured below 25 ms is used as is): flush if `oldest_ns`
   older than an age threshold, and buffer non-empty. The threshold is `max_flush_delay`
-  (default 2 s) when the buffer has a strict-mode waiter or already holds
-  at least `min_flush_bytes` (default 256 KiB) of object bytes, on the same
+  (default 2 s<!-- pin: server:--max-flush-delay -->) when the buffer has a strict-mode waiter or already holds
+  at least `min_flush_bytes` (default 256 KiB<!-- pin: server:--min-flush-bytes -->) of object bytes, on the same
   `flush_est_bytes` estimate the size trigger reads; otherwise the buffer is idle
-  and the threshold is `max_flush_delay_idle` (default 40 s) instead
+  and the threshold is `max_flush_delay_idle` (default 40 s<!-- pin: server:--max-flush-delay-idle -->) instead
   (ADR-0051 section 7). Strict-mode ack latency is unaffected, since a
   strict write always leaves a waiter in the buffer for its whole flush
   window; only a low-volume buffered-mode tenant's PUT cadence changes.
@@ -808,13 +808,13 @@ Loop over `select!`:
   is then exactly `max_flush_lifetime`, which is the figure
   `ravel_catalog::FLUSH_BOUND_SLACK_HOURS` is derived from. Since the tick
   follows `max_flush_delay`, a shorter delay lengthens the hold: at a 25 ms
-  tick it is 175 ms longer than at the default delay's 200 ms. The floor is read
+  tick it is 175 ms longer than at the default delay's 200 ms<!-- pin-allow: derived: the flush tick at the default flush delay -->. The floor is read
   against `flush_est_bytes`, the same object-bytes estimate `min_flush_bytes`
   uses, and a buffer crosses tiers upward as rows arrive, so a trickle that
   reaches the floor flushes on the idle clock measured from its oldest row
   rather than on the hold. A buffer that crosses the floor later than
   `max_flush_delay_idle` after its oldest row is already past that clock, so
-  it flushes on the next tick once it crosses. The default is 0, which
+  it flushes on the next tick once it crosses. The default is 0 bytes<!-- pin: server:--idle-flush-byte-floor -->, which
   disables the tier and leaves every buffer on the two clocks above. A non-zero floor widens the buffered-mode loss
   window for a buffer below it from `max_flush_delay_idle` to
   `max_flush_lifetime` (docs/consistency-model.md), and the floor must be
@@ -996,10 +996,10 @@ tick for every co-resident tenant on the shard for the whole duration of the
 stall.
 
 That makes `max_inflight_flushes` the per-shard flush **isolation** control,
-not only a memory/latency knob. The default on `ravel-server` is **8**
+not only a memory/latency knob. The default on `ravel-server` is **8** <!-- pin: server:--max-inflight-flushes -->
 (ADR-2708 D3 and its flush slots amendment), and `max_inflight_flushes_per_tenant`
 (`IngestConfig::max_inflight_flushes_per_tenant`,
-`--max-inflight-flushes-per-tenant`, default `max(1, N - 1)`, so 7) caps how
+`--max-inflight-flushes-per-tenant`, default `max(1, N - 1)`<!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) -->, so 7) caps how
 many flushes one tenant may have spawned and not yet finished on one shard. A size or age
 trigger for a tenant already at its share is refused through the same
 deferral path as the queued-flush cap below, and a tenant with no flush in
@@ -1024,11 +1024,11 @@ trigger hands its buffer off and spawns another waiting flush. So the queue
 grows with the stall, and every flush in it holds a whole flush window and its
 ADR-0069 byte charge from the moment it left the actor, which is what the
 budget sheds against. Two things bound that queue. The byte budget bounds it
-only when it is configured: under the default `Bounded(512 MiB)` a sustained
+only when it is configured: under the default `Bounded(512 MiB)` <!-- pin: server:--max-ingest-buffer-bytes --> a sustained
 stall stops admitting new bytes before the queue grows without limit, while
 under `--max-ingest-buffer-bytes 0` (`Unlimited`) `try_charge` never sheds
 (ADR-1642). `max_queued_flushes` (`IngestConfig::max_queued_flushes`,
-`--max-queued-flushes`, default 8 per shard) bounds the ordinary triggers
+`--max-queued-flushes`, default 8 <!-- pin: server:--max-queued-flushes --> per shard) bounds the ordinary triggers
 under either setting, though not to the cap alone: once a shard holds that
 many spawned-but-unreaped flushes it refuses the size and age triggers of
 every tenant that already has a flush in flight there, rather than spawning
@@ -1073,7 +1073,7 @@ from `max_queued_flushes`, and size the overshoot from the byte ceiling rather
 than from a count of buffers.
 A second exempt crossing is the object backstop (ADR-2708 D3): a buffer whose
 object estimate (`flush_est_bytes`) has reached `flush_object_backstop_multiple`
-times `target_bytes` (4x, 32 MiB at defaults; configurable via
+times `target_bytes` (default 4<!-- pin: server:--flush-object-backstop-multiple -->, so 32 MiB; configurable via
 `--flush-object-backstop-multiple`, refused at 0) spawns past both the
 share and the cap. A deferred trigger keeps merging into the same buffer, and
 the memory backstop alone does not bound the object a native histogram
@@ -1103,13 +1103,13 @@ raising `--shards` is not (a strict write fans out to every shard its series
 hash to, so a wider shard set only raises the chance a write touches the
 throttled shard), and per-replica ingest affinity is not
 (docs/guides/ingest-affinity.md: within a replica every tenant still hashes
-across all that replica's shards). Both callers default to **4**, for different
-reasons: on `ravel-server` (`--max-inflight-flushes`, ADR-1642 as amended by
-ADR-2708 D3) it is what leaves a permit free for a co-resident tenant, and
+across all that replica's shards). The two callers have different defaults, for
+different reasons: on `ravel-server` (`--max-inflight-flushes`, ADR-1642 as
+amended by ADR-2708 D3) the default is 8 <!-- pin: server:--max-inflight-flushes --> and it is what leaves a permit free for a co-resident tenant, and
 raising it does not raise resident buffered memory, since a window is held and
 charged from pin time whether it is queued or executing; on `ravel-cli load`
-(`--max-inflight-flushes`, ADR-0807 as amended) `--pipeline-depth` already
-caps the outstanding batches, so the flush window costs no further memory and
+(`--max-inflight-flushes`, ADR-0807 as amended) the default is 4<!-- pin: cli:load:--max-inflight-flushes -->:
+`--pipeline-depth` already caps the outstanding batches, so the flush window costs no further memory and
 only decides whether that bounded set of objects is written concurrently. The
 loader drives one tenant, so it sets the share to the permit count. `0` is
 rejected at the CLI edge (`Cli::validate` on the server, a typed
@@ -1125,7 +1125,7 @@ lifetime, is abandoned in the queue without a PUT and counted on
 `abandoned_hour_bound` (`ravel_ingest_abandoned_hour_bound_total`). It is not
 re-pinned to a later hour. The bound sits inside the maintain seal (`end(H) +
 max_flush_lifetime + clock_skew_allowance`, 65 minutes at defaults) and the
-fold seal (80 minutes), so a late flush does not issue its commit PUT into
+fold seal (80 minutes<!-- pin-allow: derived: max_flush_lifetime + clock_skew_allowance + fold_safety_margin -->), so a late flush does not issue its commit PUT into
 an hour the catalog has already sealed, where token-less queries would not
 see it and retention could delete it with no trace. A PUT issued before the
 bound can still be applied by the store after the seal; maintenance leaves
@@ -1192,7 +1192,7 @@ clamped into a corridor `[max_flush_delay, ceiling]`:
 
 - **Floor**: `max_flush_delay` (2 s default).
 - **Ceiling**: the strict-mode visibility budget (`IngestConfig::strict_visibility_budget_ns`,
-  2.5 s default -- `max_flush_delay` plus `STRICT_VISIBILITY_RESERVE_NS` (500 ms),
+  2.5 s default -- `max_flush_delay` plus `STRICT_VISIBILITY_RESERVE_NS` (500 ms<!-- pin-allow: no manifest key: ravel_ingest::config::STRICT_VISIBILITY_RESERVE_NS -->),
   following `max_flush_delay` -- ADR-0076 decision 4; the same budget
   docs/consistency-model.md's strict-mode ack contract names) minus two
   PUT round trips at their observed p99 (data object, then commit
@@ -1354,7 +1354,7 @@ exactly five places:
   job, sealing every column page serially. The input bytes are the buffer's
   `est_bytes`, the byte-budget charge above, on all three signals. Since a
   columnar log batch is charged what it holds (ADR-5200 decision 1), a
-  columnar log flush under the default floor holds about 1,435 rows of
+  columnar log flush under the default floor holds about 1,435 <!-- pin-allow: derived: --min-flush-bytes over the measured bytes per row --> rows of
   records modeled on the logs_ingest_cpu bench's cluster shape against about
   409 before, and its
   inline encode took 14.85 ms against 5.31 ms (median of 7, one thread,
@@ -1784,7 +1784,7 @@ rules = [
 - `key` is the attribute key (see matching below).
 - `variant` is `deterministic` (every address becomes an IPv6 ciphertext) or
   `prefix` (ipcrypt-pfx: an address keeps its family).
-- `epoch` defaults to 1. `retired_epochs` lists earlier epochs still in
+- `epoch` defaults to 1<!-- pin-allow: no manifest key: the epoch default of the ipcrypt policy file -->. `retired_epochs` lists earlier epochs still in
   retention.
 
 A policy with any rule needs the deployment key (`--tenant-hash-key-file`):
@@ -1878,7 +1878,7 @@ Four layers, each enforced before the allocation it bounds, in this order:
    of payloads, so the decompressed bound it provides is 16 MiB times the
    payload count, not a flat 16 MiB. The `max_decoding_message_size` cap on
    the tonic service is therefore the explicit per-message bound for OTAP
-   too; tonic's own 4 MiB default is stricter than our 16 MiB cap today, but
+   too; tonic's own 4 MiB default is stricter than our 16 MiB <!-- pin-allow: no manifest key: the max_decoding_message_size cap of the OTAP service --> cap today, but
    the cap is set explicitly rather than left to that upstream default.
    The decoded Arrow IPC body bytes of one batch, summed across its
    payloads, are bounded separately by
@@ -1958,7 +1958,7 @@ log attribute, `(String, String)` for a span attribute, the latter byte-for-byte
 the same as a `Label`) plus its key/value bytes. Counting only the string bytes
 on any one signal would undercharge this shared ceiling on that signal while the
 others charge honestly. If the charge would push the gauge past the ceiling
-(`--max-ingest-buffer-bytes`, default 512 MiB, `0` = unlimited) the request
+(`--max-ingest-buffer-bytes`, default 512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->, `0` = unlimited) the request
 is shed *before* buffering: no shard is touched, no commit token is minted,
 the shed counter increments, and the caller gets HTTP 429 with `Retry-After`
 (gRPC `RESOURCE_EXHAUSTED`), exactly like the layer-2 byte-rate rejection and
@@ -2059,7 +2059,7 @@ request to 16 MiB by tonic's `max_decoding_message_size` (verified against tonic
 uncharged and remains term 2, but its per-request bound is larger than one
 16 MiB message, because a `BatchArrowRecords` carries an uncapped vector of
 payloads, each capped at 16 MiB. The decoded IPC bodies of one batch are
-bounded by `--otap-max-decoded-batch-bytes` (64 MiB by default), plus one
+bounded by `--otap-max-decoded-batch-bytes` (default 64 MiB<!-- pin-allow: no manifest key: server:--otap-max-decoded-batch-bytes, a flag no manifest build has (ravel_server::config::DEFAULT_OTAP_MAX_DECODED_BATCH_BYTES) -->), plus one
 16 MiB zstd payload buffer per in-flight batch; "Worst-case resident memory"
 below gives the full term.
 
@@ -2089,7 +2089,7 @@ never fill it:
 | traces | per span, the resource and scope attributes merged into it, its own attributes, and the reserved attributes for kind, trace state, flags, events and links |
 
 A request whose projection exceeds `max_resolved_label_bytes_per_request`
-(default 256 MiB, 268,435,456 bytes, the same in `IngestLimits`,
+(default 256 MiB<!-- pin-allow: no manifest key: ravel_otlp::limits::DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST -->, 268,435,456 bytes, the same in `IngestLimits`,
 `LogIngestLimits` and `SpanIngestLimits`) is rejected whole before
 normalization allocates. The sender gets HTTP 200 (gRPC OK) with every unit
 counted in `rejected_data_points`, `rejected_log_records` or `rejected_spans`,
@@ -2127,7 +2127,7 @@ Remote Write does not take this charge.
 Worst-case ingest resident memory is the sum of three named, config-bounded
 terms:
 
-1. **Buffered ingest state**: `--max-ingest-buffer-bytes` (default 512 MiB).
+1. **Buffered ingest state**: `--max-ingest-buffer-bytes` (default 512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->).
    This ceiling covers the estimated bytes of every shard buffer *and* every
    in-flight pipelined flush across all tenants and signals at once, since a
    flush's buffer stays charged until its PUTs complete. The charge is an
@@ -2157,7 +2157,7 @@ terms:
    and acquires its `max_inflight_flushes` permit itself, so a stalled object
    store queues spawned flushes that each hold a whole flush window; the
    ADR-1642 amendment caps that queue per shard at `max_queued_flushes`
-   (default 8). At the cap a shard refuses its size and age triggers, leaving
+   (default 8<!-- pin: server:--max-queued-flushes -->). At the cap a shard refuses its size and age triggers, leaving
    the rows buffered for the next tick, except for a tenant with no flush in
    flight on the shard, which the cap never refuses (ADR-2708 D3). So the
    windows those two triggers produce per shard are bounded by
@@ -2193,7 +2193,7 @@ terms:
    waiting for its ack is outside this term. Its enqueued points are term 1,
    and the `--max-pending-strict-acks` slot it holds carries no byte charge,
    so that bound adds no memory term of its own. This is bounded by
-   `--max-inflight-ingest-requests` (default 1024) times the largest
+   `--max-inflight-ingest-requests` (default 1024<!-- pin: server:--max-inflight-ingest-requests -->) times the largest
    per-request decoded body, which on the Remote Write RW2 path is the resolved
    label bytes the decoder owns after it expands symbol references (up to 16
    times the 64 MiB decompression cap, detailed below), not the 64 MiB cap
@@ -2283,7 +2283,7 @@ length and the decompression output at that value (ADR-0084; the 2026-09-12
 amendment to ADR-0069 records why bounding-and-documenting this path is the
 complete fix rather than a charge, and an end-to-end test pins the 16 MiB
 ceiling). OTAP's decoded IPC bodies are bounded per batch by
-`--otap-max-decoded-batch-bytes` (64 MiB by default), plus one 16 MiB zstd
+`--otap-max-decoded-batch-bytes` (default 64 MiB<!-- pin-allow: no manifest key: server:--otap-max-decoded-batch-bytes, a flag no manifest build has (ravel_server::config::DEFAULT_OTAP_MAX_DECODED_BATCH_BYTES) -->), plus one 16 MiB zstd
 payload buffer per in-flight batch. Both remain term
 2: the gRPC path bounded by `--max-inflight-ingest-requests` times its 16 MiB
 per-message cap, and the OTAP path by the same ceiling times the batch bound
@@ -2300,7 +2300,7 @@ grew monotonically over process lifetime regardless of buffering: the
 generation-switch views (one per tenant that ever wrote), the catalog's
 per-tenant decoded caches, and the SQL per-tenant memory accountants. A single
 background sweep bounds all three. Every `--idle-tenant-state-ttl` (default
-`1h`; `0` disables the sweep) it evicts per-tenant state last touched more than
+`1h`<!-- pin: server:--idle-tenant-state-ttl -->; `0` disables the sweep) it evicts per-tenant state last touched more than
 that long ago, on a jittered cadence, from the same worker-loop shape every
 other background task uses:
 
@@ -2331,8 +2331,10 @@ documented gap with a named follow-up, not an unsafe eviction.
 points landed in (a request spanning shards awaits all of them; the receipt
 carries max token per shard).
 `mode=buffered`: ack at enqueue, no commit token. A crash can lose the
-acknowledged rows until their flush, at the default flush settings about 2 s
-plus the flush for a buffer with at least 256 KiB of estimated object bytes,
+acknowledged rows until their flush, at the default flush settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
+`--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->,
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->)
+about 2 s plus the flush for a buffer with at least 256 KiB of estimated object bytes,
 and about 40 s plus the flush for a smaller one. With
 `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
 before its flush opens. Acknowledged rows can also be lost without a crash,
@@ -2345,7 +2347,7 @@ both admission layers call it, so the pending strict-ack permit taken at the
 request head and the handler's write agree. Honored for any tenant; Remote
 Write ignores the header and `--default-ingest-mode` and stays strict.
 `--required-ingest-mode strict` (`RAVEL_REQUIRED_INGEST_MODE`, default `none`;
-ADR-5479 decision 3) makes every OTLP and OTAP request strict. The
+ADR-5479 decision 3<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->) makes every OTLP and OTAP request strict. The
 requirement reaches `resolve_write_mode` inside the process default, as
 `DefaultIngestMode::RequiredStrictOverBuffered` or `RequiredStrictOverStrict`,
 so a caller that passes the default passes the requirement too.
@@ -2408,7 +2410,7 @@ permit at once (0 = unlimited). Each router takes an
 `Arc<PendingAckBudget>` at construction; the bound is process-wide across
 all three pipelines only when every router is built from one shared `Arc`.
 ravel-server builds exactly one, sized by `--max-pending-strict-acks`
-(`RAVEL_MAX_PENDING_STRICT_ACKS`, default 8,192), and hands it to the
+(`RAVEL_MAX_PENDING_STRICT_ACKS`, default 8,192<!-- pin: server:--max-pending-strict-acks -->), and hands it to the
 metrics, logs and traces routers; a value above the tokio semaphore maximum
 is refused at startup rather than clamped.
 
@@ -2445,26 +2447,26 @@ waiting for their ack.
 
 | knob | default |
 |---|---|
-| shard_count | 4 (dev), scale with cores |
-| channel depth | 256 msgs |
-| target_bytes (object bytes, not buffered memory) | 8 MiB |
-| per-buffer memory backstop (buffered memory, not object bytes) | `max(target_bytes, min(64 MiB, max ingest buffer bytes / 8))`, so 64 MiB at these defaults |
-| max_flush_delay | 2 s (`--max-flush-delay`) |
-| max_flush_delay_idle | 40 s (`--max-flush-delay-idle`) |
-| strict flush policy (process default, all strict surfaces) | `aged` (`--strict-flush-policy`, `RAVEL_STRICT_FLUSH_POLICY`; `arrival` opens a strict write's flush on arrival) |
-| default ingest mode (OTLP and OTAP request with no mode header and no idempotency key) | `buffered` (`--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`; `strict` for no acknowledged loss in a crash or a storage outage; Remote Write ignores it) |
-| required ingest mode (every OTLP and OTAP request) | `none` (`--required-ingest-mode`, `RAVEL_REQUIRED_INGEST_MODE`; `strict` overrides the default ingest mode and a `buffered` header; Remote Write ignores it) |
-| min_flush_bytes (object bytes, not buffered memory) | 256 KiB (`--min-flush-bytes`) |
-| idle_flush_byte_floor (object bytes, all three pipelines) | 0 = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |
-| put retries (each of the data and commit PUT) | no count limit (`put_retry_max_attempts` = `u32::MAX`; `--flush-put-retry-max-attempts`, `RAVEL_FLUSH_PUT_RETRY_MAX_ATTEMPTS`, sets one on `ravel-server`; `ravel-cli load` always sets 4), until the flush's deadline; jittered backoff whose ceiling grows from 100 ms to 2 s |
-| max in-flight ingest requests (process-wide) | 1024 (`--max-inflight-ingest-requests`, 0 = unlimited) |
-| max pending strict acks (process-wide, one budget shared by the three routers) | 8,192 (`--max-pending-strict-acks`, `RAVEL_MAX_PENDING_STRICT_ACKS`: the in-flight ingest ceiling times eight, 0 = unlimited, refused above the tokio semaphore maximum) |
-| max ingest buffer bytes (process-wide, all signals) | 512 MiB (`--max-ingest-buffer-bytes`, 0 = unlimited) |
-| max_inflight_flushes (per shard, all three pipelines) | 8 on `ravel-server`, 4 on `ravel-cli load` (`--max-inflight-flushes`, rejects 0) |
-| max_inflight_flushes_per_tenant (per shard and tenant, all three pipelines) | `max(1, N - 1)` on `ravel-server`, so 7 (`--max-inflight-flushes-per-tenant`, rejects 0 and values above `--max-inflight-flushes`); N on `ravel-cli load` |
-| max_queued_flushes (per shard, all three pipelines) | 8 (`--max-queued-flushes`, `RAVEL_MAX_QUEUED_FLUSHES`, rejects 0; a `max_inflight_flushes` above it raises the effective cap to match, with a warning; floored at 1 in `IngestConfig`; a buffer over its memory backstop spawns past the cap) |
-| adaptive_flush_delay (metrics pipeline only) | off (`--adaptive-flush-delay`) |
-| idle-tenant state TTL (process-wide) | 1 h (`--idle-tenant-state-ttl`, 0 = disabled) |
+| shard_count | 4 <!-- pin: server:--shards --> (dev), scale with cores |
+| channel depth | 256 msgs <!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().channel_depth --> |
+| target_bytes (object bytes, not buffered memory) | 8 MiB <!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().target_bytes --> |
+| per-buffer memory backstop (buffered memory, not object bytes) | `max(target_bytes, min(64 MiB, max ingest buffer bytes / 8))`, so 64 MiB at these defaults <!-- pin-allow: derived: max(target_bytes, min(64 MiB, max ingest buffer bytes / 8)) --> |
+| max_flush_delay | 2 s <!-- pin: server:--max-flush-delay --> (`--max-flush-delay`) |
+| max_flush_delay_idle | 40 s <!-- pin: server:--max-flush-delay-idle --> (`--max-flush-delay-idle`) |
+| strict flush policy (process default, all strict surfaces) | `aged` <!-- pin: server:--strict-flush-policy --> (`--strict-flush-policy`, `RAVEL_STRICT_FLUSH_POLICY`; `arrival` opens a strict write's flush on arrival) |
+| default ingest mode (OTLP and OTAP request with no mode header and no idempotency key) | `buffered` <!-- pin: server:--default-ingest-mode --> (`--default-ingest-mode`, `RAVEL_DEFAULT_INGEST_MODE`; `strict` for no acknowledged loss in a crash or a storage outage; Remote Write ignores it) |
+| required ingest mode (every OTLP and OTAP request) | `none` <!-- pin: server:--required-ingest-mode --> (`--required-ingest-mode`, `RAVEL_REQUIRED_INGEST_MODE`; `strict` overrides the default ingest mode and a `buffered` header; Remote Write ignores it) |
+| min_flush_bytes (object bytes, not buffered memory) | 256 KiB <!-- pin: server:--min-flush-bytes --> (`--min-flush-bytes`) |
+| idle_flush_byte_floor (object bytes, all three pipelines) | 0 bytes <!-- pin: server:--idle-flush-byte-floor --> = disabled (`--idle-flush-byte-floor`, must be below `min_flush_bytes`; a non-zero floor makes a buffer under it wait `max_flush_lifetime` less one effective flush tick and widens the buffered-mode loss window to match) |
+| put retries (each of the data and commit PUT) | no count limit (`put_retry_max_attempts` = `u32::MAX`; `--flush-put-retry-max-attempts`, `RAVEL_FLUSH_PUT_RETRY_MAX_ATTEMPTS`, sets one on `ravel-server`; `ravel-cli load` always sets 4), until the flush's deadline; jittered backoff whose ceiling grows from 100 ms to 2 s <!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().put_retry_max_attempts, no limit --> |
+| max in-flight ingest requests (process-wide) | 1024 <!-- pin: server:--max-inflight-ingest-requests --> (`--max-inflight-ingest-requests`, 0 = unlimited) |
+| max pending strict acks (process-wide, one budget shared by the three routers) | 8,192 <!-- pin: server:--max-pending-strict-acks --> (`--max-pending-strict-acks`, `RAVEL_MAX_PENDING_STRICT_ACKS`: the in-flight ingest ceiling times eight, 0 = unlimited, refused above the tokio semaphore maximum) |
+| max ingest buffer bytes (process-wide, all signals) | 512 MiB <!-- pin: server:--max-ingest-buffer-bytes --> (`--max-ingest-buffer-bytes`, 0 = unlimited) |
+| max_inflight_flushes (per shard, all three pipelines) | 8 <!-- pin: server:--max-inflight-flushes --> on `ravel-server`, 4 <!-- pin: cli:load:--max-inflight-flushes --> on `ravel-cli load` (`--max-inflight-flushes`, rejects 0) |
+| max_inflight_flushes_per_tenant (per shard and tenant, all three pipelines) | `max(1, N - 1)` on `ravel-server`, so 7 (`--max-inflight-flushes-per-tenant`, rejects 0 and values above `--max-inflight-flushes`); N on `ravel-cli load` <!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> |
+| max_queued_flushes (per shard, all three pipelines) | 8 <!-- pin: server:--max-queued-flushes --> (`--max-queued-flushes`, `RAVEL_MAX_QUEUED_FLUSHES`, rejects 0; a `max_inflight_flushes` above it raises the effective cap to match, with a warning; floored at 1 in `IngestConfig`; a buffer over its memory backstop spawns past the cap) |
+| adaptive_flush_delay (metrics pipeline only) | off (`--adaptive-flush-delay`) <!-- pin-allow: no manifest key: server:--adaptive-flush-delay is a switch, which has no manifest row --> |
+| idle-tenant state TTL (process-wide) | 1 h <!-- pin: server:--idle-tenant-state-ttl --> (`--idle-tenant-state-ttl`, 0 = disabled) |
 
 ## CPU cost of the write path (measured)
 
@@ -2601,7 +2603,7 @@ routes rows to every configured shard; with narrower fan-out the active shard
 count replaces `shards` and the real ceiling is lower. The third term is the
 queued-flush cap (the ADR-1642 amendment): a shard stops spawning flush tasks
 at that count, so permits above it are unreachable. The loader takes the
-`IngestConfig` default of 8, above `--max-inflight-flushes`'s default of 4,
+`IngestConfig` default of 8<!-- pin-allow: no manifest key: ravel_ingest::IngestConfig::default().max_queued_flushes -->, above `--max-inflight-flushes`'s default of 4<!-- pin: cli:load:--max-inflight-flushes -->,
 so it does not bind there (`--pipeline-depth` is derived from the object
 geometry when unset, so the per-shard window is the one that
 binds at the defaults); `ravel-server` raises the effective
@@ -2618,12 +2620,12 @@ concurrent flush, so `flush_permit_wait_ns` is exactly 0 and the per-shard windo
 is not the thing the load is waiting on.
 
 ADR-0807 audits every write-path bound and exposes `--max-inflight-flushes` on
-the loader; its amendment moves both loader defaults to 4, having
+the loader; its amendment moves both loader defaults to 4<!-- pin: cli:load:--max-inflight-flushes -->, having
 first closed the durable-token report gap that made the speed-up opt-in (the
 loader now resolves every outstanding write on a failure instead of abandoning
 it, so the report equals what landed at any depth). `ravel-server`'s own default
-moved from 1 to 4 later, for tenant isolation rather than throughput (ADR-2708
-D3). Every published ClickBench load figure predates both changes and
+moved from 1 <!-- pin-allow: historical: an earlier ravel-server default --> to 4 later, for tenant isolation rather than throughput (ADR-2708
+D3), and the flush slots amendment of that ADR makes it 8<!-- pin: server:--max-inflight-flushes -->. Every published ClickBench load figure predates both changes and
 needs re-measuring.
 
 ### Bulk-load decode workers

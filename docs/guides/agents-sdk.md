@@ -229,7 +229,7 @@ After either abort:
 - A tool that throws reports no failure: no `worker/effects/fail` is sent.
 
 The worker measures the expiry on its own timers, `leaseMs` (a
-`serveAgents` option, default 30000) after it received the assignment or
+`serveAgents` option, default 30000<!-- pin-allow: no manifest key: DEFAULT_LEASE_MS of the TypeScript agents SDK worker -->) after it received the assignment or
 sent the last renewal that was answered, because no answer carries the lease
 length and the two wall clocks may disagree. The server counts a renewal's
 lease from when it processed the request, no earlier than the sending, and

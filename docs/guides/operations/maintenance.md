@@ -34,7 +34,7 @@ and [which processes fold](#which-processes-fold) covers the catalog fold.
 
 **Continuously.** `ravel-server --mode maintain` runs the loop per tenant, over
 all three signals and every shard, and pauses `--maintain-interval-secs`
-(default 300) after a pass that compacted nothing; see
+(default 300<!-- pin: server:--maintain-interval-secs -->) after a pass that compacted nothing; see
 [how passes are paced](#how-passes-are-paced). It needs a backend that reports the `multipart` capability. It serves no
 ingest or query routes, and it still binds `--listen-http` for liveness.
 It also requires `--maintain-key-file`, the keys that sign and verify the
@@ -222,27 +222,27 @@ visible:
 
 | Flag | Default | What to change it for |
 |---|---|---|
-| `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
-| `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share stays alone on the share's cores when it can take the scatter route (the default); one that cannot take the route runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
-| `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build takes longer, and compaction fell behind in the one run that measured it beside ingest. With the flag on, unit admission prices the one-unit grant of a unit that can take the scatter route under the CPU share with the budgeted route model; it prices no other grant that way. Given without `--maintain-unit-cpu-low-priority`, it turns that setting off. Refused at startup in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-low-priority` | on in a process that runs the maintenance loop, unless `--maintain-unit-cpu-budget` is given | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. `=false` turns it off, and the flag with no value means `true`. `RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY` sets it too. `true` is refused at startup with `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`), where the setting is off. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
-| `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
-| `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. The estimate is the two-level merge model's, except at k = 1 under the CPU share for a unit that can take the scatter route, where it is the route model's. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
-| `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
-| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory | The local directory the scatter route and the two-level RLOG merge write their scratch under. Omitted, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under the system temporary directory (`TMPDIR`, else `/tmp`) when it can create it owner-only at startup, capped at half the bytes available on its filesystem, and otherwise logs one warning and runs without a scratch directory; if that directory is removed or replaced later, the unit that finds it is refused under `reason="scratch_root_changed"` and the process tries, by the same rules, to create a fresh one before its next pass. See [The default scratch directory](#the-default-scratch-directory) for those rules, what that is in a container and what happens when it is small. A configured directory that cannot be created stops startup, and one removed later is created again on demand. A process that does not run the maintenance loop gets no directory, and the flag is refused at startup there. The startup line `maintenance: scratch directory resolved` names the directory once, with `source="default"` or `source="configured"`. The directory is a cache: each unit's scratch is wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first merge that uses it locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 3 times the stored input bytes of the largest bucket it merges: the scatter route admits a unit only when 3 times them is free and the two-level merge when 1.3 times is, and a unit neither admits is refused under `reason="scratch_headroom"`. |
-| `--maintain-scratch-max-bytes` | none with `--maintain-scratch-dir`; half the available bytes with the default directory | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory; the scatter route and the two-level merge both are. Omitted with the default directory, the cap is the bytes available to this user on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`) divided by 2, rounded down, and the startup line `maintenance: scratch directory resolved` logs it as `max_bytes` with the directory. Omitted with a configured directory, there is no cap. `0`, or the flag with no directory to cap (with `--no-maintain-scratch-dir`, or in a process that does not run the maintenance loop), is refused at startup. |
-| `--maintain-scratch-punch` | `auto` | Whether a unit the scatter route builds punches holes in the scratch it releases: `auto` follows the unit's CPU mode (no punch for a unit on the low-priority pool, the default beside ingest, or under the unit CPU budget alone), `release` punches each released run in every CPU mode, and `off` punches nothing in any. Any other value is refused at startup. `RAVEL_MAINTAIN_SCRATCH_PUNCH` sets it too. It has effect only in a process that runs the maintenance loop, with the scatter route on. See [the scratch punch](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
-| `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
-| `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
-| `--no-maintain-rlog-scatter` | route on | Turns the one-pass scatter route off, so a logs unit bound for the two-level merge runs that merge directly. `--maintain-rlog-scatter` turns it on again, and the later of the two flags wins; `--maintain-rlog-scatter` with no directory to use is refused at startup. A process that does not run the maintenance loop has the route off and refuses both flags at startup. See [One-pass scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-scatter-group-memory-bytes` | the smaller of 512 MiB and the unit's memory ceiling divided by its spill workers | The group memory of the scatter route's spill, in bytes: what the decode estimates of the inputs one spill worker reads as one group may sum to, a group holding at least one input whatever its estimate. `--maintain-scatter-group-memory-bytes 268435456` restores the earlier default, 256 MiB, for a unit whose ceiling over its spill workers is at least that; a unit with less keeps its derived value, and its worker count, only with the flag unset. Otherwise a measurement setting; leave it unset outside a sweep. A larger value makes fewer, larger groups, and a unit runs fewer spill workers when the ones it would run do not fit its memory ceiling together. A unit whose ceiling one worker does not fit is refused under `reason="worker_memory"` and built by the two-level merge. That ceiling is the 1/k share of the 20 GiB merge cursor budget that unit admission grants the unit; with `--no-maintain-unit-admission` it is always the budget divided by `--maintain-unit-concurrency`, 5 GiB at the default 4, so startup accepts values there that no unit can hold. The 20 GiB upper bound is the merge cursor budget and takes no account of the process memory budget. Refused at startup below 1 MiB, above the 20 GiB budget, with `--no-maintain-rlog-scatter`, with no directory to use, or in a process that does not run the maintenance loop. See [workers and memory](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-metadata-read-concurrency` | `128` | How many small metadata reads a compaction unit keeps in flight at once: the GETs of its input commit records, then the loads of its input catalogs, which are separate steps. `--maintain-metadata-read-concurrency 32` restores the earlier width; [the metadata read width](#the-metadata-read-width) has the measurements behind the default. It also applies to a format migration's rewrite of one bucket, and does not change how many block reads the merge has in flight or what the unit writes. A higher value holds more in memory while the catalogs load: one footer read per load in flight (128 KiB for logs, 64 KiB for metrics and spans) and up to four loaded catalogs per load in flight that wait for an earlier input's. At 128 that is, for each unit, up to 16 MiB of footer reads for logs or 8 MiB for metrics and spans, and up to 512 waiting catalogs. `0`, a value above 1024, or the flag in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`) is refused at startup. The width each burst reached is on the latency line: see [store cost per unit](#compaction-cost-report). |
-| `--no-maintain-scratch-dir` | default directory on | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: no default directory is created, capped or swept, and a unit that needs scratch is refused under `reason="geometry"`. Together with `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It cannot be combined with `--maintain-scratch-dir`, the flags that need a directory are refused with it, and it is refused at startup in a process that does not run the maintenance loop. |
-| `--maintain-stalled-after-intervals` | `3` | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. Only passes that run the per-interval work count, so the threshold stays a number of intervals while passes run back to back. |
-| `--maintain-interior-reverify` | `6h` | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
+| `--maintain-interval-secs` | `300` <!-- pin: server:--maintain-interval-secs --> | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
+| `--maintain-cpu-share` | `0.375` <!-- pin: server:--maintain-cpu-share --> | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share stays alone on the share's cores when it can take the scatter route (the default); one that cannot take the route runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
+| `--maintain-unit-cpu-budget` | off <!-- pin-allow: no manifest key: server:--maintain-unit-cpu-budget is a switch, which has no manifest row --> | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build takes longer, and compaction fell behind in the one run that measured it beside ingest. With the flag on, unit admission prices the one-unit grant of a unit that can take the scatter route under the CPU share with the budgeted route model; it prices no other grant that way. Given without `--maintain-unit-cpu-low-priority`, it turns that setting off. Refused at startup in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-idle-cores` | off <!-- pin-allow: no manifest key: server:--maintain-unit-cpu-idle-cores is a switch, which has no manifest row --> | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-low-priority` | on in a process that runs the maintenance loop, unless `--maintain-unit-cpu-budget` is given <!-- pin-allow: derived: on in a process that runs the maintenance loop, unless --maintain-unit-cpu-budget is given --> | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. `=false` turns it off, and the flag with no value means `true`. `RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY` sets it too. `true` is refused at startup with `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`), where the setting is off. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-ingest-idle-secs` | `60` <!-- pin: server:--maintain-ingest-idle-secs --> | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
+| `--maintain-unit-concurrency` | `4` <!-- pin: server:--maintain-unit-concurrency --> | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
+| `--no-maintain-unit-admission` | admission on <!-- pin-allow: no manifest key: server:--no-maintain-unit-admission is a switch, which has no manifest row --> | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. The estimate is the two-level merge model's, except at k = 1 under the CPU share for a unit that can take the scatter route, where it is the route model's. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
+| `--maintain-unit-admission-fraction` | `0.6` <!-- pin: server:--maintain-unit-admission-fraction --> | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
+| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory <!-- pin-allow: derived: ravel-maintain-scratch-<pid>-<suffix> under the system temporary directory --> | The local directory the scatter route and the two-level RLOG merge write their scratch under. Omitted, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under the system temporary directory (`TMPDIR`, else `/tmp`) when it can create it owner-only at startup, capped at half the bytes available on its filesystem, and otherwise logs one warning and runs without a scratch directory; if that directory is removed or replaced later, the unit that finds it is refused under `reason="scratch_root_changed"` and the process tries, by the same rules, to create a fresh one before its next pass. See [The default scratch directory](#the-default-scratch-directory) for those rules, what that is in a container and what happens when it is small. A configured directory that cannot be created stops startup, and one removed later is created again on demand. A process that does not run the maintenance loop gets no directory, and the flag is refused at startup there. The startup line `maintenance: scratch directory resolved` names the directory once, with `source="default"` or `source="configured"`. The directory is a cache: each unit's scratch is wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first merge that uses it locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 3 times the stored input bytes of the largest bucket it merges: the scatter route admits a unit only when 3 times them is free and the two-level merge when 1.3 times is, and a unit neither admits is refused under `reason="scratch_headroom"`. |
+| `--maintain-scratch-max-bytes` | none with `--maintain-scratch-dir`; half the available bytes with the default directory <!-- pin-allow: derived: none with --maintain-scratch-dir; half the available bytes with the default directory --> | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory; the scatter route and the two-level merge both are. Omitted with the default directory, the cap is the bytes available to this user on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`) divided by 2, rounded down, and the startup line `maintenance: scratch directory resolved` logs it as `max_bytes` with the directory. Omitted with a configured directory, there is no cap. `0`, or the flag with no directory to cap (with `--no-maintain-scratch-dir`, or in a process that does not run the maintenance loop), is refused at startup. |
+| `--maintain-scratch-punch` | `auto` <!-- pin: server:--maintain-scratch-punch --> | Whether a unit the scatter route builds punches holes in the scratch it releases: `auto` follows the unit's CPU mode (no punch for a unit on the low-priority pool, the default beside ingest, or under the unit CPU budget alone), `release` punches each released run in every CPU mode, and `off` punches nothing in any. Any other value is refused at startup. `RAVEL_MAINTAIN_SCRATCH_PUNCH` sets it too. It has effect only in a process that runs the maintenance loop, with the scatter route on. See [the scratch punch](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-level1-workers` | derived <!-- pin-allow: derived: from the unit core share, merge concurrency and memory ceiling, per bucket --> | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
+| `--maintain-level2-workers` | derived <!-- pin-allow: derived: from the unit core share, merge concurrency and memory ceiling, per bucket --> | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
+| `--maintain-run-block-records` | `1024` <!-- pin: server:--maintain-run-block-records --> | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
+| `--no-maintain-rlog-scatter` | route on <!-- pin-allow: no manifest key: server:--no-maintain-rlog-scatter is a switch, which has no manifest row --> | Turns the one-pass scatter route off, so a logs unit bound for the two-level merge runs that merge directly. `--maintain-rlog-scatter` turns it on again, and the later of the two flags wins; `--maintain-rlog-scatter` with no directory to use is refused at startup. A process that does not run the maintenance loop has the route off and refuses both flags at startup. See [One-pass scatter route](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-scatter-group-memory-bytes` | the smaller of 512 MiB and the unit's memory ceiling divided by its spill workers <!-- pin-allow: derived: the smaller of 512 MiB and the unit's memory ceiling divided by its spill workers --> | The group memory of the scatter route's spill, in bytes: what the decode estimates of the inputs one spill worker reads as one group may sum to, a group holding at least one input whatever its estimate. `--maintain-scatter-group-memory-bytes 268435456` restores the earlier default, 256 MiB, for a unit whose ceiling over its spill workers is at least that; a unit with less keeps its derived value, and its worker count, only with the flag unset. Otherwise a measurement setting; leave it unset outside a sweep. A larger value makes fewer, larger groups, and a unit runs fewer spill workers when the ones it would run do not fit its memory ceiling together. A unit whose ceiling one worker does not fit is refused under `reason="worker_memory"` and built by the two-level merge. That ceiling is the 1/k share of the 20 GiB merge cursor budget that unit admission grants the unit; with `--no-maintain-unit-admission` it is always the budget divided by `--maintain-unit-concurrency`, 5 GiB at the default 4, so startup accepts values there that no unit can hold. The 20 GiB upper bound is the merge cursor budget and takes no account of the process memory budget. Refused at startup below 1 MiB, above the 20 GiB budget, with `--no-maintain-rlog-scatter`, with no directory to use, or in a process that does not run the maintenance loop. See [workers and memory](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-metadata-read-concurrency` | `128` <!-- pin: server:--maintain-metadata-read-concurrency --> | How many small metadata reads a compaction unit keeps in flight at once: the GETs of its input commit records, then the loads of its input catalogs, which are separate steps. `--maintain-metadata-read-concurrency 32` restores the earlier width; [the metadata read width](#the-metadata-read-width) has the measurements behind the default. It also applies to a format migration's rewrite of one bucket, and does not change how many block reads the merge has in flight or what the unit writes. A higher value holds more in memory while the catalogs load: one footer read per load in flight (128 KiB for logs, 64 KiB for metrics and spans) and up to four loaded catalogs per load in flight that wait for an earlier input's. At 128 that is, for each unit, up to 16 MiB of footer reads for logs or 8 MiB for metrics and spans, and up to 512 waiting catalogs. `0`, a value above 1024, or the flag in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`) is refused at startup. The width each burst reached is on the latency line: see [store cost per unit](#compaction-cost-report). |
+| `--no-maintain-scratch-dir` | default directory on <!-- pin-allow: no manifest key: server:--no-maintain-scratch-dir is a switch, which has no manifest row --> | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: no default directory is created, capped or swept, and a unit that needs scratch is refused under `reason="geometry"`. Together with `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It cannot be combined with `--maintain-scratch-dir`, the flags that need a directory are refused with it, and it is refused at startup in a process that does not run the maintenance loop. |
+| `--maintain-stalled-after-intervals` | `3` <!-- pin: server:--maintain-stalled-after-intervals --> | Consecutive failed ticks a unit must accrue, with no intervening success, before it counts as stalled. Lower it to be paged sooner on a flaky unit at the cost of noise from transient faults; raise it to tolerate a noisier store at the cost of a slower page. A single success resets that unit's counter. Only passes that run the per-interval work count, so the threshold stays a number of intervals while passes run back to back. |
+| `--maintain-interior-reverify` | `6h` <!-- pin: server:--maintain-interior-reverify --> | The slow safety-net cadence for hours that are neither at the head nor the tail of the keyspace this tick. An interior bucket's memoized state is re-verified no less often than this, and the sweeper runs a full-keyspace pass on the same cadence instead of its per-tick head-and-tail pass. Head and tail hours are unaffected and are evaluated every tick. Zero disables the safety net, which makes every interior bucket always due. |
 
 **One-shot.** Every loop also has a `ravel-cli` form, for inspection or to run
 one pass by hand. See
@@ -259,7 +259,7 @@ families that report ownership, stalls and merge memory.
 
 ### The metadata read width
 
-`--maintain-metadata-read-concurrency` defaults to 128. Measured 2026-12-23 on
+`--maintain-metadata-read-concurrency` defaults to 128<!-- pin: server:--maintain-metadata-read-concurrency -->. Measured 2026-12-23 on
 Google Cloud Storage, on one replayed full-hour logs unit of 140,637,919 rows
 and 12,491 inputs, with objects left 15 minutes to go cold, 512 MiB spill
 groups and ingest load, width 32 against width 128: the catalog load took
@@ -353,7 +353,7 @@ up to its cap. It has none with `--no-maintain-scratch-dir`, or when the
 default cannot be used (a read-only root filesystem, for one; startup logs a
 warning). Without one, metrics and spans buckets merge in one level as on
 any maintain process, and a logs or audit bucket merges in one level too,
-unless its cursor merge would decode more than 16 rows per input record and
+unless its cursor merge would decode more than 16 <!-- pin: const:compact.max_cursor_decode_amplification --> rows per input record and
 more than 10 million rows in all: that bucket is refused and counted under
 `ravel_maintain_compaction_refused_total{reason="geometry"}`, and its L0
 inputs stay live and queryable. Give the process a scratch directory, sized
@@ -374,10 +374,10 @@ rate fell to 98,000 at the 110,000 step and 8.5 million lines were dropped
 while compaction units ran with workers derived from all 8 cores; between
 units, ingest tracked its target up to 160,000 with none dropped (measured
 2026-12-09). So while an `all` process ingests, its compaction units
-together get `--maintain-cpu-share` of the usable cores, default 0.375. The
+together get `--maintain-cpu-share` of the usable cores, default 0.375<!-- pin: server:--maintain-cpu-share -->. The
 share is the fraction times the usable cores, rounded up to whole cores and
-at least 1: at the default, 3 of 8, 6 of 16, 2 of 4 and 1 of 2. The default
-was chosen from runs on 8-core nodes only (see
+at least 1: at the default, 3 <!-- pin-allow: derived: --maintain-cpu-share x the usable cores, rounded up --> of 8, 6 of 16, 2 of 4 and 1 of 2. The default
+was chosen from runs on 8<!-- pin-allow: historical: the nodes the default was measured on -->-core nodes only (see
 [the default share](#the-default-share) below); on every other size it is
 what the rounding gives, and nothing was measured there. The usable cores
 are the process's available parallelism
@@ -392,7 +392,7 @@ cannot take the route runs past it under
 for the extra cores while it runs.
 
 A run on three nodes of 8 vCPUs on 4 physical cores, at the default
-settings, measured ingest against widening (2026-12-18), at 150,000,
+settings, measured ingest against widening (2026<!-- pin-allow: historical: the date of a measurement -->-12-18), at 150,000,
 160,000 and 170,000 log lines/s, each with an ingest ramp into its first
 hour. The process counts each vCPU as a core, so "cores" below are vCPUs.
 The ramp hour's units were small enough that some fit the 2,160 s limit on
@@ -442,7 +442,7 @@ The share applies where a unit derives work from cores:
   units, and each tenant tick's fan-out starts at most that many `(signal,
   shard)` units at once, sweeps and metrics and spans units included, never
   more than `--maintain-unit-concurrency`. The fan-out takes its bound when
-  it starts and keeps it until it ends. With the defaults on 8 cores, up to
+  it starts and keeps it until it ends. With the defaults on 8 <!-- pin-allow: example value: an 8-core host --> cores, up to
   three units run at once on one core each, or one alone on three, or one
   that cannot take the scatter route alone on more under
   [deadline widening](#deadline-widening).
@@ -454,7 +454,7 @@ Remote Write request, and each OTAP batch. An OTLP or Remote Write request
 counts before its tenant credential is checked. Idle is the wall-clock time since the latest
 such request; a process counts its own startup as one. A unit is planned when
 it starts: if idle is then at least `--maintain-ingest-idle-secs` (default
-60), the unit uses the whole machine, as in `--mode maintain`; otherwise it
+60<!-- pin: server:--maintain-ingest-idle-secs -->), the unit uses the whole machine, as in `--mode maintain`; otherwise it
 gets the share. A unit keeps the plan it started with for its whole run: a
 unit started while idle keeps the whole machine after ingest resumes, and
 units planned after that wait under the share for a slot. A wall clock that
@@ -492,10 +492,10 @@ scatter route plan lines carry `cpu_share_reason` and `cpu_share_cores` too.
 
 #### The default share
 
-The default of 0.375 comes from one comparison. Two 8-core nodes
+The default of 0.375 <!-- pin: server:--maintain-cpu-share --> comes from one comparison. Two 8-core nodes
 (n2d-standard-8) each ingested 120,000 log lines/s for 7 hours with buffered
 acknowledgements, each into its own empty bucket, one at a share of 2 of 8
-cores (`--maintain-cpu-share 0.25`, the default then) and one at 3 of 8
+cores (`--maintain-cpu-share 0.25`, the default then) and one at 3 <!-- pin-allow: historical: the share of a measured run --> of 8
 (`0.375`), measured 2026-12-14. An hour at that rate is 432,000,000 rows.
 
 - At 2 of 8, each full hour of about 432 million rows took 3,587 to 3,668 s
@@ -510,7 +510,7 @@ cores (`--maintain-cpu-share 0.25`, the default then) and one at 3 of 8
 
 Of the two shares measured, 0.375 is the one at which compaction kept up
 with that rate. Both runs were on 8-core nodes at one ingest rate. On other
-sizes the default gives what the rounding gives: 2 cores of 4 where 0.25
+sizes the default gives what the rounding gives: 2 <!-- pin-allow: derived: --maintain-cpu-share x the usable cores, rounded up --> cores of 4 where 0.25
 gave 1, 6 of 16 where 0.25 gave 4, and 1 of 2 as before. Neither ingest nor
 compaction was measured on those sizes. Raise `--maintain-cpu-share` if a
 node's compaction backlog grows while it ingests with no idle periods, and
@@ -601,10 +601,10 @@ is active, a unit of run D's shape (117,000,000 rows) whose stream estimate
 a previous attempt measured is predicted by the two-level model at 3,871 s
 alone on the share's 2 cores (run D's own row in the calibration table
 below), 2,614 s on 3 and 1,986 s on 4. Without the route it runs alone on
-4. With the route, the default, its `k = 1` grant on the share's 2 cores is
+4. With the route, the default, its `k = 1` <!-- pin-allow: derived: the grant the route model prices --> grant on the share's 2 cores is
 priced by the route model at 1,211 s, which fits, so it is planned `share`
 at `k = 1` on the share's 2 cores, not forced; its grant of `k = 2` keeps
-the two-level price, past the limit. At the default share of 3 the same
+the two-level price, past the limit. At the default share of 3 <!-- pin-allow: derived: --maintain-cpu-share x the usable cores, rounded up --> the same
 two-level predictions apply: 2,614 s alone on the share's 3 cores is past
 the 2,160 s limit and 1,986 s on 4 is not, so without the route the
 search, which starts one core above the share, ends at 4; with it, its
@@ -645,7 +645,7 @@ check refuses from 216,867,470 rows. Without the flag, the default, none of
 the figures in the paragraph above change.
 
 The route's worker counts and row figures in the paragraph above are those
-of a share of 2. They were not recomputed for the default share of 3. An hour
+of a share of 2. They were not recomputed for the default share of 3<!-- pin-allow: derived: --maintain-cpu-share x the usable cores, rounded up -->. An hour
 of 120,000 log lines/s is 432,000,000 rows, four units of 108,000,000 rows
 when four shards hold it evenly, and the route's check does not refuse such
 a unit on a share of 2. [The default share](#the-default-share) has the
@@ -870,7 +870,7 @@ cost over a wider window.
 Two cases list commit records per bucket on every query:
 
 - The open window above the fold watermark, bounded by `max_ingest_lag`
-  (default 2h).
+  (default 2h<!-- pin: server:--max-ingest-lag -->).
 - Any tenant with folding disabled or not yet caught up.
 
 That listing path does not scale past roughly 10,000 commit records in one
@@ -905,17 +905,17 @@ maintenance units.
 - Ownership is evaluated per tick. A replica that leaves the fleet hands its
   pairs to the survivors with no operator action.
 
-At the defaults, the handover bound is 570 s (9 min 30 s). The liveness window
+At the defaults, the handover bound is 570 s <!-- pin-allow: derived: 3 x 60 s + 60 s + 330 s, the sum of the table below --> (9 min 30 s). The liveness window
 alone bounds when the departure becomes visible. It does not bound when the
 pairs are folded again. Three terms add up, and each is the worst case of the
 one before it:
 
 | Term | Default | Seconds |
 |---|---|---|
-| Liveness window, `liveness_factor * heartbeat_interval` | 3 x 60 s | 180 |
-| The survivor's next heartbeat tick, which is when it re-lists and recomputes the live set | 60 s | 60 |
-| The survivor's next fold tick, `--fold-interval-secs` plus up to 10% jitter | 300 s + 30 s | 330 |
-| **Sum** | | **570** |
+| Liveness window, `liveness_factor * heartbeat_interval` | 3 x 60 s <!-- pin-allow: derived: ravel_fleet::worker_set::DEFAULT_LIVENESS_FACTOR x DEFAULT_HEARTBEAT_INTERVAL --> | 180 |
+| The survivor's next heartbeat tick, which is when it re-lists and recomputes the live set | 60 s <!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL --> | 60 |
+| The survivor's next fold tick, `--fold-interval-secs` plus up to 10% jitter | 300 s <!-- pin: server:--fold-interval-secs --> + 30 s | 330 |
+| **Sum** | <!-- pin-allow: derived: the sum of the rows above --> | **570** |
 
 570 s bounds the survivor's first fold tick over the pair. The re-fold lands
 within 630 s (10 min 30 s) of departure in every case, ignoring clock skew
@@ -938,7 +938,7 @@ and are always the defaults above.
 Two flags configure the scheduled fold and nothing else:
 
 - `--disable-fold` turns the scheduled task off.
-- `--fold-interval-secs` (default 300) controls only how often the task wakes
+- `--fold-interval-secs` (default 300<!-- pin: server:--fold-interval-secs -->) controls only how often the task wakes
   to check for newly sealed hours. It has no bearing on when an hour becomes
   eligible to seal.
 
@@ -967,7 +967,7 @@ A fold seals an hour only once:
 now >= hour_end + max_flush_lifetime + clock_skew_allowance + fold_safety_margin
 ```
 
-The defaults are 1h, 5m and 15m, so 1h20m in total. The three margins give
+The defaults are 1h<!-- pin: const:max_flush_lifetime -->, 5m <!-- pin: const:clock_skew_allowance --> and 15m<!-- pin: const:fold.safety_margin -->, so 1h20m in total. The three margins give
 every writer's flush for that hour time to land before the fold treats the
 hour as closed.
 
@@ -1045,7 +1045,7 @@ The flag takes a humantime duration and refuses `0`.
 
 ### Refold named hours
 
-A fold that advances the watermark lists the hours from 26 hours below the
+A fold that advances the watermark lists the hours from 26 hours <!-- pin: const:fold.reconcile_window_hours --> below the
 previous watermark (its reconcile window) through the new one. Three things
 reach an older hour: a rebuild derives every hour; ravel-server's scheduled
 fold re-lists the hours its maintain loop queues for it, from two senders,
@@ -1071,7 +1071,7 @@ ravel-cli catalog fold --tenant <name> --shards <n> --signal <signal> \
 ```
 
 The fold's re-fold pass re-lists each requested hour that a snapshot entry
-names and that the fold does not list anyway. It takes at most 168 hours per
+names and that the fold does not list anyway. It takes at most 168 hours <!-- pin: const:fold.refold_max_hours --> per
 fold and remembers nothing between folds, so a range of more than 168 hours
 is refused before the store is read: split it into runs of at most 168
 hours. A reversed range, or one ending after the current hour, is refused the
@@ -1217,7 +1217,7 @@ records, which only the Maintain policy grants (see
   segments written, part PUT retries, wall time, the failure count and the
   concurrency it used.
 - An L1 segment PUT that fails with a retryable store error, such as a
-  connection the store reset, is retried in place: at most three attempts per
+  connection the store reset, is retried in place: at most 3 <!-- pin: const:compact.part_put_attempts --> attempts per
   segment, 100 ms and then 400 ms apart, before the bucket fails. Each
   `outcome=Compacted` and `outcome=Failed` line ends with
   `part_put_retries=<n>`, the bucket's retry attempts (one per retry, not one
@@ -1253,7 +1253,7 @@ records, which only the Maintain policy grants (see
 `--bucket-concurrency N` runs up to N buckets at once and is refused at 0.
 `--bucket-concurrency 1`, the default, is the fully sequential walk. Without
 `--merge-cursor-budget-bytes`, each concurrent bucket gets a per-bucket share
-of the 20 GiB default merge cursor budget, the budget divided by N, and that
+of the 20 GiB <!-- pin: const:compact.merge_cursor_budget --> default merge cursor budget, the budget divided by N, and that
 share is also the bucket's resident ceiling. The memory envelope of an
 N-bucket run therefore stays inside one host. A merge that no longer fits its
 budget fails closed with a typed `MergeCursorBudgetExceeded` error and does
@@ -1280,7 +1280,7 @@ merge_cursor_budget_bytes: 7158278826 (default 21474836480 / 3)
 ```
 
 The first is `--merge-cursor-budget-bytes 8700000000`; the second is the
-default at `--bucket-concurrency 3`, with the flag unset.
+default at `--bucket-concurrency 3`<!-- pin-allow: example value: --bucket-concurrency of the example -->, with the flag unset.
 
 **`--max-flush-lifetime` on either command is a safety override, not a tuning
 knob.** Use it only for a tenant known to be quiescent, such as one whose bulk
@@ -1294,7 +1294,7 @@ the compaction misses that writer's later-published object.
   `now >= hour_end + max_flush_lifetime + clock_skew_allowance`. A freshly
   finished load therefore waits over an hour before its final hours can be
   compacted. A lower value seals them at once.
-- With the late-commit fence on, the default, a value other than `1h` is
+- With the late-commit fence on, the default, a value other than `1h` <!-- pin: cli:maintain compact-bucket:--max-flush-lifetime --> <!-- pin: cli:maintain compact-tenant:--max-flush-lifetime --> is
   refused, because it moves the fence's cutoff away from the one every other
   maintainer uses. Pass `--late-commit-fence off` with it; see
   [Commit records that land after the seal](#commit-records-that-land-after-the-seal)
@@ -1310,7 +1310,7 @@ same five flags as `ravel-server`'s `--maintain-scratch-dir`,
 
 | Flag | Meaning |
 |---|---|
-| `--scratch-dir <path>` | Directory the level-1 runs go under. It is a cache: nothing durable is read from it, and each unit's subdirectory is wiped when the unit ends. The first two-level merge locks `ravel-scratch.lock` in it and removes the unit subdirectories a dead process left; other files are kept and count against `--scratch-max-bytes`. A directory another process holds is refused as `ScratchLocked`; a unit is admitted only when about 1.3 times its input bytes is free, and is otherwise refused as `ScratchHeadroom`. `compact-tenant` merges `--bucket-concurrency` buckets through the one directory at once, so size it there at about 1.3 times the summed input bytes of that many of the largest buckets. Omitted, a bucket whose cursor merge would decode more than 16 rows per input record is refused as `GeometryUnsupported`. |
+| `--scratch-dir <path>` | Directory the level-1 runs go under. It is a cache: nothing durable is read from it, and each unit's subdirectory is wiped when the unit ends. The first two-level merge locks `ravel-scratch.lock` in it and removes the unit subdirectories a dead process left; other files are kept and count against `--scratch-max-bytes`. A directory another process holds is refused as `ScratchLocked`; a unit is admitted only when about 1.3 times its input bytes is free, and is otherwise refused as `ScratchHeadroom`. `compact-tenant` merges `--bucket-concurrency` buckets through the one directory at once, so size it there at about 1.3 times the summed input bytes of that many of the largest buckets. Omitted, a bucket whose cursor merge would decode more than 16 <!-- pin: const:compact.max_cursor_decode_amplification --> rows per input record is refused as `GeometryUnsupported`. |
 | `--scratch-max-bytes <n>` | Cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and the cap less the bytes already there. Omitted, the volume's free bytes alone decide. |
 | `--level1-workers <n>` | Level-1 groups of one bucket merged at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket, jointly with the level-2 count, from the bucket's share of the usable cores. The share is the usable cores divided by `compact-tenant`'s `--bucket-concurrency` (1 for `compact-bucket`), at least 1, so 8 buckets at once on 16 cores derive their workers from 2 cores each. |
 | `--level2-workers <n>` | Level-2 range workers of one bucket: the merged stream order is cut into ranges, each closed at the first stream end at which it holds 2,500,000 records (the last may hold fewer), and each worker merges its own contiguous share of them into its own parts. Omitted, it is derived jointly with `--level1-workers`. Never more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. The count does not change where parts are cut. |
@@ -1414,10 +1414,10 @@ scratch pieces: a real shard-hour of the logs benchmark (117.5 million
 records) wrote 1.62 times its stored bytes and a synthetic bucket of the same
 width 3.3 times. Scratch pieces are lz4 now, which are larger: the synthetic
 bucket wrote 5.2 times. Measured on 2026-12-14 with lz4 pieces at 256 MiB
-group memory, the default then, 14 real shard-hour units of 65 to 145 million
+group memory, the default then, 14 <!-- pin-allow: historical: measured units at a past default --> real shard-hour units of 65 to 145 million
 rows each wrote 1.985 to 2.015 times their stored bytes
 (`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). The default need
-of 3 times admits the real-hour shape with margin; a unit that writes past it,
+of 3 <!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT --> times admits the real-hour shape with margin; a unit that writes past it,
 such as the synthetic bucket, is refused as `scratch_need` and built by the
 two-level merge.
 
@@ -1456,7 +1456,7 @@ route built the unit` line reports the plan: `spill_workers`,
 `group_memory_bytes`, `range_workers`, `encode_tasks`, `window_budget_bytes`
 and `worker_share_bytes`, and `spill_worker_bound`, `group_memory_bound`,
 `encode_task_bound` and `range_worker_bound`, each `cores`, `memory` or
-`configured` (`group_memory_bound` is `default` at the 512 MiB cap, and
+`configured` (`group_memory_bound` is `default` at the 512 MiB <!-- pin-allow: no manifest key: ravel_maintain::rlog::scatter_spill::DEFAULT_GROUP_MEMORY_BYTES --> cap, and
 `spill_worker_bound` is `physical_cores` for a spill on the low-priority
 pool at its physical cores plus one), for what set that figure. The line also carries `stored_bytes`, the inputs'
 stored bytes the scratch need is taken from, and the build's wall timers
@@ -2123,7 +2123,7 @@ next:
   segment can run past it by a whole trace. Set it with
   `--maintain-l1-part-memory-target-bytes` on the server and
   `--l1-part-memory-target-bytes` on `compact-bucket` and `compact-tenant`.
-- The **stored-size target**, `max_l1_part_bytes` (default 256 MiB), is the
+- The **stored-size target**, `max_l1_part_bytes` (default 256 MiB<!-- pin: const:compact.max_l1_part_bytes -->), is the
   cap on the encoded object size of a log or metrics segment, measured by
   encoding the segment. Set it with `--max-l1-part-bytes` on `compact-bucket`
   and `compact-tenant`. The server has no flag for it.
@@ -2181,7 +2181,7 @@ exit nonzero.
 - `--max-l1-part-bytes` sets the RLOG and the metrics cap together.
 - None of these settings is part of a compaction record's identity. Two
   processes that resolve different log targets cut the same bucket into
-  different segments. On a 30 GiB host at the default unit concurrency of 4,
+  different segments. On a 30 GiB host at the default unit concurrency of 4<!-- pin: server:--maintain-unit-concurrency -->,
   the server derives 256 MiB per merge and `compact-bucket` 1 GiB.
 
 When the memory split target is not set, the log merge's target is derived
@@ -2198,7 +2198,10 @@ target = max( min( budget / 8 / concurrent_merges,
 ```
 
 The three terms inside `min` are the memory share, the claim lease and the
-ceiling. The 256 MiB floor is applied last.
+ceiling. The 256 MiB <!-- pin: const:compact.l1_part_memory_target_floor --> floor is applied last. The memory share
+divides the budget by 8 <!-- pin: const:compact.l1_part_memory_budget_divisor --> and then by the concurrent merges, and the
+ceiling is 8 GiB<!-- pin: const:compact.l1_part_memory_target_ceiling -->. The reserve is a quarter of host memory, at most
+2 GiB <!-- pin: const:compact.memory_reserve --> and at least 256 MiB<!-- pin: const:compact.memory_reserve_floor -->.
 
 - The merge cursor budget is the memory that a merge can hold in its cursors
   on top of the segment that it builds. It is 20 GiB by default.
@@ -2247,7 +2250,7 @@ merge:
   `22 GiB + 2 GiB * --bucket-concurrency`.
 - `compact-tenant --merge-cursor-budget-bytes B` keeps it up to
   `2 GiB + (B + 2 GiB) * --bucket-concurrency`.
-- A server at the default `--maintain-unit-concurrency` of 4 keeps it up to a
+- A server at the default `--maintain-unit-concurrency` of 4 <!-- pin: server:--maintain-unit-concurrency --> keeps it up to a
   30 GiB host.
 - A lease too short for 256 MiB (under about 51 s) still gets 256 MiB. The
   server's startup check then warns, which is the signal to raise the lease.
@@ -2373,7 +2376,7 @@ reasons are:
 
 An `unreadable_claim` holds the bucket, for compaction and for erasure alike,
 for at most 24 hours after the claim object was last written, plus a jitter of
-at most 10% of the configured claim lease (30 s at the 300 s default). A lease
+at most 10% of the configured claim lease (30 s at the 300 s <!-- pin: const:compact.claim_lease --> default). A lease
 configured longer than 24 h counts as 24 h here, so the jitter is at most 10%
 of 24 h. The printed expiry is the object's last write plus 24 h, and the
 retry point is one millisecond past that expiry plus the jitter. A run at or
@@ -2734,10 +2737,10 @@ core and 7,641 s, and a lone unit on the share's 2 cores is run D's own row,
 take the scatter route, [deadline widening](#deadline-widening) then plans
 each unit alone on 4 cores, 1,986 s each, one at a time, so four such units
 take at least 7,942 s (4 x 1,985.6 s) end to end, against about 5,705 s on
-the whole machine. Where they can, the default, a lone unit's `k = 1` grant
+the whole machine. Where they can, the default, a lone unit's `k = 1` <!-- pin-allow: derived: the grant the route model prices --> grant
 on the share's 2 cores is priced by the route model at 1,211 s, which fits,
 so each unit is planned `share` there, alone, not forced, one at a time. At
-the default share of 3 a lone unit on the share's cores is predicted at
+the default share of 3 <!-- pin-allow: derived: --maintain-cpu-share x the usable cores, rounded up --> a lone unit on the share's cores is predicted at
 2,614 s by the two-level model, also past the limit, and widened to 4 cores
 the same way when it cannot take the route; when it can, its `k = 1` grant
 is priced at 807 s and it is planned `share` on the share's 3 cores
@@ -2781,7 +2784,7 @@ The metrics below count claims. To list the claims themselves:
 - `ravel-cli cluster status` lists the claims prefix in the bucket, whoever
   wrote the claims. A claim does not name its unit. With `--tenant <id>` the
   command names the claims whose work id it can recompute for that tenant over
-  the last `--claim-hours` hours (default 72), and shows every other claim it
+  the last `--claim-hours` hours (default 72<!-- pin: cli:cluster status:--claim-hours -->), and shows every other claim it
   fetched as unidentified. It does not fetch a claim last written more than
   24 hours ago, or one beyond `--max-claim-pages` or `--max-claim-gets`; it
   counts those it listed and says when the listing stopped early. Ravel does
@@ -2860,7 +2863,7 @@ rate alone over-alerts.
 
 Two flags configure claiming, and a third has no effect:
 
-- `--maintain-claim-lease <DURATION>` (default `300s`): how long a claim stays
+- `--maintain-claim-lease <DURATION>` (default `300s`<!-- pin: server:--maintain-claim-lease -->): how long a claim stays
   live without a renewal. Zero is refused. A lease below twice the time to
   encode and PUT the largest L1 segment at a conservative rate logs a startup
   warning and is not refused.
@@ -2875,7 +2878,7 @@ Two flags configure claiming, and a third has no effect:
   leaves the erased sample readable, with duplicate rows, and no reader
   reports it. Only a rerun of the erasure does, by failing on the bucket's
   two live records.
-- `--maintain-claim-min-input-bytes <BYTES>` (default 64 MiB): has no effect
+- `--maintain-claim-min-input-bytes <BYTES>` (default 64 MiB<!-- pin: server:--maintain-claim-min-input-bytes -->): has no effect
   and will be removed. With claims on, every bucket is claimed whatever its
   size, because the claim also keeps a compaction and an erasure rewrite of
   the same bucket from publishing over each other. The flag is still accepted
@@ -3064,9 +3067,9 @@ What you see:
   hour late does not re-list the whole tenant on every pass.
 - The shipped alert `RavelMaintainAllInputsLateBuckets` fires when that
   counter increased in the last 6 h 15 min: one default re-verify interval,
-  plus one default pass interval of 300 s with its 10% jitter, plus margin
+  plus one default pass interval of 300 s <!-- pin: server:--maintain-interval-secs --> with its 10% jitter, plus margin
   for scrapes and pass time. Its `for:` is 5 minutes, one pass at the
-  default `--maintain-interval-secs` of 300, so it fires within one pass of
+  default `--maintain-interval-secs` of 300<!-- pin: server:--maintain-interval-secs -->, so it fires within one pass of
   the first count and stays firing while the bucket stays late. If you
   raise either flag, widen the window to match.
 - `ravel-cli maintain compact-bucket` prints `outcome: AllInputsLate`, and
@@ -3384,7 +3387,7 @@ object:
   a rewrite record;
 - an hour with no on-time commit record.
 
-`--min-block-rows N` (default 1024) is the census's minimum-rows rule.
+`--min-block-rows N` (default 1024<!-- pin: cli:maintain copy-census:--min-block-rows -->) is the census's minimum-rows rule.
 Without `--what-if` the command classifies blocks only, and `what_if` and
 `stream_order` are null. With it, the command also reads every input's
 BLOCKS section and reports the what-if tables and the stream-order table:
@@ -3442,7 +3445,7 @@ What an operator sees:
   shard and hour. The warning line is the durable trace of a skip; the counter
   is not.
 - The rest of the bucket compacts as usual when at least
-  `min_compaction_inputs` (default 2) healthy inputs remain. When fewer remain,
+  `min_compaction_inputs` (default 2<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_MIN_COMPACTION_INPUTS -->) healthy inputs remain. When fewer remain,
   including when every input is such an object, nothing is published and the
   bucket reports below-minimum. `ravel_maintain_l0_records_pending` then counts
   the healthy inputs that remain and not the skipped objects, so a bucket whose
@@ -3763,7 +3766,7 @@ The refusal is reported in four places:
 The alert means that the store refuses the maintain role the LIST. The usual
 cause is a role copied before the `t/*/l/cidx/*` grants were added. The alert's
 window is more than five times the longest pause between two passes at the
-default `--maintain-interval-secs` of 300 (330 s with jitter), so it stays
+default `--maintain-interval-secs` of 300 <!-- pin: server:--maintain-interval-secs --> (330 s with jitter), so it stays
 firing while every pass is refused, unless a pass takes more than about 20
 minutes. If you raise the flag, widen the window to match. A logs shard with no
 recent and no expired hours is listed only by the full sweep, every
@@ -3868,16 +3871,16 @@ keyspace empty.
 | No alert rules | `0` | Two listings. |
 
 For 1000 tenants with no alert rules on a 5-minute tick, that is about 3000
-LIST requests per tick on the default window, and 2000 under
+LIST requests per tick on the default window, and 2000 <!-- pin-allow: derived: 1000 tenants x 2 listings --> under
 `--alert-retention 0`. Running the sweep costs about 7000 and 6000.
 
 ### The two timing values
 
-- `grace`, default 24h, is the floor for the orphan and unreferenced-L1 age
+- `grace`, default 24h<!-- pin: const:gc.grace -->, is the floor for the orphan and unreferenced-L1 age
   gates.
-- `protection_horizon`, default 25 h 5 min, is the gap between a deletion
-  anchor and physical deletion. The default is `max_query_duration` 1 h plus
-  `grace` 24 h plus the 5 min clock-skew allowance. The anchor is a compaction
+- `protection_horizon`, default 25 h 5 min<!-- pin: const:gc.default_protection_horizon -->, is the gap between a deletion
+  anchor and physical deletion. The default is `max_query_duration` 1 h <!-- pin: const:gc.max_query_duration --> plus
+  `grace` 24 h <!-- pin: const:gc.grace --> plus the 5 min <!-- pin: cli:gc-config set:--clock-skew-allowance --> clock-skew allowance. The anchor is a compaction
   record's creation time, or a tombstone's retirement time. A query resolved
   just before the anchor then still has time to read the inputs that it
   pinned.
@@ -3936,7 +3939,7 @@ for at least one pass. The window delays each deletion as follows:
   tick, so its physical deletion lands about one window after its horizon.
 - **Superseded inputs in an interior hour.** The superseded-input sweep
   reaches an interior hour only on the full sweep
-  (`maintain_interior_reverify`, default 6 h). One full sweep writes the
+  (`maintain_interior_reverify`, default 6 h<!-- pin: server:--maintain-interior-reverify -->). One full sweep writes the
   marker and a later one deletes once the marker has aged. An interior
   superseded input therefore goes up to two full-sweep intervals after its
   horizon.
@@ -3962,7 +3965,7 @@ a newer one.
 `sys/gc` format version 2 records the HEAD cache TTL that every query-mode
 server process is held to. A fresh bucket is still bootstrapped at version 1,
 which records none. Against version 1, a query-mode server process is held to
-the compiled default of 30 s.
+the compiled default of 30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->.
 
 The upgrade is one-way. A build that reads only version 1 refuses a version 2
 object, and nothing writes version 1 back. In order:
@@ -4075,7 +4078,7 @@ sustained scrub read bandwidth = corpus_bytes / P
 ```
 
 A larger corpus or a shorter `P` costs proportionally more read bandwidth.
-The default is `7d`. A zero or unparseable duration fails startup.
+The default is `7d`<!-- pin: server:--scrub-period -->. A zero or unparseable duration fails startup.
 
 A tenant with a retention window gets a shorter rotation when half that window
 is shorter than `P`: the rotation is allotted `min(P, retention / 2)`.
@@ -4084,7 +4087,7 @@ is shorter than `P`: the rotation is allotted `min(P, retention / 2)`.
   would reach each object at about the age at which retention deletes it. Half
   the window reaches every object by about half its retained life, while the
   rotation keeps pace.
-- A 7-day retention with the default `P` therefore rotates every 3.5 days, at
+- A 7-day retention with the default `P` therefore rotates every 3.5 days<!-- pin-allow: derived: half the 7-day retention -->, at
   twice the read bandwidth that the formula above gives for `P`.
 - A retention window whose half fits in a single tick gives every tick the
   budget of a whole rotation. Every tick then normally walks a full rotation,
@@ -4156,7 +4159,7 @@ activated again while it runs. A run is refused at its start when:
   recorded in `sys/compat` (`publish_lifetime_above_compat`). The
   audit and legal-hold writers' lifetime is their 30 s write budget,
   and the build refuses to compile if that budget is not inside the default
-  1 h.
+  1 h<!-- pin-allow: no manifest key: ravel_catalog::compat_policy::DEFAULT_PUBLISH_LIFETIME_NS -->.
 
 A refused run writes nothing. It counts once under
 `ravel_compat_publish_refused_total{family,reason}`, with the reason in
@@ -4931,8 +4934,8 @@ The procedure, for family F from version N to N+1:
    ```
 
    `--baseline-major` and `--baseline-minor` name the baseline release
-   recorded in `sys/compat` (defaults 0 and 34), and
-   `--max-publish-lifetime` is the publish lifetime `P` (default `1h`).
+   recorded in `sys/compat` (defaults 0 <!-- pin: cli:compat init:--baseline-major --> and 34<!-- pin: cli:compat init:--baseline-minor -->), and
+   `--max-publish-lifetime` is the publish lifetime `P` (default `1h`<!-- pin: cli:compat init:--max-publish-lifetime -->).
    The command runs a census of every tenant's config, provisioning
    records, catalog objects, bucket records and data trailers, and on a
    clean result creates `sys/compat` at this build's baseline versions
@@ -5145,9 +5148,9 @@ The procedure, for family F from version N to N+1:
    (metrics for `rseg`, logs for `rlog`, spans for `rspan`; alerts and
    audit are never provisioned), and a bucket born fenced, whose fence
    time is 0, is left out.
-   `--max-flush-lifetime` (default `1h`) is raised to the value `sys/gc`
-   records when that is larger, and `--t-req` (default `30s`) is the store
-   request timeout. With the defaults and `P` of 1 hour, `G_pre` is
+   `--max-flush-lifetime` (default `1h`<!-- pin: cli:compat certify:--max-flush-lifetime -->) is raised to the value `sys/gc`
+   records when that is larger, and `--t-req` (default `30s`<!-- pin: cli:compat certify:--t-req -->) is the store
+   request timeout. With the defaults and `P` of 1 hour<!-- pin-allow: example value: a --max-publish-lifetime P of 1 hour -->, `G_pre` is
    6 h 0 m 30 s, so the earliest certify is 6 h 1 m 30 s after the last
    bucket was fenced. The census reads every live member object's trailer
    and stops, writing no certificate, on any member below N+1, any member
@@ -5287,7 +5290,7 @@ writes publishes its index as a single-level or two-level output does.
 The build reserves memory for the index builders. While it is on, the
 builder budget, 160 MiB per concurrent merge, is deducted from the merge
 memory budget before the log part memory target is derived: 160 MiB times
-`--maintain-unit-concurrency` (640 MiB at the default 4), also for the
+`--maintain-unit-concurrency` (640 MiB at the default 4<!-- pin: server:--maintain-unit-concurrency -->), also for the
 units the scatter route writes. An explicit
 `--maintain-l1-part-memory-target-bytes` is not changed. Where the derived target
 sits at its 256 MiB floor, the deduction does not lower it, so the builders'
@@ -5452,7 +5455,7 @@ ravel-server ... --format-window-check refuse
 
 The check is off by default because it is not free: `warn` and `refuse`
 download every statically known tenant's folded catalog before any listener
-binds, which can take up to `--format-window-check-timeout` (default `20s`),
+binds, which can take up to `--format-window-check-timeout` (default `20s`<!-- pin: server:--format-window-check-timeout -->),
 close to a liveness probe's budget. Turn on `warn` (or `refuse`) for the first
 starts of a new release, when a format crossing is possible, and back off once
 those starts have reported clean. Under `off` startup makes no request for the
@@ -5494,7 +5497,7 @@ no tenant was checked.
   five signals; see "Bootstrap keys" in `deploy/iam/README.md`.
 
 The check reads up to 8 (tenant, signal) pairs at once and stops at
-`--format-window-check-timeout` (default `20s`), so startup stays inside a
+`--format-window-check-timeout` (default `20s`<!-- pin: server:--format-window-check-timeout -->), so startup stays inside a
 liveness probe's budget. The pairs not finished by then are reported as not
 checked: `warn` logs each tenant and signal not checked and starts, and
 `refuse` exits non-zero saying the check could not run to completion. Raise
@@ -5805,7 +5808,7 @@ The terms the checks use:
   pins when it opens the flush and which its commit record and that record's
   key carry, opened after the
   acknowledgement time plus the clock-skew allowance. The allowance is the
-  compactor's default (5 minutes), not one read from the deployment. The
+  compactor's default (5 minutes<!-- pin: cli:gc-config set:--clock-skew-allowance -->), not one read from the deployment. The
   store's own timestamp plays no part, so a copied bucket or an edit to object
   metadata cannot move an object out of scope.
 - **Outside the window**: the object's stored event range cannot overlap the

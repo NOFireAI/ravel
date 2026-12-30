@@ -54,9 +54,9 @@ The two cases share one threshold. The bands are:
   flush size has not reached that floor then waits for the sub-floor hold
   instead of the idle clock.
   - The hold is the flush lifetime of the pipeline (1 h) less one flush tick
-    (200 ms at the default 2 s flush delay; a quarter of a shorter delay,
+    (200 ms at the default 2 s <!-- pin: server:--max-flush-delay --> flush delay; a quarter of a shorter delay,
     down to 25 ms). `age_threshold_s` for such a buffer is
-    therefore 3,599.8 at the defaults instead of 40, which is 24 flushes a
+    therefore 3,599.8 at the defaults instead of 40 s<!-- pin: server:--max-flush-delay-idle -->, which is 24 flushes a
     day instead of 2,160.
   - The floor must be below `min_flush_bytes`. A server given a floor at or
     above it refuses to start.
@@ -68,7 +68,7 @@ The two cases share one threshold. The bands are:
   - Strict mode is unaffected, because a strict waiter keeps the priority
     threshold.
   - The flush deferral cap is derived from the slowest flush trigger. At the
-    defaults that trigger is the 40 s idle clock, not this band.
+    defaults that trigger is the 40 s <!-- pin: server:--max-flush-delay-idle --> idle clock, not this band.
   - `ravel_ingest_flushes_by_age_floor_total` counts the flushes that this
     band opened.
 
@@ -142,7 +142,7 @@ guide covers, in the order that costs the least to use:
    change to any already-onboarded tenant.
 3. **Flush cadence** (`--max-flush-delay`, `--max-flush-delay-idle`,
    `--min-flush-bytes` on `ravel-server`): the shipped default is
-   2s / 40s / 256KiB. This is the lever of last resort. Unlike the first two,
+   2s <!-- pin: server:--max-flush-delay --> / 40s <!-- pin: server:--max-flush-delay-idle --> / 256KiB<!-- pin: server:--min-flush-bytes -->. This is the lever of last resort. Unlike the first two,
    it costs strict-mode acknowledgement latency directly: a strict export
    under the default (aged) policy waits for the configured `max_flush_delay`
    plus two PUT round trips before its ack returns. A write under the
@@ -159,7 +159,7 @@ guide covers, in the order that costs the least to use:
    - The derived strict-visibility budget must stay under a
      client-timeout-derived ceiling (3s, from the smallest documented OTLP
      export timeout of 5s minus an assumed 2s PUT tail).
-4. **The sub-floor hold** (`--idle-flush-byte-floor`, default 0 = off): the
+4. **The sub-floor hold** (`--idle-flush-byte-floor`, default 0 bytes <!-- pin: server:--idle-flush-byte-floor --> = off): the
    fourth band above. It moves separately from the three cadence knobs. It
    targets the near-empty tenant, the one shape that the first three levers
    cannot reach cheaply. It does not change what a tenant at moderate volume
