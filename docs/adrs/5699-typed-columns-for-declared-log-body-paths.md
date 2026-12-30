@@ -197,14 +197,16 @@ flowchart LR
    `EXPLAIN` names the objects that took it, so a slow query over old
    data is attributable and is not mistaken for a slow column read. An
    object on the fallback route cannot be pruned by the predicate.
-   The fallback must not cost more than the workaround it replaces. A
-   full JSON parse plus one path read measured 998 ns per row, five times
-   the regular expression. So `body_path_value` is a single-pass scanner
-   that skips every value not on the path and builds no tree, and it is
-   the one implementation all three callers use. Its band, predicted, is
-   at most the regex route's 194 ns per row on the stage-0 corpus; the
-   task that builds it adds the figure to `body_path_stage0` and fails
-   outside the band. For a declared string column, block pruning through
+   The fallback must not cost more than the workaround it replaces
+   (corrected by the fallback-band amendment below). A full JSON
+   parse plus one path read measured 998 ns per row, five times the
+   regular expression. So `body_path_value` is a single-pass scanner that
+   skips every value not on the path and builds no tree, and it is the one
+   implementation all three callers use. Its band, predicted, is
+   at most the regex route's 194 ns per row on the stage-0 corpus
+   (corrected by the fallback-band amendment below); the task
+   that builds it adds the figure to `body_path_stage0` and fails outside
+   the band. For a declared string column, block pruning through
    SQL needs POSTINGS, which stay opt-in per field (ADR-0049); without
    them the column route still reads every block, at column cost.
 
@@ -336,3 +338,48 @@ Performance bands for the SQL path on a real store are pre-registered on
   says no query calls the KEY_IDX probe, while
   `crates/ravel-sql/src/logs_pushdown.rs` and ADR-2707's amendment say it
   is wired.
+
+## Amendment (2026-12-30): the fallback's band counts the body decode (issue #5758)
+
+<!-- amendment-applies: sections="Decision" pointer="fallback-band amendment" -->
+<!-- amendment-supersedes: phrase="at most the regex route's 194 ns per row" pointer="fallback-band amendment" -->
+<!-- amendment-supersedes: phrase="The fallback must not cost more than the workaround it replaces" pointer="fallback-band amendment" -->
+
+Decision 6 held the scanner to the cost of the regex route. That band was
+wrong, because the regex route is almost all body decode: decoding the
+bodies alone costs 181.8 ns per row and the regex route costs 195.7, so the
+regular expression itself adds about 14. The fallback decodes the same
+bodies and then has to validate and walk the whole text. To meet the band it
+would have had about 14 ns per row for that; the scanner alone takes 183.9.
+Whole-text validation (decision 3) stays, and so does the scanner.
+
+Three bands replace the first one. `body_path_stage0` prints each figure
+once, and no run passes with any of the three outside its band:
+
+| Figure | Band | Value | Source |
+|---|---|---|---|
+| Scanner alone over bodies in memory, `scan_text_ns_per_row` | at most 250 ns per row | 183.860 | report.txt, measured 2026-12-30 |
+| Fallback route over regex route, both with the decode, `scan_over_regex` | at most 2.5 | 2.021 | report.txt, measured 2026-12-30 |
+| Full JSON parse over scanner, both without the decode, `parse_over_scan` | at least 3 | 5.529 | report.txt, measured 2026-12-30 |
+
+The figures they are built from, with no band here:
+
+| Figure, ns per row | Value | Source |
+|---|---|---|
+| Body decode alone, `decode_ns_per_row` | 181.751 | report.txt, measured 2026-12-30 |
+| Regex route, `s1_b_ns_per_row` | 195.660 | report.txt, statement 1, measured 2026-12-30 |
+| Fallback route, `scan_ns_per_row` | 395.502 | report.txt, measured 2026-12-30 |
+| Full JSON parse plus one path read, without the decode, `parse_ns_per_row` | 1016.517 | report.txt, measured 2026-12-30 |
+
+`report.txt` is `benchmarks/investigations/body-path-stage0/report.txt`. It
+holds the run these tables cite. The Context table and decision 6 quote an
+earlier run on the same corpus, so their figures differ slightly from it.
+
+The consequence, in plain words: a query that reads a declared body column
+from an object without the column costs about twice what the
+regular-expression workaround costs on that object, per row, until
+compaction or the backfill job rewrites it (decision 7 says which objects
+each one reaches). It costs about a third of what a full parse would: the
+decode and the full parse together are 1198 ns per row, the sum of two rows
+above. These are reader-level figures over an object in memory, like the
+ones in the Context.

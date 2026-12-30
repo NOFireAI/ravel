@@ -66,6 +66,10 @@ rustix = { workspace = true, optional = true, features = ["time"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The reference parser of the `body_path` property tests. `raw_value` keeps a
+# number's token text, which decides whether it is an i64.
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 criterion = { workspace = true }
 # Peak-live-bytes measurement for the columnar writer memory test. Pinned to
 # the same 0.1.10 the ravel-sql/ravel-otlp allocation tests already use; the
