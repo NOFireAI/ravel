@@ -403,11 +403,17 @@ fn resolved_args() -> Vec<ArgDefault> {
     ]
 }
 
-/// The constants of the loader, the fold, the compactor and the sweep that a
-/// guide states. Most have no flag; `compact.max_l1_part_bytes` and
+/// The constants of the catalog, the loader, the fold, the compactor and the
+/// sweep that a guide states. Most have no flag; `compact.max_l1_part_bytes` and
 /// `compact.merge_cursor_budget` are the values two derived flags fall back to.
 fn named_constants() -> Vec<DocumentedDefault> {
     vec![
+        constant!(
+            "catalog.max_ingest_lag",
+            duration_ns,
+            CatalogConfig::default().max_ingest_lag_ns,
+            from ravel_catalog::CatalogConfig::default().max_ingest_lag_ns
+        ),
         constant!(
             "compact.claim_lease",
             duration,
