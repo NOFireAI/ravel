@@ -166,7 +166,8 @@ const ADC_KEY_FILE_ENV: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 const GCS_AUTHORITY: &str = "storage.googleapis.com";
 
 /// `object_store`'s default GCS base URL, which the listing client uses too.
-const GCS_BASE_URL: &str = "https://storage.googleapis.com";
+/// Used when [`GcsConfig::base_url`] is `None`.
+pub const GCS_BASE_URL: &str = "https://storage.googleapis.com";
 
 /// HEAD-and-stamp rounds one `head` makes before one more HEAD decides
 /// between `NotFound` (deleted) and reporting the object as changing too fast
