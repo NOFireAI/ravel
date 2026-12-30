@@ -12529,9 +12529,9 @@ pub(crate) mod tests {
 
     /// This build reads HEAD 3 and folds none, so a policy with `catalog-head`
     /// at 2 allows every HEAD the fold writes: version 1, version 2 once an
-    /// hour retires, and version 1 again over a HEAD that named a rollup
-    /// manifest. The fold keeps no manifest reference, because it recomputes no
-    /// day's source coverage.
+    /// hour retires, and version 2 again over a HEAD that also named a rollup
+    /// manifest. The fold drops that reference, because it recomputes no day's
+    /// source coverage.
     #[tokio::test]
     async fn a_build_that_reads_head_three_still_folds_below_catalog_head_three() {
         assert!(HEAD_FORMAT_VERSIONS.contains(&3));

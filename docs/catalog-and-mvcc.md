@@ -3016,17 +3016,17 @@ and histogram samples; it carries no statistic. A histogram row of family 3
 (`RollupSchemaFamily::MixedFamily`) is an hour of histograms only, of more
 than one schema family or more than one set of custom bounds. It carries its
 counts and its first, last and second-last histograms, and no reset
-correction, because histograms of different families do not add up. ADR-0118
-decision (a) names two families; the third state is an addition to it.
+correction, because histograms of different families do not add up. Decision
+(a)'s field list names two families; the third state is an addition to it.
 
 **Counts.** The sample, reset and changes counts are 4 bytes. The encoder
 takes 64-bit counts and refuses one that does not fit (`CountTooLarge`,
-`a_count_above_four_bytes_is_refused_by_the_encoder`). ADR-0118 gives the
-width and not this rule.
+`a_count_above_four_bytes_is_refused_by_the_encoder`). Decision
+(a) gives the width and not this rule.
 
 **Row validation.** The encoder and the decoder run the same checks on every
-row, and a violation is a typed `RollupRowDefect` naming the hour. ADR-0118
-does not list them:
+row, and a violation is a typed `RollupRowDefect` naming the hour. Decision
+(a) does not list them:
 
 - the sample count is at least 1, and the reset count and the changes count
   are each at most the sample count minus 1;

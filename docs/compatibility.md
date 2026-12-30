@@ -140,32 +140,32 @@ not change what it writes.
 | Read, not written | `rollup` | nothing: this build has no writer. `rollup_gate` answers whether a rollup may be built and named, true only with `rollup` at 1 and `catalog-head` at 3, and no production code calls it | nothing to retire |
 | Immutable record, single version | `commit-record`, `retention-tombstone` | the active version | never: an immutable record is never rewritten, so its older versions never converge |
 
-The ceiling rule (ADR-4233 ceiling amendment): for a ceiling family a
-writer refuses when the active version is not one its build can write, and
-otherwise emits what its content needs, at or below the active one. The
-fold checks every catalog family this way before it reads anything,
-against the highest version a fold of that signal can emit, and refuses
-the whole cycle, writing nothing, when that version is above the active
-one or the active version is outside its read set. So the fold accepts as
-active any version it reads at or above the one it writes: for `kidx`,
-which it writes at 2, that is 2 and 3, and for `catalog-head`, which it
-writes at 2 at most, also 2 and 3
-(`a_build_that_reads_head_three_still_folds_below_catalog_head_three`). Compaction and `migrate` treat
-`compaction-record` as a ceiling: a plain compaction writes version 1
-records whatever the active version, or version 3 when the record names a
-count index, which it does only when the ceiling the run started with is 3
-or more and `didx` answers 1. The `didx` answer is asked at the record's
-publish and is not one of the run's families: an answer of 0, a refusal,
-no installed policy or a ceiling below 3 publishes the record without the
-index, at the version its other content needs, and does not fail the run
-(ADR-5255 writer-scope amendment). A `--reencode-compaction-parts`
-run, which writes version 2, is refused unless `compaction-record` is
-active at 2 or 3. The erasure rewrite treats `rewrite-record` as a ceiling:
-it writes version 1 records whatever the active version, because it builds
-no count index yet, and it is refused when `rewrite-record` is active
-at a version this build cannot write. A run that takes its record family
-as a ceiling owes a bucket no fence for that family. A
-`--reencode-compaction-parts` run that starts its own compat run takes
+The ceiling rule (ADR-4233 ceiling amendment): for a ceiling family a writer
+refuses when the active version is not one its build can write, and
+otherwise emits what its content needs, at or below the active one. The fold
+checks every catalog family this way before it reads anything, against the
+highest version a fold of that signal can emit, and refuses the whole cycle,
+writing nothing, when that version is above the active one or the active
+version is outside its read set. So the fold accepts as active any version
+it reads at or above the one it writes: for `kidx`, which it writes at 2,
+that is 2 and 3, and for `catalog-head`, which it writes at 2 at most, also
+2 and 3
+(`a_build_that_reads_head_three_still_folds_below_catalog_head_three`).
+Compaction and `migrate` treat `compaction-record` as a ceiling: a plain
+compaction writes version 1 records whatever the active version, or version
+3 when the record names a count index, which it does only when the ceiling
+the run started with is 3 or more and `didx` answers 1. The `didx` answer is
+asked at the record's publish and is not one of the run's families: an
+answer of 0, a refusal, no installed policy or a ceiling below 3 publishes
+the record without the index, at the version its other content needs, and
+does not fail the run (ADR-5255 writer-scope amendment). A
+`--reencode-compaction-parts` run, which writes version 2, is refused unless
+`compaction-record` is active at 2 or 3. The erasure rewrite treats
+`rewrite-record` as a ceiling: it writes version 1 records whatever the
+active version, because it builds no count index yet, and it is refused when
+`rewrite-record` is active at a version this build cannot write. A run that
+takes its record family as a ceiling owes a bucket no fence for that family.
+A `--reencode-compaction-parts` run that starts its own compat run takes
 `compaction-record` as a written family instead, so once that family is
 active above 1 the run raises the fence of a bucket fenced below the
 family's `activated_epoch` to that epoch before its first PUT, as any run
@@ -174,37 +174,37 @@ writing above a baseline does. Inside an outer run that took
 fence for the family.
 
 `compat activate` takes a narrower set, the versions this build writes
-(`WritableVersions::current`), and refuses any other with `NotWritable`.
-On `main` that set is each family's baseline alone, except
-`compaction-record` {1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so
-activating `kidx` or `catalog-head` at 3 is refused although a fold would
-accept 3 as active. The set of `rollup` is empty, since this build has no
-writer, so activating it is refused as well.
-Outside the `format-drill` test feature no class A family has a version
-above its baseline to activate. `compat activate` refuses version 0 for
-any family (`ZeroTarget`). For a baseline-0 family the record has no entry
-for, it inserts the entry at version 1; for any other family without an
-entry it refuses `FamilyNotInRecord`. Three activations need another family
-first, and refuse `PrerequisiteNotActive` otherwise, naming the missing
-step as a full `compat activate --family F --version N` command (ADR-5255
-decision 6): `rewrite-record` at 2 needs `compaction-record` active at 3
-or more, and `didx` at 1 needs `compaction-record` active at 3 or more and
-`rewrite-record` at 2 or more. From a store at the baseline the order is
-therefore `compaction-record` 2, then 3, then `rewrite-record` 2, then
-`didx` 1. The third is `rollup` at 1, which needs `catalog-head` active at 3
+(`WritableVersions::current`), and refuses any other with `NotWritable`. On
+`main` that set is each family's baseline alone, except `compaction-record`
+{1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so activating `kidx` or
+`catalog-head` at 3 is refused although a fold would accept 3 as active. The
+set of `rollup` is empty, since this build has no writer, so activating it
+is refused as well. Outside the `format-drill` test feature no class A
+family has a version above its baseline to activate. `compat activate`
+refuses version 0 for any family (`ZeroTarget`). For a baseline-0 family the
+record has no entry for, it inserts the entry at version 1; for any other
+family without an entry it refuses `FamilyNotInRecord`. Three activations
+need another family first, and refuse `PrerequisiteNotActive` otherwise,
+naming the missing step as a full `compat activate --family F --version N`
+command (ADR-5255 decision 6): `rewrite-record` at 2 needs
+`compaction-record` active at 3 or more, and `didx` at 1 needs
+`compaction-record` active at 3 or more and `rewrite-record` at 2 or more.
+From a store at the baseline the order is therefore `compaction-record` 2,
+then 3, then `rewrite-record` 2, then `didx` 1. The third is `rollup` at 1,
+which needs `catalog-head` active at 3
 (`rollup_family_starts_at_zero_and_needs_catalog_head_three`), the only HEAD
-version that can name a rollup manifest. `rewrite-record` 2 waits for `compaction-record` 3 because a
-build older than the release that introduced `didx` writes only
-`rewrite-record` 1, so with `rewrite-record` active at 2 it would refuse
-every erasure rewrite (`ActiveVersionNotWritable`). The binary-rollback
-limit therefore starts at `compaction-record` 3, as ADR-5255 decision 6
-states. Both checks run inside the `sys/compat` CAS that writes
-the activation. A build from before
-`didx` keeps the entry when it activates another family: its update edits
-entries in place, and `sys/compat`'s monotone check refuses a removal. The
-same holds for `rollup` and a build from before it: a record naming a family
-the build does not know is read, and the entry is carried through its own
-activations (`a_family_this_build_does_not_know_is_tolerated`).
+version that can name a rollup manifest. `rewrite-record` 2 waits for
+`compaction-record` 3 because a build older than the release that introduced
+`didx` writes only `rewrite-record` 1, so with `rewrite-record` active at 2
+it would refuse every erasure rewrite (`ActiveVersionNotWritable`). The
+binary-rollback limit therefore starts at `compaction-record` 3, as ADR-5255
+decision 6 states. Both checks run inside the `sys/compat` CAS that writes
+the activation. A build from before `didx` keeps the entry when it activates
+another family: its update edits entries in place, and `sys/compat`'s
+monotone check refuses a removal. The same holds for `rollup` and a build
+from before it: a record naming a family the build does not know is read,
+and the entry is carried through its own activations
+(`a_family_this_build_does_not_know_is_tolerated`).
 
 ### Order for the rollup formats
 

@@ -42,7 +42,7 @@ impl ObjectStoreBackend for RangeLog {
         self.inner.put(key, data, opts).await
     }
     async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
-        let get = (key.to_string(), range.clone());
+        let get = (key.to_string(), range);
         self.gets.lock().expect("lock").push(get);
         self.inner.get(key, range).await
     }
