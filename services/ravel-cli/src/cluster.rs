@@ -41,6 +41,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::store::StoreSelection;
+use crate::tenancy::SchemeError;
 
 /// The exit code of a run that printed its report and in which the store failed
 /// at least one read: see [`exit_code`].
@@ -179,13 +180,10 @@ pub async fn hash_tenant(
     configured: ConfiguredScheme,
     tenant: &str,
 ) -> anyhow::Result<Result<TenantHash, String>> {
-    // `resolve_scheme` returns untyped errors, and this is how it words the one
-    // that is a failed GET.
-    const UNREAD: &str = "failed to fetch sys/tenancy: ";
     match crate::tenancy::resolve_scheme(store, configured).await {
         Ok(scheme) => Ok(Ok(scheme.hash(&TenantId::new(tenant)))),
-        Err(err) if err.to_string().starts_with(UNREAD) => Ok(Err(err.to_string())),
-        Err(err) => Err(err),
+        Err(err @ SchemeError::Unread(_)) => Ok(Err(err.to_string())),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -534,27 +532,15 @@ impl TenantShards {
             .collect()
     }
 
-    /// The error that makes `ownership` unavailable, if there is one:
-    ///
-    /// - the LIST that tells an unknown tenant from one with data failed, or
-    /// - at least one shard count read failed and no signal's count is
-    ///   [`ShardCount::Known`]. A failed read says nothing about the tenant, so
-    ///   the section claims neither that it has data nor that it is unknown.
-    ///
-    /// With a failed read beside a known count the section has the rows of the
-    /// known signals, and names the failed ones in
-    /// [`unread_signals`](Self::unread_signals). A signal with no record is not
-    /// a failure.
-    fn store_failure(&self) -> Option<String> {
+    /// Every read of the tenant that failed: the LIST that tells an unknown
+    /// tenant from one with data, or the shard count GETs. Never both, because
+    /// the LIST is sent only when no GET failed.
+    fn failed_reads(&self) -> Option<String> {
         if let Err(err) = &self.unknown_tenant {
             return Some(format!("listing the tenant's prefix: {err}"));
         }
-        let known = self
-            .signals
-            .iter()
-            .any(|(_, count)| matches!(count, ShardCount::Known(_)));
         let unread = self.unread_signals();
-        if known || unread.is_empty() {
+        if unread.is_empty() {
             return None;
         }
         let errors: Vec<String> = unread.into_iter().map(|signal| signal.error).collect();
@@ -562,6 +548,23 @@ impl TenantShards {
             "reading the tenant's shard counts: {}",
             errors.join("; ")
         ))
+    }
+
+    /// The error that makes `ownership` unavailable when the maintain registry
+    /// was read: [`failed_reads`](Self::failed_reads), unless a signal's count
+    /// is [`ShardCount::Known`]. A failed read says nothing about the tenant,
+    /// so the section claims neither that it has data nor that it is unknown.
+    ///
+    /// With a failed read beside a known count the section has the rows of the
+    /// known signals, and names the failed ones in
+    /// [`unread_signals`](Self::unread_signals). A signal with no record is not
+    /// a failure.
+    fn store_failure(&self) -> Option<String> {
+        let known = self
+            .signals
+            .iter()
+            .any(|(_, count)| matches!(count, ShardCount::Known(_)));
+        if known { None } else { self.failed_reads() }
     }
 
     /// `(signal, shard)` of every enumerated unit.
@@ -597,9 +600,15 @@ fn ownership(
     let read = match maintain {
         Ok(read) => read,
         Err(err) => {
-            return store_error(format!(
+            let registry = format!(
                 "owners are computed over the maintain workers, which could not be read: {err}"
-            ));
+            );
+            // No row is reported, so a failed shard count is named here even
+            // beside a known one.
+            return store_error(match units.failed_reads() {
+                Some(tenant) => format!("{registry}; {tenant}"),
+                None => registry,
+            });
         }
     };
     if let Some(error) = units.store_failure() {
