@@ -196,7 +196,10 @@ kill.
 The guarantee covers strict acknowledgement only. Buffered acknowledgement,
 the default for a request without the header, answers before the flush and
 returns no commit token, so a crash can lose acknowledged rows, at the default flush
-settings about 2 s plus the flush for a buffer with at least 256 KiB of
+settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
+`--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->,
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->)
+about 2 s plus the flush for a buffer with at least 256 KiB of
 estimated object bytes, and about 40 s plus the flush for a smaller one. With
 `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
 before its flush opens. Acknowledged rows can also be

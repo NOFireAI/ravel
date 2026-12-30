@@ -210,12 +210,12 @@ request timeout. `ravel-server` sets it with `--s3-max-whole-read-bytes`
 zero included, or above the upper limit. The
 upper limit is what the configured `request_timeout` less a 6 s
 connect/TLS/first-byte allowance carries at 4.8 MB/s (38.4 Mbps): 67 200 000
-bytes at the default 20 s, which admits 64 MiB. No `ravel-server` flag sets the
+bytes at the default 20 s<!-- pin-allow: no manifest key: ravel_object_store::s3::DEFAULT_REQUEST_TIMEOUT -->, which admits 64 MiB. No `ravel-server` flag sets the
 request timeout, so that is the limit there. The adapter clamps the setting to
 the same two bounds (`S3HttpConfig::effective_max_whole_read_bytes`), the 1 MiB
 floor winning where they cross. Two compile-time assertions in `s3.rs` check
 the defaults against the default request timeout less the allowance: one 8 MiB
-multipart part at 625 000 B/s (5 Mbps), and the default cap at 4.8 MB/s.
+multipart part at 625 000 B/s (5 Mbps), and the default cap at 4.8 MB<!-- pin-allow: no manifest key: ravel_object_store::s3::WHOLE_READ_TRANSFER_BYTES_PER_SEC -->/s.
 A caller-supplied
 `GetRange::Range` or `GetRange::Suffix` is passed through unsplit: the caller
 sized that request itself.
@@ -396,7 +396,7 @@ ends one operation in practice.
   takes up to 16 keyless ones after its last: at most `16 × page_size`
   responses. The request bound of one `S3Store` drain is the composed
   `MAX_LIST_PAGES` times that figure: 1.6 billion responses at the default
-  page size of 1000, a bound a backend reaches only by returning one key
+  page size of 1000<!-- pin-allow: no manifest key: ravel_object_store::s3::LIST_PAGE_SIZE -->, a bound a backend reaches only by returning one key
   per response after 15 keyless ones. `list_delimited` is one call that
   follows tokens to the end, bounded at `MAX_LIST_PAGES` responses.
 - `list_after(prefix, start_after, page)` returns exactly the keys `list`
@@ -876,7 +876,7 @@ neither, so that case stays inferable only from S3's own list of open uploads.
 **Retry and failure.** Nothing retries internally beyond what `object_store`'s
 client already does per request. `S3Store`'s listing sends its own
 ListObjectsV2 requests (ADR-2637 decision 1) and retries each one with the
-figures of `object_store`'s default `RetryConfig`: at most 10 retries within
+figures of `object_store`'s default `RetryConfig`: at most 10 <!-- pin-allow: not a default of this system: the object_store crate --> retries within
 180 seconds, with decorrelated-jitter backoff starting at 100 ms and capped at
 15 s. It retries a 5xx, 429 or 408 status and a connect, request, timeout or
 interrupted transport failure, and never a 403 (a 403 `RequestTimeTooSkewed`
@@ -1412,7 +1412,7 @@ permission); every other 401 and 403 keeps the plain text.
 
 Both clients send through the S3 adapter's connector, scoped to the store's
 own host (`<account>.blob.core.windows.net`, or the endpoint's host and
-port, with the scheme's default port, 443 or 80, left out as a request URI
+port, with the scheme's default port, 443 <!-- pin-allow: not a default of this system: the ports of https and http --> or 80, left out as a request URI
 leaves it out), so `ravel_store_attempts_total` counts every attempt, the
 account-information request at construction included (operation `get`, task
 `control`), and each response's `Date` feeds `observed_store_time_ns`. A token
@@ -1523,7 +1523,7 @@ the role is the identity S3 evaluates for the encryption and decryption
 calls.
 
 **GCS.** `GcsStore` takes Application Default Credentials only (ADR-3456
-decision 2), and `GcsConfig` carries no credential field. When
+decision 2<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->), and `GcsConfig` carries no credential field. When
 `GOOGLE_APPLICATION_CREDENTIALS` is set, `GcsStore::new` passes the key file
 it names to the client, because `object_store`'s builder does not read that
 variable itself; otherwise `object_store` looks up the gcloud well-known file
@@ -1638,7 +1638,7 @@ size the two listing probes size their key counts against; see
   next page resumes with `start-after` at the page's raw last key. Writing
   more keys than the page size therefore makes the backend honour an
   exclusive `start-after` resume, at a shrunken declared page size as well
-  as at the default, where 1002 keys means S3 serves a full 1000-key
+  as at the default, where 1002 <!-- pin-allow: derived: the page size + 2 --> keys means S3 serves a full 1000-key
   response and then resumes past it. All
   `page_size + 2` keys written must come back as that many distinct keys,
   none lost between pages, AND delivered across at least two
@@ -1815,7 +1815,7 @@ leaves behind, and each writes `max(page_size + 2, 5)`
 small objects, so a run leaves `2 x max(page_size + 2, 5)` of them plus the
 14 the other probes leave (two conditional-write keys, five read-after-write,
 five list-after-write, one concurrent-create, and the delete probe's
-surviving key): 2018 objects at the default page size of 1000. The delete
+surviving key): 2018 objects at the default page size of 1000<!-- pin: cli:store qualify:--list-page-size -->. The delete
 probe's second key, the
 three `ListedKeysRoundTripPlusAndSpace` keys and the stored-checksum echo
 probe's object are the only scratch objects a run deletes; the echo object
@@ -2151,7 +2151,7 @@ adapter contract:
    `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is
    when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the
    stale object's `last_modified`, `S` is one sweep interval (default
-   5 min), and `R` is the locked version's retain-until; it is not
+   5 min<!-- pin: server:--maintain-interval-secs -->), and `R` is the locked version's retain-until; it is not
    `max(bound + E_v, R)`. For a `.done` written under the completion
    check's HEAD conditions (docs/deletion-and-gc.md, "The stages in
    detail"), the HEAD that stops naming the objects the request's rewrites
@@ -2352,7 +2352,7 @@ ADR-0042 decision 3.
 
 1. `MemoryStore`: reference implementation and semantics oracle; strong
    consistency, monotonic etags/versions, injectable clock. Note the fake
-   clock defaults to 0: GC-grace tests must set it explicitly. Its multipart
+   clock defaults to 0<!-- pin-allow: no manifest key: the start of the MemoryStore fake clock -->: GC-grace tests must set it explicitly. Its multipart
    upload buffers parts in the handle (nothing to chunk in process) but
    enforces the same part bounds and produces exactly the object a single
    `put` of the concatenated parts would, from the same etag/version counter.
@@ -2422,7 +2422,7 @@ ADR-0042 decision 3.
    deletes are decided under one lock, so their outcomes match
    `MemoryStore`'s. It declares the same `Capabilities` as `MemoryStore`
    and gives up none of them, and runs the contract suite at the default
-   page size and at 2.
+   page size and at 2<!-- pin-allow: example value: the second page size the suite runs at -->.
 
 ### Instrumentation decorator
 
@@ -2438,7 +2438,7 @@ suite runs its full assertion set through the decorator to prove transparency.
 
 `calls` is completions, not attempts: it counts one per logical operation, so
 the `object_store` retry loop that runs *below* this decorator (`RetryConfig`,
-default `max_retries = 10`) is invisible to it: one `get()` that retried nine
+default `max_retries = 10`<!-- pin-allow: not a default of this system: the object_store crate -->) is invisible to it: one `get()` that retried nine
 times is one `calls`/`get` while the provider bills ten HTTP requests. The
 billed count is carried in a separate per-operation `attempts`
 counter on the same `StoreMetrics` block. An attempt counts when it is issued,

@@ -529,22 +529,22 @@ a silent truncation:
 
 | Budget | Default | Error when exceeded |
 |---|---|---|
-| Segments touched | fixed: 1,000,000 (`--max-segments`) | `query matched {count} segments, exceeding the limit of {max}` |
-| Distinct series | fixed: 10,000 (`--max-series`) | `query matched {count} series, exceeding the limit of {max}` |
-| Samples materialized | fixed: 10,000,000 (`--max-samples`) | `query matched {count} samples, exceeding the limit of {max}` |
-| Concurrent segment fetches | derived: `max(8, 2 x cores)` (`--promql-fetch-fanout`, or `--store-get-concurrency` for the shared object-store GET ceiling) | (not user-visible; throughput knob only) |
-| Wall-clock deadline | fixed: 11m (`--gc-max-query-duration`) | `query exceeded its deadline of {deadline}` |
-| Catalog list requests | 100,000 | `query window too wide: it would issue an estimated {estimate} catalog list requests, over the limit of {limit}; narrow the query time range and retry` |
-| Bytes scanned | unlimited (opt in via `query_defaults.max_bytes_scanned`) | `query scanned {scanned} bytes, exceeding the budget of {max}` |
-| Object-store requests | derived from the deployment's shard count and flush cadence | `query issued {requests} S3 requests, exceeding the budget of {max}`, followed by `; the catalog's unsealed tail is {tail} s, longer than the {threshold} s a catalog whose fold is keeping up can show, so the fold is behind and the tail is what the budget was spent on: check ravel_catalog_fold_last_success_timestamp_seconds before raising the budget` when the refusal was caused by a lagging fold (see "Segment admission" in [the query engine reference](../query-engine.md)) |
+| Segments touched | fixed: 1,000,000 <!-- pin: server:--max-segments --> (`--max-segments`) | `query matched {count} segments, exceeding the limit of {max}` |
+| Distinct series | fixed: 10,000 <!-- pin: server:--max-series --> (`--max-series`) | `query matched {count} series, exceeding the limit of {max}` |
+| Samples materialized | fixed: 10,000,000 <!-- pin: server:--max-samples --> (`--max-samples`) | `query matched {count} samples, exceeding the limit of {max}` |
+| Concurrent segment fetches | derived: `max(8, 2 x cores)` (`--promql-fetch-fanout`, or `--store-get-concurrency` for the shared object-store GET ceiling) <!-- pin-allow: derived: max(8, 2 x cores) --> | (not user-visible; throughput knob only) |
+| Wall-clock deadline | fixed: 11m <!-- pin: server:--gc-max-query-duration --> (`--gc-max-query-duration`) | `query exceeded its deadline of {deadline}` |
+| Catalog list requests | 100,000 <!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_MAX_CATALOG_LIST_REQUESTS --> | `query window too wide: it would issue an estimated {estimate} catalog list requests, over the limit of {limit}; narrow the query time range and retry` |
+| Bytes scanned | unlimited (opt in via `query_defaults.max_bytes_scanned`) <!-- pin-allow: no manifest key: query_defaults.max_bytes_scanned is unlimited unless set --> | `query scanned {scanned} bytes, exceeding the budget of {max}` |
+| Object-store requests | derived from the deployment's shard count and flush cadence <!-- pin-allow: derived: ravel_query::derive_max_s3_requests_for from shards, flush cadence and seal margin --> | `query issued {requests} S3 requests, exceeding the budget of {max}`, followed by `; the catalog's unsealed tail is {tail} s, longer than the {threshold} s a catalog whose fold is keeping up can show, so the fold is behind and the tail is what the budget was spent on: check ravel_catalog_fold_last_success_timestamp_seconds before raising the budget` when the refusal was caused by a lagging fold (see "Segment admission" in [the query engine reference](../query-engine.md)) |
 
 `timeout` lowers the deadline per request. It takes Prometheus duration syntax
 like `30s`/`5m`, or bare float seconds. It cannot raise the deadline above the
 configured default of the server.
 
 SQL queries have one more bound: a per-query byte ceiling on the DataFusion
-memory pool. The default is 50% of the memory of the host, which is the whole
-SQL share of the tenant (~15 GiB on a 30 GB host). See
+memory pool. The default is 50% <!-- pin-allow: derived: 50% of the host memory --> of the memory of the host, which is the whole
+SQL share of the tenant (~15 GiB on a 30 GiB host). See
 [Operator-configurable budgets](#operator-configurable-budgets-server-flags).
 A query that exceeds it gets an HTTP 422 `execution` error that names the
 pool, never a truncated result.
@@ -565,21 +565,21 @@ the two SQL ceilings follow memory (shares of `MemTotal`, capped by the
 cgroup memory limit in a container), and the segment, series and sample caps
 are fixed on every host. Ravel uses a nonzero flag value verbatim, with one
 exception: it clamps the per-query SQL pool to an explicit per-tenant ceiling
-that is set below it. The "Reference host" column is what a 16-core, 30 GB
+that is set below it. The "Reference host" column is what a 16-core, 30 GiB
 host resolves to.
 
 | Flag | Sets | Default (unset) | Reference host |
 |---|---|---|---|
-| `--fetch-concurrency <N>` | legacy: sets the three rows below together (source `legacy-flag`) | derived: `max(8, 2 x cores)` | 32 |
-| `--store-get-concurrency <N>` | the process-wide object-store GET ceiling, one `GetLimiter` that every fetcher and engine in the process shares | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint | 32 |
-| `--sql-partition-count <N>` | the SQL scan partition count, DataFusion `target_partitions` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint | 32 |
-| `--sql-aggregate-partition-count <N>` | the partition count of an exact-typed aggregate statement over `logs` sent to `/api/v1/sql` | derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the `--sql-partition-count` value on any other core count, or when that flag or `--fetch-concurrency` is set | 64 (32 on a loopback store) |
-| `--promql-fetch-fanout <N>` | the PromQL/analytics per-query segment fetch fan-out, per selector | derived: `max(8, 2 x cores)` | 32 |
-| `--max-segments <N>` | segments one query fans out over | fixed: 1,000,000 (host-independent) | 1,000,000 |
-| `--max-series <N>` | distinct series per query | fixed: 10,000 (host-independent) | 10,000 |
-| `--max-samples <N>` | samples per query, and the selector-cache cap derived from it | fixed: 10,000,000 (host-independent) | 10,000,000 |
-| `--sql-max-query-bytes <BYTES>` | the per-query SQL memory pool | derived: 50% of MemTotal, the tenant's share (256 MiB if unknown) | 16,106,127,360 |
-| `--sql-tenant-max-bytes <BYTES>` | the per-tenant SQL memory ceiling | derived: 50% of MemTotal (1 GiB if unknown) | 16,106,127,360 |
+| `--fetch-concurrency <N>` | legacy: sets the three rows below together (source `legacy-flag`) | derived: `max(8, 2 x cores)` <!-- pin-allow: derived: max(8, 2 x cores) --> | 32 |
+| `--store-get-concurrency <N>` | the process-wide object-store GET ceiling, one `GetLimiter` that every fetcher and engine in the process shares | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint <!-- pin-allow: derived: max(8, 2 x cores), capped at 64 on a loopback store endpoint --> | 32 |
+| `--sql-partition-count <N>` | the SQL scan partition count, DataFusion `target_partitions` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint <!-- pin-allow: derived: max(8, 2 x cores), capped at 32 on a loopback store endpoint --> | 32 |
+| `--sql-aggregate-partition-count <N>` | the partition count of an exact-typed aggregate statement over `logs` sent to `/api/v1/sql` | derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the `--sql-partition-count` value on any other core count, or when that flag or `--fetch-concurrency` is set <!-- pin-allow: derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the --sql-partition-count value on any other core count, or when that flag or --fetch-concurrency is set --> | 64 (32 on a loopback store) |
+| `--promql-fetch-fanout <N>` | the PromQL/analytics per-query segment fetch fan-out, per selector | derived: `max(8, 2 x cores)` <!-- pin-allow: derived: max(8, 2 x cores) --> | 32 |
+| `--max-segments <N>` | segments one query fans out over | fixed: 1,000,000 <!-- pin: server:--max-segments --> (host-independent) | 1,000,000 |
+| `--max-series <N>` | distinct series per query | fixed: 10,000 <!-- pin: server:--max-series --> (host-independent) | 10,000 |
+| `--max-samples <N>` | samples per query, and the selector-cache cap derived from it | fixed: 10,000,000 <!-- pin: server:--max-samples --> (host-independent) | 10,000,000 |
+| `--sql-max-query-bytes <BYTES>` | the per-query SQL memory pool | derived: 50% of MemTotal, the tenant's share (256 MiB if unknown) <!-- pin-allow: derived: 50% of MemTotal, the tenant's share --> | 16,106,127,360 |
+| `--sql-tenant-max-bytes <BYTES>` | the per-tenant SQL memory ceiling | derived: 50% of MemTotal (1 GiB if unknown) <!-- pin-allow: derived: 50% of MemTotal --> | 16,106,127,360 |
 
 Two combinations fail startup:
 
@@ -646,7 +646,7 @@ When you omit it, Ravel derives it from `--shards` and the flush cadence.
 
 `--gc-max-query-duration` sets the wall-clock deadline that the engine
 enforces. Unset, it is a fixed **11 minutes** on every host. It must be **`<=`** the
-durable `sys/gc.max_query_duration` of the tenant (default 1h), which the
+durable `sys/gc.max_query_duration` of the tenant (default 1h<!-- pin: const:gc.max_query_duration -->), which the
 derived value satisfies. Ravel **rejects a higher value at startup** with a
 hard error and does not clamp it. If you need a longer engine deadline, raise
 `sys/gc.max_query_duration` first (`ravel-cli gc-config set`).

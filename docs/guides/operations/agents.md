@@ -39,14 +39,14 @@ observability guide.
 
 | Flag | Default | What it bounds | At the bound | Metric |
 |---|---|---|---|---|
-| `--agents-activation-concurrency` | 64 | agents requests other than the three long-poll routes that this process serves at once | 503 `store_unavailable`, "agents admission limit reached"; the request takes no query permit | `ravel_agents_activation_concurrency_limit` |
-| `--agents-poll-concurrency` | 1024 | waiting `call`, `result` and `worker/poll` requests, a lane of its own so long polls do not hold activation permits | 503 `store_unavailable` | `ravel_agents_poll_concurrency_limit` |
-| `--agents-max-mailbox` | 256 | accepted inputs waiting in one agent's mailbox | 429 `mailbox_full`, retry with backoff, `cap` `mailbox` | `ravel_agents_max_mailbox`, `ravel_agents_budget_refusals_total{cap="mailbox"}` |
-| `--agents-max-receipts` | 1024 | send receipts one agent incarnation keeps; see [Long-lived agents](#long-lived-agents) | 413 `budget_exceeded`, retry never, `cap` `receipts` | `ravel_agents_max_receipts`, `ravel_agents_budget_refusals_total{cap="receipts"}` |
-| `--agents-max-timers` | 64 | armed timers held in one agent's HEAD | 413 `budget_exceeded`, `cap` `timers` | `ravel_agents_max_timers`, `ravel_agents_budget_refusals_total{cap="timers"}` |
-| `--agents-max-agents` | 100000 | parsed and reported only | nothing is refused | `ravel_agents_max_agents` |
-| `--agents-max-state-bytes` | 67108864 | parsed and reported only | nothing is refused | `ravel_agents_max_state_bytes` |
-| `--agents-memory-budget` | 268435456 | parsed and reported only | nothing is refused | `ravel_agents_memory_budget_bytes` |
+| `--agents-activation-concurrency` | 64 <!-- pin: server:--agents-activation-concurrency --> | agents requests other than the three long-poll routes that this process serves at once | 503 `store_unavailable`, "agents admission limit reached"; the request takes no query permit | `ravel_agents_activation_concurrency_limit` |
+| `--agents-poll-concurrency` | 1024 <!-- pin: server:--agents-poll-concurrency --> | waiting `call`, `result` and `worker/poll` requests, a lane of its own so long polls do not hold activation permits | 503 `store_unavailable` | `ravel_agents_poll_concurrency_limit` |
+| `--agents-max-mailbox` | 256 <!-- pin: server:--agents-max-mailbox --> | accepted inputs waiting in one agent's mailbox | 429 `mailbox_full`, retry with backoff, `cap` `mailbox` | `ravel_agents_max_mailbox`, `ravel_agents_budget_refusals_total{cap="mailbox"}` |
+| `--agents-max-receipts` | 1024 <!-- pin: server:--agents-max-receipts --> | send receipts one agent incarnation keeps; see [Long-lived agents](#long-lived-agents) | 413 `budget_exceeded`, retry never, `cap` `receipts` | `ravel_agents_max_receipts`, `ravel_agents_budget_refusals_total{cap="receipts"}` |
+| `--agents-max-timers` | 64 <!-- pin: server:--agents-max-timers --> | armed timers held in one agent's HEAD | 413 `budget_exceeded`, `cap` `timers` | `ravel_agents_max_timers`, `ravel_agents_budget_refusals_total{cap="timers"}` |
+| `--agents-max-agents` | 100000 <!-- pin: server:--agents-max-agents --> | parsed and reported only | nothing is refused | `ravel_agents_max_agents` |
+| `--agents-max-state-bytes` | 67108864 <!-- pin: server:--agents-max-state-bytes --> | parsed and reported only | nothing is refused | `ravel_agents_max_state_bytes` |
+| `--agents-memory-budget` | 268435456 bytes <!-- pin: server:--agents-memory-budget --> | parsed and reported only | nothing is refused | `ravel_agents_memory_budget_bytes` |
 
 Two caps have no flag. Each list kept in pages (results, events, timers) holds
 at most 512 sealed pages of 64 entries, refused with `cap` `index_pages`, and
@@ -167,7 +167,7 @@ process in `--mode all`, or set `--agents-projection off`.
 
 The projector only reads committed history, off the commit path. Its
 backlog holds at most `--agents-projection-backlog` records per tenant
-(default 4096). At the bound it stops reading and counts, the agents fall
+(default 4096<!-- pin: server:--agents-projection-backlog -->). At the bound it stops reading and counts, the agents fall
 behind, and commits proceed. A failed delivery retries after one second under
 the same ids.
 
