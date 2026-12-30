@@ -3,6 +3,9 @@
 Status: Accepted (2026-12-13). Epic #5060. The number is the epic issue
 number.
 
+Amends: ADR-1101 (receipt attributes on audit records), ADR-1374 (the object-set digest), ADR-3541 (receipt attributes on audit records), ADR-4561 (the all-inputs-late outcome), ADR-5009 (decision 1)
+Amended-by: ADR-5165, ADR-5255
+
 This ADR changes no persistent format. It decides what is built now without a
 format change, which measurements decide the rest, and which later decisions
 need their own ADR. Every format change it anticipates (a term pack, a new key

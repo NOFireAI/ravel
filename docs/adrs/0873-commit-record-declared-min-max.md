@@ -11,6 +11,8 @@ carrier). Touches two frozen contracts (the commit-family protobufs under
 `proto/ravel/catalog.proto`), so the format-change skill's procedure governs
 and this ADR is its first step.
 
+Amends: none
+
 Partly implemented: decisions 1, 3, 5 and 6, decision 2 for the stamp, and
 decision 4 as amended are in `proto/ravel/commit.proto`,
 `proto/ravel/catalog.proto`, `crates/ravel-commit/src/declared_stats.rs`,

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1306
+
 ## Context
 
 A query carries a per-tenant cap on the S3 requests it may issue,

@@ -4,6 +4,8 @@
 - Date: 2026-11-09
 - Refs: #4002, #3985, #1402, #3899, ADR-3985, ADR-3565, ADR-0954, ADR-0022, ADR-0087, ADR-0094
 
+Amends: none
+
 ## Context
 
 A statement that groups, orders by its group key and takes a limit, such as

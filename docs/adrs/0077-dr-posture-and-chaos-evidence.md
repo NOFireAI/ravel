@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: ADR-0058 (decision 5)
+
 ## Context
 
 The due-diligence review's risk register carries R6 (P2, low likelihood,

@@ -4,6 +4,8 @@ Status: Proposed. Issue: #3072 (epic). Source: "Ravel performance audit, a
 concrete path to 2x" (NOFireAI, 18 October 2026), reviewed at main
 212730442471, workspace version 0.24.0.
 
+Amends: ADR-0102 (when implemented), ADR-0107 (when implemented)
+
 ## Context
 
 The audit recommends five changes. Two of them already have an accepted

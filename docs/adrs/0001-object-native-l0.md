@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 The system invariant is that S3-compatible object storage is the only durable

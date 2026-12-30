@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 Issue #139. ADR-0066 decision 6 names `TenantConfig.indexed_fields` (the

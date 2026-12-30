@@ -5,8 +5,8 @@ Date: 2026-11-07
 Builds on: ADR-3692 (decision 5, the #3704 and pass-end slice amendments,
 the Stage 1 amendment), ADR-0063 (hour-range parts, sealing policy, the
 rejected delta log), ADR-2707 (per-part key-index leaves).
-Amends: ADR-0063's sealing policy, for a tenant and signal folded with the
-leaf switch on only.
+
+Amends: ADR-0063 (the sealing policy, for a tenant and signal folded with the leaf switch on only)
 
 ## Context
 

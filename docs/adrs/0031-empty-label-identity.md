@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+Amends: none
+
 Update: the empty-*value* half of this proposal, for the OTLP and OTAP
 paths, was accepted and implemented in ADR-0038. The empty-*name* rejection
 and the RW1 decode fix described below remain proposed and unimplemented.

@@ -13,6 +13,8 @@ below). It adds a label to the
 `ravel_store_*` metric families, amends ADR-0070 decision 3 and takes over
 workstream A of epic #996.
 
+Amends: ADR-0070 (decision 3)
+
 ## Context
 
 The engineering review of 2026-12-25 asks for S3 spend by workload before any

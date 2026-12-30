@@ -11,6 +11,8 @@ That GO covers the two-pass bench builder, not the builder this ADR ships
 ADR-4233, ADR-4747, ADR-5060 and `docs/log-segment-format.md` (see "Other
 ADRs and documents this decision changes").
 
+Amends: ADR-0849, ADR-4233, ADR-4747, ADR-5060
+
 Persistent format changes decided here, none of which lands with this
 document; each lands with the task that implements it:
 

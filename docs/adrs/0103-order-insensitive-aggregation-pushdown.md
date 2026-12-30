@@ -2,6 +2,8 @@
 
 Status: Accepted (amends ADR-0071)
 
+Amends: ADR-0071
+
 ## Context
 
 ADR-0071's distributed read fan-out moves scan I/O to slice workers but

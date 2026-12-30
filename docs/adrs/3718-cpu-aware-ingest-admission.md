@@ -4,6 +4,8 @@
 - Date: 2026-11-03
 - Refs: #3718, #3645, #3492, ADR-0051, ADR-0069, ADR-1702, ADR-2708
 
+Amends: none
+
 ## Context
 
 Logs ingest throughput on one `ravel-server` follows its cores: about 18k

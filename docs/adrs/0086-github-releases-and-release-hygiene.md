@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 Ravel has four release tags (`v0.9.0` through `v0.9.3`) and **zero GitHub

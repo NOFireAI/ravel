@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-08-30)
 
+Amends: ADR-0013 (the "spilling stays disabled" clause), ADR-0102 (decision 3)
+
 Amends ADR-0013 (the "spilling stays disabled" clause) and ADR-0102
 decision 3,
 `docs/adrs/0102-intra-segment-scan-partitioning-and-spill-policy.md:270-302`

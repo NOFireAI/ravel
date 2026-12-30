@@ -6,6 +6,9 @@ Status: Accepted. Decision 2 superseded (2026-09-12) by
 Decision 3's delay figures were superseded earlier by
 [ADR-0076](0076-reducing-s3-request-cost.md). The rest stands.
 
+Amends: none
+Superseded-by: ADR-0076 (decision 3's delay figures), ADR-1642 (decision 2)
+
 ## Context
 
 A shard actor today executes its flush inline: while the segment encode and

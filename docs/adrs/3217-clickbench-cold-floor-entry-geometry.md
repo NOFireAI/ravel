@@ -10,6 +10,8 @@ ADR-0699 amendment with no trailer bump (the basis is quoted in decision
 4). Every other decision is an entry-script change, a loader flag or a
 tenant setting the v5 format already carries.
 
+Amends: none
+
 ## Context
 
 The stock Ravel entry on ClickBench's c6a.4xlarge (16 vCPU, 32 GB, a

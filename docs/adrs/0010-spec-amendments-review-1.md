@@ -2,6 +2,10 @@
 
 Status: Accepted
 
+Amends: none
+Supersedes: ADR-0002 (the publish sequence's verify step and the v1 commit token)
+Amended-by: ADR-0050
+
 ## Context
 
 An adversarial review of the commit protocol, catalog resolution, RSEG v1,

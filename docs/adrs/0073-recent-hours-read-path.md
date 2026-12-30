@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 A query's pinned snapshot is capped at `max_segments` (default 1024),

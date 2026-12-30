@@ -20,6 +20,8 @@ added or renumbered. The one codec question this epic opens (decision 7)
 ends in a report; an adopted encoding would be its own ADR and an RSEG
 version bump under the format-change procedure.
 
+Amends: ADR-0020, ADR-0593 (decision 6)
+
 ## Context
 
 Ravel's metrics read path pays a fixed cost per data object in the query's

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1727
+
 Amended by ADR-1727: bucket configuration is read through a sibling
 `BucketControlPlane` trait on `S3Store` over read-only SigV4 GETs; the
 rejection of a write side channel stands.

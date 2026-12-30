@@ -8,6 +8,8 @@
   #4330 amendment below), ADR-0002, ADR-0020, ADR-0052,
   ADR-0064, ADR-0065
 
+Amends: none
+
 ## Context
 
 `formal/tla` proves seven protocol designs in small models. Its 202

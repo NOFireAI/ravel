@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 The on-object segment format is a persistent contract: versioned, checksummed,

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0026, ADR-0027, ADR-0092, ADR-0593, ADR-4561
+
 Amended by ADR-0026 (v5 replaces v4 as the compaction output) and
 ADR-0027 (v4 support removed pre-release). The compaction design itself
 stands. This ADR records the decision; docs/consistency-model.md,

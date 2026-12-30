@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 ADR-0044 gave every query a `QueryAccounting` handle

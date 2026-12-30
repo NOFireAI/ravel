@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 Ravel's OTLP ingest does not accept compressed bodies on either transport.

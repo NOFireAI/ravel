@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 `GET /api/v1/metadata` (`crates/ravel-query/src/http/compat.rs:76-82`) always

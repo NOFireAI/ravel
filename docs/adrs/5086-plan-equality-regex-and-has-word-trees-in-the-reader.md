@@ -5,6 +5,8 @@ Status: Accepted (2026-12-13). Epic #5086, from the research report on #5085
 `refs/heads/task/ba26e9bd-290f-478e-93b8-d169deab7754/result`, not on main). The number is the epic issue number. This ADR changes
 no persistent format and no query answer. It changes:
 
+Amends: none
+
 - how the searchbench adapter declares its columns;
 - how `regexp_like` compiles its pattern;
 - which `has_word` shapes and which regex and LIKE predicates the logs reader

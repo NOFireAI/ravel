@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1686
+
 ## Context
 
 Ravel has a real, layered checksum hierarchy on both RSEG and RLOG objects

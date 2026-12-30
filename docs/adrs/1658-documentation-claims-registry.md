@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #1658. Amends ADR-1040 (decision 3's
 documentation gate gains a claims rule).
 
+Amends: ADR-1040 (decision 3)
+
 ## Context
 
 The documentation gate checks form, not truth. `scripts/check_docs.py`

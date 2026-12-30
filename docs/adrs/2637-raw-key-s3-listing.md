@@ -7,6 +7,8 @@ no key it builds and no protobuf schema changes. This decision changes how
 `S3Store` lists, which keys `ObjectStoreBackend` operations accept, and what a
 listing reports alongside its objects.
 
+Amends: ADR-2040 (a key no request reaches on S3)
+
 ## Context
 
 `S3Store` (`crates/ravel-object-store/src/s3.rs`) talks to S3 through the

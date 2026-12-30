@@ -4,6 +4,8 @@
 - Date: 2026-11-09
 - Refs: #4034 (epic), ADR-2867 (changes 2, 5, 6), ADR-0053 (D1, D3), ADR-1586, issues #4000, #4011, #4012, #4026, #4028
 
+Amends: ADR-2867 (change 5)
+
 ## Context
 
 Between 2026-10-26 and 2026-11-09 about 600 pull requests merged. From open to merge the median was 1.3 h, p90 4.8 h, max 61.5 h, and size barely moved it (1.2 h for 1 to 3 files, 1.5 h for 31 or more). 63 percent carried more than one commit, mostly fix rounds; the median pull request had 4 review records. The time is in the loop around the code, and the loop has five measured leaks.

@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-09-04)
 
+Amends: none
+
 ## Context
 
 Ravel's correctness rests on a handful of coordinator-free protocols over

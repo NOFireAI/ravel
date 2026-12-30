@@ -11,6 +11,9 @@ Amends ADR-0815 decision 2's field shape (`TenantConfigRecord.clustering_key`)
 and leaves its other decisions unimplemented and unchanged; ADR-0815 carries an
 amendment section pointing here. See "Relationship to ADR-0815".
 
+Amends: ADR-0029 (sort order, encoding choice, BLOOM layout), ADR-0699 (row-group dictionaries), ADR-0815 (decision 2's field shape)
+Amended-by: ADR-3492
+
 ## Context
 
 A wide typed logs tenant (the ClickBench `hits` corpus: 99,997,497 rows, 105

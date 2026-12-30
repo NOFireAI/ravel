@@ -5,6 +5,9 @@ frozen format changes; no migration class applies. Adds three server flags
 (`--listen-health`, `--cpu-gate-read-permits`, `--cpu-gate-write-permits`)
 and one operator CRD field.
 
+Amends: none
+Amended-by: ADR-3492
+
 
 ## Context
 

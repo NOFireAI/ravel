@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-5200, ADR-5213
+
 ## Context
 
 Ravel's memory model is configuration-bounded per tenant and per query,

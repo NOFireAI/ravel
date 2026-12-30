@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-2509
+
 ## Context
 
 `Catalog::resolve` (crates/ravel-catalog/src/catalog.rs) discovers commit

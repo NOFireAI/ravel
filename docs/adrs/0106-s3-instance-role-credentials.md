@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Ravel stores everything in S3-compatible object storage. Every shipping

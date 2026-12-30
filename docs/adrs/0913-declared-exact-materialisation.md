@@ -5,6 +5,9 @@ Status: Accepted (2026-08-30). Issue #913, task T5 of the epic. Builds on ADR-08
 ADR-0090/ADR-0101 (declared typed columns), and ADR-0044 (per-query cost
 accounting). The exactness rules lean on ADR-0022/ADR-0023/ADR-0024/ADR-0825.
 
+Amends: none
+Amended-by: ADR-4233
+
 ## Context
 
 ADR-0849 built the index plane and was honest about what it does not move:

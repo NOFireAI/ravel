@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-2708
+
 ## Context
 
 ravel-otlp normalizes only Gauge and Sum today; OTLP `Histogram`

@@ -5,6 +5,9 @@ the epic issue number. This ADR changes no persistent format. It changes
 which bytes a logs scan reads for a `has_word` predicate, how a body is
 matched against it, and which `has_word` shapes are pushed down.
 
+Amends: none
+Amended-by: ADR-5060
+
 ## Context
 
 The searchbench 1B run (#4994) and a Stage 0 profile on the same tenant

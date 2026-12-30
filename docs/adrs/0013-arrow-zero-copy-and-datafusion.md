@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0954, ADR-2040
+
 ## Context
 
 ADR-0006 deferred the Arrow/DataFusion question to Phase 3. That

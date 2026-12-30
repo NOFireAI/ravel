@@ -4,6 +4,9 @@
 - Date: 2026-10-30
 - Refs: #3492, #3476, #1507, ADR-0002, ADR-0070, ADR-0109, ADR-1702, ADR-1737, ADR-2135, ADR-3456
 
+Amends: ADR-1702 (decision 4, for the logs flush only), ADR-2135 (decision 4, for ingest only)
+Amended-by: ADR-5213
+
 ## Context
 
 The VictoriaMetrics logs-benchmark ran on GKE, one instance per

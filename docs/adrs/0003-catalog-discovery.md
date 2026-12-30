@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Queries need the set of committed segments for (tenant, signal, shard, time

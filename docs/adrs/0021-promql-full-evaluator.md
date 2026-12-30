@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 ADR-0007 decided the approach: promql-parser for parsing, our own

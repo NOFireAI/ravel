@@ -60,7 +60,7 @@ def classify(rel):
     """Return the scope of a repo-relative (posix) markdown path, or None.
 
     A file that matches no scope is not checked by the prose rules; the global
-    rules (ORPHAN, SVG, ADRINDEX) reach it through their own file sets.
+    rules (ORPHAN, SVG, ADRINDEX, ADRLINK) reach it through their own file sets.
     """
     if rel == "CHANGELOG.md":
         # A changelog entry naming the decision or the issue behind a shipped
@@ -390,6 +390,7 @@ class Repo:
         self._anchor_cache = {}
         self.svg_referenced = set()   # svg rel paths referenced by some markdown
         self.svg_user_referenced = set()  # the subset a user page embeds
+        self.adrlink_summary = ""     # set by check_adrlink, printed by run
         self.link_graph = collections.defaultdict(set)  # md rel -> set(md rel reachable)
 
     def read(self, rel):
@@ -1241,6 +1242,239 @@ def check_adrindex(repo):
 
 
 # --------------------------------------------------------------------------
+# ADRLINK
+# --------------------------------------------------------------------------
+
+# The number of declared links the tree holds. Raise it when links are added;
+# a drop below it means the rule stopped reading them.
+ADRLINK_PAIR_FLOOR = 147
+
+# Rows whose status cell the owner froze (ADR-5696 decision 5): the cell does
+# not name the file's amenders, so that one comparison is skipped for them.
+ADRLINK_FROZEN_ROWS = frozenset({"2023"})
+
+_ADR_INVERSE = {
+    "Amends": "Amended-by",
+    "Supersedes": "Superseded-by",
+    "Amended-by": "Amends",
+    "Superseded-by": "Supersedes",
+}
+_ADR_LINK_LINE_RE = re.compile(r"^(Amends|Supersedes|Amended-by|Superseded-by):(.*)$")
+_ADR_ENTRY_RE = re.compile(r"ADR-(\d{3,4})(?:\s+\(((?:[^()]|\([^()]*\))+)\))?\s*(?:,\s*|$)")
+_ADR_STATUS_RE = re.compile(r"^(?:-\s+)?Status:\s*([A-Za-z]+)(?:\s+\((\d{4}-\d{2}-\d{2})\b)?")
+_ADR_CELL_RE = re.compile(r"([A-Za-z]+)(?:\s+\((\d{4}-\d{2}-\d{2})\b)?")
+_ADR_STATUS_WORDS = ("proposed", "accepted", "superseded")
+_ADR_ROW_RE = re.compile(r"^\|\s*\[(\d{3,4})\]\(")
+_ADR_CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
+# A line that opens a new header field or list item, so that a field with no
+# full stop does not run into the next one.
+_ADR_FIELD_RE = re.compile(
+    r"^(?:[-*]\s|(?:Status|Date|Epic|Issue|Refs|Builds on|Source|Reviewed revision)\b[^.]{0,3}:)")
+_ADR_SENTENCE_END_RE = re.compile(r"[.!?][\"')*_]*(?=\s|$)")
+# Up to five words may stand between the participle and "by": "superseded
+# (2026-09-12) by", "superseded at first public release by".
+_ADR_PROSE_LINK_RE = re.compile(
+    r"\b(?:(amends)|(supersedes)|(amended)(?:\s+[^\s.;]+){0,5}?\s+by"
+    r"|(superseded)(?:\s+[^\s.;]+){0,5}?\s+by)\b", re.I)
+_ADR_PROSE_KINDS = ("Amends", "Supersedes", "Amended-by", "Superseded-by")
+# Where the object of the verb ends inside its sentence.
+_ADR_OBJECT_END_RE = re.compile(
+    r"\bnothing\b|\bno ADR\b"
+    r"|\band (?:adds|adopts|builds|changes|extends|leaves|takes|touches)\b", re.I)
+_ADR_NUM_RE = re.compile(r"\bADR-(\d{3,4})\b")
+_ADR_BARE_NUM_RE = re.compile(r"(?:\bADR-|(?<![\w#-]))(\d{4})(?![\w-])")
+
+
+def adr_header(text):
+    """The lines of a decision record before its first level-2 heading."""
+    lines = []
+    for line in text.split("\n"):
+        if re.match(r"^##\s", line):
+            break
+        lines.append(line)
+    return lines
+
+
+def parse_adr_links(value):
+    """Parse a structured line's value into [(number, scope or None)].
+
+    Returns None when the value is not a list of entries to its end. A comma inside a
+    parenthesised scope belongs to the scope.
+    """
+    value = value.strip()
+    entries = []
+    pos = 0
+    while pos < len(value):
+        m = _ADR_ENTRY_RE.match(value, pos)
+        if m is None:
+            return None
+        entries.append((m.group(1), m.group(2)))
+        pos = m.end()
+    return entries if entries and not value.endswith(",") else None
+
+
+def _adr_prose_blocks(header):
+    """Join the header's wrapped prose lines, one string per paragraph or field."""
+    blocks = [[]]
+    for line in header:
+        text = re.sub(r"^\s*(?:>\s?)*", "", line)
+        if not text.strip() or _ADR_LINK_LINE_RE.match(line):
+            blocks.append([])
+            continue
+        if _ADR_FIELD_RE.match(text):
+            blocks.append([])
+        blocks[-1].append(text.strip())
+    return [" ".join(b) for b in blocks if b]
+
+
+def _adr_verb_object(segment, num_re):
+    """The ADR numbers that are the object of the verb `segment` follows."""
+    stop = _ADR_OBJECT_END_RE.search(segment)
+    if stop:
+        segment = segment[:stop.start()]
+    numbers = []
+    depth = 0
+    for m in re.finditer(r"[()]|" + num_re.pattern, segment):
+        if m.group(0) == "(":
+            depth += 1
+        elif m.group(0) == ")":
+            depth -= 1
+            if depth < 0:
+                break
+        elif depth == 0 or not numbers:
+            numbers.append(m.group(1))
+    return numbers
+
+
+def adr_prose_links(text, num_re=_ADR_NUM_RE):
+    """Yield (kind, number) for each relation the prose in `text` states.
+
+    The numbers of a verb are those that follow it in its sentence, up to the
+    next such verb. Left out, because they are not what the verb governs: a
+    number inside a parenthesis that follows an earlier number (that is its
+    scope), anything after the parenthesis holding the verb closes, and
+    anything after "nothing", "no ADR" or a second predicate ("and adopts").
+    """
+    for sentence in _ADR_SENTENCE_END_RE.split(text):
+        verbs = list(_ADR_PROSE_LINK_RE.finditer(sentence))
+        for i, verb in enumerate(verbs):
+            end = verbs[i + 1].start() if i + 1 < len(verbs) else len(sentence)
+            for number in _adr_verb_object(sentence[verb.end():end], num_re):
+                yield _ADR_PROSE_KINDS[verb.lastindex - 1], number
+
+
+def adr_index_rows(text):
+    """{number: (title cell, status cell)} for the decision-record index."""
+    rows = {}
+    for line in text.split("\n"):
+        m = _ADR_ROW_RE.match(line)
+        if m:
+            cells = _ADR_CELL_SPLIT_RE.split(line.strip().strip("|"))
+            rows[m.group(1)] = (cells[1] if len(cells) > 2 else "", cells[-1].strip())
+    return rows
+
+
+def _adr_cell_names(cell, number):
+    return any(m.group(1) == number for m in _ADR_BARE_NUM_RE.finditer(cell))
+
+
+def _check_adr_index_cell(num, header, links, cell, add):
+    """Rules b and c for one record: its status line against its index cell."""
+    status = next((m for m in map(_ADR_STATUS_RE.match, header) if m), None)
+    if status is None or status.group(1).lower() not in _ADR_STATUS_WORDS:
+        add("status line does not start with Proposed, Accepted or Superseded")
+        return
+    word, date = status.group(1).lower(), status.group(2)
+    if word != "superseded":
+        for other, scope in links["Superseded-by"].items():
+            if scope is None:
+                add(f"Superseded-by: ADR-{other} has no scope but the status is {word}")
+    if cell is None:
+        return  # ADRINDEX reports the missing row
+    m = _ADR_CELL_RE.match(cell)
+    if m is None or m.group(1).lower() != word:
+        add(f"index status cell does not start with {word}")
+    elif date and m.group(2) != date:
+        add(f"index status cell does not carry the date {date}")
+    if num in ADRLINK_FROZEN_ROWS:
+        return
+    for kind in ("Amended-by", "Superseded-by"):
+        for other in links[kind]:
+            if not _adr_cell_names(cell, other):
+                add(f"index status cell does not name {other} ({kind})")
+
+
+def check_adrlink(repo):
+    """Hold declared ADR relations to both ends, the index and the prose.
+
+    Sets repo.adrlink_summary, the line run() prints. A pair is one relation
+    between two records, counted once however many of its ends declare it.
+    """
+    findings = []
+    index_rel = "docs/adrs/README.md"
+    rows = adr_index_rows(repo.read(index_rel))
+    records = {}
+    for rel in repo.md_files:
+        m = _ADR_FILE_RE.match(rel.rsplit("/", 1)[-1])
+        if m and rel == f"docs/adrs/{m.group(0)}":
+            records[m.group(1)] = (rel, adr_header(repo.read(rel)))
+
+    links = {}
+    for num, (rel, header) in records.items():
+        declared = links[num] = {kind: {} for kind in _ADR_INVERSE}
+        amends_lines = 0
+        for line in header:
+            m = _ADR_LINK_LINE_RE.match(line)
+            if m is None:
+                continue
+            kind, value = m.group(1), m.group(2)
+            amends_lines += kind == "Amends"
+            if kind == "Amends" and value.strip() == "none":
+                continue
+            entries = parse_adr_links(value)
+            if entries is None:
+                findings.append(Finding(rel, "ADRLINK", f"unreadable line: {line.strip()}"))
+                continue
+            declared[kind].update(entries)
+        if amends_lines != 1:
+            findings.append(Finding(rel, "ADRLINK", f"{amends_lines} Amends: lines, want 1"))
+
+    pairs = set()
+    for num, (rel, header) in records.items():
+        def add(key, path=rel):
+            findings.append(Finding(path, "ADRLINK", key))
+
+        for kind, entries in links[num].items():
+            inverse = _ADR_INVERSE[kind]
+            for other in entries:
+                if kind in ("Amends", "Supersedes"):
+                    pairs.add((kind, num, other))
+                else:
+                    pairs.add((inverse, other, num))
+                if other not in records:
+                    add(f"{kind}: ADR-{other} (no such record)")
+                elif num not in links[other][inverse]:
+                    add(f"missing {inverse}: ADR-{num}", records[other][0])
+
+        title, cell = rows.get(num, ("", None))
+        _check_adr_index_cell(num, header, links[num], cell, add)
+
+        stated = [(rel, link) for block in _adr_prose_blocks(header)
+                  for link in adr_prose_links(block)]
+        stated += [(index_rel, link) for link in adr_prose_links(title)]
+        stated += [(index_rel, link) for link in adr_prose_links(cell or "", _ADR_BARE_NUM_RE)]
+        for path, (kind, other) in sorted(set(stated)):
+            if other != num and other not in links[num][kind]:
+                add(f"ADR-{num} prose states {kind}: ADR-{other}, no structured line", path)
+
+    if len(pairs) < ADRLINK_PAIR_FLOOR:
+        findings.append(Finding(
+            index_rel, "ADRLINK", f"{len(pairs)} pairs, below the floor of {ADRLINK_PAIR_FLOOR}"))
+    repo.adrlink_summary = f"ADRLINK: {len(pairs)} pairs checked over {len(records)} files"
+    return findings
+
+
+# --------------------------------------------------------------------------
 # SVG reference check
 # --------------------------------------------------------------------------
 
@@ -1295,6 +1529,7 @@ def collect_findings(repo):
     findings.extend(check_svg_citations(repo))
     findings.extend(check_orphan(repo))
     findings.extend(check_adrindex(repo))
+    findings.extend(check_adrlink(repo))
     findings.extend(check_feature(repo))
     findings.extend(check_metrics(repo))
     return findings
@@ -1350,6 +1585,7 @@ def run(update_baseline=False, strict=False, out=sys.stdout):
     repo = Repo()
     gather(repo)
     findings = collect_findings(repo)
+    out.write(repo.adrlink_summary + "\n")
 
     if update_baseline:
         write_baseline(findings)

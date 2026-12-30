@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Issue #1696. No frozen format changes; no
 migration class applies.
 
+Amends: none
+
 ## Context
 
 A commit record is a bare protobuf. `record::encode` is `encode_to_vec`

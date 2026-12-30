@@ -5,6 +5,8 @@ number. This ADR changes no persistent format and no query answer. It
 changes how many HTTP requests the S3 adapter issues for a whole-object
 read. It adds no timeout and no retry of its own.
 
+Amends: none
+
 ## Context
 
 `S3Store::get_whole_object` (crates/ravel-object-store/src/s3.rs:2554)

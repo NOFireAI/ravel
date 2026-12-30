@@ -2,6 +2,8 @@
 
 Status: accepted
 
+Amends: none
+
 ## Context
 
 Ravel's documented first run is `make demo`. That target declares `demo: build`,

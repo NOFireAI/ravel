@@ -6,6 +6,9 @@ measured: a 3.75 MiB OTLP gauge request and a 15.6 MiB classic-histogram
 request each OOM-killed a 2 GiB container of the published 0.23.0 image
 (#2710).
 
+Amends: ADR-0016 (the bound on label copies), ADR-0098 (label byte projection), ADR-1295 (durable `sys/auth` tenancy on a keyed bucket), ADR-1642 (the flush permit share and deadline)
+Amended-by: ADR-4233, ADR-4561, ADR-5213
+
 No persistent format changes. RSEG, RLOG and RSPAN bytes, commit records,
 catalog objects, the object key layout and the `ravel-series-v1` canonical
 identity bytes are unchanged. `proto/ravel/queryfrag.proto` already carries

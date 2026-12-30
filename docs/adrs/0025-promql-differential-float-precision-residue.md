@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Written after fixing three of the four failure classes surfaced once
 `promql-difftest` first ran against a real, correctly-checksummed pinned
 Prometheus binary (error misclassification, JSON timestamp rendering, and

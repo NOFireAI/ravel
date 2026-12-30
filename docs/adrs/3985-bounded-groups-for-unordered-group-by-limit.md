@@ -4,6 +4,8 @@
 - Date: 2026-11-08
 - Refs: #3985, #3899, #1402, ADR-0954, ADR-0102, ADR-3565
 
+Amends: none
+
 ## Context
 
 ClickBench row 18 (SQL index 17) is

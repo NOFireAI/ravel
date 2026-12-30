@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-2509
+
 ## Context
 
 ### Encryption: what ADR-0042 promises vs what runs

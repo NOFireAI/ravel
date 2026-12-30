@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Amends ADR-0042 decision 3 (the read side
 only) and ADR-0072 decision 3. Issue #1727.
 
+Amends: ADR-0042 (decision 3, the read side only), ADR-0072 (decision 3)
+
 ## Context
 
 Ravel's deletion, retention, and erasure bounds rest on bucket

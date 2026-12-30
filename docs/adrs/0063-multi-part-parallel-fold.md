@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-3939
+
 ## Context
 
 The catalog's fold (crates/ravel-catalog/src/fold.rs, ADR-0020) turns the per-(tenant, signal) commit layout into a snapshot: one content-addressed part object holding every live entry up to the sealed watermark, named by a small mutable HEAD that is the only CAS-updated object in the design. Every fold cycle (default every 5 minutes) rewrites the entire entry set into one new part and swaps HEAD.

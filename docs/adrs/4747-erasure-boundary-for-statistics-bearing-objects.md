@@ -7,6 +7,9 @@ stamp, the compaction record part stamp, the snapshot entry stamp in a
 leaf. It answers #1848, #4716 item 4 and #4729 together, because each of
 their decisions depends on the others.
 
+Amends: none
+Amended-by: ADR-5255
+
 Builds on ADR-0064 (selective subject erasure), ADR-0873 (the
 declared-column stamp), ADR-0850, ADR-0942 and ADR-1413 (the fold-built
 `.cstat`), ADR-2707 and ADR-4146 (`.kidx` leaves), ADR-0063 (the fold

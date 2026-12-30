@@ -9,6 +9,9 @@ need a format change (exact per-block value summaries, a trigram filter,
 time-clustered compaction output) are gated here on an offline selectivity
 measurement and get their own ADR only if they clear it.
 
+Amends: ADR-2023 (decisions 1 and 3)
+Amended-by: ADR-5173, ADR-5480
+
 ## Context
 
 Ravel's upstream ClickBench entry (RustFS on gp2, c6a.4xlarge) ranks on the

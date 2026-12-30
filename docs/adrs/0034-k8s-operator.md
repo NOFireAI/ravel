@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1731
+
 Deployment and operations tooling only: no change to any frozen contract
 (RSEG layout, proto schemas, series identity, commit tokens, object key
 layout) and no change to ingest or query semantics.

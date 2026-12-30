@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-5559
+
 ## Context
 
 Every process shares one `Arc<dyn ObjectStoreBackend>` built at a single

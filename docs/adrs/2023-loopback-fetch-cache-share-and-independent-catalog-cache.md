@@ -4,6 +4,10 @@
 - Date: 2026-09-26
 - Refs: #2023, #2014, #2035, #1170, #1463, #1506, ADR-0088, ADR-0996, ADR-1170, ADR-1196, ADR-2014
 
+Amends: ADR-0088, ADR-0996, ADR-1170, ADR-1196
+Supersedes: ADR-2014
+Amended-by: ADR-2414, ADR-2677
+
 ## Context
 
 ADR-2014 made `byte-minimal` the default fetch policy when the S3 endpoint is

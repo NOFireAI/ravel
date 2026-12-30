@@ -9,6 +9,10 @@
 - Date: 2026-09-03
 - Refs: #1196, #1191, #1170, #1007, #1185, ADR-0904, ADR-0996, ADR-0046
 
+Amends: none
+Supersedes: ADR-0996 (the concurrency default of `latency-first`)
+Amended-by: ADR-2014, ADR-2023, ADR-2414
+
 ## Context
 
 The fetch objective decides, for every logs scan, whether to read an object whole

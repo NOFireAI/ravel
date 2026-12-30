@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 The logs SQL table exposes every record, resource, and scope attribute

@@ -4,6 +4,8 @@
 - Date: 2026-09-29
 - Refs: #2121, #2066, #2086, #2130, #2135, #2159, ADR-0087, ADR-0090, ADR-0093, ADR-0094, ADR-0099, ADR-0850, ADR-0873, ADR-1413, ADR-2023, ADR-2066, ADR-2135
 
+Amends: none
+
 ## Context
 
 Ravel's logs path (RLOG v4, SQL through DataFusion) was compared with

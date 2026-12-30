@@ -10,6 +10,9 @@ performance gate), ADR-0075 (published numbers are measured against real S3),
 ADR-0015 (Remote Write ingest), ADR-0025/ADR-0030 (accepted PromQL
 divergences), and ADR-0108 (native histograms through range evaluation).
 
+Amends: none
+Amended-by: ADR-5171
+
 ## Context
 
 Ravel has a reproducible ClickBench implementation for logs and analytical

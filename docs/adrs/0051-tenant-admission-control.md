@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1737
+
 ## Context
 
 ADR-0009 decided that per-tenant quotas (series, bytes per second) are

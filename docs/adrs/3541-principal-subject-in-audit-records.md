@@ -5,6 +5,9 @@
 - Refs: #3541, #3408, #3525, ADR-0042, ADR-0050, ADR-0062, ADR-0072,
   ADR-2040, ADR-2993, ADR-3331
 
+Amends: none
+Amended-by: ADR-5060
+
 ## Context
 
 A request resolves to a `Principal` (`crates/ravel-tenant-resolve/src/lib.rs`):

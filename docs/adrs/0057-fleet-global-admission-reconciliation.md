@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ADR-0051 shipped `AdmissionController` -- active-series, active-stream,
 byte-rate, and series-creation-rate caps -- enforced entirely per
 process. A tenant routed across N ingest replicas gets N times the

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1692
+
 ## Context
 
 Ravel's query budgets are counts, not costs. `EngineConfig`

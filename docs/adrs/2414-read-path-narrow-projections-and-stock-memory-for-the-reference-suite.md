@@ -10,6 +10,8 @@ amendment section, and ADR-1170 has been Accepted since 2026-10-14.)
 ADR-0954 (spill) is not amended: see decision B2. No persistent format
 changes.
 
+Amends: ADR-0088 (the per-query SQL share), ADR-0996 (the cost-based rate), ADR-1170 (the per-query SQL share), ADR-1196 (decision 1), ADR-2023 (the cost-based rate and the projection break-even)
+
 Implemented: A1 to A3 in `crates/ravel-query/src/config.rs`,
 `crates/ravel-query/src/log_fetcher.rs` and `crates/ravel-sql/src/logs_scan/`,
 B1 in `services/ravel-server/src/config.rs`, B2 as revised by the #2416

@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-09-16). Amends ADR-0059 decision 1. Issue #1686.
 
+Amends: ADR-0059 (decision 1)
+
 ## Context
 
 ADR-0059 decision 1 sizes the content-tier scrubber by a rotation period `P`:

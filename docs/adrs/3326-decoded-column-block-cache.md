@@ -6,6 +6,8 @@ program, workstream E). No persistent format change: the cache holds
 in-process copies of what the reader already decodes from immutable
 objects, and nothing it holds is written anywhere.
 
+Amends: ADR-0088 (the tenant ceiling)
+
 ## Context
 
 On `main` 909aac68c the hot ClickBench sweep spends most of its server CPU

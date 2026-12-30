@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-2707
+
 ## Context
 
 This ADR covers three gaps: no selective or per-subject deletion (the

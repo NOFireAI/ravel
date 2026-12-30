@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1713, ADR-1751
+
 Amended by ADR-1713 (a resumable load marker replaces the no-deduplication
 rerun below) and by ADR-1751, which widens this ADR from the logs signal to
 metrics and spans and adds the inverse export.

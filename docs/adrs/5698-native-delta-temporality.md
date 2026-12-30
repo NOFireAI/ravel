@@ -6,6 +6,8 @@ version. It depends on ADR-0716 (accepted with this ADR; issues #716 and
 #789, both open and not built): that ADR has to be built before any delta
 point is accepted. This ADR does not restate its decisions.
 
+Amends: none
+
 ## Context
 
 Ravel rejects every OTLP Sum, Histogram and ExponentialHistogram whose

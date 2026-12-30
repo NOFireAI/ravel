@@ -4,6 +4,8 @@ Status: Accepted (2026-09-16). Issue #1693. Amends ADR-0065 decision 2 (the
 ownership rule now also gates the ADR-0020 catalog fold) and changes which
 modes run the scheduled fold.
 
+Amends: ADR-0065 (decision 2)
+
 ## Context
 
 Maintenance work is partitioned across processes. Each maintain-role process

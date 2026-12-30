@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-16). Amends ADR-0066 decision 4 (Class A, force 2)
 and decision 5. Issue #1331.
 
+Amends: ADR-0066 (decision 4 Class A force 2, decision 5)
+
 ## Context
 
 A `RewriteRecord` is the durable steady state of a bucket that selective

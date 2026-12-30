@@ -2,6 +2,9 @@
 
 Status: Accepted (2026-10-09).
 
+Amends: ADR-1170
+Amended-by: ADR-4714
+
 Revised (2026-10-10): the high-water mark is re-derived from the uncharged heap
 measured after the aggregate hold (PR #2685); the default moves from 75 % to 70 %.
 

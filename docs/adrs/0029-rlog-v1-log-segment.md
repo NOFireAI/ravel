@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-2135
+
 Decides the log storage format. This ADR records the decision;
 `docs/log-segment-format.md` is the normative byte-level contract and
 ships in the same change. This is a new persistent format, added under

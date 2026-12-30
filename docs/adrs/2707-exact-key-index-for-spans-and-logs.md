@@ -11,6 +11,9 @@ with this document. This ADR is the first delivery of ADR-0849's
 point-postings item and binds to that ADR's two-level binding (section 1),
 routing budget (section 2) and safety lemma (section 3).
 
+Amends: ADR-0064 (`.kidx` leaves carry subject values), ADR-0849 (a part-bound point root), ADR-2614 (decision 6)
+Amended-by: ADR-3692
+
 ## Context
 
 An exact-equality lookup on a high-cardinality key (`trace_id = X` on

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0058
+
 This is one of the highest-leverage structural fixes in the isolation
 posture, with a wide blast radius: the control-plane objects ADR-0050
 and ADR-0052 added (`sys/tenancy`, `sys/qualification`, the

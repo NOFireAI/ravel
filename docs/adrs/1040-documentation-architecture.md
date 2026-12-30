@@ -2,7 +2,8 @@
 
 Status: Proposed
 
-Amended-by: ADR-5696
+Amends: none
+Amended-by: ADR-1658, ADR-5696
 
 ## Context
 

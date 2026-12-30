@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-3819
+
 Builds on ADR-0018 (L0/L1 compaction), ADR-0019 (age-based retention),
 ADR-0027 (single-version pre-release), and ADR-0029 (RLOG v1 log segment).
 This ADR adds the piece the log-storage design left unresolved: RLOG's

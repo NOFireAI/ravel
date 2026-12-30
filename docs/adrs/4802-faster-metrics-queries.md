@@ -3,6 +3,8 @@
 Status: Accepted (2026-12-02). Epic #4802. The number is the epic issue
 number. This ADR changes no code and no format.
 
+Amends: none
+
 Builds on ADR-0071 (distributed read fan-out), ADR-0103 and its
 `_over_time` narrowing (worker-side `count_over_time`), ADR-0044 (per-query
 cost accounting and its tracing spans), ADR-0060 (trace export), ADR-0927

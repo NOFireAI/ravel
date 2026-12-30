@@ -4,6 +4,9 @@ Status: Accepted (2026-12-08). Epic #4991. The number is the epic issue
 number. This ADR changes no format and no production code path. It adds a
 benchmark adapter and a launch kit under `benchmarks/`.
 
+Amends: none
+Amended-by: ADR-5087, ADR-5171
+
 ## Context
 
 searchbench (https://github.com/quickwit-oss/searchbench, Apache-2.0,

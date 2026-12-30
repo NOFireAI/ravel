@@ -4,6 +4,9 @@ Status: Accepted (2026-09-16). Amends ADR-0066 decision 3. Issue #1746.
 Migration class C (additive protobuf fields on a CAS-mutable sys/* record),
 under the ADR-0066 R1 rule: a `format_version` bump, readers before writers.
 
+Amends: ADR-0066 (decision 3)
+Amended-by: ADR-4233
+
 ## Context
 
 ADR-0066 decision 3 records format floors in the provisioning record: "A

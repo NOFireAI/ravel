@@ -4,6 +4,8 @@ Status: Accepted (2026-09-16). Issue #1731. Amends ADR-0034 (adds the
 operator's own listener, probes and supported topology; ADR-0034 decision 4
 covers the server's probes only).
 
+Amends: ADR-0034
+
 ## Context
 
 The operator has no listener. `services/ravel-operator/src/main.rs` declares

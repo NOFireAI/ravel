@@ -3,6 +3,8 @@
 Status: Accepted (2026-09-08). Epic: #1413. Supersedes nothing; extends
 ADR-0850 and ADR-0942.
 
+Amends: none
+
 Amended (2026-09-08): decisions 3 and 4 below are revised. The original
 per-part bound (`entry_count x declared_column_count x 54,712`) refused
 entirely legal parts, such as a tenant with one or two high-cardinality

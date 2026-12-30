@@ -6,6 +6,8 @@ The size order is withdrawn (first wave amendment, 2026-12-28).
 Epic #5480. The number is the epic issue number. It changes no persistent
 format, no commit protocol and no object size.
 
+Amends: ADR-0102 (the order of a limited fast-path scan), ADR-2677 (decision 2, the limited scan)
+
 ## Context
 
 The engineering review of 2026-12-25 names this its third design finding:

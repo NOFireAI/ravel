@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-0045
+
 ## Context
 
 `Signal::Spans` is already a reserved `ravel-types` enum variant with key

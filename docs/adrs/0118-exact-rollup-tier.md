@@ -4,6 +4,8 @@ Status: Accepted (2026-12-04). Ticket #118, epic #4749. It amends no ADR
 as it stands; decision (e) needs an amendment to ADR-4747 (task A1),
 approved by the owner on its own.
 
+Amends: none
+
 Builds on ADR-3694 (decision 8: exact acceleration is a matrix and an
 oracle, no lossy tier; decision 6: the L2 trigger), the exact acceleration
 matrix in `docs/query-engine.md` and its test

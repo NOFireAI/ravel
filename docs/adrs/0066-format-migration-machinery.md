@@ -2,6 +2,10 @@
 
 Status: Accepted
 
+Amends: none
+Supersedes: ADR-0027 (at first public release, the single-supported-version policy)
+Amended-by: ADR-1331, ADR-1746, ADR-4233
+
 ## Context
 
 This ADR closes two gaps: no data-format migration machinery, and

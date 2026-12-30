@@ -2,6 +2,9 @@
 
 Status: Accepted (2026-09-01, PR #1031; see the 2026-09-28 amendment)
 
+Amends: none
+Amended-by: ADR-4233, ADR-4561
+
 ## Context
 
 Compaction is coordinated for correctness but not for cost. The publish

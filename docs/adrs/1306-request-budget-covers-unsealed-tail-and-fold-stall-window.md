@@ -4,6 +4,8 @@ Status: Accepted (2026-09-26). Issue #1306. Amends ADR-0075 decision 1 (the
 one-hour span the per-shard allowance is sized from). No frozen format
 changes; no migration class applies.
 
+Amends: ADR-0075 (decision 1)
+
 ## Context
 
 ADR-0075 made the default per-query object-store request budget a derived

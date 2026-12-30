@@ -9,6 +9,9 @@
 - Amended: the aggregate partition amendment (2026-12-25, issue #5398),
   built (#5503, measured on #5398, comment 8075080173).
 
+Amends: ADR-0107 (the RLOG permit pool)
+Supersedes: ADR-0088 (the GET-concurrency default that also sets the SQL partition count)
+
 ## Context
 
 `--fetch-concurrency` is one flag driving four consumers:

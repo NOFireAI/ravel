@@ -6,6 +6,8 @@ postings (phase P5a), same `SnapshotHead` sibling-ref pattern. Extends
 the metadata-only execution path proved by
 `crates/ravel-sql/tests/logs_count_from_stats.rs`. Issue #850, epic #849.
 
+Amends: none
+
 ## Context
 
 The ClickBench corpus: 34 of 41 statements read all 3,469 objects (12.03

@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-3694
+
 This ADR builds the "second" half of ADR-0003 (immutable catalog
 snapshots); it does not revisit that accepted direction.
 

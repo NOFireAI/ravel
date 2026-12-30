@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 ## Context
 
 Nothing in this workspace can attribute ingest time to a stage. Every claim

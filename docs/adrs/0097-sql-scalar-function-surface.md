@@ -2,6 +2,8 @@
 
 Status: proposed
 
+Amends: none
+
 ## Context
 
 ADR-0022 decision 2 makes one promise about how the SQL function surface is

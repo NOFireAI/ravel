@@ -2,6 +2,9 @@
 
 Status: Accepted (2026-09-19)
 
+Amends: ADR-0027 (what "first public release" means)
+Amended-by: ADR-4233
+
 This ADR decides nothing about any byte of any format. It settles a naming
 question the format-lifecycle ADRs left ambiguous, and records the rollback
 stance those ADRs never wrote down. It is issue #531 (documentation

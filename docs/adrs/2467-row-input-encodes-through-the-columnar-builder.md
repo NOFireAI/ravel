@@ -8,6 +8,9 @@ As accepted, this ADR amended ADR-0109 decisions 5 and 7. The amendment of
 2026-10-05 below withdraws that: those two decisions stand as ADR-0109 wrote
 them, and ADR-0109 carries both amendments.
 
+Amends: none
+Amended-by: ADR-5213
+
 ## Context
 
 `RlogWriter` has two builders (ADR-0109). `build_object` takes records pushed

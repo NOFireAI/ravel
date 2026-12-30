@@ -2,6 +2,9 @@
 
 Status: Accepted
 
+Amends: none
+Amended-by: ADR-1727
+
 Amended by ADR-1727: the startup probes answer affirmatively on
 S3-compatible backends, the fatal set grows to the contract's required
 conditions, and two gauges (`conditions_failed`, `conditions_unknown`) join

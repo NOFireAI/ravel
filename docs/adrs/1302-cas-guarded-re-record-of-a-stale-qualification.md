@@ -3,6 +3,9 @@
 Status: Accepted (2026-09-12). Supersedes ADR-0050 section 6's write-once
 qualification record. Issue #1302.
 
+Amends: none
+Supersedes: ADR-0050 (section 6's write-once qualification record)
+
 ## Context
 
 ADR-0050 section 6 records a passing store qualification at `sys/qualification`

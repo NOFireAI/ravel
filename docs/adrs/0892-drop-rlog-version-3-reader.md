@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+Amends: none
+
 Implemented 2026-09-07. `crates/ravel-logseg/src/footer.rs` now declares
 `SUPPORTED_VERSIONS` as `SupportedVersions::single(VERSION)`, pinned by an
 exclusivity test naming this ADR; the pre-filter from decision 4 is

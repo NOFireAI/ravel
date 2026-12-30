@@ -4,6 +4,8 @@ Status: Accepted
 Not implemented: section kind 7 is reserved
 (`crates/ravel-logseg/src/footer.rs`); no writer or reader exists.
 
+Amends: none
+
 ## Context
 
 ClickBench Q21-Q24 filter on infix substrings of very high cardinality
