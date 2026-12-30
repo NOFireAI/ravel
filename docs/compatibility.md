@@ -212,9 +212,10 @@ Readers first, then activations, then a writer (ADR-0118):
 
 1. Deploy, everywhere, a build that reads HEAD version 3 and both rollup
    objects, and whose catalog sweep and erasure completion check read the
-   manifest a HEAD names. This build has the first half only: under a HEAD
-   that names a manifest its folds refuse, its catalog sweep deletes nothing
-   and its erasure completions wait
+   manifest a HEAD names. This build is such a build: its catalog sweep keeps
+   what the manifest lists and its erasure completion check compares the
+   manifest's digests with the HEAD's entries. Its folds refuse to replace a
+   HEAD that names a manifest
    ([catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)).
 2. Activate `catalog-head` at 3. This build's `compat activate` refuses it
    (`NotWritable`), because its folds write 2 at most; the release that ships
@@ -383,10 +384,19 @@ tenant's metrics HEAD names a rollup manifest:
 
 - its folds refuse to replace the HEAD and write nothing
   (`a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`);
-- its catalog sweep deletes nothing
-  (`the_sweep_deletes_nothing_when_head_names_a_manifest`), and an erasure
-  completion that has to compare a chain with the HEAD waits
-  (`a_head_that_names_a_rollup_manifest_blocks_completion`);
+- its catalog sweep keeps the manifest and the parts it lists
+  (`the_sweep_protects_every_object_a_named_manifest_lists`), and deletes
+  nothing while it cannot read the manifest;
+- an erasure completion waits while the manifest lists a stale day over a
+  bucket the request rewrote
+  (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`)
+  or cannot be read
+  (`completion_is_withheld_when_the_manifest_cannot_be_read`), and it still
+  waits after the sweep has deleted the inputs the rewrite superseded
+  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`,
+  `the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`). A
+  stale day ends only when a HEAD without it is published, and this build's
+  folds publish none over such a HEAD;
 - its key-index rebuild writes the HEAD back at version 3
   (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`).
 

@@ -717,7 +717,8 @@ fn column_stats_object_key(
 /// The key of a rollup part (`.rday`) of UTC event day `day` (unix days):
 /// `idx/<day>.<hash16>.rday` with the day as `YYYYMMDD` and `hash16` the first
 /// 16 hex digits of `blake3`, the hash of the object's bytes (ADR-0118
-/// decision (a)). Always under the metrics catalog. No production caller yet.
+/// decision (a)). Always under the metrics catalog. The part codec and the
+/// manifest codec call it, the latter to check each part key a manifest lists.
 pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) -> String {
     let start = keys::ingest_hour_string(day.saturating_mul(24));
     let date = start.split('T').next().unwrap_or_default();
@@ -732,7 +733,7 @@ pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) 
 /// The key of a rollup manifest (`.rroot`) of a HEAD whose watermark hour is
 /// `watermark_hour`: `idx/<watermark>.<hash16>.rroot`, `hash16` as in
 /// [`rollup_part_object_key`]. Always under the metrics catalog. No production
-/// caller yet.
+/// code calls this one.
 pub fn rollup_manifest_object_key(
     tenant: &TenantHash,
     watermark_hour: u32,

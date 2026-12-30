@@ -1105,15 +1105,65 @@ marker (ADR-2993, erasure amendment):
   a pass for each), then, as the request
   ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
-  WARN line. The question whether HEAD names such an object is
+  WARN line. A third condition covers the metrics rollup, whose rows hold
+  sample values (ADR-4747, the metrics rollup amendment). It is judged on the
+  same HEAD, for each request the entry check left open that a live rewrite
+  record names in a bucket without a retention tombstone. It does not need a
+  superseded input to be left: the superseded-input sweep deletes those without
+  reading the manifest, and a rollup part built from them can outlive them. An
+  absent HEAD, and one that names no rollup manifest, meet it. `.done` is
+  withheld while any of these holds:
+
+  - **A stale day.** The manifest lists a day whose ingest-hour range holds a
+    bucket the request rewrote, and at least one of the day's hours has a
+    coverage digest that differs from the one that HEAD's own snapshot entries
+    give. The hold ends at the first pass that reads a HEAD whose manifest no
+    longer lists such a day, or that names no manifest, and not when the
+    superseded inputs are deleted
+    (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A fold that
+    drops the day publishes that HEAD; the fold of this build refuses to replace
+    a HEAD that names a manifest, so it drops none. The entries of the hour are
+    already the rewritten ones, so the pass queues no hour for a refold.
+  - **An unreadable manifest.** The manifest is missing, its GET fails, its
+    bytes are not the ones HEAD names, it fails to decode or a checksum, a
+    newer build wrote it, or it names another tenant. The hold ends at the
+    first pass that can use the manifest HEAD names and finds no stale day in
+    it, or that reads a HEAD that names none. Deleting the superseded inputs
+    does not end it
+    (`the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`). A
+    manifest from a newer build needs a build that reads it.
+  - **An unreadable HEAD.** With no superseded input left to check, HEAD does
+    not decode, is of a newer version, or names another tenant or signal, or a
+    snapshot part it names cannot be read when a day has to be compared
+    (`an_undecodable_head_withholds_done_for_an_ungated_request`).
+
+  In each case the request is counted on
+  `ravel_maintain_erasure_requests_blocked_by_head`, and each pass that holds
+  it logs a WARN line, `erasure completion withheld by the rollup manifest the
+  catalog HEAD names`, whose `cause` is `stale_rollup_day` or
+  `rollup_manifest_unreadable`, or `erasure completion withheld by a catalog
+  HEAD that cannot be read`, whose `cause` is `catalog_head_unreadable`. The
+  condition costs one GET of the manifest per HEAD read
+  (`completion_reads_the_rollup_manifest_once_per_head_read`). In a pass that
+  has no superseded input to check, it also costs the one HEAD GET, and one GET
+  of each snapshot part HEAD names when the manifest lists a day over a
+  rewritten bucket
+  (`a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get`).
+  A request no live rewrite names costs neither. A bucket
+  holding a retention tombstone is passed before HEAD is read, so it reads no
+  manifest either. The check is in the shipping maintain loop, and no fold
+  of this build writes a HEAD that names a manifest.
+
+  The question whether HEAD names such an object is
   asked per supersession chain and per request id, as the superseded-input
   sweep's observing pass asks it, so a chain only another request's rewrite or
   a compaction superseded holds nothing. A chain the pass cannot walk to its
   end, because a generation's record is gone, names no request id, so while
   HEAD still names an object on it every pending request of the tenant and
   signal stays pending; once HEAD names none, the cut chain holds nothing.
-  When the check has to read HEAD or a HEAD-named snapshot part and cannot,
-  `.done` is withheld, and an absent HEAD names nothing. Deriving completion
+  When the check has to read HEAD, a HEAD-named snapshot part or the
+  HEAD-named rollup manifest and cannot, `.done` is withheld, and an absent
+  HEAD names nothing. Deriving completion
   from the rewrite pass's own one-hop live-record view instead would let a `.done` land
   while a snapshot still resolves an L0 input the one hop never excluded
   (ADR-0064 §4); the completion gate blocks exactly
@@ -1524,7 +1574,17 @@ into them. An operator with erasure obligations must budget them deliberately.
   conditions (docs/consistency-model.md, "Selective subject erasure"); for
   those the bound counted from the reconcile stands. While a legal hold
   covers catalog keys the sweep does not delete the objects it covers, and
-  they have no bound (ADR-4747 decisions (c) and (e)). The
+  they have no bound (ADR-4747 decisions (c) and (e)). While HEAD names a
+  rollup manifest the sweep cannot use (missing, a failed GET, bytes that are
+  not the ones HEAD names, a manifest that fails to decode or a checksum, one
+  a newer build wrote or one of another tenant), the sweep deletes nothing for
+  that tenant and signal, so none of these objects has a bound until the
+  manifest is readable or HEAD names another one it can read, or none. The
+  server logs each such pass as a WARN line, `maintenance: unreferenced
+  catalog object sweep pass failed`, whose `error` names the manifest and the
+  cause. Otherwise the sweep keeps the manifest and every `.rday` part it
+  lists beside what HEAD names itself, and deletes any other `.rday` or
+  `.rroot` past the same age. The
   shipped Maintain IAM policy permits that delete, with its catalog deny
   scoped to `catalog/<signal>/HEAD`; a copy of that template predating the
   narrowing denies it outright, which fails the whole `(tenant, signal)`
@@ -1613,7 +1673,9 @@ into them. An operator with erasure obligations must budget them deliberately.
   completion pass walks `c/<shard>/<hour>/` commit records and verifies the
   segment data a snapshot resolves is subject-free, and it reads HEAD and the
   `.csnap` parts HEAD names to check that the HEAD it read names no snapshot
-  entry for an object the request's rewrites superseded. The server's pass
+  entry for an object the request's rewrites superseded. When that HEAD names
+  a rollup manifest it reads the manifest too, and no `.rday` part. The
+  server's pass
   also applies the first-sight condition on the HEAD version for this check
   (ADR-4747, the fold race amendment; above, under the 72 h rewrite bound).
   It reads no `.cstat` or
