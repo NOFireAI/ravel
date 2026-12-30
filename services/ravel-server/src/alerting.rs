@@ -2638,6 +2638,7 @@ impl AlertEvaluator {
             // A rule reads whatever is committed at tick time; there is no
             // read-your-write token to honour, because nothing wrote on this
             // rule's behalf.
+            window_defaulted: false,
             min_tokens: Vec::new(),
             // The engine's entry reading, as for a PromQL rule (see
             // `run_query`); the window above stays at the tick's instant.

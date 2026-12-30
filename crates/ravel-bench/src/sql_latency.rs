@@ -2087,6 +2087,7 @@ pub async fn measure_corpus(
         let req = SqlRequest {
             sql: entry.sql.clone(),
             window,
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns,
             deadline,
@@ -4868,6 +4869,7 @@ mod tests {
                 start_ns: 0,
                 end_ns: NOW_NS,
             },
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: NOW_NS,
             deadline: Duration::from_secs(30),

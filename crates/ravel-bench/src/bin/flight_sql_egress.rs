@@ -378,6 +378,7 @@ async fn json_egress_bytes(executor: &SqlExecutor, tenant: TenantHash) -> u64 {
             start_ns: 0,
             end_ns: NOW_NS,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: NOW_NS,
         deadline: Duration::from_secs(30),

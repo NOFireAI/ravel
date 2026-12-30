@@ -91,6 +91,7 @@ async fn logs_query_rows(
             start_ns: CLOCK_NS - NS_PER_HOUR,
             end_ns: CLOCK_NS + NS_PER_HOUR,
         },
+        window_defaulted: false,
         min_tokens: min_tokens
             .iter()
             .cloned()

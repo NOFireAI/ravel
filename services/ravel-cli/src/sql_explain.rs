@@ -109,6 +109,7 @@ pub async fn run(
     let req = SqlRequest {
         sql: opts.sql.clone(),
         window: TimeRange { start_ns, end_ns },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns,
         deadline: opts.deadline,

@@ -299,6 +299,7 @@ async fn materialized(
                     start_ns: 0,
                     end_ns: 1_000_000,
                 },
+                window_defaulted: false,
                 min_tokens: Vec::new(),
                 now_ns: 1_000_000,
                 deadline: Duration::from_secs(30),

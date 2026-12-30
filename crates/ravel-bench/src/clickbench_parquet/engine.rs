@@ -247,6 +247,7 @@ mod in_process {
             let request = SqlRequest {
                 sql: sql.to_string(),
                 window: full_window(),
+                window_defaulted: false,
                 min_tokens: Vec::new(),
                 now_ns: NOW_NS,
                 deadline: Duration::from_secs(30),

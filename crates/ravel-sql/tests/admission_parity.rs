@@ -125,6 +125,7 @@ fn sql_request(sql: &str, window: TimeRange, now_ns: i64) -> SqlRequest {
     SqlRequest {
         sql: sql.to_string(),
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns,
         deadline: Duration::from_secs(30),

@@ -114,6 +114,9 @@ pub(super) fn sql_request(
     Ok(SqlRequest {
         sql,
         window: TimeRange { start_ns, end_ns },
+        // Flight SQL keeps its default window for every statement, a trace
+        // lookup included.
+        window_defaulted: false,
         min_tokens,
         now_ns,
         deadline,

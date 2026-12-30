@@ -1,5 +1,5 @@
 //! `GET /api/traces/{trace_id}` and `ravel_get_trace` on a server built by
-//! [`ravel_server::start`].
+//! [`ravel_server::start`], and the same lookup over `POST /api/v1/sql`.
 //!
 //! The fixture tenant holds one trace whose spans sit in two ingest hours: an
 //! old hour, five hours back and folded into a catalog part, and a recent one,
@@ -320,6 +320,11 @@ async fn post_sql(base: &str, sql: &str, window: Option<(String, String)>) -> (u
         body["start"] = Value::from(start.parse::<f64>().expect("seconds"));
         body["end"] = Value::from(end.parse::<f64>().expect("seconds"));
     }
+    post_sql_body(base, &body).await
+}
+
+/// `POST /api/v1/sql` as [`TOKEN`] with `body` as it stands.
+async fn post_sql_body(base: &str, body: &Value) -> (u16, Value) {
     let response = reqwest::Client::new()
         .post(format!("{base}/api/v1/sql"))
         .header("authorization", format!("Bearer {TOKEN}"))
@@ -482,10 +487,136 @@ fn between_old_spans(now: i64) -> [(&'static str, String); 2] {
     ]
 }
 
-/// The SQL endpoint over the same statement: an explicit window is kept, and
-/// a spans statement with no `trace_id` equality keeps the one-hour default.
+/// `sql` over `POST /api/v1/sql` with `bounds` as given, in seconds; returns
+/// the `span_id` column.
+async fn sql_span_ids(base: &str, sql: &str, bounds: &[(&str, String)]) -> Vec<Value> {
+    let mut body = serde_json::json!({ "query": sql });
+    for (name, secs) in bounds {
+        body[*name] = Value::from(secs.parse::<f64>().expect("seconds"));
+    }
+    let (status, body) = post_sql_body(base, &body).await;
+    assert_eq!(status, 200, "{sql}: {body}");
+    span_ids(&body["data"])
+}
+
+/// A statement that pins `trace_id` by one equality and gives no window reads
+/// every span of the trace, whichever way the id is spelled, and its audit
+/// record names the window it read.
 #[tokio::test]
-async fn sql_twin_keeps_a_given_window_and_the_default_without_a_trace_id() {
+async fn sql_trace_id_equality_without_a_window_returns_every_span() {
+    let (store, _) = seeded().await;
+    let running = start(store.clone(), false).await;
+    let base = format!("http://{}", running.http_addr);
+
+    let statements = [
+        ravel_server::traces::trace_statement(&TRACE),
+        format!("SELECT span_id FROM spans WHERE trace_id = '{TRACE_HEX}' ORDER BY span_id"),
+        format!("SELECT span_id FROM spans WHERE trace_id = X'{TRACE_HEX}' ORDER BY span_id"),
+        format!(
+            "SELECT s.span_id FROM (SELECT * FROM spans) s \
+             WHERE s.status_code = 1 AND '{TRACE_HEX}' = s.trace_id ORDER BY s.span_id"
+        ),
+    ];
+    for sql in &statements {
+        let ids = sql_span_ids(&base, sql, &[]).await;
+        assert_eq!(ids.len(), 3, "{sql}");
+        assert_eq!(ids, want(&EVERY_SPAN), "{sql}");
+    }
+
+    let records = query_audit_records(store.as_ref(), &TenantId::new(TENANT)).await;
+    assert_eq!(records.len(), statements.len(), "one record a statement");
+    for row in &records {
+        assert_eq!(attr(row, "query.window_start_ns"), Some("0"));
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// A bound the caller gave is kept beside a `trace_id` equality: `start`
+/// alone, both bounds, and `end` alone, whose start stays one hour before it.
+#[tokio::test]
+async fn sql_trace_id_equality_keeps_explicit_bounds() {
+    let (store, now) = seeded().await;
+    let running = start(store, false).await;
+    let base = format!("http://{}", running.http_addr);
+    let lookup = ravel_server::traces::trace_statement(&TRACE);
+
+    let recent_start = ("start", secs(now - 30 * 60 * NS_PER_SEC));
+    let past_now = ("end", secs(now + 60 * NS_PER_SEC));
+    let before_recent = ("end", secs(now - 4 * NS_PER_HOUR));
+    for (bounds, expected) in [
+        (vec![recent_start.clone()], vec![RECENT_SPAN]),
+        (vec![recent_start, past_now.clone()], vec![RECENT_SPAN]),
+        (vec![past_now], vec![RECENT_SPAN]),
+        (
+            vec![("start", "0".to_string()), before_recent],
+            OLD_SPANS.to_vec(),
+        ),
+    ] {
+        let ids = sql_span_ids(&base, &lookup, &bounds).await;
+        assert_eq!(ids, want(&expected), "{bounds:?}");
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// With no window, a statement that is not a lookup of one trace reads the
+/// last hour: no `trace_id` equality, a set of ids, an equality under an `OR`,
+/// one read of `spans` that is not pinned, and a second table.
+#[tokio::test]
+async fn sql_without_one_pinned_trace_id_keeps_the_one_hour_default() {
+    let (store, _) = seeded().await;
+    let running = start(store, false).await;
+    let base = format!("http://{}", running.http_addr);
+    let other = hex(&OTHER_TRACE);
+
+    let both = want(&[RECENT_SPAN, OTHER_RECENT_SPAN]);
+    for (sql, expected) in [
+        (
+            "SELECT span_id FROM spans ORDER BY span_id".to_string(),
+            both.clone(),
+        ),
+        (
+            format!(
+                "SELECT span_id FROM spans WHERE trace_id IN ('{TRACE_HEX}', '{other}') \
+                 ORDER BY span_id"
+            ),
+            both.clone(),
+        ),
+        (
+            format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{TRACE_HEX}' OR status_code = 1 \
+                 ORDER BY span_id"
+            ),
+            both.clone(),
+        ),
+        (
+            format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{TRACE_HEX}' \
+                 UNION ALL SELECT span_id FROM spans WHERE trace_id <> '{TRACE_HEX}' \
+                 ORDER BY span_id"
+            ),
+            both,
+        ),
+        (
+            format!(
+                "SELECT span_id FROM spans WHERE trace_id = '{TRACE_HEX}' \
+                 AND (SELECT count(*) FROM logs) = 0 ORDER BY span_id"
+            ),
+            want(&[RECENT_SPAN]),
+        ),
+    ] {
+        let ids = sql_span_ids(&base, &sql, &[]).await;
+        assert_eq!(ids, expected, "{sql}");
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The SQL endpoint over the trace route's statement returns the route's rows
+/// for the same window, given or left out.
+#[tokio::test]
+async fn sql_twin_returns_the_trace_routes_rows() {
     let (store, now) = seeded().await;
     let running = start(store, false).await;
     let base = format!("http://{}", running.http_addr);
@@ -497,21 +628,11 @@ async fn sql_twin_keeps_a_given_window_and_the_default_without_a_trace_id() {
     assert_eq!(wide["data"]["rows"], by_id["data"]["rows"], "{wide}");
     assert_eq!(span_ids(&wide["data"]), want(&EVERY_SPAN), "{wide}");
 
-    let recent = Some((
-        secs(now - 30 * 60 * NS_PER_SEC),
-        secs(now + 60 * NS_PER_SEC),
-    ));
-    let (status, narrow) = post_sql(&base, &lookup, recent).await;
-    assert_eq!(status, 200, "{narrow}");
-    assert_eq!(span_ids(&narrow["data"]), want(&[RECENT_SPAN]), "{narrow}");
-
-    let (status, defaulted) =
-        post_sql(&base, "SELECT span_id FROM spans ORDER BY span_id", None).await;
+    let (status, defaulted) = post_sql(&base, &lookup, None).await;
     assert_eq!(status, 200, "{defaulted}");
     assert_eq!(
-        span_ids(&defaulted["data"]),
-        want(&[RECENT_SPAN, OTHER_RECENT_SPAN]),
-        "a statement with no trace id keeps the one-hour default: {defaulted}"
+        defaulted["data"]["rows"], by_id["data"]["rows"],
+        "{defaulted}"
     );
 
     running.shutdown().await.expect("graceful shutdown");

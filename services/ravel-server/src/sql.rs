@@ -214,7 +214,9 @@ pub fn router(state: SqlState) -> Router {
 #[derive(Debug, Deserialize)]
 struct SqlBody {
     query: String,
-    /// Window start, Unix float seconds. Defaults to one hour before `end`.
+    /// Window start, Unix float seconds. Defaults to one hour before `end`,
+    /// or to time zero when `end` is absent too and the statement reads one
+    /// trace ([`SqlExecutor::settle_window`]).
     #[serde(default)]
     start: Option<f64>,
     /// Window end, Unix float seconds. Defaults to now.
@@ -774,6 +776,7 @@ fn build_request(
     Ok(SqlRequest {
         sql: body.query.clone(),
         window: TimeRange { start_ns, end_ns },
+        window_defaulted: body.start.is_none() && body.end.is_none(),
         min_tokens,
         now_ns,
         deadline,
