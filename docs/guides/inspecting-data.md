@@ -628,6 +628,40 @@ another level), the line prints `key=UNDERIVABLE(<reason>)` and the listing goes
 on. `--entries` cannot be combined with `--json`, which reads HEAD alone
 and fetches no part.
 
+The line `rollups (field 14):` names the metrics rollup manifest of this
+HEAD: its key, blake3 and size. It reads `ABSENT` when HEAD names none. No
+fold writes a rollup manifest yet.
+
+When HEAD names a manifest, the report lists it after the snapshot parts:
+
+```
+rollup manifest: days=2
+  rollup_day[0] day=2024-10-04 (20000) ingest_hours=480000..=480025 hours_with_sources=2/24 parts=2
+    coverage_digests: 00=8d67bc7836d128b1 01=EMPTY ... 23=EMPTY
+    rollup_part[0] key=t/<tenant-hash>/catalog/m/idx/20241004.<hash16>.rday blake3=... size=593 series_ids=...
+      header: format_version=1 signal=metrics day=2024-10-04 (20000) resolution_seconds=3600 series_count=2 ...
+```
+
+- `day` is the UTC event day, then the same day as a number of days since
+  1970-01-01. `ingest_hours` is in hours since 1970-01-01.
+- `coverage_digests` holds the first 16 hex digits of each event hour's
+  digest. `EMPTY` marks an hour with no source.
+- `header` is read from the part itself, with one ranged GET that ends
+  before the part's labels and rows. `sources_per_hour` is the number of
+  source segments of each event hour.
+- The command prints no label value and no sample value of a rollup.
+- The part's blake3 is the one the manifest names. The command does not
+  read the whole part, so it does not check it: a part whose rows are
+  damaged still prints a normal header.
+
+A manifest that cannot be used prints `rollup manifest: UNUSABLE cause=...`
+and the command exits non-zero. A part that cannot be used prints
+`header: UNUSABLE: <reason>`; the parts after it are still printed, and the
+command exits non-zero at the end.
+
+`--json` has a `rollups` object under `head` with `key`, `blake3` and
+`size`, or `null`. It does not read the manifest.
+
 ## `inspect cstat`
 
 The command shows what a column-statistics object declares.
