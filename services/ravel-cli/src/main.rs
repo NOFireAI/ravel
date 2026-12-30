@@ -2887,8 +2887,8 @@ enum MaintainCommand {
         /// command errors, naming the tenant.
         #[arg(long)]
         shards: Option<u32>,
-        /// First ingest-hour bucket to consider, inclusive. Omit to start at
-        /// each shard's oldest present hour.
+        /// First ingest-hour bucket to consider, inclusive. Omitted, it is 0,
+        /// so each shard's walk starts at its oldest present hour.
         #[arg(long)]
         from_hour: Option<u32>,
         /// Last ingest-hour bucket to consider, inclusive. Omitted, it is the
