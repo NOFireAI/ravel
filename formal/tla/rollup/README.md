@@ -178,6 +178,16 @@ no end: a builder PUTs the objects, a horizon passes, the sweep deletes one, the
 CAS names it, the fold drops the day, and a builder starts again. Statements read
 raw all the time, and no safety invariant fails.
 
+The scale matters for reading this. The default horizon is 25 h 5 min, and a
+builder names what it PUT in its next HEAD edition, which normally follows
+within about an hour, so a fresh PUT is far inside the bound. For the cycle to
+go on, the delay has to exceed the horizon in every round: HEAD editions that
+stay more than a horizon apart (a watermark that does not move, a stalled
+fold), or adopted objects older than the horizon that lose the race with the
+sweep each time. The cycle also appears with `ProtectionHorizon = 3`, so it is
+not an effect of the one-tick horizon the configurations use. ADR-0118's
+correction of 2026-12-30 states the bound.
+
 ## The three interleavings of the amendment
 
 Each was a violation of the withdrawn invariant `NamedPartsExist` in the first
