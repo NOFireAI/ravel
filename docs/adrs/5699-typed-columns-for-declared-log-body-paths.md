@@ -348,9 +348,11 @@ Performance bands for the SQL path on a real store are pre-registered on
 Decision 6 held the scanner to the cost of the regex route. That band was
 wrong, because the regex route is almost all body decode: decoding the
 bodies alone costs 181.8 ns per row and the regex route costs 195.7, so the
-regular expression itself adds about 14. The fallback decodes the same
-bodies and then has to validate and walk the whole text. To meet the band it
-would have had about 14 ns per row for that; the scanner alone takes 183.9.
+match adds about 14. Most of that 14 is a literal pre-check the reader runs
+first; the regular expression runs only on rows that pass it. The fallback
+decodes the same bodies and then has to validate and walk the whole text.
+To meet the band it would have had about 14 ns per row for that; the
+scanner alone takes 183.9.
 Whole-text validation (decision 3) stays, and so does the scanner.
 
 Three bands replace the first one. `body_path_stage0` prints each figure
@@ -372,12 +374,31 @@ The figures they are built from, with no band here:
 | Full JSON parse plus one path read, without the decode, `parse_ns_per_row` | 1016.517 | report.txt, measured 2026-12-30 |
 
 `report.txt` is `benchmarks/investigations/body-path-stage0/report.txt`. It
-holds the run these tables cite. The Context table and decision 6 quote an
-earlier run on the same corpus, so their figures differ slightly from it.
+holds the run these tables cite. The Context table and decision 6 quote the
+first run on the same corpus, whose output is that file as of commit
+`a61e1c7cd` (#5748), so their figures differ slightly from it.
+
+The three bands were set after the scanner was measured, so they are
+regression limits and not predictions. The bench times constant paths; a
+path that comes from tenant configuration is the same code and is not
+separately timed.
+
+Two things the function fixes that decision 3 did not state. A body nested
+more than 128 containers deep is null, the limit `MAX_BODY_JSON_DEPTH`; a
+structured body cannot be that deep, because OTLP normalization stops at
+100, but a string body is stored as received and can be. And the function
+answers one path per call and returns null alike for malformed text, a
+missing key and a wrong type. Decision 4's "one parse per record" and its
+parse-failure counter therefore need more than this function gives: the
+writer task (#5760) adds a form that extracts all declared paths in one
+pass and reports whether the text was a valid object, with the same rules
+and tested against this one.
 
 The consequence, in plain words: a query that reads a declared body column
 from an object without the column costs about twice what the
-regular-expression workaround costs on that object, per row, until
+regular-expression workaround costs on that object, per row (2.02 for the
+selective string match measured; 1.97 and 1.65 against the `status` and
+`ok` statements of the same report), until
 compaction or the backfill job rewrites it (decision 7 says which objects
 each one reaches). It costs about a third of what a full parse would: the
 decode and the full parse together are 1198 ns per row, the sum of two rows
