@@ -452,4 +452,7 @@ counts are hours or seconds; it refuses a size unit and a percentage. An
 allow is a statement by its author: the script requires a reason and does not
 judge it.
 
+2026-12-30 (#5705): the rule reads a third manifest,
+`docs/reference/ravel-operator-defaults.tsv`, with the `crd:` keys.
+
 Refs: #5704

@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::crd::{ravel_cluster_crd, *};
+use crate::crd::*;
 
 /// Set to `1` to rewrite the manifest instead of comparing it.
 const UPDATE_ENV: &str = "RAVEL_UPDATE_CLI_REFERENCE";

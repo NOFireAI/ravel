@@ -42,8 +42,8 @@ boundary passes.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `tenants` | map | `{}` <!-- pin-allow: operator CRD default, pinned by #5705 --> | Tenant name to target shard count. A tenant absent here is left alone. |
-| `leadHours` | integer | `2` <!-- pin-allow: operator CRD default, pinned by #5705 --> | Hours of lead time before the new count activates. Rejected outright below 2, never silently clamped up: the same minimum `ravel-cli provision reshard` enforces. |
+| `tenants` | map | `{}` <!-- pin: crd:spec.shardOverrides.tenants --> | Tenant name to target shard count. A tenant absent here is left alone. |
+| `leadHours` | integer | `2` <!-- pin: crd:spec.shardOverrides.leadHours --> | Hours of lead time before the new count activates. Rejected outright below 2, never silently clamped up: the same minimum `ravel-cli provision reshard` enforces. |
 
 The operator also runs the attempt for a named tenant that has no
 provisioning record, which is a tenant that has ingested nothing. The attempt

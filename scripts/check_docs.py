@@ -1530,6 +1530,7 @@ PIN_FLOOR = 308
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",
     "docs/reference/ravel-cli-defaults.tsv",
+    "docs/reference/ravel-operator-defaults.tsv",
 )
 _PIN_DOCS = frozenset({
     "docs/consistency-model.md",
