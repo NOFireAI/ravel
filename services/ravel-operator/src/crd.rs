@@ -1361,7 +1361,7 @@ pub struct RetentionSpec {
 /// `docs/guides/shard-overrides.md` (single-actor throughput ceiling,
 /// shard-0 concentration at one shard, coarser ADR-0065 maintenance units),
 /// not just discovered after the fact.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardOverridesSpec {
     /// Per-tenant shard-count targets: tenant name to desired shard count.
@@ -1390,6 +1390,17 @@ pub const MIN_RESHARD_LEAD_HOURS: u32 = 2;
 
 pub(crate) fn default_reshard_lead_hours() -> u32 {
     MIN_RESHARD_LEAD_HOURS
+}
+
+/// Matches what an omitted `leadHours` deserializes to. A derived `Default`
+/// would give 0, which is below [`MIN_RESHARD_LEAD_HOURS`].
+impl Default for ShardOverridesSpec {
+    fn default() -> Self {
+        Self {
+            tenants: BTreeMap::new(),
+            lead_hours: default_reshard_lead_hours(),
+        }
+    }
 }
 
 /// Container resource requests and limits, mapping onto the Kubernetes
@@ -3242,6 +3253,15 @@ mod tests {
             affinity_props.contains_key("routerImage"),
             "ingestAffinity must expose routerImage in its schema"
         );
+    }
+
+    #[test]
+    fn shard_overrides_default_matches_an_omitted_lead_hours() {
+        let built = ShardOverridesSpec::default();
+        let parsed: ShardOverridesSpec =
+            serde_json::from_value(serde_json::json!({})).expect("an empty block parses");
+        assert_eq!(built, parsed);
+        assert_eq!(built.lead_hours, MIN_RESHARD_LEAD_HOURS);
     }
 
     #[test]
