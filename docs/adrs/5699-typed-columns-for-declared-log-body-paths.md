@@ -51,7 +51,9 @@ over the body.
 | Full JSON parse plus one path read, ns per row | 998 | report.txt, measured 2026-12-30 |
 | Object bytes with the three columns over body only | 1.069 | report.txt, measured 2026-12-30 |
 
-These are reader-level ratios, not SQL speedups. The column side omits the
+Statement 1's 19.7 is just under its pre-registered band of 20 or more;
+the other figures landed inside theirs. These are reader-level ratios,
+not SQL speedups. The column side omits the
 Arrow build and expression evaluation that SQL pays. Statement 1's 19.7 is
 nearer 10 through SQL on this fixture, because SQL sends a declared string
 equality through the prune channel, which reads POSTINGS and not the bloom
@@ -90,8 +92,12 @@ flowchart LR
 
 2. **Body paths are declared, not inferred.** A tenant declares a body
    path the way it declares an attribute column: a path (a list of map
-   keys; no array index), a type (str, i64 or bool, the types ADR-0090
-   built), and the SQL column name. Automatic selection of the most
+   keys; no array index), a type (str, i64 or bool), and the SQL column
+   name. ADR-0090 also built `bytes`; a `bytes` body path is refused at
+   declaration, because JSON has no bytes token. A tenant may declare at
+   most 64 body paths, a limit this epic adds with its own typed
+   validation error; attribute declarations have no count limit today
+   and get none here. Automatic selection of the most
    frequent keys is rejected below. To make declaring cheap,
    `ravel-cli logs body-paths suggest` reads a bounded sample of a
    tenant's objects and prints the most frequent paths with the types
@@ -128,21 +134,41 @@ flowchart LR
    values are stored twice; three columns added 6.9% to object bytes on
    the stage-0 corpus.
 
-5. **RLOG 6.** Two additions, nothing else changes:
+5. **RLOG 6.** Two additions to the object, and one naming rule outside
+   it:
    - A FIELD_DIR entry gains `origin: u8` (0 attribute, 1 body path). For
      origin 1 the name is the path, encoded as length-prefixed keys, so
      the body path `["user", "id"]` and an attribute named `user.id` can
      never be the same entry. Entries sort by (origin, name bytes, type).
-   - A BODY_PATHS list in the trailer metadata: every `(path, type)` the
-     writer extracted for this object, present
-     even when no record had a value. It is what lets a reader tell "the
+   - A BODY_PATHS field in `LogFooter`, the protobuf footer that precedes
+     the fixed 16-byte trailer and is covered by `footer_crc32c`: every
+     `(path, type)` the writer extracted for this object and gave a
+     column, present even when no record had a value. It is what lets a reader tell "the
      path was extracted and this row has none" from "this object never
      extracted the path".
-   Body-path columns take column ids before undeclared attribute columns,
-   so a declared path never overflows to `attrs_raw`. The 1000-column cap
-   is unchanged (ADR-0100); declared body paths share the existing
-   per-tenant declared-column limit. Every byte added is inside the
-   checksummed FIELD_DIR and trailer. RLOG 6 follows ADR-4233 class A:
+   - Outside FIELD_DIR a column is known by name and type only: the
+     declared-column stamps in commit records, `.cstat` entries and
+     KEY_IDX fields carry no origin. A body-path column therefore appears
+     in all three under a name built from its encoded path inside a
+     sub-prefix of the reserved column prefix, which attribute
+     declarations may not use (`RESERVED_COLUMN_PREFIX`,
+     `check_typed_attr_columns`); a stored attribute declaration whose
+     key starts with that sub-prefix is refused on decode. The SQL name
+     reaches that identity through the declaration. So when a tenant
+     drops an attribute declaration and gives its SQL name to a body
+     path, the attribute's old stamps and index entries are not found
+     under the body column's identity, and nothing is pruned or answered
+     from them. These are string values in existing fields: no proto
+     field is added, and an older build finds no declared column of that
+     name and ignores the entry.
+   Body-path columns take column ids before attribute columns. With at
+   most 64 declared paths an ingest flush always has room for them under
+   the 1000-column cap, which is unchanged (ADR-0100). A compaction
+   output is the union of its inputs' entries, including paths no longer
+   declared, and that union is not bounded by 64: a `(path, type)` that
+   gets no column is left out of BODY_PATHS, so the reader takes the
+   fallback for it and never reads a missing column as null. Every byte
+   added is inside the checksummed FIELD_DIR and footer. RLOG 6 follows ADR-4233 class A:
    the release reads and writes {5, 6}, writes 5 until `compat activate`,
    and body-path extraction happens only in a version 6 object. Every
    `rlog` producer writes version 6 once it is active (ingest flush,
@@ -181,8 +207,16 @@ flowchart LR
    configuration. Its output lists a body path when any input lists it,
    with that input's type. Rows from inputs that do not
    list the path are extracted from their body text by the same function
-   ingest uses. Old data therefore converges to the column route through
-   ordinary compaction, rewrite on touch and `maintain migrate`. A
+   ingest uses. That converges a bucket only when one of its inputs
+   lists the path. A bucket whose inputs all predate the declaration, or
+   are all RLOG 5, has nothing to inherit: compaction and the
+   version-driven `maintain migrate` write RLOG 6 with an empty
+   BODY_PATHS, and those objects stay on the fallback. They are
+   converged by an explicit job, `maintain migrate --body-paths`, which
+   reads the tenant's declared body paths and rewrites every logs object
+   whose BODY_PATHS lacks one of them, whatever its format version. It
+   is the only maintenance path that reads the declaration, and it is
+   run by the operator after declaring a path over existing data. A
    BODY_PATHS entry matches on the full `(path, type)` pair: two inputs
    that list one path with different types yield two entries, each
    backfilled for every row, as per-type splitting already does for
@@ -212,6 +246,10 @@ flowchart LR
 | Body untouched | `body` bytes of an RLOG 6 object with declared paths equal those of the same records written as RLOG 5 |
 | Namespace | an attribute `user.id` and body path `["user","id"]` in one object read as two columns, and `attrs['user.id']` returns the attribute only |
 | Backfill | compacting an input without the path and one with it yields one output that lists it, with a non-null value for every row whose body has it |
+| Backfill job | a bucket of RLOG 5 objects only, compacted, lists no path; after `maintain migrate --body-paths` every object lists the declared path and a second run rewrites nothing |
+| Redeclared name | an attribute column `status` is dropped and the SQL name `status` given to body path `["status"]`: no segment is pruned and no aggregate answered from the attribute's stamps, `.cstat` entries or KEY_IDX field |
+| Limit | a 65th body path and a `bytes` body path are refused at declaration with typed errors |
+| Cap | a compaction whose union of body `(path, type)` entries exceeds the column cap leaves the overflow out of BODY_PATHS, and a query on such a path returns the fallback's values |
 | Gate | with `rlog` active at 5, a declared body path writes no RLOG 6 object and the query still answers through the fallback |
 | Reachability | a map-body log sent to the OTLP HTTP endpoint of `ravel-server` is filtered on a declared body column through the SQL endpoint, and the scan statistics show the column route |
 
@@ -258,8 +296,10 @@ Performance bands for the SQL path on a real store are pre-registered on
   guide and the ravel-cli inspectors change with the tasks that change the
   behaviour. The format bump carries a changelog fragment naming logs,
   alerts and audit, the three signals RLOG carries.
-- Migration class A. RLOG 5 objects stay valid and answer through the
-  fallback until compaction or `maintain migrate` rewrites them.
+- Migration class A. RLOG 5 objects stay valid. An object answers
+  through the fallback until a compaction with a listing input, or
+  `maintain migrate --body-paths`, rewrites it; a plain version migrate
+  does not move it to the column route.
 - Fuzz and property tests cover RLOG 5 and 6, including an unknown origin
   byte, a BODY_PATHS entry with no FIELD_DIR column, and a truncated path
   encoding.
