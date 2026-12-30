@@ -1025,6 +1025,7 @@ mod with_mcp {
                 start_ns: 0,
                 end_ns: SQL_NOW_NS,
             },
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: SQL_NOW_NS,
             deadline: Duration::from_secs(30),

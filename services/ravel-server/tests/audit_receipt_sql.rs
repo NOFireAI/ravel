@@ -48,6 +48,7 @@ async fn executor_outcome(store: &Arc<dyn ObjectStoreBackend>, sql: &str) -> rav
                 start_ns: 0,
                 end_ns: NOW_NS,
             },
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: NOW_NS,
             deadline: std::time::Duration::from_secs(30),

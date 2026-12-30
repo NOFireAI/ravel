@@ -535,6 +535,7 @@ async fn post_compaction_bits(
                     start_ns: window.window_start_ns,
                     end_ns: window.window_end_ns,
                 },
+                window_defaulted: false,
                 min_tokens: vec![],
                 now_ns: seal_now_ns,
                 deadline: Duration::from_secs(30),

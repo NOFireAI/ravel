@@ -2419,6 +2419,7 @@ fn logs_request(sql: &str) -> SqlRequest {
             start_ns: 0,
             end_ns: i64::MAX,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: DAY_15900_NS + 10 * 86_400_000_000_000,
         deadline: Duration::from_secs(120),

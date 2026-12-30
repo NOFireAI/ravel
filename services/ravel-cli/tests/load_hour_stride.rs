@@ -333,6 +333,7 @@ async fn query_rows(store: &Arc<dyn ObjectStoreBackend>, window: TimeRange) -> u
     let req = SqlRequest {
         sql: "SELECT ts, body FROM logs".to_string(),
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: CLOCK_NS + 1_000,
         deadline: Duration::from_secs(30),

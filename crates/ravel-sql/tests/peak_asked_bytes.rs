@@ -45,6 +45,7 @@ fn request() -> SqlRequest {
     SqlRequest {
         sql: GROUP_BY.to_string(),
         window: util::full_window(),
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: util::NOW_NS,
         deadline: Duration::from_secs(60),

@@ -472,6 +472,7 @@ impl Call {
         SqlRequest {
             sql,
             window: self.window,
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: ctx.now_ns,
             deadline: ctx.budgets.deadline,

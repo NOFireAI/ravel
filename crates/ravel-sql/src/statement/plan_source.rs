@@ -66,6 +66,7 @@ pub(crate) fn request(sql: &str) -> SqlRequest {
             start_ns: 0,
             end_ns: 3 * NS_PER_HOUR,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: 4 * NS_PER_HOUR,
         deadline: Duration::from_secs(30),

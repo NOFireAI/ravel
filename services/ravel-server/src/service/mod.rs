@@ -886,7 +886,14 @@ impl QueryService {
 
         let permit = self.controls.admit()?;
         let requested_budgets = self.controls.requested_budgets.or(request.budgets);
-        let request = &self.clamped_sql_request(state, request);
+        let clamped = self.clamped_sql_request(state, request);
+        // Settled here as well as in the executor, so the audit record names the
+        // window the statement read.
+        let settled = state
+            .executor
+            .settle_window(tenant_hash, capabilities, &clamped)
+            .await;
+        let request = settled.as_ref();
         let live = ravel_sql::LiveAccounting::new();
         let guard = self
             .controls
@@ -1144,7 +1151,14 @@ impl QueryService {
 
         let _permit = self.controls.admit()?;
         let requested_budgets = self.controls.requested_budgets.or(request.budgets);
-        let request = &self.clamped_sql_request(state, request);
+        let clamped = self.clamped_sql_request(state, request);
+        // Settled here as well as in the executor, so the audit record names the
+        // window the statement read.
+        let settled = state
+            .executor
+            .settle_window(tenant_hash, ravel_sql::SqlCapabilities::default(), &clamped)
+            .await;
+        let request = settled.as_ref();
         // An explain resolves a snapshot, so it spends store requests and is
         // accounted like any other read.
         let accounting = QueryAccounting::new();

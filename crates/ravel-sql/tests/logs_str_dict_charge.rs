@@ -400,6 +400,7 @@ fn request(sql: &str) -> SqlRequest {
             start_ns: 0,
             end_ns: ROWS as i64,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: ROWS as i64,
         deadline: Duration::from_secs(60),

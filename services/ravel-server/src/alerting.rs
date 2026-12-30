@@ -2635,6 +2635,7 @@ impl AlertEvaluator {
                 start_ns: now_ns.saturating_sub(lookback_ns),
                 end_ns: now_ns,
             },
+            window_defaulted: false,
             // A rule reads whatever is committed at tick time; there is no
             // read-your-write token to honour, because nothing wrote on this
             // rule's behalf.
