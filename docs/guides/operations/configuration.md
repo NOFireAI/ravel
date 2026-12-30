@@ -3153,6 +3153,8 @@ from:
 | `flag` | The operator set it, and it is used verbatim. On `memory_budget_bytes`, it means that `--memory-budget-bytes` won over every derivation branch. A `flag` or `fallback` budget subtracts no overhead reserve, so the `memory_overhead_reserve_bytes` line is printed only on a derived source. |
 | `legacy-flag` | No flag for this setting, but the legacy `--fetch-concurrency` was set and its value is used. |
 | `derived` | Computed from the host profile, or from a host-independent rule. |
+| `default` | `rlog_unit_cpu_low_priority`: no flag was set and the server's fixed default is used. The spill lines above use it too. |
+| `unit-cpu-budget` | `rlog_unit_cpu_low_priority` only: `--maintain-unit-cpu-budget` was given without `--maintain-unit-cpu-low-priority`, which turns the setting off. |
 | `derived-loopback-cap` | The store is a loopback endpoint and neither the knob's own flag nor `--fetch-concurrency` was set, so a derived value above the cap is lowered to it. On `store_get_concurrency` the cap is 64; on `sql_partition_count` and `sql_aggregate_partition_count` it is 32. |
 | `derived-16-cores` | `sql_aggregate_partition_count` only: the host has exactly 16 cores and the SQL partition count is derived, so the value is 64. |
 | `sql-partition-count` | `sql_aggregate_partition_count` only: `--sql-partition-count` or `--fetch-concurrency` was set, and this count has the same value. |

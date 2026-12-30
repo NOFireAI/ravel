@@ -1104,10 +1104,12 @@ pub const LATE_COMMIT_SETTLE_NS: i64 = 60_000_000_000;
 /// ([`CompactorConfig::rlog_scatter_scratch_punch`], issue #5385).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScratchPunch {
-    /// Follow the unit's CPU mode: no punch under
-    /// [`CompactorConfig::rlog_unit_cpu_budget`] without
+    /// Follow the unit's CPU mode: no punch for a unit that runs on the
+    /// low-priority pool ([`CompactorConfig::rlog_unit_cpu_low_priority`]) or
+    /// under [`CompactorConfig::rlog_unit_cpu_budget`] without
     /// [`CompactorConfig::rlog_unit_cpu_idle_cores`], and a punch per
-    /// released run for every other unit.
+    /// released run for every other unit, one that the low-priority setting
+    /// leaves off the pool included.
     #[default]
     Auto,
     /// Punch each released run, in every CPU mode.
@@ -2738,8 +2740,11 @@ pub struct CompactorConfig {
     /// being the physical cores of the process's affinity mask capped by
     /// the usable cores, or up to the share when those cannot be read. The
     /// unit runs as with this off when the pool's threads read back neither
-    /// nice 19 nor the idle policy, and off Linux. Default `false`;
-    /// ravel-server sets it from `--maintain-unit-cpu-low-priority`.
+    /// nice 19 nor the idle policy, and off Linux. A unit on the pool
+    /// punches no holes in the scratch it releases, unless
+    /// [`Self::rlog_scatter_scratch_punch`] is [`ScratchPunch::Release`].
+    /// Default `false`; ravel-server sets it from
+    /// `--maintain-unit-cpu-low-priority`, which is on there by default.
     pub rlog_unit_cpu_low_priority: bool,
     /// The number of merge units that run at once and share the usable cores
     /// (ADR-3853 D4, core share amendment): a unit's core share is the usable

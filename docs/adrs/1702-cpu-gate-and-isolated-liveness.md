@@ -1208,7 +1208,8 @@ The idle-tier amendment takes a part encode or read-back off the read gate
 when it holds an idle permit, and leaves every other one a gate job.
 ADR-3853's low-priority amendment adds a setting
 (`CompactorConfig::rlog_unit_cpu_low_priority`,
-`--maintain-unit-cpu-low-priority`, off by default) under which a scatter
+`--maintain-unit-cpu-low-priority`, off by default; on by default in
+`ravel-server` since ADR-3853's selected default amendment) under which a scatter
 route unit held on the CPU share runs every CPU-bound step on the
 maintenance CPU pool, with no unit CPU budget.
 

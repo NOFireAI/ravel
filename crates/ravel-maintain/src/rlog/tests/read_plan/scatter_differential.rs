@@ -2539,7 +2539,10 @@ async fn f2_scatter_under_the_cpu_budget_punches_no_scratch_and_publishes_the_sa
 /// pool, with the permits (8) as `cpu_idle_cores`, an idle peak from 1 to 8,
 /// the steps' time as idle busy time, the share figures 0, 5 spill workers
 /// bound by `physical_cores`, and a CPU source asked 0 times; `false` and
-/// `none` in the other two, with 3 spill workers bound by `cores`.
+/// `none` in the other two, with 3 spill workers bound by `cores`. Under the
+/// default [`ScratchPunch::Auto`] the line says `scratch_punch` `off` in the
+/// leg on the pool, with 0 punches, and `release` in the other two, the one
+/// with the setting on and no pool included (issue #5417).
 #[tokio::test]
 async fn f9_scatter_on_the_low_priority_pool_publishes_the_same_bytes_and_logs_its_fields() {
     type Pool = crate::unit_cpu::MaintainCpuPool;
@@ -2692,6 +2695,7 @@ async fn f9_scatter_on_the_low_priority_pool_publishes_the_same_bytes_and_logs_i
         "{name}: {line}"
     );
     assert_eq!(asked, 0, "{name}: the seam was asked");
+    assert!(punch_fields(&line).0, "{name}: {line}");
 
     let name = "scatter-f9-low-priority-nice19";
     let (store, line, asked) = run(&fixture, &base, name, true, Some(nice19)).await;
@@ -2719,6 +2723,7 @@ async fn f9_scatter_on_the_low_priority_pool_publishes_the_same_bytes_and_logs_i
     );
     assert_eq!(asked, 1, "{name}");
     assert_eq!(source.asked(), 0, "{name}: the CPU source was asked");
+    assert_eq!(punch_fields(&line), (false, 0, 0), "{name}: {line}");
 
     let name = "scatter-f9-low-priority-no-pool";
     let (store, line, asked) = run(&fixture, &base, name, true, None).await;
@@ -2735,6 +2740,7 @@ async fn f9_scatter_on_the_low_priority_pool_publishes_the_same_bytes_and_logs_i
         "{name}: {line}"
     );
     assert_eq!(asked, 1, "{name}");
+    assert!(punch_fields(&line).0, "{name}: {line}");
     println!(
         "{} objects the same in the three legs; {idle_peak} of 8 permits at once on the pool",
         reference.len()

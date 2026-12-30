@@ -224,16 +224,16 @@ visible:
 |---|---|---|
 | `--maintain-interval-secs` | `300` | The pause after a pass that compacted nothing, and the least time between two passes that run the per-interval work; see [how passes are paced](#how-passes-are-paced). `0` is refused at startup. |
 | `--maintain-cpu-share` | `0.375` | The share of the usable cores, rounded up, that the compaction units of an `all` process may use together while it ingests: 3 of 8 at the default. Raise it on a node with CPU to spare beyond its ingest peak; `0.25` gives the 2 of 8 that was the default before, and `1.0` gives the units the whole machine. A logs or audit unit that cannot meet its deadline on the share stays alone on the share's cores when it can take the scatter route (the default); one that cannot take the route runs alone on the least cores that let it ([deadline widening](#deadline-widening)). The share needs unit admission: with `--no-maintain-unit-admission` it is off, and a value below 1.0 given with that flag is refused at startup. Ignored in `--mode maintain`. Values outside 0.1 to 1 are refused at startup. See [the maintenance CPU share](#the-maintenance-cpu-share). |
-| `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build takes longer, and compaction fell behind in the one run that measured it beside ingest. With the flag on, unit admission prices the one-unit grant of a unit that can take the scatter route under the CPU share with the budgeted route model; it prices no other grant that way. Refused at startup in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-budget` | off | Bounds the CPU-bound steps of a logs or audit unit the scatter route builds to the unit's core share, and runs the build's window step on the blocking pool. Off by default: a budgeted build takes longer, and compaction fell behind in the one run that measured it beside ingest. With the flag on, unit admission prices the one-unit grant of a unit that can take the scatter route under the CPU share with the budgeted route model; it prices no other grant that way. Given without `--maintain-unit-cpu-low-priority`, it turns that setting off. Refused at startup in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-unit-cpu-idle-cores` | off | Lets a unit under `--maintain-unit-cpu-budget` also run steps on the cores above its share, on threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, while the budgeted units of the process together hold fewer permits than there are usable cores and the process's measured CPU leaves at least one physical core idle beyond the idle permits already held. Off Linux the CPU is not measured, so no idle permit is handed out and no step runs above the share. Refused at startup without `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). Nothing reserves those cores, so watch the compaction backlog. See [the unit CPU budget](#one-pass-scatter-route-on-by-default-in-ravel-server). |
-| `--maintain-unit-cpu-low-priority` | off | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. Refused at startup with `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`). In the one run at nice 19, compaction was faster and ingest still waited for CPU; in the one run under the idle policy, ingest waited less than at nice 19. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-unit-cpu-low-priority` | on in a process that runs the maintenance loop, unless `--maintain-unit-cpu-budget` is given | Runs the CPU-bound steps of a logs or audit unit that the scatter route builds while the process ingests, and holds on its CPU share, on the `ravel-maint-cpu-N` threads under the idle scheduling policy (`SCHED_IDLE`), or at nice 19 where the kernel refuses the policy, with one permit per usable core and no read gate permit for its encodes and read-backs, and lets its spill run up to one more worker than the physical cores where that is above the share and fits its memory. Acts on no unit in `--mode maintain`, with a share of 1.0, or widened for its deadline. `=false` turns it off, and the flag with no value means `true`. `RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY` sets it too. `true` is refused at startup with `--maintain-unit-cpu-budget`, or in a process that runs no maintenance loop (`--mode query`, `--mode gateway`, or `--mode all --disable-maintenance`), where the setting is off. See [the low-priority pool](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-ingest-idle-secs` | `60` | How long an `all` process must see no ingest request before units planned after that may use the whole machine. `0` is refused at startup: it would widen every unit while ingest runs; `--maintain-cpu-share 1.0` turns the share off. |
 | `--maintain-unit-concurrency` | `4` | How many owned units this process maintains at once within one tenant's tick, so one pathological unit cannot starve the rest. Raise it on a process that owns many units and has spare request concurrency to spend, lower it on a host shared with other work. It is clamped to at least 1, and `0` degrades to a sequential walk rather than deadlocking. |
 | `--no-maintain-unit-admission` | admission on | Turns off the admission rule that gives a logs or audit compaction unit 1/k of the merge budget and cores, for the largest k up to `--maintain-unit-concurrency` at which its estimated wall time fits the compaction lifetime, and defers it to a later tick when that grant is not free. The estimate is the two-level merge model's, except at k = 1 under the CPU share for a unit that can take the scatter route, where it is the route model's. Every unit then starts at once with 1/m of the budget and cores, as before, and an `all` process holds no [CPU share](#the-maintenance-cpu-share), since nothing prices a unit to widen it past the share; startup logs a warn line saying so, and refuses `--maintain-cpu-share` below 1.0 given with this flag. The lifetime deadline checks stay on. See [Compaction lifetime: deadline checks and unit admission](#compaction-lifetime-deadline-checks-and-unit-admission). |
 | `--maintain-unit-admission-fraction` | `0.6` | The share of the 1 h compaction lifetime an admitted unit's estimate may reach. Lower it if units are still abandoned at a deadline checkpoint; raise it only with measured wall times below 1.45 times the estimate, the top of the model's band. Values outside (0, 1] are refused at startup. |
 | `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory | The local directory the scatter route and the two-level RLOG merge write their scratch under. Omitted, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under the system temporary directory (`TMPDIR`, else `/tmp`) when it can create it owner-only at startup, capped at half the bytes available on its filesystem, and otherwise logs one warning and runs without a scratch directory; if that directory is removed or replaced later, the unit that finds it is refused under `reason="scratch_root_changed"` and the process tries, by the same rules, to create a fresh one before its next pass. See [The default scratch directory](#the-default-scratch-directory) for those rules, what that is in a container and what happens when it is small. A configured directory that cannot be created stops startup, and one removed later is created again on demand. A process that does not run the maintenance loop gets no directory, and the flag is refused at startup there. The startup line `maintenance: scratch directory resolved` names the directory once, with `source="default"` or `source="configured"`. The directory is a cache: each unit's scratch is wiped when the unit ends and nothing durable is read from it, so an `emptyDir` serves. Give each process its own directory, because the first merge that uses it locks `ravel-scratch.lock` in it for the life of the process; a second process refuses the bucket under `reason="scratch_locked"`. Size it at about 3 times the stored input bytes of the largest bucket it merges: the scatter route admits a unit only when 3 times them is free and the two-level merge when 1.3 times is, and a unit neither admits is refused under `reason="scratch_headroom"`. |
 | `--maintain-scratch-max-bytes` | none with `--maintain-scratch-dir`; half the available bytes with the default directory | A cap on the bytes the scratch directory may hold, for a directory on a volume larger than its share, such as an `emptyDir` with a size limit on the node's root disk. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory; the scatter route and the two-level merge both are. Omitted with the default directory, the cap is the bytes available to this user on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`) divided by 2, rounded down, and the startup line `maintenance: scratch directory resolved` logs it as `max_bytes` with the directory. Omitted with a configured directory, there is no cap. `0`, or the flag with no directory to cap (with `--no-maintain-scratch-dir`, or in a process that does not run the maintenance loop), is refused at startup. |
-| `--maintain-scratch-punch` | `auto` | Whether a unit the scatter route builds punches holes in the scratch it releases: `auto` follows the unit's CPU mode, `release` punches each released run in every CPU mode, and `off` punches nothing in any. Any other value is refused at startup. `RAVEL_MAINTAIN_SCRATCH_PUNCH` sets it too. It has effect only in a process that runs the maintenance loop, with the scatter route on. See [the scratch punch](#one-pass-scatter-route-on-by-default-in-ravel-server). |
+| `--maintain-scratch-punch` | `auto` | Whether a unit the scatter route builds punches holes in the scratch it releases: `auto` follows the unit's CPU mode (no punch for a unit on the low-priority pool, the default beside ingest, or under the unit CPU budget alone), `release` punches each released run in every CPU mode, and `off` punches nothing in any. Any other value is refused at startup. `RAVEL_MAINTAIN_SCRATCH_PUNCH` sets it too. It has effect only in a process that runs the maintenance loop, with the scatter route on. See [the scratch punch](#one-pass-scatter-route-on-by-default-in-ravel-server). |
 | `--maintain-level1-workers` | derived | How many level-1 groups of one two-level merge run at once, each under its share of the unit's memory ceiling. Omitted, it is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--maintain-level2-workers` | derived | How many level-2 range workers one two-level merge runs, each merging its own contiguous share of the bucket's ranges into its own parts. Omitted, it is derived jointly with `--maintain-level1-workers` from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
 | `--maintain-run-block-records` | `1024` | Records per block of a level-1 run; it changes what level 2 reads and holds per run. Leave it unset outside a measurement. `0`, or the flag with no directory to use (see `--maintain-scratch-max-bytes`), is refused at startup. |
@@ -416,8 +416,9 @@ route built them. So a unit that can take the route is now held on the
 share's cores instead of widened, and its one-unit grant there is priced
 by the route model ([Compaction lifetime: deadline checks and unit
 admission](#compaction-lifetime-deadline-checks-and-unit-admission)).
-With route units held there, a node of the same size on default server
-settings dropped nothing at 150,000 lines/s in two later runs of 7 hours
+With route units held there, a node of the same size on the default server
+settings of that time, before the low-priority pool was one of them, dropped
+nothing at 150,000 lines/s in two later runs of 7 hours
 each (measured 2026-12-19 and 2026-12-20). The load writer
 asked for buffered acknowledgement in both; no strict run at that rate was
 measured. Compaction had no headroom at that rate: it took 3,518 to 3,536 s
@@ -433,7 +434,7 @@ The share applies where a unit derives work from cores:
 
 - Each logs or audit unit's core share divides the share's cores instead of
   the usable cores. The core share sizes the scatter route's spill decode
-  workers (a unit under `--maintain-unit-cpu-low-priority` can run more),
+  workers (a unit on the low-priority pool can run more),
   range workers and encode tasks per range worker, and the two-level
   merge's level-1 and level-2 workers.
 - At most as many units run at once as the share has cores, since a unit
@@ -714,8 +715,10 @@ is refused in every other mode, and `--maintain-key-file`,
 `--no-maintain-rlog-scatter` and `--maintain-scatter-group-memory-bytes`),
 `--maintain-metadata-read-concurrency` and the unit CPU flags
 (`--maintain-unit-cpu-budget`, `--maintain-unit-cpu-idle-cores` and
-`--maintain-unit-cpu-low-priority`) are refused with it. Such a process creates no
-default scratch directory and sweeps none.
+`--maintain-unit-cpu-low-priority`) are refused with it, except
+`--maintain-unit-cpu-low-priority=false`, which asks for what such a process
+does anyway. Such a process creates no default scratch directory and sweeps
+none.
 
 ### The default scratch directory
 
@@ -1544,12 +1547,16 @@ unit the route builds punches holes in the scratch it releases:
 
 | Value | What happens to a unit's released scratch |
 |---|---|
-| `auto` (the default) | No punch under the budget alone, a punch per released run in every other CPU mode |
+| `auto` (the default) | No punch for a unit on the low-priority pool (below), which is where a unit held on the CPU share runs by default, and none under the budget alone. A punch per released run for every other unit |
 | `release` | A punch per released run, in every CPU mode |
 | `off` | No punch, in every CPU mode: scratch goes back when an extent file is truncated or deleted |
 
-Under `auto` with the budget alone, without `--maintain-unit-cpu-idle-cores`, a
-unit does not punch. Every other unit the route builds under `auto` punches
+Under `auto` a unit on the low-priority pool does not punch, and neither does
+one under the budget alone, without `--maintain-unit-cpu-idle-cores`. What
+counts is where the unit runs, not the flag: with the low-priority setting on,
+a unit widened for its deadline, one planned on the whole machine, and one
+whose process has no low-priority pool still punch. So every other unit the
+route builds under `auto` punches
 each released stream range's fragments out of an extent file that is still in
 use (on Linux), which gives the space back early at the cost of one
 `fallocate` call per contiguous run. On an 8-vCPU node at 160,000 log
@@ -1566,9 +1573,13 @@ the punch, because admission reads the free space from the filesystem
 is left is below the new unit's own need the route refuses it as
 `scratch_headroom` and falls back to the two-level merge. So with `off` a
 second unit that runs beside the first can take the two-level merge where the
-punch would have let it through. `auto` keeps the punch with the budget
-off, with idle cores and on the low-priority pool, where no run has shown that
-ingest keeps its cores without it. The `scatter route built the unit` line
+punch would have let it through. `auto` keeps the punch with idle cores,
+and for a unit with neither the budget nor the pool. There no run has shown
+that ingest keeps its cores without it, and in one run at 160,000 log
+lines/s with neither and no punch 2.18 percent of the lines were dropped
+(measured 2026-12-21). So do not set `off` together with
+`--maintain-unit-cpu-low-priority=false` and no budget. The
+`scatter route built the unit` line
 reports `scratch_punch` (the resolved value, `release` or `off`, and not
 `auto`), `scratch_punch_calls` (the punches that succeeded, 0
 off Linux), `scratch_punch_bytes` (the bytes of the runs they covered) and
@@ -1709,19 +1720,45 @@ compaction backlog" below). Alert on the oldest age. No run has measured a build
 idle cores, or ingest beside one, and both flags stay off by default until
 one has.
 
-**The low-priority pool (off by default).** At default settings a route
-unit's window steps run on the async worker threads and its other CPU-bound
+**The low-priority pool (on by default).** With the pool and the budget both
+off, a route unit's window steps run on the async worker threads and its
+other CPU-bound
 steps on the blocking pool, the two kinds of thread ingest runs on, at the
 same priority. On two nodes of 8 vCPUs on 4 physical cores ingesting
-150,000 log lines/s (measured 2026-12-19), the node at default settings
-used 7.31 to 7.58 of its 8 cores in the 7 minutes before each unit's built
+150,000 log lines/s (measured 2026-12-19), the node with both off used
+7.31 to 7.58 of its 8 cores in the 7 minutes before each unit's built
 line, against 2.76 to 3.10 with ingest alone, and ingest's async workers
 waited 1.05 to 1.09 times their run time there, against 0.07 to 0.09 with
 ingest alone; it compacted each hour in 3,518 to 3,536 s. The node under
 `--maintain-unit-cpu-budget` took 3,910 and 3,967 s for an hour, falling
 behind by about 6 minutes an hour.
 
-`--maintain-unit-cpu-low-priority` moves a unit's CPU-bound steps to the
+`ravel-server` turns the pool on in every process that runs the maintenance
+loop, unless `--maintain-unit-cpu-budget` is given:
+
+| Flags given | Low-priority pool | Unit CPU budget |
+|---|---|---|
+| neither | on | off |
+| `--maintain-unit-cpu-budget` | off | on |
+| `--maintain-unit-cpu-low-priority=false` | off | off |
+| `--maintain-unit-cpu-low-priority`, or `=true` | on | off |
+| `--maintain-unit-cpu-low-priority` and `--maintain-unit-cpu-budget` | startup is refused | startup is refused |
+
+To restore the behaviour from before the pool was the default, give
+`--maintain-unit-cpu-low-priority=false` (or set
+`RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY=false`) and leave
+`--maintain-scratch-punch` at `auto`: units then run on the threads ingest
+uses and punch again. The startup log says which mode was chosen and why:
+
+```text
+INFO performance default resolved setting="rlog_unit_cpu_low_priority" value=true source="default"
+```
+
+`source` is `default`, `flag` for a value given by the flag or the
+environment variable, or `unit-cpu-budget` when the budget flag turned the
+pool off.
+
+The setting moves a unit's CPU-bound steps to the
 `ravel-maint-cpu-N` threads at low priority instead of capping them. It acts
 only on a logs or audit unit that the scatter route builds while the
 process ingests and holds the unit on its CPU share: a plan line with
@@ -1759,7 +1796,8 @@ every thread read back the idle policy; when the kernel refused it the
 threads run at nice 19, the line reports `nice19`, and the process logs the
 warning above once. Off Linux, and when no pool thread could lower its
 priority, a unit runs as with the flag off and the process logs a warning
-once. The flag is refused together with `--maintain-unit-cpu-budget`:
+once. The flag given as true is refused together with
+`--maintain-unit-cpu-budget`:
 
 ```text
 --maintain-unit-cpu-low-priority cannot be given with --maintain-unit-cpu-budget: the budget holds a compaction unit's steps to its cores on the default threads, and the low-priority pool runs them with no such cap
@@ -1819,7 +1857,18 @@ flag, beside an identical node at nice 19. Ingest's async
 workers waited 0.42 to 0.44 times their run time in the 7 minutes before
 each built line under the idle policy, against 0.71 to 0.76 at nice 19, with
 0 lines dropped on both nodes, and the one full hour under load compacted in
-3,342 s against 3,217 s. The flag stays off by default. Watch
+3,342 s against 3,217 s.
+
+The pool became the default on a ladder of runs with the pool on and the
+punch off, on one node type, n2d-standard-8 (8 vCPUs on 4 physical cores),
+with buffered acknowledgement and every other flag at its default. A rung
+passes when no line is dropped and each scored hour of data is published within 3,600 s of becoming eligible for compaction. On
+pd-balanced and on local SSD the node held 120,000 and 140,000 log lines/s
+for four scored hours each. At 150,000 it held 24 scored hours on
+pd-balanced, publishing each hour 2,454 to 2,902 s after it became eligible,
+and four on local SSD. At 160,000 it held on pd-balanced, and on local SSD
+it dropped 123,328 lines, for a cause not known yet. Not measured: a node
+with fewer than 8 vCPUs, another node type, and strict acknowledgement. Watch
 `ravel_maintain_compaction_backlog_oldest_age_seconds` and
 `ravel_maintain_compaction_backlog_buckets`, not these fields, to know
 whether compaction keeps up.
@@ -3189,9 +3238,10 @@ route unit of the process, failed ones included.
 
 **CPU permit wait.** `ravel_maintain_unit_cpu_permit_wait_seconds` is the
 distribution behind the line's `cpu_wait_ns`: one observation per permit, over
-every unit, in planning, spill and build. Under `--maintain-unit-cpu-budget`
-long waits mean the unit has more ready steps than permits. A process whose
-units take no permits leaves it at 0.
+every unit, in planning, spill and build. Units on the low-priority pool, the
+default beside ingest, take permits, and so do units under
+`--maintain-unit-cpu-budget`. Long waits mean the unit has more ready steps
+than permits. A process whose units take no permits leaves it at 0.
 
 ### Measuring the compaction backlog
 

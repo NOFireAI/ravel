@@ -278,10 +278,19 @@ fn compactor(flags: &[&str]) -> ravel_maintain::CompactorConfig {
 
 /// [`compactor`] at `--maintain-unit-concurrency` `unit_concurrency`.
 fn compactor_at(unit_concurrency: &str, flags: &[&str]) -> ravel_maintain::CompactorConfig {
+    compactor_in("maintain", unit_concurrency, flags)
+}
+
+/// [`compactor_at`] of a process started with `--mode` `mode`.
+fn compactor_in(
+    mode: &str,
+    unit_concurrency: &str,
+    flags: &[&str],
+) -> ravel_maintain::CompactorConfig {
     let mut argv = vec![
         "ravel-server",
         "--mode",
-        "maintain",
+        mode,
         "--maintain-unit-concurrency",
         unit_concurrency,
         "--maintain-l1-part-memory-target-bytes",
@@ -1046,4 +1055,75 @@ async fn scratch_peak_is_rendered() {
         of("ravel_maintain_unit_cpu_permit_wait_seconds_count")
             > before.cpu_permit_wait.count() as f64
     );
+}
+
+/// Issue #5417: the unit CPU mode and the scratch punch of a unit built under
+/// the config `--mode all` resolves, read from its `scatter route built the
+/// unit` line. The config's CPU share holds the unit on fewer cores than are
+/// usable, the case the low-priority setting acts on. With no unit CPU flag
+/// the unit runs on the low-priority pool and punches nothing; with
+/// `--maintain-unit-cpu-low-priority=false` it runs off the pool and punches
+/// as every unit did before the setting was the default.
+///
+/// The loop that runs the unit is a `--mode maintain` server's, which plans
+/// it by the config it is handed. On a host with one usable core the share is
+/// the whole machine, and off Linux the process has no low-priority pool, so
+/// both legs read as the second there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unit_under_the_defaults_of_mode_all_runs_on_the_low_priority_pool() {
+    let _serial = SERIAL.lock().await;
+    capture();
+    let hour = sealed_hour();
+    let tenant = TenantId::new("maintain-low-priority-default-e2e");
+    let prefix = bucket_prefix(&tenant, 0, hour);
+    let has_pool = cfg!(target_os = "linux")
+        && std::thread::available_parallelism().is_ok_and(|cores| cores.get() > 1);
+    for (name, flag, on_pool) in [
+        ("no flag", &[][..], has_pool),
+        (
+            "=false",
+            &["--maintain-unit-cpu-low-priority=false"][..],
+            false,
+        ),
+    ] {
+        let inner = MemoryStore::new();
+        publish_inputs(&inner, &tenant, 0, hour, INPUTS).await;
+        let store = Arc::new(WatchedStore::new(inner, None));
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let mut flags = vec![
+            "--maintain-scratch-dir",
+            scratch.path().to_str().expect("utf-8 path"),
+        ];
+        flags.extend_from_slice(flag);
+        let mut config = maintain_config(
+            &tenant,
+            1,
+            ravel_maintain::CompactorConfig {
+                rlog_scatter_min_unit_rows: Some(1),
+                rlog_range_records: 2_000,
+                ..compactor_in("all", "1", &flags)
+            },
+        );
+        config.maintain.unit_concurrency = 1;
+        let mark = capture().0.lock().expect("log buffer lock").len();
+        run_until_compacted_and_revisited(&store, config, std::slice::from_ref(&prefix), 0).await;
+
+        let built = lines_since(mark, "scatter route built the unit");
+        assert_eq!(built.len(), 1, "{name}: {built:#?}");
+        let line = &built[0];
+        assert!(
+            line.contains(&format!(" cpu_low_priority={on_pool} ")),
+            "{name}: {line}"
+        );
+        let punch = if on_pool { "off" } else { "release" };
+        assert!(
+            line.contains(&format!(" scratch_punch={punch:?} ")),
+            "{name}: {line}"
+        );
+        assert_eq!(
+            num(line, "scratch_punch_calls") > 0,
+            !on_pool && cfg!(target_os = "linux"),
+            "{name}: {line}"
+        );
+    }
 }
