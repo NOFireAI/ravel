@@ -95,7 +95,7 @@ pub async fn run(
     if start_ns > end_ns {
         anyhow::bail!("--start must not be after --end");
     }
-    let config = sql_config(opts)?;
+    let config = sql_config(opts, &HostProfile::detect())?;
 
     let tenant_hash = TenantId::new(&opts.tenant).hash();
     // These run outside any read phase, where a query handle has no task.
@@ -196,12 +196,12 @@ fn query_memory_limit(host: &HostProfile, sql_max_query_bytes: Option<usize>) ->
 /// The engine configuration with `--sql-partitions` applied, refused by the
 /// same `EngineConfig::validate` the server applies to its own. A zero
 /// `--sql-aggregate-partitions` is refused here too, before any store request.
-fn sql_config(opts: &ExplainOptions) -> anyhow::Result<SqlConfig> {
+fn sql_config(opts: &ExplainOptions, host: &HostProfile) -> anyhow::Result<SqlConfig> {
     if opts.sql_aggregate_partitions == Some(0) {
         anyhow::bail!("--sql-aggregate-partitions must be at least 1");
     }
     let mut config = SqlConfig {
-        max_query_bytes: query_memory_limit(&HostProfile::detect(), opts.sql_max_query_bytes),
+        max_query_bytes: query_memory_limit(host, opts.sql_max_query_bytes),
         ..SqlConfig::default()
     };
     if let Some(partitions) = opts.sql_partitions {
@@ -275,6 +275,7 @@ async fn durable_declared_columns(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -292,5 +293,36 @@ mod tests {
             expected.sql_max_query_bytes
         );
         assert_eq!(query_memory_limit(&host, Some(123456)), 123456);
+    }
+
+    /// The configuration the command runs with carries the limit resolved for
+    /// the host it is given, and the flag's value when the flag is set.
+    #[test]
+    fn sql_config_takes_its_memory_limit_from_the_host_or_the_flag() {
+        let mut opts = ExplainOptions {
+            tenant: "t".to_string(),
+            sql: "SELECT 1".to_string(),
+            analyze: false,
+            unaudited: true,
+            start_ns: None,
+            end_ns: None,
+            shards: 4,
+            max_ingest_lag_ns: None,
+            deadline: Duration::from_secs(30),
+            max_rows: None,
+            sql_partitions: None,
+            sql_aggregate_partitions: None,
+            sql_max_query_bytes: None,
+        };
+        let total = Some(8 * 1024 * 1024 * 1024);
+        let host = HostProfile::new(4, total, total, None, None, None, None, None, None);
+        let derived = resolve_performance_defaults(&host, PerformanceFlags::default());
+        assert_ne!(derived.sql_max_query_bytes, 256 * 1024 * 1024);
+        let config = sql_config(&opts, &host).expect("valid options");
+        assert_eq!(config.max_query_bytes, derived.sql_max_query_bytes);
+
+        opts.sql_max_query_bytes = Some(123456);
+        let config = sql_config(&opts, &host).expect("valid options");
+        assert_eq!(config.max_query_bytes, 123456);
     }
 }
