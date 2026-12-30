@@ -25,6 +25,24 @@ pub const LOGS_TABLE: &str = "logs";
 pub const SPANS_TABLE: &str = "spans";
 '''
 
+PIN_HEADER = "key\tvalue\tunit\tsource\n"
+PIN_MANIFEST_FILES = {
+    "docs/reference/ravel-server-defaults.tsv": PIN_HEADER + "".join(
+        f"{row}\tx\n" for row in (
+            "server:--shards\t4\tcount",
+            "server:--wait\t300000000000\tns",
+            "server:--tick-secs\t300000000000\tns",
+            "server:--cache-max-bytes\t1073741824\tbytes",
+            "server:--cache-mib\t67108864\tbytes",
+            "server:--cpu-share\t375000\tppm",
+            "server:--ratio-ppm\t10000\tppm",
+            "server:--mode\tbuffered\ttext",
+            "const:horizon\t90300000000000\tns",
+            "const:encode_bytes_per_second\t100000000\tbytes")),
+    "docs/reference/ravel-cli-defaults.tsv":
+        PIN_HEADER + "cli:cluster status:--claim-hours\t72\tcount\tx\n",
+}
+
 
 def _rel_from_docs(path):
     return path[len("docs/"):]
@@ -39,6 +57,8 @@ class RepoCase(unittest.TestCase):
         self._saved_baseline = check_docs.BASELINE_PATH
         self._saved_floor = check_docs.ADRLINK_PAIR_FLOOR
         check_docs.ADRLINK_PAIR_FLOOR = 0  # a fixture tree holds few records
+        self._saved_pin_floor = check_docs.PIN_FLOOR
+        check_docs.PIN_FLOOR = 0
         check_docs.REPO_ROOT = self.root
         check_docs.BASELINE_PATH = os.path.join(self.root, "scripts", "docs_lint_baseline.txt")
 
@@ -46,6 +66,7 @@ class RepoCase(unittest.TestCase):
         check_docs.REPO_ROOT = self._saved_root
         check_docs.BASELINE_PATH = self._saved_baseline
         check_docs.ADRLINK_PAIR_FLOOR = self._saved_floor
+        check_docs.PIN_FLOOR = self._saved_pin_floor
         shutil.rmtree(self.root, ignore_errors=True)
 
     def write(self, files):
@@ -714,6 +735,237 @@ class TestAdrLink(RepoCase):
                          [("READ", "2 pairs, below the floor of 3")])
 
 
+class TestPin(RepoCase):
+    """Rule PIN: a stated default carries a pin that agrees, or an allow."""
+
+    PAGE = "docs/guides/a.md"
+
+    def pin(self, text, page=PAGE, **files):
+        """The PIN finding keys of one page beside the fixture manifests."""
+        found = self.findings({page: text, **PIN_MANIFEST_FILES, **files})
+        return [f.key for f in self.rules(found, "PIN") if f.path != "scripts/check_docs.py"]
+
+    def assertOne(self, keys, *needles):
+        self.assertEqual(len(keys), 1, keys)
+        for needle in needles:
+            self.assertIn(needle, keys[0])
+
+    # -- the figure beside a pin -------------------------------------------
+
+    def test_right_figure_passes_and_wrong_figure_fails(self):
+        self.assertEqual(self.pin("The default is 4 <!-- pin: server:--shards -->.\n"), [])
+        self.assertOne(
+            self.pin("# A\n\nThe default is 5 <!-- pin: server:--shards -->.\n"),
+            "line 3:", "server:--shards", "5 is not the default", "4 count")
+
+    def test_duration_is_compared_in_its_unit(self):
+        mark = "<!-- pin: server:--wait -->"
+        for good in ("5 min", "300 s", "5m", "300,000 ms", "4 min 60 s", "`5m`"):
+            self.assertEqual(self.pin(f"It defaults to {good} {mark}.\n"), [], good)
+        for bad in ("5 s", "300 ms", "300000000000 bytes", "300", "300000000000"):
+            self.assertOne(self.pin(f"It defaults to {bad} {mark}.\n"), "server:--wait")
+
+    def test_compound_duration(self):
+        mark = "<!-- pin: const:horizon -->"
+        for good in ("25 h 5 min", "25h5m", "90300 s"):
+            self.assertEqual(self.pin(f"It defaults to {good} {mark}.\n"), [], good)
+        self.assertOne(self.pin(f"It defaults to 25 h {mark}.\n"), "const:horizon")
+
+    def test_decimal_size_against_a_binary_value_fails_with_the_hint(self):
+        mark = "<!-- pin: server:--cache-max-bytes -->"
+        for good in ("1 GiB", "1024 MiB", "1,073,741,824 bytes", "1073741824"):
+            self.assertEqual(self.pin(f"It defaults to {good} {mark}.\n"), [], good)
+        self.assertOne(
+            self.pin(f"It defaults to 1 GB {mark}.\n"), "GiB was probably meant")
+        # No hint when the other unit would not agree either.
+        keys = self.pin(f"It defaults to 2 GB {mark}.\n")
+        self.assertOne(keys, "server:--cache-max-bytes")
+        self.assertNotIn("probably", keys[0])
+
+    def test_bare_number_takes_the_unit_of_the_flag_name(self):
+        for text in ("300 <!-- pin: server:--tick-secs -->",
+                     "64 <!-- pin: server:--cache-mib -->"):
+            self.assertEqual(self.pin(f"It defaults to {text}.\n"), [], text)
+        self.assertOne(self.pin("It defaults to 5 <!-- pin: server:--tick-secs -->.\n"),
+                       "server:--tick-secs")
+
+    def test_share_as_fraction_percent_and_ppm(self):
+        for text in ("0.375 <!-- pin: server:--cpu-share -->",
+                     "37.5% <!-- pin: server:--cpu-share -->",
+                     "37.5 percent <!-- pin: server:--cpu-share -->",
+                     "10000 <!-- pin: server:--ratio-ppm -->",
+                     "1% <!-- pin: server:--ratio-ppm -->"):
+            self.assertEqual(self.pin(f"It defaults to {text}.\n"), [], text)
+        self.assertOne(self.pin("It defaults to 0.5 <!-- pin: server:--cpu-share -->.\n"),
+                       "server:--cpu-share")
+
+    def test_count_may_have_one_word_after_it(self):
+        self.assertEqual(
+            self.pin("It defaults to 4 shards <!-- pin: server:--shards -->.\n"), [])
+        self.assertIn("no readable figure", self.pin(
+            "It defaults to 4 shards per tenant <!-- pin: server:--shards -->.\n")[0])
+        self.assertIn("a percentage beside a count", self.pin(
+            "It defaults to 4% <!-- pin: server:--shards -->.\n")[0])
+
+    def test_rate_key_ignores_per_second(self):
+        for rate in ("100 MB/s", "100 MB per second"):
+            self.assertEqual(self.pin(
+                f"It defaults to {rate} <!-- pin: const:encode_bytes_per_second -->.\n"), [])
+
+    def test_text_key_is_the_nearest_code_span(self):
+        mark = "<!-- pin: server:--mode -->"
+        self.assertEqual(self.pin(f"With `--mode` the default is `buffered` {mark}.\n"), [])
+        self.assertOne(self.pin(f"The default is `buffered`, set by `--mode` {mark}.\n"),
+                       "`--mode` is not the default", "`buffered`")
+        self.assertOne(self.pin(f"The default is buffered {mark}.\n"), "no code span")
+
+    def test_key_with_a_space(self):
+        self.assertEqual(self.pin(
+            "It defaults to 72 <!-- pin: cli:cluster status:--claim-hours -->.\n"), [])
+
+    def test_unknown_key_fails(self):
+        self.assertOne(self.pin("| Flag |\n|---|\n| 4 <!-- pin: server:--gone --> |\n"),
+                       "line 3:", "unknown key server:--gone")
+
+    def test_marker_with_no_figure_fails(self):
+        self.assertOne(self.pin("Sharding is on <!-- pin: server:--shards -->.\n"),
+                       "no readable figure beside")
+        self.assertOne(self.pin("4 is what `--shards` has <!-- pin: server:--shards -->.\n"),
+                       "no readable figure beside")
+
+    def test_figure_on_the_line_before_its_marker_fails(self):
+        self.assertOne(self.pin("There are 4\n<!-- pin: server:--shards --> shards.\n"),
+                       "is on another line")
+
+    def test_unreadable_markers_fail(self):
+        for text, want in (
+                ("4 <!-- pin server:--shards -->", "unreadable marker"),
+                ("4 <!-- pin:\nserver:--shards -->", "unreadable marker"),
+                ("4 <!-- pin: -->", "pin without a key"),
+                ("`4 <!-- pin: server:--shards -->`", "inside a code span"),
+                ("# Four 4 <!-- pin: server:--shards -->", "in a heading")):
+            self.assertIn(want, " / ".join(self.pin(text + "\n")), text)
+
+    # -- tables --------------------------------------------------------------
+
+    def test_default_row_needs_a_marker(self):
+        head = "| Flag | Default | Meaning |\n|---|---|---|\n"
+        self.assertOne(self.pin(
+            head + "| `--shards` | 4 <!-- pin: server:--shards --> | a |\n| `--x` | off | b |\n"),
+            "line 4:", "the row's default has no pin or allow")
+
+    def test_pin_outside_the_default_cell_does_not_cover_the_row(self):
+        head = "| Flag | Default (stock) | Meaning |\n|---|---|---|\n"
+        self.assertOne(self.pin(
+            head + "| `--x` | 9 | like 4 <!-- pin: server:--shards --> |\n"),
+            "the row's default has no pin")
+        self.assertEqual(self.pin(
+            head + "| `--x` | 9 | m <!-- pin-allow: example value --> |\n"), [])
+
+    def test_table_without_a_default_column_is_not_read(self):
+        self.assertEqual(self.pin(
+            "| Flag | Value |\n|---|---|\n| `--shards` | default 9 |\n"), [])
+
+    # -- prose ---------------------------------------------------------------
+
+    def test_unpinned_prose_match_fails(self):
+        self.assertOne(self.pin("# A\n\nThe default is 4 shards.\n"),
+                       "line 3:", "default 4 has no pin or allow")
+
+    def test_sentence_wrapped_between_default_and_its_number(self):
+        self.assertOne(self.pin("The count of shards has the default\nof 4 today.\n"),
+                       "line 2:", "default 4 has no pin or allow")
+
+    def test_three_defaults_with_two_markers(self):
+        mark = "<!-- pin: server:--shards -->"
+        self.assertOne(self.pin(
+            f"One defaults to 4 {mark}, one defaults to 9, one defaults to 4 {mark}.\n"),
+            "default 9 has no pin or allow")
+
+    def test_pin_beside_another_number_does_not_cover_the_match(self):
+        self.assertOne(self.pin(
+            "It defaults to 9 when there are 4 <!-- pin: server:--shards --> shards.\n"),
+            "default 9 has no pin or allow")
+
+    def test_marker_after_the_full_stop(self):
+        self.assertEqual(self.pin("The default is 4. <!-- pin: server:--shards -->\n"), [])
+
+    def test_word_distance(self):
+        self.assertOne(self.pin("The default a b c d e 6.\n"), "default 6 has no")
+        self.assertEqual(self.pin("The default a b c d e f 7.\n"), [])
+        self.assertEqual(self.pin("This is the default. There are 7 shards.\n"), [])
+
+    def test_references_and_versions_are_not_figures(self):
+        for text in ("The default changed in #1655 here.",
+                     "The default follows ADR-0076 here.",
+                     "The default follows ADR 0076 here.",
+                     "The default came with 1.29.3 here.",
+                     "Pass `--default-shards 4` here."):
+            self.assertEqual(self.pin(text + "\n"), [], text)
+
+    def test_fenced_code_is_not_read(self):
+        self.assertEqual(self.pin("```text\nThe default is 9.\n```\n"), [])
+
+    # -- allows, counts, manifests, scope --------------------------------------
+
+    def test_allow_needs_a_reason(self):
+        self.assertEqual(self.pin("The default is 9 <!-- pin-allow: example value -->.\n"), [])
+        self.assertIn("pin-allow without a reason", self.pin(
+            "The default is 9 <!-- pin-allow: -->.\n")[0])
+
+    def test_allow_reason_is_not_prose_for_the_other_rules(self):
+        reason = "<!-- pin-allow: operator CRD default, pinned by #5705 -->"
+        found = self.findings({
+            self.PAGE: f"The default is 9 {reason}.\n", **PIN_MANIFEST_FILES})
+        self.assertEqual(self.rules(found, "TRACKER"), [])
+        found = self.findings({
+            self.PAGE: f"See #5705, default 9 {reason}.\n", **PIN_MANIFEST_FILES})
+        self.assertEqual(len(self.rules(found, "TRACKER")), 1)
+
+    def floor(self, text, floor):
+        check_docs.PIN_FLOOR = floor
+        found = self.findings({self.PAGE: text, **PIN_MANIFEST_FILES})
+        return [f.key for f in self.rules(found, "PIN")]
+
+    def test_zero_pins_fail(self):
+        self.assertEqual(self.floor("The default is 9 <!-- pin-allow: example value -->.\n", 0),
+                         ["no pin was read"])
+
+    def test_floor(self):
+        text = "The default is 4 <!-- pin: server:--shards -->.\n"
+        self.assertEqual(self.floor(text, 1), [])
+        self.assertEqual(self.floor(text, 2), ["1 pins, below the floor of 2"])
+
+    def test_missing_or_unreadable_manifest_fails(self):
+        server, cli = check_docs.PIN_MANIFESTS
+        page = {self.PAGE: "The default is 4 <!-- pin: server:--shards -->.\n"}
+        found = self.findings({**page, server: PIN_MANIFEST_FILES[server]})
+        self.assertEqual([(f.path, f.key) for f in self.rules(found, "PIN")],
+                         [(cli, "cannot read the manifest: FileNotFoundError")])
+        for body in ("", "key\tvalue\n", PIN_HEADER, PIN_HEADER + "a\tfour\tcount\tx\n",
+                     PIN_HEADER + "a\t4\tparsecs\tx\n", PIN_HEADER + "a\t4\n",
+                     PIN_MANIFEST_FILES[server]):
+            found = self.findings({**page, **PIN_MANIFEST_FILES, cli: body})
+            self.assertIn(cli, [f.path for f in self.rules(found, "PIN")], repr(body))
+
+    def test_out_of_scope_page_is_not_read(self):
+        bad = "The default is 9, and 5 <!-- pin: server:--shards -->.\n"
+        for page in ("docs/architecture.md", "docs/adrs/0001-a.md", "docs/internal/a.md"):
+            self.assertEqual(self.pin(bad, page=page), [], page)
+        for page in ("docs/guides/operations/a.md", "docs/ingest.md", "docs/reference/mcp.md"):
+            self.assertNotEqual(self.pin(bad, page=page), [], page)
+
+    def test_count_line_is_printed_once(self):
+        self.write({
+            self.PAGE: "The default is 4 <!-- pin: server:--shards -->, or default 9 "
+                       "<!-- pin-allow: example value -->.\n",
+            "docs/guides/b.md": "No figure.\n",
+            **PIN_MANIFEST_FILES})
+        _, out = self.gate()
+        self.assertEqual([l for l in out.splitlines() if l.startswith("PIN:")],
+                         ["PIN: 1 pins checked, 1 allowed, over 1 files"])
+
+
 class TestSqltable(RepoCase):
     def test_unknown_table_fires(self):
         f = self.findings({
@@ -1247,8 +1499,9 @@ class TestNoBaselineFile(RepoCase):
         # An explicit index: the scaffolded one does not link the ADR index
         # it also scaffolds, which would be an orphan finding of its own.
         self.write({
-            "docs/guides/a.md": "# A\n\nClean.\n",
+            "docs/guides/a.md": "# A\n\nThe default is 4 <!-- pin: server:--shards -->.\n",
             "docs/README.md": "# Index\n\n- [a](guides/a.md)\n- [records](adrs/README.md)\n",
+            **PIN_MANIFEST_FILES,
         })
         code, out = self.gate()
         self.assertEqual(code, 0, out)

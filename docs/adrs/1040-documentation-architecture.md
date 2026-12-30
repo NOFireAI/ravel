@@ -232,6 +232,9 @@ standard library, matching the checkers already in `scripts/`. It checks:
     both ends and named in the index, except that ADR-2023's index row need
     not name its `Amended-by` ADRs (rule `ADRLINK`; see the ADR link
     amendment below).
+13. Every default a guide or a listed specification states agrees with the
+    generated defaults manifests, or carries a reason why it has no key
+    there (rule `PIN`; see the default pin amendment below).
 
 ADR-1658 adds a claims rule, run by `scripts/check-doc-claims.py` beside
 this gate.
@@ -418,5 +421,32 @@ amendment).
 
 `scripts/gates.sh` runs `scripts/check_docs.py` from this change on, so a
 local merge gate sees every rule of the list.
+
+Refs: #5701
+
+## Amendment (2026-12-30, ADR-5696): the PIN rule
+
+<!-- amendment-applies: sections="D3. A docs gate that fails the build" pointer="default pin amendment" -->
+
+D3's list gains rule 13, `PIN`, decided by ADR-5696 decision 3. It reads
+`docs/guides/`, `docs/consistency-model.md`, `docs/ingest.md`,
+`docs/catalog-and-mvcc.md`, `docs/deletion-and-gc.md`,
+`docs/query-engine.md`, `docs/object-store-contract.md` and
+`docs/reference/mcp.md`, and compares each pinned figure with the value in
+`docs/reference/ravel-server-defaults.tsv` or
+`docs/reference/ravel-cli-defaults.tsv`, unit included. It fails on: a figure
+that differs from its key's value, or that states it in a unit of another
+kind; a key in neither manifest; a pin with no readable figure beside it; a
+row of a table with a Default column that carries neither a pin nor an allow;
+a sentence in which "default" or "defaults" is followed within six words by a
+number with no marker of its own; an allow without a reason; a missing or
+unreadable manifest; and a count of pins that is zero or below the floor
+written in the script. `scripts/README.md` states the marker syntax, the
+reasons and how a figure is parsed.
+
+The rule finds a default only where the word default precedes a number within
+six words, or in a Default column. "4 shards by default" passes unseen. An
+allow is a statement by its author: the script requires a reason and does not
+judge it.
 
 Refs: #5701
