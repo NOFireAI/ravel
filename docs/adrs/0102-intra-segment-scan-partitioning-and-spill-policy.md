@@ -481,7 +481,8 @@ segment, zero suffix probes. A full drain, a scan with no fetch limit, no
 limit hint and no confirmed TopK, takes these whole segments from one
 shared queue, largest object first, instead of the `j % n` deal (see the
 #5335 amendment below). A scan that a limit can end early is dealt smallest
-object first (see the size order amendment below).
+object first (see the size order amendment below; that deal is withdrawn,
+and the first wave amendment below says how such a scan is dealt).
 
 The four conjuncts, all decidable from the resolved snapshot with zero I/O (they
 reuse `plan_segment`'s own fast-path gate per segment):
@@ -904,7 +905,8 @@ does.
   publishes no units and keeps its `j % n` deal over visit order, unchanged,
   except in a full drain, whose largest-first queue is never reversed and
   counts nothing (see the #5335 amendment below). The size order amendment
-  below changes the visit order of a scan that a limit can end early.
+  below changes the visit order of a scan that a limit can end early. The
+  first wave amendment below replaces that change.
 
 Costs: on a working set the cache holds, every object is resident whichever
 end a scan starts from, so the change costs nothing there. Two statements
@@ -1257,7 +1259,8 @@ partition does (issue #5335).
   confirmed TopK the visit order and the segment-span skip are chosen to
   tighten the threshold early. These scans keep the `j % n` deal over
   their visit order, unchanged. (The visit order of a scan that a limit can
-  end early is changed by the size order amendment below.)
+  end early is changed by the size order amendment below, and that change is
+  replaced by the first wave amendment below.)
 
 The assignment changes which partition opens a segment, not how. Each
 relevant segment has exactly one owner and is opened exactly once by the
@@ -1273,8 +1276,9 @@ early by a limit it did not take as a fetch or a hint now reads the
 largest objects first, before it stops. Partition 0 still records the
 rows outside the query window. The declared partition count and the
 conjuncts that decide whether a scan takes the fast path are unchanged;
-object size orders a full drain's queue and decides nothing else. (It also
-orders some limited scans now: see the size order amendment below.)
+object size orders a full drain's queue and decides nothing else in the
+assignment. (It also orders some limited scans now: see the size order
+amendment below, which the first wave amendment below replaces.)
 
 Before this change, the heaviest partition of the measured full scan was
 dealt 1.43 times the mean partition's bytes (issue #5335 comment
@@ -1338,6 +1342,10 @@ relevant segments, and which has no confirmed TopK, visits them in ascending
 `object_size`, ties by snapshot index. The reason, the cost and the bands are
 in the size order amendment of ADR-5480.
 
+(Withdrawn. Run R9 missed the worst-case band of this order, and the first
+wave amendment below replaces it. The tests named in the next paragraph are
+renamed or rewritten by that amendment.)
+
 What stays: the `j % n` deal over that order, one owner and one open a
 segment, the largest-first queue of a full drain, the visit order of a
 confirmed TopK, and the snapshot order of a scan whose limit is at least the
@@ -1347,3 +1355,45 @@ theirs (`a_scan_no_limit_can_end_early_keeps_its_order`) and the rows
 (`a_size_ordered_scan_returns_rows_of_the_full_scan`), and
 `crates/ravel-sql/src/logs_scan/plan.rs` pins the ties and the deal
 (`size_order_deals_smallest_first_ties_by_snapshot_index`).
+
+## Amendment (2026-12-28, #5491): the first wave, a fast-path scan that a limit can end early opens one wave of small objects and then its snapshot share
+
+<!-- amendment-applies: sections="Amendment (2026-08-26, #693 part 3): predicate-free full-window whole-segment assignment|Amendment (2026-10-23, #3192): a repeated scan alternates its publication direction|Amendment (2026-12-19, #5335): a full-drain fast-path scan takes whole segments from one queue, largest first|Amendment (2026-12-27, #5491): the size order, a fast-path scan that a limit can end early is dealt smallest object first" pointer="first wave amendment" -->
+
+This is the first wave amendment. It replaces the size order amendment above.
+Run R9 missed the worst-case band of that order, and the order is withdrawn.
+The figures, the reasons and the bands of the next run are in the first wave
+amendment of ADR-5480.
+
+A fast-path scan whose limit is below the summed row counts of its relevant
+segments, and which has no confirmed TopK, is dealt as follows. `n` is the
+partition count, and `k` is the smaller of `n` and the GET permits. Take the
+`k` smallest relevant segments by `object_size`, ties by snapshot index. If
+each is at most 4 MiB, the segment of size rank `j` is the first unit of
+partition `j`. Each partition then takes its share of the snapshot order,
+relevant segment `j` to partition `j % n`, without those `k`. If one of the
+`k` is larger than 4 MiB the scan is dealt in snapshot order, as the #5335
+amendment left it.
+
+What stays: one owner and one open a segment, the `j % n` deal of the
+snapshot order for every segment outside the wave, the largest-first queue
+of a full drain, the visit order of a confirmed TopK, and the snapshot order
+of a scan whose limit is at least the rows its segments hold. What goes: the
+`j % n` deal over a size order. Object size orders a full drain's queue and
+picks at most `k` first units of a scan that a limit can end early; it
+decides nothing else in the assignment.
+
+Partitions no longer own equal numbers of units. A partition whose snapshot
+share lies in the wave owns only its wave segment. With fewer permits than
+partitions, a partition from `k` up whose share lies in the wave owns
+nothing and ends at once.
+
+`crates/ravel-sql/tests/logs_limit_route.rs` pins the wave and what a
+partition opens after it
+(`a_limited_scan_opens_one_wave_of_its_smallest_objects`), its width under
+fewer permits (`the_wave_is_no_wider_than_the_get_permits`), the scans that
+keep their order (`a_scan_no_limit_can_end_early_keeps_its_order`) and the
+rows (`a_first_wave_scan_returns_rows_of_the_full_scan`).
+`crates/ravel-sql/src/logs_scan/plan.rs` pins the cap, the ties, the window
+and the deal (`the_first_wave_is_the_k_smallest_each_under_the_cap_or_none`,
+`a_partition_opens_its_wave_segment_then_its_snapshot_share`).
