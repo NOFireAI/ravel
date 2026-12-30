@@ -988,7 +988,8 @@ several reads, and is `unavailable` in each of these cases:
 
 When the maintain workers cannot be read and a read of the tenant (a
 provisioning record or the listing) failed as well, the error of `ownership`
-names both, the maintain workers first, separated by `; `.
+names both, the maintain workers first. Do not split the text on `; `: it also
+separates several failed provisioning records.
 
 When a provisioning record cannot be read and another signal's shard count is
 known, `ownership` stays `ok` and shows the owners it can compute. The failed
