@@ -90,12 +90,22 @@ flowchart LR
    every `rseg` producer takes its version from `sys/compat`. Ingest
    accepts delta only while the active `rseg` version is 8 or more. Below
    that it rejects as today, and the rejection text says that activation is
-   what is missing. An RSEG 8 object with no delta series is byte-identical
+   what is missing. An unkeyed deployment (`--tenant-hash-unkeyed`) builds
+   no `sys/compat` view, cannot activate, and writes its built-in version,
+   which stays 7: delta needs a keyed deployment. An unkeyed server rejects
+   delta with its own text that says so, and does not point the operator
+   at an activation command that would refuse. An RSEG 8 object with no delta series is byte-identical
    to its RSEG 7 form apart from the version field. Retiring the RSEG 7
    reader is a later release, on a certificate. The producers are the ones
    docs/compatibility.md lists for `rseg` (ingest flush, compaction,
-   `maintain migrate`, the erasure rewrite); none of them needs a change
-   beyond reading the version from the policy, which they do today. The
+   `maintain migrate`, the erasure rewrite). All of them already read the
+   version from the policy. All of them need one more change: the segment
+   writer derives `value_kind` from the page variant today (histogram
+   page, or not), and its series and run inputs carry no kind, so a
+   rewriter that passed a delta series through unchanged would stamp it
+   scalar and turn it into a cumulative counter with no error. The writer
+   input gains an explicit kind, and compaction, `maintain migrate` and
+   the erasure rewrite carry each input series' kind to its output. The
    `format-drill` test version is defined as the newest real version plus
    one, so it moves from 8 to 9. ADR-3694 (Proposed) mentions a possible
    RSEG 8 for a value encoding; whichever is accepted second takes 9.
@@ -136,6 +146,14 @@ flowchart LR
    either.
 
 7. **PromQL semantics over a delta series.**
+   - The sum below is the compensated fold `sum_over_time` uses
+     (`kahan_sum_inc`, `functions/over_time.rs`), so `increase(m[r])` and
+     `sum_over_time(m[r])` return the same bits over one delta window.
+   - `rate`, `increase` and `irate` over a subquery whose inner samples
+     are delta return a typed Unsupported error. A subquery reduces its
+     inner expression to floats on a step grid, which loses the kind and
+     can repeat one delta point at several steps; native histograms in a
+     subquery are refused today for the same kind of reason.
    - `increase(m[r])`: the sum of the samples in the window, in timestamp
      order. No extrapolation.
    - `rate(m[r])`: that sum divided by the range in seconds.
@@ -162,8 +180,11 @@ flowchart LR
    field of the frame. A reader that ignored the field would
    compute last minus first over delta samples, so this is not an additive
    field under the no-bump rule: the queryfrag protocol version is raised,
-   and a worker holding a delta series answers an older coordinator with
-   Unsupported.
+   The version check is an exact match and does not look at the data
+   (`check_protocol_version`, `crates/ravel-query/src/distrib/codec.rs`),
+   so during the rollout slice exchange between a coordinator and a worker
+   on different versions is off for every query, with or without delta
+   series, and those slices run coordinator-local. Answers stay correct.
 
 9. **SQL.** The `samples` table gains a `temporality` column (`cumulative`
    or `delta`). Without it a SQL sum over a mixed tenant is silently wrong.
@@ -184,7 +205,10 @@ flowchart LR
 
 | Claim | Assertion |
 |---|---|
-| `increase` over n delta points | bit-identical to the f64 sum of the n values in timestamp order |
+| `increase` over n delta points | bit-identical to `sum_over_time` over the same window (the compensated fold, in timestamp order) |
+| Subquery | `rate`, `increase` and `irate` over a subquery with delta inner samples return the typed Unsupported error |
+| Kind kept by rewriters | each output series of compaction, `maintain migrate` and the erasure rewrite has its input's `value_kind`, for kinds 2 and 3 |
+| Unkeyed deployment | a delta request to an unkeyed server is rejected with the keyed-deployment text and writes no RSEG 8 object |
 | Retry | the same delta request sent twice gives the same answer as sent once |
 | Restart | a server restart between two delta points changes no answer and logs no reset |
 | Temporality change | a bucket with one series in kinds 0 and 2 compacts, and sample conservation holds |
@@ -223,7 +247,8 @@ flowchart LR
 
 ## Consequences
 
-- Operators can drop `deltatocumulative` after activating RSEG 8.
+- Operators of a keyed deployment can drop `deltatocumulative` after
+  activating RSEG 8. An unkeyed deployment keeps needing it.
   `docs/guides/ingest.md`, the README support matrix, ADR-0016's
   cumulative-only sentence, `deploy/otel/collector-config.yaml` and
   `docs/guides/observability.md` change in the tasks that change the
