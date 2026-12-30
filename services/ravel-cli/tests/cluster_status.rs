@@ -913,6 +913,63 @@ async fn liveness_is_judged_against_the_given_clock() {
     }
 }
 
+/// The window of the options is the one a heartbeat is judged by and the one
+/// the report names. The command has no flag for it.
+#[tokio::test]
+async fn a_shorter_maintain_liveness_window_makes_an_older_heartbeat_stale() {
+    let store = MemoryStore::new();
+    let tenant = TenantId::new("owned").hash();
+    let age = 2 * NS_PER_MIN;
+    beat(&store, 1, 1, 0, 0).await;
+    beat(&store, 2, 1, age, 0).await;
+    provision(&store, &tenant, Signal::Logs, 16).await;
+
+    let default = StatusOptions {
+        tenant: Some(Ok(tenant)),
+        ..StatusOptions::default()
+    };
+    assert_eq!(default.maintain_window_ns, WINDOW_NS);
+    let short = StatusOptions {
+        maintain_window_ns: NS_PER_MIN,
+        ..default.clone()
+    };
+    for (options, state, live, printed) in [
+        (default, MaintainWorkerState::Live, vec![id(1), id(2)], "3m"),
+        (short, MaintainWorkerState::Stale, vec![id(1)], "1m"),
+    ] {
+        let report = run(&store, &options).await;
+        let row = |n, state, age_ns| MaintainWorker {
+            id: id(n),
+            state,
+            verified: false,
+            started_unix_ns: Some(T0 - 2 * NS_PER_HOUR),
+            heartbeat_unix_ns: Some(T0 - age_ns),
+            last_modified_unix_ns: None,
+            age_ns,
+        };
+        assert_eq!(
+            *ok(&report.status.maintain_workers),
+            MaintainWorkers {
+                key_source: KeySource::None,
+                hint: None,
+                liveness_window_ns: options.maintain_window_ns,
+                workers: vec![row(1, MaintainWorkerState::Live, 0), row(2, state, age)],
+                rejects: vec![],
+            }
+        );
+        let members: Vec<Uuid> = ok(&report.status.ownership)
+            .share
+            .workers
+            .iter()
+            .map(|worker| worker.id)
+            .collect();
+        assert_eq!(members, live, "a stale worker owns nothing");
+        let text = render(&report);
+        let line = format!("\nliveness_window maintain={printed} query=3m\n");
+        assert!(text.contains(&line), "{text}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ownership
 // ---------------------------------------------------------------------------
@@ -1835,6 +1892,115 @@ async fn a_signal_with_no_record_and_no_failed_read_exits_0() {
     }
 }
 
+/// Records this build cannot decode are not failed reads, and they show that
+/// the tenant exists, so nothing is listed.
+#[tokio::test]
+async fn undecodable_records_for_every_signal_leave_ownership_ok_with_no_listing() {
+    let tenant = TenantId::new("faulted").hash();
+    let store = shard_counts(&tenant, [Count::Garbled; 3]).await;
+    let report = run(&store, &claims_for(tenant, 72)).await;
+    assert_eq!(store.inner.fault_count(Op::Get, FaultKind::Transient), 0);
+    for signal in SIGNALS {
+        let key = ravel_catalog::provisioning_key(&tenant, signal);
+        assert_eq!(store.counts().get(&("GET", key)), Some(&1), "{signal:?}");
+    }
+    assert_eq!(tenant_lists(&store, &tenant), 0);
+    assert_eq!(
+        *ok(&report.status.ownership),
+        Ownership {
+            scope: "(tenant, signal, shard) units of the discovery loop".to_string(),
+            members: OwnershipMembers::Unverified,
+            cycle: None,
+            complete: false,
+            tenants_left_out: 1,
+            pairs_left_out: 3,
+            share: ravel_fleet::cluster_status::OwnershipShare {
+                workers: vec![WorkerUnits {
+                    id: id(1),
+                    units: 0
+                }],
+                largest_over_mean: None,
+                unread_signals: vec![],
+            },
+            tenant: Some(TenantUnits {
+                tenant_hash: tenant,
+                unknown_tenant: false,
+                units: SIGNALS
+                    .map(|signal| UnitRow {
+                        signal,
+                        shard: None,
+                        owner: None,
+                        not_enumerated: true,
+                    })
+                    .to_vec(),
+            }),
+        }
+    );
+    assert_eq!(exit_code(&report.status), 0);
+}
+
+/// Owners need the maintain registry and the tenant's records: when reads of
+/// both fail, the one error names both, the registry first.
+#[tokio::test]
+async fn a_failed_registry_and_a_failed_tenant_read_are_both_named() {
+    use Count::{Failed, Garbled, Known, NoRecord};
+    let tenant = TenantId::new("faulted").hash();
+    let registry = "owners are computed over the maintain workers, which could not be read: \
+                    transient error: registry outage";
+    let logs = outage(&tenant, Signal::Logs);
+    let spans = outage(&tenant, Signal::Spans);
+    let listing = "listing the tenant's prefix: transient error: listing outage";
+    for (counts, list_fails, error) in [
+        (
+            [NoRecord, Failed, NoRecord],
+            false,
+            format!("{registry}; reading the tenant's shard counts: {logs}"),
+        ),
+        // A known count does not hide the failed ones: no row is reported.
+        (
+            [Known(2), Failed, Failed],
+            false,
+            format!("{registry}; reading the tenant's shard counts: {logs}; {spans}"),
+        ),
+        ([NoRecord; 3], true, format!("{registry}; {listing}")),
+        // The registry alone.
+        ([Known(2), Garbled, NoRecord], false, registry.to_string()),
+        ([NoRecord; 3], false, registry.to_string()),
+    ] {
+        let Recorder { inner, .. } = shard_counts(&tenant, counts).await;
+        let outage_of = |prefix: String, text: &str| {
+            Rule::new(Op::List, ScriptedFault::Transient(text.to_string()))
+                .with_key_contains(prefix)
+        };
+        let mut plan =
+            FaultPlan::empty().with_rule(outage_of(MAINTAIN.to_string(), "registry outage"));
+        if list_fails {
+            plan = plan.with_rule(outage_of(
+                format!("t/{}/", tenant.to_hex()),
+                "listing outage",
+            ));
+        }
+        let store = FaultStore::new(inner, plan);
+        let report = run(&store, &claims_for(tenant, 72)).await;
+        assert_eq!(
+            store.fault_count(Op::List, FaultKind::Transient),
+            1 + u64::from(list_fails),
+            "{counts:?}"
+        );
+        assert_eq!(
+            store.inner().fault_count(Op::Get, FaultKind::Transient),
+            counts.iter().filter(|count| **count == Failed).count() as u64,
+            "{counts:?}"
+        );
+        assert_eq!(unread(&report.status.ownership), error, "{counts:?}");
+        assert_eq!(printed_json(&report)["ownership"]["error"], error);
+        let text = render(&report);
+        let block = format!("\nownership: unavailable reason=store_error\n  error: {error}\n");
+        assert!(text.contains(&block), "{text}");
+        assert_eq!(exit_code(&report.status), 3, "{counts:?}");
+    }
+}
+
 /// The LIST that tells an unknown tenant from one with data is a read like any
 /// other.
 #[tokio::test]
@@ -1957,6 +2123,28 @@ async fn hash_tenant_follows_the_marker_and_refuses_a_flag_that_disagrees() {
     hash_tenant(&store, ConfiguredScheme::Unspecified, "acme")
         .await
         .expect_err("a keyed bucket needs its key");
+}
+
+/// A marker that was read and does not decode is not a failed read.
+#[tokio::test]
+async fn a_tenancy_marker_that_does_not_decode_is_refused() {
+    let store = MemoryStore::new();
+    store
+        .put(
+            "sys/tenancy",
+            Bytes::from_static(GARBLED_MARKER.as_bytes()),
+            PutOptions::default(),
+        )
+        .await
+        .expect("put the marker");
+    let refused = hash_tenant(&store, ConfiguredScheme::Unspecified, "acme")
+        .await
+        .expect_err("a marker that does not decode")
+        .to_string();
+    assert!(
+        refused.starts_with("sys/tenancy failed to decode: "),
+        "{refused}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2193,6 +2381,8 @@ fn the_binary_reports_a_chosen_store_on_stdout() {
     );
 }
 
+/// Bytes that are no protobuf message: field 0 with wire type 7.
+const GARBLED_MARKER: &str = "\x07";
 const REFUSED: (u16, &str) = (403, "<Error><Code>AccessDenied</Code></Error>");
 const ABSENT: (u16, &str) = (404, "<Error><Code>NoSuchKey</Code></Error>");
 const EMPTY_LIST: (u16, &str) = (
@@ -2230,6 +2420,7 @@ fn against_s3(
                 let _ = write!(
                     reader.into_inner(),
                     "HTTP/1.1 {code} Scripted\r\nContent-Type: application/xml\r\n\
+                     ETag: \"scripted\"\r\nLast-Modified: Fri, 15 Jan 2027 08:00:00 GMT\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -2326,6 +2517,27 @@ fn the_binary_reports_the_other_sections_when_sys_tenancy_is_refused() {
         stderr.contains("refusing to hash tenants under a key"),
         "{stderr}"
     );
+}
+
+#[test]
+fn the_binary_exits_1_with_no_report_when_sys_tenancy_does_not_decode() {
+    let (output, requests) = against_s3(&[], &["--tenant", "acme"], |request| {
+        if request.contains("list-type=2") {
+            EMPTY_LIST
+        } else if request.contains("/sys/tenancy ") {
+            (200, GARBLED_MARKER)
+        } else {
+            ABSENT
+        }
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stdout(&output), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("sys/tenancy failed to decode: "),
+        "{stderr}"
+    );
+    assert_eq!(requests, ["GET /scripted/sys/tenancy HTTP/1.1\r\n"]);
 }
 
 /// The one record a tenant has cannot be read.
