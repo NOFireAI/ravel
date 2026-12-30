@@ -114,6 +114,8 @@ manifest does the same. The test compares only in that build and is
 compiled out under any feature that adds a flag, as the flag page test is
 today. A flag that exists only in a feature build has no manifest key; a
 document that states its default carries `pin-allow` with that reason.
+(The constant behind such a flag can still have a row: see the feature
+constant amendment below.)
 
 A numeric value is normalised to one base unit per kind (nanoseconds,
 bytes, a count, parts per million), so the build-free check compares
@@ -368,3 +370,27 @@ carries one. ADR-2023's does not, so the date in its row is not checked. The
 exemption list is `ADRLINK_FROZEN_ROWS` in `scripts/check_docs.py`.
 
 Refs: #5701
+
+## Amendment (2026-12-30, #5785): a constant behind a feature-only flag may have a row
+
+<!-- amendment-applies: sections="1. A defaults manifest per binary, generated from code" pointer="feature constant amendment" -->
+
+This is the feature constant amendment. Decision 1 gives no manifest key to
+a flag that exists only in a feature build, because the manifest renders
+from a build with no optional feature and the flag is not in it. That rule
+is about the flag's key. The constant the flag defaults to may have a
+`const:` row when the constant itself compiles in every build: the manifest
+is then the same in all of them, and a document that states the figure
+carries a pin on that key. `const:otap.max_decoded_batch_bytes` is the one
+such row today. Its flag, `--otap-max-decoded-batch-bytes`, has no
+`server:` key. A constant that is itself behind a feature, or that lives in
+an optional crate, has no row, and a document that states it carries
+`pin-allow`.
+
+As built on 2026-12-30: three manifests (183 rows for `ravel-server`, 124
+for `ravel-cli`, 31 for `ravel-operator`), 442 pins and 191 allows over 29
+documents, and 267 ADR pairs over 247 files. `scripts/check_docs.py` prints
+the last three counts on every run and fails below the pin and pair floors
+written in it.
+
+Refs: #5785
