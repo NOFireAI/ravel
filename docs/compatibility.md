@@ -391,9 +391,12 @@ tenant's metrics HEAD names a rollup manifest:
   bucket the request rewrote
   (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`)
   or cannot be read
-  (`completion_is_withheld_when_the_manifest_cannot_be_read`). A stale day
-  ends only when a HEAD without it is published, and this build's folds
-  publish none over such a HEAD;
+  (`completion_is_withheld_when_the_manifest_cannot_be_read`), and it still
+  waits after the sweep has deleted the inputs the rewrite superseded
+  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`,
+  `the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`). A
+  stale day ends only when a HEAD without it is published, and this build's
+  folds publish none over such a HEAD;
 - its key-index rebuild writes the HEAD back at version 3
   (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`).
 

@@ -2928,7 +2928,12 @@ build writes:
   the one that HEAD's own snapshot entries give, and while it cannot use the
   manifest, for any cause in the table above
   (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`,
-  `completion_is_withheld_when_the_manifest_cannot_be_read`). See
+  `completion_is_withheld_when_the_manifest_cannot_be_read`). It does so for
+  each request a live rewrite record of a bucket without a retention tombstone
+  names, also after the superseded-input sweep deleted that rewrite's inputs
+  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). It reads neither
+  HEAD nor the manifest for a request no rewrite names
+  (`a_request_with_no_rewrite_reads_no_head_and_no_manifest`). See
   [deletion-and-gc.md](deletion-and-gc.md).
 
   To recompute the digest of an event hour, the check takes every entry of
