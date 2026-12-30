@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use ravel_catalog::{
-    DecodedPart, ROLLUP_HOURS_PER_DAY, RollupFormatError, RollupManifest, decode_rollup_manifest,
-    rollup_coverage_digest,
+    DecodedPart, ROLLUP_HOURS_PER_DAY, RollupDay, RollupFormatError, RollupManifest,
+    decode_rollup_manifest, rollup_coverage_digest,
 };
 use ravel_cpu_gate::ReadSite;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
@@ -109,7 +109,7 @@ pub(crate) async fn read_rollup_manifest(
         .await
 }
 
-/// Which half of the rollup condition withheld a `.done`.
+/// Why the rollup condition withheld a `.done`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RollupHold {
     /// The manifest lists a day whose ingest-hour range holds the rewritten
@@ -118,6 +118,10 @@ pub enum RollupHold {
     StaleDay,
     /// The manifest could not be read ([`RollupManifestUnusable`]).
     ManifestUnreadable,
+    /// HEAD, or a snapshot part it names, is present and could not be used, so
+    /// whether it names a manifest, or which entries a day is compared with, is
+    /// not known.
+    HeadUnreadable,
 }
 
 impl RollupHold {
@@ -126,20 +130,9 @@ impl RollupHold {
         match self {
             RollupHold::StaleDay => "stale_rollup_day",
             RollupHold::ManifestUnreadable => "rollup_manifest_unreadable",
+            RollupHold::HeadUnreadable => "catalog_head_unreadable",
         }
     }
-}
-
-/// A day a manifest lists with at least one hour whose digest is not the one
-/// HEAD's entries give.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StaleRollupDay {
-    /// Unix days.
-    pub(crate) day: u32,
-    pub(crate) min_ingest_hour: u32,
-    pub(crate) max_ingest_hour: u32,
-    /// The event hours of the day that differ, ascending.
-    pub(crate) hours: Vec<usize>,
 }
 
 /// The nanoseconds of event hour `hour` of `day`. A rollup hour is left-open
@@ -152,20 +145,21 @@ fn event_hour(day: u32, hour: usize) -> TimeRange {
     }
 }
 
-/// The days of `manifest` that are stale against `parts`, every snapshot part
-/// one HEAD names with its reference.
+/// For each of `days`, ascending, the event hours whose listed digest is not the
+/// one `parts` give, ascending; empty for a day that is current. `parts` is every
+/// snapshot part one HEAD names, with its reference.
 ///
 /// The sources of an event hour are the entries whose event-time bounds
 /// overlap it ([`TimeRange::overlaps`], the test a resolve applies), less those
 /// of an ingest hour the part's reference lists in `retired_hours`. They are a
 /// set of content hashes: two entries with equal hashes count once, since a
 /// coverage digest takes a strictly ascending list.
-pub(crate) fn stale_rollup_days(
-    manifest: &RollupManifest,
+pub(crate) fn stale_event_hours(
+    days: &[&RollupDay],
     parts: &[(SnapshotPartRef, Arc<DecodedPart>)],
-) -> Result<Vec<StaleRollupDay>> {
+) -> Result<Vec<Vec<usize>>> {
     let mut sources: Vec<[Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY]> =
-        manifest.days.iter().map(|_| Default::default()).collect();
+        days.iter().map(|_| Default::default()).collect();
     for (part_ref, part) in parts {
         for entry in &part.entries {
             if part_ref
@@ -188,10 +182,10 @@ pub(crate) fn stale_rollup_days(
                 start_ns: entry.min_event_ts_ns,
                 end_ns: entry.max_event_ts_ns,
             };
-            let first = manifest.days.partition_point(|d| {
+            let first = days.partition_point(|d| {
                 event_hour(d.day, ROLLUP_HOURS_PER_DAY - 1).end_ns < span.start_ns
             });
-            for (day, hours) in manifest.days.iter().zip(&mut sources).skip(first) {
+            for (day, hours) in days.iter().zip(&mut sources).skip(first) {
                 if event_hour(day.day, 0).start_ns > span.end_ns {
                     break;
                 }
@@ -203,35 +197,29 @@ pub(crate) fn stale_rollup_days(
             }
         }
     }
-    let mut stale = Vec::new();
-    for (day, hours) in manifest.days.iter().zip(&mut sources) {
-        let differing: Vec<usize> = hours
-            .iter_mut()
-            .zip(&day.coverage_digests)
-            .enumerate()
-            .filter_map(|(hour, (hashes, listed))| {
-                hashes.sort_unstable();
-                hashes.dedup();
-                (rollup_coverage_digest(hashes).as_ref() != Some(listed)).then_some(hour)
-            })
-            .collect();
-        if !differing.is_empty() {
-            stale.push(StaleRollupDay {
-                day: day.day,
-                min_ingest_hour: day.min_ingest_hour,
-                max_ingest_hour: day.max_ingest_hour,
-                hours: differing,
-            });
-        }
-    }
-    Ok(stale)
+    Ok(days
+        .iter()
+        .zip(&mut sources)
+        .map(|(day, hours)| {
+            hours
+                .iter_mut()
+                .zip(&day.coverage_digests)
+                .enumerate()
+                .filter_map(|(hour, (hashes, listed))| {
+                    hashes.sort_unstable();
+                    hashes.dedup();
+                    (rollup_coverage_digest(hashes).as_ref() != Some(listed)).then_some(hour)
+                })
+                .collect()
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use ravel_catalog::{PartLimits, RollupDay, decode_part, encode_part};
+    use ravel_catalog::{PartLimits, decode_part, encode_part};
     use ravel_proto::catalog::v1::SnapshotEntry;
 
     use super::*;
@@ -301,8 +289,10 @@ mod tests {
         sources: &[(usize, &[[u8; 32]])],
         parts: &[(SnapshotPartRef, Arc<DecodedPart>)],
     ) -> Vec<usize> {
-        let stale = stale_rollup_days(&manifest(sources), parts).expect("hashes of 32 bytes");
-        stale.into_iter().flat_map(|day| day.hours).collect()
+        let manifest = manifest(sources);
+        let days: Vec<&RollupDay> = manifest.days.iter().collect();
+        let stale = stale_event_hours(&days, parts).expect("hashes of 32 bytes");
+        stale.into_iter().flatten().collect()
     }
 
     /// A sample exactly on an hour's end belongs to that hour, one nanosecond

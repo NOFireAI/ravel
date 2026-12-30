@@ -10904,7 +10904,7 @@ mod tests {
     /// the served set's own resolve refuses the full chain.
     ///
     /// Flipped lines: the refused branch in
-    /// `withhold_while_head_names_superseded` removed, so a refused walk is
+    /// `gather_head_chains` removed, so a refused walk is
     /// skipped and neither request is blocked; and that branch blocking only
     /// `refused_request_ids`, so the unnamed request is left open.
     #[tokio::test]
