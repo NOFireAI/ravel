@@ -11,13 +11,13 @@
 //! # Label allowlist
 //!
 //! [`Label`] is the only way to attach a label to a rendered sample, and it
-//! renders exactly thirty label keys (a build with the `agents` feature adds
+//! renders exactly thirty-one label keys (a build with the `agents` feature adds
 //! `list` and `cap`):
 //! `tenant_hash`, `signal`, `mode`, `op`, `error_kind`, `workload_class`,
 //! `level`, `reason`, `shard`, `cache`, `tier`, `intent`, `kind`, `outcome`,
 //! `allocator`, `stat`, `component`, `class`, `carrier`, `gate`, `site`,
 //! `worker`, `family`, `variant`, `phase`, `source`, `cause`, `stage`,
-//! `ack_mode`, and `task` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
+//! `ack_mode`, `task`, and `sent` (ADR-0044 section 4; `reason` added by ADR-0051 section 6 for the
 //! admission-rejection family and reused by ADR-0059 section 2 for the scrub
 //! seal-divergence family, `shard` added by ADR-1692 decision 2 as the ninth
 //! key for the per-shard ingest-skew family, `cache` to split the read-cache
@@ -46,9 +46,10 @@
 //! issue #3653 for the provisioning read-failure counter, and `stage` added by
 //! issue #4819 for the PromQL stage histogram, and `ack_mode` added by ADR-5479
 //! decision 2 for the acknowledgement counter, and `task` added by ADR-5559
-//! decision 1 for the per-operation store counters). The keys come from
-//! sixty-seven `Label` variants, seventy in a `sql` build (`DdlKind`,
-//! `DdlOutcome` and `DdlPhase`) and seventy-one in a `flight-sql` build,
+//! decision 1 for the per-operation store counters, and `sent` added by issue
+//! #5567 for the store request histogram). The keys come from
+//! sixty-eight `Label` variants, seventy-one in a `sql` build (`DdlKind`,
+//! `DdlOutcome` and `DdlPhase`) and seventy-two in a `flight-sql` build,
 //! which enables `sql`, because some variants share a
 //! key: `RejectReason`, `ScrubReason`, `ScrubUnreadableReason`,
 //! `AlertRetentionSkipReason`, `SupersededHeldReason`,
@@ -121,7 +122,9 @@ use ravel_object_store::instrument::{
     ControlPlaneMetricsSnapshot, LATENCY_BUCKET_BOUNDS_MICROS, LATENCY_BUCKET_COUNT,
     OpMetricsSnapshot, StoreErrorClass, StoreOp,
 };
-use ravel_object_store::{AttemptKind, Count, OpBilledSnapshot, StoreMetrics, StoreTask};
+use ravel_object_store::{
+    AttemptKind, AttemptLatencySnapshot, Count, OpBilledSnapshot, Sent, StoreMetrics, StoreTask,
+};
 use ravel_query::http::MetadataCacheCounters;
 use ravel_types::accounting::{
     CostEstimate, QueryAccountingSnapshot, QueryCostRecorder, QueryWorkloadClass,
@@ -317,6 +320,10 @@ pub enum Label {
     /// `range`, or one of the four multipart requests. A closed enum owned by
     /// `ravel_object_store`. Shares the `kind` key with `MergeMemoryKind`.
     AttemptKind(AttemptKind),
+    /// Which send of its request a timed store request was: `first`, `retry` or
+    /// `unknown`. A closed enum owned by `ravel_object_store`. The only variant
+    /// with the `sent` key.
+    Sent(Sent),
     ErrorKind(StoreErrorClass),
     WorkloadClass(WorkloadClass),
     Level(Level),
@@ -845,6 +852,7 @@ impl Label {
             Label::Op(_) => "op",
             Label::StoreTask(_) => "task",
             Label::AttemptKind(_) => "kind",
+            Label::Sent(_) => "sent",
             Label::ErrorKind(_) => "error_kind",
             Label::WorkloadClass(_) => "workload_class",
             Label::Level(_) => "level",
@@ -933,6 +941,7 @@ impl Label {
             Label::Op(op) => op.name().to_string(),
             Label::StoreTask(task) => task.name().to_string(),
             Label::AttemptKind(kind) => kind.name().to_string(),
+            Label::Sent(sent) => sent.name().to_string(),
             Label::ErrorKind(class) => class.name().to_string(),
             Label::WorkloadClass(class) => class.name().to_string(),
             Label::Level(level) => level.name().to_string(),
@@ -1228,11 +1237,21 @@ pub struct StoreTaskOpSnapshot {
     pub billed: OpBilledSnapshot,
 }
 
+/// How long the HTTP requests of one operation and one [`Sent`] were open.
+#[derive(Debug, Clone)]
+pub struct StoreAttemptLatencyRow {
+    pub op: StoreOp,
+    pub sent: Sent,
+    pub latency: AttemptLatencySnapshot,
+}
+
 /// What the `ravel_store_*` families render, apart from the control plane: one
-/// row per operation and task, and the two store-wide totals.
+/// row per operation and task, one per operation and [`Sent`], and the two
+/// store-wide totals.
 #[derive(Debug, Clone)]
 pub struct StoreFamilySnapshot {
     pub rows: Vec<StoreTaskOpSnapshot>,
+    pub attempt_latency: Vec<StoreAttemptLatencyRow>,
     pub get_unverified: u64,
     pub list_unaddressable: u64,
 }
@@ -1254,8 +1273,19 @@ impl StoreFamilySnapshot {
                     })
             })
             .collect();
+        let attempt_latency = StoreOp::ALL
+            .iter()
+            .flat_map(|&op| {
+                Sent::ALL.map(|sent| StoreAttemptLatencyRow {
+                    op,
+                    sent,
+                    latency: metrics.attempt_latency(op, sent),
+                })
+            })
+            .collect();
         StoreFamilySnapshot {
             rows,
+            attempt_latency,
             get_unverified: metrics.get_unverified(),
             list_unaddressable: metrics.list_unaddressable(),
         }
@@ -1497,6 +1527,42 @@ fn render_store_family(out: &mut String, mode: Mode, snapshot: &StoreFamilySnaps
         write_sample(
             out,
             "ravel_store_latency_seconds_count",
+            &labels,
+            cumulative[LATENCY_BUCKET_COUNT - 1],
+        );
+    }
+
+    write_header(
+        out,
+        "ravel_store_attempt_seconds",
+        "Time each HTTP request sent to the store was open: one observation for each \
+         request, by operation and by first send, resend (retry) or unknown. A PUT is \
+         timed until its answer, a GET until its response headers. A request dropped \
+         while open is observed with the time it was open.",
+        "histogram",
+    );
+    for row in &snapshot.attempt_latency {
+        let labels = [Label::Mode(mode), Label::Op(row.op), Label::Sent(row.sent)];
+        let cumulative = cumulative_buckets(&row.latency.micros_buckets);
+        for (i, count) in cumulative.iter().enumerate() {
+            write_histogram_bucket(
+                out,
+                "ravel_store_attempt_seconds_bucket",
+                &labels,
+                &bucket_le(i),
+                *count,
+            );
+        }
+        write_sample_f64(
+            out,
+            "ravel_store_attempt_seconds_sum",
+            &labels,
+            row.latency.nanos_total as f64 / 1_000_000_000.0,
+        );
+        // From the cumulative array, as above: `_count` must equal `+Inf`.
+        write_sample(
+            out,
+            "ravel_store_attempt_seconds_count",
             &labels,
             cumulative[LATENCY_BUCKET_COUNT - 1],
         );
@@ -12939,6 +13005,15 @@ mod tests {
             wire_bytes_sent: Count::Counted(11),
             wire_bytes_received: Count::Counted(4200),
         };
+        let slow_put = snapshot
+            .attempt_latency
+            .iter_mut()
+            .find(|row| row.op == StoreOp::Put && row.sent == Sent::First)
+            .expect("a row per operation and send");
+        slow_put.latency.micros_buckets[2] = 4;
+        slow_put.latency.micros_buckets[9] = 2;
+        slow_put.latency.micros_buckets[LATENCY_BUCKET_COUNT - 1] = 1;
+        slow_put.latency.nanos_total = 6_250_000_000;
         snapshot
     }
 
@@ -13026,6 +13101,68 @@ mod tests {
             .filter(|line| line.starts_with("ravel_store_latency_seconds"))
             .collect();
         assert_eq!(rendered, expected);
+    }
+
+    /// The request histogram has one series set per operation and send, with no
+    /// `task` label, each rendered from zero, and `_count` is the `+Inf` bucket.
+    #[test]
+    fn store_attempt_histogram_renders_by_op_and_sent() {
+        let rendered = |snapshot: &StoreFamilySnapshot| -> Vec<String> {
+            let mut body = String::new();
+            render_store_family(&mut body, Mode::All, snapshot);
+            let types = body
+                .matches("# TYPE ravel_store_attempt_seconds histogram\n")
+                .count();
+            assert_eq!(types, 1, "{body}");
+            body.lines()
+                .filter(|line| line.starts_with("ravel_store_attempt_seconds"))
+                .map(str::to_string)
+                .collect()
+        };
+        let series = |op: &str, sent: &str, buckets: [u64; 13], sum: &str| -> Vec<String> {
+            let labels = format!("mode=\"all\",op=\"{op}\",sent=\"{sent}\"");
+            let les = [
+                "0.0001", "0.0005", "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25",
+                "0.5", "1", "5", "+Inf",
+            ];
+            let mut lines: Vec<String> = les
+                .iter()
+                .zip(buckets)
+                .map(|(le, n)| {
+                    format!("ravel_store_attempt_seconds_bucket{{{labels},le=\"{le}\"}} {n}")
+                })
+                .collect();
+            lines.push(format!("ravel_store_attempt_seconds_sum{{{labels}}} {sum}"));
+            let count = buckets[12];
+            lines.push(format!(
+                "ravel_store_attempt_seconds_count{{{labels}}} {count}"
+            ));
+            lines
+        };
+        let expected = |put_first: Vec<String>| -> Vec<String> {
+            let ops = ["put", "get", "head", "list", "list_delimited", "delete"];
+            let mut lines = Vec::new();
+            for op in ops {
+                for sent in ["first", "retry", "unknown"] {
+                    if (op, sent) == ("put", "first") {
+                        lines.extend(put_first.clone());
+                    } else {
+                        lines.extend(series(op, sent, [0; 13], "0"));
+                    }
+                }
+            }
+            lines
+        };
+
+        let zeros = expected(series("put", "first", [0; 13], "0"));
+        assert_eq!(zeros.len(), 18 * 15);
+        assert_eq!(rendered(&StoreFamilySnapshot::default()), zeros);
+
+        let populated = [0, 0, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 7];
+        assert_eq!(
+            rendered(&populated_store_snapshot()),
+            expected(series("put", "first", populated, "6.25"))
+        );
     }
 
     /// An attempt counted under a kind its operation cannot have is rendered
@@ -13572,6 +13709,7 @@ mod tests {
             Label::Op(StoreOp::Get),
             Label::StoreTask(StoreTask::Scan),
             Label::AttemptKind(AttemptKind::Range),
+            Label::Sent(Sent::Retry),
             Label::ErrorKind(StoreErrorClass::NotFound),
             Label::WorkloadClass(WorkloadClass::Interactive),
             Label::Level(Level::Info),
@@ -13649,6 +13787,7 @@ mod tests {
                 Label::Op(_) => "op",
                 Label::StoreTask(_) => "task",
                 Label::AttemptKind(_) => "kind",
+                Label::Sent(_) => "sent",
                 Label::ErrorKind(_) => "error_kind",
                 Label::WorkloadClass(_) => "workload_class",
                 Label::Level(_) => "level",
@@ -13744,6 +13883,9 @@ mod tests {
                 "task",
                 // AttemptKind (ADR-5559 decision 2) reuses the `kind` key.
                 "kind",
+                // Sent (issue #5567) is the thirty-first key, for the store
+                // request histogram only.
+                "sent",
                 "error_kind",
                 "workload_class",
                 "level",
@@ -13887,18 +14029,18 @@ mod tests {
              `component`, ADR-0071's `class` (issue #1722), ADR-0873 decision 2's `carrier`, \
              ADR-1702 decision 11's `gate`/`site`/`worker`, ADR-1746's `family`, ADR-2993's \
              `variant`, issue #3533's `phase`, ADR-3541's `source`, issue #3653's `cause`, \
-             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, and issue #1686's `level` reuse by `ScrubLevel`"
+             issue #4819's `stage`, ADR-5479's `ack_mode`, ADR-5559's `task`, issue #5567's `sent`, and issue #1686's `level` reuse by `ScrubLevel`"
         );
         assert_eq!(
             one_of_each.len(),
-            67,
-            "exactly 67 label variants every build has, 30 distinct keys (sql adds DdlKind, \
+            68,
+            "exactly 68 label variants every build has, 31 distinct keys (sql adds DdlKind, \
              DdlOutcome and DdlPhase; flight-sql adds SliceRejectReason)"
         );
         assert_eq!(
             keys.iter().collect::<HashSet<_>>().len(),
-            30,
-            "exactly 30 distinct keys"
+            31,
+            "exactly 31 distinct keys"
         );
     }
 
@@ -14832,6 +14974,10 @@ mod tests {
         assert!(
             declared_types.contains("ravel_store_latency_seconds"),
             "histogram TYPE line missing"
+        );
+        assert!(
+            declared_types.contains("ravel_store_attempt_seconds"),
+            "request histogram TYPE line missing"
         );
 
         // Every histogram series must have been seen, and its `+Inf` bucket

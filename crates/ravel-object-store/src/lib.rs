@@ -5,9 +5,12 @@
 //! [`ObjectStoreBackend`], never against a vendor SDK. [`memory::MemoryStore`]
 //! is the semantics oracle used by tests.
 
+pub mod attempt_latency;
 pub mod azure;
 pub mod billed;
 pub mod conformance;
+#[cfg(test)]
+mod event_capture;
 pub mod external;
 pub mod fault;
 pub mod gcs;
@@ -26,9 +29,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+/// How long each HTTP request the adapters send was open, one operation and
+/// one [`Sent`] at a time ([`StoreMetrics::attempt_latency`]).
+pub use attempt_latency::AttemptLatencySnapshot;
+
 /// The counts a request bill is explained with (ADR-5559 decision 2), each a
 /// [`Count`] that says whether anything records it.
-pub use billed::{ATTEMPT_KIND_COUNT, AttemptKind, BilledSnapshot, Count, OpBilledSnapshot};
+pub use billed::{
+    ATTEMPT_KIND_COUNT, AttemptKind, BilledSnapshot, Count, OpBilledSnapshot, SENT_COUNT, Sent,
+};
 
 /// Per-operation counters, latency histogram, and byte totals for any backend
 /// ([`instrument`]). Observability only: never correctness-bearing, and

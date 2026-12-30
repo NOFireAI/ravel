@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use object_store::client::{HttpConnector, HttpRequestBody};
@@ -7,12 +8,15 @@ use object_store::{ClientOptions, StaticCredentialProvider};
 
 use super::fake::{FakeGcs, RecordedRequest, hex as fake_hex, md5 as fake_md5};
 use super::{GcsConfig, GcsStore, is_generation, list_client, store_authority};
+use crate::attempt_latency::assert_agrees_with_billed_counts;
 use crate::conformance::{Property, run_conformance_suite_with_seeder};
+use crate::event_capture::EventCapture;
+use crate::instrument::LATENCY_BUCKET_BOUNDS_MICROS;
 use crate::s3::connector::{self, ObservedStoreTime, S3HttpConnector};
 use crate::{
     ATTEMPT_KIND_COUNT, AttemptKind, Count, GetRange, InstrumentedStore, ObjectStoreBackend,
-    OpBilledSnapshot, PageToken, Pin, PutMode, PutOptions, RequestTally, StoreError, StoreMetrics,
-    StoreOp, Version,
+    OpBilledSnapshot, PageToken, Pin, PutMode, PutOptions, RequestTally, Sent, StoreError,
+    StoreMetrics, StoreOp, Version,
 };
 
 const BUCKET: &str = "ravel-fake";
@@ -331,6 +335,198 @@ async fn the_gcs_adapter_records_every_billed_count_but_cancelled() {
     let received = |op| billed(op).wire_bytes_received.counted().expect("counted");
     assert!(received(StoreOp::Get) >= 3, "the range");
     assert!(received(StoreOp::List) > 0, "the page");
+}
+
+/// How many requests of each [`Sent`] the histogram has for `op`.
+fn observed(metrics: &StoreMetrics, op: StoreOp) -> [u64; 3] {
+    Sent::ALL.map(|sent| metrics.attempt_latency(op, sent).count())
+}
+
+/// A put whose first request hangs 300 ms, fails and is sent again is one call
+/// and two observations, the slow one under `first`. A put dropped while its
+/// request is open is one more observation and no call.
+#[tokio::test]
+async fn store_attempt_histogram_times_each_request() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = InstrumentedStore::with_metrics(
+        GcsStore::with_metrics(fake.config(), Arc::clone(&metrics)).expect("store"),
+        Arc::clone(&metrics),
+    );
+    let put = |key| store.put(key, Bytes::from_static(b"v"), PutOptions::default());
+
+    fake.hold_next(Duration::from_millis(300), 1);
+    fake.fail_next(503, 1);
+    put("h/slow").await.expect("the 503 is retried");
+
+    assert_eq!(fake.holds_fired(), 1);
+    assert_eq!(puts_of(&fake, "h/slow").len(), 2, "the 503 and the resend");
+    assert_eq!(observed(&metrics, StoreOp::Put), [1, 1, 0]);
+    let first = metrics.attempt_latency(StoreOp::Put, Sent::First);
+    assert!(first.nanos_total >= 300_000_000, "{first:?}");
+    for (bound, count) in LATENCY_BUCKET_BOUNDS_MICROS
+        .iter()
+        .zip(first.micros_buckets)
+        .filter(|(bound, _)| **bound <= 250_000)
+    {
+        assert_eq!(count, 0, "bucket {bound} us: {first:?}");
+    }
+    let calls = || {
+        let put = metrics.snapshot().put;
+        let count: u64 = put.latency_micros_buckets.iter().sum();
+        (count, put.latency_nanos_total)
+    };
+    let (count, nanos) = calls();
+    assert_eq!(count, 1, "one call");
+    assert!(nanos >= 300_000_000, "{nanos}");
+    for op in StoreOp::ALL.into_iter().filter(|op| *op != StoreOp::Put) {
+        assert_eq!(observed(&metrics, op), [0, 0, 0], "{op:?}");
+    }
+
+    fake.hold_next(Duration::from_secs(5), 1);
+    let dropped = tokio::time::timeout(Duration::from_millis(200), put("h/dropped")).await;
+    assert!(dropped.is_err(), "the put is still held: {dropped:?}");
+
+    assert_eq!(fake.holds_fired(), 2);
+    assert_eq!(observed(&metrics, StoreOp::Put), [2, 1, 0]);
+    let with_dropped = metrics.attempt_latency(StoreOp::Put, Sent::First);
+    let open = with_dropped.nanos_total - first.nanos_total;
+    assert!(open >= 100_000_000, "{open}");
+    let billed = metrics.snapshot().billed.op(StoreOp::Put);
+    assert_eq!(billed.cancelled, Count::Counted(1));
+    assert_eq!(calls(), (count, nanos), "a dropped call has no latency");
+    assert_agrees_with_billed_counts(&metrics);
+}
+
+#[tokio::test]
+async fn attempt_histogram_retry_count_equals_the_retries_family() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = GcsStore::with_metrics(fake.config(), Arc::clone(&metrics)).expect("store");
+
+    fake.fail_next(503, 1);
+    let data = Bytes::from_static(b"value");
+    store
+        .put("a/k", data, PutOptions::default())
+        .await
+        .expect("put");
+    fake.fail_next(503, 1);
+    store.get("a/k", GetRange::Range(1, 4)).await.expect("get");
+    fake.fail_next(503, 2);
+    store.list("a/", None).await.expect("list");
+    store.head("a/k").await.expect("head");
+    store.delete("a/k").await.expect("delete");
+
+    let retries = StoreOp::ALL.map(|op| metrics.attempt_latency(op, Sent::Retry).count());
+    assert_eq!(retries, [1, 1, 0, 2, 0, 0]);
+    assert_agrees_with_billed_counts(&metrics);
+}
+
+/// The connector's own client, observing requests to `authority` only.
+fn connector_client(
+    metrics: &Arc<StoreMetrics>,
+    authority: &str,
+) -> object_store::client::HttpClient {
+    S3HttpConnector::new(Arc::clone(metrics), Arc::new(ObservedStoreTime::default()))
+        .only_for_authority(authority)
+        .connect(&ClientOptions::new().with_allow_http(true))
+        .expect("client")
+}
+
+fn get_request(url: String) -> object_store::client::HttpRequest {
+    axum::http::Request::builder()
+        .uri(url)
+        .body(HttpRequestBody::from(Bytes::new()))
+        .expect("request")
+}
+
+#[tokio::test]
+async fn a_send_outside_one_request_is_observed_as_unknown() {
+    let fake = fake().await;
+    let metrics = Arc::new(StoreMetrics::default());
+    let authority = store_authority(Some(fake.endpoint())).expect("authority");
+    let client = connector_client(&metrics, &authority);
+
+    let sent = client.execute(get_request(format!("{}/{BUCKET}/k", fake.endpoint())));
+    let answer = connector::scope(StoreOp::Get, sent).await;
+    assert!(answer.is_ok(), "{answer:?}");
+
+    assert_eq!(observed(&metrics, StoreOp::Get), [0, 0, 1]);
+    let billed = metrics.snapshot().billed.op(StoreOp::Get);
+    assert_eq!(billed.retries, Count::NotCounted);
+}
+
+#[tokio::test]
+async fn a_request_to_another_authority_is_not_observed() {
+    let elsewhere = FakeGcs::start("token").await.expect("bind");
+    let metrics = Arc::new(StoreMetrics::default());
+    let client = connector_client(&metrics, "store.example");
+
+    let sent = client.execute(get_request(format!("{}/token/k", elsewhere.endpoint())));
+    let answer = connector::scope(StoreOp::Get, connector::one_request(sent)).await;
+    assert!(answer.is_ok(), "{answer:?}");
+
+    assert_eq!(elsewhere.requests().len(), 1, "it was sent");
+    for op in StoreOp::ALL {
+        assert_eq!(observed(&metrics, op), [0, 0, 0], "{op:?}");
+        assert_eq!(metrics.snapshot().op(op).attempts, 0, "{op:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_put_request_open_one_second_logs_store_request_slow() {
+    let (capture, _default) = EventCapture::install();
+    let fake = fake().await;
+    let store = store(&fake);
+    let put = |key| store.put(key, Bytes::from_static(b"v"), PutOptions::default());
+    put("s/quick").await.expect("put");
+
+    fake.hold_next(Duration::from_millis(1_100), 2);
+    let (slow, read) = tokio::join!(put("s/slow"), store.get("s/quick", GetRange::Full));
+    slow.expect("put");
+    read.expect("get");
+    assert_eq!(fake.holds_fired(), 2, "the put and the get");
+
+    let events = capture.events(tracing::Level::DEBUG, "store request slow");
+    assert_eq!(events.len(), 1, "{events:?}");
+    let field = |name: &str| events[0].get(name).map(String::as_str);
+    let sent = puts_of(&fake, "s/slow");
+    assert_eq!(field("key"), Some(sent[0].path.as_str()));
+    assert_eq!(field("sent"), Some("first"));
+    assert_eq!(field("outcome"), Some("200"));
+    let open_ms: u64 = field("open_ms")
+        .expect("open_ms")
+        .parse()
+        .expect("a number");
+    assert!(open_ms >= 1_000, "{open_ms}");
+    assert_eq!(
+        field("remote_addr"),
+        fake.endpoint().strip_prefix("http://")
+    );
+}
+
+/// A hold and a failure go to the requests in the order they arrive: the held
+/// request keeps the failure queued with it, and one that arrives during the
+/// wait gets neither.
+#[tokio::test]
+async fn a_held_request_gets_its_own_failure() {
+    let fake = fake().await;
+    let store = store(&fake);
+    fake.insert_object("f/k", &b"v"[..]);
+    fake.hold_next(Duration::from_millis(200), 1);
+    fake.fail_next(403, 1);
+
+    let held = store.get("f/k", GetRange::Full);
+    let later = async {
+        while fake.holds_fired() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        store.get("f/k", GetRange::Full).await
+    };
+    let (held, later) = tokio::join!(held, later);
+    assert!(matches!(held, Err(StoreError::AccessDenied(_))), "{held:?}");
+    assert!(later.is_ok(), "{later:?}");
+    assert_eq!(fake.holds_fired(), 1);
 }
 
 #[tokio::test]
