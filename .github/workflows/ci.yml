@@ -1095,7 +1095,7 @@ jobs:
       # infrastructure loss.
       fail-fast: false
       matrix:
-        area: [agents, catalog, commit, common, lifecycle, maintenance, resharding]
+        area: [agents, catalog, commit, common, lifecycle, maintenance, resharding, rollup]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1194,7 +1194,7 @@ jobs:
       # matrix above; the marker step below is what asserts that, by comparing
       # the marker names (each written by the matrix entry that produced it)
       # against this value.
-      EXPECTED: agents catalog commit common lifecycle maintenance resharding
+      EXPECTED: agents catalog commit common lifecycle maintenance resharding rollup
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
