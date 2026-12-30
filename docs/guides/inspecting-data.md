@@ -986,6 +986,10 @@ several reads, and is `unavailable` in each of these cases:
   count is known.
 - No provisioning record exists, and the listing of the tenant failed.
 
+When the maintain workers cannot be read and a read of the tenant (a
+provisioning record or the listing) failed as well, the error of `ownership`
+names both, the maintain workers first, separated by `; `.
+
 When a provisioning record cannot be read and another signal's shard count is
 known, `ownership` stays `ok` and shows the owners it can compute. The failed
 signal is a `not_enumerated` row with the error beside it, `complete` is `false`,
