@@ -978,6 +978,9 @@ async fn an_undecodable_head_withholds_done_for_an_ungated_request() {
         let store = CountingStore::new(world.mem.clone());
         let held = complete(&store, &bucket, requests).await;
         assert_held(&held, &[&request], RollupHold::HeadUnreadable, what);
+        for out in judge_all(mem, &[OLD_HOUR], requests).await {
+            assert_held(&out, &[&request], RollupHold::HeadUnreadable, what);
+        }
         assert_eq!(
             store.gets_matching("/catalog/"),
             BTreeMap::from([(head_key(), 1)]),
