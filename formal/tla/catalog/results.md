@@ -42,12 +42,17 @@ late-commit fence note in the Bands section says.
 | negative/overlap-nonvacuity.cfg | Spec | first counterexample | n/a | NoOverlappingL1Output violated (probe), exit 12 | 20260904T191103Z-603bb3e163736f80cd14b07574344d946567a739 |
 | negative/plan-takes-late-record.cfg | Spec | first counterexample | n/a | PlanLeavesLateRecordsOut violated, exit 12 | direct TLC run, 2026-11-28 |
 | negative/late-record-left-out-nonvacuity.cfg | Spec | first counterexample | n/a | NoLateRecordLeftOut violated (probe), exit 12 | direct TLC run, 2026-11-28 |
+| negative/late-recreate-nonvacuity.cfg | Spec | first counterexample | n/a | NoLateRecreate violated (probe), exit 12 | 2026-12-30 (see the late re-create note below) |
+| negative/late-recreate-fence-off-nonvacuity.cfg | Spec | first counterexample | n/a | NoLateRecreate violated (probe), exit 12 | 2026-12-30 (see the late re-create note below) |
+| counterexamples/late-recreate-plan-leaves-late-records-out.cfg | Spec (safety, `LateRecreate` on, no lane runs it) | first counterexample | n/a | PlanLeavesLateRecordsOut violated, exit 12: a finding, not a control | direct TLC run, 2026-12-30 (see the late re-create note below) |
 
-The twenty-three `negative/` configs each flip exactly one switch (or, for
+The twenty-five `negative/` configs each flip exactly one switch (or, for
 `carryforward-nonvacuity.cfg`, `frontier-reconcile-nonvacuity.cfg`,
 `compaction-loser-diverged-nonvacuity.cfg`, `head-corruption-nonvacuity.cfg`,
 `part-unreadable-nonvacuity.cfg`, `entry-undecodable-nonvacuity.cfg`,
-`overlap-nonvacuity.cfg`, and `late-record-left-out-nonvacuity.cfg`, check a
+`overlap-nonvacuity.cfg`, `late-record-left-out-nonvacuity.cfg`,
+`late-recreate-nonvacuity.cfg`, and
+`late-recreate-fence-off-nonvacuity.cfg`, check a
 refuted probe) and must exit 12 reporting
 exactly the named property; each `.expect` pins that exit code and
 property, and the negative lane fails if any config passes or reports a
@@ -507,3 +512,83 @@ the fold seal, in which a commit lands late. Paired non-vacuity probe:
 `negative/late-record-left-out-nonvacuity.cfg`, same bounds, checks
 `NoLateRecordLeftOut`. `negative/plan-takes-late-record.cfg` uses the same
 bounds with `PlanTakesLateRecord = TRUE`.
+
+## Late re-create (issue #5567 task 13, issue #5695)
+
+The late re-create note. `DoLateRecreate` and its switch `LateRecreate` were
+added with the witness `relanded` and the probe pair `LateRecreateExercised`
+and `NoLateRecreate`. Result: a finding. With the action on, the fence on and
+the invariant list of `positive/plan-leaves-late-record-out.cfg`, TLC reports
+`PlanLeavesLateRecordsOut` violated at depth 7; the trace and its reading
+are in `counterexamples/late-recreate-plan-leaves-late-records-out.md`. The
+config that shows it is kept beside that note and no lane runs it, so no
+`bands.tsv` row was added and the positive lane still holds one config.
+
+Every figure below is TLC 1.7.4 on OpenJDK 25.0.1, `-workers 2`, `-Xmx2g`,
+on an arm64 macOS host (Apple M5 Pro), 2026-12-30, on the tree of the commit
+that adds this section, which is built on main at `2aea97dd7`. The host was
+shared with other work, so the seconds are not a benchmark.
+
+| Config | States generated | Distinct | Depth | Seconds | Result |
+|---|---|---|---|---|---|
+| smoke.cfg, before any edit (main at `2aea97dd7`) | 18872791 | 3905496 | 33 | 257 | PASS |
+| smoke.cfg, `ci -a catalog` | 18872791 | 3905496 | 33 | 184 | PASS, inside its band |
+| positive/plan-leaves-late-record-out.cfg, `ci -a catalog` | 2361719 | 790769 | 29 | 21 | PASS, inside its band |
+| exhaustive.cfg, `exhaustive -a catalog` | 15547464 | 3986424 | 31 | 1548 | PASS, inside its band |
+| negative/late-recreate-nonvacuity.cfg, direct | 1215 | 812 | 7 | 1 | NoLateRecreate violated, exit 12 |
+| negative/late-recreate-fence-off-nonvacuity.cfg, direct | 1431 | 974 | 8 | 1 | NoLateRecreate violated, exit 12 |
+| counterexamples/late-recreate-plan-leaves-late-records-out.cfg, direct | 1160 | 775 | 7 | 1 | PlanLeavesLateRecordsOut violated, exit 12 |
+| the same config less `INVARIANT PlanLeavesLateRecordsOut`, direct, not checked in | 9366997 | 2457777 | 32 | 84 | PASS, fourteen invariants |
+
+The counts of a run that stops at its first violation differ from run to
+run with two workers: in the `ci -a catalog` run the two probes printed
+1270 and 844, and 1433 and 973. That run reported all twenty-five negative
+configs violated as expected and the traceability lane resolving 27 rows.
+
+With `LateRecreate = FALSE` the action is disabled and `relanded` never
+changes, so smoke, exhaustive and the positive config print the distinct
+counts and depths they printed before the change (smoke on the untouched
+tree in the first row; exhaustive and the positive config against the
+3986424 at depth 31 and the 790769 at depth 29 recorded above). No band
+moved.
+
+Bounds of the finding's config: those of
+`positive/plan-leaves-late-record-out.cfg`, unchanged (`Hours = {0}`,
+`Records = {rA, rB}`, `CompIds = {g1}`, `MaxClock = 3`, `MaxOps = 3`,
+`FoldSealDelay = 1`, `MaintSealDelay = 0`, `ProtectionHorizon = 1`). They
+already reach the action: a commit at clock 0, the compaction at clock 1,
+the sweep and the late create at clock 2. `DoLateRecreate` is not charged to
+`MaxOps`. `relanded` only grows and `l0` is bounded, so the graph is finite
+without the charge, and the run with the one invariant removed finished in
+84 seconds. Uncharged, a record can be swept and land again any number of
+times, and these bounds reach a second landing: after the first one the
+sweep's guards hold again (the compaction record names the record, its
+horizon has passed, no HEAD names it), and the create after that sweep
+returns to the state the first landing left, since `relanded` is a set. No
+probe asserts the second landing on its own.
+
+What the runs show. At these bounds a commit record that lands again after
+the sweep puts the store in a state where a used compaction record names a
+record stamped late, which `PlanLeavesLateRecordsOut` forbids, and the
+other fourteen invariants of the config hold over the whole graph with the
+action on. What they do not show: anything past one hour, two record
+identities, one compaction identity and a clock of 3; a second compaction of
+the hour, which needs a second compaction identity; or a data object that
+lands again without its commit record, since an L0 entry stands for both.
+A bounded model check is not a proof, and nothing here shows the code safe
+against a late create.
+
+The probes were shown to tell wrong models of the action apart, one edit at
+a time, each through `scripts/check-tla.sh negative -a catalog`:
+
+| Wrong model | Probe that failed its expectation | Harness line |
+|---|---|---|
+| guard `r \in l0[H]` in place of `r \notin l0[H]` | both | `catalog negative late-recreate-nonvacuity: expected exit=12 violating NoLateRecreate, got exit=0` (and the same line for the fence-off probe) |
+| guard `~PlanTakesLateRecord` added | fence-off only | `catalog negative late-recreate-fence-off-nonvacuity: expected exit=12 violating NoLateRecreate, got exit=0` |
+| guard `~FoldSealed(H)` added | both | the two lines of the first row |
+
+In the third row both fail because the sweep cannot run before the fold
+seal: `ASSUME ProtectionHorizon >= FoldSealDelay` puts it at or after that
+tick. A config left without `LateRecreate` does not start: TLC prints
+`Error: The constant parameter LateRecreate is not assigned a value by the
+configuration file.` and exits 151.

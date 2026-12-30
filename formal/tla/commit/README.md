@@ -54,6 +54,12 @@ here models segment contents, series identity or query evaluation.
 - Cross-shard atomicity and ordering, which Ravel does not offer. The model
   must be able to **reach** a state with one shard durable and another not;
   see the reachability obligations below.
+- A create that lands late after maintenance deleted its key. A create of a
+  published flush's data key or commit key that the store applies late is a
+  no-op in this model: nothing here deletes a key, and `PutCreateIfAbsent`
+  on a present key leaves the store unchanged. The case after a sweep is
+  the catalog area's `DoLateRecreate`
+  (`../catalog/counterexamples/late-recreate-plan-leaves-late-records-out.md`).
 
 ## Where the client resend fires
 

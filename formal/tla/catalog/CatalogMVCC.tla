@@ -44,6 +44,8 @@
 (*               and retries once on invalidation                             *)
 (*   environment ticks the clock, corrupts HEAD, or writes an unsupported    *)
 (*               HEAD version                                                 *)
+(*   store       under LateRecreate only, applies a commit record create     *)
+(*               again after the sweep deleted the record                    *)
 (*                                                                           *)
 (* Two seal predicates are modeled distinctly (RECONNAISSANCE F1): the       *)
 (* folder's fold watermark adds FoldSealDelay (fold_safety_margin folded in) *)
@@ -103,18 +105,27 @@ CONSTANTS
     PlanTakesLateRecord,  \* a compaction plans a commit that landed after the maintain seal
     \* --- state-space budget switch (default TRUE; FALSE only where a config
     \* needs the smaller graph) ---
-    EnableDeletePathCorruption \* DoCorruptPart/DoPoisonEntry may fire at all;
+    EnableDeletePathCorruption, \* DoCorruptPart/DoPoisonEntry may fire at all;
                                 \* see the comment beside them
+    \* --- environment switch (default FALSE) ---
+    LateRecreate        \* DoLateRecreate may fire at all: the store applies,
+                        \* after the sweep, a commit record create the writer
+                        \* sent before. FALSE in every config a lane runs to
+                        \* PASS: with it on, PlanLeavesLateRecordsOut is
+                        \* violated (counterexamples/
+                        \* late-recreate-plan-leaves-late-records-out.md), and
+                        \* with it off the action is disabled
 
 ASSUME NoContent \in Content
 ASSUME Keys # {}
 ASSUME Hours # {} /\ Records # {} /\ CompIds # {}
 ASSUME MaxClock \in Nat /\ MaxOps \in Nat
-\* The late flag (late, below) is kept per identity, so an identity swept from
-\* an hour must not be committed into that hour again. A sweep runs at least
+\* The late flag (late, below) is kept per identity. A sweep runs at least
 \* ProtectionHorizon after a compaction that ran no earlier than the
 \* maintenance seal, so this bound puts it at or past the fold seal, after
-\* which DoCommit refuses the hour.
+\* which DoCommit refuses the hour: DoCommit never puts a swept identity back
+\* into its hour. DoLateRecreate is the one action that does, and only under
+\* LateRecreate; it stamps the identity again when it lands.
 ASSUME ProtectionHorizon >= FoldSealDelay
 
 VARIABLES
@@ -138,8 +149,10 @@ VARIABLES
     entryUndecodable, \* [Hours -> BOOLEAN]: H's covering part carries an entry whose identity cannot be decoded
     partCorruptionUsed,  \* ghost: a part was marked unreadable (bounds state, one-shot)
     entryCorruptionUsed, \* ghost: an entry was marked undecodable (bounds state, one-shot)
-    late              \* [Hours -> SUBSET Records]: L0 identities whose commit record the
+    late,             \* [Hours -> SUBSET Records]: L0 identities whose commit record the
                       \* store stamped once H was maintenance-sealed (ADR-4561 R2)
+    relanded          \* witness: [Hours -> SUBSET Records], the L0 identities a late
+                      \* create put back after a sweep; only DoLateRecreate writes it
 
 INSTANCE RavelObjectStore
 
@@ -421,6 +434,7 @@ TypeOK ==
     /\ partCorruptionUsed \in BOOLEAN
     /\ entryCorruptionUsed \in BOOLEAN
     /\ late \in [Hours -> SUBSET Records]
+    /\ relanded \in [Hours -> SUBSET Records]
 
 NoTomb == [H \in Hours |-> FALSE]
 
@@ -451,6 +465,7 @@ Init ==
     /\ partCorruptionUsed = FALSE
     /\ entryCorruptionUsed = FALSE
     /\ late = [H \in Hours |-> {}]
+    /\ relanded = [H \in Hours |-> {}]
 
 \* --- ingest: publish an L0 commit record ------------------------------------
 \* crates/ravel-commit/src/publish.rs::publish::put_data_object. Commits land
@@ -471,6 +486,38 @@ DoCommit(H, r) ==
     /\ late' = [late EXCEPT ![H] = IF MaintSealed(H) THEN @ \cup {r} ELSE @ \ {r}]
     /\ budget' = budget + 1
     /\ UNCHANGED <<clock, crec, lastCompact, tomb, head, snapParts, foldStage, qy, lastHead,
+                   lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
+                   partCorruptionUsed, entryCorruptionUsed, relanded>>
+    /\ UNCHANGED svTuple
+
+\* --- store: a commit record create lands again after the sweep ---------------
+\* crates/ravel-commit/src/publish.rs::publish_deferring_evidence PUTs the
+\* commit record CreateIfAbsent. A writer stops waiting for a create it sent
+\* in three ways: the request times out, it is answered 5xx, or its future is
+\* dropped. Nothing bounds how late the store applies such a request. While
+\* the key exists the create fails its precondition and changes nothing, which
+\* is a stutter step and is not an action here. Once DoSweepSuperseded has
+\* deleted the record the create succeeds: r is in l0[H] again, and the store
+\* stamps it as it lands, so late follows the expression DoCommit uses. An L0
+\* entry stands for the commit record and its data object together.
+\*
+\* The action has no guard on the fold seal, the maintenance seal, the
+\* tombstone, HEAD or the clock, and none on PlanTakesLateRecord: the store
+\* applies a create whatever maintenance has done, and the fence decides what
+\* a compaction plans, not what the store accepts. It is not charged to
+\* budget: relanded only grows and l0 is bounded, so the graph is finite
+\* without the bound, and a sweep can take the same identity again and let it
+\* land again any number of times. relanded gains exactly what the create
+\* added to the store, so it records what the store did, not that the action
+\* ran.
+DoLateRecreate(H, r) ==
+    /\ LateRecreate
+    /\ r \in SupersededInputs(H)
+    /\ r \notin l0[H]
+    /\ l0' = [l0 EXCEPT ![H] = @ \cup {r}]
+    /\ late' = [late EXCEPT ![H] = IF MaintSealed(H) THEN @ \cup {r} ELSE @ \ {r}]
+    /\ relanded' = [relanded EXCEPT ![H] = @ \cup ({r} \ l0[H])]
+    /\ UNCHANGED <<clock, budget, crec, lastCompact, tomb, head, snapParts, foldStage, qy, lastHead,
                    lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
                    partCorruptionUsed, entryCorruptionUsed>>
     /\ UNCHANGED svTuple
@@ -507,7 +554,7 @@ DoCompact(H, g) ==
     /\ budget' = budget + 1
     /\ UNCHANGED <<clock, l0, lastCompact, tomb, head, snapParts, foldStage, qy,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* A second compactor reaches PUT after the winner already published this record
@@ -559,7 +606,7 @@ DoCompactLoser(H, g) ==
         /\ lastCompact' = [loserFired |-> TRUE, outcome |-> outcome]
     /\ UNCHANGED <<clock, budget, l0, tomb, head, snapParts, foldStage, qy,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* --- folder: read HEAD and stage a fold -------------------------------------
@@ -586,7 +633,7 @@ DoFoldStart(f) ==
                                    THEN head.wm - ReconcileWindow ELSE -1]]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, qy, lastHead,
                    lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* crates/ravel-catalog/src/fold.rs::part_object_key: the snapshot part is
@@ -599,7 +646,7 @@ DoFoldPutPart(f) ==
     /\ foldStage' = [foldStage EXCEPT ![f].partWritten = TRUE]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, qy, lastHead,
                    lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* crates/ravel-catalog/src/fold.rs::Catalog::get_head with MAX_HEAD_CAS_ATTEMPTS:
@@ -641,7 +688,7 @@ DoFoldCas(f) ==
         /\ foldStage' = [foldStage EXCEPT ![f] = ClearedStage]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, snapParts, qy,
                    lastDelete, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
 
 \* --- rival folder: a concurrent process wins the HEAD CAS -------------------
 \* crates/ravel-catalog/src/fold.rs::get_head::MAX_HEAD_CAS_ATTEMPTS. A second
@@ -670,7 +717,7 @@ DoRivalFoldWin ==
             /\ maxValidWm' = IF w > maxValidWm THEN w ELSE maxValidWm
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, foldStage, qy,
                    lastDelete, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
 
 \* A folder crash between staging and the CAS: HEAD is untouched, and the
 \* published part is left orphaned in snapParts for a later catalog-object sweep.
@@ -679,7 +726,7 @@ DoFoldCrash(f) ==
     /\ foldStage' = [foldStage EXCEPT ![f] = ClearedStage]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, qy, lastHead,
                    lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* A fold that outran the protection horizon (its listing is older than the
@@ -693,7 +740,7 @@ DoFoldRebase(f) ==
     /\ foldStage' = [foldStage EXCEPT ![f] = ClearedStage]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, qy, lastHead,
                    lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* --- reconcile off a plain tick (negative control only) ---------------------
@@ -711,7 +758,7 @@ DoReconcileTick ==
                         tombAtWrite |-> tomb, reconcileLo |-> -1, frontierReconciled |-> {}]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, snapParts, foldStage, qy,
                    lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* A valid HEAD names the L0 identity r in hour H.
@@ -756,7 +803,7 @@ DoSweepSuperseded(H, g) ==
                       partUnreadable |-> partUnreadable[H], entryUndecodable |-> entryUndecodable[H]]
     /\ UNCHANGED <<clock, budget, crec, lastCompact, tomb, head, snapParts, foldStage, qy,
                    lastHead, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* crates/ravel-maintain/src/sweep.rs::sweep_unreferenced_catalog_objects reads
@@ -778,7 +825,7 @@ DoSweepCatalogObjects ==
                       partUnreadable |-> FALSE, entryUndecodable |-> FALSE]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, foldStage, qy, lastHead,
                    maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* --- environment: a covering snapshot part becomes unreadable ---------------
@@ -804,7 +851,7 @@ DoCorruptPart ==
         /\ partCorruptionUsed' = TRUE
         /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage, qy,
                        lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed,
-                       entryUndecodable, entryCorruptionUsed, late>>
+                       entryUndecodable, entryCorruptionUsed, late, relanded>>
         /\ UNCHANGED svTuple
 
 \* --- environment: a covering part's entry identity becomes undecodable ------
@@ -825,7 +872,7 @@ DoPoisonEntry ==
         /\ entryCorruptionUsed' = TRUE
         /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage, qy,
                        lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed,
-                       partUnreadable, partCorruptionUsed, late>>
+                       partUnreadable, partCorruptionUsed, late, relanded>>
         /\ UNCHANGED svTuple
 
 \* --- retention: tombstone a bucket ------------------------------------------
@@ -839,7 +886,7 @@ DoTombstone(H) ==
     /\ tomb' = [tomb EXCEPT ![H] = TRUE]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, head, snapParts, foldStage, qy,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* --- query: resolve, pin, retry once ----------------------------------------
@@ -861,7 +908,7 @@ DoQueryResolve ==
                headStatusAtResolve |-> head.status]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* A pinned entry whose object was swept forces one re-resolve; a second miss is
@@ -881,7 +928,7 @@ DoQueryRun ==
                 ELSE qy' = [qy EXCEPT !.phase = "invalid"]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* A pinned snapshot must not change under a query mid-attempt. Enabled only
@@ -894,7 +941,7 @@ DoQueryTamper ==
     /\ qy' = [qy EXCEPT !.pinned = qy.pinned \ {CHOOSE c \in qy.pinned : TRUE}]
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* --- environment ------------------------------------------------------------
@@ -903,7 +950,7 @@ DoTick ==
     /\ clock' = clock + 1
     /\ UNCHANGED <<budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage, qy,
                    lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* HEAD bytes become undecodable; the object stays present (same version). The
@@ -918,7 +965,7 @@ DoCorruptHead ==
     /\ corruptionUsed' = TRUE
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, snapParts, foldStage, qy,
                    lastDelete, maxValidWm, unsupportedUsed,
-                   partUnreadable, entryUndecodable, partCorruptionUsed, entryCorruptionUsed, late>>
+                   partUnreadable, entryUndecodable, partCorruptionUsed, entryCorruptionUsed, late, relanded>>
     /\ UNCHANGED svTuple
 
 \* A newer-format writer publishes an unsupported HEAD version (object present,
@@ -934,10 +981,11 @@ DoUnsupportedHead ==
     /\ unsupportedUsed' = TRUE
     /\ UNCHANGED <<clock, budget, l0, crec, lastCompact, tomb, snapParts, foldStage, qy,
                    lastDelete, maxValidWm, corruptionUsed,
-                   partUnreadable, entryUndecodable, partCorruptionUsed, entryCorruptionUsed, late>>
+                   partUnreadable, entryUndecodable, partCorruptionUsed, entryCorruptionUsed, late, relanded>>
 
 Next ==
     \/ \E H \in Hours, r \in Records : DoCommit(H, r)
+    \/ \E H \in Hours, r \in Records : DoLateRecreate(H, r)
     \/ \E H \in Hours, g \in CompIds : DoCompact(H, g)
     \/ \E H \in Hours, g \in CompIds : DoCompactLoser(H, g)
     \/ \E f \in Folders : DoFoldStart(f)
@@ -962,7 +1010,7 @@ Next ==
 vars == <<store, lastModified, versionCounter, uploads, listState,
           clock, budget, l0, crec, lastCompact, tomb, head, snapParts, foldStage, qy,
           lastHead, lastDelete, maxValidWm, corruptionUsed, unsupportedUsed, partUnreadable, entryUndecodable,
-                   partCorruptionUsed, entryCorruptionUsed, late>>
+                   partCorruptionUsed, entryCorruptionUsed, late, relanded>>
 
 Spec == Init /\ [][Next]_vars
 
@@ -1014,8 +1062,11 @@ CompactionRecordImmutable ==
 
 \* No published compaction record names a commit record its hour holds as
 \* late (ADR-4561 R4). Store-derived: reads the L1 compaction-record plane and
-\* the commit records' stamps, which DoCommit sets from the clock whatever any
-\* switch says. (Broken by PlanTakesLateRecord.)
+\* the commit records' stamps, which DoCommit and DoLateRecreate set from the
+\* clock whatever PlanTakesLateRecord says. (Broken by PlanTakesLateRecord.
+\* Also violated with LateRecreate on and no mutant: a record that was on time
+\* when it was planned is stamped late when it lands again, see
+\* counterexamples/late-recreate-plan-leaves-late-records-out.md.)
 PlanLeavesLateRecordsOut ==
     \A H \in Hours : \A g \in CompIds :
         crec[H][g].used => crec[H][g].in \cap late[H] = {}
@@ -1249,6 +1300,18 @@ LateRecordLeftOutExercised ==
         crec[H][g].used /\ crec[H][g].leftOut # {}
 
 NoLateRecordLeftOut == ~LateRecordLeftOutExercised
+
+\* Non-vacuity probe for DoLateRecreate. True once a late create put back an
+\* identity the sweep had deleted (the relanded witness). Used only as a
+\* refuted control: NoLateRecreate is checked as an INVARIANT in
+\* negative/late-recreate-nonvacuity.cfg (the fence on) and
+\* negative/late-recreate-fence-off-nonvacuity.cfg (the fence off), at the
+\* bounds of counterexamples/late-recreate-plan-leaves-late-records-out.cfg;
+\* TLC reporting it violated proves the action fires on a swept identity
+\* under either setting. No safety invariant reads relanded.
+LateRecreateExercised == \E H \in Hours : relanded[H] # {}
+
+NoLateRecreate == ~LateRecreateExercised
 
 ----------------------------------------------------------------------------
 \* Named temporal properties (checked against FairSpec only).
