@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use ravel_catalog::{
     DecodedPart, PartLimits, PartTenantError, RollupDay, RollupManifest, decode_head,
-    decode_part_for_tenant,
+    decode_part_for_tenant, stale_rollup_hours,
 };
 use ravel_commit::keys;
 use ravel_object_store::{GetRange, ObjectMeta, ObjectStoreBackend, StoreError, list_all};
@@ -51,7 +51,7 @@ use crate::config::CompactorConfig;
 use crate::count_index_gc::{RefusedCountIndexLists, catalog_ref_object, live_index_refs};
 use crate::error::{MaintainError, Result};
 use crate::read_gate::MaintainReadGate;
-use crate::rollup_reference::{RollupHold, read_rollup_manifest, stale_event_hours};
+use crate::rollup_reference::{RollupHold, read_rollup_manifest};
 use crate::unnamed_marker::{
     MarkerAnchor, MarkerReapOutcome, PinnedQueryWindow, UnnamedMarker, put_marker, reap_listed,
 };
@@ -527,10 +527,23 @@ impl SnapshotReachability {
             let compared = self
                 .read_gate
                 .run(ReadSite::Reachability, size, move || {
-                    let days: Vec<&RollupDay> =
-                        uncompared.iter().map(|&i| &manifest.days[i]).collect();
-                    let hours = stale_event_hours(&days, &parts)?;
-                    Ok::<Vec<_>, MaintainError>(days.iter().map(|d| d.day).zip(hours).collect())
+                    uncompared
+                        .into_iter()
+                        .map(|i| {
+                            let day = &manifest.days[i];
+                            let entries = parts
+                                .iter()
+                                .map(|(part_ref, part)| (part_ref, part.entries.as_slice()));
+                            let hours = stale_rollup_hours(day, entries).map_err(|err| {
+                                MaintainError::Invariant(format!(
+                                    "erasure completion: the coverage of rollup day {} cannot be \
+                                     computed from HEAD's entries: {err}",
+                                    day.day
+                                ))
+                            })?;
+                            Ok((day.day, hours))
+                        })
+                        .collect::<Result<Vec<_>>>()
                 })
                 .await??;
             stale_hours.extend(compared);

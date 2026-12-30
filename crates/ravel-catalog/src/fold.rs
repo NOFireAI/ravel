@@ -58,6 +58,7 @@ use crate::tenant_config::DeclaredTypedColumn;
 
 mod count_index_refs;
 use count_index_refs::CountIndexRefs;
+mod rollup_carry;
 mod series_index;
 pub use series_index::SeriesIndexOverCapPart;
 pub(crate) use series_index::{
@@ -529,6 +530,21 @@ pub struct FoldReport {
     /// bucket. A bucket's L0 record reads run concurrently under
     /// `fold_bucket_concurrency`. Also counted in `get_requests`.
     pub commit_record_gets: u64,
+    /// GETs of the rollup manifest the replaced HEAD names (ADR-0118 decision
+    /// (d) rules 6 and 7), summed over CAS attempts: one per attempt that
+    /// writes a HEAD over one that names a manifest, two when the first read
+    /// is unusable. Zero for a fold over a HEAD that names none. Also counted
+    /// in `get_requests`.
+    pub rollup_manifest_gets: u64,
+    /// GETs that check the bytes a create-if-absent PUT of a rollup object
+    /// found already stored (rule 8). Also counted in `get_requests`.
+    pub rollup_verify_gets: u64,
+    /// LIST pages of the `idx/` walk that finds a day whose part is gone
+    /// (rule 6). Also counted in `list_requests`.
+    pub rollup_list_requests: u64,
+    /// PUTs of a rollup manifest with the dropped days left out. Also counted
+    /// in `put_requests`.
+    pub rollup_manifest_puts: u64,
     /// Lowercase hex blake3 of the HEAD in effect when the fold returned (the
     /// one it published, or on a no-op the one it read and left in place),
     /// re-encoded with `folder_id` set to sixteen zero bytes and
@@ -586,6 +602,12 @@ pub(crate) struct RequestCounters {
     /// Commit, compaction and rewrite record reads the bucket classifier
     /// issued. Also summed into `get_requests`.
     commit_record_gets: u64,
+    /// The rollup requests by kind, each also summed into its total. See the
+    /// [`FoldReport`] fields of the same names.
+    rollup_manifest_gets: u64,
+    rollup_verify_gets: u64,
+    rollup_list_requests: u64,
+    rollup_manifest_puts: u64,
 }
 
 /// HEAD as read at the top of one fold attempt.
@@ -732,8 +754,7 @@ pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) 
 
 /// The key of a rollup manifest (`.rroot`) of a HEAD whose watermark hour is
 /// `watermark_hour`: `idx/<watermark>.<hash16>.rroot`, `hash16` as in
-/// [`rollup_part_object_key`]. Always under the metrics catalog. No production
-/// code calls this one.
+/// [`rollup_part_object_key`]. Always under the metrics catalog.
 pub fn rollup_manifest_object_key(
     tenant: &TenantHash,
     watermark_hour: u32,
@@ -1069,10 +1090,12 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 
 /// The highest version of `family` a fold of `signal` can emit. HEAD carries
 /// a version that follows its content (2 only when a part ref carries a
-/// retired hour), so the highest one, [`HEAD_FOLD_MAX_WRITE_VERSION`], is what
-/// an active version has to be at or above. It is not the highest version this
-/// build reads: the fold names no rollup manifest, so it writes no version 3
-/// HEAD. Every other catalog family has one write version per signal:
+/// retired hour), so the highest one a fold can choose by itself,
+/// [`HEAD_FOLD_MAX_WRITE_VERSION`], is what an active version has to be at or
+/// above. It is not the highest version this build reads: a fold writes a
+/// version 3 HEAD only to carry forward a rollup manifest the HEAD it replaces
+/// names, and checks the policy for 3 when it meets one. Every other catalog
+/// family has one write version per signal:
 /// the fold stamps a key-index leaf [`KEY_INDEX_LEAF_FORMAT_VERSION`], except
 /// that a metrics fold with [`CatalogConfig::metrics_label_index`] and
 /// [`CatalogConfig::metrics_series_index`] both on also writes the
@@ -5257,23 +5280,6 @@ impl Catalog {
                 }
             };
 
-            // Every path past this point can end in a HEAD that replaces this
-            // one, and `new_head` below names no manifest.
-            if let HeadState::Valid { head, .. } = &head_state
-                && let Some(rollups) = &head.rollups
-            {
-                tracing::error!(
-                    tenant = %tenant.to_hex(),
-                    signal = ?signal,
-                    manifest_key = %rollups.key,
-                    "HEAD names a rollup manifest this build's fold cannot carry forward; refusing to fold"
-                );
-                return Err(SnapshotFormatError::HeadNamesRollupManifest {
-                    manifest_key: rollups.key.clone(),
-                }
-                .into());
-            }
-
             // `_previous_charge` holds the previous parts' decode
             // reservations for the rest of this attempt, as long as `entries`
             // holds what they charge for. `previous_parts_attempted` counts
@@ -5799,6 +5805,20 @@ impl Catalog {
                     &head_state,
                 )?);
             }
+            // Past the last return that writes no HEAD and before this
+            // attempt's first PUT. Read again on every attempt: a retry's HEAD
+            // can name another manifest, and a listing judges only the
+            // manifest read before it began.
+            let named_manifest = match &head_state {
+                HeadState::Valid { head, .. } => match &head.rollups {
+                    Some(reference) => {
+                        self.read_named_manifest(tenant, reference, now_ns, &mut counters)
+                            .await?
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
             entries.sort_by(|a, b| {
                 (
                     a.ingest_hour_bucket,
@@ -6722,6 +6742,19 @@ impl Catalog {
                 None => None,
             };
 
+            // `part_refs` holds one ref per span, in span order.
+            let new_parts: Vec<(&SnapshotPartRef, &[SnapshotEntry])> = part_refs
+                .iter()
+                .zip(spans.iter().map(|span| &entries[span.start..span.end]))
+                .collect();
+            let rollups = match &named_manifest {
+                Some(named) => {
+                    self.carry_manifest(tenant, named, &new_parts, watermark_hour, &mut counters)
+                        .await?
+                }
+                None => None,
+            };
+
             let mut new_head = SnapshotHead {
                 format_version: HEAD_FORMAT_VERSION_1,
                 tenant_hash: tenant.0.to_vec(),
@@ -6738,9 +6771,7 @@ impl Catalog {
                 folder_id: folder_id.into_bytes().to_vec(),
                 created_unix_ns: now_ns,
                 shard_generation_count,
-                // No previous HEAD that names a manifest gets here: the fold
-                // refuses it before it loads the snapshot.
-                rollups: None,
+                rollups,
             };
             new_head.format_version = snapshot_format::head_format_version_for(&new_head);
             let head_bytes = snapshot_format::encode_head(&new_head)?;
@@ -6941,6 +6972,10 @@ impl Catalog {
                         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
                         newer_part_peek_gets: counters.newer_part_peek_gets,
                         commit_record_gets: counters.commit_record_gets,
+                        rollup_manifest_gets: counters.rollup_manifest_gets,
+                        rollup_verify_gets: counters.rollup_verify_gets,
+                        rollup_list_requests: counters.rollup_list_requests,
+                        rollup_manifest_puts: counters.rollup_manifest_puts,
                         head_digest,
                         retired_hours: parts_retired_hours(&part_refs),
                     });
@@ -8604,6 +8639,10 @@ fn no_op_report(
         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
         newer_part_peek_gets: counters.newer_part_peek_gets,
         commit_record_gets: counters.commit_record_gets,
+        rollup_manifest_gets: counters.rollup_manifest_gets,
+        rollup_verify_gets: counters.rollup_verify_gets,
+        rollup_list_requests: counters.rollup_list_requests,
+        rollup_manifest_puts: counters.rollup_manifest_puts,
         head_digest,
         retired_hours,
     })
