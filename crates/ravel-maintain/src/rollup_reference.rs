@@ -226,3 +226,135 @@ pub(crate) fn stale_rollup_days(
     }
     Ok(stale)
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use ravel_catalog::{PartLimits, RollupDay, decode_part, encode_part};
+    use ravel_proto::catalog::v1::SnapshotEntry;
+
+    use super::*;
+
+    const DAY: u32 = 20_000;
+
+    /// An entry with content hash `[n; 32]` of ingest hour `ingest_hour` whose
+    /// samples span `min_ns..=max_ns`, both offsets from the start of [`DAY`].
+    fn entry(n: u8, writer_seq: u64, ingest_hour: u32, min_ns: i64, max_ns: i64) -> SnapshotEntry {
+        let start = i64::from(DAY) * 24 * NS_PER_HOUR;
+        SnapshotEntry {
+            level: 0,
+            shard: 0,
+            ingest_hour_bucket: ingest_hour,
+            writer_id: vec![1; 16],
+            writer_epoch: 1,
+            writer_seq,
+            content_hash: vec![n; 32],
+            object_size: 1,
+            min_event_ts_ns: start + min_ns,
+            max_event_ts_ns: start + max_ns,
+            sample_count: 1,
+            series_count: 1,
+            segment_format_version: 7,
+            created_unix_ns: 0,
+            declared_column_stats: Vec::new(),
+        }
+    }
+
+    fn part(
+        entries: &[SnapshotEntry],
+        retired_hours: Vec<u32>,
+    ) -> (SnapshotPartRef, Arc<DecodedPart>) {
+        let watermark = (DAY + 1) * 24;
+        let bytes = encode_part([0; 16], 0, 1, watermark, entries).expect("part encodes");
+        let part = decode_part(&bytes, &PartLimits::default()).expect("part decodes");
+        let part_ref = SnapshotPartRef {
+            key: "part".to_string(),
+            retired_hours,
+            ..Default::default()
+        };
+        (part_ref, Arc::new(part))
+    }
+
+    /// A manifest of [`DAY`] whose sources are `sources`, by event hour, and
+    /// nothing in every other hour.
+    fn manifest(sources: &[(usize, &[[u8; 32]])]) -> RollupManifest {
+        let empty = rollup_coverage_digest(&[]).expect("ascending");
+        let mut coverage_digests = [empty; ROLLUP_HOURS_PER_DAY];
+        for (hour, hashes) in sources {
+            coverage_digests[*hour] = rollup_coverage_digest(hashes).expect("ascending");
+        }
+        RollupManifest {
+            tenant_hash: [0; 16],
+            days: vec![RollupDay {
+                day: DAY,
+                coverage_digests,
+                min_ingest_hour: DAY * 24,
+                max_ingest_hour: DAY * 24 + 23,
+                parts: Vec::new(),
+            }],
+        }
+    }
+
+    /// The hours of [`DAY`] that `sources` states wrongly for `parts`.
+    fn stale_hours(
+        sources: &[(usize, &[[u8; 32]])],
+        parts: &[(SnapshotPartRef, Arc<DecodedPart>)],
+    ) -> Vec<usize> {
+        let stale = stale_rollup_days(&manifest(sources), parts).expect("hashes of 32 bytes");
+        stale.into_iter().flat_map(|day| day.hours).collect()
+    }
+
+    /// A sample exactly on an hour's end belongs to that hour, one nanosecond
+    /// later to the next, and one at the day's start to the day before.
+    #[test]
+    fn an_event_hour_is_left_open_and_right_closed() {
+        let hour = DAY * 24;
+        let parts = [part(
+            &[
+                entry(1, 1, hour, NS_PER_HOUR, NS_PER_HOUR),
+                entry(2, 2, hour, NS_PER_HOUR + 1, NS_PER_HOUR + 1),
+                entry(3, 3, hour, 0, 0),
+                entry(4, 4, hour, 24 * NS_PER_HOUR, 24 * NS_PER_HOUR),
+                entry(5, 5, hour, 24 * NS_PER_HOUR + 1, 24 * NS_PER_HOUR + 1),
+            ],
+            Vec::new(),
+        )];
+        let sources: [(usize, &[[u8; 32]]); 3] =
+            [(0, &[[1; 32]]), (1, &[[2; 32]]), (23, &[[4; 32]])];
+        assert_eq!(stale_hours(&sources, &parts), Vec::<usize>::new());
+        assert_eq!(stale_hours(&[], &parts), vec![0, 1, 23]);
+    }
+
+    /// An entry is a source of every hour its bounds reach, and two entries of
+    /// one content hash, in one part or in two, count once.
+    #[test]
+    fn a_source_counts_once_in_every_hour_it_reaches() {
+        let hour = DAY * 24;
+        let spanning = |seq| entry(9, seq, hour, NS_PER_HOUR, 3 * NS_PER_HOUR);
+        let parts = [
+            part(&[spanning(1), spanning(2)], Vec::new()),
+            part(&[spanning(3), entry(4, 4, hour, 1, 1)], Vec::new()),
+        ];
+        let nine: &[[u8; 32]] = &[[9; 32]];
+        let sources = [(0, [[4; 32], [9; 32]].as_slice()), (1, nine), (2, nine)];
+        assert_eq!(stale_hours(&sources, &parts), Vec::<usize>::new());
+    }
+
+    /// A resolve skips an entry of an ingest hour its part's reference retires,
+    /// so the entry is no source; the same hour in another part still is.
+    #[test]
+    fn an_entry_of_a_retired_hour_is_no_source() {
+        let hour = DAY * 24;
+        let live = [part(&[entry(1, 1, hour, 1, 1)], Vec::new())];
+        let retired = [
+            part(&[entry(1, 1, hour, 1, 1)], vec![hour]),
+            part(&[entry(2, 2, hour, 1, 1)], Vec::new()),
+        ];
+        assert_eq!(stale_hours(&[(0, &[[1; 32]])], &live), Vec::<usize>::new());
+        assert_eq!(
+            stale_hours(&[(0, &[[2; 32]])], &retired),
+            Vec::<usize>::new()
+        );
+    }
+}

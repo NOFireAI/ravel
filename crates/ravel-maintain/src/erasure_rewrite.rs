@@ -3374,10 +3374,10 @@ pub struct BucketErasureCompletion {
     /// repeated here. HEAD names a snapshot entry for an object superseded on
     /// a chain one of the request's own rewrites applied, or HEAD or a part it
     /// names could not be read, or the rollup manifest HEAD names holds the
-    /// request ([`Self::held_by_rollup`]), or a chain in this bucket could not be walked
-    /// to its end and HEAD still names an object on it (then every request
-    /// the served set left open is here, since no surviving record says which
-    /// requests the missing generation applied).
+    /// request ([`Self::held_by_rollup`]), or a chain in this bucket could not
+    /// be walked to its end and HEAD still names an object on it (then every
+    /// request the served set left open is here, since no surviving record
+    /// says which requests the missing generation applied).
     pub blocked_by_head: HashSet<String>,
     /// The ingest hours of the chains the HEAD check found HEAD still naming.
     /// A fold that re-lists such an hour drops those entries. An unreadable
