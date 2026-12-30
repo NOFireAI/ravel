@@ -4,6 +4,8 @@ Status: Accepted (2026-12-30); not built. Epic #5699. The number is the epic iss
 the RLOG trailer to version 6 (class A, family `rlog`) and adds a
 version-stamped member to the tenant configuration record.
 
+Amends: none
+
 ## Context
 
 An OTLP log body that is a map or an array is turned into canonical JSON
