@@ -697,9 +697,13 @@ tenants folded, which is the ticks when one tenant is maintained. The first
 run counted 15 and sent 450 `fold` GETs, 15 times 30. The local run counted 14
 and sent 70, 14 times 5. This run counted 16, which is 496 GETs at T = 27, and
 sent 539: the logs and the metrics fold were under way at the second scrape
-and ended after it, and the 43 other GETs are theirs. The table's one
-delimited LIST for a tick leaves 12 delimited LISTs of `fold` unexplained in
-each of the three runs.
+and ended after it, and the 43 other GETs are theirs. The GET column of the
+fold row fits exactly. The table's one delimited LIST for a tick leaves 12
+delimited LISTs of `fold` unexplained in each of the three runs: when a
+tenant's HEAD is absent, the first fold calls `discover_buckets`, which sends one
+`list_delimited` per shard for each signal; with `--shards` 4 and 3 signals
+that is 12, paid once at the tenant's first fold and not per cycle. Each
+ledger run adds a new tenant, so each run pays it once.
 
 So a server pays this floor at any traffic, and pays for every tenant prefix
 in its bucket on every cycle. Until
@@ -757,18 +761,21 @@ its residual explained:
 
 The server has no counter of maintenance passes yet, and its fold counter
 counts tenants folded and not ticks, so a ledger cannot give the cost per
-cycle directly once more than one tenant is maintained. Each of these has an open
-issue, named under [Background](#background).
+cycle directly once more than one tenant is maintained. Each of these has
+an open issue, named under [Background](#background).
 
 ### Repeating the measurement
 
 A run leaves the table of requests by task, the unit costs, the background
 share and the requests before the first scrape in its files, so a new run
-replaces those without arithmetic by hand. Three things above are not in
+replaces those without arithmetic by hand. Five things above are not in
 `economics.md`. The per-cycle floor was read from the code and fitted on two
 runs. The count of `fold` GETs that were answered not found is in the rows of
-`ledger.json`, and the split of a start's requests by task is in
-`before.prom`; read both by hand.
+`ledger.json`, the split of a start's requests by task is in `before.prom`,
+the delimited LISTs per task are in `ledger.json` (which merges plain and
+delimited), and the fold cycle count is the rise of
+`ravel_catalog_fold_cycles_total` between `before.prom` and `after.prom`;
+read all four by hand.
 
 1. Dispatch `.github/workflows/cost-ledger-run.yml` with `store` set to `s3`,
    or run `scripts/bench/cost-ledger-run.sh` with the `RAVEL_S3_*` variables of
@@ -813,17 +820,20 @@ a downloaded run again, and needs no store.
 ## Limits of a modeled cost
 
 Every dollar figure in this guide is computed from counted requests and counted
-bytes multiplied by a published list price. None of it is read off an invoice.
-The one comparison of counts with a bill so far is under
+bytes multiplied by a unit price. No dollar amount is read off an invoice; the
+unit prices are published list prices, except the eu-central-1 column of
+[the measured run](#a-measured-run-on-real-s3), whose rates are those a bill
+states. The one comparison of counts with a bill so far is under
 [The bill](#the-bill).
 Two assumptions sit under any such figure, and either can move it:
 
 - The **price sheet**. The figures here use us-east-1 list prices for PUT,
   GET, and transfer, except the eu-central-1 column of
-  [the measured run](#a-measured-run-on-real-s3). A different region, a negotiated rate, the per-request
-  price of a different provider, or an egress charge that the list model omits
-  all change the total. The change is sometimes enough to flip which lever is
-  cheapest, as the same-region-versus-egress reversal above shows.
+  [the measured run](#a-measured-run-on-real-s3). A different region, a
+  negotiated rate, the per-request price of a different provider, or an
+  egress charge that the list model omits all change the total. The change
+  is sometimes enough to flip which lever is cheapest, as the
+  same-region-versus-egress reversal above shows.
 - The **workload**. Tenant count, signal mix, and query shape are inputs to
   the formula and the per-query accounting, not constants. A projection tuned
   for one corpus predicts a different bill on another.
