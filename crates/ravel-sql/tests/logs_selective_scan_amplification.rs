@@ -2208,6 +2208,7 @@ async fn run_published(sql: &str, partitions: usize) -> (Vec<(i64, i64)>, serde_
                 start_ns: 0,
                 end_ns: 1_000_000_000,
             },
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: 1_000_000_000,
             deadline: std::time::Duration::from_secs(30),

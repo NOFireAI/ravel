@@ -399,8 +399,9 @@ authentication, limits, deadline and query audit record.
   any object-store read.
 - A trace the tenant does not hold is 200 with zero rows.
 - Without `start`, the lookup reads every span the tenant retains, not the
-  one hour before `end` that `/api/v1/sql` defaults to. An omitted `end` is
-  the current time.
+  one hour before `end` that `/api/v1/sql` gives a statement that is not a
+  [lookup of one trace](../guides/traces.md#lookups-without-a-window). An
+  omitted `end` is the current time.
 - `start` and `end` choose which objects are read and do not filter rows, so
   a span that starts outside them can still be returned.
 - `min_commit_token` may repeat. Each value is a token, or a token qualified

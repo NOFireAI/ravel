@@ -332,6 +332,7 @@ async fn explain_statement_through_execute_is_refused() {
             start_ns: CLOCK_NS - 3_600_000_000_000,
             end_ns: NOW_NS,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: NOW_NS,
         deadline: Duration::from_secs(30),

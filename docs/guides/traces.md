@@ -51,8 +51,9 @@ authentication, tenant, limits, deadline, and query audit record.
 ### Lookups without a window
 
 With no `start`, the lookup resolves from time zero. It covers every folded
-part and the unsealed tail that the tenant still retains, instead of the SQL
-endpoint's one hour before `end`. An omitted `end` is the current time.
+part and the unsealed tail that the tenant still retains, instead of the one
+hour before `end` that `POST /api/v1/sql` gives most statements. An omitted
+`end` is the current time.
 
 Explicit `start` and `end` are kept exactly and bound which objects are
 listed. On this route they do not filter rows: a span that starts outside the
@@ -60,14 +61,33 @@ window can still be returned when its object is read. `ravel_get_trace`
 resolves its `time_range` the same way and also filters rows, so it returns
 only the spans that start inside the range.
 
-The no-window rule covers this route and `ravel_get_trace` only. A
-`POST /api/v1/sql` request that gives no window still reads one hour before
-`end`, even when its statement pins a `trace_id`. To read a whole trace over
-SQL, pass `"start": 0`.
+`POST /api/v1/sql` applies the same rule to a lookup of one trace. With
+neither `start` nor `end`, a statement resolves from time zero to now when:
 
-A lookup without a window resolves every part of the tenant, so its cost
-grows with retention: each covering part costs catalog reads, and each
-segment no [key-index leaf](#key-index-leaves) covers costs a KEY_IDX probe.
+- `spans` is the only table it names, and
+- every read of `spans` in it is filtered by `trace_id = <id>`, with the id as
+  a hex string or an `X'...'` literal.
+
+Any other statement with no window reads the last hour. That includes:
+
+- A statement that also names a second table.
+- A `trace_id IN (...)` list of two or more distinct ids. Its cost grows
+  with the number of ids as well as with retention, so give it a window
+  yourself. A list that holds one distinct id is read as an equality and
+  gets the rule above.
+
+A lookup with no window can be refused or time out where the one-hour read
+answered: it lists every retained part, so on a large tenant it can pass a
+request budget or the deadline. Pass `start` and `end` to bound it.
+
+A request that gives either bound keeps the window as given. With `end` alone,
+the SQL endpoint reads the hour before `end`, where this route reads from time
+zero. Flight SQL has no such rule: with neither `x-ravel-start` nor
+`x-ravel-end`, it reads the last hour for every statement.
+
+A lookup without a window, over the route or over SQL, resolves every part
+of the tenant, so its cost grows with retention: each covering part costs
+catalog reads, and each segment no [key-index leaf](#key-index-leaves) covers costs a KEY_IDX probe.
 When you know roughly when the trace ran, pass `start` and `end`.
 
 ## Query spans with SQL
@@ -89,7 +109,9 @@ the best-effort memory ceiling.
 
 ### Worked queries
 
-One trace, its spans ordered by start time:
+One trace, its spans ordered by start time. With no `start` or `end` in the
+`POST /api/v1/sql` request, it reads
+[every span the tenant retains](#lookups-without-a-window):
 
 ```sql
 SELECT span_id, parent_span_id, name, service_name, start_ts, duration_ns,
@@ -257,8 +279,8 @@ happens in two ways:
 
 To read a whole trace regardless of the window, use
 [`GET /api/traces/<trace_id>`](#fetching-one-trace-by-id) without `start`
-and `end`, or query by `trace_id` over SQL with `"start": 0`. Neither flags a
-result as incomplete. The MCP tool `ravel_get_trace` does: it labels each
+and `end`, or [query by `trace_id`](#lookups-without-a-window) on
+`POST /api/v1/sql` without them. Neither flags a result as incomplete. The MCP tool `ravel_get_trace` does: it labels each
 span whose parent is not among the returned spans `missing` or, when a cap
 cut the result, `not_returned` (see the
 [MCP reference](../reference/mcp.md#span-tree)). No route waits for a missing

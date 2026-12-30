@@ -194,6 +194,7 @@ async fn sql_rows(
                     start_ns: 0,
                     end_ns: NOW,
                 },
+                window_defaulted: false,
                 min_tokens: tokens
                     .iter()
                     .cloned()

@@ -246,6 +246,7 @@ fn request(sql: &str) -> SqlRequest {
     SqlRequest {
         sql: sql.to_string(),
         window: window(),
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: 1_000_000,
         deadline: Duration::from_secs(30),

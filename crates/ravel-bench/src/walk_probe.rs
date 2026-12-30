@@ -31,6 +31,7 @@ pub fn page_request(
     SqlRequest {
         sql,
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns,
         deadline: budgets.deadline,

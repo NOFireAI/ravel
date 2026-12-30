@@ -9,15 +9,16 @@
 //! metadata is the only channel left, so the three body fields that have no
 //! protocol equivalent get one metadata key each, with the same names, the
 //! same units (Unix float seconds), and the same defaults the HTTP endpoint
-//! applies. A Flight client that sets none of them gets exactly what an HTTP
-//! client that sends none of them gets.
+//! applies, with one exception: a lookup of one trace that names no window
+//! keeps the default window here, where the HTTP endpoint resolves it from
+//! time zero ([`crate::SqlExecutor::settle_window`]).
 //!
 //! The parsing is deliberately a second implementation rather than a shared
 //! one: the HTTP version deserializes a JSON body in services/ravel-server and
 //! this one reads ASCII metadata in ravel-sql, so there is no shared input
 //! type to factor over, and the two crates are on opposite sides of the
-//! ADR-0013 boundary. What must stay identical is the *semantics*, which the
-//! tests below pin against the HTTP endpoint's rules.
+//! ADR-0013 boundary. Past that exception, what must stay identical is the
+//! *semantics*, which the tests below pin against the HTTP endpoint's rules.
 //!
 //! # Error mapping
 //!
@@ -73,8 +74,8 @@ const QUERY_ID_REFUSAL: &str = "x-ravel-query-id must be 32 lowercase hex charac
 const NS_PER_SEC: f64 = 1_000_000_000.0;
 
 /// Build the [`SqlRequest`] for a statement, reading the window and timeout
-/// from `metadata` and applying the same defaults and clamps the HTTP
-/// endpoint applies.
+/// from `metadata` and applying the defaults and clamps the module doc
+/// states.
 pub(super) fn sql_request(
     sql: String,
     metadata: &MetadataMap,
@@ -114,6 +115,9 @@ pub(super) fn sql_request(
     Ok(SqlRequest {
         sql,
         window: TimeRange { start_ns, end_ns },
+        // Flight SQL keeps its default window for every statement, a trace
+        // lookup included.
+        window_defaulted: false,
         min_tokens,
         now_ns,
         deadline,
@@ -305,6 +309,7 @@ mod tests {
         assert_eq!(request.now_ns, 5_000_000_000);
         assert_eq!(request.window.end_ns, 5_000_000_000);
         assert_eq!(request.window.start_ns, 5_000_000_000 - ONE_HOUR_NS);
+        assert!(!request.window_defaulted, "no statement widens it");
     }
 
     /// On this transport, a client timeout above the server maximum is

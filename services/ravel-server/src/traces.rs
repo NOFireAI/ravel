@@ -112,8 +112,9 @@ pub fn trace_statement(trace_id: &[u8; 16]) -> String {
 ///
 /// A lookup pinned to one trace id with no explicit start resolves from time
 /// zero, so it covers every folded part and the unsealed tail the tenant still
-/// retains, instead of the SQL endpoint's one hour before `end`; explicit
-/// bounds are kept exactly and an omitted `end` is `now_ns`.
+/// retains, instead of the one hour before `end` the SQL endpoint gives a
+/// statement that is not a lookup of one trace; explicit bounds are kept
+/// exactly and an omitted `end` is `now_ns`.
 pub fn lookup_window(
     start_ns: Option<i64>,
     end_ns: Option<i64>,
@@ -136,6 +137,7 @@ impl TraceLookup {
         Ok(SqlRequest {
             sql: trace_statement(&self.trace_id),
             window: lookup_window(self.start_ns, self.end_ns, now_ns)?,
+            window_defaulted: false,
             min_tokens: self.min_tokens.clone(),
             now_ns,
             deadline: self.deadline,

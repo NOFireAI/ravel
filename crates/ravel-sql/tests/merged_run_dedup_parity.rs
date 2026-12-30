@@ -308,6 +308,7 @@ async fn both_engines(
                     start_ns: hour_start(),
                     end_ns: hour_start() + NS_PER_HOUR,
                 },
+                window_defaulted: false,
                 min_tokens: Vec::new(),
                 now_ns: now_ns(),
                 deadline: Duration::from_secs(30),

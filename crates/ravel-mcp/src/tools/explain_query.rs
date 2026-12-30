@@ -81,6 +81,7 @@ fn request(args: Value, ctx: &ToolContext<'_>) -> Result<SqlRequest, Refusal> {
     Ok(SqlRequest {
         sql: input.query,
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: ctx.now_ns,
         deadline: ctx.budgets.deadline,

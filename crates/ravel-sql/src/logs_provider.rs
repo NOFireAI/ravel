@@ -4034,6 +4034,7 @@ mod tests {
                         start_ns: 0,
                         end_ns: now_ns,
                     },
+                    window_defaulted: false,
                     min_tokens: Vec::new(),
                     now_ns,
                     deadline: std::time::Duration::from_secs(30),

@@ -1278,7 +1278,7 @@ enum SqlCommand {
         #[arg(long)]
         unaudited: bool,
         /// Inclusive start of the event-time window, RFC 3339. Defaults to
-        /// one hour before `--end`, as the HTTP endpoint does.
+        /// one hour before `--end`.
         #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
         start: Option<i64>,
         /// End of the event-time window, RFC 3339. Defaults to now.

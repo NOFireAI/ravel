@@ -63,6 +63,7 @@ fn request_with_deadline(sql: &str, deadline: Duration) -> ravel_sql::SqlRequest
     ravel_sql::SqlRequest {
         sql: sql.to_string(),
         window: full_window(),
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: NOW_NS,
         deadline,

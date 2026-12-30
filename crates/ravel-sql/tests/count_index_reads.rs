@@ -772,6 +772,7 @@ fn request(sql: &str, now: i64, window: TimeRange, row_window: bool) -> SqlReque
     SqlRequest {
         sql: sql.to_string(),
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: now,
         deadline: Duration::from_secs(60),

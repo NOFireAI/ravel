@@ -458,6 +458,7 @@ async fn run_combo(
     let request = || SqlRequest {
         sql: QUERY.to_string(),
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: NOW_NS,
         deadline,
@@ -1101,6 +1102,7 @@ async fn run_distinct_combo(
     let request = SqlRequest {
         sql: sql.to_string(),
         window,
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: NOW_NS,
         deadline,

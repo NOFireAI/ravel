@@ -415,6 +415,7 @@ fn sql_request(sql: &str) -> ravel_sql::SqlRequest {
             start_ns: NOW_NS - 60_000_000_000,
             end_ns: NOW_NS,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: NOW_NS,
         deadline: Duration::from_secs(30),

@@ -422,6 +422,7 @@ async fn sql_rows(store: &Arc<dyn ObjectStoreBackend>, fx: &Fixture, sql: &str) 
             start_ns: fx.day,
             end_ns: fx.now_ns + HOUR,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: fx.now_ns + 1_000,
         deadline: Duration::from_secs(30),
