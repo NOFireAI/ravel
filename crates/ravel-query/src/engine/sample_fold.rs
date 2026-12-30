@@ -1675,7 +1675,7 @@ pub mod support {
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use proptest::prelude::*;
     use ravel_promql::FloatHistogram;
     use ravel_segment::{HistogramSpan, ResetHint};
@@ -2104,6 +2104,65 @@ mod tests {
         assert_eq!(budget.reserved(), charged);
     }
 
+    /// The bytes the fold reserves for one fixture, recorded before the merge
+    /// step moved to ravel-segment (issue #5789): what each absorb call has
+    /// reserved when it converts its runs, what the fold is charged after the
+    /// call, and the result reservation of `into_series`. Each figure counts
+    /// two hash tables, whose trailing control group is [`GROUP_WIDTH`] bytes.
+    #[test]
+    fn the_charge_for_one_fixture_is_unchanged_by_the_move() {
+        let budget = unlimited();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+        let calls: [(&[(i64, f64)], ProvenancePrefix); 4] = [
+            (&[(10, 1.0), (20, 2.0), (20, nan), (30, -0.0)], (100, 1, 1)),
+            (&[(20, 7.0), (40, 5.0), (40, 6.0)], (100, 1, 2)),
+            (&[(10, -1.0)], (100, 1, 1)),
+            (&[(50, 1.0), (60, 2.0), (70, 3.0)], (300, 5, 5)),
+        ];
+        let mut fold = ScalarFold::new(Arc::clone(&budget), usize::MAX);
+        let mut charged = Vec::new();
+        for (samples, prefix) in calls {
+            fold.absorb(vec![Observed {
+                run: scalar_run(7, samples, prefix, None),
+                budget: Arc::clone(&budget),
+                seen: Arc::clone(&seen),
+            }])
+            .expect("absorb");
+            charged.push(fold.charged() - 2 * GROUP_WIDTH);
+        }
+        let reserved: Vec<u64> = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|b| b - 2 * GROUP_WIDTH)
+            .collect();
+        let mut held = fold.take_reservations();
+        let series = fold.into_series(usize::MAX, &mut held).expect("finish");
+        assert_eq!(series[0].samples.len(), 7);
+        let result = held.last().expect("the result reservation").size();
+        assert_eq!(reserved, [789, 981, 813, 1077]);
+        assert_eq!(charged, [765, 789, 933, 981]);
+        assert_eq!(result, 48);
+
+        let budget = unlimited();
+        let mut fold = HistogramFold::new(Arc::clone(&budget), usize::MAX);
+        let mut charged = Vec::new();
+        for call in histogram_shape() {
+            let series_0 = call.into_iter().take(1).collect();
+            fold.absorb::<FetchedHistogramSeries>(series_0)
+                .expect("absorb");
+            assert_eq!(budget.reserved(), fold.charged());
+            charged.push(fold.charged() - 2 * GROUP_WIDTH);
+        }
+        assert_eq!(
+            charged,
+            [
+                1941, 2565, 3189, 3813, 9093, 9093, 11625, 12825, 12921, 15321, 16521, 17721
+            ]
+        );
+    }
+
     /// Reservations taken from the fold stay held after its result is built,
     /// until the caller drops them (issue #4118).
     #[test]
@@ -2361,7 +2420,7 @@ mod tests {
     /// calls whose values differ: calls `2j` and `2j + 1` carry the same
     /// priority, so the structural key breaks their tie, and calls `2j + 1`
     /// and `2j + 2` do not.
-    fn histogram_shape() -> Vec<Vec<FetchedHistogramSeries>> {
+    pub(in super::super) fn histogram_shape() -> Vec<Vec<FetchedHistogramSeries>> {
         (0..12i64)
             .map(|k| {
                 (0..50u8)

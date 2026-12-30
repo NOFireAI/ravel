@@ -48,6 +48,9 @@ use crate::segment_admission::{self, RequestBudget};
 use crate::timings::{FallbackReason, QueryRoute, QueryStage, QueryTimings};
 
 mod sample_fold;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod shared_merge_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -7326,7 +7329,7 @@ mod tests {
 
     /// One input run of the fixture: a run-wide provenance triple plus that
     /// run's samples in on-disk (ascending-ts) order.
-    struct FixtureRun {
+    pub(super) struct FixtureRun {
         prefix: (i64, u64, u64),
         samples: Vec<(i64, f64)>,
     }
@@ -7337,7 +7340,7 @@ mod tests {
     /// element, equal priorities falling through to the value tie-break, NaN
     /// payloads and negative zero as values, and duplicate timestamps inside a
     /// single run.
-    fn overlapping_fixture() -> Vec<FixtureRun> {
+    pub(super) fn overlapping_fixture() -> Vec<FixtureRun> {
         let nan_a = f64::from_bits(NAN_A_BITS);
         let nan_b = f64::from_bits(NAN_B_BITS);
         vec![
@@ -7411,7 +7414,7 @@ mod tests {
     }
 
     /// The fixture as N run-wide runs: what every object in existence produces.
-    fn run_wide_runs(fixture: &[FixtureRun]) -> Vec<SeriesRun> {
+    pub(super) fn run_wide_runs(fixture: &[FixtureRun]) -> Vec<SeriesRun> {
         fixture
             .iter()
             .map(|r| SeriesRun {
@@ -7451,7 +7454,7 @@ mod tests {
     }
 
     /// The fixture as ONE run carrying an explicit per-sample priority column.
-    fn merged_run(fixture: &[FixtureRun]) -> SeriesRun {
+    pub(super) fn merged_run(fixture: &[FixtureRun]) -> SeriesRun {
         let (timestamps, values, column) = merged_columns(fixture);
         SeriesRun {
             timestamps,
@@ -7631,7 +7634,7 @@ mod histogram_merge_tests {
     /// A fixed, simple single-bucket int-counts histogram shape, varied only
     /// by `sum`/`zero_threshold` (the two float fields exercised by the
     /// bit-pattern tests below).
-    fn histogram_value(sum: Option<f64>, zero_threshold: f64) -> HistogramValue {
+    pub(super) fn histogram_value(sum: Option<f64>, zero_threshold: f64) -> HistogramValue {
         HistogramValue {
             scale: 0,
             zero_threshold,
@@ -7652,7 +7655,7 @@ mod histogram_merge_tests {
         }
     }
 
-    fn run(
+    pub(super) fn run(
         ts: &[i64],
         values: Vec<HistogramValue>,
         created: i64,
@@ -7876,7 +7879,7 @@ mod histogram_merge_tests {
     /// `sum` and `zero_threshold` are the two float fields
     /// [`histogram_sort_key`] compares by bit pattern, so they carry the NaN
     /// payload and negative-zero cases.
-    struct HistFixtureRun {
+    pub(super) struct HistFixtureRun {
         prefix: (i64, u64, u64),
         samples: Vec<(i64, Option<f64>, f64)>,
     }
@@ -7886,7 +7889,7 @@ mod histogram_merge_tests {
     /// tie broken by the fourth element, equal priorities falling through to
     /// the structural bit-pattern tie-break, NaN payloads and -0.0, duplicate
     /// timestamps inside one run).
-    fn hist_fixture() -> Vec<HistFixtureRun> {
+    pub(super) fn hist_fixture() -> Vec<HistFixtureRun> {
         let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
         let nan_b = f64::from_bits(0x7ff8_0000_dead_beef);
         vec![
@@ -7936,7 +7939,7 @@ mod histogram_merge_tests {
         ]
     }
 
-    fn hist_run_wide_runs(fixture: &[HistFixtureRun]) -> Vec<HistogramSeriesRun> {
+    pub(super) fn hist_run_wide_runs(fixture: &[HistFixtureRun]) -> Vec<HistogramSeriesRun> {
         fixture
             .iter()
             .map(|r| HistogramSeriesRun {
@@ -7953,7 +7956,7 @@ mod histogram_merge_tests {
 
     /// The same samples as ONE run whose per-sample priority column repeats
     /// each original run's triple plus that sample's original in-run index.
-    fn hist_merged_run(fixture: &[HistFixtureRun]) -> HistogramSeriesRun {
+    pub(super) fn hist_merged_run(fixture: &[HistFixtureRun]) -> HistogramSeriesRun {
         let mut flat: Vec<(i64, HistogramValue, SamplePriority)> = Vec::new();
         for r in fixture {
             for (index, (ts, sum, zt)) in r.samples.iter().enumerate() {
