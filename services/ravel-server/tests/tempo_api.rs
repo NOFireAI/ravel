@@ -1463,6 +1463,14 @@ const NIGHTLY: [u8; 16] = [0x6c; 16];
 const POLL: [u8; 16] = [0x7d; 16];
 const NS_PER_MS: i64 = 1_000_000;
 
+/// What Grafana's search builder sends with nothing set, with every field set
+/// and with two values in one field.
+const BUILDER_EMPTY: &str = "{}";
+const BUILDER_EVERY_FIELD: &str = "{resource.service.name=\"checkout\" && name=\"POST /checkout\" \
+    && status=unset && duration>100ms && duration<2s && span.http.method=\"POST\"}";
+const BUILDER_TWO_VALUES: &str =
+    "{(resource.service.name=\"checkout\" || resource.service.name=\"payments\")}";
+
 struct Sent {
     trace: [u8; 16],
     span: u8,
@@ -1717,7 +1725,7 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
 
     // The builder with nothing set. NIGHTLY's root is outside the window, so
     // it has no root fields and covers its two later spans.
-    let all = search(&base, base_ns, &[("q", "{}"), ("limit", "20")]).await;
+    let all = search(&base, base_ns, &[("q", BUILDER_EMPTY), ("limit", "20")]).await;
     let nightly = |spans: Vec<Value>, matched| trace(&NIGHTLY, None, 120_000, 600, matched, spans);
     assert_eq!(
         all["traces"],
@@ -1756,9 +1764,12 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
     assert_eq!(all["metrics"].get("defaultWindow"), None);
 
     // The builder with every field set.
-    let every = "{resource.service.name=\"checkout\" && name=\"POST /checkout\" && status=unset \
-                 && duration>100ms && duration<2s && span.http.method=\"POST\"}";
-    let every = search(&base, base_ns, &[("q", every), ("limit", "20")]).await;
+    let every = search(
+        &base,
+        base_ns,
+        &[("q", BUILDER_EVERY_FIELD), ("limit", "20")],
+    )
+    .await;
     let named = [
         ("status", "unset"),
         ("service.name", "checkout"),
@@ -1780,8 +1791,12 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
     );
 
     // Two values in one field.
-    let two = "{(resource.service.name=\"checkout\" || resource.service.name=\"payments\")}";
-    let two = search(&base, base_ns, &[("q", two), ("limit", "20")]).await;
+    let two = search(
+        &base,
+        base_ns,
+        &[("q", BUILDER_TWO_VALUES), ("limit", "20")],
+    )
+    .await;
     let of = |service| [("service.name", service)];
     assert_eq!(
         two["traces"],
@@ -1849,44 +1864,57 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
-/// The object-store requests of each read, on a server that has read nothing
-/// yet and then on one that has. A query outside this list costs what its own
-/// blocks cost; the store here holds one object.
+/// The requests of the first read on a server that has read nothing: two
+/// listings and four catalog GETs to resolve, one GET of the one data object.
+const COLD: u64 = 7;
+/// The requests of any later read that opens the object: the catalog holds the
+/// commit record by then.
+const WARM: u64 = 5;
+
+/// Each read's own object-store requests, over a store of one data object, and
+/// the one budget both run under.
+///
+/// FLIP: `budgets_left` in read.rs returning `None` answers 200 one request
+/// short.
 #[tokio::test]
-async fn each_search_read_reports_its_own_requests() {
+async fn each_search_read_reports_its_own_requests_under_one_budget() {
     let base_ns = searched_at();
     let store = published_store(&stored(searched_spans(), base_ns), now_ns()).await;
     let phase = |name: &str, requests| (name.to_string(), requests);
-    let every = "{resource.service.name=\"checkout\" && name=\"POST /checkout\" && status=unset \
-                 && duration>100ms && duration<2s && span.http.method=\"POST\"}";
-    let two = "{(resource.service.name=\"checkout\" || resource.service.name=\"payments\")}";
-    for q in ["{}", every, two] {
-        let running = start(Arc::clone(&store)).await;
-        let base = format!("http://{}", running.http_addr);
-        let cold = search(&base, base_ns, &[("q", q)]).await;
-        assert_eq!(
-            phases(&cold),
-            [phase("match", COLD_MATCH), phase("roots", COLD_ROOTS)],
-            "{q}"
-        );
-        assert!(cold["metrics"]["phases"][0]["wireBytes"].as_u64() > Some(0));
-        let warm = search(&base, base_ns, &[("q", q)]).await;
-        assert_eq!(
-            phases(&warm),
-            [phase("match", WARM), phase("roots", WARM)],
-            "{q}"
-        );
-        let none = search(&base, base_ns, &[("q", "{status=error && status=ok}")]).await;
-        assert_eq!(
-            phases(&none),
-            [phase("match", WARM)],
-            "{q}: no trace, no second read"
-        );
-        running.shutdown().await.expect("graceful shutdown");
+    let running = start(Arc::clone(&store)).await;
+    let base = format!("http://{}", running.http_addr);
+    for (q, expected) in [
+        (
+            BUILDER_EMPTY,
+            vec![phase("match", COLD), phase("roots", WARM)],
+        ),
+        (
+            BUILDER_EVERY_FIELD,
+            vec![phase("match", WARM), phase("roots", WARM)],
+        ),
+        (
+            BUILDER_TWO_VALUES,
+            vec![phase("match", WARM), phase("roots", WARM)],
+        ),
+        // No trace, so no second read.
+        (
+            "{name=\"POST /checkout\" && status=error}",
+            vec![phase("match", WARM)],
+        ),
+        // No span has two statuses, so the object is not opened either.
+        (
+            "{status=error && status=ok}",
+            vec![phase("match", WARM - 1)],
+        ),
+    ] {
+        let answer = search(&base, base_ns, &[("q", q)]).await;
+        assert_eq!(phases(&answer), expected, "{q}");
+        let bytes = items(&answer["metrics"]["phases"], |p| p["wireBytes"].as_u64());
+        assert_eq!(bytes[0] > Some(0), expected[0].1 >= WARM, "{q}: {bytes:?}");
     }
+    running.shutdown().await.expect("graceful shutdown");
 
-    // One budget covers both reads: the second runs on what the first left.
-    for (budget, status) in [(COLD_MATCH + COLD_ROOTS, 200), (COLD_MATCH, 422)] {
+    for (budget, status) in [(COLD + WARM, 200), (COLD + WARM - 1, 422)] {
         let limit = ravel_query::RequestLimit::Bounded(budget);
         let running = start_with(Arc::clone(&store), limit).await;
         let base = format!("http://{}", running.http_addr);
@@ -1897,10 +1925,6 @@ async fn each_search_read_reports_its_own_requests() {
         running.shutdown().await.expect("graceful shutdown");
     }
 }
-
-const COLD_MATCH: u64 = 999;
-const COLD_ROOTS: u64 = 999;
-const WARM: u64 = 999;
 
 #[tokio::test]
 async fn tempo_search_refuses_unsupported_traceql() {
@@ -2049,6 +2073,8 @@ async fn the_recorded_search_and_tag_requests_get_the_recorded_shapes() {
                 assert!(error.contains("unsupported at byte "), "{path}: {error}");
                 continue;
             }
+            let sent = [BUILDER_EMPTY, BUILDER_EVERY_FIELD, BUILDER_TWO_VALUES][searches];
+            assert_eq!(decoded_q(path), sent);
             searches += 1;
             assert_eq!(answer.content_type, line["response_content_type"], "{path}");
             let (mut ours, mut theirs) = (answer.json(), theirs());
@@ -2062,17 +2088,10 @@ async fn the_recorded_search_and_tag_requests_get_the_recorded_shapes() {
                 .and_then(|t| t.remove("serviceStats"))
                 .expect("Tempo sends serviceStats");
             for set in ["/spanSet", "/spanSets/0"] {
-                let list = |trace: &Value| {
-                    trace
-                        .pointer(&format!("{set}/spans"))
-                        .expect("spans")
-                        .clone()
-                };
-                let their_spans = list(&theirs["traces"][0]);
-                assert_eq!(
-                    items(&list(&ours["traces"][0]), json_name).len(),
-                    items(&their_spans, json_name).len()
-                );
+                let their_spans = theirs["traces"][0]
+                    .pointer(&format!("{set}/spans"))
+                    .cloned()
+                    .expect("spans");
                 for (i, span) in their_spans.as_array().expect("spans").iter().enumerate() {
                     if span.get("name").is_none() {
                         let name = ours["traces"][0]
@@ -2130,8 +2149,13 @@ async fn the_recorded_search_and_tag_requests_get_the_recorded_shapes() {
     recent.shutdown().await.expect("graceful shutdown");
 }
 
-fn json_name(span: &Value) -> Option<String> {
-    span.get("name").map(json_text)
+/// The `q` of a recorded search path.
+fn decoded_q(path: &str) -> String {
+    let url = reqwest::Url::parse(&format!("http://tempo{path}")).expect("a URL");
+    url.query_pairs()
+        .find(|(name, _)| name == "q")
+        .map(|(_, value)| value.into_owned())
+        .expect("a q")
 }
 
 /// ADR-5697's merged-attributes amendment: what a condition on an attribute

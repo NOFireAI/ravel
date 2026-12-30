@@ -321,25 +321,21 @@ struct Root {
     name: String,
 }
 
-/// The second statement. A trace with several root spans takes the earliest.
+/// The second statement: one row per trace, its earliest root span's when it
+/// has one in the window and another span's when it has none.
 fn bounds_statement(matches: &[Match]) -> String {
     let ids = matches
         .iter()
         .map(|m| format!("X'{}'", hex(&m.trace_id)))
         .collect::<Vec<_>>()
         .join(", ");
-    let root = |column: &str| {
-        format!(
-            "FIRST_VALUE(\"{column}\" ORDER BY \"start_ts\", \"span_id\") \
-             FILTER (WHERE \"parent_span_id\" IS NULL)"
-        )
-    };
     format!(
-        "SELECT \"trace_id\", MIN(\"start_ts\") AS \"first\", MAX(\"end_ts\") AS \"last\", \
-         {name} AS \"root_name\", {service} AS \"root_service\" \
-         FROM spans WHERE \"trace_id\" IN ({ids}) GROUP BY \"trace_id\"",
-        name = root("name"),
-        service = root("service_name"),
+        "SELECT * FROM (SELECT \"trace_id\", \"parent_span_id\", \"name\", \"service_name\", \
+         MIN(\"start_ts\") OVER (PARTITION BY \"trace_id\") AS \"first\", \
+         MAX(\"end_ts\") OVER (PARTITION BY \"trace_id\") AS \"last\", \
+         ROW_NUMBER() OVER (PARTITION BY \"trace_id\" \
+         ORDER BY \"parent_span_id\" IS NOT NULL, \"start_ts\", \"span_id\") AS \"nth\" \
+         FROM spans WHERE \"trace_id\" IN ({ids})) AS \"t\" WHERE \"nth\" = 1"
     )
 }
 
@@ -353,8 +349,9 @@ async fn trace_bounds(
         let trace_ids: &FixedSizeBinaryArray = reads.column(batch, "trace_id")?;
         let firsts: &TimestampNanosecondArray = reads.column(batch, "first")?;
         let lasts: &TimestampNanosecondArray = reads.column(batch, "last")?;
-        let names: &StringArray = reads.column(batch, "root_name")?;
-        let services: &StringArray = reads.column(batch, "root_service")?;
+        let parents: &FixedSizeBinaryArray = reads.column(batch, "parent_span_id")?;
+        let names: &StringArray = reads.column(batch, "name")?;
+        let services: &StringArray = reads.column(batch, "service_name")?;
         for row in 0..batch.num_rows() {
             let trace_id = <[u8; 16]>::try_from(trace_ids.value(row))
                 .map_err(|_| reads.no_column("trace_id"))?;
@@ -363,8 +360,7 @@ async fn trace_bounds(
                 Bounds {
                     start_ns: firsts.value(row),
                     end_ns: lasts.value(row),
-                    // A stored span has a name, so no name means no root.
-                    root: names.is_valid(row).then(|| Root {
+                    root: parents.is_null(row).then(|| Root {
                         name: names.value(row).to_string(),
                         service: services
                             .is_valid(row)
