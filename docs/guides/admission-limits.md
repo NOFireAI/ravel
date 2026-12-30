@@ -60,14 +60,14 @@ bucket: a sustained `per_sec` plus an instantaneous `burst`.
 
 | Knob | Shipped default | Config key |
 |---|---|---|
-| Request body size | 16 MiB <!-- pin-allow: no manifest key: ravel_server::ingest_decode::MAX_REQUEST_BODY_BYTES --> | not configurable (fixed transport cap) |
-| Ingest byte rate / burst | 32 MiB/s / 64 MiB <!-- pin-allow: no manifest key: ravel_ingest::admission::AdmissionLimits::DEFAULT_INGEST_BYTES_PER_SEC and DEFAULT_INGEST_BYTE_BURST --> | `ingest_bytes_per_sec` / `ingest_byte_burst` |
-| Active-series cap (metrics) | 200,000 <!-- pin-allow: no manifest key: ravel_ingest::admission::AdmissionLimits::DEFAULT_MAX_ACTIVE_SERIES --> | `max_active_series` |
-| Active-stream cap (logs) | 200,000 <!-- pin-allow: no manifest key: ravel_ingest::admission::AdmissionLimits::DEFAULT_MAX_ACTIVE_STREAMS --> | `max_active_streams` |
-| Series-creation rate / burst | 10,000/s / 100,000 <!-- pin-allow: no manifest key: ravel_ingest::admission::AdmissionLimits::DEFAULT_SERIES_CREATION_RATE_PER_SEC and DEFAULT_SERIES_CREATION_BURST --> | `series_creation_rate_per_sec` / `series_creation_burst` |
+| Request body size | 16 MiB <!-- pin: const:ingest.max_request_body_bytes --> | not configurable (fixed transport cap) |
+| Ingest byte rate / burst | 32 MiB/s <!-- pin: const:admission.ingest_bytes_per_second --> / 64 MiB <!-- pin: const:admission.ingest_byte_burst --> | `ingest_bytes_per_sec` / `ingest_byte_burst` |
+| Active-series cap (metrics) | 200,000 <!-- pin: const:admission.max_active_series --> | `max_active_series` |
+| Active-stream cap (logs) | 200,000 <!-- pin: const:admission.max_active_streams --> | `max_active_streams` |
+| Series-creation rate / burst | 10,000<!-- pin: const:admission.series_creation_per_second -->/s / 100,000 <!-- pin: const:admission.series_creation_burst --> | `series_creation_rate_per_sec` / `series_creation_burst` |
 | Query bytes-scanned budget | unlimited <!-- pin-allow: no manifest key: max_bytes_scanned is a limits-file key, unset unless given --> | `max_bytes_scanned` |
 | Fleet-wide concurrent-query ceiling | unlimited <!-- pin-allow: no manifest key: server:--max-concurrent-queries has no default, the flag page says none --> | `--max-concurrent-queries` (CLI flag, not a `--limits-file` key) |
-| Event-time future skew | 10 m <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_future_skew_ns --> | not configurable (compiled-in default) |
+| Event-time future skew | 10 m <!-- pin: const:otlp_metrics.max_future_skew --> | not configurable (compiled-in default) |
 | Event-time ingest lag | 2 h <!-- pin: server:--max-ingest-lag --> | `--max-ingest-lag` (CLI flag; sets both the admission bound and the catalog listing window, see [Replaying old telemetry](#replaying-old-telemetry)) |
 | Fast-tier flush delay | 2 s <!-- pin: server:--max-flush-delay --> | `--max-flush-delay` (CLI flag) |
 | Idle-tier flush delay | 40 s <!-- pin: server:--max-flush-delay-idle --> | `--max-flush-delay-idle` (CLI flag) |
@@ -105,7 +105,7 @@ concurrency of one tenant.
 
 ### Active-series and active-stream default
 
-The active-series and active-stream default is 200,000<!-- pin-allow: no manifest key: ravel_ingest::admission::AdmissionLimits::DEFAULT_MAX_ACTIVE_SERIES and DEFAULT_MAX_ACTIVE_STREAMS -->. The exact two-epoch
+The active-series and active-stream default is 200,000<!-- pin: const:admission.max_active_series --><!-- pin: const:admission.max_active_streams -->. The exact two-epoch
 tracker costs 35-56 bytes per live entry. That measurement counts
 hashbrown's power-of-two table sizing at 7/8 load and allocator headroom.
 

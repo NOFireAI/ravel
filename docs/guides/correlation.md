@@ -58,7 +58,7 @@ An object with no exemplars prints `exemplar_count: 0` and lists no
 ## The admission cap
 
 Ravel caps exemplars at admission. The cap keeps at most one exemplar per
-series per window. The default window is 10 seconds<!-- pin-allow: no manifest key: ravel_types::ExemplarCap::DEFAULT_WINDOW_NS -->. The cap keeps the newest
+series per window. The default window is 10 seconds<!-- pin: const:exemplar.window -->. The cap keeps the newest
 exemplar within each window and drops the rest.
 
 The cap is a security control. Without the cap, a client can attach a

@@ -64,7 +64,7 @@ its next batch.
 They are recorded once, deployment-wide, in the durable object `sys/gc` at the
 bucket root (ADR-0050 section 4 and its sys/gc version 2 amendment). Format
 version 1 records no `head_cache_ttl`, and readers take the compiled default
-(30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->); format version 2 records it (ADR-1133 decision 4). A build reads both
+(30 s<!-- pin: const:catalog.head_cache_ttl -->); format version 2 records it (ADR-1133 decision 4). A build reads both
 and refuses any other version. The first process to touch a fresh bucket bootstraps
 `sys/gc` from the maintain defaults via `CreateIfAbsent` (the defaults satisfy
 `protection_horizon >= max_query_duration + grace + clock_skew_allowance` by
@@ -1038,7 +1038,7 @@ marker (ADR-2993, erasure amendment):
   (ADR-0065).** The rewrite pass runs on the Maintain worker that owns each
   `(tenant_hash, signal, shard)` unit under ADR-0065's rendezvous-hash
   ownership. A dead or wedged owner's units are taken over by a live sibling
-  within `3 * H` (heartbeat interval `H`, default 60 s<!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL -->, so ~3 min), and even
+  within `3 * H` (heartbeat interval `H`, default 60 s<!-- pin: const:fleet.heartbeat_interval -->, so ~3 min), and even
   a terminal *interior*-zone bucket, where a subject's historical data
   most often sits, is re-verified at least every `maintain_interior_reverify`
   (default 6 h<!-- pin: server:--maintain-interior-reverify -->), or immediately when erasure's rewrite orders drive it out of

@@ -1525,7 +1525,7 @@ def check_adrlink(repo):
 
 # The number of pin markers the tree holds. Raise it when pins are added; a
 # drop below it means the rule stopped reading them.
-PIN_FLOOR = 360
+PIN_FLOOR = 442
 
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",
