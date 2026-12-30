@@ -267,6 +267,9 @@ request-time opt-in in its own ADR); recording rules; ADR-0593's exact L2.
 
 ### (a) The rollup object
 
+(A histogram row's schema family has a third state, for an hour that holds
+more than one family: see the absent-object amendment below.)
+
 **Rule.** A rollup is a set of immutable catalog objects for one tenant,
 signal `metrics` and one UTC event day `D`, across all shards. It holds,
 for each series with a sample in `D`, one row per event hour of `D` that
@@ -419,7 +422,8 @@ decision (g) does not settle it. The recommendation is per-hour.
 
 (Rules 10 to 14, for the shared fetch, the plan, both evaluation paths,
 segment admission and distributed queries, are in the build-now amendment
-below.)
+below. Step 7's open point is closed, and a named object that the store no
+longer holds is covered, in the absent-object amendment below.)
 
 **The matrix, copied.** The two tables below are copied from
 `docs/query-engine.md` "Exact acceleration matrix" (near 5349 to 5370 and
@@ -591,7 +595,8 @@ reports the tension ("Contradictions found").
 ### (c) No silent approximation
 
 (Two refusal causes and the phase-name pin are added in the build-now
-amendment below.)
+amendment below. What "absent" means for a named object is fixed in the
+absent-object amendment below.)
 
 **Rule.** Raw is the default. A statement, an hour or a day is answered
 from a rollup only when every step of decision (b) proves it exact;
@@ -631,6 +636,10 @@ every other read cost is reported, and the MetricsBench read-back reads
 **Owner question.** None.
 
 ### (d) Build, supersession and sweep
+
+(Rules 6 to 8, for a named object the sweep has deleted or the fold
+cannot use, are in the absent-object amendment below. Rule 3's adoption
+gains a check there.)
 
 **Rule.**
 
@@ -691,7 +700,9 @@ it touches and so makes every rollup over those hours stale until rebuilt.
 ### (e) Erasure and legal hold
 
 (The rule for a tombstoned bucket and the text of task A1 are settled in
-the build-now amendment below.)
+the build-now amendment below. What "pending" means in rule 2, and how
+long the tier reads raw under rule 6, are fixed in the absent-object
+amendment below.)
 
 A rollup row holds sample values verbatim (the min and max folds, the
 first, last and second-last samples) and sums from which a value can be
@@ -1044,6 +1055,9 @@ the tier as a whole.
 
 ## Residuals
 
+(Residual 10 is closed, and residuals 11 to 13 are added, in the
+absent-object amendment below.)
+
 1. **`M_day` is unknown.** The dictionary and series-metadata bytes per day
    decide the rollup phase's wire bytes; no figure exists (decision (g)).
 2. **Unaligned windows on a backfilled tenant gain about nothing.** The raw
@@ -1345,7 +1359,9 @@ version changes, so no format-bump changelog fragment is due under step 7.
 ## Test plan
 
 (The model, the runtime properties, the mutants, the Antithesis workload
-and the end-to-end test are added in the build-now amendment below.)
+and the end-to-end test are added in the build-now amendment below. The
+row `two_resets_in_one_hour_send_that_hour_raw` loses its "otherwise"
+branch in the absent-object amendment below.)
 
 Written by the implementing tasks, over `MemoryStore` objects written by
 the real writers (ingest, compaction, the erasure rewrite) and folded and
@@ -1633,6 +1649,9 @@ at most 15 % of L1 bytes per tenant.
 
 ### Rules added to decision (b)
 
+(Rules 11, 13 and 14 are changed, and the closing paragraph on step 7 is
+answered, in the absent-object amendment below.)
+
 The ADR's "What this draft did not read" lists the PromQL read path. Read
 on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
 
@@ -1720,6 +1739,9 @@ raw as a whole.
 
 ### Rules added to decision (c)
 
+(The cause "rollup object absent" is added in the absent-object amendment
+below.)
+
 - The whole-statement refusal causes gain "shared selector" (rule 10),
   "sample kind not served under this form" (rule 11) and
   "manifest unreadable", which is step 4's failure when HEAD names a
@@ -1786,6 +1808,10 @@ recommended tombstone rule. A1 still lands as its own pull request against
 ADR-4747.
 
 ### Verification
+
+(`NamedPartsExist`, its mutant and workload scenario 5 are replaced, and the
+wording of `NoErasedValueServedAfterDone` is widened, in the absent-object
+amendment below.)
 
 The model, the properties and the workload follow the method of ADR-4326:
 a TLA+ area under `formal/tla/`, a traceability table that
@@ -2014,6 +2040,9 @@ the driver's ground truth is the oracle.
 
 ### Tasks, in waves
 
+(Task scopes change, and task V4 is added, in the absent-object amendment
+below.)
+
 The task table of "Task decomposition" stands for scope, files, gate tier
 and disk floor, with these changes: R1 also carries rule 11 (the plan
 names the row, and the `FAMILIES` verdict test); R2 adds the `rollup`
@@ -2054,3 +2083,369 @@ tree today drives ingest, compaction and a PromQL request over HTTP
 together.
 
 Refs: #5723, #118, #4821, #5060
+
+## Amendment (2026-12-30, #5723): a named rollup object the store no longer holds, and three results of task R1
+
+<!-- amendment-applies: sections="(a) The rollup object|(b) Eligibility|(c) No silent approximation|(d) Build, supersession and sweep|(e) Erasure and legal hold|Residuals|Test plan|Amendment (2026-12-30, #5723): the tier is built now, with the rules the read path needs and a verification plan" pointer="absent-object amendment" -->
+
+Epic #5723. Wave 1 of the build found one hole in this ADR and settled
+three points it had left to task R1. This amendment closes the hole and
+records the three. It changes no object layout, no matrix row, no band of
+decision (g) and no owner answer. It was decided by the session that runs
+the epic, on the evidence below, and not by the owner; the owner approved
+the build-now amendment, not this text.
+
+### The hole: HEAD can name an object the sweep has deleted
+
+Task V1's model and its review found that `NamedPartsExist` (build-now
+amendment, "Verification") does not follow from decision (d) rule 5 and
+decision (e) rule 5. The catalog sweep deletes an object that no HEAD
+names once it is older than `protection_horizon`, and it takes the age
+from the object's `last_modified`, which is the time of its PUT and not
+the time HEAD stopped naming it. The sweep's own comment says what follows
+from that: "adoption-via-`AlreadyExists` never refreshes `last_modified`,
+so an object's age says nothing about whether a fold is about to adopt
+and name it" (`crates/ravel-maintain/src/sweep.rs` near 4350). Three
+interleavings each end with a
+HEAD that names an object the store does not hold:
+
+1. **A reader's cached HEAD.** A day is named for longer than the horizon.
+   A query node caches HEAD. A fold drops the day. The sweep's next pass
+   deletes the parts at once, because they are old. The node's cached HEAD
+   still names them. The same holds for a `.rroot` that a later manifest
+   replaced.
+2. **An adopted object.** A builder's create-if-absent PUT returns
+   `AlreadyExists` on a part or manifest that was written more than a
+   horizon ago and is not named (decision (d) rule 3 calls that success).
+   The object stays unnamed until the builder's next HEAD edition. The
+   sweep may delete it in between, and the edition then names it.
+3. **Between the sweep's re-verify and its delete.** The shipped sweep
+   reads HEAD again before it deletes, and the delete is a second request
+   (`crates/ravel-maintain/src/sweep.rs`, the comment on the remaining
+   window near 4354). A builder that adopts the object and wins its CAS
+   between the two leaves HEAD naming a deleted object.
+
+The first is the race `.csnap` parts already have, and the shipped resolver
+tolerates it: it reads HEAD again once and then falls back to listing. The
+second and third exist for `.csnap` too, and the fold heals them by
+rebuilding the part. This ADR gave the rollup neither answer. It did say
+the opposite of `NamedPartsExist` once: decision (c) reads an absent
+rollup raw, "never as an error". So one of the two had to give, and the
+invariant does.
+
+**Decision.** The sweep is unchanged: it keeps `last_modified` as the age,
+and no unnamed-since marker is added for `.rday` or `.rroot`. A named
+object that is absent is made harmless on the read side and is healed by
+the fold.
+
+Added to decision (c). "Absent" covers a GET that returns not-found for
+the `.rroot` HEAD names or for a `.rday` the manifest lists. A not-found
+manifest is step 4's failure and the statement reads raw. A not-found
+`.rday` is found where the rows are read, at rule 13 step (i), before any
+admission: it sends the statement raw as a whole there, and admission
+then runs once, at step (ii), over every segment of the window. Both
+carry the cause "rollup object absent", which is not "manifest
+unreadable": the first is a sweep race and heals alone, the second is a
+damaged object. Neither is an error, and neither is retried within the
+statement.
+
+Added to decision (d). Rules 6 and 7 run in every fold that writes a HEAD
+while the HEAD it replaces names a manifest. They are part of carrying
+the manifest forward, not of the builder, so they run when the builder is
+paused and for a tenant the maintenance flag no longer names. A fold that
+writes no HEAD runs neither, and this amendment adds no HEAD write. A
+fold over a HEAD it cannot decode names no manifest. `ravel-cli catalog
+fold --rebuild-key-index` writes a HEAD by copying it, field 14
+included, and changes no entry; it is not a fold for these rules. Rule 8
+is the builder's, and applies to every create-if-absent PUT of a `.rday`
+or `.rroot`, whatever the old HEAD names.
+
+A manifest GET that fails any other way (a 5xx, a timeout) fails the
+fold, as a failed GET of a previous snapshot part does today. It is not
+read as absent and the manifest is neither dropped nor carried forward
+on it. A failed LIST fails nothing and drops nothing for a missing part
+in that fold.
+
+6. **The fold drops what it cannot find.** The fold reads the manifest the
+   old HEAD names. When that GET returns not-found, the new HEAD names no
+   manifest, and every day is unbuilt. When the manifest reads, the fold
+   lists the `.rday` keys under `idx/`, and a day with a part that the
+   listing does not hold is dropped from the manifest in the same CAS. A
+   listing judges only the manifest that was read before the listing
+   began: when the CAS is lost, the retry does not reuse the listing for
+   a newer manifest, it lists again or drops nothing for a missing part
+   in that fold. A dropped day is rebuilt under the builder's budget like
+   any unbuilt day: the missing part gets a fresh PUT, and the day's
+   parts that are still stored are adopted under rule 8. The extra cost
+   is one LIST walk of `idx/` per CAS attempt of each such fold
+   (predicted: the pages the catalog sweep already pays for that prefix;
+   task R4 measures it).
+7. **A manifest that reads and cannot be used.** The fold reads it a
+   second time. When it again fails its checksum, does not decode, or is
+   of a version this build does not know, the new HEAD names no manifest.
+   An unknown version is not carried forward: the fold changes entries,
+   and a manifest it cannot read would keep naming days whose coverage it
+   cannot compare, against rule 4 and decision (f) rule 1. A build that
+   knows the version builds again; one that does not names nothing.
+   While `rollup` has one version this cannot alternate. With a second
+   version it could, if a fold process that does not know it ran beside
+   one that does: each fold of the older one would unname the manifest
+   and each fold of the newer one rebuild it. So a later `rollup`
+   version is activated only when every fold process knows it, which is
+   the readers-first rule applied to the fold.
+8. **Adoption is verified.** When a create-if-absent PUT of a `.rday` or
+   `.rroot` returns `AlreadyExists`, the builder reads the object and
+   checks its bytes against the key's hash before it names it. Rule 3
+   called that return success without a read. The check exists because
+   the key is the hash of the correct bytes: a damaged object under that
+   key would otherwise be adopted again after every drop, and rule 7
+   would drop it again at the next fold, with no end. When the bytes do
+   not match, the builder names nothing under that key. The day, or for a
+   `.rroot` the manifest, stays unnamed until the catalog sweep deletes
+   the object, which it does once the object is unnamed and older than
+   the horizon, and a catalog legal hold stops that delete (decision (e)
+   rule 6). The cost is one whole-object GET per adoption (predicted).
+   Adoption has three causes: two builders of one coverage, a retry
+   after a crash, and the heal itself. After rule 6 drops a day its
+   surviving parts are adopted, and after a lost or unusable manifest
+   every `.rday` still stored is, one GET each. Those parts are unnamed
+   and often older than the horizon, so the sweep can delete one before
+   it is named again (interleaving 2); rule 6 then drops that day once
+   more and the part is PUT fresh, so it ends. A damaged key costs more:
+   its hash is known only after the build, so each builder pass decodes
+   the day again, PUTs and reads, until the sweep deletes the object,
+   about a horizon for a fresh object and without end under a catalog
+   legal hold, and that work comes out of the per-fold budget. A builder
+   may keep the damaged key in memory and skip its day for the life of
+   the process; nothing may depend on that memory.
+
+Rule 5 stands: while HEAD names a manifest the sweep cannot read, the
+sweep deletes nothing, for that tenant and signal, `.csnap`, `.cstat` and
+`.kidx` objects included. Rules 6 and 7 end that state at the next fold
+that writes a HEAD. The same holds for the `.done` that ADR-4747's rollup
+amendment withholds while the manifest cannot be read.
+
+**The bounds, stated once.** A fold whose watermark has not advanced, and
+that holds no hour open and has no re-fold request, returns before it
+loads the snapshot and writes no HEAD (`Catalog::fold`,
+`crates/ravel-catalog/src/fold.rs`). The watermark advances by ingest
+hour. So the next fold that writes a HEAD can be about an hour away, plus
+the fold's own duration (57.5 min on the baseline), and longer while an
+operator seal or a quiet held-open range keeps the watermark still. This
+ADR gives no upper figure for that case.
+Until then a HEAD-named object the store
+does not hold stays named, statements over it read raw, and the sweep
+and `.done` wait if the object is the manifest. Being unnamed is not
+being served again: the day is served from a rollup only after it is
+rebuilt, which waits for the builder's budget and for decision (e)
+rule 2, and a request stays pending under that rule for at least a
+`protection_horizon` after its `.done`.
+
+**Not healed here.** A named `.rday` that is present and damaged is read
+raw by decision (c), which subtracts that part's own coverage, and is
+dropped by nothing in this amendment: the listing finds it, and the fold
+does not read parts. It blocks neither the sweep nor `.done`, which read
+only the manifest. It stays named until its day is dropped for another
+reason (residual 13). The `rollup` block counts its hours raw under a
+new cause, "damaged part".
+
+**Two earlier sentences this overrides.** Decision (c) says an absent
+rollup "subtracts its own coverage". That stands for a damaged part and
+for a stale day. For a not-found `.rday` the whole statement reads raw
+instead, as above. Decision (e) rule 6 says that under a hold on data
+keys the tier reads raw "until it completes". By step 3 it reads raw for
+as long as the `.dreq` is listed, which is at least a horizon after
+`.done`.
+
+**Options weighed.** Extending ADR-1133's unnamed-since marker to `.rday`
+and `.rroot` would close interleaving 1 and neither of the others. A
+builder that refuses to adopt an object older than the horizon less a
+margin would narrow interleaving 2 and leave 3. Both add a mechanism and
+still need the read-side rule and the heal, so neither is taken. The cost
+of this choice is the bounds above, and after a lost manifest every day
+is rebuilt (decision (g): a first build is predicted at 22 to 88 min on
+the baseline).
+
+### Three results of task R1
+
+1. **Step 7's open point is closed.** R1's fixture
+   `raw_hour_with_two_resets_beside_rollup_hours`
+   (`crates/ravel-promql/tests/exact_hour_statistics.rs`) reads an hour
+   with two resets raw beside hours taken from rows and gets the
+   evaluator's bits for `increase` and `rate`, and for the six histogram
+   rate rows. A raw hour feeds its reset corrections to the combination
+   one at a time in time order, as the evaluator does; a row holds only
+   their sum. So the rule of step 7 stands without its default: a row
+   whose in-hour reset count is 2 or more makes that hour raw, and the
+   statement is not sent raw for it. A raw hour needs no reset witness,
+   whatever its reset count. Residual 10 is closed.
+2. **Rules 13 and 14 follow.** In rule 13, step (iii) no longer checks the
+   reset count of a raw hour. Two checks are left there, both on the raw
+   samples: the kind rule (a series that changes sample kind across the
+   window), and rule 11's kind check, which until now read only rows. A
+   series can hold samples in raw hours alone, so a raw sample of a kind
+   for which the plan carries no row, such as a native histogram under a
+   bare `rate(m[w])`, sends the statement raw as a whole with the cause
+   "sample kind not served under this form". Step (iv) runs when either
+   check fires. Decision (c)'s list of whole-statement refusal causes
+   loses "an hour with two or more resets under one of the eight
+   conditioned rows": that is now an hour read raw, counted under
+   "witness". The test plan's
+   `two_resets_in_one_hour_send_that_hour_raw` loses its "otherwise"
+   branch and asserts 1 hour raw by witness and 1 from rollups. Rule 14's test
+   `one_segment_spans_a_two_reset_edge_hour_and_a_rollup_hour` keeps its
+   name and its assertion, equal bits with the reader on and off, and no
+   longer reaches step (iv). Task R5 adds
+   `a_raw_hour_changes_sample_kind_and_the_statement_restarts`, which
+   does: one segment overlaps an edge hour in which a series turns from
+   float to histogram and the whole hour beside it.
+3. **Rule 11's carrier.** The plan walk returns each `SelectorPlan` with
+   its float row and its histogram row in a wrapper, `PlannedSelector`
+   (`plan_selectors_with_rows`), and `plan_selectors` is a projection of
+   the same walk. Rule 11 said `SelectorPlan` carries the rows; either
+   carrier satisfies the rule, and task R5 may move the fields. A
+   selector under a subquery at any depth carries no row and reads raw,
+   which is wider than decision (b)'s "direct argument" and safe.
+
+One addition to decision (a). A histogram hour can hold histograms of
+more than one schema family. Its row's family is then "mixed-family", a
+third state beside exponential and custom, and not the "mixed" of an
+hour with both sample kinds, which stores no statistics and reads raw. A
+mixed-family row is served. It stores no reset correction. Under `delta`
+and the three histogram rate forms a window that holds it gives no
+value, on both paths, which is what the evaluator returns for a window
+that mixes families. The other served rows return what the evaluator
+returns: `irate` and `idelta` look only at the window's last two
+histograms and give no value when those two cannot be subtracted, and
+the rest, such as `count_over_time`, `last_over_time`, `resets` and
+`changes`, return their values (`combine_histogram` and `instant_value`,
+`crates/ravel-promql/src/hour_stats/histogram.rs`). Step 9's sentence
+that such a window "gives no value" is narrowed to this.
+Task R2's codec
+needs the third state. It also refuses a count that does not fit the
+4 bytes of decision (a) on encode, and validates every row on decode: the
+library's counts are 8 bytes wide and its sums are unchecked.
+
+### Verification, as changed
+
+`NamedPartsExist` is withdrawn. Three properties take its place:
+
+| Property | Kind | States |
+|---|---|---|
+| `SweepDeletesOnlyUnnamed` | safety | the sweep deletes a `.rday` or `.rroot` only when the HEAD it read before the delete, and the manifest that HEAD names, do not name it |
+| `AbsentObjectReadsRaw` | safety | a statement that gets not-found for a named `.rroot` or `.rday` takes no hour from a rollup |
+| `AbsentObjectEventuallyUnnamed` | liveness, under weak fairness of the fold and of the watermark's advance | a HEAD-named object the store does not hold is eventually named by no HEAD |
+
+The mutant `rollup-sweep-ignores-manifest` now pairs with
+`SweepDeletesOnlyUnnamed`. One mutant is added,
+`rollup-reader-serves-past-absent-part`, for `AbsentObjectReadsRaw`: the
+reader keeps the hours of the day's other parts when one part is
+not-found. Nine guarded invariants less one plus the two safety
+properties is ten, with ten mutants; the liveness property has no site
+and no mutant, like `StaleDayEventuallyDroppedAndSwept`. So the area's
+`.tsv` has ten lines where the build-now amendment says nine, and task V2
+has ten site properties where it says nine.
+
+Workload scenario 5 is replaced, and it is interleaving 1. A day is built
+and named, and the driver ages it past the sweep horizon, following
+#4571's rule for that clock jump (HEAD writes are frozen and HEAD has
+held still for the cache lifetime and its margin before the jump), and
+then lets both nodes refresh their HEAD. With no further clock jump, the
+HEAD cache of the node with the reader on is held stale, a retention
+tombstone lands on a source
+bucket of the day, the fold drops the day and the sweep runs. Always: a
+statement on either node returns the raw answer and no error; the day is
+in no later manifest; a HEAD-named object the store does not hold is
+named by no HEAD after two folds that write one. Sometimes: a GET of a
+rollup object returns not-found, and the statement that got it carries
+the cause "rollup object absent". Any other clock jump across a sweep
+horizon keeps #4571's rule: a cache's age runs on a monotonic clock
+that a jump does not move, so without the hold a sweep can delete a raw
+input a cached HEAD still serves, and the raw fallback with it.
+
+Task V1's model lands with `NamedPartsExist` and states as constants the
+assumptions that invariant needs; its README names them as assumptions
+this ADR did not make true. Task V4 replaces the invariant with the three
+properties above and removes those constants.
+
+Scenario 1's first Always changes with it. "HEAD names only parts that
+exist" becomes: a HEAD-named object the store does not hold is named by
+no HEAD after two folds that write one, and no statement fails or differs
+from raw meanwhile.
+The crash of that scenario followed by an adoption is interleaving 3.
+
+`NoErasedValueServedAfterDone` is widened. The build-now amendment
+worded it for "a reader with a HEAD read after" `.done`, named three
+guards, and said that removing any one of them leaves it true. That is
+true of the form it covers, and TLC agrees: with the digest check, the
+fold's drop or the completion check removed, one or two at a time, it
+finds no violation, and with all three removed it finds one 16 states in
+(`formal/tla/rollup/results.md`, measured 2026-12-30). The property now
+covers every statement resolved after `.done`, a reader holding an older
+HEAD included. What covers that reader is decision (b) step 3: a request
+is pending for as long as its `.dreq` is listed, and the sweep removes a
+`.dreq` only a `protection_horizon` after its `.done`
+(`crates/ravel-maintain/src/sweep.rs`, the request-record rule). The
+digest check does not cover it, because it compares the old day with the
+entries of the same old HEAD. So the wider form has a fourth guard, the
+pending test, and that guard decides it alone: with the test removed and
+the other three in place, TLC finds a statement that takes an erased
+value 14 states in, in a trace that needs a HEAD cached before `.done`.
+Two sentences of the build-now amendment are narrowed to the form they
+were written for: that removing any one guard leaves the property true,
+and that each mutant falsifies its own property alone. For the wider
+form the mutant `rollup-ignore-pending-erasure` falsifies both
+`PendingErasureReadsRaw` and this property. The property still has no
+negative configuration and no mutant of its own: the three guards of the
+narrower form each leave it true alone, and the fourth already has
+both.
+
+The property holds only for a reader whose cached HEAD is younger than
+the horizon. The model states that as a constant, with a configuration
+that fails without it. The defaults are 30 s against 25 h 5 min
+(`DEFAULT_HEAD_CACHE_TTL_NS`, `DEFAULT_PROTECTION_HORIZON_NS`), and
+nothing refuses a configuration that inverts them (residual 12).
+
+The builder's "pending" in decision (e) rule 2 is the same test as the
+reader's: a listed `.dreq`, whether or not its `.done` exists.
+
+The model's `exhaustive.cfg` leaves the late commit out so that the
+search ends: with a crash, a tombstone, an unsealed record and an erasure
+it ends at 7,308,446 distinct states (`formal/tla/rollup/bands.tsv`,
+measured 2026-12-30). A late commit with an erasure and no crash is
+searched to the end in `positive/late-commit.cfg`, at 4,832,513 distinct
+states (same file). A late commit beside a crash, a
+tombstone or an unsealed record has not been. Task V4 restores the full
+event set under a measured budget.
+
+### Residuals added
+
+11. **Raw reads, a paused sweep and a waiting `.done` after a delete.**
+    Between the delete of a named object and the next fold that writes a
+    HEAD, statements over the day read raw, and if the object is the
+    manifest the catalog sweep deletes nothing for the tenant and signal
+    and a `.done` that needs the manifest waits. The bound is given under
+    "The bounds, stated once" and is not measured.
+12. **The recorded `head_cache_ttl` is not checked against
+    `protection_horizon`.** The erasure property above needs a cached
+    HEAD to be younger than the horizon. A query process refuses a TTL
+    above the one `sys/gc` records (`validate_query_head_cache_ttl`,
+    `crates/ravel-maintain/src/gc_config.rs`), and the defaults are far
+    apart, but no check compares the recorded TTL with the recorded
+    horizon. Reported, not fixed here.
+13. **A damaged `.rday` stays named.** It reads raw and nothing drops it
+    ("Not healed here").
+
+### Tasks, as changed
+
+| Task | Change |
+|---|---|
+| R2 | the third schema family state; range check on encode and row validation on decode |
+| R3 | no change to the sweep's age rule; its tests add a named manifest that is not-found (the sweep deletes nothing) beside the undecodable one |
+| R4 | decision (d) rules 6 to 8, with tests `the_fold_drops_a_manifest_the_store_lost`, `the_fold_drops_a_day_with_a_missing_part`, `a_lost_cas_does_not_reuse_the_listing`, `an_unusable_manifest_is_unnamed_after_a_second_read` and `a_damaged_object_under_the_key_is_not_adopted`, and the measured LIST cost |
+| R5 | the "rollup object absent" cause and both of its paths; step (iii) with rule 11's check on raw samples and without the raw-hour reset check; the test of result 2 |
+| V2 | ten site properties and ten mutants, with the two safety properties that replace `NamedPartsExist` |
+| V3 | scenario 5 as above |
+| V4 (new) | `formal/tla/rollup/`: the three properties in place of `NamedPartsExist`, the absent-object read and the fold's drop as actions, the new negative configuration, the three sweep assumption constants removed, a watermark that advances (V1's does not move, and the new liveness property needs it to), and the full event set in `exhaustive.cfg` under a measured budget. After V1; it shares no file with R2 and rides in wave 2 |
+
+Refs: #5723, #5726, #5728
