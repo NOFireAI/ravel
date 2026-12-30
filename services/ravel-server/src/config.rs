@@ -296,9 +296,9 @@ impl S3UploadIntegrity {
 /// depend on clap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum MaintainScratchPunchArg {
-    /// Follow the unit's CPU mode: no punch under
-    /// `--maintain-unit-cpu-budget` alone, a punch per released run
-    /// otherwise. The default.
+    /// Follow the unit's CPU mode: no punch for a unit on the low-priority
+    /// pool or under `--maintain-unit-cpu-budget` alone, a punch per released
+    /// run for any other. The default.
     #[default]
     Auto,
     /// Punch each released run, in every CPU mode.
@@ -2159,7 +2159,9 @@ pub struct MaintainCpuArgs {
     /// `--maintain-unit-cpu-idle-cores`, does not punch holes in the scratch
     /// it releases unless `--maintain-scratch-punch release` is given, so up
     /// to its spill peak can stay on disk until the build ends, inside the
-    /// scratch need admission already reserved. The same line reports
+    /// scratch need admission already reserved. Given without
+    /// `--maintain-unit-cpu-low-priority`, this flag turns that setting, on by
+    /// default, off. The same line reports
     /// `scratch_punch` (`release` when the unit punches, `off` when not),
     /// `scratch_punch_calls` and `scratch_punch_bytes`. A unit the
     /// two-level merge builds takes no budget. Refused at startup in a
@@ -2207,7 +2209,17 @@ pub struct MaintainCpuArgs {
     pub maintain_unit_cpu_idle_cores: bool,
 
     /// Run the CPU-bound steps of a compaction unit held on its CPU share on
-    /// the maintenance CPU pool's low-priority threads (issue #5350). It acts
+    /// the maintenance CPU pool's low-priority threads (issue #5350). On by
+    /// default (issue #5417) in a process that runs the maintenance loop:
+    /// `--maintain-unit-cpu-low-priority=false` turns it off, and the flag
+    /// with no value means `true`. `--maintain-unit-cpu-budget` without this
+    /// flag turns it off too; startup refuses `true` given with
+    /// `--maintain-unit-cpu-budget`. With it off and
+    /// `--maintain-scratch-punch auto`, units run and punch as they did
+    /// before it was the default. The startup log's `performance default
+    /// resolved` line for `rlog_unit_cpu_low_priority` names the resolved
+    /// value and whether it came from the default, this flag or the budget
+    /// flag. It acts
     /// on a logs or audit unit that the scatter route builds while this
     /// process ingests and holds the unit on its CPU share, so on nothing in
     /// --mode maintain, with a share of 1.0, or for a unit widened for its
@@ -2215,7 +2227,9 @@ pub struct MaintainCpuArgs {
     /// spill's input decodes and group pushes, and the build's entry
     /// listings, scratch reads, window steps, part encodes and part
     /// read-backs, each hold one and run on a `ravel-maint-cpu-N` thread at
-    /// low priority; a part encode or read-back takes no read gate permit. The
+    /// low priority; a part encode or read-back takes no read gate permit.
+    /// Under `--maintain-scratch-punch auto` such a unit punches no holes in
+    /// the scratch it releases. The
     /// pool has one thread per usable core, so a step that holds a permit
     /// can still wait for a thread. The unit's spill runs up to one worker
     /// more than the physical cores of the process's affinity mask (counted
@@ -2226,8 +2240,8 @@ pub struct MaintainCpuArgs {
     /// sets the idle scheduling policy (SCHED_IDLE) and nice 19 on itself;
     /// when the kernel refuses the policy the thread stays at nice 19 and
     /// the process logs one warning. Off Linux, and when no pool thread
-    /// could lower its priority, the unit runs as with the flag off and the
-    /// process logs a warning. Refused with --maintain-unit-cpu-budget.
+    /// could lower its priority, the unit runs as with the setting off and the
+    /// process logs a warning.
     /// Neither the idle policy nor a nice value arbitrates the two threads
     /// of one physical core, so a low-priority step beside ingest on an SMT
     /// node can slow it. The
@@ -2242,11 +2256,17 @@ pub struct MaintainCpuArgs {
     /// `cpu_idle_busy_oncpu_ns` its steps' wall and on-CPU time,
     /// `cpu_wait_ns` the wait for a permit, and `cpu_budget_cores`,
     /// `cpu_peak_running`, `cpu_busy_ns` and `cpu_busy_oncpu_ns` are 0.
-    /// Refused at startup in a process that runs no maintenance loop
-    /// (`--mode query`, `--mode gateway`, or `--mode all
-    /// --disable-maintenance`). Off by default.
-    #[arg(long)]
-    pub maintain_unit_cpu_low_priority: bool,
+    /// A process that runs no maintenance loop (`--mode query`, `--mode
+    /// gateway`, or `--mode all --disable-maintenance`) has the setting off
+    /// and refuses `true` at startup.
+    #[arg(
+        long,
+        env = "RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+    )]
+    pub maintain_unit_cpu_low_priority: Option<bool>,
 
     /// Seconds without an ingest request after which compaction units
     /// started later may use the whole machine (`--mode all`; issue #3853).
@@ -2555,8 +2575,12 @@ pub struct MaintainScratchArgs {
     /// the scratch it releases (issue #5385), one `fallocate` call per
     /// contiguous run, which gives the space back while the unit still runs
     /// (Linux only). `auto`, the default, follows the unit's CPU mode: no
-    /// punch under `--maintain-unit-cpu-budget` without
-    /// `--maintain-unit-cpu-idle-cores`, a punch per released run otherwise.
+    /// punch for a unit that runs on the low-priority pool
+    /// (`--maintain-unit-cpu-low-priority`, on by default) or under
+    /// `--maintain-unit-cpu-budget` without `--maintain-unit-cpu-idle-cores`,
+    /// a punch per released run for any other: a unit widened for its
+    /// deadline or planned on the whole machine without that budget, or one
+    /// whose process has no low-priority pool.
     /// `release` punches each released run in every CPU mode. `off` punches
     /// nothing in every CPU mode: scratch goes back when an extent file is
     /// truncated or deleted, so up to the unit's spill peak can stay on disk
@@ -6865,6 +6889,13 @@ pub const MAX_MAINTAIN_METADATA_READ_CONCURRENCY: usize = 1024;
 /// [`ResolvedPerformanceDefaults`] source: the operator set the flag, and its
 /// value is used verbatim.
 pub const PERF_SOURCE_FLAG: &str = "flag";
+/// `performance default resolved` source: no flag was set and the value is the
+/// server's fixed default.
+pub const PERF_SOURCE_DEFAULT: &str = "default";
+/// `performance default resolved` source of `rlog_unit_cpu_low_priority`:
+/// `--maintain-unit-cpu-budget` was given without
+/// `--maintain-unit-cpu-low-priority`, which turns the setting off.
+pub const PERF_SOURCE_UNIT_CPU_BUDGET: &str = "unit-cpu-budget";
 /// [`ResolvedPerformanceDefaults`] source: no flag was set and the value was
 /// derived from the [`HostProfile`] (or from a host-independent rule).
 pub const PERF_SOURCE_DERIVED: &str = "derived";
@@ -11274,9 +11305,9 @@ impl Cli {
                  compaction unit's steps are not bounded at all"
             );
         }
-        if self.maintain_cpu.maintain_unit_cpu_low_priority
-            && self.maintain_cpu.maintain_unit_cpu_budget
-        {
+        let (unit_cpu_low_priority, unit_cpu_low_priority_source) =
+            self.resolve_maintain_unit_cpu_low_priority();
+        if unit_cpu_low_priority && self.maintain_cpu.maintain_unit_cpu_budget {
             anyhow::bail!(
                 "--maintain-unit-cpu-low-priority cannot be given with --maintain-unit-cpu-budget: \
                  the budget holds a compaction unit's steps to its cores on the default threads, \
@@ -11285,7 +11316,7 @@ impl Cli {
         }
         config.rlog_unit_cpu_budget = self.maintain_cpu.maintain_unit_cpu_budget;
         config.rlog_unit_cpu_idle_cores = self.maintain_cpu.maintain_unit_cpu_idle_cores;
-        config.rlog_unit_cpu_low_priority = self.maintain_cpu.maintain_unit_cpu_low_priority;
+        config.rlog_unit_cpu_low_priority = unit_cpu_low_priority;
         self.apply_maintain_scratch(&mut config)?;
         tracing::info!(
             setting = "rlog_l1_part_memory_target_bytes",
@@ -11324,6 +11355,12 @@ impl Cli {
                 },
                 "performance default resolved"
             );
+            tracing::info!(
+                setting = "rlog_unit_cpu_low_priority",
+                value = config.rlog_unit_cpu_low_priority,
+                source = unit_cpu_low_priority_source,
+                "performance default resolved"
+            );
         }
         // Only a process that runs the maintenance loop compacts
         // (`MaintenanceTaskConfig::enabled`), so only there is a fallback
@@ -11339,6 +11376,25 @@ impl Cli {
             );
         }
         Ok(config)
+    }
+
+    /// Whether this process's compaction units may run on the low-priority
+    /// pool, and the `PERF_SOURCE_*` name of what decided it. The value of
+    /// `--maintain-unit-cpu-low-priority` when given; otherwise off in a
+    /// process without the maintenance loop ([`Self::runs_maintenance`]) and
+    /// under `--maintain-unit-cpu-budget`, and on in any other. A given `true`
+    /// comes back as given where startup refuses it: beside the budget
+    /// ([`Self::resolve_compactor_config`]) and without the maintenance loop
+    /// (`validate`).
+    pub fn resolve_maintain_unit_cpu_low_priority(&self) -> (bool, &'static str) {
+        match self.maintain_cpu.maintain_unit_cpu_low_priority {
+            Some(given) => (given, PERF_SOURCE_FLAG),
+            None if !self.runs_maintenance() => (false, PERF_SOURCE_NOT_APPLICABLE),
+            None if self.maintain_cpu.maintain_unit_cpu_budget => {
+                (false, PERF_SOURCE_UNIT_CPU_BUDGET)
+            }
+            None => (true, PERF_SOURCE_DEFAULT),
+        }
     }
 
     /// The maintain scratch directory and where it came from, with a default
@@ -12132,7 +12188,7 @@ impl Cli {
                     "--maintain-unit-cpu-idle-cores",
                 ),
                 (
-                    self.maintain_cpu.maintain_unit_cpu_low_priority,
+                    self.resolve_maintain_unit_cpu_low_priority().0,
                     "--maintain-unit-cpu-low-priority",
                 ),
             ] {
@@ -22050,52 +22106,237 @@ mod tests {
         assert!(err.to_string().contains("unexpected argument"), "{err}");
     }
 
-    /// Issue #5350: the low-priority setting is off unless
-    /// `--maintain-unit-cpu-low-priority` is given, in `--mode all` and in
-    /// `--mode maintain`. The flag alone reaches the compactor's config and
-    /// leaves the unit CPU budget off. With `--maintain-unit-cpu-budget`,
-    /// with or without `--maintain-unit-cpu-idle-cores`, it is refused when
-    /// the config is resolved, with a message naming both flags.
+    /// Startup's refusal of `--maintain-unit-cpu-low-priority` given as true
+    /// beside `--maintain-unit-cpu-budget`.
+    const LOW_PRIORITY_WITH_BUDGET_REFUSED: &str = "--maintain-unit-cpu-low-priority cannot be given with --maintain-unit-cpu-budget: the \
+         budget holds a compaction unit's steps to its cores on the default threads, and the \
+         low-priority pool runs them with no such cap";
+
+    /// Issue #5417 (ADR-3853, selected default amendment): what the arm that
+    /// run R2 selected sets, `ravel-server` resolves with no flags, through
+    /// `resolve_compactor_config`, which `main` calls: the low-priority
+    /// setting on, the unit CPU budget and its idle cores off, and the scratch
+    /// punch at `auto`, in `--mode all` and `--mode maintain`.
+    ///
+    /// - The budget flag alone starts, with the low-priority setting off.
+    /// - `=false` turns the setting off and leaves the budget off.
+    /// - `true` with the budget is refused with the message it had.
+    /// - `RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY` is the flag's environment
+    ///   spelling. `tests/unit_cpu_low_priority_env.rs` sets it, in a child
+    ///   process, since a variable set here would leak into other tests.
+    /// - `--mode query`, `--mode gateway` and `--mode all
+    ///   --disable-maintenance` with no flags validate, and resolve it off.
     #[test]
-    fn maintain_unit_cpu_low_priority_is_off_by_default_and_refused_with_the_unit_cpu_budget() {
-        const REFUSED: &str = "--maintain-unit-cpu-low-priority cannot be given with \
-                               --maintain-unit-cpu-budget: the budget holds a compaction unit's \
-                               steps to its cores on the default threads, and the low-priority \
-                               pool runs them with no such cap";
-        for mode in ["all", "maintain"] {
-            let off = compactor(&["--mode", mode]).expect("resolve");
-            assert!(
-                !off.rlog_unit_cpu_low_priority,
-                "--mode {mode}: off by default"
+    fn selected_default_holds_in_mode_all() {
+        use clap::CommandFactory;
+        use ravel_maintain::ScratchPunch;
+
+        // (low priority, budget, idle cores, punch) of the resolved config.
+        let resolved = |args: &[&str]| {
+            let config = compactor(args).unwrap_or_else(|e| panic!("{args:?} resolves: {e:#}"));
+            (
+                config.rlog_unit_cpu_low_priority,
+                config.rlog_unit_cpu_budget,
+                config.rlog_unit_cpu_idle_cores,
+                config.rlog_scatter_scratch_punch,
+            )
+        };
+        let selected = (true, false, false, ScratchPunch::Auto);
+        assert_eq!(resolved(&[]), selected, "bare");
+
+        let key = fragment_key_tmp();
+        let key_path = key.path().to_str().expect("utf8");
+        for base in [
+            &["--mode", "all"][..],
+            &["--mode", "maintain", "--maintain-key-file", key_path][..],
+        ] {
+            let with = |flags: &[&'static str]| {
+                let mut args = base.to_vec();
+                args.extend_from_slice(flags);
+                args
+            };
+            let starts = |flags: &[&'static str]| {
+                let args = with(flags);
+                cli(&args)
+                    .validate()
+                    .unwrap_or_else(|e| panic!("{args:?} validates: {e:#}"));
+                resolved(&args)
+            };
+            assert_eq!(starts(&[]), selected, "{base:?}");
+            assert_eq!(
+                starts(&["--maintain-unit-cpu-budget"]),
+                (false, true, false, ScratchPunch::Auto),
+                "{base:?}: the budget flag alone"
             );
-            let on =
-                compactor(&["--mode", mode, "--maintain-unit-cpu-low-priority"]).expect("resolve");
-            assert!(
-                on.rlog_unit_cpu_low_priority && !on.rlog_unit_cpu_budget,
-                "--mode {mode}: the flag alone"
+            assert_eq!(
+                starts(&["--maintain-unit-cpu-low-priority=false"]),
+                (false, false, false, ScratchPunch::Auto),
+                "{base:?}: =false"
             );
-            let with_budget = [
-                "--mode",
-                mode,
-                "--maintain-unit-cpu-low-priority",
+            let refused = compactor(&with(&[
+                "--maintain-unit-cpu-low-priority=true",
                 "--maintain-unit-cpu-budget",
-            ];
-            let refused = compactor(&with_budget).expect_err("refused with the budget");
-            assert_eq!(refused.to_string(), REFUSED, "--mode {mode}");
-            let with_idle = [
-                "--mode",
-                mode,
-                "--maintain-unit-cpu-low-priority",
-                "--maintain-unit-cpu-budget",
-                "--maintain-unit-cpu-idle-cores",
-            ];
-            let refused = compactor(&with_idle).expect_err("refused with the budget");
-            assert_eq!(refused.to_string(), REFUSED, "--mode {mode}, idle cores");
+            ]))
+            .expect_err("true is refused with the budget");
+            assert_eq!(
+                refused.to_string(),
+                LOW_PRIORITY_WITH_BUDGET_REFUSED,
+                "{base:?}"
+            );
         }
-        assert!(!cli(&[]).maintain_cpu.maintain_unit_cpu_low_priority);
-        let err = Cli::try_parse_from(["ravel-server", "--maintain-unit-cpu-low-priority", "true"])
-            .expect_err("the flag takes no value");
-        assert!(err.to_string().contains("unexpected argument"), "{err}");
+
+        let env = Cli::command()
+            .get_arguments()
+            .find(|a| a.get_id() == "maintain_unit_cpu_low_priority")
+            .map(|a| a.get_env().map(|env| env.to_os_string()))
+            .expect("flag is defined");
+        assert_eq!(
+            env,
+            Some(std::ffi::OsString::from(
+                "RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY"
+            ))
+        );
+
+        for args in [
+            &["--mode", "query"][..],
+            &["--mode", "gateway"][..],
+            &["--mode", "all", "--disable-maintenance"][..],
+        ] {
+            cli(args)
+                .validate()
+                .unwrap_or_else(|e| panic!("{args:?} validates: {e:#}"));
+            assert_eq!(
+                resolved(args),
+                (false, false, false, ScratchPunch::Auto),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// Issue #5350, issue #5417: `--maintain-unit-cpu-low-priority` is on
+    /// when unset, bare, before another flag and as `true`, and off as
+    /// `false`, in `--mode all` and in `--mode maintain`, with the unit CPU
+    /// budget off in each. Given as true with `--maintain-unit-cpu-budget`,
+    /// with or without `--maintain-unit-cpu-idle-cores`, it is refused when
+    /// the config is resolved, with a message naming both flags; given as
+    /// false it is accepted there and leaves the budget on. Any other value
+    /// fails the parse.
+    #[test]
+    fn maintain_unit_cpu_low_priority_is_on_by_default_and_refused_with_the_unit_cpu_budget() {
+        const FLAG: &str = "--maintain-unit-cpu-low-priority";
+        const BUDGET: &str = "--maintain-unit-cpu-budget";
+        const IDLE: &str = "--maintain-unit-cpu-idle-cores";
+        for mode in ["all", "maintain"] {
+            for (flag, want) in [
+                (None, true),
+                (Some(FLAG), true),
+                (Some("--maintain-unit-cpu-low-priority=true"), true),
+                (Some("--maintain-unit-cpu-low-priority=false"), false),
+            ] {
+                let mut args: Vec<&str> = flag.into_iter().collect();
+                args.extend(["--mode", mode]);
+                let config = compactor(&args).expect("resolve");
+                assert_eq!(
+                    (
+                        config.rlog_unit_cpu_low_priority,
+                        config.rlog_unit_cpu_budget
+                    ),
+                    (want, false),
+                    "{args:?}"
+                );
+            }
+            for args in [
+                &["--mode", mode, FLAG, BUDGET][..],
+                &["--mode", mode, FLAG, BUDGET, IDLE][..],
+            ] {
+                let refused = compactor(args).expect_err("refused with the budget");
+                assert_eq!(
+                    refused.to_string(),
+                    LOW_PRIORITY_WITH_BUDGET_REFUSED,
+                    "{args:?}"
+                );
+            }
+            let off = compactor(&[
+                "--mode",
+                mode,
+                "--maintain-unit-cpu-low-priority=false",
+                BUDGET,
+            ])
+            .expect("false is accepted with the budget");
+            assert!(
+                !off.rlog_unit_cpu_low_priority && off.rlog_unit_cpu_budget,
+                "--mode {mode}"
+            );
+        }
+        for refused in ["1", "on", "False", ""] {
+            let value = format!("{FLAG}={refused}");
+            assert!(
+                Cli::try_parse_from(["ravel-server", &value]).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    /// Issue #5417: a process that runs the maintenance loop logs one
+    /// `performance default resolved` line for the low-priority setting, with
+    /// the value it resolved and what decided it: the default, the operator's
+    /// flag, or the budget flag. A process without the loop logs none.
+    #[test]
+    fn the_low_priority_startup_line_names_the_value_and_its_source() {
+        // Register the line's callsite under a first subscriber. A concurrent
+        // test on a thread with none can register it first, which caches it
+        // as disabled for every thread until the next subscriber is made, and
+        // each capture below makes one.
+        let (_, warm) = capture_events(tracing::Level::INFO);
+        compactor(&[]).expect("resolve");
+        drop(warm);
+        let lines = |args: &[&str]| -> Vec<String> {
+            let (lines, guard) = capture_events(tracing::Level::INFO);
+            compactor(args).expect("resolve");
+            drop(guard);
+            let lines = lines.lock().clone();
+            lines
+                .into_iter()
+                .filter(|l| {
+                    l.contains("performance default resolved")
+                        && l.contains("setting=\"rlog_unit_cpu_low_priority\"")
+                })
+                .collect()
+        };
+        for (args, value, source) in [
+            (&[][..], "true", "default"),
+            (&["--mode", "maintain"][..], "true", "default"),
+            (&["--maintain-unit-cpu-low-priority"][..], "true", "flag"),
+            (
+                &["--maintain-unit-cpu-low-priority=false"][..],
+                "false",
+                "flag",
+            ),
+            (
+                &["--maintain-unit-cpu-budget"][..],
+                "false",
+                "unit-cpu-budget",
+            ),
+        ] {
+            let got = lines(args);
+            assert_eq!(got.len(), 1, "{args:?}: {got:?}");
+            assert!(
+                got[0].contains(&format!(" value={value} ")),
+                "{args:?}: {}",
+                got[0]
+            );
+            assert!(
+                got[0].contains(&format!(" source=\"{source}\"")),
+                "{args:?}: {}",
+                got[0]
+            );
+        }
+        for args in [
+            &["--mode", "query"][..],
+            &["--mode", "all", "--disable-maintenance"][..],
+        ] {
+            assert_eq!(lines(args), Vec::<String>::new(), "{args:?}");
+        }
     }
 
     /// Issue #3853: under the default `all` share of 3 of 8 cores a
@@ -22792,7 +23033,8 @@ mod tests {
     /// the scratch and scatter route flags do: each validates in `--mode
     /// maintain` and in `--mode all`, and refuses startup, naming itself and
     /// the mode, in `all --disable-maintenance`, `query` and `gateway`, where
-    /// no maintenance loop runs.
+    /// no maintenance loop runs. `--maintain-unit-cpu-low-priority=false`
+    /// asks for nothing there and validates in all of them (issue #5417).
     #[test]
     fn maintain_unit_cpu_flags_are_refused_where_no_maintenance_loop_runs() {
         let key = fragment_key_tmp();
@@ -22835,6 +23077,19 @@ mod tests {
                     "{args:?}"
                 );
             }
+        }
+        for base in [
+            &["--mode", "maintain", "--maintain-key-file", key_path][..],
+            &["--mode", "all"][..],
+            &["--mode", "all", "--disable-maintenance"][..],
+            &["--mode", "query"][..],
+            &["--mode", "gateway"][..],
+        ] {
+            let mut args = base.to_vec();
+            args.push("--maintain-unit-cpu-low-priority=false");
+            cli(&args)
+                .validate()
+                .unwrap_or_else(|e| panic!("{args:?} validates: {e:#}"));
         }
     }
 

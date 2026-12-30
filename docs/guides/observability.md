@@ -1732,7 +1732,7 @@ Labels: `mode` and `signal`, with twenty-four exceptions. No series carries a
 | `ravel_maintain_scratch_punch_calls_total` | Hole punches of released scratch that succeeded, one `fallocate` call each, summed over the route's units. |
 | `ravel_maintain_scratch_peak_bytes` | Gauge. The peak live scratch bytes of the last unit the route built, each spill worker's peak summed. It equals the bytes the unit spilled. |
 | `ravel_maintain_scratch_reserved_bytes` | Gauge. The scratch need that same unit reserved. |
-| `ravel_maintain_unit_cpu_permit_wait_seconds` | Histogram. Seconds a CPU step of a compaction unit (merge planning, scatter spill or build) waited for its permit, one observation per permit taken, without the step's own run time. Units with neither `--maintain-unit-cpu-budget` nor `--maintain-unit-cpu-low-priority` record nothing. Bounds: 0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60 s. |
+| `ravel_maintain_unit_cpu_permit_wait_seconds` | Histogram. Seconds a CPU step of a compaction unit (merge planning, scatter spill or build) waited for its permit, one observation per permit taken, without the step's own run time. Units on the low-priority pool, the default beside ingest, and units under `--maintain-unit-cpu-budget` take permits; any other unit records nothing. Bounds: 0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 and 60 s. |
 
 [What a unit did to the node](operations/maintenance.md#what-a-unit-did-to-the-node)
 says how to read the last six.
@@ -3334,7 +3334,11 @@ Every site except one has a production call site. On the read gate those are
 `reachability`; on the write gate, all six: `metrics_flush`, `log_flush`,
 `span_flush`, `otap_decode`, `otlp_http_gzip` and `remote_write_snappy`. The
 read gate's `span_section` site has no call site yet, so its figures stay at
-0. With `--sql-scan-decode-inline` the SQL `logs` and `spans` scans decode
+0. The part encodes and read-backs of a compaction unit on the low-priority
+pool, the default beside ingest, run off the gate, so `compaction` does not
+count them
+([the low-priority pool](operations/maintenance.md#one-pass-scatter-route-on-by-default-in-ravel-server)).
+With `--sql-scan-decode-inline` the SQL `logs` and `spans` scans decode
 inline on the polling worker, so for SQL statements every site their
 fetchers use, `log_block`, `log_postings`, `log_section` and `span_block`,
 stays at 0. PromQL and LogQL reads of the same objects still count there.

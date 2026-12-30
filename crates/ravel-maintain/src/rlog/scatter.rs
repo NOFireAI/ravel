@@ -685,16 +685,17 @@ fn low_priority_unit(config: &CompactorConfig) -> bool {
 /// Whether a unit of `config` punches holes in the scratch it releases
 /// ([`ExtentConfig::punch_released`]), `low_priority` being whether it runs
 /// on the low-priority pool. [`CompactorConfig::rlog_scatter_scratch_punch`]
-/// decides it. Under [`ScratchPunch::Auto`] a unit punches except under the
-/// plain unit CPU budget, the arm of [`RoutePlan::new`] that takes
-/// [`UnitCpu::for_unit`], on any core count. The punches throttle the build,
-/// so there the punch stays wherever no measured run shows ingest keeps its
-/// cores without it: with the budget off, with idle cores, and at low
-/// priority (issue #5385).
+/// decides it. Under [`ScratchPunch::Auto`] a unit punches except on that pool
+/// and under the plain unit CPU budget, the arm of [`RoutePlan::new`] that
+/// takes [`UnitCpu::for_unit`], on any core count. The punches throttle the
+/// build, so there the punch stays wherever no measured run shows ingest keeps
+/// its cores without it (issue #5385): with idle cores, and for a unit with
+/// neither the budget nor the pool, whether the setting is off or left it out
+/// ([`low_priority_unit`], [`low_priority_cpu`]).
 fn punches_released_scratch(config: &CompactorConfig, low_priority: bool) -> bool {
     match config.rlog_scatter_scratch_punch {
         ScratchPunch::Auto => {
-            low_priority || !config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores
+            !low_priority && (!config.rlog_unit_cpu_budget || config.rlog_unit_cpu_idle_cores)
         }
         ScratchPunch::Release => true,
         ScratchPunch::Off => false,
@@ -2009,10 +2010,14 @@ mod tests {
     /// Issue #5385: which units punch holes in released scratch. The table
     /// holds the decision and, for the same config, what [`RoutePlan::new`]
     /// hands the spill's extent writers, on 8 usable cores with a
-    /// low-priority pool to be had: only a unit under the plain unit CPU
-    /// budget does without the punch, on its share or on every core.
+    /// low-priority pool to be had unless the row says otherwise: only a unit
+    /// under the plain unit CPU budget, on its share or on every core, and a
+    /// unit that runs on the low-priority pool do without the punch. With the
+    /// low-priority setting on, a unit that does not run on the pool punches:
+    /// one widened for its deadline, one planned on the whole machine, and one
+    /// whose process has no pool (issue #5417).
     #[test]
-    fn only_a_unit_under_the_plain_cpu_budget_does_not_punch_released_scratch() {
+    fn only_a_unit_under_the_plain_cpu_budget_or_on_the_pool_does_not_punch_released_scratch() {
         let gib = 1u64 << 30;
         let (_process, _own_process) = crate::unit_cpu::ProcessCpu::scoped();
         let pool = Pool::start_reporting(8, Priority::Nice19).expect("pool");
@@ -2033,7 +2038,18 @@ mod tests {
                 false,
                 true,
             ),
-            ("low priority", false, false, true, share, true, true),
+            ("low priority", false, false, true, share, true, false),
+            (
+                "low set, deadline",
+                false,
+                false,
+                true,
+                widened,
+                false,
+                true,
+            ),
+            ("low set, whole", false, false, true, whole, false, true),
+            ("low set, no pool", false, false, true, share, false, true),
             (
                 "idle cores, budget off",
                 false,
@@ -2066,7 +2082,8 @@ mod tests {
                 ..config()
             };
             assert_eq!(punches_released_scratch(&c, runs_low), punch, "{what}");
-            let (plan, _) = plan_on(&c, 8, Some(4), Some(Arc::clone(&pool)));
+            let pool = (what != "low set, no pool").then(|| Arc::clone(&pool));
+            let (plan, _) = plan_on(&c, 8, Some(4), pool);
             assert_eq!(plan.cpu.is_low_priority(), runs_low, "{what}");
             assert_eq!(plan.spill.extent.punch_released, punch, "{what}");
         }
@@ -2095,7 +2112,7 @@ mod tests {
             ("idle cores", true, true, false, Auto, true, "release"),
             ("idle cores", true, true, false, Release, true, "release"),
             ("idle cores", true, true, false, Off, false, "off"),
-            ("low priority", false, false, true, Auto, true, "release"),
+            ("low priority", false, false, true, Auto, false, "off"),
             ("low priority", false, false, true, Release, true, "release"),
             ("low priority", false, false, true, Off, false, "off"),
         ];

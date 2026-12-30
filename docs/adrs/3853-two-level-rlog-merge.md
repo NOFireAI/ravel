@@ -4707,6 +4707,8 @@ then found no idle physical core for them on the 8-vCPU, 4-core benchmark
 node. This amendment is the follow-up, as a setting of its own: every step
 the budget counts runs on the low-priority pool, with no cap at the share.
 It is off by default and changes nothing at default configuration.
+(`ravel-server` turns it on by default since the selected default amendment
+below.)
 
 **Why: the measurement.** Two n2d-standard-8 nodes, 8 vCPUs on 4 physical
 cores, ran image `def10-c6d4b228e` at 150,000 log lines/s for 7 hours, each
@@ -4916,7 +4918,8 @@ The route model against a unit on the pool. Any node but 8 vCPUs on 4
 cores, and any spill count above the share on a real unit.
 
 **Defaults.** The setting is off, and with it off every step runs where the
-earlier amendments say it runs. Turning it on by default is a later
+earlier amendments say it runs. (The selected default amendment below turns
+it on in `ravel-server`.) Turning it on by default is a later
 decision, taken on def11's result, and is not part of this amendment. (The
 foreground protection amendment below takes that decision on run R2 and
 ladder R3, where the pool is one arm.)
@@ -4991,7 +4994,7 @@ and 3 spill workers, and the route's line carries L10's fields in each leg
 
 In `services/ravel-server/src/config.rs`,
 `maintain_unit_cpu_low_priority_is_off_by_default_and_refused_with_the_unit_cpu_budget`
-pins L1.
+pins L1 (renamed to say `on` by the selected default amendment below).
 
 ## Amendment (2026-12-21): the idle policy amendment, the maintenance CPU pool sets SCHED_IDLE itself (#5377)
 
@@ -5076,7 +5079,8 @@ P6. *Who it changes.* The pool is the one I3 describes, and both settings
 that run steps on it share it: `--maintain-unit-cpu-low-priority` (the
 low-priority amendment) and `--maintain-unit-cpu-idle-cores` (the idle
 cores amendment). Both change, and only for a process that runs with one
-of them. Neither default changes: both flags stay off.
+of them. Neither default changes: both flags stay off. (The selected default
+amendment below turns the low-priority setting on in `ravel-server`.)
 
 P7. *The test seam.* `MaintainCpuPool::start` passes the real setter. The
 pools `start_reporting` starts, which tests use to state a priority, pass a
@@ -5237,7 +5241,7 @@ changes no default on its own and no persistent format.
 | The review asks for | State at `c8ae7488a` |
 |---|---|
 | Reserve capacity for ingest | `--maintain-unit-cpu-budget` bounds a route unit's CPU steps to its share (the unit CPU budget amendment). Off by default |
-| Let maintenance borrow idle capacity | `--maintain-unit-cpu-low-priority` (the low-priority amendment and the idle policy amendment). Off by default, refused together with the budget |
+| Let maintenance borrow idle capacity | `--maintain-unit-cpu-low-priority` (the low-priority amendment and the idle policy amendment). Off by default (on since the selected default amendment below), refused together with the budget |
 | Bound the rate of scratch reclamation | partly: a unit punches one hole per released fragment run, 2.2 to 2.8 million a unit, or none under the plain budget (issue #5385, PR #5430). No other mode can turn it off |
 | Cap scratch high-water use | built: a route unit reserves 300 percent of its stored bytes. The peak is computed (`peak_live_bytes`, crates/ravel-maintain/src/rlog_scratch_extent.rs) and not exported |
 | Test CPU and disk changes apart | not possible: whether a unit punches is derived from its CPU mode (`punches_released_scratch`, crates/ravel-maintain/src/rlog/scatter.rs) |
@@ -5275,7 +5279,7 @@ run, the low-priority pool has no pd-balanced run, and the `h4` loss at
 
 | Value | A route unit's released scratch |
 |---|---|
-| `auto` | today's rule: no punch under the budget alone, a punch per released run otherwise |
+| `auto` | today's rule: no punch under the budget alone, a punch per released run otherwise (the selected default amendment below adds: no punch on the low-priority pool) |
 | `release` | a punch per released fragment run, in every CPU mode |
 | `off` | no punch, in every CPU mode. Scratch goes when an extent file is truncated or deleted |
 
@@ -5420,7 +5424,8 @@ changes in the last one.
 3. If the 120,000, 140,000 and 150,000 rungs pass on both disks, the
    default changes to the selected arm, and its mode gets a negating flag
    so the other mode stays reachable: startup refuses the budget together
-   with the low-priority pool.
+   with the low-priority pool. (The selected default amendment below
+   changes the default, with the punch left at `auto`.)
 
 The 160,000 rungs are reported and do not gate the change. `h5` arm `q`
 kept up there with no slack, and by the pass rule's clock it sits on the
@@ -5669,3 +5674,115 @@ In the task table, B1's test is said to fail "when the figure is the
 logical peak". The peak cannot tell the two apart. The test that landed
 pins allocated bytes after each release, truncation and delete, with the
 punch off and on, and those steps do differ from the live bytes.
+
+## Amendment (2026-12-30): the selected default amendment, ravel-server runs compaction on the low-priority pool by default (#5417)
+
+<!-- amendment-applies: sections="Amendment (2026-12-19): the low-priority amendment, a scatter route unit held on the CPU share can run its CPU-bound steps on low-priority threads with a permit per usable core (#3853)|Amendment (2026-12-21): the idle policy amendment, the maintenance CPU pool sets SCHED_IDLE itself (#5377)|Amendment (2026-12-25): the foreground protection amendment, the scratch punch is its own setting, diagnostic logs cannot block, and a stated rule picks the default (#5329)" pointer="selected default amendment" -->
+<!-- amendment-supersedes: phrase="It is off by default and changes nothing at default configuration" pointer="selected default amendment" -->
+<!-- amendment-supersedes: phrase="The setting is off, and with it off every step runs where the" pointer="selected default amendment" -->
+<!-- amendment-supersedes: phrase="Neither default changes: both flags stay off" pointer="selected default amendment" -->
+<!-- amendment-supersedes: phrase="no punch under the budget alone, a punch per released run otherwise" pointer="selected default amendment" -->
+<!-- amendment-supersedes: phrase="`maintain_unit_cpu_low_priority_is_off_by_default_and_refused_with_the_unit_cpu_budget`" pointer="selected default amendment" -->
+
+This is the selected default amendment. It is the last step of F4 of the
+foreground protection amendment, and the second landing of its task B4: run
+R2 selected arm E, the low-priority pool with the punch off, ladder R3
+passed on its gating rungs, and the owner approved the change. It changes
+defaults of `ravel-server` and the rule of one setting, and no persistent
+format.
+
+**The runs.** A rung or arm passes by F4's rule: no line dropped, and every
+scored hour's publish lag at most 3,600 s.
+
+| Run | Disk | Rate, lines/s | Scored hours | Result | Source |
+|---|---|---|---|---|---|
+| R2 | pd-balanced and local SSD | 140,000 | four on each of two nodes per disk | selected arm E (low-priority pool, punch off), publish lag at most 2,383 s | issue #5329, comments 8134242223 and 8134274937 |
+| R3 | pd-balanced | 120,000 and 140,000 | four each | PASS | issue #5329, comment 8170948116 |
+| R3 | pd-balanced | 160,000, not gating | four | PASS | issue #5329, comment 8170948116 |
+| R3 | local SSD | 120,000, 140,000 and 150,000 | four each | PASS | issue #5329, comment 8181546437 |
+| R3 | local SSD | 160,000, not gating | four | MISS: 123,328 lines dropped, cause not known (issue #5674) | issue #5329, comment 8181546437 |
+| R3 | pd-balanced | 150,000 | 24 | PASS: 14,641,437,069 lines acknowledged and stored, 0 dropped, publish lag 2,454 to 2,902 s against a limit of 3,600 s | issue #5329, comment 8201315913 |
+
+The runs set `--maintain-unit-cpu-low-priority` and
+`--maintain-scratch-punch off`, and in every run every compaction unit ran on
+the low-priority pool. So the runs say nothing about a unit that is off the
+pool while the setting is on.
+
+**Limits.** One node type, n2d-standard-8. Buffered acknowledgement. The
+image of commit f06826352, with every other flag at its default. In these
+runs the node held the gating rates above; no run says what another node type, a
+node with fewer than 8 vCPUs, or strict acknowledgement holds. What a
+low-priority step costs ingest on the SMT sibling of its core is still not
+measured on its own.
+
+**Decision.**
+
+S1. *The low-priority setting is on.* In a process that runs the maintenance
+loop, `ravel-server` resolves `--maintain-unit-cpu-low-priority` to on when
+the operator gave neither it nor `--maintain-unit-cpu-budget`. The library
+default does not change: `CompactorConfig::default` keeps the setting off,
+and the server sets it.
+
+S2. *The budget flag alone keeps its meaning.* `--maintain-unit-cpu-budget`
+without the low-priority flag gives the budget, with the low-priority
+setting off and no error, so a deployment that passes it today starts and
+runs as before.
+
+S3. *The way back.* `--maintain-unit-cpu-low-priority=false`, or
+`RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY=false`, turns the setting off. With the
+punch at `auto` that is the behaviour before this amendment.
+
+S4. *The refusals.* The setting given as true together with the budget is
+refused with the message it had (L1). In a process that runs no maintenance
+loop the unset setting is off and startup goes on, true is refused as
+before, and false is accepted.
+
+S5. *The rule of `auto`.* `--maintain-scratch-punch` keeps `auto` as its
+default. Under `auto` a unit that runs on the low-priority pool does not
+punch. Every other unit resolves as F1 says. So a unit widened for its
+deadline, one planned on the whole machine, and one whose process has no
+low-priority pool still punch when no budget is on.
+
+S6. *The startup line.* A process that runs the maintenance loop logs one
+`performance default resolved` line with `setting`
+`rlog_unit_cpu_low_priority`, the resolved `value`, and a `source`:
+`default`, `flag` for a value the operator gave, or `unit-cpu-budget` when
+the budget flag turned the setting off.
+
+**Why the rule of `auto` changed and not the default value.** Arm E is the
+pool with the punch off, so a unit on the pool must not punch by default.
+The evidence for that covers units on the pool only. With neither the pool
+nor the budget, no punch dropped 2.18 percent of lines in one run (issue
+#5385): there the punches throttle the build, and that leaves CPU to ingest.
+A unit can be off the pool while the setting is on (S5), and `auto` sees
+which it is, unit by unit. A process-wide `off` does not.
+
+**Rejected: `off` as the default of `--maintain-scratch-punch`.** It is what
+the runs set, and for a unit on the pool it is the same as S5. It also takes
+the punch from the units of S5 that are off the pool, and from every unit
+of an operator who turns the pool off with S3, which is the configuration
+of the 2.18 percent run.
+
+**Not decided here.** The cause of the drop at 160,000 on local SSD (issue
+#5674). The unit replay on 2 and 4 vCPU nodes that issue #5417 owes. Whether
+the idle tier or the budget is ever a default.
+
+**Tests.** In `services/ravel-server/src/config.rs`:
+
+- `selected_default_holds_in_mode_all`: S1 to S4 through
+  `Cli::resolve_compactor_config`, which `main` calls, and the punch setting
+  at `auto`. `services/ravel-server/tests/unit_cpu_low_priority_env.rs` sets
+  the environment variable.
+- `the_low_priority_startup_line_names_the_value_and_its_source`: S6.
+- `maintain_unit_cpu_low_priority_is_on_by_default_and_refused_with_the_unit_cpu_budget`:
+  the earlier test of L1, renamed.
+
+In `crates/ravel-maintain/src/rlog/scatter.rs`,
+`only_a_unit_under_the_plain_cpu_budget_or_on_the_pool_does_not_punch_released_scratch`
+and `punch_setting_is_independent_of_cpu_mode`: S5 as tables, with the three
+units that are off the pool while the setting is on.
+
+In `services/ravel-server/tests/maintain_unit_cost_e2e.rs`,
+`a_unit_under_the_defaults_of_mode_all_runs_on_the_low_priority_pool`: the
+built line of a unit under the config `--mode all` resolves, with no unit CPU
+flag and with the setting off (S1, S3, S5).
