@@ -5494,8 +5494,8 @@ mod with_mcp {
     /// makes, so neither is warmer. No fold ran, so each side opens all 24
     /// objects to probe their key index.
     ///
-    /// FLIP: a logs phase that runs one statement per id opens 24 objects per
-    /// id, over the twin at 5 and 20.
+    /// FLIP: a logs phase that reads by window and service asks for no trace
+    /// ids and returns all 24 lines.
     #[tokio::test]
     async fn correlate_signals_logs_phase_costs_no_more_than_its_sql_twin() {
         use ravel_alerting::AlertState::{Firing, Resolved};

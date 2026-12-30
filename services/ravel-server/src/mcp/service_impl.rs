@@ -1612,4 +1612,45 @@ pub(super) mod tests {
         assert_no_fragment(&failure.message, &planted_text);
         assert_logged_once(&log, &planted_text, tenant);
     }
+
+    /// What `ravel_correlate_signals` learns of each kind of rule, and that
+    /// the two-metric selector it builds from one is a query the exemplar
+    /// read plans as two selectors.
+    ///
+    /// FLIP: a scalar rule read as a vector one names metric `a`; keeping
+    /// every selector's name lists `a` twice.
+    #[test]
+    fn a_rule_gives_its_metrics_and_the_labels_it_adds() {
+        let rule = |query| Rule {
+            rule_id: "r".to_string(),
+            query,
+            condition: ravel_alerting::RuleCondition::NonEmptyResult,
+            labels: vec![("severity".to_string(), "page".to_string())],
+            annotations: Vec::new(),
+            for_duration: None,
+            max_alert_generation: None,
+            repeat_interval: None,
+        };
+        let promql = |query: &str| rule_metrics(&rule(RuleQuery::Promql(query.to_string())));
+        assert_eq!(
+            promql("sum by (job) (rate(b[5m])) / a > 1 or a > 5"),
+            AlertRule::Promql {
+                metric_names: vec!["a".to_string(), "b".to_string()],
+                label_names: vec!["severity".to_string()],
+            }
+        );
+        assert_eq!(promql("scalar(a)"), AlertRule::Scalar);
+        assert_eq!(promql("a >"), AlertRule::Unparsed);
+        assert_eq!(
+            rule_metrics(&rule(RuleQuery::Sql("SELECT 1".to_string()))),
+            AlertRule::Sql
+        );
+        let planned = ravel_promql::plan_selectors(
+            r#"{__name__="a",route="/pay"} or {__name__="b",route="/pay"}"#,
+            0,
+            0,
+        )
+        .expect("the selector plans");
+        assert_eq!(planned.len(), 2);
+    }
 }

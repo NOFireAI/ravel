@@ -68,8 +68,7 @@ fn keyed_audit_text() -> ravel_maintain::AuditTextPolicy {
 }
 
 /// The engine language (`query.engine_language`) and `query.text` each tool's
-/// fixture call is audited under, or `None` for a tool that writes no audit
-/// record.
+/// fixture call is audited under, one per audit record it writes.
 fn expected_records(tool: &str) -> Vec<(&'static str, String)> {
     let text = match tool {
         // Answers from compile-time facts and the resolved caller, reads no

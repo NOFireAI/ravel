@@ -771,10 +771,12 @@ impl<B: QueryBackend> Correlation<'_, B> {
             phase.reasons.push(format!(
                 "at least {omitted} spans were left out by max_rows {max_rows}"
             ));
+            let raise = raise_step("max_rows", max_rows);
             self.next_steps.push(step(
                 "ravel_get_trace",
-                "spans were left out by max_rows; read one trace with ravel_get_trace, or raise \
-                 max_rows (ceiling 5,000)",
+                &format!(
+                    "spans were left out by max_rows; read one trace with ravel_get_trace{raise}"
+                ),
             ));
         }
         if kept == 0 && unread == 0 {
@@ -916,10 +918,13 @@ impl<B: QueryBackend> Correlation<'_, B> {
             phase.reasons.push(format!(
                 "more logs match than max_logs {max_logs}; the earliest are returned"
             ));
+            let raise = raise_step("max_logs", max_logs);
             self.next_steps.push(step(
                 "ravel_search_logs",
-                "more logs match than max_logs; raise max_logs (ceiling 5,000) or page through \
-                 them with ravel_search_logs over the logs phase's window",
+                &format!(
+                    "more logs match than max_logs; page through them with ravel_search_logs \
+                     over the logs phase's window{raise}"
+                ),
             ));
         }
         if logs.is_empty() {
@@ -974,14 +979,17 @@ impl<B: QueryBackend> Correlation<'_, B> {
         let cap = self.ctx.budgets.max_response_bytes;
         let fitted = envelope.clone().fit_row_capped(cap, self.rows_omitted);
         let fitted = if fitted.presentation.bytes_cap_hit && fitted.failure.is_none() {
-            envelope.next_steps.insert(
-                0,
+            let fewer = "the response byte cap cut this answer; lower max_logs or max_traces";
+            let ceiling = self.ctx.budgets.max_response_bytes_ceiling;
+            let next = if fitted.presentation.effective_max_response_bytes < ceiling {
                 step(
                     "raise_max_response_bytes",
-                    "max_response_bytes cut the last rows or shortened cells; raise it, or lower \
-                     max_logs and max_traces",
-                ),
-            );
+                    &format!("{fewer}, or raise max_response_bytes (ceiling {ceiling})"),
+                )
+            } else {
+                step("lower_max_logs", fewer)
+            };
+            envelope.next_steps.insert(0, next);
             envelope.fit_row_capped(cap, self.rows_omitted)
         } else {
             fitted
@@ -1302,6 +1310,14 @@ fn step(action: &str, detail: &str) -> NextStep {
         action: action.to_string(),
         detail: detail.to_string(),
     }
+}
+
+/// The end of a row cap's step: raising the cap, unless it is at its ceiling.
+fn raise_step(cap: &str, value: usize) -> String {
+    if value >= MAX_ROWS_CEILING as usize {
+        return String::new();
+    }
+    format!(", or raise {cap} (ceiling {MAX_ROWS_CEILING})")
 }
 
 fn invalid(message: String) -> Failure {
