@@ -128,7 +128,9 @@ fn consume(acc: &mut u64, id: &[u8; 16], contributions: Contributions<'_>) {
     *acc = acc.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from_le_bytes(head);
 }
 
-/// Arm A: `std::collections::BTreeMap`, the code as it is in `build.rs`.
+/// Arm A: `std::collections::BTreeMap`, the grouping map as `build.rs` fills
+/// it. The kind check over the groups and the layer ordering that follow it
+/// there are not modelled.
 pub fn arm_std_btree(inputs: &[Vec<SeriesPlan>], tick: &mut impl FnMut()) -> u64 {
     let mut by_series: BTreeMap<SeriesKindKey, Contributions<'_>> = BTreeMap::new();
     for (idx, input) in inputs.iter().enumerate() {
