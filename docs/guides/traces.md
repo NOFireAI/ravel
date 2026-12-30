@@ -1,14 +1,16 @@
 # Query traces
 
-Ravel serves traces three ways:
+Ravel serves traces four ways:
 
 - `GET /api/traces/<trace_id>` returns every span of one trace.
+- The `/tempo` routes return one trace to a
+  [Grafana Tempo data source](#read-traces-from-grafana).
 - The `spans` SQL table answers any span query on `POST /api/v1/sql` and
   Flight SQL.
 - The MCP tool `ravel_get_trace` returns one trace as a span tree (see the
   [MCP reference](../reference/mcp.md#ravel_get_trace)).
 
-Ravel has no Jaeger or Tempo query API and no TraceQL. The examples use the
+Ravel has no Jaeger query API and no TraceQL. The examples use the
 quickstart's token and listener; the [query guide](query.md) covers the
 shared `POST /api/v1/sql` mechanics.
 
@@ -95,6 +97,62 @@ A lookup without a window, over the route or over SQL with no lower bound of
 its own, resolves every part of the tenant, so its cost grows with retention: each covering part costs
 catalog reads, and each segment no [key-index leaf](#key-index-leaves) covers costs a KEY_IDX probe.
 When you know roughly when the trace ran, pass `start` and `end`.
+
+## Read traces from Grafana
+
+A Grafana Tempo data source can open a trace stored in Ravel. To set one up,
+do these steps.
+
+1. Add a data source of type Tempo in Grafana.
+2. Set its URL to `http://<ravel>/tempo`, where `<ravel>` is the host and port
+   of the HTTP listener.
+3. Add an HTTP header `Authorization` with the value `Bearer <token>`. The
+   tenant comes from this credential. Ravel does not read the `X-Scope-OrgID`
+   header.
+4. Save and test. Grafana calls `/tempo/api/echo`, which refuses a missing or
+   unknown token with a 401.
+
+The routes need the `sql` cargo feature, which the published image carries.
+
+| Route | Served |
+| --- | --- |
+| `/tempo/api/echo`, `/tempo/api/status/buildinfo` | Yes |
+| `/tempo/api/v2/traces/<trace_id>`, the route Grafana 13.4.1 opens a trace with | Yes |
+| `/tempo/api/traces/<trace_id>`, Tempo's v1 trace | Yes |
+| `/tempo/api/search` and every tag route under it | No, 404 |
+| `/tempo/api/v2/search/tags` and every tag value route | No, 404 |
+
+So a trace opens by id, and from an
+[exemplar link](correlation.md#configure-the-grafana-link). The search builder
+of Grafana and its tag lists do not work with Ravel yet.
+
+```sh
+curl -s -H "Authorization: Bearer demo-token" \
+  http://127.0.0.1:4318/tempo/api/v2/traces/00112233445566778899aabbccddeeff
+```
+
+Grafana sends the time range of the panel as `start` and `end`, which choose
+the objects read as on [`GET /api/traces/<trace_id>`](#lookups-without-a-window).
+Grafana reports a trace outside that range as not found. The
+[HTTP API reference](../reference/http-api.md#tempo-routes) has the
+parameters, the bodies and the status codes.
+
+### What a trace read back loses
+
+Ingest merges the resource, scope and span attributes of a span into one map
+of strings. The `/tempo` routes put `service.name` back on the resource and
+the scope name and version back on the scope. A trace read back differs from
+the trace sent in these ways:
+
+- Resource and scope attributes other than `service.name` appear on each
+  span.
+- Numbers, booleans and bytes appear as strings.
+- A span attribute is gone when a resource or scope attribute had the same
+  key.
+- Array and key-value-list attributes are absent. The attributes of events and
+  links keep them.
+- The dropped-attribute, dropped-event and dropped-link counts of a span are
+  absent.
 
 ## Query spans with SQL
 
