@@ -3372,14 +3372,16 @@ pub struct BucketErasureCompletion {
     /// [`Self::blocked`]; a request the served set already blocked is not
     /// repeated here. HEAD names a snapshot entry for an object superseded on
     /// a chain one of the request's own rewrites applied, or HEAD or a part it
-    /// names could not be read, or a chain in this bucket could not be walked
+    /// names could not be read, or HEAD names a rollup manifest, which this
+    /// build does not read, or a chain in this bucket could not be walked
     /// to its end and HEAD still names an object on it (then every request
     /// the served set left open is here, since no surviving record says which
     /// requests the missing generation applied).
     pub blocked_by_head: HashSet<String>,
     /// The ingest hours of the chains the HEAD check found HEAD still naming.
     /// A fold that re-lists such an hour drops those entries. An unreadable
-    /// HEAD or part adds no hour: no refold clears that. This function only
+    /// HEAD or part, or a named rollup manifest, adds no hour: no refold clears
+    /// that. This function only
     /// reports the hours; it sends them to no refold queue.
     pub refold_hours: BTreeSet<u32>,
     /// The catalog view could not be established for a reason that must block
@@ -3547,7 +3549,9 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    it, and a chain whose walk was refused blocks every such request without
 ///    a HEAD read. When the check has to read HEAD or a HEAD-named snapshot
 ///    part and cannot, it blocks fail-closed; a HEAD or part GET that fails is
-///    an `Err`. An absent HEAD names nothing and blocks nothing. The check
+///    an `Err`. A HEAD that names a rollup manifest blocks too: this build does
+///    not read whether a rollup still holds the erased values. An absent HEAD
+///    names nothing and blocks nothing. The check
 ///    reads HEAD and the
 ///    snapshot parts HEAD names, and no `.cstat`, `.kidx` or `maint/unn/`
 ///    object; it writes nothing. It issues no request at all when every
@@ -3982,7 +3986,8 @@ async fn gather_head_chains(
 
 /// The part of [`withhold_while_head_names_superseded`] that reads HEAD: gate
 /// each chain with [`SnapshotReachability::object_gate`] and block its targets
-/// on any answer but clear.
+/// on any answer but clear, and on a clear answer from a HEAD that names a
+/// rollup manifest.
 async fn gate_head_chains(
     reach: &mut SnapshotReachability,
     store: &dyn ObjectStoreBackend,
@@ -4002,6 +4007,13 @@ async fn gate_head_chains(
             .await?;
         let targets = chain.targets.iter().map(String::as_str);
         match gate {
+            // A rollup row holds sample values, so a named rollup can still
+            // hold the erased one, and this build does not read the manifest
+            // to find out. Task R3 (#5730) replaces this with the coverage
+            // check of ADR-0118 decision (e) rule 4.
+            SnapshotGate::Clear if reach.head_names_rollup_manifest() => {
+                block_by_head(out, targets);
+            }
             SnapshotGate::Clear => {}
             SnapshotGate::Blocked(SnapshotBlock::Named) => {
                 block_by_head(out, targets);

@@ -5,7 +5,7 @@ use ravel_segment::{HistogramSpan, ResetHint};
 use ravel_types::{Label, LabelSet, SeriesId};
 
 use super::manifest::encode_unchecked;
-use super::part::encode_with;
+use super::part::{decode_dictionary, encode_dictionary, encode_with};
 use super::row::write_hour_rows;
 use super::*;
 
@@ -254,6 +254,34 @@ fn more_changes_than_sample_pairs_is_refused() {
     assert_eq!(histogram_defect(|row| row.changes = 5), expected);
 }
 
+/// A float reset is a value below the one before it, so it is a change too.
+/// A histogram reset can come from a hint between equal histograms.
+#[test]
+fn more_float_resets_than_changes_is_refused() {
+    assert_eq!(
+        float_defect(|row| (row.resets, row.changes) = (3, 2)),
+        RollupRowDefect::ResetsExceedChanges {
+            resets: 3,
+            changes: 2
+        }
+    );
+    let equal = RollupHourRow::Float(RollupFloatRow {
+        resets: 2,
+        changes: 2,
+        ..float_row()
+    });
+    let hinted = histogram(RollupHistogramRow {
+        resets: 3,
+        changes: 2,
+        ..histogram_row()
+    });
+    for row in [equal, hinted] {
+        let part = part_of(vec![series(1, hours_of(row))]);
+        let bytes = encode_rollup_part(&part).expect("valid").bytes;
+        assert_eq!(decode_rollup_part(&bytes), Ok(part));
+    }
+}
+
 #[test]
 fn one_sample_has_no_reset_and_no_change() {
     let one = |row: &mut RollupFloatRow| {
@@ -426,6 +454,57 @@ fn a_mixed_family_row_with_a_reset_correction_is_refused() {
         defect_of(histogram(row)),
         RollupRowDefect::MixedFamilyCorrection
     );
+}
+
+/// Up to three samples the row stores every histogram, so it shows whether
+/// the hour was mixed. In a longer hour a sample that is not stored can be the
+/// one of another family.
+#[test]
+fn a_mixed_family_row_whose_histograms_are_of_one_family_is_refused() {
+    let row_of = |samples: u64, [first, second_last, last]: [RollupHistogram; 3]| {
+        let first = histogram_sample(10, first);
+        RollupHistogramRow {
+            sample_count: samples,
+            resets: 0,
+            changes: 1,
+            second_last: Some(if samples == 2 {
+                first.clone()
+            } else {
+                histogram_sample(40, second_last)
+            }),
+            last: histogram_sample(50, last),
+            first,
+            ..mixed_family_row()
+        }
+    };
+    let bounds = || custom(&[1.0, 2.0]);
+    let negative_zero = || custom(&[-0.0, 2.0]);
+    let zero = || custom(&[0.0, 2.0]);
+    for samples in [2, 3] {
+        for one_family in [
+            [bounds(), bounds(), bounds()],
+            [exponential(2), exponential(1), exponential(0)],
+        ] {
+            assert_eq!(
+                defect_of(histogram(row_of(samples, one_family))),
+                RollupRowDefect::MixedFamilyOfOneFamily,
+                "{samples} samples"
+            );
+        }
+    }
+    let valid = [
+        row_of(2, [bounds(), bounds(), exponential(0)]),
+        row_of(3, [bounds(), exponential(0), bounds()]),
+        // Bounds compare by bits.
+        row_of(3, [zero(), zero(), negative_zero()]),
+        // The fourth sample is not stored.
+        row_of(4, [bounds(), bounds(), bounds()]),
+    ];
+    for row in valid {
+        let part = part_of(vec![series(1, hours_of(histogram(row)))]);
+        let bytes = encode_rollup_part(&part).expect("mixed").bytes;
+        assert_eq!(decode_rollup_part(&bytes), Ok(part));
+    }
 }
 
 #[test]
@@ -675,6 +754,10 @@ fn a_manifest_out_of_order_is_refused() {
             section: "dictionary"
         }
     );
+    let mut backwards = good.clone();
+    let part = &mut backwards.days[0].parts[0];
+    std::mem::swap(&mut part.first_series_id, &mut part.last_series_id);
+    assert_eq!(refused(&backwards), RollupFormatError::SeriesRangeInverted);
     let mut past_end = good;
     past_end.days[0].parts[0].row_index_len = u64::MAX;
     assert_eq!(
@@ -716,6 +799,292 @@ fn a_row_index_that_disagrees_with_the_part_is_refused() {
         assert_eq!(
             decode_with_row_index_byte(offset, 1),
             RollupFormatError::SectionBounds { section: "rows" }
+        );
+    }
+}
+
+/// Re-encodes a part's header after `edit`, with a valid checksum.
+fn edited_header(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut ravel_proto::catalog::v1::RollupPartHeader),
+) -> Vec<u8> {
+    use prost::Message;
+    let (header, end) =
+        read_envelope("rollup part", ROLLUP_PART_MAGIC, 1, bytes).expect("envelope");
+    let mut header = ravel_proto::catalog::v1::RollupPartHeader::decode(header).expect("proto");
+    edit(&mut header);
+    let mut out =
+        write_envelope(ROLLUP_PART_MAGIC, 1, &header.encode_to_vec()).expect("header fits");
+    out.extend_from_slice(&bytes[end..]);
+    out
+}
+
+#[test]
+fn a_damaged_part_envelope_or_header_is_refused() {
+    let part = fixed_part();
+    let good = encode_rollup_part(&part).expect("part").bytes;
+    assert_eq!(decode_rollup_part(&edited_header(&good, |_| {})), Ok(part));
+
+    let bytes_with = |at: usize, value: u8| {
+        let mut bytes = good.clone();
+        bytes[at] = value;
+        bytes
+    };
+    let mut longer = good.clone();
+    longer.push(0);
+    let no_proto = write_envelope(ROLLUP_PART_MAGIC, 1, &[0xff]).expect("header fits");
+    let last = good.len() - 1;
+    let checksum = |section| RollupFormatError::ChecksumMismatch { section };
+    for (bytes, refused) in [
+        (bytes_with(0, b'X'), RollupFormatError::BadMagic),
+        (bytes_with(5, 1), RollupFormatError::ReservedNonZero),
+        (good[..last].to_vec(), RollupFormatError::Truncated),
+        (longer, RollupFormatError::TrailingBytes),
+        (bytes_with(PREFIX_LEN, 0xff), checksum("header")),
+        (bytes_with(last, !good[last]), checksum("rows")),
+    ] {
+        assert_eq!(decode_rollup_part(&bytes), Err(refused));
+    }
+    assert!(matches!(
+        decode_rollup_part(&no_proto),
+        Err(RollupFormatError::ProtoDecode {
+            section: "header",
+            ..
+        })
+    ));
+
+    type Header = ravel_proto::catalog::v1::RollupPartHeader;
+    let edits: [(fn(&mut Header), RollupFormatError); 9] = [
+        (
+            |h| h.format_version = 2,
+            RollupFormatError::HeaderVersionMismatch {
+                header: 2,
+                envelope: 1,
+            },
+        ),
+        (|h| h.signal += 1, RollupFormatError::NotMetrics(2)),
+        (
+            |h| h.resolution_seconds = 60,
+            RollupFormatError::UnsupportedResolution(60),
+        ),
+        (
+            |h| h.day = ROLLUP_MAX_DAY + 1,
+            RollupFormatError::DayOutOfRange(ROLLUP_MAX_DAY + 1),
+        ),
+        (
+            |h| h.hour_sources[0].content_hash.reverse(),
+            RollupFormatError::SourcesNotAscending { hour: 0 },
+        ),
+        (
+            |h| h.hour_sources[0].content_hash[1] = vec![1; 32],
+            RollupFormatError::SourcesNotAscending { hour: 0 },
+        ),
+        (
+            |h| h.tenant_hash.truncate(15),
+            RollupFormatError::BadLen {
+                field: "tenant_hash",
+                expected: 16,
+                actual: 15,
+            },
+        ),
+        (
+            |h| h.series_count = 4,
+            RollupFormatError::CountMismatch {
+                field: "series_count",
+                declared: 4,
+                actual: 3,
+            },
+        ),
+        (
+            |h| h.last_series_id = vec![10; 16],
+            RollupFormatError::SeriesRangeMismatch,
+        ),
+    ];
+    for (edit, refused) in edits {
+        assert_eq!(
+            decode_rollup_part(&edited_header(&good, edit)),
+            Err(refused)
+        );
+    }
+}
+
+/// A dictionary section holding `body`, decoded as a ranged reader does, with
+/// the manifest entry adjusted to its length.
+#[track_caller]
+fn dictionary_refusal(body: &[u8]) -> RollupFormatError {
+    let EncodedRollupPart {
+        bytes,
+        mut part_ref,
+    } = encode_rollup_part(&fixed_part()).expect("part");
+    let range = part_ref.catalog_range();
+    let row_index = bytes[part_ref.row_index_offset as usize..range.end as usize].to_vec();
+    let mut dictionary = body.to_vec();
+    seal(&mut dictionary, 0);
+    part_ref.dictionary_len = dictionary.len() as u64;
+    part_ref.row_index_offset = part_ref.dictionary_offset + part_ref.dictionary_len;
+    part_ref.size += part_ref.dictionary_len;
+    part_ref
+        .decode_catalog(&[dictionary, row_index].concat())
+        .expect_err("refused")
+}
+
+/// `strings` as a dictionary writes them, then one series of `refs`.
+fn dictionary_body(strings: &[&[u8]], refs: &[(u8, u8)]) -> Vec<u8> {
+    let mut body = (strings.len() as u32).to_le_bytes().to_vec();
+    for string in strings {
+        put_uvarint(&mut body, string.len() as u64);
+        body.extend_from_slice(string);
+    }
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&[3; 16]);
+    put_uvarint(&mut body, refs.len() as u64);
+    body.extend(refs.iter().flat_map(|(name, value)| [*name, *value]));
+    body
+}
+
+#[test]
+fn a_damaged_dictionary_is_refused() {
+    let strings: [&[u8]; 2] = [b"a", b"b"];
+    let one_series = |refs| dictionary_body(&strings, refs);
+    // This dictionary decodes: the refusal is the row index's, whose offsets
+    // are those of the part it was taken from.
+    assert_eq!(
+        dictionary_refusal(&one_series(&[(0, 1), (1, 1)])),
+        RollupFormatError::SectionBounds { section: "rows" }
+    );
+    for (body, refused) in [
+        (
+            dictionary_body(&[b"b", b"a"], &[]),
+            RollupFormatError::StringsNotAscending { index: 1 },
+        ),
+        (
+            dictionary_body(&[b"a", b"a"], &[]),
+            RollupFormatError::StringsNotAscending { index: 1 },
+        ),
+        (
+            dictionary_body(&[b"a", &[0xff]], &[]),
+            RollupFormatError::StringNotUtf8 { index: 1 },
+        ),
+        (
+            one_series(&[(0, 2)]),
+            RollupFormatError::StringRefOutOfRange {
+                series: 0,
+                string: 2,
+            },
+        ),
+        (
+            one_series(&[(1, 0), (0, 0)]),
+            RollupFormatError::LabelsNotAscending { series: 0 },
+        ),
+        (
+            one_series(&[(0, 0), (0, 1)]),
+            RollupFormatError::LabelsNotAscending { series: 0 },
+        ),
+        (vec![0; 8], RollupFormatError::NoSeries),
+    ] {
+        assert_eq!(dictionary_refusal(&body), refused);
+    }
+}
+
+/// A string length that is overlong, above `u64`, or longer than ten bytes.
+#[test]
+fn a_varint_that_is_not_the_shortest_u64_is_refused() {
+    let above = [&[0xff; 9][..], &[0x02]].concat();
+    let endless = [0x80; 11];
+    for varint in [&[0x80, 0x00][..], &[0x81, 0x80, 0x00], &above, &endless] {
+        let body = [&1u32.to_le_bytes()[..], varint].concat();
+        assert_eq!(
+            dictionary_refusal(&body),
+            RollupFormatError::BadVarint,
+            "{varint:x?}"
+        );
+    }
+    let largest = [&1u32.to_le_bytes()[..], &[0xff; 9], &[0x01]].concat();
+    assert_eq!(dictionary_refusal(&largest), RollupFormatError::Truncated);
+}
+
+/// 256 labels that all name one 1 MiB string ask for more than 256 MiB from
+/// an object of about 1 MiB. The labels are refused before any is copied.
+#[test]
+fn labels_that_expand_past_the_ceiling_are_refused() {
+    let long = vec![b'~'; 1 << 20];
+    let names: Vec<[u8; 2]> = (0..256u32)
+        .map(|n| [b'A' + (n / 16) as u8, b'A' + (n % 16) as u8])
+        .collect();
+    let mut strings: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+    strings.push(&long);
+    let mut body = dictionary_body(&strings, &[]);
+    body.pop();
+    put_uvarint(&mut body, 256);
+    for name in 0..256 {
+        put_uvarint(&mut body, name);
+        put_uvarint(&mut body, 256);
+    }
+    assert!(body.len() < (1 << 20) + 4_096, "{} bytes", body.len());
+    assert_eq!(
+        dictionary_refusal(&body),
+        RollupFormatError::LabelsTooLarge {
+            series: 0,
+            limit: ROLLUP_MAX_EXPANDED_LABEL_BYTES
+        }
+    );
+}
+
+/// The charge is each label's bytes plus 48, summed over the part, and the
+/// encoder and the decoder refuse at the same byte.
+#[test]
+fn the_label_ceiling_is_exact_on_both_sides() {
+    let part = fixed_part();
+    let series: Vec<&RollupSeriesRows> = part.series.iter().collect();
+    let labels = part.series.iter().flat_map(|s| s.series.labels.iter());
+    let charge: u64 = labels
+        .map(|label| (label.name.len() + label.value.len()) as u64 + 48)
+        .sum();
+    // Per series: `__name__`, `requests`, `pod`, `pod-N` and two labels.
+    assert_eq!(charge, 3 * (8 + 8 + 3 + 5 + 96));
+    let bytes = encode_dictionary(&series, charge).expect("at the ceiling");
+    let decoded = decode_dictionary(&bytes, charge).expect("at the ceiling");
+    assert!(decoded.iter().eq(part.series.iter().map(|s| &s.series)));
+
+    let limit = charge - 1;
+    let refused = RollupFormatError::LabelsTooLarge { series: 2, limit };
+    assert_eq!(encode_dictionary(&series, limit), Err(refused.clone()));
+    assert_eq!(decode_dictionary(&bytes, limit), Err(refused));
+}
+
+/// The refusal of a part whose one rows block holds `row` with the byte at
+/// `at` of the block set to `value`, under valid checksums.
+#[track_caller]
+fn rows_refusal(row: RollupHourRow, at: usize, value: u8) -> RollupFormatError {
+    let part = part_of(vec![series(1, hours_of(row))]);
+    let encoded = encode_with(&part, |_, hours| {
+        let mut block = write_hour_rows(hours)?;
+        block[at] = value;
+        Ok(block)
+    });
+    decode_rollup_part(&encoded.expect("hand-encoded").bytes).expect_err("refused")
+}
+
+/// Offsets in the block: 4 bytes of presence, the slot kind, 12 bytes of
+/// counts, the family, the flags, the 4-byte minimum scale, then the first
+/// sample's 8-byte timestamp and its histogram's reset hint.
+#[test]
+fn a_rows_block_with_an_unknown_bit_or_tag_is_refused() {
+    let float = || RollupHourRow::Float(float_row());
+    assert_eq!(
+        rows_refusal(float(), 3, 0x01),
+        RollupFormatError::PresenceBits(0x0100_0001)
+    );
+    assert_eq!(rows_refusal(float(), 0, 0), RollupFormatError::NoRows);
+    for (row, at, value, field) in [
+        (float(), 4, 4, "slot kind"),
+        (histogram(histogram_row()), 17, 4, "schema family"),
+        (histogram(histogram_row()), 18, 4, "histogram row flags"),
+        (histogram(histogram_row()), 31, 4, "reset hint"),
+    ] {
+        assert_eq!(
+            rows_refusal(row, at, value),
+            RollupFormatError::UnknownTag { field, value }
         );
     }
 }
@@ -813,6 +1182,8 @@ fn any_counts() -> impl Strategy<Value = (u64, u64, u64, [i64; 3])> {
 fn any_float_row(day: u32, hour: usize) -> impl Strategy<Value = RollupHourRow> {
     (any_counts(), prop::array::uniform6(any_float())).prop_map(
         move |((sample_count, resets, changes, ts), v)| {
+            // Every float reset is a change.
+            let changes = changes.max(resets);
             let sample = |i: usize, value| RollupFloatSample {
                 ts_ns: at(day, hour, ts[i]),
                 value,

@@ -54,6 +54,17 @@ pub const ROLLUP_RESOLUTION_SECONDS: u32 = 3_600;
 /// Row slots per series and day.
 pub const ROLLUP_HOURS_PER_DAY: usize = 24;
 
+/// The most a part's expanded labels may take, 256 MiB. The dictionary stores
+/// each distinct string once and a decode copies it into every label that
+/// names it, so a small object can ask for far more memory than its own size.
+/// Each label is charged its name and value bytes plus 48 bytes, the two
+/// string headers of a [`ravel_types::Label`] on a 64-bit target. Checked per
+/// series, before that series' labels are allocated; the encoder refuses the
+/// same parts.
+pub const ROLLUP_MAX_EXPANDED_LABEL_BYTES: u64 = 256 << 20;
+
+const LABEL_OVERHEAD_BYTES: u64 = 48;
+
 const HOUR_NS: i64 = 3_600_000_000_000;
 
 /// The last UTC event day (unix days) whose hour bounds fit `i64` nanoseconds.
@@ -133,6 +144,8 @@ pub enum RollupFormatError {
     StringRefOutOfRange { series: usize, string: u64 },
     #[error("series {series} has label names out of order")]
     LabelsNotAscending { series: usize },
+    #[error("labels up to series {series} expand past {limit} bytes")]
+    LabelsTooLarge { series: usize, limit: u64 },
     #[error("series {series} differs between the dictionary and the row index")]
     RowIndexSeriesMismatch { series: usize },
     #[error("a series holds no row")]

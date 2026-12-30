@@ -175,12 +175,12 @@ pub use snapshot_format::{
 pub use snapshot_format::{
     DecodedRollupCatalog, EncodedRollupManifest, EncodedRollupPart, ROLLUP_HOURS_PER_DAY,
     ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,
-    ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC, ROLLUP_RESOLUTION_SECONDS, RollupDay,
-    RollupFloatRow, RollupFloatSample, RollupFormatError, RollupHistogram, RollupHistogramRow,
-    RollupHistogramSample, RollupHourRow, RollupHourRows, RollupManifest, RollupPart,
-    RollupPartRef, RollupRowDefect, RollupRowIndexEntry, RollupSchemaFamily, RollupSeries,
-    RollupSeriesRows, decode_rollup_manifest, decode_rollup_part, decode_rollup_series_rows,
-    encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest,
+    ROLLUP_MAX_EXPANDED_LABEL_BYTES, ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC,
+    ROLLUP_RESOLUTION_SECONDS, RollupDay, RollupFloatRow, RollupFloatSample, RollupFormatError,
+    RollupHistogram, RollupHistogramRow, RollupHistogramSample, RollupHourRow, RollupHourRows,
+    RollupManifest, RollupPart, RollupPartRef, RollupRowDefect, RollupRowIndexEntry,
+    RollupSchemaFamily, RollupSeries, RollupSeriesRows, decode_rollup_manifest, decode_rollup_part,
+    decode_rollup_series_rows, encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest,
 };
 pub use tenant_config::{
     BloomScope, ClusteringBucketWidth, ClusteringKey, ClusteringKeyState, DeclaredColumnType,

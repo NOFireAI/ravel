@@ -184,6 +184,10 @@ pub enum RollupRowDefect {
     TooManyResets { resets: u64, samples: u64 },
     #[error("changes count {changes} exceeds the {samples} samples' pairs")]
     TooManyChanges { changes: u64, samples: u64 },
+    /// Float rows only: a value below the one before it differs from it. A
+    /// histogram's reset hint can mark a reset between equal histograms.
+    #[error("reset count {resets} exceeds changes count {changes}")]
+    ResetsExceedChanges { resets: u64, changes: u64 },
     #[error("timestamp {ts_ns} lies outside the event hour")]
     OutsideHour { ts_ns: i64 },
     #[error("first timestamp {first_ns} does not come before last timestamp {last_ns}")]
@@ -205,6 +209,8 @@ pub enum RollupRowDefect {
     CustomBoundsNotIncreasing,
     #[error("a stored histogram is not of the row's schema family")]
     FamilyMismatch,
+    #[error("a mixed-family row holds histograms of one family only")]
+    MixedFamilyOfOneFamily,
     #[error("minimum scale {min_scale} does not match the stored histograms")]
     MinScaleMismatch { min_scale: i32 },
     #[error("histogram scale {0} is below -53")]
@@ -304,6 +310,12 @@ fn check_float(row: &RollupFloatRow, day: u32, hour: usize) -> Result<(), Rollup
         second_last: second_last.as_ref().map(|s| (s.0, &s.1)),
     }
     .check(day, hour)?;
+    if row.resets > row.changes {
+        return Err(RollupRowDefect::ResetsExceedChanges {
+            resets: row.resets,
+            changes: row.changes,
+        });
+    }
     // The evaluator's summary starts the correction at 0.0 and first assigns
     // it at a reset, so without one it is positive zero.
     if row.resets == 0 && row.reset_correction.to_bits() != 0 {
@@ -314,6 +326,12 @@ fn check_float(row: &RollupFloatRow, day: u32, hour: usize) -> Result<(), Rollup
 
 fn increasing(bounds: &[f64]) -> bool {
     !bounds.is_empty() && bounds.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// Whether both are exponential, or both custom with the same bounds by bits.
+fn same_family(a: &RollupHistogram, b: &RollupHistogram) -> bool {
+    let custom = |h: &RollupHistogram| h.scale == CUSTOM_BUCKETS_SCALE;
+    custom(a) == custom(b) && same_bits(&a.custom_values, &b.custom_values)
 }
 
 fn check_histogram(h: &RollupHistogram) -> Result<(), RollupRowDefect> {
@@ -391,8 +409,15 @@ fn check_histogram_row(
             return Err(RollupRowDefect::FamilyMismatch);
         }
     }
-    // An hour of three samples or fewer stores every one of them.
-    let scale_matches = if row.sample_count <= 3 {
+    // An hour of three samples or fewer stores every one of them. In a longer
+    // one a sample that is not stored can be the one of another family.
+    let all_stored = row.sample_count <= 3;
+    let stored = [Some(&row.last), row.second_last.as_ref()];
+    let mut others = stored.into_iter().flatten().map(|s| &s.value);
+    if mixed && all_stored && others.all(|h| same_family(&row.first.value, h)) {
+        return Err(RollupRowDefect::MixedFamilyOfOneFamily);
+    }
+    let scale_matches = if all_stored {
         row.min_scale == lowest
     } else {
         row.min_scale <= lowest && row.min_scale >= CUSTOM_BUCKETS_SCALE

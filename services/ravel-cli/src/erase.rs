@@ -846,9 +846,10 @@ pub async fn held_unnamed_catalog_objects(
     Ok(u64::try_from(held)?)
 }
 
-/// The keys a catalog HEAD names, the set the catalog sweep spares: every
-/// part key, each part's column-statistics key and key-index leaf keys, and
-/// the postings key.
+/// The keys a catalog HEAD itself names: every part key, each part's
+/// column-statistics key and key-index leaf keys, the postings key and the
+/// rollup manifest key. The `.rday` parts are named by the manifest, which is
+/// not read here, so one under a hold counts as unnamed.
 fn head_named_keys(head: &SnapshotHead) -> HashSet<String> {
     let mut named = HashSet::new();
     for part in &head.parts {
@@ -860,6 +861,9 @@ fn head_named_keys(head: &SnapshotHead) -> HashSet<String> {
     }
     if let Some(postings) = &head.postings {
         named.insert(postings.key.clone());
+    }
+    if let Some(rollups) = &head.rollups {
+        named.insert(rollups.key.clone());
     }
     named
 }

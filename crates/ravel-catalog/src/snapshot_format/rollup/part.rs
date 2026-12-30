@@ -10,10 +10,11 @@ use ravel_types::{Label, LabelSet, SeriesId, TenantHash};
 
 use super::row::{decode_hour_rows, encode_hour_rows};
 use super::{
-    CRC_LEN, Cursor, PREFIX_LEN, ROLLUP_HOURS_PER_DAY, ROLLUP_PART_FORMAT_VERSION,
-    ROLLUP_PART_MAGIC, ROLLUP_RESOLUTION_SECONDS, RollupFormatError, RollupHourRows, check_day,
-    check_header, check_ingest_hours, fixed, metrics_signal, put_len, put_uvarint, read_envelope,
-    seal, unseal, write_envelope,
+    CRC_LEN, Cursor, LABEL_OVERHEAD_BYTES, PREFIX_LEN, ROLLUP_HOURS_PER_DAY,
+    ROLLUP_MAX_EXPANDED_LABEL_BYTES, ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC,
+    ROLLUP_RESOLUTION_SECONDS, RollupFormatError, RollupHourRows, check_day, check_header,
+    check_ingest_hours, fixed, metrics_signal, put_len, put_uvarint, read_envelope, seal, unseal,
+    write_envelope,
 };
 use crate::fold::rollup_part_object_key;
 
@@ -178,7 +179,7 @@ impl RollupPartRef {
             .ok()
             .and_then(|at| bytes.split_at_checked(at));
         let (dictionary, row_index) = split.ok_or(RollupFormatError::Truncated)?;
-        let series = decode_dictionary(dictionary)?;
+        let series = decode_dictionary(dictionary, ROLLUP_MAX_EXPANDED_LABEL_BYTES)?;
         let row_index = decode_row_index(row_index, self.rows_offset(), self.size)?;
         if series.len() != row_index.len() {
             return Err(RollupFormatError::CountMismatch {
@@ -223,7 +224,49 @@ pub fn decode_rollup_series_rows(
     decode_hour_rows(day, bytes)
 }
 
-fn encode_dictionary(series: &[&RollupSeriesRows]) -> Result<Vec<u8>, RollupFormatError> {
+/// What is left of a part's expanded-label ceiling.
+struct LabelBudget {
+    limit: u64,
+    left: u64,
+}
+
+impl LabelBudget {
+    fn new(limit: u64) -> Self {
+        LabelBudget { limit, left: limit }
+    }
+
+    /// Charges the labels of series `series`, given each label's name and value
+    /// lengths.
+    fn charge(
+        &mut self,
+        series: usize,
+        labels: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<(), RollupFormatError> {
+        let bytes = labels.fold(0u64, |sum, (name, value)| {
+            [name as u64, value as u64, LABEL_OVERHEAD_BYTES]
+                .into_iter()
+                .fold(sum, u64::saturating_add)
+        });
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or(RollupFormatError::LabelsTooLarge {
+                series,
+                limit: self.limit,
+            })?;
+        Ok(())
+    }
+}
+
+pub(super) fn encode_dictionary(
+    series: &[&RollupSeriesRows],
+    max_label_bytes: u64,
+) -> Result<Vec<u8>, RollupFormatError> {
+    let mut budget = LabelBudget::new(max_label_bytes);
+    for (index, row) in series.iter().enumerate() {
+        let labels = row.series.labels.iter();
+        budget.charge(index, labels.map(|l| (l.name.len(), l.value.len())))?;
+    }
     let strings: BTreeSet<&str> = series
         .iter()
         .flat_map(|s| s.series.labels.iter())
@@ -256,7 +299,11 @@ fn encode_dictionary(series: &[&RollupSeriesRows]) -> Result<Vec<u8>, RollupForm
     Ok(out)
 }
 
-fn decode_dictionary(bytes: &[u8]) -> Result<Vec<RollupSeries>, RollupFormatError> {
+pub(super) fn decode_dictionary(
+    bytes: &[u8],
+    max_label_bytes: u64,
+) -> Result<Vec<RollupSeries>, RollupFormatError> {
+    let mut budget = LabelBudget::new(max_label_bytes);
     let mut cursor = Cursor::new(unseal("dictionary", bytes)?);
     let string_count = cursor.count(1)?;
     let mut strings: Vec<&str> = Vec::with_capacity(string_count);
@@ -281,25 +328,33 @@ fn decode_dictionary(bytes: &[u8]) -> Result<Vec<RollupSeries>, RollupFormatErro
         }
         let label_count = cursor.uvarint()?;
         cursor.check_room(label_count, 2)?;
-        let mut labels: Vec<Label> = Vec::with_capacity(label_count as usize);
+        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(label_count as usize);
         for _ in 0..label_count {
             let mut string = || {
                 let at = cursor.uvarint()?;
                 usize::try_from(at)
                     .ok()
                     .and_then(|at| strings.get(at))
-                    .map(|s| s.to_string())
+                    .copied()
                     .ok_or(RollupFormatError::StringRefOutOfRange {
                         series: index,
                         string: at,
                     })
             };
             let (name, value) = (string()?, string()?);
-            if labels.last().is_some_and(|previous| previous.name >= name) {
+            if pairs.last().is_some_and(|(previous, _)| *previous >= name) {
                 return Err(RollupFormatError::LabelsNotAscending { series: index });
             }
-            labels.push(Label { name, value });
+            pairs.push((name, value));
         }
+        budget.charge(index, pairs.iter().map(|(n, v)| (n.len(), v.len())))?;
+        let labels = pairs
+            .into_iter()
+            .map(|(name, value)| Label {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
         let labels = LabelSet::new(labels)
             .map_err(|_| RollupFormatError::LabelsNotAscending { series: index })?;
         series.push(RollupSeries { series_id, labels });
@@ -377,7 +432,7 @@ pub(super) fn encode_with(
     };
     let (first_series_id, last_series_id) = (first.series.series_id, last.series.series_id);
 
-    let dictionary = encode_dictionary(&series)?;
+    let dictionary = encode_dictionary(&series, ROLLUP_MAX_EXPANDED_LABEL_BYTES)?;
     let blocks = series
         .iter()
         .map(|s| encode_rows(part.day, &s.hours))

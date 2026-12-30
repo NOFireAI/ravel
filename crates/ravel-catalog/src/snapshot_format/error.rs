@@ -351,6 +351,16 @@ pub enum SnapshotFormatError {
         field: &'static str,
         version: u32,
     },
+    /// The HEAD a fold would replace names a rollup manifest (`SnapshotHead`
+    /// field 14, ADR-0118), which this build's fold cannot carry forward: it
+    /// computes no day's source coverage, so its HEAD would unname every
+    /// rollup. The fold refuses the cycle instead (ADR-4233 decision 4, H1).
+    /// Task R4 (#5731) replaces this refusal with ADR-0118 decision (d) rules
+    /// 6 and 7.
+    #[error(
+        "HEAD names rollup manifest {manifest_key:?}, which this build's fold cannot carry forward; fold with a build that maintains rollups (the fold must not publish a HEAD that drops the manifest)"
+    )]
+    HeadNamesRollupManifest { manifest_key: String },
 }
 
 /// The highest `SnapshotEntry.level` `part.rs`'s entry validation accepts
@@ -398,7 +408,9 @@ impl SnapshotFormatError {
             SnapshotFormatError::ColumnStatsUnknownDeclaredType { declared_type, .. } => {
                 *declared_type > MAX_DECLARED_TYPE
             }
-            SnapshotFormatError::NewerPart { .. } => true,
+            // Only a build newer than this one names a manifest.
+            SnapshotFormatError::NewerPart { .. }
+            | SnapshotFormatError::HeadNamesRollupManifest { .. } => true,
 
             SnapshotFormatError::TooSmall { .. }
             | SnapshotFormatError::BadMagic

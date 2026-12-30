@@ -396,6 +396,13 @@ impl SnapshotReachability {
         })
     }
 
+    /// Whether the HEAD this cache read names a rollup manifest
+    /// (`SnapshotHead` field 14). `false` before it has read one, and for an
+    /// absent or unreadable HEAD, which the gates answer on their own.
+    pub(crate) fn head_names_rollup_manifest(&self) -> bool {
+        matches!(&self.head, Some(HeadLoad::Present(head)) if head.rollups.is_some())
+    }
+
     /// Load HEAD into this cache with `stamp`, drawn from the first-sight
     /// state with id `owner`, as its first-sight stamp; both are set before
     /// the GET is issued. A cache that already holds a HEAD keeps it, its
