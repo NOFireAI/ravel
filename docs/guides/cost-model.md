@@ -691,10 +691,15 @@ of a pass are not in the table; they grow with the hours that hold data, and
 neither run gives a formula for them.
 
 The maintenance row holds on this run too: its 60 delimited LISTs and 196 GETs
-are four passes at T = 27. The fold row is not confirmed by it. The first run
-sent 450 `fold` GETs, 15 times T + 4 at T = 26; this one sent 539, which is
-not a whole multiple of 31. A scrape can fall inside a tick, and the server
-has no counter of ticks to tell, so read the fold row as a fit on one run.
+are four passes at T = 27. The fold row fits the two earlier runs exactly and
+is consistent with this one. `ravel_catalog_fold_cycles_total` counts the
+tenants folded, which is the ticks when one tenant is maintained. The first
+run counted 15 and sent 450 `fold` GETs, 15 times 30. The local run counted 14
+and sent 70, 14 times 5. This run counted 16, which is 496 GETs at T = 27, and
+sent 539: the logs and the metrics fold were under way at the second scrape
+and ended after it, and the 43 other GETs are theirs. The table's one
+delimited LIST for a tick leaves 12 delimited LISTs of `fold` unexplained in
+each of the three runs.
 
 So a server pays this floor at any traffic, and pays for every tenant prefix
 in its bucket on every cycle. Until
@@ -715,7 +720,7 @@ query had been sent yet: they are the cache warmup, which goes
 through the tenant prefixes of the bucket, those that this server did not
 serve included. The warmup stops at a deadline of 10 seconds, and in both runs
 it reached it. So the figure is what the warmup sent in 10 seconds on this
-bucket, not what a warmup of all 27 prefixes sends, and it follows the speed
+bucket, not what a warmup of all its prefixes sends, and it follows the speed
 of the store. A deployment that restarts its processes often pays it each
 time.
 
@@ -750,8 +755,9 @@ its residual explained:
 - requests repeated inside one fold tick or maintenance pass;
 - the erasure listing on every resolve.
 
-The server has no counter of maintenance passes or fold ticks yet, so a
-ledger cannot give the cost per cycle directly. Each of these has an open
+The server has no counter of maintenance passes yet, and its fold counter
+counts tenants folded and not ticks, so a ledger cannot give the cost per
+cycle directly once more than one tenant is maintained. Each of these has an open
 issue, named under [Background](#background).
 
 ### Repeating the measurement
@@ -813,7 +819,8 @@ The one comparison of counts with a bill so far is under
 Two assumptions sit under any such figure, and either can move it:
 
 - The **price sheet**. The figures here use us-east-1 list prices for PUT,
-  GET, and transfer. A different region, a negotiated rate, the per-request
+  GET, and transfer, except the eu-central-1 column of
+  [the measured run](#a-measured-run-on-real-s3). A different region, a negotiated rate, the per-request
   price of a different provider, or an egress charge that the list model omits
   all change the total. The change is sometimes enough to flip which lever is
   cheapest, as the same-region-versus-egress reversal above shows.
