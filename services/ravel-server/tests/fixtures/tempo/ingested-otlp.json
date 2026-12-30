@@ -1,0 +1,83 @@
+{
+ "resourceSpans": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "checkout"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "t1"
+     },
+     "spans": [
+      {
+       "traceId": "00112233445566778899aabbccddeeff",
+       "spanId": "1111111111111111",
+       "name": "POST /checkout",
+       "kind": 2,
+       "startTimeUnixNano": "1798596770163155968",
+       "endTimeUnixNano": "1798596770963155968",
+       "attributes": [
+        {
+         "key": "http.method",
+         "value": {
+          "stringValue": "POST"
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "payments"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "t1"
+     },
+     "spans": [
+      {
+       "traceId": "00112233445566778899aabbccddeeff",
+       "spanId": "2222222222222222",
+       "name": "charge",
+       "kind": 3,
+       "startTimeUnixNano": "1798596770263155968",
+       "endTimeUnixNano": "1798596770763155968",
+       "attributes": [
+        {
+         "key": "customer.tier",
+         "value": {
+          "stringValue": "gold"
+         }
+        }
+       ],
+       "parentSpanId": "1111111111111111",
+       "status": {
+        "code": 2,
+        "message": "boom"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
