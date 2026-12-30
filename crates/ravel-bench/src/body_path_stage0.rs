@@ -830,8 +830,11 @@ mod tests {
     #[test]
     fn rows_are_deterministic_and_shaped_as_configured() {
         let rows = rows();
-        assert_eq!(rows, build_rows(ROWS, SEED).expect("rows"));
-        assert_ne!(rows, build_rows(ROWS, SEED + 1).expect("rows"));
+        assert!(rows == build_rows(ROWS, SEED).expect("rows"), "same seed");
+        assert!(
+            rows != build_rows(ROWS, SEED + 1).expect("rows"),
+            "new seed"
+        );
         assert!(build_rows(USER_IDS - 1, SEED).is_err());
         let ids: std::collections::BTreeSet<&str> =
             rows.iter().map(|r| r.user_id.as_str()).collect();
