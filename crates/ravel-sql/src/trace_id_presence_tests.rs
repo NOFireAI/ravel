@@ -13,6 +13,7 @@ use datafusion::common::stats::Precision;
 use datafusion::logical_expr::{col, lit};
 use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, collect};
 use proptest::prelude::*;
+use ravel_cache::{Cache, CacheLimits};
 use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel, SegmentRef, Snapshot};
 use ravel_logseg::key_index::KeyType;
 use ravel_logseg::page_dir::PageDir;
@@ -83,8 +84,8 @@ fn record(ts: i64, r: Row) -> LogRecord {
 enum Route {
     /// One partition per segment: the whole-segment fast path.
     Fast,
-    /// More partitions than segments: the planned path for an object above
-    /// the plan bound. One at or under it still takes the fast path.
+    /// More partitions than segments: the planned path. Only a fetcher with a
+    /// read cache fans out past its segment count, so this route has one.
     Planned,
 }
 
@@ -206,10 +207,17 @@ impl Fixture {
         }
     }
 
-    fn fetcher(&self, ranged: bool) -> LogSegmentFetcher {
+    fn fetcher(&self, setup: Setup) -> LogSegmentFetcher {
         let store: Arc<dyn ObjectStoreBackend> = Arc::clone(&self.store) as _;
-        let fetcher = LogSegmentFetcher::new(Arc::clone(&store));
-        if !ranged {
+        let mut fetcher = LogSegmentFetcher::new(Arc::clone(&store));
+        if setup.route == Route::Planned {
+            fetcher = fetcher.with_cache(Arc::new(Cache::new(CacheLimits::new(
+                1 << 20,
+                1024,
+                1 << 20,
+            ))));
+        }
+        if !setup.ranged {
             return fetcher;
         }
         fetcher
@@ -228,7 +236,7 @@ impl Fixture {
         let provider = LogsTableProvider::new(
             self.snapshot(),
             TENANT,
-            self.fetcher(setup.ranged),
+            self.fetcher(setup),
             accounting.clone(),
         )
         .with_key_index(KeyIndexDeclaration {
@@ -401,7 +409,7 @@ async fn trace_id_is_not_null_prunes_blocks_without_a_trace_id_page() {
         assert_eq!(on.rows.len(), 7, "{setup:?}");
         assert_eq!(on.scans, vec![counts(6, 4, 2)], "{setup:?}: pruned");
         assert_eq!(off.scans, vec![counts(6, 6, 0)], "{setup:?}: unpruned");
-        let fast = usize::from(setup.route == Route::Fast || !setup.ranged);
+        let fast = usize::from(setup.route == Route::Fast);
         assert_eq!(
             (on.fast_path_scans, off.fast_path_scans),
             (fast, fast),
@@ -594,7 +602,7 @@ async fn a_scan_under_the_prune_reports_its_committed_rows_as_inexact() {
     let provider = LogsTableProvider::new(
         f.snapshot(),
         TENANT,
-        f.fetcher(false),
+        f.fetcher(SETUPS[0]),
         PhaseAccounting::new(),
     );
     let ctx = datafusion::prelude::SessionContext::new();
