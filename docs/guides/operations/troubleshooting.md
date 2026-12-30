@@ -1114,11 +1114,21 @@ successful write puts the process back in the live sets, without a restart.
 
 The counter counts failed ticks, not store requests. A tick writes the
 heartbeat and then reads the registry, and the next tick waits for both. Against
-S3 the client retries a 5xx or 429 answer before it reports an error, for up to
-about 200 s per call. While the store answers like that, a process can finish
+S3 the client retries a failed or timed-out request before it reports an error.
+A store that answers an error promptly uses those retries up in seconds, so the
+ticks keep their pace and the alert fires. A store that hangs, or answers
+slowly, can hold one call for up to about 200 s. A process can then finish
 fewer than three failed ticks in five minutes, and neither this alert nor
-`RavelMaintainRegistryReadsFailing` fires. Check `ravel_store_reachable` and
-[live worker counts differ](#live-worker-counts-differ) as well.
+`RavelMaintainRegistryReadsFailing` fires for as long as the store behaves that
+way. Check `ravel_store_reachable` as well. Its probe reads `sys/tenancy`, so it
+does not see a fault limited to `sys/maintain/workers/`.
+[Live worker counts differ](#live-worker-counts-differ) helps when one process
+is affected; when the whole store hangs, every process keeps its last live set
+and the counts stay equal.
+
+The alert counts any three failed ticks in five minutes, not three in a row.
+Failures that alternate with successful writes raise it although no other
+process dropped this one.
 
 ### Registry reads fail
 
