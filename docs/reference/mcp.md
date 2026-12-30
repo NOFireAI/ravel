@@ -61,7 +61,7 @@ No arguments.
 | `deadline_ms` | integer | no |  |
 | `filter` | string | no |  |
 | `label_name` | string | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. A label list is bounded by its own page, but the page is still what a caller may need to make smaller. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `selector` | string | no |  |
 
 #### `ravel_explain_query`
@@ -75,7 +75,7 @@ No arguments.
 | `query` | string | yes |  |
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. An explain returns a plan and an effective schema, both of which grow with the statement. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_query_sql`
 
@@ -89,9 +89,9 @@ No arguments.
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `cursor` | string | no |  |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Rows returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
@@ -105,12 +105,12 @@ No arguments.
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `query` | string | yes |  |
-| `allow_partial_coverage` | boolean | no | Absent means no consent: a partial-coverage result is refused rather than the whole call failing to deserialize. |
+| `allow_partial_coverage` | boolean | no | Absent means no consent: a partial-coverage result is refused. |
 | `deadline_ms` | integer | no |  |
-| `evaluation_time` | string | no | Set alone for an instant evaluation. Exactly one of this or the `time_range`/`step` pair must be present. |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evaluation_time` | string | no | Set alone for an instant evaluation, without `time_range` and `step`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Series rows returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
@@ -128,10 +128,10 @@ No arguments.
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `cursor` | string | no |  |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `has_word` | string | no | Rows whose body holds these words as a run of whole tokens. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Rows returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
@@ -142,21 +142,21 @@ No arguments.
 #### `ravel_get_trace`
 
 - Title: Get trace
-- Description: Every span of one trace id, ordered by start time, with __ravel_depth and __ravel_parent (root, present, missing, not_returned, cycle). time_range is optional; without it every span the tenant retains is read
+- Description: Every span of one trace id, ordered by start time, with __ravel_depth and __ravel_parent (root, present, missing, not_returned, cycle)
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `trace_id` | string | yes | 32 hex characters, either case. |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
 | `include_logs` | boolean | no | With `true`, the log records that carry trace_id in time_range (required) come back in `logs`. |
 | `max_bytes_scanned` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Spans returned; default 200, ceiling 5,000. |
 | `max_segments` | integer | no |  |
 | `max_store_requests` | integer | no |  |
-| `time_range` | object {`end_ns`: string, `start_ns`: string} | no | Optional. Omitted, the lookup reads every span the tenant retains. |
+| `time_range` | object {`end_ns`: string, `start_ns`: string} | no | Omitted, the lookup reads every span the tenant retains. |
 
 #### `ravel_analyze_timeseries`
 
@@ -171,9 +171,30 @@ No arguments.
 | `step` | string | yes | A duration with a unit, such as `30s`. The step and every time must be a whole millisecond. |
 | `time_range` | object {`end_ns`: string, `start_ns`: string} | yes |  |
 | `deadline_ms` | integer | no |  |
-| `evidence_ref` | string | no | Not served by this build: any value is refused as `unsupported`. |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. An analysis runs a PromQL range evaluation underneath, so it takes the same deadline and response bound the evaluation would. |
+| `evidence_ref` | string | no | Refused as `unsupported`. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Series rows returned; default 200, ceiling 5,000. |
+
+#### `ravel_correlate_signals`
+
+- Title: Correlate signals
+- Description: From exactly one of alert_id, trace_id or service to exemplars, traces and logs. Reports each phase's cost and what it found or why it was skipped
+- Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `alert_id` | string | no |  |
+| `deadline_ms` | integer | no |  |
+| `max_bytes_scanned` | integer | no |  |
+| `max_logs` | integer | no | Default 100, cap 5,000. |
+| `max_response_bytes` | integer | no |  |
+| `max_rows` | integer | no | Spans returned; default 200, ceiling 5,000. |
+| `max_segments` | integer | no |  |
+| `max_store_requests` | integer | no |  |
+| `max_traces` | integer | no | Default 5, cap 20. |
+| `service` | string | no | Needs time_range. |
+| `time_range` | object {`end_ns`: string, `start_ns`: string} | no |  |
+| `trace_id` | string | no |  |
 
 <!-- END GENERATED MCP TOOLS -->
 
@@ -350,7 +371,7 @@ them.
 #### `ravel_agent_describe`
 
 - Title: Describe agent
-- Description: Ravel Agents: an agent's identity, state version, open turn and inbox depth, without its state
+- Description: An agent's identity, state version, open turn and inbox depth, without its state
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -358,12 +379,12 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_agent_send`
 
 - Title: Send to agent
-- Description: Ravel Agents: accept one input into an agent's inbox and return its operation. A repeat with the same idempotency_key returns the same operation and accepts nothing new
+- Description: Accept one input into an agent's inbox and return its operation. A repeat with the same idempotency_key returns the same operation and accepts nothing new
 - Annotations: `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -373,25 +394,25 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `payload` | any JSON | no | The handler's input, any JSON value. |
 
 #### `ravel_agent_operation`
 
 - Title: Agent operation
-- Description: Ravel Agents: an operation's status, and the effect blocking it
+- Description: An operation's status, and the effect blocking it
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `operation` | string | yes | The handle a send answered. |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_agent_state`
 
 - Title: Agent state
-- Description: Ravel Agents: an agent's state at its current version, open turn and inbox
+- Description: An agent's state at its current version, open turn and inbox
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -399,12 +420,12 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 #### `ravel_agent_events`
 
 - Title: Agent events
-- Description: Ravel Agents: an agent's events in order, one page after the cursor
+- Description: An agent's events in order, one page after the cursor
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -413,14 +434,14 @@ them.
 | `kind` | string | yes |  |
 | `cursor` | string | no | Resume after this cursor; omitted reads from the oldest event. |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 | `max_rows` | integer | no | Events per page; default 200, at most 1,000. |
 | `operation` | string | no | Only this operation's events. |
 
 #### `ravel_agent_blocked_effects`
 
 - Title: Blocked effects
-- Description: Ravel Agents: an agent's effects in doubt and the reconcile request that unblocks each
+- Description: An agent's effects in doubt and the reconcile request that unblocks each
 - Annotations: `readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: false`
 
 | Argument | Type | Required | Description |
@@ -428,7 +449,7 @@ them.
 | `key` | string | yes |  |
 | `kind` | string | yes |  |
 | `deadline_ms` | integer | no |  |
-| `max_response_bytes` | integer | no | Bounds the whole serialized envelope; default 512 KiB, floored at 256 KiB. |
+| `max_response_bytes` | integer | no | Envelope cap; default 512 KiB, floor 256 KiB. |
 
 <!-- END GENERATED MCP AGENTS TOOLS -->
 

@@ -38,10 +38,10 @@ const GRACE_MS: u64 = 100;
 
 /// The D2 budget a `tools/list` answer must stay inside.
 const TOOLS_LIST_BUDGET: usize = 24_576;
-/// The nine-tool `tools/list` answer, as `ravel-mcp`'s catalog pin measures it.
-const TOOLS_LIST_BYTES: usize = 16_177;
-/// The nine tools plus the six agents tools.
-const TOOLS_LIST_WITH_AGENTS_BYTES: usize = 24_066;
+/// The ten-tool query `tools/list` answer, as `ravel-mcp`'s catalog pin measures it.
+const TOOLS_LIST_BYTES: usize = 17_011;
+/// The ten query tools plus the six agents tools.
+const TOOLS_LIST_WITH_AGENTS_BYTES: usize = 24_462;
 
 const INPUT_HASH: &str = "5892e7a2b7b5a3aa11b9984ec594f8eb935e25f2f1a69ce17c2387d2bb1c74f0";
 
@@ -482,7 +482,7 @@ fn serialized(tools: Vec<rmcp::model::Tool>) -> Vec<u8> {
     serde_json::to_vec(&ListToolsResult::with_all_items(tools)).expect("tools/list serializes")
 }
 
-/// Without `--agents` the answer is the nine-tool catalog byte for byte, and
+/// Without `--agents` the answer is the ten-tool query catalog byte for byte, and
 /// an agents tool name is not routed at all.
 #[tokio::test]
 async fn tools_list_without_agents_is_the_pinned_catalog_byte_for_byte() {
@@ -509,7 +509,7 @@ async fn tools_list_without_agents_is_the_pinned_catalog_byte_for_byte() {
     running.shutdown().await.expect("clean shutdown");
 }
 
-/// With both flags the answer is the nine tools then the six agents tools, at
+/// With both flags the answer is the ten query tools then the six agents tools, at
 /// the measured size, inside the D2 budget.
 #[tokio::test]
 async fn tools_list_with_agents_adds_six_tools_inside_the_budget() {
@@ -518,9 +518,9 @@ async fn tools_list_with_agents_adds_six_tools_inside_the_budget() {
 
     let tools = client.list_all_tools().await.expect("tools/list answers");
     let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     assert_eq!(
-        names[9..],
+        names[10..],
         ravel_mcp::tools::agents::AGENTS_TOOLS.map(str::to_string)
     );
     let mut expected = ravel_mcp::catalog::tool_catalog();
@@ -539,7 +539,7 @@ async fn tools_list_with_agents_adds_six_tools_inside_the_budget() {
 /// without it.
 #[tokio::test]
 async fn ravel_capabilities_enables_the_agents_tools_only_with_agents() {
-    for (agents, count) in [(true, 15), (false, 9)] {
+    for (agents, count) in [(true, 16), (false, 10)] {
         let running = start_memory(agents).await;
         let client = mcp(&running, CLIENT).await;
 

@@ -70,12 +70,12 @@ fn keyed_audit_text() -> ravel_maintain::AuditTextPolicy {
 /// The engine language (`query.engine_language`) and `query.text` each tool's
 /// fixture call is audited under, or `None` for a tool that writes no audit
 /// record.
-fn expected_record(tool: &str) -> Option<(&'static str, String)> {
+fn expected_records(tool: &str) -> Vec<(&'static str, String)> {
     let text = match tool {
         // Answers from compile-time facts and the resolved caller, reads no
         // object storage, and so submits no audit event (ADR-1374 decision 3
         // item 6 as amended 2026-11-04).
-        "ravel_capabilities" => return None,
+        "ravel_capabilities" => return Vec::new(),
         "ravel_describe_data" => (
             "describe_data",
             "describe_data signal=metrics after_name=None limit=100".to_string(),
@@ -94,9 +94,20 @@ fn expected_record(tool: &str) -> Option<(&'static str, String)> {
                 .to_string(),
         ),
         "ravel_get_trace" => ("sql", ravel_server::traces::trace_statement(&[0x7a; 16])),
+        // Asks whether logs index trace_id, then looks the trace up. The
+        // trace is absent, so there is no window to read logs in.
+        "ravel_correlate_signals" => {
+            return vec![
+                (
+                    "describe_data",
+                    "describe_data signal=logs after_name=None limit=1".to_string(),
+                ),
+                ("sql", ravel_server::traces::trace_statement(&[0x7a; 16])),
+            ];
+        }
         other => panic!("no expected audit record for {other}"),
     };
-    Some(text)
+    vec![text]
 }
 
 /// The envelope's `ids.query_id`, asserted non-empty, with its not-reported
@@ -115,9 +126,10 @@ fn envelope_query_id(name: &str, envelope: &serde_json::Value) -> String {
     id
 }
 
-/// Each of the nine read tools, called once over the fixture, adds exactly
+/// Each of the ten read tools, called once over the fixture, adds exactly
 /// one `kind=query` record to the tenant's audit shard (none for
-/// `ravel_capabilities`, which reads nothing), with `query.status=ok`, the
+/// `ravel_capabilities`, which reads nothing, and one per read for
+/// `ravel_correlate_signals`), with `query.status=ok`, the
 /// caller's tenant, `query.language = mcp:<tool>`, the engine's language and
 /// statement, and `query.id` equal to the envelope's non-empty
 /// `ids.query_id`. Every call's id is distinct.
@@ -130,7 +142,7 @@ fn envelope_query_id(name: &str, envelope: &serde_json::Value) -> String {
 /// envelope's id separately from the audit record's fails the `query.id`
 /// equality.
 #[tokio::test]
-async fn every_tool_call_writes_exactly_one_audit_record() {
+async fn every_tool_call_writes_one_audit_record_per_read() {
     let (store, metrics) = instrumented_memory();
     seed_fixture(store.as_ref()).await;
     let running = start_with(server_config(), Arc::clone(&store), metrics).await;
@@ -138,52 +150,52 @@ async fn every_tool_call_writes_exactly_one_audit_record() {
 
     let mut audited = 0;
     let mut ids = Vec::new();
-    for (name, arguments) in nine_tool_calls() {
+    for (name, arguments) in read_tool_calls() {
         let before = query_audit_records(store.as_ref()).await;
         let (is_error, envelope) = call(&client, name, arguments).await;
         assert_eq!(is_error, Some(false), "{name}: {envelope}");
         let query_id = envelope_query_id(name, &envelope);
         assert!(!ids.contains(&query_id), "{name} reused {query_id}");
         ids.push(query_id.clone());
-        let new = new_records(&before, query_audit_records(store.as_ref()).await);
+        let mut new = new_records(&before, query_audit_records(store.as_ref()).await);
+        // One call's records are listed in no fixed order.
+        new.sort_by_key(|record| audit_attr(record, "query.engine_language").map(str::to_string));
 
-        let Some((engine_language, text)) = expected_record(name) else {
-            assert!(new.is_empty(), "{name} wrote {new:?}");
-            continue;
-        };
-        audited += 1;
-        assert_eq!(new.len(), 1, "{name} wrote {new:?}");
-        let record = &new[0];
+        let expected = expected_records(name);
+        assert_eq!(new.len(), expected.len(), "{name} wrote {new:?}");
+        audited += new.len();
         let language = format!("mcp:{name}");
-        assert_eq!(
-            audit_attr(record, "query.language"),
-            Some(language.as_str()),
-            "{name}"
-        );
-        assert_eq!(
-            audit_attr(record, "query.engine_language"),
-            Some(engine_language),
-            "{name}"
-        );
-        assert_eq!(
-            audit_attr(record, "query.id"),
-            Some(query_id.as_str()),
-            "{name}"
-        );
-        assert_eq!(record.body, format!("{language} query ok"), "{name}");
-        assert_eq!(
-            audit_attr(record, "query.text"),
-            Some(text.as_str()),
-            "{name}"
-        );
-        assert_eq!(audit_attr(record, "query.status"), Some("ok"), "{name}");
-        assert_eq!(
-            audit_attr(record, "query.tenant"),
-            Some(expected_tenant().to_hex().as_str()),
-            "{name}"
-        );
+        for (record, (engine_language, text)) in new.iter().zip(expected) {
+            assert_eq!(
+                audit_attr(record, "query.language"),
+                Some(language.as_str()),
+                "{name}"
+            );
+            assert_eq!(
+                audit_attr(record, "query.engine_language"),
+                Some(engine_language),
+                "{name}"
+            );
+            assert_eq!(
+                audit_attr(record, "query.id"),
+                Some(query_id.as_str()),
+                "{name}"
+            );
+            assert_eq!(record.body, format!("{language} query ok"), "{name}");
+            assert_eq!(
+                audit_attr(record, "query.text"),
+                Some(text.as_str()),
+                "{name}"
+            );
+            assert_eq!(audit_attr(record, "query.status"), Some("ok"), "{name}");
+            assert_eq!(
+                audit_attr(record, "query.tenant"),
+                Some(expected_tenant().to_hex().as_str()),
+                "{name}"
+            );
+        }
     }
-    assert_eq!(audited, 8);
+    assert_eq!(audited, 10);
 
     client.cancel().await.expect("client stops");
     running.shutdown().await.expect("server stops");
@@ -1015,7 +1027,7 @@ async fn each_tool_that_runs_a_statement_records_its_receipt() {
     let client = connect(&running).await;
 
     let mut seen = Vec::new();
-    for (name, arguments) in nine_tool_calls() {
+    for (name, arguments) in read_tool_calls() {
         let before = query_audit_records(store.as_ref()).await;
         let (is_error, envelope) = call(&client, name, arguments).await;
         assert_eq!(is_error, Some(false), "{name}: {envelope}");
@@ -1035,7 +1047,9 @@ async fn each_tool_that_runs_a_statement_records_its_receipt() {
             ]);
         }
     }
-    let want = [
+    // One call's records are listed in no fixed order.
+    seen.sort();
+    let mut want = [
         ["ravel_describe_data", "-", "-", "-"],
         ["ravel_find_labels", "ok", "request", "phases"],
         ["ravel_explain_query", "ok", "request", "pooled"],
@@ -1044,7 +1058,10 @@ async fn each_tool_that_runs_a_statement_records_its_receipt() {
         ["ravel_analyze_timeseries", "ok", "request", "phases"],
         ["ravel_search_logs", "ok", "request", "phases"],
         ["ravel_get_trace", "ok", "request", "phases"],
+        ["ravel_correlate_signals", "-", "-", "-"],
+        ["ravel_correlate_signals", "ok", "request", "phases"],
     ];
+    want.sort_unstable();
     assert_eq!(seen, want.map(|row| row.map(str::to_string)));
 
     client.cancel().await.expect("client stops");
@@ -1286,7 +1303,7 @@ async fn a_promql_or_labels_tool_call_records_the_budgets_its_caller_named() {
         "max_store_requests": 800,
         "max_segments": 90,
     });
-    for (tool, call_arguments) in nine_tool_calls() {
+    for (tool, call_arguments) in read_tool_calls() {
         if !["ravel_query_promql", "ravel_find_labels"].contains(&tool) {
             continue;
         }

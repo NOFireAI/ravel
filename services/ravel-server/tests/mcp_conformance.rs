@@ -37,7 +37,7 @@ use support::*;
 
 /// Every revision `ravel_capabilities` advertises completes its lifecycle
 /// (`initialize` on `2025-11-25`, `server/discover` on `2026-07-28`), lists
-/// the nine read tools, and answers a `tools/call` with an `ok` envelope over
+/// the ten read tools, and answers a `tools/call` with an `ok` envelope over
 /// object storage. The revision list is read from the server, not copied, so
 /// a revision the server advertises and then refuses fails here.
 ///
@@ -78,7 +78,7 @@ async fn every_advertised_revision_completes_initialize_list_and_call() {
             .await
             .unwrap_or_else(|err| panic!("tools/list on {revision:?}: {err}"));
         let names: BTreeSet<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        let expected: BTreeSet<String> = nine_tool_calls()
+        let expected: BTreeSet<String> = read_tool_calls()
             .iter()
             .map(|(name, _)| (*name).to_string())
             .collect();
@@ -190,7 +190,7 @@ async fn every_tool_result_satisfies_its_declared_output_schema() {
     let client = connect(&running).await;
 
     let tools = client.list_all_tools().await.expect("tools/list answers");
-    let calls = nine_tool_calls();
+    let calls = read_tool_calls();
     let called: BTreeSet<&str> = calls.iter().map(|(name, _)| *name).collect();
     let listed: BTreeSet<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert_eq!(listed, called, "every listed tool has a fixture call");
