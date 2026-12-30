@@ -7,23 +7,23 @@
 //! `ExemplarsOutcome`) defined in that same crate. `ravel-mcp` cannot import
 //! any of the four: #1381 makes `ravel-server` depend on `ravel-mcp`, so the
 //! reverse import would cycle. [`QueryBackend`] is the port side of that
-//! adapter pair instead: one trait of twelve methods, each mirroring the
-//! `QueryService` operation its doc names, that #1381 implements for the
-//! real `QueryService`. Seven of the twelve take the exact request type
-//! `QueryService` takes, from `ravel_query` (`InstantRequest`,
+//! adapter pair instead: one trait of fifteen methods that #1381 implements
+//! for the real `QueryService`. Twelve of them mirror the `QueryService`
+//! operation their doc names. Seven of those twelve take the exact request
+//! type `QueryService` takes, from `ravel_query` (`InstantRequest`,
 //! `RangeRequest`, `MetadataRequest`) or `ravel_sql` (`SqlRequest`), both
 //! existing dependencies of this crate. `analytics` and `exemplars` take
 //! [`crate::envelope::AnyJson`] instead, since their concrete request shape
 //! is the one unreachable pair; #1381's adapter is where that JSON becomes a
 //! real `AnalyticsRequest`/`ExemplarsRequest`. `trace_lookup` and
 //! `describe_data` take this crate's own [`TraceLookupRequest`] and
-//! [`DescribeRequest`], and `alert_rule`, which mirrors no `QueryService`
-//! operation, answers from the rules the process loaded. `last_read_spend`
-//! and `time_left` report on the calls already made.
+//! [`DescribeRequest`], and `logs_indexed_keys` takes only the tenant and the
+//! call's clock. The other three mirror no operation: `alert_rule` answers
+//! from the rules the process loaded, `last_read_spend` says what the last
+//! read spent, and `time_left` what is left of the call's deadline.
 //!
-//! Every method but three returns the D4 envelope directly (`Result<Envelope,
-//! Failure>`) rather than each operation's native outcome type. Turning a
-//! native outcome into an envelope is exactly what every tool body (#1380,
+//! Of the twelve, all but four return the D4 envelope directly rather than
+//! each operation's native outcome type. Turning a native outcome into an envelope is exactly what every tool body (#1380,
 //! #1382) needs regardless of which operation answered it, so returning each
 //! operation's own outcome type here would only move that same conversion to a
 //! later, harder-to-name place; the port trait states the shape the tool
@@ -35,10 +35,11 @@
 //! renders against its D6 comparison. The third is `describe_data`, which
 //! returns a [`DescribeOutcome`]: `ravel_describe_data` pages with a cursor
 //! too, and what a page holds depends on whether it is the first one, which
-//! only the tool knows.
+//! only the tool knows. The fourth is `logs_indexed_keys`, whose answer is a
+//! list of names a tool acts on and does not return as rows.
 //!
-//! No method has a body: this module only names the shape #1381's adapter
-//! must implement and #1380/#1382's tool bodies must call.
+//! None of the twelve has a body: this module only names the shape #1381's
+//! adapter must implement and #1380/#1382's tool bodies must call.
 
 use ravel_query::EffectiveBudgets;
 use ravel_query::erasure::ErasurePredicate;
@@ -216,8 +217,9 @@ impl From<Failure> for ExemplarsFailure {
     }
 }
 
-/// The operations the tool layer calls, each but `alert_rule` mirroring the
-/// `QueryService` operation its doc names.
+/// The operations the tool layer calls. Each but `alert_rule`,
+/// `last_read_spend` and `time_left` mirrors the `QueryService` operation its
+/// doc names.
 ///
 /// The lint allow is intentional: this trait is a crate-internal seam with
 /// exactly one production implementer (#1381's adapter over the real
@@ -338,6 +340,17 @@ pub trait QueryBackend {
         tenant_hash: TenantHash,
         request: &DescribeRequest,
     ) -> Result<DescribeOutcome, Failure>;
+
+    /// Mirrors `QueryService::logs_indexed_keys`: the `indexed_keys` that
+    /// [`QueryBackend::describe_data`] answers for logs, without its catalog
+    /// resolve. They come from the tenant's configuration, read through a
+    /// process-wide cache whose fills no call is charged for, so this takes no
+    /// budgets and reports no spend.
+    async fn logs_indexed_keys(
+        &self,
+        tenant_hash: TenantHash,
+        caller_now_ns: i64,
+    ) -> Result<Vec<String>, Failure>;
 
     /// The alert rule `rule_id` of the tenant, as this process loaded it.
     /// Reads no store.

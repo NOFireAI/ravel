@@ -291,6 +291,14 @@ mod tests {
         ) -> Result<crate::service::DescribeOutcome, Failure> {
             Err(unreached("describe_data"))
         }
+
+        async fn logs_indexed_keys(
+            &self,
+            _tenant_hash: TenantHash,
+            _caller_now_ns: i64,
+        ) -> Result<Vec<String>, Failure> {
+            Err(unreached("logs_indexed_keys"))
+        }
     }
 
     /// One metadata call: the request, and for `label_values` the label name
@@ -343,6 +351,9 @@ mod tests {
         /// When set, `describe_data` records its request and answers this
         /// failure instead of popping `describe`.
         pub(crate) describe_failure: std::cell::RefCell<Option<Failure>>,
+        /// What `logs_indexed_keys` answers, one entry per call.
+        pub(crate) indexed_keys:
+            std::cell::RefCell<std::collections::VecDeque<Result<Vec<String>, Failure>>>,
         /// What `last_read_spend` answers.
         pub(crate) failed_spend: Option<ReadSpend>,
         /// What `alert_rule` answers, by rule id; any other id is not loaded.
@@ -521,6 +532,17 @@ mod tests {
             };
             self.described.borrow_mut().push(request.clone());
             Ok(outcome)
+        }
+
+        async fn logs_indexed_keys(
+            &self,
+            _tenant_hash: TenantHash,
+            _caller_now_ns: i64,
+        ) -> Result<Vec<String>, Failure> {
+            let Some(answer) = self.indexed_keys.borrow_mut().pop_front() else {
+                panic!("logs_indexed_keys must not be reached");
+            };
+            answer
         }
     }
 
