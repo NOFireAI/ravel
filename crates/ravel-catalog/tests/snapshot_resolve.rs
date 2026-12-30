@@ -340,6 +340,66 @@ async fn snapshot_watermark_serves_sealed_hours_without_listing() {
     assert!(log.get_count_for("/snap/") >= 1);
 }
 
+/// `Catalog::resolve` accepts a version 3 HEAD, one that names a rollup
+/// manifest: the sealed hours come from the snapshot part and are never
+/// listed, and the manifest is not read.
+#[tokio::test]
+async fn a_version_three_head_serves_sealed_hours_without_listing() {
+    let inner = Arc::new(MemoryStore::new());
+    let hour = 3_100u32;
+    let now_ns = now_at_seal(hour);
+    let created = now_ns - NS_PER_HOUR;
+    publish_segment(inner.as_ref(), 0, Uuid::new_v4(), 1, hour, created).await;
+    Catalog::new(inner.clone(), config(1))
+        .expect("catalog")
+        .fold(
+            &tenant(),
+            Signal::Metrics,
+            Uuid::new_v4(),
+            now_ns,
+            &[],
+            None,
+        )
+        .await
+        .expect("fold");
+
+    let key = head_key(&tenant(), Signal::Metrics);
+    let stored = inner.get(&key, GetRange::Full).await.expect("HEAD").data;
+    let mut head = ravel_catalog::decode_head(&stored).expect("decodes");
+    let blake3 = [0x5a; 32];
+    let manifest =
+        ravel_catalog::rollup_manifest_object_key(&tenant(), head.watermark_hour, &blake3);
+    head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
+        key: manifest,
+        blake3: blake3.to_vec(),
+        size: 1,
+    });
+    head.format_version = 3;
+    let bytes = ravel_catalog::encode_head(&head).expect("a version 3 HEAD");
+    inner
+        .put(&key, Bytes::from(bytes), PutOptions::default())
+        .await
+        .expect("put HEAD 3");
+
+    let (counting, log) = CountingStore::new(inner.clone());
+    let snapshot = Catalog::new(counting, config(1))
+        .expect("catalog")
+        .resolve(
+            &tenant(),
+            Signal::Metrics,
+            full_window_range(hour, now_ns),
+            &[],
+            now_ns,
+        )
+        .await
+        .expect("resolve");
+    assert_eq!(snapshot.segments.len(), 1);
+    let sealed = keys::commit_shard_hour_prefix(&tenant(), Signal::Metrics, 0, hour).unwrap();
+    assert_eq!(log.list_count_for(&sealed), 0);
+    assert!(log.get_count_for("/snap/") >= 1);
+    assert_eq!(log.get_count_for(".rroot"), 0);
+}
+
 #[tokio::test]
 async fn hours_above_watermark_are_listed_not_snapshot_served() {
     let inner = Arc::new(MemoryStore::new());

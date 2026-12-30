@@ -12527,6 +12527,113 @@ pub(crate) mod tests {
         assert!(!keys.iter().any(|key| key.ends_with(".kidx")), "{keys:?}");
     }
 
+    /// This build reads HEAD 3 and folds none, so a policy with `catalog-head`
+    /// at 2 allows every HEAD the fold writes: version 1, version 2 once an
+    /// hour retires, and version 1 again over a HEAD that named a rollup
+    /// manifest. The fold keeps no manifest reference, because it recomputes no
+    /// day's source coverage.
+    #[tokio::test]
+    async fn a_build_that_reads_head_three_still_folds_below_catalog_head_three() {
+        assert!(HEAD_FORMAT_VERSIONS.contains(&3));
+        for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
+            assert_eq!(
+                fold_write_version(compat::FAMILY_CATALOG_HEAD, signal),
+                Some(2)
+            );
+        }
+
+        let store = OpLogStore::empty();
+        declare_user_id_key_index(store.as_ref()).await;
+        publish_retire_fixture(store.as_ref()).await;
+        let now = now_at_seal(DAY_D + 25);
+        for active in [2, 3] {
+            let mut versions = BASELINE_CATALOG_VERSIONS;
+            versions[0] = (compat::FAMILY_CATALOG_HEAD, active);
+            let view =
+                refreshed_compat_view(Arc::new(MemoryStore::new()), now, Some(&versions)).await;
+            let catalog = Catalog::new(store.clone(), kidx_config())
+                .expect("catalog")
+                .with_compat_policy(Some(view));
+            let allowed = catalog
+                .fold_compat_versions(Signal::Logs, now)
+                .unwrap_or_else(|refusal| panic!("catalog-head {active}: {refusal}"));
+            // The active version is a ceiling; the fold still writes at most 2.
+            assert_eq!(allowed[0], (compat::FAMILY_CATALOG_HEAD, 2), "{active}");
+        }
+
+        // The clock is fixed at `now`, within the view's horizon of every fold.
+        let policed = async |hour: u32| {
+            let now = now_at_seal(hour);
+            let view = refreshed_compat_view(
+                Arc::new(MemoryStore::new()),
+                now,
+                Some(&BASELINE_CATALOG_VERSIONS),
+            )
+            .await;
+            let catalog = Catalog::new(store.clone(), kidx_config())
+                .expect("catalog")
+                .with_compat_policy(Some(view));
+            let report = catalog
+                .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
+                .await
+                .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
+            assert!(!report.no_op, "hour {hour}");
+            read_signal_head(store.as_ref(), Signal::Logs).await
+        };
+        let first = policed(DAY_D + 25).await;
+        assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1);
+
+        publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
+        publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
+        let mut second = policed(DAY_D + 26).await;
+        assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2);
+
+        second.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
+            key: "manifest".to_string(),
+            blake3: vec![7; 32],
+            size: 1,
+        });
+        second.format_version = 3;
+        let bytes = snapshot_format::encode_head(&second).expect("a version 3 HEAD");
+        store
+            .put(
+                &head_object_key(&tenant(), Signal::Logs),
+                Bytes::from(bytes),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put HEAD 3");
+        publish_user_id_logs(store.as_ref(), 6, DAY_D + 27, &[70], 2, 0, true).await;
+        let third = policed(DAY_D + 27).await;
+        assert_eq!(third.rollups, None);
+        assert_eq!(third.format_version, HEAD_FORMAT_VERSION_2);
+        assert_eq!(
+            third.parts[0], second.parts[0],
+            "folded on top of the version 3 HEAD, not rebuilt"
+        );
+    }
+
+    #[test]
+    fn rollup_keys_name_their_day_or_hour_and_the_hash_prefix() {
+        let mut blake3 = [0xab; 32];
+        blake3[7] = 0x01;
+        blake3[8] = 0xff;
+        let idx = format!(
+            "t/{}/catalog/{}/idx",
+            tenant().to_hex(),
+            Signal::Metrics.key_prefix()
+        );
+        // 2024-02-29 is day 19782.
+        assert_eq!(
+            rollup_part_object_key(&tenant(), 19_782, &blake3),
+            format!("{idx}/20240229.ababababababab01.rday")
+        );
+        assert_eq!(
+            rollup_manifest_object_key(&tenant(), 19_782 * 24 + 13, &blake3),
+            format!("{idx}/20240229T13.ababababababab01.rroot")
+        );
+    }
+
     struct FixedCompatClock(i64);
 
     impl compat::CompatClock for FixedCompatClock {

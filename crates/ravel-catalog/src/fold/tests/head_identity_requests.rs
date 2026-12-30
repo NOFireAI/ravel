@@ -268,6 +268,7 @@ fn fixed_head() -> SnapshotHead {
         folder_id: vec![0x33; 16],
         created_unix_ns: 1_800_000_000_000_000_000,
         shard_generation_count: 1,
+        rollups: None,
     }
 }
 

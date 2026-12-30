@@ -228,3 +228,81 @@ fn validate_head(head: &SnapshotHead) -> Result<(), SnapshotFormatError> {
 
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use ravel_proto::catalog::v1::{SnapshotPartRef, SnapshotRollupRef};
+
+    use super::*;
+
+    fn head(retired: bool, rollups: bool) -> SnapshotHead {
+        SnapshotHead {
+            tenant_hash: vec![1; 16],
+            folder_id: vec![2; 16],
+            watermark_hour: 9,
+            parts: vec![SnapshotPartRef {
+                key: "part".to_string(),
+                blake3: vec![3; 32],
+                watermark_hour: 9,
+                retired_hours: if retired { vec![4] } else { Vec::new() },
+                ..Default::default()
+            }],
+            rollups: rollups.then(|| SnapshotRollupRef {
+                key: "manifest".to_string(),
+                blake3: vec![5; 32],
+                size: 6,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn head_version_is_three_exactly_when_rollups_are_named() {
+        for (retired, rollups, required) in [
+            (false, false, 1),
+            (true, false, 2),
+            (false, true, 3),
+            (true, true, 3),
+        ] {
+            let mut head = head(retired, rollups);
+            assert_eq!(
+                head_format_version_for(&head),
+                required,
+                "retired hours: {retired}, rollups: {rollups}"
+            );
+            for format_version in HEAD_FORMAT_VERSIONS {
+                head.format_version = format_version;
+                if format_version == required {
+                    let bytes = encode_head(&head).expect("the required version encodes");
+                    assert_eq!(decode_head(&bytes), Ok(head.clone()));
+                } else {
+                    // Covers a 3 without field 14 and a 1 or 2 with it.
+                    let refused = Err(SnapshotFormatError::HeadVersionContentMismatch {
+                        format_version,
+                        required,
+                    });
+                    assert_eq!(decode_head(&head.encode_to_vec()), refused);
+                    assert_eq!(encode_head(&head), refused.map(|_| Vec::new()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_rollup_reference_is_refused() {
+        let mut head = head(false, true);
+        head.format_version = 3;
+        let mut short = head.clone();
+        short.rollups.as_mut().expect("named").blake3.pop();
+        assert_eq!(
+            decode_head(&short.encode_to_vec()),
+            Err(SnapshotFormatError::BadRollupRefBlake3Len(31))
+        );
+        head.rollups.as_mut().expect("named").key.clear();
+        assert_eq!(
+            decode_head(&head.encode_to_vec()),
+            Err(SnapshotFormatError::EmptyRollupRefKey)
+        );
+    }
+}

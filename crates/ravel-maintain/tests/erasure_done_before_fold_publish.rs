@@ -364,7 +364,6 @@ fn catalog_over(store: Arc<dyn ObjectStoreBackend>) -> ravel_catalog::Catalog {
 async fn read_head(store: &dyn ObjectStoreBackend) -> ravel_proto::catalog::v1::SnapshotHead {
     let got = get_full(store, &head_key()).await;
     ravel_catalog::decode_head(got.as_ref()).expect("HEAD decodes")
-    rollups: None,
 }
 
 /// The store version of the current HEAD.
