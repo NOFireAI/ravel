@@ -67,7 +67,7 @@ jobs:
       # check-tla.sh's ensure_jar looks for it so it finds the cache hit and
       # skips its own fetch. These values must match scripts/check-tla.sh's
       # TLA_VERSION/TLA_JAR_SHA256/TLA_JAR_URL exactly: that sha256 stays the
-      # trust anchor, this cache only saves seven matrix legs' worth of
+      # trust anchor, this cache only saves eight matrix legs' worth of
       # download per run.
       - name: Fetch pinned TLC jar
         uses: ./.github/actions/fetch-pinned-tool

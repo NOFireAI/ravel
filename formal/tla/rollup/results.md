@@ -49,9 +49,11 @@ needs one. What still covers a late commit:
 - `live.cfg`, for the temporal property only;
 - `negative/fold-keeps-stale-day.cfg` and `unenrolled/sweep-age-from-put.cfg`,
   which stop at a violation;
-- the `late` row above: `smoke.cfg` with `EnvEvents = {"late", "erase"}`, every
-  invariant checked, searched to the end at depth 37 in 1 min 59 s with no
-  violation. No file in the tree holds that configuration.
+- `positive/late-commit.cfg`, the `late` row above: `smoke.cfg` with
+  `EnvEvents = {"late", "erase"}`, every invariant checked, searched to the end
+  at 4832513 distinct states and depth 37 with no violation, in 1 min 59 s when
+  first run by hand and 2 min 55 s through `scripts/check-tla.sh positive`.
+  `bands.tsv` pins its count and the positive lane runs it in CI.
 
 A late commit together with a crash, a tombstone or a record in the unsealed hour
 has not been searched to the end.
