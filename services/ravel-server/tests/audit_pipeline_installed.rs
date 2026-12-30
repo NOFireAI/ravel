@@ -591,6 +591,26 @@ fn subject_surface_requests(
             200,
             1,
         ),
+        // An unknown id: the v2 route answers 200 with an empty trace and the
+        // v1 route 404, and each lookup still writes its record.
+        (
+            "tempo_traces_v2",
+            get(
+                "/tempo/api/v2/traces/00112233445566778899aabbccddeeff",
+                Vec::new(),
+            ),
+            200,
+            1,
+        ),
+        (
+            "tempo_traces_v1",
+            get(
+                "/tempo/api/traces/00112233445566778899aabbccddeeff",
+                Vec::new(),
+            ),
+            404,
+            1,
+        ),
     ];
     surfaces.push(if ddl {
         (
