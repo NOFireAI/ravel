@@ -43,11 +43,12 @@
 //! survivors via [`ravel_segment::encode_run_v4`]. It also does not replicate
 //! `build_parts`'s size-capped multi-part splitting or its coalesced ranged
 //! fetch: every live metrics input/part is read with one whole-object GET and
-//! a metrics bucket's survivors are written as a single output part. Both are
-//! deliberate, transparent scope reductions for a first correct
-//! implementation (erasure rewrites are rare maintenance passes, not a
-//! request-hot path); a follow-up can adopt `build.rs`'s batching machinery
-//! without changing this module's public shape.
+//! a metrics bucket's survivors are written as a single output part, except
+//! that a series surviving in two value kinds puts the second one in a second
+//! part (ADR-0716 decision 2). Both are deliberate, transparent scope
+//! reductions for a first correct implementation (erasure rewrites are rare
+//! maintenance passes, not a request-hot path); a follow-up can adopt
+//! `build.rs`'s batching machinery without changing this module's public shape.
 //!
 //! That scope reduction no longer covers logs or spans. [`build_rewrite_logs`]
 //! (issue #725) and [`build_rewrite_spans`] (issue #742) run their signal's own
@@ -55,7 +56,7 @@
 //! split target (for logs the RLOG target, `CompactorConfig::rlog_memory_target_bytes`,
 //! and the stored-size target, `CompactorConfig::rlog_stored_target_bytes`,
 //! issue #872; for spans `l1_part_memory_target_bytes`); only metrics still has the
-//! whole-object, single-part shape described above.
+//! whole-object shape without size-driven splitting described above.
 //! The logs merge numbers its parts 0, 1, 2, ... and does not cut them into
 //! compaction's record ranges, because its keep drops erased records and the
 //! range cut's record count is the inputs' footer sum, not its output.
@@ -81,8 +82,9 @@
 //! `ExemplarInput::series_id` against the output's SERIES_IDS ordering, the
 //! same resolution `build_parts` relies on, so this module carries no second
 //! resolution path and adopts none of `build_parts`'s per-batch
-//! exemplar-assignment batching (this metrics path writes a single part, so a
-//! flat filter suffices).
+//! exemplar-assignment batching: a flat filter decides what survives, and each
+//! survivor goes to the part that carries its series in the exemplar's source
+//! kind, or in the lowest kind that survives when that one does not.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -121,7 +123,9 @@ use crate::publish::{self, IndexCarrier, PublishOutcome};
 use crate::reachability::{
     HeadRead, SnapshotBlock, SnapshotGate, SnapshotObject, SnapshotReachability,
 };
-use crate::read::{BucketListing, InputCatalog, RunPlan, SeriesPlan};
+use crate::read::{
+    BucketListing, InputCatalog, RunPlan, SeriesKindKey, group_by_series_and_kind, order_by_layer,
+};
 use crate::rewrite::relist_changed;
 use crate::rlog::count_index::{CountIndexPublication, NOT_PUBLISHED_DEADLINE, OutputCountIndex};
 use crate::scan::MaintainMemo;
@@ -1125,10 +1129,9 @@ fn first_dropping_request(
         .find(|&i| requests[i].matcher.drops_sample(labels, ts_ns))
 }
 
-/// Result of building one bucket's rewrite: the survivor parts (zero, one --
-/// this module never splits into more than one, per its scope-reduction doc
-/// note -- since "parts may be empty" is explicitly legal per the
-/// `RewriteRecord` proto when every live record was dropped in full), the
+/// Result of building one bucket's rewrite: the survivor parts (possibly none:
+/// "parts may be empty" is explicitly legal per the `RewriteRecord` proto when
+/// every live record was dropped in full), the
 /// sample counts [`MaintainError::ErasureConservationViolation`]'s gate
 /// checks, and the `drops[]` entries for every request in the input batch
 /// (including `dropped_count: 0` ones, ADR-0064 §4).
@@ -1173,6 +1176,12 @@ pub struct RewriteBuild {
 /// series with zero surviving runs is likewise dropped from the output
 /// series list.
 ///
+/// Series are grouped by id and value kind, as compaction groups them
+/// (ADR-0716 decision 2). A request matches on labels, which a series' kinds
+/// share, so it drops matching samples of every kind. The output is one part
+/// per layer of the surviving builds ([`order_by_layer`]): one part, and a
+/// second one only when some series survives in two kinds.
+///
 /// Every surviving sample keeps its dedup key, taken from where `provenance`
 /// says: each output run carries its input run's triple and, when the input
 /// run has one, the per-sample provenance column filtered to the survivors
@@ -1206,26 +1215,17 @@ pub async fn build_rewrite(
     let mut output_sample_count: u64 = 0;
     let mut dropped_counts = vec![0u64; requests.len()];
 
-    // Group every series across every input catalog by id before encoding,
-    // mirroring build.rs::build_parts's cross-input grouping (canonical
-    // input order, then each object's own run order). A sealed bucket's
-    // live RawL0 input set is normally >=2 commits sharing a series_id --
-    // every metrics flush is its own L0 commit repeating the same series --
-    // so processing catalogs one at a time and pushing a fresh
-    // `SeriesInputV4` per (catalog, series) pair, as this loop used to,
-    // produces a duplicate series_id in series_out and aborts the whole
-    // bucket with `DuplicateSeriesId` in `assemble_v4_body`.
-    let mut by_series: BTreeMap<[u8; 16], Vec<(usize, &SeriesPlan)>> = BTreeMap::new();
-    for (idx, catalog) in catalogs.iter().enumerate() {
-        for series in &catalog.series {
-            by_series
-                .entry(series.series_id.0)
-                .or_default()
-                .push((idx, series));
-        }
-    }
+    // Group every series across every input catalog before encoding, with
+    // build.rs::build_parts's own grouping (canonical input order, then each
+    // object's own run order). A sealed bucket's live RawL0 input set is
+    // normally >=2 commits sharing a series_id -- every metrics flush is its
+    // own L0 commit repeating the same series -- so one output series per
+    // (catalog, series) pair would repeat a series_id inside a part, which the
+    // writer refuses with `DuplicateSeriesId`.
+    let by_series = group_by_series_and_kind(catalogs)?;
 
-    let mut series_out: Vec<SeriesInputV7> = Vec::with_capacity(by_series.len());
+    // The builds that keep at least one run.
+    let mut survivors: Vec<(SeriesKindKey, SeriesInputV7)> = Vec::with_capacity(by_series.len());
 
     // Per-series labels and applicable-request set, keyed by series_id, so the
     // exemplar carry-forward below can run the SAME per-record matcher the
@@ -1244,8 +1244,10 @@ pub async fn build_rewrite(
         .collect();
     let mut series_meta: HashMap<[u8; 16], (LabelSet, Vec<usize>)> = HashMap::new();
 
-    for (_id, contributions) in by_series {
-        let (_, first) = contributions[0];
+    for (key, contributions) in by_series {
+        let Some(&(_, first)) = contributions.first() else {
+            continue;
+        };
         let series_id = first.series_id;
         let labels = LabelSet::clone(&first.labels);
 
@@ -1454,11 +1456,28 @@ pub async fn build_rewrite(
         }
 
         if !runs_out.is_empty() {
-            series_out.push(SeriesInputV7 {
-                series_id,
-                labels,
-                runs: runs_out,
-            });
+            survivors.push((
+                key,
+                SeriesInputV7 {
+                    series_id,
+                    labels,
+                    runs: runs_out,
+                },
+            ));
+        }
+    }
+
+    // One output part per layer, and the part each surviving build is in.
+    let layer_starts = order_by_layer(&mut survivors, |(key, _)| *key);
+    let mut batches: Vec<RewriteBatch> = Vec::with_capacity(layer_starts.len() + 1);
+    let mut surviving_builds: BTreeMap<SeriesKindKey, usize> = BTreeMap::new();
+    for (index, (key, series)) in survivors.into_iter().enumerate() {
+        if batches.is_empty() || layer_starts.binary_search(&index).is_ok() {
+            batches.push(RewriteBatch::default());
+        }
+        surviving_builds.insert(key, batches.len() - 1);
+        if let Some(batch) = batches.last_mut() {
+            batch.series.push(series);
         }
     }
 
@@ -1469,7 +1488,7 @@ pub async fn build_rewrite(
     // exemplar whose own `ts_ns` and series labels a request matches is an
     // erased record and MUST be dropped -- including an exemplar on a series
     // that only PARTIALLY survives (a windowed request drops only its in-window
-    // samples, leaving the series in `series_out`). A series-level survival
+    // samples, leaving the series in the output). A series-level survival
     // test would carry every such in-window exemplar forward verbatim, value,
     // trace_id, span_id and attrs, which is an unrecoverable leak: ADR-0064 §2's
     // query-time exclusion filter applies only while the request's `.dreq` is
@@ -1479,61 +1498,73 @@ pub async fn build_rewrite(
     // record at query time.
     //
     // An exemplar is kept only when BOTH hold:
-    //   1. its series survives into the output at all -- the writer rejects an
-    //      exemplar naming a series absent from `series_out`
-    //      (`WriteError::ExemplarUnknownSeries`), and its series_index remap
-    //      has nothing to bind to; and
+    //   1. its series survives into the output in some kind. The writer
+    //      rejects an exemplar naming a series absent from its part
+    //      (`WriteError::ExemplarUnknownSeries`), so it goes to a part that
+    //      carries the series: the one with the build of the kind the
+    //      exemplar's own input records for it, whose time bounds cover that
+    //      kind's samples, and when that build is fully erased the one with the
+    //      lowest surviving kind; and
     //   2. no request drops the exemplar itself, tested per-exemplar via
     //      [`first_dropping_request`] against the exemplar's own `ts_ns` and its
     //      own series labels resolved through `series_meta` (the same resolution
     //      driving the sample loop, never a re-derived window check).
     //
-    // A series whose labels are not resolvable through `series_meta` drops the
-    // exemplar rather than keeping it: on an erasure path a resolution failure
-    // must favour deletion over retention, because retention is the leak
-    // direction. (This branch is unreachable for a surviving series -- every
-    // processed series is in the map -- but it is the live constraint if that
-    // ever changes.) Records are cloned rather than moved because `catalogs`
+    // An exemplar of a series its own input does not list is a corrupt input
+    // and fails the rewrite, as it fails a compaction: nothing is published, so
+    // the record is neither retained as if it were checked nor counted as
+    // erased. Records are cloned rather than moved because `catalogs`
     // is borrowed; read.rs bounds each input's exemplar set to the
     // catalog-metadata memory term, so one copy stays inside that bound.
-    let surviving_series: HashSet<[u8; 16]> = series_out.iter().map(|s| s.series_id.0).collect();
+    //
     // Tally kept vs dropped exemplars; see `RewriteBuild`'s doc for why this is
     // additive and separate from the sample conservation gate.
     let mut exemplars_kept: u64 = 0;
     let mut exemplars_dropped: u64 = 0;
-    let exemplars: Vec<ExemplarInput> = catalogs
+    let input_exemplars = catalogs
         .iter()
-        .flat_map(|catalog| catalog.exemplars.iter())
-        .filter(|e| {
-            let keep = surviving_series.contains(&e.series_id.0)
-                && match series_meta.get(&e.series_id.0) {
-                    Some((labels, applicable)) => {
-                        first_dropping_request(applicable, requests, labels, e.ts_ns).is_none()
-                    }
-                    None => false,
-                };
-            if keep {
+        .flat_map(|catalog| catalog.exemplars.iter().map(move |e| (catalog, e)));
+    for (catalog, e) in input_exemplars {
+        let source = catalog.exemplar_merge_key(&e.series_id)?;
+        let (labels, applicable) = series_meta.get(&e.series_id.0).ok_or_else(|| {
+            MaintainError::Invariant(format!(
+                "no labels resolved for exemplar series {}",
+                e.series_id.to_hex()
+            ))
+        })?;
+        let erased = first_dropping_request(applicable, requests, labels, e.ts_ns).is_some();
+        let of_series = (source.0, u8::MIN)..=(source.0, u8::MAX);
+        let batch = surviving_builds
+            .get(&source)
+            .or_else(|| {
+                surviving_builds
+                    .range(of_series)
+                    .next()
+                    .map(|(_, index)| index)
+            })
+            .and_then(|&index| batches.get_mut(index));
+        match batch {
+            Some(batch) if !erased => {
                 exemplars_kept += 1;
-            } else {
-                exemplars_dropped += 1;
+                batch.exemplars_kept += 1;
+                batch.exemplars.push(e.clone());
             }
-            keep
-        })
-        .cloned()
-        .collect();
+            _ => exemplars_dropped += 1,
+        }
+    }
 
-    let parts = if series_out.is_empty() {
-        Vec::new()
-    } else {
-        vec![build_rewrite_part(
+    let mut parts = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let part_index = u32::try_from(parts.len())
+            .map_err(|_| MaintainError::Invariant("RSEG part index exceeds u32".into()))?;
+        parts.push(build_rewrite_part(
             bucket,
             config,
             input_set_hash,
-            series_out,
-            exemplars,
-            exemplars_kept,
-        )?]
-    };
+            part_index,
+            batch,
+        )?);
+    }
 
     let drops = requests
         .iter()
@@ -1555,9 +1586,20 @@ pub async fn build_rewrite(
     })
 }
 
-/// Encode the surviving series into a single RSEG v5 output part, mirroring
-/// `build.rs`'s private `flush_part` (`level: 1`, the compaction convention;
-/// `part_index: 0`, since this module never splits into more than one part).
+/// One metrics rewrite output part before it is encoded.
+#[derive(Default)]
+struct RewriteBatch {
+    /// The surviving builds of one layer, in series-id order.
+    series: Vec<SeriesInputV7>,
+    /// The surviving exemplars placed on those builds.
+    exemplars: Vec<ExemplarInput>,
+    /// [`build_rewrite`]'s own tally of `exemplars`, which
+    /// [`build_rewrite_part`] checks the vector against.
+    exemplars_kept: u64,
+}
+
+/// Encode one batch of surviving series into an RSEG output part, mirroring
+/// `build.rs`'s private `flush_part` (`level: 1`, the compaction convention).
 /// Ingest bounds are zeroed: they describe the original *ingest-time* window
 /// (`min_ingest_ts_ns`/`max_ingest_ts_ns`, carried only by raw L0 commit
 /// records), which a rewrite's live input may not have at all when it is
@@ -1566,26 +1608,29 @@ pub async fn build_rewrite(
 /// not query results) -- a transparent scope reduction covering ingest bounds
 /// only.
 ///
-/// `exemplars` are the surviving input exemplars, already filtered by
+/// The batch's exemplars are surviving input exemplars, already filtered by
 /// [`build_rewrite`] against the erasure predicate (ADR-0064 §4) and to series
-/// that survive into `batch`; `write_v7_with_provenance` resolves each record's
+/// the batch carries; `write_v7_with_provenance` resolves each record's
 /// `series_index` against this part's own SERIES_IDS ordering, and stores the
 /// per-sample provenance column of every run that carries one.
 ///
-/// `exemplars_kept` is [`build_rewrite`]'s own tally of `exemplars.len()`,
-/// threaded through separately so a caller that starts passing the wrong
-/// vector here (a hardcoded `Vec::new()`, a stale clone) is caught before the
-/// write rather than reported as a correct disposition it never produced --
-/// the same shape as the sample-count encode reconciliation in
-/// `publish_rewrite_record`.
+/// `exemplars_kept` is tallied separately from `exemplars.len()` so a caller
+/// that starts passing the wrong vector here (a hardcoded `Vec::new()`, a stale
+/// clone) is caught before the write rather than reported as a correct
+/// disposition it never produced -- the same shape as the sample-count encode
+/// reconciliation in `publish_rewrite_record`.
 fn build_rewrite_part(
     bucket: &Bucket,
     config: &CompactorConfig,
     input_set_hash: &[u8; 32],
-    batch: Vec<SeriesInputV7>,
-    exemplars: Vec<ExemplarInput>,
-    exemplars_kept: u64,
+    part_index: u32,
+    batch: RewriteBatch,
 ) -> Result<BuiltPart> {
+    let RewriteBatch {
+        series: batch,
+        exemplars,
+        exemplars_kept,
+    } = batch;
     if exemplars.len() as u64 != exemplars_kept {
         return Err(MaintainError::Invariant(format!(
             "erasure rewrite exemplar reconciliation failed: exemplars_kept {} does not \
@@ -1608,7 +1653,7 @@ fn build_rewrite_part(
     let meta = CompactionMetaV4 {
         ingest_hour_bucket: bucket.ingest_hour_bucket,
         input_set_hash: *input_set_hash,
-        part_index: 0,
+        part_index,
         level: 1,
     };
     let ingest = IngestBounds {
@@ -1628,12 +1673,12 @@ fn build_rewrite_part(
         bucket.shard,
         bucket.ingest_hour_bucket,
         &input_set_hash16,
-        0,
+        part_index,
         &hash16,
     )?;
 
     let mut part = CompactionPart {
-        part_index: 0,
+        part_index,
         first_series_id: first_series_id.map(|s| s.0.to_vec()).unwrap_or_default(),
         last_series_id: last_series_id.map(|s| s.0.to_vec()).unwrap_or_default(),
         content_hash: content_hash.to_vec(),
@@ -5295,7 +5340,7 @@ mod tests {
     /// `by_series` cross-input grouping to the old per-catalog loop (push a
     /// fresh `SeriesInputV4` for every catalog's own `series_id`, `runs:
     /// runs_out` scoped to that one catalog) reintroduces a duplicate
-    /// `series_id` in `series_out` for the `alpha` series seeded twice below,
+    /// `series_id` in the output part for the `alpha` series seeded twice below,
     /// so `assemble_v4_body` (crates/ravel-segment/src/writer.rs) returns
     /// `Err(WriteError::DuplicateSeriesId)` and this call's `.expect(...)`
     /// panics instead of returning `Rewritten`.
@@ -9044,7 +9089,7 @@ mod tests {
     /// on.
     ///
     /// Under-carry proof: narrowing the carry-forward filter so a survivor is
-    /// dropped -- e.g. `surviving_series.contains(&e.series_id.0)` changed to
+    /// dropped -- e.g. the `surviving_series` lookup changed to
     /// exclude `gamma` -- makes this return 2 records, failing the exact-count
     /// `assert_eq!` against the 3 expected.
     #[tokio::test]
@@ -9255,11 +9300,12 @@ mod tests {
     /// dropped -- it carries `value`, `trace_id`, `span_id` and `attrs` for an
     /// erased instant -- and the out-of-window one kept.
     ///
-    /// Flip-line proof: reverting the exemplar filter in `build_rewrite` back to
-    /// the series-level predicate `.filter(|e| surviving_series.contains(&e.series_id.0))`
-    /// carries the in-window exemplar forward, because `alpha` survives; the
-    /// exact `assert_eq!` below then sees `[(alpha, 20), (alpha, 40)]` against
-    /// the expected `[(alpha, 40)]` and fails. Observed failure output:
+    /// Flip-line proof: reducing the exemplar filter in `build_rewrite` to
+    /// the series-level `surviving_series` lookup (`Some(batch) if !erased`
+    /// changed to `Some(batch)`) carries the in-window exemplar forward, because
+    /// `alpha` survives; the exact `assert_eq!` below then sees
+    /// `[(alpha, 20), (alpha, 40)]` against the expected `[(alpha, 40)]` and
+    /// fails. Observed failure output:
     /// `assertion `left == right` failed` with `left: [(.., 20), (.., 40)]`,
     /// `right: [(.., 40)]`.
     #[tokio::test]
@@ -9376,7 +9422,7 @@ mod tests {
         );
     }
 
-    /// The `surviving_series` guard's own coverage: an exemplar the per-record
+    /// The `surviving_builds` guard's own coverage: an exemplar the per-record
     /// predicate would KEEP, on a series that does NOT survive. `alpha`'s only
     /// samples (20, 30) both fall inside the erasure window `[15,35)`, so every
     /// `alpha` sample is dropped and `alpha` leaves the output entirely. Its
@@ -9386,7 +9432,7 @@ mod tests {
     /// survives, so the output part is non-empty and the writer actually runs.
     ///
     /// With the guard, `alpha`'s exemplar is dropped (its series is absent from
-    /// `surviving_series`) and only `beta`'s survives. Without the guard, the
+    /// `surviving_builds`) and only `beta`'s survives. Without the guard, the
     /// predicate keeps `alpha`'s exemplar, `write_v7_with_provenance` is handed a
     /// record naming a series absent from the output part, and it fails with
     /// `WriteError::ExemplarUnknownSeries` -- the rewrite errors and the
@@ -9441,7 +9487,7 @@ mod tests {
             got,
             vec![exemplar_key(&exemplar("beta", 100, 9.5))],
             "alpha is fully erased, so its out-of-window exemplar (ts 40) must be \
-             dropped by the surviving_series guard even though the per-record \
+             dropped by the surviving_builds guard even though the per-record \
              predicate would keep it; only beta's exemplar survives"
         );
     }
@@ -9533,10 +9579,63 @@ mod tests {
         );
     }
 
+    /// An exemplar of a series its own input's catalog does not list is a
+    /// corrupt input: the rewrite fails with the error compaction returns
+    /// ([`InputCatalog::exemplar_merge_key`]) and does not count a drop. The
+    /// reader refuses such an object at decode, so the catalog is altered
+    /// after the load.
+    #[tokio::test]
+    async fn erasure_with_an_exemplar_for_an_unknown_series_is_a_typed_error() {
+        let store = MemoryStore::new();
+        for (seq, name) in [(1, "alpha"), (2, "beta")] {
+            seed_with_exemplars(&store, seq, vec![series(name, &[(10, 1.0)])], Vec::new()).await;
+        }
+        let b = bucket();
+        let config = CompactorConfig::default();
+        let listing = crate::read::list_bucket(&store, &b).await.expect("list");
+        let live = resolve_live_inputs(&store, &b, &listing, 1)
+            .await
+            .expect("resolve live inputs");
+        let (mut catalogs, supersession) = load_live_catalogs_and_target(&store, &config, live)
+            .await
+            .expect("load live catalogs");
+        // `beta` is a series of the bucket, but not of the input that holds
+        // `alpha`; `gamma` is in no input.
+        let alpha = exemplar("alpha", 10, 1.0).series_id;
+        let index = catalogs
+            .iter()
+            .position(|c| c.series.iter().any(|s| s.series_id == alpha))
+            .expect("the input that holds alpha");
+        for unknown in ["beta", "gamma"] {
+            let stray = exemplar(unknown, 10, 1.0);
+            let id = stray.series_id.to_hex();
+            catalogs[index].exemplars = vec![stray];
+            let err = build_rewrite(
+                &store,
+                &b,
+                &config,
+                &catalogs,
+                &[],
+                &[0; 32],
+                supersession.run_provenance(),
+            )
+            .await
+            .expect_err("an unlisted series is refused");
+            assert!(
+                matches!(
+                    &err,
+                    MaintainError::Invariant(m) if m.contains(&id)
+                        && m.contains(&catalogs[index].object_key)
+                        && m.contains("which its catalog does not list")
+                ),
+                "{unknown}: {err:?}"
+            );
+        }
+    }
+
     /// Every exemplar test above seeds exactly one L0 commit, so the
-    /// cross-catalog `flat_map` in `build_rewrite`'s exemplar filter
-    /// (`catalogs.iter().flat_map(|catalog| catalog.exemplars.iter())`) is
-    /// only ever exercised with a single catalog. A sealed bucket's live
+    /// cross-catalog `flat_map` in `build_rewrite`'s exemplar filter is only
+    /// ever exercised with a single catalog. A sealed bucket's live
     /// RawL0 input set is normally >=2 commits sharing a `series_id` (see the
     /// comment on `by_series` above), so pin the shape with two: `alpha`'s
     /// first commit carries an in-window exemplar (ts 20, dropped), its

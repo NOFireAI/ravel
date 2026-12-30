@@ -25,6 +25,9 @@ since re-encoding decouples output size from input size. The overlap-harmlessnes
 and non-atomic-swap reasoning below still holds; only the "page bytes copied
 verbatim" mechanism is superseded.
 
+Amended by ADR-0716: the parts of a bucket with kind-migrated series do not all
+have disjoint series-id ranges; see the ADR-0716 amendment at the end.
+
 Amended by ADR-0593: L2 is designed there as a direction and is not
 scheduled.
 
@@ -145,9 +148,10 @@ record must be durable before any input record is removed.
    procedure applies in full: spec amendment, checksum coverage review,
    fuzz and property coverage over all four versions, inspector support.
 3. **Output partitioning.** 1..N part objects per bucket, split by
-   disjoint series-id ranges when a size cap (`max_l1_part_bytes`) would
-   be exceeded. As shipped, each part is assembled whole in memory and
-   written with a single `CreateIfAbsent` PUT (crates/ravel-maintain/
+   disjoint series-id ranges (when a series changed value kind, disjoint
+   only within a layer: see the ADR-0716 amendment) when a size cap
+   (`max_l1_part_bytes`) would be exceeded. As shipped, each part is
+   assembled whole in memory and written with a single `CreateIfAbsent` PUT (crates/ravel-maintain/
    src/build.rs `put_part`); no multipart method exists on the
    object-store trait, so streaming/multipart assembly of large parts is
    deferred. The maintain-mode capability gate does add
@@ -301,3 +305,20 @@ whole second, and a pass plans the bucket only once its own clock and the
 store's observed clock are at least `C(H) + 60 s`. A later record is served
 and kept, never an input. The rule, its switch and its residuals are
 ADR-4561.
+
+## Amendment (2026-12-30, ADR-0716): disjoint id ranges hold within a layer
+
+<!-- amendment-applies: sections="Decision" pointer="ADR-0716 amendment" -->
+<!-- amendment-supersedes: phrase="disjoint series-id ranges" pointer="ADR-0716 amendment" -->
+
+Decision 3 splits a bucket's metrics parts by disjoint series-id ranges, on size
+alone. That holds as written for a bucket in which every series has one value
+kind.
+
+A series that changed value kind within the bucket's hour is written once per
+kind, and one object cannot hold a series id twice. ADR-0716's layered amendment
+therefore emits the lowest kind of every series first (layer 0), then the second
+kind of each series that has one (layer 1), and forces a part boundary between
+the two. Decision 3's disjoint ranges hold for the parts within one layer. The
+range of a layer 1 part can overlap the range of a layer 0 part. The rule, its
+reasons and its cost are in ADR-0716.

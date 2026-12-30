@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc addaa01ea9ef42d3ae50c60cba83837c49e6ce9420c6a5c97d7504a33894a3e6 # shrinks to case = GenCase { series: [GenSeries { counts: [1, 1], exemplars: [0, 0], switch_at: Some(1), histogram_first: false }], inputs: 2, value_seed: 0, max_part_bytes: None }
+cc ed31828d354808bcb3b6a1fccac722a8554be669bfa14cc76801d2726938e376 # shrinks to case = GenCase { series: [GenSeries { counts: [1, 1], exemplars: [0, 1], switch_at: Some(1), histogram_first: false }], inputs: 2, value_seed: 0, max_part_bytes: None }
+cc 004c1cd3bd5b4de2cf65115849a27113147d210944fd47db81c22b97e36d06bb # shrinks to case = GenCase { series: [GenSeries { counts: [1, 1], exemplars: [1, 0], switch_at: Some(1), histogram_first: false }], inputs: 2, value_seed: 0, max_part_bytes: None }
+cc 3c9b89c432b5e84e7eb51892152f96a3933c79af3f2ba9d537c7e777238fe84f # shrinks to case = GenCase { series: [GenSeries { counts: [1, 1], exemplars: [0, 0], switch_at: None, histogram_first: false }, GenSeries { counts: [1, 1], exemplars: [0, 0], switch_at: Some(1), histogram_first: false }], inputs: 2, value_seed: 0, max_part_bytes: None }
+cc 6dd3f5f0aecc35b7fcc6fd6e47fb9cc902cb061a50aa1b595f4d9564d58ead43 # shrinks to case = GenCase { series: [GenSeries { counts: [1, 1], exemplars: [0, 0], switch_at: None, histogram_first: false }, GenSeries { counts: [1, 0], exemplars: [0, 0], switch_at: None, histogram_first: true }, GenSeries { counts: [0, 0], exemplars: [0, 0], switch_at: None, histogram_first: false }], inputs: 2, value_seed: 0, max_part_bytes: None }

@@ -25,7 +25,7 @@
 //! the first input's copy, so the retained labels are one set per distinct
 //! series in the bucket, whatever the input count (issue #3817).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -495,6 +495,97 @@ pub struct SeriesPlan {
     pub runs: Vec<RunPlan>,
 }
 
+/// A merge group's key: the series id, then the value kind's encoding byte
+/// (docs/segment-format.md, SERIES_META block 3). A series that carries two
+/// kinds is two groups, adjacent in key order (ADR-0716 decision 1).
+pub type SeriesKindKey = ([u8; 16], u8);
+
+impl SeriesPlan {
+    /// This plan's [`SeriesKindKey`].
+    pub fn merge_key(&self) -> SeriesKindKey {
+        let kind_byte = match self.kind {
+            ValueKind::Scalar => 0,
+            ValueKind::Histogram => 1,
+        };
+        (self.series_id.0, kind_byte)
+    }
+}
+
+/// One merge group: every input's plan for one series and one value kind, each
+/// with the index of its input, in canonical input order.
+pub(crate) type KindGroup<'a> = Vec<(usize, &'a SeriesPlan)>;
+
+/// Group every input's series by [`SeriesKindKey`]. `catalogs` is in canonical
+/// input order, so each group is too, which is the run tie-break rule.
+///
+/// A group whose plans or runs disagree on the kind is a corrupt input and is
+/// refused with [`MaintainError::Invariant`].
+pub(crate) fn group_by_series_and_kind(
+    catalogs: &[InputCatalog],
+) -> Result<BTreeMap<SeriesKindKey, KindGroup<'_>>> {
+    let mut groups: BTreeMap<SeriesKindKey, KindGroup<'_>> = BTreeMap::new();
+    for (idx, catalog) in catalogs.iter().enumerate() {
+        for series in &catalog.series {
+            groups
+                .entry(series.merge_key())
+                .or_default()
+                .push((idx, series));
+        }
+    }
+    for group in groups.values() {
+        let Some((_, first)) = group.first() else {
+            continue;
+        };
+        let mixed = group.iter().any(|(_, plan)| {
+            plan.kind != first.kind || plan.runs.iter().any(|run| run.kind != first.kind)
+        });
+        if mixed {
+            return Err(MaintainError::Invariant(format!(
+                "series {} has mixed value kinds across inputs",
+                first.series_id.to_hex()
+            )));
+        }
+    }
+    Ok(groups)
+}
+
+/// Put `builds`, whose keys are distinct, in emission order and return the
+/// index of the first build of every layer after the first, ascending.
+///
+/// A build's layer is its rank among the builds of its series id in kind-byte
+/// order (ADR-0716, layered amendment). The order is by layer, then by series
+/// id, so within a layer each id occurs once and the ids ascend. An output
+/// object must not span two layers, which is the only part boundary a series
+/// with more than one kind needs. With one build per id there is one layer, in
+/// series-id order, and nothing is returned.
+pub(crate) fn order_by_layer<T>(builds: &mut [T], key: impl Fn(&T) -> SeriesKindKey) -> Vec<usize> {
+    builds.sort_unstable_by_key(&key);
+    // The rank of every build that has one above 0.
+    let mut ranks: BTreeMap<SeriesKindKey, usize> = BTreeMap::new();
+    let mut layers = 1;
+    let mut previous: Option<([u8; 16], usize)> = None;
+    for build in builds.iter() {
+        let key = key(build);
+        let rank = match previous {
+            Some((id, rank)) if id == key.0 => rank + 1,
+            _ => 0,
+        };
+        if rank > 0 {
+            ranks.insert(key, rank);
+            layers = layers.max(rank + 1);
+        }
+        previous = Some((key.0, rank));
+    }
+    if ranks.is_empty() {
+        return Vec::new();
+    }
+    let rank_of = |build: &T| ranks.get(&key(build)).copied().unwrap_or(0);
+    builds.sort_unstable_by_key(|build| (rank_of(build), key(build)));
+    (1..layers)
+        .map(|layer| builds.partition_point(|build| rank_of(build) < layer))
+        .collect()
+}
+
 /// One decoded input object ready for the merge: the data-object key to fetch
 /// pages from, and its per-series catalog in series-id order.
 #[derive(Debug, Clone)]
@@ -518,6 +609,27 @@ pub struct InputCatalog {
 }
 
 impl InputCatalog {
+    /// The merge group an exemplar of `series_id` in this input belongs to: the
+    /// series under the one kind this input records for it. Relies on `series`
+    /// being in series-id order.
+    ///
+    /// An input that does not list the series is corrupt and is refused with
+    /// [`MaintainError::Invariant`].
+    pub(crate) fn exemplar_merge_key(&self, series_id: &SeriesId) -> Result<SeriesKindKey> {
+        self.series
+            .binary_search_by_key(&series_id.0, |plan| plan.series_id.0)
+            .ok()
+            .and_then(|index| self.series.get(index))
+            .map(SeriesPlan::merge_key)
+            .ok_or_else(|| {
+                MaintainError::Invariant(format!(
+                    "input {} carries an exemplar of series {}, which its catalog does not list",
+                    self.object_key,
+                    series_id.to_hex()
+                ))
+            })
+    }
+
     /// Decoded heap this catalog holds while retained for planning, labels
     /// excluded: the series and run plan structs, the run vectors and the
     /// object key, plus the exemplar records shallowly. Charged to
@@ -1330,6 +1442,139 @@ mod tests {
         listing.classify_late(cutoff_ns);
         assert_eq!(listing.late_commit_keys, ["c/0/1/b.1.1.cmt"]);
         listing
+    }
+
+    /// A catalog of one series whose plan says `plan` and whose one run says
+    /// `run`.
+    fn catalog_of(id: u8, plan: ValueKind, run: ValueKind) -> InputCatalog {
+        InputCatalog {
+            object_key: String::new(),
+            series: vec![SeriesPlan {
+                series_id: SeriesId([id; 16]),
+                labels: Arc::default(),
+                kind: plan,
+                runs: vec![RunPlan {
+                    created_unix_ns: 0,
+                    writer_epoch: 0,
+                    writer_seq: 0,
+                    min_ts_ns: 0,
+                    max_ts_ns: 0,
+                    sample_count: 1,
+                    ts_abs: (0, 0),
+                    page_abs: (0, 0),
+                    kind: run,
+                }],
+            }],
+            exemplars: Vec::new(),
+        }
+    }
+
+    /// The key orders by series id, then by the kind's encoding byte in
+    /// docs/segment-format.md (0 = VAL_SCALAR, 1 = VAL_HISTOGRAM), whatever
+    /// order the inputs come in, and each group keeps canonical input order.
+    #[test]
+    fn series_group_by_id_then_kind_encoding_byte() {
+        use ValueKind::{Histogram, Scalar};
+        let catalogs = [
+            catalog_of(2, Scalar, Scalar),
+            catalog_of(1, Histogram, Histogram),
+            catalog_of(1, Scalar, Scalar),
+            catalog_of(1, Histogram, Histogram),
+        ];
+        let groups: Vec<(SeriesKindKey, Vec<usize>)> = group_by_series_and_kind(&catalogs)
+            .expect("homogeneous inputs")
+            .into_iter()
+            .map(|(key, group)| (key, group.into_iter().map(|(idx, _)| idx).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (([1; 16], 0), vec![2]),
+                (([1; 16], 1), vec![1, 3]),
+                (([2; 16], 0), vec![0]),
+            ]
+        );
+    }
+
+    /// `builds` as `(id, kind byte)` after [`order_by_layer`], and the layer
+    /// starts it returns.
+    fn layered(builds: &[(u8, u8)]) -> (Vec<(u8, u8)>, Vec<usize>) {
+        let mut builds = builds.to_vec();
+        let starts = order_by_layer(&mut builds, |&(id, kind)| ([id; 16], kind));
+        (builds, starts)
+    }
+
+    /// One id in four kinds has ranks 0 to 3 in kind-byte order, whatever order
+    /// the builds come in: four layers of one build.
+    #[test]
+    fn layers_rank_one_id_by_kind_byte() {
+        for input in [
+            [(7, 0), (7, 1), (7, 2), (7, 3)],
+            [(7, 2), (7, 0), (7, 3), (7, 1)],
+        ] {
+            assert_eq!(
+                layered(&input),
+                (vec![(7, 0), (7, 1), (7, 2), (7, 3)], vec![1, 2, 3])
+            );
+        }
+    }
+
+    /// A build's layer is its rank among its own id's builds and not its kind:
+    /// ids 2 and 4 have no kind 0, and their lowest kind is in layer 0.
+    #[test]
+    fn layers_mix_kinds_and_keep_ids_ascending() {
+        assert_eq!(
+            layered(&[
+                (5, 0),
+                (4, 3),
+                (4, 1),
+                (3, 1),
+                (3, 0),
+                (2, 1),
+                (1, 3),
+                (1, 2),
+                (1, 0),
+            ]),
+            (
+                vec![
+                    (1, 0),
+                    (2, 1),
+                    (3, 0),
+                    (4, 1),
+                    (5, 0),
+                    (1, 2),
+                    (3, 1),
+                    (4, 3),
+                    (1, 3),
+                ],
+                vec![5, 8]
+            )
+        );
+    }
+
+    /// One build per id is one layer in id order, with no boundary, whatever
+    /// the kinds are.
+    #[test]
+    fn layers_of_unmigrated_series_have_no_boundary() {
+        assert_eq!(
+            layered(&[(3, 1), (1, 1), (4, 0), (2, 0)]),
+            (vec![(1, 1), (2, 0), (3, 1), (4, 0)], vec![])
+        );
+        assert_eq!(layered(&[]), (vec![], vec![]));
+    }
+
+    /// A run whose kind contradicts its series' plan is refused, not merged.
+    #[test]
+    fn a_group_holding_two_kinds_is_an_invariant_breach() {
+        let catalogs = [
+            catalog_of(1, ValueKind::Scalar, ValueKind::Scalar),
+            catalog_of(1, ValueKind::Scalar, ValueKind::Histogram),
+        ];
+        let err = group_by_series_and_kind(&catalogs).expect_err("mixed group");
+        assert!(
+            matches!(&err, MaintainError::Invariant(m) if m.contains("mixed value kinds")),
+            "got {err:?}"
+        );
     }
 
     #[test]
