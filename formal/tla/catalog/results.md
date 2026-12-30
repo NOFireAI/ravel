@@ -573,10 +573,17 @@ record stamped late, which `PlanLeavesLateRecordsOut` forbids, and the
 other fourteen invariants of the config hold over the whole graph with the
 action on. What they do not show: anything past one hour, two record
 identities, one compaction identity and a clock of 3; a second compaction of
-the hour, which needs a second compaction identity; or a data object that
-lands again without its commit record, since an L0 entry stands for both.
-A bounded model check is not a proof, and nothing here shows the code safe
-against a late create.
+the hour, which needs a second compaction identity; or either half-state of
+an L0 entry, which stands for a commit record and its data object together.
+A data object that lands again without its commit record is one. A commit
+record that lands again without its data object is the other, and it is the
+state the code reaches after this trace, since the late create is the
+commit record PUT alone and the sweep has deleted the data object. So the
+fourteen invariants hold of a model in which the data object comes back
+with the record; a query that pinned the L0 entry before the compaction
+completes in the model (`ObjectDeleted` is false again) and would find the
+object gone in the code. A bounded model check is not a proof, and nothing
+here shows the code safe against a late create.
 
 The probes were shown to tell wrong models of the action apart, one edit at
 a time, each through `scripts/check-tla.sh negative -a catalog`:

@@ -64,9 +64,15 @@ over the store: at every state, no used compaction record names a commit
 record the hour holds with a late stamp. The late create breaks that later,
 by stamping again a record a compaction already took.
 
-So the fence's rule "a record is either planned or late, never both" does
-not hold of the store once a swept commit record can land again. What reads
-the store by stamp sees a late record that is also a superseded input:
+ADR-4561 states no rule about the store's later state. R2 classifies a
+listing by stamp and R4 restricts what a plan takes from it. That a record
+is planned or late and never both is a consequence of the two that held
+while a stamp could not change, and the ADR lists that as an external
+assumption it does not test: a record's `LastModified` does not change
+after it is written (docs/adrs/4561-late-commit-fence.md, "Two store
+properties are assumed and not tested here"). A swept commit record that
+lands again breaks the assumption. What reads the store by stamp then sees
+a late record that is also a superseded input:
 
 - `crates/ravel-maintain/src/sweep.rs::late_commit_buckets` classifies every
   commit record of the keyspace by its stamp, so it counts the record that
@@ -87,11 +93,22 @@ changed (the variant is not checked in): TLC explores the whole graph and
 finds no violation of the other fourteen. 9366997 states generated, 2457777
 distinct, depth 32, 84 seconds, `-workers 2`, `-Xmx2g`.
 
-So at these bounds no reader-facing invariant breaks. The reason is in the
-model's views: a record that landed again is still in
-`SupersededInputs(H)`, so `FoldEntriesFor`, `ListingView` and the HEAD a
-fold writes all leave it out, and a query serves its rows from the L1 entry
-alone.
+So at these bounds no reader-facing invariant of the model breaks. That
+result rests on an abstraction the code does not share (see Limits): in the
+model the late create brings the data object back with the commit record.
+
+For a query that resolves after the re-create, the reason is in the model's
+views: a record that landed again is still in `SupersededInputs(H)`, so
+`FoldEntriesFor`, `ListingView` and the HEAD a fold writes all leave it out,
+and the query serves its rows from the L1 entry alone.
+
+A query that pinned `<<"l0", 0, rA>>` before the compaction and runs after
+the re-create is not covered by that reason. In the model
+`ObjectDeleted(<<"l0", 0, rA>>)` is false once `rA` is in `l0[0]` again, so
+`DoQueryRun` takes the query to `done`. In the code the sweep deleted the
+data object and the late create is the commit record PUT alone, so the
+object that query would read is gone. The model passes this case only
+because it cannot represent it.
 
 ## Every reader and writer of `l0`, with the record back
 
@@ -112,6 +129,12 @@ alone.
   so it can land in a tombstoned hour; every view leaves a tombstoned hour
   out.
 - `ListingView`, `QueryServedView`: leave it out, as a superseded input.
+- `ObjectDeleted`, read by `DoQueryRun`: for an L0 entry it is
+  `r \notin l0[H]`, so it turns false again when the record lands again. A
+  query that pinned the L0 entry before the compaction, and would have been
+  sent to a re-resolve after the sweep, completes on its first attempt if it
+  runs after the re-create. That is right only if the data object is back
+  too, which the model assumes and the code does not do (see Limits).
 
 ## Every invariant of the config
 
@@ -136,9 +159,24 @@ alone.
 ## Limits
 
 This is a bounded model check of an abstraction: one hour, two record
-identities, one compaction identity, a clock to 3. An L0 entry stands for a
-commit record and its data object together, so a data object that lands
-again with no commit record is not modelled. The run does not show the code
+identities, one compaction identity, a clock to 3.
+
+An L0 entry stands for a commit record and its data object together, and
+`ObjectDeleted` derives the presence of both from `l0` alone. Neither
+half-state is modelled. A data object that lands again with no commit record
+is one. A commit record that lands again with no data object is the other,
+and it is the case this trace describes in the code: the late create is the
+commit record PUT of
+`crates/ravel-commit/src/publish.rs::put_commit_record` alone, and
+`crates/ravel-maintain/src/sweep.rs::sweep_superseded_impl` has by then
+deleted the record and then its data object (its Phase C deletes records
+first and data second, so that a crash never leaves a record pointing at a
+deleted object). The store after the trace therefore holds a commit record
+that points at a missing data object, which is the state that ordering
+exists to prevent. `DoLateRecreate` puts both back, so every statement
+above about readers holds of the model and not of that state.
+
+The run does not show the code
 safe against a late create, and it does not show the state above to be
 harmful in the code; it shows the state is reachable and that the model's
 other invariants hold in it at these bounds.
