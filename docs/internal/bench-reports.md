@@ -1865,6 +1865,227 @@ round (`a_short_or_failed_get_ends_the_run_and_names_the_cell`,
 check prints no figure and writes no report, and leaves an older file at
 `--out` as it was.
 
+## store_fault_proxy
+
+Design for issue #5567, task 9a (issue #5694). An HTTP/1.1 reverse proxy that
+stands between a ravel-server and its GCS endpoint, holds, fails or drops chosen
+object PUTs by rule, and reports what it did. It is a drill tool. Nothing in the
+repository runs it but its integration test
+(`crates/ravel-bench/tests/store_fault_proxy.rs`, whose tests are named in
+brackets below), and it is not built into any server image. Task 9d of the same
+design delivers the rest of the drill: the runner, the pod manifest that puts
+the proxy in a container beside ravel-server behind the hidden `--gcs-endpoint`
+flag, and the checker that reads the report.
+
+Not established: whether real GCS accepts the adapter's requests through a proxy
+that rewrites the `Host` header. The tests run against the in-process GCS fake
+over plain HTTP. Task 9d checks it on the drill cluster.
+
+### Running it
+
+```sh
+store_fault_proxy --listen 127.0.0.1:9000 --admin 127.0.0.1:9001 \
+    --upstream https://storage.googleapis.com \
+    --rules rules.json --seed 5567 --log faults.jsonl
+curl -X POST http://127.0.0.1:9001/arm      # time zero is now
+curl http://127.0.0.1:9001/report
+```
+
+| Flag | What it is |
+|---|---|
+| `--listen` | address for store traffic |
+| `--admin` | address for `POST /arm` and `GET /report` |
+| `--upstream` | base URL every request is forwarded to, `http` or `https` |
+| `--rules` | the rule file; a file holding `[]` gives a proxy that only forwards |
+| `--seed` | seed of the held positions; required when a rule has a `share` |
+| `--log` | a new file for the log; stdout when omitted |
+
+It prints the two bound addresses on stderr. On SIGTERM it prints the report as
+the last line of stdout and exits 0
+(`the_binary_ends_on_sigterm_with_the_report_last`). If a log line could not be
+written it exits 1 after the report
+(`a_log_that_cannot_be_written_is_an_error_at_the_stop`).
+
+`POST /arm` sets time zero and answers `{"time_zero_unix_ms": ...}`; a second
+one is refused with 409, and any other admin request but `GET /report` is a 404
+(`the_admin_address_arms_once_and_knows_two_requests`). Until it is armed no
+rule acts and every request is forwarded. The PUTs received before that still
+count toward their key's ordinal
+(`the_first_rule_met_takes_a_put_in_its_window`).
+
+### What passes through
+
+Method, path, query, headers and body go upstream, and status, headers and body
+come back, unchanged but for these
+(`an_exchange_is_passed_on_unchanged`):
+
+- `Host` names the upstream, and the hop-by-hop headers of RFC 9110 are left out
+  in both directions, with every header that `Connection` names;
+- a request that has no `Accept` header gets the HTTP client's `accept: */*`;
+- a chunked request body goes up with a `Content-Length`, and trailers are
+  dropped.
+
+A request with no answer from the upstream gets a 502 with an empty body, and a
+warning on stderr names its method, its path and the error
+(`an_upstream_error_is_a_502_and_is_logged_as_one`). The same holds for a
+request whose target the URL client would rewrite, such as one with a `..`
+segment; it is not sent
+(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). The proxy
+sets no time limit of its own on a request and does not send one again.
+
+A request body is read whole into memory before it is forwarded; a response body
+is streamed. So each open request holds at most its own request body. The
+largest body tested is 64 MiB, in both directions
+(`a_64_mib_body_passes_both_ways_and_is_failed_cleanly`).
+
+No header and no body is logged or reported
+(`no_header_and_no_body_is_logged_or_reported`).
+
+### The rule file
+
+A JSON array of rules. This one has an example of each action:
+
+```json
+[
+  {"key_prefix": "t/", "window": {"start_ms": 0, "end_ms": 60000},
+   "ordinal": "first", "share": {"held": 3, "block": 13},
+   "action": {"hold": {"hold_ms": 5000}, "then": "forward"}},
+  {"key_prefix": "t/", "window": {"start_ms": 60000, "end_ms": 120000},
+   "ordinal": "any",
+   "action": {"hold": {"hold_ms": 20}, "then": {"status": 503}}},
+  {"key_prefix": "t/", "window": {"start_ms": 120000, "end_ms": 180000},
+   "ordinal": "retry",
+   "action": {"hold": {"hold_ms": 5000}, "then": "close"}},
+  {"key_prefix": "", "window": {"start_ms": 180000, "end_ms": 190000},
+   "ordinal": "any",
+   "action": {"hold": "to_window_end", "then": "forward"}}
+]
+```
+
+| Field | What it is |
+|---|---|
+| `key_prefix` | matched against the object key: the path after the bucket, percent-decoded; `""` matches every key |
+| `window` | `start_ms` inclusive to `end_ms` exclusive, from time zero, judged on arrival; without one the rule is in force from time zero on, with no end |
+| `ordinal` | `first`: the first PUT the proxy received for its key since it started; `retry`: any later one; `any` |
+| `share` | optional: act on `held` of every `block` requests of the class, not on all |
+| `action.hold` | `{"hold_ms": N}`, N ms from arrival (0 is allowed), or `"to_window_end"`, until `end_ms` |
+| `action.then` | `"forward"`: send it upstream and return the answer; `{"status": S}`: answer S (200 to 599) with an empty body; `"close"`: close the connection without a response |
+
+A request that is answered with a status or closed never reaches the upstream.
+The body is read during the hold, and a hold does not end before the whole body
+has arrived, so a body that takes longer than the hold to arrive makes the hold
+longer.
+
+Rules act on the one request that writes a whole object: a PUT on
+`/{bucket}/{key}` with no `uploadId` in its query
+(`a_whole_object_put_is_told_by_method_path_and_query`). Every other request is
+forwarded, counted in `other_requests`, and does not move a key's ordinal. Of
+the GCS adapter's requests
+(`of_the_adapters_requests_only_an_object_put_can_be_held`):
+
+| Request | Can a rule act on it |
+|---|---|
+| `PUT /{bucket}/{key}` | yes |
+| `GET`, `HEAD`, `DELETE /{bucket}/{key}` | no |
+| `POST ?uploads`, `PUT ?partNumber=N&uploadId=X`, `POST ?uploadId=X`, `DELETE ?uploadId=X` (multipart upload) | no |
+| `GET /storage/v1/b/{bucket}/o` (list), `GET /storage/v1/b/{bucket}/o/{key}` (the second half of a `head`) | no |
+
+The proxy cannot tell who sent a request again. A resend by the store client
+inside one store call and a new store call by ingest for the same key both
+arrive as a later request for the key, and both are `retry`.
+
+### Classes and shares
+
+A PUT belongs to the class of the first rule, in file order, whose `key_prefix`,
+`window` and `ordinal` it meets, and is counted there whether or not the rule
+then acts on it. A PUT that meets no rule is in no class
+(`the_first_rule_met_takes_a_put_in_its_window`).
+
+The requests of a class are numbered from 0 in arrival order. With a share of
+`h` in `b`, request `n` is at position `n mod b` of block `n div b`, and exactly
+`h` positions of every block are held. The positions are drawn from the seed,
+the rule's index and the block's index alone, so the same seed gives the same
+positions in every run (`the_schedule_holds_h_of_every_b`,
+`the_schedule_and_its_bounds_are_pinned`). A request at another position is
+forwarded at once. The decision is taken on arrival and stands when the client
+leaves.
+
+So the held count of a class of N requests is known up to its last block. With
+`k = N div b` and `r = N mod b`:
+
+- lowest: `k*h + max(0, h - (b - r))`
+- highest: `k*h + min(h, r)`
+
+For 93 requests with 3 held in every 13, `k` is 7 and `r` is 2, which gives 21
+to 23.
+
+### The log
+
+One JSON line per request a rule acted on, written when its outcome is known and
+before the client gets the answer:
+
+| Field | What it is |
+|---|---|
+| `arrival_ms` | arrival, from time zero |
+| `rule` | the rule's index in the file, from 0 |
+| `key` | the object key, percent-decoded |
+| `ordinal` | the request's number among the PUTs of its key, from 1 |
+| `n` | the request's number in its class, from 0 |
+| `action` | the rule's `action` |
+| `held_ms` | arrival to the end of the hold, or to the client's leaving |
+| `outcome` | see below |
+
+| How the request left | Client gets | Upstream gets | `outcome` |
+|---|---|---|---|
+| held, then forwarded | the upstream's answer | the request | the upstream's status |
+| held, then answered | the rule's status, empty body | nothing | that status |
+| held, then closed | a closed connection, no byte | nothing | `"closed"` |
+| client left before the hold ended | | nothing | `"client_gone"` |
+| held, then forwarded, no upstream answer | 502, empty body | whatever arrived | `"upstream_error"` |
+
+A client that leaves after the hold does not stop the forward: the request goes
+upstream to its end and the line has the upstream's status
+(`a_client_that_leaves_after_the_hold_does_not_stop_the_forward`). A request
+that no rule acted on has no line, also when the upstream gave no answer.
+
+### The report
+
+One JSON object, the same from `GET /report` and at the end:
+
+| Field | What it is |
+|---|---|
+| `seed` | `--seed`, or null |
+| `time_zero_unix_ms` | wall-clock time of the arming, null before it |
+| `rules` | the rules as loaded |
+| `classes` | one entry per rule, below |
+| `puts_in_no_class` | whole-object PUTs that met no rule, those before the arming included |
+| `other_requests` | every other request passed through |
+
+| Field of a class | What it is |
+|---|---|
+| `rule` | the rule's index |
+| `class_size` | N, the requests in the class |
+| `held_count` | the requests the rule acted on |
+| `held_lowest`, `held_highest` | the two bounds above for this N; both are N for a rule with no share |
+| `first_arrival_ms`, `last_arrival_ms` | arrival of the first and the last request of the class, null for an empty class |
+| `answered_2xx_before_end` | requests of the class, held or not, that got a 2xx before `end_ms`; every 2xx counts for a rule with no window |
+
+`held_count` is counted on arrival, so a request still being held is in it and
+has no log line yet
+(`a_held_request_is_counted_at_once_and_logged_when_its_client_leaves`). A
+request held at SIGTERM is in the last report and gets no line, so the lines can
+be fewer than the sum of the held counts by the requests open at the end.
+
+### Refusals
+
+The binary exits 1 and names the field when a rule has an unknown field,
+`share.held` is 0 or above `share.block`, `window.end_ms` is not above
+`window.start_ms`, `to_window_end` is used with no window, `action.then.status`
+is outside 200 to 599, `--seed` is missing while a rule has a share, `--upstream`
+is not an HTTP base URL, or the `--log` file exists. A missing flag, `--rules`
+included, is a usage error with exit code 2
+(`the_binary_refuses_a_bad_rule_file_and_names_the_field`).
+
 ## Selective investigations (benchmarks/investigations)
 
 Issue #3699 (ADR-3692 decision 8, T1). Not a `ravel-bench` report: a box

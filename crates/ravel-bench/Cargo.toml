@@ -53,6 +53,13 @@ snap = { workspace = true }
 # the workspace reqwest pin ravel-server/ravel-promql-difftest already link, so
 # a new dependency EDGE from ravel-bench, not a new external crate.
 reqwest = { workspace = true }
+# `store_fault_proxy` serves on hyper itself: closing a connection with no
+# response needs a service that returns an error, which `axum::serve` does not
+# allow. `hyper-util` adapts tokio's streams and `http-body-util` boxes the
+# bodies. Workspace pins ravel-operator already links; no new external crate.
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+http-body-util = { workspace = true }
 ravel-query = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
@@ -486,6 +493,12 @@ bench = false
 [[bin]]
 name = "range_get_probe"
 path = "src/bin/range_get_probe.rs"
+bench = false
+
+# The fault proxy of the store-fault drill (issue #5567).
+[[bin]]
+name = "store_fault_proxy"
+path = "src/bin/store_fault_proxy.rs"
 bench = false
 
 [[bin]]
