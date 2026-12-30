@@ -1289,6 +1289,10 @@ _ADR_PROSE_LINK_RE = re.compile(
 _ADR_NEGATED_RE = re.compile(
     r"\b(?:not|never|no longer|nor)(?:\s+(?:yet|been|being|itself|formally))*\s+$", re.I)
 _ADR_NEGATED_GAP_RE = re.compile(r"\s(?:not|never)\s+by\s*$", re.I)
+# A later object the sentence denies: ", not by ADR-0052", "but not ADR-0052".
+_ADR_DENIED_OBJECT_RE = re.compile(r"\b(?:not|never|nor)(?:\s+by)?\s*\[?$", re.I)
+# What stands between two members of one list of records.
+_ADR_LIST_GAP_RE = re.compile(r"[\s,\]]*(?:(?:and|or)\s+)?\[?", re.I)
 _ADR_PROSE_KINDS = ("Amends", "Supersedes", "Amended-by", "Superseded-by")
 # Where the object of the verb ends inside its sentence.
 _ADR_OBJECT_END_RE = re.compile(
@@ -1354,15 +1358,29 @@ def _adr_verb_object(segment, num_re):
         segment = segment[:stop.start()]
     numbers = []
     depth = 0
+    last = 0
+    denied = False
+    outer = []  # the denial in force outside each open parenthesis
     for m in re.finditer(r"[()]|" + num_re.pattern, segment):
         if m.group(0) == "(":
             depth += 1
+            outer.append(denied)
         elif m.group(0) == ")":
             depth -= 1
             if depth < 0:
                 break
-        elif depth == 0 or not numbers:
-            numbers.append(m.group(1))
+            denied = outer.pop()
+        else:
+            # "amended by ADR-0051, not by ADR-0052 or ADR-0053" names one
+            # amender: a denial holds for the rest of its list.
+            gap = segment[last:m.start()]
+            if _ADR_DENIED_OBJECT_RE.search(gap):
+                denied = True
+            elif not _ADR_LIST_GAP_RE.fullmatch(gap):
+                denied = False
+            if not denied and (depth == 0 or not numbers):
+                numbers.append(m.group(1))
+        last = m.end()
     return numbers
 
 
@@ -1525,7 +1543,13 @@ def check_adrlink(repo):
 
 # The number of pin markers the tree holds. Raise it when pins are added; a
 # drop below it means the rule stopped reading them.
-PIN_FLOOR = 442
+PIN_FLOOR = 459
+
+# The number of allow markers the tree holds, exactly. An allow skips the
+# check, so adding one fails here until this number moves with it, where a
+# reviewer sees it; removing one fails the same way, so the number cannot
+# drift above the tree and let a later allow in unseen. None turns it off.
+PIN_ALLOW_CEILING = 216
 
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",
@@ -1554,7 +1578,12 @@ _PIN_LINK_TARGET_RE = re.compile(r"(?<=\])\([^()\s]*\)")
 
 _PIN_DEFAULT_RE = re.compile(r"(?<![\w:.-])defaults?(?![\w-]|::|\()", re.I)
 _PIN_NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
-_PIN_NUMBER_RE = re.compile(r"(?<![\w.,#^/-])(?<!ADR )(?:%s)" % _PIN_NUMBER)
+# A number, also one with a leading minus after a blank, a backtick or an
+# opening parenthesis (`default -1`) or with no digit before its point
+# (`default .5`).
+_PIN_NUMBER_RE = re.compile(
+    r"(?:(?<![\w.,#^/-])(?<!ADR )|(?<=[\s`(])-)(?:%s)|(?:(?<![\w.,#^/-])|(?<=[\s`(])-)\.\d+"
+    % _PIN_NUMBER)
 _PIN_DOTTED_RE = re.compile(r"\d+(?:\.\d+){2,}")
 _PIN_SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.!?][\"')*_`]*(?=\s|$)")
 
@@ -1583,6 +1612,17 @@ _PIN_UNIT_RE = re.compile(
 _PIN_COMPOUND_RE = re.compile(
     r"\s?(%s)\s?(%s)(?![A-Za-z_])" % (
         _PIN_NUMBER, "|".join(sorted(_PIN_DURATIONS, key=len, reverse=True))))
+
+# What an allow's reason starts with. A class is followed by a colon and what
+# it names; "example value" may stand alone.
+PIN_ALLOW_CLASSES = (
+    "no manifest key", "derived", "not a default of this system", "no default",
+    "historical", "disputed", "example value")
+_PIN_ALLOW_REASON_RE = re.compile(
+    r"(?:%s):\s*\S|example value$" % "|".join(map(re.escape, PIN_ALLOW_CLASSES)))
+
+# The length one unit of a count key stands for, when its name ends in one.
+_PIN_COUNT_SUFFIXES = (("hours", 3600 * _PIN_SECOND), ("days", 86400 * _PIN_SECOND))
 
 # What a bare number means beside a flag whose name ends in a unit.
 _PIN_FLAG_SUFFIXES = {
@@ -1682,6 +1722,15 @@ def _pin_compare(key, unit, value, fig):
             return f"a percentage beside a count; {want}"
         if fig.kind == "bytes":
             return f"a figure in {fig.unit} beside a count; {want}"
+        if fig.kind == "ns":
+            # A count of hours or days may be written with its unit, in any
+            # time unit that comes to the same length.
+            scale = next((s for suffix, s in _PIN_COUNT_SUFFIXES
+                          if key.lower().endswith(suffix)), None)
+            if scale is None:
+                return f"a figure in {fig.unit} beside a count; {want}"
+            return None if fig.value == value * scale else (
+                f"{fig.number} {fig.unit} is not the default; {want}")
         return None if fig.number == value else f"{fig.number} is not the default; {want}"
     got = fig.value
     if fig.kind == "bare":
@@ -1740,6 +1789,10 @@ def _check_pin_markers(block, manifest, add):
             continue
         if not body:
             add(line, f"{kind} without a {'key' if kind == 'pin' else 'reason'}")
+            continue
+        if kind == "pin-allow" and not _PIN_ALLOW_REASON_RE.match(body):
+            add(line, "pin-allow reason starts with no known class, want one of: "
+                + ", ".join(PIN_ALLOW_CLASSES))
             continue
         if kind == "pin-allow":
             continue
@@ -1920,9 +1973,10 @@ def check_pin(repo):
             allows += sum(k.count("pin-allow") for k in kinds)
             if not readable:
                 continue
-            for block in blocks:
+            for n, block in enumerate(blocks):
                 beside = _check_pin_markers(block, manifest, add)
-                if kind == "prose":
+                # A cell outside the Default column is read as prose.
+                if kind == "prose" or n not in columns[0]:
                     _check_pin_prose(block, beside, add)
             # A pin counts only in the Default cell; an allow covers the row.
             if columns and columns[0] and not any(
@@ -1935,6 +1989,16 @@ def check_pin(repo):
     elif pins < PIN_FLOOR:
         findings.append(Finding(
             "scripts/check_docs.py", "PIN", f"{pins} pins, below the floor of {PIN_FLOOR}"))
+    if PIN_ALLOW_CEILING is not None and allows > PIN_ALLOW_CEILING:
+        findings.append(Finding(
+            "scripts/check_docs.py", "PIN",
+            f"{allows} allows, above the ceiling of {PIN_ALLOW_CEILING}: pin the new "
+            "figure, or raise PIN_ALLOW_CEILING in the same change"))
+    elif PIN_ALLOW_CEILING is not None and allows < PIN_ALLOW_CEILING:
+        findings.append(Finding(
+            "scripts/check_docs.py", "PIN",
+            f"{allows} allows, below the ceiling of {PIN_ALLOW_CEILING}: "
+            f"lower PIN_ALLOW_CEILING to {allows}"))
     repo.pin_summary = f"PIN: {pins} pins checked, {allows} allowed, over {files} files"
     return findings
 
