@@ -1828,10 +1828,15 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   rather than the extra row read to detect the cut. The plan's metrics then
   cover only the work done before the cut, so they understate what the
   whole statement costs.
-- The per-query memory ceiling follows the server's default calculation on
-  the machine running the CLI. If host memory is unknown, it falls back to
-  256 MiB. To match a server with a different budget, pass its effective
-  limit in bytes, for example `--sql-max-query-bytes 1073741824` for 1 GiB.
+- Without `--sql-max-query-bytes`, the per-query memory ceiling is computed
+  with the server's rule from the memory the CLI detects where it runs: on
+  Linux the host's memory or the container's limit, whichever is smaller.
+  That is not the ceiling of any running server, which also depends on that
+  server's flags and on the memory free when it started. Where little memory
+  is detected, the computed ceiling can be lower than 256 MiB. Outside Linux
+  the memory is unknown and the ceiling is 256 MiB. To match a server, pass
+  its effective limit in bytes, for example `--sql-max-query-bytes 1073741824`
+  for 1 GiB. An explicit value is used as given.
 - The engine's default partition count can differ from the server's. Pass
   `--sql-partitions` with the server's `--sql-partition-count` to get the same
   partitioning. `--sql-partitions 0` is refused before any store request, as
