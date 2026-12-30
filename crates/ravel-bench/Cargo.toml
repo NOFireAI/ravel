@@ -826,6 +826,13 @@ name = "int_page_decode"
 path = "src/bin/int_page_decode.rs"
 bench = false
 
+# A regular expression over a JSON body against the typed attribute column
+# holding the same field (issue #5722, stage 0 of epic #5699).
+[[bin]]
+name = "body_path_stage0"
+path = "src/bin/body_path_stage0.rs"
+bench = false
+
 # The predicate's share of a has_word scan and an estimate of what a byte
 # pre-check would save (issue #5198, stage 0).
 [[bin]]
