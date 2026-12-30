@@ -46,7 +46,7 @@ use crate::StoreError;
 
 /// The AWS link-local IMDS address, used when
 /// [`super::S3Config::instance_metadata_endpoint`] is `None`.
-pub(crate) const DEFAULT_IMDS_ENDPOINT: &str = "http://169.254.169.254";
+pub const DEFAULT_IMDS_ENDPOINT: &str = "http://169.254.169.254";
 
 /// TTL requested for the IMDSv2 session token, in seconds. AWS's maximum
 /// (6 hours); the token is minted fresh on every fetch, so a long TTL only

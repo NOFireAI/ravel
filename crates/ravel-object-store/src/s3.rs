@@ -149,7 +149,8 @@ mod credentials;
 use credentials::FileCredentialProvider;
 
 mod instance_role;
-use instance_role::{DEFAULT_IMDS_ENDPOINT, InstanceRoleCredentialProvider};
+pub use instance_role::DEFAULT_IMDS_ENDPOINT;
+use instance_role::InstanceRoleCredentialProvider;
 
 mod checksum;
 use checksum::{CHECKSUM_MODE_ENABLED, CHECKSUM_MODE_HEADER, ObservedChecksum};

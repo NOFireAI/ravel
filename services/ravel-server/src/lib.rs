@@ -41,6 +41,7 @@ pub mod cpu_gates;
 pub mod declared_columns;
 pub mod diagnostic_log;
 pub mod distrib;
+pub mod documented_defaults;
 #[cfg(test)]
 mod erasure_e2e;
 #[cfg(feature = "esql")]
