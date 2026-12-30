@@ -27,7 +27,11 @@ traceability.md     TLA+ action or property -> Rust source table
 results.md          recorded figures and the bands they must stay in
 counterexamples/    one prose note per negative control, plus the recorded
                     liveness shrink for the one temporal property that is
-                    defined but not checked
+                    defined but not checked, and the recorded finding
+                    late-recreate-plan-leaves-late-records-out (.cfg and
+                    .md): the one config with LateRecreate on and the full
+                    invariant list, which no lane runs because TLC reports
+                    PlanLeavesLateRecordsOut violated
 negative/           negative-control configs, one broken switch each
   <name>.cfg        a config that flips exactly one switch
   <name>.expect     the exit code and property that config must violate
@@ -55,6 +59,20 @@ between the two is late (ADR-4561): the store stamped it at or after the
 late-commit cutoff, which is the maintenance seal. A compaction plans only
 the on-time records of its hour and leaves the late ones where they are.
 
+One action is behind a switch, `LateRecreate`, which is FALSE in every
+config a lane runs to a pass. `DoLateRecreate(H, r)` stands for a commit
+record create the writer sent before and stopped waiting for, which the
+store applies after the superseded-input sweep deleted the record: the
+identity is in the hour again, with the stamp of the moment it lands. It has
+no guard on the fold seal, the maintenance seal, the tombstone, HEAD or the
+clock, and none on the fence. The data object is not modelled apart from its
+commit record: an L0 entry stands for both, so a data object that lands
+again with no commit record is not visible to any reader in this model. With
+the switch on, `PlanLeavesLateRecordsOut` is violated and the other
+invariants of `positive/plan-leaves-late-record-out.cfg` hold at that
+config's bounds; see
+`counterexamples/late-recreate-plan-leaves-late-records-out.md`.
+
 ## Named safety invariants
 
 `HeadNamesOnlyCompleteParts`, `CompactionPreservesMultiset`,
@@ -75,9 +93,11 @@ negative control that flips one switch and makes them falsifiable (see
 mutant note. `DedupPreservesCoverage` is STORE-derived rather than
 switch-gated, so it has no `negative/*.cfg` counterpart; it is shown
 non-vacuous by a historical before/after demonstration instead (see
-`counterexamples/dedup-starvation-fixed.md`). Five configs are non-vacuity
+`counterexamples/dedup-starvation-fixed.md`). Ten configs are non-vacuity
 probes rather than switch mutants, each checking a refuted reachability
-property instead of flipping a switch:
+property instead of flipping a switch. Seven are described here; the other
+three (`head-corruption-nonvacuity`, `part-unreadable-nonvacuity` and
+`entry-undecodable-nonvacuity`) are described in `results.md`:
 
 - `negative/carryforward-nonvacuity.cfg` checks `NoCarryForward` over
   three-hour bounds where a watermark-advancing fold is reachable, so TLC
@@ -109,6 +129,14 @@ property instead of flipping a switch:
   fence does work. `smoke.cfg` and `exhaustive.cfg` have too few publishes
   to reach that state (see
   `counterexamples/late-record-left-out-nonvacuity.md`).
+- `negative/late-recreate-nonvacuity.cfg` checks `NoLateRecreate` with
+  `LateRecreate = TRUE` and the fence on, so TLC reporting it violated
+  proves `DoLateRecreate` fires on an identity the sweep deleted (see
+  `counterexamples/late-recreate-nonvacuity.md`).
+- `negative/late-recreate-fence-off-nonvacuity.cfg` checks the same with
+  the fence off (`PlanTakesLateRecord = TRUE`), so TLC reporting it violated
+  proves the action does not depend on the fence (see
+  `counterexamples/late-recreate-fence-off-nonvacuity.md`).
 
 ## Running
 

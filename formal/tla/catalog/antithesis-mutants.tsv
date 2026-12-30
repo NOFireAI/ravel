@@ -12,6 +12,8 @@ frontier-reconcile-nonvacuity	none: non-vacuity control, not a broken switch (AD
 head-corruption-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); carried by the reachable "catalog: delete pass refused on an unreadable HEAD"
 head-names-unwritten-part	catalog/head-names-unwritten-part	catalog: every object HEAD names exists
 late-record-left-out-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); the catalog-maintenance late-records race reaches it as "catalog: a server planned a bucket holding a late commit record"
+late-recreate-fence-off-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); no catalog assertion carries a commit record create that lands again after the sweep
+late-recreate-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); no catalog assertion carries a commit record create that lands again after the sweep
 lost-cas-proceeds	catalog/lost-cas-proceeds	catalog: a fold reports as folded only a HEAD the store holds
 metrics-dedup-dropped	none: SignalDedupContract is out of scope (ADR-4326 decision 2); differential tests own it
 overlap-nonvacuity	none: non-vacuity control, not a broken switch (ADR-4326 decision 1); no catalog assertion carries overlapping L1 outputs

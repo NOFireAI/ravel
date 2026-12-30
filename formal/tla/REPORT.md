@@ -359,9 +359,12 @@ under `counterexamples/` now each have one). All eleven are broken-behavior
 negative controls (D6); none is classified in `results.md` as a model bug,
 design flaw, or implementation defect, and none carries a tracking issue.
 
-**catalog** — twenty-five files under `counterexamples/` (plus
-`late-supersession-shrink.cfg`, a config with no matching negative lane).
-Of the 23 `negative/*.cfg` configurations, `results.md` itself marks eight as
+**catalog** — twenty-eight notes under `counterexamples/` (plus
+`late-supersession-shrink.cfg`, a config with no matching negative lane, and
+`late-recreate-plan-leaves-late-records-out.cfg`, the config of an open
+finding that no lane runs: with the `LateRecreate` action on,
+`PlanLeavesLateRecordsOut` is violated, issue #5695).
+Of the 25 `negative/*.cfg` configurations, `results.md` itself marks ten as
 "(probe)" — reachability/non-vacuity checks, not broken-behavior controls —
 and the other fifteen as ordinary broken-behavior controls. Resolved
 2026-09-05: the three probe configurations (`entry-undecodable-nonvacuity`,
@@ -425,8 +428,8 @@ demonstration of broken behavior).
   idempotent, acknowledgement before durable commit, and others). The
   by-hand `dedup-mutant.cfg` and `live.cfg` runs (section 5) are reachability
   and liveness checks respectively, run outside the `negative/` harness lane.
-- **catalog**: 23 `negative/*.cfg` controls; `results.md` itself splits these
-  into fifteen broken-behavior controls and eight reachability/non-vacuity
+- **catalog**: 25 `negative/*.cfg` controls; `results.md` itself splits these
+  into fifteen broken-behavior controls and ten reachability/non-vacuity
   probes (named "(probe)" in its own results table — see section 6).
 - **lifecycle**: seven `negative/*.cfg` controls, all broken-behavior per
   D6's list for this area (deletion before the protection horizon, legal-hold
@@ -570,7 +573,7 @@ inferred by this report.
   reported five of commit's eleven negative controls and three of catalog's
   seven nonvacuity negative controls with no corresponding note under
   `counterexamples/`. Checked against the shipped tree: all eleven of
-  commit's `negative/*.cfg` files and all twenty-three of catalog's
+  commit's `negative/*.cfg` files and all twenty-five of catalog's
   `negative/*.cfg` files have a matching note under their respective
   `counterexamples/` directories, one
   per negative case as D6 calls for (section 6). No gap remains in either
