@@ -8714,6 +8714,10 @@ pub struct MaintenanceOwnershipSnapshot {
     /// scrub's live-set reads rejected, indexed in `RecordReject::ALL` order
     /// (ADR-3130 decision 4).
     pub worker_record_rejects: [u64; ravel_fleet::record_auth::RecordReject::ALL.len()],
+    /// Heartbeat ticks whose heartbeat write returned an error.
+    pub heartbeat_write_failures_total: u64,
+    /// Heartbeat ticks whose registry read returned an error.
+    pub registry_read_failures_total: u64,
 }
 
 impl MaintenanceOwnershipSnapshot {
@@ -8733,6 +8737,8 @@ impl MaintenanceOwnershipSnapshot {
                 .worker_record_rejects()
                 .by_reason()
                 .map(|(_, count)| count),
+            heartbeat_write_failures_total: metrics.heartbeat_write_failures_total(),
+            registry_read_failures_total: metrics.registry_read_failures_total(),
         }
     }
 }
@@ -8758,6 +8764,35 @@ fn render_maintain_ownership_family(
         "ravel_maintain_workers_live",
         &[Label::Mode(mode)],
         snapshot.workers_live,
+    );
+
+    write_header(
+        out,
+        "ravel_maintain_heartbeat_write_failures_total",
+        "Heartbeat ticks whose write of this process's sys/maintain/workers/ record \
+         returned an error. One increment is one failed tick, not one object-store request.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_maintain_heartbeat_write_failures_total",
+        &[Label::Mode(mode)],
+        snapshot.heartbeat_write_failures_total,
+    );
+
+    write_header(
+        out,
+        "ravel_maintain_registry_read_failures_total",
+        "Heartbeat ticks whose read of the sys/maintain/workers/ registry returned an \
+         error, after which the process keeps its last live set. One increment is one \
+         failed tick, not one object-store request.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_maintain_registry_read_failures_total",
+        &[Label::Mode(mode)],
+        snapshot.registry_read_failures_total,
     );
 
     write_header(
@@ -16644,6 +16679,8 @@ mod tests {
             last_cycle_completed_unix_ns: 1_758_000_123_500_000_000,
             loop_panics_total: 2,
             worker_record_rejects: [0; 5],
+            heartbeat_write_failures_total: 0,
+            registry_read_failures_total: 0,
         };
         let mut out = String::new();
         render_maintain_ownership_family(&mut out, Mode::All, &snapshot);

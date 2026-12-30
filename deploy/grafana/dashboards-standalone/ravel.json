@@ -1274,7 +1274,7 @@
       "id": 20,
       "type": "timeseries",
       "title": "Workers and units",
-      "description": "Live maintenance workers, the units they own, the units that stalled, and the L0 records still waiting to be folded in. Every process reports the whole live set it sees, so the max and min lines differ while processes disagree about the live set.",
+      "description": "Live maintenance workers, the units they own, the units that stalled, the L0 records still waiting to be folded in, and the rate of heartbeat ticks that failed to write the heartbeat or read the worker registry. Every process reports the whole live set it sees, so the max and min lines differ while processes disagree about the live set.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1305,6 +1305,26 @@
               {
                 "id": "custom.axisLabel",
                 "value": "l0 records pending"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(heartbeat write|registry read) failures$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ops"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "failed ticks"
               }
             ]
           }
@@ -1355,6 +1375,24 @@
           },
           "legendFormat": "l0 records pending",
           "expr": "sum(ravel_maintain_l0_records_pending)"
+        },
+        {
+          "refId": "F",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "heartbeat write failures",
+          "expr": "sum(rate(ravel_maintain_heartbeat_write_failures_total[5m]))"
+        },
+        {
+          "refId": "G",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "registry read failures",
+          "expr": "sum(rate(ravel_maintain_registry_read_failures_total[5m]))"
         }
       ]
     },

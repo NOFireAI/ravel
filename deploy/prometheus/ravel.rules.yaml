@@ -470,8 +470,9 @@ groups:
       - alert: RavelMaintainWorkersNotLive
         expr: |
           ravel_maintain_workers_live == 0
+        for: 5m
         labels:
-          severity: critical
+          severity: warning
         annotations:
           summary: >-
             A Ravel process that should maintain reports no live maintain
@@ -480,12 +481,74 @@ groups:
             A running maintenance loop counts its own process, so the gauge is
             at least 1 once the loop has started. A value of 0 means the
             loop of this process has not started. A failing heartbeat write or
-            registry read does not take the gauge to 0: see the cluster status
-            route or ravel-cli cluster status for stale and rejected records.
+            registry read does not take the gauge to 0:
+            RavelMaintainHeartbeatWritesFailing and
+            RavelMaintainRegistryReadsFailing report those.
           as_documented: >-
-            The guide states this condition as a level with no duration, so no
-            for: is set.
+            The guide states this condition as a level that holds for five
+            minutes, so for: is 5m.
           runbook: docs/guides/operations/troubleshooting.md#maintenance-is-not-running-or-not-finishing
+      - alert: RavelMaintainHeartbeatWritesFailing
+        expr: |
+          increase(ravel_maintain_heartbeat_write_failures_total[5m]) >= 3
+        labels:
+          severity: critical
+        annotations:
+          summary: >-
+            A Ravel maintain worker cannot write its heartbeat, so other
+            processes can take over units it still works on
+          description: >-
+            Three heartbeat ticks of this process failed to write its record
+            under sys/maintain/workers/ within five minutes. The threshold
+            assumes the default heartbeat interval of 60 s, which no flag
+            changes: three failures in a row are the 180 s liveness window,
+            after which other processes drop this one from their live set and
+            take over its units. This process still counts itself as live and
+            as the owner of those units.
+          as_documented: >-
+            The guide states this condition as a count over five minutes with
+            no further duration, so no for: is set.
+          runbook: docs/guides/operations/troubleshooting.md#heartbeat-writes-fail
+      - alert: RavelMaintainRegistryReadsFailing
+        expr: |
+          increase(ravel_maintain_registry_read_failures_total[5m]) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            A Ravel maintain worker cannot read the worker registry, so it
+            works from an old live set
+          description: >-
+            Three heartbeat ticks of this process failed to read
+            sys/maintain/workers/ within five minutes. The threshold assumes
+            the default heartbeat interval of 60 s, which no flag changes. The
+            process keeps its last known live set, so it does not notice a
+            worker that joined or left since its last successful read.
+          as_documented: >-
+            The guide states this condition as a count over five minutes with
+            no further duration, so no for: is set.
+          runbook: docs/guides/operations/troubleshooting.md#registry-reads-fail
+      - alert: RavelMaintainWorkersDisagree
+        expr: |
+          max(ravel_maintain_workers_live) != min(ravel_maintain_workers_live)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: >-
+            Ravel maintain workers have reported different live worker counts
+            for ten minutes
+          description: >-
+            Two processes with different live sets can both own a unit, or
+            leave one without an owner. max and min aggregate every label away,
+            mode and the scrape labels such as instance and job included, so
+            maintain and all mode processes are compared with each other. The
+            rule assumes one Ravel cluster per Prometheus: where one Prometheus
+            scrapes several, add by (<cluster label>) to both sides. The ten
+            minutes assume the default heartbeat interval of 60 s, which no flag
+            changes: a stopped worker leaves a live set at the first
+            successful read after its 180 s liveness window.
+          runbook: docs/guides/operations/troubleshooting.md#live-worker-counts-differ
       - alert: RavelMaintainTenantsUnmaintained
         expr: |
           ravel_maintain_tenants_maintained < ravel_maintain_tenants_discovered

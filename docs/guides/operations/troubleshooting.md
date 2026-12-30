@@ -1043,9 +1043,11 @@ processes that maintain the bucket.
 - `0`: the maintenance loop of that process has not started. A running loop
   counts its own process, so the gauge is at least 1 from then on, even while
   its heartbeat writes or registry reads fail. The shipped alert
-  `RavelMaintainWorkersNotLive` fires on `ravel_maintain_workers_live == 0`,
-  with no duration. It therefore reports a loop that has not started, and it
-  does not report failing heartbeat writes.
+  `RavelMaintainWorkersNotLive` (warning) fires when
+  `ravel_maintain_workers_live == 0` holds for `5m`. It therefore reports a
+  loop that has not started. Failing heartbeat writes and registry reads have
+  their own alerts: [heartbeat writes fail](#heartbeat-writes-fail) and
+  [registry reads fail](#registry-reads-fail).
 - Lower than the number of processes: this process does not admit some of the
   others. Their records are stale, because their heartbeat writes fail or a
   clock is off by more than the 3 minute liveness window, or this process
@@ -1082,6 +1084,109 @@ grant of the maintain role on `sys/maintain/workers/`. For a failed registry
 read, check the list and read grants on the same prefix. For a `bad_mac`
 reject, give every maintaining process the same `--maintain-key-file`; see
 [two maintaining processes without a shared key](maintenance.md#two-maintaining-processes-without-a-shared-key).
+
+### Heartbeat writes fail
+
+**Symptom.**
+`increase(ravel_maintain_heartbeat_write_failures_total[5m]) >= 3`, the
+shipped alert `RavelMaintainHeartbeatWritesFailing` (critical).
+
+**Cause.** The process cannot write its record under `sys/maintain/workers/`.
+It writes one on each heartbeat tick, every 60 s, and no flag changes that
+interval. Three failures in a row are the 3 minute liveness window. After it,
+the other maintaining processes drop this one from their live set and take over
+its units. This process still counts itself as live and as the owner of those
+units, so two processes can work on one unit.
+
+**Confirm.**
+
+- Look for `maintenance: worker heartbeat write failed` in the log of the
+  process the alert names. `error` has the answer of the store.
+- Request `GET /api/v1/admin/cluster` on the `--admin-listener` address of a
+  different maintaining process, or run
+  `ravel-cli cluster status --maintain-key-file <path>`. The failing process
+  shows as `stale`, or is absent once its key was deleted. Do not ask the
+  failing process: it lists itself as live.
+
+**Action.** Check the write grant of the maintain role on
+`sys/maintain/workers/`, then the reachability of the store. The next
+successful write puts the process back in the live sets, without a restart.
+
+The counter counts failed ticks, not store requests. A tick writes the
+heartbeat and then reads the registry, and the next tick waits for both. Against
+S3 the client retries a 5xx or 429 answer before it reports an error, for up to
+about 200 s per call. While the store answers like that, a process can finish
+fewer than three failed ticks in five minutes, and neither this alert nor
+`RavelMaintainRegistryReadsFailing` fires. Check `ravel_store_reachable` and
+[live worker counts differ](#live-worker-counts-differ) as well.
+
+### Registry reads fail
+
+**Symptom.**
+`increase(ravel_maintain_registry_read_failures_total[5m]) >= 3`, the shipped
+alert `RavelMaintainRegistryReadsFailing` (warning).
+
+**Cause.** The process cannot list `sys/maintain/workers/`, or cannot read a
+record under it. It tries once on each heartbeat tick, every 60 s, and no flag
+changes that interval. It keeps its last known live set, so its
+`ravel_maintain_workers_live` does not move. It does not take over the units
+of a worker that stopped since then, and it does not give up units to a worker
+that joined.
+
+**Confirm.**
+
+- Look for `maintenance: worker live-set read failed` in the log of the
+  process the alert names. `error` has the answer of the store.
+- Request `GET /api/v1/admin/cluster` on the `--admin-listener` address of
+  that process. `maintain_workers` has a `status` of `degraded`, or
+  `unavailable` when no read has succeeded, with reason `store_error`, and
+  `error` has the text.
+- Run `ravel-cli cluster status --maintain-key-file <path>` to see which
+  records the bucket holds now.
+
+**Action.** Check the list and read grants of the maintain role on
+`sys/maintain/workers/`, then the reachability of the store. The next
+successful read replaces the live set, without a restart.
+
+### Live worker counts differ
+
+**Symptom.**
+`max(ravel_maintain_workers_live) != min(ravel_maintain_workers_live)` for
+`10m`, the shipped alert `RavelMaintainWorkersDisagree` (warning).
+
+**Cause.** The maintaining processes do not have the same live set, so a unit
+can have two owners or none. The usual reasons are:
+
+- The heartbeat writes of one process fail. It counts itself, and the others do
+  not count it.
+- The registry reads of one process fail, and a worker joined or left since its
+  last successful read.
+- One process rejects the records of the others, for example because it was
+  started with a different `--maintain-key-file`.
+- The maintenance loop of one process has not started, so its gauge is `0`.
+- One Prometheus scrapes more than one Ravel cluster. The expression removes
+  every label, `mode` and `instance` included, and compares all the processes
+  it finds. Add `by (<cluster label>)` to both sides.
+
+A stopped worker leaves a live set at the first successful read after its 3
+minute liveness window, and reads are 60 s apart. A restart alone therefore
+does not hold the condition for ten minutes.
+
+Equal counts do not prove equal live sets. Two processes that do not admit each
+other both read `1`, and the alert stays silent.
+
+**Confirm.** Read `ravel_maintain_workers_live` for each instance to find the
+process that differs. Then compare `maintain_workers` in the
+`GET /api/v1/admin/cluster` answers of two processes, on their
+`--admin-listener` addresses, or run
+`ravel-cli cluster status --maintain-key-file <path>`: `stale` rows and
+rejected records name the worker and the reason.
+
+**Action.** Follow the entry for the reason you found:
+[heartbeat writes fail](#heartbeat-writes-fail),
+[registry reads fail](#registry-reads-fail), or
+[no live maintain worker](#no-live-maintain-worker) for a rejected record or a
+loop that has not started.
 
 ### Tenants without an owner
 
