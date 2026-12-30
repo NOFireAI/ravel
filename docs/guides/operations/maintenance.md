@@ -5134,7 +5134,8 @@ The procedure, for family F from version N to N+1:
 
    A bucket already compacted at version N needs a `--reencode-compaction-parts`
    run, which the background walk never does. For `rseg` that run writes 7, so
-   metrics parts compacted at 7 stay until retention removes them. On a store with `didx` active,
+   metrics parts compacted at 7 stay until retention removes them, and
+   `compat certify` for `rseg` 8 cannot succeed while any remain. On a store with `didx` active,
    give a logs run `--count-index-build` as well, so that the outputs it
    re-encodes keep a count index (see
    [Keeping the count index of re-encoded parts](#keeping-the-count-index-of-re-encoded-parts)).

@@ -570,10 +570,6 @@ mod tests {
         assert_eq!(V5_STRIDE, 512);
     }
 
-    /// Today's RSEG window resolves to exactly the single current version, so
-    /// the reader's accepted set is byte-for-byte the pre-ADR-0066 behaviour:
-    /// v7 accepted, everything else (including the now-retired v6 and a
-    /// hypothetical v8) rejected. Only the window's shape is new machinery.
     /// Without `format-drill` the window is v8 and v7, newest first, and
     /// nothing else; the writers' default stays v7, so v8 is written only when
     /// a caller asks for it by name.
