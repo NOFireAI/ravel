@@ -37,15 +37,16 @@ use crate::catalog_charge::{
 use crate::crc::footer_crc;
 use crate::error::{SegmentError, WriteError};
 use crate::format::{
-    MAGIC, RESERVED, ReaderLimits, SIGNAL_METRICS, SegmentVersion, V5_STRIDE, ZSTD_LEVEL,
-    compression, section_kind,
+    MAGIC, RESERVED, ReaderLimits, SIGNAL_METRICS, SegmentVersion, V5_STRIDE, ValueKind,
+    ZSTD_LEVEL, compression, decode_value_kind, section_kind,
 };
 use crate::reader::{
     DictResolver, RUN_LIVE_BYTES_CHUNK, RunEntry, SampleProvenance, SeriesEntry, SeriesEntryV4,
-    ValueKind, check_provenance_live_budget, check_run_total_live_budget, check_series_counts_v2,
-    decode_section_bytes, find_section, index_label_dict, parse_schema_list_v2,
-    parse_schema_ref_block_v2, parse_series_ids_v2, parse_value_ord_block_all_v2,
-    skip_provenance_extension, take_block, take_encoded_i64_block, take_u32_le,
+    admitted_version, check_provenance_live_budget, check_run_total_live_budget,
+    check_series_counts_v2, decode_section_bytes, find_section, index_label_dict,
+    parse_schema_list_v2, parse_schema_ref_block_v2, parse_series_ids_v2,
+    parse_value_ord_block_all_v2, skip_provenance_extension, take_block, take_encoded_i64_block,
+    take_u32_le,
 };
 use crate::varint::{read_uvarint, write_uvarint};
 use crate::writer::WrittenSegment;
@@ -533,9 +534,11 @@ struct ChunkFrame {
 /// Decodes one meta-chunk frame's full run-major column set, reconstructing
 /// every run's absolute page ranges and provenance. `ts_section_len`,
 /// `val_section_len`, `hist_section_len` bound the reconstructed ranges.
+#[allow(clippy::too_many_arguments)]
 fn decode_chunk_frame(
     frame_raw: &[u8],
     footer: &Footer,
+    version: SegmentVersion,
     ts_section_len: u64,
     val_section_len: u64,
     hist_section_len: u64,
@@ -566,14 +569,10 @@ fn decode_chunk_frame(
     if vk_block.len() != n {
         return Err(SegmentError::BadBlockLen);
     }
-    let mut value_kind = Vec::with_capacity(n);
-    for &b in vk_block {
-        match b {
-            0 => value_kind.push(ValueKind::Scalar),
-            1 => value_kind.push(ValueKind::Histogram),
-            other => return Err(SegmentError::InvalidValueKind(other)),
-        }
-    }
+    let value_kind = vk_block
+        .iter()
+        .map(|&b| decode_value_kind(b, version))
+        .collect::<Result<Vec<_>, _>>()?;
 
     // run_count: n uvarints, summing to frame_run_total.
     let run_count: Vec<u32> = read_uvarint_block(frame_raw, &mut pos, n)?
@@ -665,12 +664,12 @@ fn decode_chunk_frame(
     for i in 0..n {
         for _ in 0..run_count[i] {
             match value_kind[i] {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     if runs[run_idx].hist_page.1 != 0 {
                         return Err(SegmentError::ScalarSeriesHasHistPage);
                     }
                 }
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     if runs[run_idx].val_page.1 != 0 {
                         return Err(SegmentError::HistogramSeriesHasValPage);
                     }
@@ -809,8 +808,10 @@ pub fn decode_chunk_runs(
     frame_raw: &[u8],
     row_in_chunk: u64,
     footer: &Footer,
+    version: u16,
     limits: ReaderLimits,
 ) -> Result<Vec<RunEntry>, SegmentError> {
+    let version = admitted_version(version)?;
     let ts_len = find_section(footer, section_kind::TS_PAGES)
         .map(|s| s.len)
         .unwrap_or(0);
@@ -823,6 +824,7 @@ pub fn decode_chunk_runs(
     let frame = decode_chunk_frame(
         frame_raw,
         footer,
+        version,
         ts_len,
         val_len,
         hist_len,
@@ -849,23 +851,27 @@ pub fn decode_chunk_runs(
 /// (SERIES_META_CHUNKS) frame by frame, using SERIES_IDX's chunk directory to
 /// locate each stored frame. Unlike the range-fetched decoders, this takes the
 /// whole object bytes, since a v5 chunked catalog inherently spans several
-/// sections.
+/// sections. `version` is the object's trailer version
+/// ([`crate::FooterLocation::version`]).
 pub fn decode_catalog_v5(
     footer: &Footer,
+    version: u16,
     object_bytes: &[u8],
     limits: ReaderLimits,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
-    decode_catalog_v5_charged(footer, object_bytes, limits, &mut Uncharged)
+    decode_catalog_v5_charged(footer, version, object_bytes, limits, &mut Uncharged)
 }
 
 /// [`decode_catalog_v5`] with the per-sample provenance it materializes
 /// admitted to `charge` before it is allocated (see [`CatalogCharge`]).
 pub fn decode_catalog_v5_charged(
     footer: &Footer,
+    version: u16,
     object_bytes: &[u8],
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+    let version = admitted_version(version)?;
     let label_dict_section = find_section(footer, section_kind::LABEL_DICT)
         .ok_or(SegmentError::MissingSection("LABEL_DICT"))?;
     let series_ids_section = find_section(footer, section_kind::SERIES_IDS)
@@ -893,6 +899,7 @@ pub fn decode_catalog_v5_charged(
             decode_section_bytes(meta_section, slice(object_bytes, meta_section)?, limits)?;
         return crate::reader::decode_catalog_v4_from_decoded(
             footer,
+            version,
             &dict_bytes,
             &dict_index,
             &series_ids,
@@ -912,6 +919,7 @@ pub fn decode_catalog_v5_charged(
         .ok_or(SegmentError::SparseSectionsIncomplete)?;
     decode_chunked(
         footer,
+        version,
         slice(object_bytes, label_dict_section)?,
         slice(object_bytes, series_ids_section)?,
         slice(object_bytes, idx_section)?,
@@ -941,6 +949,7 @@ pub fn decode_catalog_v5_charged(
 /// positive equality uses [`decode_catalog_v5_chunked_matching`] instead.
 pub fn decode_catalog_v5_chunked(
     footer: &Footer,
+    version: u16,
     label_dict_stored: &[u8],
     series_ids_stored: &[u8],
     series_idx_stored: &[u8],
@@ -949,6 +958,7 @@ pub fn decode_catalog_v5_chunked(
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
     decode_catalog_v5_chunked_charged(
         footer,
+        version,
         label_dict_stored,
         series_ids_stored,
         series_idx_stored,
@@ -963,8 +973,10 @@ pub fn decode_catalog_v5_chunked(
 /// [`CatalogCharge`]). A frame's provenance is released once the frame is
 /// freed, except what the returned entries hold, so the decode holds one
 /// frame's provenance beyond its result at a time.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_v5_chunked_charged(
     footer: &Footer,
+    version: u16,
     label_dict_stored: &[u8],
     series_ids_stored: &[u8],
     series_idx_stored: &[u8],
@@ -972,8 +984,10 @@ pub fn decode_catalog_v5_chunked_charged(
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+    let version = admitted_version(version)?;
     decode_chunked(
         footer,
+        version,
         label_dict_stored,
         series_ids_stored,
         series_idx_stored,
@@ -1002,8 +1016,10 @@ pub fn decode_catalog_v5_chunked_charged(
 /// The pairs are literal containment: `("a", "")` requires a label `a` with
 /// the empty value, not PromQL's "absent or empty". An empty `equals` matches
 /// every series.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_v5_chunked_matching(
     footer: &Footer,
+    version: u16,
     label_dict_stored: &[u8],
     series_ids_stored: &[u8],
     series_idx_stored: &[u8],
@@ -1013,6 +1029,7 @@ pub fn decode_catalog_v5_chunked_matching(
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
     decode_catalog_v5_chunked_matching_charged(
         footer,
+        version,
         label_dict_stored,
         series_ids_stored,
         series_idx_stored,
@@ -1030,6 +1047,7 @@ pub fn decode_catalog_v5_chunked_matching(
 #[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_v5_chunked_matching_charged(
     footer: &Footer,
+    version: u16,
     label_dict_stored: &[u8],
     series_ids_stored: &[u8],
     series_idx_stored: &[u8],
@@ -1038,8 +1056,10 @@ pub fn decode_catalog_v5_chunked_matching_charged(
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+    let version = admitted_version(version)?;
     decode_chunked(
         footer,
+        version,
         label_dict_stored,
         series_ids_stored,
         series_idx_stored,
@@ -1159,6 +1179,7 @@ fn resolve_equals(
 #[allow(clippy::too_many_arguments)]
 fn decode_chunked(
     footer: &Footer,
+    version: SegmentVersion,
     label_dict_stored: &[u8],
     series_ids_stored: &[u8],
     series_idx_stored: &[u8],
@@ -1273,7 +1294,7 @@ fn decode_chunked(
         let frame_raw = ravel_codec::zstd_frame::decompress(stored, cap)
             .map_err(|e| SegmentError::Decompress(e.to_string()))?;
         let mut frame = decode_chunk_frame(
-            &frame_raw, footer, ts_len, val_len, hist_len, limits, charge,
+            &frame_raw, footer, version, ts_len, val_len, hist_len, limits, charge,
         )?;
         let frame_provenance = provenance_bytes(&frame.provenance);
         let mut kept_provenance = 0u64;

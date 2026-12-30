@@ -1,14 +1,15 @@
-//! The part writers under `format-drill` (ADR-4233 decision 3): RSEG writes 7
-//! and the drill version 8, baseline 7, while `SegmentVersion::CURRENT` stays
+//! The part writers under `format-drill` (ADR-4233 decision 3): RSEG writes 7,
+//! 8 and the drill version 9, baseline 7, while `SegmentVersion::CURRENT` stays
 //! 7. A run's version checks (the format floor, the newer-than-writable input
 //! check, force 2's below-target count) compare against the version the run
 //! writes, which here differs from `CURRENT`. Each test names the comparison
-//! whose return to `CURRENT` fails it.
+//! whose return to `CURRENT` fails it. `rseg8_activation.rs` covers the same
+//! writers at 8, which needs no feature.
 //!
 //! `sys/compat` is written with the catalog's own functions and read through a
-//! real `CompatView`. An input at 8 is a production-written object with its
-//! trailer version raised and its footer crc recomputed, which is what the
-//! drill writer emits.
+//! real `CompatView`. An input at the drill version is a production-written
+//! object with its trailer version raised and its footer crc recomputed, which
+//! is what the drill writer emits.
 #![cfg(feature = "format-drill")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -32,7 +33,9 @@ use ravel_maintain::{
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::sys::v1 as sysproto;
-use ravel_segment::{ReaderLimits, TRAILER_LEN, VERSION_DRILL, VERSION_V7, open_from_full};
+use ravel_segment::{
+    ReaderLimits, TRAILER_LEN, VERSION_DRILL, VERSION_V7, VERSION_V8, open_from_full,
+};
 use ravel_types::Signal;
 use uuid::Uuid;
 
@@ -95,7 +98,7 @@ async fn activate(store: &dyn ObjectStoreBackend, family: &str, version: u32) {
 }
 
 /// The build's own policy, with no family table overridden: under the drill
-/// RSEG writes {7, 8}.
+/// RSEG writes {7, 8, 9}.
 async fn policy_over(store: Arc<dyn ObjectStoreBackend>) -> MaintainCompatPolicy {
     let clock = Arc::new(ManualClock(AtomicI64::new(T0)));
     let view = CompatView::new(store, compat_keys(), clock.clone());
@@ -252,11 +255,17 @@ async fn assert_parts_at(
     }
 }
 
-/// A bucket activated to 8 after it was provisioned, inputs at `inputs`.
+/// A bucket activated to 9 after it was provisioned, inputs at `inputs`.
 async fn activated_to_drill(store: &dyn ObjectStoreBackend, inputs: [u16; 2]) {
     seed_two_inputs_at(store, inputs).await;
     write_compat(store, vec![family(FAMILY_RSEG, v7())]).await;
     provision(store).await;
+    activate_to_drill(store).await;
+}
+
+/// `compat activate` moves one version at a time.
+async fn activate_to_drill(store: &dyn ObjectStoreBackend) {
+    activate(store, FAMILY_RSEG, u32::from(VERSION_V8)).await;
     activate(store, FAMILY_RSEG, drill()).await;
 }
 
@@ -266,8 +275,8 @@ async fn compact(store: &dyn ObjectStoreBackend, config: &CompactorConfig) -> Co
         .expect("compact")
 }
 
-/// A floor at 8 admits a compaction whose run writes 8, and its parts are
-/// written and recorded at 8.
+/// A floor at 9 admits a compaction whose run writes 9, and its parts are
+/// written and recorded at 9.
 ///
 /// Checking the floor against `current_part_version` (7) again, instead of
 /// the run's version, refuses this run with `BelowFormatFloor`.
@@ -290,7 +299,7 @@ async fn compaction_checks_the_floor_against_the_runs_version() {
         T0,
     )
     .await
-    .expect("raise the floor to 8");
+    .expect("raise the floor to the drill version");
     let metrics = Arc::new(FormatFloorMetrics::default());
     let config = CompactorConfig {
         format_floor: Some(FormatFloorPolicy::new(false, Arc::clone(&metrics))),
@@ -307,12 +316,12 @@ async fn compaction_checks_the_floor_against_the_runs_version() {
     assert_parts_at(store.as_ref(), &rec, drill()).await;
 }
 
-/// A run writing 8 carries an input recorded at 8 forward with one at 7.
+/// A run writing 9 carries an input recorded at 9 forward with one at 7.
 ///
 /// Comparing the inputs against `OUTPUT_FORMAT_VERSION` (7) again, instead of
-/// the run's version, refuses the input at 8 with `NewerThanWritable`.
+/// the run's version, refuses the input at 9 with `NewerThanWritable`.
 #[tokio::test]
-async fn a_run_writing_8_compacts_an_input_recorded_at_8() {
+async fn a_run_writing_9_compacts_an_input_recorded_at_9() {
     let store = Arc::new(MemoryStore::new());
     activated_to_drill(store.as_ref(), [VERSION_V7, VERSION_DRILL]).await;
     let config = config_over(store.clone()).await;
@@ -328,11 +337,11 @@ async fn a_run_writing_8_compacts_an_input_recorded_at_8() {
     assert_parts_at(store.as_ref(), &rec, drill()).await;
 }
 
-/// A run writing 7 refuses the same input at 8, which this build reads, and
+/// A run writing 7 refuses the same input at 9, which this build reads, and
 /// writes nothing: the check is the run's version, not the reader window's
 /// newest.
 #[tokio::test]
-async fn a_run_writing_7_refuses_an_input_recorded_at_8() {
+async fn a_run_writing_7_refuses_an_input_recorded_at_9() {
     let store = Arc::new(MemoryStore::new());
     seed_two_inputs_at(store.as_ref(), [VERSION_V7, VERSION_DRILL]).await;
     write_compat(store.as_ref(), vec![family(FAMILY_RSEG, v7())]).await;
@@ -353,7 +362,7 @@ async fn a_run_writing_7_refuses_an_input_recorded_at_8() {
         matches!(
             err,
             MaintainError::NewerThanWritable {
-                version: 8,
+                version: 9,
                 writable: 7,
                 ..
             }
@@ -363,8 +372,8 @@ async fn a_run_writing_7_refuses_an_input_recorded_at_8() {
     assert_eq!(snapshot(store.as_ref()).await, before, "nothing is written");
 }
 
-/// Force 2 under a run writing 8 re-encodes a compacted bucket whose parts are
-/// at 7, and its version 2 record's parts are at 8. Nothing is restamped: the
+/// Force 2 under a run writing 9 re-encodes a compacted bucket whose parts are
+/// at 7, and its version 2 record's parts are at 9. Nothing is restamped: the
 /// parts really are 7.
 ///
 /// Counting parts below `current_part_version` (7) again, instead of below the
@@ -389,7 +398,7 @@ async fn force2_lifts_parts_to_the_runs_version() {
     );
     let predecessor = fetch_compaction_record(store.as_ref(), &bucket()).await;
     assert_parts_at(store.as_ref(), &predecessor, v7()).await;
-    activate(store.as_ref(), FAMILY_RSEG, drill()).await;
+    activate_to_drill(store.as_ref()).await;
     activate(store.as_ref(), FAMILY_COMPACTION_RECORD, 2).await;
     let config = CompactorConfig {
         reencode_writer_enabled: true,

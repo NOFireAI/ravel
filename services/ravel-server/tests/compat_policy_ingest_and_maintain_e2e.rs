@@ -151,7 +151,7 @@ fn traces_body() -> Vec<u8> {
 /// `sys/compat` naming each family one version above what this build writes,
 /// sealed under the deployment key so the server authenticates it.
 async fn write_unwritable_compat(store: &dyn ObjectStoreBackend) {
-    let rseg = u32::from(ravel_segment::SegmentVersion::CURRENT.number()) + 1;
+    let rseg = u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()) + 1;
     let rlog = u32::from(ravel_logseg::footer::SUPPORTED_VERSIONS.newest()) + 1;
     let rspan = u32::from(ravel_rspan::footer::SUPPORTED_VERSIONS.newest()) + 1;
     let family = |name: &str, version: u32| sysproto::CompatFamily {

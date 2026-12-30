@@ -200,6 +200,7 @@ async fn publish_mixed_segment(
             series_id: SeriesId::compute(tenant, scalar_metric, &scalar_labels)
                 .expect("scalar series id"),
             labels: scalar_labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 scalar_samples
                     .iter()
@@ -214,6 +215,7 @@ async fn publish_mixed_segment(
             series_id: SeriesId::compute(tenant, histogram_metric, &histogram_labels)
                 .expect("histogram series id"),
             labels: histogram_labels,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(
                 histogram_ts
                     .iter()

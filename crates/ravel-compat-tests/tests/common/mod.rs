@@ -67,7 +67,7 @@ fn range(object: &[u8], (offset, len): (u64, u64)) -> &[u8] {
 pub fn decode_rseg(object: &[u8]) -> Result<Vec<DecodedSeries>, ravel_segment::SegmentError> {
     let limits = ReaderLimits::default();
     let loc = open_from_full(object, limits)?;
-    let entries = decode_catalog_v5(&loc.footer, object, limits)?;
+    let entries = decode_catalog_v5(&loc.footer, loc.version, object, limits)?;
     let refs: Vec<&SeriesEntryV4> = entries.iter().collect();
     let mut planned = plan_ranges_v4(&loc.footer, &refs)?.into_iter();
     let mut out = Vec::with_capacity(entries.len());

@@ -1,7 +1,7 @@
 //! Exactness property for the name-postings index: the
 //! name-postings index a fold builds and attaches to HEAD must exactly
 //! match a brute-force scan of every covered segment's own catalog, across
-//! both RSEG v1 and v2 segment formats. This is an external test (it has no
+//! every RSEG version in the reader window. This is an external test (it has no
 //! access to `ravel-catalog`'s crate-private helpers), so both the HEAD/part
 //! key reconstruction and the segment-catalog decode below duplicate the
 //! same public-API-only patterns already established in
@@ -29,8 +29,8 @@ use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_proto::catalog::v1::SnapshotEntry;
 use ravel_segment::{
-    ExpectedIdentity, IngestBounds, ReaderLimits, SegmentIdentity, SegmentWriter, SeriesInput,
-    VERSION_V7,
+    ExpectedIdentity, IngestBounds, ReaderLimits, SegmentIdentity, SegmentVersion, SegmentWriter,
+    SeriesInputV3, SeriesValues, ValueKind,
 };
 use ravel_types::{
     Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash, TenantId,
@@ -60,22 +60,28 @@ fn labels_for(metric: &str) -> LabelSet {
     .expect("valid labels")
 }
 
-fn series_input(tenant: &TenantId, metric: &str) -> SeriesInput {
+/// One sample of `metric`, delta where the version can store it.
+fn series_input(tenant: &TenantId, metric: &str, version: SegmentVersion) -> SeriesInputV3 {
     let labels = labels_for(metric);
     let series_id = SeriesId::compute(tenant, metric, &labels).expect("series id");
-    SeriesInput {
+    let value_kind = if version.admits(ValueKind::DeltaScalar) {
+        ValueKind::DeltaScalar
+    } else {
+        ValueKind::Scalar
+    };
+    SeriesInputV3 {
         series_id,
         labels,
-        samples: vec![Sample {
+        value_kind,
+        values: SeriesValues::Scalar(vec![Sample {
             ts_ns: 0,
             value: 1.0,
-        }],
+        }]),
     }
 }
 
-/// Writes one real RSEG v6 segment covering `metrics` and publishes its
-/// commit record. ADR-0027 left v6 the only version; the trailing `_use_v2`
-/// flag is retained (ignored) so the call sites need not change.
+/// Writes one real RSEG segment covering `metrics` at `version` and publishes
+/// its commit record.
 #[allow(clippy::too_many_arguments)]
 async fn publish_real_segment(
     store: &dyn ObjectStoreBackend,
@@ -87,9 +93,12 @@ async fn publish_real_segment(
     writer_seq: u64,
     ingest_hour_bucket: u32,
     metrics: &[&str],
-    _use_v2: bool,
+    version: SegmentVersion,
 ) {
-    let inputs: Vec<SeriesInput> = metrics.iter().map(|m| series_input(tenant_id, m)).collect();
+    let inputs = metrics
+        .iter()
+        .map(|m| series_input(tenant_id, m, version))
+        .collect();
     let identity = SegmentIdentity {
         tenant_hash: tenant_hash.0,
         shard,
@@ -101,7 +110,14 @@ async fn publish_real_segment(
         min_ingest_ts_ns: 0,
         max_ingest_ts_ns: 0,
     };
-    let written = SegmentWriter::write(inputs, identity, bounds).expect("write v6 segment");
+    let written = SegmentWriter::write_histograms_with_exemplars_at(
+        version,
+        inputs,
+        identity,
+        bounds,
+        Vec::new(),
+    )
+    .expect("write segment");
 
     let new_record = NewCommitRecord {
         tenant_hash,
@@ -118,7 +134,7 @@ async fn publish_real_segment(
         max_event_ts_ns: written.summary.max_event_ts_ns,
         min_ingest_ts_ns: written.summary.min_event_ts_ns,
         max_ingest_ts_ns: written.summary.max_event_ts_ns,
-        segment_format_version: u32::from(VERSION_V7),
+        segment_format_version: u32::from(version.number()),
         created_unix_ns: 0,
         ingest_hour_bucket,
     };
@@ -170,15 +186,8 @@ async fn brute_force_names(
     };
     ravel_segment::check_identity(&location.footer, &expected).expect("identity checks out");
 
-    assert_eq!(
-        location.version, VERSION_V7,
-        "ADR-0027: v6 is the only version"
-    );
-    // The chunked v5-shaped catalog (unchanged by the v6 EXEMPLARS addition)
-    // spans sections; decode it over the whole object (already fetched) and
-    // fold to the per-series `SeriesEntry` view.
     let series: Vec<ravel_segment::SeriesEntry> =
-        ravel_segment::decode_catalog_v5(&location.footer, &got.data, limits)
+        ravel_segment::decode_catalog_v5(&location.footer, location.version, &got.data, limits)
             .expect("decode catalog")
             .into_iter()
             .map(|e| e.entry)
@@ -196,7 +205,7 @@ async fn brute_force_names(
 }
 
 #[tokio::test]
-async fn postings_match_brute_force_scan_across_v1_and_v2_segments() {
+async fn postings_match_brute_force_scan_across_rseg_7_and_8_segments() {
     let store = Arc::new(MemoryStore::new());
     let tenant_id = TenantId::new("acme");
     let tenant_hash = tenant_id.hash();
@@ -212,7 +221,7 @@ async fn postings_match_brute_force_scan_across_v1_and_v2_segments() {
     let hour = 10;
     let now = now_at_seal(hour);
 
-    // Segment A: RSEG v1, metrics cpu + mem.
+    // Segment A: RSEG 7, metrics cpu + mem.
     publish_real_segment(
         store.as_ref(),
         tenant_hash,
@@ -223,10 +232,10 @@ async fn postings_match_brute_force_scan_across_v1_and_v2_segments() {
         1,
         hour,
         &["cpu", "mem"],
-        false,
+        SegmentVersion::V7,
     )
     .await;
-    // Segment B: RSEG v2, metrics mem + disk.
+    // Segment B: RSEG 8, metrics mem + disk, both delta.
     publish_real_segment(
         store.as_ref(),
         tenant_hash,
@@ -237,7 +246,7 @@ async fn postings_match_brute_force_scan_across_v1_and_v2_segments() {
         1,
         hour,
         &["mem", "disk"],
-        true,
+        SegmentVersion::V8,
     )
     .await;
 
@@ -255,7 +264,7 @@ async fn postings_match_brute_force_scan_across_v1_and_v2_segments() {
     assert!(!report.no_op);
     assert!(
         report.postings_built,
-        "postings must build successfully against real RSEG v1/v2 segments"
+        "postings must build successfully against real RSEG 7 and 8 segments"
     );
 
     let head_bytes = store
@@ -303,8 +312,7 @@ async fn postings_match_brute_force_scan_across_v1_and_v2_segments() {
         .collect();
 
     assert_eq!(actual, expected);
-    // Confirms both v1 and v2 segments genuinely contributed distinct
-    // per-entry catalogs, not a degenerate single-format fixture.
+    // Both segments contributed names of their own.
     assert_eq!(expected.get("cpu").map(Vec::len), Some(1));
     assert_eq!(expected.get("disk").map(Vec::len), Some(1));
     assert_eq!(expected.get("mem").map(Vec::len), Some(2));

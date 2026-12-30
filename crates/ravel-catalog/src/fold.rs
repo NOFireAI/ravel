@@ -8483,8 +8483,8 @@ fn segment_series_from_object(
     charge: &mut dyn ravel_segment::CatalogCharge,
 ) -> Result<Vec<ravel_segment::SeriesEntry>, PostingsBuildError> {
     let limits = ReaderLimits::default();
-    // ADR-0027: v7 is the only supported version (`open_from_full` has
-    // already rejected anything else, including the retired v6). The chunked
+    // `open_from_full` has already rejected a version outside the reader
+    // window, and every version in it shares one catalog layout. The chunked
     // v5-shaped catalog (unchanged by the v6 EXEMPLARS addition and the v7
     // per-sample provenance extension, which the postings build ignores) spans
     // sections, so it is decoded over the whole object -- already in hand here
@@ -8494,16 +8494,21 @@ fn segment_series_from_object(
     // charged against the process memory budget before it allocates (issue
     // #4194); the postings build drops the provenance in the `.map(|e| e.entry)`
     // below.
-    let series: Vec<ravel_segment::SeriesEntry> = match location.version {
-        ravel_segment::VERSION_V7 => {
-            ravel_segment::decode_catalog_v5_charged(&location.footer, data, limits, charge)?
-                .into_iter()
-                .map(|e| e.entry)
-                .collect()
-        }
-        other => return Err(PostingsBuildError::UnsupportedSegmentVersion(other)),
-    };
-    Ok(series)
+    if ravel_segment::SegmentVersion::from_number(location.version).is_none() {
+        return Err(PostingsBuildError::UnsupportedSegmentVersion(
+            location.version,
+        ));
+    }
+    Ok(ravel_segment::decode_catalog_v5_charged(
+        &location.footer,
+        location.version,
+        data,
+        limits,
+        charge,
+    )?
+    .into_iter()
+    .map(|e| e.entry)
+    .collect())
 }
 
 /// The distinct `__name__` values of a segment's decoded series.
@@ -25557,6 +25562,7 @@ pub(crate) mod tests {
         let series = vec![ravel_segment::SeriesInputV7 {
             series_id,
             labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![ravel_segment::RunInputV7 { run, provenance }],
         }];
         let written = ravel_segment::SegmentWriter::write_v7_with_provenance(

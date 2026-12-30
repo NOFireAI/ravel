@@ -113,8 +113,9 @@ fn integer_model_value_pages_decode_within_their_charge() {
     .expect("write object");
     let obj = written.bytes.as_ref();
     let limits = ReaderLimits::default();
-    let footer = open_from_full(obj, limits).expect("open object").footer;
-    let entries = decode_catalog_v5(&footer, obj, limits).expect("decode catalog");
+    let loc = open_from_full(obj, limits).expect("open object");
+    let footer = loc.footer;
+    let entries = decode_catalog_v5(&footer, loc.version, obj, limits).expect("decode catalog");
     let section = |kind| footer.sections.iter().find(|s| s.kind == kind).unwrap();
     let (ts_section, val_section) = (section(TS_PAGES), section(VAL_PAGES));
 

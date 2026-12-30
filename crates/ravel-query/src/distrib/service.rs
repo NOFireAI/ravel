@@ -2165,6 +2165,9 @@ fn map_fetch_error(err: FetchError) -> (pb::status::Code, String) {
         // refusal when the builds match, a successful read when the
         // coordinator's build covers the version.
         FetchError::UnsupportedVersion { .. } => (pb::status::Code::Unsupported, err.to_string()),
+        // The local execution this falls back to gives the same typed refusal,
+        // or evaluates the series when the coordinator's build can.
+        FetchError::UnsupportedValueKind { .. } => (pb::status::Code::Unsupported, err.to_string()),
         // A memory-budget refusal is terminal for this slice, never
         // `Unavailable`. On this codebase `Unavailable` is the re-dispatch class:
         // the coordinator's `try_remote` quarantines the refusing worker and
@@ -3370,7 +3373,7 @@ mod unsupported_version_tests {
             writer_seq: 1,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         store
@@ -3378,6 +3381,25 @@ mod unsupported_version_tests {
             .await
             .expect("put segment");
         (seg, version)
+    }
+
+    /// A worker reports a delta series the way it reports an out-of-window
+    /// object, so the coordinator reads the slice itself and answers with the
+    /// typed refusal, not a corruption or an outage.
+    #[test]
+    fn unsupported_value_kind_maps_to_unsupported() {
+        for kind in [
+            ravel_segment::ValueKind::DeltaScalar,
+            ravel_segment::ValueKind::DeltaHistogram,
+        ] {
+            let (code, message) = super::map_fetch_error(FetchError::UnsupportedValueKind {
+                key: "k".to_string(),
+                series_id: SeriesId([7; 16]),
+                kind,
+            });
+            assert_eq!(code, pb::status::Code::Unsupported);
+            assert!(message.contains(kind.wire_name()), "{message}");
+        }
     }
 
     /// ADR-2708 D5a over a fragment: the worker reports an out-of-window

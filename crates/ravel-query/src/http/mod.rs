@@ -2206,6 +2206,7 @@ mod tests {
         let series = vec![SeriesInputV3 {
             series_id,
             labels,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(vec![
                 HistogramSample {
                     ts_ns: now - 4 * NS_PER_MIN,

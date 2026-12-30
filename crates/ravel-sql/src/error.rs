@@ -40,7 +40,9 @@ use ravel_commit::record::RecordError;
 use ravel_cpu_gate::CpuGateError;
 use ravel_object_store::StoreError;
 use ravel_parquet::{ParquetReadError, ParquetTableError};
-use ravel_query::{FetchError, FoldLag, LogFetchError, unsupported_version_message};
+use ravel_query::{
+    FetchError, FoldLag, LogFetchError, unsupported_value_kind_message, unsupported_version_message,
+};
 
 use crate::parquet::ParquetQueryError;
 use crate::spans_fetcher::SpanFetchError;
@@ -692,7 +694,10 @@ impl SqlError {
             // An object outside this build's reader window (ADR-2708 D5a): the
             // same 422 the PromQL surface answers, ahead of the generic fetch
             // arm so it does not collapse into the transient class.
-            SqlError::Fetch(FetchError::UnsupportedVersion { .. })
+            // A delta series no surface evaluates yet takes the same class.
+            SqlError::Fetch(
+                FetchError::UnsupportedVersion { .. } | FetchError::UnsupportedValueKind { .. },
+            )
             | SqlError::LogFetch(LogFetchError::UnsupportedVersion { .. })
             | SqlError::SpanFetch(SpanFetchError::UnsupportedVersion { .. }) => {
                 ErrorClass::Unsupported
@@ -821,6 +826,9 @@ impl SqlError {
                 // Carries the version only; the object key stays server-side.
                 FetchError::UnsupportedVersion { version, .. } => {
                     unsupported_version_message(*version)
+                }
+                FetchError::UnsupportedValueKind { kind, .. } => {
+                    unsupported_value_kind_message(*kind)
                 }
             },
             SqlError::LogFetch(fetch) => match fetch {

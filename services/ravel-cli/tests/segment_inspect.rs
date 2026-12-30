@@ -3,7 +3,7 @@
 //! the error-path tests need the printed error text, not just a typed
 //! `Result`, so exercising the actual CLI is the only way to check both).
 //!
-//! ADR-0092 leaves RSEG v7 the only version. The fixture is read directly from
+//! The golden fixture is an RSEG v7 object, read directly from
 //! `ravel-segment`'s own test corpus (`crates/ravel-segment/tests/fixtures/
 //! golden_v7_with_exemplars.bin`, the same object `golden_bytes_v7.rs` pins
 //! for the writer) by absolute path rather than copied here, so there is one
@@ -143,6 +143,107 @@ fn absent_exemplars_section_prints_cleanly() {
         !stdout.contains("name=EXEMPLARS"),
         "an object with no exemplars must not list an EXEMPLARS section, got:\n{stdout}"
     );
+}
+
+/// An RSEG 8 object prints its version and names each series' kind, the two
+/// delta kinds apart from the cumulative ones, and a delta histogram's records
+/// are decoded as a histogram's are.
+#[test]
+fn v8_inspect_names_the_version_and_all_four_value_kinds() {
+    use ravel_segment::{
+        HistogramCounts, HistogramSample, HistogramValue, IngestBounds, ResetHint, SegmentIdentity,
+        SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues, ValueKind,
+    };
+    use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId};
+
+    let histogram = || HistogramValue {
+        scale: 0,
+        zero_threshold: 0.0,
+        sum: Some(3.0),
+        custom_values: None,
+        positive_spans: Vec::new(),
+        negative_spans: Vec::new(),
+        counts: HistogramCounts::Int {
+            zero_count: 2,
+            count: 2,
+            positive: Vec::new(),
+            negative: Vec::new(),
+        },
+        reset_hint: ResetHint::Gauge,
+    };
+    let series = ValueKind::ALL
+        .into_iter()
+        .map(|kind| SeriesInputV3 {
+            series_id: SeriesId([kind.to_byte(); 16]),
+            labels: LabelSet::new(vec![Label {
+                name: METRIC_NAME_LABEL.to_string(),
+                value: format!("m{}", kind.to_byte()),
+            }])
+            .expect("valid labels"),
+            value_kind: kind,
+            values: if kind.is_histogram() {
+                SeriesValues::Histogram(vec![HistogramSample {
+                    ts_ns: 100,
+                    value: histogram(),
+                }])
+            } else {
+                SeriesValues::Scalar(vec![Sample {
+                    ts_ns: 100,
+                    value: 1.5,
+                }])
+            },
+        })
+        .collect();
+    let written = SegmentWriter::write_histograms_with_exemplars_at(
+        SegmentVersion::V8,
+        series,
+        SegmentIdentity {
+            tenant_hash: [0x22; 16],
+            shard: 0,
+            writer_id: "four-kinds".to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 1000,
+        },
+        Vec::new(),
+    )
+    .expect("writes a v8 object");
+    let path = temp_path("four-kinds");
+    std::fs::write(&path, written.bytes.as_ref()).expect("writes object");
+    let output = run_inspect(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    assert!(stdout.lines().any(|l| l == "version: 8"), "{stdout}");
+    let kinds: Vec<(&str, &str)> = stdout
+        .lines()
+        .filter(|l| l.starts_with("  series_id="))
+        .map(|l| {
+            let field = |name: &str| {
+                l.split(' ')
+                    .find_map(|f| f.strip_prefix(name))
+                    .expect("field")
+            };
+            (field("labels=__name__="), field("value_kind="))
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("m0", "VAL_SCALAR"),
+            ("m1", "HIST_SPANS"),
+            ("m2", "DELTA_SCALAR"),
+            ("m3", "DELTA_HISTOGRAM"),
+        ]
+    );
+    assert_eq!(stdout.matches("reset_hint=GAUGE").count(), 2, "{stdout}");
 }
 
 /// A corrupt object must fail with the typed `SegmentError` text on stderr and

@@ -78,7 +78,8 @@ fn none_page_enforces_max_page_uncompressed_cap() {
 
     let loc = ravel_segment::open_from_full(&object, catalog_limits).expect("opens");
     let entries =
-        ravel_segment::decode_catalog_v5(&loc.footer, &object, catalog_limits).expect("catalog");
+        ravel_segment::decode_catalog_v5(&loc.footer, loc.version, &object, catalog_limits)
+            .expect("catalog");
     assert_eq!(entries.len(), 1);
 
     let selected: Vec<&SeriesEntryV4> = entries.iter().collect();

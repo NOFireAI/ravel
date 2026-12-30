@@ -422,9 +422,10 @@ impl ServiceError {
             }
             // An object outside this build's reader window is the 422 HTTP
             // answers, not a retryable outage.
-            QueryError::Fetch(ravel_query::FetchError::UnsupportedVersion { .. }) => {
-                ServiceErrorKind::Unsupported
-            }
+            QueryError::Fetch(
+                ravel_query::FetchError::UnsupportedVersion { .. }
+                | ravel_query::FetchError::UnsupportedValueKind { .. },
+            ) => ServiceErrorKind::Unsupported,
             QueryError::DeadlineExceeded { .. } => ServiceErrorKind::Deadline,
             QueryError::SnapshotInvalidated => ServiceErrorKind::SnapshotInvalidated,
             QueryError::Eval(_) => ServiceErrorKind::Validation,
@@ -799,6 +800,14 @@ pub(crate) mod tests {
                 QueryError::Fetch(FetchError::UnsupportedVersion {
                     key: "k".to_string(),
                     version: 9,
+                }),
+                ServiceErrorKind::Unsupported,
+            ),
+            (
+                QueryError::Fetch(FetchError::UnsupportedValueKind {
+                    key: "k".to_string(),
+                    series_id: ravel_types::SeriesId([7; 16]),
+                    kind: ravel_segment::ValueKind::DeltaHistogram,
                 }),
                 ServiceErrorKind::Unsupported,
             ),
@@ -1215,6 +1224,14 @@ pub(crate) mod tests {
                 SqlError::Fetch(FetchError::UnsupportedVersion {
                     key: key(),
                     version: 3,
+                }),
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::Fetch(FetchError::UnsupportedValueKind {
+                    key: key(),
+                    series_id: ravel_types::SeriesId([7; 16]),
+                    kind: ravel_segment::ValueKind::DeltaScalar,
                 }),
                 UNSUPPORTED,
             ),

@@ -3139,6 +3139,7 @@ mod tests {
         SeriesInputV3 {
             series_id: series_id(metric),
             labels: labels(metric),
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 samples
                     .iter()
@@ -3308,7 +3309,8 @@ mod tests {
         )
         .expect("decode EXEMPLARS");
         // SERIES_IDS order, which is what `series_index` indexes into.
-        let entries = ravel_segment::decode_catalog_v5(footer, obj, limits).expect("catalog");
+        let entries =
+            ravel_segment::decode_catalog_v5(footer, loc.version, obj, limits).expect("catalog");
         let ids: Vec<[u8; 16]> = entries.iter().map(|e| e.entry.series_id.0).collect();
 
         let keys = records
@@ -3866,8 +3868,8 @@ mod tests {
         for part in &parts {
             let limits = ReaderLimits::default();
             let loc = ravel_segment::open_from_full(part, limits).expect("open part");
-            let entries =
-                ravel_segment::decode_catalog_v5(&loc.footer, part, limits).expect("catalog");
+            let entries = ravel_segment::decode_catalog_v5(&loc.footer, loc.version, part, limits)
+                .expect("catalog");
             let ids: BTreeMap<[u8; 16], ()> =
                 entries.iter().map(|e| (e.entry.series_id.0, ())).collect();
             let (_, canon, keys) = read_exemplars(part);

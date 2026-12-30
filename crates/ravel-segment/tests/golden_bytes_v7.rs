@@ -161,6 +161,10 @@ fn v7_golden_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
         v3.push(SeriesInputV3 {
             series_id: SeriesId(id),
             labels: ls,
+            value_kind: match &values {
+                SeriesValues::Scalar(_) => ravel_segment::ValueKind::Scalar,
+                SeriesValues::Histogram(_) => ravel_segment::ValueKind::Histogram,
+            },
             values,
         });
     }
@@ -172,7 +176,7 @@ fn v7_golden_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
     let loc = open_from_full(obj, limits).expect("open v7 source");
     let footer = &loc.footer;
     let _ = section_bytes(obj, footer, 1);
-    let entries = decode_catalog_v5(footer, obj, limits).expect("decode v7 source");
+    let entries = decode_catalog_v5(footer, loc.version, obj, limits).expect("decode v7 source");
     let ts_sec = footer.sections.iter().find(|s| s.kind == 3).unwrap();
     let val_sec = footer.sections.iter().find(|s| s.kind == 4);
     let hist_sec = footer.sections.iter().find(|s| s.kind == 7);
@@ -185,13 +189,13 @@ fn v7_golden_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
             let a = (ts_sec.offset + o) as usize;
             let ts_page = obj[a..a + l as usize].to_vec();
             let value_page = match e.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     let s = val_sec.expect("val");
                     let (o, l) = run.val_page;
                     let a = (s.offset + o) as usize;
                     RunValuePageV4::Scalar(obj[a..a + l as usize].to_vec())
                 }
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     let s = hist_sec.expect("hist");
                     let (o, l) = run.hist_page;
                     let a = (s.offset + o) as usize;
@@ -201,6 +205,7 @@ fn v7_golden_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
             SeriesInputV4 {
                 series_id: e.entry.series_id,
                 labels: e.entry.labels.clone(),
+                value_kind: e.entry.value_kind,
                 runs: vec![RunInputV4 {
                     created_unix_ns: 200 + (e.entry.min_ts_ns % 89),
                     writer_epoch: 2,
@@ -349,6 +354,7 @@ fn write_merged_provenance() -> Vec<u8> {
         SeriesInputV7 {
             series_id: merged_id,
             labels: labels(&[(METRIC_NAME_LABEL, "merged_series")]),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![RunInputV7 {
                 run: merged_run,
                 provenance: Some(merged_prov),
@@ -357,6 +363,7 @@ fn write_merged_provenance() -> Vec<u8> {
         SeriesInputV7 {
             series_id: plain_id,
             labels: labels(&[(METRIC_NAME_LABEL, "plain_series")]),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![RunInputV7 {
                 run: plain_run,
                 provenance: None,
@@ -476,7 +483,7 @@ fn merged_run_with_per_sample_provenance_matches_golden_fixture() {
 
     // The provenance columns survive decode: the merged series carries one
     // Some(column) of four keys, the plain series a None.
-    let entries = decode_catalog_v5(&loc.footer, &written, ReaderLimits::default())
+    let entries = decode_catalog_v5(&loc.footer, loc.version, &written, ReaderLimits::default())
         .expect("decode merged-provenance catalog");
     let merged = entries
         .iter()
@@ -546,7 +553,7 @@ fn sparse_object_structure_and_roundtrip() {
         !loc.footer.sections.iter().any(|s| s.kind == SERIES_META),
         "no whole SERIES_META"
     );
-    let entries = decode_catalog_v5(&loc.footer, &written, ReaderLimits::default())
+    let entries = decode_catalog_v5(&loc.footer, loc.version, &written, ReaderLimits::default())
         .expect("decode sparse v7 catalog");
     assert_eq!(entries.len(), 4096);
 }

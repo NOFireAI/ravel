@@ -163,6 +163,7 @@ mod without_provenance_tests {
                 SeriesInputV7 {
                     series_id: id,
                     labels,
+                    value_kind: crate::ValueKind::Scalar,
                     runs: vec![RunInputV7 { run, provenance }],
                 }
             })
@@ -253,18 +254,24 @@ mod without_provenance_tests {
     fn a_whole_series_meta_decode_without_provenance_returns_the_same_series() {
         let flagged = [0, 2, 4];
         let bytes = object(6, &flagged);
-        let footer = open_from_full(&bytes, ReaderLimits::default())
-            .expect("open")
-            .footer;
+        let loc = open_from_full(&bytes, ReaderLimits::default()).expect("open");
+        let footer = loc.footer;
         assert!(find_section(&footer, section_kind::SERIES_META).is_some());
         let samples = (flagged.len() * FLAGGED_RUN) as u64;
         let whole = |charge: &mut dyn CatalogCharge| {
-            decode_catalog_v5_charged(&footer, &bytes, ReaderLimits::default(), charge)
+            decode_catalog_v5_charged(
+                &footer,
+                loc.version,
+                &bytes,
+                ReaderLimits::default(),
+                charge,
+            )
         };
         assert_skips(&whole, 6, 1, samples, "whole SERIES_META");
         let matching = |charge: &mut dyn CatalogCharge| {
             decode_catalog_matching_v4_charged(
                 &footer,
+                loc.version,
                 section(&bytes, &footer, section_kind::LABEL_DICT),
                 section(&bytes, &footer, section_kind::SERIES_IDS),
                 section(&bytes, &footer, section_kind::SERIES_META),
@@ -282,18 +289,24 @@ mod without_provenance_tests {
         // Three flagged series in three different 512-series chunks.
         let flagged = [1, 600, n - 1];
         let bytes = object(n, &flagged);
-        let footer = open_from_full(&bytes, ReaderLimits::default())
-            .expect("open")
-            .footer;
+        let loc = open_from_full(&bytes, ReaderLimits::default()).expect("open");
+        let footer = loc.footer;
         assert!(find_section(&footer, section_kind::SERIES_META_CHUNKS).is_some());
         let samples = (flagged.len() * FLAGGED_RUN) as u64;
         let whole = |charge: &mut dyn CatalogCharge| {
-            decode_catalog_v5_charged(&footer, &bytes, ReaderLimits::default(), charge)
+            decode_catalog_v5_charged(
+                &footer,
+                loc.version,
+                &bytes,
+                ReaderLimits::default(),
+                charge,
+            )
         };
         assert_skips(&whole, n, 3, samples, "chunked");
         let matching = |charge: &mut dyn CatalogCharge| {
             decode_catalog_v5_chunked_matching_charged(
                 &footer,
+                loc.version,
                 section(&bytes, &footer, section_kind::LABEL_DICT),
                 section(&bytes, &footer, section_kind::SERIES_IDS),
                 section(&bytes, &footer, section_kind::SERIES_IDX),

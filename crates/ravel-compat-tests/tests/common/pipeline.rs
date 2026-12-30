@@ -2,7 +2,7 @@
 //! contract (ADR-4233), parameterised over the store each step runs against so
 //! a test can put a `FaultStore` or a `TapStore` under one step at a time. The
 //! timeline is `e2e.rs`'s: one RSEG 7 metrics object in a sealed hour,
-//! activation of the drill version N+1 at `sealed_now_ns()`, and the time gate
+//! activation of version N+1 (RSEG 8) at `sealed_now_ns()`, and the time gate
 //! from the ADR's terms.
 
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_proto::sys::v1 as sysproto;
 use ravel_segment::{
     IngestBounds, SegmentIdentity, SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues,
-    VERSION_DRILL,
+    VERSION_V8,
 };
 use ravel_types::{
     Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash, TenantId, TimeRange,
@@ -72,8 +72,8 @@ pub fn hash() -> TenantHash {
     tenant().hash()
 }
 
-pub fn drill() -> u32 {
-    u32::from(VERSION_DRILL)
+pub fn v8() -> u32 {
+    u32::from(VERSION_V8)
 }
 
 pub fn v7() -> u32 {
@@ -147,6 +147,7 @@ pub fn encode_flush(flush: &Flush) -> Flushed {
         vec![SeriesInputV3 {
             series_id: series_id(),
             labels: labels(),
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(vec![Sample {
                 ts_ns: flush.ts_ns,
                 value: flush.value,
@@ -258,13 +259,13 @@ pub async fn init(store: &dyn ObjectStoreBackend, clock: &ManualClock) {
 }
 
 pub fn writable() -> WritableVersions {
-    WritableVersions::current().with_family(ravel_catalog::compat::FAMILY_RSEG, vec![v7(), drill()])
+    WritableVersions::current().with_family(ravel_catalog::compat::FAMILY_RSEG, vec![v7(), v8()])
 }
 
 pub fn activate_request(resume_from: Option<FenceCursor>) -> ActivateRequest {
     ActivateRequest {
         family: ravel_catalog::compat::FAMILY_RSEG.to_string(),
-        version: drill(),
+        version: v8(),
         activated_by: "compat test".to_string(),
         writer_roles_can_read_compat: true,
         alert_rule_tenants: Vec::new(),
@@ -298,7 +299,7 @@ pub async fn migrate(
         hash(),
         Signal::Metrics,
         ravel_catalog::compat::FAMILY_RSEG,
-        drill(),
+        v8(),
         shard_count,
         MigrateBudget::unlimited(),
         "compat test migrate",
@@ -362,7 +363,7 @@ pub async fn certify_at(
         &compat_keys(),
         now_ns,
         ravel_catalog::compat::FAMILY_RSEG,
-        drill(),
+        v8(),
         timings(),
         budget,
     )

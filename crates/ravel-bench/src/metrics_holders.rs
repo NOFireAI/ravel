@@ -510,8 +510,8 @@ where
             token_objects.push(listed.key.clone());
         }
         let location = open_from_full(&bytes, limits).map_err(|e| fail(e.to_string()))?;
-        let catalog =
-            decode_catalog_v5(&location.footer, &bytes, limits).map_err(|e| fail(e.to_string()))?;
+        let catalog = decode_catalog_v5(&location.footer, location.version, &bytes, limits)
+            .map_err(|e| fail(e.to_string()))?;
         series_total += catalog.len() as u64;
         for (t, tally) in tallies.iter().enumerate() {
             in_window[t] = tally.window.overlaps(&listed);

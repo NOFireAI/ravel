@@ -82,7 +82,8 @@ fn written_run() -> (RunEntry, Vec<u8>, Vec<u8>) {
     let obj = written.bytes.as_ref();
     let loc = open_from_full(obj, ReaderLimits::default()).expect("open object");
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, obj, ReaderLimits::default()).expect("catalog");
+    let entries =
+        decode_catalog_v5(footer, loc.version, obj, ReaderLimits::default()).expect("catalog");
     let run = entries[0].runs[0];
     let slice = |kind: u32, (off, len): (u64, u64)| {
         let s = footer.sections.iter().find(|s| s.kind == kind).unwrap();
@@ -184,6 +185,7 @@ fn object_with_provenance(column: &[SampleProvenance]) -> Vec<u8> {
         vec![SeriesInputV7 {
             series_id: SERIES,
             labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![RunInputV7 {
                 run,
                 provenance: Some(column.to_vec()),
@@ -301,8 +303,13 @@ fn reserved_enc_tags_are_refused_in_series_meta_provenance_blocks() {
 
     let relocated = with_series_meta(&obj, &raw);
     let loc = open_from_full(&relocated, ReaderLimits::default()).expect("open relocated");
-    let entries =
-        decode_catalog_v5(&loc.footer, &relocated, ReaderLimits::default()).expect("catalog");
+    let entries = decode_catalog_v5(
+        &loc.footer,
+        loc.version,
+        &relocated,
+        ReaderLimits::default(),
+    )
+    .expect("catalog");
     assert_eq!(entries.len(), 1);
     assert_eq!(
         entries[0].per_sample_provenance,
@@ -314,7 +321,7 @@ fn reserved_enc_tags_are_refused_in_series_meta_provenance_blocks() {
         tampered[tag_at] = tag;
         let obj = with_series_meta(&obj, &tampered);
         let loc = open_from_full(&obj, ReaderLimits::default()).expect("open tampered");
-        match decode_catalog_v5(&loc.footer, &obj, ReaderLimits::default()) {
+        match decode_catalog_v5(&loc.footer, loc.version, &obj, ReaderLimits::default()) {
             Err(SegmentError::ProvenanceColumnCodec(m)) => {
                 assert!(m.contains("not an integer codec"), "tag {tag}: {m}")
             }

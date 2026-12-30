@@ -42,6 +42,8 @@ mod count_index_reads;
 mod deadline;
 #[path = "declared_str_function_results.rs"]
 mod declared_str_function_results;
+#[path = "delta_value_kinds.rs"]
+mod delta_value_kinds;
 #[path = "distinct_on.rs"]
 mod distinct_on;
 #[path = "distinct_pairs_plan.rs"]

@@ -151,7 +151,7 @@ async fn write_fixture_one_segment(
         writer_seq: 1,
         created_unix_ns: 1,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     };
     let snapshot = Snapshot {

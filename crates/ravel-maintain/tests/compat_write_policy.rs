@@ -233,8 +233,8 @@ fn refused_under(err: &MaintainError, family: &str) -> CompatRunRefusal {
 async fn compaction_refuses_an_unwritable_active_version_before_any_claim_or_put() {
     let store = Arc::new(MemoryStore::new());
     seed_two_inputs(store.as_ref()).await;
-    // 9: above the window with or without `format-drill`.
-    write_compat(store.as_ref(), vec![family(FAMILY_RSEG, 9)]).await;
+    // 10: above the window with or without `format-drill`.
+    write_compat(store.as_ref(), vec![family(FAMILY_RSEG, 10)]).await;
     let policy = policy_over(store.clone(), ManualClock::at(T0)).await;
     let ledger = RequestLedger::new();
     let config = CompactorConfig {
@@ -256,7 +256,7 @@ async fn compaction_refuses_an_unwritable_active_version_before_any_claim_or_put
     assert!(
         matches!(
             refused_under(&err, FAMILY_RSEG),
-            CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable { active: 9, .. })
+            CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable { active: 10, .. })
         ),
         "{err:?}"
     );

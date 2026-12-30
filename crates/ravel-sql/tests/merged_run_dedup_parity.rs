@@ -210,6 +210,7 @@ async fn publish_merged(
     let series = vec![SeriesInputV7 {
         series_id: id,
         labels: labels(),
+        value_kind: ravel_segment::ValueKind::Scalar,
         runs: vec![RunInputV7 {
             run,
             provenance: Some(samples.iter().map(|&(_, _, p)| p).collect()),

@@ -16,8 +16,8 @@ use crate::catalog_charge::{
 use crate::crc::page_crc;
 use crate::error::SegmentError;
 use crate::format::{
-    MAGIC, RESERVED, ReaderLimits, SIGNAL_METRICS, SegmentVersion, compression, page_comp,
-    page_enc, section_kind,
+    MAGIC, RESERVED, ReaderLimits, SIGNAL_METRICS, SegmentVersion, ValueKind, compression,
+    decode_value_kind, page_comp, page_enc, section_kind,
 };
 use crate::histogram::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint};
 use crate::varint::{read_uvarint, read_zigzag_varint};
@@ -39,8 +39,6 @@ pub struct FooterLocation {
     /// ([`crate::SUPPORTED_VERSIONS`], ADR-0066 decision 1): `parse_footer`
     /// rejects anything else with [`SegmentError::UnsupportedVersion`], so a
     /// successfully parsed object carries an admitted version and nothing else.
-    /// Without the test-only `format-drill` feature the window holds only
-    /// [`crate::VERSION_V7`], so this is always 7.
     pub version: u16,
     /// Section kind ids this object's directory names that this build's
     /// `validate_sections_v7` does not recognize (ADR-4233 decision 4,
@@ -89,9 +87,8 @@ fn parse_trailer(trailer: &[u8; TRAILER_LEN_USIZE]) -> Result<Trailer, SegmentEr
         return Err(SegmentError::BadMagic);
     }
     // The reader accepts only versions inside its supported-version window
-    // (ADR-0066 decision 1). Without `format-drill` that window is the single
-    // current version `VERSION_V7`; versions 1-6 and any unknown future version fail closed
-    // with the same typed error, so a stray pre-v7 object (including a retired
+    // (ADR-0066 decision 1): versions 1-6 and any version newer than the
+    // window fail closed with the same typed error, so a stray pre-v7 object (including a retired
     // v6) is rejected, never half-parsed. An object rejected here is not
     // corrupt: another build whose window covers this version can read it, and
     // that is the distinction `classify_trailer` exists to report.
@@ -279,7 +276,10 @@ pub fn validate_sections(
     };
     match version {
         SegmentVersion::V7 => validate_sections_v7(footer, page_region_end, limits),
-        // The drill version is v7's bytes under a raised trailer version.
+        // Version 8 widens a value domain inside SERIES_META; its section
+        // directory follows version 7's rules.
+        SegmentVersion::V8 => validate_sections_v7(footer, page_region_end, limits),
+        // The drill version is v8's bytes under a raised trailer version.
         #[cfg(feature = "format-drill")]
         SegmentVersion::Drill => validate_sections_v7(footer, page_region_end, limits),
     }
@@ -397,19 +397,10 @@ pub fn open_from_suffix(
     }
 }
 
-/// A series' value model, from SERIES_META column 10 in v3. v1/v2 series
-/// are always `Scalar`
-/// (the column does not exist pre-v3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueKind {
-    Scalar,
-    Histogram,
-}
-
 /// A decoded SERIES_TABLE/SERIES_META entry with its labels materialized
 /// from LABEL_DICT. Page offsets/lengths are relative to their respective
 /// section's start. `value_kind`/`hist_page` are v3-only (section 3.4);
-/// v1/v2 entries always carry `ValueKind::Scalar` and `hist_page: (0, 0)`.
+/// v1/v2 entries always carried `ValueKind::Scalar` and `hist_page: (0, 0)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeriesEntry {
     pub series_id: SeriesId,
@@ -720,8 +711,8 @@ pub struct PlannedRunRange {
 
 /// v4 counterpart of [`plan_ranges_v3`]: computes TS/VAL/HIST ranges for
 /// every run of every selected series, looking up VAL_PAGES only if at
-/// least one selected run is `ValueKind::Scalar` and HIST_PAGES only if at
-/// least one is `ValueKind::Histogram` -- the same conditional lookup
+/// least one selected run is of a scalar kind and HIST_PAGES only if at
+/// least one is of a histogram kind ([`ValueKind::is_histogram`]) -- the same conditional lookup
 /// `plan_ranges_v3` uses, since v4 keeps VAL_PAGES/HIST_PAGES each
 /// optional (v4 is a strict superset of v3).
 pub fn plan_ranges_v4(
@@ -747,7 +738,7 @@ pub fn plan_ranges_v4(
                 .ok_or(SegmentError::SectionOutOfBounds)?;
 
             let val_range = match series.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     let val_section = find_section(footer, section_kind::VAL_PAGES)
                         .ok_or(SegmentError::MissingSection("VAL_PAGES"))?;
                     let (val_off, val_len) = run.val_page;
@@ -763,11 +754,11 @@ pub fn plan_ranges_v4(
                         .ok_or(SegmentError::SectionOutOfBounds)?;
                     (val_abs, val_len)
                 }
-                ValueKind::Histogram => (0, 0),
+                ValueKind::Histogram | ValueKind::DeltaHistogram => (0, 0),
             };
 
             let hist_range = match series.entry.value_kind {
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     let hist_section = find_section(footer, section_kind::HIST_PAGES)
                         .ok_or(SegmentError::MissingSection("HIST_PAGES"))?;
                     let (hist_off, hist_len) = run.hist_page;
@@ -783,7 +774,7 @@ pub fn plan_ranges_v4(
                         .ok_or(SegmentError::SectionOutOfBounds)?;
                     (hist_abs, hist_len)
                 }
-                ValueKind::Scalar => (0, 0),
+                ValueKind::Scalar | ValueKind::DeltaScalar => (0, 0),
             };
 
             out.push(PlannedRunRange {
@@ -1750,10 +1741,12 @@ pub(crate) fn check_provenance_live_budget(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_series_meta_tail_v4(
     meta_bytes: &[u8],
     pos: &mut usize,
     footer: &Footer,
+    version: SegmentVersion,
     count: u32,
     run_total: u32,
     limits: ReaderLimits,
@@ -1763,11 +1756,7 @@ fn parse_series_meta_tail_v4(
     let mut bpos = 0usize;
     let mut value_kind = Vec::with_capacity((count as usize).min(block.len()));
     for _ in 0..count {
-        match take_u8(block, &mut bpos)? {
-            0 => value_kind.push(ValueKind::Scalar),
-            1 => value_kind.push(ValueKind::Histogram),
-            other => return Err(SegmentError::InvalidValueKind(other)),
-        }
+        value_kind.push(decode_value_kind(take_u8(block, &mut bpos)?, version)?);
     }
     if bpos != block.len() {
         return Err(SegmentError::BadBlockLen);
@@ -1967,12 +1956,12 @@ fn parse_series_meta_tail_v4(
     for i in 0..count as usize {
         for _ in 0..run_count[i] {
             match value_kind[i] {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     if hist_page[run_idx].1 != 0 {
                         return Err(SegmentError::ScalarSeriesHasHistPage);
                     }
                 }
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     if val_page[run_idx].1 != 0 {
                         return Err(SegmentError::HistogramSeriesHasValPage);
                     }
@@ -2178,6 +2167,14 @@ fn cap_prov(total: usize) -> usize {
     total.min(1 << 16)
 }
 
+/// The token for a caller-supplied trailer version, or
+/// [`SegmentError::UnsupportedVersion`]. Every catalog decoder takes the
+/// version its object's trailer carries, because the version decides which
+/// SERIES_META `value_kind` bytes are legal.
+pub(crate) fn admitted_version(version: u16) -> Result<SegmentVersion, SegmentError> {
+    SegmentVersion::from_number(version).ok_or(SegmentError::UnsupportedVersion(version))
+}
+
 /// Footer-level cross-checks that need the fully parsed SERIES_META tail
 /// the run-weighted
 /// counterpart of `check_value_kind_pages_v3`: since a v4 series' pages
@@ -2196,8 +2193,8 @@ fn check_value_kind_pages_v4(
     let mut hist_run_count: u64 = 0;
     for (kind, &rc) in value_kind.iter().zip(run_count) {
         match kind {
-            ValueKind::Scalar => scalar_run_count += u64::from(rc),
-            ValueKind::Histogram => hist_run_count += u64::from(rc),
+            ValueKind::Scalar | ValueKind::DeltaScalar => scalar_run_count += u64::from(rc),
+            ValueKind::Histogram | ValueKind::DeltaHistogram => hist_run_count += u64::from(rc),
         }
     }
 
@@ -2234,9 +2231,11 @@ fn check_value_kind_pages_v4(
 /// (everyone materialized) semantics and the same schema_ref/value_ord
 /// reuse of v2's primitives, but each output pairs a folded [`SeriesEntry`]
 /// (`sample_count` summed, `min_ts_ns`/`max_ts_ns` spanning every run) with
-/// the per-run [`RunEntry`] view the page fetcher needs.
+/// the per-run [`RunEntry`] view the page fetcher needs. `version` is the
+/// object's trailer version ([`FooterLocation::version`]).
 pub fn decode_catalog_v4(
     footer: &Footer,
+    version: u16,
     label_dict_bytes: &[u8],
     series_ids_bytes: &[u8],
     series_meta_bytes: &[u8],
@@ -2244,6 +2243,7 @@ pub fn decode_catalog_v4(
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
     decode_catalog_v4_charged(
         footer,
+        version,
         label_dict_bytes,
         series_ids_bytes,
         series_meta_bytes,
@@ -2256,12 +2256,14 @@ pub fn decode_catalog_v4(
 /// admitted to `charge` before it is allocated (see [`CatalogCharge`]).
 pub fn decode_catalog_v4_charged(
     footer: &Footer,
+    version: u16,
     label_dict_bytes: &[u8],
     series_ids_bytes: &[u8],
     series_meta_bytes: &[u8],
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+    let version = admitted_version(version)?;
     let label_dict_section = find_section(footer, section_kind::LABEL_DICT)
         .ok_or(SegmentError::MissingSection("LABEL_DICT"))?;
     let series_ids_section = find_section(footer, section_kind::SERIES_IDS)
@@ -2278,6 +2280,7 @@ pub fn decode_catalog_v4_charged(
 
     decode_catalog_v4_from_decoded(
         footer,
+        version,
         &dict_bytes,
         &dict_index,
         &series_ids,
@@ -2296,8 +2299,10 @@ pub fn decode_catalog_v4_charged(
 /// straight in here means those two sections are not decompressed a second
 /// time. SERIES_META is decompressed exactly once, by whichever caller
 /// holds the raw section bytes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_catalog_v4_from_decoded(
     footer: &Footer,
+    version: SegmentVersion,
     dict_bytes: &[u8],
     dict_index: &[(usize, usize)],
     series_ids: &[[u8; 16]],
@@ -2317,7 +2322,7 @@ pub(crate) fn decode_catalog_v4_from_decoded(
     let value_ord =
         parse_value_ord_block_all_v2(meta_bytes, &mut pos, meta_count, &schema_ref, &schemas)?;
     let mut tail = parse_series_meta_tail_v4(
-        meta_bytes, &mut pos, footer, meta_count, run_total, limits, charge,
+        meta_bytes, &mut pos, footer, version, meta_count, run_total, limits, charge,
     )?;
     check_value_kind_pages_v4(footer, &tail.value_kind, &tail.run_count, &tail.runs)?;
     let tail_provenance = provenance_bytes(&tail.per_sample_provenance);
@@ -2420,6 +2425,7 @@ fn hand_over_provenance(
 /// up front.
 pub fn decode_catalog_matching_v4(
     footer: &Footer,
+    version: u16,
     label_dict_bytes: &[u8],
     series_ids_bytes: &[u8],
     series_meta_bytes: &[u8],
@@ -2428,6 +2434,7 @@ pub fn decode_catalog_matching_v4(
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
     decode_catalog_matching_v4_charged(
         footer,
+        version,
         label_dict_bytes,
         series_ids_bytes,
         series_meta_bytes,
@@ -2441,8 +2448,10 @@ pub fn decode_catalog_matching_v4(
 /// materializes admitted to `charge` before it is allocated (see
 /// [`CatalogCharge`]). Only the matched series' provenance stays admitted
 /// once it returns.
+#[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_matching_v4_charged(
     footer: &Footer,
+    version: u16,
     label_dict_bytes: &[u8],
     series_ids_bytes: &[u8],
     series_meta_bytes: &[u8],
@@ -2450,6 +2459,7 @@ pub fn decode_catalog_matching_v4_charged(
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+    let version = admitted_version(version)?;
     let label_dict_section = find_section(footer, section_kind::LABEL_DICT)
         .ok_or(SegmentError::MissingSection("LABEL_DICT"))?;
     let series_ids_section = find_section(footer, section_kind::SERIES_IDS)
@@ -2522,6 +2532,7 @@ pub fn decode_catalog_matching_v4_charged(
         &meta_bytes,
         &mut pos,
         footer,
+        version,
         meta_count,
         run_total,
         limits,
@@ -3443,10 +3454,20 @@ mod tests {
 
         // Data still decodes correctly: the unknown section is skipped, not
         // mistaken for a known one, and every known section is unaffected.
-        let before_entries =
-            decode_catalog_v5(&before.footer, &obj, ReaderLimits::default()).expect("catalog");
-        let after_entries =
-            decode_catalog_v5(&after.footer, &spliced, ReaderLimits::default()).expect("catalog");
+        let before_entries = decode_catalog_v5(
+            &before.footer,
+            before.version,
+            &obj,
+            ReaderLimits::default(),
+        )
+        .expect("catalog");
+        let after_entries = decode_catalog_v5(
+            &after.footer,
+            after.version,
+            &spliced,
+            ReaderLimits::default(),
+        )
+        .expect("catalog");
         assert_eq!(before_entries.len(), after_entries.len());
         assert_eq!(before_entries[0].runs, after_entries[0].runs);
     }

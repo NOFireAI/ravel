@@ -1011,7 +1011,7 @@ struct StoredRun {
 fn stored_run_provenance(object: &Bytes) -> Result<HashMap<[u8; 16], Vec<StoredRun>>> {
     let limits = ReaderLimits::default();
     let loc = open_from_full(object, limits)?;
-    let entries = decode_catalog_v5(&loc.footer, object, limits)?;
+    let entries = decode_catalog_v5(&loc.footer, loc.version, object, limits)?;
     Ok(entries
         .into_iter()
         .map(|entry| {
@@ -1097,8 +1097,8 @@ fn copy_run_verbatim(object: &Bytes, run: &RunPlan) -> Result<RunInputV4> {
     let ts_page = slice_whole(object, run.ts_abs)?.to_vec();
     let page = slice_whole(object, run.page_abs)?.to_vec();
     let value_page = match run.kind {
-        ValueKind::Scalar => RunValuePageV4::Scalar(page),
-        ValueKind::Histogram => RunValuePageV4::Histogram(page),
+        ValueKind::Scalar | ValueKind::DeltaScalar => RunValuePageV4::Scalar(page),
+        ValueKind::Histogram | ValueKind::DeltaHistogram => RunValuePageV4::Histogram(page),
     };
     Ok(RunInputV4 {
         created_unix_ns: run.created_unix_ns,
@@ -1338,7 +1338,7 @@ pub async fn build_rewrite(
                 };
 
                 match run.kind {
-                    ValueKind::Scalar => {
+                    ValueKind::Scalar | ValueKind::DeltaScalar => {
                         let mut scratch = Vec::new();
                         let mut timestamps = Vec::new();
                         let mut values = Vec::new();
@@ -1401,7 +1401,7 @@ pub async fn build_rewrite(
                             });
                         }
                     }
-                    ValueKind::Histogram => {
+                    ValueKind::Histogram | ValueKind::DeltaHistogram => {
                         let samples = decode_run_histogram_pages(
                             &series_id,
                             &entry,
@@ -1462,6 +1462,7 @@ pub async fn build_rewrite(
                 SeriesInputV7 {
                     series_id,
                     labels,
+                    value_kind: first.kind,
                     runs: runs_out,
                 },
             ));
@@ -3302,7 +3303,7 @@ async fn output_erased_leak(
                 let ts_page = slice_whole(&whole, run.ts_abs)?;
                 let val_page = slice_whole(&whole, run.page_abs)?;
                 let surviving_ts: Vec<i64> = match run.kind {
-                    ValueKind::Scalar => {
+                    ValueKind::Scalar | ValueKind::DeltaScalar => {
                         let mut scratch = Vec::new();
                         let mut timestamps = Vec::new();
                         let mut values = Vec::new();
@@ -3318,7 +3319,7 @@ async fn output_erased_leak(
                         )?;
                         timestamps
                     }
-                    ValueKind::Histogram => decode_run_histogram_pages(
+                    ValueKind::Histogram | ValueKind::DeltaHistogram => decode_run_histogram_pages(
                         &series.series_id,
                         &entry,
                         ts_page.as_ref(),
@@ -4653,6 +4654,7 @@ mod tests {
         SeriesInputV3 {
             series_id: series_id(metric),
             labels: labels(metric),
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 samples
                     .iter()

@@ -167,6 +167,10 @@ fn v4_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
         v3.push(SeriesInputV3 {
             series_id: sid,
             labels: ls,
+            value_kind: match &values {
+                SeriesValues::Scalar(_) => ravel_segment::ValueKind::Scalar,
+                SeriesValues::Histogram(_) => ravel_segment::ValueKind::Histogram,
+            },
             values,
         });
     }
@@ -176,8 +180,8 @@ fn v4_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
     let obj = written.bytes.as_ref();
     let loc = open_from_full(obj, ReaderLimits::default()).expect("open v5 source");
     let footer = &loc.footer;
-    let entries =
-        decode_catalog_v5(footer, obj, ReaderLimits::default()).expect("decode v5 source catalog");
+    let entries = decode_catalog_v5(footer, loc.version, obj, ReaderLimits::default())
+        .expect("decode v5 source catalog");
 
     let ts_section = footer.sections.iter().find(|s| s.kind == TS_PAGES).unwrap();
     let val_section = footer.sections.iter().find(|s| s.kind == VAL_PAGES);
@@ -191,13 +195,13 @@ fn v4_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
             let ts_abs = (ts_section.offset + ts_off) as usize;
             let ts_page = obj[ts_abs..ts_abs + ts_len as usize].to_vec();
             let value_page = match e.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     let vs = val_section.expect("val section for scalar");
                     let (o, l) = run.val_page;
                     let a = (vs.offset + o) as usize;
                     RunValuePageV4::Scalar(obj[a..a + l as usize].to_vec())
                 }
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     let hs = hist_section.expect("hist section for histogram");
                     let (o, l) = run.hist_page;
                     let a = (hs.offset + o) as usize;
@@ -207,6 +211,7 @@ fn v4_inputs(n: usize, hist_every: usize) -> Vec<SeriesInputV4> {
             SeriesInputV4 {
                 series_id: e.entry.series_id,
                 labels: e.entry.labels.clone(),
+                value_kind: e.entry.value_kind,
                 runs: vec![RunInputV4 {
                     created_unix_ns: 1_000 + (e.entry.min_ts_ns % 97),
                     writer_epoch: 1,
@@ -263,8 +268,14 @@ fn sparse_probe_runs(obj: &[u8]) -> Vec<(SeriesId, Vec<ravel_segment::RunEntry>)
         let stored = &chunks_stored[fo..fo + cl.frame_stored_len as usize];
         let frame = verify_and_decompress_chunk_frame(stored, &cl, ReaderLimits::default())
             .expect("frame crc + decompress");
-        let runs = decode_chunk_runs(&frame, cl.row_in_chunk, footer, ReaderLimits::default())
-            .expect("decode chunk runs");
+        let runs = decode_chunk_runs(
+            &frame,
+            cl.row_in_chunk,
+            footer,
+            loc.version,
+            ReaderLimits::default(),
+        )
+        .expect("decode chunk runs");
         out.push((SeriesId(target), runs));
     }
     out
@@ -275,7 +286,8 @@ fn sparse_probe_matches_whole_catalog() {
     for hist_every in [0usize, 5] {
         let v5 = build_v5(SPARSE_N, hist_every);
         let loc = open_from_full(&v5, ReaderLimits::default()).unwrap();
-        let whole = decode_catalog_v5(&loc.footer, &v5, ReaderLimits::default()).unwrap();
+        let whole =
+            decode_catalog_v5(&loc.footer, loc.version, &v5, ReaderLimits::default()).unwrap();
         // Index the whole-catalog runs by series id.
         let mut by_id: std::collections::HashMap<SeriesId, &Vec<ravel_segment::RunEntry>> =
             std::collections::HashMap::new();
@@ -322,9 +334,9 @@ proptest! {
             ReaderLimits::default(),
         )
         .unwrap();
-        let runs = decode_chunk_runs(&frame, cl.row_in_chunk, footer, ReaderLimits::default()).unwrap();
+        let runs = decode_chunk_runs(&frame, cl.row_in_chunk, footer, loc.version, ReaderLimits::default()).unwrap();
 
-        let whole = decode_catalog_v5(footer, v5, ReaderLimits::default()).unwrap();
+        let whole = decode_catalog_v5(footer, loc.version, v5, ReaderLimits::default()).unwrap();
         let expected = whole
             .iter()
             .find(|e| e.entry.series_id == SeriesId(target))
@@ -407,7 +419,7 @@ fn dense_run_total_live_budget_rejects_disproportionate_allocation() {
         max_section_uncompressed_bytes: meta_section.uncompressed_len,
         ..ReaderLimits::default()
     };
-    let result = decode_catalog_v5(&footer, &v5, tight);
+    let result = decode_catalog_v5(&footer, loc.version, &v5, tight);
     assert_eq!(
         result.err(),
         Some(SegmentError::RunTotalLiveBudgetExceeded {
@@ -457,7 +469,7 @@ fn chunk_run_total_live_budget_rejects_disproportionate_allocation() {
         max_section_uncompressed_bytes: cl.frame_uncompressed_len,
         ..ReaderLimits::default()
     };
-    let result = decode_chunk_runs(&frame, cl.row_in_chunk, footer, tight);
+    let result = decode_chunk_runs(&frame, cl.row_in_chunk, footer, loc.version, tight);
     assert_eq!(
         result.err(),
         Some(SegmentError::RunTotalLiveBudgetExceeded {
@@ -583,7 +595,7 @@ fn tampered_run_total_fails_with_run_count_sum_mismatch() {
     refix_after_inplace_tamper(&mut v5, SERIES_META_CHUNKS);
 
     let loc2 = open_from_full(&v5, ReaderLimits::default()).expect("footer still valid");
-    let err = decode_catalog_v5(&loc2.footer, &v5, ReaderLimits::default())
+    let err = decode_catalog_v5(&loc2.footer, loc2.version, &v5, ReaderLimits::default())
         .expect_err("tampered run_total must be rejected");
     assert!(
         matches!(err, SegmentError::RunCountSumMismatch { .. }),
@@ -640,7 +652,7 @@ fn corrupt_series_idx_chunk_chain_fails_to_parse() {
 
     // The whole-catalog decode path goes through the same parse and must
     // fail the same way, not silently drop series or answer any id absent.
-    let err2 = decode_catalog_v5(&loc2.footer, &v5, ReaderLimits::default())
+    let err2 = decode_catalog_v5(&loc2.footer, loc2.version, &v5, ReaderLimits::default())
         .expect_err("whole-catalog decode must also fail closed");
     assert!(matches!(err2, SegmentError::BadSparseIndex(_)));
 }
@@ -801,8 +813,13 @@ fn chunk_frame_trailing_value_ord_bytes_fail_closed() {
 
     let tampered = body;
     let loc2 = open_from_full(&tampered, ReaderLimits::default()).expect("footer still valid");
-    let err = decode_catalog_v5(&loc2.footer, &tampered, ReaderLimits::default())
-        .expect_err("trailing value_ord bytes must be rejected");
+    let err = decode_catalog_v5(
+        &loc2.footer,
+        loc2.version,
+        &tampered,
+        ReaderLimits::default(),
+    )
+    .expect_err("trailing value_ord bytes must be rejected");
     assert!(
         matches!(err, SegmentError::BadBlockLen),
         "expected BadBlockLen, got {err:?}"

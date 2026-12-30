@@ -3177,6 +3177,7 @@ async fn fixture_f() -> FoldedL1 {
                     .map(|&(i, (id, labels))| SeriesInputV3 {
                         series_id: *id,
                         labels: labels.clone(),
+                        value_kind: ravel_segment::ValueKind::Scalar,
                         values: SeriesValues::Scalar(
                             (0..10 * (1 + i as u64 % 5))
                                 .map(|k| {

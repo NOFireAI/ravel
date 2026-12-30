@@ -12134,7 +12134,9 @@ mod tests {
             let got = store.get(&key, GetRange::Full).await.expect("get part");
             let object = got.data;
             let loc = open_from_full(&object, limits).expect("open part");
-            for entry in decode_catalog_v5(&loc.footer, &object, limits).expect("decode catalog") {
+            for entry in decode_catalog_v5(&loc.footer, loc.version, &object, limits)
+                .expect("decode catalog")
+            {
                 out.push(entry.entry.labels);
             }
         }

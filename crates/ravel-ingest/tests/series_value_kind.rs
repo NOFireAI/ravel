@@ -117,8 +117,8 @@ async fn live_series(
             .expect("get data object")
             .data;
         let loc = ravel_segment::open_from_full(&bytes, limits).expect("open segment");
-        let entries =
-            ravel_segment::decode_catalog_v5(&loc.footer, &bytes, limits).expect("decode catalog");
+        let entries = ravel_segment::decode_catalog_v5(&loc.footer, loc.version, &bytes, limits)
+            .expect("decode catalog");
         assert_eq!(entries.len(), 1, "the segment holds one series");
         segments.push(
             entries

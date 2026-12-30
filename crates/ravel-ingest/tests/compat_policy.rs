@@ -1,4 +1,4 @@
-//! The activation policy on the log and span write paths (ADR-4233
+//! The activation policy on the log, span and metric write paths (ADR-4233
 //! decisions 2 and 3), through the public router API: a view naming a version
 //! this build cannot write refuses at admission, a view that went stale
 //! before the write arrived refuses it at admission with nothing buffered
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use common::{TestClock, tenant};
+use common::{TestClock, build_labels, tenant};
 use ravel_catalog::compat::{
     COMPAT_VIEW_HORIZON_NS, FAMILY_RLOG, FAMILY_RSEG, FAMILY_RSPAN, create_compat,
 };
@@ -23,7 +23,8 @@ use ravel_catalog::{
 use ravel_commit::record;
 use ravel_ingest::{
     CompatPublishRefusal, CompatRefusalSnapshot, FormatFamily, IngestCompatPolicy, IngestConfig,
-    LogIngestRouter, LogWriteError, PendingAckBudget, SpanIngestRouter, SpanWriteError, WriteMode,
+    IngestPoint, IngestRouter, IngestValue, LogIngestRouter, LogWriteError, PendingAckBudget,
+    SpanIngestRouter, SpanWriteError, WriteMode,
 };
 use ravel_logseg::stream_attrs_bytes;
 use ravel_object_store::memory::MemoryStore;
@@ -33,7 +34,7 @@ use ravel_otlp::traces_normalize::NormalizedSpan;
 use ravel_proto::sys::v1 as sysproto;
 use ravel_rspan::StatusCode;
 use ravel_types::logstream::{AttrValue, log_stream_id};
-use ravel_types::{Signal, TenantId};
+use ravel_types::{METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantId};
 
 const BASE_NS: i64 = 1_700_000_000_000_000_000;
 
@@ -423,4 +424,68 @@ async fn log_and_span_flushes_under_a_fresh_baseline_view_publish_at_current() {
         vec![rspan]
     );
     assert_eq!(router.metrics_snapshot().compat_publish_refused.total(), 0);
+}
+
+/// A metric flush writes the active `rseg` version: 7 while 7 is active,
+/// though this build also writes 8, and 8 once 8 is active, though no series
+/// in it is delta. The commit record and the object's trailer both say so.
+///
+/// Flushing at `SegmentVersion::WINDOW`'s newest version instead of the granted
+/// one fails the 7 case.
+#[tokio::test]
+async fn a_metric_flush_writes_the_active_rseg_version() {
+    let acme = tenant("acme");
+    for active in [7u32, 8] {
+        let (store, _, policy) = setup(&acme, Signal::Metrics, FAMILY_RSEG, active).await;
+        let router = IngestRouter::new(
+            config(),
+            store.clone() as Arc<dyn ObjectStoreBackend>,
+            Signal::Metrics,
+            TestClock::new(BASE_NS),
+            Arc::new(PendingAckBudget::new(0)),
+        )
+        .with_compat_policy(Some(policy))
+        .expect("no publish bound");
+        let labels = build_labels(&[(METRIC_NAME_LABEL, "requests")]);
+        router
+            .write_values(
+                acme.clone(),
+                vec![IngestPoint {
+                    series_id: SeriesId::compute(&acme, "requests", &labels).expect("series id"),
+                    labels: Arc::new(labels),
+                    value: IngestValue::Scalar(Sample {
+                        ts_ns: BASE_NS,
+                        value: 1.5,
+                    }),
+                }],
+                WriteMode::StrictArrival,
+                ACK_DEADLINE,
+            )
+            .await
+            .expect("written");
+        assert_eq!(
+            committed_versions(&store, &acme, Signal::Metrics).await,
+            vec![active]
+        );
+        let mut trailers = Vec::new();
+        for key in objects(&store, &acme, Signal::Metrics).await {
+            if key.contains("/l0/") {
+                let object = store
+                    .get(&key, ravel_object_store::GetRange::Full)
+                    .await
+                    .expect("data object")
+                    .data;
+                let limits = ravel_segment::ReaderLimits::default();
+                let loc = ravel_segment::open_from_full(&object, limits).expect("open");
+                let entries =
+                    ravel_segment::decode_catalog_v5(&loc.footer, loc.version, &object, limits)
+                        .expect("catalog");
+                let kinds: Vec<_> = entries.iter().map(|e| e.entry.value_kind).collect();
+                assert_eq!(kinds, vec![ravel_segment::ValueKind::Scalar]);
+                trailers.push(u32::from(loc.version));
+            }
+        }
+        assert_eq!(trailers, vec![active]);
+        assert_eq!(router.metrics_snapshot().compat_publish_refused.total(), 0);
+    }
 }

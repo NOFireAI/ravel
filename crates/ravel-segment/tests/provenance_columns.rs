@@ -95,6 +95,7 @@ fn absent_columns_are_free() {
         SeriesInputV4 {
             series_id: id0,
             labels: labels("a"),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![
                 encode_run_v4(&id0, 10, 1, 1, &scalar_samples(&[(100, 1.0), (200, 2.0)]))
                     .expect("run"),
@@ -103,6 +104,7 @@ fn absent_columns_are_free() {
         SeriesInputV4 {
             series_id: id1,
             labels: labels("b"),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![encode_run_v4(&id1, 20, 1, 2, &scalar_samples(&[(150, 3.0)])).expect("run")],
         },
     ];
@@ -112,6 +114,7 @@ fn absent_columns_are_free() {
         SeriesInputV7 {
             series_id: id0,
             labels: labels("a"),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![run_with_prov(
                 &id0,
                 10,
@@ -124,6 +127,7 @@ fn absent_columns_are_free() {
         SeriesInputV7 {
             series_id: id1,
             labels: labels("b"),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![run_with_prov(&id1, 20, 1, 2, &[(150, 3.0)], None)],
         },
     ];
@@ -220,6 +224,7 @@ fn provenance_round_trips_through_sparse_chunked_form() {
             series_v7.push(SeriesInputV7 {
                 series_id: id,
                 labels: labels(&name),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![run_with_prov(
                     &id,
                     40,
@@ -233,6 +238,7 @@ fn provenance_round_trips_through_sparse_chunked_form() {
             series_v7.push(SeriesInputV7 {
                 series_id: id,
                 labels: labels(&name),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![run_with_prov(&id, 40, 1, 1, &[(100 + i as i64, 1.0)], None)],
             });
         }
@@ -251,8 +257,13 @@ fn provenance_round_trips_through_sparse_chunked_form() {
     // Sanity: this really is the sparse (chunked) form, not the whole-section
     // one, so the assertion below exercises the chunk rebuild.
     assert!(loc.footer.series_count >= V5_SPARSE_THRESHOLD);
-    let entries = decode_catalog_v5(&loc.footer, &written.bytes, ReaderLimits::default())
-        .expect("decode sparse catalog");
+    let entries = decode_catalog_v5(
+        &loc.footer,
+        loc.version,
+        &written.bytes,
+        ReaderLimits::default(),
+    )
+    .expect("decode sparse catalog");
     assert_eq!(entries.len(), N);
 
     for i in 0..N {
@@ -302,6 +313,7 @@ fn provenance_round_trips_with_duplicate_timestamps_in_one_run() {
     let series_v7 = vec![SeriesInputV7 {
         series_id: id,
         labels: labels("dup"),
+        value_kind: ravel_segment::ValueKind::Scalar,
         runs: vec![run_with_prov(
             &id,
             50,
@@ -320,8 +332,13 @@ fn provenance_round_trips_with_duplicate_timestamps_in_one_run() {
     )
     .expect("write");
     let loc = open_from_full(&written.bytes, ReaderLimits::default()).expect("open");
-    let entries =
-        decode_catalog_v5(&loc.footer, &written.bytes, ReaderLimits::default()).expect("decode");
+    let entries = decode_catalog_v5(
+        &loc.footer,
+        loc.version,
+        &written.bytes,
+        ReaderLimits::default(),
+    )
+    .expect("decode");
     let e = entries
         .iter()
         .find(|e| e.entry.series_id == id)
@@ -353,6 +370,7 @@ proptest! {
             series_v7.push(SeriesInputV7 {
                 series_id: id,
                 labels: labels(&format!("m{i}")),
+                value_kind: ravel_segment::ValueKind::Scalar,
                 runs: vec![run_with_prov(&id, created, 1, 1, samples, prov.clone())],
             });
             expected.push((id, prov.clone(), samples.len()));
@@ -368,7 +386,7 @@ proptest! {
         .expect("write_v7_with_provenance");
 
         let loc = open_from_full(&written.bytes, ReaderLimits::default()).expect("open");
-        let entries = decode_catalog_v5(&loc.footer, &written.bytes, ReaderLimits::default())
+        let entries = decode_catalog_v5(&loc.footer, loc.version, &written.bytes, ReaderLimits::default())
             .expect("decode catalog");
 
         let any_prov = expected.iter().any(|(_, p, _)| p.is_some());
@@ -426,6 +444,7 @@ fn object_with_flagged(series: usize, flagged: &[usize]) -> Vec<u8> {
         series_v7.push(SeriesInputV7 {
             series_id: id,
             labels: labels(&format!("m{i:05}")),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![run],
         });
     }
@@ -446,7 +465,7 @@ fn limits_for_provenance_bound(bound: u64) -> ReaderLimits {
 
 fn decode_with(bytes: &[u8], limits: ReaderLimits) -> Result<usize, SegmentError> {
     let loc = open_from_full(bytes, limits)?;
-    Ok(decode_catalog_v5(&loc.footer, bytes, limits)?.len())
+    Ok(decode_catalog_v5(&loc.footer, loc.version, bytes, limits)?.len())
 }
 
 /// `max_provenance_samples` is the largest flagged-sample total a real object
