@@ -3560,7 +3560,7 @@ impl SegmentFetcher {
     /// provenance resolution as the scalar path (L0: one unit per series, runs
     /// concatenated, segment provenance; L1: one unit per (series, run), each
     /// run's own provenance). These are the histogram-kind entries the scalar
-    /// path's `ValueKind::Scalar` filter drops.
+    /// path's `PageKinds::Scalar` filter drops.
     async fn fetch_histogram_runs(
         &self,
         tenant_hash: TenantHash,
@@ -4281,8 +4281,8 @@ impl RunHistogramDecode {
 /// tenant/shard/ingest_hour/input_set_hash/part_index against the record,
 /// the L1 analog of ADR-0010 §7). A part has no writer
 /// identity, so these five fields plus `level == 1` are the identity.
-/// ADR-0027 leaves v5 the only version, so there is no format-version field
-/// to check here beyond what `open_from_suffix` already enforced.
+/// The format version is not checked here: `open_from_suffix` has already
+/// refused one outside the reader window.
 fn verify_l1_identity(
     footer: &Footer,
     tenant_hash: TenantHash,
