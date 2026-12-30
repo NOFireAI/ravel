@@ -90,7 +90,8 @@ custom header.
 ### 2. Routes served
 
 (The recorded-fixture amendment below changes the v2 trace row and drops
-the v1 tag routes.)
+the v1 tag routes. The merged-attributes amendment replaces the encoder's
+round-trip property.)
 
 | Route | Behaviour |
 |---|---|
@@ -135,7 +136,8 @@ builder's own output.
 ### 3. Search is a closed TraceQL subset, not a TraceQL engine
 
 (The recorded-fixture amendment below widens the subset and fixes the
-response fields.)
+response fields. The merged-attributes amendment states what an attribute
+condition matches, which is not what Tempo matches.)
 
 `GET /tempo/api/search` accepts either `q` or the legacy `tags`,
 `minDuration` and `maxDuration` parameters, plus `limit`, `start`, `end`
@@ -248,6 +250,10 @@ the byte size and `docs/reference/mcp.md` move in the same change.
 
 ### 8. Scope and tests
 
+(The recorded-fixture amendment below moves the reachability test to the
+v2 route, and the merged-attributes amendment defines what "equals the
+ingested one" means.)
+
 - No persistent format, proto schema, key layout or series identity
   changes.
 - Pre-registered figure for step 4, on the ADR-2983 Stage 0 corpus (548
@@ -320,7 +326,7 @@ the byte size and `docs/reference/mcp.md` move in the same change.
 
 ## Amendment (#5708): what Grafana sends, from a recorded fixture
 
-<!-- amendment-applies: sections="2. Routes served|3. Search is a closed TraceQL subset, not a TraceQL engine|4. Tags are answered from what the scan can prove" pointer="recorded-fixture amendment" -->
+<!-- amendment-applies: sections="2. Routes served|3. Search is a closed TraceQL subset, not a TraceQL engine|4. Tags are answered from what the scan can prove|8. Scope and tests" pointer="recorded-fixture amendment" -->
 
 Grafana 13.4.1 was run against Tempo v3.0.0 through a recording proxy on
 2026-12-30. The pairs are in
@@ -391,3 +397,69 @@ provisional. Where it differs from decisions 2, 3 and 4, it wins.
   TraceQL tab until tag names are enumerated.
 - Grafana with streaming enabled. It is off by default and the `/tempo`
   routes do not serve it.
+
+## Amendment (review of #5706): stored span attributes are one merged string map
+
+<!-- amendment-applies: sections="2. Routes served|3. Search is a closed TraceQL subset, not a TraceQL engine|8. Scope and tests" pointer="merged-attributes amendment" -->
+
+Decisions 2, 3 and 8 were written as if a stored span kept what OTLP
+sent. It does not. Ingest merges resource, scope and span attributes into
+one map per span, with resource winning over scope and scope over span
+(`merge_attrs`, `crates/ravel-rspan/src/record.rs`), and stores every
+value as a string, rejecting array and key-value-list values
+(`convert_value`, `crates/ravel-otlp/src/traces_normalize.rs`). The
+dropped-attribute, dropped-event and dropped-link counts are not stored.
+The `spans` table exposes that one `attrs` map and a `service_name`
+column. Nothing in this ADR changes the stored form.
+
+### What the trace routes return
+
+The encoder places attributes by a fixed rule, because the stored row
+does not say where they came from:
+
+- `service.name` goes on the resource. Spans are grouped into one
+  resource per service name.
+- Every other attribute goes on the span, as a string value.
+- Each resource has one scope with no name and no attributes.
+
+So a trace read back differs from the trace sent in these ways, and the
+guide lists them: resource and scope attributes other than `service.name`
+appear on each span; numbers, booleans and bytes appear as strings; a
+span attribute that a resource or scope attribute of the same key
+shadowed at ingest is gone; scope name and version, array and
+key-value-list attributes and the dropped counts are absent.
+
+The round-trip property in decision 2 and the assertion in decision 8 are
+replaced by this: the spans a trace route returns equal the ingested
+spans after the ingest normalizer and the placement rule above are
+applied to them. The test computes that expected value from the ingested
+request with the normalizer the server uses, and compares ids, parent,
+name, times, status, events, links, service name and the attribute map
+exactly.
+
+### What an attribute condition matches
+
+In decision 3 and its amendment, `span.<key>`, `resource.<key>` and
+`.<key>` all mean the same thing: the span's stored attribute map holds
+`<key>` with that string value. `resource.service.name` alone reads the
+`service_name` column. This differs from Tempo in three ways, each a
+deliberate, stated deviation and not an error:
+
+- The scope prefix does not restrict where the attribute was set.
+  `{resource.http.method="POST"}` matches a span whose `http.method` was
+  a span attribute.
+- A span attribute shadowed by a resource or scope attribute of the same
+  key matches on the shadowing value.
+- Values compare as strings. `{span.http.status_code="200"}` matches an
+  integer 200. A numeric literal (`span.http.status_code=200`) stays
+  refused, as decision 3 says.
+
+The same holds for `!=` and for `q` on the tag value route. The
+deviation is visible in two places: `docs/guides/traces.md` states it
+beside the search route, and every search and tag response carries
+`"attributeScopes":"merged"` in its `metrics` object. Refusing the
+scoped forms was the alternative; it loses because the builder writes
+`span.<key>` for every tag filter, so refusing them refuses the builder.
+
+Within that definition the rule of decision 3 stands: a query is answered
+exactly against the stored map or refused.

@@ -39,6 +39,12 @@ services, one with an error status.
 - Tag values: `GET /api/v2/search/tag/<scoped tag>/values?limit=5000&tag=<scoped tag>`,
   with `q=<TraceQL of the other filters>` once any filter is set.
 
+- TraceQL tab with a bare trace id as the query:
+  `GET /api/search?q=<32 hex>&start=&end=`, with no `limit`. Tempo answers
+  400 with a parse error. The recording made this request by posting a
+  `traceql` query to Grafana's query API; the Explore page itself routes
+  a bare id to the trace route above.
+
 Grafana did not call `/api/traces/<id>`, `/api/status/buildinfo` or the v1
 tag routes. Their pairs are `direct`.
 
@@ -54,3 +60,6 @@ tag routes. Their pairs are `direct`.
    Explore search builder empty, with every field set, and with two
    values in one field.
 6. Send the `direct` requests with curl through port 3299.
+7. Run `python3 build_fixture.py record.jsonl` and save its output as the
+   fixture. It marks each pair's `client`, keeps only the `Accept` header
+   and drops repeats.
