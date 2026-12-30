@@ -137,7 +137,8 @@ builder's own output.
 
 (The recorded-fixture amendment below widens the subset and fixes the
 response fields. The merged-attributes amendment states what an attribute
-condition matches, which is not what Tempo matches.)
+condition matches, which is not what Tempo matches. The round-two
+amendment states the window of the second read.)
 
 `GET /tempo/api/search` accepts either `q` or the legacy `tags`,
 `minDuration` and `maxDuration` parameters, plus `limit`, `start`, `end`
@@ -210,6 +211,9 @@ Join key transfer is not in this ADR. ADR-2983 already decides it and
 
 ### 7. MCP tool `ravel_correlate_signals`
 
+(The round-two amendment below fixes the alert window, the logs window
+and the eval case.)
+
 One call, one of three starting points, one answer.
 
 Input: exactly one of `alert_id`, `trace_id`, or `service` with
@@ -250,7 +254,8 @@ the byte size and `docs/reference/mcp.md` move in the same change.
 
 ### 8. Scope and tests
 
-(The recorded-fixture amendment below moves the reachability test to the
+(The round-two amendment below replaces the pre-registered figure for
+step 4. The recorded-fixture amendment below moves the reachability test to the
 v2 route, and the merged-attributes amendment defines what "equals the
 ingested one" means.)
 
@@ -347,6 +352,8 @@ provisional. Where it differs from decisions 2, 3 and 4, it wins.
 
 ### Changed
 
+(The round-two amendment below withdraws `!=` from item 2.)
+
 1. **Grafana reads a trace from the v2 route as protobuf.** It sends
    `GET /api/v2/traces/{id}?start=&end=` with `Accept:
    application/protobuf` and never calls the v1 route. The body is a
@@ -414,6 +421,9 @@ column. Nothing in this ADR changes the stored form.
 
 ### What the trace routes return
 
+(The round-two amendment below takes the reserved keys and the scope out
+of the span's attributes.)
+
 The encoder places attributes by a fixed rule, because the stored row
 does not say where they came from:
 
@@ -439,6 +449,8 @@ exactly.
 
 ### What an attribute condition matches
 
+(The round-two amendment below withdraws `!=`.)
+
 In decision 3 and its amendment, `span.<key>`, `resource.<key>` and
 `.<key>` all mean the same thing: the span's stored attribute map holds
 `<key>` with that string value. `resource.service.name` alone reads the
@@ -463,3 +475,96 @@ scoped forms was the alternative; it loses because the builder writes
 
 Within that definition the rule of decision 3 stands: a query is answered
 exactly against the stored map or refused.
+
+## Amendment (review of #5706, round two): windows, the cost figure, reserved keys
+
+<!-- amendment-applies: sections="3. Search is a closed TraceQL subset, not a TraceQL engine|7. MCP tool `ravel_correlate_signals`|8. Scope and tests" pointer="round-two amendment" -->
+
+### The trace routes decode the reserved keys
+
+Ingest stores span kind, trace state, flags, events and links in the
+attribute map under five reserved keys (`RESERVED_ATTR_KEYS`,
+`crates/ravel-otlp/src/traces_normalize.rs`), and scope name and version
+as `otel.scope.name` and `otel.scope.version`. The encoder does not
+return any of them as span attributes:
+
+- `_kind`, `_trace_state` and `_flags` are decoded into the span's kind,
+  trace state and flags.
+- Events and links are built from `_events_raw` and `_links_raw`, which
+  keep array and key-value-list attributes the `events` column drops.
+- `otel.scope.name` and `otel.scope.version` go back on the scope. Spans
+  are grouped by service name, then by scope name and version.
+
+So scope name and version are not lost, and the list of differences in
+the merged-attributes amendment loses that item. The comparison in the
+reachability test adds kind, trace state, flags and scope.
+
+The `/tempo` trace routes take an id of 1 to 32 hex characters and pad it
+on the left with zeros. Tempo v3.0.0 answers 200 for the 30-character
+form of the recorded trace id, and its own search results carry ids in
+that form.
+
+### `!=` is withdrawn
+
+The recorded-fixture amendment added `!=`, and neither it nor the
+merged-attributes amendment said whether a span without the key matches.
+The builder's default operator is `=` and no recorded request carries
+`!=`. It is out of the subset and refused with a 400, like the regex
+operators, until a recorded Tempo answer fixes its meaning.
+
+### The second search read uses the request's window
+
+The read that fetches root spans and time bounds for the matched trace
+ids uses the same `start` and `end` as the first. A root span outside the
+window gives no root fields, and `durationMs` covers the spans inside the
+window.
+
+### The alert window is one episode
+
+An `alert_id` is a hash of the rule and its labels, so it is the same
+across every firing. Step 1 does not read all transitions of the id. It
+takes one episode: the latest run of pending and firing transitions, from
+the first transition after the previous resolved one to the next resolved
+one, or to now. With `time_range`, it is the latest episode that overlaps
+the range. The window is 15 minutes before the episode's first transition
+to its end, cut to at most 6 hours ending at the episode's end, and the
+answer states the window used and whether it was cut.
+
+### The logs window for a `trace_id` start
+
+With `trace_id` and no `time_range`, step 4 reads logs from 5 minutes
+before the earliest span found to 5 minutes after the latest span end.
+If the lookup finds no span there is no window, the logs step is skipped
+and the answer says so. The tool does not read logs over the whole
+tenant.
+
+### The pre-registered figure for step 4
+
+Decision 8's band (fewer than 548 objects, under 190 MB at 20 ids) was
+extrapolated from the one-id list and is withdrawn. The same run measured
+a 100-id list, and it does not scale that way:
+
+| Literal `trace_id IN` list on logs | objects opened | wire bytes | source |
+|---|---|---|---|
+| 1 id | 1 of 548 | 4,835,567 | ADR-2983 Stage 3 figures, `logs_trace_in_1`, run `investigations-20261106T154511Z-47463-23195` |
+| 100 ids | 548 of 548 (520 by the tier-1 probe, 28 scanned) | 1,051,558,209 | same run, `logs_trace_in_100` |
+| join, any build size | 548 of 548 | 3,806,990,963 | same run, Journey C logs scan |
+
+No list between 1 and 100 ids was measured, so there is no figure for the
+tool's default of 5 ids or its cap of 20. The band is therefore set
+against a twin and marked predicted: on that corpus, the logs phase of a
+tool call that resolves N ids moves no more than 1.1 times the wire bytes
+and opens no more objects than a literal `trace_id IN` list of the same N
+ids run as SQL in the same pass, at N = 1, 5 and 20. A miss is any figure
+above that. The N = 1 twin must also sit inside the measured one-id row
+above. The task that ships the tool runs the three twins and reports
+them; until then the tool's logs cost at 5 and 20 ids is unknown, and at
+20 ids it may be hundreds of megabytes.
+
+### The eval case
+
+`benchmarks/mcp-eval/corpus/D3.json` asks for a SQL join and expects the
+refusal, with its expectation in `benchmarks/mcp-eval/expected/D3.json`.
+The MCP SQL tools still refuse a statement that names two tables, so D3
+stays as it is. The tool gets a new case in the same journey, with its
+own corpus and expected files.
