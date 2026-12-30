@@ -1107,32 +1107,49 @@ marker (ADR-2993, erasure amendment):
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
   WARN line. A third condition covers the metrics rollup, whose rows hold
   sample values (ADR-4747, the metrics rollup amendment). It is judged on the
-  same HEAD, for a chain whose superseded objects that HEAD no longer names,
-  and a HEAD that names no rollup manifest meets it. `.done` is withheld while
-  either of these holds:
+  same HEAD, for each request the entry check left open that a live rewrite
+  record names in a bucket without a retention tombstone. It does not need a
+  superseded input to be left: the superseded-input sweep deletes those without
+  reading the manifest, and a rollup part built from them can outlive them. An
+  absent HEAD, and one that names no rollup manifest, meet it. `.done` is
+  withheld while any of these holds:
 
   - **A stale day.** The manifest lists a day whose ingest-hour range holds a
     bucket the request rewrote, and at least one of the day's hours has a
     coverage digest that differs from the one that HEAD's own snapshot entries
     give. The hold ends at the first pass that reads a HEAD whose manifest no
-    longer lists such a day, or that names no manifest. A fold that drops the
-    day publishes that HEAD; the fold of this build refuses to replace a HEAD
-    that names a manifest, so it drops none. The entries of the hour are
+    longer lists such a day, or that names no manifest, and not when the
+    superseded inputs are deleted
+    (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A fold that
+    drops the day publishes that HEAD; the fold of this build refuses to replace
+    a HEAD that names a manifest, so it drops none. The entries of the hour are
     already the rewritten ones, so the pass queues no hour for a refold.
   - **An unreadable manifest.** The manifest is missing, its GET fails, its
     bytes are not the ones HEAD names, it fails to decode or a checksum, a
     newer build wrote it, or it names another tenant. The hold ends at the
-    first pass that reads the manifest, or that reads a HEAD naming another
-    one it can read, or none. A manifest from a newer build needs a build that
-    reads it.
+    first pass that can use the manifest HEAD names and finds no stale day in
+    it, or that reads a HEAD that names none. Deleting the superseded inputs
+    does not end it
+    (`the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`). A
+    manifest from a newer build needs a build that reads it.
+  - **An unreadable HEAD.** With no superseded input left to check, HEAD does
+    not decode, is of a newer version, or names another tenant or signal, or a
+    snapshot part it names cannot be read when a day has to be compared
+    (`an_undecodable_head_withholds_done_for_an_ungated_request`).
 
-  Either way the request is counted on
+  In each case the request is counted on
   `ravel_maintain_erasure_requests_blocked_by_head`, and each pass that holds
   it logs a WARN line, `erasure completion withheld by the rollup manifest the
   catalog HEAD names`, whose `cause` is `stale_rollup_day` or
-  `rollup_manifest_unreadable`. The condition costs one GET of the manifest
-  per HEAD read, and no other request
-  (`completion_reads_the_rollup_manifest_once_per_head_read`). A bucket
+  `rollup_manifest_unreadable`, or `erasure completion withheld by a catalog
+  HEAD that cannot be read`, whose `cause` is `catalog_head_unreadable`. The
+  condition costs one GET of the manifest per HEAD read
+  (`completion_reads_the_rollup_manifest_once_per_head_read`). In a pass that
+  has no superseded input to check, it also costs the one HEAD GET, and one GET
+  of each snapshot part HEAD names when the manifest lists a day over a
+  rewritten bucket
+  (`a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get`).
+  A request no live rewrite names costs neither. A bucket
   holding a retention tombstone is passed before HEAD is read, so it reads no
   manifest either. The check is in the shipping maintain loop, and no fold
   of this build writes a HEAD that names a manifest.

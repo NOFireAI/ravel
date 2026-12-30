@@ -312,7 +312,8 @@ as four rules:
    amendment below). (For a tombstoned bucket, see the fold race
    amendment's residual 18 and the implementation correction below.) Rule 1
    has a third condition, on the rollup days HEAD's manifest lists (see the
-   metrics rollup amendment below).
+   metrics rollup amendment below, and the rollup hold correction for a
+   request with no gated chain).
 2. Completion does not wait for the stale catalog objects to be swept.
    Their deletion stays in the physical stage, with a bound counted from
    `.done` (decision (e)).
@@ -1599,7 +1600,9 @@ stand.
    or on the store.
 5. A request with no gated chain is not touched by this amendment: no
    object of its rewrites is left to name, the check reads no HEAD for it,
-   and it completes as before.
+   and it completes as before. (The third condition of rule 1 reads HEAD for
+   such a request when a live rewrite names it: see the rollup hold
+   correction below.)
 6. A request held only by this condition is counted on a gauge by signal
    and logged with its hours on every pass. It also counts on the no-route
    counter of decision (a) when this process does not fold the pair: the
@@ -2518,7 +2521,9 @@ correction below.)
   Neither that request nor a tombstoned bucket (below) gets the second
   check. On both, a fold defect is caught only by the reader, which serves
   no rollup hour whose digest differs from the entries it resolved. Rules 2
-  to 4 stand.
+  to 4 stand. (Overtaken for a request that a live rewrite names: the third
+  condition is judged for it with no gated chain too, see point 7 of the
+  rollup hold correction below. A tombstoned bucket is as stated here.)
 - **Cost (decision (a), Consequences), predicted.** One manifest GET per HEAD
   read that names a manifest. The recomputation needs the `.csnap` parts
   over the day's ingest hours. The entry check already reads every part HEAD
@@ -2543,15 +2548,17 @@ Refs: #5727, #5723, #118
 
 ## Correction (2026-12-30, #5730): what ends a rollup hold, and the exception on the `.csnap` row
 
-<!-- amendment-applies: sections="(e) Stale objects after an erasure|Amendment (2026-12-30, ADR-0118): the metrics rollup as a carrier" pointer="rollup hold correction" -->
+<!-- amendment-applies: sections="(a) Completion rule|(e) Stale objects after an erasure|Amendment (2026-12-01, #4747): a clear answer counts only from a HEAD newer than the rewrite|Amendment (2026-12-30, ADR-0118): the metrics rollup as a carrier" pointer="rollup hold correction" -->
 
 Task #5730 implements the third condition of the metrics rollup amendment and
 the sweep of ADR-0118 decision (d) rule 5. This section adds what that
-amendment left out and corrects the pointer under decision (e)'s table. It
-changes no decision and no persistent format.
+amendment left out and corrects the pointer under decision (e)'s table. Point
+7 corrects one rule of that amendment: a request with no gated chain is not
+exempt from the third condition. No persistent format changes.
 
-1. **What ends each hold.** The third condition can withhold `.done` in two
-   ways, and the amendment does not say what ends either.
+1. **What ends each hold.** The third condition can withhold `.done` in three
+   ways, and the amendment does not say what ends any of them. The deletion of
+   the request's superseded inputs ends none of them (point 7).
    - *A stale day.* The hold ends at the first pass that reads a HEAD whose
      manifest lists no day that is stale over the bucket, or that names no
      manifest. The fold that drops or rebuilds the day publishes it (ADR-0118
@@ -2563,7 +2570,11 @@ changes no decision and no persistent format.
    - *A manifest that cannot be read.* The hold ends when the manifest is
      readable, or when HEAD names another one that is, or none. For a manifest
      that a newer build wrote, that takes a build that reads its version.
-2. **Which signal shows it.** Both holds count on
+   - *A HEAD that cannot be read,* or a snapshot part it names that cannot be
+     read when a day has to be compared, for a request with no gated chain. The
+     entry check withholds the others. The hold ends at the first pass that
+     reads a HEAD, and the parts it needs, and finds neither hold above.
+2. **Which signal shows it.** Each hold counts on
    `ravel_maintain_erasure_requests_blocked_by_head`, and in a process with no
    scheduled fold on
    `ravel_maintain_erasure_requests_without_refold_route_total`, because the
@@ -2571,8 +2582,9 @@ changes no decision and no persistent format.
    gauge does not tell the causes apart. A WARN line does, one for each
    request and cause a pass finds: `erasure completion withheld by the rollup
    manifest the catalog HEAD names`, with `cause` `stale_rollup_day` or
-   `rollup_manifest_unreadable`
-   (`a_rollup_hold_logs_its_cause_once_a_pass`).
+   `rollup_manifest_unreadable`. For the third hold the line is `erasure
+   completion withheld by a catalog HEAD that cannot be read`, with `cause`
+   `catalog_head_unreadable` (`a_rollup_hold_logs_its_cause_once_a_pass`).
 3. **What counts as a manifest that cannot be read.** The amendment names a
    failed GET, a manifest that does not decode and a failed checksum or
    version check. The code adds three: bytes whose size or blake3 is not the
@@ -2592,8 +2604,50 @@ changes no decision and no persistent format.
    content hashes counted once, since a coverage digest takes a strictly
    ascending list. The builder of #5731 has to pick its sources the same way:
    a difference makes a day stale and withholds `.done`.
-6. **The predicted cost holds.** One manifest GET per HEAD read, no GET of a
-   `.csnap` part beyond the entry check's own, and no LIST, PUT or DELETE
-   (`completion_reads_the_rollup_manifest_once_per_head_read`).
+6. **The predicted cost holds for a request with a gated chain.** One manifest
+   GET per HEAD read, no GET of a `.csnap` part beyond the entry check's own,
+   and no LIST, PUT or DELETE
+   (`completion_reads_the_rollup_manifest_once_per_head_read`). Point 7 gives
+   the cost with no gated chain.
+7. **A request with no gated chain is judged too.** The amendment exempted it
+   because "no object of its rewrites is left to name". That holds for a
+   snapshot entry and not for a rollup part. The interleaving:
+   1. A bucket is rewritten and refolded, and HEAD's manifest lists the day
+      built before the rewrite, or cannot be read: `.done` is withheld.
+   2. The superseded-input sweep, which does not read the manifest, deletes the
+      rewrite's inputs once its own gates clear.
+   3. The next erasure pass finds no input, so it gates no chain, and under the
+      exemption it read neither HEAD nor the manifest.
+   4. `.done` was written while HEAD named a part with the erased value, or a
+      manifest nobody could read.
+
+   So the third condition is judged for every pending request that a live
+   rewrite record names in a bucket without a retention tombstone, whether or
+   not a chain is gated for it. The rewrite records say which buckets, not the
+   superseded inputs. The condition itself is unchanged
+   (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`,
+   `the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`).
+   - *HEAD.* An absent HEAD, and one that names no manifest, meet the
+     condition. One that does not decode, is of a newer version or names another
+     tenant or signal withholds `.done`, because the check cannot tell whether
+     it names a manifest
+     (`an_undecodable_head_withholds_done_for_an_ungated_request`).
+   - *First sight.* The first-sight condition of the fold race amendment is
+     about gated chains and is not applied here. With no superseded input left,
+     no entry of HEAD can name one, and the digests are compared with the
+     entries of that same HEAD.
+   - *Cost.* A pass adds at most one HEAD GET and one manifest GET, shared by
+     every request of the tenant and signal. When the manifest lists a day over
+     such a bucket, the comparison also needs one GET of each `.csnap` part HEAD
+     names, which the entry check would have read with a chain to gate
+     (`a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get`).
+     A pass adds nothing for a request with no rewrite, or whose rewritten
+     buckets all hold a tombstone
+     (`a_request_with_no_rewrite_reads_no_head_and_no_manifest`).
+   - *What it does not cover.* A request with a window that a first rewrite
+     applied is not named by a second rewrite of the bucket when the rows left
+     do not reach its window. Once the sweep deletes the first record, no live
+     record names the request there, and the condition is not judged for it in
+     that bucket.
 
 Refs: #5730, #5723
