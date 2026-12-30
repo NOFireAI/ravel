@@ -399,7 +399,9 @@ second one cannot be undone:
   that one names no manifest (the end of
   `a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing`). So
   an operator who has to leave version 3 stops whatever names rollups,
-  deletes the tenant's `catalog/m/HEAD` object, and runs a fold.
+  deletes the tenant's `catalog/m/HEAD` object, and runs a fold. The shipped
+  maintenance role is denied that delete, so it needs other credentials
+  (`docs/guides/disaster-recovery.md`).
 - **The activation.** `catalog-head` stays at 3, since no command lowers a
   version. A build whose HEAD read set is {1, 2} refuses every fold, of every
   signal, while 3 is active, because 3 is outside its read set
