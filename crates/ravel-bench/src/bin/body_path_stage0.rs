@@ -2,24 +2,29 @@
 //! body against the typed attribute column holding the same field.
 //!
 //! Builds one set of records as two RLOG objects, A with the fields also as
-//! attributes and B with the body only, and times nine loops, each for at
-//! least half a second per repetition: the four statements on A and on B, and
-//! a JSON parse plus one path read over every body. Each repetition runs every
-//! loop once, in an order that rotates by one position per repetition, and a
-//! figure is the median over the repetitions. The library module
-//! `body_path_stage0` describes the layouts, the statements, the reader entry
-//! points and what is not timed.
+//! attributes and B with the body only, and times fourteen loops, each for at
+//! least half a second per repetition: the four statements on A and on B, a
+//! JSON parse plus one path read over every body, `body_path_value` over every
+//! body of B for three paths, the same function over the bodies in memory for
+//! the first path, and the body decode of B alone. Each repetition runs every loop once, in an order that
+//! rotates by one position per repetition, and a figure is the median over the
+//! repetitions. The library module `body_path_stage0` describes the layouts,
+//! the statements, the reader entry points and what is not timed.
 //!
 //! Before timing, every statement's rows on A and on B, and per `status` value
 //! for statement 4, must equal the generator's, the parse must find the
-//! generator's count of the target `user.id`, and the objects must hold the
-//! attribute columns their layout names. Otherwise the verdict is
+//! generator's count of the target `user.id`, `body_path_value` must read the
+//! generator's value from every body for each path, the decode must yield the
+//! generator's body bytes, and the objects must hold
+//! the attribute columns their layout names. Otherwise the verdict is
 //! WRONG-FIXTURE and nothing is timed. Each timed pass is checked against the
 //! same answer.
 //!
 //! Prints one line per statement, one each for the fixture, the parse cost,
-//! the object bytes and the spread, each figure once with its band, then the
-//! verdict.
+//! the body decode, `body_path_value`, its two ratios, the object bytes and the
+//! spread, each figure once, then the verdict. A MISS is a `parse_ns_per_row`
+//! or `bytes_a_over_b` in its miss band, a `scan_text_ns_per_row` above 250, a
+//! `scan_over_regex` above 2.5 or a `parse_over_scan` below 3.
 //!
 //! Flags (`--flag value`):
 //!
@@ -36,9 +41,10 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ravel_bench::body_path_stage0::{
-    ATTR_OK, ATTR_STATUS, ATTR_USER_ID, Answer, Figures, Layout, Plan, STATEMENTS, Statement,
-    StatementFigures, USER_IDS, Verdict, attribute_columns, build_object, build_rows,
-    figures_present_once, format_figures, mean_body_bytes, open, parse_pass, verdict,
+    ATTR_OK, ATTR_STATUS, ATTR_USER_ID, Answer, Figures, Layout, Plan, SCAN_PATHS, STATEMENTS,
+    Statement, StatementFigures, USER_IDS, Verdict, attribute_columns, build_object, build_rows,
+    decode_pass, figures_present_once, format_figures, mean_body_bytes, open, parse_pass,
+    scan_count, scan_text_pass, scan_values_match, total_body_bytes, verdict,
 };
 use ravel_bench::has_word_stage0::{median, rotated_order, spread_max, validate_reps};
 use ravel_logseg::FieldType;
@@ -47,8 +53,13 @@ const MIN_TIME: Duration = Duration::from_millis(500);
 const SEED: u64 = 5722;
 const DEFAULT_ROWS: usize = 1_000_000;
 const DEFAULT_REPS: usize = 5;
-/// The statements on A, the statements on B, the parse.
-const LOOPS: usize = 2 * STATEMENTS.len() + 1;
+/// The loops in order: the statements on A, the statements on B, the parse, the
+/// scanner per path on B, the scanner on the bodies in memory, the decode of B.
+const PARSE_LOOP: usize = 2 * STATEMENTS.len();
+const SCAN_LOOP: usize = PARSE_LOOP + 1;
+const SCAN_TEXT_LOOP: usize = SCAN_LOOP + SCAN_PATHS.len();
+const DECODE_LOOP: usize = SCAN_TEXT_LOOP + 1;
+const LOOPS: usize = DECODE_LOOP + 1;
 
 fn parse_from(args: impl IntoIterator<Item = String>) -> Result<(usize, usize), String> {
     let (mut rows, mut reps) = (DEFAULT_ROWS, DEFAULT_REPS);
@@ -102,7 +113,7 @@ fn run(row_count: usize, reps: usize) -> Result<Verdict, String> {
         mean_body_bytes: mean_body_bytes(&rows),
         ..Figures::default()
     };
-    let mut plans = Vec::with_capacity(LOOPS - 1);
+    let mut plans = Vec::with_capacity(PARSE_LOOP);
     for layout in [Layout::A, Layout::B] {
         for statement in STATEMENTS {
             plans.push((layout, Plan::new(statement, layout)?));
@@ -131,6 +142,9 @@ fn run(row_count: usize, reps: usize) -> Result<Verdict, String> {
     }
     let target_rows = Statement::UserId.expected(&rows).matched;
     fixture_ok &= parse_pass(&rows)? == target_rows;
+    fixture_ok &= scan_values_match(&reader_b, &object_b, &rows)?;
+    let body_bytes = total_body_bytes(&rows);
+    fixture_ok &= decode_pass(&reader_b, &object_b)? == body_bytes;
 
     if fixture_ok {
         let mut samples: Vec<Vec<f64>> = vec![Vec::new(); LOOPS];
@@ -147,12 +161,25 @@ fn run(row_count: usize, reps: usize) -> Result<Verdict, String> {
                         }
                     })?
                 } else {
+                    let path = id.checked_sub(SCAN_LOOP).and_then(|i| SCAN_PATHS.get(i));
+                    let want = match path {
+                        Some(p) => p.statement().expected(&rows).matched,
+                        None if id == DECODE_LOOP => body_bytes,
+                        None => target_rows,
+                    };
                     time_per_row(rows.len(), || {
-                        let n = black_box(parse_pass(black_box(&rows))?);
-                        if n == target_rows {
+                        let n = black_box(match path {
+                            Some(&path) => scan_count(&reader_b, black_box(&object_b), path)?,
+                            None if id == PARSE_LOOP => parse_pass(black_box(&rows))?,
+                            None if id == DECODE_LOOP => {
+                                decode_pass(&reader_b, black_box(&object_b))?
+                            }
+                            None => scan_text_pass(black_box(&rows)),
+                        });
+                        if n == want {
                             Ok(())
                         } else {
-                            Err(format!("the parse found {n} rows"))
+                            Err(format!("loop {id} returned {n}, not {want}"))
                         }
                     })?
                 };
@@ -163,7 +190,12 @@ fn run(row_count: usize, reps: usize) -> Result<Verdict, String> {
             s.a_ns = median(&samples[i]);
             s.b_ns = median(&samples[STATEMENTS.len() + i]);
         }
-        figures.parse_ns = median(&samples[LOOPS - 1]);
+        figures.parse_ns = median(&samples[PARSE_LOOP]);
+        for (i, ns) in figures.scan_ns.iter_mut().enumerate() {
+            *ns = median(&samples[SCAN_LOOP + i]);
+        }
+        figures.scan_text_ns = median(&samples[SCAN_TEXT_LOOP]);
+        figures.decode_ns = median(&samples[DECODE_LOOP]);
         figures.spread_max = spread_max(&samples);
     }
     let text = format_figures(&figures);

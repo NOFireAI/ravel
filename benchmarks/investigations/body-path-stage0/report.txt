@@ -1,11 +1,15 @@
-commit=ef2e4c71c7af058d8db5b9dac4f3aeb891fdb77c uname_m=x86_64 nproc=16 date=2026-12-30T04:04:14Z
+commit=001f97e46f4470710d2e610a8d1af35aaa2a399f uname_m=x86_64 nproc=16 date=2026-12-30T13:54:16Z
 body_path_stage0 profile=release clock=wall rows=1000000 reps=5 seed=5722
 fixture mean_body_bytes=307.749 blocks_total=123
-statement=1 name=user_id_eq s1_rows_expected=100 s1_rows_a=100 s1_rows_b=100 s1_blocks_read_a=62 s1_blocks_read_b=123 s1_a_ns_per_row=9.821 s1_b_ns_per_row=193.876 s1_b_over_a=19.740 OUTSIDE-EXPECTED
-statement=2 name=status_eq s2_rows_expected=49979 s2_rows_a=49979 s2_rows_b=49979 s2_blocks_read_a=123 s2_blocks_read_b=123 s2_a_ns_per_row=7.458 s2_b_ns_per_row=196.788 s2_b_over_a=26.386 IN-BAND
-statement=3 name=ok_true s3_rows_expected=899789 s3_rows_a=899789 s3_rows_b=899789 s3_blocks_read_a=123 s3_blocks_read_b=123 s3_a_ns_per_row=6.757 s3_b_ns_per_row=228.973 s3_b_over_a=33.886 IN-BAND
-statement=4 name=count_by_status s4_rows_expected=1000000 s4_rows_a=1000000 s4_rows_b=1000000 s4_blocks_read_a=123 s4_blocks_read_b=123 s4_a_ns_per_row=13.527 s4_b_ns_per_row=288.475 s4_b_over_a=21.326 IN-BAND
-json_parse parse_ns_per_row=998.056 IN-BAND
+statement=1 name=user_id_eq s1_rows_expected=100 s1_rows_a=100 s1_rows_b=100 s1_blocks_read_a=62 s1_blocks_read_b=123 s1_a_ns_per_row=9.833 s1_b_ns_per_row=195.660 s1_b_over_a=19.899 OUTSIDE-EXPECTED
+statement=2 name=status_eq s2_rows_expected=49979 s2_rows_a=49979 s2_rows_b=49979 s2_blocks_read_a=123 s2_blocks_read_b=123 s2_a_ns_per_row=7.586 s2_b_ns_per_row=198.168 s2_b_over_a=26.122 IN-BAND
+statement=3 name=ok_true s3_rows_expected=899789 s3_rows_a=899789 s3_rows_b=899789 s3_blocks_read_a=123 s3_blocks_read_b=123 s3_a_ns_per_row=6.567 s3_b_ns_per_row=230.308 s3_b_over_a=35.070 IN-BAND
+statement=4 name=count_by_status s4_rows_expected=1000000 s4_rows_a=1000000 s4_rows_b=1000000 s4_blocks_read_a=123 s4_blocks_read_b=123 s4_a_ns_per_row=13.785 s4_b_ns_per_row=290.261 s4_b_over_a=21.057 IN-BAND
+json_parse parse_ns_per_row=1016.517 IN-BAND
+body_decode decode_ns_per_row=181.751
+body_path_value scan_ns_per_row=395.502 scan_status_ns_per_row=391.123 scan_ok_ns_per_row=379.256 scan_text_ns_per_row=183.860 IN-BAND
+fallback_over_regex_route scan_over_regex=2.021 IN-BAND
+full_parse_over_scanner parse_over_scan=5.529 IN-BAND
 object_bytes object_bytes_a=59343822 object_bytes_b=55505625 bytes_a_over_b=1.069 IN-BAND
-spread spread_max=1.009 max_spread=1.25
+spread spread_max=1.005 max_spread=1.25
 verdict PASS

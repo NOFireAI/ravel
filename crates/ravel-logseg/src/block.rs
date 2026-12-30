@@ -5961,7 +5961,10 @@ mod tests {
             assemble_pages(&two_jobs(), vec![done(7, 1, &[2]), done(7, 0, &[1])])
                 .expect("assemble");
         assert_eq!(descs.len(), 2);
-        assert_eq!(payload.len(), descs.iter().map(|d| d.len as usize).sum());
+        assert_eq!(
+            payload.len(),
+            descs.iter().map(|d| d.len as usize).sum::<usize>()
+        );
         let first = descs.first().expect("desc");
         let from_job_0 = done(7, 0, &[1]);
         let page = &from_job_0.columns.first().expect("column").pages;

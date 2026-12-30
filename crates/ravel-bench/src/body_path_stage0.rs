@@ -38,6 +38,33 @@
 //! prune and applies the row test itself after the same column decode, so
 //! statements 1 to 3 on A time the reader's own row test in its place.
 //!
+//! # The scanner
+//!
+//! `scan_ns_per_row` (issue #5758) is the cost of
+//! [`ravel_logseg::body_path_value`] for `user` then `id` as a string, called
+//! on every body cell of layout B through the same block scan the regular
+//! expressions of B use. So it holds the body decode, as `s1_b_ns_per_row`
+//! does, plus the UTF-8 check that turns a cell into text.
+//! `scan_status_ns_per_row` and `scan_ok_ns_per_row` are the same for `status`
+//! as an integer and `ok` as a boolean. `scan_text_ns_per_row` is the function
+//! alone, for `user` then `id` over the generated bodies in memory: the basis
+//! `parse_ns_per_row` has. `decode_ns_per_row` is that block scan alone: it
+//! reads each body cell's length and nothing else.
+//!
+//! Three bands hold the scanner (ADR-5699, decision 6 as amended), and a
+//! figure outside one is a MISS:
+//!
+//! - `scan_text_ns_per_row` is at most [`SCAN_TEXT_MAX_NS`];
+//! - `scan_over_regex`, `scan_ns_per_row` over `s1_b_ns_per_row`, both with
+//!   the decode, is at most [`SCAN_OVER_REGEX_MAX`];
+//! - `parse_over_scan`, `parse_ns_per_row` over `scan_text_ns_per_row`, both
+//!   without the decode, is at least [`PARSE_OVER_SCAN_MIN`].
+//!
+//! `scan_ns_per_row`, `scan_status_ns_per_row`, `scan_ok_ns_per_row` and
+//! `decode_ns_per_row` have no band of their own.
+//!
+//! # Statement 1 on A
+//!
 //! Statement 1 on A differs from the SQL path in one more way. `Equals` on a
 //! string attribute passed as the content predicate turns on bloom pruning,
 //! so the reader decodes only the blocks the bloom filter keeps. The SQL
@@ -60,8 +87,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ravel_logseg::{
-    AttrValue, BodyMatch, ColumnSelection, FieldSel, FieldType, LogRecord, ObjectIdentity,
-    Predicate, RlogConfig, RlogReader, RlogWriter, stream_attrs_bytes,
+    AttrValue, BodyMatch, BodyPathType, BodyPathValue, ColumnSelection, FieldSel, FieldType,
+    LogRecord, ObjectIdentity, Predicate, RlogConfig, RlogReader, RlogWriter, body_path_value,
+    stream_attrs_bytes,
 };
 use ravel_types::logstream::log_stream_id;
 
@@ -457,10 +485,153 @@ pub fn parse_pass(rows: &[Row]) -> Result<u64, String> {
     Ok(n)
 }
 
+/// A declared body path the scanner is timed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanPath {
+    /// `user` then `id`, a string.
+    UserId,
+    /// `status`, an integer.
+    Status,
+    /// `ok`, a boolean.
+    Ok,
+}
+
+/// The paths in the order the report prints them.
+pub const SCAN_PATHS: [ScanPath; 3] = [ScanPath::UserId, ScanPath::Status, ScanPath::Ok];
+
+impl ScanPath {
+    /// The value [`body_path_value`] reads at this path in `text`.
+    pub fn value(self, text: &str) -> Option<BodyPathValue<'_>> {
+        match self {
+            ScanPath::UserId => body_path_value(text, &["user", "id"], BodyPathType::Str),
+            ScanPath::Status => body_path_value(text, &["status"], BodyPathType::I64),
+            ScanPath::Ok => body_path_value(text, &["ok"], BodyPathType::Bool),
+        }
+    }
+
+    /// The value the generator put at this path.
+    pub fn expected(self, row: &Row) -> BodyPathValue<'_> {
+        match self {
+            ScanPath::UserId => BodyPathValue::Str(row.user_id.as_str().into()),
+            ScanPath::Status => BodyPathValue::I64(row.status),
+            ScanPath::Ok => BodyPathValue::Bool(row.ok),
+        }
+    }
+
+    /// The statement that selects the rows [`ScanPath::selects`] does.
+    pub fn statement(self) -> Statement {
+        match self {
+            ScanPath::UserId => Statement::UserId,
+            ScanPath::Status => Statement::Status,
+            ScanPath::Ok => Statement::Ok,
+        }
+    }
+
+    /// Whether `value` is the one [`ScanPath::statement`] looks for.
+    pub fn selects(self, value: Option<&BodyPathValue<'_>>) -> bool {
+        match (self, value) {
+            (ScanPath::UserId, Some(BodyPathValue::Str(v))) => v == TARGET_USER,
+            (ScanPath::Status, Some(BodyPathValue::I64(v))) => *v == TARGET_STATUS,
+            (ScanPath::Ok, Some(BodyPathValue::Bool(v))) => *v,
+            _ => false,
+        }
+    }
+}
+
+/// Decodes every body of the layout B object `object`, which `reader` has open,
+/// and passes each cell to `each` in row order.
+fn body_pass(
+    reader: &RlogReader<'_>,
+    object: &[u8],
+    mut each: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let columns = ColumnSelection::fixed_only().with_body();
+    let mut scan = reader
+        .scan_blocks(&Predicate::And(Vec::new()), &[], &columns)
+        .map_err(|e| format!("scan_blocks: {e}"))?;
+    while let Some(view) = scan
+        .next_block_columnar(object)
+        .map_err(|e| format!("next_block_columnar: {e}"))?
+    {
+        let cells = view.body_cursor();
+        for i in 0..view.surviving_count() {
+            each(cells.at(i).unwrap_or_default())?;
+        }
+    }
+    Ok(())
+}
+
+/// Decodes every body of the layout B object and sums the cell lengths.
+pub fn decode_pass(reader: &RlogReader<'_>, object: &[u8]) -> Result<u64, String> {
+    let mut bytes = 0;
+    body_pass(reader, object, |cell| {
+        bytes += cell.len() as u64;
+        Ok(())
+    })?;
+    Ok(bytes)
+}
+
+/// Reads the value at `path` in every body of the layout B object `object`,
+/// which `reader` has open, and passes each to `each` in row order.
+pub fn scan_pass(
+    reader: &RlogReader<'_>,
+    object: &[u8],
+    path: ScanPath,
+    mut each: impl FnMut(Option<BodyPathValue<'_>>),
+) -> Result<(), String> {
+    body_pass(reader, object, |cell| {
+        let text = std::str::from_utf8(cell).map_err(|e| format!("body is not UTF-8: {e}"))?;
+        each(path.value(text));
+        Ok(())
+    })
+}
+
+/// The rows of a [`scan_pass`] whose value `path` selects.
+pub fn scan_count(reader: &RlogReader<'_>, object: &[u8], path: ScanPath) -> Result<u64, String> {
+    let mut n = 0;
+    scan_pass(reader, object, path, |v| {
+        n += u64::from(path.selects(v.as_ref()));
+    })?;
+    Ok(n)
+}
+
+/// Whether the scanner reads the generator's value from every body of the
+/// layout B object, for each path.
+pub fn scan_values_match(
+    reader: &RlogReader<'_>,
+    object: &[u8],
+    rows: &[Row],
+) -> Result<bool, String> {
+    for path in SCAN_PATHS {
+        let mut want = rows.iter();
+        let mut ok = true;
+        scan_pass(reader, object, path, |v| {
+            ok &= v.is_some() && v == want.next().map(|r| path.expected(r));
+        })?;
+        if !ok || want.next().is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Calls the scanner on each generated body for [`ScanPath::UserId`] and counts
+/// the bodies where it is [`TARGET_USER`], as [`parse_pass`] does.
+pub fn scan_text_pass(rows: &[Row]) -> u64 {
+    let path = ScanPath::UserId;
+    rows.iter()
+        .map(|r| u64::from(path.selects(path.value(&r.body).as_ref())))
+        .sum()
+}
+
+/// The length of all bodies together, in bytes.
+pub fn total_body_bytes(rows: &[Row]) -> u64 {
+    rows.iter().map(|r| r.body.len() as u64).sum()
+}
+
 /// The mean body length in bytes; `None` for no rows.
 pub fn mean_body_bytes(rows: &[Row]) -> Option<f64> {
-    (!rows.is_empty())
-        .then(|| rows.iter().map(|r| r.body.len()).sum::<usize>() as f64 / rows.len() as f64)
+    (!rows.is_empty()).then(|| total_body_bytes(rows) as f64 / rows.len() as f64)
 }
 
 /// The figures of one statement. Times are the median over the repetitions, in
@@ -489,6 +660,12 @@ impl StatementFigures {
 pub struct Figures {
     pub statements: [StatementFigures; 4],
     pub parse_ns: Option<f64>,
+    /// The body decode alone over layout B.
+    pub decode_ns: Option<f64>,
+    /// The scanner over layout B, per path of [`SCAN_PATHS`].
+    pub scan_ns: [Option<f64>; 3],
+    /// The scanner alone over the bodies in memory, for [`ScanPath::UserId`].
+    pub scan_text_ns: Option<f64>,
     pub bytes_a: Option<u64>,
     pub bytes_b: Option<u64>,
     pub blocks_total: Option<u32>,
@@ -501,6 +678,17 @@ impl Figures {
     /// Object bytes of A over B.
     pub fn size_ratio(&self) -> Option<f64> {
         Some(self.bytes_a? as f64 / self.bytes_b? as f64).filter(|r| r.is_finite())
+    }
+
+    /// The scanner over layout B against statement 1's regular expression over
+    /// layout B, both with the body decode.
+    pub fn scan_over_regex(&self) -> Option<f64> {
+        Some(self.scan_ns[0]? / self.statements[0].b_ns?).filter(|r| r.is_finite())
+    }
+
+    /// The full JSON parse against the scanner, both over bodies in memory.
+    pub fn parse_over_scan(&self) -> Option<f64> {
+        Some(self.parse_ns? / self.scan_text_ns?).filter(|r| r.is_finite())
     }
 }
 
@@ -545,6 +733,12 @@ pub const PARSE_MISS: f64 = 5_000.0;
 pub const SIZE_BAND: (f64, f64) = (1.02, 1.15);
 /// A size ratio above this is a MISS.
 pub const SIZE_MISS: f64 = 1.30;
+/// The scanner over bodies in memory above this, in ns per row, is a MISS.
+pub const SCAN_TEXT_MAX_NS: f64 = 250.0;
+/// A [`Figures::scan_over_regex`] above this is a MISS.
+pub const SCAN_OVER_REGEX_MAX: f64 = 2.5;
+/// A [`Figures::parse_over_scan`] below this is a MISS.
+pub const PARSE_OVER_SCAN_MIN: f64 = 3.0;
 
 fn within(v: f64, band: (f64, f64)) -> Band {
     if (band.0..=band.1).contains(&v) {
@@ -575,6 +769,29 @@ pub fn parse_band(ns: Option<f64>) -> Band {
     capped(ns, PARSE_BAND, PARSE_MISS)
 }
 
+fn miss_unless(v: Option<f64>, ok: impl FnOnce(f64) -> bool) -> Band {
+    match v {
+        None => Band::NotMeasured,
+        Some(v) if ok(v) => Band::InBand,
+        Some(_) => Band::Miss,
+    }
+}
+
+/// The band of the scanner alone: at most [`SCAN_TEXT_MAX_NS`].
+pub fn scan_text_band(ns: Option<f64>) -> Band {
+    miss_unless(ns, |v| v <= SCAN_TEXT_MAX_NS)
+}
+
+/// The band of [`Figures::scan_over_regex`]: at most [`SCAN_OVER_REGEX_MAX`].
+pub fn scan_over_regex_band(ratio: Option<f64>) -> Band {
+    miss_unless(ratio, |v| v <= SCAN_OVER_REGEX_MAX)
+}
+
+/// The band of [`Figures::parse_over_scan`]: at least [`PARSE_OVER_SCAN_MIN`].
+pub fn parse_over_scan_band(ratio: Option<f64>) -> Band {
+    miss_unless(ratio, |v| v >= PARSE_OVER_SCAN_MIN)
+}
+
 pub fn size_band(ratio: Option<f64>) -> Band {
     capped(ratio, SIZE_BAND, SIZE_MISS)
 }
@@ -585,7 +802,8 @@ pub enum Verdict {
     /// Every figure was measured and none is in a stop or miss band. A figure
     /// may still be OUTSIDE-EXPECTED.
     Pass,
-    /// The parse cost or the size ratio is in its miss band.
+    /// The parse cost, the size ratio or one of the scanner's three banded
+    /// figures is in its miss band.
     Miss,
     /// All four ratios are under [`STOP_RATIO`].
     StopEpic,
@@ -632,19 +850,24 @@ pub fn verdict(f: &Figures, fixture_ok: bool, figures_once: bool) -> Verdict {
     }
     let ratios: Vec<f64> = f.statements.iter().filter_map(|s| s.ratio()).collect();
     let spread_ok = f.spread_max.is_some_and(|s| s <= MAX_SPREAD);
-    let (parse, size) = (parse_band(f.parse_ns), size_band(f.size_ratio()));
+    let bands = [
+        parse_band(f.parse_ns),
+        scan_text_band(f.scan_text_ns),
+        scan_over_regex_band(f.scan_over_regex()),
+        parse_over_scan_band(f.parse_over_scan()),
+        size_band(f.size_ratio()),
+    ];
     if !figures_once
         || !spread_ok
         || ratios.len() != f.statements.len()
-        || parse == Band::NotMeasured
-        || size == Band::NotMeasured
+        || bands.contains(&Band::NotMeasured)
     {
         return Verdict::NoResult;
     }
     let below = ratios.iter().filter(|r| **r < STOP_RATIO).count();
     if below == ratios.len() {
         Verdict::StopEpic
-    } else if parse == Band::Miss || size == Band::Miss {
+    } else if bands.contains(&Band::Miss) {
         Verdict::Miss
     } else if below > 0 {
         Verdict::BelowStop
@@ -664,10 +887,21 @@ const STATEMENT_KEYS: [&str; 8] = [
     "b_over_a",
 ];
 
-const RUN_KEYS: [&str; 7] = [
+/// The keys of [`Figures::scan_ns`].
+const SCAN_KEYS: [&str; 3] = [
+    "scan_ns_per_row",
+    "scan_status_ns_per_row",
+    "scan_ok_ns_per_row",
+];
+
+const RUN_KEYS: [&str; 11] = [
     "mean_body_bytes",
     "blocks_total",
     "parse_ns_per_row",
+    "decode_ns_per_row",
+    "scan_text_ns_per_row",
+    "scan_over_regex",
+    "parse_over_scan",
     "object_bytes_a",
     "object_bytes_b",
     "bytes_a_over_b",
@@ -679,7 +913,7 @@ const RUN_KEYS: [&str; 7] = [
 pub fn figure_keys() -> Vec<String> {
     (1..=STATEMENTS.len())
         .flat_map(|n| STATEMENT_KEYS.iter().map(move |k| format!("s{n}_{k}")))
-        .chain(RUN_KEYS.iter().map(|k| k.to_string()))
+        .chain(RUN_KEYS.iter().chain(&SCAN_KEYS).map(|k| k.to_string()))
         .collect()
 }
 
@@ -692,7 +926,8 @@ fn float(v: Option<f64>) -> String {
 }
 
 /// The figures of a run, one line per statement and one each for the fixture,
-/// the parse cost, the object bytes and the spread. No verdict.
+/// the parse cost, the body decode, the scanner, its two ratios, the object
+/// bytes and the spread. No verdict.
 pub fn format_figures(f: &Figures) -> String {
     let mut out = format!(
         "fixture mean_body_bytes={} blocks_total={}\n",
@@ -721,6 +956,29 @@ pub fn format_figures(f: &Figures) -> String {
         "json_parse parse_ns_per_row={} {}",
         float(f.parse_ns),
         parse_band(f.parse_ns).name()
+    );
+    let _ = writeln!(out, "body_decode decode_ns_per_row={}", float(f.decode_ns));
+    let _ = write!(out, "body_path_value");
+    for (key, ns) in SCAN_KEYS.iter().zip(f.scan_ns) {
+        let _ = write!(out, " {key}={}", float(ns));
+    }
+    let _ = writeln!(
+        out,
+        " scan_text_ns_per_row={} {}",
+        float(f.scan_text_ns),
+        scan_text_band(f.scan_text_ns).name()
+    );
+    let _ = writeln!(
+        out,
+        "fallback_over_regex_route scan_over_regex={} {}",
+        float(f.scan_over_regex()),
+        scan_over_regex_band(f.scan_over_regex()).name()
+    );
+    let _ = writeln!(
+        out,
+        "full_parse_over_scanner parse_over_scan={} {}",
+        float(f.parse_over_scan()),
+        parse_over_scan_band(f.parse_over_scan()).name()
     );
     let _ = writeln!(
         out,
@@ -816,6 +1074,44 @@ mod tests {
                 got.answer.matched > statement.expected(&rows).matched,
                 "{pattern} matched {}",
                 got.answer.matched
+            );
+        }
+    }
+
+    #[test]
+    fn the_scanner_reads_the_generated_values_from_layout_b() {
+        let mut rows = rows();
+        let object = build_object(&rows, Layout::B).expect("object");
+        let reader = open(&object).expect("open");
+        for path in SCAN_PATHS {
+            assert_eq!(
+                scan_count(&reader, &object, path).expect("scan"),
+                path.statement().expected(&rows).matched,
+                "{path:?}"
+            );
+        }
+        assert_eq!(scan_text_pass(&rows), 2);
+        assert_eq!(
+            decode_pass(&reader, &object).expect("decode"),
+            total_body_bytes(&rows)
+        );
+
+        let matches = |rows: &[Row]| scan_values_match(&reader, &object, rows).expect("scan");
+        assert!(matches(&rows));
+        assert!(!matches(&rows[1..]), "every value is off by a row");
+        assert!(!matches(&rows[..ROWS - 1]), "a body without a row");
+        let last = rows.last_mut().expect("a row");
+        last.ok = !last.ok;
+        assert!(!matches(&rows), "one value of the last path differs");
+    }
+
+    /// Every body OTLP ingest accepts is within the scanner's depth limit.
+    #[test]
+    fn the_scanner_reaches_the_nesting_ingest_accepts() {
+        const {
+            assert!(
+                ravel_logseg::MAX_BODY_JSON_DEPTH as usize
+                    >= ravel_otlp::logs_normalize::MAX_ATTRIBUTE_NESTING_DEPTH
             );
         }
     }
@@ -934,6 +1230,10 @@ mod tests {
                 b_ns: Some(10.0 * r),
             }),
             parse_ns: Some(800.0),
+            decode_ns: Some(1_000.0),
+            // Statement 1 on B at the ratio the stop test starts from.
+            scan_ns: [Some(19.0), Some(1_000.0), Some(1_000.0)],
+            scan_text_ns: Some(200.0),
             bytes_a: Some(110),
             bytes_b: Some(100),
             blocks_total: Some(1),
@@ -978,6 +1278,87 @@ mod tests {
         let mut unmeasured = f;
         unmeasured.statements[2].blocks_b = None;
         assert_eq!(judge(&unmeasured), Verdict::NoResult);
+    }
+
+    /// The value after `key=`, for every time `text` holds the key.
+    fn values<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+        text.split_ascii_whitespace()
+            .filter_map(|t| t.split_once('='))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    #[test]
+    fn the_scanner_figures_are_each_printed_once() {
+        let mut f = figures([30.0; 4]);
+        f.scan_ns[0] = Some(600.0);
+        f.decode_ns = Some(181.5);
+        let text = format_figures(&f);
+        for (key, want) in [
+            ("scan_text_ns_per_row", "200.000"),
+            ("scan_ns_per_row", "600.000"),
+            ("decode_ns_per_row", "181.500"),
+            ("scan_over_regex", "2.000"),
+            ("parse_over_scan", "4.000"),
+        ] {
+            assert_eq!(values(&text, key), [want], "{key} in {text}");
+            assert!(figure_keys().iter().any(|k| k == key), "{key} is required");
+        }
+        assert_eq!(judge(&f), Verdict::Pass);
+
+        for unmeasure in [
+            |f: &mut Figures| f.decode_ns = None,
+            |f: &mut Figures| f.scan_text_ns = None,
+            |f: &mut Figures| f.scan_ns[0] = None,
+        ] {
+            let mut missing = f;
+            unmeasure(&mut missing);
+            assert_eq!(judge(&missing), Verdict::NoResult, "{missing:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_outside_any_scanner_band_is_a_miss() {
+        // Each closure moves one banded figure and leaves the other two inside.
+        let scan_text = |ns: f64| {
+            let mut f = figures([30.0; 4]);
+            f.scan_text_ns = Some(ns);
+            f.parse_ns = Some(4.0 * ns);
+            f
+        };
+        let scan_over_regex = |ratio: f64| {
+            let mut f = figures([30.0; 4]);
+            f.statements[0].b_ns = Some(200.0);
+            f.scan_ns[0] = Some(200.0 * ratio);
+            f
+        };
+        let parse_over_scan = |ratio: f64| {
+            let mut f = figures([30.0; 4]);
+            f.scan_text_ns = Some(200.0);
+            f.parse_ns = Some(200.0 * ratio);
+            f
+        };
+        for (name, f, want) in [
+            ("scan_text 183", scan_text(183.0), Verdict::Pass),
+            ("scan_text 250", scan_text(250.0), Verdict::Pass),
+            ("scan_text 250.5", scan_text(250.5), Verdict::Miss),
+            // Above the regex route, which the first band made a MISS.
+            ("over_regex 1.01", scan_over_regex(1.01), Verdict::Pass),
+            ("over_regex 2.5", scan_over_regex(2.5), Verdict::Pass),
+            ("over_regex 2.51", scan_over_regex(2.51), Verdict::Miss),
+            ("over_scan 2.99", parse_over_scan(2.99), Verdict::Miss),
+            ("over_scan 3", parse_over_scan(3.0), Verdict::Pass),
+            ("over_scan 5.8", parse_over_scan(5.8), Verdict::Pass),
+        ] {
+            assert_eq!(judge(&f), want, "{name}");
+            let misses = format_figures(&f).matches(" MISS\n").count();
+            assert_eq!(misses, usize::from(want == Verdict::Miss), "{name}");
+        }
+        // The regex route is statement 1's figure, not another statement's.
+        let mut f = scan_over_regex(2.5);
+        f.statements[0].b_ns = Some(199.0);
+        assert_eq!(judge(&f), Verdict::Miss);
     }
 
     #[test]

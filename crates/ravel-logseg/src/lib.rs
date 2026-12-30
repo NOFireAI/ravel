@@ -14,6 +14,7 @@
 
 pub mod block;
 pub mod body_match;
+pub mod body_path;
 pub mod columnar;
 pub mod columnar_append;
 pub mod columnar_batch;
@@ -58,6 +59,7 @@ mod bloom_coverage_tests;
 // touching a caller.
 pub use block::{PAGE_JOB_FLOOR, PageChoice, PageEncodeDone, PageEncodeExecutor, PageEncodeJob};
 pub use body_match::{BodyMatch, BodyMatchError, BodyPattern};
+pub use body_path::{BodyPathType, BodyPathValue, MAX_BODY_JSON_DEPTH, body_path_value};
 pub use columnar::{
     AttrColumn, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor, I64Cursor, I64Values,
     StrDictColumn,
