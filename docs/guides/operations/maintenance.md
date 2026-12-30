@@ -129,8 +129,9 @@ owns a `(tenant, signal, shard)` unit:
   `ravel_maintain_registry_read_failures_total`. Three shipped alerts read
   these series: `RavelMaintainHeartbeatWritesFailing`,
   `RavelMaintainRegistryReadsFailing` and `RavelMaintainWorkersDisagree`.
-  [Heartbeat writes fail](troubleshooting.md#heartbeat-writes-fail) says which
-  faults they miss.
+  [Heartbeat writes fail](troubleshooting.md#heartbeat-writes-fail) and
+  [Live worker counts differ](troubleshooting.md#live-worker-counts-differ) say
+  which faults they miss.
 - **Which units.** `ownership` covers the `(tenant, signal, shard)` units of
   the discovery loop. The query-audit shard, the alerts shard, the reap of
   query worker keys and the `sys/compat` late-write keys also have owners, and
