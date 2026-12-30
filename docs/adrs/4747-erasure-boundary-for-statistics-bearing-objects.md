@@ -2466,12 +2466,18 @@ completion check has no rollup condition. Task #5730 implements the sweep
 and the completion check, and task #5731 the fold's builder.
 
 - **Value inventory.** The rollup part is a carrier of erased data. For
-  each series and event hour with float samples it holds the hour's minimum
-  and maximum and its first, last and second-last sample values with their
-  timestamps. For native histograms it holds the first, last and second-last
-  histograms whole, with their timestamps. These are raw values, readable
-  with no arithmetic. Its reset correction is a sum of raw values, and with
-  one reset in the hour it is one raw value. The part also holds the label
+  each series and event hour that holds only float samples it holds the
+  hour's minimum and maximum and its first, last and second-last sample
+  values with their timestamps. For an hour that holds only native
+  histograms it holds the first, last and second-last histograms whole, with
+  their timestamps. These are raw values, readable with no arithmetic. Its
+  reset correction is a sum of raw values, and with one reset in the hour it
+  is one raw value. A row also holds figures derived from the erased
+  samples: the sample count, the in-hour reset count and changes count, and
+  which sample kinds the hour held. A histogram row holds in addition the
+  schema family, with custom bounds stored by value, and the hour's minimum
+  scale. An hour in which one series holds both kinds is stored as mixed,
+  with the kind marker and no statistics. The part also holds the label
   dictionary and series metadata of the series it covers. The manifest holds
   days, ingest-hour ranges, digests, keys, sizes, series-id ranges and
   offsets, and no sample value (ADR-0118 decision (a)).
@@ -2486,22 +2492,26 @@ and the completion check, and task #5731 the fold's builder.
   2. at least one of the day's hours has a coverage digest that differs from
      the one recomputed from that same HEAD's own snapshot entries.
 
-  `.done` is also withheld when a manifest GET fails, as when HEAD cannot be
-  read. A HEAD that names no manifest lists no day, so the condition holds
-  for it.
+  `.done` is also withheld when the manifest GET fails, or returns a
+  manifest that does not decode or fails its checksum or version check, as
+  when HEAD cannot be read. A HEAD that names no manifest lists no day, so
+  the condition holds for it.
 
   The digest covers the content hashes of the entries an hour was built
   from. Once the entry check passes, HEAD's entries hold no object the
   request's rewrites superseded, so a day whose digests all match was not
   built from one. By ADR-0118 decision (d) rule 4, the fold that replaces
   the superseded entries drops the day in the same CAS, so the condition
-  should hold whenever the entry check does. It is there so that a defect in
-  the fold cannot let `.done` stand while a named rollup holds an erased
-  value (ADR-0118 decision (e) rule 4).
+  should hold whenever the entry check does. It is there so that, for a
+  request with a gated chain, a defect in the fold cannot let `.done` stand
+  while a named rollup holds an erased value (ADR-0118 decision (e) rule 4).
 
   A request with no gated chain is unchanged: the check reads no HEAD for
   it (fold race amendment, decision point 5), so it reads no manifest.
-  Rules 2 to 4 stand.
+  Neither that request nor a tombstoned bucket (below) gets the second
+  check. On both, a fold defect is caught only by the reader, which serves
+  no rollup hour whose digest differs from the entries it resolved. Rules 2
+  to 4 stand.
 - **Cost (decision (a), Consequences), predicted.** One manifest GET per HEAD
   read that names a manifest. The recomputation needs the `.csnap` parts
   over the day's ingest hours. The entry check already reads every part HEAD
@@ -2520,6 +2530,6 @@ and the completion check, and task #5731 the fold's builder.
 
 | Stale object | Deleted by | Bound once decision (a) holds |
 |---|---|---|
-| The `.rday` parts of a dropped day, and the `.rroot` manifest that listed it | the catalog sweep, once HEAD's manifest no longer lists the parts, HEAD no longer names the old manifest, and each is older than `protection_horizon` (ADR-0118 decision (e) rule 5) | the `.csnap` row's bound, with `T_w` the object's own `last_modified`: `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked. Its exceptions are the `.csnap` row's: residuals 15 and 18, where it counts from `T_f`, and a hold over catalog keys, under which there is no bound (residual 5) |
+| The `.rday` parts of a dropped day, the `.rroot` manifest that listed it, and a `.rday` part built but never named | the catalog sweep, once HEAD's manifest does not list the part, HEAD does not name the manifest, and each is older than `protection_horizon` (ADR-0118 decision (e) rule 5) | the `.csnap` row's bound, with `T_w` the object's own `last_modified`: `max(T_done, T_w + protection_horizon) + S`, plus `E_v`; with `R` as the outer `max` if locked. Its exceptions are the `.csnap` row's: residuals 15 and 18, where it counts from `T_f`, and a hold over catalog keys, under which there is no bound (residual 5). One more is its own: while HEAD names a manifest that cannot be read, the sweep deletes nothing, so there is no bound until the manifest is readable or replaced (ADR-0118 decision (d) rule 5) |
 
 Refs: #5727, #5723, #118
