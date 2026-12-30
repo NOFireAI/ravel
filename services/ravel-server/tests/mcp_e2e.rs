@@ -5144,9 +5144,8 @@ mod with_mcp {
     /// copy's 60 s horizon, the refresh fails and the tool uses the earlier
     /// answer, reads the logs by trace id and says the copy is old.
     ///
-    /// FLIP: `CacheEntry::fallback`
-    /// (`services/ravel-server/src/declared_columns.rs`) answering `Unread`
-    /// for every entry makes the index unknown.
+    /// FLIP: `describe` (`services/ravel-server/src/service/describe.rs`)
+    /// refusing every backing but `Current` makes the index unknown.
     #[tokio::test]
     async fn correlate_signals_uses_the_last_read_tenant_configuration_when_a_refresh_fails() {
         use ravel_object_store::fault::{FaultKind, ScriptedFault, Sequence};
