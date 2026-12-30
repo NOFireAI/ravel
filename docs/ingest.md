@@ -1009,7 +1009,7 @@ shard: a tenant held at its share for 3559.8 s at the defaults refuses new
 writes for every tenant on its shard. So one tenant whose prefix is stalled
 holds at most N - 1 permits, and a co-resident tenant's flush takes the last
 one and acknowledges in one healthy round trip. Two stalled tenants on one
-shard can still take all four. A flush stalled on retryable failures holds its
+shard can still take every permit. A flush stalled on retryable failures holds its
 permit until its PUTs land or its deadline passes: at the defaults it starts
 another attempt after every such failure, whether that attempt was a hung
 create-if-absent PUT (not retried inside object_store, about 20 s) or a
