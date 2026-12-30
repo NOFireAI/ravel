@@ -2873,7 +2873,10 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
 production code builds or PUTs a rollup object, and nothing calls the gate.
 The catalog sweep and the erasure completion check, both in ravel-maintain,
-GET the manifest that a HEAD names, and no `.rday` part. One path publishes a
+GET the manifest that a HEAD names, and no `.rday` part. `ravel-cli catalog
+inspect` GETs the manifest and the header of each part it lists, and
+`ravel-cli erase status` GETs the manifest when a legal hold reaches the
+catalog. One path publishes a
 HEAD that names a manifest: the key-index rebuild
 (`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
 version 3 stay when that HEAD had them

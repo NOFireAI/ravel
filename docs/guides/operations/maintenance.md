@@ -5661,7 +5661,9 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
 ```
 
 - N counts the keys under `t/<tenant_hex>/catalog/<signal>/snap/` and `idx/`
-  that the current HEAD does not name and that an active hold covers. It
+  that the current HEAD does not name and that an active hold covers. When
+  HEAD names a metrics rollup manifest, the parts that manifest lists count
+  as named too. It
   applies no age gate, so it can include an object younger than the sweep's
   protection horizon, which the sweep keeps for its age as well.
 - With N at 0 the line is absent. It is also absent when the signal has no
@@ -5669,7 +5671,8 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   not a hold covers it.
 - The line says nothing about any one request.
 - When the count cannot be computed (the hold records, a catalog listing or
-  the HEAD cannot be read, or the HEAD does not decode), the command prints
+  the HEAD cannot be read, the HEAD does not decode, or the rollup manifest
+  it names cannot be used), the command prints
   the request lines, then exits with an error saying the request states are
   complete and the legal-hold notice for that tenant and signal could not be
   computed, with the cause. It does not print the line as if N were 0.
@@ -5679,7 +5682,8 @@ A legal hold keeps N unnamed catalog objects of this tenant and signal. They may
   two GETs per record. That shard holds every hold set and clear ever written
   and the tenant's reshard audit records; with no record there, it is one
   LIST and no GET. Only when an active hold reaches a catalog prefix does it
-  then list every page of `snap/` and `idx/` and GET the HEAD once. It writes
+  then list every page of `snap/` and `idx/` and GET the HEAD once, and the
+  rollup manifest once when HEAD names one. It writes
   nothing.
 
 A hold whose scope reaches only catalog keys (`t/<tenant_hex>/catalog/`) does
@@ -5865,7 +5869,9 @@ not mean the bucket is clean:
 - A backup, a copied bucket or a restored one can still hold the erased rows.
   The command reads none of them.
 - HEAD's postings and the other index and statistics objects (`.npost`,
-  `.cstat`, `.kidx`) are not checked.
+  `.cstat`, `.kidx`) are not checked, and neither are a metrics rollup
+  manifest and its parts (`.rroot`, `.rday`). A rollup part holds sample
+  values.
 
 ## Reclaiming a pre-namespacing cache directory
 
@@ -6062,7 +6068,7 @@ list is in [the generated CLI reference](../../reference/ravel-cli-flags.md).
 | `maintain verify-custody --tenant <t> [--shards <n>]` | Re-verifies the content-addressed chain at rest: every live data object's key-embedded hash against its actual content hash (the objects surviving commit records name, and the compacted parts surviving compaction and rewrite records name), and every surviving compaction record's referenced inputs. An input the sweeper already legitimately reclaimed past its protection horizon is reported separately, not as an anomaly. For a tenant with a recorded key epoch, each live object's write time (its record's `created_unix_ns`) must fall in a recorded epoch. Each count index a live compaction or rewrite record names is fetched from its `cidx/` key: bytes whose blake3 or length differ from the record's reference, or whose hash prefix differs from the key, are a content-hash anomaly (`CONTENT MISMATCH (cidx)`), and a present index gets the key-epoch check (`EPOCH INCONSISTENCY (cidx)`). A named index the store does not hold is printed (`INDEX ABSENT (cidx)`) and counted, not an anomaly: the reader scans that output, so only coverage is lost. Count-index keys under each logs shard's `cidx/` prefix that no live record names are counted as unreferenced, not an anomaly. A key there that is not a count-index key is printed (`NOT A COUNT INDEX KEY (cidx)`) and counted on its own line, since the unreferenced sweep never deletes it. Retention removes such a key, whatever its name, only when it retires the ingest hour the key is under: an hour that holds commit records, on a tenant with a retention window. Neither removes a key under no ingest hour. No other signal's `cidx/` prefix is listed. The summary prints the indexes verified, the named indexes absent, the unreferenced indexes, the keys under `cidx/` that are not count-index keys, and, for a tenant with a key epoch, the live data objects and the count indexes located in an epoch on separate lines. Read-only; exits nonzero on any anomaly. |
 | `catalog list --tenant <t> [--hours <n>] [--shards <n>]` | Lists the commit records the catalog resolves for that tenant over the last N hours. `--shards` must match what the data was written with. |
 | `catalog fold` | One-shot fold for one tenant and signal. See [catalog fold and verify](#catalog-fold-and-verify). |
-| `catalog inspect --tenant <t> [--signal <s>]` | Decodes and prints that signal's HEAD and every referenced snapshot part: watermark, keys, hashes, entry counts. It names the signal both as a word and as the numeric value read off the object, so a HEAD stamped with a different signal than the one asked for is visible. It reports rather than errors when no HEAD exists yet. Under each part it prints a census of the declared-column stamps its entries carry (`stamps: entries= stamped= with_sum= with_sum_wide= with_zero_count=`); `--entries` adds each entry's identity, the data object key derived from it (`UNDERIVABLE(<reason>)` when the identity cannot form one) and its stamp lines, and cannot be combined with `--json`. |
+| `catalog inspect --tenant <t> [--signal <s>]` | Decodes and prints that signal's HEAD and every referenced snapshot part: watermark, keys, hashes, entry counts. When HEAD names a metrics rollup manifest, it also prints that manifest's days and each rollup part's header. It names the signal both as a word and as the numeric value read off the object, so a HEAD stamped with a different signal than the one asked for is visible. It reports rather than errors when no HEAD exists yet. Under each part it prints a census of the declared-column stamps its entries carry (`stamps: entries= stamped= with_sum= with_sum_wide= with_zero_count=`); `--entries` adds each entry's identity, the data object key derived from it (`UNDERIVABLE(<reason>)` when the identity cannot form one) and its stamp lines, and cannot be combined with `--json`. |
 | `catalog verify` | Diffs the sealed record history against the snapshot. See [routine verification](#routine-verification). |
 | `commit reconstruct` | Rebuilds record-less L0 data objects' commit records from their own footers. Stop maintenance first; see [troubleshooting](troubleshooting.md#commit-records-were-deleted-out-of-band). |
 | `parquet repair --tenant <t> --table <name> [--delete \| --delete-version N]` | Lists one Parquet table's manifest version keys and flags those above the version bound and those naming no version; `--delete` removes exactly the flagged ones, and `--delete-version N` removes exactly version N (1 to the bound). See [repairing a forged Parquet table version](#repairing-a-forged-parquet-table-version). |
