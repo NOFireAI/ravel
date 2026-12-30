@@ -3701,7 +3701,7 @@ whose every individual node sits safely under 11,000 points can still
 multiply that cost across nesting levels and re-evaluations.
 `ravel_promql::Evaluator` therefore also charges a shared, cross-level
 evaluation budget (`Evaluator::with_max_total_eval_points`, default
-`DEFAULT_MAX_TOTAL_EVAL_POINTS` = 1,000,000 <!-- pin-allow: no manifest key: ravel_promql::eval::DEFAULT_MAX_TOTAL_EVAL_POINTS --> grid points): every subquery
+`DEFAULT_MAX_TOTAL_EVAL_POINTS` = 1,000,000 <!-- pin: const:promql.max_total_eval_points --> grid points): every subquery
 grid evaluation, at any nesting depth and however many times an enclosing
 grid step re-triggers it, debits this one query-wide counter, and
 exhausting it returns `Error::EvalBudgetExhausted` before the excess work
@@ -3721,7 +3721,7 @@ and fold whichever error surfaces first, the evaluator's own or the outer
 timeout's, into the same `QueryError::DeadlineExceeded`.
 
 A subquery that omits its own step (`expr[5m:]`) defaults to
-`EngineConfig::default_evaluation_interval` (60 s<!-- pin-allow: no manifest key: ravel_query::config::DEFAULT_EVALUATION_INTERVAL -->, matching Prometheus'
+`EngineConfig::default_evaluation_interval` (60 s<!-- pin: const:query.evaluation_interval -->, matching Prometheus'
 global `evaluation_interval` default). Subquery grids are epoch-aligned:
 the grid start is the smallest multiple of the step (measured from Unix
 time zero) that is strictly greater than `end - range`, left-open like
@@ -8308,7 +8308,7 @@ counts in `partsOverTierOne`, not `partsUncovered`. Each segment is charged
 by `TierOneCost` from its `object_size`: 1 GET when tier 1 reads it whole in
 one GET without a KEY_IDX probe (at or under the logs fetcher's
 `block_range_threshold`, default 512 KiB <!-- pin: server:--logs-block-range-threshold --> and capped there for the
-charge, or the spans fetcher's `trace_probe_bytes`, default 8 KiB<!-- pin-allow: no manifest key: ravel_query::span_fetcher::DEFAULT_TRACE_PROBE_BYTES -->), 2
+charge, or the spans fetcher's `trace_probe_bytes`, default 8 KiB<!-- pin: const:query.trace_probe_bytes -->), 2
 otherwise, ADR-2707 decision 5's
 conservative per-object probe cost (ADR-3692's per-segment tier-1 cost
 amendment;
@@ -8902,7 +8902,7 @@ A residual `FilterExec` between the TopK and the scan (a `WHERE x <> ''`
 the scan cannot evaluate) coalesces its output up to
 `datafusion.execution.batch_size` rows before the TopK sees any of it, so
 the threshold appears only once that many rows have passed the filter. The
-writer's default block holds 8192 <!-- pin-allow: no manifest key: ravel_logseg::RlogConfig::default().block_target_records --> records, the same as the default batch
+writer's default block holds 8192 <!-- pin: const:logseg.block_target_records --> records, the same as the default batch
 size, so with the defaults a filtered TopK sees rows about once per block.
 
 `TopKLateMaterialization` runs after DataFusion's filter pushdown, so it

@@ -111,6 +111,7 @@ const:load.encode_bytes_per_second	100000000	bytes	ravel_cli::load::ENCODE_BYTES
 const:load.max_attributes_per_record	1024	count	ravel_cli::load::LOADER_MAX_ATTRIBUTES_PER_RECORD
 const:load.max_derived_pipeline_depth	1024	count	ravel_cli::load::MAX_DERIVED_PIPELINE_DEPTH
 const:load.max_dynamic_columns	1000	count	ravel_logseg::RlogConfig::default().max_dynamic_columns
+const:load.max_queued_flushes	8	count	ravel_ingest::IngestConfig::default().max_queued_flushes
 const:load.max_target_bytes	360000000000	bytes	ravel_cli::load::MAX_TARGET_BYTES
 const:load.memory_baseline	134217728	bytes	ravel_cli::load::LOAD_MEMORY_BASELINE_BYTES
 const:load.memory_fallback	4294967296	bytes	ravel_cli::load::LOAD_MEMORY_FALLBACK_BYTES

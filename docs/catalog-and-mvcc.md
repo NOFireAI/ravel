@@ -95,7 +95,7 @@ so no role holds a delete grant for the prefix.
 
 `sys/maintain/workers/<process_id>` (ADR-0065 §1) is the maintain role's
 worker-membership keyspace. Every maintain-role process writes, on a heartbeat
-interval `H` (default 60s<!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL -->), a small versioned-tag protobuf `WorkerHeartbeat`
+interval `H` (default 60s<!-- pin: const:fleet.heartbeat_interval -->), a small versioned-tag protobuf `WorkerHeartbeat`
 (`format_version` 2, `process_id`, `started_unix_ns`, `heartbeat_unix_ns`,
 `mac`) to the key named by its own stable process id, with a plain `Overwrite`
 (no CAS). The maintain role's IAM grant lets any holder write any key under
@@ -151,7 +151,7 @@ size, live-set writers first and then newest modification time first; a listed
 snapshot the budget leaves unread is counted as an `over_budget` reject. It seeds its in-memory memo from the freshest non-stale entries for
 the units it now owns, so a restart or ownership handoff warm-starts instead of
 rescanning the retention window cold. A snapshot is trusted only while it is
-within one memo re-verify interval (default 1h<!-- pin-allow: no manifest key: ravel_maintain::scan::DEFAULT_MEMO_REVERIFY_INTERVAL_NS -->) of the reader's clock: past that
+within one memo re-verify interval (default 1h<!-- pin: const:maintain.memo_reverify_interval -->) of the reader's clock: past that
 every entry it carries would already be individually stale, so an older snapshot
 holds nothing that could suppress a read and is ignored. Like the heartbeat, the
 payload is a versioned-tag advisory record -- membership/warm-start state,
@@ -638,12 +638,12 @@ and the CAS read/write helpers.
   read, resolve, or sweep path lists it (commit resolution lists `c/…`, the
   orphan sweep lists `l0/…`; the fail-loud unknown-key rule below applies
   only to the `c/` prefix), and markers older than the dedup window
-  (default 24h<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS -->, from the `ingest_hour` in the file name) are deleted by
+  (default 24h<!-- pin: const:idempotency.dedup_window_hours -->, from the `ingest_hour` in the file name) are deleted by
   `ravel_maintain::sweep::sweep_idempotency_markers` (ADR-0051 §5), not by
   this crate: it LISTs the coarser
   `t/<tenant_hash>/<signal>/idem/` prefix (no `keyhash32`, since the sweep
   has no client key to scope by), deletes every marker whose `ingest_hour`
-  is more than `CompactorConfig::idem_dedup_window_hours` (default 24h<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS -->)
+  is more than `CompactorConfig::idem_dedup_window_hours` (default 24h<!-- pin: const:idempotency.dedup_window_hours -->)
   behind the sweep's current ingest-hour bucket, and skips (rather than
   errors on) any key under the prefix that fails to parse as
   `<keyhash32>.<ingest_hour>.idm`. Under `CompactorConfig::dry_run` it counts
@@ -4261,7 +4261,7 @@ writer_id/epoch/seq, since a part has no writer identity of its own.
 
 The listing window is sound because admission bounds event-time skew
 (ADR-0010 §8): points with `event_ts > ingest_ts + max_future_skew`
-(default 10 m<!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_future_skew_ns -->) or `event_ts < ingest_ts - max_ingest_lag` are rejected at
+(default 10 m<!-- pin: const:otlp_metrics.max_future_skew -->) or `event_ts < ingest_ts - max_ingest_lag` are rejected at
 ingest. Late arrivals within bounds land in the current ingest hour and
 stay discoverable via the `now`-anchored upper bound.
 
@@ -5043,7 +5043,7 @@ until retention ages their hours out.
 Activation lead time. Activation is denominated in ingest-hour buckets and is
 placed `L` hours ahead: `activation_hour = now_hour + L`, with
 `L >= ceil(C / 1 h) + 1` hours, where `C` is the router's provisioning-record
-refresh interval (default 60 s<!-- pin-allow: no manifest key: ravel_ingest::generation::DEFAULT_REFRESH_INTERVAL_NS -->, so the floor is 2 hours). `ravel-cli provision reshard`
+refresh interval (default 60 s<!-- pin: const:ingest.provisioning_refresh_interval -->, so the floor is 2 hours). `ravel-cli provision reshard`
 refuses a shorter lead. Every live writer re-reads the record at least once per
 `C`, so that floor guarantees each writer either observes the new generation
 before it activates or has already stopped on record staleness. Nothing routes

@@ -1466,7 +1466,7 @@ the key. `ravel_scrub_marker_held_ticks` climbing toward 6 precedes a
 stays nonzero.
 
 **Cause.** Buckets seal faster than they cross `min_compaction_inputs`
-(default 2<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_MIN_COMPACTION_INPUTS -->), so more L0 segments pile up uncompacted than the compactor
+(default 2<!-- pin: const:compact.min_inputs -->), so more L0 segments pile up uncompacted than the compactor
 clears. A small, transient count is normal: a bucket with fewer than
 `min_compaction_inputs` records waits for its next writer flush before it can
 compact.

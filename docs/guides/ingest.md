@@ -570,16 +570,16 @@ Defaults. No `ravel-server` flag configures them:
 
 | Limit | Default |
 |---|---|
-| `max_data_points_per_request` | 100,000 <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_data_points_per_request --> |
-| `max_attributes_per_point` | 64 <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_attributes_per_point --> |
-| `max_histogram_buckets` | 160 <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_histogram_buckets --> |
-| `max_summary_quantiles` | 64 <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_summary_quantiles --> |
-| `max_resolved_label_bytes_per_request` | 256 MiB <!-- pin-allow: no manifest key: ravel_otlp::limits::DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST --> |
-| `max_label_name_len` | 256 bytes <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_label_name_len --> |
-| `max_label_value_len` | 4,096 bytes <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_label_value_len --> |
-| `max_metric_name_len` | 512 bytes <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_metric_name_len --> |
-| `max_resource_attributes` | 128 <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_resource_attributes --> |
-| `max_future_skew_ns` | 10 minutes <!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_future_skew_ns --> |
+| `max_data_points_per_request` | 100,000 <!-- pin: const:otlp_metrics.max_data_points_per_request --> |
+| `max_attributes_per_point` | 64 <!-- pin: const:otlp_metrics.max_attributes_per_point --> |
+| `max_histogram_buckets` | 160 <!-- pin: const:otlp_metrics.max_histogram_buckets --> |
+| `max_summary_quantiles` | 64 <!-- pin: const:otlp_metrics.max_summary_quantiles --> |
+| `max_resolved_label_bytes_per_request` | 256 MiB <!-- pin: const:otlp.max_resolved_label_bytes_per_request --> |
+| `max_label_name_len` | 256 bytes <!-- pin: const:otlp_metrics.max_label_name_len --> |
+| `max_label_value_len` | 4,096 bytes <!-- pin: const:otlp_metrics.max_label_value_len --> |
+| `max_metric_name_len` | 512 bytes <!-- pin: const:otlp_metrics.max_metric_name_len --> |
+| `max_resource_attributes` | 128 <!-- pin: const:otlp_metrics.max_resource_attributes --> |
+| `max_future_skew_ns` | 10 minutes <!-- pin: const:otlp_metrics.max_future_skew --> |
 | `max_ingest_lag_ns` | 2 hours <!-- pin: server:--max-ingest-lag --> |
 
 `max_data_points_per_request` is checked twice: against the data points that
@@ -695,16 +695,16 @@ Defaults. No `ravel-server` flag configures them:
 
 | Limit | Default |
 |---|---|
-| `max_records_per_request` | 100,000 <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_records_per_request --> |
-| `max_attributes_per_record` | 128 <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_attributes_per_record --> |
-| `max_attribute_key_len` | 256 bytes <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_attribute_key_len --> |
-| `max_attribute_value_len` | 8,192 bytes <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_attribute_value_len --> |
-| `max_body_len` | 65,536 bytes <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_body_len --> |
-| `max_resource_attributes` | 128 <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_resource_attributes --> |
-| `max_scope_attributes` | 64 <!-- pin-allow: no manifest key: ravel_otlp::LogIngestLimits::default().max_scope_attributes --> |
-| `max_resolved_label_bytes_per_request` | 256 MiB; each record counts its own copy of its resource and scope attributes <!-- pin-allow: no manifest key: ravel_otlp::limits::DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST --> |
-| Attribute nesting | 15 kvlists around a value; an array level costs half a kvlist level, so 31 arrays fit <!-- pin-allow: no manifest key: ravel_logseg::MAX_ATTR_DEPTH --> |
-| Entries in one array or kvlist | 1,048,576 <!-- pin-allow: no manifest key: ravel_logseg::MAX_ATTR_ENTRIES --> |
+| `max_records_per_request` | 100,000 <!-- pin: const:otlp_logs.max_records_per_request --> |
+| `max_attributes_per_record` | 128 <!-- pin: const:otlp_logs.max_attributes_per_record --> |
+| `max_attribute_key_len` | 256 bytes <!-- pin: const:otlp_logs.max_attribute_key_len --> |
+| `max_attribute_value_len` | 8,192 bytes <!-- pin: const:otlp_logs.max_attribute_value_len --> |
+| `max_body_len` | 65,536 bytes <!-- pin: const:otlp_logs.max_body_len --> |
+| `max_resource_attributes` | 128 <!-- pin: const:otlp_logs.max_resource_attributes --> |
+| `max_scope_attributes` | 64 <!-- pin: const:otlp_logs.max_scope_attributes --> |
+| `max_resolved_label_bytes_per_request` | 256 MiB<!-- pin: const:otlp.max_resolved_label_bytes_per_request -->; each record counts its own copy of its resource and scope attributes |
+| Attribute nesting | 32 levels<!-- pin: const:logseg.max_attribute_depth -->, the attribute's own value being the first; a kvlist takes two levels and an array one, so 15 kvlists or 31 arrays fit around a value |
+| Entries in one array or kvlist | 1,048,576 <!-- pin: const:logseg.max_attribute_entries --> |
 
 The last two rows are not configurable limits. They are what log storage can
 hold, and they apply to every resource, scope and record attribute.

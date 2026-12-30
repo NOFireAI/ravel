@@ -636,7 +636,7 @@ them at `warn` for operators instead.
 
 **Replay contract.** A retry that supplies the same key first consults the
 marker by GETting its exact key for each ingest hour of the dedup window,
-newest first (default 24 h<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS -->, shared with `ravel-maintain`'s sweep so the read
+newest first (default 24 h<!-- pin: const:idempotency.dedup_window_hours -->, shared with `ravel-maintain`'s sweep so the read
 path and the sweep agree on the window, plus one hour of forward clock-skew
 tolerance), stopping at the first marker found.
 On a hit inside the window the retry skips layer-3/4 admission (structural
@@ -697,7 +697,7 @@ and no stronger; it does not promise a single stored copy per record.
   discoverable; queries bound their listing by `max_ingest_lag` plus catalog
   snapshots for anything older.
 - Admission bounds event-time skew (ADR-0010 §8): points with
-  `event_ts > ingest_ts + max_future_skew` (default 10 m<!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_future_skew_ns -->) or
+  `event_ts > ingest_ts + max_future_skew` (default 10 m<!-- pin: const:otlp_metrics.max_future_skew -->) or
   `event_ts < ingest_ts - max_ingest_lag` (default 2 h<!-- pin: server:--max-ingest-lag -->) are rejected with a
   partial-success reason. These bounds are what make the catalog listing
   window sound. Logs and spans enforce the same bounds at admission

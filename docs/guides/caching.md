@@ -387,8 +387,8 @@ it:
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `max_entry_age_ns` | `82800000000000` (23 h) <!-- pin-allow: no manifest key: ravel_cache::DEFAULT_MAX_ENTRY_AGE_NS --> | Maximum wall-clock age an entry is served at. A hit on an older entry is treated as a miss and its bytes dropped. |
-| `sweep_interval_ns` | `3600000000000` (1 h) <!-- pin-allow: no manifest key: ravel_cache::DEFAULT_SWEEP_INTERVAL_NS --> | Period of the background sweep that drops over-age idle entries nothing re-reads, so an entry that is never touched still ages out on its own. |
+| `max_entry_age_ns` | `82800000000000` (23 h) <!-- pin: const:cache.max_entry_age --> | Maximum wall-clock age an entry is served at. A hit on an older entry is treated as a miss and its bytes dropped. |
+| `sweep_interval_ns` | `3600000000000` (1 h) <!-- pin: const:cache.sweep_interval --> | Period of the background sweep that drops over-age idle entries nothing re-reads, so an entry that is never touched still ages out on its own. |
 
 The worst-case residue of an idle entry is `max_entry_age_ns +
 sweep_interval_ns`. At the defaults that sum is 24 h<!-- pin-allow: derived: max_entry_age_ns + sweep_interval_ns -->. The max-age is one sweep
