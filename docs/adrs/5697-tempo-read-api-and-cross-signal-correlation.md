@@ -89,6 +89,9 @@ custom header.
 
 ### 2. Routes served
 
+(The recorded-fixture amendment below changes the v2 trace row and drops
+the v1 tag routes.)
+
 | Route | Behaviour |
 |---|---|
 | `GET /tempo/api/echo` | 200, body `echo` |
@@ -131,6 +134,9 @@ builder's own output.
 
 ### 3. Search is a closed TraceQL subset, not a TraceQL engine
 
+(The recorded-fixture amendment below widens the subset and fixes the
+response fields.)
+
 `GET /tempo/api/search` accepts either `q` or the legacy `tags`,
 `minDuration` and `maxDuration` parameters, plus `limit`, `start`, `end`
 and `spss`.
@@ -165,6 +171,9 @@ stored has no root fields, and its duration covers the spans found.
 `limit` defaults to 20 and is capped at 1,000, under the key set cap.
 
 ### 4. Tags are answered from what the scan can prove
+
+(The recorded-fixture amendment below fixes the tag names, the `q`
+parameter and the limit.)
 
 Tag names: the intrinsics of decision 3 and `resource.service.name`.
 Attribute names are not enumerated. Tag values are served for
@@ -308,3 +317,77 @@ the byte size and `docs/reference/mcp.md` move in the same change.
 - `spans JOIN logs ON trace_id` in SQL stays as slow as ADR-2983's Stage 0
   measured until that ADR is built.
 - Closes #1869, #1987 and #2934, and item 1 of #5192.
+
+## Amendment (#5708): what Grafana sends, from a recorded fixture
+
+<!-- amendment-applies: sections="2. Routes served|3. Search is a closed TraceQL subset, not a TraceQL engine|4. Tags are answered from what the scan can prove" pointer="recorded-fixture amendment" -->
+
+Grafana 13.4.1 was run against Tempo v3.0.0 through a recording proxy on
+2026-12-30. The pairs are in
+`services/ravel-server/tests/fixtures/tempo/`, with the image digests and
+the steps to record again. This section settles what decision 2 left
+provisional. Where it differs from decisions 2, 3 and 4, it wins.
+
+### Confirmed as written
+
+- Save and test calls `GET /api/echo`.
+- `GET /api/traces/{id}`: JSON with top-level `batches` and base64 ids,
+  protobuf on `Accept: application/protobuf`, 404 with no body for an
+  unknown id.
+- `GET /api/status/buildinfo` fields: `version`, `revision`, `branch`,
+  `buildUser`, `buildDate`, `goVersion`.
+- Search goes over plain HTTP as `GET /api/search` with `q`, `limit`,
+  `start` and `end` in unix seconds, and reads JSON.
+
+### Changed
+
+1. **Grafana reads a trace from the v2 route as protobuf.** It sends
+   `GET /api/v2/traces/{id}?start=&end=` with `Accept:
+   application/protobuf` and never calls the v1 route. The body is a
+   message with the trace in field 1 and metrics in field 2. An unknown id
+   on v2 is a 200 with an empty trace (`{"trace":{},"metrics":{}}` in
+   JSON, four bytes in protobuf), not a 404; Grafana turns that into its
+   own "not found in the selected time range". `/tempo/api/v2/traces/{id}`
+   does the same. The v1 route keeps its 404. The reachability test of
+   decision 8 drives the v2 route with the protobuf `Accept`, and the
+   recorded bytes are the oracle for the field numbers.
+2. **The search subset is what the builder emits, plus `!=`.** The builder
+   writes conditions without spaces around the operator
+   (`duration>100ms`), joins fields with `&&`, and writes two values in
+   one field as a parenthesised group:
+   `{(resource.service.name="a" || resource.service.name="b")}`. The
+   subset therefore also accepts a parenthesised `||` group whose arms are
+   equalities on one field, and `!=` on every field that takes `=`. A
+   `||` across different fields, `=~` and `!~` stay refused with a 400.
+   The regex operators were not recorded; the builder offers them as a
+   non-default choice, and a user who picks one gets the refusal message.
+3. **Search response fields.** Each trace carries both `spanSets` and the
+   deprecated single `spanSet`, as Tempo does. A matched span carries
+   `spanID`, `name`, `startTimeUnixNano`, `durationNanos` and the
+   attributes the query named. `serviceStats` is not returned: it needs
+   every span of every trace, which the second read does not fetch.
+   `traceID` is the full 32 hex characters; Tempo strips leading zeros and
+   Ravel does not. Grafana's default request carries no `spss`, so the
+   default of 3 applies.
+4. **Only the v2 tag routes are served.** Grafana calls
+   `GET /api/v2/search/tags?limit=5000` and
+   `GET /api/v2/search/tag/{tag}/values?limit=5000&tag={tag}&q=...`, with
+   no `start` or `end`, and never the v1 tag routes, which are dropped
+   from decision 2's table. `{tag}` is scoped: `resource.service.name`,
+   `name`, `status`, `span.<key>`. `q` holds the other filters of the
+   builder; it is parsed with decision 3's subset and applied as the
+   scan's filter, and a `q` outside the subset is a 400. The limit cap is
+   5,000, not 1,000. Tag names are returned in Tempo's shape, as three
+   scopes: `intrinsic` with `duration`, `name` and `status`, `resource`
+   with `service.name`, and `span` empty. Tag values are
+   `{"type","value"}` objects, `keyword` for `status` and `string`
+   otherwise.
+
+### Still not verified
+
+- Whether Grafana reads `spanSets` or `spanSet`. Both are returned.
+- Whether the builder lets a user type a span tag the tag list does not
+  offer. If it does not, attribute filters are reachable only from the
+  TraceQL tab until tag names are enumerated.
+- Grafana with streaming enabled. It is off by default and the `/tempo`
+  routes do not serve it.
