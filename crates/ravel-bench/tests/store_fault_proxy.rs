@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -97,15 +98,25 @@ fn client() -> reqwest::Client {
 
 async fn start_proxy(upstream: &str, rules: &Value, seed: Option<u64>) -> (ProxyHandle, SharedLog) {
     let log = SharedLog::default();
+    let writer = Box::new(log.clone());
+    (start_with_log(upstream, rules, seed, writer).await, log)
+}
+
+async fn start_with_log(
+    upstream: &str,
+    rules: &Value,
+    seed: Option<u64>,
+    log: Box<dyn Write + Send>,
+) -> ProxyHandle {
     let config = ProxyConfig {
         upstream: upstream.to_string(),
         rules: RuleSet::from_json(&rules.to_string(), seed).expect("rules"),
-        log: Box::new(log.clone()),
+        log,
         clock: Arc::new(FixedClock),
     };
     let store = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let admin = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    (start(config, store, admin).expect("start"), log)
+    start(config, store, admin).expect("start")
 }
 
 impl Harness {
@@ -164,6 +175,13 @@ impl Harness {
             status,
             elapsed: started.elapsed(),
         }
+    }
+
+    /// Stop the proxy; its log, which is complete then.
+    fn stop(self) -> SharedLog {
+        let (_, log_error) = self.proxy.stop();
+        assert!(log_error.is_none(), "{log_error:?}");
+        self.log
     }
 
     /// The PUTs of `key` the fake received.
@@ -267,7 +285,7 @@ async fn first_is_failed_and_second_passes() {
     let report = h.report().await;
     assert_eq!(counts(&report, 0), [2, 2, 2, 2, 0]);
     assert_eq!(report["puts_in_no_class"], 3);
-    assert_eq!(h.log.lines().len(), 2);
+    assert_eq!(h.stop().lines().len(), 2);
 }
 
 const HELD_AT_SEED_5567: [u64; 12] = [1, 7, 11, 12, 20, 24, 31, 33, 40, 50, 51, 57];
@@ -286,7 +304,7 @@ async fn held_of_60(seed: u64) -> Vec<u64> {
         elapsed.push(sent.elapsed);
     }
     assert_eq!(counts(&h.report().await, 0), [60, 12, 12, 12, 60]);
-    let lines = h.log.lines();
+    let lines = h.stop().lines();
     lines
         .iter()
         .map(|line| {
@@ -340,7 +358,7 @@ async fn a_class_of_93_holds_what_the_schedule_says() {
     assert_eq!(answered, 93 - held);
     assert_eq!(report["puts_in_no_class"], 31);
     assert_eq!(failed, scheduled);
-    assert_eq!(h.log.lines().len() as u64, held);
+    assert_eq!(h.stop().lines().len() as u64, held);
 }
 
 async fn the_fast_failure_reaches_no_upstream() {
@@ -373,7 +391,9 @@ async fn close_gives_no_answer() {
 
     assert_eq!(h.fake.requests().len(), 0);
     assert_eq!(counts(&h.report().await, 0), [2, 2, 2, 2, 0]);
-    for line in h.log.lines() {
+    let lines = h.stop().lines();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
         assert_eq!(line["outcome"], "closed");
     }
 }
@@ -423,7 +443,7 @@ async fn the_window_is_judged_on_arrival() {
     // Forwarded with a 200, but not before the window's end.
     assert_eq!(counts(&report, 0), [1, 1, 1, 1, 0]);
     assert_eq!(report["puts_in_no_class"], 2);
-    let lines = h.log.lines();
+    let lines = h.stop().lines();
     assert_eq!(lines.len(), 1);
     let field = |name: &str| lines[0][name].as_u64().expect(name);
     assert_eq!(lines[0]["key"], "t/w/inside");
@@ -469,7 +489,7 @@ async fn the_log_and_the_report_agree_with_the_client() {
     assert_eq!(report["puts_in_no_class"], 1);
     assert_eq!(report["other_requests"], 1);
 
-    let lines = h.log.lines();
+    let lines = h.stop().lines();
     let held_reported: u64 = (0..4).map(|rule| counts(&report, rule)[1]).sum();
     assert_eq!(lines.len() as u64, held_reported);
     assert_eq!(held_seen, held_reported);
@@ -1016,10 +1036,10 @@ async fn an_upstream_error_is_a_502_and_is_logged_as_one() {
             assert_eq!(answer.status(), 502, "{upstream} {key}");
             assert_eq!(answer.bytes().await.unwrap().len(), 0);
         }
+        let report = serde_json::to_value(proxy.stop().0).unwrap();
         let lines = log.lines();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["outcome"], "upstream_error");
-        let report = serde_json::to_value(proxy.stop().0).unwrap();
         assert_eq!(counts(&report, 0), [1, 1, 1, 1, 0]);
         assert_eq!(report["puts_in_no_class"], 1);
     }
@@ -1179,7 +1199,8 @@ async fn no_header_and_no_body_is_logged_or_reported() {
         up[0].header("authorization"),
         Some("Bearer secret-in-header")
     );
-    let (log, report) = (h.log.text(), h.report_text().await);
+    let report = h.report_text().await;
+    let log = h.stop().text();
     assert_eq!(log.lines().count(), 3);
     assert_eq!(counts(&serde_json::from_str(&report).unwrap(), 1)[1], 1);
     for text in [log, report] {
@@ -1201,26 +1222,182 @@ impl Write for BrokenLog {
     }
 }
 
+struct PanickingLog;
+
+impl Write for PanickingLog {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        panic!("a log writer that panics");
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_log_that_cannot_be_written_is_an_error_at_the_stop() {
     let rules = json!([{"key_prefix": "", "ordinal": "any",
         "action": {"hold": {"hold_ms": 0}, "then": {"status": 503}}}]);
-    let config = ProxyConfig {
-        upstream: "http://127.0.0.1:9".to_string(),
-        rules: RuleSet::from_json(&rules.to_string(), None).unwrap(),
-        log: Box::new(BrokenLog),
-        clock: Arc::new(FixedClock),
+    let nowhere = "http://127.0.0.1:9";
+    for (log, want) in [
+        (Box::new(BrokenLog) as Box<dyn Write + Send>, "disk full"),
+        (
+            Box::new(PanickingLog),
+            "the log thread ended before the log was drained",
+        ),
+    ] {
+        let proxy = start_with_log(nowhere, &rules, None, log).await;
+        arm(&proxy).await;
+        assert_eq!(exchange(&proxy, "PUT", "k").await, (503, true));
+        let (_, log_error) = proxy.stop();
+        assert_eq!(log_error.expect("an error").to_string(), want);
+    }
+}
+
+/// A log whose first write blocks until the test releases it. After a minute it
+/// gives up with an error, so that a proxy that waits for it fails its test
+/// instead of blocking the suite.
+struct StalledLog {
+    blocked: Arc<AtomicBool>,
+    release: Option<mpsc::Receiver<()>>,
+    log: SharedLog,
+}
+
+impl Write for StalledLog {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Some(release) = self.release.take() {
+            self.blocked.store(true, Ordering::SeqCst);
+            let released = release.recv_timeout(ms(MINUTE_MS));
+            self.blocked.store(false, Ordering::SeqCst);
+            released.map_err(std::io::Error::other)?;
+        }
+        self.log.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The test's side of a [`StalledLog`].
+struct Stall {
+    blocked: Arc<AtomicBool>,
+    release: mpsc::Sender<()>,
+    log: SharedLog,
+}
+
+impl Stall {
+    /// The writer is in its first write, and nothing is written.
+    fn is_blocked(&self) -> bool {
+        self.blocked.load(Ordering::SeqCst) && self.log.text().is_empty()
+    }
+
+    fn release(&self) {
+        self.release.send(()).expect("the writer waits");
+    }
+
+    /// Wait until the proxy has dropped the writer; the keys of the lines.
+    async fn keys_at_the_end(&self) -> Vec<Value> {
+        eventually("the writer is dropped", async || {
+            Arc::strong_count(&self.log.0) == 1
+        })
+        .await;
+        self.keys()
+    }
+
+    fn keys(&self) -> Vec<Value> {
+        let lines = self.log.lines();
+        lines.iter().map(|line| line["key"].clone()).collect()
+    }
+}
+
+/// An armed proxy that fails `t/fail/`, forwards `t/pass/` and holds `t/open/`
+/// for a minute. It has failed `t/fail/1`, and its log is blocked on that line.
+async fn with_a_stalled_log(upstream: &str) -> (ProxyHandle, Stall) {
+    let rules = json!([
+        rule("t/fail/", "any", 0, json!({"status": 503})),
+        rule("t/pass/", "any", 0, json!("forward")),
+        rule("t/open/", "any", MINUTE_MS, json!("forward")),
+    ]);
+    let (release, released) = mpsc::channel();
+    let stall = Stall {
+        blocked: Arc::default(),
+        release,
+        log: SharedLog::default(),
     };
-    let store = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let admin = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = start(config, store, admin).unwrap();
-    let http = client();
-    let arm = http.post(format!("http://{}/arm", proxy.admin_addr()));
-    assert_eq!(arm.send().await.unwrap().status(), 200);
-    let put = http.put(format!("http://{}/b/k", proxy.store_addr()));
-    assert_eq!(put.send().await.unwrap().status(), 503);
-    let (_, log_error) = proxy.stop();
-    assert_eq!(log_error.expect("an error").to_string(), "disk full");
+    let writer = StalledLog {
+        blocked: Arc::clone(&stall.blocked),
+        release: Some(released),
+        log: stall.log.clone(),
+    };
+    let proxy = start_with_log(upstream, &rules, None, Box::new(writer)).await;
+    arm(&proxy).await;
+    assert_eq!(exchange(&proxy, "PUT", "t/fail/1").await, (503, true));
+    eventually("the log is blocked", async || stall.is_blocked()).await;
+    (proxy, stall)
+}
+
+/// On one thread, so that a write on any task of the runtime blocks them all.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_log_stalls_no_request_and_loses_no_line() {
+    let fake = FakeGcs::start(BUCKET).await.expect("fake");
+    let (proxy, stall) = with_a_stalled_log(fake.endpoint()).await;
+    assert_eq!(exchange(&proxy, "PUT", "t/pass/2").await, (200, true));
+    assert_eq!(exchange(&proxy, "GET", "t/pass/2").await, (200, true));
+    assert_eq!(exchange(&proxy, "PUT", "t/fail/3").await, (503, true));
+    assert!(stall.is_blocked(), "answered while the log was blocked");
+
+    stall.release();
+    let (report, log_error) = proxy.stop();
+    assert!(log_error.is_none(), "{log_error:?}");
+    assert_eq!(stall.keys(), ["t/fail/1", "t/pass/2", "t/fail/3"]);
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(counts(&report, 0)[..2], [2, 2]);
+    assert_eq!(counts(&report, 1)[..2], [1, 1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_never_drains_is_an_error_at_the_stop_with_the_report() {
+    let (_bound, refusing) = refusing_upstream();
+    let (proxy, stall) = with_a_stalled_log(&refusing).await;
+    assert_eq!(exchange(&proxy, "PUT", "t/fail/2").await, (503, true));
+    let mut open = TcpStream::connect(proxy.store_addr()).await.unwrap();
+    open.write_all(&raw_put("t/open/3")).await.unwrap();
+    let url = format!("http://{}/report", proxy.admin_addr());
+    eventually("the third is held", async || {
+        let report = client().get(&url).send().await.unwrap();
+        counts(&report.json().await.unwrap(), 2)[1] == 1
+    })
+    .await;
+
+    let stopping = Instant::now();
+    let (report, log_error) = proxy.stop();
+    let waited = stopping.elapsed();
+    assert!(stall.is_blocked());
+    let log_error = log_error.expect("an error");
+    assert_eq!(log_error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(log_error.to_string(), "the log did not drain within 5s");
+    // hygiene-allow: wall-clock -- the wait on a real thread is the subject,
+    // and a lower bound cannot fail on a slow host.
+    assert!(waited >= ms(5_000), "{waited:?}");
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(counts(&report, 0)[..2], [2, 2]);
+    assert_eq!(counts(&report, 2)[..2], [1, 1]);
+
+    // The request open at the stop has no line, however late the log drains.
+    stall.release();
+    assert_eq!(stall.keys_at_the_end().await, ["t/fail/1", "t/fail/2"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_proxy_does_not_wait_for_its_log() {
+    let (_bound, refusing) = refusing_upstream();
+    let (proxy, stall) = with_a_stalled_log(&refusing).await;
+    assert_eq!(exchange(&proxy, "PUT", "t/fail/2").await, (503, true));
+    drop(proxy);
+    assert!(stall.is_blocked(), "the drop waited for the log");
+    stall.release();
+    assert_eq!(stall.keys_at_the_end().await, ["t/fail/1", "t/fail/2"]);
 }
 
 /// Each bad rule file, and what its refusal names.

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -459,7 +460,7 @@ pub struct ProxyConfig {
     /// The base URL requests are forwarded to.
     pub upstream: String,
     pub rules: RuleSet,
-    /// Gets one JSON line per request a rule acted on.
+    /// Gets one JSON line per request a rule acted on, from a thread of its own.
     pub log: Box<dyn Write + Send>,
     /// Read once, on arming, for the wall-clock time zero of the report.
     pub clock: Arc<dyn Clock>,
@@ -473,14 +474,21 @@ pub enum StartError {
     Client(#[from] reqwest::Error),
     #[error("listener address: {0}")]
     Listener(#[from] std::io::Error),
+    #[error("log thread: {0}")]
+    LogThread(std::io::Error),
 }
 
-/// A running proxy. Dropping it stops the proxy.
+/// How long [`ProxyHandle::stop`] waits for the log lines still to be written.
+const LOG_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// A running proxy. Dropping it stops the proxy and does not wait for the log.
 pub struct ProxyHandle {
     proxy: Arc<Proxy>,
     store_addr: SocketAddr,
     admin_addr: SocketAddr,
     servers: [JoinHandle<()>; 2],
+    /// Gets the first write error, if any, once every line has been written.
+    log_drained: mpsc::Receiver<Option<std::io::Error>>,
 }
 
 impl ProxyHandle {
@@ -494,21 +502,40 @@ impl ProxyHandle {
 
     /// Stop the proxy and return its last report, with the first error the log
     /// writer returned. A request still held is in the report and gets no log
-    /// line: none is written after this call.
+    /// line. Blocks until the lines of the requests that ended before this call
+    /// are written, for [`LOG_DRAIN_LIMIT`] at most; past that the error says
+    /// that the log did not drain.
     pub fn stop(self) -> (Report, Option<std::io::Error>) {
+        let report = self.end();
+        let log_error = match self.log_drained.recv_timeout(LOG_DRAIN_LIMIT) {
+            Ok(first_error) => first_error,
+            Err(RecvTimeoutError::Timeout) => Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the log did not drain within {LOG_DRAIN_LIMIT:?}"),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Some(std::io::Error::other(
+                "the log thread ended before the log was drained",
+            )),
+        };
+        (report, log_error)
+    }
+
+    /// Close the log queue, take the report of that moment and stop serving.
+    fn end(&self) -> Report {
         let mut state = self.proxy.lock();
-        state.stopped = true;
-        let log_error = state.log_error.take();
-        (state.report(), log_error)
+        state.log = None;
+        let report = state.report();
+        drop(state);
+        for server in &self.servers {
+            server.abort();
+        }
+        report
     }
 }
 
 impl Drop for ProxyHandle {
     fn drop(&mut self) {
-        self.proxy.lock().stopped = true;
-        for server in &self.servers {
-            server.abort();
-        }
+        self.end();
     }
 }
 
@@ -519,6 +546,7 @@ pub fn start(
     store: TcpListener,
     admin: TcpListener,
 ) -> Result<ProxyHandle, StartError> {
+    let (log, lines) = mpsc::channel();
     let proxy = Arc::new(Proxy {
         upstream: upstream_base(&config.upstream)?,
         // The proxy adds nothing of its own to an exchange: no redirect
@@ -537,12 +565,19 @@ pub fn start(
         state: Mutex::new(State {
             tracker: Tracker::new(config.rules),
             zero: None,
-            log: config.log,
-            log_error: None,
-            stopped: false,
+            log: Some(log),
         }),
     });
     let (store_addr, admin_addr) = (store.local_addr()?, admin.local_addr()?);
+    let (drained, log_drained) = mpsc::channel();
+    let writer = config.log;
+    std::thread::Builder::new()
+        .name("proxy-log".to_string())
+        .spawn(move || {
+            // Without a receiver the handle was dropped and nobody waits.
+            let _ = drained.send(write_log(writer, lines));
+        })
+        .map_err(StartError::LogThread)?;
     let servers = [
         tokio::spawn(accept(store, Arc::clone(&proxy), serve_store_connection)),
         tokio::spawn(accept(admin, Arc::clone(&proxy), serve_admin_connection)),
@@ -552,7 +587,28 @@ pub fn start(
         store_addr,
         admin_addr,
         servers,
+        log_drained,
     })
+}
+
+/// Write and flush each line as it comes, until the queue is closed and empty.
+/// Returns the first error; the lines after it are still tried.
+fn write_log(
+    mut log: Box<dyn Write + Send>,
+    lines: mpsc::Receiver<std::io::Result<String>>,
+) -> Option<std::io::Error> {
+    let mut first_error = None;
+    for line in lines {
+        let written = line.and_then(|line| {
+            log.write_all(line.as_bytes())?;
+            log.flush()
+        });
+        if let Err(e) = written {
+            tracing::error!("write the log: {e}");
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error
 }
 
 /// `url` normalised and without a trailing slash.
@@ -581,9 +637,9 @@ struct Proxy {
 struct State {
     tracker: Tracker,
     zero: Option<TimeZero>,
-    log: Box<dyn Write + Send>,
-    log_error: Option<std::io::Error>,
-    stopped: bool,
+    /// The queue of the log thread, `None` once the proxy is stopped. It has no
+    /// cap, so handing a line over never blocks.
+    log: Option<mpsc::Sender<std::io::Result<String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -795,8 +851,8 @@ impl Proxy {
     }
 }
 
-/// A request a rule acts on. It writes one log line: from [`Self::end`], or
-/// as `client_gone` when it is dropped before that.
+/// A request a rule acts on. It hands one line to the log thread: from
+/// [`Self::end`], or as `client_gone` when it is dropped before that.
 struct HeldRequest {
     proxy: Arc<Proxy>,
     member: Member,
@@ -830,19 +886,14 @@ impl HeldRequest {
                 .unwrap_or_else(|| millis(self.arrived.elapsed())),
             outcome,
         };
-        let mut state = self.proxy.lock();
-        if state.stopped {
-            return;
-        }
-        let written = serde_json::to_string(&line)
-            .map_err(std::io::Error::from)
-            .and_then(|line| {
-                state.log.write_all(format!("{line}\n").as_bytes())?;
-                state.log.flush()
-            });
-        if let Err(e) = written {
-            tracing::error!("write the log: {e}");
-            state.log_error.get_or_insert(e);
+        let line = serde_json::to_string(&line)
+            .map(|line| line + "\n")
+            .map_err(std::io::Error::from);
+        // Under the lock, so that no line is handed over once a stop has begun
+        // and the lines are in the order the requests ended.
+        if let Some(log) = &self.proxy.lock().log {
+            // It fails only when the log thread panicked, which stop() reports.
+            let _ = log.send(line);
         }
     }
 }
