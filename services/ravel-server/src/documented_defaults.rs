@@ -218,11 +218,7 @@ fn resolved_flags() -> Vec<DocumentedDefault> {
             duration_ns,
             ravel_maintain::config::DEFAULT_PROTECTION_HORIZON_NS
         ),
-        resolved!(
-            "gcs-endpoint",
-            text,
-            ravel_object_store::gcs::GCS_BASE_URL
-        ),
+        resolved!("gcs-endpoint", text, ravel_object_store::gcs::GCS_BASE_URL),
         resolved!(
             "idle-tenant-state-ttl",
             duration,

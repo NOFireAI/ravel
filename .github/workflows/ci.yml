@@ -2267,8 +2267,10 @@ jobs:
         # `docs/reference/ravel-server-flags.md` matches the flags of a build
         # with NO optional features, and that page says in its own header that
         # `--otap` is absent for that reason. Under `--features otap` the
-        # binary grows `--otap` and that test fails by construction, on any
-        # tree. `--all-targets` on the clippy step above still compiles it.
+        # binary grows `--otap`, so the tests that compare the committed page
+        # and manifest are compiled out there (`cfg(not(feature = "otap"))`)
+        # and the rest of that file has nothing this job needs.
+        # `--all-targets` on the clippy step above still compiles it.
         # `tests/ipcrypt_store_scan_e2e.rs` is named on its own: its OTAP
         # cases exist only under this feature. So is
         # `tests/default_ingest_mode_e2e.rs`, whose OTAP module checks the
