@@ -657,7 +657,7 @@ fn linear_regression(samples: &[Sample], intercept_time_ns: i64) -> (f64, f64) {
 /// routes through this helper or `ns_to_seconds` beneath it, so there is
 /// exactly one place the choice of path is made: see the module doc for why
 /// the path is chosen by divisibility, not by magnitude.
-fn ns_diff_to_seconds(a: i64, b: i64) -> f64 {
+pub(crate) fn ns_diff_to_seconds(a: i64, b: i64) -> f64 {
     ns_to_seconds(a - b)
 }
 
@@ -667,7 +667,7 @@ fn ns_diff_to_seconds(a: i64, b: i64) -> f64 {
 /// value, bit-identical to the pre-#1136 two-step conversion by
 /// construction; anything else (a sub-millisecond ADR-1103 delta) converts
 /// directly from nanoseconds, which is what #1136 exists to fix.
-fn ns_to_seconds(ns: i64) -> f64 {
+pub(crate) fn ns_to_seconds(ns: i64) -> f64 {
     if ns % 1_000_000 == 0 {
         (ns / 1_000_000) as f64 / 1000.0
     } else {
@@ -679,7 +679,7 @@ fn ns_to_seconds(ns: i64) -> f64 {
 /// whole seconds plus the remaining nanoseconds over 1e9, which for a range
 /// that is not a whole number of seconds can differ by 1 ULP from
 /// `ns_to_seconds`' single division (#3788).
-fn range_seconds(range_ns: i64) -> f64 {
+pub(crate) fn range_seconds(range_ns: i64) -> f64 {
     (range_ns / 1_000_000_000) as f64 + (range_ns % 1_000_000_000) as f64 / 1e9
 }
 

@@ -7335,17 +7335,31 @@ per-hour sufficient statistics. No rollup object exists, and requests with
 
 The test is `crates/ravel-promql/tests/exact_hour_statistics.rs`. It splits
 each window `(eval - range, eval]` into hour segments `(kH, (k+1)H]`, which
-are left-open like the matrix window itself. It computes the row's statistic
-for each segment inside the test, combines the segments, and compares the
-result with `Evaluator::instant` over the same window by bit pattern
-(`f64::to_bits`, and for a histogram result every field, floats by bit
-pattern). For the scalar rows no library code computes a statistic. The
-native-histogram rows' statistics and combinations call the library's
+are left-open like the matrix window itself. For the EXACT and EXACT UNDER
+CONDITION rows it computes each segment's statistic and their combination
+through the library, module `hour_stats` of `ravel-promql`
+(`crates/ravel-promql/src/hour_stats/`): `hour_row` summarises one series'
+samples of one hour, and `combine_float` and `combine_histogram` rebuild the
+window's value. It compares the result with `Evaluator::instant` over the same
+window by bit pattern (`f64::to_bits`, and for a histogram result every field,
+floats by bit pattern). The test itself computes the RAW ONLY rows' statistics,
+which the library does not hold, and the wrong combinations below. The module
+carries the verdicts as code too: `float_rows_match_the_matrix_table` and
+`histogram_forms_match_the_matrix_table` compare its lists with the two tables
+of this section, and `every_function_has_a_rollup_verdict` fails when a
+registered function has no float verdict. No query path answers from an hour row
+yet.
+
+The combinations have their own ports of the evaluator's folds, extrapolation
+and `irate`/`idelta` step, but share its conversion of nanoseconds to seconds.
+The native-histogram statistics and combinations call the library's
 `FloatHistogram::detect_reset`, `equals`, `copy_to_scale`, `add_assign`,
-`sub_assign`, `mul` and `div`, and `histogram::sum_histograms` for the RAW
-ONLY rows, so a defect in any of those would affect both sides equally.
-Staleness markers are dropped before segmenting, as the matrix selection
-drops them by the `STALE_NAN_BITS` bit pattern (in
+`sub_assign`, `mul` and `div`, `histogram::histogram_quantile`, and the RAW ONLY
+rows `histogram::sum_histograms`. A defect in any shared function would affect
+both sides equally.
+
+`hour_row` and the combination of raw samples drop staleness markers by the
+`STALE_NAN_BITS` bit pattern, as the matrix selection does (in
 `Evaluator::eval_matrix_selector` for instant queries and in
 `Evaluator::eval_range_matrix_reduction` for range queries). ADR-0103's
 amendment requires the marker to be dropped after `merge_soa_runs` picks the
@@ -7354,16 +7368,35 @@ checks that hour statistics taken in that order equal the evaluator, on two
 fixtures (`tests/fixtures/stale_dedup.rs`) in which sources A and B, B written
 later, both hold samples at some timestamps. The test merges them with its own
 port of the ADR-0010 order, so B wins each shared timestamp whatever the value
-bits, gives the merged series to `Evaluator::instant` with its markers, and
-drops the markers from the hour segments only after that merge. Every EXACT and
+bits, and gives the merged series, its markers included, both to
+`Evaluator::instant` and, as hour segments, to the library. Every EXACT and
 EXACT UNDER CONDITION float row then agrees with the evaluator on every window.
 `merge_soa_runs` is in `ravel-query` and is not called here, and the matrix
 selection keeps every sample at a shared timestamp (ADR-1103), so the evaluator
 is given the merged series. Five of the eight windows are not aligned to hours:
 `(34m,167m]`, `(25m,50m]`, `(35m,95m]`, `(85m,95m]` and `(70m,130m]`. Their
-partial edge hours are summarised from the window's raw samples with the
-same statistic, so an accelerated read of such a window still reads its edge
-hours raw. The float fixtures are:
+partial edge hours go to the combination as raw samples, so an accelerated read
+of such a window still reads its edge hours raw. The test also summarises them
+with the same statistic, with the same result.
+
+**A raw hour with two or more resets.** The condition of `increase`, `rate` and
+the native-histogram rate rows is about hours read from a row, because a row
+holds only the sum of its reset corrections. The combination refuses a row with
+two or more in-hour resets (`CombineRefusal::ConditionFailed`). An hour read raw
+gives its corrections to the combination one at a time in time order, the order
+in which the evaluator adds them, and may hold any number of resets. So a window
+with such an hour stays exact when that hour alone is read raw and its
+neighbours come from rows. `raw_hour_with_two_resets_beside_rollup_hours` pins
+this on `two_resets_beside_rollups` over `(0m,180m]`, with the middle hour raw:
+`increase` gives `0x40362227983c131d` and `rate` `0x3f60c9e21c3e4152`, as the
+evaluator does, where the middle hour's summed corrections give
+`0x40362227983c131e` and `0x3f60c9e21c3e4153`. The same test checks the three
+histogram forms for both schema kinds, and
+`hours_from_rows_and_raw_samples_equal_the_evaluator` checks every EXACT and
+EXACT UNDER CONDITION row over random samples, windows and splits between rows
+and raw hours.
+
+The float fixtures are:
 
 - `nan_payloads`: two NaN payloads, and one hour holding only NaN.
 - `signed_zero`: `0.0` and `-0.0` on both sides of every hour boundary.
@@ -7375,6 +7408,9 @@ hours raw. The float fixtures are:
 - `two_resets_one_hour`: two counter resets inside `(0m,60m]`.
 - `reset_at_window_start`: a reset across the 60m boundary as the first pair
   of `(0m,180m]`, and a second reset inside `(60m,120m]`.
+- `two_resets_beside_rollups`: one reset inside `(0m,60m]`, two inside
+  `(60m,120m]` and one across the 120m boundary. Only the test of the raw hour
+  above uses it.
 - `stale_dedup_marker_wins`: B's marker wins 50m over A's `-2.5`, whose bit
   pattern is above the marker's, and 100m over A's `7.0`.
 - `stale_dedup_marker_loses`: A's marker loses 50m to B's `5.0`, whose bit
@@ -7409,7 +7445,9 @@ A native-histogram series carries no histogram staleness marker. A marker
 arrives as a float `STALE_NAN` sample on the same label set, and
 `Evaluator::eval_histogram_matrix_selector` reads only the histogram samples
 of the window, so the marker never reaches a histogram row. The two marked
-fixtures feed both markers to the evaluator and none to the combination.
+fixtures feed both markers to the evaluator. `hour_row` is handed the
+markers of each hour it summarises and drops them, so no marker is in a row
+a combination reads.
 
 `histogram_rate` (`histogram.rs`) returns no value for a window that mixes
 custom-bucket and exponential schemas or holds custom bounds that differ by
@@ -7506,7 +7544,8 @@ Every EXACT row is also run against wrong combinations, and the tests assert
 that each one disagrees with the evaluator on a named fixture and window:
 
 - (b), keeping the staleness marker as a sample (the `Stale::Keep` branch of
-  `hour_segments`): every EXACT scalar row has a test named
+  `float_segments`, which hands the library an ordinary NaN in its place): every
+  EXACT scalar row has a test named
   `<function>_rejects_counted_staleness_marker`, and `rate`/`increase` share
   `rate_rejects_counted_staleness_marker`.
 - On the two-source fixtures, four wrong orders: the markers dropped before

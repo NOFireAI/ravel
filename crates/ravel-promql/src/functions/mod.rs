@@ -15,7 +15,7 @@ mod histogram_classic;
 mod histogram_native;
 pub(crate) mod label;
 pub(crate) mod over_time;
-mod rate;
+pub(crate) mod rate;
 mod time;
 mod transform;
 
@@ -140,7 +140,7 @@ pub struct RangeWindow {
 }
 
 /// All registered function families, aggregated into one lookup table.
-const FAMILIES: &[&[FunctionDef]] = &[
+pub(crate) const FAMILIES: &[&[FunctionDef]] = &[
     rate::FUNCTIONS,
     histogram_classic::FUNCTIONS,
     histogram_native::FUNCTIONS,
