@@ -4,8 +4,10 @@ Status: Accepted (2026-12-27); implemented (2026-12-29), as the correction
 sections below amend it, with two things open. The weekly S3 bench does not
 assert that `unattributed` is zero, which decision 1 asks of every bench and
 gate run, and its runs are not zero (#5689); the cost ledger run and the
-`MemoryStore` tests do assert it. No ledger run has been reconciled with its
-bill yet, so the guide lists savings without a rank, as decision 8 requires.
+`MemoryStore` tests do assert it. One ledger run has been joined with its bill
+(2026-12-30, both tiers inside their bands). What is left of the residuals, 3
+and 19 requests, has no named sender, so the guide still lists savings without
+a rank, as decision 8 requires.
 Epic #5559. The number is the
 epic issue number. It changes no stored object and no wire schema: decision 4
 needs no LIST or HEAD count in `PhaseReport` (see the worker-reads correction
