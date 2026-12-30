@@ -14,6 +14,7 @@
 use promql_parser::parser::{Expr, VectorSelector};
 
 use crate::eval::{self, Error};
+use crate::hour_stats::{FloatRow, HistogramForm, RollupVerdict, is_matrix_selector};
 use crate::source::LabelMatcher;
 
 /// One selector found anywhere in a query, with its fetch window and
@@ -51,6 +52,21 @@ pub struct SelectorPlan {
     pub count_over_time_pushdown_candidate: bool,
 }
 
+/// A [`SelectorPlan`] with the rows of the exact acceleration matrix that may
+/// answer its selector (ADR-0118 rule 11). Which of the two applies depends on
+/// the sample kind, which is not known when the plan is built. With neither,
+/// the selector reads raw samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedSelector {
+    pub plan: SelectorPlan,
+    /// The row of the function this selector is the range argument of. `None`
+    /// when that function's float verdict is raw only.
+    pub float_row: Option<FloatRow>,
+    /// The enclosing form, when the matrix's histogram table names it with a
+    /// verdict other than raw only.
+    pub histogram_row: Option<HistogramForm>,
+}
+
 /// How a selector's lookup instant is anchored, after folding every `@`
 /// modifier and offset found from the selector up through its ancestors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +90,18 @@ pub fn plan_selectors(
     eval_start_ms: i64,
     eval_end_ms: i64,
 ) -> Result<Vec<SelectorPlan>, Error> {
+    let planned = plan_selectors_with_rows(query, eval_start_ms, eval_end_ms)?;
+    Ok(planned.into_iter().map(|p| p.plan).collect())
+}
+
+/// [`plan_selectors`], each plan with its matrix rows. The plans and their
+/// order are the same. A selector anywhere under a subquery has no row: its
+/// window moves with every subquery step.
+pub fn plan_selectors_with_rows(
+    query: &str,
+    eval_start_ms: i64,
+    eval_end_ms: i64,
+) -> Result<Vec<PlannedSelector>, Error> {
     let expr = crate::complexity_guard::parse_guarded(query)?;
     let start_ns = eval::ms_to_ns(eval_start_ms)?;
     let end_ns = eval::ms_to_ns(eval_end_ms)?;
@@ -94,7 +122,7 @@ fn plan_walk(
     ancestor_anchor: Option<i64>,
     query_start_ns: i64,
     query_end_ns: i64,
-    out: &mut Vec<SelectorPlan>,
+    out: &mut Vec<PlannedSelector>,
 ) -> Result<(), Error> {
     match expr {
         Expr::VectorSelector(vs) => {
@@ -109,7 +137,7 @@ fn plan_walk(
                 query_start_ns,
                 query_end_ns,
             )?;
-            out.push(plan);
+            out.push(PlannedSelector::without_rows(plan));
             Ok(())
         }
         Expr::MatrixSelector(ms) => {
@@ -125,7 +153,7 @@ fn plan_walk(
                 query_start_ns,
                 query_end_ns,
             )?;
-            out.push(plan);
+            out.push(PlannedSelector::without_rows(plan));
             Ok(())
         }
         Expr::Paren(p) => plan_walk(
@@ -175,8 +203,10 @@ fn plan_walk(
             // subquery step with that step's window, not the one window a
             // pushed count carries (issue #4803), so nothing nested in a
             // subquery stays a pushdown candidate.
-            for plan in &mut out[before..] {
-                plan.count_over_time_pushdown_candidate = false;
+            for planned in &mut out[before..] {
+                planned.plan.count_over_time_pushdown_candidate = false;
+                planned.float_row = None;
+                planned.histogram_row = None;
             }
             Ok(())
         }
@@ -241,8 +271,14 @@ fn plan_walk(
                     crate::functions::matrix_arg(&c.args.args[0]),
                     Ok(crate::functions::MatrixArg::Selector(_))
                 );
+            let float_row = FloatRow::of_function(c.func.name)
+                .filter(|row| row.verdict() != RollupVerdict::RawOnly);
+            let histogram_row =
+                HistogramForm::of_call(c).filter(|form| form.verdict() != RollupVerdict::RawOnly);
+            let is_range_function = c.args.args.iter().any(|arg| is_matrix_selector(arg));
             let before = out.len();
             for arg in &c.args.args {
+                let arg_start = out.len();
                 plan_walk(
                     arg,
                     ancestor_range_ns,
@@ -252,6 +288,22 @@ fn plan_walk(
                     query_end_ns,
                     out,
                 )?;
+                // A matrix selector pushes exactly one plan. The other
+                // arguments may hold selectors of their own.
+                if is_matrix_selector(arg)
+                    && let Some(planned) = out.get_mut(arg_start)
+                {
+                    planned.float_row = float_row;
+                    planned.histogram_row = histogram_row;
+                }
+            }
+            // A nested form, such as `histogram_count(increase(h[w]))`, holds
+            // one selector, whose float row the inner call has set.
+            if histogram_row.is_some()
+                && !is_range_function
+                && let [planned] = &mut out[before..]
+            {
+                planned.histogram_row = histogram_row;
             }
             // The literal-selector case pushes exactly one `SelectorPlan`; tag
             // it. Any other count (a subquery argument recurses through
@@ -260,7 +312,7 @@ fn plan_walk(
             // different number of plans is not the simple literal shape) leaves
             // every plan `false`.
             if is_candidate && out.len() == before + 1 {
-                out[before].count_over_time_pushdown_candidate = true;
+                out[before].plan.count_over_time_pushdown_candidate = true;
             }
             Ok(())
         }
@@ -279,6 +331,16 @@ fn plan_walk(
             Ok(())
         }
         Expr::NumberLiteral(_) | Expr::StringLiteral(_) => Ok(()),
+    }
+}
+
+impl PlannedSelector {
+    fn without_rows(plan: SelectorPlan) -> PlannedSelector {
+        PlannedSelector {
+            plan,
+            float_row: None,
+            histogram_row: None,
+        }
     }
 }
 
@@ -534,5 +596,97 @@ mod tests {
             plans[0].count_over_time_pushdown_candidate,
             "count_over_time outside a subquery is still a candidate"
         );
+    }
+
+    /// The `(float, histogram)` rows of every selector of `query`, in plan
+    /// order, after checking that the plans equal [`plan_selectors`]'.
+    fn rows(query: &str) -> Vec<(Option<FloatRow>, Option<HistogramForm>)> {
+        let planned = plan_selectors_with_rows(query, 0, 0).expect("parses");
+        let plans: Vec<SelectorPlan> = planned.iter().map(|p| p.plan.clone()).collect();
+        assert_eq!(plans, plan_selectors(query, 0, 0).expect("parses"));
+        planned
+            .iter()
+            .map(|p| (p.float_row, p.histogram_row))
+            .collect()
+    }
+
+    #[test]
+    fn rate_over_a_selector_carries_a_float_row_and_no_histogram_row() {
+        assert_eq!(rows("rate(m[1h])"), [(Some(FloatRow::Rate), None)]);
+        assert_eq!(rows("increase(m[1h])"), [(Some(FloatRow::Increase), None)]);
+        // Aggregation, arithmetic, parentheses and offsets change nothing.
+        assert_eq!(
+            rows("sum(rate((m[1h] offset 5m))) * 2 + n"),
+            [(Some(FloatRow::Rate), None), (None, None)]
+        );
+    }
+
+    #[test]
+    fn only_the_served_quantile_carries_a_histogram_row() {
+        assert_eq!(
+            rows("histogram_quantile(0.9, rate(h[1h]))"),
+            [(Some(FloatRow::Rate), Some(HistogramForm::Quantile90OfRate))]
+        );
+        assert_eq!(
+            rows("histogram_quantile(0.5, rate(h[1h]))"),
+            [(Some(FloatRow::Rate), None)]
+        );
+        assert_eq!(
+            rows("histogram_quantile(0.9, sum(rate(h[1h])))"),
+            [(Some(FloatRow::Rate), None)]
+        );
+    }
+
+    #[test]
+    fn histogram_rows_come_from_the_enclosing_form() {
+        assert_eq!(
+            rows("histogram_count(increase(h[1h]))"),
+            [(
+                Some(FloatRow::Increase),
+                Some(HistogramForm::CountOfIncrease)
+            )]
+        );
+        assert_eq!(
+            rows("histogram_sum(rate(h[1h]))"),
+            [(Some(FloatRow::Rate), Some(HistogramForm::SumOfRate))]
+        );
+        assert_eq!(
+            rows("histogram_count(delta(h[1h]))"),
+            [(Some(FloatRow::Delta), Some(HistogramForm::Delta))]
+        );
+    }
+
+    #[test]
+    fn a_raw_only_verdict_gives_no_row() {
+        assert_eq!(rows("sum_over_time(m[1h])"), [(None, None)]);
+        // Raw only for floats, no value for histograms.
+        assert_eq!(rows("deriv(m[1h])"), [(None, Some(HistogramForm::Deriv))]);
+    }
+
+    #[test]
+    fn only_the_range_argument_takes_the_functions_row() {
+        assert_eq!(
+            rows("quantile_over_time(scalar(count_over_time(n[1h])), m[1h])"),
+            [
+                (
+                    Some(FloatRow::CountOverTime),
+                    Some(HistogramForm::CountOverTime)
+                ),
+                (None, Some(HistogramForm::QuantileOverTime)),
+            ]
+        );
+        assert_eq!(rows("abs(m)"), [(None, None)]);
+        assert_eq!(rows("m"), [(None, None)]);
+    }
+
+    #[test]
+    fn a_selector_under_a_subquery_has_no_row() {
+        for query in [
+            "rate(m[1h:5m])",
+            "max_over_time(rate(m[1h])[6h:1h])",
+            "max_over_time(histogram_count(increase(h[1h]))[6h:1h])",
+        ] {
+            assert_eq!(rows(query), [(None, None)], "{query}");
+        }
     }
 }

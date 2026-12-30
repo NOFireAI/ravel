@@ -517,7 +517,7 @@ pub const DEFAULT_SUBQUERY_STEP_NS: i64 = 60 * 1_000_000_000;
 /// `is_nan()`: every other NaN payload is a live, observable value and
 /// passes through bit-for-bit (`f64::to_bits` exactness is a frozen
 /// invariant).
-const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
+pub(crate) const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
 
 /// The ambient time window a query's `@ start()`/`@ end()` resolve against:
 /// the whole query's own parameters, fixed regardless of which grid step (if
