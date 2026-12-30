@@ -415,6 +415,10 @@ decision (g) does not settle it. The recommendation is per-hour.
 
 ### (b) Eligibility
 
+(Rules 10 to 14, for the shared fetch, the plan, both evaluation paths,
+segment admission and distributed queries, are in the build-now amendment
+below.)
+
 **The matrix, copied.** The two tables below are copied from
 `docs/query-engine.md` "Exact acceleration matrix" (near 5349 to 5370 and
 5380 to 5410) with every column, unchanged. The float table has 20 rows
@@ -583,6 +587,9 @@ reports the tension ("Contradictions found").
 **Owner question.** None for the rule itself.
 
 ### (c) No silent approximation
+
+(Two refusal causes and the phase-name pin are added in the build-now
+amendment below.)
 
 **Rule.** Raw is the default. A statement, an hour or a day is answered
 from a rollup only when every step of decision (b) proves it exact;
@@ -1069,7 +1076,8 @@ the tier as a whole.
 ## Open owner questions
 
 Real decisions only. Each has a recommendation and what changes under the
-other answer.
+other answer. (The answer to question 1 was replaced on 2026-12-30, and
+the tombstoned-bucket rule was asked: see the build-now amendment below.)
 
 Approval of this ADR approves the recommendations below unless the owner
 says otherwise. The owner approved the ADR on 2026-12-04 with the
@@ -1206,6 +1214,9 @@ Each was re-read at the place cited. None is fixed by this ADR.
 
 ## Format rule answers
 
+(The `sys/compat` family and the meaning of R4's activation precondition
+are fixed in the build-now amendment below.)
+
 This draft changes no format. The answers below are for each placement
 option of decision (a), the chosen one first, against CLAUDE.md
 "Invariants" and `.claude/skills/format-change/SKILL.md`. The baseline
@@ -1328,6 +1339,9 @@ version changes, so no format-bump changelog fragment is due under step 7.
 
 ## Test plan
 
+(The model, the runtime properties, the mutants, the Antithesis workload
+and the end-to-end test are added in the build-now amendment below.)
+
 Written by the implementing tasks, over `MemoryStore` objects written by
 the real writers (ingest, compaction, the erasure rewrite) and folded and
 built by the real fold, with `FaultStore` where a failure path is named
@@ -1354,6 +1368,9 @@ implementations before it lands.
 | Format | `rday_and_rroot_round_trip_and_reject_corruption` (proptest, seed file checked in): every row field round-trips by bit pattern, NaN payloads and `-0.0` included; every truncation and single-bit flip gives a typed error | `crates/ravel-catalog/src/snapshot_format/` test module of the new codec | A checksum that skips the row index | A decoder that panics on a short section |
 
 ## Task decomposition
+
+(The order of these tasks, three added tasks and R4's precondition are
+restated in the build-now amendment below.)
 
 Each task is one crate or a small file set and one behaviour change. Gate
 tiers and disk floors follow `.claude/skills/fleet-task-spec/SKILL.md`
@@ -1544,3 +1561,381 @@ already says. The condition is met; adding rollups to that count is still
 R6's work.
 
 Refs: #4868, #118, #4802, #4823, #4861
+
+## Amendment (2026-12-30, #5723): the tier is built now, with the rules the read path needs and a verification plan
+
+<!-- amendment-applies: sections="Open owner questions|Task decomposition|(b) Eligibility|(c) No silent approximation|Format rule answers|Test plan" pointer="build-now amendment" -->
+
+Epic #5723. This amendment changes one owner answer, adds rules to
+decisions (b) and (c) that the read path needs and the ADR did not state,
+replaces the task table's order with waves, and adds a verification plan.
+It changes no object layout, no matrix row, no band of decision (g) and no
+other owner answer. Decisions (a), (d), (e) and (f) stand as written.
+
+### Where this came from
+
+Epic #5723 started from a proposal for a different tier: buckets of 5
+minutes and 1 hour, a new `RAGG` segment format under new data-side key
+prefixes, one catalog HEAD per resolution, a rollup reference on
+`CompactionRecord`, a `ravel_resolution` request parameter with `auto` as
+the default, `rate` and `increase` within 1 % of the raw answer, and
+rollup retention longer than raw retention. Each part of it meets a
+decision already made:
+
+| Proposal | What already decides it |
+|---|---|
+| A lower resolution served by default | ADR-3694 decision 8: a lossy resolution is a request-time opt-in in its own ADR, never a default. "Options considered" 3 here. |
+| Data-side objects under new key prefixes | Placement option A3, rejected in decision (a). |
+| A rollup reference on `CompactionRecord` | Placement option A4, rejected in decision (a). Version 3 and field 12 of that record are now taken by ADR-5255's count index. |
+| Statistics computed inside one bucket's compaction | Decision (a), "Why entries and not parts": one event hour is spread over several ingest-hour buckets and can hold a late L0 record beside an L1 part, and per-part statistics of one hour do not combine exactly. |
+| `sum_over_time` and `avg_over_time` served | RAW ONLY in the matrix. |
+| A commit token pins only its own hour and later hours to raw | Decision (b) step 2: a request with a token reads raw as a whole. A token's hour is an ingest hour, not an event hour. |
+| Rollups kept after raw data is retired | Decision (f) rule 1: a day with a retired source bucket is dropped and never rebuilt. |
+
+The owner chose on 2026-12-30 to build this ADR's tier instead (#5723).
+The proposal's verification plan (a TLA+ model, runtime invariants with
+mutants, an Antithesis workload) is kept and mapped onto this ADR's
+mechanisms in "Verification" below.
+
+### Owner question 1 is answered again: build now
+
+The approved answer of 2026-12-04 was to build nothing until task M1 showed
+a 30-day window at L1 above 25 s or above 300 MB of probe bytes from cache.
+M1 has not run: its statements are in MetricsBench Run B leg H (#4821),
+and #4821 is open with no readout on 2026-12-30. No 30-day window has been
+measured at L1. The raw-tier figures for that window are still the
+predictions of decision (g) and of ADR-4802 (120 segments, 190 to 260 MB,
+36 to 56 s).
+
+The owner's answer of 2026-12-30 replaces it: tasks R1 to R8 are scheduled
+now, without the M1 trigger. Two things follow.
+
+- M1's raw-tier rows are still measured, in the same run as task R8's
+  rollup-side rows, so each band of decision (g) is read against a raw
+  figure taken on the same binary and box. The raw-tier predictions are
+  already posted (#118 comment 7396828893).
+- ADR-5060 (Accepted 2026-12-13) says "ADR-0118 rollups stay unbuilt (M3
+  rejected until decode and routing are fixed and a live trigger fires on
+  an exact, useful query shape)", because the measured metrics cost is
+  serial catalog decode and none of MetricsBench's long-range statements is
+  rollup-exact. Both reasons still hold as facts. This answer overrides
+  the conclusion, and ADR-5060 carries a pointer to it. What it costs is
+  stated in "Consequences of building now" below.
+
+Owner answers 2 to 5 stand: no ordering with ADR-0593's L2, rollups built
+only for tenants a maintenance process flag names, per-hour resolution, and
+at most 15 % of L1 bytes per tenant.
+
+### Rules added to decision (b)
+
+The ADR's "What this draft did not read" lists the PromQL read path. Read
+on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
+
+10. **One fetch per matcher set.** The engine fetches once per distinct
+    matcher set and every selector over that set reads one sample pool
+    (`prefetch_metric_plans` and `MergedSource`,
+    `crates/ravel-query/src/engine.rs`). A matcher set is served from
+    rollups only when every selector of the statement over that set is the
+    range argument of a served row. Otherwise the whole matcher set reads
+    raw, with the cause "shared selector". Rollup rows never enter the
+    sample pool: they reach the evaluator through their own source, keyed
+    by selector plan and matrix row, so no other selector can read them as
+    samples.
+11. **The plan names the row.** `SelectorPlan`
+    (`crates/ravel-promql/src/plan.rs`) carries the matrix row its
+    selector sits under, or none. The row is assigned from the function
+    table `FAMILIES` (`crates/ravel-promql/src/functions/mod.rs`), and a
+    test fails when a function of that table has no verdict of served,
+    served under condition, or raw only. A function added later cannot be
+    served by omission.
+12. **Both evaluation paths.** A range function is evaluated with one read
+    over the whole grid at the top level and once per step under an
+    aggregation. Both call one combination function of task R1's library.
+    Test plan item `rollup_answers_equal_raw_on_every_matrix_fixture` runs
+    every served row in both positions.
+13. **Segment admission counts raw segments only.** `max_segments` is
+    enforced at resolve, on every sealed segment of the window. With the
+    reader on, the order is: resolve, the manifest GET, coverage (steps 5
+    and 6), then admission over the segments that overlap an hour read
+    raw. A statement the tier serves is not refused for segments it will
+    not open. The series and sample limits are unchanged and apply to raw
+    samples; a rollup row counts as one sample for `max_samples`.
+14. **Distributed queries.** The tier choice runs at the coordinator before
+    the distribution gate. The gate and the slices see only the segments
+    of raw hours. Rollup objects are read by the coordinator alone and
+    charged to the `rollup` phase. A worker never reads a rollup.
+
+Step 7's open point stands. Task R1's fixture decides whether an hour with
+two or more resets is read raw beside rollup hours, or sends the statement
+raw as a whole.
+
+### Rules added to decision (c)
+
+- The whole-statement refusal causes gain "shared selector" (rule 10) and
+  "manifest unreadable", which is step 4's failure when HEAD names a
+  manifest that does not decode or fails its checksum or version check.
+  "No manifest" stays the cause when HEAD names none.
+- The six phase names are pinned by a test
+  (`crates/ravel-query/src/http/mod.rs`). The change that adds the `rollup`
+  phase changes that pin to seven names in the same commit.
+- A worker's spend arrives pooled and is charged to scan. That is
+  unchanged, and by rule 14 it never holds a rollup read.
+
+### Format rule answers: what is now fixed
+
+- `SnapshotHead` field 14 and HEAD version 3 are still free on `main`
+  (`proto/ravel/catalog.proto`, `HEAD_FORMAT_VERSIONS` is `[1, 2]`).
+  ADR-5255 kept its reference out of HEAD so that this stays so
+  (ADR-5060, the ADR-5255 amendment).
+- The note under option A4 that `CompactionRecord` version 3 is free is
+  overtaken: ADR-5255 took version 3 and field 12. It affects only the
+  rejected option.
+- `sys/compat` has 13 families and `didx` is the newest. A new family
+  starts at version 0, which means "write nothing". Task R2 adds one
+  family, `rollup`, for the `.rday` and `.rroot` envelopes together,
+  starting at 0, whose version 1 requires `catalog-head` at 3. The fold
+  builds and names rollups only when both are active. One family and not
+  two, because neither object is ever written without the other.
+- Task R4's wait for "a release carrying R2 and R3 deployed with
+  `catalog-head` activated at 3" is a rule for running the writer, not for
+  merging it. R4 merges after R2 and R3. Its code reads the active
+  versions from `sys/compat` and builds nothing below them, as the count
+  index's publish gate does (`count_index_gate`,
+  `crates/ravel-maintain/src/publish.rs`). An operator activates the two
+  families only on a deployment where every HEAD reader runs a release
+  with R2 and R3.
+
+### Task A1: the erasure text for ADR-4747 and the tombstoned bucket
+
+Decision (e) leaves two things to the owner. Both are asked here, once.
+
+- **The ADR-4747 amendment.** A1 adds the rollup to ADR-4747's value
+  inventory as one more carrier (ADR-5255 has added the count index since
+  this ADR called the rollup the sixth), and adds rule 4's condition to
+  ADR-4747 decision (a): `.done` is withheld while the manifest named by
+  the HEAD the check read lists a day, whose source ingest-hour range
+  holds a bucket the request rewrote, with an hour whose coverage digest
+  differs from the one recomputed from that HEAD's snapshot entries, and
+  withheld when a manifest GET fails.
+- **The tombstoned bucket.** ADR-4747's check returns clear for a bucket
+  under a retention tombstone before it reads HEAD (its residual 18,
+  "Unchanged"). **Recommendation:** the rollup follows that rule as it
+  stands and A1 adds no clause for it. A rollup hour is served only while
+  its coverage digest matches the entries the statement resolved, so it
+  is servable exactly as long as the raw entries of that bucket are. The
+  tier adds no value a raw read of the same snapshot would not return,
+  and the fold that records the retired hour drops the day in the same
+  CAS (decision (f) rule 1). **Under the other answer** (the check reads
+  the manifest before the tombstone return): `.done` waits on rollups
+  where it does not wait on the raw entries they were built from, and
+  every completion check of a tombstoned bucket costs a HEAD read and a
+  manifest GET it does not cost today.
+
+Approval of this amendment approves A1's text on those terms and the
+recommended tombstone rule. A1 still lands as its own pull request against
+ADR-4747.
+
+### Verification
+
+The model, the properties and the workload follow the method of ADR-4326:
+a TLA+ area under `formal/tla/`, a traceability table that
+`scripts/check-tla.sh traceability` resolves, one runtime property per
+invariant in `crates/ravel-invariant`, and one mutant per property that is
+shown to falsify it.
+
+```mermaid
+flowchart LR
+  subgraph fold[fold process]
+    F1[fold publishes HEAD] --> B1[build settled day: PUT .rday parts]
+    B1 --> B2[PUT .rroot manifest]
+    B2 --> F2[next HEAD CAS names manifest, field 14]
+    F2 -. coverage changed .-> D1[drop day in same CAS]
+  end
+  subgraph store[object storage]
+    H[(HEAD)]
+    P[(.rday / .rroot)]
+    S[(snapshot entries)]
+  end
+  F2 --> H
+  B1 --> P
+  B2 --> P
+  subgraph query[query node]
+    Q1[resolve snapshot] --> Q2[GET manifest]
+    Q2 --> Q3{hour digest equals recomputed?}
+    Q3 -- yes --> Q4[rollup rows]
+    Q3 -- no --> Q5[raw samples]
+  end
+  H --> Q1
+  S --> Q1
+  P --> Q2
+  subgraph maintain[maintain process]
+    E1[erasure completion check] --> E2{manifest names a stale day?}
+    E2 -- yes --> E3[withhold .done]
+    W1[catalog sweep] --> W2{named by HEAD manifest?}
+    W2 -- no, past horizon --> W3[delete]
+  end
+  H --> E1
+  H --> W1
+```
+
+**The model.** `formal/tla/rollup/RollupLifecycle.tla` extends
+`formal/tla/common/RavelObjectStore.tla` and reuses the lifecycle area's
+erasure and sweep actions rather than restating them. It has one HEAD, not
+one per tier. Constants for the checked configuration: two shards, one
+event day of two hours plus one unsealed hour, two series (one kept, one
+erased), two fold workers, one reader with a cached HEAD. Each multi-step
+operation is two or more actions so a crash or another worker can land
+between them:
+
+- build: PUT the parts and the manifest, then the HEAD CAS that names
+  them;
+- fold supersession: a HEAD CAS that changes an hour's entries drops the
+  day in that CAS;
+- late commit into a sealed source bucket;
+- erasure: request pending, rewrite published, refold, completion check,
+  `.done`;
+- retention tombstone, then the fold that records the retired hour;
+- catalog sweep under the protection horizon;
+- read: resolve from a cached HEAD, GET the manifest, choose a source per
+  hour.
+
+Invariants, each named for what this ADR decides:
+
+| Invariant | Decision | States |
+|---|---|---|
+| `RollupHourMatchesResolvedEntries` | (b) step 6, (f) rule 4 | a reader takes an hour from a rollup only when the stored digest equals the digest of the entries it resolved |
+| `TokenStatementReadsRaw` | (b) step 2 | a statement with a commit token takes no hour from a rollup |
+| `PendingErasureReadsRaw` | (b) step 3, (e) rule 1 | while a request is pending no statement takes an hour from a rollup |
+| `DoneImpliesNoStaleDayNamed` | (e) rule 4 | when `.done` exists, the HEAD the check read names no day with a stale hour over a rewritten bucket |
+| `NoErasedValueServedAfterDone` | (e) | after `.done`, no hour a reader takes from a rollup was computed from a superseded entry |
+| `OneSourcePerHour` | (b), "each hour is answered by exactly one source" | every hour of a statement's window is read from exactly one of rollup and raw, for every series |
+| `RawOnlyRowReadsRaw` | (b), the matrix | a statement under a RAW ONLY row takes no hour from a rollup |
+| `NamedPartsExist` | (d) rule 5 | every part of a manifest named by HEAD, or by a reader's HEAD cached within the protection horizon, exists in the store |
+| `RetiredDayNeverRenamed` | (f) rule 1 | a day with a retired source bucket is in no later manifest |
+
+One temporal property under weak fairness of the fold and the sweep:
+`StaleDayEventuallyDroppedAndSwept`, a day whose coverage changed is
+eventually in no manifest and its parts are eventually deleted.
+
+Left out of the proposal's model because this design has no such thing: a
+second and third HEAD, a tier per resolution, a compaction record that
+binds a rollup, a token rule by hour, a retention period per tier, and a
+toggle that deactivates a `sys/compat` family (activation only raises a
+version).
+
+**Runtime properties and mutants.** Each invariant above is one `always`
+property in `crates/ravel-invariant`, placed at the site that decides it,
+with a `sometimes` property that shows the guarded branch was reached, and
+one mutant under `antithesis-mutants`:
+
+| Property | Reached when | Mutant |
+|---|---|---|
+| a rollup hour's digest equals the recomputed one | an hour read raw for stale coverage | `rollup-skip-coverage-check`: the reader trusts the manifest |
+| a token statement issues no `rollup` request | a token statement on a tenant with rollups | `rollup-ignore-commit-token` |
+| a pending erasure issues no `rollup` request | a statement while a `.dreq` is listed | `rollup-ignore-pending-erasure` |
+| `.done` is written only with no stale day named | `.done` withheld on a stale day | `rollup-done-skips-manifest` |
+| each hour has one source | a statement with rollup hours and two raw edge hours | `rollup-edge-hour-also-from-rollup`: the edge hour is read raw and its whole hour is also taken from the rollup |
+| a RAW ONLY row issues no `rollup` request | `sum_over_time` on a tenant with rollups | `rollup-serve-raw-only-row` |
+| a part named by HEAD is never deleted | the sweep deletes an unnamed part | `rollup-sweep-ignores-manifest` |
+
+A mutant is accepted only with the test or run that shows its property
+fail, recorded in the area's `antithesis-mutants.tsv` (#4552 is the case
+of a mutant that never falsified its property).
+
+**The Antithesis workload.** `antithesis/rollup-lifecycle`, on the
+`antithesis/catalog-maintenance` topology: two query nodes with their own
+HEAD caches, two maintain and fold workers, the object store and the fault
+relay. One query node runs with the reader on and one with it off. The
+driver keeps the acknowledged samples and erasures as ground truth. Every
+comparison is by bit pattern; there is no tolerance. Scenarios:
+
+1. A fold worker is killed between the part PUTs and the HEAD CAS while
+   the other builds the same day. Always: HEAD names only parts that
+   exist; both builds of one coverage write one key. Sometimes: an
+   unnamed part is swept.
+2. Late commits land in a sealed source bucket while one query node's
+   HEAD cache is stale. Always: a token statement returns the late
+   sample; a statement whose snapshot holds the late record reads its
+   hours raw. Sometimes: a day is dropped, rebuilt and served again.
+3. An erasure is requested while a day over the erased series is being
+   built. Always: no statement returns an erased value after `.done`
+   from either node; `.done` is never written with a stale day named.
+   Sometimes: a build is refused for a pending request.
+4. Counters with one reset and with two resets inside an hour, NaN
+   payloads, `-0.0`, staleness markers that win and lose a timestamp,
+   over three days, with unaligned windows. Always: the reader-on answer
+   equals the reader-off answer bit for bit at the same snapshot, for
+   every served row. Sometimes: one statement reads rollup hours and raw
+   edge hours.
+5. A retention tombstone lands on a source bucket of a built day.
+   Always: no GET of a rollup part returns not-found on a node whose HEAD
+   cache is inside the protection horizon; the day is in no later
+   manifest. Every clock jump across a sweep horizon holds deletes for
+   the HEAD cache lifetime first (#4571).
+6. Both fold workers contend on HEAD. Always: no rollup is named while
+   `catalog-head` is below 3 or `rollup` is at 0. Sometimes: a build's
+   HEAD CAS is lost and retried.
+
+The node with the reader off answers from raw at its own snapshot, so the
+two nodes are compared only at a snapshot both hold; between such points
+the driver's ground truth is the oracle.
+
+### Consequences of building now
+
+- The 30-day raw-tier figure is still a prediction when the first tier
+  code lands. If task R8's raw rows miss decision (g)'s raw-tier bands,
+  the rollup-side bands are re-derived and reposted before they are read.
+- The cost ADR-5060 measured, about 0.44 s of catalog decode per segment
+  opened behind one read-gate permit (#4861), is not reduced per segment
+  by this tier. The tier lowers the number of segments a long window
+  opens, and only for served rows over whole hours. A dashboard of
+  `avg_over_time` or `sum_over_time` gains nothing.
+- On the backfilled baseline tenant an unaligned one-day window is
+  predicted to open 0.8 to 1.0 times the segments it opens today
+  (decision (g)). The predicted saving is on aligned windows and on
+  30-day windows.
+- Decision (g)'s storage and first-build costs are paid for each tenant
+  the maintenance flag names, before any saving is measured for it.
+
+### Tasks, in waves
+
+The task table of "Task decomposition" stands for scope, files, gate tier
+and disk floor, with these changes: R1 also carries rule 11 (the plan
+names the row, and the `FAMILIES` verdict test); R2 adds the `rollup`
+family; R5 carries rules 10, 12, 13 and 14; R4 merges after R2 and R3 with
+no deployment in between; M1 is folded into R8. Three tasks are added.
+
+| Task | Files | Work | After |
+|---|---|---|---|
+| V1 | `formal/tla/rollup/`, `formal/tla/TRACEABILITY.md`, `scripts/check-tla.sh` | the model, its smoke and exhaustive configurations, one negative configuration per invariant, the traceability table with its Rust paths left as pending rows | approval |
+| V2 | `crates/ravel-invariant`, the property sites in `ravel-catalog`, `ravel-maintain` and `ravel-query`, `formal/tla/rollup/antithesis-mutants.tsv` and `traceability.md` | the seven properties, their reached-branch properties and mutants, each mutant shown failing | R3, R4, R5 |
+| V3 | `antithesis/rollup-lifecycle` | the workload and its six scenarios | R6, V2 |
+
+No two tasks of one wave share a crate, and a task that touches a format,
+erasure or the builder rides alone.
+
+| Wave | Tasks | Why this grouping |
+|---|---|---|
+| 1 | R1 (ravel-promql), A1 (ADR-4747 text), V1 (formal) | no shared file; none needs another |
+| 2 | R2 (ravel-catalog, proto) | format boundary, alone |
+| 3 | R5 (ravel-query), R7 (ravel-cli) | both need R2 only; R5's promql seam is R1's, already landed |
+| 4 | R3 (ravel-maintain) | erasure completion and sweep, alone |
+| 5 | R4 (ravel-catalog) | the builder, alone |
+| 6 | R6 (ravel-server) | wiring, flags, the end-to-end test |
+| 7 | V2 (ravel-invariant and three crates) | cross-crate, alone |
+| 8 | V3 (antithesis), R8 (metricsbench) | no shared file |
+
+R6 carries the test that shows the tier reachable from the shipping
+binary: `rollup_serves_a_day_through_the_http_handler` in
+`services/ravel-server/tests/`, modelled on
+`promql_query_range_prunes_non_holders_by_label_index`
+(`services/ravel-server/tests/metrics_label_index_routing.rs`). It
+ingests, compacts with the real `compact_bucket`, folds and builds with
+the real fold under the maintenance flag, then sends `query_range` to the
+real router over a recording store, with the reader on and off. It
+asserts equal bits, the `rollup` block's hour counts, zero segments
+opened for an aligned UTC day and 3 `rollup` GETs cold. No test in the
+tree today drives ingest, compaction and a PromQL request over HTTP
+together.
+
+Refs: #5723, #118, #4821, #5060

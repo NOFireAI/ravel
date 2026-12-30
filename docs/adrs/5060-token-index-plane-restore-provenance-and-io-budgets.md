@@ -406,7 +406,8 @@ the alert evaluation record amendment below.)
   (M0) against a 10x target; per-series postings and the class difference
   model (#4146) are compared end to end (M2) before either is chosen. ADR-0118
   rollups stay unbuilt (M3 rejected until decode and routing are fixed and a
-  live trigger fires on an exact, useful query shape).
+  live trigger fires on an exact, useful query shape). (The owner scheduled
+  the rollup tier on 2026-12-30: see the rollup build amendment below.)
 
 ## Rejected alternatives
 
@@ -420,7 +421,7 @@ the alert evaluation record amendment below.)
 | Turn the late-commit fence off for restored buckets | It can serve erased rows again (ADR-4561, #4750). |
 | Seed benchmarks by copying a bucket | Measured: 0 units in 19.5 hours. |
 | ADR-1199's fold-built tail checkpoint as specified | Needs a mutable tail head and a fold owner and is as stale as the fold; superseded by T1 and, if justified, writer-side summaries under their own ADR. |
-| Exact rollups now (ADR-0118) | The measured metrics cost is serial catalog decode; none of MetricsBench's long-range statements is rollup-exact. |
+| Exact rollups now (ADR-0118) | The measured metrics cost is serial catalog decode; none of MetricsBench's long-range statements is rollup-exact. (Overridden by the owner on 2026-12-30: see the rollup build amendment below.) |
 | n-gram index, BM25, global dictionaries, a second durable catalog, a copy in an external table format | No measurement asks for them; each adds a carrier for erased data or a second source of truth. |
 
 ## Other ADRs and documents this decision changes
@@ -699,3 +700,22 @@ a tick under `required` went from 200 seconds to about 2 at 100 rules, and
 from over 600 seconds to about 8 at 1,000 (issue #5534, comment 8133665233).
 `docs/guides/alerting.md`, "Time that the query audit adds", has the figures
 for a healthy store.
+
+## Amendment (2026-12-30, #5723): the ADR-0118 rollup tier is scheduled
+
+<!-- amendment-applies: sections="9. Compaction keep-up and metrics are measured, not decided, here|Rejected alternatives" pointer="rollup build amendment" -->
+
+Decision 9 says ADR-0118 rollups stay unbuilt until catalog decode and
+routing are fixed and a live trigger fires on an exact, useful query
+shape, and "Rejected alternatives" rejects exact rollups now. The owner
+scheduled the tier on 2026-12-30 as epic #5723, without that trigger and
+before MetricsBench Run B (#4821) has a readout. ADR-0118's amendment of
+the same date records the decision and what it costs.
+
+The two reasons given here are unchanged as facts: the measured metrics
+cost is serial catalog decode, and `sum_over_time` and `avg_over_time`
+are RAW ONLY in the matrix, so no MetricsBench long-range statement is
+served by the tier. The rest of decision 9 stands: Run B, the decode
+profile (M0) and the postings comparison (M2) are still owed.
+
+Refs: #5723, #118
