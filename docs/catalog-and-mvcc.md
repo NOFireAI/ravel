@@ -30,6 +30,8 @@ t/<tenant_hash>/catalog/<signal>/HEAD                                    head po
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.npost         name postings (immutable)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.cstat         column statistics (immutable; ADR-0850, ADR-0942, ADR-1413)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.kidx          per-part key-index leaf (immutable; ADR-2707)
+t/<tenant_hash>/catalog/metrics/idx/<day>.<hash16>.rday                  rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; no writer yet, see "Rollup objects")
+t/<tenant_hash>/catalog/metrics/idx/<watermark>.<hash16>.rroot           rollup manifest (immutable; ADR-0118; no writer yet, see "Rollup objects")
 t/<tenant_hash>/pq/grants                                               Parquet table location grants record (CAS whole-record replace, format_version 1; ADR-2040 D1)
 t/<tenant_hash>/pq/t/<table>/v/<version:020>.pqm                        Parquet table manifest version (CreateIfAbsent, immutable, newest version is the table; ADR-2040 D1)
 t/<tenant_hash>/ag/<agent_id>/head                                      Ravel Agents HEAD (CreateIfAbsent once, then CAS whole-record replace, format_version 1, never deleted; the ADR-0066 R1 CAS-mutable exception per ADR-3331 decision 3; ADR-3331 decision 2)
@@ -2629,13 +2631,17 @@ ascending (`RetiredHoursNotAscending`, so a repeated hour fails too) and an
 hour outside the part's range (`RetiredHourOutsidePart`), both bounds
 inclusive (`retired_hours_outside_the_part_range_fail_head_validation`).
 
-**HEAD version.** A HEAD is written with `format_version` 2 exactly when
-some part ref carries a retired hour, and with 1 otherwise
-(`head_format_version_for`, stamped by every HEAD writer).
-`HEAD_FORMAT_VERSIONS` is `[1, 2]`: the reader accepts both, refuses a 1
-carrying a retired hour and a 2 carrying none
+**HEAD version.** `head_format_version_for`, which every HEAD writer
+stamps, returns 3 exactly when the HEAD names a rollup manifest
+(`SnapshotHead` field 14, "Rollup objects" below), whether or not a part
+ref carries a retired hour; otherwise 2 when some part ref carries a
+retired hour, and 1 when none does
+(`head_version_is_three_exactly_when_rollups_are_named`). No fold of this
+build writes 3 (`HEAD_FOLD_MAX_WRITE_VERSION` is 2).
+`HEAD_FORMAT_VERSIONS` is `[1, 2, 3]`: the reader accepts all three,
+refuses a HEAD whose version is not the one its content requires
 (`HeadVersionContentMismatch`), and refuses any other version as
-`UnsupportedHeadVersion`, which counts as a newer format only above 2.
+`UnsupportedHeadVersion`, which counts as a newer format only above 3.
 The version is a function of the content, so a HEAD whose retired hours
 empty, or whose retired part re-encodes, is written at 1 again, and two
 folds of the same input write the same bytes. `ravel-cli catalog inspect`
@@ -2846,6 +2852,213 @@ and the physical delete waits for that. The bound differs by part:
   only once a whole UTC day of it is retired and keeps other days' hours in
   `retired_hours`: such a part could never be carried by reference to keep
   them, and the tombstoned hours' entries are no longer visible anyway.
+
+### Rollup objects
+
+ADR-0118 decision (a). A rollup holds, for one tenant and one UTC event day
+of metrics, the hourly statistics of every series, computed over all shards.
+It is two kinds of immutable catalog object, plus one HEAD field:
+
+- a **rollup part** (`.rday`) holds a series-id range of one day;
+- a **rollup manifest** (`.rroot`) lists the days and their parts;
+- `SnapshotHead` field 14, `rollups`, a `SnapshotRollupRef` (`key`, `blake3`
+  of 32 bytes, `size`), names the manifest. Absent means no rollup.
+  `validate_head` refuses a hash of another length and an empty key.
+
+**What exists.** This build has the HEAD field, both codecs, the key helpers
+(`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
+activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
+production code builds, names, PUTs or GETs a rollup, and nothing calls the
+gate. A resolve accepts a HEAD that names a manifest and ignores the field
+(`a_version_three_head_serves_sealed_hours_without_listing`). A fold that
+publishes over such a HEAD writes one without field 14, since it recomputes
+no day's source coverage
+(`a_build_that_reads_head_three_still_folds_below_catalog_head_three`).
+
+**Not protected yet.** The catalog sweep's reference set (`read_head_reference`
+in `crates/ravel-maintain/src/sweep.rs`) and the erasure completion check do
+not read field 14. A manifest or a part that a HEAD named would be swept
+under this build once it passed the protection horizon. No HEAD may name a
+manifest until both read it (ADR-0118 task R3).
+
+**Keys.** Both objects are content addressed: `hash16` is the first 16 hex
+digits of the blake3 of the object's bytes
+(`rollup_keys_name_their_day_or_hour_and_the_hash_prefix`). `<day>` is the
+UTC event day as `YYYYMMDD`. `<watermark>` is the watermark hour of the HEAD
+the manifest is written for, as in the other `idx/` keys.
+
+**Encoding.** All integers and floats are little-endian. A float is its IEEE
+754 bits: NaN payloads and negative zero are stored and compared as they are.
+Neither object is compressed. Equal content gives equal bytes, whatever order
+the encoder was handed the series in (`rollup_encoding_is_deterministic`,
+which also pins the blake3 of one object of each kind).
+
+**Envelope.** Both objects start with the same prefix:
+
+```
+  magic          4    "RRD1" (.rday) or "RRM1" (.rroot)
+  u8             1    envelope version, 1
+  reserved       3    zero
+  u32            4    header_len
+  header              protobuf (ravel.catalog.v1), header_len bytes
+  u32            4    header_crc32c (over everything before it)
+```
+
+A version other than 1 is refused as `UnsupportedVersion` before any other
+byte is interpreted (`unknown_rollup_envelope_version_is_refused`). The
+header repeats the version, and names the tenant hash, the signal (metrics)
+and the resolution (3,600 s); a decoder refuses any other signal or
+resolution.
+
+**Manifest (`.rroot`).** The header is `RollupManifestHeader`. After it:
+
+```
+  body                RollupManifestBody protobuf, to the last 4 bytes
+  u32            4    body_crc32c (over body)
+```
+
+Each `RollupDayEntry` holds the day (unix days), 24 coverage digests, the
+range of ingest hours its sources sit in (unix hours, both inclusive), and
+its parts. A coverage digest is the blake3 of the concatenated 32-byte
+content hashes of the snapshot entries the event hour was computed from, in
+strictly ascending order (`rollup_coverage_digest`). Each `RollupPartEntry`
+holds the part's key, blake3 and size, its envelope version, its first and
+last series id (both inclusive), and the offset and length of its dictionary
+and of its row index, checksums included. The part's version is there because
+a ranged reader does not read the part's own envelope.
+
+The decoder and the encoder refuse a manifest with no day, days not strictly
+ascending, a day with no part, parts not ascending or overlapping by series
+id, a part key that is not the key of its day and hash, a dictionary that does
+not end where the row index starts, and a row index that ends at or past the
+end of the part (`a_manifest_out_of_order_is_refused`). The decoder also
+refuses a part version other than 1
+(`a_manifest_naming_a_part_of_unknown_version_is_refused`).
+
+**Part (`.rday`).** The header is `RollupPartHeader`; its `hour_sources` are
+the 24 sorted lists of content hashes the coverage digests are taken over.
+After it, with no gap, come the dictionary, the row index and the rows:
+
+```
+dictionary:
+  u32            string count
+    uvarint      byte length, then that many bytes of UTF-8
+                 (strings strictly ascending by bytes)
+  u32            series count, at least 1
+    16           series id (strictly ascending)
+    uvarint      label count
+      uvarint    index of the label name in the strings
+      uvarint    index of the label value
+                 (names strictly ascending)
+  u32            crc32c of the section
+
+row index:
+  u32            series count
+    16           series id, the same ids in the same order
+    u64          offset of the series' rows block from the object start
+    u32          length of the block
+    u32          crc32c of the block
+  u32            crc32c of the section
+
+rows block, one per series, in series-id order:
+  u32            presence bitmap: bit h set when event hour h has a slot;
+                 bits 24 to 31 are zero, and at least one bit is set
+    u8           slot kind: 1 float row, 2 histogram row, 3 mixed marker
+    ...          the row, for kinds 1 and 2
+```
+
+The blocks follow the row index without a gap and end where the object ends,
+so every byte of a part is under a checksum
+(`every_single_byte_change_is_refused`). A uvarint is LEB128 in its shortest
+form. The labels include `__name__`. A series with no row in the day is not
+stored.
+
+A **float row** is 84 bytes (`a_float_row_is_84_bytes`):
+
+```
+  u32 x 3        sample count, reset count, changes count
+  f64 x 2        minimum, maximum
+  i64, f64       first sample: timestamp (ns), value
+  i64, f64       last sample
+  i64, f64       second-last sample; 16 zero bytes when absent
+  f64            reset correction
+```
+
+A **histogram row**:
+
+```
+  u32 x 3        sample count, reset count, changes count
+  u8             schema family: 1 exponential, 2 custom, 3 mixed-family
+  u8             flags: 1 second-last present, 2 reset correction present
+  i32            minimum scale of the hour's histograms
+  bounds         family 2 only: u32 count, then that many f64
+  i64, histogram first sample
+  i64, histogram last sample
+  i64, histogram second-last sample, when flagged
+  histogram      reset correction, when flagged
+
+histogram:
+  u8             counter reset hint: 0 unknown, 1 yes, 2 no, 3 gauge
+  i32            scale; -53 means custom bounds
+  f64 x 4        zero threshold, zero count, count, sum
+  bounds         only when scale is -53 and the row's family is not 2
+  side x 2       positive, then negative: u32 span count, then per span
+                 i32 offset and u32 length, then one f64 per bucket
+```
+
+This histogram encoding is new. RSEG's HIST_SPANS record does not fit: it
+refuses a count below the sum of its buckets, which the rounding of a summed
+reset correction can produce.
+
+**Two things named "mixed".** A slot of kind 3, the mixed marker
+(`RollupHourRow::MixedKinds`), is an hour in which the series holds both float
+and histogram samples; it carries no statistic. A histogram row of family 3
+(`RollupSchemaFamily::MixedFamily`) is an hour of histograms only, of more
+than one schema family or more than one set of custom bounds. It carries its
+counts and its first, last and second-last histograms, and no reset
+correction, because histograms of different families do not add up. ADR-0118
+decision (a) names two families; the third state is an addition to it.
+
+**Counts.** The sample, reset and changes counts are 4 bytes. The encoder
+takes 64-bit counts and refuses one that does not fit (`CountTooLarge`,
+`a_count_above_four_bytes_is_refused_by_the_encoder`). ADR-0118 gives the
+width and not this rule.
+
+**Row validation.** The encoder and the decoder run the same checks on every
+row, and a violation is a typed `RollupRowDefect` naming the hour. ADR-0118
+does not list them:
+
+- the sample count is at least 1, and the reset count and the changes count
+  are each at most the sample count minus 1;
+- every timestamp lies in the event hour, left-open and right-closed:
+  `(start, start + 1 h]`;
+- the second-last sample is present exactly when the sample count is at least
+  2. With one sample, first and last are the same sample. With two, the
+  second-last is the first. With more, its timestamp lies strictly between
+  the two;
+- without a reset, a float row's reset correction has the bits of positive
+  zero. The evaluator's hour statistics (`ravel_promql::hour_stats`) start at
+  0.0 and first assign the correction at a reset, so this is the value they
+  give; with a reset it may be negative zero
+  (`a_reset_correction_without_a_reset_is_refused`);
+- a histogram row holds a reset correction exactly when its reset count is
+  above 0 and its family is not mixed-family;
+- custom bounds are present and strictly increasing, and every stored
+  histogram is of the row's family, custom bounds compared by bits;
+- the minimum scale is at most every stored histogram's scale, equals the
+  lowest of them when the hour holds three samples or fewer, and is -53
+  exactly for the custom and mixed-family rows;
+- no scale is below -53 and no span has length 0.
+
+**Reading one series.** The manifest entry gives
+`[dictionary_offset, row_index_offset + row_index_len)`, one ranged GET that
+covers the dictionary and the row index, which are adjacent
+(`RollupPartRef::catalog_range`, `decode_catalog`). The row index gives the
+range and the checksum of the series' block, a second ranged GET
+(`decode_rollup_series_rows`). `decode_catalog` checks that both sections name
+the same series, that they span exactly the id range the manifest gives, and
+that the blocks tile the rest of the object.
+`a_ranged_read_of_one_series_needs_only_manifest_offsets` pins the two GETs.
 
 ### Idempotency marker body layout
 
