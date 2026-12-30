@@ -2330,6 +2330,14 @@ mod with_mcp {
             }
             Ok(outcome)
         }
+
+        async fn logs_indexed_keys(
+            &self,
+            tenant_hash: ravel_types::TenantHash,
+            caller_now_ns: i64,
+        ) -> Result<Vec<String>, ravel_mcp::envelope::Failure> {
+            self.0.logs_indexed_keys(tenant_hash, caller_now_ns).await
+        }
     }
 
     /// A logs cursor minted at T0 and redeemed at T1, 120 s later on the
@@ -4735,7 +4743,7 @@ mod with_mcp {
         assert_eq!(log_bodies(&answer), ["charge started", "charge failed"]);
 
         let requests = phase_requests(&answer);
-        assert_eq!(requests, [24, 9, 7, 5], "{answer}");
+        assert_eq!(requests, [17, 9, 7, 7], "{answer}");
         assert_eq!(
             answer["budget"]["actual"]["store_requests"],
             requests.iter().sum::<u64>()
@@ -4885,7 +4893,7 @@ mod with_mcp {
             resolve["found"]["earlier_transition_requests"], 6,
             "{answer}"
         );
-        assert_eq!(phase_requests(&answer)[0], 16, "{answer}");
+        assert_eq!(phase_requests(&answer)[0], 11, "{answer}");
         assert_eq!(
             phase(&answer, "exemplars")["found"]["trace_ids"],
             serde_json::json!([hex_id(TRACE_NEW)])
@@ -4894,7 +4902,13 @@ mod with_mcp {
 
     /// A SQL rule's alert names no metric: the exemplars phase says so and
     /// reads nothing, and the traces come from a search of the service, the
-    /// one with an error first, then the longest.
+    /// one with an error first, then the longest. With `max_traces` 2 the
+    /// third trace is reported as cut, with its next step, and the logs are
+    /// those of the kept two. With 3, which is every trace, no cut is reported.
+    ///
+    /// FLIP: `search_traces` asking for `max_traces` rows reports no cut.
+    /// FLIP: `search_traces` calling `traces_cut` whatever the row count
+    /// reports one for the three of three.
     #[tokio::test]
     async fn correlate_signals_from_a_sql_rule_alert_searches_the_service() {
         use ravel_alerting::AlertState::Firing;
@@ -4938,6 +4952,46 @@ mod with_mcp {
         );
         assert_eq!(correlated(&answer, "traces", "trace").len(), 2);
         assert_eq!(log_bodies(&answer), ["of the failed trace"]);
+        assert_eq!(
+            traces["reasons"],
+            serde_json::json!([
+                "more traces match than max_traces 2; those with an error, then the longest, \
+                 are returned"
+            ])
+        );
+        let cut_step = serde_json::json!({
+            "action": "ravel_query_sql",
+            "detail": "more traces match than max_traces; list them from the spans table with \
+                       ravel_query_sql over the traces phase's window, or raise max_traces \
+                       (ceiling 20)",
+        });
+        let steps = |answer: &serde_json::Value| {
+            answer["next_steps"]
+                .as_array()
+                .cloned()
+                .expect("next steps")
+        };
+        assert!(steps(&answer).contains(&cut_step), "{answer}");
+        assert_eq!(answer["status"], "ok_bounded", "{answer}");
+        assert_eq!(answer["presentation"]["rows_omitted"], 1, "{answer}");
+
+        let all =
+            correlate_once(&store, serde_json::json!({"alert_id": id, "max_traces": 3})).await;
+        assert_eq!(
+            phase(&all, "traces")["found"]["trace_ids"],
+            serde_json::json!([hex_id(TRACE_NEW), hex_id(TRACE_OTHER), hex_id(TRACE_OLD)])
+        );
+        assert_eq!(
+            phase(&all, "traces")["reasons"],
+            serde_json::json!([]),
+            "{all}"
+        );
+        assert!(!steps(&all).contains(&cut_step), "{all}");
+        assert_eq!(all["status"], "ok", "{all}");
+        assert_eq!(
+            log_bodies(&all),
+            ["of the failed trace", "of the third trace"]
+        );
     }
 
     /// No exemplar in the window: the phase is `empty`, the search fallback
@@ -5421,6 +5475,199 @@ mod with_mcp {
         }
     }
 
+    /// Forwards to a store and counts the GETs and LISTs whose key or prefix
+    /// starts with one of `prefixes`.
+    struct PrefixCountingStore {
+        inner: Arc<dyn ObjectStoreBackend>,
+        prefixes: [String; 2],
+        reads: std::sync::atomic::AtomicU64,
+    }
+
+    impl PrefixCountingStore {
+        /// Counts the reads of `TENANT`'s logs, catalog and data objects alike.
+        fn of_logs(inner: &Arc<dyn ObjectStoreBackend>) -> Arc<PrefixCountingStore> {
+            let tenant = TenantId::new(TENANT).hash().to_hex();
+            let signal = ravel_types::Signal::Logs.key_prefix();
+            Arc::new(PrefixCountingStore {
+                inner: Arc::clone(inner),
+                prefixes: [
+                    format!("t/{tenant}/{signal}/"),
+                    format!("t/{tenant}/catalog/{signal}/"),
+                ],
+                reads: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+
+        fn count(&self, key: &str) {
+            if self.prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStoreBackend for PrefixCountingStore {
+        async fn put(
+            &self,
+            key: &str,
+            data: bytes::Bytes,
+            opts: ravel_object_store::PutOptions,
+        ) -> Result<ravel_object_store::PutOutcome, ravel_object_store::StoreError> {
+            self.inner.put(key, data, opts).await
+        }
+
+        async fn get(
+            &self,
+            key: &str,
+            range: ravel_object_store::GetRange,
+        ) -> Result<ravel_object_store::GetOutcome, ravel_object_store::StoreError> {
+            self.count(key);
+            self.inner.get(key, range).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<ravel_object_store::ObjectMeta, ravel_object_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+            page: Option<ravel_object_store::PageToken>,
+        ) -> Result<ravel_object_store::ListPage, ravel_object_store::StoreError> {
+            self.count(prefix);
+            self.inner.list(prefix, page).await
+        }
+
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+        ) -> Result<ravel_object_store::DelimitedList, ravel_object_store::StoreError> {
+            self.count(prefix);
+            self.inner.list_delimited(prefix).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), ravel_object_store::StoreError> {
+            self.inner.delete(key).await
+        }
+
+        fn capabilities(&self) -> ravel_object_store::Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    /// The logs describe of the resolve phase cannot pass the caller's budget,
+    /// because it reads no catalog. The tenant's logs take
+    /// `ravel_describe_data` 13 store requests to resolve. A call with one
+    /// request left after the alerts read learns that logs index `trace_id`,
+    /// issues no logs request at all, and hands that one request to the
+    /// exemplar read, whose own catalog resolve then passes it. When no phase
+    /// follows, the whole call stays inside its limit. A call with room for everything costs what the call
+    /// with no budget of its own does.
+    ///
+    /// FLIP: `Reads::Everything` in `QueryService::logs_indexed_keys`
+    /// (`services/ravel-server/src/service/describe.rs`) warms the logs
+    /// catalog, so the logs phase of the first call costs 11, not 19.
+    #[tokio::test]
+    async fn correlate_signals_stops_the_logs_describe_at_the_callers_budget() {
+        const LOG_OBJECTS: i64 = 6;
+        let memory = memory();
+        let later = this_hour_ns().await - 2 * HOUR_NS;
+        let seed = seeder(&memory);
+        let id = two_episodes(&seed, later).await;
+        let firing = [(later + 20 * MINUTE_NS, ravel_alerting::AlertState::Firing)];
+        let nameless = seed
+            .alert(LATENCY_RULE, &[("route", "/none")], &firing)
+            .await;
+        for index in 0..LOG_OBJECTS {
+            let line = [(later + 30 * MINUTE_NS + index, "more", Some(TRACE_NEW))];
+            seed.logs("checkout", &line).await;
+        }
+        seed.turn_on_index_trace_id().await;
+
+        let counted = PrefixCountingStore::of_logs(&memory);
+        let store: Arc<dyn ObjectStoreBackend> = counted.clone();
+        let described = call_once(
+            correlate_config(),
+            &store,
+            "ravel_describe_data",
+            serde_json::json!({"signal": "logs"}),
+        )
+        .await;
+        assert_eq!(
+            (
+                described["budget"]["actual"]["store_requests"].as_u64(),
+                counted.reads()
+            ),
+            (Some(13), 13),
+            "{described}"
+        );
+
+        let free = correlate_once(&memory, serde_json::json!({"alert_id": id})).await;
+        let requests = phase_requests(&free);
+        assert_eq!(requests, [19, 9, 7, 19], "{free}");
+
+        let counted = PrefixCountingStore::of_logs(&memory);
+        let store: Arc<dyn ObjectStoreBackend> = counted.clone();
+        let tight = correlate_once(
+            &store,
+            serde_json::json!({"alert_id": id, "max_store_requests": requests[0] + 1}),
+        )
+        .await;
+        assert_eq!(counted.reads(), 0, "{tight}");
+        let resolve = phase(&tight, "resolve");
+        assert_eq!(resolve["status"], "ok", "{tight}");
+        assert_eq!(resolve["store_requests"], requests[0]);
+        assert_eq!(resolve["found"]["rule_id"], LATENCY_RULE);
+        assert_eq!(resolve["found"]["logs_trace_id_indexed"], true);
+        // The exemplar read's own catalog resolve is not refused midway.
+        assert_eq!(phase(&tight, "exemplars")["status"], "failed", "{tight}");
+        assert_eq!(tight["budget"]["actual"]["store_requests"], 26, "{tight}");
+        for name in ["traces", "logs"] {
+            assert_eq!(phase(&tight, name)["status"], "skipped", "{name}: {tight}");
+        }
+
+        // An alert that names no service, on a server without its rule, gives
+        // the later phases nothing to read. Its alerts reads leave 4 requests.
+        let counted = PrefixCountingStore::of_logs(&memory);
+        let store: Arc<dyn ObjectStoreBackend> = counted.clone();
+        let alone = call_once(
+            server_config(mcp_on()),
+            &store,
+            "ravel_correlate_signals",
+            serde_json::json!({"alert_id": nameless, "max_store_requests": 27}),
+        )
+        .await;
+        assert_eq!(phase_requests(&alone), [23, 0, 0, 0], "{alone}");
+        assert_eq!(alone["budget"]["actual"]["store_requests"], 23, "{alone}");
+        assert_eq!(counted.reads(), 0, "{alone}");
+        assert_eq!(
+            phase(&alone, "resolve")["found"]["logs_trace_id_indexed"],
+            true
+        );
+
+        let counted = PrefixCountingStore::of_logs(&memory);
+        let store: Arc<dyn ObjectStoreBackend> = counted.clone();
+        let roomy = correlate_once(
+            &store,
+            serde_json::json!({"alert_id": id, "max_store_requests": 1_000}),
+        )
+        .await;
+        assert_eq!(phase_requests(&roomy), requests, "{roomy}");
+        assert_eq!(counted.reads(), requests[3], "{roomy}");
+        assert_eq!(
+            phase(&roomy, "resolve")["found"]["logs_trace_id_indexed"],
+            true
+        );
+        assert_eq!(phase(&roomy, "logs")["asked"]["mode"], "trace_ids");
+    }
+
     /// The server's own limit on the exemplar read does not end the call: a
     /// window of more metrics segments than `--max-segments` allows is refused
     /// before a data object is read, the answer names the limit and its value,
@@ -5521,8 +5768,8 @@ mod with_mcp {
     /// log objects are folded with key-index leaves and hold one trace each,
     /// so N ids are in N objects: each side opens exactly those N, and the
     /// tool issues no more store requests and moves at most 1.1 times the wire
-    /// bytes. Each side runs on its own server after one logs describe, which
-    /// the tool's resolve phase also makes, so neither is warmer.
+    /// bytes. Each side runs on its own server, and the tool's earlier phases
+    /// resolve no logs catalog, so neither is warmer.
     ///
     /// FLIP: a logs phase that reads by window and service, as with
     /// `TraceIndex::On` answered as `Off` in `Correlation::trace_index`
@@ -5604,12 +5851,6 @@ mod with_mcp {
             let metrics = Arc::new(ravel_object_store::StoreMetrics::default());
             let running = start_with(correlate_config(), twin_store.clone(), metrics).await;
             let client = client_of(mcp_url(&running), TOKEN).await;
-            call(
-                &client,
-                "ravel_describe_data",
-                serde_json::json!({"signal": "logs"}),
-            )
-            .await;
             let list: Vec<String> = hexes.iter().map(|hex| format!("X'{hex}'")).collect();
             let (is_error, twin) = call(
                 &client,

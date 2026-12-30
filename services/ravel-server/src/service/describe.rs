@@ -277,9 +277,38 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
     ) -> Result<DescribeData, ServiceError> {
-        let (result, audit) = self.describe_run(tenant_hash, request).await?;
+        let (result, audit) = self
+            .describe_run(tenant_hash, request, Reads::Everything)
+            .await?;
         audit.submit().await?;
         result
+    }
+
+    /// The [`DescribeData::indexed_keys`] of the logs signal alone, without the
+    /// catalog resolve [`Self::describe_data`] makes, under the same admission,
+    /// deadline and audit. The tenant configuration is read through a
+    /// process-wide cache, so the call issues at most one store request when
+    /// that cache has no fresh entry and none otherwise, and is not charged for it.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn logs_indexed_keys(
+        &self,
+        tenant_hash: TenantHash,
+        caller_now_ns: i64,
+        deadline: Duration,
+    ) -> Result<Vec<String>, ServiceError> {
+        let request = DescribeDataRequest {
+            signal: DescribeSignal::Logs.name().to_string(),
+            after_name: None,
+            limit: Some(1),
+            resolve_at_ns: caller_now_ns,
+            caller_now_ns,
+            deadline,
+        };
+        let (result, audit) = self
+            .describe_run(tenant_hash, &request, Reads::NoCatalog)
+            .await?;
+        audit.submit().await?;
+        result.map(|data| data.indexed_keys.keys)
     }
 
     /// [`Self::describe_data`] up to the audit submission, which the caller
@@ -293,7 +322,9 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
     ) -> Result<(DescribeData, DescribeAudit), ServiceError> {
-        let (result, audit) = self.describe_run(tenant_hash, request).await?;
+        let (result, audit) = self
+            .describe_run(tenant_hash, request, Reads::Everything)
+            .await?;
         match result {
             Ok(data) => Ok((data, audit)),
             Err(err) => {
@@ -309,6 +340,7 @@ impl QueryService {
         &self,
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
+        reads: Reads,
     ) -> Result<(Result<DescribeData, ServiceError>, DescribeAudit), ServiceError> {
         let state = self
             .describe
@@ -347,6 +379,7 @@ impl QueryService {
                 resolve_at_ns: request.resolve_at_ns,
                 caller_now_ns: request.caller_now_ns,
             },
+            reads,
             &accounting,
         );
         let result =
@@ -446,6 +479,17 @@ struct Clocks {
     caller_now_ns: i64,
 }
 
+/// What a describe call reads.
+#[derive(Clone, Copy)]
+enum Reads {
+    Everything,
+    /// All but the catalog. The fields a resolve fills say what one that found
+    /// no segment says, so only a caller that drops them may ask for this.
+    #[cfg(feature = "mcp")]
+    NoCatalog,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn describe(
     state: &DescribeState,
     tenant_hash: TenantHash,
@@ -453,25 +497,34 @@ async fn describe(
     after_name: Option<&str>,
     limit: usize,
     clocks: Clocks,
+    reads: Reads,
     accounting: &QueryAccounting,
 ) -> Result<DescribeData, ServiceError> {
-    let snapshot = state
-        .catalog
-        .resolve_with_accounting(
-            &tenant_hash,
-            signal.catalog_signal(),
-            TimeRange {
-                start_ns: 0,
-                end_ns: i64::MAX,
-            },
-            &[],
-            clocks.resolve_at_ns,
-            accounting,
-        )
-        .await
-        .map_err(|err| ServiceError::from_query(QueryError::from(err)))?;
+    let snapshot = match reads {
+        Reads::Everything => Some(
+            state
+                .catalog
+                .resolve_with_accounting(
+                    &tenant_hash,
+                    signal.catalog_signal(),
+                    TimeRange {
+                        start_ns: 0,
+                        end_ns: i64::MAX,
+                    },
+                    &[],
+                    clocks.resolve_at_ns,
+                    accounting,
+                )
+                .await
+                .map_err(|err| ServiceError::from_query(QueryError::from(err)))?,
+        ),
+        #[cfg(feature = "mcp")]
+        Reads::NoCatalog => None,
+    };
 
-    let segments = &snapshot.segments;
+    let segments = snapshot
+        .as_ref()
+        .map_or(&[][..], |snapshot| &snapshot.segments[..]);
     let ingest_watermark_hour = segments.iter().map(|s| s.ingest_hour_bucket).max();
     let coverage = segments
         .iter()
@@ -485,7 +538,10 @@ async fn describe(
     let committed_rows = segments
         .iter()
         .fold(0u64, |rows, s| rows.saturating_add(s.sample_count));
-    let pending_erasure = snapshot_pending_erasure_predicates(&snapshot);
+    let pending_erasure = snapshot
+        .as_ref()
+        .map(snapshot_pending_erasure_predicates)
+        .unwrap_or_default();
 
     let (families, families_total, more_families, families_absent_reason) = match signal {
         DescribeSignal::Metrics => {

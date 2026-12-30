@@ -834,7 +834,7 @@ ran or not.
 | --- | --- |
 | `resolve` | For `alert_id`, the alert's stored transitions: in `time_range` when the call has one, otherwise in the 24 hours before the call. When those do not show where the episode began, also the one latest transition before them. For every start, whether the tenant's logs index `trace_id`. |
 | `exemplars` | For an `alert_id` start, the exemplars of the alert's series in the window. The distinct trace ids, newest exemplar first, up to `max_traces`. |
-| `traces` | With trace ids, one lookup per id. Without, a search of the service's spans in the window: traces with an error span first, then by longest span, up to `max_traces`. `asked.mode` is `lookup` or `search`. |
+| `traces` | With trace ids, one lookup per id. Without, a search of the service's spans in the window: traces with an error span first, then by longest span, up to `max_traces`; `reasons` says when more traces match. `asked.mode` is `lookup` or `search`. |
 | `logs` | One `logs` statement: `trace_id IN (<the ids>)` in the window, up to `max_logs` rows, earliest first. It is not a join. |
 
 **The window.** An alert's id is the same each time it fires, so the call
@@ -921,6 +921,13 @@ which budget ran out. A failed read is charged what it reports as spent, and
 one that reports nothing adds a warning that its cost is missing from
 `budget.actual`. `coverage.complete` is `false` when a read failed or found
 no budget left.
+
+The logs describe of the `resolve` phase reads the tenant's configuration and
+no catalog, so a tenant's number of log objects does not change its cost. It is
+at most one store request when the process has no fresh copy of the
+configuration, and none otherwise. That request is outside the call's budgets and is not in
+`budget.actual`, because the copy serves every call of the process. The
+describe is not made when the reads before it left nothing.
 
 The exemplar read refuses at the limits it was given. `max_store_requests`
 and `max_bytes_scanned` are checked before each metrics object is fetched, so
@@ -1155,9 +1162,10 @@ fewer or smaller rows.
 | The byte cap shortened cells and dropped no row | `ok`, no cursor, unless the page carries a cursor from its source | `read_full_cells`: below the configured `max_response_bytes` ceiling, raise `max_response_bytes`, naming that ceiling; at it, the cells cannot be returned in full. Either way, the tool's own way to read more of the cell, where it has one |
 | Nothing | `ok` | none |
 
-`ravel_correlate_signals` has three caps and names a step for each one that
-cut something: `ravel_get_trace` for spans over `max_rows`,
-`ravel_search_logs` for log rows over `max_logs`, and
+`ravel_correlate_signals` names a step for each of these caps that cut
+something: `ravel_get_trace` for spans over `max_rows`, `ravel_query_sql` for
+the traces of a search over `max_traces`, `ravel_search_logs` for log rows over
+`max_logs`, and
 `raise_max_response_bytes` for the byte cap. Each also names raising the cap,
 unless the cap is at its ceiling; with the byte cap at its ceiling the step
 is `lower_max_logs`.

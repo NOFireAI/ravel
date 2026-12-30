@@ -655,6 +655,17 @@ left, the exemplar step included. The exemplar read checks
 and `max_segments`, over the sealed segments, once before the first. The
 catalog resolve before them is counted and not refused midway.
 
+The logs describe of the resolve phase takes no budget, because it resolves no
+catalog. A resolve of the tenant's whole logs catalog has no request bound, the
+tool used nothing from it, and the process's one catalog has no way to refuse
+a single request of one resolve. So the tool asks only for the indexed keys,
+which come from the tenant's configuration. One exception remains: when the
+process has no fresh copy of that configuration, the describe reads it with
+at most one store request, which no budget covers and no figure reports. The copy is
+shared by every call of the process, and `ravel_describe_data` leaves the same
+read out of its figures. `ravel_describe_data` itself resolves the catalog as
+before.
+
 - A budget the caller named, or the deadline, ends the call's later steps
   when a read meets it, and the answer names the step.
 - A limit of the server's own on the exemplar read (a budget the caller did
@@ -665,6 +676,10 @@ catalog resolve before them is counted and not refused midway.
 - The dotted labels of the alert cannot be part of the exemplar read's
   selector, so exemplars of other series count toward the 100,000, and the
   answer says so when that cap is met.
+
+A search asks for one trace more than `max_traces`. When that one comes back,
+it is dropped, and the answer says that more traces match and names a next
+step. The logs step reads the kept traces alone.
 
 Each read writes its own audit record under the call's one `query.id`, as
 ADR-1374's call-identity amendment has it for a tool with several service

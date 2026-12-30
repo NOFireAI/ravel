@@ -2318,7 +2318,9 @@ six Ravel Agents tools now follow ten query tools, and without them
    as D6 has it: the exemplar read refuses at what the reads before it left
    of `max_store_requests`, `max_bytes_scanned` and `max_segments`. Bytes are
    checked before each segment, so the last segment fetched can pass that
-   limit, and the read then fails.
+   limit, and the read then fails. The logs describe is no such read: it
+   resolves no catalog, and the ADR-5697 amendment states its one uncounted
+   request.
 3. It mints no cursor. Its result is a summary of four bounded reads, and
    its next steps name the tool that pages each of them.
 4. `tools/list` moves from 16,177 to 17,011 bytes with the query tools and
