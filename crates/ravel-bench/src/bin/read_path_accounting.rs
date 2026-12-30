@@ -350,7 +350,7 @@ async fn measure_rseg(
     // branch on this because a sparse object has a by-id point index but no
     // by-label index and no whole SERIES_META, while a below-threshold object
     // is the v4 grammar.
-    let footer = fetch_footer(store.as_ref(), key, total_size, limits).await;
+    let (footer, _version) = fetch_footer(store.as_ref(), key, total_size, limits).await;
     let has_sparse = footer
         .sections
         .iter()
@@ -418,7 +418,7 @@ async fn rseg_point_lookup(
     target_id: [u8; 16],
     limits: ReaderLimits,
 ) -> usize {
-    let footer = fetch_footer(store, key, total_size, limits).await;
+    let (footer, version) = fetch_footer(store, key, total_size, limits).await;
 
     if has_sparse {
         let idx_raw = get_section(store, key, &footer, section_kind::SERIES_IDX).await;
@@ -444,7 +444,7 @@ async fn rseg_point_lookup(
         .await;
         let frame =
             verify_and_decompress_chunk_frame(&stored, &chunk, limits).expect("chunk frame");
-        let runs = decode_chunk_runs(&frame, chunk.row_in_chunk, &footer, loc.version, limits)
+        let runs = decode_chunk_runs(&frame, chunk.row_in_chunk, &footer, version, limits)
             .expect("chunk runs");
         fetch_run_pages(store, key, &footer, &runs).await;
         return 1;
@@ -457,7 +457,7 @@ async fn rseg_point_lookup(
     let series_meta = get_section(store, key, &footer, section_kind::SERIES_META).await;
     let entries = decode_catalog_v4(
         &footer,
-        loc.version,
+        version,
         &label_dict,
         &series_ids,
         &series_meta,
@@ -491,7 +491,7 @@ async fn rseg_matcher(
     equals: &[(&str, &str)],
     limits: ReaderLimits,
 ) -> usize {
-    let footer = fetch_footer(store, key, total_size, limits).await;
+    let (footer, version) = fetch_footer(store, key, total_size, limits).await;
     let label_dict = get_section(store, key, &footer, section_kind::LABEL_DICT).await;
     let series_ids = get_section(store, key, &footer, section_kind::SERIES_IDS).await;
 
@@ -500,7 +500,7 @@ async fn rseg_matcher(
         let meta_chunks = get_section(store, key, &footer, section_kind::SERIES_META_CHUNKS).await;
         let all = decode_catalog_v5_chunked(
             &footer,
-            loc.version,
+            version,
             &label_dict,
             &series_ids,
             &series_idx,
@@ -515,7 +515,7 @@ async fn rseg_matcher(
         let series_meta = get_section(store, key, &footer, section_kind::SERIES_META).await;
         decode_catalog_matching_v4(
             &footer,
-            loc.version,
+            version,
             &label_dict,
             &series_ids,
             &series_meta,
@@ -601,20 +601,20 @@ async fn fetch_footer(
     key: &str,
     total_size: u64,
     limits: ReaderLimits,
-) -> ravel_proto::segment::v1::Footer {
+) -> (ravel_proto::segment::v1::Footer, u16) {
     let probe = SUFFIX_PROBE.min(total_size);
     let suffix = store
         .get(key, GetRange::Suffix(probe))
         .await
         .expect("suffix get");
     match ravel_segment::open_from_suffix(&suffix.data, total_size, limits).expect("parse footer") {
-        ravel_segment::FooterOutcome::Ready(loc) => loc.footer,
+        ravel_segment::FooterOutcome::Ready(loc) => (loc.footer, loc.version),
         ravel_segment::FooterOutcome::NeedRange { offset, len } => {
             let more = get_range(store, key, offset, len).await;
             match ravel_segment::open_from_suffix(&more, total_size, limits)
                 .expect("parse footer 2")
             {
-                ravel_segment::FooterOutcome::Ready(loc) => loc.footer,
+                ravel_segment::FooterOutcome::Ready(loc) => (loc.footer, loc.version),
                 ravel_segment::FooterOutcome::NeedRange { .. } => {
                     panic!("footer still not covered after ranged refetch")
                 }
