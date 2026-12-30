@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 
 use ravel_query::{ByteLimit, EffectiveBudgets, RequestBudgets, RequestLimit};
 use ravel_sql::SqlRequest;
-use ravel_types::{Signal, TimeRange};
+use ravel_types::TimeRange;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -46,8 +46,7 @@ use crate::envelope::{
     AnyJson, Budget, Cell, Column, Data, Envelope, Failure, FailureClass, NextStep, Row,
 };
 use crate::service::{
-    AlertRule, DescribeRequest, ExemplarsFailure, QueryBackend, ReadSpend, ServerLimit,
-    TraceLookupRequest,
+    AlertRule, ExemplarsFailure, QueryBackend, ReadSpend, ServerLimit, TraceLookupRequest,
 };
 
 use super::ToolContext;
@@ -653,32 +652,19 @@ impl<B: QueryBackend> Correlation<'_, B> {
     }
 
     /// Ask whether the tenant's logs index `trace_id`. A describe that does
-    /// not answer costs the call this fact, not what it resolved.
+    /// not answer costs the call this fact, not what it resolved. The read
+    /// resolves no catalog and is charged nothing, so it takes no budget; it
+    /// is still not made for a call with nothing left.
     async fn trace_index(&mut self, phase: &mut Phase) -> TraceIndex {
-        let request = DescribeRequest {
-            signal: Signal::Logs,
-            after_name: None,
-            limit: 1,
-            resolve_at_ns: self.ctx.now_ns,
-            caller_now_ns: self.ctx.now_ns,
-        };
         let why = match self.left() {
             Err(reason) => reason,
             Ok(_) => match self
                 .backend
-                .describe_data(self.ctx.tenant_hash, &request)
+                .logs_indexed_keys(self.ctx.tenant_hash, self.ctx.now_ns)
                 .await
             {
-                Ok(described) => {
-                    self.charge(
-                        phase,
-                        Spend {
-                            requests: described.accounting.total_s3_requests(),
-                            bytes: described.accounting.total_s3_bytes(),
-                            segments: 0,
-                        },
-                    );
-                    return match described.indexed_keys.iter().any(|key| key == TRACE_ID) {
+                Ok(keys) => {
+                    return match keys.iter().any(|key| key == TRACE_ID) {
                         true => TraceIndex::On,
                         false => TraceIndex::Off,
                     };
@@ -1016,7 +1002,7 @@ impl<B: QueryBackend> Correlation<'_, B> {
             phase.reasons.push(format!(
                 "at least {omitted} spans were left out by max_rows {max_rows}"
             ));
-            let raise = raise_step("max_rows", max_rows);
+            let raise = raise_step("max_rows", max_rows, MAX_ROWS_CEILING);
             self.next_steps.push(step(
                 "ravel_get_trace",
                 &format!(
@@ -1045,6 +1031,8 @@ impl<B: QueryBackend> Correlation<'_, B> {
         phase.asked("window", range_json(window));
         phase.asked("order", json!("errors first, then longest span"));
         let max_traces = self.call.max_traces;
+        // The row past the cap says that more traces match.
+        let limit = max_traces + 1;
         let mut asked = Vec::new();
         for form in service.forms() {
             let budgets = match self.left() {
@@ -1063,10 +1051,10 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 "SELECT \"trace_id\", MAX(CASE WHEN \"status_code\" = 2 THEN 1 ELSE 0 END) AS \
                  \"errored\", MAX(\"duration_ns\") AS \"longest_ns\", COUNT(*) AS \"spans\" \
                  FROM spans WHERE \"service_name\" = {} GROUP BY \"trace_id\" \
-                 ORDER BY \"errored\" DESC, \"longest_ns\" DESC, \"trace_id\" LIMIT {max_traces}",
+                 ORDER BY \"errored\" DESC, \"longest_ns\" DESC, \"trace_id\" LIMIT {limit}",
                 render_literal(&Literal::Text(form.to_string()))
             );
-            let mut read = match self.sql(statement, window, max_traces, &budgets).await {
+            let mut read = match self.sql(statement, window, limit, &budgets).await {
                 Ok(read) => read,
                 Err(failure) => {
                     self.failed(&mut phase, failure);
@@ -1074,11 +1062,17 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 }
             };
             self.took(&mut phase, &mut read);
-            for trace in objects(&read.data) {
+            let mut traces = objects(&read.data);
+            let cut = traces.len() > max_traces;
+            traces.truncate(max_traces);
+            for trace in traces {
                 if let Some(id) = text(&trace, TRACE_ID).and_then(|raw| parse_trace_id(&raw).ok()) {
                     found.ids.push(id);
                 }
                 self.rows.push(item("traces", "trace", trace));
+            }
+            if cut {
+                self.traces_cut(&mut phase);
             }
             if !found.ids.is_empty() {
                 matched(&mut phase, service, form);
@@ -1097,6 +1091,25 @@ impl<B: QueryBackend> Correlation<'_, B> {
             ));
         }
         (phase, found)
+    }
+
+    /// Say that a search matched more than `max_traces` traces. The search
+    /// asks for one row past the cap, so how many more is not known.
+    fn traces_cut(&mut self, phase: &mut Phase) {
+        let max_traces = self.call.max_traces;
+        self.rows_omitted += 1;
+        phase.reasons.push(format!(
+            "more traces match than max_traces {max_traces}; those with an error, then the \
+             longest, are returned"
+        ));
+        let raise = raise_step("max_traces", max_traces, MAX_TRACES_CEILING);
+        self.next_steps.push(step(
+            "ravel_query_sql",
+            &format!(
+                "more traces match than max_traces; list them from the spans table with \
+                 ravel_query_sql over the traces phase's window{raise}"
+            ),
+        ));
     }
 
     /// Read the logs of `condition` in `window` into the answer. `None` when
@@ -1128,7 +1141,7 @@ impl<B: QueryBackend> Correlation<'_, B> {
             phase.reasons.push(format!(
                 "more logs match than max_logs {max_logs}; the earliest are returned"
             ));
-            let raise = raise_step("max_logs", max_logs);
+            let raise = raise_step("max_logs", max_logs, MAX_ROWS_CEILING);
             self.next_steps.push(step(
                 "ravel_search_logs",
                 &format!(
@@ -1728,12 +1741,12 @@ fn step(action: &str, detail: &str) -> NextStep {
     }
 }
 
-/// The end of a row cap's step: raising the cap, unless it is at its ceiling.
-fn raise_step(cap: &str, value: usize) -> String {
-    if value >= MAX_ROWS_CEILING as usize {
+/// The end of a cap's step: raising the cap, unless it is at its ceiling.
+fn raise_step(cap: &str, value: usize, ceiling: u32) -> String {
+    if value >= ceiling as usize {
         return String::new();
     }
-    format!(", or raise {cap} (ceiling {MAX_ROWS_CEILING})")
+    format!(", or raise {cap} (ceiling {ceiling})")
 }
 
 fn invalid(message: String) -> Failure {
@@ -1752,7 +1765,7 @@ mod tests {
     use crate::cursor::{CURSOR_KEY_LEN, CursorKey};
     use crate::draft::Draft;
     use crate::envelope::Status;
-    use crate::service::DescribeOutcome;
+    use ravel_types::Signal;
 
     const ALERT: &str = "00112233445566778899aabbccddeeff";
     const RULE: &str = "HighLatency";
@@ -1840,32 +1853,6 @@ mod tests {
         draft(table(&["ts_ns", "rule_id", "state", "attrs"], rows, 3))
     }
 
-    fn described(indexed: bool) -> DescribeOutcome {
-        DescribeOutcome {
-            table: "logs".to_string(),
-            fixed_columns: Vec::new(),
-            declared_columns: Vec::new(),
-            declared_column_set: Vec::new(),
-            indexed_keys: if indexed {
-                vec!["trace_id".to_string()]
-            } else {
-                Vec::new()
-            },
-            indexed_keys_source: "key_index".to_string(),
-            families: Vec::new(),
-            families_total: 0,
-            more_families: false,
-            families_absent_reason: None,
-            ingest_watermark_hour: None,
-            coverage: None,
-            segments: 1,
-            committed_rows: 3,
-            pending_erasure: Vec::new(),
-            resolved_at_ns: NOW_NS,
-            accounting: Default::default(),
-        }
-    }
-
     fn exemplar_series(service: &str, ids: &[([u8; 16], f64)]) -> Row {
         let exemplars: Vec<Value> = ids
             .iter()
@@ -1920,7 +1907,8 @@ mod tests {
             rules: [(RULE.to_string(), promql_rule())].into(),
             ..Stub::default()
         };
-        stub.describe.borrow_mut().push_back(described(indexed));
+        let keys = indexed.then(|| TRACE_ID.to_string()).into_iter().collect();
+        stub.indexed_keys.borrow_mut().push_back(Ok(keys));
         stub
     }
 
@@ -2509,11 +2497,12 @@ mod tests {
     #[test]
     fn a_failed_logs_describe_keeps_the_resolved_episode() {
         let stub = stub(true);
-        *stub.describe_failure.borrow_mut() = Some(Failure {
+        *stub.indexed_keys.borrow_mut() = [Err(Failure {
             class: FailureClass::Unavailable,
             message: "store down".to_string(),
             counter: None,
-        });
+        })]
+        .into();
         stub.sql
             .borrow_mut()
             .extend([alerts(&[(100, "resolved"), (60, "firing")]), logs(1)]);
@@ -2536,10 +2525,13 @@ mod tests {
         assert!(!envelope.coverage.complete);
     }
 
-    /// The describe is not run once the alerts read used up the budget.
+    /// The describe is not run once the alerts read used up the budget. With
+    /// one request left it runs, and leaves that request to the next phase.
     ///
     /// FLIP: `trace_index` calling the backend without `left` pops the stub's
     /// describe answer.
+    /// FLIP: `trace_index` charging a request for the describe skips the
+    /// exemplar read of the second call.
     #[test]
     fn the_logs_describe_runs_only_on_what_is_left() {
         let key = key();
@@ -2548,13 +2540,32 @@ mod tests {
         let stub = stub(true);
         stub.sql.borrow_mut().push_back(alerts(&[(60, "firing")]));
         let envelope = block_on(run(json!({"alert_id": ALERT}), &ctx, &stub));
-        assert!(stub.described.borrow().is_empty());
+        assert_eq!(stub.indexed_keys.borrow().len(), 1);
         let resolve = phase(&envelope, "resolve");
         assert_eq!(resolve["found"]["rule_id"], json!(RULE));
         assert!(reasons(&resolve).contains("max_store_requests"));
         for name in ["exemplars", "traces", "logs"] {
             assert_eq!(phase(&envelope, name)["status"], json!("skipped"), "{name}");
         }
+
+        ctx.budgets.query.max_store_requests = RequestLimit::Bounded(4);
+        let stub = super::tests::stub(true);
+        stub.sql.borrow_mut().push_back(alerts(&[(60, "firing")]));
+        stub.exemplars.borrow_mut().push_back(Ok(table(
+            &["series"],
+            vec![exemplar_series("checkout", &[(ONE, 1.0)])],
+            1,
+        )));
+        let envelope = block_on(run(json!({"alert_id": ALERT}), &ctx, &stub));
+        assert!(stub.indexed_keys.borrow().is_empty());
+        let resolve = phase(&envelope, "resolve");
+        assert_eq!(resolve["found"]["logs_trace_id_indexed"], json!(true));
+        assert_eq!(resolve["store_requests"], json!(3));
+        assert_eq!(
+            stub.exemplified.borrow()[0].1.max_store_requests,
+            RequestLimit::Bounded(1)
+        );
+        assert_eq!(envelope.budget.actual.0["store_requests"], json!(4));
     }
 
     /// A failed read that reports its spend is charged for it.
