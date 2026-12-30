@@ -832,6 +832,32 @@ async fn a_damaged_manifest_under_the_key_is_not_adopted() {
     }
 }
 
+/// A store error on the PUT of the shorter manifest, or on the GET that
+/// verifies one already stored, fails the fold before its HEAD PUT.
+#[tokio::test]
+async fn a_failed_manifest_put_or_verify_fails_the_fold() {
+    for failing in [Op::Put, Op::Get] {
+        let fixture = Fixture::new().await;
+        let (shorter, bytes) = encode_manifest(HOUR_B, std::slice::from_ref(&fixture.day_a));
+        if failing == Op::Get {
+            put_bytes(&fixture.store, &shorter.key, bytes).await;
+        }
+        commit(&fixture.store, 3, HOUR_B, HOUR_B).await;
+        let before = fixture.head_bytes().await;
+        let rule = Rule::new(failing, ScriptedFault::Transient("503".to_string()))
+            .with_key_contains(&shorter.key);
+        let rig = fixture.faulty(FaultPlan::empty().with_rule(rule));
+        let folded = hold_open(&rig).await;
+        assert!(
+            matches!(&folded, Err(CatalogError::Store(StoreError::Transient(_)))),
+            "{failing:?}: {folded:?}"
+        );
+        assert_eq!(rig.faults.fault_count(failing, FaultKind::Transient), 1);
+        assert_eq!(rig.head_puts(), 0, "{failing:?}");
+        assert_eq!(fixture.head_bytes().await, before, "{failing:?}");
+    }
+}
+
 /// The PUT is told the key is taken and the read finds nothing under it, as
 /// when the sweep deletes the object in between.
 #[tokio::test]
