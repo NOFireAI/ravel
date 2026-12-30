@@ -458,6 +458,11 @@ fn ingest_constants() -> Vec<DocumentedDefault> {
             ravel_ingest::IngestConfig::default().target_bytes
         ),
         constant!(
+            "ipcrypt.policy_epoch",
+            count,
+            ravel_ipcrypt::policy::DEFAULT_POLICY_EPOCH
+        ),
+        constant!(
             "otap.max_decoded_batch_bytes",
             bytes,
             crate::config::DEFAULT_OTAP_MAX_DECODED_BATCH_BYTES
@@ -588,6 +593,7 @@ fn maintain_constants() -> Vec<DocumentedDefault> {
 }
 
 fn query_constants() -> Vec<DocumentedDefault> {
+    let [.., top_stage_bucket_ms] = crate::query_diagnostics::QUERY_STAGE_BUCKET_BOUNDS_MS;
     vec![
         constant!(
             "logseg.block_target_records",
@@ -613,6 +619,12 @@ fn query_constants() -> Vec<DocumentedDefault> {
             "query.evaluation_interval",
             duration,
             ravel_query::EngineConfig::default().default_evaluation_interval
+        ),
+        constant!(
+            "query.stage_seconds_top_bucket",
+            duration_ns,
+            i128::from(top_stage_bucket_ms) * 1_000_000,
+            from crate::query_diagnostics::QUERY_STAGE_BUCKET_BOUNDS_MS
         ),
         constant!(
             "query.trace_probe_bytes",
@@ -701,4 +713,35 @@ fn shared_constants() -> Vec<DocumentedDefault> {
             crate::config::DERIVED_QUERY_DEADLINE
         ),
     ]
+}
+
+/// `docs/guides/admission-limits.md` states one figure, with one pin, for a
+/// limit several constants hold. Each test is named for its table row.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn admission_limits_request_body_size_is_equal_on_every_ingest_transport() {
+        let otlp_http = crate::ingest_decode::MAX_REQUEST_BODY_BYTES;
+        assert_eq!(crate::MAX_DECODED_MESSAGE_BYTES, otlp_http, "OTLP gRPC");
+        assert_eq!(
+            crate::remote_write::MAX_COMPRESSED_REQUEST_BODY_BYTES,
+            otlp_http,
+            "Remote Write"
+        );
+    }
+
+    #[test]
+    fn admission_limits_event_time_future_skew_is_equal_for_every_signal() {
+        let metrics = ravel_otlp::IngestLimits::default().max_future_skew_ns;
+        assert_eq!(
+            ravel_otlp::LogIngestLimits::default().max_future_skew_ns,
+            metrics,
+            "logs"
+        );
+        assert_eq!(
+            ravel_otlp::SpanIngestLimits::default().max_future_skew_ns,
+            metrics,
+            "spans"
+        );
+    }
 }

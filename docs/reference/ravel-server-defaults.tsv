@@ -35,6 +35,7 @@ const:ingest.provisioning_refresh_interval	60000000000	ns	ravel_ingest::DEFAULT_
 const:ingest.put_retry_max_attempts	4294967295	count	ravel_ingest::IngestConfig::default().put_retry_max_attempts
 const:ingest.strict_visibility_reserve	500000000	ns	ravel_ingest::STRICT_VISIBILITY_RESERVE_NS
 const:ingest.target_bytes	8388608	bytes	ravel_ingest::IngestConfig::default().target_bytes
+const:ipcrypt.policy_epoch	1	count	ravel_ipcrypt::policy::DEFAULT_POLICY_EPOCH
 const:logseg.block_target_records	8192	count	ravel_logseg::RlogConfig::default().block_target_records
 const:logseg.max_attribute_depth	32	count	ravel_logseg::MAX_ATTR_DEPTH
 const:logseg.max_attribute_entries	1048576	count	ravel_logseg::MAX_ATTR_ENTRIES
@@ -62,6 +63,7 @@ const:otlp_metrics.max_resource_attributes	128	count	ravel_otlp::IngestLimits::d
 const:otlp_metrics.max_summary_quantiles	64	count	ravel_otlp::IngestLimits::default().max_summary_quantiles
 const:promql.max_total_eval_points	1000000	count	ravel_promql::DEFAULT_MAX_TOTAL_EVAL_POINTS
 const:query.evaluation_interval	60000000000	ns	ravel_query::EngineConfig::default().default_evaluation_interval
+const:query.stage_seconds_top_bucket	120000000000	ns	ravel_server::query_diagnostics::QUERY_STAGE_BUCKET_BOUNDS_MS
 const:query.trace_probe_bytes	8192	bytes	ravel_query::span_fetcher::DEFAULT_TRACE_PROBE_BYTES
 const:query_deadline	660000000000	ns	ravel_server::config::DERIVED_QUERY_DEADLINE
 const:store.list_page_size	1000	count	ravel_object_store::s3::LIST_PAGE_SIZE

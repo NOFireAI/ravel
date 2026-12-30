@@ -1784,7 +1784,7 @@ rules = [
 - `key` is the attribute key (see matching below).
 - `variant` is `deterministic` (every address becomes an IPv6 ciphertext) or
   `prefix` (ipcrypt-pfx: an address keeps its family).
-- `epoch` defaults to 1<!-- pin-allow: no manifest key: the epoch default of the ipcrypt policy file -->. `retired_epochs` lists earlier epochs still in
+- `epoch` defaults to 1<!-- pin: const:ipcrypt.policy_epoch -->. `retired_epochs` lists earlier epochs still in
   retention.
 
 A policy with any rule needs the deployment key (`--tenant-hash-key-file`):

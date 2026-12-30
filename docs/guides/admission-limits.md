@@ -153,7 +153,8 @@ Ravel rejects an oversized body at the transport, before it buffers the body:
 
 - `/v1/metrics`, `/v1/logs` and `/v1/traces` carry an explicit 16 MiB
   `DefaultBodyLimit`.
-- Every tonic service caps `max_decoding_message_size` at 16 MiB.
+- Every OTLP and OTAP gRPC ingest service caps `max_decoding_message_size` at
+  16 MiB.
 - `/api/v1/write` caps the compressed body at 16 MiB ahead of its 64 MiB
   decompressed cap.
 

@@ -2219,6 +2219,11 @@ fn gateway_state(
     })
 }
 
+/// The message cap of the OTLP and OTAP gRPC ingest services. 16 MiB matches
+/// the HTTP `DefaultBodyLimit` (layer 1, ADR-0051 section 2): the cap is on the
+/// wire message, before protobuf decode.
+const MAX_DECODED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn remote_write_state(
     ingest_router: &Arc<IngestRouter>,
@@ -4983,10 +4988,6 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         )),
         _ => None,
     };
-    // 16 MiB matches the HTTP `DefaultBodyLimit` (layer 1, ADR-0051 section
-    // 2): the cap is on the wire message, before OTLP protobuf decode, on
-    // every service equally regardless of transport.
-    const MAX_DECODED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
     // Accept gzip-compressed request messages (ADR-0084 decision 2). Not
     // `send_compressed`: response bodies are tiny partial-success records, so
     // compressing them only costs CPU. `max_decoding_message_size` is left at
@@ -5023,8 +5024,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         .as_ref()
         .filter(|_| config.otap)
         .map(|state| {
-            // Layer 1 (ADR-0051): the wire-message cap applies to every tonic
-            // service, OTAP included. OTAP's per-`ArrowPayload.record`
+            // Layer 1 (ADR-0051): the wire-message cap applies to every gRPC
+            // ingest service, OTAP included. OTAP's per-`ArrowPayload.record`
             // decompression cap (16 MiB) does not bound the whole
             // `BatchArrowRecords` message, which carries a vector of payloads;
             // tonic's own 4 MiB default happens to be stricter today, but the

@@ -34,7 +34,7 @@ use ravel_types::{SeriesId, Signal, TenantId};
 
 /// Layer 1 (ADR-0051 section 2): the compressed-wire-body cap, ahead of
 /// [`crate::ingest_decode::MAX_DECOMPRESSED_PAYLOAD_BYTES`]'s existing post-Snappy cap.
-const MAX_COMPRESSED_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_COMPRESSED_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const SAMPLES_WRITTEN_HEADER: &str = "x-prometheus-remote-write-samples-written";
 const HISTOGRAMS_WRITTEN_HEADER: &str = "x-prometheus-remote-write-histograms-written";

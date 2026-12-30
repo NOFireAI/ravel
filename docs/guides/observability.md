@@ -2946,7 +2946,7 @@ The bucket upper bounds, in seconds and inclusive, are 0.005, 0.025, 0.1,
 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 and 120, then `+Inf`. 120 s is the deadline
 the MetricsBench harness runs with. The server's default deadline is
 660 s <!-- pin: server:--gc-max-query-duration --> (11 minutes, `--gc-max-query-duration` unset), so at the default a
-stage longer than 120 s<!-- pin-allow: no manifest key: the highest finite bucket bound of ravel_query_stage_seconds -->, such as the stage in flight when a query runs into
+stage longer than 120 s<!-- pin: const:query.stage_seconds_top_bucket -->, such as the stage in flight when a query runs into
 that deadline, counts only in `+Inf`; `_sum` still carries its time.
 
 Every query observes all eight stages once, a stage it did not reach
@@ -2964,7 +2964,7 @@ The 99th percentile of the fetch stage of queries that timed out:
 histogram_quantile(0.99, sum by (le) (rate(ravel_query_stage_seconds_bucket{stage="fetch",outcome="timeout"}[5m])))
 ```
 
-At the default deadline this reads at most 120<!-- pin-allow: no manifest key: the highest finite bucket bound of ravel_query_stage_seconds -->, because a fetch that ran into
+At the default deadline this reads at most 120 s<!-- pin: const:query.stage_seconds_top_bucket -->, because a fetch that ran into
 the deadline counts only in `+Inf`.
 
 | Metric | Labels | HELP text |
