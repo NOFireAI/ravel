@@ -371,6 +371,7 @@ fn is_served_quantile(expr: &Expr) -> bool {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::complexity_guard::parse_guarded;
     use crate::functions::FAMILIES;
 
     #[test]
@@ -408,9 +409,7 @@ mod tests {
 
     #[test]
     fn histogram_forms_are_matched_as_whole_expressions() {
-        let form = |query: &str| {
-            HistogramForm::of_expr(&promql_parser::parser::parse(query).expect("parses"))
-        };
+        let form = |query: &str| HistogramForm::of_expr(&parse_guarded(query).expect("parses"));
         for (query, want) in [
             (
                 "histogram_count(increase(h[1h]))",
