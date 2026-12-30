@@ -35,9 +35,9 @@ const STACK_BYTES: usize = 512 * 1024;
 /// The ladder's step, about the stack one more flag takes.
 const LADDER_STEP_BYTES: usize = 8 * 1024;
 
-/// The most stack the parse may need: the 464 KiB an unoptimized x86_64 Linux
+/// The most stack the parse may need: the 384 KiB an unoptimized x86_64 Linux
 /// build measured, plus one ladder step.
-const HEADROOM_FLOOR_BYTES: usize = 472 * 1024;
+const HEADROOM_FLOOR_BYTES: usize = 392 * 1024;
 
 /// Printed by the child after a successful parse, so the parent can tell a
 /// child that parsed from one that ran no test at all.

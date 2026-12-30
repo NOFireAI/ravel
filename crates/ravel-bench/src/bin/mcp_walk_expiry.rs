@@ -420,8 +420,8 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     Ok(ServerConfig {
         emit_declared_stat_aggregates: true,
-        strict_flush_policy: cli.strict_flush_policy,
-        default_ingest_mode: cli.default_ingest_mode,
+        strict_flush_policy: cli.ingest_flush.strict_flush_policy,
+        default_ingest_mode: cli.ingest_flush.default_ingest_mode,
         audit_pipeline: None,
         audit_text: Default::default(),
         query_budgets: QueryBudgets {
@@ -432,11 +432,11 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
             ..QueryBudgets::default()
         },
         max_inflight_flushes: concurrency.max_inflight_flushes,
-        max_inflight_flushes_per_tenant: cli.max_inflight_flushes_per_tenant,
-        flush_object_backstop_multiple: cli.flush_object_backstop_multiple,
+        max_inflight_flushes_per_tenant: cli.ingest_flush.max_inflight_flushes_per_tenant,
+        flush_object_backstop_multiple: cli.ingest_flush.flush_object_backstop_multiple,
         ingest_hold: Default::default(),
         max_queued_flushes: concurrency.max_queued_flushes,
-        adaptive_flush_delay: cli.adaptive_flush_delay,
+        adaptive_flush_delay: cli.ingest_flush.adaptive_flush_delay,
         max_flush_delay: cadence.max_flush_delay,
         max_flush_delay_idle: cadence.max_flush_delay_idle,
         min_flush_bytes: cadence.min_flush_bytes,
@@ -496,7 +496,7 @@ fn server_config(cli: &Cli, mode: Mode, tenant: &TenantId) -> anyhow::Result<Ser
         cache_dir: None,
         catalog_resolve_concurrency: None,
         cpu_gate_permits: CpuGatePermits::derive(cores),
-        max_pending_strict_acks: cli.max_pending_strict_acks,
+        max_pending_strict_acks: cli.ingest_flush.max_pending_strict_acks,
         ingest_buffer_budget_limit: cli.parse_ingest_buffer_budget()?,
         idle_tenant_state_ttl: cli.parse_idle_tenant_state_ttl()?,
         distrib: None,

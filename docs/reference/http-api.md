@@ -886,9 +886,11 @@ object-store request.
 The listener is plain HTTP and reads no credential. The answer names process
 ids, fragment endpoints and tenant hashes. Bind the listener to loopback or to
 an address that only operators reach. Startup refuses an `--admin-listener`
-equal to the address of `--listen-http`, `--listen-grpc`, `--mtls-listener`,
-`--fragment-listener` or `--listen-health`. The server logs one line at start
-that names the bound address and says that the route takes no credential.
+that has the same non-zero port as `--listen-http`, `--listen-grpc`,
+`--mtls-listener`, `--fragment-listener` or `--listen-health` when the two IP
+addresses are equal, or when they are of the same family and either is
+unspecified (`0.0.0.0` or `::`). The server logs one line at start that names
+the bound address and says that the route takes no credential.
 
 `tenant_hash` is the tenant's 32-character hexadecimal hash, as it appears
 under `t/` in the bucket. It adds that tenant's unit rows to the `ownership`

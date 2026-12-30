@@ -444,6 +444,99 @@ async fn seed_registry(store: &MemoryStore, now: i64) {
     store.set_clock_ms((now / 1_000_000) as u64);
 }
 
+/// A loopback address that was free a moment ago.
+fn free_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve an address");
+    listener.local_addr().expect("address")
+}
+
+/// `start_with_admin_listener` refuses an admin address that collides with
+/// its HTTP address, with no task spawned and the HTTP address still free.
+#[tokio::test]
+async fn a_start_with_a_colliding_admin_address_binds_and_spawns_nothing() {
+    let http = free_addr();
+    let wildcard = SocketAddr::from(([0, 0, 0, 0], http.port()));
+    for (admin, relation) in [(http, "equal"), (wildcard, "overlap")] {
+        let mut config = config(Mode::Gateway, None);
+        config.listen_http = http;
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let refusal = ravel_server::start_with_admin_listener(
+            config,
+            store.clone(),
+            store,
+            Arc::new(StoreMetrics::default()),
+            None,
+            admin,
+        )
+        .await
+        .err()
+        .expect("a colliding admin address is refused")
+        .to_string();
+        assert_eq!(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks(),
+            0,
+            "a refused start spawned a task: {refusal}"
+        );
+        assert!(
+            refusal.contains(&format!(
+                "--admin-listener '{admin}' must not {relation} --listen-http '{http}'"
+            )),
+            "{refusal}"
+        );
+        std::net::TcpListener::bind(http).expect("the HTTP address is still free");
+    }
+}
+
+/// The entry point `main` uses makes the check itself, over every listener
+/// address its config holds.
+#[tokio::test]
+async fn the_binarys_start_checks_every_listener_in_its_config() {
+    let addr = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+    for (flag, port) in [
+        ("--listen-http", 9001),
+        ("--listen-grpc", 9002),
+        ("--mtls-listener", 9003),
+        ("--fragment-listener", 9004),
+    ] {
+        let mut config = config(Mode::All, None);
+        config.listen_http = addr(9001);
+        config.listen_grpc = addr(9002);
+        config.mtls_listener = Some(MtlsListenerConfig {
+            addr: addr(9003),
+            resolver: config.tenant_resolver.clone(),
+        });
+        let mut distrib = distrib_settings();
+        distrib.fragment_listener.addr = addr(9004);
+        config.distrib = Some(distrib);
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let refusal = ravel_server::start_with_heartbeat_and_ipcrypt(
+            config,
+            store.clone(),
+            store,
+            Arc::new(StoreMetrics::default()),
+            None,
+            Heartbeat::new(Arc::new(ravel_ingest::SystemClock)),
+            ravel_server::ipcrypt::IpcryptPolicy::disabled(),
+            ravel_server::logs_direct::DirectDecode::On,
+            Some(addr(port)),
+            ravel_server::startup_retry::StartupRetry::disabled(),
+        )
+        .await
+        .err()
+        .expect("a colliding admin address is refused")
+        .to_string();
+        let admin = addr(port);
+        assert!(
+            refusal.contains(&format!(
+                "--admin-listener '{admin}' must not equal {flag} '{admin}'"
+            )),
+            "{refusal}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_maintaining_servers_report_the_same_members_and_owners() {
     let store = Arc::new(MemoryStore::new());
