@@ -579,7 +579,8 @@ def ledger(name, put, get, attempts=1297):
     cost = {"PUT": put, "GET": get}
     rows = [("ingest", "put", 51, "PUT"), ("ingest", "get", 9, "GET"), ("ingest", "list_delimited", 4, "PUT"),
             ("maintenance", "list", 222, "PUT"), ("maintenance", "delete", 7, None), ("fold", "get", 450, "GET"),
-            ("resolve", "get", 71, "GET"), ("resolve", "list", 240 if how == "lists" else 200, "PUT"),
+            ("resolve", "get", 71, "GET"),
+            ("resolve", "list", {"lists": 240, "retry": 201, "retry-unknown": 201}.get(how, 200), "PUT"),
             ("plan", "get", 24, "GET")]
     if how == "repeat":
         rows.append(rows[-1])
@@ -588,7 +589,9 @@ def ledger(name, put, get, attempts=1297):
         "requests": {
             # The ingest puts hold two aborts of multipart uploads, which bill
             # nothing and are no data object's attempt.
+            # A retried listing is an attempt and no listing of resolve's.
             "rows": [{"task": t, "op": o, "attempts": n + 2 * (o == "put"),
+                      "retries": None if how == "retry-unknown" else int(how == "retry" and (t, o) == ("resolve", "list")),
                       "attempts_by_kind": {"whole": n, "multipart_abort": 2} if o == "put" else {"whole": n},
                       "request_nanodollars": 0 if c is None else (200 if o == "list" and t == "resolve" else n) * cost[c]}
                      for t, o, n, c in rows],
@@ -649,6 +652,11 @@ fi
 econ lists
 expect "a sixth listing of a query's resolve fails the economics" 1 \
   "| resolve_lists_per_query | 5 | 6 | FAIL: outside the band |" "$RUN" economics "$TMP/econ"
+econ retry
+expect "a retried listing is not a sixth listing" 0 "| resolve_lists_per_query | 5 | 5 | pass |" "$RUN" economics "$TMP/econ"
+econ retry-unknown
+expect "listings whose retries are not known have no figure" 1 "| resolve_lists_per_query | 5 | none | FAIL: missing |" \
+  "$RUN" economics "$TMP/econ"
 econ repeat
 expect "a row that the ledger has twice fails the economics" 1 "| request_rows_repeated | 0 | 1 | FAIL: outside the band |" \
   "$RUN" economics "$TMP/econ"
