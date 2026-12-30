@@ -342,12 +342,12 @@ impl TenantBuf {
     /// gauge and what the ADR-0069 charge covers.
     ///
     /// Fails loud on a series-id collision (ADR-0005) or a value-kind
-    /// mismatch (a series is scalar or
-    /// histogram for its whole life, never both): before mutating the
-    /// buffer, every incoming point's `series_id` is checked against the
-    /// canonical label set and value kind that id already claims, whether
-    /// from a series already buffered for this tenant or from an earlier
-    /// point in this same batch. A label mismatch returns
+    /// mismatch (a series is scalar or histogram within one buffer, which is
+    /// one segment; it may change kind after a flush, ADR-0716 decision 5):
+    /// before mutating the buffer, every incoming point's `series_id` is
+    /// checked against the canonical label set and value kind that id already
+    /// claims, whether from a series already buffered for this tenant or from
+    /// an earlier point in this same batch. A label mismatch returns
     /// [`WriteError::SeriesIdCollision`]; a value-kind mismatch returns
     /// [`WriteError::SeriesValueKindMismatch`]. Either way the buffer is
     /// left untouched, so the accepted stream for non-colliding series is

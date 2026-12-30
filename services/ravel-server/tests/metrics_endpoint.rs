@@ -651,6 +651,59 @@ async fn data_put_families_move_with_a_write_of_each_signal() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// `ravel_ingest_collisions_total` counts a write refused because one series
+/// has both value kinds, and its HELP line says so, so that a producer's
+/// migration to histograms is not read as a hash collision.
+#[tokio::test]
+async fn the_collisions_help_names_the_value_kind_mismatch_it_counts() {
+    use opentelemetry_proto::tonic::metrics::v1::{
+        AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint,
+    };
+
+    let running = start_test_server(Mode::All, u64::MAX, false).await;
+    let now_ns = admission_now_ns();
+    let mut request = export_request(1, now_ns);
+    let metrics = &mut request.resource_metrics[0].scope_metrics[0].metrics;
+    let mut histogram = metrics[0].clone();
+    histogram.data = Some(MetricData::ExponentialHistogram(ExponentialHistogram {
+        data_points: vec![ExponentialHistogramDataPoint {
+            time_unix_nano: now_ns as u64,
+            ..Default::default()
+        }],
+        aggregation_temporality: AggregationTemporality::Cumulative as i32,
+    }));
+    metrics.push(histogram);
+    let refused = reqwest::Client::new()
+        .post(format!("http://{}/v1/metrics", running.http_addr))
+        .header("x-ravel-ingest-mode", "strict-arrival")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/x-protobuf")
+        .body(request.encode_to_vec())
+        .send()
+        .await
+        .expect("export request completes");
+    assert_eq!(refused.status(), 400);
+
+    let body = scrape(&running).await;
+    let help = "# HELP ravel_ingest_collisions_total Batches rejected for a series or stream \
+                identity collision, or because one series had both scalar and histogram points \
+                in one shard buffer (signal=\"metrics\"), by signal.";
+    let rendered: Vec<&str> = body
+        .lines()
+        .filter(|line| line.contains("ravel_ingest_collisions_total"))
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            help,
+            "# TYPE ravel_ingest_collisions_total counter",
+            "ravel_ingest_collisions_total{mode=\"all\",signal=\"metrics\"} 1",
+            "ravel_ingest_collisions_total{mode=\"all\",signal=\"logs\"} 0",
+        ]
+    );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// One declaration of counter `family` and one zero sample per ingest signal
 /// in the modes that run an ingest router, none in query mode.
 async fn assert_zero_per_ingest_signal(family: &str) {

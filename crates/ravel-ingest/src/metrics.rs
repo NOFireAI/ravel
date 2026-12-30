@@ -206,7 +206,8 @@ pub struct IngestMetrics {
     /// buffered-mode and for flushes with no strict waiter.
     acks_err: AtomicU64,
     /// Batches rejected because two points shared a `series_id` under
-    /// distinct canonical label sets (ADR-0005 fail-loud collision check).
+    /// distinct canonical label sets (ADR-0005 fail-loud collision check) or
+    /// with distinct value kinds (ADR-0716 decision 5).
     series_id_collisions: AtomicU64,
     /// Flush-open stamps raised to this writer's monotonic floor because the
     /// injected clock read below the previous stamp (ADR-1307). A backwards

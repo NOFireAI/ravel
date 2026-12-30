@@ -363,9 +363,10 @@ async fn export_metrics(
             antithesis_metrics_write_failure(&write_err);
             (StatusCode::SERVICE_UNAVAILABLE, write_err.to_string()).into_response()
         }
-        // Not retryable: the input itself cannot be accepted (e.g. a
-        // series value-kind mismatch), so 400 rather than the 503 that would
-        // tell a well-behaved exporter to retry forever.
+        // Not retryable: the input itself cannot be accepted, so 400 rather
+        // than the 503 that would tell a well-behaved exporter to retry
+        // forever. A series value-kind mismatch is answered here (ADR-0716
+        // decision 5).
         Err(IngestRequestError::Write(write_err)) => {
             (StatusCode::BAD_REQUEST, write_err.to_string()).into_response()
         }
@@ -974,8 +975,8 @@ pub(crate) mod tests {
     /// `handle_export` routes both points through one
     /// `write_values_with_exemplars` call, so `shard.rs`'s `merge` sees both
     /// claims for the same series in one batch and returns
-    /// `WriteError::SeriesValueKindMismatch` -- a non-retryable, permanent
-    /// rejection of the input itself.
+    /// `WriteError::SeriesValueKindMismatch` -- a non-retryable rejection of
+    /// the input itself, answered 400 / `INVALID_ARGUMENT`.
     ///
     /// `pub(crate)`: reused by `otlp_grpc`'s test module (see
     /// `state_with_limits`).
@@ -1013,6 +1014,82 @@ pub(crate) mod tests {
                 ..Default::default()
             }],
         }
+    }
+
+    /// `points` gauge points, at distinct timestamps, for the series
+    /// [`value_kind_mismatch_request`] conflicts on.
+    pub(crate) fn conflicting_series_gauge_request(points: u64) -> ExportMetricsServiceRequest {
+        let ts = now_ns() as u64;
+        let mut request = value_kind_mismatch_request();
+        let metrics = &mut request.resource_metrics[0].scope_metrics[0].metrics;
+        metrics.truncate(1);
+        metrics[0].data = Some(MetricData::Gauge(Gauge {
+            data_points: (0..points)
+                .map(|i| NumberDataPoint {
+                    time_unix_nano: ts - i,
+                    value: Some(NumberValue::AsDouble(1.0)),
+                    ..Default::default()
+                })
+                .collect(),
+        }));
+        request
+    }
+
+    /// The stable part of the message a value-kind mismatch is answered with,
+    /// which tells it from an undecodable body's 400.
+    pub(crate) fn assert_names_the_kind_mismatch(message: &str) {
+        assert!(
+            message.starts_with("series value-kind mismatch: series_id ")
+                && message.contains("both scalar and histogram points in one shard buffer"),
+            "{message}"
+        );
+    }
+
+    /// [`assert_names_the_kind_mismatch`] for a request whose sibling shard
+    /// committed its part.
+    pub(crate) fn assert_names_the_partly_committed_kind_mismatch(message: &str) {
+        assert_names_the_kind_mismatch(message);
+        assert!(
+            message.ends_with(". Part of this request was committed and is not rolled back."),
+            "{message}"
+        );
+    }
+
+    /// The samples that the commit records in `store` count.
+    pub(crate) async fn committed_samples(store: &dyn ObjectStoreBackend) -> u64 {
+        let mut committed = 0;
+        for object in ravel_object_store::list_all(store, "t/")
+            .await
+            .expect("list")
+        {
+            if object.key.contains("/c/") {
+                let raw = store
+                    .get(&object.key, ravel_object_store::GetRange::Full)
+                    .await
+                    .expect("get commit record");
+                committed += ravel_commit::record::decode(&raw.data)
+                    .expect("decode commit record")
+                    .sample_count;
+            }
+        }
+        committed
+    }
+
+    /// After a refused mixed-kind write and an accepted strict write of 5
+    /// points for the same series: 5 points were admitted to the buffer, and
+    /// the flush that emptied it committed exactly those 5.
+    pub(crate) async fn assert_only_the_five_follow_up_points(
+        router: &IngestRouter,
+        store: &dyn ObjectStoreBackend,
+    ) {
+        let snap = router.metrics_snapshot();
+        assert_eq!(snap.series_id_collisions, 1, "the refusal is counted once");
+        assert_eq!(snap.buffered_points_total, 5);
+        assert_eq!(
+            committed_samples(store).await,
+            5,
+            "the refused write left nothing buffered"
+        );
     }
 
     /// One minimal, valid log export: a single record, so a handler exercises
@@ -1559,10 +1636,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A permanent, non-retryable write rejection (`WriteError::SeriesValueKindMismatch`)
+    /// A non-retryable write rejection (`WriteError::SeriesValueKindMismatch`)
     /// must be 400, not the 503 a retryable failure gets: a well-behaved
     /// exporter that retries only on 503/429 would otherwise retry a request
-    /// that can never succeed.
+    /// that carries both kinds itself and so cannot succeed.
     ///
     /// Non-vacuity: change `export_metrics`'s final `Err(IngestRequestError::Write(write_err))`
     /// arm back to `(StatusCode::SERVICE_UNAVAILABLE, ...)` and this fails,
@@ -1584,8 +1661,48 @@ pub(crate) mod tests {
         assert_eq!(
             response.status(),
             StatusCode::BAD_REQUEST,
-            "a series value-kind mismatch is a permanent, non-retryable rejection"
+            "a series value-kind mismatch is a client error"
         );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read body");
+        assert_names_the_kind_mismatch(std::str::from_utf8(&body).expect("utf-8 body"));
+    }
+
+    /// ADR-0716 decision 5 through the real [`router`]: a mixed-kind export is
+    /// 400 and leaves the shard buffer as it was.
+    #[tokio::test]
+    async fn ingest_rejects_mixed_kind_within_one_buffer_as_invalid_argument() {
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let state = state_with_store(store.clone());
+        let export = async |message: ExportMetricsServiceRequest| {
+            let request = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/metrics")
+                .header("content-type", "application/x-protobuf")
+                .header(INGEST_MODE_HEADER, "strict-arrival")
+                .body(axum::body::Body::from(message.encode_to_vec()))
+                .expect("request builds");
+            let response = router(state.clone())
+                .oneshot(request)
+                .await
+                .expect("infallible router");
+            let code = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("read body");
+            (code, body)
+        };
+
+        let (code, body) = export(value_kind_mismatch_request()).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_names_the_kind_mismatch(std::str::from_utf8(&body).expect("utf-8 body"));
+
+        let (code, _) = export(conflicting_series_gauge_request(5)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_only_the_five_follow_up_points(&state.ingest.router, store.as_ref()).await;
     }
 
     /// A retryable write failure (`WriteError::Abandoned`, from a store that

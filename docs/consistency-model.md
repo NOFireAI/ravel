@@ -415,6 +415,34 @@ deferral cap is not a rejection: its rows were buffered before the answer and
 the flush that opens past the cap stores them. Partial success uses the OTLP
 partial-success message with rejected point counts and reasons.
 
+A value-kind mismatch rejects one shard's whole part of a strict metrics
+write (ADR-0716 decision 5 calls it a whole-request rejection; on a write
+split across shards it covers the refusing shard's part, and what a sibling
+shard committed stays, as this section says below): the request gives one series both scalar and native
+histogram points, or gives it one kind while the shard buffer it lands in
+already holds the other. It is answered with HTTP 400 (OTLP/HTTP, Remote
+Write) or `INVALID_ARGUMENT` (OTLP/gRPC, an OTAP batch status), and the
+message starts with `series value-kind mismatch`. When several shards fail
+parts of one metrics request, the answer is the first retryable shard error in
+shard order, or the first shard error when none is retryable, so the mismatch
+does not hide a failure that a resend can repair. An ack deadline that passes
+answers for all shards with a retryable timeout. The shard that holds the
+series stores none of the request's points and keeps what its buffer held; a
+sibling shard that committed its part keeps it, as under "Partial multi-shard
+commits" below, and the message then ends by saying that part of the request
+was committed.
+
+A sender that drops the batch on this answer loses the refused shard's whole
+part of it: the points of the series with two kinds, and the points of every
+unrelated series in the request that routes to the same shard. A request that
+carries both kinds itself is refused each time it is sent. A request that
+holds one kind and met the other kind in the buffer would have been accepted
+after that buffer's next flush, unless the other kind arrived there again
+first, and is lost all the same when the sender drops it. ADR-0716 decision 5
+accepts this loss. A buffered write is acknowledged before this check, so its
+refused rows are lost after the acknowledgement and counted under the
+`merge_refused` cause above.
+
 ## Visibility semantics
 
 - A batch becomes visible to queries when its commit record exists; commit
@@ -441,6 +469,9 @@ partial-success message with rejected point counts and reasons.
   show up in a co-resident tenant's visibility once they hold every permit. A tenant at its own per-tenant share defers its
   trigger instead, which adds to its own flush delay rather than to anyone
   else's permit wait.
+- A series' samples may carry different value kinds (scalar and native
+  histogram) in different commits, and each commit is visible under the same
+  per-commit atomicity (ADR-0716 decision 5).
 - There is no cross-shard ordering guarantee. A query snapshot may include
   commit N+1 of shard A and not commit M of shard B, regardless of wall-clock
   order. Per (writer, shard), commits are sequenced by `seq`.
@@ -497,14 +528,18 @@ partial-success message with rejected point counts and reasons.
 A single Strict write fans out across every shard its rows hash to, and each
 shard commits independently. When at least one shard commits durably and at
 least one sibling then fails in the same write, the router reports a partial
-multi-shard commit: a retryable error that also carries the commit tokens of
-every shard that did commit, in shard order. This holds for all three signals
+multi-shard commit: an error that also carries the commit tokens of every
+shard that did commit, in shard order. This holds for all three signals
 -- metrics, logs, and spans alike; the durable siblings are real, query-visible
 data, not rolled back.
 
 The error is exactly as retryable as its underlying cause: a client may retry
 the whole write only when that cause is retryable, and when it is not, the
-durable siblings still stand. A retry re-ingests the shards that already
+durable siblings still stand. When more than one shard failed, the cause on
+metrics is the first retryable shard error in shard order, or the first shard
+error when none is retryable; on logs and spans it is the first shard error in
+shard order. On metrics the error message ends by saying that part of the
+request was committed. A retry re-ingests the shards that already
 committed, and dedup is what keeps that honest: metrics collapse the re-ingest
 by `(series_id, ts)`, so it is harmless; logs and spans have no query-time
 dedup, so the retry duplicates the durable siblings' rows/spans, with or
