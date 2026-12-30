@@ -52,7 +52,7 @@ in buffered mode were lost.
 `ravel_store_errors_total` and `ravel_store_bytes_total`;
 `ravel_store_attempts_total` also gains `kind`. A query, panel or rule that
 does not aggregate over them needs `sum by`, for example
-`sum by (mode, op) (ravel_store_calls_total)`. One process renders 1,333
+`sum by (mode, op) (ravel_store_calls_total)`. One process renders 1,603
 `ravel_store_` series with an `op` label over S3, GCS or Azure, where it
 rendered 174.
 
@@ -514,7 +514,7 @@ See the entries for #5417, #5664, #5575, #5594, #5486, #5624, #5625, #5490,
   A Default cell that was blank now reads `off` for a switch, the value the
   server resolves an omitted flag to, `derived` for one computed at run time,
   or `none`. A new generated file, `docs/reference/ravel-server-defaults.tsv`,
-  lists the same defaults and eight named constants, in
+  lists the same defaults and a set of named constants, in
   nanoseconds, bytes, counts and parts per million. The help of every flag
   marked `derived` now says what omitting it does, `--s3-endpoint` and
   `--azure-endpoint` included.
@@ -522,7 +522,7 @@ See the entries for #5417, #5664, #5575, #5594, #5486, #5624, #5625, #5490,
   A Default cell that was blank now reads `off` for a switch, `required`, the
   value the command resolves an omitted argument to, `derived` for one computed
   at run time, or `none`. A new generated file,
-  `docs/reference/ravel-cli-defaults.tsv`, lists the same defaults and 33 named
+  `docs/reference/ravel-cli-defaults.tsv`, lists the same defaults and a set of named
   loader and maintenance constants, in nanoseconds, bytes, counts and parts per
   million. The help of every argument marked `derived` now says what omitting it
   does, `--s3-endpoint` and `--azure-endpoint` included.
@@ -572,6 +572,19 @@ See the entries for #5417, #5664, #5575, #5594, #5486, #5624, #5625, #5490,
   OTLP, maintenance, query, log segment, object store and cache defaults that
   the guides and specs state, so the documentation gate checks those figures
   against their constants (ADR-5696, issue #5785).
+- **`ravel-cli catalog inspect` prints the metrics rollup manifest a HEAD names
+  (ADR-0118).** The text report has a `rollups (field 14)` line, `ABSENT` when
+  HEAD names no manifest. When it names one, the report lists each day's
+  ingest-hour range and coverage digests, and each rollup part's key, hash,
+  size, series-id range, section offsets and header fields. It prints no sample
+  value and no label value. A manifest or a part that cannot be used is
+  reported with its cause and the command exits non-zero; a bad part does not
+  stop the parts after it. `--json` adds a `rollups` object or `null` and still
+  reads HEAD alone. Under a legal hold, the notice of `ravel-cli erase status`
+  now counts the rollup parts that manifest lists as named, and the command
+  fails instead of printing a count when the manifest cannot be used. No fold
+  writes a rollup manifest yet, so the line reads `ABSENT` until a release that
+  builds rollups (issue #5733).
 
 ### Changed
 
@@ -672,8 +685,9 @@ See the entries for #5417, #5664, #5575, #5594, #5486, #5624, #5625, #5490,
   does not record has no series rather than a zero.
   `ravel_store_attempts_total` is the exception: over a store that sends no
   HTTP request, such as the memory store, it renders zeros. The `ravel_store_`
-  series with an `op` label that one process renders go from 174 to 1,135 over
-  the memory store, and to 1,333 over S3, GCS or Azure. The
+  series with an `op` label that one process renders go from 174 to 1,405 over
+  the memory store, and to 1,603 over S3, GCS or Azure, the new
+  `ravel_store_attempt_seconds` histogram of #5692 included. The
   shipped dashboard has a new panel, "Store attempts by task" (ADR-5559
   decisions 1 and 2).
 - **`bench_report` splits its object-store requests by the task that issued
