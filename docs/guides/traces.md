@@ -131,9 +131,10 @@ curl -s -H "Authorization: Bearer demo-token" \
   http://127.0.0.1:4318/tempo/api/v2/traces/00112233445566778899aabbccddeeff
 ```
 
-Grafana sends `start` and `end` with the lookup. They choose the objects read,
-as on [`GET /api/traces/<trace_id>`](#lookups-without-a-window).
-Grafana reports a trace outside that range as not found. The
+Grafana sends `start` and `end` with the lookup. They choose which objects are
+read and do not filter rows, as on
+[`GET /api/traces/<trace_id>`](#lookups-without-a-window), so a span outside
+that range can still be returned. The
 [HTTP API reference](../reference/http-api.md#tempo-routes) has the
 parameters, the bodies and the status codes.
 
@@ -141,18 +142,32 @@ parameters, the bodies and the status codes.
 
 Ingest merges the resource, scope and span attributes of a span into one map
 of strings. The `/tempo` routes put `service.name` back on the resource and
-the scope name and version back on the scope. A trace read back differs from
-the trace sent in these ways:
+the scope name and version back on the scope. The differences between a trace
+read back and the trace sent include these:
 
 - Resource and scope attributes other than `service.name` appear on each
   span.
+- Two resources with the same `service.name` come back as one resource. Under
+  it, two scopes with the same name and version come back as one scope.
 - Numbers, booleans and bytes appear as strings.
 - A span attribute is gone when a resource or scope attribute had the same
   key.
 - Array and key-value-list attributes are absent. The attributes of events and
   links keep them.
+- A sender's own attribute under a key that Ravel reserves (`_kind`,
+  `_trace_state`, `_flags`, `_events_raw` or `_links_raw`) is removed at
+  ingest.
+- An attribute whose key is over 256 bytes, or whose stored value is over 8192
+  bytes, is dropped at ingest. All events of a span are dropped when together
+  they encode to more than 65,536 bytes, and so are all its links.
+- The schema URLs of resources and scopes are absent.
 - The dropped-attribute, dropped-event and dropped-link counts of a span are
-  absent.
+  absent, and so are the dropped-attribute counts of resources and scopes.
+
+When a stored value under one of the reserved keys does not decode, the
+`/tempo` trace routes answer 500 for the whole trace with an error that names the
+span id and the key, while `GET /api/traces/<trace_id>` still returns the
+stored rows.
 
 ## Query spans with SQL
 

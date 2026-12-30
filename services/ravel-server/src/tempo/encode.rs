@@ -39,8 +39,12 @@ const SCOPE_VERSION: &str = "otel.scope.version";
 pub enum EncodeError {
     #[error("the batch has no {0:?} column of the spans table's type")]
     Column(&'static str),
-    #[error("the {0:?} attribute does not decode")]
-    ReservedAttribute(&'static str),
+    #[error("the {key:?} attribute of span {span_id} does not decode")]
+    ReservedAttribute {
+        /// Lowercase hex.
+        span_id: String,
+        key: &'static str,
+    },
     #[error("the {0:?} timestamp is before the Unix epoch")]
     NegativeTimestamp(&'static str),
 }
@@ -191,6 +195,10 @@ impl<'a> SpanColumns<'a> {
         let mut service = None;
         let mut scope_name = String::new();
         let mut scope_version = String::new();
+        let undecodable = |key| EncodeError::ReservedAttribute {
+            span_id: hex::encode(self.span_id.value(row)),
+            key,
+        };
         let offsets = self.attrs.value_offsets();
         for entry in offsets[row] as usize..offsets[row + 1] as usize {
             let key = self.attr_keys.value(entry);
@@ -200,22 +208,17 @@ impl<'a> SpanColumns<'a> {
                 SCOPE_NAME => scope_name = value.to_string(),
                 SCOPE_VERSION => scope_version = value.to_string(),
                 ATTR_SPAN_KIND => {
-                    span.kind =
-                        span_kind(value).ok_or(EncodeError::ReservedAttribute(ATTR_SPAN_KIND))?;
+                    span.kind = span_kind(value).ok_or_else(|| undecodable(ATTR_SPAN_KIND))?;
                 }
                 ATTR_TRACE_STATE => span.trace_state = value.to_string(),
                 ATTR_SPAN_FLAGS => {
-                    span.flags = value
-                        .parse()
-                        .map_err(|_| EncodeError::ReservedAttribute(ATTR_SPAN_FLAGS))?;
+                    span.flags = value.parse().map_err(|_| undecodable(ATTR_SPAN_FLAGS))?;
                 }
                 ATTR_EVENTS_RAW => {
-                    span.events = decode_blob(value)
-                        .ok_or(EncodeError::ReservedAttribute(ATTR_EVENTS_RAW))?;
+                    span.events = decode_blob(value).ok_or_else(|| undecodable(ATTR_EVENTS_RAW))?;
                 }
                 ATTR_LINKS_RAW => {
-                    span.links =
-                        decode_blob(value).ok_or(EncodeError::ReservedAttribute(ATTR_LINKS_RAW))?;
+                    span.links = decode_blob(value).ok_or_else(|| undecodable(ATTR_LINKS_RAW))?;
                 }
                 _ => span.attributes.push(string_attr(key, value)),
             }
@@ -317,7 +320,10 @@ mod tests {
         ] {
             assert_eq!(
                 encode_trace(&[batch(&[(key, bad)], 1)]),
-                Err(EncodeError::ReservedAttribute(key)),
+                Err(EncodeError::ReservedAttribute {
+                    span_id: "0202020202020202".to_string(),
+                    key,
+                }),
                 "{key} = {bad}"
             );
         }
