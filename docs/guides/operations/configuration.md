@@ -1662,7 +1662,7 @@ it waits.
   or equal to the stored `max_query_duration`. The HEAD cache TTL that the
   catalog runs on must be less than or equal to the stored `head_cache_ttl`.
   - A format version 1 `sys/gc` records no `head_cache_ttl`, and the compiled
-    default (30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->) applies.
+    default (30 s<!-- pin: const:catalog.head_cache_ttl -->) applies.
   - `gc-config set --head-cache-ttl` writes format version 2, which records
     one. The
     [maintenance guide](maintenance.md#upgrading-sysgc-to-format-version-2)

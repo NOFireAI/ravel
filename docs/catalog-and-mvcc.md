@@ -95,7 +95,7 @@ so no role holds a delete grant for the prefix.
 
 `sys/maintain/workers/<process_id>` (ADR-0065 §1) is the maintain role's
 worker-membership keyspace. Every maintain-role process writes, on a heartbeat
-interval `H` (default 60s<!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL -->), a small versioned-tag protobuf `WorkerHeartbeat`
+interval `H` (default 60s<!-- pin: const:fleet.heartbeat_interval -->), a small versioned-tag protobuf `WorkerHeartbeat`
 (`format_version` 2, `process_id`, `started_unix_ns`, `heartbeat_unix_ns`,
 `mac`) to the key named by its own stable process id, with a plain `Overwrite`
 (no CAS). The maintain role's IAM grant lets any holder write any key under
@@ -151,7 +151,7 @@ size, live-set writers first and then newest modification time first; a listed
 snapshot the budget leaves unread is counted as an `over_budget` reject. It seeds its in-memory memo from the freshest non-stale entries for
 the units it now owns, so a restart or ownership handoff warm-starts instead of
 rescanning the retention window cold. A snapshot is trusted only while it is
-within one memo re-verify interval (default 1h<!-- pin-allow: no manifest key: ravel_maintain::scan::DEFAULT_MEMO_REVERIFY_INTERVAL_NS -->) of the reader's clock: past that
+within one memo re-verify interval (default 1h<!-- pin: const:maintain.memo_reverify_interval -->) of the reader's clock: past that
 every entry it carries would already be individually stale, so an older snapshot
 holds nothing that could suppress a read and is ignored. Like the heartbeat, the
 payload is a versioned-tag advisory record -- membership/warm-start state,
@@ -323,7 +323,7 @@ than `AccessDenied`; the next refresh to finish replaces that outcome.
 `CompatView::check_fresh(now, bucket_compat_epoch)`, which
 `CompatView::write_policy` applies first, refuses a write with `ViewStale`
 once the last successful read is 10 minutes old or there has been none
-(`COMPAT_VIEW_HORIZON`; the default refresh interval is 60 s<!-- pin-allow: no manifest key: ravel_catalog::compat::DEFAULT_COMPAT_REFRESH_INTERVAL -->), except for a
+(`COMPAT_VIEW_HORIZON`; the default refresh interval is 60 s<!-- pin: const:compat.refresh_interval -->), except for a
 blind view writing to a bucket whose `compat_epoch` is 0. A view is blind
 while no read has succeeded, no record was seen, and the refresh that
 finished last, if any, was refused as `AccessDenied`; a blind view answers
@@ -638,12 +638,12 @@ and the CAS read/write helpers.
   read, resolve, or sweep path lists it (commit resolution lists `c/…`, the
   orphan sweep lists `l0/…`; the fail-loud unknown-key rule below applies
   only to the `c/` prefix), and markers older than the dedup window
-  (default 24h<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS -->, from the `ingest_hour` in the file name) are deleted by
+  (default 24h<!-- pin: const:idempotency.dedup_window -->, from the `ingest_hour` in the file name) are deleted by
   `ravel_maintain::sweep::sweep_idempotency_markers` (ADR-0051 §5), not by
   this crate: it LISTs the coarser
   `t/<tenant_hash>/<signal>/idem/` prefix (no `keyhash32`, since the sweep
   has no client key to scope by), deletes every marker whose `ingest_hour`
-  is more than `CompactorConfig::idem_dedup_window_hours` (default 24h<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS -->)
+  is more than `CompactorConfig::idem_dedup_window_hours` (default 24h<!-- pin: const:idempotency.dedup_window -->)
   behind the sweep's current ingest-hour bucket, and skips (rather than
   errors on) any key under the prefix that fails to parse as
   `<keyhash32>.<ingest_hour>.idm`. Under `CompactorConfig::dry_run` it counts
@@ -1693,7 +1693,7 @@ same, as for the other signals.
 
 Two limits apply to metrics only. The byte cap: a part whose `label_value`
 leaves would total more than `metrics_label_index_max_ratio_ppm` parts per
-million of its entries' object bytes (default 1%<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_METRICS_LABEL_INDEX_MAX_RATIO_PPM -->, ten thousand parts per
+million of its entries' object bytes (default 1%<!-- pin: const:fold.metrics_label_index_max_ratio -->, ten thousand parts per
 million; rounded down) gets no ref for the field, every entry is counted
 uncovered, and the fold report's `metrics_label_index_parts_over_cap` counts
 the part. The cap is checked at the end of each pass against the slices
@@ -3401,7 +3401,7 @@ bounded by a transition window. Give every maintaining process one
 ## Fold bucket reads (ADR-0063 section 3)
 
 The fold lists the `(shard, hour)` buckets it folds with up to
-`fold_bucket_concurrency` LISTs in flight (default 8<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_FOLD_BUCKET_CONCURRENCY -->), then classifies them
+`fold_bucket_concurrency` LISTs in flight (default 8<!-- pin: const:fold.bucket_concurrency -->), then classifies them
 one at a time in bucket order (`Catalog::classify_bucket`). Within a bucket,
 compaction and rewrite records are read one after another. The bucket's L0
 commit records are read with up to `fold_bucket_concurrency` GETs in flight
@@ -3580,7 +3580,7 @@ of snapshot-named hours at or approaching the tenant's retirement frontier:
 - **Bounded per fold.** In steady state the frontier advances one hour per hour
   and folds run far more often than hourly, so this is a handful of buckets. On
   a jump (a shortened retention window, or a folder stopped for a long time),
-  the candidate set is capped at `frontier_reconcile_max_hours` (default 168<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS -->,
+  the candidate set is capped at `frontier_reconcile_max_hours` (default 168<!-- pin: const:fold.frontier_reconcile_max_hours -->,
   seven days), reconciled oldest-first (an object is physically deletable
   `protection_horizon` after its tombstone, so the oldest still-named hours are
   closest to deletion). The remainder is NOT silently skipped: the snapshot
@@ -3646,7 +3646,7 @@ advances the watermark, and on its own on one that does not:
   reachability, so listing it would be pure cost.
 - **Bounded per fold.** What survives those filters is capped oldest-first at
   `frontier_reconcile_max_hours`, the same runtime value the frontier band
-  reads (default 168<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS -->), so lowering that bound lowers both. The remainder needs
+  reads (default 168<!-- pin: const:fold.frontier_reconcile_max_hours -->), so lowering that bound lowers both. The remainder needs
   no deferral bookkeeping in the snapshot: the requester re-derives its
   blocked set on each pass, so a still-blocked hour is requested again. The
   requester below passes a fold no more than that many hours and keeps the
@@ -3883,7 +3883,7 @@ buffered ack returns none.
      for a dense tail), independent of how many hours or empty buckets the
      window spans.
    - **Prefix scan** (wide windows, at or above
-     `prefix_list_crossover_requests` suffix buckets, default 720<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_PREFIX_LIST_CROSSOVER_REQUESTS -->): the
+     `prefix_list_crossover_requests` suffix buckets, default 720<!-- pin: const:catalog.prefix_list_crossover_requests -->): the
      per-shard LISTs run concurrently, up to `resolve_get_concurrency` shards
      at once, and pages within a shard stay sequential. Every page first
      reserves a slot in one resolve-wide request cap
@@ -3973,7 +3973,7 @@ buffered ack returns none.
    cache budget, since they were resident when it started), and each
    in-flight bucket holds its
    own fetched records until that bucket's include pass ends, with
-   `resolve_get_concurrency` (default 128<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_RESOLVE_PREFIX_CONCURRENCY -->) buckets in flight at once. So
+   `resolve_get_concurrency` (default 128<!-- pin-allow: no manifest key: ravel_catalog::CatalogConfig::default().resolve_get_concurrency, which ravel-server replaces with a derived ceiling -->) buckets in flight at once. So
    one resolve peaks at about the cache budget plus `resolve_get_concurrency`
    times the largest bucket's decoded records, and that figure is per
    concurrent resolve, which is the number to hold next to the host-memory
@@ -4261,7 +4261,7 @@ writer_id/epoch/seq, since a part has no writer identity of its own.
 
 The listing window is sound because admission bounds event-time skew
 (ADR-0010 §8): points with `event_ts > ingest_ts + max_future_skew`
-(default 10 m<!-- pin-allow: no manifest key: ravel_otlp::IngestLimits::default().max_future_skew_ns -->) or `event_ts < ingest_ts - max_ingest_lag` are rejected at
+(default 10 m<!-- pin: const:otlp_metrics.max_future_skew -->) or `event_ts < ingest_ts - max_ingest_lag` are rejected at
 ingest. Late arrivals within bounds land in the current ingest hour and
 stay discoverable via the `now`-anchored upper bound.
 
@@ -4284,7 +4284,7 @@ threaded into the cost accounting. It is no longer the admission gate for wide
 windows. Instead:
 
 - A window whose per-bucket worst case would exceed
-  `CatalogConfig::max_catalog_list_requests` (default 100,000<!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_MAX_CATALOG_LIST_REQUESTS -->) is routed to
+  `CatalogConfig::max_catalog_list_requests` (default 100,000<!-- pin: const:catalog.max_list_requests -->) is routed to
   the prefix scan rather than refused, because neither bounded path amplifies
   one-object-worth-of-data into thousands of empty LISTs.
 - The prefix scan carries a runtime LIST cap at the same ceiling: every page
@@ -4329,7 +4329,7 @@ algorithm above is replaced by a snapshot-backed lookup that degrades to
 full listing on any index failure; min-token resolution and snapshot
 pinning are unchanged:
 
-1. Attempt snapshot read: GET HEAD (cached with a short TTL, default 30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->,
+1. Attempt snapshot read: GET HEAD (cached with a short TTL, default 30 s<!-- pin: const:catalog.head_cache_ttl -->,
    config `head_cache_ttl`). A HEAD GET that returns NotFound is cached for
    the same TTL, so a tenant that has never folded lists without a HEAD GET
    until the entry expires; any other GET failure is not cached. The fold
@@ -4763,7 +4763,7 @@ evict least-recently-used: each tenant to its entry cap
 (`snapshot_cache_parts`, `postings_cache_entries`) and, when
 `decoded_cache_max_bytes` is set, both caches together to that byte bound.
 `HeadCache` additionally carries a
-process-wide capacity bound (`head_cache_capacity`, default 10,000 <!-- pin-allow: no manifest key: ravel_catalog::config::DEFAULT_HEAD_CACHE_CAPACITY --> (tenant,
+process-wide capacity bound (`head_cache_capacity`, default 10,000 <!-- pin: const:catalog.head_cache_capacity --> (tenant,
 signal) entries, FIFO eviction). An entry recording a
 missing HEAD counts against the same bound, but when the cache is full a new
 one is not cached rather than evicting a present HEAD. A present insert at
@@ -5043,7 +5043,7 @@ until retention ages their hours out.
 Activation lead time. Activation is denominated in ingest-hour buckets and is
 placed `L` hours ahead: `activation_hour = now_hour + L`, with
 `L >= ceil(C / 1 h) + 1` hours, where `C` is the router's provisioning-record
-refresh interval (default 60 s<!-- pin-allow: no manifest key: ravel_ingest::generation::DEFAULT_REFRESH_INTERVAL_NS -->, so the floor is 2 hours). `ravel-cli provision reshard`
+refresh interval (default 60 s<!-- pin: const:ingest.provisioning_refresh_interval -->, so the floor is 2 hours). `ravel-cli provision reshard`
 refuses a shorter lead. Every live writer re-reads the record at least once per
 `C`, so that floor guarantees each writer either observes the new generation
 before it activates or has already stopped on record staleness. Nothing routes

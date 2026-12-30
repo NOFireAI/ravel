@@ -356,6 +356,57 @@ fn the_manifest_holds_each_key_once() {
     );
 }
 
+/// The `const:` names listed more than once, and those whose source is blank.
+fn constant_faults(documented: &[DocumentedDefault]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut faults = Vec::new();
+    for entry in documented {
+        let DocumentedDefault::Constant { name, source, .. } = entry else {
+            continue;
+        };
+        if !seen.insert(*name) {
+            faults.push(format!("const:{name}: listed twice"));
+        }
+        if source.trim().is_empty() {
+            faults.push(format!("const:{name}: no source"));
+        }
+    }
+    faults
+}
+
+/// Every `const:` key is listed once and names its source. The faulty lists
+/// show that each rule refuses.
+#[test]
+fn each_constant_is_listed_once_with_a_source() {
+    let documented = constants();
+    assert_eq!(constant_faults(documented), Vec::<String>::new());
+
+    let entry = |name, source: &str| DocumentedDefault::Constant {
+        name,
+        value: DefaultValue::count(1),
+        source: source.to_string(),
+    };
+    let mut names = documented.iter().filter_map(|entry| match entry {
+        DocumentedDefault::Constant { name, .. } => Some(*name),
+        DocumentedDefault::Flag { .. } => None,
+    });
+    let listed = names.next().expect("a constant is listed");
+    for (added, fault) in [
+        (
+            entry(listed, "a::B"),
+            format!("const:{listed}: listed twice"),
+        ),
+        (
+            entry("test.no_source", " "),
+            "const:test.no_source: no source".to_string(),
+        ),
+    ] {
+        let mut faulty = documented.to_vec();
+        faulty.push(added);
+        assert_eq!(constant_faults(&faulty), [fault]);
+    }
+}
+
 /// `none` arguments whose help uses one of the words [`states_a_default`]
 /// looks for about something other than a default of their own.
 const NONE_EXCEPTIONS: &[(&str, &str)] = &[];

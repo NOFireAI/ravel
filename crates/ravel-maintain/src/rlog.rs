@@ -331,6 +331,7 @@ mod scatter;
 mod scatter_build;
 mod scatter_emit;
 mod scatter_spill;
+pub use scatter_spill::DEFAULT_GROUP_MEMORY_BYTES;
 
 /// The RLOG trailer version an L1 part is written at when no `sys/compat`
 /// policy is installed: the writer's default, `WriteVersion::CURRENT`, the log

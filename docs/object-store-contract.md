@@ -210,12 +210,12 @@ request timeout. `ravel-server` sets it with `--s3-max-whole-read-bytes`
 zero included, or above the upper limit. The
 upper limit is what the configured `request_timeout` less a 6 s
 connect/TLS/first-byte allowance carries at 4.8 MB/s (38.4 Mbps): 67 200 000
-bytes at the default 20 s<!-- pin-allow: no manifest key: ravel_object_store::s3::DEFAULT_REQUEST_TIMEOUT -->, which admits 64 MiB. No `ravel-server` flag sets the
+bytes at the default 20 s<!-- pin: const:store.request_timeout -->, which admits 64 MiB. No `ravel-server` flag sets the
 request timeout, so that is the limit there. The adapter clamps the setting to
 the same two bounds (`S3HttpConfig::effective_max_whole_read_bytes`), the 1 MiB
 floor winning where they cross. Two compile-time assertions in `s3.rs` check
 the defaults against the default request timeout less the allowance: one 8 MiB
-multipart part at 625 000 B/s (5 Mbps), and the default cap at 4.8 MB<!-- pin-allow: no manifest key: ravel_object_store::s3::WHOLE_READ_TRANSFER_BYTES_PER_SEC -->/s.
+multipart part at 625 000 B/s (5 Mbps), and the default cap at 4.8 MB<!-- pin: const:store.whole_read_bytes_per_second -->/s.
 A caller-supplied
 `GetRange::Range` or `GetRange::Suffix` is passed through unsplit: the caller
 sized that request itself.
@@ -396,7 +396,7 @@ ends one operation in practice.
   takes up to 16 keyless ones after its last: at most `16 × page_size`
   responses. The request bound of one `S3Store` drain is the composed
   `MAX_LIST_PAGES` times that figure: 1.6 billion responses at the default
-  page size of 1000<!-- pin-allow: no manifest key: ravel_object_store::s3::LIST_PAGE_SIZE -->, a bound a backend reaches only by returning one key
+  page size of 1000<!-- pin: const:store.list_page_size -->, a bound a backend reaches only by returning one key
   per response after 15 keyless ones. `list_delimited` is one call that
   follows tokens to the end, bounded at `MAX_LIST_PAGES` responses.
 - `list_after(prefix, start_after, page)` returns exactly the keys `list`

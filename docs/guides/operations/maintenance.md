@@ -913,7 +913,7 @@ one before it:
 | Term | Default | Seconds |
 |---|---|---|
 | Liveness window, `liveness_factor * heartbeat_interval` | 3 x 60 s <!-- pin-allow: derived: ravel_fleet::worker_set::DEFAULT_LIVENESS_FACTOR x DEFAULT_HEARTBEAT_INTERVAL --> | 180 |
-| The survivor's next heartbeat tick, which is when it re-lists and recomputes the live set | 60 s <!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL --> | 60 |
+| The survivor's next heartbeat tick, which is when it re-lists and recomputes the live set | 60 s <!-- pin: const:fleet.heartbeat_interval --> | 60 |
 | The survivor's next fold tick, `--fold-interval-secs` plus up to 10% jitter | 300 s <!-- pin: server:--fold-interval-secs --> + 30 s | 330 |
 | **Sum** | <!-- pin-allow: derived: the sum of the rows above --> | **570** |
 
@@ -1417,7 +1417,7 @@ bucket wrote 5.2 times. Measured on 2026-12-14 with lz4 pieces at 256 MiB
 group memory, the default then, 14 <!-- pin-allow: historical: measured units at a past default --> real shard-hour units of 65 to 145 million
 rows each wrote 1.985 to 2.015 times their stored bytes
 (`benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). The default need
-of 3 <!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT --> times admits the real-hour shape with margin; a unit that writes past it,
+of 3 <!-- pin: const:compact.scatter_scratch_need_ratio --> times admits the real-hour shape with margin; a unit that writes past it,
 such as the synthetic bucket, is refused as `scratch_need` and built by the
 two-level merge.
 
@@ -1456,7 +1456,7 @@ route built the unit` line reports the plan: `spill_workers`,
 `group_memory_bytes`, `range_workers`, `encode_tasks`, `window_budget_bytes`
 and `worker_share_bytes`, and `spill_worker_bound`, `group_memory_bound`,
 `encode_task_bound` and `range_worker_bound`, each `cores`, `memory` or
-`configured` (`group_memory_bound` is `default` at the 512 MiB <!-- pin-allow: no manifest key: ravel_maintain::rlog::scatter_spill::DEFAULT_GROUP_MEMORY_BYTES --> cap, and
+`configured` (`group_memory_bound` is `default` at the 512 MiB <!-- pin: const:compact.scatter_group_memory --> cap, and
 `spill_worker_bound` is `physical_cores` for a spill on the low-priority
 pool at its physical cores plus one), for what set that figure. The line also carries `stored_bytes`, the inputs'
 stored bytes the scratch need is taken from, and the build's wall timers
@@ -3445,7 +3445,7 @@ What an operator sees:
   shard and hour. The warning line is the durable trace of a skip; the counter
   is not.
 - The rest of the bucket compacts as usual when at least
-  `min_compaction_inputs` (default 2<!-- pin-allow: no manifest key: ravel_maintain::config::DEFAULT_MIN_COMPACTION_INPUTS -->) healthy inputs remain. When fewer remain,
+  `min_compaction_inputs` (default 2<!-- pin: const:compact.min_inputs -->) healthy inputs remain. When fewer remain,
   including when every input is such an object, nothing is published and the
   bucket reports below-minimum. `ravel_maintain_l0_records_pending` then counts
   the healthy inputs that remain and not the skipped objects, so a bucket whose
@@ -3965,7 +3965,7 @@ a newer one.
 `sys/gc` format version 2 records the HEAD cache TTL that every query-mode
 server process is held to. A fresh bucket is still bootstrapped at version 1,
 which records none. Against version 1, a query-mode server process is held to
-the compiled default of 30 s<!-- pin-allow: no manifest key: ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS -->.
+the compiled default of 30 s<!-- pin: const:catalog.head_cache_ttl -->.
 
 The upgrade is one-way. A build that reads only version 1 refuses a version 2
 object, and nothing writes version 1 back. In order:
@@ -4159,7 +4159,7 @@ activated again while it runs. A run is refused at its start when:
   recorded in `sys/compat` (`publish_lifetime_above_compat`). The
   audit and legal-hold writers' lifetime is their 30 s write budget,
   and the build refuses to compile if that budget is not inside the default
-  1 h<!-- pin-allow: no manifest key: ravel_catalog::compat_policy::DEFAULT_PUBLISH_LIFETIME_NS -->.
+  1 h<!-- pin: const:compat.publish_lifetime -->.
 
 A refused run writes nothing. It counts once under
 `ravel_compat_publish_refused_total{family,reason}`, with the reason in

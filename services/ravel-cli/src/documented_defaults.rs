@@ -520,6 +520,11 @@ fn named_constants() -> Vec<DocumentedDefault> {
             ravel_cli::load::MAX_TARGET_BYTES
         ),
         constant!(
+            "load.max_queued_flushes",
+            count,
+            ravel_ingest::IngestConfig::default().max_queued_flushes
+        ),
+        constant!(
             "load.memory_baseline",
             bytes,
             ravel_cli::load::LOAD_MEMORY_BASELINE_BYTES
