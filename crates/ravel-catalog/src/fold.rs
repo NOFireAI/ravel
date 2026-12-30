@@ -12649,128 +12649,6 @@ pub(crate) mod tests {
         assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2);
     }
 
-    /// Names a rollup manifest in the stored logs HEAD, so it is version 3,
-    /// and returns the stored bytes.
-    async fn name_a_manifest_in_head(store: &MemoryStore) -> Bytes {
-        let mut head = read_signal_head(store, Signal::Logs).await;
-        head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
-            key: "manifest".to_string(),
-            blake3: vec![7; 32],
-            size: 1,
-        });
-        head.format_version = head_format_version_for(&head);
-        assert_eq!(head.format_version, 3);
-        let bytes = Bytes::from(snapshot_format::encode_head(&head).expect("a version 3 HEAD"));
-        store
-            .put(
-                &head_object_key(&tenant(), Signal::Logs),
-                bytes.clone(),
-                PutOptions::default(),
-            )
-            .await
-            .expect("put HEAD 3");
-        bytes
-    }
-
-    /// Every way a fold can replace a HEAD that decodes: a new hour to seal,
-    /// a refold request at the same watermark, a commit found in an hour an
-    /// operator seal holds open, and a rebuild because a previous part is
-    /// gone. Each has an entry to add, so a fold without the refusal
-    /// publishes. A fold with nothing to do stays a no-op, and with HEAD
-    /// deleted the next fold rebuilds one that names no manifest.
-    #[tokio::test]
-    async fn a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing() {
-        #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Path {
-            Advance,
-            RefoldOnly,
-            HeldOpen,
-            Rebuild,
-        }
-        for path in [
-            Path::Advance,
-            Path::RefoldOnly,
-            Path::HeldOpen,
-            Path::Rebuild,
-        ] {
-            let store = OpLogStore::empty();
-            declare_user_id_key_index(store.as_ref()).await;
-            publish_retire_fixture(store.as_ref()).await;
-            let catalog = Catalog::new(store.clone(), kidx_config()).expect("catalog");
-            let fold = async |now: i64, refold: &[u32], seal_through: Option<u32>| {
-                catalog
-                    .fold_with_seal_through(
-                        &tenant(),
-                        Signal::Logs,
-                        Uuid::new_v4(),
-                        now,
-                        &[],
-                        None,
-                        &RefoldRequest::from_hours(refold.iter().copied()),
-                        seal_through,
-                    )
-                    .await
-            };
-            let sealed = now_at_seal(DAY_D + 25);
-            let held = (path == Path::HeldOpen).then_some(DAY_D + 26);
-            fold(sealed, &[], held).await.expect("first fold");
-
-            let stored = name_a_manifest_in_head(&store.inner).await;
-            let idle = fold(sealed, &[], None).await.expect("nothing to fold");
-            assert!(idle.no_op, "{path:?}: {idle:?}");
-
-            let late_hour = match path {
-                Path::RefoldOnly => DAY_D + 25,
-                _ => DAY_D + 26,
-            };
-            publish_user_id_logs(&store.inner, 5, late_hour, &[60], 2, 0, true).await;
-            if path == Path::Rebuild {
-                let part = read_signal_head(&store.inner, Signal::Logs).await.parts[0].clone();
-                store.inner.delete(&part.key).await.expect("delete a part");
-            }
-            let (now, refold) = match path {
-                Path::Advance | Path::Rebuild => (now_at_seal(DAY_D + 26), &[][..]),
-                Path::RefoldOnly => (sealed, &[DAY_D + 25][..]),
-                Path::HeldOpen => (sealed, &[][..]),
-            };
-            store.clear();
-            let refused = fold(now, refold, None).await;
-            assert!(
-                matches!(
-                    &refused,
-                    Err(CatalogError::SnapshotFormat(
-                        SnapshotFormatError::HeadNamesRollupManifest { manifest_key }
-                    )) if manifest_key == "manifest"
-                ),
-                "{path:?}: {refused:?}"
-            );
-            let puts = store.puts.lock().expect("lock").clone();
-            assert_eq!(puts, Vec::<String>::new(), "{path:?}: no PUT");
-            let head_key = head_object_key(&tenant(), Signal::Logs);
-            let after = store.inner.get(&head_key, GetRange::Full).await;
-            assert_eq!(
-                after.expect("HEAD").data,
-                stored,
-                "{path:?}: HEAD unchanged"
-            );
-
-            // The fold this fixture sets up does write once HEAD is out of the
-            // way, so the refusal is what kept the store as it was.
-            store.inner.delete(&head_key).await.expect("delete HEAD");
-            let rebuilt = fold(now_at_seal(DAY_D + 26), &[], None).await;
-            assert!(rebuilt.expect("a fold with no HEAD").rebuilt, "{path:?}");
-            let head = read_signal_head(&store.inner, Signal::Logs).await;
-            assert_eq!(head.rollups, None, "{path:?}");
-            assert_eq!(head.format_version, HEAD_FORMAT_VERSION_1, "{path:?}");
-            let entries = head_entries(&store.inner, &head).await;
-            assert_eq!(
-                entries.len(),
-                5,
-                "{path:?}: every commit is in the new HEAD"
-            );
-        }
-    }
-
     #[test]
     fn rollup_keys_name_their_day_or_hour_and_the_hash_prefix() {
         let mut blake3 = [0xab; 32];
@@ -25987,5 +25865,6 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod refold_without_advance;
+    mod rollup_carry;
     mod series_index;
 }

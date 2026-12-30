@@ -535,15 +535,8 @@ impl SnapshotFormatError {
                 *declared_type,
             ),
             SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
-                object,
-                version,
-            }) => {
-                let field = match *object {
-                    "rollup part" => "listed part format_version",
-                    _ => "format_version",
-                };
-                (CatalogPartKind::RollupManifest, field, *version)
-            }
+                version, ..
+            }) => (CatalogPartKind::RollupManifest, "format_version", *version),
             SnapshotFormatError::NewerPart {
                 kind,
                 field,

@@ -41,7 +41,7 @@ pub(super) struct NamedManifest {
 
 /// Why a fold leaves a day out of the manifest it writes.
 #[derive(Debug, PartialEq, Eq)]
-enum DayDrop {
+pub(super) enum DayDrop {
     /// Rule 6: a completed listing does not hold this part.
     MissingPart(String),
     /// Decision (f) rule 1: the new HEAD retires this hour of the day's source
@@ -63,7 +63,7 @@ pub(super) enum RollupPut {
 
 /// The day's reason to go, checked against the parts and entries of the HEAD
 /// this attempt is about to write.
-fn day_drop(
+pub(super) fn day_drop(
     day: &RollupDay,
     stored_parts: Option<&HashSet<String>>,
     parts: &[(&SnapshotPartRef, &[SnapshotEntry])],
