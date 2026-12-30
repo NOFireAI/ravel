@@ -215,7 +215,7 @@ bounds and failure classes.
 | `ravel_search_logs` | Compiled to one SQL `SELECT` over `logs`. The shared attributes of a group are listed once per group. See [Searching logs](#searching-logs) | `data` (`__ravel_group`, `__ravel_group_attrs`, then the `logs` columns), `scope` (`predicates_applied`, `order_by`), `visibility`, `presentation`, `budget` | `max_rows` 200, ceiling 5,000; `max_response_bytes` 512 KiB default, 256 KiB floor | `unauthorized`, `missing_argument`, `invalid_argument`, `validation`, `unsupported` (an `evidence_ref`; the compiled statement refused as on `ravel_query_sql`), `budget_exceeded` (as on `ravel_query_sql`), `deadline`, `unavailable`, `snapshot_invalidated`, `cursor_expired`, `cursor_invalid`, `internal` |
 | `ravel_get_trace` | Rows of the `spans` table, each with its depth in the span tree and whether its parent was returned. With `time_range`, only spans that start inside it are returned. See [Span tree](#span-tree). With `include_logs`, the trace's log records too; see [Logs leg](#logs-leg) | `data` (`__ravel_depth`, `__ravel_parent`, then the `spans` columns), `scope`, `presentation`, `budget`, and with `include_logs` `logs` | `max_rows` 200, ceiling 5,000; past it the result is cut, with status `ok_bounded`, `presentation.row_cap_hit` set and no cursor; `max_response_bytes` 512 KiB default, 256 KiB floor | `unauthorized`, `invalid_argument`, `unsupported` (an `evidence_ref`; a statement refused as on `ravel_query_sql`), `budget_exceeded` (as on `ravel_query_sql`), `deadline`, `unavailable`, `internal` |
 | `ravel_analyze_timeseries` | One row per series, reported as a heuristic. `max_bytes_scanned`, `max_segments` and `max_store_requests` are refused with `unsupported`. See [Analyzing a series](#analyzing-a-series) | `data`, `scope` (the range, the step alignment, the lookback), `coverage`, `accuracy` (`exact: false`, naming the heuristic), `presentation`, `budget` | `max_rows` 200 series, ceiling 5,000; past it the result is `ok_bounded` with no cursor; at most 1,000 matched series; a range of at most 11,000 steps; `max_response_bytes` 512 KiB default, 256 KiB floor; every row reports the method's minimum point count | `unauthorized` (the credential resolves to no tenant), `missing_argument` (no `query`, `time_range`, `step` or `op`), `invalid_argument` (a range refused as on `ravel_query_promql`, an unknown `op`, an empty `query`, a query that does not evaluate to a range vector), `validation` (the evaluator refused the query, such as an ambiguous match, an invalid regular expression, or a subquery resolution over its point limit), `unsupported` (an `evidence_ref`, or a per-call `max_bytes_scanned`, `max_segments` or `max_store_requests`; a stored object outside this build's reader window), `budget_exceeded` (more than 1,000 matched series, with `failure.counter` `series`; a budget or memory refusal of the evaluation, or a window too wide to resolve; see [Failure classes](#failure-classes)), `deadline` (the call's deadline elapsed), `unavailable` (a storage fault, partial coverage, the server at its concurrent-query limit, an audit event not made durable), `snapshot_invalidated` (the snapshot was invalidated under the evaluation), `internal` (corrupt stored data, an analysis that failed, a call the tool cannot serialize) |
-| `ravel_correlate_signals` | Exactly one of `alert_id`, `trace_id` or `service`; `service` needs `time_range`. Runs four phases, `resolve`, `exemplars`, `traces` and `logs`, and reports each one. See [Correlating signals](#correlating-signals) | `data` (`phase`, `kind`, `value`), `scope` (the window), `coverage`, `accuracy`, `presentation`, `budget` | `max_traces` 5, cap 20; `max_logs` 100, ceiling 5,000; `max_rows` 200 spans, ceiling 5,000; `max_response_bytes` 512 KiB default, 256 KiB floor; no cursor | `unauthorized`, `missing_argument` (`service` without `time_range`), `invalid_argument` (two starts or none, a malformed id, a zero count, an `evidence_ref`), and any class of the alerts read or the logs describe in the `resolve` phase. A later phase that fails is a `failed` phase row, not a failed call |
+| `ravel_correlate_signals` | Exactly one of `alert_id`, `trace_id` or `service`; `service` needs `time_range`. Runs four phases, `resolve`, `exemplars`, `traces` and `logs`, and reports each one. See [Correlating signals](#correlating-signals) | `data` (`phase`, `kind`, `value`), `scope` (the window), `coverage`, `accuracy`, `presentation`, `budget` | `max_traces` 5, cap 20; `max_logs` 100, ceiling 5,000; `max_rows` 200 spans, ceiling 5,000; `max_response_bytes` 512 KiB default, 256 KiB floor; no cursor | `unauthorized`, `missing_argument` (`service` without `time_range`), `invalid_argument` (two starts or none, a malformed id, a zero count, an `evidence_ref`), and any class of the alerts read in the `resolve` phase. A logs describe that fails there is a reason in its row, and a later phase that fails is a `failed` phase row, not a failed call |
 
 `ravel_capabilities` and `ravel_describe_data` return metadata only. No tool
 emits an `evidence` block in this build, and no tool redeems an
@@ -832,7 +832,7 @@ ran or not.
 
 | Phase | What it reads |
 | --- | --- |
-| `resolve` | For `alert_id`, the alert's stored transitions: in `time_range` when the call has one, otherwise in the 24 hours before the call. For every start, whether the tenant's logs index `trace_id`. |
+| `resolve` | For `alert_id`, the alert's stored transitions: in `time_range` when the call has one, otherwise in the 24 hours before the call. When those do not show where the episode began, also the one latest transition before them. For every start, whether the tenant's logs index `trace_id`. |
 | `exemplars` | For an `alert_id` start, the exemplars of the alert's series in the window. The distinct trace ids, newest exemplar first, up to `max_traces`. |
 | `traces` | With trace ids, one lookup per id. Without, a search of the service's spans in the window: traces with an error span first, then by longest span, up to `max_traces`. `asked.mode` is `lookup` or `search`. |
 | `logs` | One `logs` statement: `trace_id IN (<the ids>)` in the window, up to `max_logs` rows, earliest first. It is not a join. |
@@ -842,8 +842,7 @@ takes one episode: the last run of pending and firing transitions in the
 read, up to the resolved one. The window starts 15 minutes before the
 episode's first transition and ends at the resolved one, or where the read
 ends when there is none. A window over 6 hours is cut to its first 6 hours,
-with `found.window_cut` set and a warning. When the read holds only the end
-of an episode, `reasons` says that the onset is before the read. A `service`
+with `found.window_cut` set and a warning. A `service`
 start, and a `trace_id` start with a `time_range`, use that range. A
 `trace_id` start without one looks the trace up over every span the tenant
 retains, and reads logs from 5 minutes before the earliest span to 5
@@ -851,30 +850,59 @@ minutes after the latest span ends.
 
 With a window, a lookup returns only the spans that start inside it.
 
+**An episode that began before the read** is found from the alert's latest
+transition before it, a read of one record that runs under at most half of
+the budget left. `asked.earlier_transition_read` and
+`found.earlier_transition_requests` state its range and its store requests,
+which the `resolve` phase's total includes. `found.onset_seen` is `true` only
+when the episode's first transition follows a resolved one or nothing is
+stored before it. Otherwise `reasons` says why the window may start after the
+onset.
+
 **The service** of an alert is the first present of its labels
-`service.name`, `service_name`, `service` and `job`. It is compared with the
-stored `service.name` as it is: a `job` of the form `namespace/name` matches
-no span or log of service `name`.
+`service.name`, `service_name`, `service` and `job`. `found.service_label`
+says which one it was and `found.service_compared` how it is compared with
+the stored `service.name`: `verbatim`, or, for a `job` that holds a slash,
+verbatim and then by the part after the last slash. OTLP ingest writes `job`
+as `<service.namespace>/<service.name>` when the resource has a namespace.
+The second form is searched only when the first matched nothing.
+`asked.services` lists the forms searched, `found.service_matched` the one
+that matched, and `reasons` says when it was the second, because a service of
+that name in another namespace matches too.
 
 **The exemplar selector** comes from the alert's rule: the metric names in
 its PromQL query, and the alert's labels without the ones the rule adds. A
 label whose name PromQL cannot write, such as `service.name`, is matched
-against the returned series and listed in `asked.series_labels`. The phase is
-`skipped`, with the reason, when the rule is a SQL rule or a scalar one, when
-no loaded rule has the alert's rule id, or when the server gave its MCP route
-no rules. **The last is what `ravel-server` does in this build**, whatever
-`--alert-rules-file` it runs with: an alert start there reaches its traces
-through the service search.
+against the returned series and listed in `asked.series_labels`. The rule's
+own matchers are not applied, so an exemplar can come from a series the rule
+does not read. `reasons` lists the selectors whose matchers were left out, and
+the selectors that name no metric literally, such as
+`{__name__=~"http_.*"}`, for which no exemplar is read.
+
+The phase is `skipped`, with the reason, when the rule is a SQL rule or a
+scalar one, or when no loaded rule has the alert's rule id. **The rules are
+those of the process that answers**, from its own `--alert-rules-file`. Ravel
+does not store rules, so a query process started without that file answers
+that the rule is not loaded, even when another process evaluates it, and
+reaches the alert's traces through the service search. To avoid that, pass the
+same file to the query processes; under `--mode query` they then also take
+part in [evaluating the rules](../guides/alerting.md).
 
 **Without a `trace_id` index** (`index_trace_id` off) the logs phase reads by
 window and `service.name` instead, and says so in its `reasons` and in
-`warnings`.
+`warnings`. It does the same when the logs describe that answers the question
+failed or had no budget left; `found.logs_trace_id_indexed` is then null.
+
+When a `trace_id` start has no `time_range` and `max_rows` cut its spans, the
+logs window comes from the spans that were read, so it may be short. The
+`logs` phase says so, and a next step says to pass `time_range` or raise
+`max_rows`.
 
 `data` has three columns, `phase`, `kind` and `value`:
 
 | `kind` | `value` |
 | --- | --- |
-| `phase` | `status` (`ok`, `empty`, `skipped` or `failed`), `asked`, `found`, `reasons`, `store_requests`, `wire_bytes`, `segments_read`. The three figures are null on a `failed` phase, whose failed read reports no cost. |
+| `phase` | `status` (`ok`, `empty`, `skipped` or `failed`), `asked`, `found`, `reasons`, `store_requests`, `wire_bytes`, `segments_read`. The three figures are null when a read of the phase failed without reporting what it spent. |
 | `span` | one span from a lookup, keyed by `spans` column, nulls left out |
 | `trace` | one trace from a search: `trace_id`, `errored` (`1` or `0`), `longest_ns`, `spans` |
 | `log` | one log record, keyed by `logs` column, nulls left out |
@@ -886,12 +914,30 @@ numbers.
 
 The call has one budget and one deadline. Each phase runs under what the
 phases before it left, and a phase with nothing left is `skipped` and says
-which budget ran out. The exemplar read is the exception: it takes no
-per-request scan budget, so it runs under the server's ceilings, and its
-spend is subtracted for the phases after it. A phase that fails for its
-budget or the deadline stops the later ones. `budget.actual` sums the
-finished reads, and `coverage.complete` is `false` when a phase failed or
-found no budget left.
+which budget ran out. A failed read is charged what it reports as spent, and
+one that reports nothing adds a warning that its cost is missing from
+`budget.actual`. `coverage.complete` is `false` when a read failed or found
+no budget left.
+
+The exemplar read refuses at the limits it was given. `max_store_requests`
+and `max_bytes_scanned` are checked before each metrics object is fetched, so
+the bytes can pass the limit by at most the last object, and the read then
+fails. The requests and bytes of its catalog resolve are counted but not
+refused midway. `max_segments` counts sealed segments alone and is checked
+once, before the first object is fetched.
+
+What a refused exemplar read does to the rest of the call depends on whose
+limit it met:
+
+| Limit | The rest of the call |
+| --- | --- |
+| a budget the call named, or the deadline | stops: `traces` and `logs` are `skipped` and name the phase that used it up |
+| a limit of the server's own: a budget the call did not name, or the cap of 100,000 matched exemplars | goes on without exemplar trace ids, through the service search, on what is left of the budget. `reasons` names the limit and its value, or for a memory or listing limit carries the refusal's own text |
+
+Exemplars count toward the 100,000 before the labels in
+`asked.series_labels` are compared, so those of other series count too, and
+`reasons` says so. In any other phase, a budget or deadline failure stops the
+later ones.
 
 ### Which list `ravel_find_labels` returns
 

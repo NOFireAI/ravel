@@ -3,9 +3,8 @@
 Status: Accepted (2026-12-30). Partly implemented: the probe and
 trace-by-id routes of decisions 1 and 2 (#5711), both halves of decision 6
 (the SQL window rule, #5709, and the block prune, #5710), and the MCP tool
-of decision 7 (#5712), whose exemplar step needs alert rules that
-`ravel-server` does not yet give its MCP route (the shipped-tool amendment
-below). Not implemented: search and tags (decisions 3 and 4) and the
+of decision 7 (#5712), mounted with the process's own alert rules (the
+shipped-tool amendment below). Not implemented: search and tags (decisions 3 and 4) and the
 `exemplars` table (5).
 Date: 2026-12-30
 Issue: #5697.
@@ -604,11 +603,13 @@ answer still states the window and that it was cut.
 - The read is bounded by `time_range`, or by the 24 hours before the call.
   An alert with no transition there is an answer that names the bound, not
   a failure.
-- With `time_range`, only transitions inside it are read, so an episode
-  that overlaps the range is seen from its transitions in the range.
-- When the read holds only an episode's resolved transition, the window
-  starts 15 minutes before that one, and the answer says that the onset is
-  earlier than the read.
+- When that read holds no resolved transition before the episode, and did not
+  stop at its cap of 1,000 transitions, a second read takes the alert's one latest transition before the bound. An alert
+  that has fired for longer than the bound is found from it. The read runs
+  under half of the budget left, and the resolve phase states its requests.
+- The onset counts as seen only when the episode's first transition follows
+  a resolved one, or nothing is stored before the bound. Otherwise the answer
+  says that the window may start late, and why.
 
 ### Where the rule comes from
 
@@ -616,23 +617,51 @@ Alert rules are not stored. Each process loads them from its own
 `--alert-rules-file`, and an alert record carries the `rule_id` and labels
 but not the query. So the exemplar selector depends on the process that
 answers. The tool asks its backend for the rule, and says which case holds
-when there is no selector: a SQL rule, a scalar rule, a rule id that is not
-among the loaded rules, a query that does not parse, or a route that was
-given no rules. A query-only process started without the rules file is in
-the fourth or fifth case even while another process evaluates the rule.
+when there is no selector:
 
-`ravel_server::mcp::router_with_alert_rules` mounts the route with rules.
-`ravel_server::start` still mounts it with `ravel_server::mcp::router`,
-which has none, so in the shipping server an alert start skips the exemplar
-step and says so, and finds its traces by the service search. Passing
-`config.alerting.rules` at the two mount sites in
-`services/ravel-server/src/lib.rs` closes this.
+1. a SQL rule
+2. a scalar rule
+3. a rule id that is not among the loaded rules
+4. a query that does not parse
+5. a route that was mounted without rules
+
+`ravel_server::start` mounts the route on both listeners with
+`ravel_server::mcp::router_with_alert_rules` and `config.alerting.rules`, so
+the fifth case is one for an embedder that calls `ravel_server::mcp::router`.
+A query process started without the rules file is in the third case, even
+while another process evaluates the rule.
+
+The selector uses the metric names the rule's query states literally. The
+answer names each selector that states none, and each whose other matchers
+were left out.
+
+### The service label
+
+Decision 7 names four labels and does not say how `job` is compared. OTLP
+ingest writes `job` as `<service.namespace>/<service.name>`, and spans and
+logs carry the plain name. So a `job` that holds a slash is compared
+verbatim, and when that matches nothing, by the part after the last slash.
+The answer states the label, the forms searched and the one that matched.
 
 ### Budget and audit
 
 One budget covers the call: each step runs under what the steps before it
-left. The exemplar service call takes no per-request budget, so that step
-runs under the server's ceilings and its spend is subtracted afterwards.
+left, the exemplar step included. The exemplar read checks
+`max_store_requests` and `max_bytes_scanned` before each segment it fetches,
+and `max_segments`, over the sealed segments, once before the first. The
+catalog resolve before them is counted and not refused midway.
+
+- A budget the caller named, or the deadline, ends the call's later steps
+  when a read meets it, and the answer names the step.
+- A limit of the server's own on the exemplar read (a budget the caller did
+  not name, or the cap of 100,000 matched exemplars) does not. The answer
+  names the limit and its value, the read is charged what it spent, and step
+  3 searches by service. A memory or listing limit carries no value, and the
+  answer then has the refusal's own text.
+- The dotted labels of the alert cannot be part of the exemplar read's
+  selector, so exemplars of other series count toward the 100,000, and the
+  answer says so when that cap is met.
+
 Each read writes its own audit record under the call's one `query.id`, as
 ADR-1374's call-identity amendment has it for a tool with several service
 calls.
@@ -645,9 +674,10 @@ The repeated descriptions of `max_response_bytes` and `evidence_ref`, and a
 few others, were shortened to pay for the new entry.
 
 The three twins of "The pre-registered figure for step 4" ran on a
-`MemoryStore` tenant of 24 small log objects, one trace each: at 1, 5 and 20
-ids the logs step issued no more store requests and opened no more objects
-than the literal list
+`MemoryStore` tenant of 24 small log objects, one trace each, folded with
+key-index leaves. At 1, 5 and 20 ids the logs step and the literal list each
+opened exactly 1, 5 and 20 objects, and the logs step issued no more store
+requests and moved no more than 1.1 times the wire bytes
 (`correlate_signals_logs_phase_costs_no_more_than_its_sql_twin` in
 `services/ravel-server/tests/mcp_e2e.rs`). The wire-byte band on the Stage 0
 corpus is still unmeasured, so the cost at 5 and 20 ids on real storage

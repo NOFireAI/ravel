@@ -976,7 +976,8 @@ ADR-3331 decision 10 adds a second catalog, `agents_tool_catalog()` in
 They join `tools/list` after the nine tools of D2 only when the server is
 built with both the `mcp` and `agents` features and run with both `--mcp`
 and `--agents`. In every other build or run, `tools/list` is the D2 catalog
-byte for byte.
+byte for byte. (The correlate-signals amendment below adds a tenth query
+tool, after which the six come.)
 
 D2 changes in two places:
 
@@ -2300,18 +2301,24 @@ the object list.
 
 ## Amendment (2026-12-30, #5712): the correlate-signals amendment, one Phase 2 tool ships under ADR-5697
 
-<!-- amendment-applies: sections="D2. Nine tools, three resources, two prompts|Amendment (2026-11-02): a Parquet explain names its unbounded figures and does not refuse" pointer="correlate-signals amendment" -->
+<!-- amendment-applies: sections="D2. Nine tools, three resources, two prompts|Amendment (2026-10-29): Ravel Agents write tools (ADR-3331 decision 10)|Amendment (2026-11-02): a Parquet explain names its unbounded figures and does not refuse" pointer="correlate-signals amendment" -->
 
 `ravel_correlate_signals`, which D2 lists as Phase 2, ships as the tenth query
 tool, after `ravel_analyze_timeseries` in `tools/list`. ADR-5697 decision 7
-and its amendments define it. `ravel_compare_windows` stays in Phase 2.
+and its amendments define it. `ravel_compare_windows` stays in Phase 2. The
+six Ravel Agents tools now follow ten query tools, and without them
+`tools/list` is those ten.
 
 1. It is wider than D2's line for it. It starts from an alert, a trace id or
    a service. Without an exemplar trace id it searches the service's spans,
    and the answer says that it searched.
 2. It makes several service calls under one deadline and one budget, and
    writes one audit record per call under one `query.id`. It holds one
-   admission permit at a time.
+   admission permit at a time. The caller's budgets are binding on each call,
+   as D6 has it: the exemplar read refuses at what the reads before it left
+   of `max_store_requests`, `max_bytes_scanned` and `max_segments`. Bytes are
+   checked before each segment, so the last segment fetched can pass that
+   limit, and the read then fails.
 3. It mints no cursor. Its result is a summary of four bounded reads, and
    its next steps name the tool that pages each of them.
 4. `tools/list` moves from 16,177 to 17,011 bytes with the query tools and

@@ -8,11 +8,11 @@ which has its own guide: [Ravel Agents](agents.md).
 > off by default. Build `ravel-server` with `--features mcp`, then run it
 > with `--mcp` (only supported under `--mode all` or `--mode query`) to
 > mount `POST /mcp` on the query router; `--mcp-allowed-origins` is required
-> once that listener is reachable from anywhere but localhost. All nine tools
+> once that listener is reachable from anywhere but localhost. All ten tools
 > are served: `ravel_capabilities`, `ravel_describe_data`,
 > `ravel_find_labels`, `ravel_explain_query`, `ravel_query_sql`,
-> `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace` and
-> `ravel_analyze_timeseries`. The [MCP reference](../reference/mcp.md)
+> `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`,
+> `ravel_analyze_timeseries` and `ravel_correlate_signals`. The [MCP reference](../reference/mcp.md)
 > describes each one.
 
 The published image built from `main` compiles in the `mcp` feature, so with
@@ -113,7 +113,7 @@ Every MCP request authenticates separately. A cursor or an evidence
 reference from an earlier call carries no authority by itself. The server
 checks it against the credential on the current request.
 
-## The nine tools
+## The ten tools
 
 The tools are grouped by task. Every tool is read-only: the default profile
 cannot write data, delete data, or trigger maintenance. The one write the
@@ -284,13 +284,32 @@ server offers over MCP, `ravel_agent_send`, belongs to the
   `ravel_query_promql`'s, and a read that skipped part of its coverage is
   refused; read the partial series through `ravel_query_promql` instead.
 
+### Go from an alert to its traces and logs
+
+- `ravel_correlate_signals`: one call from an `alert_id`, a `trace_id`, or a
+  `service` with a `time_range`. From an alert it takes the latest episode,
+  reads the exemplars of the alert's series, looks up their traces, and reads
+  the logs of those trace ids. With no exemplar it searches the service's
+  spans, errors first. The first four rows report the four phases: what each
+  one asked, found and cost, and why it was skipped or cut. Read them before
+  you read an empty answer as "nothing happened".
+
+The exemplar step needs the alert's rule, and a process knows only the rules
+in its own `--alert-rules-file`. A query process started without that file
+answers that the rule is not loaded and uses the service search, so pass the
+file to the query processes too. They then also take part in
+[evaluating the rules](alerting.md). The logs step reads by trace id only when
+the tenant's logs index it (`index_trace_id`); without the index it reads the
+service's logs in the window. The
+[reference](../reference/mcp.md#correlating-signals) gives the exact rules.
+
 ## Ravel Agents
 
 A server built with both `--features mcp,agents` and run with both `--mcp`
 and `--agents` adds six tools for [Ravel Agents](agents.md) to `tools/list`,
-after the nine above. Without either feature or either flag, `tools/list` is
-the nine tools exactly. All six are served, and each description starts with
-"Ravel Agents:".
+after the ten above. Without either feature or either flag, `tools/list` is
+the ten tools exactly. All six are served, and each name starts with
+`ravel_agent_`.
 
 - `ravel_agent_describe`: an agent's identity, versions, state size, active
   turn and mailbox depth, without the state.

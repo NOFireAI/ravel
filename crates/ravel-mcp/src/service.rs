@@ -279,8 +279,9 @@ pub trait QueryBackend {
     /// Mirrors `QueryService::exemplars`. Same reachability note as
     /// `analytics`. It stops before the caps: one row per matched series,
     /// every exemplar of it in the window, whose trace ids the tool collects.
-    /// The read is refused once it passes one of `budgets`, checked before
-    /// each segment it fetches.
+    /// The read is refused once it passes one of `budgets`: requests and bytes
+    /// are checked before each segment it fetches, the segment count once,
+    /// before the first.
     async fn exemplars(
         &self,
         tenant_hash: TenantHash,

@@ -106,8 +106,8 @@ struct McpRoute {
 /// not start.
 ///
 /// The route has no alert rules, so `ravel_correlate_signals` skips the
-/// exemplars phase of an alert start and says why; see
-/// [`router_with_alert_rules`].
+/// exemplars phase of an alert start and says why. [`crate::start`] mounts
+/// [`router_with_alert_rules`] instead, on both listeners.
 pub fn router(service: QueryService, settings: McpSettings) -> anyhow::Result<Router> {
     mount(service, settings, None)
 }
