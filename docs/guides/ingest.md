@@ -2358,7 +2358,7 @@ The lane's contract:
   whose largest event time is not before that bound fails the load
   (exit 1), naming the batch, the event time and the bound: readers would
   miss its rows (see the readers caveat below). The load command has no
-  `max_ingest_lag` flag, so the lane uses the catalog default of 2 hours<!-- pin: cli:export:--max-ingest-lag -->;
+  `max_ingest_lag` flag, so the lane uses the catalog default of 2 hours<!-- pin: const:catalog.max_ingest_lag -->;
   a server configured with a
   smaller lag is not visible to the loader.
 - Logs and spans only; `--signal metrics` is refused. Not combinable with

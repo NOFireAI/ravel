@@ -89,6 +89,7 @@ cli:rlog footprint:--shards	4	count	clap
 cli:store inventory:--prefix	""	text	clap
 cli:store qualify:--list-page-size	1000	count	clap
 cli:tenant token upsert:--managed-by	cli	text	clap
+const:catalog.max_ingest_lag	7200000000000	ns	ravel_catalog::CatalogConfig::default().max_ingest_lag_ns
 const:compact.claim_lease	300000000000	ns	ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION
 const:compact.l1_part_memory_budget_divisor	8	count	ravel_maintain::config::L1_PART_MEMORY_TARGET_BUDGET_DIVISOR
 const:compact.l1_part_memory_target_ceiling	8589934592	bytes	ravel_maintain::config::MAX_DERIVED_L1_PART_MEMORY_TARGET_BYTES
