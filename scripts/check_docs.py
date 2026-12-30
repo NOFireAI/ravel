@@ -1277,6 +1277,11 @@ _ADR_SENTENCE_END_RE = re.compile(r"[.!?][\"')*_]*(?=\s|$)")
 _ADR_PROSE_LINK_RE = re.compile(
     r"\b(?:(amends)|(supersedes)|(amended)(?:\s+[^\s.;]+){0,5}?\s+by"
     r"|(superseded)(?:\s+[^\s.;]+){0,5}?\s+by)\b", re.I)
+# A negation right before the verb, or between the participle and "by", means
+# the relation is denied.
+_ADR_NEGATED_RE = re.compile(
+    r"\b(?:not|never|no longer|nor)(?:\s+(?:yet|been|being|itself|formally))*\s+$", re.I)
+_ADR_NEGATED_GAP_RE = re.compile(r"\s(?:not|never)\s", re.I)
 _ADR_PROSE_KINDS = ("Amends", "Supersedes", "Amended-by", "Superseded-by")
 # Where the object of the verb ends inside its sentence.
 _ADR_OBJECT_END_RE = re.compile(
@@ -1354,6 +1359,11 @@ def _adr_verb_object(segment, num_re):
     return numbers
 
 
+def _adr_negated(text, start, end):
+    """Whether the relation verb at text[start:end] is denied, as in "not amended by"."""
+    return bool(_ADR_NEGATED_RE.search(text[:start]) or _ADR_NEGATED_GAP_RE.search(text[start:end]))
+
+
 def adr_prose_links(text, num_re=_ADR_NUM_RE):
     """Yield (kind, number) for each relation the prose in `text` states.
 
@@ -1362,10 +1372,13 @@ def adr_prose_links(text, num_re=_ADR_NUM_RE):
     number inside a parenthesis that follows an earlier number (that is its
     scope), anything after the parenthesis holding the verb closes, and
     anything after "nothing", "no ADR" or a second predicate ("and adopts").
+    A denied verb ("not amended by") states no relation.
     """
     for sentence in _ADR_SENTENCE_END_RE.split(text):
         verbs = list(_ADR_PROSE_LINK_RE.finditer(sentence))
         for i, verb in enumerate(verbs):
+            if _adr_negated(sentence, verb.start(), verb.end()):
+                continue
             end = verbs[i + 1].start() if i + 1 < len(verbs) else len(sentence)
             for number in _adr_verb_object(sentence[verb.end():end], num_re):
                 yield _ADR_PROSE_KINDS[verb.lastindex - 1], number
@@ -1386,6 +1399,8 @@ def _adr_cell_names(cell):
     """The (kind, number) pairs a status cell names after "amended by" or "superseded by"."""
     names = set()
     for m in _ADR_CELL_NAMES_RE.finditer(cell):
+        if _adr_negated(cell, m.start(), m.start(2)):
+            continue
         items = re.sub(r"\([^()]*\)", "", m.group(2))
         names.update((f"{m.group(1).capitalize()}-by", n)
                      for n in _ADR_CELL_NUM_RE.findall(items))

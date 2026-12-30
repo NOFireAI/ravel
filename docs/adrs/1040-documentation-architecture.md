@@ -407,9 +407,12 @@ declared at one end only, or naming a record that does not exist; an index
 status cell whose status word or first date differs from the record's, or that
 leaves out a record named in its `Amended-by` or `Superseded-by` line; a
 record superseded whole whose status is not Superseded; a supersession that is
-whole at one end and scoped at the other; a relation stated in header or index
-prose with no structured line; a record without exactly one `Amends:` line;
-and a count of pairs below the floor written in the script. ADR-2023's row is
+whole at one end and scoped at the other; header or index prose in which
+"amends", "supersedes", "amended by" or "superseded by" is followed, in the
+same sentence, by a record's number with no structured line for that pair; a
+record without exactly one `Amends:` line; and a count of pairs below the
+floor written in the script. No other verb is read: "Replaces ADR-0091" and
+"amending ADR-0055's table" pass. ADR-2023's row is
 frozen by owner ruling: only the names of its `Amended-by` line are exempt
 (ADR-5696, frozen row amendment).
 

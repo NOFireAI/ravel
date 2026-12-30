@@ -362,8 +362,9 @@ ADR-2023's row is frozen by owner ruling, so it does not name ADR-2414 and
 ADR-2677, which amend that ADR.
 
 Only the names of ADR-2023's `Amended-by` line are exempt. Its status word,
-its date, the names of a `Superseded-by` line and the lines on both ADRs are
-checked as for any other row. The exemption list is `ADRLINK_FROZEN_ROWS` in
-`scripts/check_docs.py`.
+the names of a `Superseded-by` line and the lines on both ADRs are checked as
+for any other row. A row's date is compared only when the file's status line
+carries one. ADR-2023's does not, so the date in its row is not checked. The
+exemption list is `ADRLINK_FROZEN_ROWS` in `scripts/check_docs.py`.
 
 Refs: #5701

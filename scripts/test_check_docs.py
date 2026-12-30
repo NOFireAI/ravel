@@ -491,6 +491,35 @@ class TestAdrLink(RepoCase):
                 else:
                     self.assertEqual(got, want)
 
+    NEGATED = ("not amended by 0002", "not yet amended by 0002", "never amended by 0002",
+               "no longer amended by 0002", "amended but not by 0002")
+
+    def test_a_negated_verb_in_the_cell_does_not_name_the_amender(self):
+        records = {"0001": self.PLAIN + "\nAmended-by: ADR-0002",
+                   "0002": "Status: Accepted\n\nAmends: ADR-0001"}
+        want = [("0001", "index status cell does not name 0002 (Amended-by)")]
+        for text in self.NEGATED:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.keys(records, {"0001": ("t", f"Accepted; {text}"),
+                                        "0002": ("t", "Accepted")}), want)
+        # A negation that governs something else leaves the name standing.
+        self.assertEqual(
+            self.keys(records, {"0001": ("t", "Accepted (not built); amended by 0002"),
+                                "0002": ("t", "Accepted")}), [])
+
+    def test_a_negated_verb_in_prose_states_no_relation(self):
+        records = {"0001": self.PLAIN, "0002": self.PLAIN}
+        for text in self.NEGATED:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.keys(records, {"0001": ("t", f"Accepted; {text}"),
+                                        "0002": ("t", "Accepted")}), [])
+        # The verb after the denied one still states its own.
+        self.assertEqual(
+            self.keys({**records, "0003": self.PLAIN + "\n\nNot amended by ADR-0001; amends ADR-0002."}),
+            [("0003", "ADR-0003 prose states Amends: ADR-0002, no structured line")])
+
     def test_frozen_row_still_names_its_superseder(self):
         records = {"2023": self.PLAIN + "\nSuperseded-by: ADR-0002 (d1)",
                    "0002": self.PLAIN + "\nSupersedes: ADR-2023 (d1)"}
@@ -594,6 +623,14 @@ class TestAdrLink(RepoCase):
                        "0002": self.PLAIN + "\n\nAmends ADR-0001 (d1, d2) and ADR-0003 d4."}),
             [("0002", "ADR-0002 prose states Amends: ADR-0001, no structured line"),
              ("0002", "ADR-0002 prose states Amends: ADR-0003, no structured line")])
+
+    def test_only_the_four_documented_verbs_are_read(self):
+        # ADR-1040 and scripts/README.md name these verbs as the limit of the check.
+        for prose in ("Replaces ADR-0001.", "Reverses ADR-0001.", "Amending ADR-0001's table.",
+                      "Retires ADR-0001."):
+            with self.subTest(prose=prose):
+                self.assertEqual(
+                    self.keys({"0001": self.PLAIN, "0002": self.PLAIN + "\n\n" + prose}), [])
 
     def test_numbers_the_verb_does_not_govern_are_silent(self):
         for prose in ("Supersedes nothing; extends ADR-0001.",

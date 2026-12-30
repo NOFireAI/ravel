@@ -70,9 +70,14 @@ connection, a pushed-but-broken main).
   its rule `ADRLINK` holds each ADR's `Amends`/`Supersedes` lines to the lines
   back, the index row, and the prose of headers and index rows. ADR-2023's row
   is frozen by owner ruling: only the names of its `Amended-by` line are
-  exempt (`ADRLINK_FROZEN_ROWS`). The prose check reads only an ADR number
-  that follows the verb in its sentence, so "Companion to ADR-0013; amends its
-  subset" states no relation it can see.
+  exempt (`ADRLINK_FROZEN_ROWS`). The prose check reads four verbs, "amends",
+  "supersedes", "amended by" and "superseded by" (up to five words may stand
+  before "by"), and only an ADR number that follows the verb in its sentence.
+  "Companion to ADR-0013; amends its subset", "Replaces ADR-0091" and
+  "amending ADR-0055's table" state no relation it can see. A verb denied by
+  "not", "never", "no longer" or "nor" states none and names nothing in a
+  status cell; only "yet", "been", "being", "itself" or "formally" may stand
+  between the negation and the verb, and a contraction ("isn't") is not read.
 - `scripts/disk-reap.sh [-y]`: reclaims disk from merged clean worktrees
   and orphaned cargo target dirs (dry run by default; `-y` applies). Run
   it when free space drops below ~20 GB, and after a land worktree's PR
