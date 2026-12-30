@@ -2,6 +2,8 @@
 
 Status: Proposed
 
+Amended-by: ADR-5696
+
 ## Context
 
 Ravel's documentation grew one feature at a time. Each shipped capability
