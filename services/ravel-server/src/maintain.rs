@@ -1550,6 +1550,11 @@ pub struct MaintenanceOwnershipMetrics {
     /// (ADR-3130 decision 4). The heartbeat task and scrub both count into
     /// this one handle through the shared `MaintainMembership`.
     worker_record_rejects: Arc<RecordRejectMetrics>,
+    /// Heartbeat ticks whose `write_heartbeat` call returned an error.
+    heartbeat_write_failures_total: AtomicU64,
+    /// Heartbeat ticks whose `registry_read` call returned an error. Scrub's
+    /// own live-set read is not a heartbeat tick and does not count here.
+    registry_read_failures_total: AtomicU64,
 }
 
 impl MaintenanceOwnershipMetrics {
@@ -1565,6 +1570,8 @@ impl MaintenanceOwnershipMetrics {
             stalls: UnitStallTracker::new(stalled_after_intervals),
             owned_this_cycle: parking_lot::Mutex::new(std::collections::HashSet::new()),
             worker_record_rejects: Arc::new(RecordRejectMetrics::new()),
+            heartbeat_write_failures_total: AtomicU64::new(0),
+            registry_read_failures_total: AtomicU64::new(0),
         }
     }
 
@@ -1631,6 +1638,26 @@ impl MaintenanceOwnershipMetrics {
     /// Records one panic the supervisor caught and restarted the loop after.
     fn inc_loop_panics(&self) {
         self.loop_panics_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one heartbeat tick whose heartbeat write returned an error.
+    fn inc_heartbeat_write_failures(&self) {
+        self.heartbeat_write_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one heartbeat tick whose registry read returned an error.
+    fn inc_registry_read_failures(&self) {
+        self.registry_read_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn heartbeat_write_failures_total(&self) -> u64 {
+        self.heartbeat_write_failures_total.load(Ordering::Relaxed)
+    }
+
+    pub fn registry_read_failures_total(&self) -> u64 {
+        self.registry_read_failures_total.load(Ordering::Relaxed)
     }
 
     /// Records one tick outcome for the given owned unit, updating the
@@ -2422,6 +2449,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                     _ = heartbeat.tick() => {
                         let now = clock.now_ns();
                         if let Err(err) = worker.write_heartbeat(store.as_ref(), &membership, now).await {
+                            ownership.inc_heartbeat_write_failures();
                             tracing::warn!(
                                 error = %err,
                                 "maintenance: worker heartbeat write failed; self-corrects next interval"
@@ -2456,6 +2484,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                                 status.publish_registry(now, read);
                             }
                             Err(err) => {
+                                ownership.inc_registry_read_failures();
                                 tracing::warn!(
                                     error = %err,
                                     "maintenance: worker live-set read failed; keeping the \
