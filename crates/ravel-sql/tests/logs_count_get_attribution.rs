@@ -368,6 +368,7 @@ fn request_for(sql: &str) -> SqlRequest {
             start_ns: now - 7 * NS_PER_DAY,
             end_ns: now,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: now,
         deadline: Duration::from_secs(120),

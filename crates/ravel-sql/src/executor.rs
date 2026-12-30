@@ -197,6 +197,7 @@ use crate::session::{
 };
 use crate::spans_fetcher::SpanSegmentFetcher;
 use crate::spans_provider::SpansTableProvider;
+use crate::spans_pushdown::extract_spans;
 use crate::spill::{
     OperatorSpill, SpillBudget, SpillCounts, SpillReservation, SpillScratch,
     accumulate_spill_counts,
@@ -844,6 +845,12 @@ pub struct SqlRequest {
     /// it from request parameters; the provider re-applies every predicate
     /// above the scan, so this only bounds which segments are listed.
     pub window: TimeRange,
+    /// `true` when the caller gave neither bound and the transport filled
+    /// `window` with its default, and lets a trace lookup replace that default
+    /// ([`SqlExecutor::settle_window`]). `false` when a bound was given, or
+    /// when the transport keeps its default for every statement: `window` is
+    /// then used as it stands.
+    pub window_defaulted: bool,
     /// Read-your-write tokens (docs/catalog-and-mvcc.md step 4), each
     /// optionally qualified by the table it bounds. Every entry point taking
     /// this request assigns them to lanes with [`admit_http_tokens`].
@@ -2970,6 +2977,8 @@ impl SqlExecutor {
         // Step 1: the security gate runs before any catalog or plan work.
         validate_query(&req.sql)?;
         let tokens = admit_http_tokens(&Statement::Sql(&req.sql).tables()?, &req.min_tokens)?;
+        let settled = self.settle_window(tenant_hash, capabilities, req).await;
+        let req = settled.as_ref();
 
         let millis = u64::try_from(req.deadline.as_millis()).unwrap_or(u64::MAX);
         tokio::time::timeout(
@@ -3025,6 +3034,7 @@ impl SqlExecutor {
         let sql_req = SqlRequest {
             sql: String::new(),
             window: req.window,
+            window_defaulted: false,
             min_tokens: req
                 .min_tokens
                 .iter()
@@ -3122,6 +3132,11 @@ impl SqlExecutor {
         // timeout because a rejection is not a thing that can time out.
         validate_query(&req.sql)?;
         let tokens = admit_http_tokens(&Statement::Sql(&req.sql).tables()?, &req.min_tokens)?;
+        // An explain plans without capabilities, here as below.
+        let settled = self
+            .settle_window(tenant_hash, SqlCapabilities::default(), req)
+            .await;
+        let req = settled.as_ref();
 
         let millis = u64::try_from(req.deadline.as_millis()).unwrap_or(u64::MAX);
         // Every lane records into its own handle; the caller's `accounting`
@@ -3803,6 +3818,10 @@ impl SqlExecutor {
             return Err(SqlError::RowWindowNotPinned);
         }
         let tokens = admit_http_tokens(tables, &req.min_tokens)?;
+        let settled = self
+            .settle_window(tenant_hash, SqlCapabilities::default(), req)
+            .await;
+        let req = settled.as_ref();
         // Kept on the pooled `&QueryAccounting` signature (the public Flight
         // SQL `GetFlightInfo`-side resolve, whose caller has no phase-split
         // handle to hand in): `pooled_over` shares this same handle's counters
@@ -5014,6 +5033,83 @@ impl SqlExecutor {
         .map_err(plan_error)?;
         let schema = plan.schema();
         PinnedStream::start(ctx, plan, schema, breach)
+    }
+
+    /// `req` with the window it resolves over. A request whose
+    /// [`SqlRequest::window_defaulted`] is unset is returned as it is.
+    /// Otherwise the window starts at time zero, `end` kept, when the
+    /// statement is a lookup of one trace ([`Self::reads_one_trace`]), and
+    /// stays the transport's default for any other statement. The returned
+    /// request has the flag unset, so settling twice plans once.
+    ///
+    /// Every entry point that resolves a [`SqlRequest`] settles it first. A
+    /// caller that reports the window, as an audit record does, settles the
+    /// request itself and runs the result.
+    pub async fn settle_window<'r>(
+        &self,
+        tenant_hash: TenantHash,
+        capabilities: SqlCapabilities,
+        req: &'r SqlRequest,
+    ) -> Cow<'r, SqlRequest> {
+        if !req.window_defaulted {
+            return Cow::Borrowed(req);
+        }
+        let mut settled = req.clone();
+        settled.window_defaulted = false;
+        if self
+            .reads_one_trace(tenant_hash, capabilities, &req.sql)
+            .await
+        {
+            settled.window.start_ns = 0;
+        }
+        Cow::Owned(settled)
+    }
+
+    /// Whether `sql` names the `spans` table and no other, and every scan of
+    /// it pins `trace_id` to one id ([`SpansPushdown::trace_id`]), read off
+    /// the filters the optimized plan hands each scan. A `trace_id` set of two
+    /// or more ids does not count. No I/O. `false` for a statement the
+    /// read-only gate refuses, or that fails to plan or to optimize: the run
+    /// that follows reports that error.
+    ///
+    /// [`SpansPushdown::trace_id`]: crate::SpansPushdown::trace_id
+    async fn reads_one_trace(
+        &self,
+        tenant_hash: TenantHash,
+        capabilities: SqlCapabilities,
+        sql: &str,
+    ) -> bool {
+        if validate_query(sql).is_err() || refuse_unreadable_table_reference(sql).is_err() {
+            return false;
+        }
+        let Ok(tables) = Statement::Sql(sql).tables() else {
+            return false;
+        };
+        if tables.signals != [TargetSignal::Spans] || !tables.others.is_empty() {
+            return false;
+        }
+        let Some(ctx) =
+            self.empty_table_session(tenant_hash, capabilities, TargetSignal::Spans, &[])
+        else {
+            return false;
+        };
+        let Ok(plan) = ctx.state().create_logical_plan(sql).await else {
+            return false;
+        };
+        let Ok(optimized) = ctx.state().optimize(&plan) else {
+            return false;
+        };
+        let mut scans = 0_usize;
+        let mut pinned = 0_usize;
+        // Never errors: the closure only counts and returns a recursion verb.
+        let _ = optimized.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                scans += 1;
+                pinned += usize::from(extract_spans(&scan.filters).trace_id.is_some());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        scans > 0 && scans == pinned
     }
 
     /// One `Catalog::resolve` per signal table the query's `FROM` clause
@@ -12087,6 +12183,7 @@ pub(crate) mod tests {
                 start_ns: 0,
                 end_ns: 2_000,
             },
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: 2_000,
             deadline: Duration::from_secs(30),
@@ -15166,6 +15263,7 @@ pub(crate) mod tests {
                 start_ns: 0,
                 end_ns: 2_000,
             },
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: 2_000,
             deadline: Duration::from_secs(30),
@@ -15599,6 +15697,7 @@ pub(crate) mod tests {
         SqlRequest {
             sql: sql.to_string(),
             window,
+            window_defaulted: false,
             min_tokens: Vec::new(),
             now_ns: 2_000,
             deadline: Duration::from_secs(30),

@@ -309,6 +309,7 @@ fn request() -> SqlRequest {
             start_ns: 0,
             end_ns: i64::MAX,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: 1_000_000,
         deadline: Duration::from_secs(30),

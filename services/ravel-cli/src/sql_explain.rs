@@ -28,8 +28,9 @@ use ravel_types::{TenantHash, TenantId, TimeRange};
 
 use crate::store::{StoreSelection, require_tenant_data_present};
 
-/// The window the HTTP endpoint applies when a request names none: the hour
-/// ending now.
+/// The window of a command that names none: the hour ending now, for every
+/// statement. The HTTP endpoint reads a lookup of one trace from time zero
+/// instead.
 const DEFAULT_WINDOW_NS: i64 = 3_600_000_000_000;
 
 /// The refusal printed when `--unaudited` is missing.
@@ -46,7 +47,7 @@ pub struct ExplainOptions {
     pub analyze: bool,
     /// The operator's acknowledgement that no query-audit record is written.
     pub unaudited: bool,
-    /// Event-time window; `None` takes the HTTP endpoint's default, the hour
+    /// Event-time window; `None` takes `DEFAULT_WINDOW_NS`, the hour
     /// ending at the command's clock reading.
     pub start_ns: Option<i64>,
     pub end_ns: Option<i64>,
@@ -109,6 +110,7 @@ pub async fn run(
     let req = SqlRequest {
         sql: opts.sql.clone(),
         window: TimeRange { start_ns, end_ns },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns,
         deadline: opts.deadline,

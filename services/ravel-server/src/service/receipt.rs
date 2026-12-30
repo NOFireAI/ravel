@@ -580,6 +580,7 @@ mod tests {
                     start_ns: 0,
                     end_ns: 1_000,
                 },
+                window_defaulted: false,
                 min_tokens: Vec::new(),
                 now_ns: 1_000,
                 deadline: std::time::Duration::from_secs(30),

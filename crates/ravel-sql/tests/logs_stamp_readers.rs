@@ -1093,6 +1093,7 @@ pub(crate) fn request(sql: &str, tokens: Vec<CommitToken>) -> SqlRequest {
             start_ns: start,
             end_ns: now,
         },
+        window_defaulted: false,
         min_tokens: tokens
             .into_iter()
             .map(|token| ravel_sql::MinCommitToken { table: None, token })
@@ -1582,6 +1583,7 @@ fn sealed_request(sql: &str, tokens: Vec<CommitToken>) -> SqlRequest {
             start_ns: start,
             end_ns: now,
         },
+        window_defaulted: false,
         min_tokens: tokens
             .into_iter()
             .map(|token| ravel_sql::MinCommitToken { table: None, token })

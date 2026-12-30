@@ -1811,7 +1811,10 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   refuses every `EXPLAIN` statement. This command is the only way to see a
   plan with metrics.
 - `--start` and `--end` (RFC 3339) bound the event-time window. They default
-  to the hour ending now, the HTTP endpoint's default. As on that endpoint,
+  to the hour ending now, for every statement. The HTTP endpoint has the same
+  default, except that it reads a
+  [lookup of one trace](traces.md#lookups-without-a-window) from time zero; to
+  plan that window here, pass `--start 1970-01-01T00:00:00Z`. As on that endpoint,
   `--start` equal to `--end` is accepted and `--start` after `--end` is
   refused.
 - `--shards` and `--max-ingest-lag` resolve the catalog as they do for

@@ -117,6 +117,7 @@ fn sealed_request(sql: &str) -> SqlRequest {
             start_ns: i64::from(BASE_HOUR) * NS_PER_HOUR,
             end_ns: now,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: now,
         deadline: Duration::from_secs(120),

@@ -698,12 +698,53 @@ fn sql_request(sql: &str) -> ravel_sql::SqlRequest {
             start_ns: 0,
             end_ns: i64::MAX,
         },
+        window_defaulted: false,
         min_tokens: Vec::new(),
         now_ns: 1_000_000,
         deadline: Duration::from_secs(120),
         row_window: false,
         max_rows: None,
         budgets: None,
+    }
+}
+
+/// A trace lookup whose window the transport defaulted resolves from time zero
+/// on each entry point: a run, an explain and a pinned resolve. With the flag
+/// unset the same request keeps its window, which lies after the segment, and
+/// a statement that pins no trace keeps it with the flag set.
+#[tokio::test]
+async fn a_defaulted_window_widens_for_one_trace_on_every_entry_point() {
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    let now_ns = 100 * HOUR_NS;
+    let executor = executor_with_spans(&[span([7; 16], 1, 100, 200, "op")]).await;
+    let pinned = format!(
+        "SELECT span_id FROM spans WHERE trace_id = X'{}'",
+        "07".repeat(16)
+    );
+    for (sql, window_defaulted, segments) in [
+        (pinned.as_str(), true, 1),
+        (pinned.as_str(), false, 0),
+        ("SELECT span_id FROM spans", true, 0),
+    ] {
+        let req = ravel_sql::SqlRequest {
+            window: TimeRange {
+                start_ns: now_ns - HOUR_NS,
+                end_ns: now_ns,
+            },
+            window_defaulted,
+            now_ns,
+            ..sql_request(sql)
+        };
+        let case = format!("{sql}, window_defaulted {window_defaulted}");
+        let ran = executor.execute(tenant().hash(), &req).await.expect(&case);
+        assert_eq!(ran.stats.segments, segments, "execute: {case}");
+        let explained = executor.explain(tenant().hash(), &req).await.expect(&case);
+        assert_eq!(explained.segments_resolved, segments, "explain: {case}");
+        let (snapshot, _) = executor
+            .resolve_snapshot(tenant().hash(), &req, &QueryAccounting::new())
+            .await
+            .expect(&case);
+        assert_eq!(snapshot.segments.len(), segments, "pinned: {case}");
     }
 }
 
