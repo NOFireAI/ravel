@@ -22,7 +22,9 @@ use ravel_bench::store_fault_proxy::{
 use ravel_ingest::Clock;
 use ravel_object_store::gcs::GcsStore;
 use ravel_object_store::gcs::fake::FakeGcs;
-use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
+use ravel_object_store::{
+    GetRange, ObjectStoreBackend, PutMode, PutOptions, PutOutcome, StoreError, Version,
+};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -597,6 +599,100 @@ async fn of_the_adapters_requests_only_an_object_put_can_be_held() {
     drop(upload);
     assert_eq!(h.fake.open_uploads(), 0);
     check("aborted upload", 2, 1).await;
+}
+
+/// An armed proxy whose one rule acts on no key under `t/`.
+async fn acting_on_nothing() -> Harness {
+    let rules = json!([rule("elsewhere/", "any", 0, json!({"status": 503}))]);
+    Harness::armed(rules, None).await
+}
+
+impl Harness {
+    /// The values of header `name` on the requests of `method` for `key` that
+    /// the fake received, in order.
+    fn upstream_header(&self, method: &str, key: &str, name: &str) -> Vec<Option<String>> {
+        let requests = self.fake.requests();
+        requests
+            .iter()
+            .filter(|r| r.method == method && r.is_object(BUCKET, key))
+            .map(|r| r.header(name).map(str::to_string))
+            .collect()
+    }
+
+    /// No rule acted, and every request got an answer from the upstream.
+    async fn assert_only_passed_on(&self) {
+        let report = self.report().await;
+        assert_eq!(counts(&report, 0), [0, 0, 0, 0, 0]);
+        assert_eq!(upstream_failures(&report), [0, 0]);
+    }
+}
+
+const GENERATION_MATCH: &str = "x-goog-if-generation-match";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_create_if_absent_through_the_proxy_already_exists() {
+    let h = acting_on_nothing().await;
+    let store = adapter(&h);
+    let create = |body: &'static [u8]| {
+        store.put(
+            "t/new",
+            Bytes::from_static(body),
+            PutOptions::create_if_absent(),
+        )
+    };
+    create(b"first").await.expect("the first create");
+    let second = create(b"second").await;
+    assert!(
+        matches!(second, Err(StoreError::AlreadyExists)),
+        "{second:?}"
+    );
+    assert_eq!(h.fake.data_of("t/new"), Some(Bytes::from_static(b"first")));
+    let sent = h.upstream_header("PUT", "t/new", GENERATION_MATCH);
+    assert_eq!(sent, [Some("0".to_string()), Some("0".to_string())]);
+    h.assert_only_passed_on().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compare_and_swap_through_the_proxy_needs_the_current_version() {
+    let h = acting_on_nothing().await;
+    let store = adapter(&h);
+    let put = async |body: &'static [u8], mode: PutMode| -> Result<PutOutcome, StoreError> {
+        let options = PutOptions {
+            mode,
+            checksum: None,
+        };
+        store.put("t/cas", Bytes::from_static(body), options).await
+    };
+    let first = put(b"one", PutMode::Overwrite).await.expect("put").version;
+    let swapped = put(b"two", PutMode::CasVersion(first.clone())).await;
+    let current = swapped.expect("a swap with the current version").version;
+    assert_ne!(current, first);
+    let stale = put(b"three", PutMode::CasVersion(first.clone())).await;
+    assert!(
+        matches!(stale, Err(StoreError::PreconditionFailed)),
+        "{stale:?}"
+    );
+    assert_eq!(h.fake.data_of("t/cas"), Some(Bytes::from_static(b"two")));
+    let Version(generation) = first;
+    assert_eq!(
+        h.upstream_header("PUT", "t/cas", GENERATION_MATCH),
+        [None, Some(generation.clone()), Some(generation)]
+    );
+    h.assert_only_passed_on().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ranged_get_through_the_proxy_returns_its_range() {
+    let h = acting_on_nothing().await;
+    let store = adapter(&h);
+    h.fake.insert_object("t/range", &b"0123456789"[..]);
+    let read = store.get("t/range", GetRange::Range(3, 7)).await;
+    let read = read.expect("get");
+    assert_eq!(read.data, Bytes::from_static(b"3456"));
+    assert_eq!(read.total_size, 10);
+    let sent = h.upstream_header("GET", "t/range", "range");
+    assert_eq!(sent, [Some("bytes=3-6".to_string())]);
+    h.assert_only_passed_on().await;
 }
 
 #[test]
