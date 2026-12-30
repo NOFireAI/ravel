@@ -6265,10 +6265,10 @@ impl SqlExecutor {
     /// and residual rules, the load is skipped only for what the rewrite's own
     /// gate, [`crate::logs_scan`]'s `metadata_rewrite_stats_are_exact`,
     /// refuses and the checks below can read on the analyzed plan: a pending
-    /// erasure, a content predicate, a prune arm other than `NumNotEq`, and a
-    /// ts bound that clips a touched segment. A ts bound written with
-    /// `TIMESTAMP` literals is not read there, so its clip does not skip the
-    /// load; the rewrite then declines on the optimized plan and scans. A
+    /// erasure, a content predicate, a prune arm other than `NumNotEq` and
+    /// `TraceIdPresent`, and a ts bound that clips a touched segment. A ts
+    /// bound written with `TIMESTAMP` literals is not read there, so its clip
+    /// does not skip the load; the rewrite then declines on the optimized plan and scans. A
     /// condition known only once the statistics are read (no stored sum for
     /// the column, a dictionary over the cardinality ceiling) is left to
     /// decline downstream, so such a plan loads and then scans.
@@ -6327,7 +6327,8 @@ impl SqlExecutor {
         // Re-derive the reader pushdown from the plan's filter conjuncts with
         // the SAME extractor the scan uses, so the content/prune/ts decisions
         // match the scan's metadata-rewrite gate exactly. A content predicate,
-        // or a prune arm other than `NumNotEq`, makes every path decline; the
+        // or a prune arm other than `NumNotEq` and `TraceIdPresent`, makes
+        // every path decline; the
         // analyzed (pre-optimizer) plan can only carry fewer such predicates
         // than the scan ultimately sees, so a match here is real and skipping
         // is safe, while a miss merely loads.

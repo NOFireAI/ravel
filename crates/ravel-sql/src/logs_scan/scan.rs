@@ -85,9 +85,28 @@ impl PartitionCtx {
     /// the `ColumnSelection` always selects which chunks are FETCHED. An object
     /// whose declared version this build cannot read never reaches here at all;
     /// [`refuse_unreadable_version`] turns it away before any route is chosen.
+    ///
+    /// A segment [`Self::page_dir_decides_blocks`] names is routed by column
+    /// chunk whatever the projection's width.
     fn open_by_column_chunk(&self, seg: &SegmentRef) -> bool {
-        self.fetcher
-            .ranged_projection_pays(seg.object_size, self.projected_fraction)
+        self.page_dir_decides_blocks(seg)
+            || self
+                .fetcher
+                .ranged_projection_pays(seg.object_size, self.projected_fraction)
+    }
+
+    /// Whether PAGE_DIR can leave `seg` with no block to read: the query
+    /// carries a `TraceIdPresent` prune arm and `seg` is above
+    /// [`LogSegmentFetcher::plan_whole_object_bound`]. The ranged open reads
+    /// the directories first and moves no block byte of a segment with no
+    /// `trace_id` page; the whole-object open would read all of it. At or
+    /// under the bound the fetch layer reads the object whole on either route.
+    fn page_dir_decides_blocks(&self, seg: &SegmentRef) -> bool {
+        self.query
+            .prune
+            .iter()
+            .any(|p| matches!(p, Predicate::TraceIdPresent))
+            && self.fetcher.plans_segment(seg)
     }
 
     /// Record the read shape of one whole-segment fast-path open, on the route
@@ -366,19 +385,20 @@ fn open_segment_subset(
 
 /// Fetch one whole segment's object in a single GET and open its pruned,
 /// column-projected scan over all of its blocks (#693 part 3, deliverable 1).
-/// Used on the predicate-free full-window whole-segment path, where the
-/// segment is assigned to exactly one partition and the plan phase prunes no
-/// block, so a whole-object read is optimal for a projection wide enough to
-/// want most of the object's bytes ([`PartitionCtx::open_by_column_chunk`]) and
-/// no plan phase or suffix probe is needed. A prune list holding only
-/// `NumNotEq` arms also takes this path; the open then drops the blocks whose
-/// skip-index stats rule the arm out, and the caller takes the survivor list
-/// from [`LogSegmentScan::survivor_block_indices`]. So does a content list
-/// holding only `Contains` and `BodyMatch` arms: `ctx.query` carries it into
-/// the open, the reader evaluates it per row of every block, and the caller
-/// takes the survivor list the same way. Also used for a segment at or under
-/// the plan bound (ADR-2677 decision 2), which has one owner and no plan: the
-/// open prunes blocks from the directory the whole read holds, and the caller takes
+/// Used on the predicate-free full-window whole-segment path, where the segment
+/// is assigned to exactly one partition and the plan phase prunes no block, so
+/// a whole-object read is optimal for a projection wide enough to want most of
+/// the object's bytes ([`PartitionCtx::open_by_column_chunk`]) and no plan
+/// phase or suffix probe is needed. A prune list holding only `NumNotEq` and
+/// `TraceIdPresent` arms also takes this path; the open then drops the blocks
+/// whose skip-index stats or missing `trace_id` page rule an arm out, and the
+/// caller takes the survivor list from
+/// [`LogSegmentScan::survivor_block_indices`]. So does a content list holding
+/// only `Contains` and `BodyMatch` arms: `ctx.query` carries it into the open,
+/// the reader evaluates it per row of every block, and the caller takes the
+/// survivor list the same way. Also used for a segment at or under the plan
+/// bound (ADR-2677 decision 2), which has one owner and no plan: the open
+/// prunes blocks from the directory the whole read holds, and the caller takes
 /// the survivor list from [`LogSegmentScan::survivor_block_indices`].
 fn open_segment_whole(
     ctx: Arc<PartitionCtx>,
@@ -411,16 +431,16 @@ fn open_segment_whole(
 /// coalesced range per surviving `(row group, projected column)` instead of
 /// every byte of the object.
 ///
-/// Taken when [`LogScanStream::routes_ranged`] judges the skipped bytes
-/// worth the extra round trips. It passes the SAME [`ColumnSelection`] the
-/// decode uses, which is what ADR-0699 decision 5 requires of a version-4 fetch,
-/// and no block-index subset: the plan phase pruned no block of this segment,
-/// so the ranged read's candidate set is the whole segment and the rows it
-/// yields are the rows [`open_segment_whole`] would have yielded. Under a
-/// `NumNotEq`-only prune list the open itself drops the blocks the arm rules
-/// out, in both entry points alike, and records the survivor list; a
-/// content list of only `Contains` and `BodyMatch` arms is evaluated per row
-/// by the reader in both alike.
+/// Taken when [`LogScanStream::routes_ranged`] judges the skipped bytes worth
+/// the extra round trips. It passes the SAME [`ColumnSelection`] the decode
+/// uses, which is what ADR-0699 decision 5 requires of a version-4 fetch, and
+/// no block-index subset: the plan phase pruned no block of this segment, so
+/// the ranged read's candidate set is the whole segment and the rows it yields
+/// are the rows [`open_segment_whole`] would have yielded. Under a prune list
+/// of only `NumNotEq` and `TraceIdPresent` arms the open itself drops the
+/// blocks an arm rules out, in both entry points alike, and records the
+/// survivor list; a content list of only `Contains` and `BodyMatch` arms is
+/// evaluated per row by the reader in both alike.
 ///
 /// `verdict` is where the open reports its coverage verdict, for a segment in
 /// its full drain's sample ([`DrainRoute`]).
@@ -1391,8 +1411,9 @@ pub(super) struct RowRefRange {
 /// its own open pruned to, so it resolves like a planned one.
 ///
 /// The whole-segment fast path has no plan-phase survivor list. When its query
-/// carries a prune or content list (only `NumNotEq` prune arms and `Contains`
-/// and `BodyMatch` content arms reach it, `route_predicate_free`), the open's
+/// carries a prune or content list (only `NumNotEq` and `TraceIdPresent` prune
+/// arms and `Contains` and `BodyMatch` content arms reach it,
+/// `route_predicate_free`), the open's
 /// own survivor list is passed, so it resolves like an unplanned segment.
 /// Otherwise it passes `None`, and late materialization resolves the row-ref
 /// as a position among the blocks its own reopen keeps. The two agree only while the open has pruned no block
@@ -1592,12 +1613,15 @@ impl LogScanStream {
 
     /// Whether the whole-segment fast path opens `seg`, taken now, ranged:
     /// [`PartitionCtx::open_by_column_chunk`]'s answer, unless the full
-    /// drain's sample decided for whole objects ([`DrainRoute`]).
+    /// drain's sample decided for whole objects ([`DrainRoute`]). The sample
+    /// says nothing about which segments hold a `trace_id` page, so it never
+    /// overrides [`PartitionCtx::page_dir_decides_blocks`].
     fn routes_ranged(&self, seg: &SegmentRef) -> bool {
-        self.ctx.open_by_column_chunk(seg)
-            && self
-                .drain_route()
-                .is_none_or(|route| route.decision() != Some(DrainDecision::Whole))
+        self.ctx.page_dir_decides_blocks(seg)
+            || (self.ctx.open_by_column_chunk(seg)
+                && self
+                    .drain_route()
+                    .is_none_or(|route| route.decision() != Some(DrainDecision::Whole)))
     }
 
     /// Tops up read-ahead behind a segment already being drained, when an
@@ -2061,8 +2085,8 @@ impl LogScanStream {
     /// the open's survivor list, not the whole segment, is what a row ref
     /// indexes. It tests only that the prune or content list is non-empty:
     /// `route_predicate_free` is the one way onto the fast path with either,
-    /// and it admits only `NumNotEq` prune arms and `Contains` and `BodyMatch`
-    /// content arms.
+    /// and it admits only `NumNotEq` and `TraceIdPresent` prune arms and
+    /// `Contains` and `BodyMatch` content arms.
     fn fast_path_records_survivors(&self) -> bool {
         self.fast_whole_segment
             && !(self.ctx.query.prune.is_empty() && self.ctx.query.content.is_empty())

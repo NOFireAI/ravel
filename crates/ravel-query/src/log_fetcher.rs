@@ -384,16 +384,17 @@ impl LogQuery {
     /// (ADR-4203 decision 1): the content list holds one or more
     /// [`Predicate::Contains`] arms and nothing else, there is no
     /// stream-attribute arm, and every prune-only arm is a
-    /// [`Predicate::NumRange`] or a [`Predicate::NumNotEq`] (the prune list
-    /// may be empty).
+    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`] or a
+    /// [`Predicate::TraceIdPresent`] (the prune list may be empty).
     ///
     /// No index covers a `Contains` arm: `RlogReader::scan_blocks` places
     /// neither BLOOM nor POSTINGS for it and drops no block for it, so for such
     /// a query the reader's survivors are its skip step's, `candidate_blocks`
-    /// over the ts window and the numeric prune arms. The scan still evaluates
-    /// the arm per row. Pending erasure and KEY_IDX arms are not consulted:
-    /// erasure filters rows inside surviving blocks, and the KEY_IDX probe
-    /// narrows the blocks read, never the reader's survivor list.
+    /// over the ts window and the numeric prune arms, less the blocks PAGE_DIR
+    /// lists no `trace_id` page for when that arm is present. The scan still
+    /// evaluates the arm per row. Pending erasure and KEY_IDX arms are not
+    /// consulted: erasure filters rows inside surviving blocks, and the KEY_IDX
+    /// probe narrows the blocks read, never the reader's survivor list.
     ///
     /// Destructures `Self` by name for the reason
     /// [`is_block_predicate_free`](Self::is_block_predicate_free) does: a
@@ -460,13 +461,14 @@ impl LogQuery {
     /// sections alone (ADR-5009 decision 1, its 2026-12-13 amendment and its
     /// 2026-12-14 amendment): every content arm is a `has_word` arm as
     /// [`plan_has_word_only`](Self::plan_has_word_only) defines them, every
-    /// prune-only arm is one the skip index or POSTINGS decides (a
-    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`] or an
-    /// [`Predicate::Equals`] on an attribute: a declared `Str`/`Bytes`
-    /// column's equality, or `attrs['k'] = 'v'`), and the query carries at
-    /// least one block-decision arm: a `has_word` content arm, a prune-only
-    /// arm, a stream-attribute arm (resolved through STREAM_DIR) or a KEY_IDX
-    /// arm. The content list may be empty.
+    /// prune-only arm is one the skip index, PAGE_DIR or POSTINGS decides (a
+    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`], a
+    /// [`Predicate::TraceIdPresent`] or an [`Predicate::Equals`] on an
+    /// attribute: a declared `Str`/`Bytes` column's equality, or `attrs['k'] =
+    /// 'v'`), and the query carries at least one block-decision arm: a
+    /// `has_word` content arm, a prune-only arm, a stream-attribute arm
+    /// (resolved through STREAM_DIR) or a KEY_IDX arm. The content list may be
+    /// empty.
     ///
     /// For such a query `RlogReader::scan_blocks` reads SKIP_IDX, PAGE_DIR,
     /// STREAM_DIR and FIELD_DIR, BLOOM only for a `has_word` content arm,
@@ -487,6 +489,7 @@ impl LogQuery {
                 p,
                 Predicate::NumRange { .. }
                     | Predicate::NumNotEq { .. }
+                    | Predicate::TraceIdPresent
                     | Predicate::Equals {
                         field: FieldSel::Attr(_),
                         ..
@@ -536,13 +539,17 @@ fn has_word_only(p: &Predicate) -> bool {
     }
 }
 
-/// Whether every prune-only arm is decided by the skip index's numeric stats
-/// alone: a [`Predicate::NumRange`] or a [`Predicate::NumNotEq`]. An
+/// Whether every prune-only arm is decided by the decoded directories alone: a
+/// [`Predicate::NumRange`] or a [`Predicate::NumNotEq`] by the skip index's
+/// numeric stats, a [`Predicate::TraceIdPresent`] by PAGE_DIR. An
 /// attribute-equality `Equals` prunes only through POSTINGS.
 fn prune_arms_skip_decidable(prune: &[Predicate]) -> bool {
-    prune
-        .iter()
-        .all(|p| matches!(p, Predicate::NumRange { .. } | Predicate::NumNotEq { .. }))
+    prune.iter().all(|p| {
+        matches!(
+            p,
+            Predicate::NumRange { .. } | Predicate::NumNotEq { .. } | Predicate::TraceIdPresent
+        )
+    })
 }
 
 /// Exact per-block figures for one segment, derived from its SKIP_IDX alone
@@ -2982,17 +2989,23 @@ impl LogSegmentFetcher {
 
                 let refs: Vec<&Predicate> = query.prune.iter().collect();
                 let numeric = dirs.field_dir().numeric_range_arms(&refs);
-                let indices = dirs.skip_index().candidate_blocks(
+                let mut indices = dirs.skip_index().candidate_blocks(
                     query.ts_min_ns,
                     query.ts_max_ns,
                     None,
                     &numeric,
+                );
+                let blocks_without_trace_id = Predicate::prune_by_trace_id_presence(
+                    &query.prune,
+                    dirs.page_dir(),
+                    &mut indices,
                 );
                 let survivors = indices.len();
                 let blocks = dirs.skip_index().l0.len() as u32;
                 let plan_stats = ScanStats {
                     blocks_total: blocks,
                     blocks_after_skip: survivors as u32,
+                    blocks_without_trace_id,
                     blocks_after_postings: survivors as u32,
                     blocks_after_bloom: survivors as u32,
                     blocks_scanned: 0,
@@ -3515,9 +3528,10 @@ impl LogSegmentFetcher {
     /// True when the query carries no block-level predicate the skip index cannot
     /// evaluate: no content/text arm (those prune only via per-block bloom at
     /// decode), no stream-attribute filter, and every prune-only arm a
-    /// [`Predicate::NumRange`] or a [`Predicate::NumNotEq`] (an
-    /// attribute-equality `Equals` prunes only via POSTINGS). Both are decided
-    /// from the skip index's numeric stats alone, so for such a query the
+    /// [`Predicate::NumRange`], a [`Predicate::NumNotEq`] or a
+    /// [`Predicate::TraceIdPresent`] (an attribute-equality `Equals` prunes
+    /// only via POSTINGS). The first two are decided from the skip index's
+    /// numeric stats and the third from PAGE_DIR, so for such a query the
     /// reader's full prune -- skip, then POSTINGS, then bloom -- collapses to its
     /// skip step, `candidate_blocks` over the resolved numeric arms is the exact
     /// survivor list the scan will stripe, and the count is safe to compute from
@@ -3544,8 +3558,9 @@ impl LogSegmentFetcher {
 
     /// Whether the reader's prune for `query` is its skip step alone: no
     /// content arm, no stream-attribute arm, and no prune arm other than
-    /// `NumRange` or `NumNotEq`, so `candidate_blocks` over the decoded
-    /// directories names the reader's survivors.
+    /// `NumRange`, `NumNotEq` or `TraceIdPresent`, so `candidate_blocks` and
+    /// the `trace_id` page check over the decoded directories name the
+    /// reader's survivors.
     ///
     /// This is not "the scan reads no filter section"
     /// ([`FilterSections::for_query`]): a stream-attribute arm reads neither
@@ -3644,6 +3659,7 @@ impl LogSegmentFetcher {
         let plan_stats = ScanStats {
             blocks_total: blocks,
             blocks_after_skip: blocks,
+            blocks_without_trace_id: 0,
             blocks_after_postings: blocks,
             blocks_after_bloom: blocks,
             blocks_scanned: 0,
@@ -8159,16 +8175,22 @@ impl BlockRangeFetcher {
         let (survivors, plan_stats) = if skip_decidable {
             let refs: Vec<&Predicate> = query.prune.iter().collect();
             let numeric = dirs.field_dir().numeric_range_arms(&refs);
-            let survivors = dirs.skip_index().candidate_blocks(
+            let mut survivors = dirs.skip_index().candidate_blocks(
                 query.ts_min_ns,
                 query.ts_max_ns,
                 None,
                 &numeric,
             );
+            let blocks_without_trace_id = Predicate::prune_by_trace_id_presence(
+                &query.prune,
+                dirs.page_dir(),
+                &mut survivors,
+            );
             let n = survivors.len() as u32;
             let plan_stats = ScanStats {
                 blocks_total,
                 blocks_after_skip: n,
+                blocks_without_trace_id,
                 blocks_after_postings: n,
                 blocks_after_bloom: n,
                 ..ScanStats::default()
@@ -9579,6 +9601,7 @@ impl BlockRangeFetcher {
         };
 
         let mut candidates = skip.candidate_blocks(ts_min_ns, ts_max_ns, None, &numeric);
+        Predicate::prune_by_trace_id_presence(prune, page_dir, &mut candidates);
         // Deliverable 3 (ADR-2414 decision A1): a partition's ranged plan
         // covers only its own blocks, not every surviving block of the
         // object. `owned_blocks` is ascending (`owned_work` deals whole row
@@ -15391,6 +15414,10 @@ mod plan_from_tail_sections_tests {
                     field: FieldSel::Attr("code".into()),
                     value: 3,
                 }),
+            ),
+            (
+                "trace id present",
+                query().with_prune(Predicate::TraceIdPresent),
             ),
             (
                 "stream attribute",

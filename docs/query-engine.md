@@ -578,8 +578,8 @@ nothing for it: every refusal below is a check in the rule or in
 the stamps answer the whole statement (ADR-4628 decision 5).
 `SqlExecutor::logs_column_stats_eligible` checks this last, after every
 refusal it already makes (a pending erasure, no admitted aggregate, a
-content predicate or a prune arm other than `NumNotEq`, a ts bound that
-clips a touched segment). It skips the load only when all of these hold:
+content predicate or a prune arm other than `NumNotEq` and `TraceIdPresent`,
+a ts bound that clips a touched segment). It skips the load only when all of these hold:
 
 - the statement names one table and its analyzed plan holds one table scan;
 - every admitted aggregate states the figures its answer reads
@@ -688,7 +688,11 @@ cannot be proven. The full set of decline conditions:
 
 The ts/content/prune declines are gated by `LogsScanExec::stats_are_exact`,
 which requires no pending erasure, an empty `content`, an empty `prune`, and a
-`ts` bound that contains every touched segment.
+`ts` bound that contains every touched segment. When a `trace_id IS NOT NULL`
+arm is the only thing that keeps the gate from holding, the scan reports the
+same figures as `Inexact`, so a join above it keeps a size estimate and no
+aggregate is answered from them
+(`a_scan_under_the_prune_reports_its_committed_rows_as_inexact`).
 
 ## Declared-column MIN/MAX from the segment stamps
 
@@ -1062,7 +1066,9 @@ otherwise each keeps the route the estimate gives it. A segment taken past the
 sample before the decision opens ranged and does not wait. Without a
 projection break-even (`byte-minimal`, `latency-first`, `request-minimal`, an
 explicit `--logs-request-cost-bytes`) and on the static deal, every segment
-keeps the estimate's route.
+keeps the estimate's route. A top-level `trace_id IS NOT NULL` overrides both
+the estimate and the decision: every object above `plan_whole_object_bound`
+opens ranged, so its PAGE_DIR is read before any block.
 
 `LogsScanExec` publishes
 `fast_path_ranged_segments` and `fast_path_whole_object_segments` so
@@ -1487,6 +1493,7 @@ content list must hold at least one of:
   (`NumRange`), a not-equal (`NumNotEq`), and an attribute equality
   (`attrs['k']='v'`, or `=` on a declared Str/Bytes column, both an `Equals`
   on an attribute);
+- the arm PAGE_DIR decides, `trace_id IS NOT NULL` (`TraceIdPresent`);
 - a stream-attribute filter (`LogQuery.stream_attrs`, which SQL does not
   build: a resource attribute equality in SQL is the attribute equality
   above);
@@ -1594,12 +1601,12 @@ column) no longer takes that fallback above the bound (ADR-4203 decision 1).
 `plan_segment` plans it on the skip-decidable branch when all of these hold
 (`LogQuery::plan_contains_only_decidable` plus the branch's own guard): the
 content list is non-empty and every arm is `Contains`, there is no
-stream-attribute arm, every prune arm is `NumRange` or `NumNotEq` (the prune
-list may be empty), the segment's catalog span is well formed and overlaps the
+stream-attribute arm, every prune arm is `NumRange`, `NumNotEq` or
+`TraceIdPresent` (the prune list may be empty), the segment's catalog span is well formed and overlaps the
 query window, and the object is above `plan_whole_object_bound`. No index
 covers a `Contains` arm, so the reader drops no block for it: the survivors are
-`candidate_blocks` over the ts window and the numeric prune arms, the plan
-reads the footer and the four directories and no BLOCKS byte, the footer and
+`candidate_blocks` over the ts window and the numeric prune arms, less the
+blocks with no `trace_id` page under a `TraceIdPresent` arm, the plan reads the footer and the four directories and no BLOCKS byte, the footer and
 directories are carried to the subset opens, and the segment is not counted in
 `plan_full_reads`. The scan evaluates the arm per row. A content list that
 mixes `Contains` with any other arm keeps the fallback, and for an object at
@@ -4372,7 +4379,7 @@ alter it without the slice key (`crates/ravel-sql/src/flight_ticket.rs`,
 | Table | Carried | Not carried |
 |---|---|---|
 | `spans` | `ts_lo`, `ts_hi`, `trace_id`, the `trace_id IN` list (16-byte ids) | `duration_ns` window, `status_code` mask, `service_name`, `name` |
-| `logs` | `ts_lo`, `ts_hi`, prune predicates: attribute or declared-column string/bytes equality, I64/F64/Bool range; exact-key equalities (field, key type, 8-byte key) for the KEY_IDX probe; the exact-key `IN` set (field, key type, sorted 8-byte keys) | the content channel (`has_word`, a pushed `LIKE '%literal%'`) |
+| `logs` | `ts_lo`, `ts_hi`, prune predicates: attribute or declared-column string/bytes equality, I64/F64/Bool range; exact-key equalities (field, key type, 8-byte key) for the KEY_IDX probe; the exact-key `IN` set (field, key type, sorted 8-byte keys) | the content channel (`has_word`, a pushed `LIKE '%literal%'`); `trace_id IS NOT NULL`, which the ticket layout has no field for, so a worker also reads the blocks with no `trace_id` page |
 
 The pushdown-aware fragment is built by the provider's
 `worker_fragment_with_pushdown`. No production `DoGet` calls it yet: the Flight
@@ -7902,6 +7909,23 @@ never drop a true result):
   match. The merged `attrs` residual evaluates the equality exactly.
   `attrs['k'] IN (...)` stays unextracted, because an `IN` list is a
   disjunction the intersecting prune channel cannot represent soundly.
+- `trace_id IS NOT NULL` as a top-level conjunct (ADR-5697 decision 6), with
+  `index_trace_id` on or off. The writer stores no `trace_id` page for a block
+  none of whose rows carries a trace id, so the scan drops every block PAGE_DIR
+  lists no `trace_id` page for (`Predicate::TraceIdPresent`, prune-only). A
+  block where some rows carry one is kept, and the filter, which stays
+  `Inexact`, drops its other rows above the scan. The drop intersects with the
+  ts window, the other prune arms, a KEY_IDX arm and a TopK threshold. Under
+  `OR` or `NOT`, and as `trace_id IS NULL`, the conjunct prunes nothing. It does
+  not change which route the scan takes. An object above
+  `plan_whole_object_bound` is opened by range whatever the projection's width,
+  so one with no `trace_id` page at all costs its footer and directories and no
+  BLOCKS byte. A wide projection therefore pays those reads per object before
+  its block reads, where without the conjunct it may read the object whole. An
+  object at or under the bound is still fetched whole, and the drop saves only
+  the decode. `LogsScanExec` counts the blocks dropped this way as
+  `blocks_pruned_without_trace_id`, which `ravel-cli sql explain --analyze`
+  prints. Tests: `crates/ravel-sql/src/trace_id_presence_tests.rs`.
 - A predicate on a **declared typed column** (ADR-0093). `extract_logs` resolves
   a bare `Expr::Column` whose name is not one of the nine fixed columns against
   the tenant's declared vocabulary and dispatches on the declared type:
@@ -7941,7 +7965,8 @@ never drop a true result):
     sides call), so a statement whose only content arms are `Contains`
     fetches the same ranges as the same `LIKE` evaluated above the scan
     (`crates/ravel-sql/tests/logs_contains_fetch_bytes.rs`).
-  Everything else (`!=`, `NOT`, negated `BETWEEN`, `IS [NOT] NULL`, a general
+  Everything else (`!=`, `NOT`, negated `BETWEEN`, `IS [NOT] NULL` on any
+  column but the `trace_id IS NOT NULL` above, a general
   `OR`, a range operator on a `str`/`bytes` column, a `str`/`bytes` `IN`, or a
   type-mismatched literal, including one DataFusion coercion has already wrapped
   in a `Cast`, which is no longer a bare column) is not extracted and scans as
@@ -9011,7 +9036,9 @@ oversights.
    POSTINGS. A `LogQuery` with an empty `prune` prunes nothing through it.
 
    What an operator sees change is cost, not answers. `LogsScanExec` publishes
-   `blocks_total`, `blocks_scanned`, and `blocks_pruned_by_postings` per
+   `blocks_total`, `blocks_scanned`, `blocks_pruned_by_postings` and
+   `blocks_pruned_without_trace_id` (blocks a `trace_id IS NOT NULL` conjunct
+   dropped) per
    partition, so `ravel-cli sql explain --analyze` shows whether a query
    pruned; a selective equality on an indexed key reads a fraction of the
    blocks it read before, and

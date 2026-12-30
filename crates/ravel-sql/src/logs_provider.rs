@@ -121,6 +121,10 @@ pub struct LogsTableProvider {
     /// Always `true` outside tests, which turn it off to compare against the
     /// unpushed scan.
     contains_pushdown: bool,
+    /// Whether [`TableProvider::scan`] prunes the blocks with no `trace_id`
+    /// page for a `trace_id IS NOT NULL` conjunct. Always `true` outside
+    /// tests, which turn it off to compare against the unpruned scan.
+    trace_id_presence_prune: bool,
     /// Whether [`TableProvider::scan`] hands the scan the
     /// [`LogsPushdown::row_filters`] conjuncts to evaluate on each batch it
     /// builds (ADR-0093, exact not-equal amendment). Always `true` outside
@@ -175,6 +179,7 @@ impl LogsTableProvider {
             speculative: None,
             stats_pruning: true,
             contains_pushdown: true,
+            trace_id_presence_prune: true,
             row_filter_pushdown: true,
             scan_executions: None,
             scan_budget,
@@ -391,6 +396,14 @@ impl LogsTableProvider {
         self
     }
 
+    /// Turn the `trace_id IS NOT NULL` block prune off, so a test can compare
+    /// the rows and counters of the same query with and without it.
+    #[cfg(test)]
+    pub(crate) fn with_trace_id_presence_prune(mut self, on: bool) -> Self {
+        self.trace_id_presence_prune = on;
+        self
+    }
+
     /// Turn the scan's row filter off, so the residual `FilterExec` above the
     /// scan is the only evaluator of a declared `Str` column's `<>`. For tests
     /// that compare answers and counters against the scan with it on.
@@ -464,7 +477,7 @@ impl LogsTableProvider {
             pushdown.ts_min(),
             pushdown.ts_max(),
             Arc::new(pushdown.content.clone()),
-            Arc::new(pushdown.prune.clone()),
+            Arc::new(pushdown.scan_prune()),
             Arc::clone(&self.erasure),
             projection,
             self.phase_accounting.clone(),
@@ -605,6 +618,9 @@ impl TableProvider for LogsTableProvider {
     ///   the same conditions (ADR-0093, I64 equality amendment); its prune arm
     ///   and key still narrow the blocks read
     ///   (`prune_channel_filters_stay_inexact`).
+    /// - `trace_id IS NOT NULL` sets [`LogsPushdown::requires_trace_id`], which
+    ///   drops whole blocks only, so it is `Inexact`: a kept block can hold
+    ///   rows without a trace id.
     /// - Everything else -- an `attrs['k'] = 'v'` equality, every other
     ///   declared typed column predicate (ADR-0093) -- goes to the prune-only
     ///   [`LogsPushdown::prune`] channel. `open_scan` passes that channel
@@ -684,6 +700,7 @@ impl TableProvider for LogsTableProvider {
                 .content
                 .retain(|p| !matches!(p, ravel_logseg::Predicate::Contains { .. }));
         }
+        pushdown.requires_trace_id &= self.trace_id_presence_prune;
         // Projection pushdown reaches the reader (ADR-0087 decision 3): the
         // scan's output schema *is* the projection, and the resolved column set
         // stops the RLOG reader decoding the pages of columns nothing reads.

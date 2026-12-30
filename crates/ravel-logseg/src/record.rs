@@ -10,6 +10,7 @@
 use ravel_types::logstream::{AttrValue, LogStreamId, canonical_attr_bytes};
 
 use crate::error::LogSegError;
+use crate::page_dir::PageDir;
 use crate::varint::{get_ivarint, get_uvarint, put_uvarint};
 
 // Fixed column ids (docs/log-segment-format.md FIELD_DIR). These occupy the
@@ -627,6 +628,44 @@ pub enum Predicate {
         field: FieldSel,
         value: i64,
     },
+    /// Prune-only `trace_id IS NOT NULL`.
+    ///
+    /// Drives block pruning ONLY, through the `prune` channel, and matches
+    /// every row in `content`. A block is pruned when PAGE_DIR lists no
+    /// `trace_id` page for it: a column absent from every row of a block has
+    /// no page. A block where only some rows carry a trace id is kept, so the
+    /// caller re-evaluates the exact test above the scan.
+    TraceIdPresent,
+}
+
+impl Predicate {
+    /// Whether this prune arm, or an arm of the conjunction it is, is
+    /// [`Predicate::TraceIdPresent`].
+    fn requires_trace_id(&self) -> bool {
+        match self {
+            Predicate::And(arms) => arms.iter().any(Predicate::requires_trace_id),
+            Predicate::TraceIdPresent => true,
+            _ => false,
+        }
+    }
+
+    /// Applies the [`Predicate::TraceIdPresent`] arm of the prune list
+    /// `prune` to `blocks`: drops every block with no `trace_id` page in
+    /// `page_dir` and returns how many it dropped. Does nothing when the list
+    /// holds no such arm.
+    ///
+    /// Shared by [`RlogReader::scan_blocks`](crate::RlogReader::scan_blocks)
+    /// and the query-side plan and fetch, so all of them keep the same blocks.
+    pub fn prune_by_trace_id_presence(
+        prune: &[Predicate],
+        page_dir: &PageDir,
+        blocks: &mut Vec<usize>,
+    ) -> u32 {
+        if !prune.iter().any(Predicate::requires_trace_id) {
+            return 0;
+        }
+        page_dir.retain_blocks_with_page(COL_TRACE_ID, blocks)
+    }
 }
 
 #[cfg(test)]
