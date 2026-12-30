@@ -1520,7 +1520,7 @@ impl UnitStallTracker {
 /// units warm-started from a durable memo snapshot, and how many units are
 /// stalled (consecutive failing ticks). Exported on `/metrics` with closed
 /// label sets only (ADR-0044 section 4): no `tenant_hash`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MaintenanceOwnershipMetrics {
     workers_live: AtomicU64,
     units_owned: AtomicU64,
@@ -1555,7 +1555,18 @@ pub struct MaintenanceOwnershipMetrics {
     /// Heartbeat ticks whose `registry_read` call returned an error. Scrub's
     /// own live-set read is not a heartbeat tick and does not count here.
     registry_read_failures_total: AtomicU64,
+    /// Injected-clock nanoseconds at which the heartbeat task last started,
+    /// [`HEARTBEAT_TIME_UNSET`] until it has.
+    heartbeat_task_started_unix_ns: AtomicI64,
+    /// The injected-clock nanoseconds stamped into the last heartbeat record
+    /// this process wrote successfully, the stamp other processes judge its
+    /// liveness by; [`HEARTBEAT_TIME_UNSET`] until one write has succeeded.
+    heartbeat_last_success_unix_ns: AtomicI64,
 }
+
+/// "No time stored yet" for the two heartbeat times. Not `0`: a test clock may
+/// read `0`.
+const HEARTBEAT_TIME_UNSET: i64 = i64::MIN;
 
 impl MaintenanceOwnershipMetrics {
     pub fn new(stalled_after_intervals: u32) -> Self {
@@ -1572,6 +1583,8 @@ impl MaintenanceOwnershipMetrics {
             worker_record_rejects: Arc::new(RecordRejectMetrics::new()),
             heartbeat_write_failures_total: AtomicU64::new(0),
             registry_read_failures_total: AtomicU64::new(0),
+            heartbeat_task_started_unix_ns: AtomicI64::new(HEARTBEAT_TIME_UNSET),
+            heartbeat_last_success_unix_ns: AtomicI64::new(HEARTBEAT_TIME_UNSET),
         }
     }
 
@@ -1650,6 +1663,39 @@ impl MaintenanceOwnershipMetrics {
     fn inc_registry_read_failures(&self) {
         self.registry_read_failures_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stamps `now_ns` (from the injected clock) as the start of the heartbeat
+    /// task. Called once per task start, before its first tick.
+    pub(crate) fn set_heartbeat_task_started(&self, now_ns: i64) {
+        self.heartbeat_task_started_unix_ns
+            .store(now_ns, Ordering::Relaxed);
+    }
+
+    /// Stamps `now_ns` as the time of the last successful heartbeat write:
+    /// the value the heartbeat task read from the injected clock for the tick
+    /// and wrote into the record.
+    pub(crate) fn set_heartbeat_last_success(&self, now_ns: i64) {
+        self.heartbeat_last_success_unix_ns
+            .store(now_ns, Ordering::Relaxed);
+    }
+
+    /// Whole seconds from the last successful heartbeat write to `now_ns`, or
+    /// from the start of the heartbeat task while no write has succeeded.
+    /// `now_ns` must come from the clock the heartbeat task reads. `0` when
+    /// that clock reads earlier than the stored time, and `0` before the
+    /// heartbeat task has started.
+    pub fn heartbeat_write_age_seconds(&self, now_ns: i64) -> u64 {
+        let last_success = self.heartbeat_last_success_unix_ns.load(Ordering::Relaxed);
+        let since = if last_success == HEARTBEAT_TIME_UNSET {
+            self.heartbeat_task_started_unix_ns.load(Ordering::Relaxed)
+        } else {
+            last_success
+        };
+        if since == HEARTBEAT_TIME_UNSET {
+            return 0;
+        }
+        u64::try_from(now_ns.saturating_sub(since) / 1_000_000_000).unwrap_or(0)
     }
 
     pub fn heartbeat_write_failures_total(&self) -> u64 {
@@ -2441,6 +2487,9 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         // `tokio::time::interval`, which a paused runtime already controls.
         let clock = Arc::clone(&clock);
         let status = Arc::clone(&status);
+        // Stamped before the spawn, so a scrape that lands before the task is
+        // first polled already counts from here.
+        ownership.set_heartbeat_task_started(clock.now_ns());
         tokio::spawn(async move {
             let mut heartbeat = tokio::time::interval(worker.heartbeat_interval());
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2448,12 +2497,15 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                 tokio::select! {
                     _ = heartbeat.tick() => {
                         let now = clock.now_ns();
-                        if let Err(err) = worker.write_heartbeat(store.as_ref(), &membership, now).await {
-                            ownership.inc_heartbeat_write_failures();
-                            tracing::warn!(
-                                error = %err,
-                                "maintenance: worker heartbeat write failed; self-corrects next interval"
-                            );
+                        match worker.write_heartbeat(store.as_ref(), &membership, now).await {
+                            Ok(_) => ownership.set_heartbeat_last_success(now),
+                            Err(err) => {
+                                ownership.inc_heartbeat_write_failures();
+                                tracing::warn!(
+                                    error = %err,
+                                    "maintenance: worker heartbeat write failed; self-corrects next interval"
+                                );
+                            }
                         }
                         match worker.registry_read(store.as_ref(), &membership, now).await {
                             Ok(mut read) => {
