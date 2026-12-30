@@ -121,13 +121,14 @@ use crate::config::{CompactorConfig, NS_PER_HOUR};
 use crate::error::{MaintainError, Result};
 use crate::publish::{self, IndexCarrier, PublishOutcome};
 use crate::reachability::{
-    HeadRead, SnapshotBlock, SnapshotGate, SnapshotObject, SnapshotReachability,
+    HeadRead, RollupHoldReport, SnapshotBlock, SnapshotGate, SnapshotObject, SnapshotReachability,
 };
 use crate::read::{
     BucketListing, InputCatalog, RunPlan, SeriesKindKey, group_by_series_and_kind, order_by_layer,
 };
 use crate::rewrite::relist_changed;
 use crate::rlog::count_index::{CountIndexPublication, NOT_PUBLISHED_DEADLINE, OutputCountIndex};
+use crate::rollup_reference::RollupHold;
 use crate::scan::MaintainMemo;
 use crate::sweep::{LeaseCheck, SweepMode, canonical_request_id, gather_superseded_groups};
 use crate::{rlog, rspan_codec};
@@ -3372,18 +3373,24 @@ pub struct BucketErasureCompletion {
     /// [`Self::blocked`]; a request the served set already blocked is not
     /// repeated here. HEAD names a snapshot entry for an object superseded on
     /// a chain one of the request's own rewrites applied, or HEAD or a part it
-    /// names could not be read, or HEAD names a rollup manifest, which this
-    /// build does not read, or a chain in this bucket could not be walked
+    /// names could not be read, or the rollup manifest HEAD names holds the
+    /// request ([`Self::held_by_rollup`]), or a chain in this bucket could not be walked
     /// to its end and HEAD still names an object on it (then every request
     /// the served set left open is here, since no surviving record says which
     /// requests the missing generation applied).
     pub blocked_by_head: HashSet<String>,
     /// The ingest hours of the chains the HEAD check found HEAD still naming.
     /// A fold that re-lists such an hour drops those entries. An unreadable
-    /// HEAD or part, or a named rollup manifest, adds no hour: no refold clears
-    /// that. This function only
-    /// reports the hours; it sends them to no refold queue.
+    /// HEAD or part adds no hour, since no refold clears that, and neither does
+    /// a rollup hold, whose hour's entries are already the rewritten ones. This
+    /// function only reports the hours; it sends them to no refold queue.
     pub refold_hours: BTreeSet<u32>,
+    /// The requests the rollup manifest of the HEAD read held, each with the
+    /// cause (ADR-4747, metrics rollup amendment); each is also in
+    /// [`Self::blocked_by_head`]. HEAD names no superseded object on some chain
+    /// of the request, and the manifest lists a stale day over that chain's
+    /// ingest hour or could not be read.
+    pub held_by_rollup: HashMap<String, RollupHold>,
     /// The catalog view could not be established for a reason that must block
     /// completion for every pending request, not just the overlapping ones: the
     /// bucket is under legal hold (ADR-0064 §6 -- the request stays pending
@@ -3549,15 +3556,21 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    it, and a chain whose walk was refused blocks every such request without
 ///    a HEAD read. When the check has to read HEAD or a HEAD-named snapshot
 ///    part and cannot, it blocks fail-closed; a HEAD or part GET that fails is
-///    an `Err`. A HEAD that names a rollup manifest blocks too: this build does
-///    not read whether a rollup still holds the erased values. An absent HEAD
-///    names nothing and blocks nothing. The check
-///    reads HEAD and the
-///    snapshot parts HEAD names, and no `.cstat`, `.kidx` or `maint/unn/`
+///    an `Err`. An absent HEAD names nothing and blocks nothing. The check
+///    reads HEAD, the
+///    snapshot parts HEAD names and the rollup manifest HEAD names (step 4),
+///    and no `.cstat`, `.kidx`, `.rday` or `maint/unn/`
 ///    object; it writes nothing. It issues no request at all when every
 ///    pending request is already blocked or the bucket holds no rewrite
 ///    record. See [`BucketErasureCompletion::blocked_by_head`] and
 ///    [`BucketErasureCompletion::refold_hours`].
+/// 4. A request step 3 left open on a chain is then `blocked` while the rollup
+///    manifest that same HEAD names lists a day whose ingest-hour range holds
+///    this bucket and one of whose hours has a coverage digest other than the
+///    one that HEAD's own entries give, or while that manifest cannot be read,
+///    a failed GET included (ADR-4747, metrics rollup amendment). A HEAD that
+///    names no manifest blocks nothing here. See
+///    [`BucketErasureCompletion::held_by_rollup`].
 ///
 /// A request whose window overlaps nothing live here, and none of whose
 /// rewrites' superseded objects HEAD still names, is not blocked. A `.done` is
@@ -3586,8 +3599,9 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 /// bucket keeps every request pending.
 ///
 /// This entry point builds a fresh [`SnapshotReachability`] per call. So each
-/// call that reaches the HEAD check issues one HEAD GET and up to one GET of
-/// every snapshot part HEAD names (every one on a clear answer), and a pass
+/// call that reaches the HEAD check issues one HEAD GET, up to one GET of
+/// every snapshot part HEAD names (every one on a clear answer) and, on a clear
+/// answer from a HEAD that names a rollup manifest, one GET of it, and a pass
 /// over N such buckets of one tenant and signal reads HEAD N times. The chain
 /// gather adds, per call, one LIST of the bucket's commit prefix, one GET of
 /// each compaction and rewrite record listed, one of each record a chain walk
@@ -3611,8 +3625,8 @@ pub async fn bucket_erasure_completion(
 
 /// [`bucket_erasure_completion`] with a caller-owned [`SnapshotReachability`],
 /// so a pass that judges many buckets of one tenant and signal reads HEAD at
-/// most once and each snapshot part HEAD names at most once, instead of once
-/// per bucket. Judging the same bucket twice through one cache adds no catalog
+/// most once, and each snapshot part and the rollup manifest HEAD names at most
+/// once, instead of once per bucket. Judging the same bucket twice through one cache adds no catalog
 /// request.
 ///
 /// The contract: one cache per tenant and signal per pass, never shared across
@@ -3904,6 +3918,35 @@ fn block_by_head<'a>(out: &mut BucketErasureCompletion, ids: impl IntoIterator<I
     }
 }
 
+/// Block every target of `chain` on `report`, and log each request and cause
+/// once per cache.
+fn block_by_rollup(
+    reach: &mut SnapshotReachability,
+    bucket: &Bucket,
+    chain: &HeadChain,
+    report: &RollupHoldReport,
+    out: &mut BucketErasureCompletion,
+) {
+    block_by_head(out, chain.targets.iter().map(String::as_str));
+    for id in &chain.targets {
+        out.held_by_rollup.insert(id.clone(), report.hold);
+        if reach.logged_rollup_holds.insert((id.clone(), report.hold)) {
+            tracing::warn!(
+                tenant = %bucket.tenant_hash.to_hex(),
+                signal = ?bucket.signal,
+                shard = bucket.shard,
+                ingest_hour = chain.ingest_hour_bucket,
+                request_id = %id,
+                cause = report.hold.cause(),
+                manifest = %report.manifest_key,
+                detail = %report.detail,
+                "erasure completion withheld by the rollup manifest the catalog HEAD names; no \
+                 .done is written and the request stays pending"
+            );
+        }
+    }
+}
+
 /// The part of [`withhold_while_head_names_superseded`] before it reads HEAD:
 /// the chain gather, and the block a refused walk gives without a HEAD read.
 /// [`HeadChains::determined`] is set only at the normal end: no open request
@@ -3986,8 +4029,10 @@ async fn gather_head_chains(
 
 /// The part of [`withhold_while_head_names_superseded`] that reads HEAD: gate
 /// each chain with [`SnapshotReachability::object_gate`] and block its targets
-/// on any answer but clear, and on a clear answer from a HEAD that names a
-/// rollup manifest.
+/// on any answer but clear. On a clear one, block them while the rollup
+/// manifest of that HEAD holds the chain's hour
+/// ([`SnapshotReachability::rollup_hold`]). A chain with no object to gate reads
+/// no HEAD and so no manifest.
 async fn gate_head_chains(
     reach: &mut SnapshotReachability,
     store: &dyn ObjectStoreBackend,
@@ -4007,14 +4052,15 @@ async fn gate_head_chains(
             .await?;
         let targets = chain.targets.iter().map(String::as_str);
         match gate {
-            // A rollup row holds sample values, so a named rollup can still
-            // hold the erased one, and this build does not read the manifest
-            // to find out. Task R3 (#5730) replaces this with the coverage
-            // check of ADR-0118 decision (e) rule 4.
-            SnapshotGate::Clear if reach.head_names_rollup_manifest() => {
-                block_by_head(out, targets);
+            SnapshotGate::Clear if chain.objects.is_empty() => {}
+            SnapshotGate::Clear => {
+                let held = reach
+                    .rollup_hold(store, &bucket.tenant_hash, chain.ingest_hour_bucket)
+                    .await?;
+                if let Some(report) = held {
+                    block_by_rollup(reach, bucket, chain, &report, out);
+                }
             }
-            SnapshotGate::Clear => {}
             SnapshotGate::Blocked(SnapshotBlock::Named) => {
                 block_by_head(out, targets);
                 out.refold_hours.insert(chain.ingest_hour_bucket);
@@ -4312,8 +4358,9 @@ pub async fn gather_erasure_completion(
 /// one. Misuse costs requests and passes, never safety.
 ///
 /// Its only store requests are the cache's HEAD GET when the cache has
-/// none, the part GETs of the gates through the cache, and at most one fresh
-/// HEAD GET. It issues no LIST, PUT or DELETE. A pass that gathers every
+/// none, the part GETs of the gates through the cache, the one GET of the
+/// rollup manifest that HEAD names when the cache has not read it, and at most
+/// one fresh HEAD GET, which reads no manifest. It issues no LIST, PUT or DELETE. A pass that gathers every
 /// bucket and then judges every bucket through one fresh cache with one
 /// state issues at most one HEAD GET in total, however many first sights it
 /// takes.

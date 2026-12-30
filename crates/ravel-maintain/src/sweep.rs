@@ -148,6 +148,8 @@ use crate::reachability::{
     SnapshotReachability, catalog_head_key,
 };
 use crate::read::verify_commit_key;
+use crate::read_gate::MaintainReadGate;
+use crate::rollup_reference::read_rollup_manifest;
 use crate::unnamed_marker::{MarkerAnchor, MarkerKind, MarkerReapOutcome};
 
 use ravel_ingest::{IDEM_MARKER_FORWARD_SKEW_TOLERANCE_HOURS, MARKER_SUFFIX};
@@ -4322,8 +4324,10 @@ impl CatalogSweepOutcome {
 ///   is HEAD's `parts[].key`, its optional `postings.key`, each part's
 ///   optional per-part column-statistics key (`parts[].column_stats.key`,
 ///   field 7), and each part's key-index leaf keys
-///   (`parts[].key_index[].key`, field 8). An object under the two prefixes
-///   but not in that set is
+///   (`parts[].key_index[].key`, field 8). When HEAD names a rollup manifest
+///   (field 14, ADR-0118), the pass GETs it at both HEAD reads and adds its key
+///   and the key of every `.rday` part it lists. An object under the two
+///   prefixes but not in that set is
 ///   superseded or orphaned. ADR-1413 decision 6 retired the whole-object
 ///   forms, so a legacy v1/v2 `.cstat` is named by no HEAD and is swept.
 /// - **No anchor, no sweep.** An absent HEAD sweeps nothing for the
@@ -4359,9 +4363,12 @@ impl CatalogSweepOutcome {
 ///   like every other physical delete here.
 /// - **Fail-closed on a corrupt HEAD.** A HEAD present but undecodable aborts
 ///   the pass with an error and deletes nothing, so a corrupt HEAD can never
-///   make the live snapshot look unreferenced. A HEAD that names a rollup
-///   manifest does the same: this build does not read which `.rday` parts the
-///   manifest names.
+///   make the live snapshot look unreferenced. A rollup manifest that HEAD
+///   names and the pass cannot use does the same, as
+///   [`MaintainError::RollupManifestUnusable`] with its cause: not found, a
+///   failed GET, a size or blake3 other than HEAD's, a failed checksum, a
+///   decode failure, a newer build's version, or another tenant's header. The
+///   pass does not retry the GET.
 ///
 /// Per (tenant, signal), not per shard: catalog objects carry no shard
 /// dimension, so a driver calls this once per (tenant, signal) per tick, like
@@ -4403,7 +4410,7 @@ pub async fn sweep_unreferenced_catalog_objects(
     // assertion to decode on its own. Where assertions compile out it stays
     // empty and never allocates.
     let mut gate_heads: Vec<Bytes> = Vec::new();
-    let referenced = match read_head_reference(store, tenant, signal).await? {
+    let referenced = match read_head_reference(store, &config.read_gate, tenant, signal).await? {
         HeadReference::Present { referenced, head } => {
             if ravel_invariant::EVALUATES {
                 gate_heads.push(head);
@@ -4449,7 +4456,7 @@ pub async fn sweep_unreferenced_catalog_objects(
     // these candidates. A HEAD that vanished between the two reads is again the
     // no-anchor case -- spare everything rather than delete without a HEAD.
     if !candidates.is_empty() {
-        let fresh = match read_head_reference(store, tenant, signal).await? {
+        let fresh = match read_head_reference(store, &config.read_gate, tenant, signal).await? {
             HeadReference::Present { referenced, head } => {
                 if ravel_invariant::EVALUATES {
                     gate_heads.push(head);
@@ -4520,15 +4527,15 @@ pub async fn sweep_unreferenced_catalog_objects(
 
 /// The outcome of reading the catalog HEAD for one `(tenant, signal)`.
 /// [`Self::Absent`] is the no-anchor case rule 5 must not sweep against; a
-/// present HEAD that does not decode or that names a rollup manifest is not
-/// represented here at all, because [`read_head_reference`] fails the whole
-/// pass on it (fail-closed).
+/// present HEAD that does not decode, or that names a rollup manifest the pass
+/// cannot use, is not represented here at all, because [`read_head_reference`]
+/// fails the whole pass on it (fail-closed).
 enum HeadReference {
     /// HEAD is present and decoded: the set of keys it names (every
     /// `parts[].key`, the optional `postings.key`, each part's optional
-    /// per-part column-statistics key `parts[].column_stats.key`, and each
-    /// part's key-index leaf keys `parts[].key_index[].key`), and the bytes
-    /// read.
+    /// per-part column-statistics key `parts[].column_stats.key`, each part's
+    /// key-index leaf keys `parts[].key_index[].key`, and the rollup manifest's
+    /// key with every `.rday` key the manifest lists), and the HEAD bytes read.
     Present {
         referenced: HashSet<String>,
         head: Bytes,
@@ -4542,10 +4549,12 @@ enum HeadReference {
 /// Read the catalog HEAD for one `(tenant, signal)` into a [`HeadReference`].
 /// An absent HEAD is [`HeadReference::Absent`] (the no-anchor case, swept
 /// nothing); a present but undecodable HEAD is a fail-closed error so the pass
-/// deletes nothing rather than treat a live snapshot as unreferenced. So is a
-/// HEAD that names a rollup manifest (`SnapshotHead` field 14).
+/// deletes nothing rather than treat a live snapshot as unreferenced. A HEAD
+/// that names a rollup manifest (`SnapshotHead` field 14) costs one GET of it,
+/// and a manifest the pass cannot use is a fail-closed error too.
 async fn read_head_reference(
     store: &dyn ObjectStoreBackend,
+    read_gate: &MaintainReadGate,
     tenant: &TenantHash,
     signal: Signal,
 ) -> Result<HeadReference> {
@@ -4573,18 +4582,6 @@ async fn read_head_reference(
                     )));
                 }
             };
-            // The manifest names `.rday` parts under the `idx/` prefix this
-            // pass lists, and this build does not read it, so the reference
-            // set is not known. Task R3 (#5730) replaces this with the
-            // manifest and the parts it names.
-            if let Some(rollups) = &head.rollups {
-                return Err(MaintainError::Invariant(format!(
-                    "catalog sweep: HEAD at {head_key} names rollup manifest {}, which this \
-                     build does not read; deleting nothing this pass rather than treating the \
-                     rollup objects as unreferenced",
-                    rollups.key
-                )));
-            }
             let mut referenced =
                 HashSet::with_capacity(head.parts.len() * 2 + usize::from(head.postings.is_some()));
             for part in &head.parts {
@@ -4608,6 +4605,24 @@ async fn read_head_reference(
             }
             if let Some(postings) = &head.postings {
                 referenced.insert(postings.key.clone());
+            }
+            // The `.rday` parts are named by the manifest alone.
+            if let Some(rollups) = &head.rollups {
+                let manifest = read_rollup_manifest(store, read_gate, tenant, rollups)
+                    .await?
+                    .map_err(|unusable| MaintainError::RollupManifestUnusable {
+                        head_key: head_key.clone(),
+                        manifest_key: rollups.key.clone(),
+                        unusable: Box::new(unusable),
+                    })?;
+                referenced.insert(rollups.key.clone());
+                referenced.extend(
+                    manifest
+                        .days
+                        .into_iter()
+                        .flat_map(|day| day.parts)
+                        .map(|part| part.key),
+                );
             }
             Ok(HeadReference::Present {
                 referenced,

@@ -41,7 +41,7 @@ use ravel_catalog::{
 };
 use ravel_commit::keys;
 use ravel_object_store::{GetRange, ObjectMeta, ObjectStoreBackend, StoreError, list_all};
-use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotHead, SnapshotPartRef};
+use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotHead, SnapshotPartRef, SnapshotRollupRef};
 use ravel_types::{Signal, TenantHash};
 
 use crate::bucket::Bucket;
@@ -50,6 +50,9 @@ use crate::config::CompactorConfig;
 use crate::count_index_gc::{RefusedCountIndexLists, catalog_ref_object, live_index_refs};
 use crate::error::{MaintainError, Result};
 use crate::read_gate::MaintainReadGate;
+use crate::rollup_reference::{
+    RollupHold, StaleRollupDay, read_rollup_manifest, stale_rollup_days,
+};
 use crate::unnamed_marker::{
     MarkerAnchor, MarkerReapOutcome, PinnedQueryWindow, UnnamedMarker, put_marker, reap_listed,
 };
@@ -230,6 +233,33 @@ pub struct SnapshotReachability {
     /// because this cache is the one value a retention pass carries across
     /// its buckets.
     pub(crate) refused_cidx_lists: RefusedCountIndexLists,
+    /// What the rollup manifest of this cache's HEAD said, once a completion
+    /// check asked. A manifest that could not be read is remembered too, so a
+    /// pass GETs it at most once.
+    rollups: Option<RollupLoad>,
+    /// The request ids and causes a rollup hold was logged for, so a pass logs
+    /// each once however many buckets hold it.
+    pub(crate) logged_rollup_holds: HashSet<(String, RollupHold)>,
+}
+
+/// The rollup manifest a HEAD names, judged against that HEAD's entries.
+#[derive(Clone)]
+enum RollupLoad {
+    /// It could not be read; `detail` is the cause and the error.
+    Unusable {
+        detail: String,
+    },
+    Read {
+        stale: Arc<Vec<StaleRollupDay>>,
+    },
+}
+
+/// A rollup hold on one ingest hour, with what the log line prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RollupHoldReport {
+    pub(crate) hold: RollupHold,
+    pub(crate) manifest_key: String,
+    pub(crate) detail: String,
 }
 
 /// One HEAD read as the erasure completion check's first-sight condition sees
@@ -396,11 +426,97 @@ impl SnapshotReachability {
         })
     }
 
-    /// Whether the HEAD this cache read names a rollup manifest
-    /// (`SnapshotHead` field 14). `false` before it has read one, and for an
-    /// absent or unreadable HEAD, which the gates answer on their own.
-    pub(crate) fn head_names_rollup_manifest(&self) -> bool {
-        matches!(&self.head, Some(HeadLoad::Present(head)) if head.rollups.is_some())
+    /// Whether the rollup manifest of the HEAD this cache read holds the
+    /// erasure completion of a rewritten bucket of `ingest_hour_bucket`
+    /// (ADR-4747, metrics rollup amendment). `None` when that HEAD names no
+    /// manifest, before a HEAD is read, and for an absent or unreadable HEAD,
+    /// which the gates answer on their own.
+    ///
+    /// The first call for a HEAD that names a manifest issues its one GET, and
+    /// every later call answers from the cache. The digests are recomputed from
+    /// the parts of the same HEAD, through the part cache: called after
+    /// [`Self::object_gate`] answered clear, which read every one of them, it
+    /// GETs no part.
+    pub(crate) async fn rollup_hold(
+        &mut self,
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        ingest_hour_bucket: u32,
+    ) -> Result<Option<RollupHoldReport>> {
+        let Some(HeadLoad::Present(head)) = &self.head else {
+            return Ok(None);
+        };
+        let Some(reference) = head.rollups.clone() else {
+            return Ok(None);
+        };
+        let load = match &self.rollups {
+            Some(load) => load.clone(),
+            None => {
+                let part_refs = head.parts.clone();
+                let load = self
+                    .load_rollups(store, tenant, &reference, part_refs)
+                    .await?;
+                self.rollups = Some(load.clone());
+                load
+            }
+        };
+        let (hold, detail) = match load {
+            RollupLoad::Unusable { detail } => (RollupHold::ManifestUnreadable, detail),
+            RollupLoad::Read { stale } => {
+                let Some(day) = stale.iter().find(|d| {
+                    (d.min_ingest_hour..=d.max_ingest_hour).contains(&ingest_hour_bucket)
+                }) else {
+                    return Ok(None);
+                };
+                let detail = format!("day {} is stale in event hours {:?}", day.day, day.hours);
+                (RollupHold::StaleDay, detail)
+            }
+        };
+        Ok(Some(RollupHoldReport {
+            hold,
+            manifest_key: reference.key,
+            detail,
+        }))
+    }
+
+    async fn load_rollups(
+        &mut self,
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        reference: &SnapshotRollupRef,
+        part_refs: Vec<SnapshotPartRef>,
+    ) -> Result<RollupLoad> {
+        let manifest = match read_rollup_manifest(store, &self.read_gate, tenant, reference).await?
+        {
+            Ok(manifest) => manifest,
+            Err(unusable) => {
+                return Ok(RollupLoad::Unusable {
+                    detail: format!("{}: {unusable}", unusable.cause()),
+                });
+            }
+        };
+        let mut parts = Vec::with_capacity(part_refs.len());
+        let mut size = 0u64;
+        for part_ref in part_refs {
+            let Some(part) = self.ensure_part(store, tenant, &part_ref).await? else {
+                return Err(MaintainError::Invariant(format!(
+                    "erasure completion: snapshot part {} is unreadable, so the coverage of \
+                     rollup manifest {} cannot be recomputed",
+                    part_ref.key, reference.key
+                )));
+            };
+            size = size.saturating_add(part_ref.size);
+            parts.push((part_ref, part));
+        }
+        let stale = self
+            .read_gate
+            .run(ReadSite::Reachability, size, move || {
+                stale_rollup_days(&manifest, &parts)
+            })
+            .await??;
+        Ok(RollupLoad::Read {
+            stale: Arc::new(stale),
+        })
     }
 
     /// Load HEAD into this cache with `stamp`, drawn from the first-sight
