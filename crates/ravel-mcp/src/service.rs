@@ -36,7 +36,7 @@
 //! returns a [`DescribeOutcome`]: `ravel_describe_data` pages with a cursor
 //! too, and what a page holds depends on whether it is the first one, which
 //! only the tool knows. The fourth is `logs_indexed_keys`, whose answer is a
-//! list of names a tool acts on and does not return as rows.
+//! [`LogsIndexedKeys`] a tool acts on and does not return as rows.
 //!
 //! None of the twelve has a body: this module only names the shape #1381's
 //! adapter must implement and #1380/#1382's tool bodies must call.
@@ -86,6 +86,15 @@ pub struct DescribedFamily {
     pub kind: String,
     pub unit: String,
     pub help: String,
+}
+
+/// What [`QueryBackend::logs_indexed_keys`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogsIndexedKeys {
+    pub keys: Vec<String>,
+    /// The keys come from an earlier copy of the tenant's configuration whose
+    /// refresh failed.
+    pub stale: bool,
 }
 
 /// What one describe call observed: one signal's shape, one page of its
@@ -345,12 +354,15 @@ pub trait QueryBackend {
     /// [`QueryBackend::describe_data`] answers for logs, without its catalog
     /// resolve. They come from the tenant's configuration, read through a
     /// process-wide cache whose fills no call is charged for, so this takes no
-    /// budgets and reports no spend.
+    /// budgets and reports no spend. A configuration that could not be read, with
+    /// no earlier copy to answer from, is a [`FailureClass::Unavailable`].
+    ///
+    /// [`FailureClass::Unavailable`]: crate::envelope::FailureClass::Unavailable
     async fn logs_indexed_keys(
         &self,
         tenant_hash: TenantHash,
         caller_now_ns: i64,
-    ) -> Result<Vec<String>, Failure>;
+    ) -> Result<LogsIndexedKeys, Failure>;
 
     /// The alert rule `rule_id` of the tenant, as this process loaded it.
     /// Reads no store.

@@ -176,7 +176,7 @@ mod tests {
     use crate::catalog::tool_catalog;
     use crate::cursor::CURSOR_KEY_LEN;
     use crate::envelope::{AnyJson, Failure};
-    use crate::service::{AlertRule, ExemplarsFailure, QueryBackend, ReadSpend};
+    use crate::service::{AlertRule, ExemplarsFailure, LogsIndexedKeys, QueryBackend, ReadSpend};
     use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
     use ravel_query::{EffectiveBudgets, EngineConfig};
     use ravel_types::TenantId;
@@ -296,7 +296,7 @@ mod tests {
             &self,
             _tenant_hash: TenantHash,
             _caller_now_ns: i64,
-        ) -> Result<Vec<String>, Failure> {
+        ) -> Result<LogsIndexedKeys, Failure> {
             Err(unreached("logs_indexed_keys"))
         }
     }
@@ -353,7 +353,7 @@ mod tests {
         pub(crate) describe_failure: std::cell::RefCell<Option<Failure>>,
         /// What `logs_indexed_keys` answers, one entry per call.
         pub(crate) indexed_keys:
-            std::cell::RefCell<std::collections::VecDeque<Result<Vec<String>, Failure>>>,
+            std::cell::RefCell<std::collections::VecDeque<Result<LogsIndexedKeys, Failure>>>,
         /// What `last_read_spend` answers.
         pub(crate) failed_spend: Option<ReadSpend>,
         /// What `alert_rule` answers, by rule id; any other id is not loaded.
@@ -538,7 +538,7 @@ mod tests {
             &self,
             _tenant_hash: TenantHash,
             _caller_now_ns: i64,
-        ) -> Result<Vec<String>, Failure> {
+        ) -> Result<LogsIndexedKeys, Failure> {
             let Some(answer) = self.indexed_keys.borrow_mut().pop_front() else {
                 panic!("logs_indexed_keys must not be reached");
             };

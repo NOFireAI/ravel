@@ -1133,7 +1133,7 @@ impl QueryBackend for ServiceBackend {
         &self,
         tenant_hash: TenantHash,
         caller_now_ns: i64,
-    ) -> Result<Vec<String>, Failure> {
+    ) -> Result<ravel_mcp::service::LogsIndexedKeys, Failure> {
         let deadline = self.remaining()?;
         self.audited(None)
             .logs_indexed_keys(tenant_hash, caller_now_ns, deadline)

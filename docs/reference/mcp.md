@@ -891,10 +891,23 @@ reaches the alert's traces through the service search. To avoid that, pass the
 same file to the query processes; under `--mode query` they then also take
 part in [evaluating the rules](../guides/alerting.md).
 
-**Without a `trace_id` index** (`index_trace_id` off) the logs phase reads by
-window and `service.name` instead, and says so in its `reasons` and in
-`warnings`. It does the same when the logs describe that answers the question
-failed or had no budget left; `found.logs_trace_id_indexed` is then null.
+**Whether logs index `trace_id`** is `found.logs_trace_id_indexed` in the
+`resolve` phase, taken from the tenant's configuration. It decides how the logs
+phase reads:
+
+| Value | Reported when | The logs phase |
+| --- | --- | --- |
+| `true` | the configuration has `index_trace_id` on | reads by trace id |
+| `false` | the configuration has it off, or the tenant has no configuration record | reads by window and `service.name` |
+| null | the logs describe that answers the question failed or had no budget or time left | reads by window and `service.name` |
+
+For `false` and null the logs phase gives the reason in its `reasons` and in
+`warnings`. Null also sets `coverage.complete` to `false`, and its reason is the
+describe's own. When the configuration read failed, or the stored record did
+not validate, and the process holds no earlier copy, the reason says that the
+tenant configuration could not be read. A process that does hold an earlier
+copy answers from it, `true` or `false`, and the `resolve` phase's `reasons`
+say that the configuration could not be refreshed.
 
 When a `trace_id` start has no `time_range` and `max_rows` cut its spans, the
 logs window comes from the spans that were read, so it may be short. The

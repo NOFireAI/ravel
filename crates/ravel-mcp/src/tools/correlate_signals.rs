@@ -665,8 +665,15 @@ impl<B: QueryBackend> Correlation<'_, B> {
                 .logs_indexed_keys(self.ctx.tenant_hash, self.ctx.now_ns)
                 .await
             {
-                Ok(keys) => {
-                    return match keys.iter().any(|key| key == TRACE_ID) {
+                Ok(indexed) => {
+                    if indexed.stale {
+                        phase.reasons.push(
+                            "the tenant configuration could not be refreshed, so whether logs \
+                             index trace_id comes from the last copy this process read"
+                                .to_string(),
+                        );
+                    }
+                    return match indexed.keys.iter().any(|key| key == TRACE_ID) {
                         true => TraceIndex::On,
                         false => TraceIndex::Off,
                     };
@@ -1767,6 +1774,7 @@ mod tests {
     use crate::cursor::{CURSOR_KEY_LEN, CursorKey};
     use crate::draft::Draft;
     use crate::envelope::Status;
+    use crate::service::LogsIndexedKeys;
     use ravel_types::Signal;
 
     const ALERT: &str = "00112233445566778899aabbccddeeff";
@@ -1910,7 +1918,9 @@ mod tests {
             ..Stub::default()
         };
         let keys = indexed.then(|| TRACE_ID.to_string()).into_iter().collect();
-        stub.indexed_keys.borrow_mut().push_back(Ok(keys));
+        stub.indexed_keys
+            .borrow_mut()
+            .push_back(Ok(LogsIndexedKeys { keys, stale: false }));
         stub
     }
 
@@ -2498,10 +2508,13 @@ mod tests {
     /// FLIP: `resolve` returning the describe's failure refuses the call.
     #[test]
     fn a_failed_logs_describe_keeps_the_resolved_episode() {
+        // What the server's backend answers for a configuration it never read.
+        let unread = "the tenant configuration could not be read or did not validate, and this \
+                      process holds no earlier copy of it; retry";
         let stub = stub(true);
         *stub.indexed_keys.borrow_mut() = [Err(Failure {
             class: FailureClass::Unavailable,
-            message: "store down".to_string(),
+            message: unread.to_string(),
             counter: None,
         })]
         .into();
@@ -2519,12 +2532,41 @@ mod tests {
         let resolve = phase(&envelope, "resolve");
         assert_eq!(resolve["found"]["rule_id"], json!(RULE));
         assert_eq!(resolve["found"]["logs_trace_id_indexed"], Value::Null);
-        assert!(reasons(&resolve).contains("store down"));
+        assert!(reasons(&resolve).contains(unread));
         let logs = phase(&envelope, "logs");
         assert_eq!(logs["asked"]["mode"], json!("service"));
         assert!(reasons(&logs).contains("is not known"), "{logs:?}");
-        assert!(reasons(&logs).contains("store down"), "{logs:?}");
+        assert!(reasons(&logs).contains(unread), "{logs:?}");
         assert!(!envelope.coverage.complete);
+    }
+
+    /// An answer from an earlier copy of the configuration is used, and said
+    /// to be one.
+    ///
+    /// FLIP: `trace_index` not reading `stale` leaves the reason out.
+    #[test]
+    fn a_stale_configuration_is_used_and_named() {
+        for stale in [true, false] {
+            let stub = stub(true);
+            *stub.indexed_keys.borrow_mut() = [Ok(LogsIndexedKeys {
+                keys: vec![TRACE_ID.to_string()],
+                stale,
+            })]
+            .into();
+            stub.trace.borrow_mut().push_back(Ok(spans(&[(1, 2)])));
+            stub.sql.borrow_mut().push_back(logs(1));
+            let envelope = call(json!({"trace_id": hex(&ONE)}), &stub);
+            let resolve = phase(&envelope, "resolve");
+            assert_eq!(resolve["found"]["logs_trace_id_indexed"], json!(true));
+            assert_eq!(
+                reasons(&resolve).contains("could not be refreshed"),
+                stale,
+                "{resolve:?}"
+            );
+            let logs = phase(&envelope, "logs");
+            assert_eq!(logs["asked"]["mode"], json!("trace_ids"));
+            assert!(envelope.coverage.complete);
+        }
     }
 
     /// The describe is not run once the alerts read used up the budget. With
