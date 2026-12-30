@@ -110,7 +110,12 @@ const DERIVED: &[(&str, &[&str])] = &[
     #[cfg(feature = "sql-explain")]
     (
         "sql explain",
-        &["--end", "--sql-aggregate-partitions", "--start"],
+        &[
+            "--end",
+            "--sql-aggregate-partitions",
+            "--sql-max-query-bytes",
+            "--start",
+        ],
     ),
     (
         "typed-attr-column set",
