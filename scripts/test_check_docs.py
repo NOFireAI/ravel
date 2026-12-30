@@ -433,9 +433,30 @@ class TestAdrLink(RepoCase):
         self.assertEqual(
             self.keys(header, {"0001": ("t", "Accepted (2026-09-19; not implemented)")}), [])
 
-    def test_date_not_directly_after_the_word_is_not_compared(self):
+    def test_words_between_the_status_word_and_the_date_do_not_hide_it(self):
+        between = "Status: Accepted (d4 missed; 2026-09-19)\n\nAmends: none"
+        direct = "Status: Accepted (2026-09-19)\n\nAmends: none"
+        want = [("0001", "index status cell does not carry the date 2026-09-19")]
+        for header, cell, expected in (
+                (between, "Accepted (2026-09-20)", want),
+                (direct, "Accepted (d4 missed; 2026-09-20)", want),
+                (between, "Accepted (d4 missed)", want),
+                (between, "Accepted (2026-09-19; d4 missed)", []),
+                (direct, "Accepted (d4 missed; 2026-09-19)", [])):
+            with self.subTest(header=header, cell=cell):
+                self.assertEqual(self.keys({"0001": header}, {"0001": ("t", cell)}), expected)
+
+    def test_only_the_first_date_at_each_end_is_compared(self):
+        header = {"0001": "Status: Accepted (2026-09-19); amended 2026-10-01\n\nAmends: none"}
         self.assertEqual(
-            self.keys({"0001": "Status: Accepted (d4 missed; 2026-09-19)\n\nAmends: none"}), [])
+            self.keys(header, {"0001": ("t", "Accepted (2026-09-19); built 2026-10-02")}), [])
+        self.assertEqual(
+            self.keys(header, {"0001": ("t", "Accepted (2026-10-01; decided 2026-09-19)")}),
+            [("0001", "index status cell does not carry the date 2026-09-19")])
+
+    def test_date_only_in_the_cell_is_silent(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN}, {"0001": ("t", "Accepted (2026-09-19)")}), [])
 
     def test_index_cell_without_the_amender_fires(self):
         records = {"0001": self.PLAIN + "\nAmended-by: ADR-0002, ADR-0003",
@@ -449,6 +470,33 @@ class TestAdrLink(RepoCase):
         self.assertEqual(
             self.keys(records, {"0001": ("t", "Accepted (#0002); amended by 0003"), **rest}),
             [("0001", "index status cell does not name 0002 (Amended-by)")])
+
+    def test_a_number_the_verb_does_not_govern_does_not_name_the_amender(self):
+        records = {"0067": self.PLAIN + "\nAmended-by: ADR-0076, ADR-1642",
+                   "0076": "Status: Accepted\n\nAmends: ADR-0067",
+                   "1642": "Status: Accepted\n\nAmends: ADR-0067"}
+        rest = {"0076": ("t", "Accepted"), "1642": ("t", "Accepted")}
+        missing = [("0067", "index status cell does not name 0076 (Amended-by)"),
+                   ("0067", "index status cell does not name 1642 (Amended-by)")]
+        for cell, want in (
+                ("Accepted; see 0076 and 1642", missing),
+                ("Accepted; superseded in part by 0076, 1642", None),
+                ("Accepted; amended by 1642; see 0076", missing[:1]),
+                ("Accepted; amended by 0076, 1642", []),
+                ("Accepted; amended by 0076 (2026-09-12), 1642 (2026-09-13)", [])):
+            with self.subTest(cell=cell):
+                got = self.keys(records, {"0067": ("t", cell), **rest})
+                if want is None:  # the other verb also trips the prose check
+                    self.assertEqual([k for k in got if k[0] == "0067"], missing)
+                else:
+                    self.assertEqual(got, want)
+
+    def test_frozen_row_still_names_its_superseder(self):
+        records = {"2023": self.PLAIN + "\nSuperseded-by: ADR-0002 (d1)",
+                   "0002": self.PLAIN + "\nSupersedes: ADR-2023 (d1)"}
+        self.assertEqual(
+            self.keys(records),
+            [("2023", "index status cell does not name 0002 (Superseded-by)")])
 
     def test_frozen_row_need_not_name_its_amenders_but_keeps_the_other_checks(self):
         records = {"2023": self.PLAIN + "\nAmended-by: ADR-0002",
@@ -476,7 +524,42 @@ class TestAdrLink(RepoCase):
                       {"0001": ("t", "Superseded by ADR-0002"), "0002": ("t", "Accepted")}),
             [])
 
+    def test_supersession_whole_at_one_end_and_scoped_at_the_other_fires(self):
+        for status, back, forward, whole, scoped in (
+                ("Accepted", " (d1)", "", "0002", "0001"),
+                ("Superseded", "", " (d1)", "0001", "0002")):
+            with self.subTest(back=back, forward=forward):
+                self.assertEqual(
+                    self.keys(
+                        {"0001": f"Status: {status}\n\nAmends: none\nSuperseded-by: ADR-0002{back}",
+                         "0002": self.PLAIN + f"\nSupersedes: ADR-0001{forward}"},
+                        {"0001": ("t", f"{status}; superseded by 0002"),
+                         "0002": ("t", "Accepted")}),
+                    [("0002", f"supersession of ADR-0001 is whole in ADR-{whole}, "
+                              f"scoped in ADR-{scoped}")])
+
+    def test_supersession_scopes_may_differ_in_words(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN + "\nSuperseded-by: ADR-0002 (section 1)",
+                       "0002": self.PLAIN + "\nSupersedes: ADR-0001 (d1)"},
+                      {"0001": ("t", "Accepted; superseded in part by 0002"),
+                       "0002": ("t", "Accepted")}), [])
+
+    def test_amendment_scope_at_one_end_only_is_allowed(self):
+        for back, forward in ((" (d1)", ""), ("", " (d1)")):
+            with self.subTest(back=back, forward=forward):
+                self.assertEqual(
+                    self.keys({"0001": self.PLAIN + f"\nAmended-by: ADR-0002{back}",
+                               "0002": f"Status: Accepted\n\nAmends: ADR-0001{forward}"},
+                              {"0001": ("t", "Accepted; amended by 0002"),
+                               "0002": ("t", "Accepted")}), [])
+
     # d. stragglers
+
+    def test_number_before_the_verb_is_not_read(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN,
+                       "0002": self.PLAIN + "\n\nCompanion to ADR-0001; amends its subset."}), [])
 
     def test_prose_in_each_direction_without_a_line_fires(self):
         for prose, kind in (("Amends ADR-0001.", "Amends"),

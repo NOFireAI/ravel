@@ -722,6 +722,8 @@ inverted index on cardinality grounds, and nothing here reopens that. The
 one exact-key use on metrics is the exemplar `trace_id` (ADR-0047), to which
 the section grammar would apply unchanged; its value ("which samples carry
 this trace") is narrow, and it is filed as a follow-up once spans ship.
+(ADR-3694 has since given metrics a leaf, see the metrics leaf amendment
+below.)
 
 ### The format-change procedure, answered
 
@@ -1644,3 +1646,17 @@ or more distinct ids, and a statement that names a second table, keep the
 one-hour default. Flight SQL keeps it for every statement.
 
 Refs: #5709, #2934
+
+## Amendment (2026-12-30, #5701): ADR-3694 gives metrics a `.kidx` leaf
+
+<!-- amendment-applies: sections="13. Metrics are out of scope, with a named follow-up" pointer="metrics leaf amendment" -->
+
+This is the metrics leaf amendment. Decision 13 says metrics are out of
+scope and that nothing here reopens ADR-0020's rejection of a label index.
+ADR-3694 (Accepted 2026-11-13) amends both: its decision 2 has the fold build
+a `label_value` leaf for metrics parts in this ADR's `.kidx` leaf object, and
+its Consequences say this section gains a pointer there. The leaf indexes the
+strings of an object's LABEL_DICT. It is not the exemplar `trace_id` index
+decision 13 names as the follow-up, which this amendment leaves as it was.
+
+Refs: #5701, #3694

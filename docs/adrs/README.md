@@ -283,11 +283,15 @@ Superseded-by: ADR-0066 (at first public release)
 - The parenthesis is an optional scope in free text, and may hold commas. It
   names the part of the older ADR, or a condition such as "when implemented".
 - A `Superseded-by` entry with no scope means the whole ADR is superseded, and
-  its status is Superseded.
+  its status is Superseded. A `Supersedes` entry and its line back both have a
+  scope or both have none. For `Amends` and `Amended-by`, a scope at one end
+  only is allowed.
 - The older ADR's status cell in the index names every ADR in its `Amended-by`
-  and `Superseded-by` lines, and carries the date of the file's status when the
-  file has one. ADR-2023's row is frozen by an owner decision and does not
-  name its amenders.
+  and `Superseded-by` lines, as a comma list right after "amended by" or
+  "superseded by". ADR-2023's row is frozen by owner ruling: only the names of
+  its `Amended-by` line are exempt.
+- When the file's `Status:` line has a date, the first date on that line is
+  also the first date in the status cell.
 - Prose such as "Amends ADR-1040" may stay in a header or an index row, and
   needs a structured line that matches it.
 
