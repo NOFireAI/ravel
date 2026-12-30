@@ -1396,6 +1396,16 @@ Issues #5490 and #5491 close when all three of these hold, and not before:
 3. The issue for the case with no wave is open and holds the figures of the
    reported part.
 
+**Result of run R10 (2026-12-31).** Every row under a band is met, none is
+void or undecided, nothing at 64 partitions is held and no stamp missed. The
+first wave stays, #5490 and #5491 are closed, and the hold on a release tag is
+lifted. Q82 reads 5 to 17 MB in 0.24 to 0.33 of the old order's time. Q901 at
+32 partitions takes 1.04 times the old order's time with the budget off and
+1.25 with it on, where the size order took 1.96 and 2.24. The wave does cost
+time there: the 95 percent interval of the 1.25 is 1.07 to 1.47. With 64 GET
+permits this tenant has no wave and Q82 reads what it read before (#5756). The
+readout is comment 8238022392 on issue #5480.
+
 Run R9's figures cannot stand in for condition 1, because they measure an
 order that is withdrawn. Condition 3 is there because the two issues close
 on cells that have a wave. On this tenant a server whose partition count and
