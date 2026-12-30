@@ -4029,6 +4029,25 @@ mod tests {
         assert_eq!(carried, Some(pushdown));
     }
 
+    /// `requires_trace_id` is not carried: the ticket's bytes, version byte
+    /// included, are those of the same pushdown without it, so every worker
+    /// that reads that ticket reads this one.
+    #[test]
+    fn requires_trace_id_changes_no_ticket_byte() {
+        let key = test_key();
+        let plain = sample_logs_pushdown();
+        let mut required = plain.as_logs().expect("logs block").clone();
+        required.requires_trace_id = true;
+        let carried = SlicePushdown::logs(&required);
+        assert_eq!(carried, plain);
+        let encode = |p: &SlicePushdown| {
+            sample_ticket()
+                .encode_with_pushdown(&key, Some(p))
+                .expect("encode")
+        };
+        assert_eq!(encode(&carried), encode(&plain));
+    }
+
     /// A prune-only `NumNotEq` arm is not carried (ADR-0095, prune-only
     /// not-equal amendment): the logs constructor drops it, the ticket encodes
     /// at the same version and bytes as without it, and every other prune arm

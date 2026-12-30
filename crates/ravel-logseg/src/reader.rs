@@ -8669,6 +8669,47 @@ mod tests {
         }
     }
 
+    /// Exact figures for the `TraceIdPresent` prune. Four two-record blocks:
+    /// 0 with trace ids, 1 with none, 2 mixed, 3 with none. The arm drops 1
+    /// and 3 as the prune list's member and inside an `And`, and as a
+    /// `content` arm it drops neither a block nor a row.
+    #[test]
+    fn trace_id_present_prunes_exactly_the_blocks_with_no_trace_id_page() {
+        let cfg = RlogConfig {
+            block_target_records: 2,
+            ..RlogConfig::default()
+        };
+        let traced = [true, true, false, false, false, true, false, false];
+        let recs = traced
+            .iter()
+            .enumerate()
+            .map(|(i, t)| LogRecord {
+                trace_id: t.then_some([i as u8; 16]),
+                span_id: Some([1; 8]),
+                ..rec(0, i as i64, "msg")
+            })
+            .collect();
+        let obj = build(cfg, recs);
+        let reader = RlogReader::new(&obj, &cfg).expect("open");
+        let all = Predicate::And(Vec::new());
+        for prune in [
+            Predicate::TraceIdPresent,
+            Predicate::And(vec![Predicate::TraceIdPresent]),
+        ] {
+            let (rows, stats) = reader.scan_pruned(&all, &[prune]).expect("scan");
+            assert_eq!(
+                rows.iter().map(|r| r.ts_ns).collect::<Vec<_>>(),
+                [0, 1, 4, 5]
+            );
+            assert_eq!((stats.blocks_total, stats.blocks_after_skip), (4, 2));
+            assert_eq!(stats.blocks_without_trace_id, 2);
+            assert_eq!(stats.blocks_scanned, 2);
+        }
+        let (rows, stats) = reader.scan(&Predicate::TraceIdPresent).expect("scan");
+        assert_eq!((rows.len(), stats.blocks_scanned), (8, 4));
+        assert_eq!(stats.blocks_without_trace_id, 0);
+    }
+
     /// Exact figures for the `NumNotEq` prune (ADR-0095, prune-only not-equal
     /// amendment). Eight two-record blocks; the arm is `code <> 0`. Blocks 0, 2,
     /// 5 and 7 resolve only `0` or NULL, so their stat is `[0, 0]` and they are

@@ -121,6 +121,10 @@ pub struct LogsTableProvider {
     /// Always `true` outside tests, which turn it off to compare against the
     /// unpushed scan.
     contains_pushdown: bool,
+    /// Whether [`TableProvider::scan`] prunes the blocks with no `trace_id`
+    /// page for a `trace_id IS NOT NULL` conjunct. Always `true` outside
+    /// tests, which turn it off to compare against the unpruned scan.
+    trace_id_presence_prune: bool,
     /// Whether [`TableProvider::scan`] hands the scan the
     /// [`LogsPushdown::row_filters`] conjuncts to evaluate on each batch it
     /// builds (ADR-0093, exact not-equal amendment). Always `true` outside
@@ -175,6 +179,7 @@ impl LogsTableProvider {
             speculative: None,
             stats_pruning: true,
             contains_pushdown: true,
+            trace_id_presence_prune: true,
             row_filter_pushdown: true,
             scan_executions: None,
             scan_budget,
@@ -388,6 +393,14 @@ impl LogsTableProvider {
     #[cfg(test)]
     pub(crate) fn with_contains_pushdown(mut self, contains_pushdown: bool) -> Self {
         self.contains_pushdown = contains_pushdown;
+        self
+    }
+
+    /// Turn the `trace_id IS NOT NULL` block prune off, so a test can compare
+    /// the rows and counters of the same query with and without it.
+    #[cfg(test)]
+    pub(crate) fn with_trace_id_presence_prune(mut self, on: bool) -> Self {
+        self.trace_id_presence_prune = on;
         self
     }
 
@@ -684,6 +697,7 @@ impl TableProvider for LogsTableProvider {
                 .content
                 .retain(|p| !matches!(p, ravel_logseg::Predicate::Contains { .. }));
         }
+        pushdown.requires_trace_id &= self.trace_id_presence_prune;
         // Projection pushdown reaches the reader (ADR-0087 decision 3): the
         // scan's output schema *is* the projection, and the resolved column set
         // stops the RLOG reader decoding the pages of columns nothing reads.

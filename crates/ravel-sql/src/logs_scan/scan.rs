@@ -85,9 +85,28 @@ impl PartitionCtx {
     /// the `ColumnSelection` always selects which chunks are FETCHED. An object
     /// whose declared version this build cannot read never reaches here at all;
     /// [`refuse_unreadable_version`] turns it away before any route is chosen.
+    ///
+    /// A segment [`Self::page_dir_decides_blocks`] names is routed by column
+    /// chunk whatever the projection's width.
     fn open_by_column_chunk(&self, seg: &SegmentRef) -> bool {
-        self.fetcher
-            .ranged_projection_pays(seg.object_size, self.projected_fraction)
+        self.page_dir_decides_blocks(seg)
+            || self
+                .fetcher
+                .ranged_projection_pays(seg.object_size, self.projected_fraction)
+    }
+
+    /// Whether PAGE_DIR can leave `seg` with no block to read: the query
+    /// carries a `TraceIdPresent` prune arm and `seg` is above
+    /// [`LogSegmentFetcher::plan_whole_object_bound`]. The ranged open reads
+    /// the directories first and moves no block byte of a segment with no
+    /// `trace_id` page; the whole-object open would read all of it. At or
+    /// under the bound the fetch layer reads the object whole on either route.
+    fn page_dir_decides_blocks(&self, seg: &SegmentRef) -> bool {
+        self.query
+            .prune
+            .iter()
+            .any(|p| matches!(p, Predicate::TraceIdPresent))
+            && self.fetcher.plans_segment(seg)
     }
 
     /// Record the read shape of one whole-segment fast-path open, on the route
@@ -371,8 +390,8 @@ fn open_segment_subset(
 /// block, so a whole-object read is optimal for a projection wide enough to
 /// want most of the object's bytes ([`PartitionCtx::open_by_column_chunk`]) and
 /// no plan phase or suffix probe is needed. A prune list holding only
-/// `NumNotEq` arms also takes this path; the open then drops the blocks whose
-/// skip-index stats rule the arm out, and the caller takes the survivor list
+/// `NumNotEq` and `TraceIdPresent` arms also takes this path; the open then drops the blocks whose
+/// skip-index stats or missing `trace_id` page rule an arm out, and the caller takes the survivor list
 /// from [`LogSegmentScan::survivor_block_indices`]. So does a content list
 /// holding only `Contains` and `BodyMatch` arms: `ctx.query` carries it into
 /// the open, the reader evaluates it per row of every block, and the caller
@@ -417,8 +436,8 @@ fn open_segment_whole(
 /// and no block-index subset: the plan phase pruned no block of this segment,
 /// so the ranged read's candidate set is the whole segment and the rows it
 /// yields are the rows [`open_segment_whole`] would have yielded. Under a
-/// `NumNotEq`-only prune list the open itself drops the blocks the arm rules
-/// out, in both entry points alike, and records the survivor list; a
+/// prune list of only `NumNotEq` and `TraceIdPresent` arms the open itself
+/// drops the blocks an arm rules out, in both entry points alike, and records the survivor list; a
 /// content list of only `Contains` and `BodyMatch` arms is evaluated per row
 /// by the reader in both alike.
 ///
@@ -1592,12 +1611,15 @@ impl LogScanStream {
 
     /// Whether the whole-segment fast path opens `seg`, taken now, ranged:
     /// [`PartitionCtx::open_by_column_chunk`]'s answer, unless the full
-    /// drain's sample decided for whole objects ([`DrainRoute`]).
+    /// drain's sample decided for whole objects ([`DrainRoute`]). The sample
+    /// says nothing about which segments hold a `trace_id` page, so it never
+    /// overrides [`PartitionCtx::page_dir_decides_blocks`].
     fn routes_ranged(&self, seg: &SegmentRef) -> bool {
-        self.ctx.open_by_column_chunk(seg)
-            && self
-                .drain_route()
-                .is_none_or(|route| route.decision() != Some(DrainDecision::Whole))
+        self.ctx.page_dir_decides_blocks(seg)
+            || (self.ctx.open_by_column_chunk(seg)
+                && self
+                    .drain_route()
+                    .is_none_or(|route| route.decision() != Some(DrainDecision::Whole)))
     }
 
     /// Tops up read-ahead behind a segment already being drained, when an

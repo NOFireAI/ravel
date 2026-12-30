@@ -1611,6 +1611,37 @@ mod tests {
         assert_eq!((p.ts_lo, p.ts_hi), (None, None));
     }
 
+    /// `trace_id IS NOT NULL` is extracted as a top-level conjunct, at any
+    /// nesting of `AND`, needs no `index_trace_id`, and is never `Exact`.
+    /// Under `OR` or `NOT`, as `IS NULL`, and on any other column it is not.
+    #[test]
+    fn trace_id_is_not_null_is_extracted_only_as_a_top_level_conjunct() {
+        let present = || col("trace_id").is_not_null();
+        let other = || col("severity_num").gt(lit(5));
+        for filter in [
+            present(),
+            and(present(), other()),
+            and(other(), and(other(), present())),
+        ] {
+            let p = extract_logs(std::slice::from_ref(&filter), &[]);
+            assert!(p.requires_trace_id, "{filter}");
+            assert_eq!(p.scan_prune(), vec![Predicate::TraceIdPresent], "{filter}");
+            assert!(!filter_is_exact(&filter, &[]), "{filter}");
+        }
+        for filter in [
+            or(present(), other()),
+            or(present(), present()),
+            Expr::Not(Box::new(present())),
+            Expr::Not(Box::new(and(present(), other()))),
+            col("trace_id").is_null(),
+            col("span_id").is_not_null(),
+        ] {
+            let p = extract_logs(std::slice::from_ref(&filter), &[]);
+            assert_eq!(p, LogsPushdown::default(), "{filter}");
+            assert!(p.scan_prune().is_empty(), "{filter}");
+        }
+    }
+
     #[test]
     fn has_word_becomes_content_predicate() {
         let e = has_word_udf().call(vec![col("body"), lit("timeout")]);

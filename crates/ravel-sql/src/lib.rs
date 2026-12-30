@@ -133,6 +133,8 @@ mod sum;
 mod sum_plus;
 mod top_keys;
 mod trace_id_planner;
+#[cfg(test)]
+mod trace_id_presence_tests;
 mod udf;
 mod validate;
 mod value_typed_results;
