@@ -218,6 +218,7 @@ async fn install_head_and_stats(store: &dyn ObjectStoreBackend, segments: &[Colu
         created_unix_ns: 0,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     let head_bytes = encode_head(&head).expect("encode head");
     store
@@ -578,6 +579,7 @@ async fn plan_pinned_loads_stats_when_ingest_hour_diverges_from_event_time() {
         created_unix_ns: 0,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     let head_bytes = encode_head(&head).expect("encode head");
     store

@@ -318,6 +318,7 @@ async fn read_head(
 ) -> ravel_proto::catalog::v1::SnapshotHead {
     let got = get_full(store, &head_key_for(signal)).await;
     ravel_catalog::decode_head(got.as_ref()).expect("HEAD decodes")
+    rollups: None,
 }
 
 /// The part keys the current HEAD of `signal` names.

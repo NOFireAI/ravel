@@ -1,0 +1,541 @@
+//! The rollup part (`.rday`): the RRD1 envelope, the dictionary and row index
+//! a reader GETs together, and one checksummed rows block per series.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use prost::Message;
+use ravel_proto::catalog::v1::{RollupHourSources, RollupPartHeader};
+use ravel_types::{Label, LabelSet, SeriesId, TenantHash};
+
+use super::row::{decode_hour_rows, encode_hour_rows};
+use super::{
+    CRC_LEN, Cursor, PREFIX_LEN, ROLLUP_HOURS_PER_DAY, ROLLUP_PART_FORMAT_VERSION,
+    ROLLUP_PART_MAGIC, ROLLUP_RESOLUTION_SECONDS, RollupFormatError, RollupHourRows, check_day,
+    check_header, check_ingest_hours, fixed, metrics_signal, put_len, put_uvarint, read_envelope,
+    seal, unseal, write_envelope,
+};
+use crate::fold::rollup_part_object_key;
+
+/// Bytes of one row-index entry: series id, offset, length, crc32c.
+const ROW_INDEX_ENTRY_LEN: usize = 16 + 8 + 4 + 4;
+
+/// The fewest bytes of a dictionary series record: its id and a label count.
+const MIN_SERIES_LEN: usize = 16 + 1;
+
+/// A series' identity and labels, `__name__` included. The id is not checked
+/// against the labels: that needs the tenant id, which the catalog does not
+/// store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupSeries {
+    pub series_id: SeriesId,
+    pub labels: LabelSet,
+}
+
+/// One series of a part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupSeriesRows {
+    pub series: RollupSeries,
+    pub hours: RollupHourRows,
+}
+
+/// The content of a rollup part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupPart {
+    pub tenant_hash: [u8; 16],
+    /// UTC event day, unix days.
+    pub day: u32,
+    /// The ingest hours (unix hours, both inclusive) the sources sit in.
+    pub min_ingest_hour: u32,
+    pub max_ingest_hour: u32,
+    /// Per event hour, the content hash of each source snapshot entry,
+    /// strictly ascending. 24 lists.
+    pub hour_sources: Vec<Vec<[u8; 32]>>,
+    /// Strictly ascending by series id once decoded; the encoder sorts.
+    pub series: Vec<RollupSeriesRows>,
+}
+
+/// What a manifest records about a part: enough to GET its dictionary and row
+/// index, and through them any series' rows, with no footer or header read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupPartRef {
+    pub key: String,
+    pub blake3: [u8; 32],
+    pub size: u64,
+    pub first_series_id: SeriesId,
+    pub last_series_id: SeriesId,
+    pub dictionary_offset: u64,
+    pub dictionary_len: u64,
+    pub row_index_offset: u64,
+    pub row_index_len: u64,
+}
+
+/// An encoded part and the manifest entry that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedRollupPart {
+    pub bytes: Vec<u8>,
+    pub part_ref: RollupPartRef,
+}
+
+/// Where one series' rows block lies in the object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollupRowIndexEntry {
+    pub series_id: SeriesId,
+    offset: u64,
+    len: u32,
+    crc32c: u32,
+}
+
+impl RollupRowIndexEntry {
+    /// The byte range of the series' rows block.
+    pub fn rows_range(&self) -> Range<u64> {
+        self.offset..self.offset + u64::from(self.len)
+    }
+}
+
+/// The dictionary and row index of a part, entry `i` of each naming the same
+/// series.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedRollupCatalog {
+    pub series: Vec<RollupSeries>,
+    pub row_index: Vec<RollupRowIndexEntry>,
+}
+
+/// blake3 of an event hour's source list: the 32-byte content hashes in
+/// ascending order, concatenated. Refuses a list that is not strictly
+/// ascending.
+pub fn rollup_coverage_digest(sources: &[[u8; 32]]) -> Option<[u8; 32]> {
+    ascending(sources).then(|| *blake3::hash(sources.as_flattened()).as_bytes())
+}
+
+fn ascending<T: Ord>(items: &[T]) -> bool {
+    items.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn check_sources(sources: &[Vec<[u8; 32]>]) -> Result<(), RollupFormatError> {
+    if sources.len() != ROLLUP_HOURS_PER_DAY {
+        return Err(RollupFormatError::BadLen {
+            field: "hour_sources",
+            expected: ROLLUP_HOURS_PER_DAY,
+            actual: sources.len(),
+        });
+    }
+    match sources.iter().position(|hour| !ascending(hour)) {
+        Some(hour) => Err(RollupFormatError::SourcesNotAscending { hour }),
+        None => Ok(()),
+    }
+}
+
+impl RollupPartRef {
+    /// The one range a reader GETs first: the dictionary and the row index,
+    /// which are adjacent.
+    pub fn catalog_range(&self) -> Range<u64> {
+        self.dictionary_offset..self.rows_offset()
+    }
+
+    /// Where the first rows block starts: right after the row index.
+    fn rows_offset(&self) -> u64 {
+        self.row_index_offset + self.row_index_len
+    }
+
+    /// Checks the ranges and the series-id order, so [`Self::catalog_range`]
+    /// cannot overflow and lies inside the object.
+    pub(super) fn check(&self) -> Result<(), RollupFormatError> {
+        let end = |offset: u64, len: u64, section| {
+            offset
+                .checked_add(len)
+                .ok_or(RollupFormatError::SectionBounds { section })
+        };
+        let dictionary = "dictionary";
+        let dictionary_end = end(self.dictionary_offset, self.dictionary_len, dictionary)?;
+        if self.dictionary_offset < (PREFIX_LEN + CRC_LEN) as u64
+            || dictionary_end != self.row_index_offset
+        {
+            return Err(RollupFormatError::SectionBounds {
+                section: dictionary,
+            });
+        }
+        let row_index = "row index";
+        if end(self.row_index_offset, self.row_index_len, row_index)? >= self.size {
+            return Err(RollupFormatError::SectionBounds { section: row_index });
+        }
+        if self.first_series_id > self.last_series_id {
+            return Err(RollupFormatError::SeriesRangeInverted);
+        }
+        Ok(())
+    }
+
+    /// Decodes the bytes of [`Self::catalog_range`]. Each section is checked
+    /// under its own checksum, the two must name the same series, the series
+    /// must span exactly this part's id range, and the rows blocks must tile
+    /// the rest of the object.
+    pub fn decode_catalog(&self, bytes: &[u8]) -> Result<DecodedRollupCatalog, RollupFormatError> {
+        self.check()?;
+        if bytes.len() as u64 != self.dictionary_len + self.row_index_len {
+            return Err(RollupFormatError::Truncated);
+        }
+        let split = usize::try_from(self.dictionary_len)
+            .ok()
+            .and_then(|at| bytes.split_at_checked(at));
+        let (dictionary, row_index) = split.ok_or(RollupFormatError::Truncated)?;
+        let series = decode_dictionary(dictionary)?;
+        let row_index = decode_row_index(row_index, self.rows_offset(), self.size)?;
+        if series.len() != row_index.len() {
+            return Err(RollupFormatError::CountMismatch {
+                field: "row index",
+                declared: row_index.len() as u64,
+                actual: series.len() as u64,
+            });
+        }
+        if let Some(index) = series
+            .iter()
+            .zip(&row_index)
+            .position(|(series, entry)| series.series_id != entry.series_id)
+        {
+            return Err(RollupFormatError::RowIndexSeriesMismatch { series: index });
+        }
+        let ends = series.first().zip(series.last());
+        if ends.map(|(first, last)| (first.series_id, last.series_id))
+            != Some((self.first_series_id, self.last_series_id))
+        {
+            return Err(RollupFormatError::SeriesRangeMismatch);
+        }
+        Ok(DecodedRollupCatalog { series, row_index })
+    }
+}
+
+/// Decodes one series' rows from the bytes of
+/// [`RollupRowIndexEntry::rows_range`], `day` being the day the manifest names
+/// the part under. Checks the block against the row index's checksum, then
+/// validates every row.
+pub fn decode_rollup_series_rows(
+    day: u32,
+    entry: &RollupRowIndexEntry,
+    bytes: &[u8],
+) -> Result<RollupHourRows, RollupFormatError> {
+    check_day(day)?;
+    if bytes.len() as u64 != u64::from(entry.len) {
+        return Err(RollupFormatError::Truncated);
+    }
+    if crc32c::crc32c(bytes) != entry.crc32c {
+        return Err(RollupFormatError::ChecksumMismatch { section: "rows" });
+    }
+    decode_hour_rows(day, bytes)
+}
+
+fn encode_dictionary(series: &[&RollupSeriesRows]) -> Result<Vec<u8>, RollupFormatError> {
+    let strings: BTreeSet<&str> = series
+        .iter()
+        .flat_map(|s| s.series.labels.iter())
+        .flat_map(|label| [label.name.as_str(), label.value.as_str()])
+        .collect();
+    let strings: Vec<&str> = strings.into_iter().collect();
+    let mut out = Vec::new();
+    put_len(&mut out, "dictionary strings", strings.len())?;
+    for string in &strings {
+        put_uvarint(&mut out, string.len() as u64);
+        out.extend_from_slice(string.as_bytes());
+    }
+    put_len(&mut out, "dictionary series", series.len())?;
+    for (index, row) in series.iter().enumerate() {
+        out.extend_from_slice(&row.series.series_id.0);
+        put_uvarint(&mut out, row.series.labels.len() as u64);
+        for label in row.series.labels.iter() {
+            for string in [&label.name, &label.value] {
+                let at = strings.binary_search(&string.as_str()).map_err(|at| {
+                    RollupFormatError::StringRefOutOfRange {
+                        series: index,
+                        string: at as u64,
+                    }
+                })?;
+                put_uvarint(&mut out, at as u64);
+            }
+        }
+    }
+    seal(&mut out, 0);
+    Ok(out)
+}
+
+fn decode_dictionary(bytes: &[u8]) -> Result<Vec<RollupSeries>, RollupFormatError> {
+    let mut cursor = Cursor::new(unseal("dictionary", bytes)?);
+    let string_count = cursor.count(1)?;
+    let mut strings: Vec<&str> = Vec::with_capacity(string_count);
+    for index in 0..string_count {
+        let len = usize::try_from(cursor.uvarint()?).map_err(|_| RollupFormatError::Truncated)?;
+        let string = std::str::from_utf8(cursor.take(len)?)
+            .map_err(|_| RollupFormatError::StringNotUtf8 { index })?;
+        if strings.last().is_some_and(|previous| *previous >= string) {
+            return Err(RollupFormatError::StringsNotAscending { index });
+        }
+        strings.push(string);
+    }
+    let series_count = cursor.count(MIN_SERIES_LEN)?;
+    if series_count == 0 {
+        return Err(RollupFormatError::NoSeries);
+    }
+    let mut series: Vec<RollupSeries> = Vec::with_capacity(series_count);
+    for index in 0..series_count {
+        let series_id = SeriesId(cursor.array()?);
+        if series.last().is_some_and(|p| p.series_id >= series_id) {
+            return Err(RollupFormatError::SeriesNotAscending { index });
+        }
+        let label_count = cursor.uvarint()?;
+        cursor.check_room(label_count, 2)?;
+        let mut labels: Vec<Label> = Vec::with_capacity(label_count as usize);
+        for _ in 0..label_count {
+            let mut string = || {
+                let at = cursor.uvarint()?;
+                usize::try_from(at)
+                    .ok()
+                    .and_then(|at| strings.get(at))
+                    .map(|s| s.to_string())
+                    .ok_or(RollupFormatError::StringRefOutOfRange {
+                        series: index,
+                        string: at,
+                    })
+            };
+            let (name, value) = (string()?, string()?);
+            if labels.last().is_some_and(|previous| previous.name >= name) {
+                return Err(RollupFormatError::LabelsNotAscending { series: index });
+            }
+            labels.push(Label { name, value });
+        }
+        let labels = LabelSet::new(labels)
+            .map_err(|_| RollupFormatError::LabelsNotAscending { series: index })?;
+        series.push(RollupSeries { series_id, labels });
+    }
+    cursor.finish()?;
+    Ok(series)
+}
+
+/// `rows_offset` is where the first block has to start and `size` where the
+/// last one has to end, so no byte of the object is outside every checksum.
+fn decode_row_index(
+    bytes: &[u8],
+    rows_offset: u64,
+    size: u64,
+) -> Result<Vec<RollupRowIndexEntry>, RollupFormatError> {
+    let mut cursor = Cursor::new(unseal("row index", bytes)?);
+    let count = cursor.count(ROW_INDEX_ENTRY_LEN)?;
+    let mut entries: Vec<RollupRowIndexEntry> = Vec::with_capacity(count);
+    let mut next = rows_offset;
+    for index in 0..count {
+        let entry = RollupRowIndexEntry {
+            series_id: SeriesId(cursor.array()?),
+            offset: cursor.u64()?,
+            len: cursor.u32()?,
+            crc32c: cursor.u32()?,
+        };
+        if entries
+            .last()
+            .is_some_and(|p| p.series_id >= entry.series_id)
+        {
+            return Err(RollupFormatError::SeriesNotAscending { index });
+        }
+        if entry.offset != next {
+            return Err(RollupFormatError::SectionBounds { section: "rows" });
+        }
+        next = next
+            .checked_add(u64::from(entry.len))
+            .filter(|end| *end <= size)
+            .ok_or(RollupFormatError::SectionBounds { section: "rows" })?;
+        entries.push(entry);
+    }
+    cursor.finish()?;
+    if next != size {
+        return Err(RollupFormatError::SectionBounds { section: "rows" });
+    }
+    Ok(entries)
+}
+
+/// Encodes a rollup part. The series are sorted by id first, so their order
+/// in `part` does not change the bytes. Refuses whatever the decoder refuses,
+/// and a count that does not fit its 4 bytes.
+pub fn encode_rollup_part(part: &RollupPart) -> Result<EncodedRollupPart, RollupFormatError> {
+    encode_with(part, encode_hour_rows)
+}
+
+/// [`encode_rollup_part`] with the rows encoder given, so a test can write a
+/// block the real one refuses.
+pub(super) fn encode_with(
+    part: &RollupPart,
+    encode_rows: impl Fn(u32, &RollupHourRows) -> Result<Vec<u8>, RollupFormatError>,
+) -> Result<EncodedRollupPart, RollupFormatError> {
+    check_day(part.day)?;
+    check_ingest_hours(part.min_ingest_hour, part.max_ingest_hour)?;
+    check_sources(&part.hour_sources)?;
+    let mut series: Vec<&RollupSeriesRows> = part.series.iter().collect();
+    series.sort_by_key(|s| s.series.series_id);
+    if let Some(at) = series
+        .windows(2)
+        .position(|pair| pair[0].series.series_id == pair[1].series.series_id)
+    {
+        return Err(RollupFormatError::SeriesNotAscending { index: at + 1 });
+    }
+    let (Some(first), Some(last)) = (series.first(), series.last()) else {
+        return Err(RollupFormatError::NoSeries);
+    };
+    let (first_series_id, last_series_id) = (first.series.series_id, last.series.series_id);
+
+    let dictionary = encode_dictionary(&series)?;
+    let blocks = series
+        .iter()
+        .map(|s| encode_rows(part.day, &s.hours))
+        .collect::<Result<Vec<_>, _>>()?;
+    let row_index_len = 4 + series.len() * ROW_INDEX_ENTRY_LEN + CRC_LEN;
+    let mut series_count = Vec::with_capacity(4);
+    put_len(&mut series_count, "row index", series.len())?;
+
+    let header = RollupPartHeader {
+        format_version: u32::from(ROLLUP_PART_FORMAT_VERSION),
+        tenant_hash: part.tenant_hash.to_vec(),
+        signal: metrics_signal(),
+        day: part.day,
+        resolution_seconds: ROLLUP_RESOLUTION_SECONDS,
+        series_count: series.len() as u32,
+        first_series_id: first_series_id.0.to_vec(),
+        last_series_id: last_series_id.0.to_vec(),
+        dictionary_len: dictionary.len() as u64,
+        row_index_len: row_index_len as u64,
+        rows_len: blocks.iter().map(|block| block.len() as u64).sum(),
+        min_ingest_hour: part.min_ingest_hour,
+        max_ingest_hour: part.max_ingest_hour,
+        hour_sources: part
+            .hour_sources
+            .iter()
+            .map(|sources| RollupHourSources {
+                content_hash: sources.iter().map(|hash| hash.to_vec()).collect(),
+            })
+            .collect(),
+    };
+    let mut bytes = write_envelope(
+        ROLLUP_PART_MAGIC,
+        ROLLUP_PART_FORMAT_VERSION,
+        &header.encode_to_vec(),
+    )?;
+    let dictionary_offset = bytes.len() as u64;
+    bytes.extend_from_slice(&dictionary);
+    let row_index_start = bytes.len();
+    let row_index_offset = row_index_start as u64;
+    bytes.extend_from_slice(&series_count);
+    let mut offset = row_index_offset + row_index_len as u64;
+    for (s, block) in series.iter().zip(&blocks) {
+        bytes.extend_from_slice(&s.series.series_id.0);
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        put_len(&mut bytes, "rows block", block.len())?;
+        bytes.extend_from_slice(&crc32c::crc32c(block).to_le_bytes());
+        offset += block.len() as u64;
+    }
+    seal(&mut bytes, row_index_start);
+    blocks
+        .iter()
+        .for_each(|block| bytes.extend_from_slice(block));
+
+    let blake3 = *blake3::hash(&bytes).as_bytes();
+    let part_ref = RollupPartRef {
+        key: rollup_part_object_key(&TenantHash(part.tenant_hash), part.day, &blake3),
+        blake3,
+        size: bytes.len() as u64,
+        first_series_id,
+        last_series_id,
+        dictionary_offset,
+        dictionary_len: dictionary.len() as u64,
+        row_index_offset,
+        row_index_len: row_index_len as u64,
+    };
+    Ok(EncodedRollupPart { bytes, part_ref })
+}
+
+/// Decodes and validates a whole rollup part. Every byte is untrusted and
+/// every byte lies under a checksum this checks.
+pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError> {
+    let (header, dictionary_start) = read_envelope(
+        "rollup part",
+        ROLLUP_PART_MAGIC,
+        ROLLUP_PART_FORMAT_VERSION,
+        bytes,
+    )?;
+    let header = RollupPartHeader::decode(header).map_err(|e| RollupFormatError::ProtoDecode {
+        section: "header",
+        detail: e.to_string(),
+    })?;
+    check_header(
+        header.format_version,
+        ROLLUP_PART_FORMAT_VERSION,
+        header.signal,
+        header.resolution_seconds,
+    )?;
+    check_day(header.day)?;
+    check_ingest_hours(header.min_ingest_hour, header.max_ingest_hour)?;
+    let tenant_hash = fixed("tenant_hash", &header.tenant_hash)?;
+    let hour_sources = header
+        .hour_sources
+        .iter()
+        .map(|hour| {
+            let hashes = hour.content_hash.iter();
+            hashes.map(|hash| fixed("content_hash", hash)).collect()
+        })
+        .collect::<Result<Vec<Vec<[u8; 32]>>, _>>()?;
+    check_sources(&hour_sources)?;
+
+    let size = bytes.len() as u64;
+    let dictionary_offset = dictionary_start as u64;
+    let row_index_offset = dictionary_offset
+        .checked_add(header.dictionary_len)
+        .ok_or(RollupFormatError::Truncated)?;
+    let rows_offset = row_index_offset
+        .checked_add(header.row_index_len)
+        .ok_or(RollupFormatError::Truncated)?;
+    let end = rows_offset
+        .checked_add(header.rows_len)
+        .ok_or(RollupFormatError::Truncated)?;
+    if end > size {
+        return Err(RollupFormatError::Truncated);
+    }
+    if end < size {
+        return Err(RollupFormatError::TrailingBytes);
+    }
+    let blake3 = *blake3::hash(bytes).as_bytes();
+    let part_ref = RollupPartRef {
+        key: rollup_part_object_key(&TenantHash(tenant_hash), header.day, &blake3),
+        blake3,
+        size,
+        first_series_id: SeriesId(fixed("first_series_id", &header.first_series_id)?),
+        last_series_id: SeriesId(fixed("last_series_id", &header.last_series_id)?),
+        dictionary_offset,
+        dictionary_len: header.dictionary_len,
+        row_index_offset,
+        row_index_len: header.row_index_len,
+    };
+    let range = |range: Range<u64>| {
+        let start = usize::try_from(range.start).ok()?;
+        bytes.get(start..usize::try_from(range.end).ok()?)
+    };
+    let catalog = range(part_ref.catalog_range()).ok_or(RollupFormatError::Truncated)?;
+    let catalog = part_ref.decode_catalog(catalog)?;
+    if catalog.series.len() as u64 != u64::from(header.series_count) {
+        return Err(RollupFormatError::CountMismatch {
+            field: "series_count",
+            declared: header.series_count.into(),
+            actual: catalog.series.len() as u64,
+        });
+    }
+    let series = catalog
+        .series
+        .into_iter()
+        .zip(&catalog.row_index)
+        .map(|(series, entry)| {
+            let block = range(entry.rows_range()).ok_or(RollupFormatError::Truncated)?;
+            let hours = decode_rollup_series_rows(header.day, entry, block)?;
+            Ok(RollupSeriesRows { series, hours })
+        })
+        .collect::<Result<Vec<_>, RollupFormatError>>()?;
+    Ok(RollupPart {
+        tenant_hash,
+        day: header.day,
+        min_ingest_hour: header.min_ingest_hour,
+        max_ingest_hour: header.max_ingest_hour,
+        hour_sources,
+        series,
+    })
+}

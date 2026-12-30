@@ -294,6 +294,7 @@ async fn put_head(store: &dyn ObjectStoreBackend, entries: Vec<SnapshotEntry>) {
         created_unix_ns: ACK_NS + 3 * NS,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     head.format_version = ravel_catalog::head_format_version_for(&head);
     let bytes = ravel_catalog::encode_head(&head).expect("encode head");

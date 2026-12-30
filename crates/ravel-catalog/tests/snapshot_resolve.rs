@@ -1255,6 +1255,7 @@ async fn signal_mismatched_head_is_not_cached_and_warns_on_every_resolve() {
         created_unix_ns: 0,
         postings: None,
         shard_generation_count: 1,
+        rollups: None,
     };
     let bytes = ravel_catalog::encode_head(&logs_head).expect("encode a Logs HEAD");
     let (head_gets, warnings) = resolve_thrice_over_head(bytes, "HEAD signal mismatch").await;

@@ -1894,6 +1894,7 @@ mod tests {
             folder_id: vec![0x33; 16],
             created_unix_ns: 0,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_key = crate::fold::head_key(head_tenant, Signal::Logs);
         store

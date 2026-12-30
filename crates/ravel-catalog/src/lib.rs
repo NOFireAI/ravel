@@ -92,7 +92,7 @@ pub use fold::{
     FOLD_CATALOG_FAMILIES, FoldCompatRefusal, FoldKeyIndexTotals, FoldReport,
     METRICS_LABEL_VALUE_FIELD, PostingsBuildError, RefoldRequest, SeriesIndexOverCapPart,
     Transaction, fetch_segment_names, fold_key_index_totals, fold_read_versions,
-    fold_write_version,
+    fold_write_version, rollup_manifest_object_key, rollup_part_object_key,
 };
 pub use get_tally::tallied_get;
 pub use head_identity::HeadIdentity;
@@ -138,12 +138,13 @@ pub use snapshot_format::{
     CatalogPartKind, ColumnStatsHeaderPeek, ColumnStatsLimits,
     DEFAULT_MAX_COLUMN_DICTIONARY_ENTRIES, DEFAULT_MAX_COLUMN_STATS_BYTES,
     DEFAULT_MAX_POSTINGS_BYTES, DEFAULT_MAX_SNAPSHOT_PART_BYTES, DecodedColumnStats, DecodedPart,
-    DecodedPostings, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2, HEAD_FORMAT_VERSIONS, MAGIC,
-    NamePostings, NewerPartVersion, PartLimits, PostingsLimits, SnapshotFormatError, VERSION,
-    column_stats_segments_concat, decode_column_stats, decode_column_stats_filtered,
-    decode_column_stats_header, decode_head, decode_part, decode_postings, encode_column_stats_v3,
-    encode_head, encode_part, encode_part_with_count_indexes, encode_postings,
-    head_format_version_for, head_format_version_is_newer, validate_min_max_presence,
+    DecodedPostings, HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2,
+    HEAD_FORMAT_VERSION_3, HEAD_FORMAT_VERSIONS, MAGIC, NamePostings, NewerPartVersion, PartLimits,
+    PostingsLimits, SnapshotFormatError, VERSION, column_stats_segments_concat,
+    decode_column_stats, decode_column_stats_filtered, decode_column_stats_header, decode_head,
+    decode_part, decode_postings, encode_column_stats_v3, encode_head, encode_part,
+    encode_part_with_count_indexes, encode_postings, head_format_version_for,
+    head_format_version_is_newer, validate_min_max_presence,
 };
 pub use snapshot_format::{
     DEFAULT_MAX_KEY_INDEX_LEAF_BODY_BYTES, EncodedKeyIndexLeaf, KEY_INDEX_LEAF_FORMAT_VERSION,
@@ -170,6 +171,16 @@ pub use snapshot_format::{
     select_key_index_slice, series_label_pair_bytes, series_label_pair_key8,
     split_key_index_entries, split_key_index_postings, verify_key_index_leaf,
     verify_key_index_posting_leaf_frames,
+};
+pub use snapshot_format::{
+    DecodedRollupCatalog, EncodedRollupManifest, EncodedRollupPart, ROLLUP_HOURS_PER_DAY,
+    ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,
+    ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC, ROLLUP_RESOLUTION_SECONDS, RollupDay,
+    RollupFloatRow, RollupFloatSample, RollupFormatError, RollupHistogram, RollupHistogramRow,
+    RollupHistogramSample, RollupHourRow, RollupHourRows, RollupManifest, RollupPart,
+    RollupPartRef, RollupRowDefect, RollupRowIndexEntry, RollupSchemaFamily, RollupSeries,
+    RollupSeriesRows, decode_rollup_manifest, decode_rollup_part, decode_rollup_series_rows,
+    encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest,
 };
 pub use tenant_config::{
     BloomScope, ClusteringBucketWidth, ClusteringKey, ClusteringKeyState, DeclaredColumnType,

@@ -1469,6 +1469,7 @@ mod tests {
             created_unix_ns: 1,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = ravel_catalog::encode_head(&head).expect("encode HEAD");
         store

@@ -127,6 +127,10 @@ pub enum SnapshotFormatError {
         "head format_version {format_version} does not match its content, which requires {required}"
     )]
     HeadVersionContentMismatch { format_version: u32, required: u32 },
+    #[error("head rollups ref blake3 must be 32 bytes, got {0}")]
+    BadRollupRefBlake3Len(usize),
+    #[error("head rollups ref has an empty key")]
+    EmptyRollupRefKey,
     #[error("head part[{index}] min_hour {min_hour} exceeds its watermark_hour {watermark}")]
     PartRefRangeInverted {
         index: usize,
@@ -434,6 +438,8 @@ impl SnapshotFormatError {
             | SnapshotFormatError::RetiredHoursNotAscending { .. }
             | SnapshotFormatError::RetiredHourOutsidePart { .. }
             | SnapshotFormatError::HeadVersionContentMismatch { .. }
+            | SnapshotFormatError::BadRollupRefBlake3Len(_)
+            | SnapshotFormatError::EmptyRollupRefKey
             | SnapshotFormatError::PartRefRangeInverted { .. }
             | SnapshotFormatError::PartsNotSortedByMinHour { .. }
             | SnapshotFormatError::PartRangesOverlap { .. }
@@ -602,7 +608,7 @@ mod tests {
         let newer = [
             SnapshotFormatError::UnsupportedVersion(VERSION + 1),
             SnapshotFormatError::UnsupportedLevel(MAX_ENTRY_LEVEL + 1),
-            SnapshotFormatError::UnsupportedHeadVersion(3),
+            SnapshotFormatError::UnsupportedHeadVersion(4),
             SnapshotFormatError::PostingsUnsupportedVersion(POSTINGS_VERSION + 1),
             SnapshotFormatError::ColumnStatsUnsupportedVersion(column_stats_max + 1),
             SnapshotFormatError::ColumnStatsUnknownDeclaredType {

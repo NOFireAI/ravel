@@ -245,6 +245,7 @@ async fn fold_head(store: &Arc<MemoryStore>, now_ns: i64) {
 
 fn decode_head(bytes: &[u8]) -> ravel_proto::catalog::v1::SnapshotHead {
     ravel_catalog::decode_head(bytes).expect("HEAD decodes")
+    rollups: None,
 }
 
 // --- decision 3: the condition, term by term -------------------------------

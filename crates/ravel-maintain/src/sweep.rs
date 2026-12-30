@@ -7471,6 +7471,7 @@ mod tests {
             created_unix_ns: 0,
             postings,
             shard_generation_count: 1,
+            rollups: None,
         };
         let bytes = ravel_catalog::encode_head(&head).expect("valid HEAD encodes");
         store
@@ -7536,6 +7537,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let bytes = ravel_catalog::encode_head(&head).expect("valid HEAD encodes");
         let stale_ref = SnapshotColumnStatsPartRef {
@@ -9048,6 +9050,7 @@ mod tests {
                 created_unix_ns: 0,
                 postings: None,
                 shard_generation_count: 1,
+                rollups: None,
             };
             Bytes::from(ravel_catalog::encode_head(&head).expect("valid swapped HEAD"))
         };
@@ -9734,6 +9737,7 @@ mod tests {
             created_unix_ns: 1,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(

@@ -45,14 +45,14 @@ use crate::error::CatalogError;
 use crate::head_identity::canonical_head_digest;
 use crate::provisioning::{DEFAULT_SCAN_SLACK_HOURS, ShardGeneration, scan_count};
 use crate::snapshot_format::{
-    self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSIONS,
-    KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEncodeError,
-    KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexLeafSummary, KeyIndexSlice,
-    NamePostings, NewerPartVersion, PartLimits, SnapshotFormatError, choose_slice_cut,
-    column_stats_segments_concat, encode_key_index_leaf, encoded_entry_len,
-    key_index_leaf_format_version, key_index_leaf_prefix_range, key_index_leaf_version_accepted,
-    key_index_leaf_version_is_newer, select_key_index_slice, split_key_index_entries,
-    verify_key_index_leaf_frames,
+    self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_1,
+    HEAD_FORMAT_VERSIONS, KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3,
+    KeyIndexLeafEncodeError, KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits,
+    KeyIndexLeafSummary, KeyIndexSlice, NamePostings, NewerPartVersion, PartLimits,
+    SnapshotFormatError, choose_slice_cut, column_stats_segments_concat, encode_key_index_leaf,
+    encoded_entry_len, key_index_leaf_format_version, key_index_leaf_prefix_range,
+    key_index_leaf_version_accepted, key_index_leaf_version_is_newer, select_key_index_slice,
+    split_key_index_entries, verify_key_index_leaf_frames,
 };
 use crate::tenant_config::DeclaredTypedColumn;
 
@@ -714,6 +714,39 @@ fn column_stats_object_key(
     )
 }
 
+/// The key of a rollup part (`.rday`) of UTC event day `day` (unix days):
+/// `idx/<day>.<hash16>.rday` with the day as `YYYYMMDD` and `hash16` the first
+/// 16 hex digits of `blake3`, the hash of the object's bytes (ADR-0118
+/// decision (a)). Always under the metrics catalog. No production caller yet.
+pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) -> String {
+    let start = keys::ingest_hour_string(day.saturating_mul(24));
+    let date = start.split('T').next().unwrap_or_default();
+    format!(
+        "t/{}/catalog/{}/idx/{date}.{}.rday",
+        tenant.to_hex(),
+        Signal::Metrics.key_prefix(),
+        hex_encode(&blake3[..8])
+    )
+}
+
+/// The key of a rollup manifest (`.rroot`) of a HEAD whose watermark hour is
+/// `watermark_hour`: `idx/<watermark>.<hash16>.rroot`, `hash16` as in
+/// [`rollup_part_object_key`]. Always under the metrics catalog. No production
+/// caller yet.
+pub fn rollup_manifest_object_key(
+    tenant: &TenantHash,
+    watermark_hour: u32,
+    blake3: &[u8; 32],
+) -> String {
+    format!(
+        "t/{}/catalog/{}/idx/{}.{}.rroot",
+        tenant.to_hex(),
+        Signal::Metrics.key_prefix(),
+        keys::ingest_hour_string(watermark_hour),
+        hex_encode(&blake3[..8])
+    )
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1035,8 +1068,10 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 
 /// The highest version of `family` a fold of `signal` can emit. HEAD carries
 /// a version that follows its content (2 only when a part ref carries a
-/// retired hour), so the highest one is what an active version has to be at
-/// or above. Every other catalog family has one write version per signal:
+/// retired hour), so the highest one, [`HEAD_FOLD_MAX_WRITE_VERSION`], is what
+/// an active version has to be at or above. It is not the highest version this
+/// build reads: the fold names no rollup manifest, so it writes no version 3
+/// HEAD. Every other catalog family has one write version per signal:
 /// the fold stamps a key-index leaf [`KEY_INDEX_LEAF_FORMAT_VERSION`], except
 /// that a metrics fold with [`CatalogConfig::metrics_label_index`] and
 /// [`CatalogConfig::metrics_series_index`] both on also writes the
@@ -1046,9 +1081,7 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 /// fold. `None` for a family the fold does not write.
 pub fn fold_write_version(family: &str, _signal: Signal) -> Option<u16> {
     let version = match family {
-        compat::FAMILY_CATALOG_HEAD => {
-            HEAD_FORMAT_VERSIONS.iter().copied().max().unwrap_or(0) as u64
-        }
+        compat::FAMILY_CATALOG_HEAD => u64::from(HEAD_FOLD_MAX_WRITE_VERSION),
         compat::FAMILY_CSNAP => u64::from(snapshot_format::VERSION),
         compat::FAMILY_NPOST => u64::from(snapshot_format::POSTINGS_VERSION),
         compat::FAMILY_CSTAT => snapshot_format::COLUMN_STATS_ACCEPTED_READ_VERSIONS
@@ -6687,6 +6720,9 @@ impl Catalog {
                 folder_id: folder_id.into_bytes().to_vec(),
                 created_unix_ns: now_ns,
                 shard_generation_count,
+                // This fold recomputes no day's source coverage, so it cannot
+                // vouch for a manifest the previous HEAD named and names none.
+                rollups: None,
             };
             new_head.format_version = snapshot_format::head_format_version_for(&new_head);
             let head_bytes = snapshot_format::encode_head(&new_head)?;
@@ -12710,7 +12746,7 @@ pub(crate) mod tests {
         // first and returns `UnsupportedHeadVersion`.
         let head_key = head_object_key(&tenant(), Signal::Metrics);
         let newer_head = SnapshotHead {
-            format_version: 3,
+            format_version: 4,
             ..Default::default()
         };
         let newer_bytes = newer_head.encode_to_vec();
@@ -12733,7 +12769,7 @@ pub(crate) mod tests {
             matches!(
                 err,
                 CatalogError::UnsupportedHeadVersion { format_version }
-                    if format_version == 3
+                    if format_version == 4
             ),
             "expected UnsupportedHeadVersion, got {err:?}"
         );
@@ -12870,7 +12906,7 @@ pub(crate) mod tests {
 
         let head_key = head_object_key(&tenant(), Signal::Metrics);
         let newer_bytes = SnapshotHead {
-            format_version: 3,
+            format_version: 4,
             watermark_hour: 10,
             ..Default::default()
         }
@@ -12894,7 +12930,7 @@ pub(crate) mod tests {
             matches!(
                 err,
                 CatalogError::UnsupportedHeadVersion { format_version }
-                    if format_version == 3
+                    if format_version == 4
             ),
             "expected UnsupportedHeadVersion, got {err:?}"
         );

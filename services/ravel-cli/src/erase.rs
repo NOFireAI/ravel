@@ -4555,6 +4555,7 @@ mod verify_tests {
             created_unix_ns: NOW_NS,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         head.format_version = ravel_catalog::head_format_version_for(&head);
         let bytes = ravel_catalog::encode_head(&head).expect("encode head");
