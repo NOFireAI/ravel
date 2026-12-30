@@ -111,9 +111,9 @@ impl SegmentVersion {
     /// The reader window (ADR-0066 decision 1: "N/N-1 window, readers first"),
     /// newest first. THIS IS THE ONE PLACE the set of admitted versions is
     /// written down: the trailer gate, the structural validator's dispatch,
-    /// [`SUPPORTED_VERSIONS`] (and through it `audit-versions` and `migrate`)
-    /// are all functions of this slice, none of them carrying a version literal
-    /// of its own.
+    /// [`SUPPORTED_VERSIONS`] (and through it `audit-versions`) are all
+    /// functions of this slice, none of them carrying a version literal of its
+    /// own. `maintain migrate` defaults to the version it writes, not to this.
     ///
     /// The const assertions below hold the window to ADR-0066's shape:
     /// non-empty, at most two production versions wide, and contiguous, so it

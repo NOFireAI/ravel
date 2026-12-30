@@ -226,7 +226,7 @@ impl<'a> Seeder<'a> {
     ) -> String {
         use ravel_segment::{
             ExemplarInput, IngestBounds, SegmentIdentity, SegmentWriter, SeriesInputV3,
-            SeriesValues,
+            SeriesValues, ValueKind,
         };
         use ravel_types::{Label, LabelSet, Sample, SeriesId};
 
@@ -250,6 +250,7 @@ impl<'a> Seeder<'a> {
             vec![SeriesInputV3 {
                 series_id,
                 labels,
+                value_kind: ValueKind::Scalar,
                 values: SeriesValues::Scalar(samples),
             }],
             SegmentIdentity {

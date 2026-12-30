@@ -2569,8 +2569,8 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
-            // Input order deliberately reversed vs. expected output order.
             value_kind: ValueKind::Scalar,
+            // Input order deliberately reversed vs. expected output order.
             runs: vec![run_b, run_a],
         }];
         let written = SegmentWriter::write_v4(
