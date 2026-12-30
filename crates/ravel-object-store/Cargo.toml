@@ -80,6 +80,8 @@ axum = { workspace = true }
 # Property test of the addressable-key predicate against `Path::from`
 # (ADR-2637).
 proptest = { workspace = true }
+# Captures the connector's `store request slow` event (src/event_capture.rs).
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
