@@ -61,7 +61,7 @@ pub enum HourRowError {
     NotAscending { previous_ns: i64, ts_ns: i64 },
 }
 
-/// Why a combination returned no answer. The caller reads raw samples instead.
+/// Why a combination returned no answer. The window has to be read raw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CombineRefusal {
     /// The matrix's verdict for the row is RAW ONLY.

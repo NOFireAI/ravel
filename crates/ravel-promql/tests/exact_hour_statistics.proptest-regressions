@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+# Both seeds were recorded by hours_from_rows_and_raw_samples_equal_the_evaluator
+# in mutant runs: the first with the hour maxima combined under f64::total_cmp,
+# the second with every reset correction summed first and added once.
+cc 23623ac5c691d272ed462384e5929eeccbe11fbdcf11bcf2932ee6320b79ded2 # shrinks to samples = [(1200001000000, 0.0), (3600001000000, NaN)], histograms = [], w = Window { label: "random", eval_min: 61, range_min: 41 }, read_raw = [false, false, false, false]
+cc 055a585f436291db1f275e13777c98483a0a0489fa7533b93409161b6bea7ecc # shrinks to samples = [(2100000000000, 1.1997436552414622e252), (2160000000000, 3.5), (2160001000000, 0.0)], histograms = [], w = Window { label: "random", eval_min: 37, range_min: 3 }, read_raw = [false, false, false, false]

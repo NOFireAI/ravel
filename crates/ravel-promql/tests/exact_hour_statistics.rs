@@ -2412,16 +2412,27 @@ fn float_only_range_functions_drop_histogram_windows() {
         |w| format!("deriv(h[{}m])", w.range_min),
     ];
     let mut kinds = Vec::new();
+    let mut no_value_forms = std::collections::HashSet::new();
     for fx in hist_fixtures() {
         for &w in WINDOWS {
             for query in &queries {
                 let q = query(w);
                 assert!(eval_hist_query(&fx, &q, w).is_empty(), "{q} on {}", fx.name);
             }
+            let rows = hist_hours(&fx, w);
+            let segments: Vec<HistogramSegment> = rows.iter().map(HistogramSegment::Row).collect();
+            for (form, verdict) in HISTOGRAM_FORMS {
+                if *verdict == RollupVerdict::NoValue {
+                    let got = combine_histogram(*form, &segments, w.range_window());
+                    assert_eq!(got, Ok(None), "{form:?} on {}", fx.name);
+                    no_value_forms.insert(*form);
+                }
+            }
         }
         kinds.push(fx.kind);
     }
     assert!(kinds.contains(&Kind::Exponential) && kinds.contains(&Kind::Custom));
+    assert_eq!(no_value_forms.len(), queries.len());
 }
 
 /// [`refused_then_forced`] for histogram rows.
