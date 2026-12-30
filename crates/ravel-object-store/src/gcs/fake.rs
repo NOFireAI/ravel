@@ -101,9 +101,9 @@
 //! the fake answers them. Which requests are held and which fail is decided
 //! when each one arrives, in arrival order, so a request held and failed waits
 //! and then gets its failure, and one that arrives during the wait cannot take
-//! either from it. [`FakeGcs::holds_fired`] counts a hold when its request arrives and
-//! not when the wait ends: a client that leaves during the wait cancels the
-//! fake's handler.
+//! either from it. [`FakeGcs::holds_fired`] counts a hold when its request
+//! arrives and not when the wait ends: a client that leaves during the wait
+//! cancels the fake's handler.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;

@@ -818,6 +818,71 @@ mod tests {
         }
     }
 
+    /// An HTTP client whose clock moves 2 s until its response head arrives
+    /// and 5 s while the body is read.
+    #[derive(Clone)]
+    struct TimedAnswer(Arc<SetClock>);
+
+    impl fmt::Debug for TimedAnswer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("TimedAnswer")
+        }
+    }
+
+    #[async_trait]
+    impl HttpService for TimedAnswer {
+        async fn call(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.0.0.fetch_add(2_000_000_000, Ordering::Relaxed);
+            Ok(HttpResponse::new(HttpResponseBody::new(TimedBody(Some(
+                Arc::clone(&self.0),
+            )))))
+        }
+    }
+
+    struct TimedBody(Option<Arc<SetClock>>);
+
+    impl Body for TimedBody {
+        type Data = Bytes;
+        type Error = HttpError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, HttpError>>> {
+            Poll::Ready(self.0.take().map(|clock| {
+                clock.0.fetch_add(5_000_000_000, Ordering::Relaxed);
+                Ok(Frame::data(Bytes::from_static(b"body")))
+            }))
+        }
+    }
+
+    /// The time observed ends with the response head: reading a GET's body
+    /// moves the clock and not the observation.
+    #[tokio::test]
+    async fn a_get_is_timed_to_its_response_head_and_not_through_its_body() {
+        let metrics = Arc::new(StoreMetrics::default());
+        let clock = Arc::new(SetClock::default());
+        let service = S3HttpService {
+            metrics: Arc::clone(&metrics),
+            store_time: Arc::default(),
+            clock: Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            inner: HttpClient::new(TimedAnswer(Arc::clone(&clock))),
+            store_authority: None,
+        };
+        let request = hyper::Request::builder()
+            .uri("https://store.example/b/k")
+            .body(object_store::client::HttpRequestBody::from(Bytes::new()))
+            .expect("request");
+
+        let answer = scope(StoreOp::Get, one_request(service.call(request))).await;
+        let body = answer.expect("answer").into_body().bytes().await;
+        assert_eq!(body.expect("body"), Bytes::from_static(b"body"));
+
+        assert_eq!(clock.now_nanos(), 7_000_000_000, "the body was read");
+        let observed = metrics.attempt_latency(StoreOp::Get, Sent::First);
+        assert_eq!((observed.count(), observed.nanos_total), (1, 2_000_000_000));
+    }
+
     #[tokio::test]
     async fn the_shuffle_resolver_returns_every_address_of_a_host() {
         let Ok(name) = "localhost".parse::<Name>() else {
