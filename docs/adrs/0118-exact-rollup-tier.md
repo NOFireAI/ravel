@@ -1673,18 +1673,34 @@ on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
     reader on, the order is: resolve, the manifest GET, coverage (steps 5
     and 6), then admission over the segments that overlap an hour read
     raw. A statement the tier serves is not refused for segments it will
-    not open. Step 7 runs after this, on the rows read, and can turn a
-    rollup hour raw or send the statement raw as a whole. Admission then
-    runs again over the larger raw set before any segment of it is
-    opened, so a statement that ends up raw is refused exactly when it is
-    refused today. The series and sample limits are unchanged and apply
-    to raw samples; a rollup row counts as one sample for `max_samples`.
+    not open. Step 7 has two halves, and admission sits between and
+    after them:
+    - (i) The row checks of step 7 run on the rollup rows read: a mixed
+      row, a series that changes sample kind among them, the reset
+      witness, and rule 11's kind check. They can turn a rollup hour raw
+      or send the statement raw as a whole.
+    - (ii) Admission runs over the raw set as it then stands: the edge
+      hours, the stale hours and the hours (i) turned raw, or every
+      segment of the window when (i) sent the statement raw.
+    - (iii) The raw hours are opened, and step 7's checks on raw samples
+      run: the kind rule and the reset count of a raw hour.
+    - (iv) When (iii) sends the statement raw as a whole, admission runs
+      over every segment of the window before any further segment is
+      opened. A statement refused there fails with the refusal it gets
+      today, and the samples already read are dropped.
+
+    So a statement that ends up raw is refused exactly when it is refused
+    today, after it has opened at most the segments (ii) admitted. The
+    series and sample limits are unchanged and apply to raw samples; a
+    rollup row counts as one sample for `max_samples`.
 14. **Distributed queries.** The tier choice runs at the coordinator before
     the distribution gate. The gate and the slices see only the segments
     of raw hours. Rollup objects are read by the coordinator alone and
-    charged to the `rollup` phase. A worker never reads a rollup. When
-    step 7 enlarges the raw set, the gate runs again on the enlarged set,
-    as admission does under rule 13.
+    charged to the `rollup` phase. A worker never reads a rollup. The
+    gate runs where admission runs under rule 13, at (ii) and again at
+    (iv). Slices dispatched after (ii) finish, and their samples are
+    kept, because those hours stay raw; the gate at (iv) decides only how
+    the remaining segments are fetched.
 
 Step 7's open point stands. Task R1's fixture decides whether an hour with
 two or more resets is read raw beside rollup hours, or sends the statement
@@ -1829,11 +1845,20 @@ Invariants, each named for what this ADR decides:
 | `TokenStatementReadsRaw` | (b) step 2 | a statement with a commit token takes no hour from a rollup |
 | `PendingErasureReadsRaw` | (b) step 3, (e) rule 1 | while a request is pending no statement takes an hour from a rollup |
 | `DoneImpliesNoStaleDayNamed` | (e) rule 4 | when `.done` exists, the HEAD the check read names no day with a stale hour over a rewritten bucket |
-| `NoErasedValueServedAfterDone` | (e) | after `.done`, no hour a reader takes from a rollup was computed from a superseded entry |
+| `ChangedHourDropsDay` | (d) rule 4, (e) rule 3 | after any HEAD write, the manifest that HEAD names lists no day with an hour whose digest differs from the digest of that HEAD's own entries |
 | `OneSourcePerHour` | (b), "each hour is answered by exactly one source" | every hour of a statement's window is read from exactly one of rollup and raw, for every series |
 | `RawOnlyRowReadsRaw` | (b), the matrix | a statement under a RAW ONLY row takes no hour from a rollup |
 | `NamedPartsExist` | (d) rule 5 | every part of a manifest named by HEAD, or by a reader's HEAD cached within the protection horizon, exists in the store |
 | `RetiredDayNeverRenamed` | (f) rule 1 | a day with a retired source bucket is in no later manifest |
+
+Each of the nine is decided by one guard, and its negative configuration
+is the model with that guard removed. A tenth, `NoErasedValueServedAfterDone`
+(after `.done`, no hour a reader with a HEAD read after it takes from a
+rollup was computed from a superseded entry), is checked by TLC and has
+no negative configuration of its own: three guards stand in front of it
+(`ChangedHourDropsDay`, `DoneImpliesNoStaleDayNamed` and
+`RollupHourMatchesResolvedEntries`), and removing any one of them leaves
+it true.
 
 One temporal property under weak fairness of the fold and the sweep:
 `StaleDayEventuallyDroppedAndSwept`, a day whose coverage changed is
@@ -1845,13 +1870,13 @@ binds a rollup, a token rule by hour, a retention period per tier, and a
 toggle that deactivates a `sys/compat` family (activation only raises a
 version).
 
-**Runtime properties and mutants.** Seven of the nine invariants are
-decided at one site in the code. Each of those is one `always` property in
-`crates/ravel-invariant`, placed at that site, with a `sometimes` property
-that shows the guarded branch was reached, and one mutant under
-`antithesis-mutants`. `RollupHourMatchesResolvedEntries` is the first row,
-and the others follow in the order of the invariant table, leaving out
-the two named after it:
+**Runtime properties and mutants.** Each of the nine guarded invariants
+is one `always` property in `crates/ravel-invariant`, placed at the site
+of its guard, with a `sometimes` property that shows the guarded branch
+was reached, and one mutant under `antithesis-mutants`. A process runs at
+most one mutant (`RAVEL_ANTITHESIS_MUTANT`), and each mutant below
+falsifies its own property alone. The rows follow the order of the
+invariant table:
 
 | Property | Reached when | Mutant |
 |---|---|---|
@@ -1859,17 +1884,19 @@ the two named after it:
 | a token statement issues no `rollup` request | a token statement on a tenant with rollups | `rollup-ignore-commit-token` |
 | a pending erasure issues no `rollup` request | a statement while a `.dreq` is listed | `rollup-ignore-pending-erasure` |
 | `.done` is written only with no stale day named | `.done` withheld on a stale day | `rollup-done-skips-manifest` |
+| a HEAD the fold writes names no day with a changed hour | a fold drops a day in the CAS that changes its entries | `rollup-fold-keeps-stale-day` |
 | each hour has one source | a statement with rollup hours and two raw edge hours | `rollup-edge-hour-also-from-rollup`: the edge hour is read raw and its whole hour is also taken from the rollup |
 | a RAW ONLY row issues no `rollup` request | `sum_over_time` on a tenant with rollups | `rollup-serve-raw-only-row` |
 | a part named by HEAD is never deleted | the sweep deletes an unnamed part | `rollup-sweep-ignores-manifest` |
+| the builder names no day with a retired source bucket | a build refused for a retired bucket | `rollup-rebuild-retired-day` |
 
-`NoErasedValueServedAfterDone` and `RetiredDayNeverRenamed` are properties
-of a whole run, not of one site, so the workload's driver checks them
-(ADR-4326 decision 1): scenario 3 for the first and scenario 5 for the
-second. Their negative configurations get a `none:` line with that reason
-in `antithesis-mutants.tsv`, and they have no mutant of their own. The
-first is falsified in a run by `rollup-skip-coverage-check` and
-`rollup-done-skips-manifest` together, which task V3 records.
+`NoErasedValueServedAfterDone` has no site and no mutant. The workload's
+driver checks it end to end in scenario 3 (ADR-4326 decision 1), and this
+ADR makes no claim that a single mutant falsifies it: with any one of its
+three guards mutated the other two still hold it. Task V3 adds its row to
+the traceability table as a driver cell. The area's `.tsv` has nine
+lines, one per negative configuration, each naming a mutant, and no
+`none:` line.
 
 A mutant is accepted only with the test or run that shows its property
 fail, recorded in the area's `antithesis-mutants.tsv` (#4552 is the case
@@ -1942,8 +1969,8 @@ no deployment in between; M1 is folded into R8. Three tasks are added.
 | Task | Files | Work | After |
 |---|---|---|---|
 | V1 | `formal/tla/rollup/`, `formal/tla/README.md`, the area lists of `.github/workflows/ci.yml` and `.github/workflows/tla-nightly.yml`, `scripts/check-tla.test.sh` where it pins those lists | the model, its smoke, live and exhaustive configurations and one negative configuration per invariant. No `traceability.md`: `scripts/check-tla.sh` accepts no row without a Rust path that exists, and skips an area that has no table and is not enrolled | approval |
-| V2 | `crates/ravel-invariant`, the property sites in `ravel-catalog`, `ravel-maintain` and `ravel-query`, `formal/tla/rollup/traceability.md` and `antithesis-mutants.tsv`, `formal/tla/TRACEABILITY.md` | the seven site properties, their reached-branch properties and mutants, each mutant shown failing; the traceability table, and the `.tsv` with a line per negative configuration, two of them `none:` lines | R3, R4, R5 |
-| V3 | `antithesis/rollup-lifecycle` | the workload and its six scenarios | R6, V2 |
+| V2 | `crates/ravel-invariant`, the property sites in `ravel-catalog`, `ravel-maintain` and `ravel-query`, `formal/tla/rollup/traceability.md` and `antithesis-mutants.tsv`, `formal/tla/TRACEABILITY.md` | the nine site properties, their reached-branch properties and mutants, each mutant shown failing; the traceability table without the row of `NoErasedValueServedAfterDone`, and the `.tsv` with one line per negative configuration | R3, R4, R5 |
+| V3 | `antithesis/rollup-lifecycle`, `formal/tla/rollup/traceability.md`, `formal/tla/TRACEABILITY.md` | the workload and its six scenarios; the traceability row of `NoErasedValueServedAfterDone` as a driver cell, which the check accepts only once the workload directory holds its message | R6, V2 |
 
 No two tasks of one wave share a crate, and a task that touches a format,
 erasure or the builder rides alone.
