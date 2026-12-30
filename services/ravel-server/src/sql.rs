@@ -215,8 +215,9 @@ pub fn router(state: SqlState) -> Router {
 struct SqlBody {
     query: String,
     /// Window start, Unix float seconds. Defaults to one hour before `end`,
-    /// or to time zero when `end` is absent too and the statement reads one
-    /// trace ([`SqlExecutor::settle_window`]).
+    /// or, when `end` is absent too and the statement reads one trace, to the
+    /// statement's own lower time bound, time zero without one
+    /// ([`SqlExecutor::settle_window`]).
     #[serde(default)]
     start: Option<f64>,
     /// Window end, Unix float seconds. Defaults to now.

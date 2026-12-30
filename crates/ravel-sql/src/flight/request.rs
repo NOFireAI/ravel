@@ -11,7 +11,8 @@
 //! same units (Unix float seconds), and the same defaults the HTTP endpoint
 //! applies, with one exception: a lookup of one trace that names no window
 //! keeps the default window here, where the HTTP endpoint resolves it from
-//! time zero ([`crate::SqlExecutor::settle_window`]).
+//! the statement's own lower time bound, or from time zero without one
+//! ([`crate::SqlExecutor::settle_window`]).
 //!
 //! The parsing is deliberately a second implementation rather than a shared
 //! one: the HTTP version deserializes a JSON body in services/ravel-server and

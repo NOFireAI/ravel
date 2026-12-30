@@ -68,6 +68,11 @@ neither `start` nor `end`, a statement resolves from time zero to now when:
 - every read of `spans` in it is filtered by `trace_id = <id>`, with the id as
   a hex string or an `X'...'` literal.
 
+A lower bound on `start_ts` in the statement, such as `start_ts >= TIMESTAMP
+'2026-08-19T00:00:00'`, bounds the lookup: it resolves from that bound instead.
+When several reads of `spans` each have one, the earliest applies, and when any
+read has none the lookup resolves from time zero.
+
 Any other statement with no window reads the last hour. That includes:
 
 - A statement that also names a second table.
@@ -76,17 +81,18 @@ Any other statement with no window reads the last hour. That includes:
   yourself. A list that holds one distinct id is read as an equality and
   gets the rule above.
 
-A lookup with no window can be refused or time out where the one-hour read
-answered: it lists every retained part, so on a large tenant it can pass a
-request budget or the deadline. Pass `start` and `end` to bound it.
+A lookup with no window and no such bound can be refused or time out where the
+one-hour read answered: it lists every retained part, so on a large tenant it can pass a
+request budget or the deadline. Pass `start` and `end`, or put a lower bound on
+`start_ts` in the SQL statement, to bound it.
 
 A request that gives either bound keeps the window as given. With `end` alone,
 the SQL endpoint reads the hour before `end`, where this route reads from time
 zero. Flight SQL has no such rule: with neither `x-ravel-start` nor
 `x-ravel-end`, it reads the last hour for every statement.
 
-A lookup without a window, over the route or over SQL, resolves every part
-of the tenant, so its cost grows with retention: each covering part costs
+A lookup without a window, over the route or over SQL with no lower bound of
+its own, resolves every part of the tenant, so its cost grows with retention: each covering part costs
 catalog reads, and each segment no [key-index leaf](#key-index-leaves) covers costs a KEY_IDX probe.
 When you know roughly when the trace ran, pass `start` and `end`.
 

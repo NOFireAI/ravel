@@ -1813,8 +1813,9 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
 - `--start` and `--end` (RFC 3339) bound the event-time window. They default
   to the hour ending now, for every statement. The HTTP endpoint has the same
   default, except that it reads a
-  [lookup of one trace](traces.md#lookups-without-a-window) from time zero; to
-  plan that window here, pass `--start 1970-01-01T00:00:00Z`. As on that endpoint,
+  [lookup of one trace](traces.md#lookups-without-a-window) from the
+  statement's own lower time bound, or from time zero without one; to plan
+  the time-zero window here, pass `--start 1970-01-01T00:00:00Z`. As on that endpoint,
   `--start` equal to `--end` is accepted and `--start` after `--end` is
   refused.
 - `--shards` and `--max-ingest-lag` resolve the catalog as they do for
