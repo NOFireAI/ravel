@@ -3557,9 +3557,8 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    a HEAD read. When the check has to read HEAD or a HEAD-named snapshot
 ///    part and cannot, it blocks fail-closed; a HEAD or part GET that fails is
 ///    an `Err`. An absent HEAD names nothing and blocks nothing. The check
-///    reads HEAD, the
-///    snapshot parts HEAD names and the rollup manifest HEAD names (step 4),
-///    and no `.cstat`, `.kidx`, `.rday` or `maint/unn/`
+///    reads HEAD, the snapshot parts HEAD names and the rollup manifest HEAD
+///    names (step 4), and no `.cstat`, `.kidx`, `.rday` or `maint/unn/`
 ///    object; it writes nothing. It issues no request at all when every
 ///    pending request is already blocked or the bucket holds no rewrite
 ///    record. See [`BucketErasureCompletion::blocked_by_head`] and
@@ -3606,8 +3605,9 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 /// gather adds, per call, one LIST of the bucket's commit prefix, one GET of
 /// each compaction and rewrite record listed, one of each record a chain walk
 /// reaches, and one of the commit record of each raw input those records
-/// superseded, on top of the served set's own reads. tests/erasure_catalog_completion.rs
-/// pins these figures. A pass over many buckets of one tenant and signal reads
+/// superseded, on top of the served set's own reads.
+/// tests/erasure_catalog_completion.rs pins these figures, and
+/// tests/erasure_rollup.rs the manifest's. A pass over many buckets of one tenant and signal reads
 /// HEAD and each part once in all through
 /// [`bucket_erasure_completion_with_reach`].
 pub async fn bucket_erasure_completion(
@@ -3626,8 +3626,8 @@ pub async fn bucket_erasure_completion(
 /// [`bucket_erasure_completion`] with a caller-owned [`SnapshotReachability`],
 /// so a pass that judges many buckets of one tenant and signal reads HEAD at
 /// most once, and each snapshot part and the rollup manifest HEAD names at most
-/// once, instead of once per bucket. Judging the same bucket twice through one cache adds no catalog
-/// request.
+/// once, instead of once per bucket. Judging the same bucket twice through one
+/// cache adds no catalog request.
 ///
 /// The contract: one cache per tenant and signal per pass, never shared across
 /// tenants or signals (it holds one HEAD and does not check which tenant and

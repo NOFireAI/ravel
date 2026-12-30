@@ -2873,7 +2873,8 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
 production code builds or PUTs a rollup object, and nothing calls the gate.
 The catalog sweep and the erasure completion check, both in ravel-maintain,
-GET the manifest that a HEAD names, and no `.rday` part. One path publishes a HEAD that names a manifest: the key-index rebuild
+GET the manifest that a HEAD names, and no `.rday` part. One path publishes a
+HEAD that names a manifest: the key-index rebuild
 (`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
 version 3 stay when that HEAD had them
 (`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`). A
@@ -2883,8 +2884,8 @@ resolve accepts a HEAD that names a manifest and ignores the field
 **What this build does under a HEAD that names a manifest.** The fold does not
 read the manifest, so it stops. The catalog sweep and the erasure completion
 check read it. Both run in the maintain loop of this build, and they take the
-branches below only under a HEAD that names a manifest, which no fold of
-this build writes:
+branches below only under a HEAD that names a manifest, which no fold of this
+build writes:
 
 - A fold that would replace the HEAD refuses with
   `SnapshotFormatError::HeadNamesRollupManifest` before that attempt PUTs
@@ -2916,7 +2917,7 @@ this build writes:
   | `get_failed` | any other GET failure | `the_sweep_deletes_nothing_when_a_named_manifest_cannot_be_fetched` |
   | `size_mismatch`, `hash_mismatch` | the bytes are not of the size or the blake3 HEAD names | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_match_its_reference` |
   | `checksum_mismatch` | a section fails its crc32c | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
-  | `undecodable` | the decoder refuses it for any other reason but the next | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+  | `undecodable` | the decoder refuses it for a reason other than a checksum or a newer version | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
   | `newer_version` | a newer build wrote it | `the_sweep_deletes_nothing_when_a_named_manifest_is_of_a_newer_version` |
   | `foreign_tenant` | its header names another tenant | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
 

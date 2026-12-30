@@ -1117,9 +1117,8 @@ marker (ADR-2993, erasure amendment):
     give. The hold ends at the first pass that reads a HEAD whose manifest no
     longer lists such a day, or that names no manifest. A fold that drops the
     day publishes that HEAD; the fold of this build refuses to replace a HEAD
-    that names a manifest, so it drops none. The
-    entries of the hour are already the rewritten ones, so the pass queues no
-    hour for a refold.
+    that names a manifest, so it drops none. The entries of the hour are
+    already the rewritten ones, so the pass queues no hour for a refold.
   - **An unreadable manifest.** The manifest is missing, its GET fails, its
     bytes are not the ones HEAD names, it fails to decode or a checksum, a
     newer build wrote it, or it names another tenant. The hold ends at the
@@ -1658,7 +1657,8 @@ into them. An operator with erasure obligations must budget them deliberately.
   segment data a snapshot resolves is subject-free, and it reads HEAD and the
   `.csnap` parts HEAD names to check that the HEAD it read names no snapshot
   entry for an object the request's rewrites superseded. When that HEAD names
-  a rollup manifest it reads the manifest too, and no `.rday` part. The server's pass
+  a rollup manifest it reads the manifest too, and no `.rday` part. The
+  server's pass
   also applies the first-sight condition on the HEAD version for this check
   (ADR-4747, the fold race amendment; above, under the 72 h rewrite bound).
   It reads no `.cstat` or
