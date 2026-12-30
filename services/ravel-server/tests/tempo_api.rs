@@ -255,7 +255,7 @@ fn scoped(name: &str, version: &str, spans: Vec<Span>) -> ScopeSpans {
 }
 
 /// [`TRACE`]: four spans in two services, holding every field a stored row
-/// keeps and one instance of each documented loss.
+/// keeps and an instance of several documented losses.
 fn traced_request(start_ns: i64) -> ExportTraceServiceRequest {
     let start = u64::try_from(start_ns).expect("after the epoch");
     let base = |span_id: [u8; 8], parent: &[u8], name: &str, offset: u64| Span {
@@ -908,13 +908,24 @@ fn json_hex(value: &Value) -> Vec<u8> {
 /// it was recorded in. Published rather than exported: the recording's
 /// timestamps fall out of the ingest lag bound as the clock moves on.
 async fn fixture_store() -> Arc<dyn ObjectStoreBackend> {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let (spans, ingest_ts) = fixture_spans();
+    published_store(&spans, ingest_ts).await
+}
+
+/// The fixture's two spans as ingest stores them, and when.
+fn fixture_spans() -> (Vec<NormalizedSpan>, i64) {
     let request = fixture_request();
     let ingest_ts =
         request.resource_spans[0].scope_spans[0].spans[0].end_time_unix_nano as i64 + NS_PER_SEC;
     let spans = normalized(request, ingest_ts);
     assert_eq!(spans.len(), 2);
+    (spans, ingest_ts)
+}
 
+/// A store holding `spans` for [`TENANT`] in one object, committed at
+/// `ingest_ts` without passing through ingest.
+async fn published_store(spans: &[NormalizedSpan], ingest_ts: i64) -> Arc<dyn ObjectStoreBackend> {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new(TENANT);
     let writer_id = Uuid::from_u128(1);
     let mut writer = ravel_rspan::RspanWriter::new(
@@ -927,7 +938,7 @@ async fn fixture_store() -> Arc<dyn ObjectStoreBackend> {
             writer_seq: 1,
         },
     );
-    for span in &spans {
+    for span in spans {
         writer.push(ravel_rspan::SpanRecord {
             trace_id: span.trace_id,
             span_id: span.span_id,
@@ -950,8 +961,8 @@ async fn fixture_store() -> Arc<dyn ObjectStoreBackend> {
         writer_seq: 1,
         object_size: bytes.len() as u64,
         content_hash: *blake3::hash(&bytes).as_bytes(),
-        sample_count: 2,
-        series_count: 2,
+        sample_count: spans.len() as u64,
+        series_count: spans.len() as u64,
         min_event_ts_ns: spans.iter().map(|s| s.start_ts_ns).min().expect("spans"),
         max_event_ts_ns: spans.iter().map(|s| s.end_ts_ns).max().expect("spans"),
         min_ingest_ts_ns: ingest_ts,
@@ -1122,6 +1133,198 @@ async fn a_bad_id_and_an_unlisted_parameter_are_400() {
     }
 
     running.shutdown().await.expect("graceful shutdown");
+}
+
+/// FLIP: drop the `LLM_MEDIA_TYPE` branch of `trace_format` and the answer is
+/// a 200; call `trace_format` before `authenticate_principal` in `lookup` and
+/// the request without a credential is a 400; match the media type by
+/// substring and `application/vnd.grafana.llm.v2+json` is refused.
+#[tokio::test]
+async fn accept_vnd_grafana_llm_is_refused_and_named() {
+    let (running, base, _) = started_with_trace().await;
+
+    for route in ["/tempo/api/traces", "/tempo/api/v2/traces"] {
+        let path = format!("{route}/{TRACE_HEX}");
+        for accept in [
+            "application/vnd.grafana.llm",
+            "application/vnd.grafana.llm, application/json",
+            "application/protobuf, */*;q=0.1, application/vnd.grafana.llm;q=0.5",
+        ] {
+            let answer = get(&base, &path, Some(accept)).await;
+            assert_eq!(answer.status, 400, "{route} {accept}");
+            assert_eq!(answer.content_type, "application/json", "{route} {accept}");
+            let body = answer.json();
+            assert_eq!(body["status"], "error", "{body}");
+            assert_eq!(body["errorType"], "bad_data", "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("\"application/vnd.grafana.llm\"")),
+                "{body}"
+            );
+
+            let answer = get_as(format!("{base}{path}"), None, Some(accept)).await;
+            assert_eq!(answer.status, 401, "{route} {accept} with no credential");
+        }
+
+        // Another media type with the same beginning is not refused.
+        let accept = "application/vnd.grafana.llm.v2+json";
+        let answer = get(&base, &path, Some(accept)).await;
+        assert_eq!(answer.status, 200, "{route} {accept}");
+        assert_eq!(answer.content_type, "application/json", "{route} {accept}");
+    }
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// FLIP: ignore the weight in `trace_format` and `application/protobuf;q=0`
+/// gives protobuf.
+#[tokio::test]
+async fn a_media_range_with_a_zero_weight_is_not_acceptable() {
+    let (running, base, _) = started_with_trace().await;
+    for route in ["/tempo/api/traces", "/tempo/api/v2/traces"] {
+        for (accept, content_type) in [
+            ("application/protobuf;q=0", "application/json"),
+            ("application/json;q=0, application/protobuf", PROTOBUF),
+        ] {
+            let answer = get(&base, &format!("{route}/{TRACE_HEX}"), Some(accept)).await;
+            assert_eq!(answer.status, 200, "{route} {accept}");
+            assert_eq!(answer.content_type, content_type, "{route} {accept}");
+        }
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The span is published straight to the store, because ingest writes no such
+/// value.
+#[tokio::test]
+async fn an_undecodable_reserved_attribute_is_a_500_that_names_the_span_and_the_key() {
+    let (mut spans, ingest_ts) = fixture_spans();
+    let bad = &mut spans[1];
+    let kind = bad
+        .attrs
+        .iter_mut()
+        .find(|(key, _)| key == "_kind")
+        .expect("a stored kind");
+    kind.1 = "sideways".to_string();
+    let span_id: String = bad.span_id.iter().map(|b| format!("{b:02x}")).collect();
+    let running = start(published_store(&spans, ingest_ts).await).await;
+    let base = format!("http://{}", running.http_addr);
+
+    for route in ["/tempo/api/traces", "/tempo/api/v2/traces"] {
+        for accept in [None, Some(PROTOBUF)] {
+            let answer = get(&base, &format!("{route}/{FIXTURE_TRACE_HEX}"), accept).await;
+            assert_eq!(answer.status, 500, "{route} {accept:?}");
+            assert_eq!(
+                answer.json(),
+                serde_json::json!({
+                    "status": "error",
+                    "errorType": "internal",
+                    "error": format!("the \"_kind\" attribute of span {span_id} does not decode"),
+                }),
+                "{route} {accept:?}"
+            );
+        }
+    }
+
+    // The row itself is readable.
+    let answer = get(&base, &format!("/api/traces/{FIXTURE_TRACE_HEX}"), None).await;
+    assert_eq!(answer.status, 200);
+    let rows = answer.json()["data"]["rows"].as_array().map(Vec::len);
+    assert_eq!(rows, Some(2), "{}", answer.text());
+    assert!(answer.text().contains("sideways"), "{}", answer.text());
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The losses docs/guides/traces.md lists that [`traced_request`] does not
+/// hold.
+#[test]
+fn a_trace_read_back_has_the_other_listed_losses() {
+    let limits = SpanIngestLimits::default();
+    let long = "x".repeat(limits.max_attribute_value_len + 1);
+    let span = |id: u8, attributes: Vec<KeyValue>| Span {
+        trace_id: TRACE.to_vec(),
+        span_id: vec![id; 8],
+        start_time_unix_nano: PROPERTY_INGEST_NS as u64,
+        end_time_unix_nano: PROPERTY_INGEST_NS as u64,
+        attributes,
+        ..Default::default()
+    };
+    // Ten names that fit on their own and pass the blob limit together.
+    let name = "n".repeat(limits.max_raw_blob_len / 9);
+    let first = Span {
+        events: vec![
+            Event {
+                name: name.clone(),
+                ..Default::default()
+            };
+            10
+        ],
+        links: vec![
+            Link {
+                trace_state: name,
+                ..Default::default()
+            };
+            10
+        ],
+        ..span(
+            1,
+            vec![
+                kv("_kind", text("client")),
+                kv("_events_raw", text("00")),
+                kv("long.value", text(&long)),
+                kv(&"k".repeat(limits.max_attribute_key_len + 1), text("v")),
+                kv("kept", text("v")),
+            ],
+        )
+    };
+    let under = |host: &str, spans: Vec<Span>| {
+        let mut rs = resource(
+            vec![kv("service.name", text("checkout")), kv("host", text(host))],
+            vec![scoped("http", "1", spans)],
+        );
+        rs.schema_url = "https://example.com/resource".to_string();
+        rs.scope_spans[0].schema_url = "https://example.com/scope".to_string();
+        if let Some(resource) = &mut rs.resource {
+            resource.dropped_attributes_count = 2;
+        }
+        if let Some(scope) = &mut rs.scope_spans[0].scope {
+            scope.dropped_attributes_count = 3;
+        }
+        rs
+    };
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![
+            under("h1", vec![first]),
+            under("h2", vec![span(2, Vec::new())]),
+        ],
+    };
+
+    let spans = normalized(request, PROPERTY_INGEST_NS);
+    let trace = encode_trace(&[spans_batch(&spans)]).expect("encodes");
+    let [rs] = trace.resource_spans.as_slice() else {
+        panic!("one resource: {trace:?}");
+    };
+    let [ss] = rs.scope_spans.as_slice() else {
+        panic!("one scope: {rs:?}");
+    };
+    assert_eq!((rs.schema_url.as_str(), ss.schema_url.as_str()), ("", ""));
+    let resource = rs.resource.as_ref().expect("a resource");
+    assert_eq!(resource.dropped_attributes_count, 0);
+    let scope = ss.scope.as_ref().expect("a scope");
+    assert_eq!(scope.dropped_attributes_count, 0);
+
+    let [first, second] = ss.spans.as_slice() else {
+        panic!("two spans: {ss:?}");
+    };
+    assert_eq!(first.kind, 0, "a sender's own _kind is not the span's kind");
+    assert!(first.events.is_empty(), "{:?}", first.events);
+    assert!(first.links.is_empty(), "{:?}", first.links);
+    let pairs = |span: &Span| string_map(&span.attributes).into_iter().collect::<Vec<_>>();
+    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    assert_eq!(pairs(first), [pair("host", "h1"), pair("kept", "v")]);
+    assert_eq!(pairs(second), [pair("host", "h2")]);
 }
 
 #[tokio::test]
