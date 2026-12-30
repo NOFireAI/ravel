@@ -33,8 +33,9 @@ use ravel_commit::publish::RetryPolicy;
 use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
 use ravel_ipcrypt::rules::TenantRules;
+use ravel_logseg::{AttrValue, Predicate, RlogConfig, RlogReader};
 use ravel_object_store::memory::MemoryStore;
-use ravel_object_store::{ObjectStoreBackend, PutOptions};
+use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_otlp::traces_normalize::RESERVED_ATTR_KEYS;
 use ravel_otlp::{NormalizedSpan, SpanIngestLimits, normalize_traces};
 use ravel_server::tempo::TraceByIdResponse;
@@ -78,12 +79,13 @@ fn now_ns() -> i64 {
 // ---------------------------------------------------------------------------
 
 async fn start(store: Arc<dyn ObjectStoreBackend>) -> ravel_server::Running {
-    start_with(store, ravel_query::EngineConfig::default().max_s3_requests).await
+    start_with(store, |_| {}).await
 }
 
+/// [`start`] after `change` to its configuration.
 async fn start_with(
     store: Arc<dyn ObjectStoreBackend>,
-    max_s3_requests: ravel_query::RequestLimit,
+    change: impl FnOnce(&mut ServerConfig),
 ) -> ravel_server::Running {
     let resolver = |token: &str, tenant: &str| {
         ravel_server::tenant::build_resolver(
@@ -91,7 +93,7 @@ async fn start_with(
             false,
         )
     };
-    let config = ServerConfig {
+    let mut config = ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
         default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
@@ -136,7 +138,7 @@ async fn start_with(
         store_probe_interval: ravel_server::store_probe::DEFAULT_STORE_PROBE_INTERVAL,
         admission_reconcile_interval: ravel_ingest::DEFAULT_ADMISSION_RECONCILE_INTERVAL,
         query_concurrency_limit: ravel_query::QueryConcurrencyLimit::Unlimited,
-        max_s3_requests,
+        max_s3_requests: ravel_query::EngineConfig::default().max_s3_requests,
         indexed_fields: Default::default(),
         typed_attr_columns: Default::default(),
         parquet_profiles: None,
@@ -160,6 +162,7 @@ async fn start_with(
             1024,
         ),
     };
+    change(&mut config);
     ravel_server::start(
         config,
         store.clone(),
@@ -933,6 +936,17 @@ fn fixture_spans() -> (Vec<NormalizedSpan>, i64) {
 /// `ingest_ts` without passing through ingest.
 async fn published_store(spans: &[NormalizedSpan], ingest_ts: i64) -> Arc<dyn ObjectStoreBackend> {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_object(store.as_ref(), 1, spans, ingest_ts).await;
+    store
+}
+
+/// Commit `spans` for [`TENANT`] as the data object `writer_seq`.
+async fn publish_object(
+    store: &dyn ObjectStoreBackend,
+    writer_seq: u64,
+    spans: &[NormalizedSpan],
+    ingest_ts: i64,
+) {
     let tenant = TenantId::new(TENANT);
     let writer_id = Uuid::from_u128(1);
     let mut writer = ravel_rspan::RspanWriter::new(
@@ -942,7 +956,7 @@ async fn published_store(spans: &[NormalizedSpan], ingest_ts: i64) -> Arc<dyn Ob
             shard: 0,
             writer_id: writer_id.into_bytes(),
             writer_epoch: 1,
-            writer_seq: 1,
+            writer_seq,
         },
     );
     for span in spans {
@@ -965,7 +979,7 @@ async fn published_store(spans: &[NormalizedSpan], ingest_ts: i64) -> Arc<dyn Ob
         shard: 0,
         writer_id,
         writer_epoch: 1,
-        writer_seq: 1,
+        writer_seq,
         object_size: bytes.len() as u64,
         content_hash: *blake3::hash(&bytes).as_bytes(),
         sample_count: spans.len() as u64,
@@ -987,10 +1001,9 @@ async fn published_store(spans: &[NormalizedSpan], ingest_ts: i64) -> Arc<dyn Ob
         )
         .await
         .expect("put data object");
-    publish::publish(store.as_ref(), &rec, &RetryPolicy::default())
+    publish::publish(store, &rec, &RetryPolicy::default())
         .await
         .expect("publish commit");
-    store
 }
 
 #[tokio::test]
@@ -1605,6 +1618,26 @@ fn searched_at() -> i64 {
     (now_ns() / NS_PER_SEC - 1_800) * NS_PER_SEC
 }
 
+/// The id of trace number `i`, ascending with `i`.
+fn numbered(i: u16) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[14..].copy_from_slice(&(i + 1).to_be_bytes());
+    id
+}
+
+/// The searched spans in three data objects, LEADING_ZERO's two spans in
+/// different ones.
+async fn searched_objects(base_ns: i64) -> Arc<dyn ObjectStoreBackend> {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let mut spans = stored(searched_spans(), base_ns);
+    let last = spans.split_off(6);
+    let middle = spans.split_off(1);
+    for (seq, object) in (1..).zip([spans, middle, last]) {
+        publish_object(store.as_ref(), seq, &object, now_ns()).await;
+    }
+    store
+}
+
 async fn search_server() -> (ravel_server::Running, String, i64) {
     let base_ns = searched_at();
     let store = published_store(&stored(searched_spans(), base_ns), now_ns()).await;
@@ -1633,12 +1666,17 @@ fn query_string(params: &[(&str, &str)]) -> String {
 
 /// `/tempo/api/search` over ten minutes either side of the searched spans'
 /// zero.
-async fn search(base: &str, base_ns: i64, params: &[(&str, &str)]) -> Value {
+fn search_path(base_ns: i64, params: &[(&str, &str)]) -> String {
     let zero = base_ns / NS_PER_SEC;
     let (start, end) = ((zero - 600).to_string(), (zero + 600).to_string());
     let mut params = params.to_vec();
     params.extend([("start", start.as_str()), ("end", end.as_str())]);
-    let path = format!("/tempo/api/search?{}", query_string(&params));
+    format!("/tempo/api/search?{}", query_string(&params))
+}
+
+/// The 200 answer of a search.
+async fn search(base: &str, base_ns: i64, params: &[(&str, &str)]) -> Value {
+    let path = search_path(base_ns, params);
     let answer = get(base, &path, Some("application/json")).await;
     assert_eq!(answer.status, 200, "{path}: {}", answer.text());
     assert_eq!(answer.content_type, "application/json", "{path}");
@@ -1670,13 +1708,30 @@ fn phases(answer: &Value) -> Vec<(String, u64)> {
 ///   NIGHTLY's root and a two hour duration;
 /// - `one_of` in traceql.rs joining the values with `AND` empties the
 ///   two-service query;
-/// - `trace_json` in search.rs trimming zeros from `hex(&matched.trace_id)`
-///   spells LEADING_ZERO's id with 29 digits;
-/// - `match_statement` in search.rs with `LIMIT {limit}` for `limit * spss`
-///   rows gives POLL alone for `limit=2`.
+/// - `trace_json` in search.rs trimming zeros from `hex(&id)` spells
+///   LEADING_ZERO's id with 29 digits;
+/// - `newest_statement` in search.rs ordering by `COUNT(*)` gives
+///   LEADING_ZERO for NIGHTLY with `limit=2`.
 #[tokio::test]
 async fn tempo_search_returns_matching_traces_with_root_fields() {
     let (running, base, base_ns) = search_server().await;
+    assert_searched_answers(&base, base_ns).await;
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// FLIP, shown failing: `Reads::run` in read.rs reading the `match` phase with
+/// no row window lists NIGHTLY's root, which started before it.
+#[tokio::test]
+async fn search_gives_the_same_answers_over_three_data_objects() {
+    let base_ns = searched_at();
+    let running = start(searched_objects(base_ns).await).await;
+    let base = format!("http://{}", running.http_addr);
+    assert_searched_answers(&base, base_ns).await;
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// What a search over [`searched_spans`] answers.
+async fn assert_searched_answers(base: &str, base_ns: i64) {
     let nanos = |ms: i64| (base_ns + ms * NS_PER_MS).to_string();
     // A span as the answer lists it; `named` are its attributes.
     let span = |id: u8, name: &str, start_ms: i64, ms: i64, named: &[(&str, &str)]| {
@@ -1725,7 +1780,7 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
 
     // The builder with nothing set. NIGHTLY's root is outside the window, so
     // it has no root fields and covers its two later spans.
-    let all = search(&base, base_ns, &[("q", BUILDER_EMPTY), ("limit", "20")]).await;
+    let all = search(base, base_ns, &[("q", BUILDER_EMPTY), ("limit", "20")]).await;
     let nightly = |spans: Vec<Value>, matched| trace(&NIGHTLY, None, 120_000, 600, matched, spans);
     assert_eq!(
         all["traces"],
@@ -1765,7 +1820,7 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
 
     // The builder with every field set.
     let every = search(
-        &base,
+        base,
         base_ns,
         &[("q", BUILDER_EVERY_FIELD), ("limit", "20")],
     )
@@ -1791,12 +1846,7 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
     );
 
     // Two values in one field.
-    let two = search(
-        &base,
-        base_ns,
-        &[("q", BUILDER_TWO_VALUES), ("limit", "20")],
-    )
-    .await;
+    let two = search(base, base_ns, &[("q", BUILDER_TWO_VALUES), ("limit", "20")]).await;
     let of = |service| [("service.name", service)];
     assert_eq!(
         two["traces"],
@@ -1832,7 +1882,7 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
 
     // The error span, and the newest distinct traces rather than the traces of
     // the newest spans.
-    let error = search(&base, base_ns, &[("q", "{status=error}")]).await;
+    let error = search(base, base_ns, &[("q", "{status=error}")]).await;
     assert_eq!(
         error["traces"],
         serde_json::json!([trace(
@@ -1844,12 +1894,12 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
             vec![span(2, "charge", 100, 500, &[("status", "error")])]
         )])
     );
-    let newest = search(&base, base_ns, &[("q", "{}"), ("limit", "2")]).await;
+    let newest = search(base, base_ns, &[("q", "{}"), ("limit", "2")]).await;
     assert_eq!(trace_ids(&newest), [hex(&POLL), hex(&NIGHTLY)]);
 
     // `spss` bounds the spans listed and not the count.
     for (spss, listed) in [("1", 1), ("5", 5), ("100", 5)] {
-        let answer = search(&base, base_ns, &[("limit", "1"), ("spss", spss)]).await;
+        let answer = search(base, base_ns, &[("limit", "1"), ("spss", spss)]).await;
         assert_eq!(
             answer["traces"],
             serde_json::json!([poll(listed)]),
@@ -1857,10 +1907,295 @@ async fn tempo_search_returns_matching_traces_with_root_fields() {
         );
     }
 
-    // Nothing matched: no second read.
-    let none = search(&base, base_ns, &[("q", "{name=\"no such\"}")]).await;
+    // Nothing matched: no later read.
+    let none = search(base, base_ns, &[("q", "{name=\"no such\"}")]).await;
     assert_eq!(none["traces"], serde_json::json!([]));
+}
 
+/// The statements a search for `q` runs, taken from its audit records, each
+/// with the physical plan the executor's explain gives it. The first read is
+/// first: it is the one that names no trace.
+async fn search_plans(
+    store: &Arc<dyn ObjectStoreBackend>,
+    base_ns: i64,
+    q: &str,
+) -> Vec<(String, String)> {
+    let running = start_with(Arc::clone(store), |config| {
+        config.audit_pipeline = Some(ravel_maintain::AuditPipelineConfig {
+            audit_mode: ravel_maintain::AuditMode::Required,
+            ..Default::default()
+        });
+    })
+    .await;
+    let base = format!("http://{}", running.http_addr);
+    search(&base, base_ns, &[("q", q)]).await;
+    running.shutdown().await.expect("graceful shutdown");
+
+    let hash = TenantId::new(TENANT).hash();
+    let prefix = keys::commit_shard_prefix(&hash, Signal::Audit, ravel_maintain::QUERY_AUDIT_SHARD)
+        .expect("audit commit prefix");
+    let get = async |key: &str| store.get(key, GetRange::Full).await.expect("get").data;
+    let mut records = Vec::new();
+    for meta in list_all(store.as_ref(), &prefix).await.expect("a listing") {
+        let commit = record::decode(&get(&meta.key).await).expect("a commit record");
+        let object = get(&keys::reconstruct_data_key(&commit).expect("data key")).await;
+        let reader = RlogReader::new(object.as_ref(), &RlogConfig::default()).expect("an object");
+        records.extend(reader.scan(&Predicate::And(Vec::new())).expect("a scan").0);
+        store.delete(&meta.key).await.expect("the record is read");
+    }
+    let state = ravel_server::query::build_sql_state(
+        Arc::new(
+            ravel_catalog::Catalog::new(Arc::clone(store), ravel_catalog::CatalogConfig::default())
+                .expect("a catalog"),
+        ),
+        Arc::clone(store),
+        ravel_server::tenant::build_resolver(HashMap::new(), false),
+        None,
+        ravel_query::EngineConfig::default(),
+        Arc::new(ravel_query::GetLimiter::new(1).expect("a permit")),
+        1 << 30,
+        1 << 30,
+        true,
+        Arc::new(ravel_server::metrics::QueryAccountingMetrics::new(
+            Default::default(),
+        )),
+        ravel_query::QueryAdmissionController::shared(
+            ravel_query::QueryConcurrencyLimit::Unlimited,
+        ),
+        None,
+        Arc::new(ravel_memory::MemoryBudget::unlimited()),
+    )
+    .expect("sql state builds");
+    let mut plans = Vec::new();
+    for record in &records {
+        let sql = record
+            .attrs
+            .iter()
+            .find_map(|(key, value)| match value {
+                AttrValue::Str(text) if key == "query.text" => Some(text.to_string()),
+                _ => None,
+            })
+            .expect("a statement");
+        let request = ravel_sql::SqlRequest {
+            sql: sql.clone(),
+            window: ravel_types::TimeRange {
+                start_ns: base_ns - 600 * NS_PER_SEC,
+                end_ns: base_ns + 600 * NS_PER_SEC,
+            },
+            window_defaulted: false,
+            min_tokens: Vec::new(),
+            now_ns: now_ns(),
+            deadline: Duration::from_secs(30),
+            row_window: true,
+            max_rows: None,
+            budgets: None,
+        };
+        let report = state.executor.explain(hash, &request).await;
+        plans.push((sql, report.expect("explain runs").plan_text));
+    }
+    plans.sort_by_key(|(sql, _)| sql.contains("\"trace_id\" IN ("));
+    plans
+}
+
+/// Whether `plan` has the node `name`, which is not a suffix of another.
+fn has_node(plan: &str, name: &str) -> bool {
+    plan.lines().any(|line| line.trim_start().starts_with(name))
+}
+
+/// `WindowAggExec` concatenates its whole input with no memory reservation, so
+/// no statement of a search may plan one. The first read reads every matching
+/// span of the window and has no window function at all.
+///
+/// FLIP, shown failing: a first read that computes `newest` with
+/// `MAX(...) OVER (PARTITION BY "trace_id")`.
+#[tokio::test]
+async fn no_search_statement_collects_its_input_in_a_window() {
+    let base_ns = searched_at();
+    let store = searched_objects(base_ns).await;
+    for q in [BUILDER_EMPTY, BUILDER_TWO_VALUES, BUILDER_EVERY_FIELD] {
+        let plans = search_plans(&store, base_ns, q).await;
+        let (sql, plan) = &plans[0];
+        assert!(!plan.contains("WindowAggExec"), "{sql}\n{plan}");
+        for (sql, plan) in &plans {
+            assert!(!has_node(plan, "WindowAggExec"), "{sql}\n{plan}");
+            assert!(has_node(plan, "SpansScanExec"), "{sql}\n{plan}");
+        }
+        // The listed spans are numbered over sorted input.
+        let bounded: Vec<bool> = plans
+            .iter()
+            .map(|(_, plan)| has_node(plan, "BoundedWindowAggExec"))
+            .collect();
+        assert_eq!(bounded.iter().filter(|b| **b).count(), 1, "{q}");
+        assert_eq!(plans.len(), 3, "{q}");
+    }
+}
+
+const MANY_TRACES: u16 = 1_000;
+const SPANS_EACH: u16 = 60;
+
+fn many_id(trace: u16) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[..2].copy_from_slice(&(trace + 1).to_be_bytes());
+    id
+}
+
+/// [`MANY_TRACES`] traces of [`SPANS_EACH`] spans, a later trace starting
+/// later, all of them open at once.
+///
+/// The number leads the id, because the key index holds the first eight bytes
+/// of an id, and so the newest traces stand together in the last blocks.
+fn many_spans(base_ns: i64) -> Vec<NormalizedSpan> {
+    let template = stored(searched_spans(), base_ns).swap_remove(0);
+    let mut spans = Vec::new();
+    for trace in 0..MANY_TRACES {
+        for span in 0..SPANS_EACH {
+            let start_ts_ns = base_ns + (i64::from(trace) + i64::from(span) * 1_000) * NS_PER_MS;
+            let mut span_id = [0; 8];
+            span_id[6..].copy_from_slice(&(span + 1).to_be_bytes());
+            spans.push(NormalizedSpan {
+                trace_id: many_id(trace),
+                span_id,
+                parent_span_id: (span > 0).then_some([0, 0, 0, 0, 0, 0, 0, 1]),
+                start_ts_ns,
+                end_ts_ns: start_ts_ns + NS_PER_MS,
+                ..template.clone()
+            });
+        }
+    }
+    spans
+}
+
+/// A search of every span of the window needs memory for one narrow row per
+/// span: 24 bytes charged by the scan, 1.4 MB here, and 1.8 MB with the
+/// operators above it. Reading every listed column of every span in the first
+/// read, as a window function over them does, is charged over 7 MB.
+///
+/// FLIP, shown failing: a first read that lists the spans and computes
+/// `newest` with a window function answers 422 at 4 MiB.
+#[tokio::test]
+async fn a_search_of_every_span_fits_a_ceiling_below_its_listed_columns() {
+    let base_ns = searched_at();
+    let store = published_store(&many_spans(base_ns), now_ns()).await;
+    for (ceiling, status) in [(4 << 20, 200), (1 << 20, 422)] {
+        let running = start_with(Arc::clone(&store), |config| {
+            config.query_budgets.sql_max_query_bytes = ceiling;
+        })
+        .await;
+        let base = format!("http://{}", running.http_addr);
+        let answer = get(&base, &search_path(base_ns, &[("q", BUILDER_EMPTY)]), None).await;
+        assert_eq!(answer.status, status, "{ceiling}: {}", answer.text());
+        let body = answer.json();
+        if status == 200 {
+            let newest: Vec<String> = (0..MANY_TRACES)
+                .rev()
+                .take(20)
+                .map(|trace| hex(&many_id(trace)))
+                .collect();
+            assert_eq!(trace_ids(&body), newest);
+            for trace in body["traces"].as_array().expect("traces") {
+                assert_eq!(trace["spanSet"]["matched"], SPANS_EACH, "{trace}");
+                let spans = items(&trace["spanSet"]["spans"], |s| json_text(&s["spanID"]));
+                let first = ["0000000000000001", "0000000000000002", "0000000000000003"];
+                assert_eq!(spans, first, "{trace}");
+            }
+        } else {
+            assert_eq!(body["errorType"], "execution", "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("query memory budget exhausted")),
+                "{body}"
+            );
+        }
+        running.shutdown().await.expect("graceful shutdown");
+    }
+}
+
+/// A root span of `service` and `name`, 10 ms long.
+fn root_span(
+    trace: [u8; 16],
+    span: u8,
+    service: &'static str,
+    name: &'static str,
+    start_ms: i64,
+) -> Sent {
+    Sent {
+        trace,
+        span,
+        parent: None,
+        service,
+        name,
+        start_ms,
+        ms: 10,
+        status: 0,
+        attributes: Vec::new(),
+    }
+}
+
+/// The two ties `docs/reference/http-api.md` settles: the lower trace id for
+/// the last place of the limit, and the earliest root span, then the one with
+/// the lower span id.
+#[tokio::test]
+async fn ties_go_to_the_lower_trace_id_and_the_earliest_root() {
+    let base_ns = searched_at();
+    let spans = vec![
+        root_span(NIGHTLY, 1, "b", "tied, higher id", 1_000),
+        root_span(REFUND, 1, "a", "tied, lower id", 1_000),
+        root_span(POLL, 1, "a", "a later root", 2_000),
+        root_span(POLL, 3, "a", "another first root", 1_500),
+        root_span(POLL, 2, "z", "the first root", 1_500),
+    ];
+    let running = start(published_store(&stored(spans, base_ns), now_ns()).await).await;
+    let base = format!("http://{}", running.http_addr);
+    for (limit, expected) in [
+        ("1", vec![POLL]),
+        ("2", vec![POLL, REFUND]),
+        ("3", vec![POLL, REFUND, NIGHTLY]),
+    ] {
+        let answer = search(&base, base_ns, &[("limit", limit)]).await;
+        let expected: Vec<String> = expected.iter().map(|id| hex(id)).collect();
+        assert_eq!(trace_ids(&answer), expected, "{limit}");
+        let poll = &answer["traces"][0];
+        assert_eq!(poll["rootServiceName"], "z", "{poll}");
+        assert_eq!(poll["rootTraceName"], "the first root", "{poll}");
+        assert_eq!(poll["spanSet"]["matched"], 3, "{poll}");
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+#[tokio::test]
+async fn a_single_quote_in_a_value_and_in_a_key_matches_exactly() {
+    let base_ns = searched_at();
+    let with = |trace, key: &str, value: &str| Sent {
+        attributes: vec![kv(key, text(value))],
+        ..root_span(trace, 1, "o'brien", "it's", 0)
+    };
+    let spans = vec![
+        with(REFUND, "cust'omer", "d'arc"),
+        with(NIGHTLY, "cust'omer", "d''arc"),
+        with(POLL, "customer", "d'arc"),
+    ];
+    let running = start(published_store(&stored(spans, base_ns), now_ns()).await).await;
+    let base = format!("http://{}", running.http_addr);
+    let q = r#"{resource.service.name="o'brien" && name="it's" && span.cust'omer="d'arc"}"#;
+    let answer = search(&base, base_ns, &[("q", q)]).await;
+    assert_eq!(trace_ids(&answer), [hex(&REFUND)]);
+    assert_eq!(
+        answer["traces"][0]["spanSet"],
+        serde_json::json!({
+            "spans": [{
+                "spanID": hex(&[1; 8]),
+                "name": "it's",
+                "startTimeUnixNano": base_ns.to_string(),
+                "durationNanos": (10 * NS_PER_MS).to_string(),
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "o'brien"}},
+                    {"key": "cust'omer", "value": {"stringValue": "d'arc"}},
+                ],
+            }],
+            "matched": 1,
+        })
+    );
     running.shutdown().await.expect("graceful shutdown");
 }
 
@@ -1872,7 +2207,7 @@ const COLD: u64 = 7;
 const WARM: u64 = 5;
 
 /// Each read's own object-store requests, over a store of one data object, and
-/// the one budget both run under.
+/// the one budget all three run under.
 ///
 /// FLIP: `budgets_left` in read.rs returning `None` answers 200 one request
 /// short.
@@ -1886,25 +2221,37 @@ async fn each_search_read_reports_its_own_requests_under_one_budget() {
     for (q, expected) in [
         (
             BUILDER_EMPTY,
-            vec![phase("match", COLD), phase("roots", WARM)],
+            vec![
+                phase("newest", COLD),
+                phase("match", WARM),
+                phase("roots", WARM),
+            ],
         ),
         (
             BUILDER_EVERY_FIELD,
-            vec![phase("match", WARM), phase("roots", WARM)],
+            vec![
+                phase("newest", WARM),
+                phase("match", WARM),
+                phase("roots", WARM),
+            ],
         ),
         (
             BUILDER_TWO_VALUES,
-            vec![phase("match", WARM), phase("roots", WARM)],
+            vec![
+                phase("newest", WARM),
+                phase("match", WARM),
+                phase("roots", WARM),
+            ],
         ),
-        // No trace, so no second read.
+        // No trace, so no later read.
         (
             "{name=\"POST /checkout\" && status=error}",
-            vec![phase("match", WARM)],
+            vec![phase("newest", WARM)],
         ),
         // No span has two statuses, so the object is not opened either.
         (
             "{status=error && status=ok}",
-            vec![phase("match", WARM - 1)],
+            vec![phase("newest", WARM - 1)],
         ),
     ] {
         let answer = search(&base, base_ns, &[("q", q)]).await;
@@ -1914,15 +2261,49 @@ async fn each_search_read_reports_its_own_requests_under_one_budget() {
     }
     running.shutdown().await.expect("graceful shutdown");
 
-    for (budget, status) in [(COLD + WARM, 200), (COLD + WARM - 1, 422)] {
-        let limit = ravel_query::RequestLimit::Bounded(budget);
-        let running = start_with(Arc::clone(&store), limit).await;
+    for (budget, status) in [(COLD + 2 * WARM, 200), (COLD + 2 * WARM - 1, 422)] {
+        let running = start_with(Arc::clone(&store), |config| {
+            config.max_s3_requests = ravel_query::RequestLimit::Bounded(budget);
+        })
+        .await;
         let base = format!("http://{}", running.http_addr);
         let zero = base_ns / NS_PER_SEC;
         let path = format!("/tempo/api/search?start={}&end={}", zero - 600, zero + 600);
         let answer = get(&base, &path, None).await;
         assert_eq!(answer.status, status, "{budget}: {}", answer.text());
         running.shutdown().await.expect("graceful shutdown");
+    }
+}
+
+/// The three reads share one byte budget: what they transfer together answers,
+/// and one byte less, which any one of them fits, is refused.
+///
+/// FLIP: `budgets_left` in read.rs returning `max_bytes_scanned: None` answers
+/// 200 one byte short.
+#[tokio::test]
+async fn the_search_reads_share_one_byte_budget() {
+    let base_ns = searched_at();
+    let store = published_store(&stored(searched_spans(), base_ns), now_ns()).await;
+    let path = search_path(base_ns, &[]);
+    let ask = async |limit: ravel_query::ByteLimit| {
+        let running = start_with(Arc::clone(&store), |config| {
+            config.limits.query_defaults.max_bytes_scanned = limit;
+        })
+        .await;
+        let answer = get(&format!("http://{}", running.http_addr), &path, None).await;
+        running.shutdown().await.expect("graceful shutdown");
+        answer
+    };
+    let whole = ask(ravel_query::ByteLimit::Unlimited).await.json();
+    let bytes = items(&whole["metrics"]["phases"], |p| {
+        p["wireBytes"].as_u64().expect("a byte count")
+    });
+    assert_eq!(bytes.len(), 3, "{whole}");
+    let total: u64 = bytes.iter().sum();
+    assert!(bytes.iter().all(|b| *b < total - 1), "{bytes:?}");
+    for (budget, status) in [(total, 200), (total - 1, 422)] {
+        let answer = ask(ravel_query::ByteLimit::Bounded(budget)).await;
+        assert_eq!(answer.status, status, "{budget}: {}", answer.text());
     }
 }
 
@@ -2419,6 +2800,7 @@ async fn the_tag_routes_list_names_and_filtered_values() {
         assert_eq!(answer["tagValues"], serde_json::json!([]), "{tag}");
         let note = answer["metrics"]["note"].as_str().expect("a note");
         assert!(note.contains(&tag.replace("%2F", "/")), "{note}");
+        assert_eq!(answer["metrics"].get("defaultWindow"), None, "{tag}");
     }
 
     for v1 in [
@@ -2493,6 +2875,12 @@ async fn a_bad_search_or_tag_parameter_is_a_400_that_names_it() {
     ] {
         assert_eq!(get(&base, &path, None).await.status, 200, "{path}");
     }
+    // Another field's operator fails this field's value list.
+    for q in [r#"{name!="a"}"#, r#"{name=~"a"}"#] {
+        let query = query_string(&[("q", q)]);
+        let path = format!("/tempo/api/v2/search/tag/resource.service.name/values?{query}");
+        assert_eq!(get(&base, &path, None).await.status, 400, "{q}");
+    }
     let path = "/tempo/api/v2/search/tag/span.a/values?q=%7Bkind%3D1%7D";
     assert_eq!(get(&base, path, None).await.status, 400);
     running.shutdown().await.expect("graceful shutdown");
@@ -2502,14 +2890,9 @@ async fn a_bad_search_or_tag_parameter_is_a_400_that_names_it() {
 /// conditions than a statement may hold is refused, not cut.
 #[tokio::test]
 async fn a_thousand_traces_are_searched_and_an_oversized_query_is_refused() {
-    let id = |i: u16| {
-        let mut id = [0u8; 16];
-        id[14..].copy_from_slice(&(i + 1).to_be_bytes());
-        id
-    };
     let spans = (0..1_001u16)
         .map(|i| Sent {
-            trace: id(i),
+            trace: numbered(i),
             span: 1,
             parent: None,
             service: "checkout",
@@ -2524,7 +2907,7 @@ async fn a_thousand_traces_are_searched_and_an_oversized_query_is_refused() {
     let running = start(published_store(&stored(spans, base_ns), now_ns()).await).await;
     let base = format!("http://{}", running.http_addr);
     let answer = search(&base, base_ns, &[("limit", "1000")]).await;
-    let expected: Vec<String> = (1..1_001u16).rev().map(|i| hex(&id(i))).collect();
+    let expected: Vec<String> = (1..1_001u16).rev().map(|i| hex(&numbered(i))).collect();
     assert_eq!(trace_ids(&answer), expected);
     assert!(
         items(&answer["traces"], |t| t["rootTraceName"] == "tick")
@@ -2536,6 +2919,26 @@ async fn a_thousand_traces_are_searched_and_an_oversized_query_is_refused() {
     let path = format!("/tempo/api/search?{}", query_string(&[("q", &q)]));
     let answer = get(&base, &path, None).await;
     assert_eq!(answer.status, 400, "{}", answer.text());
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The later statements hold the filter and more, so a filter that fits the
+/// first statement alone is refused before it runs, whatever the tenant holds.
+///
+/// FLIP, shown failing: `check_size` in search.rs not called plans the first
+/// statement, which aborts a debug build's test thread on its stack.
+#[tokio::test]
+async fn a_query_too_large_for_a_later_read_is_refused_when_nothing_matches() {
+    let running = start(Arc::new(MemoryStore::new())).await;
+    let base = format!("http://{}", running.http_addr);
+    // The second statement selects each distinct key as well.
+    for (keys, status) in [(40, 200), (65, 400)] {
+        let conditions: Vec<String> = (0..keys).map(|k| format!(".k{k}=\"v\"")).collect();
+        let q = format!("{{{}}}", conditions.join(" && "));
+        let path = format!("/tempo/api/search?{}", query_string(&[("q", &q)]));
+        let answer = get(&base, &path, None).await;
+        assert_eq!(answer.status, status, "{keys}: {}", answer.text());
+    }
     running.shutdown().await.expect("graceful shutdown");
 }
 

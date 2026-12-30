@@ -542,7 +542,8 @@ These are 400 `bad_data` too:
     "attributeScopes": "merged",
     "defaultWindow": "1h",
     "phases": [
-      {"phase": "match", "requests": 7, "wireBytes": 2262},
+      {"phase": "newest", "requests": 7, "wireBytes": 2262},
+      {"phase": "match", "requests": 5, "wireBytes": 1974},
       {"phase": "roots", "requests": 5, "wireBytes": 1974}
     ]
   }
@@ -550,7 +551,8 @@ These are 400 `bad_data` too:
 ```
 
 - When more traces match than `limit`, those with the newest matching spans
-  are returned. The response lists them by start time, newest first.
+  are returned, and the lower trace id on a tie. The response lists them by
+  start time, newest first.
 - `traceID` has all 32 digits. Tempo strips leading zeros.
 - `matched` counts every matching span of the trace in the window. `spans`
   lists the earliest `spss` of them. `spanSet` and the one entry of `spanSets`
@@ -559,15 +561,18 @@ These are 400 `bad_data` too:
   filter names, and is absent when it names none.
 - The root fields, `startTimeUnixNano` and `durationMs` come from the spans of
   the trace inside the window. A trace whose root span is outside it has no
-  `rootServiceName` and no `rootTraceName`.
+  `rootServiceName` and no `rootTraceName`. Of several root spans, the one
+  that starts first gives the root fields, and the lower span id on a tie.
 - `serviceStats` is not returned.
 - `metrics.defaultWindow` is present when the request gave no `start`.
 - `metrics.phases` has the object-store requests of each read and the bytes
-  they transferred. `match` finds the spans and `roots` reads the root spans
-  and time bounds. `roots` is absent when nothing matched.
+  they transferred. `newest` finds the traces, `match` lists their matching
+  spans, and `roots` reads the root spans, the time bounds and the `matched`
+  counts. `match` and `roots` are absent when nothing matched.
 
-The two reads share the server's query deadline and its request and byte
-budgets. Each writes its own query audit record.
+The three reads share the server's query deadline and its request and byte
+budgets. Each writes its own query audit record. A read over a budget or over
+the per-query SQL memory ceiling is a 422.
 
 #### Tempo tags
 
@@ -589,7 +594,10 @@ nothing under `span`. The names of stored attributes are not listed. `limit`,
   it give values. A `q` outside the subset is a 400 on every tag.
 - `limit` is 1 to 5,000 on both tag routes, and 1,000 when absent. When more
   values exist, `metrics.truncated` is `true`.
-- `start` and `end` are as for search, and so is `metrics.defaultWindow`.
+- `start` and `end` are as for search, and are checked on every tag. For
+  `resource.service.name` and `name`, `metrics.defaultWindow` is present when
+  the request gave no `start`. For any other tag no window is read, and it is
+  absent.
 - A `tag` parameter must repeat the tag of the path.
 - A parameter that is not listed here, or one given twice, is a 400.
 

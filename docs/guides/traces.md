@@ -142,8 +142,11 @@ parameters, the bodies and the status codes.
 ### Search from Grafana
 
 In Explore, select the data source and the query type Search. The builder can
-filter by service name, span name, status, duration and span attribute, and
-can take several values for one field.
+filter by service name, span name, status and duration, and can take several
+values for one field. For a span attribute, write the condition in the
+TraceQL tab, for example `{span.http.method="POST"}`. The builder's list of
+span tags is empty, and whether it accepts a tag that you type has not been
+checked.
 
 ```sh
 curl -sG -H "Authorization: Bearer demo-token" \
@@ -159,11 +162,18 @@ list. A span belongs to the window by its start time. A trace
 whose root span started before the window is listed without a root name, and
 its duration covers the spans inside the window.
 
+**Spans per trace.** A result lists three matching spans of each trace, or as
+many as the parameter `spss` asks for, up to 100. More than 100 is a 400. The
+`matched` count covers every matching span, listed or not.
+
 **What it cannot do.** Ravel accepts a closed part of TraceQL and answers a
 query exactly or refuses it with a 400 that names the construct and its
 position. The refused parts include:
 
-- the operators `!=`, `=~` and `!~`; leave the builder's operator at `=`
+- the operators `!=`, `=~` and `!~`; leave the builder's operator at `=`.
+  Grafana sends the other conditions of the builder with each value list, so
+  with one of these operators in one field, the value lists of the other
+  fields fail with a 400 too
 - numbers and booleans as attribute values
 - pipelines, aggregates and structural operators from the TraceQL tab
 - a bare trace id as a query
@@ -190,9 +200,23 @@ differences:
 
 **What it costs.** One value of a service name or span name skips blocks by
 their bloom filter, and a status or duration condition skips blocks by their
-bounds. A filter on attributes alone reads every block in the window, under
-the normal query budgets. A search over many matching spans can be refused by
-those budgets. A shorter window or a service name makes it smaller.
+bounds. A filter on attributes alone reads every block in the window. So does
+`{}`, which Grafana sends when the Search tab opens.
+
+A search runs up to three SQL statements: one finds the newest matching
+traces, one lists their matching spans, and one reads their root spans and
+time bounds. The three share one deadline, one request budget and one byte
+budget. The memory ceiling `--sql-max-query-bytes` applies to each statement
+by itself:
+
+- The first statement keeps one entry per trace, but its scan is charged for
+  every span that it reads in the window until it ends: 24 bytes for each
+  span with `{}`, and more when the filter names other columns.
+- The other two read every span of each block that holds one of the found
+  traces, with the columns that they return.
+
+A search that passes a budget or the memory ceiling is a 422, not a partial
+answer. A shorter window makes it smaller, and so does a service name.
 
 ### What a trace read back loses
 

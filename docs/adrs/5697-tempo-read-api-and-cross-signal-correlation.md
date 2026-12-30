@@ -145,7 +145,8 @@ builder's own output.
 (The recorded-fixture amendment below widens the subset and fixes the
 response fields. The merged-attributes amendment states what an attribute
 condition matches, which is not what Tempo matches. The round-two
-amendment states the window of the second read.)
+amendment states the window of the second read. The three-read amendment
+replaces the two reads.)
 
 `GET /tempo/api/search` accepts either `q` or the legacy `tags`,
 `minDuration` and `maxDuration` parameters, plus `limit`, `start`, `end`
@@ -167,6 +168,7 @@ aggregates, non-string attribute values) is a 400 whose body names the
 unsupported construct and its position. There is no partial evaluation: a
 query is answered exactly or refused.
 
+(The three-read amendment below replaces the reads, not the limits.)
 Search is two reads through `QueryService` under the normal budgets.
 The first is one `spans` scan with the filter, which yields the matching
 spans and the newest `limit` distinct trace ids. The second reads the root
@@ -522,6 +524,8 @@ operators, until a recorded Tempo answer fixes its meaning.
 
 ### The second search read uses the request's window
 
+(In the three-read amendment below, both later reads do.)
+
 The read that fetches root spans and time bounds for the matched trace
 ids uses the same `start` and `end` as the first. A root span outside the
 window gives no root fields, and `durationMs` covers the spans inside the
@@ -701,3 +705,72 @@ requests and moved no more than 1.1 times the wire bytes
 `services/ravel-server/tests/mcp_e2e.rs`). The wire-byte band on the Stage 0
 corpus is still unmeasured, so the cost at 5 and 20 ids on real storage
 stays unknown.
+
+## Amendment (#5714): the three-read amendment, search aggregates before it lists
+
+<!-- amendment-applies: sections="3. Search is a closed TraceQL subset, not a TraceQL engine|Amendment (review of #5706, round two): windows, the cost figure, reserved keys" pointer="three-read amendment" -->
+<!-- amendment-supersedes: phrase="Search is two reads through `QueryService`" pointer="three-read amendment" -->
+
+Decision 3 finds the traces and lists their spans in one read. As first
+built, that read computed the match count and the newest start of each trace
+with window functions over every matching span. DataFusion plans those as
+`WindowAggExec`, which collects its whole input and concatenates it without a
+memory reservation and cannot spill. Grafana Explore sends `q={}` when the
+Search tab opens, so the default request did this to every span of the last
+hour.
+
+### The reads
+
+Search is up to three reads, named by their phase in `metrics.phases`:
+
+1. `newest` groups the matching spans by `trace_id`, takes the largest
+   `start_ts` of each trace, and returns the first `limit` ids by that start,
+   newest first, and then by id.
+2. `match` lists the first `spss` matching spans of each of those traces, by
+   start and then span id. It repeats the filter and adds
+   `trace_id IN (...)`. It numbers the spans with `ROW_NUMBER`.
+3. `roots` groups all spans of those traces by `trace_id` for the time bounds,
+   the count of matching spans and the root span. The root is the smallest
+   `(start_ts, span_id)` among the spans without a parent, taken with `MIN`
+   over a struct, so no window function is needed.
+
+When `newest` returns no id, the other two do not run. All three use the
+request's window. They share the deadline and the request and byte budgets,
+and each writes its own audit record. Each read resolves its own snapshot, so
+spans that arrive or are erased between two reads can make `matched` differ
+from what `match` listed. A trace missing from a later read is left out.
+
+`spss` is capped at 100, and more is a 400. A filter that fits the first
+statement and not the later ones is refused before the first runs, so the
+refusal does not depend on what the tenant holds.
+
+### Why the aggregation comes first
+
+It is the only read over every matching span of the window, and it needs two
+columns of each and the ones the filter names. Above the scan it keeps one
+group per trace. The listed columns are read only for the blocks that hold
+one of at most `limit` traces.
+
+### What this does not bound
+
+- The scan still holds its partition. `SpansScanExec` adds every batch that it
+  emits to its reservation and does not shrink it before it ends, so the
+  charged memory of `newest` grows with the spans in the window: 24 bytes for
+  each span with `q={}`. Over the 60,000 spans of the test below, a search
+  answered from a ceiling of 1.8 MB, and in the first form from 7.5 MB. A
+  search over the ceiling is refused.
+- The decoded blocks, or rows, that the scan builds its batches from stay in
+  memory until its partition ends, and have no charge of their own.
+- `match` and `roots` are charged for every span of each block that holds one
+  of the traces, not for the spans of those traces alone. The scan prunes
+  blocks by the key index, and the filter above it drops the other rows. When
+  the traces are spread over all blocks of the window, these two reads scan
+  the window with the wider columns.
+- `match` sorts the matching spans of the found traces. The sort is charged to
+  the query's pool, and grows with the matching spans of those traces.
+
+No statement of a search plans a `WindowAggExec`. The one window function
+left, `ROW_NUMBER` in `match`, runs as `BoundedWindowAggExec` over sorted
+input. `no_search_statement_collects_its_input_in_a_window` and
+`a_search_of_every_span_fits_a_ceiling_below_its_listed_columns` in
+`services/ravel-server/tests/tempo_api.rs` hold both.
