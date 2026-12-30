@@ -1927,9 +1927,10 @@ come back, unchanged but for these
 - a chunked request body goes up with a `Content-Length`, and trailers are
   dropped.
 
-So the GCS adapter's conditional writes and ranged reads mean the same through
-the proxy: `x-goog-if-generation-match` and `Range` reach the upstream with
-their values, and the adapter returns the same errors and bytes
+So the GCS adapter's conditional writes and ranged reads work through the proxy.
+`x-goog-if-generation-match` and `Range` reach the upstream with their values, a
+second create-if-absent returns `AlreadyExists`, a compare-and-swap with a stale
+version returns `PreconditionFailed`, and a ranged get returns its range
 (`a_second_create_if_absent_through_the_proxy_already_exists`,
 `a_compare_and_swap_through_the_proxy_needs_the_current_version`,
 `a_ranged_get_through_the_proxy_returns_its_range`).
