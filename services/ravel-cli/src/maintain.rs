@@ -53,6 +53,10 @@ impl SignalArg {
     }
 }
 
+/// The first ingest hour `compact-tenant` considers when `--from-hour` is
+/// omitted.
+pub const COMPACT_TENANT_DEFAULT_FROM_HOUR: u32 = 0;
+
 /// The `--late-commit-fence` values (ADR-4561 R7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum LateCommitFenceArg {
@@ -1576,7 +1580,7 @@ pub async fn compact_tenant_to(
     let shard_count =
         resolve_shard_count(store.as_ref(), &tenant_hash, tenant, sig, shards, now_hour).await?;
     let last_hour = to_hour.unwrap_or(now_hour);
-    let first_hour = from_hour.unwrap_or(0);
+    let first_hour = from_hour.unwrap_or(COMPACT_TENANT_DEFAULT_FROM_HOUR);
     let mut report = CompactTenantReport {
         store: selection,
         shards: shard_count,

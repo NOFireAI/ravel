@@ -32,6 +32,10 @@ const NS_PER_HOUR: i64 = 3_600_000_000_000;
 /// it had not yet refreshed, so the CLI refuses it.
 const MIN_LEAD_HOURS: u32 = 2;
 
+/// The signals `provision adopt` covers when `--signal` is omitted.
+pub const DEFAULT_ADOPT_SIGNALS: [SignalArg; 3] =
+    [SignalArg::Metrics, SignalArg::Logs, SignalArg::Spans];
+
 /// Adopt the provisioning record for one tenant, across one signal (`--signal`)
 /// or all three ingested signals. `shards` is the configured shard_count to
 /// adopt at. The tenant hash uses the process-wide scheme already resolved from
@@ -51,7 +55,7 @@ pub async fn adopt(
     let tenant_hash = TenantId::new(tenant).hash();
     let signals: Vec<Signal> = match signal {
         Some(s) => vec![s.to_signal()],
-        None => vec![Signal::Metrics, Signal::Logs, Signal::Spans],
+        None => DEFAULT_ADOPT_SIGNALS.map(SignalArg::to_signal).to_vec(),
     };
 
     let mut last_refusal: Option<ProvisioningError> = None;

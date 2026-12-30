@@ -352,7 +352,7 @@ impl EnqueueTracker {
 /// How long, on the loader's clock, [`settle_shards`] waits for the shard
 /// actors to handle every enqueued write before the depth window gives up
 /// realigning on size flushes.
-pub(super) const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The shard skew figures [`settle_shards`] reads, after the test override
 /// when one is in scope.

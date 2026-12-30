@@ -65,7 +65,8 @@ pub struct LedgerArgs {
     #[arg(long, value_name = "FILE")]
     pub store_cost_profile: PathBuf,
     /// The process mode to report, as the `mode` label of the scrape spells it.
-    /// Needed when a file holds the samples of more than one mode.
+    /// Omitted, it is the one mode the scrapes hold; a scrape that holds more
+    /// than one is refused.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
     /// Print the report as one JSON object instead of Markdown.

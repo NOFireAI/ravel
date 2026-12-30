@@ -36,6 +36,15 @@ use crate::store::{TaskCallMeter, TaskCalls};
 /// GETs kept in flight at once while reading records not in the cache.
 pub const DEFAULT_GET_CONCURRENCY: usize = 32;
 
+/// The signal reported when `--signal` is omitted.
+pub const DEFAULT_SIGNAL: SignalArg = SignalArg::Logs;
+
+/// The first ingest hour reported when `--from-hour` is omitted.
+pub const DEFAULT_FROM_HOUR: u32 = 0;
+
+/// The last ingest hour reported when `--to-hour` is omitted.
+pub const DEFAULT_TO_HOUR: u32 = u32::MAX;
+
 const NS_PER_SECOND: i64 = 1_000_000_000;
 const CACHE_FORMAT: u32 = 1;
 
@@ -396,8 +405,8 @@ pub async fn backlog(
     let signal = opts.signal.to_signal();
     let config = CompactorConfig::default();
     let ranged = opts.from_hour.is_some() || opts.to_hour.is_some();
-    let from = opts.from_hour.unwrap_or(0);
-    let to = opts.to_hour.unwrap_or(u32::MAX);
+    let from = opts.from_hour.unwrap_or(DEFAULT_FROM_HOUR);
+    let to = opts.to_hour.unwrap_or(DEFAULT_TO_HOUR);
     if from > to {
         bail!("--from-hour {from} is after --to-hour {to}");
     }

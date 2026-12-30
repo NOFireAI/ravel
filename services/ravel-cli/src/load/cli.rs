@@ -39,7 +39,7 @@ pub const SPANS_ADMISSION_BYPASS_WARNING: &str = "warning: bulk load writes dire
 /// (`used * 100 >= max * NEAR_CAP_PERCENT`) with no float rounding at the
 /// boundary. 90% is deliberate headroom: it fires before an object overflows,
 /// not only after.
-const NEAR_CAP_PERCENT: u64 = 90;
+pub const NEAR_CAP_PERCENT: u64 = 90;
 
 /// One warning per mapping entry declared `type = "bytes"` under a key with
 /// an IPCrypt rule: the loader encrypts string values only, so those bytes

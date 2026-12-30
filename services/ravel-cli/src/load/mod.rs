@@ -176,7 +176,7 @@ pub const DEFAULT_MAX_INFLIGHT_FLUSHES: u32 = MEASURED_PIPELINE_DEPTH as u32;
 /// The loader waits in `flush_all` and reports a failure to its caller, so it
 /// keeps a count limit and fails fast instead of retrying until the flush
 /// deadline.
-pub(crate) const LOAD_PUT_RETRY_MAX_ATTEMPTS: u32 = 4;
+pub const LOAD_PUT_RETRY_MAX_ATTEMPTS: u32 = 4;
 
 /// Build the router [`IngestConfig`] a load drives, given the three
 /// operator-facing flush levers.
@@ -224,13 +224,13 @@ pub(crate) fn build_ingest_config(
 
 /// Floor for a Strict write's ack deadline. Generous: a bulk load values
 /// completing over racing a slow store.
-const WRITE_ACK_DEADLINE_FLOOR: Duration = Duration::from_secs(60);
+pub const WRITE_ACK_DEADLINE_FLOOR: Duration = Duration::from_secs(60);
 
 /// Fixed headroom added over `--max-flush-delay` by [`write_ack_deadline`]:
 /// the window the released flush needs for its PUTs and commit once the age
 /// trigger has opened it. Encoding a target-sized object is added on top
 /// ([`encode_allowance`]).
-const WRITE_ACK_DEADLINE_MARGIN: Duration = Duration::from_secs(60);
+pub const WRITE_ACK_DEADLINE_MARGIN: Duration = Duration::from_secs(60);
 
 /// Estimated object bytes a flush encodes per second, the rate
 /// [`encode_allowance`] turns a flush target into encode time with. A

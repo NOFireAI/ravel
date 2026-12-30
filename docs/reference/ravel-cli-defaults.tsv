@@ -1,0 +1,124 @@
+key	value	unit	source
+cli::--gcs-endpoint	https://storage.googleapis.com	text	ravel_object_store::gcs::GCS_BASE_URL
+cli::--s3-auth	static	text	clap
+cli::--s3-instance-metadata-endpoint	http://169.254.169.254	text	ravel_object_store::s3::DEFAULT_IMDS_ENDPOINT
+cli::--s3-region	us-east-1	text	ravel_cli::store::DEFAULT_S3_REGION
+cli::--s3-request-stored-checksum	true	text	clap
+cli::--s3-upload-integrity	crc64nvme	text	clap
+cli::--store	memory	text	ravel_cli::store::DEFAULT_STORE_KIND
+cli:agents destroy:--url	http://127.0.0.1:4318	text	clap
+cli:agents dev:--compose-file	deploy/docker-compose/rustfs.yml	text	clap
+cli:agents dev:--listen	127.0.0.1:4318	text	clap
+cli:agents dev:--listen-grpc	127.0.0.1:4317	text	clap
+cli:agents dev:--server-bin	ravel-server	text	clap
+cli:agents events:--cursor	0	count	ravel_cli::agents::FIRST_EVENT_CURSOR
+cli:agents events:--limit	100	count	clap
+cli:agents list:--limit	100	count	clap
+cli:agents reconcile:--url	http://127.0.0.1:4318	text	clap
+cli:agents scaffold:--node	node	text	clap
+cli:agents scaffold:--scaffold-bin	sdk/typescript/packages/agents/bin/ravel-agents-scaffold.js	text	clap
+cli:catalog fold:--batch-entries	250000	count	clap
+cli:catalog fold:--key-index-build-max-pairs	8000000	count	clap
+cli:catalog fold:--max-flush-lifetime	3600000000000	ns	ravel_catalog::CatalogConfig::default().max_flush_lifetime_ns
+cli:catalog fold:--metrics-series-index-max-ratio-ppm	10000	ppm	clap
+cli:catalog fold:--shards	4	count	clap
+cli:catalog fold:--signal	metrics	text	clap
+cli:catalog fold:--snapshot-part-max-entries	250000	count	ravel_catalog::CatalogConfig::default().snapshot_part_max_entries
+cli:catalog inspect:--signal	metrics	text	clap
+cli:catalog list:--hours	1	count	clap
+cli:catalog list:--shards	4	count	clap
+cli:catalog verify:--signal	metrics	text	clap
+cli:cluster status:--claim-hours	72	count	clap
+cli:cluster status:--max-claim-gets	1000	count	clap
+cli:cluster status:--max-claim-pages	100	count	clap
+cli:compat activate:--activated-by	operator	text	clap
+cli:compat activate:--clock-skew-allowance	60000000000	ns	clap
+cli:compat certify:--clock-skew-allowance	60000000000	ns	clap
+cli:compat certify:--max-flush-lifetime	3600000000000	ns	clap
+cli:compat certify:--t-req	30000000000	ns	clap
+cli:compat init:--baseline-major	0	count	clap
+cli:compat init:--baseline-minor	34	count	clap
+cli:compat init:--max-publish-lifetime	3600000000000	ns	clap
+cli:compat verify:--clock-skew-allowance	60000000000	ns	clap
+cli:erase submit:--reason	""	text	clap
+cli:erase submit:--window-end-ns	0	count	clap
+cli:erase submit:--window-start-ns	0	count	clap
+cli:export:--max-ingest-lag	7200000000000	ns	ravel_catalog::CatalogConfig::default().max_ingest_lag_ns
+cli:export:--shards	4	count	clap
+cli:gc-config set:--clock-skew-allowance	300000000000	ns	ravel_maintain::config::DEFAULT_CLOCK_SKEW_ALLOWANCE_NS
+cli:hold set:--reason	""	text	clap
+cli:ipcrypt decrypt:--epoch	1	count	clap
+cli:ipcrypt encrypt:--epoch	1	count	clap
+cli:load:--batch-rows	10000	count	clap
+cli:load:--decode-queue-batches	2	count	clap
+cli:load:--group-target-blocks	32	count	clap
+cli:load:--max-flush-delay	60000000000	ns	ravel_cli::load::DEFAULT_MAX_FLUSH_DELAY
+cli:load:--max-inflight-flushes	4	count	clap
+cli:load:--page-choice	exhaustive	text	clap
+cli:load:--shards	4	count	clap
+cli:load:--signal	logs	text	clap
+cli:load:--skip-rows	0	count	clap
+cli:load:--zstd-level	3	count	clap
+cli:maintain audit-versions:--shards	4	count	clap
+cli:maintain backlog:--from-hour	0	count	ravel_cli::backlog::DEFAULT_FROM_HOUR
+cli:maintain backlog:--get-concurrency	32	count	clap
+cli:maintain backlog:--signal	logs	text	ravel_cli::backlog::DEFAULT_SIGNAL
+cli:maintain backlog:--to-hour	4294967295	count	ravel_cli::backlog::DEFAULT_TO_HOUR
+cli:maintain compact-bucket:--compaction-zstd-level	3	count	ravel_maintain::CompactorConfig::default().rlog_zstd_level
+cli:maintain compact-bucket:--late-commit-fence	on	text	clap
+cli:maintain compact-bucket:--max-flush-lifetime	3600000000000	ns	ravel_maintain::CompactorConfig::default().max_flush_lifetime_ns
+cli:maintain compact-bucket:--range-records	2500000	count	ravel_maintain::CompactorConfig::default().rlog_range_records
+cli:maintain compact-bucket:--run-block-records	1024	count	ravel_maintain::CompactorConfig::default().rlog_run_block_target_records
+cli:maintain compact-tenant:--bucket-concurrency	1	count	clap
+cli:maintain compact-tenant:--compaction-zstd-level	3	count	ravel_maintain::CompactorConfig::default().rlog_zstd_level
+cli:maintain compact-tenant:--from-hour	0	count	ravel_cli::maintain::COMPACT_TENANT_DEFAULT_FROM_HOUR
+cli:maintain compact-tenant:--input-read-concurrency	32	count	ravel_maintain::CompactorConfig::default().input_read_concurrency
+cli:maintain compact-tenant:--late-commit-fence	on	text	clap
+cli:maintain compact-tenant:--max-flush-lifetime	3600000000000	ns	ravel_maintain::CompactorConfig::default().max_flush_lifetime_ns
+cli:maintain compact-tenant:--range-records	2500000	count	ravel_maintain::CompactorConfig::default().rlog_range_records
+cli:maintain compact-tenant:--run-block-records	1024	count	ravel_maintain::CompactorConfig::default().rlog_run_block_target_records
+cli:maintain copy-census:--min-block-rows	1024	count	clap
+cli:maintain migrate:--budget-records	0	count	clap
+cli:maintain migrate:--count-index-build	false	text	clap
+cli:maintain migrate:--late-commit-fence	on	text	clap
+cli:maintain migrate:--shards	4	count	clap
+cli:maintain verify-custody:--shards	4	count	clap
+cli:provision adopt:--signal	metrics, logs, spans	text	ravel_cli::provision::DEFAULT_ADOPT_SIGNALS
+cli:provision reshard:--lead-hours	2	count	clap
+cli:rlog footprint:--shards	4	count	clap
+cli:store inventory:--prefix	""	text	clap
+cli:store qualify:--list-page-size	1000	count	clap
+cli:tenant token upsert:--managed-by	cli	text	clap
+const:compact.claim_lease	300000000000	ns	ravel_maintain::config::DEFAULT_CLAIM_LEASE_DURATION
+const:compact.l1_part_memory_budget_divisor	8	count	ravel_maintain::config::L1_PART_MEMORY_TARGET_BUDGET_DIVISOR
+const:compact.l1_part_memory_target_ceiling	8589934592	bytes	ravel_maintain::config::MAX_DERIVED_L1_PART_MEMORY_TARGET_BYTES
+const:compact.l1_part_memory_target_floor	268435456	bytes	ravel_maintain::config::DEFAULT_L1_PART_MEMORY_TARGET_BYTES
+const:compact.max_cursor_decode_amplification	16	count	ravel_maintain::rlog::MAX_CURSOR_DECODE_AMPLIFICATION
+const:compact.max_l1_part_bytes	268435456	bytes	ravel_maintain::config::DEFAULT_MAX_L1_PART_BYTES
+const:compact.memory_reserve	2147483648	bytes	ravel_maintain::config::MEMORY_OVERHEAD_RESERVE_BYTES
+const:compact.memory_reserve_floor	268435456	bytes	ravel_maintain::config::NON_BUDGET_BASELINE_BYTES
+const:compact.merge_cursor_budget	21474836480	bytes	ravel_maintain::config::DEFAULT_MERGE_CURSOR_BUDGET_BYTES
+const:compact.part_put_attempts	3	count	ravel_maintain::build::PART_PUT_MAX_ATTEMPTS
+const:fold.reconcile_window_hours	26	count	ravel_catalog::DEFAULT_FOLD_RECONCILE_WINDOW_HOURS
+const:fold.refold_max_hours	168	count	ravel_cli::catalog::refold_hours_cap()
+const:fold.safety_margin	900000000000	ns	ravel_catalog::DEFAULT_FOLD_SAFETY_MARGIN_NS
+const:gc.orphan_breaker_max_ratio	100000	ppm	ravel_maintain::config::DEFAULT_ORPHAN_BREAKER_MAX_RATIO
+const:gc.orphan_breaker_min_count	50	count	ravel_maintain::config::DEFAULT_ORPHAN_BREAKER_MIN_COUNT
+const:gc.quarantine_horizon	604800000000000	ns	ravel_maintain::config::DEFAULT_QUARANTINE_HORIZON_NS
+const:load.ack_deadline_floor	60000000000	ns	ravel_cli::load::WRITE_ACK_DEADLINE_FLOOR
+const:load.ack_margin_base	60000000000	ns	ravel_cli::load::WRITE_ACK_DEADLINE_MARGIN
+const:load.encode_bytes_per_second	100000000	bytes	ravel_cli::load::ENCODE_BYTES_PER_SECOND
+const:load.max_attributes_per_record	1024	count	ravel_cli::load::LOADER_MAX_ATTRIBUTES_PER_RECORD
+const:load.max_derived_pipeline_depth	1024	count	ravel_cli::load::MAX_DERIVED_PIPELINE_DEPTH
+const:load.max_dynamic_columns	1000	count	ravel_logseg::RlogConfig::default().max_dynamic_columns
+const:load.max_target_bytes	360000000000	bytes	ravel_cli::load::MAX_TARGET_BYTES
+const:load.memory_baseline	134217728	bytes	ravel_cli::load::LOAD_MEMORY_BASELINE_BYTES
+const:load.memory_fallback	4294967296	bytes	ravel_cli::load::LOAD_MEMORY_FALLBACK_BYTES
+const:load.memory_per_flush	75497472	bytes	ravel_cli::load::LOAD_MEMORY_PER_FLUSH_BYTES
+const:load.memory_per_read_cursor	33554432	bytes	ravel_cli::load::LOAD_MEMORY_PER_READ_CURSOR_BYTES
+const:load.min_ingest_hour	438288	count	ravel_ingest::MIN_PLAUSIBLE_INGEST_CLOCK_NS
+const:load.near_cap_ratio	900000	ppm	ravel_cli::load::NEAR_CAP_PERCENT
+const:load.object_rows	250000	count	ravel_cli::load::DEFAULT_OBJECT_ROWS
+const:load.put_attempts	5	count	ravel_cli::load::LOAD_PUT_RETRY_MAX_ATTEMPTS + 1
+const:load.settle_timeout	30000000000	ns	ravel_cli::load::SETTLE_TIMEOUT
+const:load.stall_flush_period	250000000	ns	ravel_cli::load::LOAD_STALL_FLUSH_PERIOD
