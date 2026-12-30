@@ -37,12 +37,15 @@ class RepoCase(unittest.TestCase):
         self.root = tempfile.mkdtemp(prefix="docscheck-")
         self._saved_root = check_docs.REPO_ROOT
         self._saved_baseline = check_docs.BASELINE_PATH
+        self._saved_floor = check_docs.ADRLINK_PAIR_FLOOR
+        check_docs.ADRLINK_PAIR_FLOOR = 0  # a fixture tree holds few records
         check_docs.REPO_ROOT = self.root
         check_docs.BASELINE_PATH = os.path.join(self.root, "scripts", "docs_lint_baseline.txt")
 
     def tearDown(self):
         check_docs.REPO_ROOT = self._saved_root
         check_docs.BASELINE_PATH = self._saved_baseline
+        check_docs.ADRLINK_PAIR_FLOOR = self._saved_floor
         shutil.rmtree(self.root, ignore_errors=True)
 
     def write(self, files):
@@ -348,6 +351,242 @@ class TestAdrindex(RepoCase):
                 "| [0001](0001-a.md) | a | Accepted |\n",
         })
         self.assertEqual(self.rules(f, "ADRINDEX"), [])
+
+
+class TestAdrLink(RepoCase):
+    """Declared relations between decision records: both ends, the index cell,
+    the prose, and the printed pair count."""
+
+    INDEX = "docs/adrs/README.md"
+
+    def tree(self, records, rows):
+        """records: number -> header text; rows: number -> (title, status cell)."""
+        files = {
+            f"docs/adrs/{num}-x.md": f"# ADR-{num}: x\n\n{header}\n\n## Context\n\nText.\n"
+            for num, header in records.items()
+        }
+        lines = ["# ADRs", "", "| # | Title | Status |", "|---|---|---|"]
+        for num, (title, cell) in rows.items():
+            lines.append(f"| [{num}]({num}-x.md) | {title} | {cell} |")
+        files[self.INDEX] = "\n".join(lines) + "\n"
+        return files
+
+    def keys(self, records, rows=None):
+        rows = rows or {num: ("t", "Accepted") for num in records}
+        found = self.rules(self.findings(self.tree(records, rows)), "ADRLINK")
+        return sorted((f.path[len("docs/adrs/"):][:4], f.key) for f in found)
+
+    PLAIN = "Status: Accepted\n\nAmends: none"
+
+    # a. symmetry
+
+    def test_forward_line_without_the_line_back_fires(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN, "0002": "Status: Accepted\n\nAmends: ADR-0001"}),
+            [("0001", "missing Amended-by: ADR-0002")])
+
+    def test_line_back_without_the_forward_line_fires(self):
+        self.assertEqual(
+            self.keys(
+                {"0001": self.PLAIN + "\nAmended-by: ADR-0002", "0002": self.PLAIN},
+                {"0001": ("t", "Accepted; amended by 0002"), "0002": ("t", "Accepted")}),
+            [("0002", "missing Amends: ADR-0001")])
+
+    def test_supersedes_both_directions_fire(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN, "0002": self.PLAIN + "\nSupersedes: ADR-0001 (d1)"}),
+            [("0001", "missing Superseded-by: ADR-0002")])
+        self.assertEqual(
+            self.keys(
+                {"0001": self.PLAIN + "\nSuperseded-by: ADR-0002 (d1)", "0002": self.PLAIN},
+                {"0001": ("t", "Accepted; superseded in part by 0002"),
+                 "0002": ("t", "Accepted")}),
+            [("0002", "missing Supersedes: ADR-0001")])
+
+    def test_amends_is_not_satisfied_by_superseded_by(self):
+        self.assertEqual(
+            self.keys(
+                {"0001": self.PLAIN + "\nSuperseded-by: ADR-0002 (d1)",
+                 "0002": "Status: Accepted\n\nAmends: ADR-0001"},
+                {"0001": ("t", "Accepted; superseded in part by 0002"),
+                 "0002": ("t", "Accepted")}),
+            [("0001", "missing Amended-by: ADR-0002"),
+             ("0002", "missing Supersedes: ADR-0001")])
+
+    def test_named_record_without_a_file_fires(self):
+        self.assertEqual(
+            self.keys({"0001": "Status: Accepted\n\nAmends: ADR-0099"}),
+            [("0001", "Amends: ADR-0099 (no such record)")])
+
+    # b. index cell
+
+    def test_index_status_word_differs_fires(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN}, {"0001": ("t", "Proposed")}),
+            [("0001", "index status cell does not start with accepted")])
+
+    def test_index_missing_or_different_date_fires(self):
+        header = {"0001": "Status: Accepted (2026-09-19). Issue #1.\n\nAmends: none"}
+        want = [("0001", "index status cell does not carry the date 2026-09-19")]
+        self.assertEqual(self.keys(header, {"0001": ("t", "Accepted")}), want)
+        self.assertEqual(self.keys(header, {"0001": ("t", "Accepted (2026-09-20)")}), want)
+        self.assertEqual(
+            self.keys(header, {"0001": ("t", "Accepted (2026-09-19; not implemented)")}), [])
+
+    def test_date_not_directly_after_the_word_is_not_compared(self):
+        self.assertEqual(
+            self.keys({"0001": "Status: Accepted (d4 missed; 2026-09-19)\n\nAmends: none"}), [])
+
+    def test_index_cell_without_the_amender_fires(self):
+        records = {"0001": self.PLAIN + "\nAmended-by: ADR-0002, ADR-0003",
+                   "0002": "Status: Accepted\n\nAmends: ADR-0001",
+                   "0003": "Status: Accepted\n\nAmends: ADR-0001"}
+        rest = {"0002": ("t", "Accepted"), "0003": ("t", "Accepted")}
+        self.assertEqual(
+            self.keys(records, {"0001": ("t", "Accepted; amended by 0003"), **rest}),
+            [("0001", "index status cell does not name 0002 (Amended-by)")])
+        # An issue number is not a record number.
+        self.assertEqual(
+            self.keys(records, {"0001": ("t", "Accepted (#0002); amended by 0003"), **rest}),
+            [("0001", "index status cell does not name 0002 (Amended-by)")])
+
+    def test_frozen_row_need_not_name_its_amenders_but_keeps_the_other_checks(self):
+        records = {"2023": self.PLAIN + "\nAmended-by: ADR-0002",
+                   "0002": "Status: Accepted\n\nAmends: ADR-2023"}
+        self.assertEqual(self.keys(records), [])
+        self.assertEqual(
+            self.keys(records, {"2023": ("t", "Proposed"), "0002": ("t", "Accepted")}),
+            [("2023", "index status cell does not start with accepted")])
+
+    def test_lower_case_status_word_matches(self):
+        self.assertEqual(self.keys({"0001": "Status: accepted\n\nAmends: none"}), [])
+
+    # c. whole supersession
+
+    def test_unscoped_superseded_by_needs_the_status_word(self):
+        new = "Status: Accepted\n\nAmends: none\nSupersedes: ADR-0001"
+        old = "\n\nAmends: none\nSuperseded-by: ADR-0002"
+        self.assertEqual(
+            self.keys({"0001": "Status: Accepted" + old, "0002": new},
+                      {"0001": ("t", "Accepted; superseded in part by 0002"),
+                       "0002": ("t", "Accepted")}),
+            [("0001", "Superseded-by: ADR-0002 has no scope but the status is accepted")])
+        self.assertEqual(
+            self.keys({"0001": "Status: Superseded" + old, "0002": new},
+                      {"0001": ("t", "Superseded by ADR-0002"), "0002": ("t", "Accepted")}),
+            [])
+
+    # d. stragglers
+
+    def test_prose_in_each_direction_without_a_line_fires(self):
+        for prose, kind in (("Amends ADR-0001.", "Amends"),
+                            ("It supersedes ADR-0001 decision 2.", "Supersedes"),
+                            ("**Amended by ADR-0001 (x).**", "Amended-by"),
+                            ("Superseded (2026-09-12) by [ADR-0001](y.md).", "Superseded-by")):
+            with self.subTest(prose=prose):
+                self.assertEqual(
+                    self.keys({"0001": self.PLAIN, "0002": self.PLAIN + "\n\n" + prose}),
+                    [("0002", f"ADR-0002 prose states {kind}: ADR-0001, no structured line")])
+
+    def test_prose_wrapped_across_two_lines_is_seen(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN,
+                       "0002": "Status: Accepted. Issue #2. Amends\nADR-0001 (d1).\n\nAmends: none"}),
+            [("0002", "ADR-0002 prose states Amends: ADR-0001, no structured line")])
+
+    def test_index_title_and_cell_prose_without_a_line_fire(self):
+        records = {"0001": self.PLAIN, "0002": self.PLAIN}
+        self.assertEqual(
+            self.keys(records, {"0001": ("t", "Accepted"),
+                                "0002": ("A thing. Amends ADR-0001", "Accepted")}),
+            [("READ", "ADR-0002 prose states Amends: ADR-0001, no structured line")])
+        self.assertEqual(
+            self.keys(records, {"0001": ("t", "Accepted; amended by 0002"),
+                                "0002": ("t", "Accepted")}),
+            [("READ", "ADR-0001 prose states Amended-by: ADR-0002, no structured line")])
+
+    def test_every_number_in_a_list_is_read(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN, "0003": self.PLAIN,
+                       "0002": self.PLAIN + "\n\nAmends ADR-0001 (d1, d2) and ADR-0003 d4."}),
+            [("0002", "ADR-0002 prose states Amends: ADR-0001, no structured line"),
+             ("0002", "ADR-0002 prose states Amends: ADR-0003, no structured line")])
+
+    def test_numbers_the_verb_does_not_govern_are_silent(self):
+        for prose in ("Supersedes nothing; extends ADR-0001.",
+                      "It amends no ADR as it stands; d2 needs a change to ADR-0001.",
+                      "A cap (amended for issue #9: amends itself) beside ADR-0001.",
+                      "Builds on ADR-0001. Amends nothing."):
+            with self.subTest(prose=prose):
+                self.assertEqual(
+                    self.keys({"0001": self.PLAIN, "0002": self.PLAIN + "\n\n" + prose}), [])
+
+    def test_scope_and_second_predicate_do_not_add_a_relation(self):
+        for prose in ("Amends ADR-0001 (the rule now gates the ADR-0003 fold).",
+                      "Amends ADR-0001 (d2) and adopts ADR-0003 d7."):
+            with self.subTest(prose=prose):
+                self.assertEqual(
+                    self.keys({"0001": self.PLAIN, "0002": self.PLAIN + "\n\n" + prose,
+                               "0003": self.PLAIN}),
+                    [("0002", "ADR-0002 prose states Amends: ADR-0001, no structured line")])
+
+    def test_prose_below_the_header_is_not_read(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN,
+                       "0002": self.PLAIN + "\n\n## Notes\n\nAmends ADR-0001."}), [])
+
+    # e. exactly one Amends line
+
+    def test_missing_and_repeated_amends_line_fire(self):
+        self.assertEqual(self.keys({"0001": "Status: Accepted"}),
+                         [("0001", "0 Amends: lines, want 1")])
+        self.assertEqual(self.keys({"0001": self.PLAIN + "\nAmends: none"}),
+                         [("0001", "2 Amends: lines, want 1")])
+
+    def test_line_that_does_not_parse_fires(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN,
+                       "0002": "Status: Accepted\n\nAmends: ADR-0001 decision 4"}),
+            [("0002", "unreadable line: Amends: ADR-0001 decision 4")])
+
+    def test_amends_none_with_an_amended_by_line_is_clean(self):
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN + "\nAmended-by: ADR-0002",
+                       "0002": "Status: Accepted\n\nAmends: ADR-0001"},
+                      {"0001": ("t", "Accepted; amended by 0002"), "0002": ("t", "Accepted")}),
+            [])
+
+    def test_comma_in_a_scope_does_not_split_the_entry(self):
+        self.assertEqual(
+            check_docs.parse_adr_links(" ADR-0001 (d1, ADR-0009 (R1), d3), ADR-0002"),
+            [("0001", "d1, ADR-0009 (R1), d3"), ("0002", None)])
+        self.assertEqual(
+            self.keys({"0001": self.PLAIN + "\nAmended-by: ADR-0002",
+                       "0002": "Status: Accepted\n\nAmends: ADR-0001 (d1, d2, ADR-0009)"},
+                      {"0001": ("t", "Accepted; amended by 0002"), "0002": ("t", "Accepted")}),
+            [])
+
+    # f. the count
+
+    PAIRED = {"0001": PLAIN + "\nAmended-by: ADR-0002, ADR-0003",
+              "0002": "Status: Accepted\n\nAmends: ADR-0001",
+              "0003": "Status: Accepted\n\nAmends: ADR-0001",
+              "0004": PLAIN}
+    PAIRED_ROWS = {"0001": ("t", "Accepted; amended by 0002, 0003"), "0002": ("t", "Accepted"),
+                   "0003": ("t", "Accepted"), "0004": ("t", "Accepted")}
+
+    def test_count_line_is_printed_once_and_counts_pairs(self):
+        self.write(self.tree(self.PAIRED, self.PAIRED_ROWS))
+        _, out = self.gate()
+        self.assertEqual([line for line in out.split("\n") if line.startswith("ADRLINK:")],
+                         ["ADRLINK: 2 pairs checked over 4 files"])
+
+    def test_count_below_the_floor_fires(self):
+        check_docs.ADRLINK_PAIR_FLOOR = 2
+        self.assertEqual(self.keys(self.PAIRED, self.PAIRED_ROWS), [])
+        check_docs.ADRLINK_PAIR_FLOOR = 3
+        self.assertEqual(self.keys(self.PAIRED, self.PAIRED_ROWS),
+                         [("READ", "2 pairs, below the floor of 3")])
 
 
 class TestSqltable(RepoCase):

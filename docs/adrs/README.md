@@ -286,13 +286,15 @@ Superseded-by: ADR-0066 (at first public release)
   its status is Superseded.
 - The older ADR's status cell in the index names every ADR in its `Amended-by`
   and `Superseded-by` lines, and carries the date of the file's status when the
-  file has one.
+  file has one. ADR-2023's row is frozen by an owner decision and does not
+  name its amenders.
 - Prose such as "Amends ADR-1040" may stay in a header or an index row, and
   needs a structured line that matches it.
 
 These lines are metadata. Adding one to an Accepted ADR is not an in-place edit
-of a decision. Rule `ADRLINK` of `scripts/check_docs.py` checks all of this over
-the whole tree, so the lines on both ADRs and the index row land together.
+of a decision. Rule `ADRLINK` of `scripts/check_docs.py` checks the lines, the
+status cells and the prose over the whole tree, so the lines on both ADRs and
+the index row land together.
 
 ## Amending an ADR
 

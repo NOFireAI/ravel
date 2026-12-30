@@ -899,6 +899,12 @@ python3 "$(dirname "$0")/check_format_version_docs.py"
 echo "==> scripts/check-doc-claims.py"
 python3 "$(dirname "$0")/check-doc-claims.py"
 
+# The documentation gate, the declared ADR relations (rule ADRLINK) included
+# (ADR-1040 D3, ADR-5696). CI's doc-scripts-rest job runs it too. Stdlib
+# Python, no build.
+echo "==> scripts/check_docs.py"
+python3 "$(dirname "$0")/check_docs.py"
+
 # Every parse of caller text in ravel-sql runs the pre-parse complexity guard,
 # because the walks over the parsed tree abort the process on a statement the
 # parser's own recursion limit does not bound (issue #1680). That was a
