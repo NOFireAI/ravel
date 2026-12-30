@@ -24,9 +24,17 @@
 #          nothing
 #        cost-ledger-run.sh judge DIR
 #          judges the files of a run again; needs no store
+#        cost-ledger-run.sh economics DIR
+#          writes DIR/economics.md and DIR/economics.json again; needs no store
+#        cost-ledger-run.sh bill DIR FILE...
+#          joins the files of one delivery of a billing export with the run in
+#          DIR, into DIR/bill.json and DIR/bill.md; needs ravel-cli and
+#          RAVEL_S3_BUCKET, and sends nothing to the store
 #
 # Exit: 0 every pre-registered figure is present once and inside its band,
-# 1 a step failed or a figure did not pass, 64 bad usage or environment.
+# 1 a step failed or a figure did not pass, 64 bad usage or environment. Of
+# bill: 0 both residuals are inside their bands, 64 bad usage or environment,
+# anything else is the exit code of ravel-cli cost ledger.
 #
 # Environment (defaults in brackets):
 #   RAVEL_S3_BUCKET, RAVEL_S3_REGION, RAVEL_S3_ACCESS_KEY, RAVEL_S3_SECRET_KEY
@@ -46,10 +54,42 @@
 #                    Without it the server runs with --tenant-hash-unkeyed,
 #                    which pins a fresh bucket to the unkeyed hash for good
 #   COST_LEDGER_PORT first of the two local ports used [19660]
+#   COST_LEDGER_REGION_PROFILE
+#                    a store cost profile with the prices of the bucket's region
+#                    [unset]; scripts/bench/cost-profiles/ has those of
+#                    eu-central-1. The run is then priced a second time, into
+#                    ledger-region.json and ledger-region.md
+#   COST_LEDGER_BILL_FROM, COST_LEDGER_BILL_TO
+#                    of bill: the hours to join [the lines of DIR/run.txt]
+#   COST_LEDGER_BILL_BAND_TIER1, COST_LEDGER_BILL_BAND_TIER2
+#                    of bill: the bands of the two residuals, as LOW..HIGH
+#                    [those under "The bill" below]
 #
 # What it leaves in DIR: before.prom, after.prom, inventory.json, profile.toml,
-# ledger.json, ledger.md, server.log, judged.md, and the inputs of the judge:
-# expected.tsv, client.tsv, exits.tsv and run.txt.
+# ledger.json, ledger.md, server.log, judged.md, economics.md, economics.json,
+# and the inputs of the judge: expected.tsv, client.tsv, exits.tsv and run.txt.
+#
+# Economics. After the judge, the script derives the figures that a ledger
+# implies and that do not depend on how long the run lasted, each with a band
+# (economics_figures in cost_ledger_run.py): the listings of one query's
+# resolve, the request cost of 1,000 queries, the share of it that is listings,
+# and the attempts of ingest for each data object. A figure outside its band
+# fails the run as one of the judge does. economics.md also has the requests by
+# task and the unit costs at each profile, and what the server sent before the
+# first scrape, which no ledger of the run holds: a start of the server.
+#
+# The bill. `bill` runs ravel-cli cost ledger --bill on the scrapes of DIR, with
+# the region profile when DIR has one, over the hours of run.txt and the bucket
+# of RAVEL_S3_BUCKET. It names one part of each residual itself: the requests of
+# the server before the first scrape, read from before.prom. What is left has
+# to be inside a band, in requests, stated here before any bill was joined
+# (predicted, not measured): tier 1 from -5 to 80, or from 1000 to 2300 when DIR
+# has a qualify.log; tier 2 from -5 to 350, or to 500 with a qualify.log. The
+# part that is left holds the script's own listings through ravel-cli, the
+# server's requests between the second scrape and its exit, and store qualify.
+# Anything else that used the bucket in those hours is in it too, so join only
+# hours in which nothing else did. The export delivers an hour six hours or
+# more after it ends.
 #
 # The times in run.txt, which judged.md repeats, are UTC by this host's clock:
 # "started:" is before the first request to the store, "first scrape:" and
@@ -176,6 +216,60 @@ figures() {
   figure bill_line 1 1 "the line \"no bill joined\", once"
 }
 
+refuse() {
+  say "refused: $*" >&2
+  exit 64
+}
+
+# bill_join DIR FILE...: the join of one delivery with the run in DIR.
+bill_join() {
+  local dir=$1 cli from to profile band1 band2 file line named code=0
+  local -a join=()
+  shift
+  cli=$(realpath -m "${COST_LEDGER_CLI:-${CARGO_TARGET_DIR:-$ROOT/target}/release/ravel-cli}")
+  [ -x "$cli" ] || refuse "no binary at $cli"
+  [ -n "${RAVEL_S3_BUCKET:-}" ] || refuse "RAVEL_S3_BUCKET is not set"
+  for file in before.prom after.prom inventory.json run.txt; do
+    [ -f "$dir/$file" ] || refuse "$dir has no $file: it is not a finished run"
+  done
+  from=${COST_LEDGER_BILL_FROM:-$(sed -n 's/^bill from: //p' "$dir/run.txt")}
+  to=${COST_LEDGER_BILL_TO:-$(sed -n 's/^bill to: //p' "$dir/run.txt")}
+  [ -n "$from" ] && [ -n "$to" ] \
+    || refuse "$dir/run.txt has no bill hours: set COST_LEDGER_BILL_FROM and COST_LEDGER_BILL_TO"
+  profile=$dir/profile.toml
+  if [ -f "$dir/profile-region.toml" ]; then profile=$dir/profile-region.toml; fi
+  [ -f "$profile" ] || refuse "$dir has no profile.toml"
+  if [ -f "$dir/qualify.log" ]; then
+    band1=1000..2300
+    band2=-5..500
+  else
+    band1=-5..80
+    band2=-5..350
+  fi
+  band1=${COST_LEDGER_BILL_BAND_TIER1:-$band1}
+  band2=${COST_LEDGER_BILL_BAND_TIER2:-$band2}
+  join=(--before "$dir/before.prom" --after "$dir/after.prom" --inventory "$dir/inventory.json"
+    --store-cost-profile "$profile" --bill-bucket "$RAVEL_S3_BUCKET" --bill-from "$from" --bill-to "$to"
+    --bill-band-tier1 "$band1" --bill-band-tier2 "$band2")
+  for file in "$@"; do
+    [ -f "$file" ] || refuse "no file $file"
+    join+=(--bill "$file")
+  done
+  named=$(python3 "$CLIENT" contributors --run "$dir") || refuse "could not read the first scrape of $dir"
+  while IFS= read -r line; do
+    if [ -n "$line" ]; then join+=(--bill-contributor "$line"); fi
+  done <<< "$named"
+  say "joining $# files, hours $from to $to, with the prices of $profile"
+  say "bands of what is left of each residual: tier 1 $band1, tier 2 $band2"
+  "$cli" cost ledger "${join[@]}" --json > "$dir/bill.json" || code=$?
+  "$cli" cost ledger "${join[@]}" > "$dir/bill.md" || code=$?
+  if [ -s "$dir/bill.md" ]; then sed -n '/^## Bill/,$p' "$dir/bill.md"; fi
+  if [ "$code" -ne 0 ]; then
+    say "ravel-cli cost ledger exited $code: a residual is outside its band, or the join failed" >&2
+  fi
+  exit "$code"
+}
+
 OUT=
 case "${1:-}" in
   figures)
@@ -187,6 +281,15 @@ case "${1:-}" in
     [ $# -eq 2 ] || usage
     exec python3 "$CLIENT" judge --run "$2"
     ;;
+  economics)
+    [ $# -eq 2 ] || usage
+    exec python3 "$CLIENT" economics --run "$2"
+    ;;
+  bill)
+    [ $# -ge 3 ] || usage
+    shift
+    bill_join "$@"
+    ;;
   --out)
     [ $# -eq 2 ] && [ -n "$2" ] || usage
     OUT=$2
@@ -194,11 +297,6 @@ case "${1:-}" in
   "") ;;
   *) usage ;;
 esac
-
-refuse() {
-  say "refused: $*" >&2
-  exit 64
-}
 
 RUN_ID=${COST_LEDGER_RUN_ID:-$(date -u +%Y%m%dt%H%M%Sz)-$$}
 [[ "$RUN_ID" =~ ^[A-Za-z0-9-]{1,64}$ ]] || refuse "COST_LEDGER_RUN_ID may hold letters, digits and - only"
@@ -216,6 +314,11 @@ done
 for bin in "$SERVER" "$CLI"; do
   [ -x "$bin" ] || refuse "no binary at $bin"
 done
+REGION_PROFILE=${COST_LEDGER_REGION_PROFILE:-}
+if [ -n "$REGION_PROFILE" ]; then
+  REGION_PROFILE=$(realpath -m "$REGION_PROFILE")
+  [ -f "$REGION_PROFILE" ] || refuse "no profile at $REGION_PROFILE"
+fi
 [ ! -e "$OUT" ] || refuse "$OUT exists: a run writes to a new directory"
 for port in "$PORT" "$((PORT + 1))"; do
   if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
@@ -311,6 +414,12 @@ retrieval_nanodollars_per_gib = 0
 STANDARD = 23000000
 STANDARD_IA = 12500000
 EOF
+if [ -n "$REGION_PROFILE" ]; then
+  cp "$REGION_PROFILE" "$OUT/profile-region.toml"
+  say "pricing a second time, with $REGION_PROFILE"
+else
+  say "COST_LEDGER_REGION_PROFILE is not set: priced with the reference profile only, not with the region's prices"
+fi
 
 # A server refuses a bucket with no qualification record.
 "$CLI" --store s3 store inventory --prefix sys/qualification --json > "$PRIVATE/qualified.json" \
@@ -362,13 +471,20 @@ echo "tenant prefix: t/$HASHED/" | tee -a "$OUT/run.txt"
 ended
 
 ledger() {
-  local name=$1 out=$2 code=0
-  shift 2
+  local name=$1 out=$2 profile=$3 code=0
+  shift 3
   "$CLI" cost ledger --before "$OUT/before.prom" --after "$OUT/after.prom" --inventory "$OUT/inventory.json" \
-    --store-cost-profile "$OUT/profile.toml" "$@" > "$out" || code=$?
+    --store-cost-profile "$OUT/$profile" "$@" > "$out" || code=$?
   printf '%s\t%s\n' "$name" "$code" >> "$OUT/exits.tsv"
 }
-ledger ledger_json "$OUT/ledger.json" --json
-ledger ledger_markdown "$OUT/ledger.md"
+ledger ledger_json "$OUT/ledger.json" profile.toml --json
+ledger ledger_markdown "$OUT/ledger.md" profile.toml
+if [ -f "$OUT/profile-region.toml" ]; then
+  ledger ledger_region_json "$OUT/ledger-region.json" profile-region.toml --json
+  ledger ledger_region_markdown "$OUT/ledger-region.md" profile-region.toml
+fi
 
-python3 "$CLIENT" judge --run "$OUT"
+code=0
+python3 "$CLIENT" judge --run "$OUT" || code=1
+python3 "$CLIENT" economics --run "$OUT" || code=1
+exit "$code"

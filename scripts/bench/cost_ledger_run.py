@@ -14,8 +14,11 @@ usage:
   cost_ledger_run.py bill    --started T --ended T
   cost_ledger_run.py tenant  --scrape F
   cost_ledger_run.py judge   --run DIR
+  cost_ledger_run.py economics    --run DIR
+  cost_ledger_run.py contributors --run DIR
+  cost_ledger_run.py periods --from T --to T
 
-send     N OTLP log requests and N OTLP metric requests, in turn, one pair every
+send    N OTLP log requests and N OTLP metric requests, in turn, one pair every
          interval-ms, with no ingest-mode header. Stops at the first request
          that is not acknowledged in full.
 query    the queries of QUERIES, N rounds, each checked against its answer.
@@ -30,6 +33,17 @@ tenant   the one tenant hash in the admission counters of a scrape.
 judge    reads DIR/expected.tsv and the files of the run, writes DIR/judged.md
          and exits 1 unless every figure of expected.tsv was found exactly once
          and is inside its band.
+economics
+         reads DIR/ledger.json, DIR/run.txt and DIR/before.prom, and
+         DIR/ledger-region.json when DIR has a profile-region.toml. Writes
+         DIR/economics.md and DIR/economics.json: figures that follow from the
+         ledger, each with a band, and the tables of the cost guide at each
+         profile. Exits 1 unless every figure is there once and in its band.
+contributors
+         the requests of the first scrape, by request tier, as
+         --bill-contributor arguments of ravel-cli cost ledger.
+periods  the billing months (YYYY-MM) that hold the hours from T to T, the end
+         exclusive.
 
 Exit: 0 done, 1 refused or failed, 2 or 64 bad usage.
 """
@@ -621,6 +635,266 @@ def judge(args):
     return 1 if failed else 0
 
 
+# --- economics ---------------------------------------------------------------
+
+ATTEMPTS = "ravel_store_attempts_total"
+# The ops that bill nothing; every other op bills in one of the two tiers.
+FREE_OPS = ("delete", "multipart_abort")
+TIER2_OPS = ("get", "head")
+# GETs of resolve and plan that one query may add to its listings. Predicted:
+# the two runs behind the guide sent 2.4 a query.
+QUERY_GETS_MAX = 5
+# Attempts of the ingest task for each data object. Predicted from the same two
+# runs, which both sent 64 for 24.
+INGEST_PER_DATA_PUT = (2, 4)
+# The share of a query's request cost that is the listings of resolve, in
+# percent. Predicted from the same two runs, 96.3 in both.
+LIST_SHARE = (90, 100)
+
+
+def tier_of(op):
+    """1, 2 or None: the request tier an op bills in."""
+    if op in FREE_OPS:
+        return None
+    return 2 if op in TIER2_OPS else 1
+
+
+def column_of(op):
+    if tier_of(op) is None:
+        return None
+    return "LIST" if op.startswith("list") else "GET" if tier_of(op) == 2 else "PUT"
+
+
+def dollars(nanodollars):
+    return "$%d.%09d" % divmod(int(nanodollars), 10**9)
+
+
+def load_ledger(run, name):
+    try:
+        return json.loads(text_of(run, name), object_pairs_hook=no_repeats_lost)
+    except ValueError:
+        return {}
+
+
+def request_rows(ledger):
+    return [row for rows in at(ledger, "requests", "rows") for row in rows if isinstance(row, dict)]
+
+
+def summed(rows, key, tasks=None, ops=None):
+    """`[sum]` of `key` over the rows of these tasks and ops, `[]` when the
+    ledger has no request rows at all: a task that sent nothing has no row."""
+    if not rows:
+        return []
+    return [
+        sum(
+            row.get(key) or 0
+            for row in rows
+            if (tasks is None or row.get("task") in tasks) and (ops is None or column_of(row.get("op", "")) in ops)
+        )
+    ]
+
+
+def ratio(above, below, scale=1):
+    """`[above x scale / below]`: none when a side is absent or `below` is zero,
+    one for each pair when a side is repeated."""
+    return [a * scale / b for a in above for b in below if b]
+
+
+def startup(run):
+    """{tier: attempts} of the first scrape: what the server sent before it. The
+    counters start at zero with the process."""
+    found = {1: 0, 2: 0}
+    lines = samples(text_of(run, "before.prom"), ATTEMPTS)
+    for labels, value in lines:
+        tier = tier_of(labels.get("op", ""))
+        if tier:
+            found[tier] += int(value)
+    return found if lines else {}
+
+
+def shards_of(run):
+    found = re.findall(r"^server: .*--shards (\d+)", text_of(run, "run.txt"), re.M)
+    return [int(n) for n in found]
+
+
+def economics_figures(run):
+    """[(name, low, high, values, formula)] of the figures that are judged."""
+    ledger = load_ledger(run, "ledger.json")
+    rows = request_rows(ledger)
+    put, get = (at(ledger, "profile", name) for name in ("put_class_nanodollars", "get_class_nanodollars"))
+    queries = at(ledger, "unit_costs", "per_thousand_queries", "queries")
+    shards = shards_of(run)
+    figures = []
+
+    def figure(name, low, high, values, formula):
+        figures.append((name, low, high, values, formula))
+
+    pairs = [(row.get("task"), row.get("op")) for row in rows]
+    figure(
+        "request_rows_repeated", 0, 0, [len(pairs) - len(set(pairs))] if rows else [],
+        "none: the ledger has one row for each task and op",
+    )
+    lists = shards[0] + 1 if len(shards) == 1 else float("nan")
+    figure(
+        "resolve_lists_per_query", lists, lists, ratio(summed(rows, "attempts", ("resolve",), ("LIST",)), queries),
+        "--shards + 1: resolve lists each shard's hours that are not folded, and the tenant's pending erasures",
+    )
+    known = len(put) == 1 and len(get) == 1 and len(shards) == 1
+    low = 1000 * lists * put[0] if known else float("nan")
+    figure(
+        "query_nanodollars_per_1000", low, low + 1000 * QUERY_GETS_MAX * get[0] if known else float("nan"),
+        at(ledger, "unit_costs", "per_thousand_queries", "nanodollars"),
+        "1,000 x (--shards + 1) listings at the profile's price, to that plus 1,000 x %d GETs (predicted)" % QUERY_GETS_MAX,
+    )
+    figure(
+        "list_percent_of_query_cost", *LIST_SHARE,
+        ratio(
+            summed(rows, "request_nanodollars", ("resolve",), ("LIST",)),
+            at(ledger, "unit_costs", "per_thousand_queries", "of", "nanodollars"), 100,
+        ),
+        "the listings of resolve over the request cost of resolve, plan, probe and scan (predicted)",
+    )
+    figure(
+        "ingest_attempts_per_data_put", *INGEST_PER_DATA_PUT,
+        ratio(summed(rows, "attempts", ("ingest",)), at(ledger, "ingest_data_puts", "data_puts")),
+        "attempts of the ingest task over data objects written (predicted)",
+    )
+    if os.path.exists(os.path.join(run, "profile-region.toml")):
+        region = load_ledger(run, "ledger-region.json")
+        exits = {}
+        for line in text_of(run, "exits.tsv").splitlines():
+            name, value = line.split("\t")
+            exits.setdefault(name, []).append(float(value))
+        for name in ("ledger_region_json", "ledger_region_markdown"):
+            figure(name.replace("ledger_", "ledger_exit_"), 0, 0, exits.get(name, []), "ravel-cli cost ledger exits 0")
+        both = [at(doc, "requests", "total", "attempts") for doc in (ledger, region)]
+        figure(
+            "region_attempts_less_profile_attempts", 0, 0,
+            [both[1][0] - both[0][0]] if all(len(found) == 1 for found in both) else [],
+            "none: both ledgers price the same two scrapes",
+        )
+    return figures, ledger
+
+
+def economics_tables(run, ledger):
+    """The tables nobody judges: lines of markdown, and the same as a dict."""
+    region = load_ledger(run, "ledger-region.json")
+    priced = [(doc, at(doc, "profile", "name")) for doc in (ledger, region)]
+    priced = [(doc, names[0]) for doc, names in priced if len(names) == 1]
+    out, data = [], {"profiles": [name for _, name in priced]}
+
+    def money(values):
+        return dollars(values[0]) if len(values) == 1 else "not known"
+
+    head = "".join(" %s |" % name for _, name in priced)
+    rule = "---:|" * len(priced)
+    out += ["## Requests by task", "", "| Task | PUT | LIST | GET |" + head, "|---|---:|---:|---:|" + rule]
+    rows = request_rows(ledger)
+    tasks = list(dict.fromkeys(row.get("task") for row in rows)) + [None]
+    data["tasks"] = []
+    for task in tasks:
+        only = None if task is None else (task,)
+        counts = [summed(rows, "attempts", only, (column,))[0] for column in ("PUT", "LIST", "GET")] if rows else []
+        costs = [summed(request_rows(doc), "request_nanodollars", only, ("PUT", "LIST", "GET")) for doc, _ in priced]
+        out.append(
+            "| %s | %s |%s" % (task or "all", " | ".join("%d" % n for n in counts), "".join(" %s |" % money(c) for c in costs))
+        )
+        data["tasks"].append({"task": task or "all", "attempts": counts, "request_nanodollars": [c[:1] for c in costs]})
+    out += ["", "The counts are attempts. An op that bills nothing (%s) is in no column." % ", ".join(FREE_OPS), ""]
+
+    out += ["## Unit costs", "", "| Unit |" + head, "|---|" + rule]
+    data["unit_costs"] = {}
+    for unit in ("per_billion_rows", "per_thousand_queries", "per_gib_month"):
+        costs = [at(doc, "unit_costs", unit, "nanodollars") for doc, _ in priced]
+        out.append("| %s |%s" % (unit, "".join(" %s |" % money(c) for c in costs)))
+        data["unit_costs"][unit] = [c[:1] for c in costs]
+
+    out += ["", "## Recorded, not judged", "", "| Figure | Measured |", "|---|---|"]
+    recorded = []
+
+    def add(name, values, shown=lambda v: "%d" % v):
+        recorded.append((name, shown(values[0]) if len(values) == 1 else "not known"))
+
+    all_cost, background = (at(ledger, *path, "nanodollars") for path in (("requests", "total"), ("background",)))
+    add("cost of all requests, %s" % (priced[0][1] if priced else "no profile"), all_cost, dollars)
+    add("cost of the background tasks", background, dollars)
+    add("background percent of all requests", ratio(background, all_cost, 100), lambda v: "%.1f" % v)
+    if len(priced) == 2:
+        add(
+            "cost of all requests, %s" % priced[1][1], at(region, "requests", "total", "nanodollars"), dollars
+        )
+        add(
+            "region profile percent over the first",
+            ratio([v - w for v in at(region, "requests", "total", "nanodollars") for w in all_cost], all_cost, 100),
+            lambda v: "%.1f" % v,
+        )
+    add("retries", at(ledger, "requests", "total", "retries"))
+    add("calls answered not found", at(ledger, "requests", "total", "failed_calls_by_class", "not_found"))
+    first = startup(run)
+    for tier in (1, 2):
+        add("tier %d attempts of the server before the first scrape" % tier, [first[tier]] if first else [])
+    prices = [at(ledger, "profile", name) for name in ("put_class_nanodollars", "get_class_nanodollars")]
+    if first and all(len(p) == 1 for p in prices):
+        add("their cost, a start of the server", [first[1] * prices[0][0] + first[2] * prices[1][0]], dollars)
+    out += ["| %s | %s |" % row for row in recorded]
+    data["recorded"] = dict(recorded)
+    return out, data
+
+
+def economics(args):
+    """Writes DIR/economics.md and DIR/economics.json: the figures that follow
+    from a ledger, judged as `judge` does, and the tables of the cost guide."""
+    figures, ledger = economics_figures(args.run)
+    failed, judged = 0, []
+    out = ["# Cost ledger economics", "", "```", text_of(args.run, "run.txt").rstrip(), "```", ""]
+    out += ["## Judged figures", "", "| Figure | Expected | Measured | Verdict | Formula |", "|---|---|---|---|---|"]
+    for name, low, high, values, formula in figures:
+        answer = verdict(values, low, high) if low == low else "FAIL: no band, run.txt or the profile is unreadable"
+        failed += answer != "pass"
+        band = "none" if low != low else shown_number(low) if low == high else "%s to %s" % (shown_number(low), shown_number(high))
+        shown = " and ".join(shown_number(v) for v in values) or "none"
+        out.append("| %s | %s | %s | %s | %s |" % (name, band, shown, answer, formula))
+        judged.append({"figure": name, "low": None if low != low else low, "high": None if high != high else high,
+                       "measured": values, "verdict": answer, "formula": formula})
+    out += ["", "%d of %d figures passed." % (len(figures) - failed, len(figures)), ""]
+    tables, data = economics_tables(args.run, ledger)
+    text = "\n".join(out + tables) + "\n"
+    with open(os.path.join(args.run, "economics.md"), "w", encoding="utf-8") as f:
+        f.write(text)
+    with open(os.path.join(args.run, "economics.json"), "w", encoding="utf-8") as f:
+        json.dump(dict(data, figures=judged, passed=len(figures) - failed), f, indent=2)
+        f.write("\n")
+    sys.stdout.write(text)
+    return 1 if failed else 0
+
+
+def shown_number(value):
+    return number(value) if float(value).is_integer() else "%.3f" % value
+
+
+def contributors(args):
+    """One `TIER:COUNT:TEXT` line for each tier in which the server sent
+    requests before the first scrape: a bill has them and the ledger has not."""
+    first = startup(args.run)
+    if not first:
+        die("%s/before.prom has no %s" % (args.run, ATTEMPTS))
+    for tier in (1, 2):
+        if first[tier]:
+            print("tier%d:%d:requests of the server before the first scrape" % (tier, first[tier]))
+
+
+def periods(args):
+    """The billing months, as YYYY-MM, of the hours from `from` to `to`."""
+    first, last = (datetime.datetime.strptime(t, UTC) for t in (getattr(args, "from"), args.to))
+    if last <= first:
+        die("the hours end at %s, not after %s" % (args.to, getattr(args, "from")))
+    last -= datetime.timedelta(seconds=1)
+    months = (last.year - first.year) * 12 + last.month - first.month
+    for n in range(months + 1):
+        year, month = divmod(first.year * 12 + first.month - 1 + n, 12)
+        print("%04d-%02d" % (year, month + 1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -651,6 +925,9 @@ def main():
     judging = commands.add_parser("judge")
     judging.set_defaults(run_command=judge)
     judging.add_argument("--run", required=True)
+    command("economics", economics, "run")
+    command("contributors", contributors, "run")
+    command("periods", periods, "from", "to")
     args = parser.parse_args()
     return args.run_command(args) or 0
 

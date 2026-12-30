@@ -10,6 +10,18 @@ name: cost-ledger-run
 # job skips it, green, when they are absent. A pull request that touches the
 # script runs `local` and is given no secret.
 #
+# An `s3` run is priced twice: with the reference profile, and with the file of
+# scripts/bench/cost-profiles/ that has the name of the bucket's region, when
+# there is one.
+#
+# A dispatch with `bill_of_run` does no run. It joins the bill of an earlier `s3`
+# run with that run's scrapes: `scripts/bench/cost-ledger-run.sh bill` on the
+# run's artifact and on the billing export under the variable
+# RAVEL_S3_BILLING_EXPORT, an s3:// URL that ends in the export's `data`
+# directory. The export delivers an hour six hours or more after it ends, so this
+# is a second dispatch, later. The bench credential has to be allowed to list and
+# read that export. The export is not uploaded; the joined report is.
+#
 # Not a required check.
 on:
   workflow_dispatch:
@@ -19,27 +31,35 @@ on:
         type: choice
         options: [local, s3]
         default: local
+      bill_of_run:
+        description: "Do no run: join the bill of this earlier s3 run (its Actions run id)"
+        type: string
+        default: ""
   pull_request:
     paths:
       - .github/workflows/cost-ledger-run.yml
       - scripts/bench/cost-ledger-run.sh
       - scripts/bench/cost-ledger-run.test.sh
       - scripts/bench/cost_ledger_run.py
+      - scripts/bench/cost-profiles/**
       - scripts/compat/drill-lib.sh
       - scripts/compat/drill_payload.py
       - scripts/compat/drill_s3.py
       - services/ravel-cli/tests/fixtures/cost_ledger/**
 
 concurrency:
-  group: cost-ledger-run-${{ github.ref }}-${{ inputs.store || 'local' }}
+  group: cost-ledger-run-${{ github.ref }}-${{ inputs.bill_of_run && 'bill' || inputs.store || 'local' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
+  # The bill job downloads the artifact of the run it joins.
+  actions: read
 
 jobs:
   run:
     name: run (${{ inputs.store || 'local' }})
+    if: ${{ !inputs.bill_of_run }}
     runs-on: ubuntu-latest
     # Predicted, not measured in CI: a cold release build of ravel-server and
     # ravel-cli is nearly all of it. Outside CI, on 8 CPUs, the script took 54 s
@@ -138,11 +158,17 @@ jobs:
           RAVEL_S3_REGION: ${{ vars.RAVEL_S3_REGION }}
           COST_LEDGER_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
+          profile=scripts/bench/cost-profiles/s3-$RAVEL_S3_REGION.toml
+          if [ -f "$profile" ]; then
+            export COST_LEDGER_REGION_PROFILE=$profile
+          else
+            echo "::notice::no $profile: the run is priced with the reference profile only"
+          fi
           COST_LEDGER_COMMIT=$(git rev-parse HEAD) scripts/bench/cost-ledger-run.sh --out "$OUT"
-      - name: Show the judged table and the ledger
+      - name: Show the judged table, the economics and the ledger
         if: ${{ always() && steps.store.outputs.run == 'true' }}
         run: |
-          for file in judged.md ledger.md; do
+          for file in judged.md economics.md ledger.md; do
             if [ -f "$OUT/$file" ]; then cat "$OUT/$file" >> "$GITHUB_STEP_SUMMARY"; fi
           done
       - name: Stop RustFS
@@ -155,5 +181,106 @@ jobs:
         with:
           name: cost-ledger-run-${{ env.STORE }}
           path: cost-ledger-run/
+          if-no-files-found: warn
+          retention-days: 90
+
+  bill:
+    name: bill of run ${{ inputs.bill_of_run }}
+    if: ${{ inputs.bill_of_run }}
+    runs-on: ubuntu-latest
+    # Predicted, not measured: a cold release build of ravel-cli is nearly all of
+    # it. Set a real p90 from the first green runs.
+    # budget: p90 30 min on 2026-12-30
+    timeout-minutes: 45
+    env:
+      OUT: ${{ github.workspace }}/cost-ledger-run
+      BILL: ${{ github.workspace }}/billing-export
+      OF_RUN: ${{ inputs.bill_of_run }}
+      RAVEL_S3_BUCKET: ${{ vars.RAVEL_S3_BUCKET }}
+      EXPORT: ${{ vars.RAVEL_S3_BILLING_EXPORT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check the inputs
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RAVEL_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RAVEL_S3_SECRET_ACCESS_KEY }}
+        run: |
+          # A dispatch that asks for a join fails without what a join needs: a
+          # green skip would read as a bill that agreed.
+          missing=
+          for name in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY RAVEL_S3_BUCKET EXPORT; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::no join: this repository does not set$missing (EXPORT is the variable RAVEL_S3_BILLING_EXPORT)"
+            exit 1
+          fi
+          if ! [[ "$OF_RUN" =~ ^[0-9]+$ ]]; then
+            echo "::error::bill_of_run is an Actions run id, digits only"
+            exit 1
+          fi
+          if ! [[ "$EXPORT" =~ ^s3://[^[:space:]]+[^/]$ ]]; then
+            echo "::error::RAVEL_S3_BILLING_EXPORT is an s3:// URL with no slash at its end"
+            exit 1
+          fi
+      - name: Download the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$OF_RUN" --repo "$GITHUB_REPOSITORY" --name cost-ledger-run-s3 --dir "$OUT"
+          cat "$OUT/run.txt"
+      - name: Download the billing export
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RAVEL_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RAVEL_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ vars.RAVEL_S3_REGION }}
+        run: |
+          from=$(sed -n 's/^bill from: //p' "$OUT/run.txt")
+          to=$(sed -n 's/^bill to: //p' "$OUT/run.txt")
+          if [ -z "$from" ] || [ -z "$to" ]; then
+            echo "::error::run.txt of run $OF_RUN has no bill hours"
+            exit 1
+          fi
+          periods=$(python3 scripts/bench/cost_ledger_run.py periods --from "$from" --to "$to")
+          mapfile -t periods <<< "$periods"
+          mkdir -p "$BILL"
+          for period in "${periods[@]}"; do
+            aws s3 cp "$EXPORT/BILLING_PERIOD=$period/" "$BILL/$period/" --recursive \
+              --exclude '*' --include '*.csv.gz' --only-show-errors
+          done
+          files=$(find "$BILL" -name '*.csv.gz' | wc -l)
+          echo "bill files of the months ${periods[*]}: $files"
+          if [ "$files" -eq 0 ]; then
+            echo "::error::the export has no file for the months ${periods[*]}"
+            exit 1
+          fi
+      - uses: ./.github/actions/free-disk-space
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build ravel-cli
+        run: cargo build --release --locked -p ravel-cli
+      - name: Join the bill
+        run: |
+          mapfile -t files < <(find "$BILL" -name '*.csv.gz' | sort)
+          scripts/bench/cost-ledger-run.sh bill "$OUT" "${files[@]}"
+      - name: Show the join
+        if: ${{ always() }}
+        run: |
+          if [ -s "$OUT/bill.md" ]; then cat "$OUT/bill.md" >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Upload the join
+        # The joined report only: the export holds every bucket of the account.
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cost-ledger-bill-${{ inputs.bill_of_run }}
+          path: |
+            cost-ledger-run/bill.json
+            cost-ledger-run/bill.md
+            cost-ledger-run/run.txt
           if-no-files-found: warn
           retention-days: 90

@@ -462,6 +462,7 @@ whole() {
   local dir=$TMP/$1 code=0
   env RAVEL_S3_BUCKET=b RAVEL_S3_REGION=r RAVEL_S3_ACCESS_KEY=a RAVEL_S3_SECRET_KEY=s COST_LEDGER_COMMIT=c \
     PATH="${3:+$3:}$PATH" FAKE_DIR="$dir" COST_LEDGER_PORT="$2" COST_LEDGER_SERVER="$TMP/server" \
+    COST_LEDGER_REGION_PROFILE="${REGION:-}" \
     COST_LEDGER_CLI="$TMP/cli" "$RUN" --out "$dir/run" > "$dir/out" 2>&1 || code=$?
   echo "$code" > "$dir/code"
 }
@@ -475,7 +476,7 @@ for name in whole early stubborn no-bill; do
   printf good > "$TMP/$name/mode"
 done
 touch "$TMP/early/no-store" "$TMP/stubborn/stubborn"
-whole whole "${FREE[0]}" &
+REGION="$HERE/cost-profiles/s3-eu-central-1.toml" whole whole "${FREE[0]}" &
 RUNS=("$!")
 whole stubborn "${FREE[1]}" "$TMP/fast" &
 RUNS+=("$!")
@@ -525,6 +526,233 @@ if [ "$(grep -c '^ended: ' "$TMP/no-bill/run/run.txt")" -eq 1 ] && ! grep -q '^b
 else
   bad "such a run has its end, no hours and no ledger: $(cat "$TMP/no-bill/run/run.txt")"
 fi
+
+# --- the second profile of a whole run ---------------------------------------
+
+if cmp -s "$HERE/cost-profiles/s3-eu-central-1.toml" "$TMP/whole/run/profile-region.toml" \
+  && [ "$(grep -c '^ledger_region_' "$TMP/whole/run/exits.tsv")" -eq 2 ] \
+  && [ -s "$TMP/whole/run/ledger-region.json" ] && [ -s "$TMP/whole/run/ledger-region.md" ]; then
+  ok "a run with a region profile is priced a second time"
+else
+  bad "a run with a region profile is priced a second time: $(cat "$TMP/whole/run/exits.tsv")"
+fi
+expect "a run goes on from the judge to the economics" 1 "| ledger_exit_region_json | 0 | 0 | pass |" came_out whole
+if [ -s "$TMP/whole/run/economics.md" ] && [ -s "$TMP/whole/run/economics.json" ]; then
+  ok "a run leaves its economics"
+else
+  bad "a run leaves its economics"
+fi
+expect "a run with no region profile says so" 1 "COST_LEDGER_REGION_PROFILE is not set" came_out stubborn
+if [ ! -e "$TMP/stubborn/run/profile-region.toml" ] && ! grep -q region "$TMP/stubborn/run/exits.tsv"; then
+  ok "a run with no region profile is priced once"
+else
+  bad "a run with no region profile is priced once: $(cat "$TMP/stubborn/run/exits.tsv")"
+fi
+
+# --- the economics -----------------------------------------------------------
+
+# A run in DIR whose ledger passes every figure of the economics, with one thing
+# changed. The ledger has listings of other tasks and GETs of resolve, so that a
+# count of the wrong rows is outside the band.
+# usage: econ.py DIR [lists|repeat|shards|region|region-absent|region-differs]
+cat > "$TMP/econ.py" << 'EOF'
+import json, os, sys
+
+out, how = (sys.argv[1:] + [""])[:2]
+
+def write(name, text):
+    with open(os.path.join(out, name), "w") as f:
+        f.write(text)
+
+def ledger(name, put, get, attempts=1297):
+    cost = {"PUT": put, "GET": get}
+    rows = [("ingest", "put", 51, "PUT"), ("ingest", "get", 9, "GET"), ("ingest", "list_delimited", 4, "PUT"),
+            ("maintenance", "list", 222, "PUT"), ("maintenance", "delete", 7, None), ("fold", "get", 450, "GET"),
+            ("resolve", "get", 71, "GET"), ("resolve", "list", 240 if how == "lists" else 200, "PUT"),
+            ("plan", "get", 24, "GET")]
+    if how == "repeat":
+        rows.append(rows[-1])
+    return {
+        "profile": {"name": name, "put_class_nanodollars": put, "get_class_nanodollars": get},
+        "requests": {
+            "rows": [{"task": t, "op": o, "attempts": n, "request_nanodollars": 0 if c is None else (200 if o == "list" and t == "resolve" else n) * cost[c]}
+                     for t, o, n, c in rows],
+            "total": {"attempts": attempts, "nanodollars": 3251200, "retries": 0,
+                      "failed_calls_by_class": {"not_found": 549}},
+        },
+        "ingest_data_puts": {"data_puts": 24},
+        "unit_costs": {
+            "per_billion_rows": {"nanodollars": 2443859649},
+            "per_thousand_queries": {"nanodollars": 25 * (200 * put + 95 * get), "queries": 40,
+                                     "of": {"nanodollars": 200 * put + 95 * get}},
+            "per_gib_month": {"nanodollars": None},
+        },
+        "background": {"nanodollars": 1934600},
+    }
+
+write("run.txt", "run: canned\nserver: --mode all%s --metrics-tenant-labels\n" % ("" if how == "shards" else " --shards 4"))
+write("ledger.json", json.dumps(ledger("reference", 5000, 400)))
+write("before.prom", "".join(
+    'ravel_store_attempts_total{mode="all",op="%s",task="%s",kind="whole"} %d\n' % row
+    for row in (("put", "control", 3), ("list", "resolve", 2), ("multipart_part", "ingest", 1), ("get", "resolve", 10),
+                ("head", "control", 1), ("delete", "maintenance", 4), ("multipart_abort", "ingest", 6))))
+if how.startswith("region"):
+    write("profile-region.toml", "")
+    if how != "region-absent":
+        write("ledger-region.json", json.dumps(ledger("region", 5400, 430, 1298 if how == "region-differs" else 1297)))
+        write("exits.tsv", "ledger_json\t0\nledger_region_json\t0\nledger_region_markdown\t0\n")
+EOF
+econ() {
+  rm -rf "$TMP/econ"
+  mkdir "$TMP/econ"
+  python3 "$TMP/econ.py" "$TMP/econ" "$@"
+}
+
+econ
+expect "a ledger with every figure in its band passes the economics" 0 "5 of 5 figures passed." \
+  "$RUN" economics "$TMP/econ"
+for text in "| resolve_lists_per_query | 5 | 5 | pass |" "| query_nanodollars_per_1000 | 25000000 to 27000000 | 25950000 | pass |" \
+  "| list_percent_of_query_cost | 90 to 100 | 96.339 | pass |" "| ingest_attempts_per_data_put | 2 to 4 | 2.667 | pass |" \
+  "| ingest | 51 | 4 | 9 | \$0.000278600 |" "| maintenance | 0 | 222 | 0 | \$0.001110000 |" \
+  "| tier 1 attempts of the server before the first scrape | 6 |" \
+  "| tier 2 attempts of the server before the first scrape | 11 |" \
+  "| their cost, a start of the server | \$0.000034400 |" "| background percent of all requests | 59.5 |"; do
+  if grep -qF -- "$text" "$TMP/econ/economics.md"; then
+    ok "in the economics: $text"
+  else
+    bad "in the economics: $text"
+    sed 's/^/     /' "$TMP/econ/economics.md"
+  fi
+done
+if [ "$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["passed"], len(d["figures"]))' \
+  "$TMP/econ/economics.json")" = "5 5" ]; then
+  ok "economics.json has the same verdicts"
+else
+  bad "economics.json has the same verdicts"
+fi
+econ lists
+expect "a sixth listing of a query's resolve fails the economics" 1 \
+  "| resolve_lists_per_query | 5 | 6 | FAIL: outside the band |" "$RUN" economics "$TMP/econ"
+econ repeat
+expect "a row that the ledger has twice fails the economics" 1 "| request_rows_repeated | 0 | 1 | FAIL: outside the band |" \
+  "$RUN" economics "$TMP/econ"
+econ shards
+expect "a run.txt with no --shards has no band" 1 "| resolve_lists_per_query | none | 5 | FAIL: no band" \
+  "$RUN" economics "$TMP/econ"
+econ
+rm "$TMP/econ/ledger.json"
+expect "a run with no ledger fails the economics" 1 "| ingest_attempts_per_data_put | 2 to 4 | none | FAIL: missing |" \
+  "$RUN" economics "$TMP/econ"
+econ region
+expect "a second ledger of the same scrapes passes" 0 "8 of 8 figures passed." "$RUN" economics "$TMP/econ"
+expect "the tables have a column for each profile" 0 "| all | 51 | 426 | 554 | \$0.002606600 | \$0.002814020 |" \
+  "$RUN" economics "$TMP/econ"
+econ region-absent
+expect "a region profile with no second ledger fails" 1 "| ledger_exit_region_json | 0 | none | FAIL: missing |" \
+  "$RUN" economics "$TMP/econ"
+econ region-differs
+expect "a second ledger of other scrapes fails" 1 "| region_attempts_less_profile_attempts | 0 | 1 | FAIL: outside the band |" \
+  "$RUN" economics "$TMP/econ"
+
+# The names the economics read are the ones the ledger writes.
+econ
+cp "$FIXTURE/report.json" "$TMP/econ/ledger.json"
+"$RUN" economics "$TMP/econ" > /dev/null 2>&1 || true
+for row in "resolve_lists_per_query | 5 | 0.200 | FAIL: outside the band" "ingest_attempts_per_data_put | 2 to 4 | 2.282 | pass" \
+  "request_rows_repeated | 0 | 0 | pass"; do
+  if grep -qF "| $row |" "$TMP/econ/economics.md"; then
+    ok "in ravel-cli's own report: $row"
+  else
+    bad "in ravel-cli's own report: want $row, got: $(grep -F "| ${row%% *} |" "$TMP/econ/economics.md")"
+  fi
+done
+
+# --- the bill ----------------------------------------------------------------
+
+expect "the months of hours inside one month" 0 "2026-12" \
+  python3 "$CLIENT" periods --from 2026-12-29T17:00:00Z --to 2026-12-29T18:00:00Z
+expect "hours that end with a month are of that month only" 0 "1" \
+  bash -c "python3 '$CLIENT' periods --from 2026-12-31T23:00:00Z --to 2027-01-01T00:00:00Z | wc -l"
+expect "hours across a year are of both months" 0 $'2026-12\n2027-01' \
+  python3 "$CLIENT" periods --from 2026-12-31T23:00:00Z --to 2027-01-01T01:00:00Z
+expect "hours that do not end after their start are refused" 1 "not after" \
+  python3 "$CLIENT" periods --from 2026-12-29T17:00:00Z --to 2026-12-29T17:00:00Z
+econ
+expect "the requests before the first scrape, by tier" 0 \
+  $'tier1:6:requests of the server before the first scrape\ntier2:11:requests of the server before the first scrape' \
+  python3 "$CLIENT" contributors --run "$TMP/econ"
+
+# A ravel-cli that prints its arguments, one on a line, and exits as told.
+cat > "$TMP/bill-cli" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@"
+echo "## Bill"
+exit "${FAKE_EXIT:-0}"
+EOF
+chmod +x "$TMP/bill-cli"
+touch "$TMP/bill-1.csv.gz" "$TMP/bill-2.csv.gz"
+# joined [qualified]: a finished run in $TMP/econ, with a qualify.log when asked.
+joined() {
+  econ
+  touch "$TMP/econ/after.prom" "$TMP/econ/inventory.json" "$TMP/econ/profile.toml"
+  printf 'bill from: 2026-12-29T17:00:00Z\nbill to: 2026-12-29T18:00:00Z\n' >> "$TMP/econ/run.txt"
+  if [ -n "${1:-}" ]; then touch "$TMP/econ/qualify.log"; fi
+}
+BILL=(env RAVEL_S3_BUCKET=bucket COST_LEDGER_CLI="$TMP/bill-cli" "$RUN" bill "$TMP/econ" "$TMP/bill-1.csv.gz" "$TMP/bill-2.csv.gz")
+# passed NAME ARGUMENT VALUE: bill.json, the arguments of the join, has the pair.
+passed() {
+  if grep -qxF -A1 -- "$2" "$TMP/econ/bill.json" && [ "$(grep -xF -A1 -- "$2" "$TMP/econ/bill.json" | grep -cxF -- "$3")" -ge 1 ]; then
+    ok "$1"
+  else
+    bad "$1: want $2 $3, got: $(tr '\n' ' ' < "$TMP/econ/bill.json")"
+  fi
+}
+joined
+expect "a join in its bands exits 0" 0 "## Bill" "${BILL[@]}"
+passed "the join is of the hours of run.txt" --bill-from 2026-12-29T17:00:00Z
+passed "the join ends with the hours of run.txt" --bill-to 2026-12-29T18:00:00Z
+passed "the join is of the bucket of the environment" --bill-bucket bucket
+passed "a run on a qualified bucket has the narrow tier 1 band" --bill-band-tier1 -5..80
+passed "a run on a qualified bucket has the narrow tier 2 band" --bill-band-tier2 -5..350
+passed "the join names the tier 1 requests before the first scrape" --bill-contributor \
+  "tier1:6:requests of the server before the first scrape"
+passed "the join names the tier 2 requests before the first scrape" --bill-contributor \
+  "tier2:11:requests of the server before the first scrape"
+passed "the join prices with the reference profile of a run that has no other" --store-cost-profile "$TMP/econ/profile.toml"
+if [ "$(grep -cxF -- --bill "$TMP/econ/bill.json")" -eq 2 ] && [ "$(grep -cxF -- --json "$TMP/econ/bill.json")" -eq 1 ] \
+  && ! grep -qxF -- --json "$TMP/econ/bill.md"; then
+  ok "the join passes each file, and asks for JSON once"
+else
+  bad "the join passes each file, and asks for JSON once"
+fi
+joined qualified
+touch "$TMP/econ/profile-region.toml"
+expect "a join of a run that qualified its bucket exits 0" 0 "tier 1 1000..2300, tier 2 -5..500" "${BILL[@]}"
+passed "a run that qualified its bucket has the wide tier 1 band" --bill-band-tier1 1000..2300
+passed "the join prices with the region profile of a run that has one" --store-cost-profile "$TMP/econ/profile-region.toml"
+joined
+expect "a band of the environment replaces the script's" 0 "tier 1 0..9, tier 2 -5..350" \
+  env COST_LEDGER_BILL_BAND_TIER1=0..9 "${BILL[@]}"
+joined
+expect "a residual outside its band is the exit code of the join" 3 "ravel-cli cost ledger exited 3" \
+  env FAKE_EXIT=3 "${BILL[@]}"
+joined
+sed -i '/^bill /d' "$TMP/econ/run.txt"
+expect "a run with no bill hours is refused" 64 "has no bill hours" "${BILL[@]}"
+expect "the hours of the environment stand in for those of run.txt" 0 "hours 2026-12-29T17:00:00Z to 2026-12-29T18:00:00Z" \
+  env COST_LEDGER_BILL_FROM=2026-12-29T17:00:00Z COST_LEDGER_BILL_TO=2026-12-29T18:00:00Z "${BILL[@]}"
+joined
+expect "a join with no bucket is refused" 64 "RAVEL_S3_BUCKET is not set" env -u RAVEL_S3_BUCKET \
+  COST_LEDGER_CLI="$TMP/bill-cli" "$RUN" bill "$TMP/econ" "$TMP/bill-1.csv.gz"
+expect "a bill file that is not there is refused" 64 "no file $TMP/none.csv" env RAVEL_S3_BUCKET=bucket \
+  COST_LEDGER_CLI="$TMP/bill-cli" "$RUN" bill "$TMP/econ" "$TMP/none.csv"
+rm "$TMP/econ/after.prom"
+expect "a directory that is no finished run is refused" 64 "has no after.prom" "${BILL[@]}"
+joined
+: > "$TMP/econ/before.prom"
+expect "a first scrape with no attempts is refused" 64 "could not read the first scrape" "${BILL[@]}"
+expect "bill needs a file" 64 "usage: cost-ledger-run.sh" "$RUN" bill "$TMP/econ"
+expect "economics needs a directory" 64 "usage: cost-ledger-run.sh" "$RUN" economics
 
 # --- usage -------------------------------------------------------------------
 
