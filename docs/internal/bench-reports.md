@@ -1930,8 +1930,8 @@ warning on stderr names its method, its path and the error
 (`an_upstream_error_is_a_502_and_is_logged_as_one`). The same holds for a
 request whose target the URL client would rewrite, such as one with a `..`
 segment; it is not sent
-(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). The proxy sets no time limit of its own on a request
-and does not send one again.
+(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). The proxy
+sets no time limit of its own on a request and does not send one again.
 
 A request body is read whole into memory before it is forwarded; a response body
 is streamed. So each open request holds at most its own request body. The
