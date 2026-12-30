@@ -19,6 +19,7 @@ use anyhow::Context;
 use ravel_catalog::{Catalog, CatalogConfig, DeclaredColumnType, read_config_values};
 use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask};
 use ravel_query::{LogSegmentFetcher, SegmentFetcher};
+use ravel_server::config::{HostProfile, PerformanceFlags, resolve_performance_defaults};
 use ravel_sql::{
     DeclaredColumn, DeclaredType, ParquetPlan, PinnedLanes, PinnedPlanInputs, SpanSegmentFetcher,
     SqlConfig, SqlError, SqlExecutor, SqlRequest, StaticDeclaredColumns, validate_query,
@@ -62,6 +63,8 @@ pub struct ExplainOptions {
     /// The partition count of a statement the server's aggregate partition
     /// rule raises (ADR-1195, issue #5398); `None` raises no statement.
     pub sql_aggregate_partitions: Option<usize>,
+    /// Per-query SQL memory ceiling, derived from the host when omitted.
+    pub sql_max_query_bytes: Option<usize>,
 }
 
 /// Refuse unless the operator passed `--unaudited`. Runs before anything
@@ -182,6 +185,14 @@ async fn analyze(
         .await
 }
 
+fn query_memory_limit(host: &HostProfile, sql_max_query_bytes: Option<usize>) -> usize {
+    let flags = PerformanceFlags {
+        sql_max_query_bytes,
+        ..PerformanceFlags::default()
+    };
+    resolve_performance_defaults(host, flags).sql_max_query_bytes
+}
+
 /// The engine configuration with `--sql-partitions` applied, refused by the
 /// same `EngineConfig::validate` the server applies to its own. A zero
 /// `--sql-aggregate-partitions` is refused here too, before any store request.
@@ -189,7 +200,10 @@ fn sql_config(opts: &ExplainOptions) -> anyhow::Result<SqlConfig> {
     if opts.sql_aggregate_partitions == Some(0) {
         anyhow::bail!("--sql-aggregate-partitions must be at least 1");
     }
-    let mut config = SqlConfig::default();
+    let mut config = SqlConfig {
+        max_query_bytes: query_memory_limit(&HostProfile::detect(), opts.sql_max_query_bytes),
+        ..SqlConfig::default()
+    };
     if let Some(partitions) = opts.sql_partitions {
         config.engine.sql_partition_count = Some(partitions);
         // The server's `--sql-partition-count` turns the first-attempt floor
@@ -258,4 +272,25 @@ async fn durable_declared_columns(
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_memory_limit_uses_server_defaults_and_honors_overrides() {
+        let unknown = HostProfile::new(4, None, None, None, None, None, None, None, None);
+        assert_eq!(query_memory_limit(&unknown, None), 256 * 1024 * 1024);
+
+        let total = Some(8 * 1024 * 1024 * 1024);
+        let host = HostProfile::new(4, total, total, None, None, None, None, None, None);
+        let expected = resolve_performance_defaults(&host, PerformanceFlags::default());
+        assert!(expected.sql_max_query_bytes_remainder_capped);
+        assert_eq!(
+            query_memory_limit(&host, None),
+            expected.sql_max_query_bytes
+        );
+        assert_eq!(query_memory_limit(&host, Some(123456)), 123456);
+    }
 }
