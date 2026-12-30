@@ -1,0 +1,310 @@
+# ADR-5697: Tempo-compatible trace read API and cross-signal correlation
+
+Status: Accepted (2026-12-30). Not implemented.
+Date: 2026-12-30
+Issue: #5697.
+Builds on: ADR-2707 (exact-key index), ADR-3692 (key routing and key
+sets), ADR-2904 (cross-signal SQL statements), ADR-0047 (exemplars),
+ADR-1374 (MCP server), ADR-0039 (Prometheus HTTP API compatibility).
+Amends nothing. Ships the tool ADR-1374 lists as Phase 2
+(`ravel_correlate_signals`) and leaves ADR-2983 as it stands.
+
+## Context
+
+Ravel stores spans, logs, metrics and exemplars in one bucket. A user who
+works in Grafana Explore cannot open a trace stored in Ravel, and an agent
+that starts from an alert has to compose several tool calls and work out
+the keys itself.
+
+### What exists
+
+- `GET /api/traces/{trace_id}` returns the spans of one trace as Ravel's
+  SQL row envelope, and 200 with zero rows for an unknown id
+  (`services/ravel-server/src/traces.rs`). Grafana's Tempo data source
+  expects an OTLP-shaped trace at that path and cannot read this body.
+- Lookup by `trace_id` is exact and indexed: RSPAN v5 sorts by
+  `(trace_id, start_ts)`, carries a mandatory KEY_IDX section, and the
+  catalog builds `.kidx` leaves for it by default. Logs have the same
+  index when the tenant sets `index_trace_id`.
+- Span search predicates already prune: a bloom on `service.name` and span
+  `name`, and per-block bounds on time, duration and status.
+- MCP `ravel_get_trace` returns one trace as a tree and can attach logs.
+  `QueryBackend::exemplars` is implemented and no tool calls it.
+- One SQL statement can join `spans` and `logs`. There is no `exemplars`
+  table.
+- ADR-2983 decides how a join passes its keys to the other scan. It is
+  accepted, not built, and gated on #1370.
+
+### What is missing
+
+1. Any route a Grafana tracing data source can use (#1869, #1987).
+2. A SQL table over exemplars, so a statement can go from a metric to its
+   traces.
+3. Two pruning gaps on `trace_id` statements: the SQL endpoint's one-hour
+   default on a pinned id (#2934), and no block prune for
+   `trace_id IS NOT NULL` on logs (#5192 item 1).
+4. An MCP tool that starts from an alert.
+
+### Measured baseline
+
+No new measurement was taken. The join cost this ADR works around is on
+record in the ADR-2983 Stage 0 amendment: `spans JOIN logs ON trace_id`
+reads 548 of 548 logs objects and 3.8 GB at about 10 s p50, whether the
+build side holds 1 trace or 10,240. A literal one-id list on `logs` in
+the same run reads 1 object and 4.8 MB. The Tempo routes make no
+performance claim.
+
+## Decision
+
+```mermaid
+flowchart LR
+  G[Grafana Tempo data source] -->|/tempo/api/...| F[tempo module, ravel-server]
+  A[Agent] -->|tools/call ravel_correlate_signals| M[ravel-mcp]
+  F --> Q[QueryService]
+  M --> Q
+  Q -->|trace by id| K[KEY_IDX and .kidx route]
+  Q -->|search| S[spans scan: bloom, SKIP_IDX]
+  Q -->|exemplars| E[RSEG EXEMPLARS section]
+  Q -->|logs by key list| L[logs key_in route]
+  K --> O[(object storage)]
+  S --> O
+  E --> O
+  L --> O
+```
+
+### 1. The Tempo surface lives under a `/tempo` prefix
+
+A Grafana Tempo data source is configured with the URL
+`http://<ravel>/tempo`. The existing `GET /api/traces/{trace_id}` keeps its
+path, body and status codes. The prefix follows the convention other
+multi-API stores use for a Prometheus surface, and it removes the collision
+between Tempo's `/api/traces/<id>` and the route Ravel already serves.
+
+The routes are in a new `tempo` module of `ravel-server`, behind the `sql`
+feature like `traces`, merged into both the plain and the mTLS routers.
+Authentication and tenant resolution are the same `TenantResolver` chain as
+every other query route. `X-Scope-OrgID` is not read: the tenant comes from
+the credential, which a Grafana data source sends as a bearer token or a
+custom header.
+
+### 2. Routes served
+
+| Route | Behaviour |
+|---|---|
+| `GET /tempo/api/echo` | 200, body `echo` |
+| `GET /tempo/api/status/buildinfo` | Ravel's version in Tempo's field names |
+| `GET /tempo/api/traces/{id}` | Tempo's v1 JSON trace (top-level `batches`, ids base64), or the `tempopb.Trace` protobuf on `Accept: application/protobuf`; 404 with no body when no span is found |
+| `GET /tempo/api/v2/traces/{id}` | the same trace under `trace` (top-level `resourceSpans` inside it), with `status` and `message` omitted when complete |
+| `GET /tempo/api/search` | search, decision 3 |
+| `GET /tempo/api/v2/search/tags`, `GET /tempo/api/search/tags` | tag names, decision 4 |
+| `GET /tempo/api/v2/search/tag/{tag}/values`, `GET /tempo/api/search/tag/{tag}/values` | tag values, decision 4 |
+
+Trace by id reuses `TraceLookup` and `QueryService::trace_request`, so the
+no-window rule, the incomplete-trace semantics and the cost accounting are
+those of the existing route. The encoder is a pure function from the
+`spans` row batch to the OTLP trace message, with a property test against
+the OTLP ingest mapping in `ravel-otlp`: ingest then read returns the
+spans that were sent.
+
+`start` and `end` are unix seconds, as in Tempo. Parameters this ADR does
+not list (`span_pruning`, `q` on v2 trace by id, `Accept:
+application/vnd.grafana.llm`) are refused with 400 and the parameter's
+name, never ignored.
+
+What is checked and what is not. The response shapes above, the 404, the
+base64 ids, `echo` and the build-info fields were read from Tempo's source
+and API reference on 2026-12-30. What Grafana's data source sends was not
+checked: which trace route and `Accept` it uses, its health probe, the
+TraceQL its search builder emits, whether search goes over plain HTTP or
+the streaming service, and the parameters on its tag calls. Those rows,
+and decisions 3 and 4, are provisional until the first task settles them.
+
+The first task runs one pinned Grafana version against one pinned Tempo
+through a recording proxy (probe, trace by id from an exemplar link, the
+search builder with each field set, tag and value listing) and checks in
+the request and response pairs as a fixture. This ADR's tables are then
+amended to what the fixture shows before any route is written, and the
+route tests replay the fixture. If the builder emits an operator outside
+decision 3's subset on a default query, the subset grows to cover the
+builder or search is cut from the epic; it does not ship refusing the
+builder's own output.
+
+### 3. Search is a closed TraceQL subset, not a TraceQL engine
+
+`GET /tempo/api/search` accepts either `q` or the legacy `tags`,
+`minDuration` and `maxDuration` parameters, plus `limit`, `start`, `end`
+and `spss`.
+
+`q` accepts one spanset filter: `{}` or `{ c1 && c2 && ... }`, where each
+condition is one of:
+
+| Condition | Maps to |
+|---|---|
+| `resource.service.name = "v"` | `service.name` equality (bloom) |
+| `name = "v"` | span name equality (bloom) |
+| `duration > d`, `>=`, `<`, `<=` | duration bounds (SKIP_IDX) |
+| `status = error`, `ok`, `unset` | status equality (SKIP_IDX) |
+| `span.<key> = "v"`, `resource.<key> = "v"`, `.<key> = "v"` | attribute equality, string values |
+
+Anything else (`||`, `!=`, regex, structural operators, pipelines,
+aggregates, non-string attribute values) is a 400 whose body names the
+unsupported construct and its position. There is no partial evaluation: a
+query is answered exactly or refused.
+
+Search is two reads through `QueryService` under the normal budgets.
+The first is one `spans` scan with the filter, which yields the matching
+spans and the newest `limit` distinct trace ids. The second reads the root
+span and the time bounds of those traces with `trace_id IN (...)`, the key
+set arm of ADR-3692, whose cap is 1,024 ids. Each read reports its
+requests and wire bytes under its own phase. Without `start` and `end` the
+window is the last hour, and the response says so in `metrics`. Results
+are one row per trace, newest first, with `traceID` (hex),
+`rootServiceName`, `rootTraceName`, `startTimeUnixNano`, `durationMs` and
+up to `spss` matched spans in `spanSets`. A trace whose root span is not
+stored has no root fields, and its duration covers the spans found.
+`limit` defaults to 20 and is capped at 1,000, under the key set cap.
+
+### 4. Tags are answered from what the scan can prove
+
+Tag names: the intrinsics of decision 3 and `resource.service.name`.
+Attribute names are not enumerated. Tag values are served for
+`resource.service.name`, `name` and `status`, by a bounded
+`DISTINCT` over the window (default one hour, limit 1,000, and the
+response marks a truncated list). Values of any other tag return an empty
+list with a `metrics` note that the tag is not enumerable, so Grafana's
+editor still works and free text still filters.
+
+### 5. An `exemplars` SQL table
+
+`ravel-sql` gains a sixth signal table, `exemplars`, with columns `ts`,
+`value`, `series_id`, `labels`, `trace_id` (`FixedSizeBinary(16)`,
+nullable) and `span_id` (`FixedSizeBinary(8)`, nullable). It reads the
+RSEG EXEMPLARS section through the path `/api/v1/query_exemplars` uses,
+moved under the read CPU gate (#2768). Label predicates and the request
+window select series and segments the way that endpoint's selectors do.
+The table is reachable from HTTP SQL and Flight SQL, and joins under
+ADR-2904's rules. A join on its `trace_id` gets no key transfer, like
+every other join until ADR-2983 is built. No format changes.
+
+### 6. Two pruning fixes on `trace_id` statements
+
+- #2934: `SqlRequest` carries whether the window was given. A `spans`
+  statement that pins `trace_id` by equality and gives no window resolves
+  the whole tenant, as the trace route does.
+- #5192 item 1: `trace_id IS NOT NULL` on `logs` prunes every block whose
+  PAGE_DIR has no `trace_id` page.
+
+Join key transfer is not in this ADR. ADR-2983 already decides it and
+#1370 gates it. Nothing here blocks or changes it.
+
+### 7. MCP tool `ravel_correlate_signals`
+
+One call, one of three starting points, one answer.
+
+Input: exactly one of `alert_id`, `trace_id`, or `service` with
+`time_range`. Optional `time_range` for the first two, `max_traces`
+(default 5, cap 20) and `max_logs` (default 100).
+
+Steps, each reported as its own phase with requests and wire bytes:
+
+1. **Resolve the start.** For `alert_id`: read the alert's transitions
+   from the `alerts` table. The window is from 15 minutes before the first
+   pending or firing transition to the resolved transition, or to now. The
+   service is the first present of the labels `service.name`,
+   `service_name`, `service`, `job`. The exemplar selector is built from
+   the rule, loaded by the alert's `rule_id`: for a PromQL rule it is the
+   alert's labels minus the labels the rule itself adds, which are series
+   labels, plus the metric names in the rule's query. A SQL or scalar
+   rule's alert carries only rule labels and names no series, so step 2 is
+   skipped and the answer says so. The same holds when the rule is no
+   longer loaded.
+2. **Exemplars.** Read exemplars for the matched series in the window and
+   take the distinct trace ids, newest first, up to `max_traces`.
+3. **Traces.** If step 2 gave ids, look each up by id. If it gave none,
+   search spans by service and window, errors first, then longest. The
+   answer states which of the two happened.
+4. **Logs.** One `logs` read with `trace_id IN (<the ids>)` in the window,
+   the literal key-list shape and not a join. When the tenant has no
+   `index_trace_id` the read is scoped by window and service instead, and
+   the answer says the index is off.
+
+Every step that found nothing is named in the answer with what was asked.
+The tool never returns an empty success. Budgets, audit, redaction and the
+response envelope are ADR-1374's.
+
+`tools/list` with the agents tools is 24,066 of 24,576 bytes. The cap is
+not raised. The new tool's entry is budgeted at 1,400 bytes, paid for by
+shortening existing descriptions, and the tests that pin the tool count,
+the byte size and `docs/reference/mcp.md` move in the same change.
+
+### 8. Scope and tests
+
+- No persistent format, proto schema, key layout or series identity
+  changes.
+- Pre-registered figure for step 4, on the ADR-2983 Stage 0 corpus (548
+  logs objects in the window, `index_trace_id` on): with 20 ids the logs
+  phase opens at most 20 objects more than the ids' own objects would
+  need and fewer than 548, and moves under 5% of the 3.8 GB the join
+  moves. A miss is 548 objects opened or more than 190 MB. The band is
+  derived from the one-id figure (1 object, 4.8 MB), not measured, and
+  the task that ships the tool measures it. The `trace_id IS NOT NULL`
+  prune carries no figure: #5192 records its effect as unknown, so its
+  task states blocks pruned on the searchbench corpus and claims no time.
+- `benchmarks/mcp-eval/corpus/D3.json` expects a refusal and a workaround
+  for a logs and spans question. Its expectation changes to the new tool
+  in the same change.
+- Reachability: `ravel_server::tempo_trace_by_id_returns_stored_spans`
+  drives `GET /tempo/api/traces/{id}` through the HTTP router against a
+  `MemoryStore` tenant and asserts the decoded OTLP span set equals the
+  ingested one; `mcp_e2e` drives `ravel_correlate_signals` through
+  `tools/call` from a stored alert to its exemplar's trace and logs and
+  asserts the per-phase request counts.
+- `README.md`, `docs/guides/traces.md`, `docs/guides/correlation.md`
+  (ends at a Ravel data source), `docs/reference/http-api.md` and
+  `docs/reference/mcp.md` change with the code.
+
+## Rejected alternatives
+
+- **Change `GET /api/traces/{id}` to the Tempo shape, or switch on
+  `Accept`.** It breaks existing callers, or makes one path return two
+  unrelated bodies by a header Grafana does not let a user set per
+  request. The unknown-trace status also differs (200 against 404).
+- **Jaeger query API.** Grafana's exemplar link and Explore search are
+  built around the Tempo data source, and the Jaeger gRPC surface is a
+  second transport. One façade is enough to remove the second backend.
+- **A full TraceQL engine.** Structural operators and pipelines need a
+  trace-at-a-time evaluator, which is a query engine, not a façade. The
+  closed subset covers the Explore search builder's fields and refuses the
+  rest exactly.
+- **A `trace_id` bloom in RSPAN or the catalog.** The exact key index
+  already answers the lookup in at most two ranged GETs per part. A bloom
+  would be a format change that prunes less.
+- **Evaluate unsupported TraceQL approximately.** Returning the matches of
+  the supported half of a query is a silent approximation.
+- **Implement ADR-2983 here.** It is decided, it is gated on #1370 (a
+  memory-safety defect in join operators), and it is a high-risk change to
+  both scans. Folding it in ties a read façade to that gate.
+- **Do the correlation as one SQL join inside the tool.** Until ADR-2983
+  is built the join reads the whole logs window. Two reads with a literal
+  key list hit the index today.
+- **Raise the MCP `tools/list` cap.** The cap bounds what every agent
+  session pays in context before its first call. One tool does not justify
+  moving it.
+
+## Consequences
+
+- Grafana can use Ravel as a Tempo data source for trace by id, exemplar
+  links and the search builder. TraceQL beyond the subset is refused with
+  a message; users who need it still need Tempo.
+- Ravel takes on a compatibility surface that Grafana can change. The
+  recorded fixture pins one Grafana version; a new version is a fixture
+  refresh and possibly a route.
+- Search cost is a spans scan of the window. A selective service or name
+  prunes by bloom; an attribute-only filter reads every block in the
+  window, under the normal budgets.
+- The correlation tool depends on exemplars for its best path. OTAP and
+  Remote Write ingest drop exemplars today, so tenants on those paths get
+  the search fallback.
+- `spans JOIN logs ON trace_id` in SQL stays as slow as ADR-2983's Stage 0
+  measured until that ADR is built.
+- Closes #1869, #1987 and #2934, and item 1 of #5192.
