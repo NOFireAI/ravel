@@ -13,6 +13,7 @@ use super::{
     AzureConfig, AzureStore, CREDENTIAL_ENV_KEYS, CredentialEnv, MAX_LIST_PAGE_SIZE, SUFFIX_ROUNDS,
     store_authority,
 };
+use crate::attempt_latency::assert_agrees_with_billed_counts;
 use crate::conformance::{Property, run_conformance_suite_with_seeder};
 use crate::s3::SigningClock;
 use crate::{
@@ -1577,6 +1578,7 @@ async fn the_azure_adapter_records_every_billed_count_but_cancelled() {
 
     let retries = StoreOp::ALL.map(|op| billed(op).retries.counted());
     assert_eq!(retries, [1, 1, 0, 2, 0, 0].map(Some));
+    assert_agrees_with_billed_counts(&metrics);
     for op in StoreOp::ALL {
         assert_eq!(billed(op).cancelled, Count::NotCounted, "{op:?}");
     }

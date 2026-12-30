@@ -2505,6 +2505,32 @@ never rendered as zero.
   `AzureStore`'s reads one only when no `x-ms-error-code` header names the code.
   `bytes` stays the payload of the call.
 
+The connector also times each request it counts, in a histogram read through
+`StoreMetrics::attempt_latency` by operation and by `Sent`: `first` for the
+first send of a request in a store call, `retry` for a resend inside that call,
+`unknown` for one sent outside any mark. `ravel-server` renders it as
+`ravel_store_attempt_seconds`, with one observation for each request:
+
+- A PUT is timed until its answer, a GET until its response headers, so reading
+  a GET's body is not in it.
+- A response with an error status and a request that failed are observed like
+  any other, and a request dropped while open is observed with the time it was
+  open.
+- The connector passes a credential request to another authority through without
+  counting it, and does not time it either.
+- With no request in flight, an operation's count summed over `sent` is the
+  requests the connector counted in `attempts`, and the count under `retry` is
+  `retries`. While `retries` reads as not counted, only the histogram has the
+  split.
+
+A flush that `ravel-ingest` retries is a new store call, so its first request is
+under `first`. The histogram beside it, `ravel_store_latency_seconds`, times
+whole store calls: a call of 5.2 s can be one slow request, or one that hung 5 s
+and a fast resend. A `put` request that was open 1 s or more also writes a DEBUG
+event, `store request slow`, with the path of its URI (`key`), `sent`, `outcome`
+(the status, the error kind or `dropped`), `open_ms` and, when it was answered
+and the transport gives it, `remote_addr`.
+
 `cancelled` and `retries` are not derived from `attempts` minus `calls`: that
 difference also holds the fan-out of a split read, multipart requests, settling
 HEADs and the attempts of cancelled calls. Failures by class count failed calls
@@ -2542,14 +2568,16 @@ No existing count changes meaning. `StoreMetrics::snapshot` returns the
 per-operation totals as before, and each is the sum over task;
 `StoreMetrics::task_snapshot(task)` returns one task's share. The store-wide
 totals `get_unverified` and `list_unaddressable`, the bucket-protection
-control plane's block and the `get_latency` histograms have no task. On
+control plane's block, the `get_latency` histograms and the request histogram
+(`attempt_latency`) have no task. On
 `/metrics` the per-operation counters (`ravel_store_calls_total`,
 `ravel_store_attempts_total`, `ravel_store_ok_total`, `ravel_store_errors_total`
 and `ravel_store_bytes_total`) and the billed counts
 (`ravel_store_retries_total`, `ravel_store_cancelled_total`,
 `ravel_store_wire_bytes_sent_total` and
-`ravel_store_wire_bytes_received_total`) carry a `task` label, and
-`ravel_store_latency_seconds` is rendered summed over task.
+`ravel_store_wire_bytes_received_total`) carry a `task` label,
+`ravel_store_latency_seconds` is rendered summed over task, and
+`ravel_store_attempt_seconds` carries `mode`, `op` and `sent`.
 
 `ravel-server` tags its handles where it starts its subsystems (`TaskStores` in
 `services/ravel-server/src/store.rs`), on the outside of the two class handles

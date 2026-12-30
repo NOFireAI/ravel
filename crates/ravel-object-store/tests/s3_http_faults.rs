@@ -72,8 +72,8 @@ use ravel_object_store::s3::{
 use ravel_object_store::scheduling::{ClassedStore, SchedulerConfig};
 use ravel_object_store::{
     ATTEMPT_KIND_COUNT, AttemptKind, Count, ForTask, GetRange, InstrumentedStore, KmsRoutingStore,
-    ListPage, ObjectStoreBackend, OpBilledSnapshot, Pin, PutOptions, RequestTally, StoreError,
-    StoreMetrics, StoreOp, StoreTask, is_addressable_key, list_all_reporting,
+    ListPage, ObjectStoreBackend, OpBilledSnapshot, Pin, PutOptions, RequestTally, Sent,
+    StoreError, StoreMetrics, StoreOp, StoreTask, is_addressable_key, list_all_reporting,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
@@ -6364,6 +6364,17 @@ async fn a_retry_is_counted_apart_from_range_fan_out() {
     assert_eq!(fake.count(Op::UploadPart), 4);
     assert_eq!(metrics.snapshot().put.attempts, 6);
     assert_eq!(retries(StoreOp::Put), Count::Counted(1));
+
+    // The request histogram has the same split.
+    for op in StoreOp::ALL {
+        let [first, retry, unknown] =
+            Sent::ALL.map(|sent| metrics.attempt_latency(op, sent).count());
+        assert_eq!(retries(op), Count::Counted(retry), "{op:?}");
+        let kinds = metrics.snapshot().billed.op(op).attempts_by_kind;
+        let attempts: Option<u64> = kinds.iter().map(|count| count.counted()).sum();
+        assert_eq!(attempts, Some(first + retry), "{op:?}");
+        assert_eq!(unknown, 0, "{op:?}");
+    }
 }
 
 /// The adapter's connector records the kind, the retries and the wire bytes.

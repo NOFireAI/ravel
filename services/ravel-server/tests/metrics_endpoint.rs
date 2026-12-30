@@ -3351,7 +3351,7 @@ async fn store_families_render_a_pinned_number_of_series() {
     let http = InstrumentedStore::with_metrics(s3, http).metrics();
 
     // Family, series over the memory store, over the HTTP store, and without
-    // `task` and `kind` (0 for a family that is new with the label).
+    // `task` and `kind` (0 for a family added with the label or after it).
     let families = [
         ("ravel_store_calls_total", 66, 66, 6),
         ("ravel_store_attempts_total", 121, 121, 6),
@@ -3361,12 +3361,15 @@ async fn store_families_render_a_pinned_number_of_series() {
         ("ravel_store_latency_seconds_bucket", 78, 78, 78),
         ("ravel_store_latency_seconds_sum", 6, 6, 6),
         ("ravel_store_latency_seconds_count", 6, 6, 6),
+        ("ravel_store_attempt_seconds_bucket", 234, 234, 0),
+        ("ravel_store_attempt_seconds_sum", 18, 18, 0),
+        ("ravel_store_attempt_seconds_count", 18, 18, 0),
         ("ravel_store_retries_total", 0, 66, 0),
         ("ravel_store_cancelled_total", 66, 66, 0),
         ("ravel_store_wire_bytes_sent_total", 0, 66, 0),
         ("ravel_store_wire_bytes_received_total", 0, 66, 0),
     ];
-    for (store, metrics, total) in [("memory", memory, 1_135), ("http", http, 1_333)] {
+    for (store, metrics, total) in [("memory", memory, 1_405), ("http", http, 1_603)] {
         let running =
             start_test_server_with_store_metrics(Mode::Query, u64::MAX, false, None, metrics).await;
         let body = scrape(&running).await;

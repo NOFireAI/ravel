@@ -80,14 +80,42 @@ impl Count {
     }
 }
 
-/// Which send of its request an attempt is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sent {
+/// Which send of its request an attempt is, within one store call. A caller
+/// that repeats a call makes a new one, whose first request is
+/// [`Sent::First`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sent {
     First,
     /// The same request again, after an earlier send of it failed.
     Retry,
     /// The recorder cannot tell.
     Unknown,
+}
+
+/// Number of [`Sent`] variants.
+pub const SENT_COUNT: usize = 3;
+
+impl Sent {
+    /// Every variant, in [`index`](Self::index) order.
+    pub const ALL: [Sent; SENT_COUNT] = [Sent::First, Sent::Retry, Sent::Unknown];
+
+    /// Dense array index, `< SENT_COUNT`.
+    pub fn index(self) -> usize {
+        match self {
+            Sent::First => 0,
+            Sent::Retry => 1,
+            Sent::Unknown => 2,
+        }
+    }
+
+    /// Label value, for an export built on a snapshot.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sent::First => "first",
+            Sent::Retry => "retry",
+            Sent::Unknown => "unknown",
+        }
+    }
 }
 
 /// The counters of one task and operation.
@@ -308,5 +336,13 @@ mod tests {
                 "multipart_abort",
             ]
         );
+    }
+
+    #[test]
+    fn sent_indices_are_dense_and_labels_are_pinned() {
+        for (expected, sent) in Sent::ALL.iter().enumerate() {
+            assert_eq!(sent.index(), expected, "{} index moved", sent.name());
+        }
+        assert_eq!(Sent::ALL.map(Sent::name), ["first", "retry", "unknown"]);
     }
 }

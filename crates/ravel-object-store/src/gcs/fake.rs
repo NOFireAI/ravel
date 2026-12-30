@@ -96,6 +96,14 @@
 //! [`FakeGcs::fail_next`] queues error statuses that the next requests get
 //! instead of their normal answer, whatever they are, with an XML error code;
 //! [`FakeGcs::fail_next_without_code`] queues them with an empty body.
+//!
+//! [`FakeGcs::hold_next`] makes the next requests wait, in real time, before
+//! the fake answers them. Which requests are held and which fail is decided
+//! when each one arrives, in arrival order, so a request held and failed waits
+//! and then gets its failure, and one that arrives during the wait cannot take
+//! either from it. [`FakeGcs::holds_fired`] counts a hold when its request
+//! arrives and not when the wait ends: a client that leaves during the wait
+//! cancels the fake's handler.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -203,6 +211,9 @@ struct Inner {
     requests: Mutex<Vec<RecordedRequest>>,
     /// Each with whether its body carries an XML error code.
     failures: Mutex<VecDeque<(u16, bool)>>,
+    /// How long each of the next requests waits for its answer.
+    holds: Mutex<VecDeque<Duration>>,
+    holds_fired: AtomicU64,
     date_secs: AtomicI64,
     /// What each of the next JSON `objects.get` requests does to its object
     /// before it answers, in order.
@@ -243,6 +254,8 @@ impl FakeGcs {
             next_generation: AtomicU64::new(FIRST_GENERATION),
             requests: Mutex::new(Vec::new()),
             failures: Mutex::new(VecDeque::new()),
+            holds: Mutex::new(VecDeque::new()),
+            holds_fired: AtomicU64::new(0),
             date_secs: AtomicI64::new(DEFAULT_DATE_UNIX_SECS),
             races_before_get: Mutex::new(VecDeque::new()),
         });
@@ -317,6 +330,19 @@ impl FakeGcs {
     pub fn fail_next_without_code(&self, status: u16, times: usize) {
         let mut failures = self.inner.failures.lock();
         failures.extend(std::iter::repeat_n((status, false), times));
+    }
+
+    /// Make each of the next `times` requests wait `hold` before it is
+    /// answered, with its normal answer or with the failure queued for it.
+    pub fn hold_next(&self, hold: Duration, times: usize) {
+        let mut holds = self.inner.holds.lock();
+        holds.extend(std::iter::repeat_n(hold, times));
+    }
+
+    /// How many requests have arrived and been held, those whose client left
+    /// during the wait included.
+    pub fn holds_fired(&self) -> u64 {
+        self.inner.holds_fired.load(Ordering::Relaxed)
     }
 
     /// Set the clock every later response's `Date` reports.
@@ -482,7 +508,7 @@ impl Inner {
         let (parts, body) = request.into_parts();
         let query = parts.uri.query().map(parse_query).unwrap_or_default();
         let path = parts.uri.path().to_string();
-        self.requests.lock().push(RecordedRequest {
+        let recorded = RecordedRequest {
             method: parts.method.to_string(),
             path: path.clone(),
             query: query.clone(),
@@ -496,10 +522,16 @@ impl Inner {
                     )
                 })
                 .collect(),
-        });
-        let mut response = match axum::body::to_bytes(body, usize::MAX).await {
-            Ok(body) => self.route(&parts.method, &path, &query, &parts.headers, body),
-            Err(_) => error(
+        };
+        let (failure, hold) = self.arrive(recorded);
+        let body = axum::body::to_bytes(body, usize::MAX).await;
+        if let Some(hold) = hold {
+            tokio::time::sleep(hold).await;
+        }
+        let mut response = match (failure, body) {
+            (Some((status, with_code)), _) => scripted_failure(status, with_code),
+            (None, Ok(body)) => self.route(&parts.method, &path, &query, &parts.headers, body),
+            (None, Err(_)) => error(
                 StatusCode::BAD_REQUEST,
                 "InvalidArgument",
                 "unreadable body",
@@ -516,6 +548,19 @@ impl Inner {
         response
     }
 
+    /// Record `request` and take the failure and the hold scripted for it. All
+    /// three happen under one lock, so the scripts are taken in the order
+    /// [`FakeGcs::requests`] reports.
+    fn arrive(&self, request: RecordedRequest) -> (Option<(u16, bool)>, Option<Duration>) {
+        let mut requests = self.requests.lock();
+        requests.push(request);
+        let hold = self.holds.lock().pop_front();
+        if hold.is_some() {
+            self.holds_fired.fetch_add(1, Ordering::Relaxed);
+        }
+        (self.failures.lock().pop_front(), hold)
+    }
+
     fn route(
         &self,
         method: &Method,
@@ -524,15 +569,6 @@ impl Inner {
         headers: &HeaderMap,
         body: Bytes,
     ) -> Response {
-        if let Some((status, with_code)) = self.failures.lock().pop_front() {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            if !with_code {
-                let mut response = Response::new(Body::empty());
-                *response.status_mut() = status;
-                return response;
-            }
-            return error(status, failure_code(status), "scripted failure");
-        }
         if let Some(rest) = path.strip_prefix("/storage/v1/b/") {
             let (bucket, tail) = rest.split_once('/').unwrap_or((rest, ""));
             if percent_decode(bucket, false).as_deref() != Some(self.bucket.as_str()) {
@@ -1213,6 +1249,17 @@ fn no_such_key() -> Response {
         "NoSuchKey",
         "The specified key does not exist.",
     )
+}
+
+/// The answer [`FakeGcs::fail_next`] and its variant queue.
+fn scripted_failure(status: u16, with_code: bool) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if with_code {
+        return error(status, failure_code(status), "scripted failure");
+    }
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
+    response
 }
 
 fn failure_code(status: StatusCode) -> &'static str {
