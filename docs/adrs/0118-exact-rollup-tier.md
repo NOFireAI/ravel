@@ -688,6 +688,9 @@ it touches and so makes every rollup over those hours stale until rebuilt.
 
 ### (e) Erasure and legal hold
 
+(The rule for a tombstoned bucket and the text of task A1 are settled in
+the build-now amendment below.)
+
 A rollup row holds sample values verbatim (the min and max folds, the
 first, last and second-last samples) and sums from which a value can be
 recovered (the reset correction). It is derived data that can give back an
@@ -1564,7 +1567,7 @@ Refs: #4868, #118, #4802, #4823, #4861
 
 ## Amendment (2026-12-30, #5723): the tier is built now, with the rules the read path needs and a verification plan
 
-<!-- amendment-applies: sections="Open owner questions|Task decomposition|(b) Eligibility|(c) No silent approximation|Format rule answers|Test plan" pointer="build-now amendment" -->
+<!-- amendment-applies: sections="Open owner questions|Task decomposition|(b) Eligibility|(c) No silent approximation|(e) Erasure and legal hold|Format rule answers|Test plan" pointer="build-now amendment" -->
 
 Epic #5723. This amendment changes one owner answer, adds rules to
 decisions (b) and (c) that the read path needs and the ADR did not state,
@@ -1641,13 +1644,25 @@ on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
     sample pool: they reach the evaluator through their own source, keyed
     by selector plan and matrix row, so no other selector can read them as
     samples.
-11. **The plan names the row.** `SelectorPlan`
-    (`crates/ravel-promql/src/plan.rs`) carries the matrix row its
-    selector sits under, or none. The row is assigned from the function
-    table `FAMILIES` (`crates/ravel-promql/src/functions/mod.rs`), and a
-    test fails when a function of that table has no verdict of served,
-    served under condition, or raw only. A function added later cannot be
-    served by omission.
+11. **The plan names the rows.** A verdict belongs to a form, a function
+    and a sample kind, not to a function name: `rate(m[w])` is served
+    under condition for floats, a bare `rate(h[w])` over native
+    histograms reads raw, and `histogram_quantile(0.9, rate(h[w]))` is
+    served where the same call with another quantile is not (decision
+    (b), "exactly the forms the matrix names"). So `SelectorPlan`
+    (`crates/ravel-promql/src/plan.rs`) carries two rows for its
+    selector, each of which may be none: the float row, from the function
+    the selector is the range argument of, and the histogram row, from
+    the enclosing form when it is one the matrix's histogram table names.
+    The sample kind is not known when the plan is built. It is read from
+    the rows: a series and hour whose row is of a kind for which the plan
+    carries no row sends the statement raw as a whole, with the cause
+    "sample kind not served under this form". Two tests hold this. One
+    fails when a function of `FAMILIES`
+    (`crates/ravel-promql/src/functions/mod.rs`) has no float verdict of
+    served, served under condition, or raw only. The other holds the
+    histogram forms as a list and fails when that list and the histogram
+    table of the matrix differ in a form or a verdict.
 12. **Both evaluation paths.** A range function is evaluated with one read
     over the whole grid at the top level and once per step under an
     aggregation. Both call one combination function of task R1's library.
@@ -1658,12 +1673,18 @@ on `main` at 28ff8b8cd, it has five properties decision (b) has to answer.
     reader on, the order is: resolve, the manifest GET, coverage (steps 5
     and 6), then admission over the segments that overlap an hour read
     raw. A statement the tier serves is not refused for segments it will
-    not open. The series and sample limits are unchanged and apply to raw
-    samples; a rollup row counts as one sample for `max_samples`.
+    not open. Step 7 runs after this, on the rows read, and can turn a
+    rollup hour raw or send the statement raw as a whole. Admission then
+    runs again over the larger raw set before any segment of it is
+    opened, so a statement that ends up raw is refused exactly when it is
+    refused today. The series and sample limits are unchanged and apply
+    to raw samples; a rollup row counts as one sample for `max_samples`.
 14. **Distributed queries.** The tier choice runs at the coordinator before
     the distribution gate. The gate and the slices see only the segments
     of raw hours. Rollup objects are read by the coordinator alone and
-    charged to the `rollup` phase. A worker never reads a rollup.
+    charged to the `rollup` phase. A worker never reads a rollup. When
+    step 7 enlarges the raw set, the gate runs again on the enlarged set,
+    as admission does under rule 13.
 
 Step 7's open point stands. Task R1's fixture decides whether an hour with
 two or more resets is read raw beside rollup hours, or sends the statement
@@ -1671,7 +1692,8 @@ raw as a whole.
 
 ### Rules added to decision (c)
 
-- The whole-statement refusal causes gain "shared selector" (rule 10) and
+- The whole-statement refusal causes gain "shared selector" (rule 10),
+  "sample kind not served under this form" (rule 11) and
   "manifest unreadable", which is step 4's failure when HEAD names a
   manifest that does not decode or fails its checksum or version check.
   "No manifest" stays the cause when HEAD names none.
@@ -1823,10 +1845,13 @@ binds a rollup, a token rule by hour, a retention period per tier, and a
 toggle that deactivates a `sys/compat` family (activation only raises a
 version).
 
-**Runtime properties and mutants.** Each invariant above is one `always`
-property in `crates/ravel-invariant`, placed at the site that decides it,
-with a `sometimes` property that shows the guarded branch was reached, and
-one mutant under `antithesis-mutants`:
+**Runtime properties and mutants.** Seven of the nine invariants are
+decided at one site in the code. Each of those is one `always` property in
+`crates/ravel-invariant`, placed at that site, with a `sometimes` property
+that shows the guarded branch was reached, and one mutant under
+`antithesis-mutants`. `RollupHourMatchesResolvedEntries` is the first row,
+and the others follow in the order of the invariant table, leaving out
+the two named after it:
 
 | Property | Reached when | Mutant |
 |---|---|---|
@@ -1837,6 +1862,14 @@ one mutant under `antithesis-mutants`:
 | each hour has one source | a statement with rollup hours and two raw edge hours | `rollup-edge-hour-also-from-rollup`: the edge hour is read raw and its whole hour is also taken from the rollup |
 | a RAW ONLY row issues no `rollup` request | `sum_over_time` on a tenant with rollups | `rollup-serve-raw-only-row` |
 | a part named by HEAD is never deleted | the sweep deletes an unnamed part | `rollup-sweep-ignores-manifest` |
+
+`NoErasedValueServedAfterDone` and `RetiredDayNeverRenamed` are properties
+of a whole run, not of one site, so the workload's driver checks them
+(ADR-4326 decision 1): scenario 3 for the first and scenario 5 for the
+second. Their negative configurations get a `none:` line with that reason
+in `antithesis-mutants.tsv`, and they have no mutant of their own. The
+first is falsified in a run by `rollup-skip-coverage-check` and
+`rollup-done-skips-manifest` together, which task V3 records.
 
 A mutant is accepted only with the test or run that shows its property
 fail, recorded in the area's `antithesis-mutants.tsv` (#4552 is the case
@@ -1855,8 +1888,9 @@ comparison is by bit pattern; there is no tolerance. Scenarios:
    unnamed part is swept.
 2. Late commits land in a sealed source bucket while one query node's
    HEAD cache is stale. Always: a token statement returns the late
-   sample; a statement whose snapshot holds the late record reads its
-   hours raw. Sometimes: a day is dropped, rebuilt and served again.
+   sample; a statement whose snapshot holds the late record, read
+   against a manifest whose digest for an hour does not cover that
+   record, reads that hour raw. Sometimes: a day is dropped, rebuilt and served again.
 3. An erasure is requested while a day over the erased series is being
    built. Always: no statement returns an erased value after `.done`
    from either node; `.done` is never written with a stale day named.
@@ -1907,8 +1941,8 @@ no deployment in between; M1 is folded into R8. Three tasks are added.
 
 | Task | Files | Work | After |
 |---|---|---|---|
-| V1 | `formal/tla/rollup/`, `formal/tla/TRACEABILITY.md`, `scripts/check-tla.sh` | the model, its smoke and exhaustive configurations, one negative configuration per invariant, the traceability table with its Rust paths left as pending rows | approval |
-| V2 | `crates/ravel-invariant`, the property sites in `ravel-catalog`, `ravel-maintain` and `ravel-query`, `formal/tla/rollup/antithesis-mutants.tsv` and `traceability.md` | the seven properties, their reached-branch properties and mutants, each mutant shown failing | R3, R4, R5 |
+| V1 | `formal/tla/rollup/`, `formal/tla/README.md`, the area lists of `.github/workflows/ci.yml` and `.github/workflows/tla-nightly.yml`, `scripts/check-tla.test.sh` where it pins those lists | the model, its smoke, live and exhaustive configurations and one negative configuration per invariant. No `traceability.md`: `scripts/check-tla.sh` accepts no row without a Rust path that exists, and skips an area that has no table and is not enrolled | approval |
+| V2 | `crates/ravel-invariant`, the property sites in `ravel-catalog`, `ravel-maintain` and `ravel-query`, `formal/tla/rollup/traceability.md` and `antithesis-mutants.tsv`, `formal/tla/TRACEABILITY.md` | the seven site properties, their reached-branch properties and mutants, each mutant shown failing; the traceability table, and the `.tsv` with a line per negative configuration, two of them `none:` lines | R3, R4, R5 |
 | V3 | `antithesis/rollup-lifecycle` | the workload and its six scenarios | R6, V2 |
 
 No two tasks of one wave share a crate, and a task that touches a format,

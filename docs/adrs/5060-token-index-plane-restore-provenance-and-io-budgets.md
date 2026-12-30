@@ -712,10 +712,13 @@ scheduled the tier on 2026-12-30 as epic #5723, without that trigger and
 before MetricsBench Run B (#4821) has a readout. ADR-0118's amendment of
 the same date records the decision and what it costs.
 
-The two reasons given here are unchanged as facts: the measured metrics
-cost is serial catalog decode, and `sum_over_time` and `avg_over_time`
-are RAW ONLY in the matrix, so no MetricsBench long-range statement is
-served by the tier. The rest of decision 9 stands: Run B, the decode
+The two reasons given here are unchanged as facts. The measured metrics
+cost is serial catalog decode. And the tier serves none of MetricsBench's
+three long-range statements (`benchmarks/metrics/metrics.corpus.json`):
+`mb_long_range_7d_avg` uses `avg_over_time` and
+`mb_long_range_predict_linear` uses `predict_linear`, both RAW ONLY in
+the matrix, and `mb_long_range_subquery_max` takes a subquery as its
+range argument, which reads raw. The rest of decision 9 stands: Run B, the decode
 profile (M0) and the postings comparison (M2) are still owed.
 
 Refs: #5723, #118
