@@ -96,14 +96,14 @@ A request that names `buffered` and gets the response header
 `IngestModeChosen` does not show it: the condition reads the spec, not the
 pods.
 
-The same order applies to `spec.gateway.maxIngestBufferBytes` in the table
-below: an older operator renders nothing for it, and the gateway keeps the
-server default.
+With `defaultIngestMode` and `requiredIngestMode` both unset, the cluster's
+status carries `IngestModeChosen=False` with reason `BufferedByDefault`, so
+you can find the clusters where nobody chose a mode. Setting either of the
+two to any value makes it `True`.
 
-With both fields unset, the cluster's status carries
-`IngestModeChosen=False` with reason `BufferedByDefault`, so you can find the
-clusters where nobody chose a mode. Setting either field to any value makes it
-`True`.
+The same upgrade order applies to `spec.gateway.maxIngestBufferBytes` in the
+table below: an older operator renders nothing for it, and the gateway keeps
+the server default.
 
 A cluster with `maintain.enabled: false` never compacts and never expires
 data. The same applies to a cluster scaled to zero maintain replicas. Its L0
@@ -424,7 +424,7 @@ and an Azure one in
 | `spec.gateway.fold` | object | none | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
 | `spec.gateway.maxInflightFlushes` | integer | `8` | `--max-inflight-flushes`. Per-shard cap on concurrent flushes. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`; `0` is rejected at admission. |
 | `spec.gateway.maxInflightFlushesPerTenant` | integer | none | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
-| `spec.gateway.maxIngestBufferBytes` | integer | none | `--max-ingest-buffer-bytes`, in bytes. Ceiling on what one gateway pod buffers for ingest across all tenants and signals. At the ceiling the pod refuses new writes with a retryable status (HTTP 429, gRPC `RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's estimated bytes, on the acknowledged rows a crash of that pod can lose in buffered mode. Omit to render no flag and keep the server default of 512 MiB (`536870912`). `0`, which removes the ceiling on the server, is rejected at admission. The pod's memory limit (`spec.gateway.resources.limits.memory`) has to cover the ceiling, with room for what the estimate leaves out: a gateway reserves nothing for it, and the operator does not compare the two. See [Worst-case resident memory](../ingest.md#worst-case-resident-memory). Gateway-only. `ravel-server` has had the flag since v0.9.1. The gauge `ravel_ingest_buffer_bytes_limit` on a gateway pod's `/metrics` shows the ceiling that pod runs with. |
+| `spec.gateway.maxIngestBufferBytes` | integer | none | `--max-ingest-buffer-bytes`, in bytes. Ceiling on what one gateway pod buffers for ingest across all tenants and signals. At the ceiling the pod refuses new writes with a retryable status (HTTP 429, gRPC `RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's estimated bytes, on the acknowledged rows a crash of that pod can lose in buffered mode. Omit to render no flag and keep the server default of 512 MiB (`536870912`). `0`, which removes the ceiling on the server, is rejected at admission. The pod's memory limit (`spec.gateway.resources.limits.memory`) has to cover the ceiling, with room for what the estimate leaves out: a gateway reserves nothing for it, and the operator does not compare the two. See [Worst-case resident memory](../ingest.md#worst-case-resident-memory). Gateway-only. `ravel-server` has had the flag since v0.9.0. The gauge `ravel_ingest_buffer_bytes_limit` on a gateway pod's `/metrics` shows the ceiling that pod runs with. |
 | `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash or a storage outage loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash or a storage outage can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
 | `spec.gateway.requiredIngestMode` | `none` or `strict` | none | `--required-ingest-mode`. With `strict`, every OTLP and OTAP request is strict, whatever its `x-ravel-ingest-mode` header or `defaultIngestMode` says: one that names `buffered` is accepted, waits for object storage, and counts against `--max-pending-strict-acks`. `none` requires nothing. Omit to render no flag; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one refuses to start and restart-loops. |
 | `spec.gateway.ingestAffinity` | object | none | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
