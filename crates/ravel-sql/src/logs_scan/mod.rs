@@ -858,11 +858,12 @@ fn content_columns(pred: &Predicate, fixed: &mut BTreeSet<usize>, attrs: &mut BT
         // `NumRange` is prune-only (ADR-0095 decision 6): it never reaches the
         // exact content channel, so it reads no columns, same as ts/stream. The
         // planner-side pushdown that would emit it is #278's job. `NumNotEq` is
-        // prune-only on the same terms.
+        // prune-only on the same terms, and so is `TraceIdPresent`.
         Predicate::TsRange { .. }
         | Predicate::StreamIn(_)
         | Predicate::NumRange { .. }
-        | Predicate::NumNotEq { .. } => {}
+        | Predicate::NumNotEq { .. }
+        | Predicate::TraceIdPresent => {}
         Predicate::HasWord { field, .. }
         | Predicate::AnyHasWord { field, .. }
         | Predicate::HasWordTree { field, .. }
@@ -1847,16 +1848,18 @@ impl LeafDecodeBudget for PoolLeafBudget {
 }
 
 /// [`LogQuery::is_block_predicate_free`] for route selection, reading a prune
-/// list of only `NumNotEq` arms as empty ([`prune_is_rewrite_neutral`]) and a
+/// list of only `NumNotEq` and `TraceIdPresent` arms as empty ([`prune_is_rewrite_neutral`]) and a
 /// content list of only `Contains` and `BodyMatch` arms as empty
 /// ([`content_is_route_neutral`]).
 ///
 /// Neither list may move a scan onto the planned route. A `NumNotEq` arm
 /// saves less decode than a plan pass costs in wall time, and a `Contains` or
 /// `BodyMatch` arm excludes no block in a plan pass at all, since no index
-/// covers it. The whole-segment open still carries both: the reader skips
-/// every block whose stat proves min == max == the `NumNotEq` literal, from
-/// the skip index the open reads anyway, and evaluates the `Contains` and
+/// covers it. A `TraceIdPresent` arm is decided by the PAGE_DIR every open
+/// reads. The whole-segment open still carries all of them: the reader skips
+/// every block whose stat proves min == max == the `NumNotEq` literal and
+/// every block with no `trace_id` page, from directories the open reads
+/// anyway, and evaluates the `Contains` and
 /// `BodyMatch` arms per row of every block it decodes. The scan records that open's survivor list for row refs. A
 /// content list holding any other arm (`HasWord`, `Equals`) keeps rejecting.
 fn route_predicate_free(query: &LogQuery) -> bool {
@@ -1889,12 +1892,13 @@ enum FastPathRejection {
     /// The snapshot carries a pending selective erasure (ADR-0064 decision 2).
     PendingErasure,
     /// The query carries a stream-attribute arm, a content arm other than
-    /// `Contains` or `BodyMatch`, or a prune-only arm other than `NumNotEq`,
+    /// `Contains` or `BodyMatch`, or a prune-only arm other than `NumNotEq`
+    /// or `TraceIdPresent`,
     /// so the plan phase can exclude a block and the survivor count is not the
-    /// block count. A `NumNotEq`-only prune list and a content list of only
+    /// block count. A prune list of only those two arms and a content list of only
     /// `Contains` and `BodyMatch` arms do not reject (`route_predicate_free`):
     /// the fast path takes them, the open itself drops the blocks the
-    /// `NumNotEq` arm rules out, and the reader evaluates the content arms per
+    /// prune arms rule out, and the reader evaluates the content arms per
     /// row of every block it decodes.
     BlockPredicate,
     /// Some relevant segment is not fully contained in the query window (a
@@ -1944,6 +1948,10 @@ struct BlockMetrics {
     total: Count,
     scanned: Count,
     pruned_by_postings: Count,
+    /// Blocks dropped by a `trace_id IS NOT NULL` conjunct because PAGE_DIR
+    /// lists no `trace_id` page for them
+    /// ([`ScanStats::blocks_without_trace_id`]).
+    pruned_without_trace_id: Count,
     /// Column pages this partition decompressed and decoded.
     pages_decoded: Count,
     /// Column pages this partition walked past because the resolved
@@ -2217,6 +2225,8 @@ impl BlockMetrics {
             scanned: MetricBuilder::new(metrics).counter("blocks_scanned", partition),
             pruned_by_postings: MetricBuilder::new(metrics)
                 .counter("blocks_pruned_by_postings", partition),
+            pruned_without_trace_id: MetricBuilder::new(metrics)
+                .counter("blocks_pruned_without_trace_id", partition),
             pages_decoded: MetricBuilder::new(metrics).counter("pages_decoded", partition),
             pages_skipped: MetricBuilder::new(metrics).counter("pages_skipped", partition),
             int_values_buffers: MetricBuilder::new(metrics)
@@ -2280,8 +2290,8 @@ impl BlockMetrics {
             .add(1);
     }
 
-    /// Accumulates one segment's *whole-segment* prune totals: `blocks_total`
-    /// and `blocks_pruned_by_postings` (the drop across the postings step
+    /// Accumulates one segment's *whole-segment* prune totals: `blocks_total`,
+    /// `blocks_pruned_without_trace_id` and `blocks_pruned_by_postings` (the drop across the postings step
     /// alone, `blocks_after_skip` minus `blocks_after_postings`, so it credits
     /// POSTINGS with nothing the skip index or the bloom did; `saturating_sub`
     /// because a degraded postings section leaves the two counts equal rather
@@ -2308,6 +2318,8 @@ impl BlockMetrics {
                 .blocks_after_skip
                 .saturating_sub(stats.blocks_after_postings) as usize,
         );
+        self.pruned_without_trace_id
+            .add(stats.blocks_without_trace_id as usize);
     }
 
     /// Accumulates what one partition's cursor actually decoded: the blocks it
@@ -3081,7 +3093,7 @@ impl LogsScanExec {
 
     /// [`Self::stats_are_exact`] for the metadata-only aggregate rewrite
     /// ([`crate::metadata_agg`]), which replaces the whole scan: a prune list
-    /// of only `NumNotEq` arms counts as empty
+    /// of only `NumNotEq` and `TraceIdPresent` arms counts as empty
     /// ([`prune_is_rewrite_neutral`]), since what those arms prune cannot
     /// change an answer read from the statistics. Every other caller keeps the
     /// strict check, because the scan does emit fewer rows when the arm prunes.

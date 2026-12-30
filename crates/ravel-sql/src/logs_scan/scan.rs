@@ -2061,8 +2061,8 @@ impl LogScanStream {
     /// the open's survivor list, not the whole segment, is what a row ref
     /// indexes. It tests only that the prune or content list is non-empty:
     /// `route_predicate_free` is the one way onto the fast path with either,
-    /// and it admits only `NumNotEq` prune arms and `Contains` and `BodyMatch`
-    /// content arms.
+    /// and it admits only `NumNotEq` and `TraceIdPresent` prune arms and
+    /// `Contains` and `BodyMatch` content arms.
     fn fast_path_records_survivors(&self) -> bool {
         self.fast_whole_segment
             && !(self.ctx.query.prune.is_empty() && self.ctx.query.content.is_empty())

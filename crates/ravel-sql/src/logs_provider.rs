@@ -464,7 +464,7 @@ impl LogsTableProvider {
             pushdown.ts_min(),
             pushdown.ts_max(),
             Arc::new(pushdown.content.clone()),
-            Arc::new(pushdown.prune.clone()),
+            Arc::new(pushdown.scan_prune()),
             Arc::clone(&self.erasure),
             projection,
             self.phase_accounting.clone(),

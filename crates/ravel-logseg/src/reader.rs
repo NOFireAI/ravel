@@ -54,7 +54,13 @@ pub const MAX_BLOCKS: u64 = 1 << 24;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanStats {
     pub blocks_total: u32,
+    /// Blocks the skip index kept, less
+    /// [`Self::blocks_without_trace_id`].
     pub blocks_after_skip: u32,
+    /// Blocks the skip index kept that a [`Predicate::TraceIdPresent`] prune
+    /// arm then dropped, because PAGE_DIR lists no `trace_id` page for them.
+    /// Zero for a scan without the arm.
+    pub blocks_without_trace_id: u32,
     pub blocks_after_postings: u32,
     pub blocks_after_bloom: u32,
     pub blocks_scanned: u32,
@@ -726,6 +732,8 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let mut candidates =
             self.skip
                 .candidate_blocks(ts_min, ts_max, stream_refs.as_deref(), &numeric);
+        stats.blocks_without_trace_id =
+            Predicate::prune_by_trace_id_presence(prune, &self.page_dir, &mut candidates);
         stats.blocks_after_skip = candidates.len() as u32;
 
         // Postings pruning. Exact (not probabilistic): a probed term's block
@@ -1084,7 +1092,8 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                 | Predicate::Contains { .. }
                 | Predicate::BodyMatch(_)
                 | Predicate::NumRange { .. }
-                | Predicate::NumNotEq { .. } => {}
+                | Predicate::NumNotEq { .. }
+                | Predicate::TraceIdPresent => {}
             }
         }
         out
@@ -1334,7 +1343,8 @@ impl FilterSectionReads {
             | Predicate::Contains { .. }
             | Predicate::BodyMatch(_)
             | Predicate::NumRange { .. }
-            | Predicate::NumNotEq { .. } => {}
+            | Predicate::NumNotEq { .. }
+            | Predicate::TraceIdPresent => {}
         }
     }
 }
@@ -2504,14 +2514,18 @@ fn word_precheck(matcher: &WordQuery) -> Option<WordPrecheck> {
     }
 }
 
-/// Resolves the flattened exact arms. `NumRange` is prune-only and matches
-/// every row (see [`eval`]), so it contributes no arm.
+/// Resolves the flattened exact arms. `NumRange`, `NumNotEq` and
+/// `TraceIdPresent` are prune-only and match every row (see [`eval`]), so they
+/// contribute no arm.
 fn compile_arms(stream_dir: &StreamDir, field_dir: &FieldDir, arms: &[&Predicate]) -> Vec<Arm> {
     let mut out = Vec::with_capacity(arms.len());
     for &p in arms {
         let arm = match p {
             // `flatten` leaves no `And`; an empty one matches every row.
-            Predicate::And(_) | Predicate::NumRange { .. } | Predicate::NumNotEq { .. } => continue,
+            Predicate::And(_)
+            | Predicate::NumRange { .. }
+            | Predicate::NumNotEq { .. }
+            | Predicate::TraceIdPresent => continue,
             Predicate::TsRange { min_ns, max_ns } => Arm::Ts {
                 min: *min_ns,
                 max: *max_ns,
@@ -4188,7 +4202,7 @@ fn eval(
         // into `content`; it matches every row (a no-op) rather than filtering,
         // and the caller re-evaluates the real, exactly-typed range above the
         // scan.
-        Predicate::NumRange { .. } | Predicate::NumNotEq { .. } => true,
+        Predicate::NumRange { .. } | Predicate::NumNotEq { .. } | Predicate::TraceIdPresent => true,
     })
 }
 
@@ -5196,6 +5210,7 @@ mod tests {
                 none,
                 none,
             ),
+            ("TraceIdPresent", Predicate::TraceIdPresent, none, none),
             (
                 "And(Contains, HasWord)",
                 Predicate::And(vec![contains.clone(), has_word.clone()]),

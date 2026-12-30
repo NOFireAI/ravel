@@ -255,6 +255,18 @@
 //! `a_non_equality_arm_carries_no_key`).
 //! The arm is `Inexact`: the residual re-applies the list over full values.
 //!
+//! # `trace_id IS NOT NULL`
+//!
+//! A top-level `trace_id IS NOT NULL` sets
+//! [`LogsPushdown::requires_trace_id`], with or without `index_trace_id`. The
+//! scan then drops every block with no `trace_id` page. It reads no index: the
+//! PAGE_DIR that lists the pages is read by every open. The conjunct is
+//! `Inexact`, since a kept block can hold rows without a trace id. Under `OR`
+//! or `NOT`, and as `IS NULL`, it contributes nothing
+//! (`trace_id_is_not_null_is_extracted_only_as_a_top_level_conjunct`).
+//!
+//! # A row stored under another type
+//!
 //! A row whose attribute is stored under another type than the declared one
 //! is never indexed for the field, and is never matched by the SQL comparison
 //! either: the declared column reads such a row as NULL, with no cast
@@ -334,9 +346,25 @@ pub struct LogsPushdown {
     /// scan evaluates them on the columns it builds; the reader never sees
     /// them. See the module doc.
     pub row_filters: Vec<Expr>,
+    /// Whether a top-level conjunct is `trace_id IS NOT NULL`, so no row
+    /// without a trace id can be in the answer. Prune-only: the scan drops the
+    /// blocks PAGE_DIR lists no `trace_id` page for
+    /// ([`Predicate::TraceIdPresent`]) and the filter above the scan drops
+    /// the rows without one from the blocks that hold both.
+    pub requires_trace_id: bool,
 }
 
 impl LogsPushdown {
+    /// The prune list the scan carries: [`Self::prune`], and the
+    /// [`Predicate::TraceIdPresent`] arm when [`Self::requires_trace_id`].
+    pub(crate) fn scan_prune(&self) -> Vec<Predicate> {
+        let mut prune = self.prune.clone();
+        if self.requires_trace_id {
+            prune.push(Predicate::TraceIdPresent);
+        }
+        prune
+    }
+
     /// The inclusive lower ts bound for the fetch's [`LogQuery`]: the extracted
     /// bound, or `i64::MIN` when none was proven (scan everything).
     pub fn ts_min(&self) -> i64 {
@@ -350,8 +378,8 @@ impl LogsPushdown {
     }
 }
 
-/// Whether `prune` holds no arm but [`Predicate::NumNotEq`], so it counts as
-/// empty for the metadata-only aggregate rewrite and the `.cstat` load that
+/// Whether `prune` holds no arm but [`Predicate::NumNotEq`] and
+/// [`Predicate::TraceIdPresent`], so it counts as empty for the metadata-only aggregate rewrite and the `.cstat` load that
 /// feeds it. That rewrite replaces the whole scan, so what the arm prunes
 /// cannot change its answer. The scan's route choice reads it the same way
 /// (`logs_scan::route_predicate_free`), beside
@@ -359,7 +387,7 @@ impl LogsPushdown {
 pub(crate) fn prune_is_rewrite_neutral(prune: &[Predicate]) -> bool {
     prune
         .iter()
-        .all(|p| matches!(p, Predicate::NumNotEq { .. }))
+        .all(|p| matches!(p, Predicate::NumNotEq { .. } | Predicate::TraceIdPresent))
 }
 
 /// Whether `content` holds no arm but [`Predicate::Contains`] and
@@ -697,6 +725,7 @@ fn handle_leaf(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn])
                 out.prune.push(p);
             }
         }
+        Expr::IsNotNull(inner) if is_trace_id_col(inner) => out.requires_trace_id = true,
         // A bare `has_word(col, 'literal')` boolean predicate.
         Expr::ScalarFunction(sf) if sf.func.name() == HAS_WORD_UDF => {
             if let Some(p) = has_word_predicate(&sf.args) {
@@ -709,6 +738,11 @@ fn handle_leaf(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn])
             }
         }
     }
+}
+
+/// Whether `expr` is the bare fixed `trace_id` column.
+fn is_trace_id_col(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(c) if c.name == TRACE_ID_FIELD)
 }
 
 /// `col [NOT] LIKE '%literal%'` on a declared `Str` column, as the reader's
