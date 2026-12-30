@@ -884,6 +884,12 @@ same family and either is unspecified, such as `0.0.0.0:9000` and
 `127.0.0.1:9000`. An IPv4 address and an IPv6 address on one port, such as
 `127.0.0.1:9000` and `[::]:9000`, pass this check and are left to the bind.
 
+The check compares the addresses as configured, so it also refuses an overlap
+with a listener that the process's mode does not bind. `--listen-grpc`
+defaults to `127.0.0.1:4317`, so `--admin-listener 0.0.0.0:4317` is refused
+even in a mode that opens no gRPC listener. Pick another port, or move the
+unused flag off it.
+
 The handler answers from memory and issues no object-store request, so a
 reader that polls it adds no storage cost.
 
