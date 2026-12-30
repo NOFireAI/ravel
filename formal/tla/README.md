@@ -2,13 +2,14 @@
 
 Machine-checked models of Ravel's concurrency and durability contracts, and
 the harness that runs them. Decided by ADR-1113. The harness, the shared
-object-store module, and the CI lane are shipped, covering the seven areas
-below with eight specification modules in all: one per protocol area except
-maintenance, which holds two, `MaintenanceOwnership.tla` (ADR-0065, shipped
+object-store module, and the CI lane are shipped, covering the eight areas
+below with eleven specification modules in all: one per protocol area except
+agents, which holds three, and maintenance, which holds two, `MaintenanceOwnership.tla` (ADR-0065, shipped
 behaviour) and `CompactionClaims.tla` (ADR-1029, the advisory compaction
 claim, which the server maintenance tick and the CLI take through
 ravel-maintain's `ClaimGuard`). The agents area (ADR-3331) models a runtime
-that is not built yet, so it is checked as a design. `REPORT.md` is the suite-wide
+that is not built yet, so it is checked as a design. The rollup area (ADR-0118)
+also models a design that is not built yet. `REPORT.md` is the suite-wide
 report over the six areas ADR-1113 planned; `TRACEABILITY.md` indexes every
 area's Rust traceability table.
 
@@ -38,7 +39,8 @@ in the directory is a model-check entry module, and an area may hold more than
 one. For each module and kind (smoke, exhaustive) the harness prefers the
 per-module `MC<Spec>.<kind>.cfg` and falls back to the bare `<kind>.cfg` (valid
 only where the area has a single spec); it fails when a smoke module has no
-config. All areas planned by ADR-1113 are shipped, and ADR-3331 adds agents:
+config. All areas planned by ADR-1113 are shipped, ADR-3331 adds agents, and ADR-0118
+adds rollup:
 
 | Area | Contract modeled | Specification(s) | Config lanes | Status |
 |---|---|---|---|---|
@@ -49,6 +51,7 @@ config. All areas planned by ADR-1113 are shipped, and ADR-3331 adds agents:
 | [resharding](resharding/) | generation-versioned online resharding | `OnlineResharding.tla` | smoke, exhaustive, 5 negative, plus several ungated liveness and simulation configs | shipped |
 | [maintenance](maintenance/) | maintenance ownership and advisory compaction claims | `MaintenanceOwnership.tla`, `CompactionClaims.tla` | smoke, exhaustive (per spec), 12 negative | shipped |
 | [agents](agents/) | agent HEAD enqueue, request identity, takeover, turn completion, cancellation, timers, the effect journal and dispatch policies, one agent end to end (ADR-3331) | `AgentProtocol.tla`, `AgentEffects.tla`, `AgentIntegrated.tla` | smoke, live, exhaustive (safety-only for the effects and integrated models; the protocol exhaustive config at MaxTimerGen 1; the integrated exhaustive config is unenrolled because it does not finish in 3000 s), 3 positive, 42 negative (24 broken-behavior, 18 reachability probes) | kernel, store and runtime rows traced against the landed crates; 14 test-debt rows; figures in [results.md](agents/results.md) |
+| [rollup](rollup/) | the exact metrics rollup day: build, fold supersession, erasure, retention, catalog sweep, read (ADR-0118) | `RollupLifecycle.tla` | smoke, exhaustive (without the late commit), live, 9 negative, 4 unenrolled (one per assumption, each expected to fail) | design model; three of its assumptions are not in ADR-0118 ([README](rollup/README.md)); figures in [results.md](rollup/results.md); traceability table owed by #5735 |
 
 Each area's own `README.md` explains its abstraction boundary and what it
 does and does not model; `results.md` carries its recorded figures;
@@ -250,8 +253,8 @@ message may each be wrapped in one backtick code span. The
 ` -- ` separator keeps the path a whole token, so the `crates/...` sweep above
 resolves it too. A five-column table in an enrolled area fails, and so does a
 six-column table in an area with no `.tsv`. Six areas are enrolled:
-common, commit, catalog, lifecycle, resharding and maintenance; agents is
-not.
+common, commit, catalog, lifecycle, resharding and maintenance; agents and
+rollup are not.
 
 `antithesis-mutants.tsv` has one tab-separated line per `negative/*.cfg` of
 the area; blank lines and `#` comments are skipped:
