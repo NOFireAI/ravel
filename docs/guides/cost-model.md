@@ -842,7 +842,8 @@ a downloaded run again, and needs no store.
 
 Except for the billed amounts under [The bill](#the-bill), every dollar figure
 in this guide is computed from counted requests and counted bytes multiplied
-by a published list price. That section has the two comparisons of counts with
+by a published list price or, in the eu-central-1 column, by the rates of a
+bill. That section has the two comparisons of counts with
 a bill so far.
 Two assumptions sit under any such figure, and either can move it:
 
