@@ -1,0 +1,273 @@
+# ADR-5699: A declared log body path gets a typed column; the body text stays whole
+
+Status: Accepted (2026-12-30); not built. Epic #5699. The number is the epic issue number. It bumps
+the RLOG trailer to version 6 (class A, family `rlog`) and adds a
+version-stamped member to the tenant configuration record.
+
+## Context
+
+An OTLP log body that is a map or an array is turned into canonical JSON
+text (`normalize_body`, `crates/ravel-otlp/src/logs_normalize.rs`) and
+stored in the one `body` column. A string body is stored verbatim, whether
+or not it contains JSON. Nothing parses a body after that: SQL has no JSON
+function (`ADMITTED_SCALARS`, `crates/ravel-sql/src/session.rs`), so a
+field inside a body can be reached only with `regexp_match` or
+`regexp_like` over the whole text. Those run in the reader and prune
+nothing.
+
+Record attributes are already columnar. Every `(name, type)` attribute
+gets its own typed column in FIELD_DIR, up to 1000 per object, with
+overflow in `attrs_raw`. An operator can declare an attribute key per
+tenant (ADR-0090), which gives it a named SQL column, pushdown (ADR-0093),
+statistics (ADR-0850, ADR-4628) and optionally postings and a key index.
+So "shredding" exists for attributes under the name declared columns. It
+is missing for bodies only.
+
+Three earlier decisions bound the design:
+
+- ADR-0090 rejects inferring typed columns from what objects contain,
+  because two objects can disagree on a key's type.
+- ADR-0049 makes postings opt-in per field, "never automatic".
+- ADR-0913 rejects workload-derived automatic materialisation.
+
+The canonical body text is a contract: it is documented as byte-identical
+for equal bodies, and the bloom filter and `has_word` tokenize it.
+
+The request that started this epic says queries would "avoid parsing JSON
+strings at scan time"; no such parsing happens today, so there is nothing
+of that kind to remove. The baseline is the regular-expression workaround.
+It was measured before this ADR was approved (#5722, `body_path_stage0` in
+`ravel-bench`, bands pre-registered on #5699, measured 2026-12-30, report
+at `benchmarks/investigations/body-path-stage0/report.txt`): an in-process
+scan of 1,000,000 records with 308-byte JSON bodies, the same three fields
+read once from typed attribute columns and once by regular expression
+over the body.
+
+| Figure | Measured | Source |
+|---|---|---|
+| Body regex, ns per row | 194 to 288 | report.txt, statements 1 to 4, measured 2026-12-30 |
+| Typed column, ns per row | 6.8 to 13.5 | report.txt, statements 1 to 4, measured 2026-12-30 |
+| Regex over column, per statement | 19.7, 26.4, 33.9, 21.3 | report.txt, measured 2026-12-30 |
+| Full JSON parse plus one path read, ns per row | 998 | report.txt, measured 2026-12-30 |
+| Object bytes with the three columns over body only | 1.069 | report.txt, measured 2026-12-30 |
+
+These are reader-level ratios, not SQL speedups. The column side omits the
+Arrow build and expression evaluation that SQL pays. Statement 1's 19.7 is
+nearer 10 through SQL on this fixture, because SQL sends a declared string
+equality through the prune channel, which reads POSTINGS and not the bloom
+filter, and the fixture has no POSTINGS. The column side would have to
+cost 97 to 144 ns per row for any ratio to fall under 2. The result
+comment on #5699 has the full list. Demand was not measured: whether
+tenants send structured bodies is read from
+`ravel_ingest_body_conversions_total` on a real deployment.
+
+## Decision
+
+```mermaid
+flowchart LR
+  CFG[tenant config: declared body path, name, type] --> F
+  REC[log record whose stored body text is one JSON object] --> F[flush: extract declared paths from the text]
+  F --> COL[RLOG 6: typed column, origin = body path]
+  F --> BODY[body column: canonical text, unchanged]
+  F --> BP[BODY_PATHS: paths this object extracted]
+  COL --> RD{object lists the path?}
+  BP --> RD
+  RD -->|yes| FAST[read the column; skip index and statistics prune]
+  RD -->|"no: RLOG 5, or written before the declaration"| SLOW[same function over the body text at scan, counted]
+  FAST --> SQL["SQL and ES/QL named column"]
+  SLOW --> SQL
+```
+
+1. **The measured bottleneck is the per-row body scan.** A field inside a
+   body costs 194 to 288 ns per row to test today, at any selectivity,
+   and every block is read. The same field in a typed column costs 7 to
+   14 ns per row and can be pruned. This epic moves a declared body field
+   from the first figure to the second. The pre-registered stop rule (all
+   four statements within 2x) did not fire. What stage 0 did not measure,
+   object storage requests and wire bytes through the SQL path, is
+   measured by the reachability task on a real store, with bands written
+   on #5699 before that run.
+
+2. **Body paths are declared, not inferred.** A tenant declares a body
+   path the way it declares an attribute column: a path (a list of map
+   keys; no array index), a type (str, i64 or bool, the types ADR-0090
+   built), and the SQL column name. Automatic selection of the most
+   frequent keys is rejected below. To make declaring cheap,
+   `ravel-cli logs body-paths suggest` reads a bounded sample of a
+   tenant's objects and prints the most frequent paths with the types
+   seen and the share of records carrying each. It writes nothing.
+
+3. **The column value is a function of the stored body text, and of
+   nothing else.** RLOG stores no body kind: a map body and a string body
+   that both read `{"a":1}` are the same bytes. So one function,
+   `body_path_value(text, path, type)`, defines the value, and ingest,
+   the scan fallback (decision 6) and compaction (decision 7) all call
+   it. It parses the text as a single JSON object, walks the path through
+   nested objects, and returns the value when its JSON token has the
+   declared type: a string for str, `true` or `false` for bool, and for
+   i64 a number token with no fraction and no exponent that fits in an
+   i64. Anything else is null: a body that is not one JSON object, a
+   missing key, a token of another type, an array on the path. Nothing is
+   cast. When an object repeats a key, which the canonical text allows,
+   the first occurrence in text order is taken. Two consequences are
+   stated limits: a double that the canonical text prints without a
+   fraction is an i64 to this function, and bytes inside a map body read
+   as their hex string.
+
+4. **String bodies are covered by the same rule, with no flag.** A string
+   body that is a JSON object is extracted exactly as a map body is,
+   because the two cannot be told apart once stored and the three callers
+   must agree. This covers file-based collection, which delivers JSON as
+   strings. The cost is one parse per record at flush, and only for a
+   tenant that has declared at least one body path; a body whose first
+   non-space byte is not `{` is skipped without parsing. A body that
+   starts with `{` and does not parse is counted in
+   `ravel_ingest_body_json_parse_failures_total`. The `body` column keeps
+   the text as received in every case, so `has_word`, the bloom filter,
+   body regular expressions and byte-identity are untouched. Declared
+   values are stored twice; three columns added 6.9% to object bytes on
+   the stage-0 corpus.
+
+5. **RLOG 6.** Two additions, nothing else changes:
+   - A FIELD_DIR entry gains `origin: u8` (0 attribute, 1 body path). For
+     origin 1 the name is the path, encoded as length-prefixed keys, so
+     the body path `["user", "id"]` and an attribute named `user.id` can
+     never be the same entry. Entries sort by (origin, name bytes, type).
+   - A BODY_PATHS list in the trailer metadata: every `(path, type)` the
+     writer extracted for this object, present
+     even when no record had a value. It is what lets a reader tell "the
+     path was extracted and this row has none" from "this object never
+     extracted the path".
+   Body-path columns take column ids before undeclared attribute columns,
+   so a declared path never overflows to `attrs_raw`. The 1000-column cap
+   is unchanged (ADR-0100); declared body paths share the existing
+   per-tenant declared-column limit. Every byte added is inside the
+   checksummed FIELD_DIR and trailer. RLOG 6 follows ADR-4233 class A:
+   the release reads and writes {5, 6}, writes 5 until `compat activate`,
+   and body-path extraction happens only in a version 6 object. Every
+   `rlog` producer writes version 6 once it is active (ingest flush,
+   compaction, `maintain migrate`, the force-2 re-encode, erasure, and the
+   audit, alert and legal-hold writers); only logs objects ever carry a
+   BODY_PATHS entry, and the others write it empty. The `format-drill`
+   test version moves from 6 to 7.
+
+6. **The answer does not depend on when the path was declared.** A
+   declared body column is exposed as a named SQL and ES|QL column
+   through the existing declared-column overlay. For an object whose
+   BODY_PATHS lists the path, the reader reads the column, and skip
+   index, statistics, postings and key index apply as they do to a
+   declared attribute. For any other object (RLOG 5, or RLOG 6 written
+   before the declaration or before activation) the reader parses that
+   object's body text with the function of decision 3. Both routes call
+   one function over the same bytes, so they agree by construction, and a
+   differential test pins it over generated bodies, including duplicate
+   keys, integers beyond 2^53 and string bodies. The fallback's rows and bytes are
+   reported in the scan's decode phase as their own figures, and
+   `EXPLAIN` names the objects that took it, so a slow query over old
+   data is attributable and is not mistaken for a slow column read. An
+   object on the fallback route cannot be pruned by the predicate.
+   The fallback must not cost more than the workaround it replaces. A
+   full JSON parse plus one path read measured 998 ns per row, five times
+   the regular expression. So `body_path_value` is a single-pass scanner
+   that skips every value not on the path and builds no tree, and it is
+   the one implementation all three callers use. Its band, predicted, is
+   at most the regex route's 194 ns per row on the stage-0 corpus; the
+   task that builds it adds the figure to `body_path_stage0` and fails
+   outside the band. For a declared string column, block pruning through
+   SQL needs POSTINGS, which stay opt-in per field (ADR-0049); without
+   them the column route still reads every block, at column cost.
+
+7. **Compaction backfills.** Compaction still reads no tenant
+   configuration. Its output lists a body path when any input lists it,
+   with that input's type. Rows from inputs that do not
+   list the path are extracted from their body text by the same function
+   ingest uses. Old data therefore converges to the column route through
+   ordinary compaction, rewrite on touch and `maintain migrate`. A
+   BODY_PATHS entry matches on the full `(path, type)` pair: two inputs
+   that list one path with different types yield two entries, each
+   backfilled for every row, as per-type splitting already does for
+   attributes.
+
+8. **Body columns are not attributes.** They are not visible through
+   `attrs[...]`, are not matched by attribute erasure predicates, and are
+   not subject to attribute pseudonymization. A body column is derived
+   data: erasing or rewriting a record removes its body and its body
+   columns together. ADR-2993 keeps bodies out of scope for IP
+   pseudonymization; the same holds for columns copied from a body, and
+   the privacy guide says that declaring a body path that holds personal
+   data makes a second copy of it.
+
+9. **Tenant configuration.** `TypedAttrColumn` gains a source (attribute
+   or body path) and the path. An older reader that ignored the source would read
+   a body declaration as an attribute declaration and return wrong rows,
+   so the record stamps a higher format version exactly when it carries a
+   body path, and an older build refuses it. Readers ship
+   first (ADR-0066 R1). A record with none is written as today.
+
+### Bands the acceptance tests pin
+
+| Claim | Assertion |
+|---|---|
+| Route equivalence | column route and fallback route return identical rows for every generated body and declared type |
+| Body untouched | `body` bytes of an RLOG 6 object with declared paths equal those of the same records written as RLOG 5 |
+| Namespace | an attribute `user.id` and body path `["user","id"]` in one object read as two columns, and `attrs['user.id']` returns the attribute only |
+| Backfill | compacting an input without the path and one with it yields one output that lists it, with a non-null value for every row whose body has it |
+| Gate | with `rlog` active at 5, a declared body path writes no RLOG 6 object and the query still answers through the fallback |
+| Reachability | a map-body log sent to the OTLP HTTP endpoint of `ravel-server` is filtered on a declared body column through the SQL endpoint, and the scan statistics show the column route |
+
+Performance bands for the SQL path on a real store are pre-registered on
+#5699 before that run.
+
+## Rejected alternatives
+
+- **Automatic top-K keys per tenant or stream.** Which keys are frequent
+  changes between objects, so a column would exist in some objects and
+  not others for reasons no operator chose, and two objects can disagree
+  on a key's type (ADR-0090's reason). Automatic materialisation is also
+  what ADR-0049 and ADR-0913 rejected. The `suggest` command gives the
+  operator the same information and leaves the decision with them. With
+  the fallback route of decision 6, a later declaration loses nothing.
+- **A residual body: remove shredded keys from the stored JSON.** It
+  saves the duplicated bytes. It lost because it breaks the canonical
+  body contract, changes what `has_word` and the bloom filter see, makes
+  every `SELECT body` reassemble text from columns, and makes a
+  declaration change alter stored bodies.
+- **A binary variant encoding of the whole body.** It replaces the text
+  contract for every reader and every tool to speed up access to paths
+  nobody declared. Nothing measured asks for that.
+- **Only add a `json_get` SQL function.** It gives typed access and no
+  pruning, and it parses every row of every object on every query. The
+  fallback route is that function, used only where the column is absent.
+- **Tell operators to promote body fields to attributes in the collector.**
+  It works today and stays documented. It changes the record's
+  attributes, it needs a pipeline change per field, and it cannot reach
+  data already stored.
+- **Reuse plain FIELD_DIR names with a prefix, no version bump.** An
+  RLOG 5 reader would expose such a column through `attrs[...]` and match
+  it in attribute erasure, and a real attribute could carry the same
+  name. "No format change" would be false.
+- **Declarable f64 and array indexing in this epic.** f64 declarations
+  are accepted in ADR-0101 and not built; JSON numbers with a fraction
+  read null at an i64 path until that lands. Array elements need a
+  repetition model. Both are stated limits, not silent ones.
+
+## Consequences
+
+- docs/log-segment-format.md, docs/compatibility.md (inventory row for
+  RLOG 6), `proto/ravel/sys.proto`, the logs query guide, the operations
+  guide and the ravel-cli inspectors change with the tasks that change the
+  behaviour. The format bump carries a changelog fragment naming logs,
+  alerts and audit, the three signals RLOG carries.
+- Migration class A. RLOG 5 objects stay valid and answer through the
+  fallback until compaction or `maintain migrate` rewrites them.
+- Fuzz and property tests cover RLOG 5 and 6, including an unknown origin
+  byte, a BODY_PATHS entry with no FIELD_DIR column, and a truncated path
+  encoding.
+- Ingest parses one JSON object per record for tenants with a declared
+  body path, and nothing more for tenants without one. It is measured in
+  the buffered acknowledgement mode against a baseline taken before the change.
+- Declared values are stored twice.
+- Found while researching, not fixed here: docs/log-segment-format.md
+  says no query calls the KEY_IDX probe, while
+  `crates/ravel-sql/src/logs_pushdown.rs` and ADR-2707's amendment say it
+  is wired.
