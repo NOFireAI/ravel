@@ -2,7 +2,7 @@
 
 Status: Accepted
 
-Amends: none
+Amends: ADR-0090 (decision 6, the cost of keeping declared keys in `attrs`)
 
 ## Context
 
