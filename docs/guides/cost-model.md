@@ -729,9 +729,7 @@ time.
 `cost ledger --bill` joins a billing export of the bucket and reports, per
 request tier, what the provider billed minus what the server counted
 ([Joining a bill](inspecting-data.md#joining-a-bill)). The export delivers a
-usage hour six hours or more after it ends, and the hours of the two runs had
-not been delivered when this section was written. So their figures are
-counted and priced, and not yet reconciled.
+usage hour six hours or more after it ends.
 
 A bill of the run's hours holds more than the ledger: the start of the server
 above, `ravel-cli store qualify` on a bucket that was never qualified, the
@@ -739,7 +737,35 @@ script's own listings through `ravel-cli`, and what the server sent between
 the second scrape and its exit. The join names the first of these from the
 first scrape and puts a band on the rest.
 
-One run has been compared with a bill, by hand: weekly bench run 52142122005
+The second run is joined with its bill, by the `bill` job of the workflow,
+over the hour from 02:00 UTC of 2026-12-30:
+
+| Tier | Billed | Counted between the scrapes | Named by the bill | Counted at the first scrape | Left over | Band |
+|---|---|---|---|---|---|---|
+| 1, the PUT and LIST class | 1,684 | 663 | 4 | 1,014 | 3 | -5 to 80 |
+| 2, the GET class | 1,924 | 845 | 8 | 1,052 | 19 | -5 to 350 |
+
+The requests named by the bill are operations that no counted attempt maps
+to. The 2 `ListBucketVersions` and 2 `ListMultipartUploads` match the script's
+two calls of `ravel-cli store inventory`, which sends one of each. The 8
+`ReadLocation` are not Ravel's. So the bill and the counters differ by 3
+requests of 1,684 and by 19 of 1,924, and both are inside the bands the script
+sets for a bucket that is already qualified. What sent those 3 and 19 was not
+looked for. The hour's requests were billed $0.009920920. The ledger's own
+interval accounts for $0.003943550 of that at the same rates, and the rest is
+almost all the start of the server. AWS can add rows to an hour until the
+billing month closes, so these figures are not final.
+
+The same hour has a charge the ledger does not join: $0.000594789 of data
+transfer out, for 0.0066 GB. The run was on a hosted CI runner, and the bill
+charges its transfer at the internet rate. The region's profile prices
+transfer at zero, which is right for a server in the bucket's region. For this
+hour it leaves out a charge equal to 6 percent of the billed request cost.
+
+The first run is not joined: its artifact does not record its hours, and the
+workflow refuses it. The script can join it when the hours are given by hand.
+
+An earlier run was compared with a bill by hand: weekly bench run 52142122005
 of 2026-12-27. Its report counted 144 PUTs, 62,755 LISTs and 102,948 GETs,
 and the bill rows of the bucket for that hour hold 144 `PutObject`, 62,755
 `ListBucket` and 102,948 `GetObject`. The hour's only other request rows were
@@ -747,8 +773,9 @@ and the bill rows of the bucket for that hour hold 144 `PutObject`, 62,755
 
 ### Savings, not ranked
 
-The ledger points at these; none is ranked until a run's bill is joined and
-its residual explained:
+The ledger points at these. None is ranked: a ranking waits until a run's
+bill residual is explained. The join above leaves 3 and 19 requests, inside
+its bands but with no sender named:
 
 - the config read of every tenant prefix on every cycle;
 - the cache warmup of every tenant prefix at each start;
@@ -798,7 +825,8 @@ runs. The count of `fold` GETs that were answered not found is in the rows of
    the billing export and runs `scripts/bench/cost-ledger-run.sh bill`, which
    calls `cost ledger --bill` over the hours in `run.txt`. The job fails when
    what is left of a residual is outside its band. The bands are in the
-   script's header; they are predictions until the first join. The export has
+   script's header; they were predicted before the first join, which was inside
+   both. The export has
    to be one that overwrites its files with each delivery: the job refuses a
    month that holds files in more than one directory. Join only hours
    in which nothing else used the bucket: the weekly bench does, on its
@@ -812,10 +840,10 @@ a downloaded run again, and needs no store.
 
 ## Limits of a modeled cost
 
-Every dollar figure in this guide is computed from counted requests and counted
-bytes multiplied by a published list price. None of it is read off an invoice.
-The one comparison of counts with a bill so far is under
-[The bill](#the-bill).
+Except for the billed amounts under [The bill](#the-bill), every dollar figure
+in this guide is computed from counted requests and counted bytes multiplied
+by a published list price. That section has the two comparisons of counts with
+a bill so far.
 Two assumptions sit under any such figure, and either can move it:
 
 - The **price sheet**. The figures here use us-east-1 list prices for PUT,

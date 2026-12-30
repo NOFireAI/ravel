@@ -1,8 +1,8 @@
 # The Amazon S3 prices of eu-central-1, as the rates of a bill of that region
 # for 2026-12 state them: EUC1-Requests-Tier1 at $0.0000054, EUC1-Requests-Tier2
 # at $0.00000043 and EUC1-TimedStorage-ByteHrs at $0.0245 a GB-month. STANDARD_IA
-# is the list price; that bill has no row of it. Transfer is priced at zero: the
-# run is inside the region.
+# is the list price; that bill has no row of it. Transfer is priced at zero, as
+# for a server in the region; a run from a hosted CI runner pays transfer out.
 #
 # scripts/bench/cost-ledger-run.sh prices a run with this file as well when
 # COST_LEDGER_REGION_PROFILE names it. Check the rates against a bill of the
