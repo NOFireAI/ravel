@@ -412,9 +412,9 @@ whole at one end and scoped at the other; header or index prose in which
 same sentence, by a record's number with no structured line for that pair; a
 record without exactly one `Amends:` line; and a count of pairs below the
 floor written in the script. No other verb is read: "Replaces ADR-0091" and
-"amending ADR-0055's table" pass. ADR-2023's row is
-frozen by owner ruling: only the names of its `Amended-by` line are exempt
-(ADR-5696, frozen row amendment).
+"amending ADR-0055's table" pass. ADR-2023's row is frozen by owner ruling:
+only the names of its `Amended-by` line are exempt (ADR-5696, frozen row
+amendment).
 
 `scripts/gates.sh` runs `scripts/check_docs.py` from this change on, so a
 local merge gate sees every rule of the list.
