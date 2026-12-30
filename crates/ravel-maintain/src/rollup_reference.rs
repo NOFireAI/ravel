@@ -268,12 +268,12 @@ mod tests {
             parts: vec![RollupPartRef {
                 key: rollup_part_object_key(&TENANT, DAY, &[7; 32]),
                 blake3: [7; 32],
-                size: 100,
+                size: 300,
                 first_series_id: SeriesId([1; 16]),
                 last_series_id: SeriesId([2; 16]),
-                dictionary_offset: 10,
+                dictionary_offset: 100,
                 dictionary_len: 10,
-                row_index_offset: 20,
+                row_index_offset: 110,
                 row_index_len: 10,
             }],
         };
