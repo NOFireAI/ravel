@@ -37,8 +37,9 @@
 //!   and both latency figures. The task changes the meaning
 //!   of none of them: each per-op figure of [`StoreMetrics::snapshot`] is the
 //!   sum over task and counts what it counted before there was one.
-//!   `get_unverified`, `list_unaddressable`, the control-plane block and
-//!   [`StoreMetrics::get_latency`] have no task.
+//!   `get_unverified`, `list_unaddressable`, the control-plane block,
+//!   [`StoreMetrics::get_latency`] and [`StoreMetrics::attempt_latency`] have no
+//!   task.
 //! - `calls` counts every completed call; `ok` counts the ones that returned
 //!   `Ok`. `calls - ok` equals the sum over `errors`, so an error class is
 //!   never double counted and no call is missed.
@@ -147,6 +148,29 @@
 //!   requested size and read phase ([`crate::get_latency`], issue #2976). Both
 //!   are timed from the same reading as the per-op latency above, so a GET's
 //!   total there and here is the same duration.
+//! - [`StoreMetrics::attempt_latency`] (`ravel_store_attempt_seconds`) times each
+//!   HTTP request the adapters' connector sends, by operation and [`Sent`], where
+//!   `latency_micros_buckets` times the whole call. One call can hold several
+//!   requests, so a call of 5.2 s is told apart here as one slow request, or as
+//!   one that hung 5 s and a fast resend.
+//!   - One observation for every request the connector counts in `attempts`, under
+//!     the operation and the [`Sent`] it was counted with. A credential request
+//!     the connector passes through uncounted has none, and neither has an attempt
+//!     recorded through [`StoreMetrics::record_attempt`].
+//!   - The time runs from just before the request is handed to the HTTP client to
+//!     the moment the client returns the response head or an error. So a PUT is
+//!     timed until the store's answer, and a GET until its response headers: the
+//!     read of a GET's body is not in it.
+//!   - A response with an error status, and a request that ended in an error, are
+//!     observed like any other.
+//!   - A request dropped while it is open is observed with the time it was open.
+//!   - No request is observed twice: once every call has returned or been dropped,
+//!     the connector's `attempts` of an operation, summed over task and kind, are
+//!     the observations summed over [`Sent`].
+//!   - The observations under [`Sent::Retry`] are the operation's `retries`,
+//!     summed over task: both are recorded from one reading of whether the request
+//!     had been sent before. Where one is recorded as [`Sent::Unknown`],
+//!     `retries` reads as not counted and only this histogram has the split.
 //!
 //! # Time
 //!
@@ -163,6 +187,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 
+use crate::attempt_latency::{AttemptLatency, AttemptLatencySnapshot};
 use crate::billed::{AttemptKind, BilledMetrics, BilledSnapshot, BilledTotals, Recorders, Sent};
 use crate::get_latency::{self, GetLatencyRecorder};
 use crate::store_task::{STORE_TASK_COUNT, StoreTask, current_task, task_through};
@@ -547,6 +572,9 @@ pub struct StoreMetrics {
     control_plane: ControlPlaneMetrics,
     /// Per-GET first-byte and total latency by size and phase.
     get_latency: GetLatencyRecorder,
+    /// How long each HTTP request was open, by operation and [`Sent`]. Kept
+    /// apart from `ops` because it has no task.
+    attempt_latency: AttemptLatency,
     /// Which layers record into this handle, so that a billed count nobody
     /// records is told apart from a zero.
     recorders: Recorders,
@@ -611,6 +639,19 @@ impl StoreMetrics {
         billed.record_wire_sent(body_bytes);
     }
 
+    /// Record how long one HTTP request [`record_request`](Self::record_request)
+    /// counted was open, once it has ended.
+    pub(crate) fn record_attempt_latency(&self, op: StoreOp, sent: Sent, elapsed_nanos: u64) {
+        self.attempt_latency.record(op, sent, elapsed_nanos);
+    }
+
+    /// Point-in-time copy of the requests of `op` under `sent`, for iterating
+    /// [`StoreOp::ALL`] and [`Sent::ALL`] in an exporter. Separate from
+    /// [`snapshot`](Self::snapshot), whose latency is that of whole calls.
+    pub fn attempt_latency(&self, op: StoreOp, sent: Sent) -> AttemptLatencySnapshot {
+        self.attempt_latency.snapshot(op, sent)
+    }
+
     /// Record bytes read off a response body to a request `task` sent.
     pub(crate) fn record_wire_received(&self, task: StoreTask, op: StoreOp, bytes: u64) {
         self.op(task, op).billed.record_wire_received(bytes);
@@ -635,7 +676,8 @@ impl StoreMetrics {
     /// this crate that simulates requests; the adapters' HTTP connector
     /// ([`crate::s3`]) records the kind it reads off each request. It does not
     /// say whether the attempt is a retry, so the operation's `retries` read as
-    /// not counted afterwards. The attempt
+    /// not counted afterwards. It adds no observation to
+    /// [`attempt_latency`](Self::attempt_latency). The attempt
     /// counts under the task of the tagged handle whose call is being polled on
     /// this `tokio` task, or under [`StoreTask::Unattributed`]. See the
     /// [module docs](self).

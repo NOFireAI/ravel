@@ -64,6 +64,21 @@
 //! scope reaches the connector: every attempt runs inline on the task that
 //! awaited the op.
 //!
+//! # Timing a request
+//!
+//! Each request recorded as an attempt is timed by itself, from just before the
+//! inner client's `execute` to its return, and observed once in
+//! [`StoreMetrics::attempt_latency`] under the operation and the [`Sent`] it was
+//! recorded with. `execute` returns when the response head arrives, so a PUT is
+//! timed until the store's answer and a GET until its response headers, without
+//! its body. A guard (`OpenRequest`) holds the start: it observes the
+//! request when `execute` returns, whatever the outcome, or when the future is
+//! dropped first, as it is when a caller gives up on a store call.
+//!
+//! A `put` request that was open [`SLOW_PUT_NANOS`] or more also writes one
+//! DEBUG event, `store request slow`, with the path of its URI, never its query
+//! or a header, either of which can carry a credential.
+//!
 //! # Observing a GET's stored checksum
 //!
 //! `object_store` 0.14 exposes no response headers: `GetResult` carries
@@ -90,6 +105,7 @@
 //!
 //! [`S3Store`]: crate::s3::S3Store
 
+use std::fmt;
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
@@ -99,11 +115,12 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use hyper::Uri;
 use hyper::body::{Body, Frame, SizeHint};
 use object_store::ClientOptions;
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
-    ReqwestConnector,
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpService, ReqwestConnector,
 };
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
@@ -114,7 +131,7 @@ use tokio::task::JoinSet;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 use crate::billed::{AttemptKind, Sent};
-use crate::instrument::{StoreMetrics, StoreOp};
+use crate::instrument::{InstantClock, MonotonicClock, StoreMetrics, StoreOp};
 use crate::s3::checksum::{self, ObservedChecksum};
 use crate::s3::http_date::parse_imf_fixdate_ns;
 use crate::store_task::{StoreTask, current_task};
@@ -236,16 +253,26 @@ impl Default for ObservedStoreTime {
 }
 
 /// An [`HttpConnector`] that wraps the default [`ReqwestConnector`], counts
-/// every HTTP request the client it builds issues into a shared
+/// and times every HTTP request the client it builds issues into a shared
 /// [`StoreMetrics`], records each GET
 /// response's stored checksum into the [`observe_get`] slot in scope, and
 /// records every response's `Date` into the shared [`ObservedStoreTime`].
-#[derive(Debug)]
 pub(crate) struct S3HttpConnector {
     metrics: Arc<StoreMetrics>,
     store_time: Arc<ObservedStoreTime>,
+    clock: Arc<dyn MonotonicClock>,
     inner: ReqwestConnector,
     store_authority: Option<String>,
+}
+
+// Manual, not derived: `Arc<dyn MonotonicClock>` has no `Debug` impl.
+impl fmt::Debug for S3HttpConnector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3HttpConnector")
+            .field("inner", &self.inner)
+            .field("store_authority", &self.store_authority)
+            .finish_non_exhaustive()
+    }
 }
 
 impl S3HttpConnector {
@@ -254,6 +281,7 @@ impl S3HttpConnector {
         S3HttpConnector {
             metrics,
             store_time,
+            clock: Arc::new(InstantClock::new()),
             inner: ReqwestConnector::default(),
             store_authority: None,
         }
@@ -263,10 +291,15 @@ impl S3HttpConnector {
     /// built from `ClientOptions`, with the same per-attempt recording as the
     /// one [`HttpConnector::connect`] builds.
     pub(crate) fn wrap(&self, client: reqwest::Client) -> HttpClient {
+        self.service(HttpClient::new(client))
+    }
+
+    fn service(&self, inner: HttpClient) -> HttpClient {
         HttpClient::new(S3HttpService {
             metrics: Arc::clone(&self.metrics),
             store_time: Arc::clone(&self.store_time),
-            inner: HttpClient::new(client),
+            clock: Arc::clone(&self.clock),
+            inner,
             store_authority: self.store_authority.clone(),
         })
     }
@@ -320,26 +353,31 @@ impl HttpConnector for S3HttpConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let unsigned_defaults_removed = options.clone().with_default_headers(HeaderMap::new());
         let inner = self.inner.connect(&unsigned_defaults_removed)?;
-        Ok(HttpClient::new(S3HttpService {
-            metrics: Arc::clone(&self.metrics),
-            store_time: Arc::clone(&self.store_time),
-            inner,
-            store_authority: self.store_authority.clone(),
-        }))
+        Ok(self.service(inner))
     }
 }
 
 /// The [`HttpService`] [`S3HttpConnector`] builds: record one attempt and add
 /// it to the caller's [`RequestTally`](crate::RequestTally), delegate the
-/// request unchanged, then record what the response said about the object's stored checksum and about the store's
+/// request unchanged and observe how long it was open, then record what the
+/// response said about the object's stored checksum and about the store's
 /// clock. Delegation is byte-for-byte the default reqwest path, so no
 /// observation adds behaviour to the request itself.
-#[derive(Debug)]
 struct S3HttpService {
     metrics: Arc<StoreMetrics>,
     store_time: Arc<ObservedStoreTime>,
+    clock: Arc<dyn MonotonicClock>,
     inner: HttpClient,
     store_authority: Option<String>,
+}
+
+impl fmt::Debug for S3HttpService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3HttpService")
+            .field("inner", &self.inner)
+            .field("store_authority", &self.store_authority)
+            .finish_non_exhaustive()
+    }
 }
 
 #[async_trait]
@@ -362,10 +400,14 @@ impl HttpService for S3HttpService {
             Err(_) => (StoreTask::Unattributed, op_of(&req)),
         };
         let body_bytes = req.body().content_length() as u64;
+        let sent = note_send();
         self.metrics
-            .record_request(task, op, kind_of(&req), note_send(), body_bytes);
+            .record_request(task, op, kind_of(&req), sent, body_bytes);
         crate::request_tally::tally_request();
-        let response = self.inner.execute(req).await.map(|response| {
+        let open = OpenRequest::start(&self.metrics, &*self.clock, op, sent, &req);
+        let result = self.inner.execute(req).await;
+        open.finish(&result);
+        let response = result.map(|response| {
             response.map(|inner| {
                 HttpResponseBody::new(CountedBody {
                     inner,
@@ -389,6 +431,113 @@ impl HttpService for S3HttpService {
             }
         }
         response
+    }
+}
+
+/// How long a `put` request may be open before its end is logged: 1 s.
+const SLOW_PUT_NANOS: u64 = 1_000_000_000;
+
+/// Whether the end of a request of `op` that was open `open_nanos` is logged.
+fn is_logged_as_slow(op: StoreOp, open_nanos: u64) -> bool {
+    op == StoreOp::Put && open_nanos >= SLOW_PUT_NANOS
+}
+
+/// One request handed to the HTTP client. Dropped before it is finished, it is
+/// observed as dropped: exactly one of the two happens to every open request.
+struct OpenRequest<'a> {
+    metrics: &'a StoreMetrics,
+    clock: &'a dyn MonotonicClock,
+    op: StoreOp,
+    sent: Sent,
+    /// Kept for a `put` only, the one operation whose slow requests are logged.
+    /// `object_store` keeps the request it sends a clone of, so this clone adds
+    /// a reference to bytes already shared and allocates nothing.
+    uri: Option<Uri>,
+    start_nanos: u64,
+    finished: bool,
+}
+
+/// How an [`OpenRequest`] ended.
+enum Outcome<'a> {
+    Answered(&'a HttpResponse),
+    Failed(HttpErrorKind),
+    Dropped,
+}
+
+impl<'a> OpenRequest<'a> {
+    /// The clock is read last, so that nothing but the request is timed.
+    fn start(
+        metrics: &'a StoreMetrics,
+        clock: &'a dyn MonotonicClock,
+        op: StoreOp,
+        sent: Sent,
+        req: &HttpRequest,
+    ) -> Self {
+        OpenRequest {
+            metrics,
+            clock,
+            op,
+            sent,
+            uri: (op == StoreOp::Put).then(|| req.uri().clone()),
+            finished: false,
+            start_nanos: clock.now_nanos(),
+        }
+    }
+
+    fn finish(mut self, result: &Result<HttpResponse, HttpError>) {
+        self.finished = true;
+        self.observe(match result {
+            Ok(response) => Outcome::Answered(response),
+            Err(error) => Outcome::Failed(error.kind()),
+        });
+    }
+
+    fn observe(&self, outcome: Outcome<'_>) {
+        let open_nanos = self.clock.now_nanos().saturating_sub(self.start_nanos);
+        self.metrics
+            .record_attempt_latency(self.op, self.sent, open_nanos);
+        if is_logged_as_slow(self.op, open_nanos) {
+            tracing::debug!(
+                key = self.uri.as_ref().map(Uri::path),
+                sent = self.sent.name(),
+                outcome = %outcome,
+                open_ms = open_nanos / 1_000_000,
+                remote_addr = outcome.remote_addr().map(tracing::field::display),
+                "store request slow"
+            );
+        }
+    }
+}
+
+impl Drop for OpenRequest<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.observe(Outcome::Dropped);
+        }
+    }
+}
+
+impl Outcome<'_> {
+    /// The peer that answered, where the transport put it on the response.
+    /// `reqwest` reads it from an extension whose type it does not export, so
+    /// the extensions go through a `reqwest::Response` to be read.
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        let Outcome::Answered(response) = self else {
+            return None;
+        };
+        let mut carrier = hyper::Response::new("");
+        *carrier.extensions_mut() = response.extensions().clone();
+        reqwest::Response::from(carrier).remote_addr()
+    }
+}
+
+impl fmt::Display for Outcome<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Answered(response) => write!(f, "{}", response.status().as_u16()),
+            Outcome::Failed(kind) => write!(f, "{kind:?}"),
+            Outcome::Dropped => f.write_str("dropped"),
+        }
     }
 }
 
@@ -595,6 +744,78 @@ mod tests {
         assert_eq!(observed.latest(), Some(1_000));
         observed.observe(3_000);
         assert_eq!(observed.latest(), Some(3_000));
+    }
+
+    #[test]
+    fn only_a_put_open_one_second_is_logged_as_slow() {
+        assert!(!is_logged_as_slow(StoreOp::Put, 999_000_000));
+        assert!(!is_logged_as_slow(StoreOp::Put, 999_999_999));
+        assert!(is_logged_as_slow(StoreOp::Put, 1_000_000_000));
+        for op in StoreOp::ALL {
+            assert_eq!(is_logged_as_slow(op, u64::MAX), op == StoreOp::Put);
+        }
+    }
+
+    #[derive(Default)]
+    struct SetClock(std::sync::atomic::AtomicU64);
+
+    impl MonotonicClock for SetClock {
+        fn now_nanos(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A slow PUT writes one line however it ends, with the path of its URI
+    /// and neither its query nor a header, and is observed once.
+    #[test]
+    fn a_slow_put_is_logged_once_with_its_outcome_and_no_query() {
+        let (capture, _default) = crate::event_capture::EventCapture::install();
+        let metrics = StoreMetrics::default();
+        let clock = SetClock::default();
+        let open = |sent| {
+            let request = hyper::Request::builder()
+                .method("PUT")
+                .uri("https://account.example/c/a%20key?comp=block&sig=secret")
+                .header("authorization", "secret")
+                .body(object_store::client::HttpRequestBody::from(Bytes::new()))
+                .expect("request");
+            let open = OpenRequest::start(&metrics, &clock, StoreOp::Put, sent, &request);
+            clock.0.fetch_add(1_500_000_000, Ordering::Relaxed);
+            open
+        };
+        let answered = hyper::Response::builder()
+            .status(412)
+            .body(HttpResponseBody::from(Bytes::new()))
+            .expect("response");
+        open(Sent::First).finish(&Ok(answered));
+        open(Sent::Retry).finish(&Err(HttpError::new(
+            HttpErrorKind::Timeout,
+            std::io::Error::other("timed out"),
+        )));
+        drop(open(Sent::Unknown));
+
+        let events = capture.events(tracing::Level::DEBUG, "store request slow");
+        let expected = [
+            ("first", "412"),
+            ("retry", "Timeout"),
+            ("unknown", "dropped"),
+        ]
+        .map(|(sent, outcome)| {
+            [
+                ("key", "/c/a%20key"),
+                ("message", "store request slow"),
+                ("open_ms", "1500"),
+                ("outcome", outcome),
+                ("sent", sent),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .into()
+        });
+        assert_eq!(events, expected);
+        for sent in Sent::ALL {
+            let observed = metrics.attempt_latency(StoreOp::Put, sent);
+            assert_eq!((observed.count(), observed.nanos_total), (1, 1_500_000_000));
+        }
     }
 
     #[tokio::test]
