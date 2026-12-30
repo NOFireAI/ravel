@@ -2944,7 +2944,8 @@ names a first one:
   (`a_damaged_manifest_under_the_key_is_not_adopted`). A GET that finds nothing
   leads to another PUT, at most four in all, after which the cycle fails
   (`a_verify_read_that_finds_nothing_puts_again`). Any other store error on the
-  PUT or on that GET fails the cycle.
+  PUT or on that GET fails the cycle and leaves the HEAD as it was
+  (`a_failed_manifest_put_or_verify_fails_the_fold`).
 
   The cost is one manifest GET and one LIST walk of `idx/` per CAS attempt of a
   fold that writes a HEAD over one that names a manifest. `FoldReport` counts
