@@ -2467,6 +2467,41 @@ mod tests {
         }
     }
 
+    /// The read of the earlier transition gets half of what the alerts read
+    /// left, so a long history cannot take the later phases' budget.
+    ///
+    /// FLIP: `transition_before` passing `left` instead of `half(&left)` gives
+    /// it all 97 requests.
+    #[test]
+    fn the_earlier_transition_read_runs_under_half_of_what_is_left() {
+        let key = key();
+        let mut ctx = test_context(&key);
+        ctx.budgets.query.max_store_requests = RequestLimit::Bounded(100);
+        let stub = stub(true);
+        stub.sql
+            .borrow_mut()
+            .extend([alerts(&[]), alerts(&[(60, "resolved")])]);
+        let range = json!({
+            "start_ns": (90 * MINUTE_NS).to_string(),
+            "end_ns": (100 * MINUTE_NS).to_string(),
+        });
+        let args = json!({"alert_id": ALERT, "time_range": range});
+        block_on(run(args, &ctx, &stub));
+        let given: Vec<_> = stub
+            .executed
+            .borrow()
+            .iter()
+            .map(|read| read.request.budgets.and_then(|b| b.max_store_requests))
+            .collect();
+        assert_eq!(
+            given,
+            [
+                Some(RequestLimit::Bounded(100)),
+                Some(RequestLimit::Bounded(48))
+            ]
+        );
+    }
+
     /// A failed logs describe costs the call the index fact, not the episode:
     /// the logs are read by service, and the failure is named.
     ///
