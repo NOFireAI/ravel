@@ -1293,34 +1293,8 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "all")]
     pub mode: Mode,
 
-    /// Serves OTLP HTTP ingest (`POST /v1/metrics`) and the query API on one listener.
-    #[arg(long, default_value = "127.0.0.1:4318")]
-    pub listen_http: SocketAddr,
-
-    /// OTLP gRPC `MetricsService`.
-    #[arg(long, default_value = "127.0.0.1:4317")]
-    pub listen_grpc: SocketAddr,
-
-    /// Dedicated liveness and readiness listener (ADR-1702 decision 8),
-    /// served from its own thread and runtime so a busy or wedged main
-    /// runtime cannot stop it answering. Serves `/healthz`, `/readyz`,
-    /// `/-/healthy` and `/-/ready` only, and fails them once the main
-    /// runtime's heartbeat is older than 60 s (liveness) or 30 s (readiness).
-    /// Unset, nothing binds; the same routes stay on `--listen-http` either
-    /// way.
-    #[arg(long = "listen-health", value_name = "ADDR")]
-    pub listen_health: Option<SocketAddr>,
-
-    /// Operator listener for `GET /api/v1/admin/cluster`, which reports the
-    /// maintain and query workers this process sees, which worker owns which
-    /// maintenance unit, and the compaction claims it holds (ADR-5647). It
-    /// serves nothing else, in every mode, and no other listener serves the
-    /// route. It is plain HTTP and takes no credential, and the response names
-    /// process ids, fragment endpoints and tenant hashes: bind it to loopback
-    /// or to an address only operators reach. Must not equal any other
-    /// listener address. Unset, nothing binds.
-    #[arg(long = "admin-listener", value_name = "ADDR")]
-    pub admin_listener: Option<SocketAddr>,
+    #[command(flatten)]
+    pub listeners: ListenerArgs,
 
     /// The object store every durable object is kept in: `memory` (in-process,
     /// lost on exit), `s3` (an S3-compatible bucket, the `--s3-*` flags),
@@ -1349,8 +1323,8 @@ pub struct Cli {
     #[command(flatten)]
     pub tenant_config: TenantConfigArgs,
 
-    // ravel-bench's `mcp_walk_expiry` and `token_census` read most of the fold,
-    // maintenance and ingest flags declared on `Cli` itself by name.
+    // ravel-bench's `mcp_walk_expiry` and `token_census` read most of the fold
+    // and maintenance flags declared on `Cli` itself by name.
     /// Disables the per-(tenant, signal) background catalog fold task, which
     /// runs in `--mode maintain` and `--mode all` and nowhere else. The other
     /// two modes refuse this flag at startup rather than ignore it.
@@ -1571,135 +1545,8 @@ pub struct Cli {
     #[command(flatten)]
     pub query: QueryArgs,
 
-    /// The process-wide ceiling on strict write requests between admission
-    /// and their durability acknowledgement, summed across metrics, logs,
-    /// traces and Remote Write, every listener and every transport.
-    /// On OTLP HTTP, OTLP gRPC and Remote Write a strict request takes a
-    /// slot at its request head, after the in-flight permit and the
-    /// credential check and before its body is read, and holds it through
-    /// the body read, the decode and the ack wait. It returns the slot when
-    /// its acknowledgement resolves, its ack deadline elapses, or the request
-    /// ends without a write. An OTAP batch takes its slot after decode, when
-    /// it is submitted.
-    /// Over the limit, the request is refused before it is buffered and holds
-    /// no buffer byte charge: HTTP gets 429 with `Retry-After`, gRPC gets
-    /// `RESOURCE_EXHAUSTED`. Every Remote Write is strict; buffered OTLP
-    /// writes never take a slot.
-    /// Because a slot is held while the body is still being read or decoded,
-    /// a limit below `--max-inflight-ingest-requests`, or any limit while
-    /// that ceiling is `0`, also bounds strict requests still in that phase,
-    /// and strict writes can be shed while fewer acknowledgements than the
-    /// limit are pending. `0` disables the limit; a value above the tokio
-    /// semaphore's maximum permit count is refused at startup.
-    #[arg(
-        long = "max-pending-strict-acks",
-        env = "RAVEL_MAX_PENDING_STRICT_ACKS",
-        default_value_t = 8192
-    )]
-    pub max_pending_strict_acks: u64,
-
-    /// How many of a shard's `--max-inflight-flushes` permits one tenant's
-    /// flushes may hold or wait on at once, for all three ingest pipelines
-    /// (ADR-2708 D3). Unset resolves to `max(1, --max-inflight-flushes - 1)`,
-    /// so one stalled tenant leaves at least one permit free for the shard's
-    /// other tenants whenever there is more than one. A trigger from a tenant
-    /// at its share is deferred and counted on
-    /// `ravel_ingest_flush_trigger_deferred_total`; its buffer keeps merging
-    /// until a slot frees, the memory backstop crosses, or its object
-    /// estimate reaches `--flush-object-backstop-multiple` times the flush
-    /// target, which fire regardless. `0` is
-    /// rejected by [`Cli::validate`] (every trigger would defer), and so is a
-    /// value above `--max-inflight-flushes`, which a tenant could never use.
-    #[arg(
-        long = "max-inflight-flushes-per-tenant",
-        env = "RAVEL_MAX_INFLIGHT_FLUSHES_PER_TENANT"
-    )]
-    pub max_inflight_flushes_per_tenant: Option<usize>,
-
-    /// How many flush targets (`target_bytes`, 8 MiB, not a flag) of estimated
-    /// object a deferred buffer may hold before the object backstop exempts it
-    /// from the per-tenant share
-    /// (ADR-2708 D3, configurable since issue #3662,
-    /// docs/adrs/2708-due-diligence-p1-fixes.md's 2026-11-02 amendment): once
-    /// a tenant at its share's deferred buffer reaches this many multiples of
-    /// the flush target, its trigger fires regardless of the share, the same
-    /// exemption the memory backstop already gets. Matches
-    /// [`ravel_ingest::IngestConfig::flush_object_backstop_multiple`]'s own
-    /// default of 4. `0` is rejected by [`Cli::validate`]: it would fire the
-    /// backstop on every buffer regardless of size, defeating the per-tenant
-    /// share entirely.
-    #[arg(
-        long = "flush-object-backstop-multiple",
-        env = "RAVEL_FLUSH_OBJECT_BACKSTOP_MULTIPLE",
-        default_value_t = 4
-    )]
-    pub flush_object_backstop_multiple: usize,
-
-    /// Enables the adaptive flush-delay corridor for the metrics ingest
-    /// pipeline (ADR-0067 decision 3): instead of always
-    /// flushing a tenant's buffer on the fixed `--max-flush-delay` age, the
-    /// age threshold adapts within `[max_flush_delay, ceiling]`, where the
-    /// ceiling derives from the shard's observed PUT p99 RTT and the
-    /// strict-write visibility budget. Off by default
-    /// (matches [`ravel_ingest::IngestConfig::adaptive_flush_delay`]'s own
-    /// default), which keeps today's fixed-delay behavior so an operator
-    /// opts in deliberately. Applies only to the metrics ingest pipeline;
-    /// log and span shard actors are unaffected.
-    #[arg(long = "adaptive-flush-delay")]
-    pub adaptive_flush_delay: bool,
-
-    /// When a strict write's flush opens, process-wide (ADR-2793 decision
-    /// 1). `aged` (the default) flushes on the `--max-flush-delay` age
-    /// threshold or the size trigger, whichever comes first. `arrival`
-    /// opens the flush as soon as the write is buffered, or as soon as the
-    /// tenant's in-flight flush on that shard completes, which cuts strict
-    /// write latency at the cost of more object-store PUTs. The
-    /// acknowledgement contract is the same under both. On OTLP HTTP, OTLP
-    /// gRPC and OTAP, the `x-ravel-ingest-mode` header values
-    /// `strict-arrival` and `strict-aged` override this flag for one
-    /// request (on OTAP, for one stream); every other request resolved to
-    /// strict uses it (`strict`, an unknown, empty or unreadable value, a
-    /// request without the header that `--default-ingest-mode strict` or an
-    /// idempotency key makes strict, and a request that
-    /// `--required-ingest-mode strict` makes strict), and a buffered write is
-    /// unaffected. Prometheus Remote Write
-    /// reads no header and always uses this flag.
-    #[arg(
-        long = "strict-flush-policy",
-        value_enum,
-        env = "RAVEL_STRICT_FLUSH_POLICY",
-        default_value_t = StrictFlushPolicy::Aged
-    )]
-    pub strict_flush_policy: StrictFlushPolicy,
-
-    /// The acknowledgement mode of an OTLP or OTAP request that names none
-    /// (ADR-5361). `buffered` (the default) answers once the write is
-    /// admitted to memory: a crash can lose acknowledged rows until their
-    /// flush, at the default flush settings about 2 s plus the flush for a
-    /// buffer with at least 256 KiB of estimated object bytes
-    /// (`--max-flush-delay`) and about 40 s plus the flush for a smaller one
-    /// (`--max-flush-delay-idle`). With `--idle-flush-byte-floor` set, a
-    /// buffer below that floor can wait up to 1 h before its flush opens, and
-    /// the startup log line names that window. Acknowledged rows
-    /// can also be lost without a crash, when a flush cannot complete within
-    /// its time budget (docs/consistency-model.md, buffered mode). `strict`
-    /// answers once the data object and its commit record are in object
-    /// storage, as every request without a header was answered before
-    /// ADR-5361; it is the setting for no acknowledged loss in a crash or a storage outage. A
-    /// request's `x-ravel-ingest-mode` header overrides this flag in both
-    /// directions unless `--required-ingest-mode strict` is set, which
-    /// overrides both, a header value Ravel does not know (an empty or unreadable
-    /// one included) or the header repeated with different values is strict,
-    /// and a request with a non-empty `x-ravel-idempotency-key` and no mode
-    /// header is strict. Prometheus Remote Write ignores this flag and is
-    /// always strict
-    #[arg(
-        long = "default-ingest-mode",
-        value_enum,
-        env = "RAVEL_DEFAULT_INGEST_MODE",
-        default_value_t = DefaultIngestMode::Buffered
-    )]
-    pub default_ingest_mode: DefaultIngestMode,
+    #[command(flatten)]
+    pub ingest_flush: IngestFlushArgs,
 
     #[command(flatten)]
     pub ingest: IngestArgs,
@@ -1736,6 +1583,42 @@ pub struct Cli {
 
     #[command(flatten)]
     pub store_scheduler: StoreSchedulerArgs,
+}
+
+/// The HTTP, gRPC, health and admin listener addresses, flattened into
+/// [`Cli`].
+#[derive(Debug, clap::Args)]
+pub struct ListenerArgs {
+    /// Serves OTLP HTTP ingest (`POST /v1/metrics`) and the query API on one listener.
+    #[arg(long, default_value = "127.0.0.1:4318")]
+    pub listen_http: SocketAddr,
+
+    /// OTLP gRPC `MetricsService`.
+    #[arg(long, default_value = "127.0.0.1:4317")]
+    pub listen_grpc: SocketAddr,
+
+    /// Dedicated liveness and readiness listener (ADR-1702 decision 8),
+    /// served from its own thread and runtime so a busy or wedged main
+    /// runtime cannot stop it answering. Serves `/healthz`, `/readyz`,
+    /// `/-/healthy` and `/-/ready` only, and fails them once the main
+    /// runtime's heartbeat is older than 60 s (liveness) or 30 s (readiness).
+    /// Unset, nothing binds; the same routes stay on `--listen-http` either
+    /// way.
+    #[arg(long = "listen-health", value_name = "ADDR")]
+    pub listen_health: Option<SocketAddr>,
+
+    /// Operator listener for `GET /api/v1/admin/cluster`, which reports the
+    /// maintain and query workers this process sees, which worker owns which
+    /// maintenance unit, and the compaction claims it holds (ADR-5647). It
+    /// serves nothing else, in every mode, and no other listener serves the
+    /// route. It is plain HTTP and takes no credential, and the response names
+    /// process ids, fragment endpoints and tenant hashes: bind it to loopback
+    /// or to an address only operators reach. Startup refuses an address that
+    /// has the same non-zero port as another listener and either the same IP
+    /// address or, within one address family, an unspecified address
+    /// (`0.0.0.0` or `::`) on either side. Unset, nothing binds.
+    #[arg(long = "admin-listener", value_name = "ADDR")]
+    pub admin_listener: Option<SocketAddr>,
 }
 
 /// Static tenant credentials and the tenants this process maintains.
@@ -3735,6 +3618,141 @@ fn parse_query_diagnostics_max_bytes(value: &str) -> Result<u64, String> {
 
 fn parse_query_diagnostics_slow_threshold(value: &str) -> Result<Duration, String> {
     humantime::parse_duration(value).map_err(|err| err.to_string())
+}
+
+/// When a write's flush opens, when the write is acknowledged and how many
+/// strict acknowledgements may be pending, flattened into [`Cli`].
+#[derive(Debug, clap::Args)]
+pub struct IngestFlushArgs {
+    /// The process-wide ceiling on strict write requests between admission
+    /// and their durability acknowledgement, summed across metrics, logs,
+    /// traces and Remote Write, every listener and every transport.
+    /// On OTLP HTTP, OTLP gRPC and Remote Write a strict request takes a
+    /// slot at its request head, after the in-flight permit and the
+    /// credential check and before its body is read, and holds it through
+    /// the body read, the decode and the ack wait. It returns the slot when
+    /// its acknowledgement resolves, its ack deadline elapses, or the request
+    /// ends without a write. An OTAP batch takes its slot after decode, when
+    /// it is submitted.
+    /// Over the limit, the request is refused before it is buffered and holds
+    /// no buffer byte charge: HTTP gets 429 with `Retry-After`, gRPC gets
+    /// `RESOURCE_EXHAUSTED`. Every Remote Write is strict; buffered OTLP
+    /// writes never take a slot.
+    /// Because a slot is held while the body is still being read or decoded,
+    /// a limit below `--max-inflight-ingest-requests`, or any limit while
+    /// that ceiling is `0`, also bounds strict requests still in that phase,
+    /// and strict writes can be shed while fewer acknowledgements than the
+    /// limit are pending. `0` disables the limit; a value above the tokio
+    /// semaphore's maximum permit count is refused at startup.
+    #[arg(
+        long = "max-pending-strict-acks",
+        env = "RAVEL_MAX_PENDING_STRICT_ACKS",
+        default_value_t = 8192
+    )]
+    pub max_pending_strict_acks: u64,
+
+    /// How many of a shard's `--max-inflight-flushes` permits one tenant's
+    /// flushes may hold or wait on at once, for all three ingest pipelines
+    /// (ADR-2708 D3). Unset resolves to `max(1, --max-inflight-flushes - 1)`,
+    /// so one stalled tenant leaves at least one permit free for the shard's
+    /// other tenants whenever there is more than one. A trigger from a tenant
+    /// at its share is deferred and counted on
+    /// `ravel_ingest_flush_trigger_deferred_total`; its buffer keeps merging
+    /// until a slot frees, the memory backstop crosses, or its object
+    /// estimate reaches `--flush-object-backstop-multiple` times the flush
+    /// target, which fire regardless. `0` is
+    /// rejected by [`Cli::validate`] (every trigger would defer), and so is a
+    /// value above `--max-inflight-flushes`, which a tenant could never use.
+    #[arg(
+        long = "max-inflight-flushes-per-tenant",
+        env = "RAVEL_MAX_INFLIGHT_FLUSHES_PER_TENANT"
+    )]
+    pub max_inflight_flushes_per_tenant: Option<usize>,
+
+    /// How many flush targets (`target_bytes`, 8 MiB, not a flag) of estimated
+    /// object a deferred buffer may hold before the object backstop exempts it
+    /// from the per-tenant share
+    /// (ADR-2708 D3, configurable since issue #3662,
+    /// docs/adrs/2708-due-diligence-p1-fixes.md's 2026-11-02 amendment): once
+    /// a tenant at its share's deferred buffer reaches this many multiples of
+    /// the flush target, its trigger fires regardless of the share, the same
+    /// exemption the memory backstop already gets. Matches
+    /// [`ravel_ingest::IngestConfig::flush_object_backstop_multiple`]'s own
+    /// default of 4. `0` is rejected by [`Cli::validate`]: it would fire the
+    /// backstop on every buffer regardless of size, defeating the per-tenant
+    /// share entirely.
+    #[arg(
+        long = "flush-object-backstop-multiple",
+        env = "RAVEL_FLUSH_OBJECT_BACKSTOP_MULTIPLE",
+        default_value_t = 4
+    )]
+    pub flush_object_backstop_multiple: usize,
+
+    /// Enables the adaptive flush-delay corridor for the metrics ingest
+    /// pipeline (ADR-0067 decision 3): instead of always
+    /// flushing a tenant's buffer on the fixed `--max-flush-delay` age, the
+    /// age threshold adapts within `[max_flush_delay, ceiling]`, where the
+    /// ceiling derives from the shard's observed PUT p99 RTT and the
+    /// strict-write visibility budget. Off by default
+    /// (matches [`ravel_ingest::IngestConfig::adaptive_flush_delay`]'s own
+    /// default), which keeps today's fixed-delay behavior so an operator
+    /// opts in deliberately. Applies only to the metrics ingest pipeline;
+    /// log and span shard actors are unaffected.
+    #[arg(long = "adaptive-flush-delay")]
+    pub adaptive_flush_delay: bool,
+
+    /// When a strict write's flush opens, process-wide (ADR-2793 decision
+    /// 1). `aged` (the default) flushes on the `--max-flush-delay` age
+    /// threshold or the size trigger, whichever comes first. `arrival`
+    /// opens the flush as soon as the write is buffered, or as soon as the
+    /// tenant's in-flight flush on that shard completes, which cuts strict
+    /// write latency at the cost of more object-store PUTs. The
+    /// acknowledgement contract is the same under both. On OTLP HTTP, OTLP
+    /// gRPC and OTAP, the `x-ravel-ingest-mode` header values
+    /// `strict-arrival` and `strict-aged` override this flag for one
+    /// request (on OTAP, for one stream); every other request resolved to
+    /// strict uses it (`strict`, an unknown, empty or unreadable value, a
+    /// request without the header that `--default-ingest-mode strict` or an
+    /// idempotency key makes strict, and a request that
+    /// `--required-ingest-mode strict` makes strict), and a buffered write is
+    /// unaffected. Prometheus Remote Write
+    /// reads no header and always uses this flag.
+    #[arg(
+        long = "strict-flush-policy",
+        value_enum,
+        env = "RAVEL_STRICT_FLUSH_POLICY",
+        default_value_t = StrictFlushPolicy::Aged
+    )]
+    pub strict_flush_policy: StrictFlushPolicy,
+
+    /// The acknowledgement mode of an OTLP or OTAP request that names none
+    /// (ADR-5361). `buffered` (the default) answers once the write is
+    /// admitted to memory: a crash can lose acknowledged rows until their
+    /// flush, at the default flush settings about 2 s plus the flush for a
+    /// buffer with at least 256 KiB of estimated object bytes
+    /// (`--max-flush-delay`) and about 40 s plus the flush for a smaller one
+    /// (`--max-flush-delay-idle`). With `--idle-flush-byte-floor` set, a
+    /// buffer below that floor can wait up to 1 h before its flush opens, and
+    /// the startup log line names that window. Acknowledged rows
+    /// can also be lost without a crash, when a flush cannot complete within
+    /// its time budget (docs/consistency-model.md, buffered mode). `strict`
+    /// answers once the data object and its commit record are in object
+    /// storage, as every request without a header was answered before
+    /// ADR-5361; it is the setting for no acknowledged loss in a crash or a storage outage. A
+    /// request's `x-ravel-ingest-mode` header overrides this flag in both
+    /// directions unless `--required-ingest-mode strict` is set, which
+    /// overrides both, a header value Ravel does not know (an empty or unreadable
+    /// one included) or the header repeated with different values is strict,
+    /// and a request with a non-empty `x-ravel-idempotency-key` and no mode
+    /// header is strict. Prometheus Remote Write ignores this flag and is
+    /// always strict
+    #[arg(
+        long = "default-ingest-mode",
+        value_enum,
+        env = "RAVEL_DEFAULT_INGEST_MODE",
+        default_value_t = DefaultIngestMode::Buffered
+    )]
+    pub default_ingest_mode: DefaultIngestMode,
 }
 
 /// Ingest admission, the buffer byte budget and the flush cadence and
@@ -9918,7 +9936,7 @@ impl Cli {
         self.ingest
             .required_mode
             .required_ingest_mode
-            .over(self.default_ingest_mode)
+            .over(self.ingest_flush.default_ingest_mode)
     }
 
     /// Resolve `--audit-mode`, `--audit-max-batch`, and `--audit-max-age` into
@@ -11445,7 +11463,7 @@ impl Cli {
     /// added to the mount site in `lib.rs` has to be added here too, or the
     /// origin allowlist silently stops being required on it.
     fn mcp_route_listeners(&self) -> Vec<(&'static str, SocketAddr)> {
-        let mut listeners = vec![("--listen-http", self.listen_http)];
+        let mut listeners = vec![("--listen-http", self.listeners.listen_http)];
         if let Some(mtls_listener) = self.auth.mtls_listener {
             listeners.push(("--mtls-listener", mtls_listener));
         }
@@ -11513,7 +11531,7 @@ impl Cli {
         // than at the first ingest request.
         self.parse_ingest_concurrency_limit()?;
 
-        check_max_pending_strict_acks(self.max_pending_strict_acks)?;
+        check_max_pending_strict_acks(self.ingest_flush.max_pending_strict_acks)?;
 
         // Same rationale as above: `0` is a deliberate "unlimited", but parse
         // it so a malformed future extension fails startup, not first ingest.
@@ -11540,7 +11558,7 @@ impl Cli {
                  non-pipelined behavior)."
             );
         }
-        if let Some(share) = self.max_inflight_flushes_per_tenant {
+        if let Some(share) = self.ingest_flush.max_inflight_flushes_per_tenant {
             if share == 0 {
                 anyhow::bail!(
                     "--max-inflight-flushes-per-tenant '0' would defer every age and size \
@@ -11573,7 +11591,7 @@ impl Cli {
             );
         }
 
-        if self.flush_object_backstop_multiple == 0 {
+        if self.ingest_flush.flush_object_backstop_multiple == 0 {
             anyhow::bail!(
                 "--flush-object-backstop-multiple '0' would fire the object backstop on every \
                  buffer regardless of size, defeating the per-tenant share entirely. Set a \
@@ -11794,7 +11812,7 @@ impl Cli {
         crate::validate_flush_deferral_cap(
             flush_cadence.max_flush_delay,
             flush_cadence.max_flush_delay_idle,
-            self.adaptive_flush_delay,
+            self.ingest_flush.adaptive_flush_delay,
         )?;
 
         // `target_bytes` (8 MiB default, ADR-0076's size-trigger that never
@@ -11819,7 +11837,8 @@ impl Cli {
         // on the public gRPC/Flight surfaces (issue #1293). ADR-0009 promises
         // refusal on any reachable port, so require both listeners loopback.
         if self.tenancy.dev_insecure_tenant_header
-            && (!self.listen_http.ip().is_loopback() || !self.listen_grpc.ip().is_loopback())
+            && (!self.listeners.listen_http.ip().is_loopback()
+                || !self.listeners.listen_grpc.ip().is_loopback())
         {
             anyhow::bail!(
                 "--dev-insecure-tenant-header refuses to enable unless both --listen-http and \
@@ -12132,20 +12151,20 @@ impl Cli {
             // extended to name `--mtls-listener` too: the fragment listener must
             // be a genuinely separate address, or the Pinned-only isolation (and
             // the public listener's Pinned-refusal) would be defeated by an alias.
-            if fragment_listener == self.listen_http {
+            if fragment_listener == self.listeners.listen_http {
                 anyhow::bail!(
                     "--fragment-listener '{fragment_listener}' must not equal --listen-http \
                      '{}': the dedicated Pinned fragment surface would become reachable on the \
                      public HTTP address, defeating the ADR-0071 amendment decision 1 isolation.",
-                    self.listen_http
+                    self.listeners.listen_http
                 );
             }
-            if fragment_listener == self.listen_grpc {
+            if fragment_listener == self.listeners.listen_grpc {
                 anyhow::bail!(
                     "--fragment-listener '{fragment_listener}' must not equal --listen-grpc \
                      '{}': the dedicated Pinned fragment surface would collide with the public \
                      gRPC listener, which serves Resolve/federation only under the amendment.",
-                    self.listen_grpc
+                    self.listeners.listen_grpc
                 );
             }
             if self.auth.mtls_listener == Some(fragment_listener) {
@@ -12255,13 +12274,13 @@ impl Cli {
 
         // The admin route takes no credential (ADR-5647 decision 1), so it must
         // not share an address with a listener that serves anyone else.
-        if let Some(admin_listener) = self.admin_listener {
+        if let Some(admin_listener) = self.listeners.admin_listener {
             let others = [
-                ("--listen-http", Some(self.listen_http)),
-                ("--listen-grpc", Some(self.listen_grpc)),
+                ("--listen-http", Some(self.listeners.listen_http)),
+                ("--listen-grpc", Some(self.listeners.listen_grpc)),
                 ("--mtls-listener", self.auth.mtls_listener),
                 ("--fragment-listener", self.distrib.fragment_listener),
-                ("--listen-health", self.listen_health),
+                ("--listen-health", self.listeners.listen_health),
             ];
             for (flag, other) in others {
                 if other == Some(admin_listener) {
@@ -12277,10 +12296,10 @@ impl Cli {
 
         // The health listener binds its own socket before `start`, so an alias
         // would otherwise surface as a bare "Address already in use" at bind.
-        if let Some(listen_health) = self.listen_health {
+        if let Some(listen_health) = self.listeners.listen_health {
             let others = [
-                ("--listen-http", Some(self.listen_http)),
-                ("--listen-grpc", Some(self.listen_grpc)),
+                ("--listen-http", Some(self.listeners.listen_http)),
+                ("--listen-grpc", Some(self.listeners.listen_grpc)),
                 ("--mtls-listener", self.auth.mtls_listener),
                 ("--fragment-listener", self.distrib.fragment_listener),
             ];
@@ -12299,7 +12318,9 @@ impl Cli {
             // More specific than the general aliasing check below: names the
             // exact combination (dev header plus mTLS listener on the public
             // HTTP address) rather than just "listener address collides".
-            if self.tenancy.dev_insecure_tenant_header && mtls_listener == self.listen_http {
+            if self.tenancy.dev_insecure_tenant_header
+                && mtls_listener == self.listeners.listen_http
+            {
                 anyhow::bail!(
                     "--mtls-listener '{mtls_listener}' is the same address as --listen-http, \
                      which also has --dev-insecure-tenant-header enabled: the mTLS listener \
@@ -12307,7 +12328,9 @@ impl Cli {
                      different address."
                 );
             }
-            if mtls_listener == self.listen_http || mtls_listener == self.listen_grpc {
+            if mtls_listener == self.listeners.listen_http
+                || mtls_listener == self.listeners.listen_grpc
+            {
                 anyhow::bail!(
                     "--mtls-listener '{mtls_listener}' must not equal --listen-http or \
                      --listen-grpc: the mTLS resolver would become reachable from a public \
@@ -13804,7 +13827,7 @@ mod tests {
         use clap::CommandFactory;
 
         let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
-        assert_eq!(cli.max_pending_strict_acks, 8_192);
+        assert_eq!(cli.ingest_flush.max_pending_strict_acks, 8_192);
         let arg = Cli::command()
             .get_arguments()
             .find(|a| a.get_id() == "max_pending_strict_acks")
@@ -13816,7 +13839,7 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["ravel-server", "--max-pending-strict-acks", "0"])
             .expect("0 parses");
-        assert_eq!(cli.max_pending_strict_acks, 0);
+        assert_eq!(cli.ingest_flush.max_pending_strict_acks, 0);
     }
 
     #[test]
@@ -13824,7 +13847,10 @@ mod tests {
         use clap::CommandFactory;
 
         let cli = Cli::try_parse_from(["ravel-server"]).expect("defaults parse");
-        assert_eq!(cli.default_ingest_mode, DefaultIngestMode::Buffered);
+        assert_eq!(
+            cli.ingest_flush.default_ingest_mode,
+            DefaultIngestMode::Buffered
+        );
         let env = Cli::command()
             .get_arguments()
             .find(|a| a.get_id() == "default_ingest_mode")
@@ -13840,7 +13866,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["ravel-server", "--default-ingest-mode", raw])
                 .expect("known value parses");
-            assert_eq!(cli.default_ingest_mode, want, "{raw}");
+            assert_eq!(cli.ingest_flush.default_ingest_mode, want, "{raw}");
         }
         for refused in [
             "strict-aged",
@@ -25953,7 +25979,7 @@ mod tests {
         }
         let own = cli(&[&all[..], &["127.0.0.1:4322"]].concat());
         own.validate().expect("an address of its own validates");
-        assert_eq!(cli(&[]).admin_listener, None, "off by default");
+        assert_eq!(cli(&[]).listeners.admin_listener, None, "off by default");
     }
 
     #[test]
@@ -27065,7 +27091,7 @@ mod tests {
                 .validate()
                 .expect("a share in 1..=--max-inflight-flushes is fine");
             assert_eq!(
-                parsed.max_inflight_flushes_per_tenant,
+                parsed.ingest_flush.max_inflight_flushes_per_tenant,
                 share.parse().ok(),
                 "flag parses into the field"
             );
@@ -27088,7 +27114,7 @@ mod tests {
     fn flush_object_backstop_multiple_defaults_to_four() {
         let parsed = cli(&[]);
         assert_eq!(
-            parsed.flush_object_backstop_multiple, 4,
+            parsed.ingest_flush.flush_object_backstop_multiple, 4,
             "default matches ravel_ingest::IngestConfig::flush_object_backstop_multiple's default"
         );
         parsed
@@ -27101,7 +27127,7 @@ mod tests {
         for multiple in ["1", "2", "8"] {
             let parsed = cli(&["--flush-object-backstop-multiple", multiple]);
             assert_eq!(
-                parsed.flush_object_backstop_multiple,
+                parsed.ingest_flush.flush_object_backstop_multiple,
                 multiple.parse::<usize>().expect("test value parses"),
                 "flag parses into the field"
             );
@@ -27282,7 +27308,7 @@ mod tests {
             "default matches ravel_ingest::IngestConfig::max_inflight_flushes"
         );
         assert_eq!(
-            parsed.max_inflight_flushes_per_tenant, None,
+            parsed.ingest_flush.max_inflight_flushes_per_tenant, None,
             "unset resolves to N-1 inside ravel_ingest"
         );
         let defaults = ravel_ingest::IngestConfig::default();
@@ -27292,17 +27318,21 @@ mod tests {
         );
         assert_eq!(
             defaults.max_inflight_flushes_per_tenant,
-            parsed.max_inflight_flushes_per_tenant
+            parsed.ingest_flush.max_inflight_flushes_per_tenant
         );
         assert!(
-            !parsed.adaptive_flush_delay,
+            !parsed.ingest_flush.adaptive_flush_delay,
             "default matches ravel_ingest::IngestConfig::adaptive_flush_delay"
         );
     }
 
     #[test]
     fn adaptive_flush_delay_flag_enables_it() {
-        assert!(cli(&["--adaptive-flush-delay"]).adaptive_flush_delay);
+        assert!(
+            cli(&["--adaptive-flush-delay"])
+                .ingest_flush
+                .adaptive_flush_delay
+        );
     }
 
     #[test]
