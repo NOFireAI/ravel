@@ -13,7 +13,7 @@
 //!
 //! 1. **Structural tier** (cheap): a suffix GET of the footer, re-running the
 //!    footer/section crc32c verification that already lives in
-//!    [`ravel_segment`] / [`ravel_logseg`] (the same reader-protocol probe
+//!    [`ravel_segment`] / [`ravel_logseg`] / [`ravel_rspan`] (the same reader-protocol probe
 //!    [`crate::read::load_input_catalog`] uses). The footer crc protects the
 //!    section table, including every section's stored crc32c *value*; the
 //!    section *bytes* are re-hashed by the content tier below rather than
@@ -1130,6 +1130,15 @@ mod tests {
     /// the object's true whole-object blake3, so an unmodified object scrubs
     /// clean.
     async fn publish_span_segment(store: &MemoryStore, writer_id: Uuid, seq: u64) -> CommitRecord {
+        publish_span_segment_with_input_set_hash(store, writer_id, seq, Vec::new()).await
+    }
+
+    async fn publish_span_segment_with_input_set_hash(
+        store: &MemoryStore,
+        writer_id: Uuid,
+        seq: u64,
+        input_set_hash: Vec<u8>,
+    ) -> CommitRecord {
         use ravel_rspan::{ObjectIdentity, RspanConfig, RspanWriter, SpanRecord, StatusCode};
 
         let created_unix_ns = 500_002 * NS_PER_HOUR;
@@ -1155,7 +1164,11 @@ mod tests {
             status_message: None,
             attrs: vec![("service".to_string(), "checkout".to_string())],
         });
-        let bytes = Bytes::from(writer.finish().expect("finish rspan"));
+        let bytes = Bytes::from(
+            writer
+                .finish_compacted(1, input_set_hash, 0)
+                .expect("finish rspan"),
+        );
         let content_hash: [u8; 32] = *blake3::hash(&bytes).as_bytes();
         let record = record::build(NewCommitRecord {
             tenant_hash: tenant(),
@@ -1193,6 +1206,38 @@ mod tests {
         let store = MemoryStore::new();
         let clock = FixedClock::new(123);
         let record = publish_span_segment(&store, Uuid::new_v4(), 1).await;
+
+        let result = scrub_one_object(&store, &clock, &record, None).await;
+        assert_eq!(result, ScrubResult::Clean);
+    }
+
+    /// An RSPAN object whose footer exceeds the 64 KiB suffix probe must go
+    /// through the NeedRange range chase and still scrub clean.
+    #[tokio::test]
+    async fn valid_rspan_object_with_large_footer_chases_range_and_scrubs_clean() {
+        let store = MemoryStore::new();
+        let clock = FixedClock::new(123);
+        let record = publish_span_segment_with_input_set_hash(
+            &store,
+            Uuid::new_v4(),
+            1,
+            vec![0xab; FOOTER_PROBE_BYTES as usize + 4096],
+        )
+        .await;
+        let bytes = store
+            .get(&record.object_key, GetRange::Full)
+            .await
+            .expect("get")
+            .data;
+        let footer_len = u32::from_le_bytes(
+            bytes[bytes.len() - 16..bytes.len() - 12]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            (footer_len as u64) > FOOTER_PROBE_BYTES,
+            "footer_len: {footer_len}"
+        );
 
         let result = scrub_one_object(&store, &clock, &record, None).await;
         assert_eq!(result, ScrubResult::Clean);
