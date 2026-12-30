@@ -1,6 +1,6 @@
 //! The `/tempo` routes on a server built by [`ravel_server::start`]
 //! (ADR-5697): what a trace sent over OTLP reads back as, a replay of the
-//! recorded Grafana and Tempo exchanges, and the refusals.
+//! recorded Grafana and Tempo exchanges, search and tags, and the refusals.
 //!
 //! Expected spans come from the ingest normalizer plus the placement rule
 //! restated here ([`placed`]), not from the encoder under test.
@@ -78,6 +78,13 @@ fn now_ns() -> i64 {
 // ---------------------------------------------------------------------------
 
 async fn start(store: Arc<dyn ObjectStoreBackend>) -> ravel_server::Running {
+    start_with(store, ravel_query::EngineConfig::default().max_s3_requests).await
+}
+
+async fn start_with(
+    store: Arc<dyn ObjectStoreBackend>,
+    max_s3_requests: ravel_query::RequestLimit,
+) -> ravel_server::Running {
     let resolver = |token: &str, tenant: &str| {
         ravel_server::tenant::build_resolver(
             HashMap::from([(token.to_string(), TenantId::new(tenant))]),
@@ -129,7 +136,7 @@ async fn start(store: Arc<dyn ObjectStoreBackend>) -> ravel_server::Running {
         store_probe_interval: ravel_server::store_probe::DEFAULT_STORE_PROBE_INTERVAL,
         admission_reconcile_interval: ravel_ingest::DEFAULT_ADMISSION_RECONCILE_INTERVAL,
         query_concurrency_limit: ravel_query::QueryConcurrencyLimit::Unlimited,
-        max_s3_requests: ravel_query::EngineConfig::default().max_s3_requests,
+        max_s3_requests,
         indexed_fields: Default::default(),
         typed_attr_columns: Default::default(),
         parquet_profiles: None,
@@ -1345,6 +1352,10 @@ async fn every_route_refuses_a_missing_credential_as_the_trace_route_does() {
             "/tempo/api/status/buildinfo".to_string(),
             format!("/tempo/api/traces/{TRACE_HEX}"),
             format!("/tempo/api/v2/traces/{TRACE_HEX}"),
+            // A bad parameter is not looked at before the credential.
+            "/tempo/api/search?q=nope&other=1".to_string(),
+            "/tempo/api/v2/search/tags?other=1".to_string(),
+            "/tempo/api/v2/search/tag/name/values?other=1".to_string(),
         ] {
             let answer = get_as(format!("{base}{path}"), token, None).await;
             assert_eq!(answer.status, reference.status, "{base}{path}");
@@ -1353,24 +1364,6 @@ async fn every_route_refuses_a_missing_credential_as_the_trace_route_does() {
         }
     }
 
-    running.shutdown().await.expect("graceful shutdown");
-}
-
-#[tokio::test]
-async fn search_and_tag_routes_are_not_served() {
-    let running = start(Arc::new(MemoryStore::new())).await;
-    let base = format!("http://{}", running.http_addr);
-    let mut asked = 0;
-    for line in FIXTURE.lines() {
-        let line: Value = serde_json::from_str(line).expect("a fixture line");
-        let path = line["path"].as_str().expect("a path");
-        if path.starts_with("/api/search") || path.starts_with("/api/v2/search") {
-            asked += 1;
-            let answer = get(&base, &format!("/tempo{path}"), None).await;
-            assert_eq!(answer.status, 404, "{path}");
-        }
-    }
-    assert!(asked > 0, "the recording holds search requests");
     running.shutdown().await.expect("graceful shutdown");
 }
 
@@ -1411,6 +1404,37 @@ async fn the_routes_are_on_the_mtls_router_and_ignore_the_org_header() {
             assert_eq!(flattened(&trace), expected);
         }
     }
+    for (listener, token, org, found) in [
+        (&mtls, MTLS_TOKEN, TENANT, false),
+        (&base, TOKEN, MTLS_TENANT, true),
+    ] {
+        let ask = async |path: &str| {
+            let response = reqwest::Client::new()
+                .get(format!("{listener}/tempo/api{path}"))
+                .bearer_auth(token)
+                .header("X-Scope-OrgID", org)
+                .send()
+                .await
+                .expect("request sent");
+            assert_eq!(response.status().as_u16(), 200, "{listener}{path}");
+            response.json::<Value>().await.expect("a JSON body")
+        };
+        assert_eq!(
+            ask("/search").await["traces"].as_array().map(Vec::len),
+            Some(usize::from(found)),
+            "{listener}"
+        );
+        let services = ask("/v2/search/tag/resource.service.name/values").await;
+        assert_eq!(
+            services["tagValues"].as_array().map(|v| !v.is_empty()),
+            Some(found),
+            "{listener}"
+        );
+        assert_eq!(
+            ask("/v2/search/tags").await["scopes"][1]["tags"],
+            serde_json::json!(["service.name"])
+        );
+    }
     let empty = get_as(
         format!("{mtls}/tempo/api/v2/traces/{TRACE_HEX}"),
         Some(MTLS_TOKEN),
@@ -1422,6 +1446,1072 @@ async fn the_routes_are_on_the_mtls_router_and_ignore_the_org_header() {
         (200, r#"{"trace":{},"metrics":{}}"#)
     );
 
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Search and tags
+// ---------------------------------------------------------------------------
+
+/// [`LEADING_ZERO`]'s id begins with a zero byte, which Tempo would strip.
+const LEADING_ZERO: [u8; 16] = [
+    0x00, 0x0a, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+];
+const LEADING_ZERO_HEX: &str = "000a112233445566778899aabbccddee";
+const REFUND: [u8; 16] = [0x5b; 16];
+const NIGHTLY: [u8; 16] = [0x6c; 16];
+const POLL: [u8; 16] = [0x7d; 16];
+const NS_PER_MS: i64 = 1_000_000;
+
+struct Sent {
+    trace: [u8; 16],
+    span: u8,
+    parent: Option<u8>,
+    service: &'static str,
+    name: &'static str,
+    /// Milliseconds after [`searched_at`].
+    start_ms: i64,
+    ms: i64,
+    status: i32,
+    attributes: Vec<KeyValue>,
+}
+
+/// `spans` as ingest stores them, `base_ns` being their zero.
+fn stored(spans: Vec<Sent>, base_ns: i64) -> Vec<NormalizedSpan> {
+    let nanos = |ms: i64| u64::try_from(base_ns + ms * NS_PER_MS).expect("after the epoch");
+    let request = ExportTraceServiceRequest {
+        resource_spans: spans
+            .into_iter()
+            .map(|s| {
+                resource(
+                    vec![kv("service.name", text(s.service))],
+                    vec![scoped(
+                        "t1",
+                        "",
+                        vec![Span {
+                            trace_id: s.trace.to_vec(),
+                            span_id: vec![s.span; 8],
+                            parent_span_id: s.parent.map(|p| vec![p; 8]).unwrap_or_default(),
+                            name: s.name.to_string(),
+                            start_time_unix_nano: nanos(s.start_ms),
+                            end_time_unix_nano: nanos(s.start_ms + s.ms),
+                            attributes: s.attributes,
+                            status: Some(Status {
+                                code: s.status,
+                                message: String::new(),
+                            }),
+                            ..Default::default()
+                        }],
+                    )],
+                )
+            })
+            .collect(),
+    };
+    normalized(request, now_ns())
+}
+
+/// Four traces across two services, oldest first: [`LEADING_ZERO`] with an
+/// error span, [`REFUND`], [`NIGHTLY`] whose root started two hours before the
+/// others, and [`POLL`] with the five newest spans.
+fn searched_spans() -> Vec<Sent> {
+    let sent = |trace, span, parent, service, name, start_ms, ms, status, attributes| Sent {
+        trace,
+        span,
+        parent,
+        service,
+        name,
+        start_ms,
+        ms,
+        status,
+        attributes,
+    };
+    let post = || vec![kv("http.method", text("POST"))];
+    let mut spans = vec![
+        sent(
+            LEADING_ZERO,
+            1,
+            None,
+            "checkout",
+            "POST /checkout",
+            0,
+            800,
+            0,
+            post(),
+        ),
+        sent(
+            LEADING_ZERO,
+            2,
+            Some(1),
+            "payments",
+            "charge",
+            100,
+            500,
+            2,
+            vec![kv("customer.tier", text("gold"))],
+        ),
+        sent(REFUND, 1, None, "payments", "refund", 60_000, 50, 1, vec![]),
+        sent(
+            NIGHTLY,
+            1,
+            None,
+            "checkout",
+            "nightly",
+            -7_200_000,
+            7_400_000,
+            0,
+            vec![],
+        ),
+        sent(
+            NIGHTLY,
+            2,
+            Some(1),
+            "checkout",
+            "POST /checkout",
+            120_000,
+            300,
+            0,
+            post(),
+        ),
+        sent(
+            NIGHTLY,
+            3,
+            Some(1),
+            "payments",
+            "charge",
+            120_200,
+            400,
+            0,
+            vec![],
+        ),
+    ];
+    spans.extend((0..5u8).map(|i| {
+        let parent = (i > 0).then_some(1);
+        let start = 300_000 + i64::from(i) * 1_000;
+        sent(POLL, i + 1, parent, "worker", "poll", start, 10, 0, vec![])
+    }));
+    spans
+}
+
+/// The zero of the searched spans, a whole second half an hour back.
+fn searched_at() -> i64 {
+    (now_ns() / NS_PER_SEC - 1_800) * NS_PER_SEC
+}
+
+async fn search_server() -> (ravel_server::Running, String, i64) {
+    let base_ns = searched_at();
+    let store = published_store(&stored(searched_spans(), base_ns), now_ns()).await;
+    let running = start(store).await;
+    let base = format!("http://{}", running.http_addr);
+    (running, base, base_ns)
+}
+
+/// `params` as a query string, percent-encoded as Grafana's client does.
+fn query_string(params: &[(&str, &str)]) -> String {
+    params
+        .iter()
+        .map(|(name, value)| {
+            let encoded: String = value
+                .bytes()
+                .map(|b| match b {
+                    b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+                    b => format!("%{b:02X}"),
+                })
+                .collect();
+            format!("{name}={encoded}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// `/tempo/api/search` over ten minutes either side of the searched spans'
+/// zero.
+async fn search(base: &str, base_ns: i64, params: &[(&str, &str)]) -> Value {
+    let zero = base_ns / NS_PER_SEC;
+    let (start, end) = ((zero - 600).to_string(), (zero + 600).to_string());
+    let mut params = params.to_vec();
+    params.extend([("start", start.as_str()), ("end", end.as_str())]);
+    let path = format!("/tempo/api/search?{}", query_string(&params));
+    let answer = get(base, &path, Some("application/json")).await;
+    assert_eq!(answer.status, 200, "{path}: {}", answer.text());
+    assert_eq!(answer.content_type, "application/json", "{path}");
+    answer.json()
+}
+
+/// The ids of an answer's traces, in order.
+fn trace_ids(answer: &Value) -> Vec<String> {
+    items(&answer["traces"], |t| json_text(&t["traceID"]))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `(phase, requests)` of each read, in order. Every read moved bytes.
+fn phases(answer: &Value) -> Vec<(String, u64)> {
+    items(&answer["metrics"]["phases"], |phase| {
+        assert!(phase["wireBytes"].as_u64().is_some(), "{phase}");
+        (
+            json_text(&phase["phase"]),
+            phase["requests"].as_u64().expect("a request count"),
+        )
+    })
+}
+
+/// FLIP, each shown failing here:
+/// - `Reads::run` in read.rs giving the `roots` phase a window from 0 returns
+///   NIGHTLY's root and a two hour duration;
+/// - `one_of` in traceql.rs joining the values with `AND` empties the
+///   two-service query;
+/// - `trace_json` in search.rs trimming zeros from `hex(&matched.trace_id)`
+///   spells LEADING_ZERO's id with 29 digits;
+/// - `match_statement` in search.rs with `LIMIT {limit}` for `limit * spss`
+///   rows gives POLL alone for `limit=2`.
+#[tokio::test]
+async fn tempo_search_returns_matching_traces_with_root_fields() {
+    let (running, base, base_ns) = search_server().await;
+    let nanos = |ms: i64| (base_ns + ms * NS_PER_MS).to_string();
+    // A span as the answer lists it; `named` are its attributes.
+    let span = |id: u8, name: &str, start_ms: i64, ms: i64, named: &[(&str, &str)]| {
+        let mut span = serde_json::json!({
+            "spanID": hex(&[id; 8]),
+            "name": name,
+            "startTimeUnixNano": nanos(start_ms),
+            "durationNanos": (ms * NS_PER_MS).to_string(),
+        });
+        if !named.is_empty() {
+            span["attributes"] = named
+                .iter()
+                .map(|(k, v)| serde_json::json!({"key": k, "value": {"stringValue": v}}))
+                .collect();
+        }
+        span
+    };
+    // A trace as the answer lists it; `root` is its service and name.
+    let trace = |id: &[u8; 16],
+                 root: Option<(&str, &str)>,
+                 start_ms: i64,
+                 ms: i64,
+                 matched: u64,
+                 spans: Vec<Value>| {
+        let set = serde_json::json!({"spans": spans, "matched": matched});
+        let mut trace = serde_json::json!({
+            "traceID": hex(id),
+            "startTimeUnixNano": nanos(start_ms),
+            "durationMs": ms,
+            "spanSet": set,
+            "spanSets": [set],
+        });
+        if let Some((service, name)) = root {
+            trace["rootServiceName"] = service.into();
+            trace["rootTraceName"] = name.into();
+        }
+        trace
+    };
+    let checkout = Some(("checkout", "POST /checkout"));
+    let poll = |listed: u8| {
+        let spans = (0..listed)
+            .map(|i| span(i + 1, "poll", 300_000 + i64::from(i) * 1_000, 10, &[]))
+            .collect();
+        trace(&POLL, Some(("worker", "poll")), 300_000, 4_010, 5, spans)
+    };
+
+    // The builder with nothing set. NIGHTLY's root is outside the window, so
+    // it has no root fields and covers its two later spans.
+    let all = search(&base, base_ns, &[("q", "{}"), ("limit", "20")]).await;
+    let nightly = |spans: Vec<Value>, matched| trace(&NIGHTLY, None, 120_000, 600, matched, spans);
+    assert_eq!(
+        all["traces"],
+        serde_json::json!([
+            poll(3),
+            nightly(
+                vec![
+                    span(2, "POST /checkout", 120_000, 300, &[]),
+                    span(3, "charge", 120_200, 400, &[]),
+                ],
+                2
+            ),
+            trace(
+                &REFUND,
+                Some(("payments", "refund")),
+                60_000,
+                50,
+                1,
+                vec![span(1, "refund", 60_000, 50, &[])]
+            ),
+            trace(
+                &LEADING_ZERO,
+                checkout,
+                0,
+                800,
+                2,
+                vec![
+                    span(1, "POST /checkout", 0, 800, &[]),
+                    span(2, "charge", 100, 500, &[]),
+                ]
+            ),
+        ])
+    );
+    assert_eq!(all["traces"][3]["traceID"], LEADING_ZERO_HEX);
+    assert_eq!(all["metrics"]["attributeScopes"], "merged");
+    assert_eq!(all["metrics"].get("defaultWindow"), None);
+
+    // The builder with every field set.
+    let every = "{resource.service.name=\"checkout\" && name=\"POST /checkout\" && status=unset \
+                 && duration>100ms && duration<2s && span.http.method=\"POST\"}";
+    let every = search(&base, base_ns, &[("q", every), ("limit", "20")]).await;
+    let named = [
+        ("status", "unset"),
+        ("service.name", "checkout"),
+        ("http.method", "POST"),
+    ];
+    assert_eq!(
+        every["traces"],
+        serde_json::json!([
+            nightly(vec![span(2, "POST /checkout", 120_000, 300, &named)], 1),
+            trace(
+                &LEADING_ZERO,
+                checkout,
+                0,
+                800,
+                1,
+                vec![span(1, "POST /checkout", 0, 800, &named)]
+            ),
+        ])
+    );
+
+    // Two values in one field.
+    let two = "{(resource.service.name=\"checkout\" || resource.service.name=\"payments\")}";
+    let two = search(&base, base_ns, &[("q", two), ("limit", "20")]).await;
+    let of = |service| [("service.name", service)];
+    assert_eq!(
+        two["traces"],
+        serde_json::json!([
+            nightly(
+                vec![
+                    span(2, "POST /checkout", 120_000, 300, &of("checkout")),
+                    span(3, "charge", 120_200, 400, &of("payments")),
+                ],
+                2
+            ),
+            trace(
+                &REFUND,
+                Some(("payments", "refund")),
+                60_000,
+                50,
+                1,
+                vec![span(1, "refund", 60_000, 50, &of("payments"))]
+            ),
+            trace(
+                &LEADING_ZERO,
+                checkout,
+                0,
+                800,
+                2,
+                vec![
+                    span(1, "POST /checkout", 0, 800, &of("checkout")),
+                    span(2, "charge", 100, 500, &of("payments")),
+                ]
+            ),
+        ])
+    );
+
+    // The error span, and the newest distinct traces rather than the traces of
+    // the newest spans.
+    let error = search(&base, base_ns, &[("q", "{status=error}")]).await;
+    assert_eq!(
+        error["traces"],
+        serde_json::json!([trace(
+            &LEADING_ZERO,
+            checkout,
+            0,
+            800,
+            1,
+            vec![span(2, "charge", 100, 500, &[("status", "error")])]
+        )])
+    );
+    let newest = search(&base, base_ns, &[("q", "{}"), ("limit", "2")]).await;
+    assert_eq!(trace_ids(&newest), [hex(&POLL), hex(&NIGHTLY)]);
+
+    // `spss` bounds the spans listed and not the count.
+    for (spss, listed) in [("1", 1), ("5", 5), ("100", 5)] {
+        let answer = search(&base, base_ns, &[("limit", "1"), ("spss", spss)]).await;
+        assert_eq!(
+            answer["traces"],
+            serde_json::json!([poll(listed)]),
+            "{spss}"
+        );
+    }
+
+    // Nothing matched: no second read.
+    let none = search(&base, base_ns, &[("q", "{name=\"no such\"}")]).await;
+    assert_eq!(none["traces"], serde_json::json!([]));
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The object-store requests of each read, on a server that has read nothing
+/// yet and then on one that has. A query outside this list costs what its own
+/// blocks cost; the store here holds one object.
+#[tokio::test]
+async fn each_search_read_reports_its_own_requests() {
+    let base_ns = searched_at();
+    let store = published_store(&stored(searched_spans(), base_ns), now_ns()).await;
+    let phase = |name: &str, requests| (name.to_string(), requests);
+    let every = "{resource.service.name=\"checkout\" && name=\"POST /checkout\" && status=unset \
+                 && duration>100ms && duration<2s && span.http.method=\"POST\"}";
+    let two = "{(resource.service.name=\"checkout\" || resource.service.name=\"payments\")}";
+    for q in ["{}", every, two] {
+        let running = start(Arc::clone(&store)).await;
+        let base = format!("http://{}", running.http_addr);
+        let cold = search(&base, base_ns, &[("q", q)]).await;
+        assert_eq!(
+            phases(&cold),
+            [phase("match", COLD_MATCH), phase("roots", COLD_ROOTS)],
+            "{q}"
+        );
+        assert!(cold["metrics"]["phases"][0]["wireBytes"].as_u64() > Some(0));
+        let warm = search(&base, base_ns, &[("q", q)]).await;
+        assert_eq!(
+            phases(&warm),
+            [phase("match", WARM), phase("roots", WARM)],
+            "{q}"
+        );
+        let none = search(&base, base_ns, &[("q", "{status=error && status=ok}")]).await;
+        assert_eq!(
+            phases(&none),
+            [phase("match", WARM)],
+            "{q}: no trace, no second read"
+        );
+        running.shutdown().await.expect("graceful shutdown");
+    }
+
+    // One budget covers both reads: the second runs on what the first left.
+    for (budget, status) in [(COLD_MATCH + COLD_ROOTS, 200), (COLD_MATCH, 422)] {
+        let limit = ravel_query::RequestLimit::Bounded(budget);
+        let running = start_with(Arc::clone(&store), limit).await;
+        let base = format!("http://{}", running.http_addr);
+        let zero = base_ns / NS_PER_SEC;
+        let path = format!("/tempo/api/search?start={}&end={}", zero - 600, zero + 600);
+        let answer = get(&base, &path, None).await;
+        assert_eq!(answer.status, status, "{budget}: {}", answer.text());
+        running.shutdown().await.expect("graceful shutdown");
+    }
+}
+
+const COLD_MATCH: u64 = 999;
+const COLD_ROOTS: u64 = 999;
+const WARM: u64 = 999;
+
+#[tokio::test]
+async fn tempo_search_refuses_unsupported_traceql() {
+    let running = start(Arc::new(MemoryStore::new())).await;
+    let base = format!("http://{}", running.http_addr);
+    for (q, at, construct) in [
+        (r#"{name!="a"}"#, 5, r#"the operator "!=""#),
+        (r#"{name=~"a"}"#, 5, r#"the operator "=~""#),
+        (r#"{name !~ "a"}"#, 6, r#"the operator "!~""#),
+        (
+            r#"{status>error}"#,
+            7,
+            r#"the operator ">" on a field other than duration"#,
+        ),
+        (r#"{duration=1s}"#, 9, r#"the operator "=" on duration"#),
+        (r#"{duration>1}"#, 11, "a duration unit"),
+        (r#"{duration>"1s"}"#, 10, "a duration such as 100ms"),
+        (
+            r#"{name="a" || name="b"}"#,
+            10,
+            r#""||" outside a parenthesised group"#,
+        ),
+        (
+            r#"{(name="a" || status=ok)}"#,
+            14,
+            r#""||" across different fields"#,
+        ),
+        (
+            r#"{(span.a="x" || .a="x")}"#,
+            16,
+            r#""||" across different fields"#,
+        ),
+        (r#"{(name="a" && name="b")}"#, 11, r#""&&" inside a group"#),
+        (r#"{((name="a"))}"#, 2, "a group inside a group"),
+        (
+            r#"{(duration>1s || duration<1s)}"#,
+            2,
+            "a duration comparison inside a group",
+        ),
+        ("{span.http.status_code=200}", 23, "a numeric value"),
+        ("{span.ratio=-0.5}", 12, "a numeric value"),
+        ("{span.cached=true}", 13, "the boolean value true"),
+        (
+            "{span.a=nil}",
+            8,
+            r#""nil" where a string in double quotes"#,
+        ),
+        ("{name=`a`}", 6, "a string in backquotes"),
+        (r#"{name="a}"#, 6, "a string with no closing quote"),
+        (r#"{name="\x41"}"#, 7, r#"the string escape "\x""#),
+        ("{status=500}", 8, "a status other than error, ok or unset"),
+        (r#"{kind="server"}"#, 1, r#"the field "kind""#),
+        (r#"{span.="a"}"#, 1, r#"the field "span.""#),
+        (r#"{span."a b"="c"}"#, 6, "a quoted attribute name"),
+        (r#"{!(name="a")}"#, 1, r#"the negation "!""#),
+        ("{true}", 1, r#"the field "true""#),
+        (r#"{name="a" && }"#, 13, "a condition was expected"),
+        (
+            r#"{name="a""#,
+            9,
+            r#"the end of the text where "&&" or "}""#,
+        ),
+        ("{} | rate()", 3, "a pipeline"),
+        ("{} | count() > 2", 3, r#"the aggregate "count""#),
+        ("{} >> {}", 3, r#"the structural operator ">>""#),
+        ("{} && {}", 3, r#"the structural operator "&&""#),
+        ("{} {}", 3, "text after the closing brace"),
+        ("({})", 0, r#"where "{" was expected"#),
+        ("", 0, r#"where "{" was expected"#),
+    ] {
+        for route in ["/tempo/api/search", "/tempo/api/v2/search/tag/name/values"] {
+            let path = format!("{route}?{}", query_string(&[("q", q)]));
+            let answer = get(&base, &path, None).await;
+            assert_eq!(answer.status, 400, "{q}: {}", answer.text());
+            let body = answer.json();
+            assert_eq!(body["errorType"], "bad_data", "{q}");
+            let error = body["error"].as_str().expect("a message");
+            assert!(
+                error.starts_with(&format!("parameter \"q\": unsupported at byte {at}: "))
+                    && error.contains(construct),
+                "{q}: {error}"
+            );
+        }
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The member names and value types of `value`; an array is the shapes of its
+/// elements, each once.
+fn shape(value: &Value) -> Value {
+    match value {
+        Value::Object(members) => members
+            .iter()
+            .map(|(name, value)| (name.clone(), shape(value)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Array(elements) => {
+            let mut shapes: Vec<Value> = Vec::new();
+            for element in elements.iter().map(shape) {
+                if !shapes.contains(&element) {
+                    shapes.push(element);
+                }
+            }
+            shapes.into()
+        }
+        Value::Null => "null".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Number(_) => "number".into(),
+        Value::String(_) => "string".into(),
+    }
+}
+
+/// Every recorded search and tag request under `/tempo`. Search answers equal
+/// the recorded ones but for the differences ADR-5697 lists, each undone here
+/// by name: `serviceStats`, the id's leading zeros, a span's `name` where the
+/// query does not name it, and the members of `metrics`.
+#[tokio::test]
+async fn the_recorded_search_and_tag_requests_get_the_recorded_shapes() {
+    let recorded = start(fixture_store().await).await;
+    let recorded_base = format!("http://{}", recorded.http_addr);
+    // Grafana sends no window with a tag request, so its spans are recent.
+    let (mut spans, ingest_ts) = fixture_spans();
+    let shift = now_ns() - 60 * NS_PER_SEC - ingest_ts;
+    for span in &mut spans {
+        span.start_ts_ns += shift;
+        span.end_ts_ns += shift;
+    }
+    let recent = start(published_store(&spans, now_ns()).await).await;
+    let recent_base = format!("http://{}", recent.http_addr);
+
+    let (mut searches, mut refused, mut names, mut values, mut empty) = (0, 0, 0, 0, 0);
+    for line in FIXTURE.lines() {
+        let line: Value = serde_json::from_str(line).expect("a fixture line");
+        let path = line["path"].as_str().expect("a path");
+        let accept = line["request_headers"]["Accept"].as_str();
+        let theirs = || {
+            serde_json::from_slice::<Value>(&recorded_body(&line)).expect("a recorded JSON body")
+        };
+        if path.starts_with("/api/search") {
+            let answer = get(&recorded_base, &format!("/tempo{path}"), accept).await;
+            assert_eq!(u64::from(answer.status), line["status"], "{path}");
+            if answer.status == 400 {
+                refused += 1;
+                let body = answer.json();
+                let error = body["error"].as_str().expect("a message");
+                assert!(error.contains("unsupported at byte "), "{path}: {error}");
+                continue;
+            }
+            searches += 1;
+            assert_eq!(answer.content_type, line["response_content_type"], "{path}");
+            let (mut ours, mut theirs) = (answer.json(), theirs());
+            assert_eq!(ours["metrics"]["attributeScopes"], "merged");
+            assert!(theirs["metrics"].is_object());
+            let their_trace = &mut theirs["traces"][0];
+            let id = json_text(&their_trace["traceID"]);
+            their_trace["traceID"] = format!("{id:0>32}").into();
+            their_trace
+                .as_object_mut()
+                .and_then(|t| t.remove("serviceStats"))
+                .expect("Tempo sends serviceStats");
+            for set in ["/spanSet", "/spanSets/0"] {
+                let list = |trace: &Value| {
+                    trace
+                        .pointer(&format!("{set}/spans"))
+                        .expect("spans")
+                        .clone()
+                };
+                let their_spans = list(&theirs["traces"][0]);
+                assert_eq!(
+                    items(&list(&ours["traces"][0]), json_name).len(),
+                    items(&their_spans, json_name).len()
+                );
+                for (i, span) in their_spans.as_array().expect("spans").iter().enumerate() {
+                    if span.get("name").is_none() {
+                        let name = ours["traces"][0]
+                            .pointer_mut(&format!("{set}/spans/{i}"))
+                            .and_then(Value::as_object_mut)
+                            .and_then(|s| s.remove("name"));
+                        assert!(name.is_some_and(|n| n.is_string()), "{path}");
+                    }
+                }
+            }
+            assert_eq!(ours["traces"], theirs["traces"], "{path}");
+        } else if path.starts_with("/api/v2/search") {
+            let answer = get(&recent_base, &format!("/tempo{path}"), accept).await;
+            assert_eq!(u64::from(answer.status), line["status"], "{path}");
+            assert_eq!(answer.content_type, line["response_content_type"], "{path}");
+            let (ours, theirs) = (answer.json(), theirs());
+            assert_eq!(ours["metrics"]["attributeScopes"], "merged");
+            assert!(theirs["metrics"].is_object());
+            if path.starts_with("/api/v2/search/tags") {
+                names += 1;
+                let by_name = |body: &Value| -> BTreeMap<String, Vec<String>> {
+                    items(&body["scopes"], |scope| {
+                        (json_text(&scope["name"]), items(&scope["tags"], json_text))
+                    })
+                    .into_iter()
+                    .collect()
+                };
+                let (ours, theirs) = (by_name(&ours), by_name(&theirs));
+                assert!(ours.keys().eq(theirs.keys()), "{ours:?}");
+                for (scope, tags) in &ours {
+                    assert!(tags.iter().all(|t| theirs[scope].contains(t)), "{scope}");
+                }
+            } else if path.contains("/tag/span.") {
+                // Tempo lists the values of any key, Ravel of three names.
+                empty += 1;
+                assert_eq!(ours["tagValues"], serde_json::json!([]), "{path}");
+            } else {
+                values += 1;
+                assert_eq!(shape(&ours["tagValues"]), shape(&theirs["tagValues"]));
+                let sorted = |body: &Value| {
+                    let mut values = items(&body["tagValues"], |v| json_text(&v["value"]));
+                    values.sort();
+                    values
+                };
+                assert_eq!(sorted(&ours), sorted(&theirs), "{path}");
+            }
+        }
+    }
+    assert_eq!(
+        (searches, refused, names, values, empty),
+        (3, 3, 1, 11, 1),
+        "every recorded search and tag request was replayed"
+    );
+    recorded.shutdown().await.expect("graceful shutdown");
+    recent.shutdown().await.expect("graceful shutdown");
+}
+
+fn json_name(span: &Value) -> Option<String> {
+    span.get("name").map(json_text)
+}
+
+/// ADR-5697's merged-attributes amendment: what a condition on an attribute
+/// matches, where Tempo would not.
+#[tokio::test]
+async fn an_attribute_condition_reads_the_merged_map() {
+    let base_ns = searched_at();
+    let nanos = |ms: i64| u64::try_from(base_ns + ms * NS_PER_MS).expect("after the epoch");
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![resource(
+            vec![
+                kv("service.name", text("checkout")),
+                kv("region", text("eu")),
+            ],
+            vec![scoped(
+                "t1",
+                "",
+                vec![Span {
+                    trace_id: TRACE.to_vec(),
+                    span_id: ROOT.to_vec(),
+                    name: "root".to_string(),
+                    start_time_unix_nano: nanos(0),
+                    end_time_unix_nano: nanos(10),
+                    attributes: vec![
+                        kv("http.method", text("POST")),
+                        kv("region", text("shadowed")),
+                        kv("http.status_code", Any::IntValue(200)),
+                    ],
+                    ..Default::default()
+                }],
+            )],
+        )],
+    };
+    let store = published_store(&normalized(request, now_ns()), now_ns()).await;
+    let running = start(store).await;
+    let base = format!("http://{}", running.http_addr);
+    for (q, found) in [
+        // The scope prefix does not restrict where the attribute was set.
+        (r#"{resource.http.method="POST"}"#, true),
+        (r#"{span.http.method="POST"}"#, true),
+        (r#"{.http.method="POST"}"#, true),
+        (r#"{span.http.method="GET"}"#, false),
+        // A shadowed span attribute matches on the shadowing value.
+        (r#"{span.region="eu"}"#, true),
+        (r#"{span.region="shadowed"}"#, false),
+        // An integer is stored as its string.
+        (r#"{span.http.status_code="200"}"#, true),
+        (r#"{span.absent=""}"#, false),
+        // The column and the map hold the same service name.
+        (r#"{.service.name="checkout"}"#, true),
+    ] {
+        let answer = search(&base, base_ns, &[("q", q)]).await;
+        assert_eq!(trace_ids(&answer).len(), usize::from(found), "{q}");
+        assert_eq!(answer["metrics"]["attributeScopes"], "merged", "{q}");
+    }
+    // One stored value, listed once, whatever scopes the query names it under.
+    let q =
+        r#"{.http.method="POST" && span.http.method="POST" && resource.service.name="checkout"}"#;
+    let answer = search(&base, base_ns, &[("q", q)]).await;
+    assert_eq!(
+        answer["traces"][0]["spanSet"]["spans"][0]["attributes"],
+        serde_json::json!([
+            {"key": "service.name", "value": {"stringValue": "checkout"}},
+            {"key": "http.method", "value": {"stringValue": "POST"}},
+        ])
+    );
+    let numeric = query_string(&[("q", "{span.http.status_code=200}")]);
+    let answer = get(&base, &format!("/tempo/api/search?{numeric}"), None).await;
+    assert_eq!(answer.status, 400);
+    assert!(
+        answer.text().contains("a numeric value"),
+        "{}",
+        answer.text()
+    );
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+#[tokio::test]
+async fn legacy_parameters_give_the_answer_of_the_equivalent_query() {
+    let (running, base, base_ns) = search_server().await;
+    for (legacy, q, found) in [
+        (vec![], "{}", 4),
+        (vec![("tags", "")], "{}", 4),
+        (
+            vec![(
+                "tags",
+                r#"service.name=checkout name="POST /checkout" http.method=POST"#,
+            )],
+            r#"{resource.service.name="checkout" && name="POST /checkout" && .http.method="POST"}"#,
+            2,
+        ),
+        (vec![("tags", "status=error")], "{status=error}", 1),
+        // Both ends are included: the refund took 50ms, the errored charge 500.
+        (
+            vec![("minDuration", "50ms"), ("maxDuration", "500ms")],
+            "{duration>=50ms && duration<=500ms}",
+            3,
+        ),
+        (
+            vec![("tags", "service.name=payments"), ("minDuration", "500ms")],
+            r#"{resource.service.name="payments" && duration>=500ms}"#,
+            1,
+        ),
+    ] {
+        let ours = search(&base, base_ns, &legacy).await;
+        let theirs = search(&base, base_ns, &[("q", q)]).await;
+        assert_eq!(trace_ids(&ours).len(), found, "{legacy:?}");
+        assert_eq!(ours["traces"], theirs["traces"], "{legacy:?}");
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+#[tokio::test]
+async fn without_a_window_search_and_values_read_the_last_hour_and_say_so() {
+    let sent = |trace, name, start_ms| Sent {
+        trace,
+        span: 1,
+        parent: None,
+        service: "checkout",
+        name,
+        start_ms,
+        ms: 10,
+        status: 0,
+        attributes: Vec::new(),
+    };
+    // Half an hour back, and ninety minutes back.
+    let base_ns = searched_at();
+    let spans = vec![sent(POLL, "recent", 0), sent(REFUND, "old", -3_600_000)];
+    let running = start(published_store(&stored(spans, base_ns), now_ns()).await).await;
+    let base = format!("http://{}", running.http_addr);
+    let start_s = base_ns / NS_PER_SEC - 3_600;
+    let now_s = now_ns() / NS_PER_SEC;
+
+    for (window, found, defaulted) in [
+        (String::new(), vec!["recent"], true),
+        // The hour before the end given.
+        (format!("end={}", start_s + 60), vec!["old"], true),
+        (format!("start={start_s}"), vec!["recent", "old"], false),
+        (
+            format!("start={start_s}&end={now_s}"),
+            vec!["recent", "old"],
+            false,
+        ),
+        // A span is in the window from the start up to, not at, the end.
+        (
+            format!("start={start_s}&end={}", start_s + 1),
+            vec!["old"],
+            false,
+        ),
+        (
+            format!("start={}&end={start_s}", start_s - 1),
+            vec![],
+            false,
+        ),
+    ] {
+        let said = defaulted.then(|| Value::from("1h"));
+        let answer = get(&base, &format!("/tempo/api/search?{window}"), None)
+            .await
+            .json();
+        let names: Vec<String> = items(&answer["traces"], |t| json_text(&t["rootTraceName"]));
+        assert_eq!(names, found, "{window}");
+        assert_eq!(
+            answer["metrics"].get("defaultWindow"),
+            said.as_ref(),
+            "{window}"
+        );
+
+        let path = format!("/tempo/api/v2/search/tag/name/values?{window}");
+        let answer = get(&base, &path, None).await.json();
+        let mut names: Vec<String> = items(&answer["tagValues"], |v| json_text(&v["value"]));
+        names.reverse();
+        assert_eq!(names, found, "{path}");
+        assert_eq!(
+            answer["metrics"].get("defaultWindow"),
+            said.as_ref(),
+            "{path}"
+        );
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+#[tokio::test]
+async fn the_tag_routes_list_names_and_filtered_values() {
+    let (running, base, _) = search_server().await;
+    let ask = async |path: &str| {
+        let answer = get(&base, &format!("/tempo/api/v2/search/{path}"), None).await;
+        assert_eq!(answer.status, 200, "{path}: {}", answer.text());
+        answer.json()
+    };
+
+    let names = serde_json::json!({
+        "scopes": [
+            {"name": "intrinsic", "tags": ["duration", "name", "status"]},
+            {"name": "resource", "tags": ["service.name"]},
+            {"name": "span", "tags": []},
+        ],
+        "metrics": {"attributeScopes": "merged"},
+    });
+    for path in ["tags", "tags?limit=5000", "tags?limit=1&start=1&end=2"] {
+        assert_eq!(ask(path).await, names, "{path}");
+    }
+
+    let listed = |kind: &str, values: &[&str]| -> Value {
+        values
+            .iter()
+            .map(|v| serde_json::json!({"type": kind, "value": v}))
+            .collect()
+    };
+    let of =
+        |tag: &str, params: &[(&str, &str)]| format!("tag/{tag}/values?{}", query_string(params));
+    for (path, values) in [
+        (
+            of("resource.service.name", &[("tag", "resource.service.name")]),
+            listed("string", &["checkout", "payments", "worker"]),
+        ),
+        (
+            of("resource.service.name", &[("q", "{status=error}")]),
+            listed("string", &["payments"]),
+        ),
+        // The root of the nightly trace started before the last hour.
+        (
+            of("name", &[("limit", "5000")]),
+            listed("string", &["POST /checkout", "charge", "poll", "refund"]),
+        ),
+        (
+            of("name", &[("q", r#"{resource.service.name="payments"}"#)]),
+            listed("string", &["charge", "refund"]),
+        ),
+        (
+            of("name", &[("q", r#"{(status=ok || status=error)}"#)]),
+            listed("string", &["charge", "refund"]),
+        ),
+    ] {
+        let answer = ask(&path).await;
+        assert_eq!(answer["tagValues"], values, "{path}");
+        assert_eq!(answer["metrics"]["attributeScopes"], "merged", "{path}");
+        assert_eq!(answer["metrics"].get("truncated"), None, "{path}");
+        assert_eq!(phases(&answer).len(), 1, "{path}");
+    }
+
+    // A cut list says so, and a list as long as the limit is not cut.
+    for (limit, count, truncated) in [("2", 2, true), ("4", 4, false)] {
+        let answer = ask(&of("name", &[("limit", limit)])).await;
+        assert_eq!(items(&answer["tagValues"], Value::clone).len(), count);
+        assert_eq!(answer["metrics"]["truncated"] == true, truncated, "{limit}");
+    }
+
+    let merged = serde_json::json!({"attributeScopes": "merged"});
+    for params in [vec![], vec![("q", "{status=error}")]] {
+        let answer = ask(&of("status", &params)).await;
+        assert_eq!(
+            answer["tagValues"],
+            listed("keyword", &["error", "ok", "unset"])
+        );
+        assert_eq!(answer["metrics"], merged, "no read, so no phase");
+    }
+
+    for tag in ["span.http.method", "service.name", ".x", "a%2Fb"] {
+        let answer = ask(&of(tag, &[])).await;
+        assert_eq!(answer["tagValues"], serde_json::json!([]), "{tag}");
+        let note = answer["metrics"]["note"].as_str().expect("a note");
+        assert!(note.contains(&tag.replace("%2F", "/")), "{note}");
+    }
+
+    for v1 in [
+        "/tempo/api/search/tags",
+        "/tempo/api/search/tag/name/values",
+    ] {
+        assert_eq!(get(&base, v1, None).await.status, 404, "{v1}");
+    }
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+#[tokio::test]
+async fn a_bad_search_or_tag_parameter_is_a_400_that_names_it() {
+    let running = start(Arc::new(MemoryStore::new())).await;
+    let base = format!("http://{}", running.http_addr);
+    let search = "/tempo/api/search";
+    let names = "/tempo/api/v2/search/tags";
+    let values = "/tempo/api/v2/search/tag/name/values";
+    for (route, query, named) in [
+        (search, "timeout=1", "\"timeout\""),
+        (search, "spanss=1", "\"spanss\""),
+        (search, "q=%7B%7D&tags=a%3Db", "\"tags\""),
+        (search, "q=%7B%7D&minDuration=1s", "\"minDuration\""),
+        (search, "q=%7B%7D&maxDuration=1s", "\"maxDuration\""),
+        (search, "q=%7B%7D&q=%7B%7D", "\"q\" is given more than once"),
+        (search, "tags=a", "\"tags\": unsupported at byte 1"),
+        (
+            search,
+            "minDuration=1",
+            "\"minDuration\": unsupported at byte 1",
+        ),
+        (
+            search,
+            "maxDuration=soon",
+            "\"maxDuration\": unsupported at byte 0",
+        ),
+        (search, "limit=1001", "from 1 to 1000"),
+        (search, "limit=0", "\"limit\""),
+        (search, "limit=-1", "\"limit\""),
+        (search, "spss=0", "\"spss\""),
+        (search, "spss=101", "from 1 to 100"),
+        (search, "start=soon", "\"start\""),
+        (search, "start=3&end=2", "\"start\""),
+        (names, "limit=5001", "from 1 to 5000"),
+        (names, "scope=span", "\"scope\""),
+        (names, "q=%7B%7D", "\"q\""),
+        (names, "end=soon", "\"end\""),
+        (values, "limit=5001", "from 1 to 5000"),
+        (values, "spss=3", "\"spss\""),
+        (
+            values,
+            "tag=status",
+            "\"tag\" is \"status\" but the path names \"name\"",
+        ),
+        (values, "start=3&end=2", "\"start\""),
+    ] {
+        let answer = get(&base, &format!("{route}?{query}"), None).await;
+        assert_eq!(answer.status, 400, "{route}?{query}: {}", answer.text());
+        let body = answer.json();
+        assert_eq!(body["errorType"], "bad_data", "{route}?{query}");
+        assert!(
+            body["error"].as_str().is_some_and(|e| e.contains(named)),
+            "{route}?{query}: {body}"
+        );
+    }
+    // The caps themselves are accepted, and a tag outside the three still has
+    // its `q` checked.
+    for path in [
+        format!("{search}?limit=1000&spss=100"),
+        format!("{names}?limit=5000"),
+        format!("{values}?limit=5000"),
+    ] {
+        assert_eq!(get(&base, &path, None).await.status, 200, "{path}");
+    }
+    let path = "/tempo/api/v2/search/tag/span.a/values?q=%7Bkind%3D1%7D";
+    assert_eq!(get(&base, path, None).await.status, 400);
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// A `trace_id` list at the limit cap is read whole, and a query with more
+/// conditions than a statement may hold is refused, not cut.
+#[tokio::test]
+async fn a_thousand_traces_are_searched_and_an_oversized_query_is_refused() {
+    let id = |i: u16| {
+        let mut id = [0u8; 16];
+        id[14..].copy_from_slice(&(i + 1).to_be_bytes());
+        id
+    };
+    let spans = (0..1_001u16)
+        .map(|i| Sent {
+            trace: id(i),
+            span: 1,
+            parent: None,
+            service: "checkout",
+            name: "tick",
+            start_ms: i64::from(i),
+            ms: 1,
+            status: 0,
+            attributes: Vec::new(),
+        })
+        .collect();
+    let base_ns = searched_at();
+    let running = start(published_store(&stored(spans, base_ns), now_ns()).await).await;
+    let base = format!("http://{}", running.http_addr);
+    let answer = search(&base, base_ns, &[("limit", "1000")]).await;
+    let expected: Vec<String> = (1..1_001u16).rev().map(|i| hex(&id(i))).collect();
+    assert_eq!(trace_ids(&answer), expected);
+    assert!(
+        items(&answer["traces"], |t| t["rootTraceName"] == "tick")
+            .iter()
+            .all(|r| *r)
+    );
+
+    let q = format!("{{{}}}", vec![r#".k="v""#; 400].join(" && "));
+    let path = format!("/tempo/api/search?{}", query_string(&[("q", &q)]));
+    let answer = get(&base, &path, None).await;
+    assert_eq!(answer.status, 400, "{}", answer.text());
     running.shutdown().await.expect("graceful shutdown");
 }
 

@@ -611,6 +611,38 @@ fn subject_surface_requests(
             404,
             1,
         ),
+        // The tenant holds one recent trace, so the search makes both its
+        // reads, and one that matches nothing makes the first alone.
+        ("tempo_search", get("/tempo/api/search", Vec::new()), 200, 2),
+        (
+            "tempo_search_empty",
+            get(
+                "/tempo/api/search",
+                vec![("q", "{name=\"absent\"}".to_string())],
+            ),
+            200,
+            1,
+        ),
+        (
+            "tempo_tag_values",
+            get("/tempo/api/v2/search/tag/name/values", Vec::new()),
+            200,
+            1,
+        ),
+        // The tag names are fixed, and so are the values of status: no query
+        // runs, so there is nothing to record.
+        (
+            "tempo_tags",
+            get("/tempo/api/v2/search/tags", Vec::new()),
+            200,
+            0,
+        ),
+        (
+            "tempo_status_values",
+            get("/tempo/api/v2/search/tag/status/values", Vec::new()),
+            200,
+            0,
+        ),
     ];
     surfaces.push(if ddl {
         (
@@ -644,6 +676,42 @@ fn subject_surface_requests(
         1,
     ));
     surfaces
+}
+
+/// Store one span that started a minute ago, over OTLP HTTP.
+#[cfg(feature = "sql")]
+async fn export_recent_span(client: &reqwest::Client, base: &str, token: &str) {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+    use prost::Message;
+
+    let start = u64::try_from(now_seconds() - 60).expect("after the epoch") * 1_000_000_000;
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![7; 16],
+                    span_id: vec![7; 8],
+                    name: "recent".to_string(),
+                    start_time_unix_nano: start,
+                    end_time_unix_nano: start + 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let response = client
+        .post(format!("{base}/v1/traces"))
+        .bearer_auth(token)
+        .header("content-type", "application/x-protobuf")
+        .header("x-ravel-ingest-mode", "strict")
+        .body(request.encode_to_vec())
+        .send()
+        .await
+        .expect("export sent");
+    assert_eq!(response.status().as_u16(), 200);
 }
 
 /// `(records, records naming alice by static token, records with neither
@@ -733,6 +801,7 @@ async fn every_query_surface_names_the_callers_configured_subject() {
     .expect("server starts");
     let base = format!("http://{}", running.http_addr);
     let client = reqwest::Client::new();
+    export_recent_span(&client, &base, LABELLED).await;
 
     let mut bodies = Vec::new();
     let mut failures = Vec::new();
