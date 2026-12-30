@@ -752,6 +752,32 @@ impl PageDir {
         Some(out)
     }
 
+    /// Drops from `blocks` (whole-object block indexes) every block that has
+    /// no page of column `column_id`, and returns how many it dropped. A row
+    /// group dictionary page belongs to no block and does not count as one. A
+    /// block outside the directory is kept, so the caller's own bounds check
+    /// still reports it.
+    pub fn retain_blocks_with_page(&self, column_id: u32, blocks: &mut Vec<usize>) -> u32 {
+        let mut carrying: HashSet<u64> = HashSet::new();
+        for g in &self.groups {
+            for c in g.chunks.iter().filter(|c| c.column_id == column_id) {
+                carrying.extend(
+                    c.pages
+                        .iter()
+                        .filter(|p| p.enc != Enc::DictPage)
+                        .map(|p| u64::from(g.first_block) + u64::from(p.block)),
+                );
+            }
+        }
+        let total = self.block_count();
+        let before = blocks.len();
+        blocks.retain(|&b| {
+            let b = b as u64;
+            b >= total || carrying.contains(&b)
+        });
+        (before - blocks.len()) as u32
+    }
+
     /// Total blocks the directory covers.
     pub fn block_count(&self) -> u64 {
         self.groups.iter().map(|g| u64::from(g.block_count)).sum()
