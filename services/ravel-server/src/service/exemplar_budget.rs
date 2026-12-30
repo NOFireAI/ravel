@@ -24,7 +24,43 @@ pub(super) struct BudgetedStore {
     inner: Arc<dyn ObjectStoreBackend>,
     live: LiveCost,
     budgets: EffectiveBudgets,
-    refused: Mutex<Option<ServiceError>>,
+    refused: Mutex<Option<Refused>>,
+}
+
+/// The budget a read ran out of, and what it had spent of it.
+#[derive(Clone, Copy)]
+enum Refused {
+    Requests { spent: u64, max: u64 },
+    Bytes { spent: u64, max: u64 },
+}
+
+impl From<Refused> for ServiceError {
+    fn from(refused: Refused) -> ServiceError {
+        let (query, message) = match refused {
+            Refused::Requests { spent, max } => (
+                QueryError::RequestBudgetExceeded {
+                    requests: spent,
+                    max,
+                    fold_lag: FoldLag::Healthy,
+                },
+                format!(
+                    "the exemplar read stopped after {spent} store requests under a budget of {max}"
+                ),
+            ),
+            Refused::Bytes { spent, max } => (
+                QueryError::TooManyBytesScanned {
+                    scanned: spent,
+                    max,
+                },
+                format!(
+                    "the exemplar read stopped after {spent} bytes scanned under a budget of {max}"
+                ),
+            ),
+        };
+        let mut error = ServiceError::from_query(query);
+        error.message = message;
+        error
+    }
 }
 
 impl BudgetedStore {
@@ -43,10 +79,11 @@ impl BudgetedStore {
     }
 
     /// The read's result: the budget refusal when a segment GET was refused or
-    /// a finished read spent more than its budget, else `collected`.
+    /// a finished read spent more than its budget, else `collected`. The
+    /// refusal stays, so [`LiveUsage::snapshot`] keeps leaving its GET out.
     pub(super) fn settle<T>(&self, collected: Result<T, ServiceError>) -> Result<T, ServiceError> {
-        if let Some(refused) = self.lock().take() {
-            return Err(refused);
+        if let Some(refused) = *self.lock() {
+            return Err(refused.into());
         }
         let collected = collected?;
         let spent = self.live.snapshot();
@@ -55,8 +92,14 @@ impl BudgetedStore {
             self.budgets.max_store_requests,
             self.budgets.max_bytes_scanned,
         ) {
-            (RequestLimit::Bounded(max), _) if requests > max => Err(over_requests(requests, max)),
-            (_, ByteLimit::Bounded(max)) if bytes > max => Err(over_bytes(bytes, max)),
+            (RequestLimit::Bounded(max), _) if requests > max => Err(Refused::Requests {
+                spent: requests,
+                max,
+            }
+            .into()),
+            (_, ByteLimit::Bounded(max)) if bytes > max => {
+                Err(Refused::Bytes { spent: bytes, max }.into())
+            }
             _ => Ok(collected),
         }
     }
@@ -64,43 +107,27 @@ impl BudgetedStore {
     /// Why the segment GET the read has just counted may not be issued. It is
     /// issued only when the requests, that one included, stay within the
     /// budget and a byte of the byte budget is left.
-    fn refusal(&self) -> Option<ServiceError> {
+    fn refusal(&self) -> Option<Refused> {
         let spent = self.live.snapshot();
         let (requests, bytes) = (spent.total_s3_requests(), spent.total_s3_bytes());
         match (
             self.budgets.max_store_requests,
             self.budgets.max_bytes_scanned,
         ) {
-            (RequestLimit::Bounded(max), _) if requests > max => {
-                Some(over_requests(requests.saturating_sub(1), max))
+            (RequestLimit::Bounded(max), _) if requests > max => Some(Refused::Requests {
+                spent: requests.saturating_sub(1),
+                max,
+            }),
+            (_, ByteLimit::Bounded(max)) if bytes >= max => {
+                Some(Refused::Bytes { spent: bytes, max })
             }
-            (_, ByteLimit::Bounded(max)) if bytes >= max => Some(over_bytes(bytes, max)),
             _ => None,
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<ServiceError>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Refused>> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-fn over_requests(requests: u64, max: u64) -> ServiceError {
-    let mut error = ServiceError::from_query(QueryError::RequestBudgetExceeded {
-        requests,
-        max,
-        fold_lag: FoldLag::Healthy,
-    });
-    error.message = format!(
-        "the exemplar read stopped after {requests} store requests under a budget of {max}"
-    );
-    error
-}
-
-fn over_bytes(scanned: u64, max: u64) -> ServiceError {
-    let mut error = ServiceError::from_query(QueryError::TooManyBytesScanned { scanned, max });
-    error.message =
-        format!("the exemplar read stopped after {scanned} bytes scanned under a budget of {max}");
-    error
 }
 
 /// The read's spend. A refused segment GET was counted before it reached the

@@ -19,6 +19,8 @@
 #![cfg(feature = "mcp")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/correlate.rs"]
+mod correlate_support;
 #[path = "support/mcp.rs"]
 mod support;
 
@@ -195,6 +197,130 @@ async fn every_tool_call_writes_one_audit_record_per_read() {
         }
     }
     assert_eq!(audited, 10);
+
+    client.cancel().await.expect("client stops");
+    running.shutdown().await.expect("server stops");
+}
+
+/// An alert start of `ravel_correlate_signals` that runs all four phases
+/// writes one record per read, five in all: the alerts read, the logs
+/// describe, the exemplar read, the trace lookup and the logs read. Each names
+/// the tool, the call's one id, the tenant and the caller's subject.
+///
+/// FLIP: dropping `self.audit_subject.as_ref()` from the audit call of
+/// `QueryService::exemplars_run` (`src/service/mod.rs`) leaves the exemplar
+/// record with no subject.
+#[tokio::test]
+async fn an_alert_correlation_audits_each_read_under_the_callers_subject() {
+    use correlate_support::{
+        CHECKOUT, CORRELATE_RULES, HOUR_NS, LATENCY_RULE, MINUTE_NS, Seeder, TRACE_NEW, phase,
+        rules, this_hour_ns,
+    };
+    use ravel_alerting::AlertState::{Firing, Resolved};
+
+    let (store, metrics) = instrumented_memory();
+    let hour = this_hour_ns().await - 2 * HOUR_NS;
+    let at = hour + 30 * MINUTE_NS;
+    let seed = Seeder::new(store.as_ref(), TENANT, rules(CORRELATE_RULES));
+    let id = seed
+        .alert(
+            LATENCY_RULE,
+            &CHECKOUT,
+            &[
+                (hour + MINUTE_NS, Resolved),
+                (hour + 20 * MINUTE_NS, Firing),
+                (hour + 50 * MINUTE_NS, Resolved),
+            ],
+        )
+        .await;
+    seed.exemplars(&CHECKOUT, &[(at, TRACE_NEW)]).await;
+    seed.spans("checkout", "op", &[(TRACE_NEW, 1, at, 1_000, false)])
+        .await;
+    seed.logs("checkout", &[(at, "charge", Some(TRACE_NEW))])
+        .await;
+    seed.turn_on_index_trace_id().await;
+
+    let mut principal =
+        ravel_tenant_resolve::Principal::tenant_only(ravel_types::TenantId::new(TENANT));
+    principal.subject = Some(
+        ravel_tenant_resolve::Subject::new(
+            ravel_tenant_resolve::SubjectSource::StaticToken,
+            "alice",
+        )
+        .expect("a valid subject"),
+    );
+    let mut config = server_config();
+    config.alerting.rules = rules(CORRELATE_RULES);
+    config.tenant_resolver = Arc::new(
+        ravel_tenant_resolve::StaticBearerTokenResolver::with_principals(
+            std::collections::HashMap::from([(TOKEN.to_string(), principal)]),
+        ),
+    );
+    let running = start_with(config, Arc::clone(&store), metrics).await;
+    let client = connect(&running).await;
+
+    let name = "ravel_correlate_signals";
+    let (is_error, envelope) = call(&client, name, json!({"alert_id": id})).await;
+    assert_eq!(is_error, Some(false), "{envelope}");
+    for phase_name in ["resolve", "exemplars", "traces", "logs"] {
+        assert_eq!(phase(&envelope, phase_name)["status"], "ok", "{envelope}");
+    }
+    let query_id = envelope_query_id(name, &envelope);
+    let records = query_audit_records(store.as_ref()).await;
+    let attr = |record, key| audit_attr(record, key).unwrap_or("-").to_string();
+    let mut seen: Vec<(String, String)> = records
+        .iter()
+        .map(|record| {
+            assert_eq!(attr(record, "query.language"), format!("mcp:{name}"));
+            assert_eq!(attr(record, "query.id"), query_id);
+            assert_eq!(attr(record, "query.status"), "ok");
+            assert_eq!(attr(record, "query.tenant"), expected_tenant().to_hex());
+            assert_eq!(
+                (
+                    attr(record, ravel_maintain::ATTR_PRINCIPAL_SUBJECT),
+                    attr(record, ravel_maintain::ATTR_PRINCIPAL_SUBJECT_SOURCE),
+                ),
+                ("alice".to_string(), "static_token".to_string()),
+                "{record:?}"
+            );
+            (
+                attr(record, "query.engine_language"),
+                attr(record, "query.text"),
+            )
+        })
+        .collect();
+    // One call's records are listed in no fixed order.
+    seen.sort();
+    let trace = correlate_support::hex_id(TRACE_NEW);
+    let mut want = [
+        (
+            "sql",
+            format!(
+                "SELECT \"ts_ns\", \"rule_id\", \"state\", \"attrs\" FROM alerts WHERE \"alert_id\" = \
+                 '{id}' ORDER BY \"ts_ns\" DESC, \"writer_epoch\" DESC, \"writer_seq\" DESC, \
+                 \"writer_id\" DESC LIMIT 1000"
+            ),
+        ),
+        (
+            "describe_data",
+            "describe_data signal=logs after_name=None limit=1".to_string(),
+        ),
+        (
+            "exemplars",
+            r#"{__name__="latency_seconds",route="/pay"}"#.to_string(),
+        ),
+        ("sql", ravel_server::traces::trace_statement(&TRACE_NEW)),
+        (
+            "sql",
+            format!(
+                "SELECT * FROM logs WHERE \"trace_id\" IN (X'{trace}') ORDER BY \"ts\", \
+                 \"observed_ts\""
+            ),
+        ),
+    ]
+    .map(|(language, text)| (language.to_string(), text));
+    want.sort();
+    assert_eq!(seen, want);
 
     client.cancel().await.expect("client stops");
     running.shutdown().await.expect("server stops");
