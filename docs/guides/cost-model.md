@@ -583,9 +583,11 @@ fields and the rules.
 bucket, saves a scrape of `/metrics`, sends a fixed workload, waits for the
 background work that follows it, saves a second scrape, and prices the
 difference with [`ravel-cli cost ledger`](inspecting-data.md#cost-ledger). The
-figures below are from GitHub Actions run 52573695004 of
+figures below are from GitHub Actions run 52660548772 of
 `.github/workflows/cost-ledger-run.yml`, dispatched with `store` set to `s3`
-on 2026-12-29, against S3 in eu-central-1.
+on 2026-12-30, against S3 in eu-central-1. It is the second run on that
+bucket; the first, run 52573695004 of 2026-12-29, is named where the two
+differ.
 [Repeating the measurement](#repeating-the-measurement) has the steps of a new
 run, and says which of the tables below it produces.
 
@@ -593,44 +595,43 @@ The workload: 100 log requests of 640 records and 100 metric requests of 500
 series, sent in 9.9 seconds to a server with `--shards 4` and the shipped
 flush cadence, then 40 queries over HTTP. That is 114,000 rows and 24 data
 objects. The script checks 22 figures of the workload against bands written
-down before the run and fails outside them; all 22 passed.
+down before the run and fails outside them; all 22 passed, and so did the 8
+figures of the run's `economics.md`.
 
-The prices are the profile `s3-intra-region-2026` of
+The run is priced twice. The reference prices are the profile
+`s3-intra-region-2026` of
 [the store cost profile](operations/configuration.md): 5,000 nanodollars for a
 PUT, COPY, POST or LIST, 400 for a GET or HEAD, nothing for a DELETE and
-nothing for transfer.
+nothing for transfer. The region's prices are those of
+`scripts/bench/cost-profiles/s3-eu-central-1.toml`, the rates of a bill of
+eu-central-1: 5,400 and 430. The region's total is 8.0 percent above the
+reference total. Use the reference column to compare runs and tasks with each
+other, and price a bill with a profile of your region's rates.
 
-Those are not the prices of the run's region. The bill of eu-central-1
-charges 5,400 nanodollars for a request of the first class and 430 for one of
-the second, so the run's 594 and 703 attempts cost $0.003509890 there, 8
-percent more than the table's total. The dollars below are the profile's:
-compare them with each other, and price a bill with a profile of your
-region's rates.
-
-| Task | PUT | LIST | GET | Request cost |
-|---|---:|---:|---:|---:|
-| ingest | 51 | 4 | 9 | $0.000278600 |
-| resolve and plan (40 queries) | 0 | 200 | 95 | $0.001038000 |
-| maintenance | 0 | 267 | 144 | $0.001392600 |
-| fold | 9 | 32 | 450 | $0.000385000 |
-| control | 14 | 14 | 2 | $0.000140800 |
-| compaction | 0 | 3 | 3 | $0.000016200 |
-| all | 74 | 520 | 703 | $0.003251200 |
+| Task | PUT | LIST | GET | Reference | eu-central-1 |
+|---|---:|---:|---:|---:|---:|
+| ingest | 51 | 4 | 9 | $0.000278600 | $0.000300870 |
+| resolve and plan (40 queries) | 0 | 200 | 95 | $0.001038000 | $0.001120850 |
+| maintenance | 0 | 328 | 196 | $0.001718400 | $0.001855480 |
+| fold | 9 | 35 | 539 | $0.000435600 | $0.000469370 |
+| control | 16 | 16 | 2 | $0.000160800 | $0.000173660 |
+| compaction | 0 | 4 | 4 | $0.000021600 | $0.000023320 |
+| all | 76 | 587 | 845 | $0.003653000 | $0.003943550 |
 
 The counts are attempts, the requests the server sent, retries included; the
 run had none. LIST adds up the plain and the delimited listings.
 
 ### Unit costs
 
-| Unit | Cost | Over |
-|---|---:|---|
-| per billion rows | $2.443860 | the `ingest` task; 114,000 rows admitted to shard buffers |
-| per 1,000 queries | $0.025950 | `resolve`, `plan`, `probe`, `scan`; 40 completed HTTP queries |
-| per retained GiB-month | $0.023000 | the profile's STANDARD price; the tenant held 62 objects and 2,782,127 bytes |
+| Unit | Reference | eu-central-1 | Over |
+|---|---:|---:|---|
+| per billion rows | $2.443860 | $2.639211 | the `ingest` task; 114,000 rows admitted to shard buffers |
+| per 1,000 queries | $0.025950 | $0.028021 | `resolve`, `plan`, `probe`, `scan`; 40 completed HTTP queries |
+| per retained GiB-month | $0.023000 | $0.024500 | the profile's STANDARD price; the tenant held 62 objects and 2,788,810 bytes |
 
-Both request unit costs came out the same to the nanodollar on a local
-S3-compatible store (run 52453132457), because ingest and the queries sent
-the same requests there.
+Both request unit costs are the same to the nanodollar in three runs: this
+one, the first run on the bucket, and one on a local S3-compatible store (run
+52453132457). Ingest and the queries sent the same requests in each.
 
 Read each with its bias, which the ledger prints beside it:
 
@@ -650,7 +651,7 @@ Read each with its bias, which the ledger prints beside it:
 
 Each query's resolve issued 5 LISTs: one per shard over the hours that are
 not yet folded into the catalog, and one of the tenant's pending erasures.
-That is 200 of the run's 520 LISTs and 96 percent of the cost per 1,000
+That is 200 of the run's 587 LISTs and 96 percent of the cost per 1,000
 queries. The count follows `--shards`, not the query's time range. On a
 window that is wholly folded only the erasure listing is left. Whether that
 one can go is an open question, named under [Background](#background).
@@ -661,10 +662,11 @@ its bucket's bill is mostly LIST; see [Measured envelope](#measured-envelope).
 
 ### The idle floor of background work
 
-Maintenance, fold, control and compaction were $0.001934600 of the run's
-$0.003251200, 60 percent. Do not carry that share to a deployment: the run
-lasted about two minutes and ran its loops every 10 seconds, where the
-shipped intervals are 300 seconds.
+Maintenance, fold, control and compaction were $0.002336400 of the run's
+$0.003653000 at the reference prices, 64 percent. Do not carry that share to
+a deployment: the server was up for under two minutes and ran its loops every
+10 seconds, where the shipped intervals are 300 seconds. The first run on the
+bucket had 60 percent, with one maintenance pass fewer between its scrapes.
 
 The run also measured only part of the background work. Its rows were in an
 hour that was not sealed yet, so no fold read their commit records and no
@@ -673,7 +675,7 @@ run has no figure for either.
 
 What it does give is the floor: what one cycle costs when it finds nothing to
 fold or merge. For one maintained tenant at 4 shards, read from the code and
-fitted on this run and the local one:
+fitted on the first run on the bucket and the local one:
 
 | Cycle | Delimited LIST | GET |
 |---|---:|---:|
@@ -681,12 +683,18 @@ fitted on this run and the local one:
 | one fold tick of one signal (three signals tick) | 1 | T + 4 |
 
 T is the number of tenant prefixes in the bucket, whether the server serves
-them or not. The run's bucket held 26, of which the server served one: every
-fold tick and every maintenance pass read the config record of all 26, and
-416 of the 450 `fold` GETs were answered not found. On the local store, with
-one tenant, `fold` sent 70 GETs for the same work. The plain LISTs of a pass
-are not in the table; they grow with the hours that hold data, and this run
-does not give a formula for them.
+them or not. The bucket held 27 in this run, of which the server maintained
+one: every fold tick and every maintenance pass read the config record of all
+27, and 501 of the 539 `fold` GETs were answered not found. On the local
+store, with one tenant, `fold` sent 70 GETs for the same work. The plain LISTs
+of a pass are not in the table; they grow with the hours that hold data, and
+neither run gives a formula for them.
+
+The maintenance row holds on this run too: its 60 delimited LISTs and 196 GETs
+are four passes at T = 27. The fold row is not confirmed by it. The first run
+sent 450 `fold` GETs, 15 times T + 4 at T = 26; this one sent 539, which is
+not a whole multiple of 31. A scrape can fall inside a tick, and the server
+has no counter of ticks to tell, so read the fold row as a fit on one run.
 
 So a server pays this floor at any traffic, and pays for every tenant prefix
 in its bucket on every cycle. Until
@@ -698,16 +706,16 @@ not serve.
 The ledger prices the difference of two scrapes, and the first scrape is taken
 when the server is ready. What the server sent before that is in no table
 above. The counters start at zero with the process, so the first scrape holds
-it: 845 requests of the PUT and LIST class and 756 of the GET class,
-$0.004527400 at the profile's prices. That is more than everything the run
-sent between its scrapes.
+it: 1,014 requests of the PUT and LIST class and 1,052 of the GET class,
+$0.005490800 at the reference prices. That is more than everything the run
+sent between its scrapes. The first run on the bucket had 845 and 756.
 
-Of those requests, 833 LISTs and 722 GETs carry the task `resolve`, and no
+Of those requests, 1,006 LISTs and 998 GETs carry the task `resolve`, and no
 query had been sent yet: they are the cache warmup, which goes
 through the tenant prefixes of the bucket, those that this server did not
-serve included. The warmup stops at a deadline of 10 seconds, and in this run
+serve included. The warmup stops at a deadline of 10 seconds, and in both runs
 it reached it. So the figure is what the warmup sent in 10 seconds on this
-bucket, not what a warmup of all 26 prefixes sends, and it follows the speed
+bucket, not what a warmup of all 27 prefixes sends, and it follows the speed
 of the store. A deployment that restarts its processes often pays it each
 time.
 
@@ -716,8 +724,8 @@ time.
 `cost ledger --bill` joins a billing export of the bucket and reports, per
 request tier, what the provider billed minus what the server counted
 ([Joining a bill](inspecting-data.md#joining-a-bill)). The export delivers a
-usage hour six hours or more after it ends, and the hour of this run had not
-been delivered when this section was written. So this run's figures are
+usage hour six hours or more after it ends, and the hours of the two runs had
+not been delivered when this section was written. So their figures are
 counted and priced, and not yet reconciled.
 
 A bill of the run's hours holds more than the ledger: the start of the server
@@ -779,8 +787,6 @@ runs. The count of `fold` GETs that were answered not found is in the rows of
    [store cost profile](operations/configuration.md); the workflow passes
    `scripts/bench/cost-profiles/s3-<region>.toml` when that file exists, and
    says so when it does not. `economics.md` then has a column for each profile.
-   Run 52573695004 was from before this step, which is why its dollars above
-   are at the reference profile only.
 5. Join the bill, six hours or more after the run: dispatch the same workflow
    with `bill_of_run` set to the run's id. It downloads the run's artifact and
    the billing export and runs `scripts/bench/cost-ledger-run.sh bill`, which
