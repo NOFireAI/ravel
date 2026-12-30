@@ -1249,6 +1249,16 @@ fn record_verdicts(
                     "scrub: read error, not a finding; object skipped until the next rotation"
                 );
             }
+            ScrubResult::NotInCoveringPostings { detail } => {
+                // Content verified but the object is not in the covering
+                // postings (normal for L0 committed after the last fold).
+                // No metric, no finding (#5554).
+                tracing::debug!(
+                    tenant = %tenant.to_hex(), signal = ?signal, shard, object_key = %key,
+                    detail = %detail,
+                    "scrub: verified object not in covering postings; postings tier skipped"
+                );
+            }
         }
     }
 }
