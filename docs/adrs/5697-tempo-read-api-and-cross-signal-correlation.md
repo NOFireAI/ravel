@@ -1,11 +1,11 @@
 # ADR-5697: Tempo-compatible trace read API and cross-signal correlation
 
 Status: Accepted (2026-12-30). Partly implemented: the probe and
-trace-by-id routes of decisions 1 and 2 (#5711), both halves of decision 6
+trace-by-id routes of decisions 1 and 2 (#5711), search and tags of
+decisions 3 and 4 (#5714), both halves of decision 6
 (the SQL window rule, #5709, and the block prune, #5710), and the MCP tool
 of decision 7 (#5712), mounted with the process's own alert rules (the
-shipped-tool amendment below). Not implemented: search and tags (decisions 3 and 4) and the
-`exemplars` table (5).
+shipped-tool amendment below). Not implemented: the `exemplars` table (5).
 Date: 2026-12-30
 Issue: #5697.
 Builds on: ADR-2707 (exact-key index), ADR-3692 (key routing and key
