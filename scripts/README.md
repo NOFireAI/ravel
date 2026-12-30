@@ -186,6 +186,28 @@ connection, a pushed-but-broken main).
   present twice fails the run. Request counts per task and dollars are recorded in
   the same table and not judged. `figures` prints the figures and runs nothing;
   `judge DIR` judges a finished run again.
+  After the judge it writes `economics.md` and `economics.json`: five figures
+  that follow from the ledger, each with a band (the listings of one query's
+  resolve, the request cost of 1,000 queries, the share of it that is listings,
+  the attempts of ingest for each data object, and rows the ledger has twice,
+  which is none), then requests by task and unit
+  costs at each profile, and the requests of the server before the first scrape.
+  A figure outside its band fails the run. `economics DIR` writes both again.
+  With `COST_LEDGER_REGION_PROFILE` set to a store cost profile, such as
+  `scripts/bench/cost-profiles/s3-eu-central-1.toml`, the run is priced a second
+  time into `ledger-region.json` and `ledger-region.md`, and three more figures
+  are judged; without it the script says that it priced with the reference
+  profile only.
+  `bill DIR FILE...` joins the files of one delivery of a billing export with a
+  finished run: `ravel-cli cost ledger --bill` over the hours of `run.txt` (or
+  `COST_LEDGER_BILL_FROM` and `COST_LEDGER_BILL_TO`) and the bucket of
+  `RAVEL_S3_BUCKET`, with the region profile when the run has one. It names the
+  requests before the first scrape as a part of each residual, and puts a band
+  on the rest: tier 1 from -5 to 80 and tier 2 from -5 to 350, or 1000 to 2300
+  and -5 to 500 when the run qualified its bucket. `COST_LEDGER_BILL_BAND_TIER1`
+  and `COST_LEDGER_BILL_BAND_TIER2` replace them. It writes `bill.json` and
+  `bill.md`, sends nothing to the store, and exits with the code of `ravel-cli`,
+  non-zero when a residual is outside its band.
   Environment: `RAVEL_S3_BUCKET`, `RAVEL_S3_REGION`, `RAVEL_S3_ACCESS_KEY` and
   `RAVEL_S3_SECRET_KEY` (required), `RAVEL_S3_ENDPOINT` for a store other than
   AWS, `COST_LEDGER_SERVER` and `COST_LEDGER_CLI` (the binaries; release builds
@@ -207,7 +229,11 @@ connection, a pushed-but-broken main).
   `cost_ledger_run.py` holds the client and the judge.
   `.github/workflows/cost-ledger-run.yml` runs it on dispatch, with `store` set to
   `local` (RustFS in the job) or `s3` (the bench bucket, skipped without its
-  secrets), and on a pull request that touches its path filter, `local` only. It
+  secrets), and on a pull request that touches its path filter, `local` only. A
+  dispatch with `bill_of_run` set to the id of an earlier `s3` run does no run:
+  it downloads that run's artifact and the billing export under the variable
+  `RAVEL_S3_BILLING_EXPORT`, runs `bill`, and uploads the joined report, not the
+  export. It
   first runs the cases, `scripts/bench/cost-ledger-run.test.sh`, on canned
   scrapes and ledgers and a fake server.
 - `scripts/fleet-result-inspect.sh <task-id>`: fetches a dispatched

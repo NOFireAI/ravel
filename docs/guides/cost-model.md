@@ -585,10 +585,9 @@ background work that follows it, saves a second scrape, and prices the
 difference with [`ravel-cli cost ledger`](inspecting-data.md#cost-ledger). The
 figures below are from GitHub Actions run 52573695004 of
 `.github/workflows/cost-ledger-run.yml`, dispatched with `store` set to `s3`
-on 2026-12-29, against S3 in eu-central-1. To reproduce
-them, dispatch the workflow the same way, or run the script with the
-`RAVEL_S3_*` variables of a bucket of yours; its header says what it leaves
-in the bucket.
+on 2026-12-29, against S3 in eu-central-1.
+[Repeating the measurement](#repeating-the-measurement) has the steps that
+produce each table below from a new run.
 
 The workload: 100 log requests of 640 records and 100 metric requests of 500
 series, sent in 9.9 seconds to a server with `--shards 4` and the shipped
@@ -694,6 +693,22 @@ in its bucket on every cycle. Until
 that changes, do not share a bucket between a deployment and tenants it does
 not serve.
 
+### What a start of the server costs
+
+The ledger prices the difference of two scrapes, and the first scrape is taken
+when the server is ready. What the server sent before that is in no table
+above. The counters start at zero with the process, so the first scrape holds
+it: 845 requests of the PUT and LIST class and 756 of the GET class,
+$0.004527400 at the profile's prices. That is more than everything the run
+sent between its scrapes.
+
+Of those requests, 833 LISTs and 722 GETs carry the task `resolve`, and no
+query had been sent yet: they are the cache warmup, which visits
+every tenant prefix in the bucket, the 25 that this server did not serve
+included. As with the idle floor, the figure is that of this bucket and grows
+with its tenant prefixes. A deployment that restarts its processes often pays
+it each time.
+
 ### The bill
 
 `cost ledger --bill` joins a billing export of the bucket and reports, per
@@ -702,6 +717,12 @@ request tier, what the provider billed minus what the server counted
 usage hour six hours or more after it ends, and the hour of this run had not
 been delivered when this section was written. So this run's figures are
 counted and priced, and not yet reconciled.
+
+A bill of the run's hours holds more than the ledger: the start of the server
+above, `ravel-cli store qualify` on a bucket that was never qualified, the
+script's own listings through `ravel-cli`, and what the server sent between
+the second scrape and its exit. The join names the first of these from the
+first scrape and puts a band on the rest.
 
 One run has been compared with a bill, by hand: weekly bench run 52142122005
 of 2026-12-27. Its report counted 144 PUTs, 62,755 LISTs and 102,948 GETs,
@@ -715,12 +736,55 @@ The ledger points at these; none is ranked until a run's bill is joined and
 its residual explained:
 
 - the config read of every tenant prefix on every cycle;
+- the cache warmup of every tenant prefix at each start;
 - requests repeated inside one fold tick or maintenance pass;
 - the erasure listing on every resolve.
 
 The server has no counter of maintenance passes or fold ticks yet, so a
-ledger cannot give the cost per cycle directly. Each of the four has an open
+ledger cannot give the cost per cycle directly. Each of these has an open
 issue, named under [Background](#background).
+
+### Repeating the measurement
+
+Every figure of this section comes from files that one run leaves, so a new
+run replaces them without arithmetic by hand.
+
+1. Dispatch `.github/workflows/cost-ledger-run.yml` with `store` set to `s3`,
+   or run `scripts/bench/cost-ledger-run.sh` with the `RAVEL_S3_*` variables of
+   a bucket of yours. The script's header says what it leaves in the bucket:
+   it deletes nothing, so each run adds a tenant prefix, and the idle floor and
+   the cost of a start grow with them.
+2. Read `judged.md` of the run's artifact. It has the 22 figures of the
+   workload with their bands. A run that fails one is not a measurement.
+3. Read `economics.md`. Its first table judges figures that follow from
+   the ledger and do not depend on how long the run lasted: the listings of one
+   query's resolve (`--shards` + 1), the request cost of 1,000 queries, the
+   share of it that is listings, and the attempts of ingest for each data
+   object. It also checks that the ledger has no row twice. The run fails when one is outside its band, so a change that adds a
+   request to every query or every flush fails here before a bill shows it.
+   The other tables are the ones of this section: requests by task, the unit
+   costs, the background share, and the requests before the first scrape.
+4. Price with the region's rates. The script prices a second time when
+   `COST_LEDGER_REGION_PROFILE` names a
+   [store cost profile](operations/configuration.md); the workflow passes
+   `scripts/bench/cost-profiles/s3-<region>.toml` when that file exists, and
+   says so when it does not. `economics.md` then has a column for each profile.
+   Run 52573695004 was from before this step, which is why its dollars above
+   are at the reference profile only.
+5. Join the bill, six hours or more after the run: dispatch the same workflow
+   with `bill_of_run` set to the run's id. It downloads the run's artifact and
+   the billing export and runs `scripts/bench/cost-ledger-run.sh bill`, which
+   calls `cost ledger --bill` over the hours in `run.txt`. The job fails when
+   what is left of a residual is outside its band. The bands are in the
+   script's header; they are predictions until the first join. Join only hours
+   in which nothing else used the bucket: the weekly bench does, on its
+   schedule.
+
+To compare two runs, compare the judged figures and the unit costs. Compare
+the background tasks only between runs on a bucket with the same number of
+tenant prefixes, and only as the per-cycle floor above: their totals follow
+the length of the run. `cost-ledger-run.sh economics DIR` writes the tables of
+a downloaded run again, and needs no store.
 
 ## Limits of a modeled cost
 
@@ -821,7 +885,8 @@ byte quantities the fetch layer runs on, including the precedence an explicit
 unexplained items in the measured envelope: issue #2686. The cost ledger, the
 task that each store request is counted under, the run on real S3, and the
 rule that savings are ranked only after a run's bill residual is explained:
-ADR-5559. The config read of every tenant prefix on every cycle: issue #5683.
+ADR-5559. The config read of every tenant prefix on every cycle, and the cache
+warmup of every tenant prefix at a start: issue #5683.
 Requests repeated inside one fold tick or maintenance pass: issue #5684. The
 erasure listing on every resolve: issue #5685. Counters of maintenance passes
 and fold ticks: issue #5686.
