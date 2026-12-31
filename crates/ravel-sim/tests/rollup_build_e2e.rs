@@ -826,7 +826,7 @@ fn decoded_rows(built: &BuiltRollupDay) -> BTreeMap<SeriesId, RollupHourRows> {
 /// What one hour of a window is answered from.
 enum Hour {
     Floats(FloatHourRow),
-    Histograms(HistogramHourRow),
+    Histograms(Box<HistogramHourRow>),
     RawFloats(Vec<Sample>),
     RawHistograms(Vec<ravel_promql::HistogramSample>),
 }
@@ -842,7 +842,7 @@ fn window_hours(rows: Option<&RollupHourRows>, points: &[Point], w: RangeWindow)
                 None => {}
                 Some(RollupHourRow::Float(row)) => hours.push(Hour::Floats(library_float_row(row))),
                 Some(RollupHourRow::Histogram(row)) => {
-                    hours.push(Hour::Histograms(library_histogram_row(row)));
+                    hours.push(Hour::Histograms(Box::new(library_histogram_row(row))));
                 }
                 Some(RollupHourRow::MixedKinds) => panic!("a mixed hour is read raw"),
             }

@@ -38,9 +38,10 @@ const FLOAT_SAMPLE_BYTES: u64 = 80;
 /// columns' worth of buffer the unpacking holds beside it.
 const PROVENANCE_SAMPLE_BYTES: u64 = size_of::<SampleProvenance>() as u64 + 2 * 8;
 
-/// Bytes [`PackedProvenance::pack`] holds per sample: the column's copy and
-/// one candidate per codec, each at most 10 bytes a value.
-const PACK_SAMPLE_BYTES: u64 = 8 + 5 * 10;
+/// Bytes [`PackedProvenance::pack`] holds per sample at most: the column's
+/// copy, 8, and what `encode_i64` keeps of its candidates, at most 11 bytes a
+/// value each, in buffers that grow by doubling.
+const PACK_SAMPLE_BYTES: u64 = 128;
 
 /// A source object held whole, with what its series' decode needs of its
 /// catalog.

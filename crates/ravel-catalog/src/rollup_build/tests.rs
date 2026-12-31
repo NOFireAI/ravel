@@ -827,8 +827,8 @@ async fn the_day_s_digests_are_those_of_the_sources_it_read() {
     both.sort_unstable();
     let part = decode_rollup_part(&built.parts[0].bytes).expect("decode");
     assert_eq!(part.hour_sources[0], both);
-    for hour in 1..24 {
-        assert_eq!(part.hour_sources[hour], [b]);
+    for sources in &part.hour_sources[1..] {
+        assert_eq!(*sources, [b]);
     }
     let digests = part
         .hour_sources
