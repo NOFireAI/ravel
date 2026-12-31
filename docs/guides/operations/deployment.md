@@ -1248,6 +1248,12 @@ therefore send each other no slices on either lane. Those slices run
 coordinator-local. The fleet loses parallelism for that deploy, and results do
 not change. After every node runs the new release, fan-out resumes.
 
+A later release moves the version from 5 to 6, when a frame starts to carry the
+temporality of its samples. The rolling deploy onto that release behaves the
+same way between nodes on version 5 and nodes on version 6: no slices between
+them on either lane, coordinator-local slices, the same results, and fan-out
+again once every node runs the new release.
+
 ## Federating to a remote cluster
 
 `--remote-cluster` points this coordinator at another Ravel cluster's fragment
@@ -1270,10 +1276,11 @@ its bound is treated as unavailable. That fails the query unless the remote
 has `skip-unavailable`.
 
 Federation requests carry the `queryfrag` protocol version, and a remote
-refuses a request on another version. The release that moved the version from
-4 to 5 therefore splits federation until both clusters run the same release.
-A cluster on that release and a remote on an earlier one fail every federated
-query with a `Federation` error that names the remote. For a remote with
+refuses a request on another version. A release that moves the version, from 4
+to 5 or from 5 to 6, therefore splits federation until both clusters run the
+same version. Until then a cluster and a remote on different versions fail
+every federated query with a retryable 503, whose message does not name the
+remote. For a remote with
 `skip-unavailable`, the query skips the remote with a partial-coverage
 warning.
 

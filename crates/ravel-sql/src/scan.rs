@@ -995,6 +995,7 @@ mod tests {
         column: Option<Vec<SamplePriority>>,
     ) -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([sid; 16]),
             labels: LabelSet::default(),
             timestamps,

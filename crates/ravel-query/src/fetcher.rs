@@ -733,9 +733,9 @@ pub enum FetchError {
     /// whose window covers `version`.
     #[error("{} (segment {key})", unsupported_version_message(*version))]
     UnsupportedVersion { key: String, version: u32 },
-    /// A matched series holds delta samples, which this build stores and
-    /// compacts but does not evaluate (ADR-5698 decision 3). Not corruption:
-    /// the series is returned as this error rather than read as cumulative.
+    /// A matched series holds delta samples and the caller reads samples as
+    /// cumulative ([`DeltaSeries::Refuse`], ADR-5698). Not corruption: the
+    /// series is returned as this error rather than read as cumulative.
     #[error(
         "series {} in segment {key} has value kind {kind}, which queries do not support",
         series_id.to_hex()
@@ -1150,6 +1150,8 @@ pub struct FetchedSeries {
     /// segment; index in this vec is the "in-page index" tiebreak unless
     /// `per_sample_priorities` is `Some`.
     pub samples: Vec<Sample>,
+    /// The kind the segment stores this series under.
+    pub value_kind: ValueKind,
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
@@ -1173,6 +1175,10 @@ pub struct FetchedSeriesSoa {
     pub labels: LabelSet,
     pub timestamps: Vec<i64>,
     pub values: Vec<f64>,
+    /// The kind the segment stores this series under. Two runs of one series
+    /// are merged and deduplicated only when their temporality agrees
+    /// (ADR-5698 decision 5).
+    pub value_kind: ValueKind,
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
@@ -1194,6 +1200,8 @@ pub struct FetchedHistogramSeries {
     pub labels: LabelSet,
     pub timestamps: Vec<i64>,
     pub values: Vec<HistogramValue>,
+    /// See [`FetchedSeriesSoa::value_kind`].
+    pub value_kind: ValueKind,
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
@@ -3122,6 +3130,9 @@ impl SegmentFetcher {
     /// Units are emitted per level as [`fetch_runs`](Self::fetch_runs)
     /// describes. Histogram-kind series a scalar-only fetch drops are counted
     /// on [`FetchStats::histogram_series_skipped`].
+    ///
+    /// `delta` is the caller's word on delta series: [`DeltaSeries::Refuse`]
+    /// fails the fetch when the matchers select one.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_decoded<E, S>(
         &self,
@@ -3129,6 +3140,7 @@ impl SegmentFetcher {
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
         kinds: PageKinds,
+        delta: DeltaSeries,
         count_stats: bool,
         accounting: &PhaseAccounting,
         mut sink: S,
@@ -3163,7 +3175,9 @@ impl SegmentFetcher {
         .await?;
         // Before `kinds` drops anything: a matched delta series is an error in
         // a scalar-only fetch and in a histogram-only fetch too.
-        refuse_delta_series(key, &selected)?;
+        if delta == DeltaSeries::Refuse {
+            refuse_delta_series(key, &selected)?;
+        }
         let wanted: Vec<&SeriesEntryV4> = selected
             .iter()
             .filter(|e| kinds.wants(e.entry.value_kind))
@@ -3392,6 +3406,7 @@ impl SegmentFetcher {
                 seg_ref,
                 matchers,
                 PageKinds::Scalar,
+                DeltaSeries::Refuse,
                 count_stats,
                 accounting,
                 |scalar, _| {
@@ -3489,6 +3504,7 @@ impl SegmentFetcher {
                         writer_epoch: seg_ref.writer_epoch,
                         writer_seq: seg_ref.writer_seq,
                         per_sample_priorities: concat_priority_column(&entry.per_sample_provenance),
+                        value_kind: entry.entry.value_kind,
                     });
                 }
                 SegmentLevel::L1 { .. } => {
@@ -3531,6 +3547,7 @@ impl SegmentFetcher {
                                 &entry.per_sample_provenance,
                                 run_index,
                             ),
+                            value_kind: entry.entry.value_kind,
                         });
                     }
                 }
@@ -3561,6 +3578,7 @@ impl SegmentFetcher {
             seg_ref,
             matchers,
             PageKinds::Histogram,
+            DeltaSeries::Refuse,
             false,
             accounting,
             |_, histogram| {
@@ -3640,6 +3658,7 @@ impl SegmentFetcher {
                         writer_epoch: seg_ref.writer_epoch,
                         writer_seq: seg_ref.writer_seq,
                         per_sample_priorities: concat_priority_column(&entry.per_sample_provenance),
+                        value_kind: entry.entry.value_kind,
                     });
                 }
                 SegmentLevel::L1 { .. } => {
@@ -3678,6 +3697,7 @@ impl SegmentFetcher {
                                 &entry.per_sample_provenance,
                                 run_index,
                             ),
+                            value_kind: entry.entry.value_kind,
                         });
                     }
                 }
@@ -3703,6 +3723,7 @@ impl SegmentFetcher {
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         count_stats: bool,
         accounting: &PhaseAccounting,
     ) -> Result<(Vec<RunDecode>, FetchStats, Vec<RunHistogramDecode>), FetchError> {
@@ -3714,6 +3735,7 @@ impl SegmentFetcher {
                 seg_ref,
                 matchers,
                 PageKinds::Both,
+                delta,
                 count_stats,
                 accounting,
                 |scalar, histogram| {
@@ -4044,8 +4066,14 @@ impl SegmentFetcher {
     > {
         let phase = PhaseAccounting::pooled_over(accounting);
 
-        self.fetch_soa_and_histograms_phase_accounted(tenant_hash, seg_ref, matchers, &phase)
-            .await
+        self.fetch_soa_and_histograms_phase_accounted(
+            tenant_hash,
+            seg_ref,
+            matchers,
+            DeltaSeries::Refuse,
+            &phase,
+        )
+        .await
     }
 
     /// Phase-split counterpart of
@@ -4060,11 +4088,16 @@ impl SegmentFetcher {
     /// `QueryAccounting` handle, so every GET records straight onto that one
     /// handle (live, as it is issued) and its callers (`ravel-sql`'s direct
     /// calls included) see unchanged pooled numbers.
+    ///
+    /// Crate-internal, as is the streaming form, because only the PromQL path
+    /// may ask for [`DeltaSeries::Return`]: every public sample fetch refuses
+    /// delta series.
     pub(crate) async fn fetch_soa_and_histograms_phase_accounted(
         &self,
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         accounting: &PhaseAccounting,
     ) -> Result<
         (
@@ -4075,7 +4108,7 @@ impl SegmentFetcher {
         FetchError,
     > {
         let (runs, stats, hist_runs) = self
-            .fetch_runs_and_histograms(tenant_hash, seg_ref, matchers, true, accounting)
+            .fetch_runs_and_histograms(tenant_hash, seg_ref, matchers, delta, true, accounting)
             .await?;
         Ok((
             runs.into_iter().map(RunDecode::into_soa).collect(),
@@ -4101,6 +4134,7 @@ impl SegmentFetcher {
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         accounting: &PhaseAccounting,
         mut sink: S,
     ) -> Result<FetchStats, E>
@@ -4113,6 +4147,7 @@ impl SegmentFetcher {
             seg_ref,
             matchers,
             PageKinds::Both,
+            delta,
             true,
             accounting,
             |runs, hist_runs| {
@@ -4177,6 +4212,7 @@ struct RunDecode {
     /// produces). Populated from the catalog's optional provenance columns; the
     /// producer that writes them is issue #315.
     per_sample_priorities: Option<Vec<SamplePriority>>,
+    value_kind: ValueKind,
 }
 
 impl RunDecode {
@@ -4195,6 +4231,7 @@ impl RunDecode {
             writer_epoch: self.writer_epoch,
             writer_seq: self.writer_seq,
             per_sample_priorities: self.per_sample_priorities,
+            value_kind: self.value_kind,
         }
     }
 
@@ -4213,6 +4250,7 @@ impl RunDecode {
             writer_epoch: self.writer_epoch,
             writer_seq: self.writer_seq,
             per_sample_priorities: self.per_sample_priorities,
+            value_kind: self.value_kind,
         }
     }
 }
@@ -4232,6 +4270,7 @@ struct RunHistogramDecode {
     /// `timestamps`/`values`, or `None` for a run-wide-provenance run; see
     /// [`RunDecode::per_sample_priorities`].
     per_sample_priorities: Option<Vec<SamplePriority>>,
+    value_kind: ValueKind,
 }
 
 impl RunHistogramDecode {
@@ -4245,6 +4284,7 @@ impl RunHistogramDecode {
             writer_epoch: self.writer_epoch,
             writer_seq: self.writer_seq,
             per_sample_priorities: self.per_sample_priorities,
+            value_kind: self.value_kind,
         }
     }
 }
@@ -4305,6 +4345,19 @@ fn verify_l1_identity(
     Ok(())
 }
 
+/// What a sample fetch does when its matchers select a series stored under a
+/// delta kind (ADR-5698). Every fetch names its choice; the public ones all
+/// refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeltaSeries {
+    /// Fail with [`FetchError::UnsupportedValueKind`].
+    Refuse,
+    /// Return its runs, tagged with their
+    /// [`value_kind`](FetchedSeriesSoa::value_kind). The caller merges per
+    /// temporality and keeps delta samples out of cumulative arithmetic.
+    Return,
+}
+
 /// Which value kinds' pages a sample fetch decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageKinds {
@@ -4314,8 +4367,8 @@ enum PageKinds {
 }
 
 impl PageKinds {
-    /// Storage shape only: [`refuse_delta_series`] runs first, so a delta kind
-    /// does not reach this filter.
+    /// Storage shape only; [`DeltaSeries`] decides what happens to a delta
+    /// kind.
     fn wants(self, kind: ValueKind) -> bool {
         match self {
             PageKinds::Scalar => !kind.is_histogram(),
@@ -4325,9 +4378,9 @@ impl PageKinds {
     }
 }
 
-/// Refuses the first matched series whose kind is a delta kind. Query
-/// evaluation reads every sample as cumulative, so a delta sample handed to it
-/// would be a wrong answer.
+/// Refuses the first matched series whose kind is a delta kind, for a caller
+/// that reads every sample as cumulative and would answer wrongly from a delta
+/// one.
 fn refuse_delta_series(key: &str, matched: &[SeriesEntryV4]) -> Result<(), FetchError> {
     for entry in matched {
         let kind = entry.entry.value_kind;
@@ -8762,7 +8815,13 @@ mod tests {
         let fetcher = configure(SegmentFetcher::new(backend).with_batch_probe(Arc::clone(&probe)));
         let phase = PhaseAccounting::new();
         let decoded = fetcher
-            .fetch_soa_and_histograms_phase_accounted(tenant_hash, seg_ref, matchers, &phase)
+            .fetch_soa_and_histograms_phase_accounted(
+                tenant_hash,
+                seg_ref,
+                matchers,
+                DeltaSeries::Refuse,
+                &phase,
+            )
             .await
             .map(|(mut scalar, _, mut histogram)| {
                 scalar.sort_by_key(|s| s.series_id.0);

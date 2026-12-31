@@ -1,5 +1,6 @@
 //! The query fold's incremental form of the merge: a level is one series'
-//! samples in ascending timestamp order with one sample per timestamp, and
+//! samples in ascending slot order with one sample per slot, a slot being a
+//! timestamp and a temporality ([`FoldedSample::slot_cmp`]), and
 //! [`push_sample`] and [`merge_into`] keep it so under the order
 //! [`merge_series_runs`](super::merge_series_runs) and
 //! [`merge_histogram_series_runs`](super::merge_histogram_series_runs) use.
@@ -9,7 +10,10 @@
 //! capacity grows the buffer uncharged. [`merge_into`] reports the heap bytes
 //! of the samples it drops.
 
+use std::cmp::Ordering;
+
 use super::runs::{Candidate, RunMergeError, histogram_sort_key, is_greater};
+use super::temporality::Temporality;
 use crate::histogram::{HistogramCounts, HistogramSpan, HistogramValue};
 
 /// `(created_unix_ns, writer_epoch, writer_seq)`: the part of a sample's
@@ -19,7 +23,7 @@ pub type ProvenancePrefix = (i64, u64, u64);
 /// A sample value the fold can rank and charge.
 pub trait FoldValue: Clone {
     /// Whether `(a_priority, a)` is served over `(b_priority, b)` at one
-    /// `(series, ts)` slot.
+    /// `(series, ts, temporality)` slot.
     fn serves_over(
         a_priority: (i64, u64, u64, u32),
         a: &Self,
@@ -68,8 +72,8 @@ impl FoldValue for HistogramValue {
         b: &Self,
     ) -> bool {
         match a_priority.cmp(&b_priority) {
-            std::cmp::Ordering::Equal => histogram_sort_key(a) > histogram_sort_key(b),
-            ordering => ordering == std::cmp::Ordering::Greater,
+            Ordering::Equal => histogram_sort_key(a) > histogram_sort_key(b),
+            ordering => ordering == Ordering::Greater,
         }
     }
 
@@ -90,8 +94,13 @@ impl FoldValue for HistogramValue {
     }
 }
 
+/// The bit of [`FoldedSample::prefix`] set on a delta sample. The other bits
+/// are the prefix table index, so a caller keeps its table shorter than this.
+pub const DELTA_TAG: u32 = 1 << 31;
+
 /// One held sample: its timestamp, value, and dedup priority, the priority's
-/// shared prefix stored as an index into the fold's prefix table.
+/// shared prefix stored as an index into the fold's prefix table, with the
+/// sample's temporality in the index's top bit ([`DELTA_TAG`]).
 #[derive(Debug, Clone)]
 pub struct FoldedSample<V> {
     pub ts: i64,
@@ -100,38 +109,66 @@ pub struct FoldedSample<V> {
     pub value: V,
 }
 
-/// Appends `sample` to `level`, or, when the level's last sample has its
-/// timestamp, keeps the one of the two served over the other. A sample older
-/// than the level's last is [`RunMergeError::NonMonotonicSamples`].
+impl<V> FoldedSample<V> {
+    #[inline]
+    pub fn is_delta(&self) -> bool {
+        self.prefix & DELTA_TAG != 0
+    }
+
+    #[inline]
+    pub fn temporality(&self) -> Temporality {
+        if self.is_delta() {
+            Temporality::Delta
+        } else {
+            Temporality::Cumulative
+        }
+    }
+
+    /// Orders two samples' slots: by timestamp, then cumulative before delta.
+    /// Equal slots compete under the dedup order; different ones never do.
+    #[inline]
+    pub fn slot_cmp(&self, other: &Self) -> Ordering {
+        self.ts
+            .cmp(&other.ts)
+            .then_with(|| self.is_delta().cmp(&other.is_delta()))
+    }
+}
+
+/// Appends `sample` to `level`, or, when the level's last sample has its slot,
+/// keeps the one of the two served over the other. A sample whose slot is
+/// before the last one's is [`RunMergeError::NonMonotonicSamples`].
 #[inline]
 pub fn push_sample<V: FoldValue>(
     prefixes: &[ProvenancePrefix],
     level: &mut Vec<FoldedSample<V>>,
     sample: FoldedSample<V>,
 ) -> Result<(), RunMergeError> {
-    match level.last_mut() {
-        Some(last) if sample.ts < last.ts => {
+    let Some(last) = level.last_mut() else {
+        level.push(sample);
+        return Ok(());
+    };
+    match sample.slot_cmp(last) {
+        Ordering::Less => {
             return Err(RunMergeError::NonMonotonicSamples {
                 prev: last.ts,
                 next: sample.ts,
             });
         }
-        Some(last) if sample.ts == last.ts => {
+        Ordering::Equal => {
             if serves_over(prefixes, &sample, last) {
                 *last = sample;
             }
         }
-        _ => level.push(sample),
+        Ordering::Greater => level.push(sample),
     }
     Ok(())
 }
 
 fn priority<V>(prefixes: &[ProvenancePrefix], s: &FoldedSample<V>) -> (i64, u64, u64, u32) {
-    let (created, epoch, seq) =
-        prefixes
-            .get(s.prefix as usize)
-            .copied()
-            .unwrap_or((i64::MIN, 0, 0));
+    let (created, epoch, seq) = prefixes
+        .get((s.prefix & !DELTA_TAG) as usize)
+        .copied()
+        .unwrap_or((i64::MIN, 0, 0));
     (created, epoch, seq, s.in_page_index)
 }
 
@@ -149,8 +186,8 @@ fn serves_over<V: FoldValue>(
 }
 
 /// The samples [`merge_into`] keeps from `a` and `b`, two sorted runs of
-/// one sample per timestamp: both lengths less the timestamps they share,
-/// which can only lie where their spans overlap.
+/// one sample per slot ([`FoldedSample::slot_cmp`]): both lengths less the
+/// slots they share, which can only lie where their spans overlap.
 pub fn merged_len<V>(a: &[FoldedSample<V>], b: &[FoldedSample<V>]) -> usize {
     let total = a.len() + b.len();
     let (Some(a_first), Some(a_last), Some(b_first), Some(b_last)) =
@@ -172,10 +209,10 @@ pub fn merged_len<V>(a: &[FoldedSample<V>], b: &[FoldedSample<V>]) -> usize {
         let (Some(x), Some(y)) = (a.get(i), b.get(j)) else {
             break;
         };
-        match x.ts.cmp(&y.ts) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
+        match x.slot_cmp(y) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
                 shared += 1;
                 i += 1;
                 j += 1;
@@ -235,10 +272,10 @@ pub fn first_after<V>(run: &[FoldedSample<V>], hi: i64) -> usize {
     }
 }
 
-/// Merges two sorted runs of one sample per timestamp into `out`, sized by
-/// the caller for [`merged_len`] samples, keeping the sample served over
-/// the other where both hold a timestamp, and adds the heap bytes of every
-/// sample it drops to `dropped`.
+/// Merges two sorted runs of one sample per slot ([`FoldedSample::slot_cmp`])
+/// into `out`, sized by the caller for [`merged_len`] samples, keeping the
+/// sample served over the other where both hold a slot, and adds the heap
+/// bytes of every sample it drops to `dropped`.
 pub fn merge_into<V: FoldValue>(
     prefixes: &[ProvenancePrefix],
     a: Vec<FoldedSample<V>>,
@@ -253,15 +290,18 @@ pub fn merge_into<V: FoldValue>(
             (None, None) => break,
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            (Some(x), Some(y)) if x.ts != y.ts => x.ts < y.ts,
-            (Some(x), Some(y)) => {
-                let a_wins = serves_over(prefixes, x, y);
-                let loser = if a_wins { b.next() } else { a.next() };
-                if let Some(loser) = loser {
-                    *dropped = dropped.saturating_add(loser.value.heap_len());
+            (Some(x), Some(y)) => match x.slot_cmp(y) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => {
+                    let a_wins = serves_over(prefixes, x, y);
+                    let loser = if a_wins { b.next() } else { a.next() };
+                    if let Some(loser) = loser {
+                        *dropped = dropped.saturating_add(loser.value.heap_len());
+                    }
+                    a_wins
                 }
-                a_wins
-            }
+            },
         };
         let next = if take_a { a.next() } else { b.next() };
         if let Some(sample) = next {

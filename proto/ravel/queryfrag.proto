@@ -229,11 +229,25 @@ message PartialAggregate {
   optional fixed64 max_bits = 5;   // f64::to_bits when present
 }
 
-// One scalar series: its labels once, then its dedup-ordered runs.
+// What a frame's sample values count (ADR-5698 decision 5). A decoder refuses
+// any other value: reading an unknown one as cumulative would answer a query
+// from samples that are not.
+enum Temporality {
+  // Also what an absent field reads as. Safe because a request is served only
+  // on an exact protocol_version match, so every sender of a version 6 frame
+  // sets the field when the samples are delta.
+  TEMPORALITY_CUMULATIVE = 0;   // running totals, and gauges
+  TEMPORALITY_DELTA = 1;        // each value covers its own interval
+}
+
+// One scalar series: its labels once, then its dedup-ordered runs, all of one
+// temporality. A series stored under both temporalities crosses in separate
+// frames with one series_id, and the coordinator reassembles one series.
 message SeriesFrame {
   bytes series_id = 1;          // 16 bytes; canonical series identity
   repeated Label labels = 2;
   repeated Run runs = 3;
+  Temporality temporality = 4;  // applies to every run
 }
 
 message Label {
@@ -280,6 +294,7 @@ message HistogramFrame {
   bytes series_id = 1;
   repeated Label labels = 2;
   repeated HistogramRun runs = 3;
+  Temporality temporality = 4;  // applies to every run, as on SeriesFrame
 }
 
 message HistogramRun {

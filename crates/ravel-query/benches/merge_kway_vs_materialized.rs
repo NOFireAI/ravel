@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use ravel_segment::merge::{RunPriorities, SeriesRun, YieldBudget, merge_series_runs};
+use ravel_segment::merge::{RunPriorities, SeriesRun, Temporality, YieldBudget, merge_series_runs};
 use ravel_types::Sample;
 
 #[derive(Clone, Copy)]
@@ -93,6 +93,7 @@ fn build() -> Vec<Vec<SeriesRun>> {
                 values,
                 // Distinct created_unix_ns per segment: a real winner each ts.
                 priorities: RunPriorities::RunWide((seg as i64, 1, 1)),
+                temporality: Temporality::Cumulative,
             });
         }
         series.push(runs);

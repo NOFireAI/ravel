@@ -75,10 +75,13 @@ mod queryfrag_tests {
 
     use prost::Message;
 
-    use super::queryfrag::v1::{FetchResponse, Label, Run, SeriesFrame, fetch_response::Frame};
+    use super::queryfrag::v1::{
+        FetchResponse, Label, Run, SeriesFrame, Temporality, fetch_response::Frame,
+    };
 
     /// A series frame carrying pathological value bits and negative timestamp
-    /// deltas round-trips with every value bit and delta preserved exactly.
+    /// deltas round-trips with every value bit and delta preserved exactly, and
+    /// with its temporality.
     #[test]
     fn series_frame_preserves_value_bits_and_negative_deltas() {
         // The NaN staleness marker (0x7ff0000000000002), quiet/signaling NaNs
@@ -111,6 +114,7 @@ mod queryfrag_tests {
                 value_bits: value_bits.clone(),
                 ..Default::default()
             }],
+            temporality: Temporality::Delta as i32,
         };
         let response = FetchResponse {
             frame: Some(Frame::Series(frame)),
@@ -123,6 +127,7 @@ mod queryfrag_tests {
             panic!("expected a series frame");
         };
         assert_eq!(series.series_id, vec![7u8; 16]);
+        assert_eq!(series.temporality, Temporality::Delta as i32);
         assert_eq!(series.runs.len(), 1);
         let run = &series.runs[0];
         assert_eq!(run.created_unix_ns, -42);

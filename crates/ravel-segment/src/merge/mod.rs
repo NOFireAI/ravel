@@ -10,16 +10,22 @@
 mod level;
 mod order;
 mod runs;
+mod temporality;
 
 pub use level::{
-    FoldValue, FoldedSample, ProvenancePrefix, first_after, first_at_least, merge_into, merged_len,
-    push_sample,
+    DELTA_TAG, FoldValue, FoldedSample, ProvenancePrefix, first_after, first_at_least, merge_into,
+    merged_len, push_sample,
 };
 pub use order::{DedupKey, serves_over};
 pub use runs::{
     HistogramSeriesRun, HistogramSortKey, RunMergeError, RunPriorities, SeriesRun, YieldBudget,
     histogram_sort_key, merge_histogram_series_runs, merge_series_runs,
 };
+pub use temporality::{Temporality, TemporalityRun, TemporalityRuns, temporality_of};
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod delta_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -37,6 +43,7 @@ mod tests {
             timestamps: samples.iter().map(|s| s.0).collect(),
             values: samples.iter().map(|s| f64::from_bits(s.1)).collect(),
             priorities: RunPriorities::RunWide((created, 1, 1)),
+            temporality: Temporality::Cumulative,
         }
     }
 

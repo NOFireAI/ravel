@@ -5408,7 +5408,10 @@ carries the decrease-specific straggler slack window.
 
 ## Cross-segment duplicate samples
 
-Queries dedup by (series_id, ts) under the provenance order
+PromQL queries dedup by (series_id, ts, temporality), so a cumulative and a
+delta sample at one timestamp are not duplicates of each other (ADR-5698
+decision 5). SQL refuses a delta series and dedups cumulative samples by
+(series_id, ts). Both use the provenance order
 (commit created_unix_ns, writer_epoch, writer_seq, in-page index); the
 greatest wins. Values compare by f64 bit pattern (ADR-0010 §5). The primary
 key `created_unix_ns` is the flush-open clock reading; each ingest shard actor

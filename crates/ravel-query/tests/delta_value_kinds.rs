@@ -1,8 +1,8 @@
-//! RSEG 8 on the query path (ADR-5698 decision 3). A series stored under a
-//! delta kind is a typed [`FetchError::UnsupportedValueKind`] on every sample
-//! read, never samples: evaluation reads a sample as cumulative. Nothing
-//! writes a delta kind in production, so the segment writer builds the
-//! objects here.
+//! RSEG 8 on the query path (ADR-5698). A series stored under a delta kind is
+//! a typed [`FetchError::UnsupportedValueKind`] on every public sample fetch,
+//! whose callers read a sample as cumulative. The PromQL engine reads delta
+//! samples tagged as such, and evaluation refuses them. Nothing writes a delta
+//! kind in production, so the segment writer builds the objects here.
 //!
 //! Cumulative series read the same from an RSEG 7 and an RSEG 8 object.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -238,26 +238,146 @@ async fn instant(
         .map(|(value, _)| value)
 }
 
-/// PromQL over a delta series is the typed error through the engine, for a
-/// bare selector and under `rate`, while a query of the cumulative series in
-/// the same object is answered.
+async fn range(
+    store: &Arc<MemoryStore>,
+    query: &str,
+    tokens: &[CommitToken],
+) -> Result<Value, QueryError> {
+    let backend: Arc<dyn ObjectStoreBackend> = store.clone();
+    let t_ms = T / 1_000_000;
+    QueryEngine::new(catalog(store), backend, EngineConfig::default())
+        .range(
+            TenantId::new(TENANT).hash(),
+            query,
+            t_ms - 120_000,
+            t_ms,
+            30_000,
+            tokens,
+            NOW,
+            Duration::from_secs(30),
+        )
+        .await
+        .map(|(value, _)| value)
+}
+
+fn answered(value: &Value) -> usize {
+    match value {
+        Value::Vector(v) => v.len(),
+        Value::Matrix(m) => m.len(),
+        other => panic!("expected a vector or a matrix, got {other:?}"),
+    }
+}
+
+/// Every way a query reads samples refuses a delta series, scalar and
+/// histogram, in an instant and in a range query, with the evaluator's typed
+/// error, which renders as the text the fetch refusal has. The same query over
+/// the cumulative neighbour in the same object is answered.
 #[tokio::test]
-async fn promql_refuses_a_delta_series_and_answers_its_neighbour() {
-    for kind in DELTA_KINDS {
+async fn promql_still_refuses_a_delta_series() {
+    // Each query, with the series its instant form answers over the scalar and
+    // over the histogram neighbour. `None` is a query over histograms that is
+    // refused for their shape. The delta histogram is still refused for its
+    // temporality there, which is checked first.
+    let queries: [(&str, Option<usize>, Option<usize>); 21] = [
+        ("SERIES", Some(1), Some(1)),
+        ("SERIES offset -1ms", Some(1), Some(1)),
+        ("SERIES @ 1000", Some(1), Some(1)),
+        ("-SERIES", Some(1), Some(1)),
+        ("sum(SERIES)", Some(1), Some(1)),
+        ("absent(SERIES)", Some(0), Some(0)),
+        ("histogram_quantile(0.9, SERIES)", Some(0), Some(1)),
+        ("rate(SERIES[5m])", Some(1), Some(1)),
+        ("increase(SERIES[5m])", Some(1), Some(1)),
+        ("irate(SERIES[5m])", Some(1), Some(1)),
+        ("resets(SERIES[5m])", Some(1), Some(1)),
+        ("sum_over_time(SERIES[5m])", Some(1), Some(1)),
+        ("count_over_time(SERIES[5m])", Some(1), Some(1)),
+        ("last_over_time(SERIES[5m])", Some(1), Some(1)),
+        ("present_over_time(SERIES[5m])", Some(1), Some(1)),
+        ("absent_over_time(SERIES[5m])", Some(0), Some(0)),
+        ("predict_linear(SERIES[5m], 60)", Some(1), Some(0)),
+        ("quantile_over_time(0.5, SERIES[5m])", Some(1), Some(0)),
+        ("sum(rate(SERIES[5m]))", Some(1), Some(1)),
+        ("count_over_time(SERIES[5m:1s])", Some(1), None),
+        ("sum(SERIES) / count(SERIES)", Some(1), Some(1)),
+    ];
+    for delta in DELTA_KINDS {
+        let cumulative = if delta.is_histogram() {
+            ValueKind::Histogram
+        } else {
+            ValueKind::Scalar
+        };
         let store = Arc::new(MemoryStore::new());
-        let inputs = vec![series("c", ValueKind::Scalar), series("d", kind)];
+        let inputs = vec![series("c", cumulative), series("d", delta)];
         let tokens = [publish(&store, 1, SegmentVersion::V8, inputs).await];
-        for query in ["d", "rate(d[5m])"] {
-            match instant(&store, query, &tokens).await {
-                Err(QueryError::Fetch(err)) => assert_refused::<()>(Err(err), kind),
-                other => panic!("{query}: expected {kind} refused, got {other:?}"),
+        for (query, scalar_answer, histogram_answer) in queries {
+            let answer = if delta.is_histogram() {
+                histogram_answer
+            } else {
+                scalar_answer
+            };
+            let (c, d) = (query.replace("SERIES", "c"), query.replace("SERIES", "d"));
+            for (form, refused, neighbour) in [
+                (
+                    "instant",
+                    instant(&store, &d, &tokens).await,
+                    instant(&store, &c, &tokens).await,
+                ),
+                (
+                    "range",
+                    range(&store, &d, &tokens).await,
+                    range(&store, &c, &tokens).await,
+                ),
+            ] {
+                let err = refused.expect_err(&d);
+                match &err {
+                    QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { value_kind }) => {
+                        assert_eq!(*value_kind, delta.to_string(), "{form} {d}");
+                    }
+                    other => panic!("{form} {d}: expected {delta} refused, got {other:?}"),
+                }
+                assert_eq!(
+                    err.to_string(),
+                    ravel_query::unsupported_value_kind_message(delta)
+                );
+                let Some(answer) = answer else {
+                    let shape = neighbour.expect_err(&c);
+                    assert!(
+                        matches!(
+                            shape,
+                            QueryError::Eval(ravel_promql::Error::Unsupported { .. })
+                        ),
+                        "{form} {c}: {shape:?}"
+                    );
+                    continue;
+                };
+                let value = neighbour.unwrap_or_else(|e| panic!("{form} {c}: {e}"));
+                // `QueryEngine::range` returns floats only, so a histogram
+                // result is answered there without a series, and `absent` is 1
+                // at the steps before the samples.
+                if form == "instant" || (!cumulative.is_histogram() && answer == 1) {
+                    assert_eq!(answered(&value), answer, "{form} {c}");
+                }
             }
         }
-        let Value::Vector(vector) = instant(&store, "c", &tokens).await.expect("instant") else {
-            panic!("a selector returns a vector");
-        };
-        assert_eq!(vector.len(), 1);
-        assert_eq!(vector[0].value.to_bits(), 2.5f64.to_bits());
+    }
+}
+
+/// The refusal is per window: a query whose window holds none of a series'
+/// delta samples reads the series as it is, here without a sample, while the
+/// object holding them was still selected.
+#[tokio::test]
+async fn a_window_without_a_delta_sample_is_answered() {
+    let store = Arc::new(MemoryStore::new());
+    let inputs = vec![
+        series("c", ValueKind::Scalar),
+        series("d", ValueKind::DeltaScalar),
+    ];
+    let tokens = [publish(&store, 1, SegmentVersion::V8, inputs).await];
+    for query in ["d offset 1m", "c or d offset 1m"] {
+        let value = instant(&store, query, &tokens).await.expect("instant");
+        let want = usize::from(query.starts_with('c'));
+        assert_eq!(answered(&value), want, "{query}");
     }
 }
 

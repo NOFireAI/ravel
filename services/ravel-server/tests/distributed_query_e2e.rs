@@ -1641,6 +1641,7 @@ impl ravel_query::distrib::proto::series_fetch_server::SeriesFetch for MockWorke
 fn series_frame(series_id: [u8; 16]) -> pb::FetchResponse {
     pb::FetchResponse {
         frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: series_id.to_vec(),
             labels: vec![pb::Label {
                 name: "__name__".to_string(),

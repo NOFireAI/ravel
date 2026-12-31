@@ -6,7 +6,7 @@
 //! segment fetcher needs: the value-kind check and the histogram conversion.
 
 use ravel_segment::merge::{
-    HistogramSeriesRun, RunMergeError, RunPriorities, SeriesRun, YieldBudget,
+    HistogramSeriesRun, RunMergeError, RunPriorities, SeriesRun, Temporality, YieldBudget,
     merge_histogram_series_runs, merge_series_runs,
 };
 use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ValueKind};
@@ -56,8 +56,9 @@ pub struct MergedSeries {
 /// Why [`merge_series`] returned no samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SeriesMergeError {
-    /// The query path refuses a delta series in its segment fetcher, before
-    /// the merge, which would read its samples as cumulative.
+    /// The result does not say which samples are delta, so a caller would read
+    /// them as cumulative. A PromQL query merges delta samples tagged as such,
+    /// and its evaluator refuses a window holding one (ADR-5698).
     #[error("a run of the series has value kind {}, and the merge takes no delta samples", kind.wire_name())]
     DeltaKind { kind: ValueKind },
     #[error("a run of value kind {} carries the other kind's values", kind.wire_name())]
@@ -147,11 +148,13 @@ pub fn merge_series(runs: Vec<SourceRun>) -> Result<MergedSeries, SeriesMergeErr
                 timestamps,
                 values,
                 priorities,
+                temporality: Temporality::Cumulative,
             }),
             (true, RunValues::Histogram(values)) => histogram.push(HistogramSeriesRun {
                 timestamps,
                 values,
                 priorities,
+                temporality: Temporality::Cumulative,
             }),
             _ => return Err(SeriesMergeError::KindValuesMismatch { kind }),
         }

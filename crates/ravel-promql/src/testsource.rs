@@ -64,10 +64,7 @@ impl TestSource {
             .collect();
         samples.sort_by_key(|s| s.ts_ns);
 
-        self.series.push(SeriesData {
-            labels: label_set,
-            samples,
-        });
+        self.series.push(SeriesData::cumulative(label_set, samples));
         Ok(self)
     }
 
@@ -99,12 +96,34 @@ impl TestSource {
             .collect();
         samples.sort_by_key(|s| s.ts_ns);
 
-        self.histogram_series.push(HistogramSeriesData {
-            labels: label_set,
-            samples,
-        });
+        self.histogram_series
+            .push(HistogramSeriesData::cumulative(label_set, samples));
         Ok(self)
     }
+
+    /// Add one series as built, for one holding delta samples.
+    pub fn with_series_data(mut self, series: SeriesData) -> Self {
+        self.series.push(series);
+        self
+    }
+
+    /// Histogram counterpart to [`TestSource::with_series_data`].
+    pub fn with_histogram_series_data(mut self, series: HistogramSeriesData) -> Self {
+        self.histogram_series.push(series);
+        self
+    }
+}
+
+/// The indexes of `samples`, ascending by timestamp, inside the inclusive
+/// `window`.
+fn in_window<T>(
+    samples: &[T],
+    ts_ns: impl Fn(&T) -> i64,
+    window: TimeRange,
+) -> std::ops::Range<usize> {
+    let lo = samples.partition_point(|s| ts_ns(s) < window.start_ns);
+    let hi = samples.partition_point(|s| ts_ns(s) <= window.end_ns);
+    lo..hi.max(lo)
 }
 
 impl SeriesSource for TestSource {
@@ -117,20 +136,7 @@ impl SeriesSource for TestSource {
             .series
             .iter()
             .filter(|s| matchers::matches_series(matchers, &s.labels))
-            .map(|s| {
-                let samples = s
-                    .samples
-                    .iter()
-                    .filter(|sample| {
-                        sample.ts_ns >= window.start_ns && sample.ts_ns <= window.end_ns
-                    })
-                    .copied()
-                    .collect();
-                SeriesData {
-                    labels: s.labels.clone(),
-                    samples,
-                }
-            })
+            .map(|s| s.slice(in_window(&s.samples, |sample| sample.ts_ns, window)))
             .collect();
         Ok(out)
     }
@@ -144,20 +150,7 @@ impl SeriesSource for TestSource {
             .histogram_series
             .iter()
             .filter(|s| matchers::matches_series(matchers, &s.labels))
-            .map(|s| {
-                let samples = s
-                    .samples
-                    .iter()
-                    .filter(|sample| {
-                        sample.ts_ns >= window.start_ns && sample.ts_ns <= window.end_ns
-                    })
-                    .cloned()
-                    .collect();
-                HistogramSeriesData {
-                    labels: s.labels.clone(),
-                    samples,
-                }
-            })
+            .map(|s| s.slice(in_window(&s.samples, |sample| sample.ts_ns, window)))
             .collect();
         Ok(out)
     }

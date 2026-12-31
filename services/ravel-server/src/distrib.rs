@@ -5973,6 +5973,7 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
         series_id[..8].copy_from_slice(&(index as u64).to_be_bytes());
         pb::FetchResponse {
             frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+                temporality: pb::Temporality::Cumulative as i32,
                 series_id: series_id.to_vec(),
                 labels: vec![pb::Label {
                     name: "__name__".to_string(),

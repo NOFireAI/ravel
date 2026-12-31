@@ -53,6 +53,7 @@ pub use matchers::{from_ast_matcher, from_ast_matchers, has_or_group, matches_se
 pub use plan::{
     PlanAnchor, PlannedSelector, SelectorPlan, plan_selectors, plan_selectors_with_rows,
 };
+pub use ravel_segment::merge::{Temporality, TemporalityRun, TemporalityRuns, temporality_of};
 pub use redact::{RedactError, audit_token, redact};
 pub use source::{
     HistogramSample, HistogramSeriesData, LabelMatcher, MatchOp, MatcherError, SeriesData,

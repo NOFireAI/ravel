@@ -524,7 +524,7 @@ refused rows are lost after the acknowledgement and counted under the
 | After commit PUT, before marker PUT | present | present | no | visible; any client retry stores a duplicate (see above), keyed or not, because no marker exists yet |
 | After marker PUT, before ack (keyed logs and spans only) | present | present | no | visible; a keyed retry replays the marker and stores nothing new, since the marker PUT precedes the ack; an unkeyed retry stores a duplicate |
 | After ack | present | present | yes | durable and visible |
-| Ack round times out (flush still running) | present if the flush later succeeds | present if the flush later succeeds | no (retryable timeout) | client gets a retryable timeout with no token; each shard's flush keeps running and may commit *after* the client gave up, or may still fail or be abandoned. If it commits, the data is durable and query-visible but its token is unobservable to that client. The retry relies on dedup, not on the ack: metrics collapse the re-ingest by `(series_id, ts)`; logs and spans have no query-time dedup, so a retry duplicates the rows/spans. An idempotency key does not cover this commit either: the marker is written only after a write the router acknowledged in full, so a keyed retry of a timed-out write re-ingests exactly like an unkeyed one, and the key starts deduplicating only from the first retry that fully succeeds (metrics have no key). |
+| Ack round times out (flush still running) | present if the flush later succeeds | present if the flush later succeeds | no (retryable timeout) | client gets a retryable timeout with no token; each shard's flush keeps running and may commit *after* the client gave up, or may still fail or be abandoned. If it commits, the data is durable and query-visible but its token is unobservable to that client. The retry relies on dedup, not on the ack: metrics collapse the re-ingest by `(series_id, ts, temporality)` (a retry repeats each sample's temporality; see "Duplicates and idempotency"); logs and spans have no query-time dedup, so a retry duplicates the rows/spans. An idempotency key does not cover this commit either: the marker is written only after a write the router acknowledged in full, so a keyed retry of a timed-out write re-ingests exactly like an unkeyed one, and the key starts deduplicating only from the first retry that fully succeeds (metrics have no key). |
 
 ## Partial multi-shard commits
 
@@ -544,7 +544,8 @@ error when none is retryable; on logs and spans it is the first shard error in
 shard order. On metrics the error message ends by saying that part of the
 request was committed. A retry re-ingests the shards that already
 committed, and dedup is what keeps that honest: metrics collapse the re-ingest
-by `(series_id, ts)`, so it is harmless; logs and spans have no query-time
+by `(series_id, ts, temporality)`, and a retry repeats each sample's
+temporality, so it is harmless; logs and spans have no query-time
 dedup, so the retry duplicates the durable siblings' rows/spans, with or
 without an idempotency key: a partial multi-shard commit writes no idempotency
 marker even on logs and spans, for the reason given under "Opt-in client
@@ -559,7 +560,9 @@ durable-sibling count at `warn` with the tenant hash instead, and the bulk
 
 - Delivery model is at-least-once. A client retry after a lost ack re-ingests
   the batch; both copies are stored.
-- For **metrics**, this is harmless: queries dedup by `(series_id, ts)`, so a
+- For **metrics**, this is harmless: PromQL dedups by `(series_id, ts,
+  temporality)`, and SQL, which refuses a delta series, by `(series_id, ts)`. A
+  retry repeats each sample's temporality, so a
   retried sample collapses exactly as Prometheus would if scraped twice
   (PromQL takes the last value at a timestamp; identical duplicates are
   harmless, differing values at the same timestamp are last-write-wins per
@@ -573,7 +576,8 @@ durable-sibling count at `warn` with the tenant hash instead, and the bulk
   handed to the current shard generation at flush open (see Online
   resharding), has its rows stored anyway, by a later flush, so a client
   retry stores them twice. Metrics collapse the
-  copy at query time by `(series_id, ts)`; for logs and spans it is
+  copy at query time by `(series_id, ts, temporality)` (by `(series_id, ts)` in
+  SQL, which refuses a delta series); for logs and spans it is
   user-visible duplication, and an idempotency key does not prevent it, since
   no marker is written for a write that was never acknowledged.
 - Writer-side retries of the same flush are idempotent by construction:

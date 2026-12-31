@@ -57,7 +57,9 @@ use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, TimeRange};
 
 use crate::histogram::TimedHistogram;
 use crate::matchers;
-use crate::selector_cache::{CachedSelector, CachedSeries, SelectorCache, SelectorKey};
+use crate::selector_cache::{
+    CachedSelector, CachedSeries, SelectorCache, SelectorKey, refuse_delta_samples,
+};
 use crate::source::{LabelMatcher, MatchOp, SeriesSource, SourceError};
 
 /// Nanoseconds per millisecond.
@@ -425,6 +427,10 @@ pub enum Error {
     Parse(String),
     #[error("unsupported PromQL construct: {construct}")]
     Unsupported { construct: String },
+    /// A read window holds a sample of this stored value kind, which
+    /// evaluation has no semantics for.
+    #[error("a matched series has value kind {value_kind}, which queries do not support")]
+    UnsupportedValueKind { value_kind: &'static str },
     #[error("series source error: {0}")]
     Source(#[from] SourceError),
     #[error("time value out of range")]
@@ -1214,7 +1220,8 @@ impl Evaluator {
             source.query(&selector_matchers, w)
         })?;
         let mut out = Vec::with_capacity(series.len());
-        for (labels, samples) in series.slices(window) {
+        for slice in series.slices(window) {
+            let (labels, samples) = slice?;
             if let Some((value, orig_sample_ts_ns)) =
                 pick_sample(samples, sel_ts_ns, self.lookback_delta_ns)
             {
@@ -1234,7 +1241,8 @@ impl Evaluator {
         let hist_series = ctx.selector_read(&selector_matchers, vs, window, eval_ts_ns, |w| {
             source.query_histograms(&selector_matchers, w)
         })?;
-        for (labels, samples) in hist_series.slices(window) {
+        for slice in hist_series.slices(window) {
+            let (labels, samples) = slice?;
             if let Some((value, orig_sample_ts_ns)) =
                 pick_histogram(samples, sel_ts_ns, self.lookback_delta_ns)
             {
@@ -1275,7 +1283,8 @@ impl Evaluator {
             source.query(&selector_matchers, w)
         })?;
         let mut out = Vec::with_capacity(series.len());
-        for (labels, samples) in series.slices(window) {
+        for slice in series.slices(window) {
+            let (labels, samples) = slice?;
             // The window fetched from storage is inclusive on both ends
             // (`TimeRange`'s own contract); a matrix selector's window is
             // left-open like the instant lookback window, so the exclusive
@@ -1426,7 +1435,8 @@ impl Evaluator {
             source.query_histograms(&selector_matchers, w)
         })?;
         let mut out = Vec::with_capacity(series.len());
-        for (labels, samples) in series.slices(window) {
+        for slice in series.slices(window) {
+            let (labels, samples) = slice?;
             let samples: Vec<crate::histogram::TimedHistogram> = samples
                 .iter()
                 .filter(|sample| sample.ts_ns > window_start)
@@ -1500,7 +1510,12 @@ impl Evaluator {
 
         let series = source.query(&selector_matchers, window)?;
         let mut out = Vec::with_capacity(series.len());
+        let lookback_windows = || {
+            grid.iter()
+                .map(|(_, sel_ts)| (sel_ts.saturating_sub(self.lookback_delta_ns), *sel_ts))
+        };
         for s in series {
+            refuse_delta_samples(&s, lookback_windows())?;
             let mut samples = Vec::new();
             for (reported_ts, sel_ts) in &grid {
                 if let Some((value, _orig_sample_ts_ns)) =
@@ -1526,6 +1541,7 @@ impl Evaluator {
         // across every grid step.
         let hist_series = source.query_histograms(&selector_matchers, window)?;
         for s in hist_series {
+            refuse_delta_samples(&s, lookback_windows())?;
             let mut samples = Vec::new();
             for (reported_ts, sel_ts) in &grid {
                 if let Some((histogram, _orig_sample_ts_ns)) =
@@ -1615,7 +1631,12 @@ impl Evaluator {
 
         let series = source.query(&selector_matchers, window)?;
         let mut out = Vec::with_capacity(series.len());
+        let step_windows = || {
+            grid.iter()
+                .map(|(_, sel_ts, window_start)| (*window_start, *sel_ts))
+        };
         for s in series {
+            refuse_delta_samples(&s, step_windows())?;
             // Staleness does not depend on the current step's window, so it
             // is filtered once per series up front; the cursor below then
             // only has to track the left-open/right-closed window bounds.
@@ -1671,6 +1692,7 @@ impl Evaluator {
         // histogram reduction, a float such as `count_over_time`, or a drop).
         let hist_series = source.query_histograms(&selector_matchers, window)?;
         for s in hist_series {
+            refuse_delta_samples(&s, step_windows())?;
             let live: Vec<TimedHistogram> =
                 s.samples.into_iter().map(|h| (h.ts_ns, h.value)).collect();
 
@@ -1990,6 +2012,11 @@ fn align_up_to_step(target_ns: i64, step_ns: i64) -> Result<i64, Error> {
 /// competing rule, so it agrees with the engine's dedup; with a deduped input
 /// the run is a single sample and the scan is a no-op.
 ///
+/// A cumulative and a delta sample may share a ts and are not duplicates, and
+/// this rule must not choose between them. A caller refuses a window holding a
+/// delta sample first ([`refuse_delta_samples`]); issue #5719 defines the
+/// answer.
+///
 /// If the resolved sample is a Prometheus staleness marker
 /// ([`STALE_NAN_BITS`]) the series is absent from that sample forward, so
 /// this returns `None`. A later real sample supersedes the marker and is
@@ -2086,6 +2113,146 @@ pub(crate) fn signed_offset_ns(
     };
     let ns = i64::try_from(duration.as_nanos()).map_err(|_| Error::TimeOverflow)?;
     ns.checked_mul(sign).ok_or(Error::TimeOverflow)
+}
+
+/// The four reads that serve a whole grid from one fetch refuse a delta sample
+/// by each step's own left-open window, not by the window they fetched.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod whole_grid_delta_tests {
+    use ravel_segment::merge::{Temporality, TemporalityRuns};
+
+    use super::*;
+    use crate::histogram::{FloatHistogram, ResetHint, Span};
+    use crate::source::{HistogramSample, HistogramSeriesData, SeriesData};
+    use crate::testsource::TestSource;
+
+    const S: i64 = 1_000_000_000;
+    /// Seconds. The windows of the steps 100, 160 and 220 are `(90, 100]`,
+    /// `(150, 160]` and `(210, 220]`, as a lookback and as a range.
+    const WINDOW: i64 = 10;
+    const CUMULATIVE: [i64; 6] = [92, 100, 153, 155, 212, 219];
+    /// Delta samples no step reads: in a gap between two windows, and at the
+    /// open left end of the first and of the second window.
+    const OUTSIDE: [i64; 5] = [90, 101, 130, 149, 150];
+    /// Delta samples a step reads: just inside a window's left end, in its
+    /// middle beside a cumulative sample, and at its closed right end.
+    const INSIDE: [i64; 5] = [91, 151, 155, 160, 220];
+
+    fn labels() -> LabelSet {
+        LabelSet::new(vec![Label {
+            name: METRIC_NAME_LABEL.to_string(),
+            value: "m".to_string(),
+        }])
+        .expect("valid labels")
+    }
+
+    /// `(ts_ns, value, temporality)` of [`CUMULATIVE`] and of a delta sample
+    /// at `delta`, in the order a source gives them.
+    fn samples(delta: Option<i64>) -> (Vec<(i64, f64)>, TemporalityRuns) {
+        let mut all: Vec<(i64, Temporality)> = CUMULATIVE
+            .iter()
+            .map(|&ts| (ts, Temporality::Cumulative))
+            .chain(delta.map(|ts| (ts, Temporality::Delta)))
+            .collect();
+        all.sort();
+        let mut runs = TemporalityRuns::cumulative();
+        for (index, &(_, temporality)) in all.iter().enumerate() {
+            runs.push(index, temporality);
+        }
+        (
+            all.iter().map(|&(ts, _)| (ts * S, ts as f64)).collect(),
+            runs,
+        )
+    }
+
+    fn scalar_source(delta: Option<i64>) -> TestSource {
+        let (samples, runs) = samples(delta);
+        let samples = samples
+            .into_iter()
+            .map(|(ts_ns, value)| Sample { ts_ns, value })
+            .collect();
+        TestSource::new().with_series_data(SeriesData::with_temporality(labels(), samples, runs))
+    }
+
+    fn histogram_source(delta: Option<i64>) -> TestSource {
+        let (samples, runs) = samples(delta);
+        let samples = samples
+            .into_iter()
+            .map(|(ts_ns, sum)| HistogramSample {
+                ts_ns,
+                value: FloatHistogram {
+                    counter_reset_hint: ResetHint::Gauge,
+                    scale: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0.0,
+                    count: 2.0,
+                    sum,
+                    positive_spans: vec![Span {
+                        offset: 1,
+                        length: 1,
+                    }],
+                    negative_spans: Vec::new(),
+                    positive_buckets: vec![2.0],
+                    negative_buckets: Vec::new(),
+                    custom_values: Vec::new(),
+                },
+            })
+            .collect();
+        TestSource::new().with_histogram_series_data(HistogramSeriesData::with_temporality(
+            labels(),
+            samples,
+            runs,
+        ))
+    }
+
+    fn range(source: &TestSource, query: &str) -> Result<RangeValue, Error> {
+        Evaluator::new()
+            .with_lookback_delta(std::time::Duration::from_secs(WINDOW.unsigned_abs()))
+            .expect("lookback")
+            .eval_range_hist_annotated(source, query, 100_000, 220_000, 60_000)
+            .map(|(value, _)| value)
+    }
+
+    fn check(query: &str, source: fn(Option<i64>) -> TestSource, kind: &str) {
+        let want = range(&source(None), query).expect("cumulative only");
+        let RangeValue::Matrix(matrix) = &want else {
+            panic!("{query}: a matrix, got {want:?}");
+        };
+        assert_eq!(matrix.len(), 1, "{query}");
+        assert_eq!(matrix[0].1.len(), 3, "{query}: every step is answered");
+        for ts in OUTSIDE {
+            let got = range(&source(Some(ts)), query)
+                .unwrap_or_else(|e| panic!("{query}: no window holds {ts}: {e}"));
+            assert_eq!(got, want, "{query}: a delta sample at {ts} is not read");
+        }
+        for ts in INSIDE {
+            match range(&source(Some(ts)), query) {
+                Err(Error::UnsupportedValueKind { value_kind }) => assert_eq!(value_kind, kind),
+                other => panic!("{query}: a window holds {ts}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_scalar_selector_refuses_only_a_delta_sample_in_a_steps_lookback() {
+        check("m", scalar_source, "DELTA_SCALAR");
+    }
+
+    #[test]
+    fn a_histogram_selector_refuses_only_a_delta_sample_in_a_steps_lookback() {
+        check("m", histogram_source, "DELTA_HISTOGRAM");
+    }
+
+    #[test]
+    fn a_scalar_range_function_refuses_only_a_delta_sample_in_a_steps_range() {
+        check("sum_over_time(m[10s])", scalar_source, "DELTA_SCALAR");
+    }
+
+    #[test]
+    fn a_histogram_range_function_refuses_only_a_delta_sample_in_a_steps_range() {
+        check("sum_over_time(m[10s])", histogram_source, "DELTA_HISTOGRAM");
+    }
 }
 
 #[cfg(test)]

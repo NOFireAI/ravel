@@ -397,6 +397,7 @@ fn from_eval_error(inner: &ravel_promql::Error, outer: &QueryError) -> ApiError 
         // refusal: the caller asks for less with a larger step. 422 "execution".
         ravel_promql::Error::TooManyPoints { .. } => ApiError::BudgetExceeded(outer.to_string()),
         ravel_promql::Error::Unsupported { .. }
+        | ravel_promql::Error::UnsupportedValueKind { .. }
         | ravel_promql::Error::AmbiguousMatch { .. }
         | ravel_promql::Error::InvalidRegex { .. }
         | ravel_promql::Error::InvalidLabelName { .. } => ApiError::Unsupported(outer.to_string()),
@@ -1544,6 +1545,11 @@ mod tests {
             },
             || QueryError::Eval(PromErr::TooManyPoints { points: 9, max: 3 }),
             || {
+                QueryError::Eval(PromErr::UnsupportedValueKind {
+                    value_kind: "DELTA_SCALAR",
+                })
+            },
+            || {
                 QueryError::Eval(PromErr::TooComplex(
                     ravel_promql::complexity_guard::QueryTooComplex { count: 9, max: 3 },
                 ))
@@ -1850,7 +1856,7 @@ mod tests {
     ///
     /// FLIP: moving `QueryError::Unsupported` into the budget arm fails its
     /// row; moving the whole `from_eval_error` 422 group with `TooManyPoints`
-    /// fails the four `Eval` rows.
+    /// fails the five `Eval` rows.
     #[test]
     fn query_shape_refusals_stay_unsupported_with_the_422_body() {
         let cases: Vec<QueryError> = vec![
@@ -1866,6 +1872,9 @@ mod tests {
                 series_id: ravel_types::SeriesId([7; 16]),
                 kind: ravel_segment::ValueKind::DeltaScalar,
             }),
+            QueryError::Eval(ravel_promql::Error::UnsupportedValueKind {
+                value_kind: "DELTA_SCALAR",
+            }),
             QueryError::Eval(ravel_promql::Error::Unsupported {
                 construct: "x".to_string(),
             }),
@@ -1880,7 +1889,7 @@ mod tests {
                 label: "1bad".to_string(),
             }),
         ];
-        assert_eq!(cases.len(), 7);
+        assert_eq!(cases.len(), 8);
 
         let mut mismatches = Vec::new();
         for err in cases {
@@ -1896,5 +1905,31 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// A delta series is refused at evaluation on the PromQL path and at the
+    /// fetch everywhere else (ADR-5698); a client sees one response.
+    #[test]
+    fn a_delta_refusal_renders_the_same_from_fetch_and_from_evaluation() {
+        for kind in [
+            ravel_segment::ValueKind::DeltaScalar,
+            ravel_segment::ValueKind::DeltaHistogram,
+        ] {
+            let value_kind = if kind.is_histogram() {
+                "DELTA_HISTOGRAM"
+            } else {
+                "DELTA_SCALAR"
+            };
+            let fetched = QueryError::Fetch(FetchError::UnsupportedValueKind {
+                key: LEAKY_KEY.to_string(),
+                series_id: ravel_types::SeriesId([7; 16]),
+                kind,
+            });
+            let evaluated =
+                QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { value_kind });
+            let (status, body) = rendered(ApiError::from(evaluated));
+            assert_eq!(status, 422);
+            assert_eq!((status, body), rendered(ApiError::from(fetched)));
+        }
     }
 }
