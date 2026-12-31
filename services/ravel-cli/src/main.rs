@@ -141,6 +141,7 @@ fn command_hashes_tenant(command: &Command) -> bool {
         | Command::TypedAttrColumn { .. }
         | Command::ClusteringKey { .. }
         | Command::BloomScope { .. }
+        | Command::BodyPath { .. }
         | Command::Load { .. }
         // `encrypt`/`decrypt` derive the tenant's key from its hash, and
         // `set-policy`'s fingerprint keys each `[tenants.<id>]` table by it.
@@ -264,6 +265,10 @@ fn command_is_write(command: &Command) -> bool {
             ClusteringKeyCommand::Set { .. } | ClusteringKeyCommand::Clear { .. }
         ),
         Command::BloomScope { command } => matches!(command, BloomScopeCommand::Set { .. }),
+        Command::BodyPath { command } => matches!(
+            command,
+            BodyPathCommand::Declare { .. } | BodyPathCommand::Remove { .. }
+        ),
         Command::Hold { command } => {
             matches!(command, HoldCommand::Set { .. } | HoldCommand::Clear { .. })
         }
@@ -541,6 +546,15 @@ enum Command {
     BloomScope {
         #[command(subcommand)]
         command: BloomScopeCommand,
+    },
+    /// Declare, list or remove a tenant's log body paths (ADR-5699): fields
+    /// inside a JSON log body, each with a type and a SQL column name, in field
+    /// 16 of the tenant's config record at `t/<tenant_hash>/config`. This
+    /// release only stores the declaration: no log object gets the column and
+    /// no query sees it yet.
+    BodyPath {
+        #[command(subcommand)]
+        command: BodyPathCommand,
     },
     /// Per-tenant operator records: the deployment-wide bearer-token map
     /// `sys/auth` (ADR-0072 decision 4) and the Parquet location grants
@@ -1636,6 +1650,52 @@ enum BloomScopeCommand {
         scope: ravel_cli::storage_layout::BloomScopeArg,
         #[command(flatten)]
         rollout: ReadersRolledOutArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BodyPathCommand {
+    /// Add one body path to the tenant's declaration, writing a version-5 config
+    /// record. A declaration the rules refuse writes nothing. A tenant declares
+    /// at most 64 paths, each of at most 32 keys and with one type.
+    Declare {
+        /// The tenant to declare the body path for.
+        #[arg(long)]
+        tenant: String,
+        #[command(flatten)]
+        path: ravel_cli::body_path::PathArg,
+        /// The declared type: str, i64 or bool.
+        #[arg(long = "type", value_name = "TYPE")]
+        ty: String,
+        /// The SQL column name. It may not be a fixed logs column, a typed
+        /// attribute column the tenant's record declares, or start with
+        /// `__ravel_`.
+        #[arg(long)]
+        name: String,
+        /// Assert that every process reading this bucket's tenant config runs
+        /// a release that reads record version 5. Without it the command
+        /// refuses and writes nothing; a process that does not read version 5
+        /// refuses the record, and that tenant's ingest and lifecycle fail
+        /// closed.
+        #[arg(long)]
+        readers_rolled_out: bool,
+    },
+    /// Print the tenant's declared body paths: SQL name, type and path.
+    List {
+        /// The tenant whose body paths to print.
+        #[arg(long)]
+        tenant: String,
+    },
+    /// Remove one body path by its SQL column name. Needs no opt-in: without
+    /// its last body path the record returns to the version its other fields
+    /// need.
+    Remove {
+        /// The tenant to remove the body path from.
+        #[arg(long)]
+        tenant: String,
+        /// The SQL column name of the body path.
+        #[arg(long)]
+        name: String,
     },
 }
 
@@ -5201,6 +5261,45 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             )
             .await
         }
+        Command::BodyPath { command } => {
+            let store = store::build_store(&cli.store)?.control();
+            let out = &mut std::io::stdout();
+            match command {
+                BodyPathCommand::Declare {
+                    tenant,
+                    path,
+                    ty,
+                    name,
+                    readers_rolled_out,
+                } => {
+                    let declared = ravel_catalog::DeclaredBodyPath {
+                        path: path.keys()?,
+                        ty: ravel_cli::body_path::parse_type(&ty)?,
+                        name,
+                    };
+                    let write = if readers_rolled_out {
+                        ravel_catalog::StorageLayoutWrite::ReadersRolledOut
+                    } else {
+                        ravel_catalog::StorageLayoutWrite::Disabled
+                    };
+                    ravel_cli::body_path::declare_to(
+                        store,
+                        &tenant,
+                        declared,
+                        write,
+                        now_ns()?,
+                        out,
+                    )
+                    .await
+                }
+                BodyPathCommand::List { tenant } => {
+                    ravel_cli::body_path::list_to(store, &tenant, out).await
+                }
+                BodyPathCommand::Remove { tenant, name } => {
+                    ravel_cli::body_path::remove_to(store, &tenant, &name, now_ns()?, out).await
+                }
+            }
+        }
         Command::TypedAttrColumn {
             command:
                 TypedAttrColumnCommand::Set {
@@ -6707,7 +6806,7 @@ mod tests {
 
     use super::rspan_status_mask_names;
     use super::{
-        BloomScopeCommand, CatalogCommand, Cli, ClusteringKeyCommand, Command,
+        BloomScopeCommand, BodyPathCommand, CatalogCommand, Cli, ClusteringKeyCommand, Command,
         TypedAttrColumnCommand, commit_decode_lines, key_index_columns, tenancy,
     };
     use ravel_rspan::skip_index::{STATUS_BIT_ERROR, STATUS_BIT_OK, STATUS_BIT_UNSET};
@@ -6793,6 +6892,53 @@ mod tests {
         }
     }
 
+    /// `body-path declare` takes the path as repeated `--key` flags or as a JSON
+    /// array, never both and never neither, and a dot splits nothing.
+    #[test]
+    fn body_path_declare_takes_separate_keys_or_a_json_array() {
+        let parse = |path: &[&str]| {
+            let args = ["ravel", "body-path", "declare", "--tenant", "t"]
+                .iter()
+                .chain(&["--type", "i64", "--name", "n"])
+                .chain(path);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Command::BodyPath {
+                    command:
+                        BodyPathCommand::Declare {
+                            path,
+                            readers_rolled_out: false,
+                            ..
+                        },
+                } => path.keys(),
+                other => panic!("expected body-path declare, got {other:?}"),
+            })
+        };
+        for (args, keys) in [
+            (&["--key", "user", "--key", "id"][..], &["user", "id"][..]),
+            (&["--key", "user.id"], &["user.id"]),
+            (&["--key", "-x", "--key", "a,b"], &["-x", "a,b"]),
+            (
+                &["--path-json", r#"["user.id","\"q\""]"#],
+                &["user.id", "\"q\""],
+            ),
+        ] {
+            assert_eq!(
+                parse(args).expect("parses").expect("a path"),
+                keys,
+                "{args:?}"
+            );
+        }
+        for json in ["user.id", r#""user""#, r#"["a",1]"#, r#"{"a":"b"}"#] {
+            assert!(
+                parse(&["--path-json", json]).expect("parses").is_err(),
+                "{json}"
+            );
+        }
+        for bad in [&[][..], &["--key", "a", "--path-json", r#"["a"]"#]] {
+            assert!(parse(bad).is_err(), "{bad:?} must not parse");
+        }
+    }
+
     /// This unit test binary is built from this binary root, so it links the
     /// `#[global_allocator]` above; an integration test in `tests/` links the
     /// library instead and would not. Read jemalloc's own allocated-bytes stat
@@ -6849,7 +6995,8 @@ mod tests {
     /// that write tenant data under the Maintain credential, and by nothing
     /// else. Every Admin command that writes a control record (`hold set`,
     /// `erase submit`, `commit reconstruct`, `provision`, `tenant
-    /// parquet-grant`, `typed-attr-column set`, `clustering-key`, `bloom-scope`)
+    /// parquet-grant`, `typed-attr-column set`, `clustering-key`, `bloom-scope`,
+    /// `body-path`)
     /// has no way to receive it, so its writes stay under the bucket's default
     /// encryption, as ADR-0055's Decrypt-only Admin role requires.
     ///
@@ -8238,7 +8385,8 @@ mod tests {
     }
 
     /// Issue #1184's classification: `load`, `typed-attr-column set`,
-    /// `clustering-key set`/`clear`, `bloom-scope set`, `hold set`/`clear`,
+    /// `clustering-key set`/`clear`, `bloom-scope set`, `body-path
+    /// declare`/`remove`, `hold set`/`clear`,
     /// `erase submit`, `provision adopt`/`reshard`, `gc-config
     /// set`, `commit reconstruct`, `catalog fold`, and the mutating `maintain`
     /// subcommands write; their `show`/`list`/`status`/`decode`/`inspect`
@@ -8309,6 +8457,35 @@ mod tests {
                 true,
             ),
             (&["ravel", "bloom-scope", "show", "--tenant", "t"], false),
+            (
+                &[
+                    "ravel",
+                    "body-path",
+                    "declare",
+                    "--tenant",
+                    "t",
+                    "--key",
+                    "k",
+                    "--type",
+                    "str",
+                    "--name",
+                    "k",
+                ],
+                true,
+            ),
+            (
+                &[
+                    "ravel",
+                    "body-path",
+                    "remove",
+                    "--tenant",
+                    "t",
+                    "--name",
+                    "k",
+                ],
+                true,
+            ),
+            (&["ravel", "body-path", "list", "--tenant", "t"], false),
             (
                 &["ravel", "hold", "set", "--tenant", "t", "--scope", "t/x/"],
                 true,

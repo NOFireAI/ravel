@@ -761,6 +761,7 @@ mod tests {
             clustering_key: None,
             bloom_scope: ravel_proto::sys::v1::BloomScope::All as i32,
             index_trace_id: false,
+            body_path_columns: Vec::new(),
         };
         store
             .put(

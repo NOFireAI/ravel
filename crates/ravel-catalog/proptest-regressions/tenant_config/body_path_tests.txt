@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0852757599d3d3fd7309432418ddc5eb71362be9b32ac313c5b3c41d6db40f4b # shrinks to config = TenantConfig { lifecycle_state: Active, max_active_series: None, max_active_streams: None, max_ingest_byte_rate: None, max_series_creation_rate: None, retention_ns: None, indexed_fields: None, typed_attr_columns: None, stored_clustering_key: None, stored_bloom_scope: StoredBloomScope { value: 0, write: Disabled, from_setter: false }, stored_key_index: StoredKeyIndex { columns: {}, columns_write: Disabled, trace_id: false, trace_id_write: Disabled }, stored_body_paths: StoredBodyPaths { entries: [StoredBodyPath { path: ["0"], ty: 1, name: "body_0" }], write: ReadersRolledOut, from_setter: true }, ignored_attr_columns: IgnoredAttrColumns { columns: [] } }, cut = Index(0), at = Index(0), damage = Index(0), flip = 1

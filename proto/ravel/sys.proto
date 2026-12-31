@@ -583,6 +583,21 @@ message TypedAttrColumnConfig {
   repeated TypedAttrColumn columns = 1;
 }
 
+// One declared log body path (ADR-5699 decision 2): a field inside a JSON log
+// body that gets a typed logs SQL column. A message of its own in a field of
+// its own, not a kind of TypedAttrColumn: code that reads typed_attr_columns
+// cannot take a body path for an attribute key, whether or not it knows this
+// message.
+message BodyPathColumn {
+  // The object keys from the outermost to the value. Separate strings, never
+  // one joined string, because a key may contain any character.
+  repeated string path = 1;
+  // STR, I64 or BOOL. The accessor refuses BYTES, UNSPECIFIED and unknown
+  // values with a typed error; record decode does not.
+  TypedAttrColumnType type = 2;
+  string name = 3;  // the SQL column name, verbatim
+}
+
 // The time-bucket width a tenant's clustering key groups rows by (ADR-2135).
 // Exactly three accepted widths. UNSPECIFIED is the proto3 zero default: a set
 // ClusteringKeyConfig (one or more columns) carrying it (or an unknown value)
@@ -660,7 +675,7 @@ message TenantConfigRecord {
   // reader that only knows a lower version refuses rather than misreading a
   // future layout, matching every other durable record's version guard.
   //
-  // Writers stamp 2 by default and readers accept the SET {1, 2, 3, 4}. Versions
+  // Writers stamp 2 by default and readers accept the SET {1, 2, 3, 4, 5}. Versions
   // 1 and 2 remain fully readable, so a record any earlier build wrote is still
   // read, and nothing has to be migrated.
   //
@@ -679,13 +694,17 @@ message TenantConfigRecord {
   //      index_trace_id (field 15), ADR-2707. Written on demand only, behind
   //      the same operator opt-in: a record carrying a true value in either is
   //      stamped 4; one carrying neither keeps the stamp versions 2 and 3 give.
+  //   5: adds body_path_columns (field 16), ADR-5699. Written on demand only,
+  //      behind the same operator opt-in: a record carrying a body path is
+  //      stamped 5, whatever else it carries; one carrying none keeps the stamp
+  //      versions 2 to 4 give, and its bytes.
   //
   // This record is CAS-mutable (set_tenant_config rebuilds it whole under
   // CasVersion, naming every field it knows), so per the ADR-0066 R1 amendment
   // its reader accepted version 2 fleet-wide one release BEFORE any writer
   // emitted it; the R2 amendment then flipped the writer into that
   // already-accepted ceiling. set_tenant_config REFUSES to rewrite a record above
-  // version 4, the highest this build writes, rather than rebuild it at the older
+  // version 5, the highest this build writes, rather than rebuild it at the older
   // field set and strip a field a newer writer added.
   //
   // A version-1 writer never emits `typed_attr_columns` (field 12): it was added
@@ -746,6 +765,12 @@ message TenantConfigRecord {
   // rollout as version 3: emitted only behind the operator opt-in, in a record
   // stamped 4. A record below version 4 that carries it is refused on rewrite.
   bool index_trace_id = 15;
+  // The tenant's declared log body paths (ADR-5699), in declaration order; empty
+  // means none. There is no deployment default, so empty and absent are the same
+  // state. Added in format_version 5 under the same reader-first rollout as
+  // version 3: emitted only behind the operator opt-in, in a record stamped 5. A
+  // record below version 5 that carries it is refused on rewrite.
+  repeated BodyPathColumn body_path_columns = 16;
 }
 
 // One entry of the durable `sys/auth` token map (ADR-0066 decision 6, epic EM):

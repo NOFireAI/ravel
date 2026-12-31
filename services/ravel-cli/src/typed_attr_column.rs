@@ -165,6 +165,12 @@ pub async fn show(store: Arc<dyn ObjectStoreBackend>, tenant: &str) -> anyhow::R
         },
     }
     if let Some((config, _version)) = &record {
+        for key in config.ignored_attr_columns.keys() {
+            println!(
+                "ignored: {key:?} is stored under the prefix reserved for body path columns, so \
+                 it resolves to no column; the next `set` drops it"
+            );
+        }
         print_key_index(config)?;
     }
     Ok(())
@@ -335,9 +341,15 @@ async fn set_columns(
     // Carry every other field of the record through unchanged; see the module
     // docs on the read-modify-write window.
     let existing = read_config(store.as_ref(), &tenant_hash).await?;
+    let dropped: Vec<String> = existing
+        .iter()
+        .flat_map(|(config, _version)| config.ignored_attr_columns.keys())
+        .map(str::to_string)
+        .collect();
     let mut proposed = match existing {
         Some((config, _version)) => TenantConfig {
             typed_attr_columns: Some(columns.clone()),
+            ignored_attr_columns: Default::default(),
             ..config
         },
         None => TenantConfig {
@@ -359,6 +371,12 @@ async fn set_columns(
                 "updated tenant {tenant}'s config record (swapped in place with CasVersion); \
                  every other field carried through unchanged"
             );
+            for key in &dropped {
+                println!(
+                    "dropped the stored key {key:?}: it is under the prefix reserved for body \
+                     path columns and resolved to no column"
+                );
+            }
         }
     }
     if columns.is_empty() {

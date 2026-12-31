@@ -342,7 +342,7 @@ The two column names carry the reserved `__ravel_` prefix. A new declared
 typed attribute column whose key starts with `__ravel_` is refused, so no
 new declaration can take either name. The one exception is a tenant config
 record stored before that rule: its declared `__ravel_` keys are still read
-and served.
+and served, apart from those that start with `__ravel_body:`.
 
 ### Ravel Agents tools
 
