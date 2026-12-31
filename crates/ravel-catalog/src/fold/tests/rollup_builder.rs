@@ -1148,6 +1148,7 @@ async fn a_failure_of_head_the_manifest_or_the_erasure_listing_ends_the_pass() {
         (Op::Get, ".rroot", 1),
         (Op::Get, ".rroot", 2),
         (Op::Get, ".csnap", 1),
+        (Op::Get, "/config", 1),
         (Op::List, "/del/", 1),
         (Op::List, "/del/", 2),
         (Op::Put, ".rroot", 1),
@@ -1168,13 +1169,14 @@ async fn a_failure_of_head_the_manifest_or_the_erasure_listing_ends_the_pass() {
         let failed = try_pass(rig.clone(), sealed, &request(), &SeededRng::new(2)).await;
         let failed = failed.expect_err("the pass ends");
         assert_eq!(rig.faults.fault_count(op, FaultKind::Timeout), 1, "{key}");
-        assert!(
-            matches!(
-                &failed.failure,
-                RollupPassFailure::Catalog(CatalogError::Store(StoreError::Timeout))
-            ),
-            "{key} {nth}: {failed:?}"
-        );
+        let typed = match &failed.failure {
+            RollupPassFailure::Catalog(CatalogError::Store(StoreError::Timeout)) => {
+                key != "/config"
+            }
+            RollupPassFailure::TenantConfig(_) => key == "/config",
+            _ => false,
+        };
+        assert!(typed, "{key} {nth}: {failed:?}");
         assert_eq!(failed.report.named, Vec::<u32>::new());
         assert_eq!(head_of(&store).await, before, "{key} {nth}");
     }

@@ -3128,7 +3128,7 @@ was skipped, and the requests and bytes of each kind.
   and the manifest does not list it, or lists it with other sources. Of those,
   oldest first and at most `max_days` a pass
   (`the_day_limit_takes_the_oldest_first`), it builds a day that is settled
-  (`a_day_is_not_built_before_it_is_settled` has a case for each rule):
+  (`a_day_is_not_built_before_it_is_settled` has the cases of rules 1, 3 and 4):
 
   1. *Sealed.* The hour that holds the day's end plus `max_ingest_lag`, and the
      last ingest hour that holds a source, are at or below both HEAD's watermark
