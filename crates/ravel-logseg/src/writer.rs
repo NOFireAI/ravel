@@ -1490,8 +1490,11 @@ impl RlogWriter {
             )?;
             // Body path ids are below every attribute's.
             if !body_row.columns.is_empty() {
-                body_row.columns.append(&mut row.columns);
-                row.columns = body_row.columns;
+                // Sized exactly: every row of the object is live at once.
+                let mut columns = Vec::with_capacity(body_row.columns.len() + row.columns.len());
+                columns.append(&mut body_row.columns);
+                columns.append(&mut row.columns);
+                row.columns = columns;
                 row.indexed_terms.append(&mut body_row.indexed);
                 row.stat_winners.append(&mut body_row.stat);
             }

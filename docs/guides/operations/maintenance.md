@@ -2200,6 +2200,14 @@ exit nonzero.
 - Log segment bytes also depend on the compaction zstd level.
 - When the memory target is derived, the RLOG stored-size cap is set to the
   same value. The memory target then closes every segment and no probe runs.
+- A log segment that lists [declared body paths](configuration.md#declared-log-body-paths)
+  holds fewer rows. The memory target also counts, for each row, every path the
+  segment lists, whether or not the row has a value: 80 bytes for an `i64` or
+  `bool` path, so 5,120 bytes for 64 of them, and 56 bytes for a `str` path, or
+  112 if it is indexed. That sum is at most 112 bytes for each `:` in the body.
+  If any `str` path is listed, a row also counts its body once more, or twice
+  more if one is indexed. A body whose first character other than white space is
+  not `{` counts nothing.
 - `--max-l1-part-bytes` sets the RLOG and the metrics cap together.
 - None of these settings is part of a compaction record's identity. Two
   processes that resolve different log targets cut the same bucket into
@@ -4914,7 +4922,8 @@ needs no other family first, and no data needs it yet: RSEG 8 adds the value
 kinds of delta-temporality metrics, which this release does not ingest. `rlog`
 at 6 needs no other family first either. RLOG 6 adds typed columns for
 [declared log body paths](configuration.md#declared-log-body-paths): once it is
-active, the ingest log flush writes them for a tenant that declares a path. No
+active, the ingest log flush writes them for a tenant that declares a path, and
+the server's compaction carries them over. No
 query reads them yet, so no data needs the activation. It covers the logs,
 alerts and audit signals together, and once one RLOG 6 object exists a release
 that reads only RLOG 5 cannot read it. `rspan` writes one version, so `compat

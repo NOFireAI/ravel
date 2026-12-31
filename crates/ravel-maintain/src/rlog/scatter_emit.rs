@@ -56,7 +56,7 @@ use ravel_logseg::{
 use ravel_types::declared_stats::{DeclaredStatType, DeclaredStatValue};
 
 use super::{
-    ATTR_SLOT_BYTES, ColumnAccum, DeclaredSchema, DeclaredStatAccum, PartBuilder,
+    ATTR_SLOT_BYTES, BodyCellCharge, ColumnAccum, DeclaredSchema, DeclaredStatAccum, PartBuilder,
     PartWriterSettings, PendingValue, RECORD_SLOT_BYTES, RangeCutter, Running, RunningValue,
     alloc_estimate, attr_value_estimate,
 };
@@ -987,6 +987,7 @@ impl ColumnarPartBuilder {
         }
         let blob_lens: Vec<usize> = batch.stream_attrs.iter().map(Vec::len).collect();
         let estimates = row_estimates(batch, &blob_lens)?;
+        let charge = BodyCellCharge::new(&self.writer.body_paths);
         let mut cells = DeclaredCells::new(&rows.schema, &rows.batch);
         // Rows `start..` are counted into the open part but not yet in its
         // writer.
@@ -1003,8 +1004,12 @@ impl ColumnarPartBuilder {
                 start = row;
                 self.end_stream()?;
             }
+            let body_cells = charge.heap(batch.body.get(row));
             let part = self.open_part()?;
-            part.estimate = part.estimate.saturating_add(estimate);
+            part.estimate = part
+                .estimate
+                .saturating_add(estimate)
+                .saturating_add(body_cells);
             part.rows += 1;
             part.first_stream_id =
                 Some(part.first_stream_id.map_or(stream_id, |m| m.min(stream_id)));
@@ -1778,6 +1783,7 @@ mod tests {
             sort_descriptor: s.sort_descriptor.clone(),
             clustering_generation: s.clustering_generation,
             bloom_scope: s.bloom_scope.clone(),
+            body_paths: Vec::new(),
             token_blooms: true,
             group_target_blocks: s.group_target_blocks,
             block_target_records: s.block_target_records,

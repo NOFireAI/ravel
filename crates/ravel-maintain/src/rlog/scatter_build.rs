@@ -89,10 +89,10 @@ use super::count_index::{
 };
 use super::scatter_emit::{DeclaredRuns, ScatterError, ScatterIneligible, run_row_estimates};
 use super::{
-    DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder, PartLanding,
-    PartWriterSettings, PendingEncode, PendingPart, RangeCutter, RangeWindows, RenewalSpacing,
-    StoreProxy, TwoLevelTarget, lease_renewal_spacing, level2_assignment, level2_ranges,
-    level2_streams, note_published_encode, part_keys, serve_store_calls,
+    BodyCellCharge, DeclaredSchema, DeclaredStatAccum, LevelStop, OutputSpec, PartBuilder,
+    PartLanding, PartWriterSettings, PendingEncode, PendingPart, RangeCutter, RangeWindows,
+    RenewalSpacing, StoreProxy, TwoLevelTarget, lease_renewal_spacing, level2_assignment,
+    level2_ranges, level2_streams, note_published_encode, part_keys, serve_store_calls,
 };
 use crate::bucket::Bucket;
 use crate::build::BuiltPart;
@@ -1207,6 +1207,7 @@ struct PartCutter {
     key_index_fields: Vec<(String, KeyType)>,
     declared: Arc<DeclaredSchema>,
     writer: Arc<PartWriterSettings>,
+    body_cells: BodyCellCharge,
     memory_target: u64,
     range: RangeCutter,
     part_index: u32,
@@ -1221,6 +1222,7 @@ impl PartCutter {
             indexed_fields: output.indexed_fields,
             key_index_fields: output.key_index_fields,
             declared: output.declared,
+            body_cells: BodyCellCharge::new(&output.writer.body_paths),
             writer: output.writer,
             memory_target,
             range,
@@ -1241,7 +1243,7 @@ impl PartCutter {
 
     /// Push every row of `batch`, closing a part at each row whose estimate
     /// takes the part to the memory split target. The estimate is taken per
-    /// row ([`run_row_estimates`]); the declared stats fold each part's rows
+    /// row ([`run_row_estimates`] and [`BodyCellCharge::heap`]); the declared stats fold each part's rows
     /// once the part's share of the batch is known ([`DeclaredRuns`]), so a
     /// run cut by a part boundary folds into each part only the rows it
     /// holds.
@@ -1271,8 +1273,12 @@ impl PartCutter {
                     .copied()
                     .ok_or_else(|| invariant(format!("row {row} has no stream")))?;
                 let memory_target = self.memory_target;
+                let body_cells = self.body_cells.heap(cells.body.get(row));
                 let part = self.open_part()?;
-                part.estimate = part.estimate.saturating_add(estimate);
+                part.estimate = part
+                    .estimate
+                    .saturating_add(estimate)
+                    .saturating_add(body_cells);
                 part.rows += 1;
                 part.first_stream_id =
                     Some(part.first_stream_id.map_or(stream_id, |m| m.min(stream_id)));
@@ -2972,6 +2978,7 @@ mod tests {
             sort_descriptor: None,
             clustering_generation: 0,
             bloom_scope: BloomScope::All,
+            body_paths: Vec::new(),
             token_blooms: true,
             group_target_blocks: 2,
             block_target_records: 64,

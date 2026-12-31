@@ -45,7 +45,8 @@
 //!    with an error.
 //! 7. After the spill, [`decide`]: a gathered row with a residual attribute
 //!    that has no column in its input, or more distinct dynamic column
-//!    `(name, type)` pairs than the published writer's column cap, refuses.
+//!    `(name, type)` pairs than the published writer's column cap leaves
+//!    after the output's body paths, refuses.
 //!    The overflow check also covers the moved typed attribute occurrence
 //!    the emit stage refuses ([`super::scatter_emit::ScatterIneligible`]):
 //!    the ranged gatherer moves an `attrs_raw` pair into a column cell only
@@ -146,7 +147,7 @@ pub(super) enum ScatterRefusal {
     #[error("{rows} gathered rows carry a residual attribute with no column in their input")]
     ColumnOverflow { rows: u64 },
     /// The unit holds more distinct dynamic column `(name, type)` pairs than
-    /// the published writer's column cap.
+    /// the published writer's column cap leaves after the output's body paths.
     #[error("the unit holds more than {cap} distinct dynamic column (name, type) pairs")]
     ColumnPairs { cap: usize },
     /// A stream would carry more than the window budget into its next window.
@@ -1168,10 +1169,15 @@ pub(super) async fn scatter_merge(
         .catalogs
         .iter()
         .try_fold(0u64, |a, c| input_estimate(c).map(|e| a.max(e)))?;
-    let plan = match RoutePlan::new(config, &tuning, largest_input) {
+    let mut plan = match RoutePlan::new(config, &tuning, largest_input) {
         Ok(plan) => plan,
         Err(refusal) => return Ok(fall_back(unit, refusal, unit_rows, Some(0))),
     };
+    // The writer gives the output's body paths their columns first.
+    plan.spill.column_pair_cap = plan
+        .spill
+        .column_pair_cap
+        .saturating_sub(output.writer.body_paths.len());
     // Recording nothing on the run's deadline, so the fallback merge's own
     // deadline checks after a refusal still count the run's first abandon.
     if let Some(past) = crate::compact::route_estimate_past_lifetime(

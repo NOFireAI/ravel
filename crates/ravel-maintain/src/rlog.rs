@@ -69,7 +69,36 @@
 //!   rewrite alike. A field two inputs name under different key types, and a
 //!   field past the writer's 64-field cap, is left out of the output's KEY_IDX
 //!   and logged ([`merged_key_index_fields`]); the merge itself goes ahead. A
-//!   body path's field is left out too, since the output has no such column.
+//!   body path's field is left out too: the output key-indexes no body path,
+//!   and a field named without entries for every row reads as proven absent.
+//!
+//! # Body paths are read from the bodies (ADR-5699 decision 7)
+//!
+//! A published part written at RLOG 6 lists the union of the inputs' body paths
+//! ([`merged_body_paths`]) and fills each for every row from the row's body, by
+//! the writer's own extraction. No input's cell is copied, so a row whose input
+//! never extracted the path gets the value it would have had at ingest. The list
+//! reaches the writer in one place, [`PartBuilder::configured_writer`], which
+//! every route and every caller of [`merge_catalogs`] goes through. A two-level
+//! merge's scratch runs list nothing.
+//!
+//! *Memory.* The row encode resolves every row of a part before it writes a
+//! block, so the cells of a whole part are live beside its records: 40 bytes a
+//! value, twice for an `I64` or `Bool`, whose value is also kept for its
+//! statistics, or for an indexed `Str`, and a string's text with each copy. 64
+//! `I64` paths that every row has take 5,120 bytes a row. [`BodyCellCharge`] adds
+//! that to both estimates a part is cut on, so a part holds fewer rows and the
+//! writer term stays what the memory split target says. It adds nothing when no
+//! path is listed.
+//!
+//! *CPU.* A body is parsed only when the output lists a path, once for each
+//! encode of the part it is in. A part is encoded once, plus once for each
+//! stored-size probe; the probe that closes a part supplies its bytes, so that
+//! part is not encoded again. At the derived defaults no probe runs, so a body is
+//! parsed once, on the two-level route too. The scatter route takes no unit whose
+//! stored-size target is below its memory target, so it never probes, and it
+//! refuses a unit before it encodes a part of it. The erasure rewrite parses only
+//! the bodies it keeps.
 //!
 //! # Reuse, not reimplementation
 //!
@@ -285,20 +314,22 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::stream::{StreamExt, TryStreamExt, iter as stream_iter};
 use ravel_commit::keys;
-use ravel_logseg::field_dir::FieldDir;
+use ravel_logseg::body_path::encode_body_path;
+use ravel_logseg::field_dir::{FieldDir, FieldOrigin};
 use ravel_logseg::footer::{self, COMP_NONE, SortDescriptor, SuffixOutcome, kind};
 use ravel_logseg::key_index::{self, KeyType};
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::postings::PostingsSection;
 use ravel_logseg::reader::MAX_BLOCKS;
 use ravel_logseg::record::{
-    COL_ATTRS_RAW, COL_BODY, COL_SEVERITY_TEXT, COL_SPAN_ID, COL_TRACE_ID, FIRST_DYNAMIC_COL,
+    COL_ATTRS_RAW, COL_BODY, COL_SEVERITY_TEXT, COL_SPAN_ID, COL_TRACE_ID, ColumnValue,
+    FIRST_DYNAMIC_COL,
 };
 use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::{
-    AttrValue, BloomScope, FieldType, LogRecord, LogStreamId, PageChoice, RlogConfig,
-    RlogRangeReader, RlogWriter, StreamBlockLoc, StreamBlockRows, decode_section,
-    stream_attr_pairs,
+    AttrValue, BloomScope, BodyPathColumn, BodyPathType, FieldType, LogRecord, LogStreamId,
+    PageChoice, RlogConfig, RlogRangeReader, RlogWriter, StreamBlockLoc, StreamBlockRows,
+    decode_section, stream_attr_pairs,
     writer::{ObjectIdentity, WriteStats},
 };
 use ravel_object_store::{
@@ -373,6 +404,11 @@ pub struct RlogInputCatalog {
     /// Empty when the caller asked for no recovery (see
     /// [`load_catalog_from_object`]).
     pub indexed_fields: Vec<String>,
+    /// The body paths this input's BODY_PATHS lists, in its order, each with
+    /// `postings` set when the input indexed the path's own column. Like
+    /// [`Self::indexed_fields`], `postings` is false for every path when the
+    /// caller asked for no recovery. `key_index` is always false.
+    pub body_paths: Vec<BodyPathColumn>,
     /// This input object's own footer `record_count`, retained from the footer
     /// this load already read. The erasure rewrite's input-side conservation
     /// gate (`erasure_rewrite::input_footer_cross_check`) needs it, and taking
@@ -725,11 +761,22 @@ async fn load_catalog_noted(
     // object's footer and FIELD_DIR bytes are already at hand, and reduced
     // immediately to a name list: the POSTINGS bytes themselves are dropped
     // before this function returns and never take part in the merge.
-    let indexed_fields = if recover_indexed_fields {
+    let indexed = if recover_indexed_fields {
         input_indexed_fields(&mut gets, &object_key, &probe, &ftr, &field_dir_raw, &cfg).await?
     } else {
-        Vec::new()
+        IndexedFields::default()
     };
+    let body_paths = ftr
+        .body_paths
+        .iter()
+        .map(|p| BodyPathColumn {
+            path: p.path.clone(),
+            ty: p.ty,
+            postings: p.ty == BodyPathType::Str
+                && indexed.body_paths.contains(&encode_body_path(&p.path)),
+            key_index: false,
+        })
+        .collect();
     // Recovered on both routes: the erasure rewrite rebuilds KEY_IDX from the
     // surviving records, so its parts keep the inputs' field set.
     let key_index_fields = input_key_index_fields(&mut gets, &object_key, &probe, &ftr).await?;
@@ -820,7 +867,8 @@ async fn load_catalog_noted(
     Ok(RlogInputCatalog {
         object_key,
         reader,
-        indexed_fields,
+        indexed_fields: indexed.attributes,
+        body_paths,
         record_count,
         pricing,
         sort_descriptor,
@@ -966,8 +1014,9 @@ fn input_cursor_pricing(
     // are always part of the block's column-id space, so the width starts there.
     let mut total_cols = u64::from(FIRST_DYNAMIC_COL);
     let mut string_ids: BTreeSet<u32> = FIXED_STRING_COLS.iter().copied().collect();
-    // The merge drops body path columns from its output, but a cursor decodes
-    // them with the rest of the block, so they are priced.
+    // A cursor decodes an input's body path columns with the rest of the
+    // block, though the merge reads the output's values from the bodies, so
+    // they are priced.
     for entry in field_dir.all_entries() {
         total_cols = total_cols.max(u64::from(entry.column_id).saturating_add(1));
         if matches!(entry.ty, FieldType::Str | FieldType::Bytes) {
@@ -1162,6 +1211,10 @@ struct PartWriterSettings {
     sort_descriptor: Option<SortDescriptor>,
     clustering_generation: u64,
     bloom_scope: BloomScope,
+    /// The body paths a part lists and fills for every row from its body
+    /// ([`merged_body_paths`]). Empty for a scratch run, whose rows keep their
+    /// bodies for the published part to read.
+    body_paths: Vec<BodyPathColumn>,
     /// `false` only for a two-level merge's scratch runs under
     /// [`CompactorConfig::rlog_run_token_blooms`]: BLOOM then covers nothing,
     /// whatever `bloom_scope` says.
@@ -1222,16 +1275,23 @@ fn bloom_scope_range(desc: &footer::SectionDesc, strings: usize) -> (u64, u64) {
 /// covered-column list (ADR-2135 decision 5) mapped to names through its
 /// FIELD_DIR string entries:
 ///
-/// - every string attribute column covered, or the input has none: `All`;
-/// - no string attribute column covered (the list holds only the two fixed
-///   text columns): `Text`;
-/// - otherwise `Undeclared` with the uncovered string columns as `declared`.
+/// - every string column covered, or the input has none: `All`;
+/// - otherwise, with some string attribute column and none covered: `Text`;
+/// - otherwise `Undeclared` with the uncovered string attribute columns, if
+///   any, as `declared`.
 ///
-/// A body path column takes no part in this: the output has none. An input
-/// with no string attribute column cannot tell `Text` from `All`; it
-/// resolves to `All`, the default scope, and costs no request. Otherwise it
-/// reads the list's prefix, at most `8 + 5 x (FIRST_DYNAMIC_COL + string
-/// columns)` bytes, since the writer stores BLOOM uncompressed: no request when
+/// The writer covers a string body path column under `All` alone, so an
+/// uncovered one rules `All` out even when every attribute is covered. It is
+/// named in no `declared` list: that list names attributes, and an attribute
+/// can have the same name. `Text` and `Undeclared` cover the same columns of an
+/// input with no string attribute; it resolves to `Undeclared`, which goes on
+/// covering an attribute that another input brings.
+///
+/// An input with no string column, attribute or body path, cannot tell the
+/// scopes apart; it resolves to `All`, the default scope, and costs no
+/// request. Otherwise it reads the list's prefix, at most
+/// `8 + 5 x (FIRST_DYNAMIC_COL + string columns)` bytes, since the writer
+/// stores BLOOM uncompressed: no request when
 /// the catalog load's footer probe held them ([`RlogInputCatalog::bloom_scope_bytes`]),
 /// one ranged GET otherwise. A compressed BLOOM is fetched whole.
 async fn read_bloom_scope(
@@ -1299,9 +1359,13 @@ async fn read_bloom_scope(
         .filter(|e| !parsed.covers(e.column_id))
         .map(|e| e.name.clone())
         .collect();
-    Ok(if uncovered.is_empty() {
+    let paths_covered = strings
+        .body_path_entries()
+        .iter()
+        .all(|e| parsed.covers(e.column_id));
+    Ok(if uncovered.is_empty() && paths_covered {
         BloomScope::All
-    } else if uncovered.len() == strings.entries().len() {
+    } else if !uncovered.is_empty() && uncovered.len() == strings.entries().len() {
         BloomScope::Text
     } else {
         BloomScope::Undeclared {
@@ -1562,16 +1626,18 @@ async fn merge_catalogs_with_geometry(
         Some(catalog) => read_bloom_scope(store, config, catalog).await?,
         None => BloomScope::All,
     };
+    let write_version = crate::compat_policy::rlog_write_version(config)?;
     let writer = Arc::new(PartWriterSettings {
         zstd_level,
         page_choice: L1_PAGE_CHOICE,
         sort_descriptor: clustering.sort_descriptor.clone(),
         clustering_generation: clustering.clustering_generation,
         bloom_scope,
+        body_paths: merged_body_paths(catalogs, write_version),
         token_blooms: true,
         group_target_blocks: RlogConfig::default().group_target_blocks,
         block_target_records: part_block_target_records(),
-        write_version: crate::compat_policy::rlog_write_version(config)?,
+        write_version,
     });
     let output = OutputSpec {
         identity: compactor_identity(bucket, config),
@@ -4666,6 +4732,7 @@ async fn merge_in_unit(
         sort_descriptor: output.writer.sort_descriptor.clone(),
         clustering_generation: output.writer.clustering_generation,
         bloom_scope: output.writer.bloom_scope.clone(),
+        body_paths: Vec::new(),
         token_blooms: config.rlog_run_token_blooms,
         group_target_blocks: RUN_GROUP_TARGET_BLOCKS,
         block_target_records: config.rlog_run_block_target_records,
@@ -7410,15 +7477,18 @@ struct PartBuilder {
     /// The zstd level, sort descriptor, generation, and bloom scope the part is
     /// encoded with, shared by every part of the merge.
     writer: Arc<PartWriterSettings>,
+    /// What `writer`'s body paths add to each record's estimates.
+    body_cells: BodyCellCharge,
     /// The merged records buffered for this part, in the merge's emission order;
     /// the writer re-sorts them by the output descriptor at encode.
     records: Vec<LogRecord>,
-    /// Sum of [`estimate_record`] over every pushed record: the **memory split
-    /// target**'s trigger (compared against `l1_part_memory_target_bytes`) and
+    /// Sum of [`estimate_record`] and [`BodyCellCharge::heap`] over every
+    /// pushed record: the **memory split target**'s trigger (compared against `l1_part_memory_target_bytes`) and
     /// the writer-buffer term the tracker records. Decoded Rust heap, not stored
     /// bytes.
     estimate: u64,
-    /// Sum of [`estimate_stored_record`] over every pushed record, plus
+    /// Sum of [`estimate_stored_record`] and [`BodyCellCharge::stored`] over
+    /// every pushed record, plus
     /// [`estimate_stored_stream`] once per distinct stream in this part: a cheap
     /// pre-compression payload proxy. It does NOT close the part (issue #872):
     /// it only schedules the exact-encode probe that measures the object's real
@@ -7460,6 +7530,7 @@ impl PartBuilder {
             identity: *identity,
             indexed_fields: indexed_fields.to_vec(),
             key_index_fields: key_index_fields.to_vec(),
+            body_cells: BodyCellCharge::new(&writer.body_paths),
             writer,
             records: Vec::new(),
             estimate: 0,
@@ -7490,7 +7561,10 @@ impl PartBuilder {
     fn push(&mut self, r: LogRecord, tracker: Option<&MergeMemoryTracker>) -> Result<()> {
         self.min_stream = Some(self.min_stream.map_or(r.stream_id, |m| m.min(r.stream_id)));
         self.max_stream = Some(self.max_stream.map_or(r.stream_id, |m| m.max(r.stream_id)));
-        self.estimate = self.estimate.saturating_add(estimate_record(&r));
+        self.estimate = self
+            .estimate
+            .saturating_add(estimate_record(&r))
+            .saturating_add(self.body_cells.heap(r.body.as_bytes()));
         if self.charged_streams.insert(r.stream_id) {
             self.stored_estimate = self
                 .stored_estimate
@@ -7498,7 +7572,8 @@ impl PartBuilder {
         }
         self.stored_estimate = self
             .stored_estimate
-            .saturating_add(estimate_stored_record(&r));
+            .saturating_add(estimate_stored_record(&r))
+            .saturating_add(self.body_cells.stored(r.body.as_bytes()));
         self.count += 1;
         // Fold the declared-column extrema on the same per-record path the
         // estimates ride (ADR-0873 decision 3). Done here, once per pushed
@@ -7554,7 +7629,8 @@ impl PartBuilder {
             .with_indexed_fields(indexed_fields.to_vec())
             .with_key_index_fields(key_index_fields.to_vec())
             .with_sort_descriptor(writer.sort_descriptor.clone(), writer.clustering_generation)
-            .with_bloom_scope(writer.bloom_scope.clone());
+            .with_bloom_scope(writer.bloom_scope.clone())
+            .with_body_paths(writer.body_paths.clone());
         if !writer.token_blooms {
             w = w.without_token_blooms();
         }
@@ -9303,12 +9379,107 @@ const STORED_STREAM_DIR_ENTRY_BYTES: u64 = 32;
 // term except the three fixed charges, whose headroom these pin: a record's
 // fixed bytes plus its stream's STREAM_DIR entry fit in the record slot, and a
 // scalar attribute (8 bytes) or container element (8 bytes plus a 1-byte tag)
-// fits in the attribute and element slots.
+// fits in the attribute and element slots. A body path's stored value is at
+// most 8 bytes against at least one slot, and its stored text at most the heap
+// term's ([`BodyCellCharge`]).
 const _: () = {
+    assert!(BODY_CELL_SLOT_BYTES >= 8);
     assert!(RECORD_SLOT_BYTES >= STORED_RECORD_FIXED_BYTES + STORED_STREAM_DIR_ENTRY_BYTES);
     assert!(ATTR_SLOT_BYTES >= 9);
     assert!(std::mem::size_of::<AttrValue>() >= 9);
 };
+
+/// One body path cell in the writer's resolved row: its column id and value.
+const BODY_CELL_SLOT_BYTES: u64 = std::mem::size_of::<(u32, ColumnValue)>() as u64;
+
+/// The most [`BodyCellCharge::heap`] charges for one value beside its text: an
+/// indexed string's cell and its POSTINGS copy, each its own allocation.
+const BODY_VALUE_MAX_HEAP_BYTES: u64 = 2 * (BODY_CELL_SLOT_BYTES + ALLOC_OVERHEAD_BYTES);
+
+/// The least body text one path's value takes: `{` or `,`, a quoted key of one
+/// byte, `:` and a value of one byte.
+const BODY_VALUE_MIN_TEXT_BYTES: u64 = 6;
+
+/// What the output's body paths add to one record's [`estimate_record`] and
+/// [`estimate_stored_record`]: the cells an encode reads out of its body.
+///
+/// The row encode resolves every row of a part before it writes a block, so
+/// the cells of a whole part are live at once. An `I64` or `Bool` value is held
+/// twice, in the row's columns and in its NumStat list, a `Str` value once, or
+/// twice when the path is indexed. The strings of one body are distinct tokens
+/// of it, so together they are at most its length.
+///
+/// The charge is taken when a record is pushed, before its body is parsed, so
+/// it counts every listed path as present, up to the number of values the body
+/// can hold by its length and its `:` bytes. It is zero for a body that is not a
+/// JSON object by its first non-space byte, which the writer does not parse, and
+/// when no path is listed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BodyCellCharge {
+    /// Slots and allocations of one row holding every path.
+    slots: u64,
+    /// Copies of a row's string values.
+    text_copies: u64,
+    /// Stored bytes of one row's `I64` and `Bool` values.
+    stored_scalars: u64,
+}
+
+impl BodyCellCharge {
+    /// The charge of the paths of `paths` that the writer gives a column.
+    fn new(paths: &[BodyPathColumn]) -> Self {
+        let mut charge = BodyCellCharge::default();
+        for path in paths.iter().take(RlogConfig::default().max_dynamic_columns) {
+            match path.ty {
+                BodyPathType::Str => {
+                    let copies = 1 + u64::from(path.postings);
+                    charge.slots += copies * (BODY_CELL_SLOT_BYTES + ALLOC_OVERHEAD_BYTES);
+                    charge.text_copies = charge.text_copies.max(copies);
+                }
+                BodyPathType::I64 => {
+                    charge.slots += 2 * BODY_CELL_SLOT_BYTES;
+                    charge.stored_scalars += 8;
+                }
+                BodyPathType::Bool => {
+                    charge.slots += 2 * BODY_CELL_SLOT_BYTES;
+                    charge.stored_scalars += 1;
+                }
+            }
+        }
+        charge
+    }
+
+    /// The most values the writer can read out of `body`: each has a `:` of its
+    /// own, after its key.
+    fn values(&self, body: &[u8]) -> u64 {
+        if self.slots == 0 || !body.trim_ascii_start().starts_with(b"{") {
+            return 0;
+        }
+        let colons = body.iter().filter(|b| **b == b':').count() as u64;
+        colons.min(body.len() as u64 / BODY_VALUE_MIN_TEXT_BYTES)
+    }
+
+    /// Added to [`estimate_record`] of the record whose body is `body`.
+    fn heap(&self, body: &[u8]) -> u64 {
+        let values = self.values(body);
+        if values == 0 {
+            return 0;
+        }
+        self.slots
+            .min(values.saturating_mul(BODY_VALUE_MAX_HEAP_BYTES))
+            .saturating_add(self.text_copies.saturating_mul(body.len() as u64))
+    }
+
+    /// Added to [`estimate_stored_record`] of the record whose body is `body`.
+    fn stored(&self, body: &[u8]) -> u64 {
+        let values = self.values(body);
+        if values == 0 {
+            return 0;
+        }
+        self.stored_scalars
+            .min(values.saturating_mul(8))
+            .saturating_add(self.text_copies.min(1).saturating_mul(body.len() as u64))
+    }
+}
 
 /// The encoded/on-object bytes one distinct stream adds to a part: its
 /// STREAM_DIR entry, which is the resource/scope blob plus
@@ -9353,7 +9524,18 @@ fn attr_value_stored_estimate(v: &AttrValue) -> u64 {
     }
 }
 
-/// The dynamic attribute names one input object carries POSTINGS for.
+/// The columns one input indexed in POSTINGS, by where their values come from.
+/// The two never mix: an attribute stored under a body path's reserved name is
+/// an attribute here, and a path's own column a path.
+#[derive(Debug, Default)]
+struct IndexedFields {
+    /// Attribute names, sorted.
+    attributes: Vec<String>,
+    /// [`encode_body_path`] of each string body path.
+    body_paths: BTreeSet<String>,
+}
+
+/// The dynamic attributes and body paths one input object carries POSTINGS for.
 ///
 /// # Why the inputs are the source
 ///
@@ -9401,11 +9583,11 @@ async fn input_indexed_fields(
     ftr: &footer::LogFooter,
     field_dir_raw: &[u8],
     cfg: &RlogConfig,
-) -> Result<Vec<String>> {
+) -> Result<IndexedFields> {
     // POSTINGS is optional (ADR-0049 decision 5): no section means the input
     // indexed nothing, so there is nothing to carry forward.
     let Some(desc) = ftr.section(kind::POSTINGS) else {
-        return Ok(Vec::new());
+        return Ok(IndexedFields::default());
     };
     let stored =
         read_catalog_range(gets, object_key, probe, desc.offset, desc.offset + desc.len).await?;
@@ -9413,15 +9595,27 @@ async fn input_indexed_fields(
     let section = PostingsSection::parse(&raw)?;
     let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELD_DIR_ENTRIES, ftr.version)?;
     let mut names: BTreeSet<String> = BTreeSet::new();
-    for entry in field_dir.entries() {
+    let mut body_paths: BTreeSet<String> = BTreeSet::new();
+    for entry in field_dir.all_entries() {
         if section
             .probe(entry.column_id, INDEXED_PROBE_TERM)?
-            .is_some()
+            .is_none()
         {
-            names.insert(entry.name.clone());
+            continue;
+        }
+        match entry.origin {
+            FieldOrigin::Attribute => {
+                names.insert(entry.name.clone());
+            }
+            FieldOrigin::BodyPath => {
+                body_paths.insert(entry.name.clone());
+            }
         }
     }
-    Ok(names.into_iter().collect())
+    Ok(IndexedFields {
+        attributes: names.into_iter().collect(),
+        body_paths,
+    })
 }
 
 /// The output's indexed-field list: the union of the inputs' recovered lists,
@@ -9438,6 +9632,47 @@ fn merged_indexed_fields(catalogs: &[RlogInputCatalog]) -> Vec<String> {
         }
     }
     names.into_iter().map(str::to_string).collect()
+}
+
+/// The body paths every published part of a merge lists (ADR-5699 decision 7):
+/// the union of the inputs' lists by `(path, type)`, so a path two inputs list
+/// under two types has two entries. Sorted by encoded path, then type, so the
+/// list and the column ids depend on the set alone, not on the input order.
+/// The writer fills each path for every row from the row's body, whether or not
+/// the row's input listed it.
+///
+/// A string path is indexed when an input indexed it. No path is key-indexed:
+/// see [`merged_key_index_fields`].
+///
+/// Empty when `write_version` is one that has no body paths. A union past the
+/// writer's column cap is passed whole and logged once: the writer lists the
+/// first entries that fit and leaves the rest out of BODY_PATHS, so an omitted
+/// path reads as not extracted.
+fn merged_body_paths(
+    catalogs: &[RlogInputCatalog],
+    write_version: footer::WriteVersion,
+) -> Vec<BodyPathColumn> {
+    if write_version.number() < footer::VERSION_6 {
+        return Vec::new();
+    }
+    let mut merged: BTreeMap<(String, BodyPathType), BodyPathColumn> = BTreeMap::new();
+    for path in catalogs.iter().flat_map(|c| &c.body_paths) {
+        merged
+            .entry((encode_body_path(&path.path), path.ty))
+            .and_modify(|m| m.postings |= path.postings)
+            .or_insert_with(|| path.clone());
+    }
+    let cap = RlogConfig::default().max_dynamic_columns;
+    if merged.len() > cap {
+        tracing::warn!(
+            body_paths = merged.len(),
+            left_out = merged.len() - cap,
+            cap,
+            "merge inputs list more body paths than an object has dynamic columns; the \
+             output lists and extracts the first ones by encoded path and type"
+        );
+    }
+    merged.into_values().collect()
 }
 
 /// The fields and key types `object_key`'s KEY_IDX header names, read from the
@@ -9478,10 +9713,10 @@ async fn input_key_index_fields(
 /// field the writer cannot take is left out of the output's KEY_IDX, which
 /// is exact: a probe on a field the header does not name declines, and the
 /// object reads as unindexed for it. Each one left out is logged at warn
-/// level, as the POSTINGS distinct-value cap is. Three cases are below. A body
-/// path's field is left out before them and not logged: the output has no body
-/// path column to index, and a field the header names without entries reads as
-/// proven absent, which a reader of the merged bodies must not conclude.
+/// level, as the POSTINGS distinct-value cap is. Three cases are below. A name
+/// with the body-path prefix is left out before them and not logged: the output
+/// key-indexes no body path, and a field the header names without entries for
+/// every row that has a value reads as proven absent for the rest.
 ///
 /// - Inputs naming the field under different key types (a column retyped
 ///   within the bucket's hour): no single type covers every input's rows.
@@ -9704,6 +9939,121 @@ mod tests {
     /// FIELD_DIR entry-count cap for the test-only `field_dir_len` decode (a
     /// real object never approaches it; the reader carries its own copy).
     const MAX_FIELDS: u64 = 1 << 20;
+
+    proptest! {
+        /// [`BodyCellCharge`] is at least the cells and text of a body's values
+        /// and what the object stores of them, and never more in the proxy than
+        /// in the heap. Spare capacity of a row's lists is not counted. It is
+        /// nothing for a body the writer does not parse and for an output that
+        /// lists no path.
+        #[test]
+        fn body_cell_charge_covers_the_values_of_a_body(
+            members in proptest::collection::vec(
+                (0..12usize, prop_oneof![
+                    any::<i64>().prop_map(|v| v.to_string()),
+                    "[a-z]{0,9}".prop_map(|v| format!("\"{v}\"")),
+                    any::<bool>().prop_map(|v| v.to_string()),
+                ]),
+                0..12,
+            ),
+            listed in proptest::collection::vec((0..12usize, 0..3usize, any::<bool>()), 0..30),
+            lead in "[ \n\t]{0,2}",
+        ) {
+            let members: Vec<String> =
+                members.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+            let body = format!("{lead}{{{}}}", members.join(","));
+            let mut paths: BTreeMap<(usize, usize), BodyPathColumn> = BTreeMap::new();
+            for (key, ty, postings) in listed {
+                let ty_of = [BodyPathType::Str, BodyPathType::I64, BodyPathType::Bool][ty];
+                paths.insert((key, ty), BodyPathColumn {
+                    path: vec![key.to_string()],
+                    ty: ty_of,
+                    postings: postings && ty == 0,
+                    key_index: false,
+                });
+            }
+            let paths: Vec<BodyPathColumn> = paths.into_values().collect();
+            let set = ravel_logseg::BodyPathSet::new(
+                paths.iter().map(|p| (p.path.as_slice(), p.ty)),
+            );
+            let mut scratch = ravel_logseg::BodyPathScratch::default();
+            let read = set.extract(&body, &mut scratch);
+            let (mut held, mut stored) = (0u64, 0u64);
+            for (i, p) in paths.iter().enumerate() {
+                match read.value(i) {
+                    None => {}
+                    Some(ravel_logseg::BodyPathValue::Str(v)) => {
+                        let copies = 1 + u64::from(p.postings);
+                        held += copies * (BODY_CELL_SLOT_BYTES + alloc_estimate(v.len() as u64));
+                        stored += v.len() as u64;
+                    }
+                    Some(ravel_logseg::BodyPathValue::I64(_)) => {
+                        held += 2 * BODY_CELL_SLOT_BYTES;
+                        stored += 8;
+                    }
+                    Some(ravel_logseg::BodyPathValue::Bool(_)) => {
+                        held += 2 * BODY_CELL_SLOT_BYTES;
+                        stored += 1;
+                    }
+                }
+            }
+            let charge = BodyCellCharge::new(&paths);
+            let (heap, proxy) = (charge.heap(body.as_bytes()), charge.stored(body.as_bytes()));
+            prop_assert!(heap >= held, "{heap} charged, {held} held: {body}");
+            prop_assert!(proxy >= stored, "{proxy} charged, {stored} stored: {body}");
+            prop_assert!(proxy <= heap, "{proxy} over {heap}");
+            let text = format!("x{body}");
+            prop_assert_eq!(charge.heap(text.as_bytes()), 0);
+            prop_assert_eq!(charge.stored(text.as_bytes()), 0);
+            let none = BodyCellCharge::new(&[]);
+            prop_assert_eq!((none.heap(body.as_bytes()), none.stored(body.as_bytes())), (0, 0));
+        }
+    }
+
+    /// The charge of a record that holds all of 64 `I64` paths: two cells each.
+    #[test]
+    fn body_cell_charge_of_64_i64_paths() {
+        let paths: Vec<BodyPathColumn> = (0..64)
+            .map(|n| BodyPathColumn {
+                path: vec![format!("k{n}")],
+                ty: BodyPathType::I64,
+                postings: false,
+                key_index: false,
+            })
+            .collect();
+        let members: Vec<String> = (0..64).map(|n| format!("\"k{n}\":{n}")).collect();
+        let body = format!("{{{}}}", members.join(","));
+        let charge = BodyCellCharge::new(&paths);
+        assert_eq!(charge.heap(body.as_bytes()), 64 * 2 * 40);
+        assert_eq!(charge.stored(body.as_bytes()), 64 * 8);
+        // An indexed string is held twice, text and cell; a plain one once.
+        let long = format!(r#"{{"a":"{}"}}"#, "x".repeat(1_000));
+        for (postings, copies) in [(false, 1), (true, 2)] {
+            let charge = BodyCellCharge::new(&[BodyPathColumn {
+                path: vec!["a".into()],
+                ty: BodyPathType::Str,
+                postings,
+                key_index: false,
+            }]);
+            let len = long.len() as u64;
+            assert_eq!(charge.heap(long.as_bytes()), copies * (40 + 16 + len));
+            assert_eq!(charge.stored(long.as_bytes()), len);
+        }
+        // Two members' worth of text holds at most two values.
+        assert_eq!(
+            charge.heap(br#"{"a":1,"b":2}"#),
+            2 * BODY_VALUE_MAX_HEAP_BYTES
+        );
+        // A long body with two members holds two values, however many paths
+        // the output lists.
+        let sparse = format!(r#"{{"a":1,"b":"{}"}}"#, "x".repeat(2_000));
+        let charge = BodyCellCharge::new(&paths);
+        assert_eq!(
+            charge.heap(sparse.as_bytes()),
+            2 * BODY_VALUE_MAX_HEAP_BYTES
+        );
+        assert_eq!(charge.stored(sparse.as_bytes()), 2 * 8);
+    }
 
     /// A stream exactly at the quantum closes a range, two that cross it
     /// together close one, a stream over it closes one of its own, and the

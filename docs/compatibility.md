@@ -260,7 +260,9 @@ compacts as one. Nothing needs a rewrite: a version 5 object stays valid.
 Activating it changes no answer today: from then on the ingest log flush copies
 the body paths a tenant declares into columns
 ([ingest.md](ingest.md#declared-body-paths-adr-5699)), and no query of this
-build reads one. The other writers are given no body path.
+build reads one. Compaction, `migrate` and the erasure rewrite carry the paths
+their inputs list ([log-segment-format.md](log-segment-format.md#rewrites)); the
+alert, audit and legal-hold writers are given none.
 
 An unkeyed deployment has no `sys/compat`, cannot activate, and stays at 5. The
 `ravel-cli` load and maintenance commands install no policy for logs, except a

@@ -2222,8 +2222,9 @@ pub struct CompactorConfig {
     ///   row-major records and only encodes at
     ///   [`ravel_logseg::RlogWriter::finish_compacted`], so it exposes no
     ///   incremental encoded size; the merge keeps a cheap pre-compression
-    ///   payload proxy ([`crate::rlog::estimate_stored_record`] per record plus
-    ///   one STREAM_DIR entry per distinct stream) only to SCHEDULE an
+    ///   payload proxy ([`crate::rlog::estimate_stored_record`] per record, the
+    ///   values of the output's body paths, and one STREAM_DIR entry per
+    ///   distinct stream) only to SCHEDULE an
     ///   exact-encode probe, and closes the part on the probe's real byte count.
     ///   Overshoot is bounded by how the probes are spaced: the next probe is
     ///   aimed the remaining encoded deficit further along the proxy axis, or a
@@ -2258,7 +2259,9 @@ pub struct CompactorConfig {
     /// decoded record-heap estimate reaches this
     /// ([`crate::rlog::estimate_record`] / `rspan_codec::estimate_record`, the
     /// Rust heap of a `LogRecord`/`SpanRecord`, an order of magnitude larger
-    /// than its compressed bytes on a wide schema). A merge holds one whole
+    /// than its compressed bytes on a wide schema). For an RLOG part that lists
+    /// body paths the estimate also counts the values its encode reads out of
+    /// the bodies. A merge holds one whole
     /// in-progress part's records live before its content-addressed key can be
     /// computed, and this is the knob that decides how big that part gets.
     ///
@@ -2338,7 +2341,10 @@ pub struct CompactorConfig {
     /// (`const` assertions in `rlog.rs` pin both); a record's fixed 16 bytes and
     /// the 32-byte STREAM_DIR entry of its stream's first record in the part are
     /// charged against `size_of::<LogRecord>()`; and a list or map element's
-    /// 1-byte tag is charged against its element slot. So a part's proxy never
+    /// 1-byte tag is charged against its element slot; and the values of the
+    /// output's body paths are charged at most 8 bytes against a cell of 40, and
+    /// a body's string values its length once in the proxy and at least once in
+    /// the heap estimate. So a part's proxy never
     /// exceeds its heap estimate, and with this cap at or above the memory
     /// target the memory target fires first on every record and no probe runs
     /// (the `derived_defaults_run_zero_probes_and_close_on_the_memory_target`

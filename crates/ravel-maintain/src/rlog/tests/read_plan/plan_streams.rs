@@ -390,6 +390,7 @@ impl InputShape {
             )
             .expect("reader"),
             indexed_fields: Vec::new(),
+            body_paths: Vec::new(),
             record_count: self.blocks.iter().map(|b| u64::from(b.rows)).sum(),
             pricing,
             sort_descriptor: None,

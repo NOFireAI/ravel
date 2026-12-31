@@ -86,11 +86,13 @@ whatever paths are declared
 
 A writer given declared body paths (`RlogWriter::with_body_paths`) at version 5
 ignores them, reads no body and writes the bytes it writes without them
-(`a_version_5_write_is_the_same_with_and_without_declared_paths`). **The ingest
-log flush is the one production caller that gives a writer body paths**, the
-ones the tenant declares ([ingest.md](ingest.md#declared-body-paths-adr-5699)).
-An RLOG 6 object from any other writer (compaction, `migrate`, the erasure
-rewrite, alerts, audit) holds attribute columns only and lists no body path.
+(`a_version_5_write_is_the_same_with_and_without_declared_paths`). **Two kinds
+of production caller give a writer body paths**: the ingest log flush, the ones
+the tenant declares ([ingest.md](ingest.md#declared-body-paths-adr-5699)), and
+a rewrite of log objects (compaction, `migrate` and its part re-encode, the
+erasure rewrite), the ones its inputs list ([Rewrites](#rewrites)). The alert
+and audit writers give none, so their objects hold attribute columns only and
+list no body path.
 
 **Version lifecycle and migration (ADR-0066 and ADR-4233, normative).** RLOG is
 a Class A bulk data-object format. The window is at most N/N-1 in a release
@@ -533,7 +535,7 @@ use it too (ADR-5699 decision 5); nothing writes either for a body path yet.
 
 A body path's column is not an attribute (ADR-5699 decision 8). A lookup by
 attribute name, the merged `attrs` view, an `Equals` or word predicate on an
-attribute, a rebuilt record and a rewrite see origin 0 entries only
+attribute and a rebuilt record see origin 0 entries only
 (`attribute_user_dot_id_and_body_path_user_id_are_two_columns`); a body-path
 column is reached through `FieldDir::body_path_column`,
 `ColumnSelection::with_body_path` and `ColumnarBlockView::resolve_body_path`, by
@@ -1815,11 +1817,16 @@ The merge is defined entirely in terms of this format:
   any input's. The BLOOM covered set follows the bloom scope of the same
   input the descriptor comes from, recovered from that input's covered list
   and applied to the output's columns rather than copied by name. When that
-  input covers every string attribute column it carries, or carries none,
-  the output covers every string column. When it covers none of them, the
-  output covers only the two fixed text columns. Otherwise the output covers
-  every string column except the ones that input carries uncovered, so a
-  string column that only other inputs carry is covered. The coverages of
+  input covers every string column it carries, attribute and body path alike,
+  or carries none, the output covers every string column. When it carries
+  string attribute columns and covers none of them, the output covers only the
+  two fixed text columns. Otherwise the output covers every string attribute
+  column except the ones that input carries uncovered, so a string attribute
+  that only other inputs carry is covered, and it covers no body path. The
+  last case includes an input that covers every string attribute it carries,
+  or has none, and leaves a string body path uncovered
+  (`the_bloom_scope_is_recovered_beside_string_body_paths`,
+  `crates/ravel-maintain/tests/rlog6_body_path_backfill.rs`). The coverages of
   the inputs are never unioned. A tie on the highest generation goes to the
   first such input in input order for the scope as for the descriptor. A
   bloom scope change is meant to bump the clustering generation, and until
@@ -1853,7 +1860,8 @@ The merge is defined entirely in terms of this format:
   the writer's own default, and pick page encodings with `Estimated`. The
   level changes
   stored bytes only; a reader decodes any level the same way.
-- **Body paths are not carried over.** See [Rewrites](#rewrites).
+- **Body paths.** The output lists the union of the inputs' body paths, and
+  its columns are read from the bodies. See [Rewrites](#rewrites).
 
 Because these are exactly the steps `RlogWriter` already performs for an
 L0 write, the compactor performs them by decoding each input back to
@@ -1891,18 +1899,42 @@ is encoded.
 
 Every rewrite of an RLOG object, compaction, `maintain migrate` with its part
 re-encode, and the erasure rewrite, writes the version its run holds for the
-`rlog` family and declares no body path to its writer. The output of a version 6
-input that has body-path columns therefore has none of them and an empty
-BODY_PATHS: both are dropped, together, for every input. Its records and
-attribute columns are the inputs', and the values are still in the body text.
+`rlog` family. At version 6 every output object lists the body paths its inputs
+list (ADR-5699 decision 7). The tests named here are in
+`crates/ravel-maintain/tests/rlog6_body_path_backfill.rs`.
 
-An output cannot list a path on the strength of one input. Rows from an input
-that did not extract the path would read null in a column the list says is
-complete, which is a wrong answer; with nothing listed, a reader falls back to
-the body text for every row, which is right and slower
-(`compaction_of_rlog6_inputs_never_lists_a_path_some_rows_were_not_extracted_for`).
-ADR-5699 decision 7 is the design for extracting the path for those rows while
-rewriting; it is not built.
+- **The list** is the union of the inputs' BODY_PATHS by (path, type). A path
+  two inputs list under two types has two entries, each with its own column
+  (`two_inputs_with_one_path_and_different_types_keep_two_entries`). It is
+  sorted by the encoded path's bytes, then by type in the order `str`, `i64`,
+  `bool`, so it and the column ids depend on the set and not on the order of the
+  inputs (`the_order_of_the_inputs_does_not_reach_the_list`). A rewrite reads no
+  tenant configuration: a path that no input lists is not added.
+- **The values** are read from the body text of every output row by the writer's
+  own extraction, whether or not the row's input had the column. No cell is
+  copied. A listed path's null therefore means the body has no such value, for
+  the rows of an input that never extracted the path too
+  (`compaction_backfills_a_body_path_from_inputs_that_lack_it`,
+  `backfilled_values_equal_ingest_extracted_values`).
+- **POSTINGS.** A `str` path is indexed in the output when an input has POSTINGS
+  for that path's own column. An attribute stored under the path's reserved name
+  does not count, nor the reverse
+  (`postings_are_recovered_for_the_column_an_input_indexed`). The erasure
+  rewrite recovers no indexed field, so its output has no POSTINGS for body
+  paths, as it has none for attributes.
+- **KEY_IDX** names no body path. A field that is named reads as proven absent
+  for a row without an entry.
+- **Past the column cap** the writer lists the paths that fit and leaves the rest
+  out of BODY_PATHS. Attributes that find no column go to `attrs_raw`. The merge
+  logs one warning with the number left out and goes ahead
+  (`a_union_past_the_column_cap_leaves_the_overflow_unlisted`).
+- **At version 5** the output has no body-path column and lists none, whatever
+  its inputs list (`under_version_5_the_output_lists_nothing`). The values are
+  still in the body text.
+
+A two-level merge's scratch runs list no path. Their rows keep the body, and the
+published objects are extracted from it
+(`the_two_level_route_backfills_each_row_from_its_own_body`).
 
 ## Tokenizer
 

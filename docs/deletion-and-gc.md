@@ -889,7 +889,10 @@ span's attributes, which already merge resource and scope at ingest. A column
 copied from a declared log body path (ADR-5699) is not an attribute, so no
 matcher tests it, like the body it was copied from. Declaring a path that holds
 personal data makes a second copy of that data, and a rewrite that drops a
-record drops its body and the copy together. Only a
+record drops its body and the copy together: the rewrite reads the columns, and
+the statistics over them, from the bodies of the records it keeps
+(`an_erasure_rewrite_leaves_no_copy_of_an_erased_body_value`,
+`crates/ravel-maintain/tests/rlog6_body_path_backfill.rs`). Only a
 string value matches. Query-time exclusion and the rewrite apply the same
 rule, so a subject named only in a log record's resource or scope attributes
 is dropped by the rewrite and stays erased after the request is swept
