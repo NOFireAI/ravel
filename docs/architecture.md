@@ -616,7 +616,8 @@ the cluster status route on `--admin-listener`, which is unset by default
 routes. Those name no process id and no fragment endpoint, and `/metrics` names
 a tenant hash only under `--metrics-tenant-labels`. The cluster status answer
 names all three: process ids, the fragment endpoints of query workers, and
-tenant hashes. Its boundary is network placement: whoever can reach the
+tenant hashes. It also shows the release each process reports and the address
+set with `--advertise-address` (ADR-5812). Its boundary is network placement: whoever can reach the
 address can read it. The route is mounted on no other listener, and its handler
 holds no object-store handle, so it can neither read nor change stored data.
 The [deployment guide](guides/operations/deployment.md#the-admin-listener)

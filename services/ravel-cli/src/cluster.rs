@@ -18,20 +18,17 @@ use ravel_fleet::claim::{
 };
 use ravel_fleet::cluster_status::{
     ClaimRow, ClaimRowState, ClaimRows, ClaimUnit, Claims, ClusterStatus, DISCOVERY_LOOP_SCOPE,
-    KeySource, MaintainWorker, MaintainWorkerState, MaintainWorkers, Ownership, OwnershipMembers,
-    OwnershipShare, QueryWorker, QueryWorkerState, QueryWorkersStatus, Reason, Schema, Section,
-    TenantUnits, UnitRow, UnreadSignal, ownership_share,
+    KeySource, MaintainWorkers, Ownership, OwnershipMembers, OwnershipShare, QueryWorkersStatus,
+    Reason, Schema, Section, TenantUnits, UnitRow, UnreadSignal, maintain_rows, ownership_share,
+    query_rows,
 };
 use ravel_fleet::query_workers::{
-    QueryRegistryRead, QueryWorkerEntry, RecordKeys, default_liveness_window_ns,
-    read_query_registry,
+    QueryRegistryRead, RecordKeys, default_liveness_window_ns, read_query_registry,
 };
-use ravel_fleet::record_auth::{
-    RecordReject, RejectedRecord, UnfetchedRecord, parse_record_key_file,
-};
+use ravel_fleet::record_auth::{RecordReject, RejectedRecord, parse_record_key_file};
 use ravel_fleet::worker_set::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LIVENESS_FACTOR, MaintainRecordKeys, MaintainRegistryRead,
-    MaintainWorkerRecord, owner, read_maintain_registry, unit_key,
+    owner, read_maintain_registry, unit_key,
 };
 use ravel_maintain::Clock;
 use ravel_object_store::{ObjectStoreBackend, StoreError};
@@ -340,35 +337,6 @@ fn maintain_workers(
     liveness_window_ns: i64,
     now_ns: i64,
 ) -> MaintainWorkers {
-    let fetched = |record: &MaintainWorkerRecord, state| MaintainWorker {
-        id: record.process_id,
-        state,
-        verified: record.verified,
-        started_unix_ns: Some(record.started_unix_ns),
-        heartbeat_unix_ns: Some(record.heartbeat_unix_ns),
-        last_modified_unix_ns: None,
-        age_ns: now_ns.saturating_sub(record.heartbeat_unix_ns),
-    };
-    let live = read
-        .live
-        .iter()
-        .map(|record| fetched(record, MaintainWorkerState::Live));
-    let stale = read
-        .stale
-        .iter()
-        .map(|record| fetched(record, MaintainWorkerState::Stale));
-    let unfetched = read.unfetched.iter().map(|record| {
-        let modified = last_modified_unix_ns(record);
-        MaintainWorker {
-            id: record.process_id,
-            state: MaintainWorkerState::Stale,
-            verified: false,
-            started_unix_ns: None,
-            heartbeat_unix_ns: None,
-            last_modified_unix_ns: Some(modified),
-            age_ns: now_ns.saturating_sub(modified),
-        }
-    });
     let bad_mac = read
         .rejects
         .iter()
@@ -381,7 +349,7 @@ fn maintain_workers(
         },
         hint: bad_mac.then(|| KEY_FILE_HINT.to_string()),
         liveness_window_ns,
-        workers: live.chain(stale).chain(unfetched).collect(),
+        workers: maintain_rows(&read, now_ns),
         rejects: read.rejects,
     }
 }
@@ -391,56 +359,11 @@ fn query_workers(
     liveness_window_ns: i64,
     now_ns: i64,
 ) -> QueryWorkersStatus {
-    // A registry read returns only entries whose id is the UUID their key
-    // names, so the parse drops none.
-    let fetched = |entry: &QueryWorkerEntry, state: QueryWorkerState| {
-        let heartbeat =
-            (state != QueryWorkerState::Drained).then_some(entry.record.started_unix_ns);
-        Some(QueryWorker {
-            id: Uuid::parse_str(&entry.record.process_id).ok()?,
-            state,
-            verified: entry.verified,
-            fragment_endpoint: Some(entry.record.fragment_endpoint.clone()),
-            protocol_version: Some(entry.record.protocol_version),
-            heartbeat_unix_ns: heartbeat,
-            last_modified_unix_ns: None,
-            age_ns: heartbeat.map(|at| now_ns.saturating_sub(at)),
-        })
-    };
-    let unfetched = read.unfetched.iter().map(|record| {
-        let modified = last_modified_unix_ns(record);
-        QueryWorker {
-            id: record.process_id,
-            state: QueryWorkerState::Stale,
-            verified: false,
-            fragment_endpoint: None,
-            protocol_version: None,
-            heartbeat_unix_ns: None,
-            last_modified_unix_ns: Some(modified),
-            age_ns: Some(now_ns.saturating_sub(modified)),
-        }
-    });
     QueryWorkersStatus {
         liveness_window_ns,
-        workers: [
-            (&read.live, QueryWorkerState::Live),
-            (&read.drained, QueryWorkerState::Drained),
-            (&read.stale, QueryWorkerState::Stale),
-        ]
-        .into_iter()
-        .flat_map(|(entries, state)| {
-            entries
-                .iter()
-                .filter_map(move |entry| fetched(entry, state))
-        })
-        .chain(unfetched)
-        .collect(),
+        workers: query_rows(&read, now_ns),
         rejects: read.rejects,
     }
-}
-
-fn last_modified_unix_ns(record: &UnfetchedRecord) -> i64 {
-    record.last_modified_unix_ms.saturating_mul(1_000_000)
 }
 
 /// How many shards the maintenance loop walks for one signal.
@@ -859,23 +782,24 @@ fn render_maintain(out: &mut String, workers: &MaintainWorkers) {
         line(out, format_args!("  no worker records"));
     }
     for worker in &workers.workers {
-        let _ = write!(
+        line(
             out,
-            "  worker {} state={} verified={} age={}",
-            worker.id,
-            word(&worker.state),
-            worker.verified,
-            span(worker.age_ns)
+            format_args!(
+                "  worker {} state={} verified={} age={} heartbeat={} started={} \
+                 last_modified={} version={} mode={} advertised_address={} info_rejected={}",
+                worker.id,
+                word(&worker.state),
+                worker.verified,
+                or_dash(worker.age_ns.map(span)),
+                or_dash(worker.heartbeat_unix_ns.map(time)),
+                or_dash(worker.started_unix_ns.map(time)),
+                or_dash(worker.last_modified_unix_ns.map(time)),
+                reported(&worker.version),
+                reported(&worker.mode),
+                reported(&worker.advertised_address),
+                or_dash(worker.info_rejected.then_some(true)),
+            ),
         );
-        times(
-            out,
-            &[
-                ("heartbeat", worker.heartbeat_unix_ns),
-                ("started", worker.started_unix_ns),
-                ("last_modified", worker.last_modified_unix_ns),
-            ],
-        );
-        out.push('\n');
     }
     render_rejects(out, &workers.rejects);
     if let Some(hint) = &workers.hint {
@@ -891,32 +815,26 @@ fn render_query(out: &mut String, workers: &QueryWorkersStatus, keys_given: bool
         line(out, format_args!("  no worker records"));
     }
     for worker in &workers.workers {
-        let _ = write!(
+        line(
             out,
-            "  worker {} state={} verified={}",
-            worker.id,
-            word(&worker.state),
-            worker.verified
+            format_args!(
+                "  worker {} state={} verified={} age={} heartbeat={} started={} \
+                 last_modified={} fragment_endpoint={} protocol_version={} version={} mode={} \
+                 info_rejected={}",
+                worker.id,
+                word(&worker.state),
+                worker.verified,
+                or_dash(worker.age_ns.map(span)),
+                or_dash(worker.heartbeat_unix_ns.map(time)),
+                or_dash(worker.started_unix_ns.map(time)),
+                or_dash(worker.last_modified_unix_ns.map(time)),
+                reported(&worker.fragment_endpoint),
+                or_dash(worker.protocol_version),
+                reported(&worker.version),
+                reported(&worker.mode),
+                or_dash(worker.info_rejected.then_some(true)),
+            ),
         );
-        if let Some(age) = worker.age_ns {
-            let _ = write!(out, " age={}", span(age));
-        }
-        times(
-            out,
-            &[
-                ("heartbeat", worker.heartbeat_unix_ns),
-                ("last_modified", worker.last_modified_unix_ns),
-            ],
-        );
-        if let Some(endpoint) = &worker.fragment_endpoint {
-            // Any holder of the role can write the record, so its text is not
-            // sent to the terminal raw.
-            let _ = write!(out, " fragment_endpoint={}", endpoint.escape_debug());
-        }
-        if let Some(version) = worker.protocol_version {
-            let _ = write!(out, " protocol_version={version}");
-        }
-        out.push('\n');
     }
     render_rejects(out, &workers.rejects);
 }
@@ -1139,13 +1057,15 @@ fn render_claims(out: &mut String, claims: &Claims, report: &Report) {
     }
 }
 
-/// ` name=time` for each time that is present.
-fn times(out: &mut String, times: &[(&str, Option<i64>)]) {
-    for (name, at) in times {
-        if let Some(at) = at {
-            let _ = write!(out, " {name}={}", time(*at));
-        }
-    }
+/// `value`, or `-` for a field the JSON leaves out.
+fn or_dash<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "-".to_string(), |value| value.to_string())
+}
+
+/// Text from a record. Any holder of the role can write one, so it is not sent
+/// to the terminal raw.
+fn reported(text: &Option<String>) -> String {
+    or_dash(text.as_ref().map(|text| text.escape_debug()))
 }
 
 /// The word a unit variant of the answer has in the JSON.

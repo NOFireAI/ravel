@@ -137,8 +137,10 @@ and counts it as `stale_stamp`. A backend that reports no usable modification
 time (`<= 0`) gets neither the GET skip nor the reap, so a dead process's key
 is never deleted and every read GETs it and counts it as `stale_stamp`.
 
-The heartbeat has two additions from ADR-5812, and no process writes either
-yet. `info` (field 6, message `WorkerInfo`) is an information block:
+The heartbeat has two additions from ADR-5812. Every process that runs the
+maintenance loop writes the first, the information block, on each heartbeat. No
+process writes the second, the drained stamp, yet.
+`info` (field 6, message `WorkerInfo`) is an information block:
 `info_version` 1, `build_version` (at most 64 bytes), `mode` (at most 16
 bytes), `advertised_address` (at most 255 bytes, empty when not set) and
 `process_started_unix_ns`, which equals the record's `started_unix_ns`.
@@ -183,7 +185,8 @@ stamp, under the same `mac`: a reader lists it as drained, leaves it out of the
 live set and counts no reject. Query routing is decided from this registry, and
 maintenance ownership is not.
 
-ADR-5812 adds two members, and no process writes either yet. `info` is an
+ADR-5812 adds two members, which a query worker writes on each heartbeat and in
+its drained record. `info` is an
 object with `info_version` 1, `build_version`, `mode` and
 `process_started_unix_ns`, the process start, which is not re-stamped; the caps
 are those of the maintain block. `info_mac` is 64 hex characters,

@@ -2840,6 +2840,12 @@ pub async fn start_with_admin_listener(
     .await
 }
 
+/// The startup refusal for a value too long for a registry record's information
+/// block (ADR-5812 decision 1). It names the value.
+fn refused_info(err: ravel_fleet::worker_info::ProcessInfoTooLong) -> anyhow::Error {
+    anyhow::anyhow!("this process cannot describe itself in a registry record: {err}")
+}
+
 /// The `--admin-listener` address check of `Cli::validate`, over the listener
 /// addresses `config` holds. The `--listen-health` address is not one of them:
 /// the caller of a `start` variant binds that listener itself.
@@ -4044,6 +4050,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // the maintenance context injects rather than a second clock of its own
     // (ADR-1693 decision 6).
     let maintain_clock = config.maintain.clock.0.clone();
+    // The version, mode and address both registry records and the cluster status
+    // route report.
+    let process_info =
+        cluster::process_info(config.mode, config.maintain.advertised_address.as_deref());
     // One `WorkerSet` for the whole maintain-role process (ADR-0065 decision
     // 1): a single membership identity shared by the maintenance supervisor
     // (which writes the heartbeat on its `H` cadence), the scrub loop, and the
@@ -4054,12 +4064,16 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // would make one process look like several workers to the fleet). Built
     // before the query block because the SQL spill root is keyed by the same
     // `process_id` (ADR-0954, amended by issue #2416).
-    let maintain_worker = Arc::new(ravel_maintain::WorkerSet::new(
-        maintain_clock.now_ns(),
-        config.maintain.heartbeat_interval,
-        ravel_maintain::worker_set::DEFAULT_LIVENESS_FACTOR,
-        config.maintain.unit_concurrency,
-    ));
+    let maintain_worker = Arc::new(
+        ravel_maintain::WorkerSet::new(
+            maintain_clock.now_ns(),
+            config.maintain.heartbeat_interval,
+            ravel_maintain::worker_set::DEFAULT_LIVENESS_FACTOR,
+            config.maintain.unit_concurrency,
+        )
+        .with_info(process_info.clone())
+        .map_err(refused_info)?,
+    );
     // This process's hold on its `--cache-dir` SQL spill root, assigned in the
     // query block below before any route is served and moved onto `Running`.
     #[cfg(feature = "sql")]
@@ -5365,6 +5379,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                     ravel_query::distrib::codec::PROTOCOL_VERSION,
                     record_keys,
                 )
+                .with_info(process_info.clone(), maintain_worker.started_unix_ns())
+                .map_err(refused_info)?
                 .with_record_rejects(metrics.query_worker_record_rejects().clone()),
             );
             // Ignore a set() race: `start` sets this exactly once, so the
@@ -5424,7 +5440,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // cluster status route alone, and no other router here mounts that route.
     let (admin_addr, admin_shutdown, admin_task) = if let Some(addr) = admin_listener {
         let router = cluster::router(cluster::ClusterState {
-            mode: config.mode,
+            process: process_info,
             worker: maintain_worker.clone(),
             clock: maintain_clock.clone(),
             maintain: cluster_key_source.map(|key_source| cluster::MaintainSource {

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use prost::Message as _;
 use ravel_cli::cluster::{
     self, KEY_FILE_HINT, Report, SECTION_UNREAD_EXIT, StatusOptions, cluster_status, exit_code,
     hash_tenant, render,
@@ -31,6 +32,7 @@ use ravel_fleet::cluster_status::{
 };
 use ravel_fleet::query_workers::{QueryWorkers, RecordKeys, query_worker_key};
 use ravel_fleet::record_auth::{RecordReject, RejectedRecord};
+use ravel_fleet::worker_info::ProcessInfo;
 use ravel_fleet::worker_set::{
     MaintainMembership, MaintainRecordKeys, WorkerSet, heartbeat_key, owner, unit_key,
 };
@@ -43,7 +45,9 @@ use ravel_object_store::{
     Capabilities, DelimitedList, GetOutcome, GetRange, ListPage, MultipartUpload, ObjectMeta,
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, list_all,
 };
+use ravel_proto::sys::v1::WorkerHeartbeat;
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
+use ravel_server::config::DistribSettings;
 use ravel_server::{Mode, Running, ServerConfig};
 use ravel_types::logstream::log_stream_id;
 use ravel_types::{
@@ -53,6 +57,13 @@ use ravel_types::{
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
+
+#[path = "../../ravel-server/tests/support/clock.rs"]
+mod clock;
+#[path = "../../ravel-server/tests/support/fragment_pem.rs"]
+mod fragment_pem;
+
+use clock::{SteppedClock, T0_NS};
 
 const MAINTAIN: &str = "sys/maintain/workers/";
 const QUERY: &str = "sys/query/workers/";
@@ -692,6 +703,142 @@ async fn cluster_status_matches_two_running_servers() {
     assert_eq!(operations, BTreeSet::from(["GET", "LIST"]));
 }
 
+/// The command reads what a maintaining process and a query worker wrote about
+/// themselves, and gives the values the route of a third process gives.
+#[tokio::test]
+async fn the_command_shows_what_running_processes_wrote_about_themselves() {
+    let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
+    let described = |mode, keys, address: &str| {
+        let mut config = clock.drive(server_config(mode, keys));
+        config.maintain.advertised_address = Some(address.to_string());
+        config
+    };
+    let distrib = || DistribSettings {
+        fragment_keys: vec![[2; 32]],
+        sql_ticket_keys: Some(vec![[3; 32]]),
+        max_inflight_fragments: 32,
+        max_inflight_federated_resolves: 8,
+        thresholds: Default::default(),
+        fragment_listener: fragment_pem::listener_settings(),
+        advertise_endpoint: None,
+    };
+    let nobody = TenantId::new("nobody").hash();
+    let answer = async |server: &Running, ready: fn(&ClusterStatus, i64) -> bool| {
+        for _ in 0..3_000 {
+            let status = route(server.admin_addr.expect("bound"), &nobody).await;
+            if ready(&status, clock.now_ns()) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the registries were not read in 3000 polls");
+    };
+    fn read_at<T>(section: &Section<T>, now: i64) -> bool {
+        matches!(section, Section::Ok { read_unix_ns, .. } if *read_unix_ns == now)
+    }
+    let maintain_read = |status: &ClusterStatus, now| read_at(&status.maintain_workers, now);
+    let query_read = |status: &ClusterStatus, now| read_at(&status.query_workers, now);
+
+    let keys = || Some(maintain_keys(1));
+    let maintaining = start(described(Mode::Maintain, keys(), "node-a:4320"), &store).await;
+    let maintain_id = ok(&answer(&maintaining, maintain_read).await.responder).id;
+    let mut config = described(Mode::Query, None, "node-q:4320");
+    config.distrib = Some(distrib());
+    let querying = start(config, &store).await;
+    answer(&querying, query_read).await;
+    // The query worker beats again a minute after it started.
+    clock.advance(&store, Duration::from_secs(60)).await;
+    let now = clock.now_ns();
+    let status = answer(&querying, query_read).await;
+    let query_id = ok(&status.responder).query_worker_id.expect("an id");
+
+    let row = |verified| MaintainWorker {
+        id: maintain_id,
+        state: MaintainWorkerState::Live,
+        verified,
+        started_unix_ns: Some(T0_NS),
+        heartbeat_unix_ns: Some(T0_NS),
+        last_modified_unix_ns: None,
+        age_ns: Some(NS_PER_MIN),
+        version: Some(ravel_server_version()),
+        mode: Some("maintain".to_string()),
+        advertised_address: Some("node-a:4320".to_string()),
+        info_rejected: false,
+    };
+    let query_row = |verified| QueryWorker {
+        id: query_id,
+        state: QueryWorkerState::Live,
+        verified,
+        fragment_endpoint: Some(querying.fragment_addr.expect("bound").to_string()),
+        protocol_version: Some(ravel_query::distrib::codec::PROTOCOL_VERSION),
+        started_unix_ns: Some(T0_NS),
+        heartbeat_unix_ns: Some(now),
+        last_modified_unix_ns: None,
+        age_ns: Some(0),
+        version: Some(ravel_server_version()),
+        mode: Some("query".to_string()),
+        info_rejected: false,
+    };
+    let (maintain_file, query_file) = (key_file(1), key_file(2));
+    let with_keys = StatusOptions {
+        maintain_keys: cluster::load_maintain_keys(Some(maintain_file.path())).expect("key file"),
+        query_keys: cluster::load_query_keys(Some(query_file.path())).expect("key file"),
+        ..StatusOptions::default()
+    };
+    for (options, verified) in [(with_keys, true), (StatusOptions::default(), false)] {
+        let recorder = Recorder::new(store.clone());
+        let report = cluster_status(&recorder, &FixedClock::new(now), &options).await;
+        assert_eq!(
+            ok(&report.status.maintain_workers).workers,
+            [row(verified)],
+            "verified={verified}"
+        );
+        assert_eq!(
+            ok(&report.status.query_workers).workers,
+            [query_row(verified)],
+            "verified={verified}"
+        );
+        // The block costs no request.
+        assert_eq!(
+            recorder.counts(),
+            counts(&[
+                ("LIST", MAINTAIN.to_string(), 1),
+                ("GET", heartbeat_key(&maintain_id), 1),
+                ("LIST", QUERY.to_string(), 1),
+                ("GET", query_worker_key(&query_id.to_string()), 1),
+                ("LIST", CLAIMS.to_string(), 1),
+            ])
+        );
+    }
+
+    // A third process that reads both registries gives the same two rows.
+    let mut config = described(Mode::All, keys(), "node-b:4320");
+    config.distrib = Some(distrib());
+    let asked = start(config, &store).await;
+    let status = answer(&asked, |status, now| {
+        read_at(&status.maintain_workers, now) && read_at(&status.query_workers, now)
+    })
+    .await;
+    assert!(
+        ok(&status.maintain_workers).workers.contains(&row(true)),
+        "{status:#?}"
+    );
+    assert!(
+        ok(&status.query_workers).workers.contains(&query_row(true)),
+        "{status:#?}"
+    );
+    for server in [asked, querying, maintaining] {
+        server.shutdown().await.expect("clean shutdown");
+    }
+}
+
+/// The version the servers of this test report: every crate of the workspace
+/// has one version.
+fn ravel_server_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_keyless_mode_all_server_is_bad_mac_with_a_key_and_unverified_without() {
     let store = Arc::new(MemoryStore::new());
@@ -750,7 +897,11 @@ async fn cluster_status_without_a_key_reports_unverified_not_bad_mac() {
         started_unix_ns: Some(T0 - 2 * NS_PER_HOUR),
         heartbeat_unix_ns: Some(T0 - age_ns),
         last_modified_unix_ns: None,
-        age_ns,
+        age_ns: Some(age_ns),
+        version: None,
+        mode: None,
+        advertised_address: None,
+        info_rejected: false,
     };
     assert_eq!(
         report.status.maintain_workers,
@@ -775,9 +926,13 @@ async fn cluster_status_without_a_key_reports_unverified_not_bad_mac() {
             verified: false,
             fragment_endpoint: Some("10.0.0.1:9443".to_string()),
             protocol_version: Some(3),
+            started_unix_ns: None,
             heartbeat_unix_ns: Some(T0),
             last_modified_unix_ns: None,
             age_ns: Some(0),
+            version: None,
+            mode: None,
+            info_rejected: false,
         }]
     );
     assert_eq!(query.rejects, []);
@@ -846,7 +1001,11 @@ async fn stale_forms_are_told_apart_and_an_old_key_is_not_fetched() {
                 started_unix_ns: Some(T0 - 2 * NS_PER_HOUR),
                 heartbeat_unix_ns: Some(T0 - NS_PER_HOUR),
                 last_modified_unix_ns: None,
-                age_ns: NS_PER_HOUR,
+                age_ns: Some(NS_PER_HOUR),
+                version: None,
+                mode: None,
+                advertised_address: None,
+                info_rejected: false,
             },
             MaintainWorker {
                 id: id(2),
@@ -855,7 +1014,11 @@ async fn stale_forms_are_told_apart_and_an_old_key_is_not_fetched() {
                 started_unix_ns: None,
                 heartbeat_unix_ns: None,
                 last_modified_unix_ns: Some(T0 - 4 * NS_PER_MIN),
-                age_ns: 4 * NS_PER_MIN,
+                age_ns: Some(4 * NS_PER_MIN),
+                version: None,
+                mode: None,
+                advertised_address: None,
+                info_rejected: false,
             },
         ]
     );
@@ -868,9 +1031,13 @@ async fn stale_forms_are_told_apart_and_an_old_key_is_not_fetched() {
                 verified: true,
                 fragment_endpoint: Some("10.0.0.1:9443".to_string()),
                 protocol_version: Some(3),
+                started_unix_ns: None,
                 heartbeat_unix_ns: None,
                 last_modified_unix_ns: None,
                 age_ns: None,
+                version: None,
+                mode: None,
+                info_rejected: false,
             },
             QueryWorker {
                 id: old,
@@ -878,9 +1045,13 @@ async fn stale_forms_are_told_apart_and_an_old_key_is_not_fetched() {
                 verified: false,
                 fragment_endpoint: None,
                 protocol_version: None,
+                started_unix_ns: None,
                 heartbeat_unix_ns: None,
                 last_modified_unix_ns: Some(T0 - 4 * NS_PER_MIN),
                 age_ns: Some(4 * NS_PER_MIN),
+                version: None,
+                mode: None,
+                info_rejected: false,
             },
         ]
     );
@@ -909,7 +1080,7 @@ async fn liveness_is_judged_against_the_given_clock() {
         let report = cluster_status(&store, &clock, &StatusOptions::default()).await;
         let workers = &ok(&report.status.maintain_workers).workers;
         assert_eq!(workers.len(), 1);
-        assert_eq!((workers[0].state, workers[0].age_ns), (state, skew));
+        assert_eq!((workers[0].state, workers[0].age_ns), (state, Some(skew)));
     }
 }
 
@@ -945,7 +1116,11 @@ async fn a_shorter_maintain_liveness_window_makes_an_older_heartbeat_stale() {
             started_unix_ns: Some(T0 - 2 * NS_PER_HOUR),
             heartbeat_unix_ns: Some(T0 - age_ns),
             last_modified_unix_ns: None,
-            age_ns,
+            age_ns: Some(age_ns),
+            version: None,
+            mode: None,
+            advertised_address: None,
+            info_rejected: false,
         };
         assert_eq!(
             *ok(&report.status.maintain_workers),
@@ -968,6 +1143,127 @@ async fn a_shorter_maintain_liveness_window_makes_an_older_heartbeat_stale() {
         let line = format!("\nliveness_window maintain={printed} query=3m\n");
         assert!(text.contains(&line), "{text}");
     }
+}
+
+/// A record whose block is good, one whose block was changed after it was
+/// signed, and a drained one, in the rows, the text and the ownership.
+#[tokio::test]
+async fn the_information_block_and_the_drained_state_are_in_the_rows_and_the_text() {
+    let store = MemoryStore::new();
+    let tenant = TenantId::new("described").hash();
+    provision(&store, &tenant, Signal::Logs, 4).await;
+    set_clock(&store, T0);
+    let described = |n, address: &str| {
+        WorkerSet::with_defaults(T0 - NS_PER_HOUR)
+            .with_process_id(id(n))
+            .with_info(ProcessInfo {
+                build_version: "0.9.1".to_string(),
+                mode: "maintain".to_string(),
+                advertised_address: address.to_string(),
+            })
+            .expect("inside the caps")
+    };
+    let membership = MaintainMembership::new(maintain_keys(1));
+    // Control characters are escaped in the text.
+    for worker in [described(1, "a\u{1b}[2J:1"), described(3, "a:3")] {
+        worker
+            .write_heartbeat(&store, &membership, T0)
+            .await
+            .expect("write a heartbeat");
+    }
+    described(2, "")
+        .mark_drained(&store, &membership)
+        .await
+        .expect("drain");
+    let bad = heartbeat_key(&id(3));
+    let signed = store.get(&bad, GetRange::Full).await.expect("read it back");
+    let mut record = WorkerHeartbeat::decode(signed.data).expect("a heartbeat");
+    record.info.as_mut().expect("a block").build_version = "6.6.6".to_string();
+    store
+        .put(&bad, record.encode_to_vec().into(), PutOptions::default())
+        .await
+        .expect("spoil the block");
+
+    let keyed = StatusOptions {
+        maintain_keys: Some(maintain_keys(1)),
+        ..claims_for(tenant, 1)
+    };
+    let row = |n: u128, state, address: Option<&str>| MaintainWorker {
+        id: id(n),
+        state,
+        verified: true,
+        started_unix_ns: Some(T0 - NS_PER_HOUR),
+        heartbeat_unix_ns: Some(T0),
+        last_modified_unix_ns: None,
+        age_ns: Some(0),
+        version: Some("0.9.1".to_string()),
+        mode: Some("maintain".to_string()),
+        advertised_address: address.map(str::to_string),
+        info_rejected: false,
+    };
+    let live = row(1, MaintainWorkerState::Live, Some("a\u{1b}[2J:1"));
+    let drained = MaintainWorker {
+        heartbeat_unix_ns: None,
+        age_ns: None,
+        ..row(2, MaintainWorkerState::Drained, None)
+    };
+    let rejected = MaintainWorker {
+        version: None,
+        mode: None,
+        info_rejected: true,
+        ..row(3, MaintainWorkerState::Live, None)
+    };
+    let report = run(&store, &keyed).await;
+    let workers = ok(&report.status.maintain_workers);
+    assert_eq!(workers.workers, [live.clone(), rejected, drained.clone()]);
+    assert_eq!(workers.rejects, []);
+    let members: Vec<Uuid> = ok(&report.status.ownership)
+        .share
+        .workers
+        .iter()
+        .map(|worker| worker.id)
+        .collect();
+    assert_eq!(members, [id(1), id(3)], "a drained worker owns nothing");
+
+    let text = render(&report);
+    let at = "2027-01-15T08:30:00.000Z";
+    let started = "2027-01-15T07:30:00.000Z";
+    for line in [
+        format!(
+            "\n  worker {} state=live verified=true age=0s heartbeat={at} started={started} \
+             last_modified=- version=0.9.1 mode=maintain \
+             advertised_address=a\\u{{1b}}[2J:1 info_rejected=-\n",
+            id(1)
+        ),
+        format!(
+            "\n  worker {} state=live verified=true age=0s heartbeat={at} started={started} \
+             last_modified=- version=- mode=- advertised_address=- info_rejected=true\n",
+            id(3)
+        ),
+        format!(
+            "\n  worker {} state=drained verified=true age=- heartbeat=- started={started} \
+             last_modified=- version=0.9.1 mode=maintain advertised_address=- info_rejected=-\n",
+            id(2)
+        ),
+    ] {
+        assert!(text.contains(&line), "{line:?} in {text}");
+    }
+
+    // Without a key no block is checked, so none is rejected and each value is
+    // shown on an unverified row, the changed one too.
+    let report = run(&store, &StatusOptions::default()).await;
+    let unverified = |worker: MaintainWorker| MaintainWorker {
+        verified: false,
+        ..worker
+    };
+    let changed = MaintainWorker {
+        version: Some("6.6.6".to_string()),
+        ..row(3, MaintainWorkerState::Live, Some("a:3"))
+    };
+    assert_eq!(
+        ok(&report.status.maintain_workers).workers,
+        [live, changed, drained].map(unverified)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2188,15 +2484,15 @@ responder: unavailable reason=no_server
 
 maintain_workers: ok
   key_source=file
-  worker 00000000-0000-0000-0000-000000000001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z
-  worker 00000000-0000-0000-0000-000000000002 state=stale verified=true age=1h heartbeat=2027-01-15T07:30:00.000Z started=2027-01-15T06:30:00.000Z
-  worker 00000000-0000-0000-0000-000000000003 state=stale verified=false age=4m last_modified=2027-01-15T08:26:00.000Z
+  worker 00000000-0000-0000-0000-000000000001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z last_modified=- version=- mode=- advertised_address=- info_rejected=-
+  worker 00000000-0000-0000-0000-000000000002 state=stale verified=true age=1h heartbeat=2027-01-15T07:30:00.000Z started=2027-01-15T06:30:00.000Z last_modified=- version=- mode=- advertised_address=- info_rejected=-
+  worker 00000000-0000-0000-0000-000000000003 state=stale verified=false age=4m heartbeat=- started=- last_modified=2027-01-15T08:26:00.000Z version=- mode=- advertised_address=- info_rejected=-
   reject sys/maintain/workers/00000000-0000-0000-0000-000000000004 reason=bad_mac
   hint: {KEY_FILE_HINT}
 
 query_workers: ok
   no --fragment-key-file was given: every record below is unverified
-  worker {query} state=live verified=false age=1s heartbeat=2027-01-15T08:29:59.000Z fragment_endpoint=10.0.0.1:9443 protocol_version=3
+  worker {query} state=live verified=false age=1s heartbeat=2027-01-15T08:29:59.000Z started=- last_modified=- fragment_endpoint=10.0.0.1:9443 protocol_version=3 version=- mode=- info_rejected=-
 
 ownership: ok
   scope=(tenant, signal, shard) units of the discovery loop
@@ -2225,7 +2521,7 @@ claims: ok
     let maintain = &json["maintain_workers"];
     let claims = &json["claims"];
     for (value, expected) in [
-        (&json["schema"], Value::from(1)),
+        (&json["schema"], Value::from(2)),
         (&json["responder"]["status"], "unavailable".into()),
         (&json["responder"]["reason"], "no_server".into()),
         (&maintain["status"], "ok".into()),

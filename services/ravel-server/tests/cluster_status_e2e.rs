@@ -35,6 +35,7 @@ use ravel_fleet::cluster_status::{
     TenantUnits, UnitRow, WorkerUnits,
 };
 use ravel_fleet::record_auth::{RecordReject, RejectedRecord};
+use ravel_fleet::worker_info::ProcessInfo;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
 use ravel_maintain::worker_set::{
@@ -49,7 +50,7 @@ use ravel_object_store::{
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, list_all,
 };
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
-use ravel_server::cluster::{EPHEMERAL_KEY_HINT, FILE_KEY_HINT};
+use ravel_server::cluster::{CYCLE_PANICKED_ERROR, EPHEMERAL_KEY_HINT, FILE_KEY_HINT};
 use ravel_server::config::DistribSettings;
 use ravel_server::health_listener::{HealthListener, Heartbeat};
 use ravel_server::{Mode, MtlsListenerConfig, Running, ServerConfig};
@@ -114,6 +115,11 @@ fn distrib_settings() -> DistribSettings {
         fragment_listener: fragment_tls::listener_settings(),
         advertise_endpoint: None,
     }
+}
+
+/// The version every server of this test runs and reports.
+fn this_version() -> Option<String> {
+    Some(env!("CARGO_PKG_VERSION").to_string())
 }
 
 /// The content of a section that must be `ok`.
@@ -284,12 +290,13 @@ async fn publish_two_signals(store: &MemoryStore, tenant: &TenantId) {
     publish_log_object(store, tenant).await;
 }
 
-/// Records every request before passing it on, and fails the tenant listing
-/// while told to.
+/// Records every request before passing it on, and fails the tenant listing, or
+/// panics in it, while told to.
 struct Probe {
     inner: Arc<dyn ObjectStoreBackend>,
     log: Mutex<Vec<(Op, String)>>,
     fail_tenant_listing: AtomicBool,
+    panic_tenant_listing: AtomicBool,
     tenant_listings_failed: AtomicU64,
 }
 
@@ -299,6 +306,7 @@ impl Probe {
             inner,
             log: Mutex::default(),
             fail_tenant_listing: AtomicBool::new(false),
+            panic_tenant_listing: AtomicBool::new(false),
             tenant_listings_failed: AtomicU64::new(0),
         })
     }
@@ -311,7 +319,17 @@ impl Probe {
         self.log.lock().expect("log").clone()
     }
 
+    /// How often the maintain registry was listed.
+    fn registry_lists(&self) -> usize {
+        let log = self.log.lock().expect("log");
+        let is_list = |(op, key): &&(Op, String)| *op == Op::List && key == WORKERS_PREFIX;
+        log.iter().filter(is_list).count()
+    }
+
     fn list_fault(&self, prefix: &str) -> Result<(), StoreError> {
+        if prefix == "t/" && self.panic_tenant_listing.load(Ordering::SeqCst) {
+            panic!("injected discovery cycle panic (test)");
+        }
         if prefix == "t/" && self.fail_tenant_listing.load(Ordering::SeqCst) {
             self.tenant_listings_failed.fetch_add(1, Ordering::SeqCst);
             return Err(StoreError::Transient("tenant listing down".to_string()));
@@ -687,7 +705,7 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
         let record = record_of(&status).expect("a is listed");
         assert_eq!(
             (record.state, record.age_ns),
-            (MaintainWorkerState::Live, age * HEARTBEAT_NS)
+            (MaintainWorkerState::Live, Some(age * HEARTBEAT_NS))
         );
     }
     // Past the window by its modification time, so its record is not fetched.
@@ -705,7 +723,11 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
             started_unix_ns: None,
             heartbeat_unix_ns: None,
             last_modified_unix_ns: Some(modified_ns),
-            age_ns: WINDOW_NS + HEARTBEAT_NS,
+            age_ns: Some(WINDOW_NS + HEARTBEAT_NS),
+            version: None,
+            mode: None,
+            advertised_address: None,
+            info_rejected: false,
         }
     );
     assert_eq!(live_ids(workers), [b_id]);
@@ -724,7 +746,7 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
         let record = record_of(&cluster(&b, "").await).expect("a is listed");
         assert_eq!(
             (record.state, record.age_ns),
-            (MaintainWorkerState::Stale, age * HEARTBEAT_NS)
+            (MaintainWorkerState::Stale, Some(age * HEARTBEAT_NS))
         );
     }
     step(&clock, &store, &[&b]).await;
@@ -961,6 +983,7 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
     assert_eq!(responder["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(responder["age_ns"], 0);
     assert!(responder.get("query_worker_id").is_none());
+    assert!(responder.get("advertised_address").is_none());
     Uuid::parse_str(responder["id"].as_str().expect("id")).expect("a UUID");
     let read = responder["read_unix_ns"].as_i64().expect("read time");
     let started = responder["started_unix_ns"].as_i64().expect("start time");
@@ -975,7 +998,7 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
             "claims": body["claims"],
         }),
         serde_json::json!({
-            "schema": 1,
+            "schema": 2,
             "maintain_workers": {"status": "unavailable", "reason": "not_maintaining"},
             "query_workers": {"status": "unavailable", "reason": "not_distributed_query"},
             "ownership": {"status": "unavailable", "reason": "not_maintaining"},
@@ -1007,9 +1030,13 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
             verified: true,
             fragment_endpoint: Some(query.fragment_addr.expect("bound").to_string()),
             protocol_version: Some(ravel_query::distrib::codec::PROTOCOL_VERSION),
+            started_unix_ns: Some(clock.now_ns()),
             heartbeat_unix_ns: Some(clock.now_ns()),
             last_modified_unix_ns: None,
             age_ns: Some(0),
+            version: this_version(),
+            mode: Some("query".to_string()),
+            info_rejected: false,
         }]
     );
     assert_eq!(status.maintain_workers, unavailable(Reason::NotMaintaining));
@@ -1249,6 +1276,346 @@ async fn a_failed_tenant_listing_keeps_the_last_enumeration() {
     let recovered = cluster(&running, "").await;
     assert_eq!(ok(&recovered.ownership).cycle, Some(4));
     stop(running).await;
+}
+
+/// Run the next pass, which panics, and wait until the supervisor has started
+/// the loop again. The step is longer than a jittered pass interval and shorter
+/// than a heartbeat, so the one registry LIST it makes due is that of the
+/// restarted loop, which arms its pass timer before it.
+async fn panicking_pass(
+    clock: &SteppedClock,
+    store: &MemoryStore,
+    probe: &Probe,
+    running: &Running,
+) -> ClusterStatus {
+    probe.panic_tenant_listing.store(true, Ordering::SeqCst);
+    let lists = probe.registry_lists();
+    clock.advance(store, Duration::from_secs(270)).await;
+    let status = wait_cluster(running, "", "the cycle to panic", |status| {
+        !is_ok(&status.ownership) && status.ownership != unavailable(Reason::NotReadYet)
+    })
+    .await;
+    probe.panic_tenant_listing.store(false, Ordering::SeqCst);
+    wait_until("the loop to restart", || {
+        probe.registry_lists() == lists + 1
+    })
+    .await;
+    registry_current(clock, &[running]).await;
+    status
+}
+
+#[tokio::test]
+async fn a_panicked_cycle_is_its_own_reason_until_the_next_good_cycle() {
+    const PANICS: &str = "ravel_maintain_loop_panics_total{mode=\"maintain\"}";
+    let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
+    support::publish_segment(&memory, &TenantId::new("panicked")).await;
+    let probe = Probe::new(memory.clone());
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &probe).await;
+    registry_current(&clock, &[&running]).await;
+
+    // The first cycle of the process.
+    let first = panicking_pass(&clock, &memory, &probe, &running).await;
+    assert_eq!(
+        first.ownership,
+        Section::Unavailable {
+            reason: Reason::CyclePanicked,
+            error: Some(CYCLE_PANICKED_ERROR.to_string()),
+        }
+    );
+    assert!(is_ok(&first.maintain_workers), "sections fail alone");
+    assert!(is_ok(&first.claims));
+
+    step(&clock, &memory, &[&running]).await;
+    let good = cluster(&running, "").await;
+    let (last_good, last_ownership) = read_at(&good.ownership);
+    assert_eq!(last_good, clock.now_ns());
+    assert_eq!(total(last_ownership), UNITS_PER_TENANT);
+    assert_eq!(last_ownership.cycle, Some(2), "the panicked one is counted");
+
+    // A cycle after a good one.
+    let degraded = panicking_pass(&clock, &memory, &probe, &running).await;
+    let Section::Degraded {
+        read_unix_ns,
+        age_ns,
+        reason,
+        error,
+        content,
+    } = &degraded.ownership
+    else {
+        panic!("not degraded: {degraded:#?}");
+    };
+    assert_eq!(*reason, Reason::CyclePanicked);
+    assert_eq!(error, CYCLE_PANICKED_ERROR);
+    assert_eq!((*read_unix_ns, *age_ns), (last_good, 270 * NS_PER_SEC));
+    assert_eq!(content, last_ownership);
+    assert!(is_ok(&degraded.maintain_workers));
+
+    step(&clock, &memory, &[&running]).await;
+    let recovered = cluster(&running, "").await;
+    assert_eq!(ok(&recovered.ownership).cycle, Some(4));
+    assert_eq!(sample_value(&scrape(&running).await, PANICS), Some(2));
+    stop(running).await;
+}
+
+fn info(address: &str) -> ProcessInfo {
+    ProcessInfo {
+        build_version: "0.9.1".to_string(),
+        mode: "maintain".to_string(),
+        advertised_address: address.to_string(),
+    }
+}
+
+/// A maintaining process and a query worker started a minute before the server
+/// that is asked, which reads both from the bucket.
+#[tokio::test]
+async fn the_route_shows_the_release_mode_address_and_start_of_other_processes() {
+    let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
+    let mut config = clocked(&clock, Mode::Maintain, key(1));
+    config.maintain.advertised_address = Some("node-a.internal:4320".to_string());
+    let maintaining = start(config, &store).await;
+    registry_current(&clock, &[&maintaining]).await;
+    let mut config = clocked(&clock, Mode::Query, None);
+    config.distrib = Some(distrib_settings());
+    config.maintain.advertised_address = Some("node-q.internal:4320".to_string());
+    let querying = start(config, &store).await;
+    let query_current = async |server: &Running| {
+        wait_cluster(server, "", "a query registry read at this instant", |s| {
+            read_now(&s.query_workers, clock.now_ns())
+        })
+        .await
+    };
+    query_current(&querying).await;
+
+    // The query worker beats once more here, and the maintaining process, whose
+    // interval is 300 s, does not.
+    const MINUTE: Duration = Duration::from_secs(60);
+    clock.advance(&store, MINUTE).await;
+    let from_query = query_current(&querying).await;
+
+    let mut config = clocked(&clock, Mode::All, key(1));
+    config.distrib = Some(distrib_settings());
+    config.maintain.advertised_address = Some("[fd00::1]:4320".to_string());
+    let asked = start(config, &store).await;
+    registry_current(&clock, &[&asked]).await;
+    let status = query_current(&asked).await;
+
+    let maintain_row = |id, started, mode: &str, address: &str| MaintainWorker {
+        id,
+        state: MaintainWorkerState::Live,
+        verified: true,
+        started_unix_ns: Some(started),
+        heartbeat_unix_ns: Some(started),
+        last_modified_unix_ns: None,
+        age_ns: Some(clock.now_ns() - started),
+        version: this_version(),
+        mode: Some(mode.to_string()),
+        advertised_address: Some(address.to_string()),
+        info_rejected: false,
+    };
+    let own = ok(&status.responder);
+    let from_maintaining = cluster(&maintaining, "").await;
+    let other = ok(&from_maintaining.responder);
+    let mut expected = [
+        maintain_row(other.id, T0_NS, "maintain", "node-a.internal:4320"),
+        maintain_row(own.id, clock.now_ns(), "all", "[fd00::1]:4320"),
+    ];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(ok(&status.maintain_workers).workers, expected);
+
+    let query_row = |id, endpoint: &Running, started, mode: &str| QueryWorker {
+        id,
+        state: QueryWorkerState::Live,
+        verified: true,
+        fragment_endpoint: Some(endpoint.fragment_addr.expect("bound").to_string()),
+        protocol_version: Some(ravel_query::distrib::codec::PROTOCOL_VERSION),
+        started_unix_ns: Some(started),
+        heartbeat_unix_ns: Some(clock.now_ns()),
+        last_modified_unix_ns: None,
+        age_ns: Some(0),
+        version: this_version(),
+        mode: Some(mode.to_string()),
+        info_rejected: false,
+    };
+    let query_id = ok(&from_query.responder).query_worker_id.expect("an id");
+    let own_query_id = own.query_worker_id.expect("an id");
+    let mut expected = [
+        query_row(query_id, &querying, T0_NS, "query"),
+        query_row(own_query_id, &asked, clock.now_ns(), "all"),
+    ];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(ok(&status.query_workers).workers, expected);
+
+    // Each process says of itself what the others read.
+    for (responder, address) in [
+        (own, "[fd00::1]:4320"),
+        (other, "node-a.internal:4320"),
+        (ok(&from_query.responder), "node-q.internal:4320"),
+    ] {
+        assert_eq!(responder.advertised_address.as_deref(), Some(address));
+        assert_eq!(Some(&responder.version), this_version().as_ref());
+    }
+    assert_eq!(own.started_unix_ns, T0_NS + NS_PER_MIN);
+    assert_eq!(other.started_unix_ns, T0_NS);
+
+    // A query worker that stops leaves its block on the drained record.
+    stop(querying).await;
+    clock.advance(&store, MINUTE).await;
+    let status = query_current(&asked).await;
+    let drained = ok(&status.query_workers)
+        .workers
+        .iter()
+        .find(|row| row.id == query_id)
+        .expect("the drained worker is listed");
+    assert_eq!(
+        (
+            drained.state,
+            drained.started_unix_ns,
+            drained.heartbeat_unix_ns,
+            drained.age_ns,
+            drained.version.clone(),
+            drained.mode.as_deref(),
+        ),
+        (
+            QueryWorkerState::Drained,
+            Some(T0_NS),
+            None,
+            None,
+            this_version(),
+            Some("query")
+        )
+    );
+    stop(asked).await;
+    stop(maintaining).await;
+}
+
+/// Four records of processes that are not running: one with no information
+/// block, as the release before it writes them; one drained; one whose block
+/// was changed after it was signed; and one the drained worker's row must not be
+/// taken for, live with a block.
+#[tokio::test]
+async fn records_without_a_block_drained_and_with_a_bad_block_have_their_own_rows() {
+    use prost::Message as _;
+    use ravel_proto::sys::v1::WorkerHeartbeat;
+
+    let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
+    support::publish_segment(&store, &TenantId::new("rows")).await;
+    let membership = MaintainMembership::new(key(1).expect("a key"));
+    let worker = |n| clock.worker().with_process_id(Uuid::from_u128(n));
+    let described = |n| worker(n).with_info(info("old:1")).expect("inside the caps");
+    for worker in [worker(1), described(3), described(4)] {
+        worker
+            .write_heartbeat(store.as_ref(), &membership, T0_NS)
+            .await
+            .expect("seed a record");
+    }
+    described(2)
+        .mark_drained(store.as_ref(), &membership)
+        .await
+        .expect("seed a drained record");
+    let bad = heartbeat_key(&Uuid::from_u128(3));
+    let signed = store.get(&bad, GetRange::Full).await.expect("read it back");
+    let mut record = WorkerHeartbeat::decode(signed.data).expect("a heartbeat");
+    record.info.as_mut().expect("a block").build_version = "6.6.6".to_string();
+    store
+        .put(&bad, record.encode_to_vec().into(), PutOptions::default())
+        .await
+        .expect("spoil the block");
+
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&running]).await;
+    step(&clock, &store, &[&running]).await;
+    let own = ok(&cluster(&running, "").await.responder).id;
+    let addr = running.admin_addr.expect("bound");
+    let body: serde_json::Value = get(addr, ROUTE).await.json().await.expect("json");
+    let rows = body["maintain_workers"]["workers"]
+        .as_array()
+        .expect("rows");
+    let row = |id: Uuid| {
+        rows.iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap_or_else(|| panic!("{id} has a row: {body:#}"))
+    };
+    let seeded = |n: u128| row(Uuid::from_u128(n)).clone();
+    let live = |n: u128| {
+        serde_json::json!({
+            "id": Uuid::from_u128(n).to_string(),
+            "state": "live",
+            "verified": true,
+            "started_unix_ns": T0_NS,
+            "heartbeat_unix_ns": T0_NS,
+            "age_ns": HEARTBEAT_NS,
+        })
+    };
+    assert_eq!(seeded(1), live(1), "no new field at all");
+    let mut rejected = live(3);
+    rejected["info_rejected"] = true.into();
+    assert_eq!(seeded(3), rejected, "the mark and none of the values");
+    let mut shown = live(4);
+    shown["version"] = "0.9.1".into();
+    shown["mode"] = "maintain".into();
+    shown["advertised_address"] = "old:1".into();
+    assert_eq!(seeded(4), shown);
+    assert_eq!(
+        seeded(2),
+        serde_json::json!({
+            "id": Uuid::from_u128(2).to_string(),
+            "state": "drained",
+            "verified": true,
+            "started_unix_ns": T0_NS,
+            "version": "0.9.1",
+            "mode": "maintain",
+            "advertised_address": "old:1",
+        })
+    );
+    assert_eq!(row(own)["version"], env!("CARGO_PKG_VERSION"));
+    assert!(row(own).get("advertised_address").is_none(), "flag unset");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(body["maintain_workers"]["rejects"], serde_json::json!([]));
+
+    // A bad block costs no membership, and a drained worker has none.
+    let mut members: Vec<Uuid> = [1, 3, 4].map(Uuid::from_u128).to_vec();
+    members.push(own);
+    members.sort_unstable();
+    let status = cluster(&running, "").await;
+    assert_eq!(live_ids(ok(&status.maintain_workers)), members);
+    let owners: Vec<Uuid> = ok(&status.ownership)
+        .share
+        .workers
+        .iter()
+        .map(|worker| worker.id)
+        .collect();
+    assert_eq!(owners, members);
+    stop(running).await;
+}
+
+/// `start` refuses a value a record could not carry, in a mode that writes one
+/// and in one that does not.
+#[tokio::test]
+async fn a_start_with_an_address_over_the_cap_is_refused() {
+    for mode in [Mode::Maintain, Mode::Gateway] {
+        let mut config = config(mode, key(1).filter(|_| mode == Mode::Maintain));
+        config.maintain.advertised_address = Some("a".repeat(256));
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let refusal = ravel_server::start(
+            config,
+            store.clone(),
+            store,
+            Arc::new(StoreMetrics::default()),
+            None,
+        )
+        .await
+        .err()
+        .expect("refused")
+        .to_string();
+        assert_eq!(
+            refusal,
+            "this process cannot describe itself in a registry record: advertised_address is 256 \
+             bytes long, more than the 255 a registry record carries"
+        );
+    }
 }
 
 #[tokio::test]

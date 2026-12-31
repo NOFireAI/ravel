@@ -1629,13 +1629,28 @@ pub struct ListenerArgs {
     /// maintenance unit, and the compaction claims it holds (ADR-5647). It
     /// serves nothing else, in every mode, and no other listener serves the
     /// route. It is plain HTTP and takes no credential, and the response names
-    /// process ids, fragment endpoints and tenant hashes: bind it to loopback
-    /// or to an address only operators reach. Startup refuses an address that
-    /// has the same non-zero port as another listener and either the same IP
-    /// address or, within one address family, an unspecified address
-    /// (`0.0.0.0` or `::`) on either side. Unset, nothing binds.
+    /// process ids, fragment endpoints and tenant hashes, and the release and
+    /// `--advertise-address` that processes report: bind it to loopback or to
+    /// an address only operators reach. Startup refuses an address that has the
+    /// same non-zero port as another listener and either the same IP address
+    /// or, within one address family, an unspecified address (`0.0.0.0` or
+    /// `::`) on either side. Unset, nothing binds.
     #[arg(long = "admin-listener", value_name = "ADDR")]
     pub admin_listener: Option<SocketAddr>,
+
+    /// Where an operator reaches this process, normally its `--admin-listener`
+    /// as seen from outside the host or pod (ADR-5812 decision 6). It is shown
+    /// and not dialed: `GET /api/v1/admin/cluster` reports it for the process
+    /// that answers, and a process that runs the maintenance loop also writes it
+    /// to its `sys/maintain/workers/` record, where the other maintaining
+    /// processes and `ravel-cli cluster status` read it. Accepted in every mode,
+    /// also without `--admin-listener`. A host without a port is reported
+    /// without one, and an IPv6 literal, written bare (`fd00::1`) or bracketed
+    /// (`[fd00::1]:4320`), is reported bracketed. Startup refuses a wildcard
+    /// address (`0.0.0.0` or `::`), port 0, and a value longer than 255 bytes.
+    /// Unset, no address is reported.
+    #[arg(long = "advertise-address", value_name = "HOST[:PORT]")]
+    pub advertise_address: Option<String>,
 }
 
 /// Static tenant credentials and the tenants this process maintains.
@@ -8794,8 +8809,32 @@ impl std::fmt::Debug for DistribSettings {
     }
 }
 
+/// The flag an [`AdvertisedEndpoint`] is parsed from, and what its refusals
+/// tell the operator to do instead.
+struct AdvertiseFlag {
+    name: &'static str,
+    /// Ends the refusal of a wildcard host.
+    wildcard: &'static str,
+    /// Ends the refusal of port 0.
+    port_zero: &'static str,
+}
+
+const ADVERTISE_FRAGMENT_ENDPOINT: AdvertiseFlag = AdvertiseFlag {
+    name: "--advertise-fragment-endpoint",
+    wildcard: "which is what this flag exists to replace. Advertise a host sibling \
+               coordinators can dial.",
+    port_zero: "Omit the port to advertise the port the listener actually bound.",
+};
+
+const ADVERTISE_ADDRESS: AdvertiseFlag = AdvertiseFlag {
+    name: "--advertise-address",
+    wildcard: "which names no host. Give the host an operator reaches this process at.",
+    port_zero: "Give the port an operator reaches, or omit it.",
+};
+
 /// A parsed `--advertise-fragment-endpoint` (issue #1724): the host sibling
 /// coordinators dial this process at, and an optional fragment port override.
+/// `--advertise-address` is parsed by the same rules.
 ///
 /// This is a host plus an optional port rather than a [`SocketAddr`] so that
 /// an ephemeral (`:0`) bind advertises correctly: the real port is only known
@@ -8816,21 +8855,27 @@ impl AdvertisedEndpoint {
     /// zero port, and anything else that would not round-trip into a dialable
     /// `host:port` authority.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        Self::parse_flag(&ADVERTISE_FRAGMENT_ENDPOINT, raw)
+    }
+
+    fn parse_flag(flag: &AdvertiseFlag, raw: &str) -> anyhow::Result<Self> {
+        let name = flag.name;
         let raw = raw.trim();
         let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
             let (inside, after) = rest.split_once(']').ok_or_else(|| {
                 anyhow::anyhow!(
-                    "invalid --advertise-fragment-endpoint '{raw}': a bracketed IPv6 literal \
+                    "invalid {name} '{raw}': a bracketed IPv6 literal \
                      needs a closing ']'"
                 )
             })?;
             let port = match after {
                 "" => None,
                 other => Some(parse_advertised_port(
+                    flag,
                     raw,
                     other.strip_prefix(':').ok_or_else(|| {
                         anyhow::anyhow!(
-                            "invalid --advertise-fragment-endpoint '{raw}': expected ':<port>' \
+                            "invalid {name} '{raw}': expected ':<port>' \
                              or nothing after ']'"
                         )
                     })?,
@@ -8844,21 +8889,24 @@ impl AdvertisedEndpoint {
         } else if let Some((host, port)) = raw.rsplit_once(':') {
             if host.contains(':') {
                 anyhow::bail!(
-                    "invalid --advertise-fragment-endpoint '{raw}': an IPv6 literal with a port \
+                    "invalid {name} '{raw}': an IPv6 literal with a port \
                      must be bracketed, as in '[fd00::1]:4319'"
                 );
             }
-            (host.to_string(), Some(parse_advertised_port(raw, port)?))
+            (
+                host.to_string(),
+                Some(parse_advertised_port(flag, raw, port)?),
+            )
         } else {
             (raw.to_string(), None)
         };
 
         if host.is_empty() {
-            anyhow::bail!("invalid --advertise-fragment-endpoint '{raw}': the host is empty");
+            anyhow::bail!("invalid {name} '{raw}': the host is empty");
         }
         if host.contains(char::is_whitespace) || host.contains('/') {
             anyhow::bail!(
-                "invalid --advertise-fragment-endpoint '{raw}': expected a bare host or \
+                "invalid {name} '{raw}': expected a bare host or \
                  host:port, not a URL"
             );
         }
@@ -8867,9 +8915,8 @@ impl AdvertisedEndpoint {
             .is_ok_and(|ip| ip.is_unspecified())
         {
             anyhow::bail!(
-                "invalid --advertise-fragment-endpoint '{raw}': '{host}' is the wildcard address, \
-                 which is what this flag exists to replace. Advertise a host sibling \
-                 coordinators can dial."
+                "invalid {name} '{raw}': '{host}' is the wildcard address, {}",
+                flag.wildcard
             );
         }
         Ok(AdvertisedEndpoint { host, port })
@@ -8895,18 +8942,28 @@ impl AdvertisedEndpoint {
             self.port.unwrap_or(bound.port())
         )
     }
+
+    /// The host, with the port when the flag carried one.
+    fn address(&self) -> String {
+        let host = self.authority_host();
+        match self.port {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        }
+    }
 }
 
-/// Parse the port half of an `--advertise-fragment-endpoint` value. Port `0` is
-/// refused: it means "any port" to a bind, and nothing at all to a dial.
-fn parse_advertised_port(raw: &str, port: &str) -> anyhow::Result<u16> {
-    let parsed: u16 = port.parse().map_err(|e| {
-        anyhow::anyhow!("invalid --advertise-fragment-endpoint '{raw}': bad port '{port}': {e}")
-    })?;
+/// Parse the port half of an advertised value. Port `0` is refused: it means
+/// "any port" to a bind, and nothing at all to a dial.
+fn parse_advertised_port(flag: &AdvertiseFlag, raw: &str, port: &str) -> anyhow::Result<u16> {
+    let name = flag.name;
+    let parsed: u16 = port
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid {name} '{raw}': bad port '{port}': {e}"))?;
     if parsed == 0 {
         anyhow::bail!(
-            "invalid --advertise-fragment-endpoint '{raw}': port 0 is not dialable. Omit the \
-             port to advertise the port the listener actually bound."
+            "invalid {name} '{raw}': port 0 is not dialable. {}",
+            flag.port_zero
         );
     }
     Ok(parsed)
@@ -10716,6 +10773,25 @@ impl Cli {
             .transpose()
     }
 
+    /// Parse `--advertise-address` (ADR-5812 decision 6) into the text a registry
+    /// record carries, or `Ok(None)` when the flag is unset. A value over the
+    /// record's cap is refused.
+    pub fn parse_advertise_address(&self) -> anyhow::Result<Option<String>> {
+        let Some(raw) = self.listeners.advertise_address.as_deref() else {
+            return Ok(None);
+        };
+        let address = AdvertisedEndpoint::parse_flag(&ADVERTISE_ADDRESS, raw)?.address();
+        let max = ravel_fleet::worker_info::MAX_ADVERTISED_ADDRESS_BYTES;
+        if address.len() > max {
+            anyhow::bail!(
+                "invalid --advertise-address: the address is {} bytes long, more than the {max} a \
+                 registry record carries",
+                address.len()
+            );
+        }
+        Ok(Some(address))
+    }
+
     /// Whether [`crate::start`] binds `--listen-grpc`: it does when it has an
     /// OTLP, Flight SQL or fragment service to serve there. `--listen-http`
     /// needs no such method, because every mode binds it. `flight_sql` is
@@ -12448,6 +12524,8 @@ impl Cli {
                  first keys the tenant hash, the second opts out of keying. Pass exactly one."
             );
         }
+
+        self.parse_advertise_address()?;
 
         // The admin route takes no credential (ADR-5647 decision 1), so it must
         // not share an address with a listener that serves anyone else.
@@ -27747,6 +27825,69 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("'{bad}' must be refused"));
         }
+    }
+
+    /// `--advertise-address` takes the spellings of
+    /// `--advertise-fragment-endpoint`, in every mode, and renders no port the
+    /// operator did not give. A refusal names this flag and not the other.
+    #[test]
+    fn advertise_address_is_parsed_in_every_mode_and_refusals_name_it() {
+        let parse = |mode: &str, value: &str| {
+            let mut args = vec!["--mode", mode, "--advertise-address", value];
+            if mode == "maintain" {
+                args.extend(["--maintain-key-file", "/nonexistent/key"]);
+            }
+            cli(&args).parse_advertise_address()
+        };
+        for mode in ["all", "gateway", "query", "maintain"] {
+            for (value, shown) in [
+                ("node-3.internal", "node-3.internal"),
+                (" 10.1.2.3:4320 ", "10.1.2.3:4320"),
+                ("fd00::1", "[fd00::1]"),
+                ("[fd00::1]", "[fd00::1]"),
+                ("[fd00::1]:4320", "[fd00::1]:4320"),
+            ] {
+                let address = parse(mode, value).expect("accepted");
+                assert_eq!(address.as_deref(), Some(shown), "{mode} {value}");
+            }
+        }
+        assert_eq!(cli(&[]).parse_advertise_address().expect("unset"), None);
+
+        for (value, why) in [
+            ("0.0.0.0", "wildcard address, which names no host"),
+            ("0.0.0.0:4320", "wildcard address, which names no host"),
+            ("::", "wildcard address, which names no host"),
+            ("[::]:4320", "wildcard address, which names no host"),
+            ("host:0", "port 0 is not dialable. Give the port"),
+            ("host:http", "bad port 'http'"),
+            ("fd00::1:x:4320", "must be bracketed"),
+            ("[fd00::1", "needs a closing ']'"),
+            ("http://host:4320", "must be bracketed"),
+            ("host/path", "not a URL"),
+            ("", "the host is empty"),
+        ] {
+            let err = cli(&["--advertise-address", value])
+                .validate()
+                .expect_err(value)
+                .to_string();
+            assert!(err.contains(why), "{value}: {err}");
+            assert!(err.contains("invalid --advertise-address"), "{err}");
+        }
+
+        // The cap is on the text the record carries, brackets and port included.
+        let longest = "a".repeat(250);
+        cli(&["--advertise-address", &format!("{longest}:4320")])
+            .validate()
+            .expect("255 bytes is the cap");
+        let err = cli(&["--advertise-address", &format!("{longest}:43200")])
+            .validate()
+            .expect_err("256 bytes is over it")
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid --advertise-address: the address is 256 bytes long, more than the 255 a \
+             registry record carries"
+        );
     }
 
     #[test]

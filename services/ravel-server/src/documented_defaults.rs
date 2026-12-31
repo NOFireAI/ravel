@@ -88,6 +88,7 @@ const DERIVED_FLAGS: &[&str] = &[
 /// Optional flags with no default.
 const UNSET_FLAGS: &[&str] = &[
     "admin-listener",
+    "advertise-address",
     "agents-projection-endpoint",
     "agents-projection-payload-tenant",
     "alert-rules-file",
