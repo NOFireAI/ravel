@@ -22,7 +22,7 @@ mod tests;
 
 use ravel_types::Signal;
 
-pub(crate) use coverage::{DaySources, select_day_sources};
+pub(crate) use coverage::{DaySources, overlapped_hours, select_day_sources, source_hours};
 pub use coverage::{rollup_day_sources, stale_rollup_hours};
 pub use manifest::{
     EncodedRollupManifest, RollupDay, RollupManifest, decode_rollup_manifest,
@@ -71,7 +71,7 @@ pub const ROLLUP_MAX_EXPANDED_LABEL_BYTES: u64 = 256 << 20;
 
 const LABEL_OVERHEAD_BYTES: u64 = 48;
 
-const HOUR_NS: i64 = 3_600_000_000_000;
+pub(crate) const HOUR_NS: i64 = 3_600_000_000_000;
 
 /// The last UTC event day (unix days) whose hour bounds fit `i64` nanoseconds.
 pub const ROLLUP_MAX_DAY: u32 = (i64::MAX / (HOUR_NS * 24) - 1) as u32;

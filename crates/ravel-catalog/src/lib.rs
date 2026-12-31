@@ -27,6 +27,7 @@ mod provisioning;
 mod read_gate;
 mod resolve_timings;
 mod rollup_build;
+mod rollup_coverage;
 mod rollup_manifest_read;
 mod seal_divergence;
 mod snapshot;
@@ -139,6 +140,7 @@ pub use rollup_build::{
     BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildFailure, RollupBuildLimits,
     RollupDayBuild, RollupNotBuilt, build_rollup_day,
 };
+pub use rollup_coverage::{NoRollupDigest, RollupReference};
 pub use rollup_manifest_read::{
     RollupManifestUnusable, check_rollup_manifest, read_rollup_manifest,
 };

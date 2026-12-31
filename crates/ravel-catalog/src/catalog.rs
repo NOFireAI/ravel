@@ -47,6 +47,7 @@ use crate::get_tally::tallied_get;
 use crate::head_identity::HeadIdentity;
 use crate::provisioning::ShardGeneration;
 use crate::resolve_timings::{ResolveTimings, between};
+use crate::rollup_coverage::RollupCoverage;
 use crate::snapshot::{
     SegmentLevel, SegmentOrigin, SegmentOrigins, SegmentPartOrigin, SegmentRef, Snapshot,
     SnapshotParts,
@@ -72,6 +73,14 @@ enum Extra {
     Head,
     /// The part handles, which carry that identity too.
     Parts,
+    /// The part handles with the rollup coverage of a metrics resolve.
+    PartsWithRollups,
+}
+
+impl Extra {
+    fn parts(self) -> bool {
+        matches!(self, Extra::Parts | Extra::PartsWithRollups)
+    }
 }
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
@@ -2771,6 +2780,7 @@ impl Catalog {
                 now_ns,
                 name_filter,
                 accounting,
+                Extra::Parts,
                 &mut timings,
             )
             .await?;
@@ -2808,6 +2818,7 @@ impl Catalog {
             now_ns,
             name_filter,
             accounting,
+            Extra::Parts,
             &mut ResolveTimings::default(),
         )
         .await
@@ -2845,14 +2856,63 @@ impl Catalog {
                 now_ns,
                 name_filter,
                 accounting,
+                Extra::Parts,
                 &mut timings,
             )
             .await?;
         Ok((snapshot, origins, generations, parts, timings))
     }
 
-    /// The resolve behind the `*_with_parts*` entry points: the part handles
-    /// are charged to the memory budget once the resolve returns.
+    /// [`Catalog::resolve_pruned_with_parts_and_generations_timed`], and for a
+    /// metrics resolve also what a reader of stored rollups checks (ADR-0118
+    /// decision (b) steps 4 and 6), on the returned parts:
+    /// [`SnapshotParts::rollup_reference`] and
+    /// [`SnapshotParts::rollup_hour_digest`]. Taken from the HEAD and parts the
+    /// resolve reads anyway, so it issues the same requests; its bytes are
+    /// charged with the parts. An entry of a malformed content hash that
+    /// overlaps a whole hour of `range` fails this resolve even when
+    /// `name_filter` prunes it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_pruned_with_rollups(
+        &self,
+        tenant: &TenantHash,
+        signal: Signal,
+        range: TimeRange,
+        min_tokens: &[CommitToken],
+        now_ns: i64,
+        name_filter: Option<&str>,
+        accounting: &QueryAccounting,
+    ) -> Result<
+        (
+            Snapshot,
+            SegmentOrigins,
+            Vec<ShardGeneration>,
+            SnapshotParts,
+            ResolveTimings,
+        ),
+        CatalogError,
+    > {
+        let mut timings = ResolveTimings::default();
+        let (snapshot, origins, generations, parts) = self
+            .resolve_with_charged_parts(
+                tenant,
+                signal,
+                range,
+                min_tokens,
+                now_ns,
+                name_filter,
+                accounting,
+                Extra::PartsWithRollups,
+                &mut timings,
+            )
+            .await?;
+        Ok((snapshot, origins, generations, parts, timings))
+    }
+
+    /// The resolve behind the `*_with_parts*` entry points and
+    /// [`Catalog::resolve_pruned_with_rollups`]: `extra` is one that collects
+    /// the part handles, which are charged to the memory budget once the
+    /// resolve returns.
     #[allow(clippy::too_many_arguments)]
     async fn resolve_with_charged_parts(
         &self,
@@ -2863,6 +2923,7 @@ impl Catalog {
         now_ns: i64,
         name_filter: Option<&str>,
         accounting: &QueryAccounting,
+        extra: Extra,
         timings: &mut ResolveTimings,
     ) -> Result<
         (
@@ -2882,7 +2943,7 @@ impl Catalog {
                 now_ns,
                 name_filter,
                 accounting,
-                Extra::Parts,
+                extra,
                 self.window_hour_bounds(range, now_ns),
                 timings,
             )
@@ -2988,7 +3049,7 @@ impl Catalog {
 
     /// Instruments the whole LIST/GET fan-out with the `catalog_resolve` span
     /// (ADR-0044 decision 5). The span lives here rather than on
-    /// ravel-query's `resolve_bounded` wrapper so that every caller of
+    /// ravel-query's `resolve_unadmitted` wrapper so that every caller of
     /// `Catalog::resolve*` gets it, including ravel-sql's executor which calls
     /// `resolve_pruned_with_accounting` directly. Per-call `s3_requests`,
     /// `s3_bytes`, and `segments_pruned` are recorded from this resolve's own
@@ -3212,13 +3273,16 @@ impl Catalog {
         // from an earlier, higher-precedence source (sealed over recent,
         // either over token-resolved) keeps its original tag.
         let mut origin_by_key: HashMap<String, SegmentOrigin> = HashMap::new();
-        // Only for [`Extra::Parts`]: the window's part handles, and each sealed
+        // Only for [`Extra::parts`]: the window's part handles, and each sealed
         // key's (part, ordinal), recorded by the same insertion gate.
         let mut part_handles = Vec::new();
         let mut count_indexes = CountIndexCarriage::default();
         let mut head_identity = None;
         let mut part_origin_by_key: Option<HashMap<String, SegmentPartOrigin>> =
-            (extra == Extra::Parts).then(HashMap::new);
+            extra.parts().then(HashMap::new);
+        // ADR-0118 decision (a): rollups hold metrics only.
+        let mut rollups = (extra == Extra::PartsWithRollups && signal == Signal::Metrics)
+            .then(|| RollupCoverage::new(range));
 
         // The pending-erasure LIST (ADR-0064 decision 2) is started before the
         // listing fan-out and joined with it, so its round trip overlaps the
@@ -3285,13 +3349,20 @@ impl Catalog {
                         &mut segments,
                         part_origin_by_key.as_mut(),
                     )?;
-                    if extra == Extra::Parts {
+                    if extra.parts() {
                         part_handles = window.part_handles();
                         // ADR-5255 decision 1: count indexes serve logs only.
                         if signal == Signal::Logs {
                             count_indexes = window
                                 .count_index_carriage(window_start_hour, snapshot_end_hour)?;
                         }
+                    }
+                    if let Some(rollups) = rollups.as_mut() {
+                        window.collect_rollup_coverage(
+                            window_start_hour,
+                            snapshot_end_hour,
+                            rollups,
+                        )?;
                     }
                     // `segments` is empty before this call (the first
                     // population in this branch), so every key it holds
@@ -3537,7 +3608,7 @@ impl Catalog {
             origins.push(origin);
         }
         let parts = part_origin_by_key.map(|mut by_key| {
-            let origin = segments
+            let origin: Vec<Option<SegmentPartOrigin>> = segments
                 .iter()
                 .zip(&origins.origins)
                 .map(|(segment, origin)| match origin {
@@ -3545,9 +3616,14 @@ impl Catalog {
                     SegmentOrigin::Recent | SegmentOrigin::TokenResolved => None,
                 })
                 .collect();
+            if let Some(rollups) = rollups.as_mut() {
+                let in_no_part = segments.iter().zip(&origin).filter(|(_, o)| o.is_none());
+                rollups.remove_listed(in_no_part.map(|(segment, _)| segment));
+            }
             SnapshotParts::new(part_handles, origin)
                 .with_count_indexes(count_indexes)
                 .with_head(head_identity)
+                .with_rollups(rollups)
         });
         Ok((
             Snapshot {
