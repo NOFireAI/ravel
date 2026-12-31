@@ -60,7 +60,7 @@ struct TraceJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     root_trace_name: Option<String>,
     start_time_unix_nano: String,
-    duration_ms: i64,
+    duration_ms: u32,
     span_set: SpanSetJson,
     span_sets: [SpanSetJson; 1],
 }
@@ -442,6 +442,7 @@ async fn found_traces(
 }
 
 fn trace_json(id: TraceId, found: Found, spans: Vec<SpanJson>) -> TraceJson {
+    let ms = found.end_ns.saturating_sub(found.start_ns).max(0) / NS_PER_MS;
     let (root_service_name, root_trace_name) = match found.root {
         Some(root) => (root.service, Some(root.name)),
         None => (None, None),
@@ -455,7 +456,9 @@ fn trace_json(id: TraceId, found: Found, spans: Vec<SpanJson>) -> TraceJson {
         root_service_name,
         root_trace_name,
         start_time_unix_nano: found.start_ns.to_string(),
-        duration_ms: found.end_ns.saturating_sub(found.start_ns).max(0) / NS_PER_MS,
+        // Tempo's field is 32 bits wide, and Grafana refuses the whole answer
+        // for a larger number.
+        duration_ms: u32::try_from(ms).unwrap_or(u32::MAX),
         span_set: set.clone(),
         span_sets: [set],
     }

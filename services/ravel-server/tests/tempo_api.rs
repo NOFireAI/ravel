@@ -2196,6 +2196,33 @@ async fn ties_go_to_the_lower_trace_id_and_the_earliest_root() {
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// Tempo's `durationMs` is a `uint32`, and Grafana's decoder refuses an answer
+/// with a larger number. The span keeps its exact duration.
+///
+/// FLIP, shown failing: `duration_ms` in search.rs as the `i64` it is computed
+/// in gives 4320000000.
+#[tokio::test]
+async fn a_trace_longer_than_tempos_duration_field_has_its_largest_value() {
+    const FIFTY_DAYS_MS: i64 = 50 * 86_400_000;
+    let base_ns = searched_at();
+    let spans = vec![Sent {
+        ms: FIFTY_DAYS_MS,
+        ..root_span(POLL, 1, "worker", "poll", -FIFTY_DAYS_MS)
+    }];
+    let running = start(published_store(&stored(spans, base_ns), now_ns()).await).await;
+    let base = format!("http://{}", running.http_addr);
+    let start_s = (base_ns - FIFTY_DAYS_MS * NS_PER_MS) / NS_PER_SEC;
+    let answer = get(&base, &format!("/tempo/api/search?start={start_s}"), None).await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    let trace = &answer.json()["traces"][0];
+    assert_eq!(trace["durationMs"], u32::MAX, "{trace}");
+    assert_eq!(
+        trace["spanSet"]["spans"][0]["durationNanos"],
+        (FIFTY_DAYS_MS * NS_PER_MS).to_string()
+    );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 #[tokio::test]
 async fn a_single_quote_in_a_value_and_in_a_key_matches_exactly() {
     let base_ns = searched_at();
@@ -2568,9 +2595,10 @@ async fn the_recorded_search_and_tag_requests_get_the_recorded_shapes() {
 
 /// The members of Tempo's messages, and the message of each member that is one.
 ///
-/// Source: `pkg/tempopb/tempo.proto` and `pkg/tempopb/common/v1/common.proto`
-/// of github.com/grafana/tempo, read at commit d42c9b945e9a of the branch
-/// release-v3.0. An array is the message of its elements.
+/// Source: `pkg/tempopb/tempo.proto` of github.com/grafana/tempo, read at
+/// commit d42c9b945e9a of the branch release-v3.0, and for the attribute
+/// messages `pkg/tempopb/common/v1/common.pb.go`. An array has the message of
+/// its elements.
 const TEMPO_MESSAGES: [(&str, &[(&str, &str)]); 14] = [
     (
         "SearchResponse",
@@ -2711,7 +2739,7 @@ async fn tempo_json_bodies_hold_only_members_tempo_defines() {
             &base,
             search(&[("q", BUILDER_EVERY_FIELD)]),
             "SearchResponse",
-            1,
+            2,
         ),
         (
             &base,
