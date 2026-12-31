@@ -11501,6 +11501,11 @@ pub struct DistribSnapshot {
     /// per reason, every reason present (ADR-1918 decision 4).
     pub query_worker_record_rejects_by_reason: [(ravel_fleet::query_workers::RecordReject, u64);
         ravel_fleet::query_workers::RecordReject::ALL.len()],
+    /// Query-worker heartbeat iterations whose heartbeat write returned an
+    /// error. The failed drain write at shutdown is not counted.
+    pub query_worker_heartbeat_write_failures_total: u64,
+    /// Query-worker heartbeat iterations whose registry read returned an error.
+    pub query_worker_registry_read_failures_total: u64,
 }
 
 impl DistribSnapshot {
@@ -11530,6 +11535,10 @@ impl DistribSnapshot {
             query_worker_record_rejects_by_reason: metrics
                 .query_worker_record_rejects()
                 .by_reason(),
+            query_worker_heartbeat_write_failures_total: metrics
+                .query_worker_heartbeat_write_failures_total(),
+            query_worker_registry_read_failures_total: metrics
+                .query_worker_registry_read_failures_total(),
         }
     }
 }
@@ -11601,6 +11610,36 @@ fn render_distrib_family(out: &mut String, mode: Mode, snapshot: &DistribSnapsho
             count,
         );
     }
+
+    write_header(
+        out,
+        "ravel_query_worker_heartbeat_write_failures_total",
+        "Query-worker heartbeat iterations whose write of this process's sys/query/workers/ \
+         record returned an error. One increment is one failed iteration, not one object-store \
+         request.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_query_worker_heartbeat_write_failures_total",
+        &[Label::Mode(mode)],
+        snapshot.query_worker_heartbeat_write_failures_total,
+    );
+
+    write_header(
+        out,
+        "ravel_query_worker_registry_read_failures_total",
+        "Query-worker heartbeat iterations whose read of the sys/query/workers/ registry \
+         returned an error, after which the process keeps its last known membership. One \
+         increment is one failed iteration, not one object-store request.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_query_worker_registry_read_failures_total",
+        &[Label::Mode(mode)],
+        snapshot.query_worker_registry_read_failures_total,
+    );
 
     write_header(
         out,
@@ -19869,6 +19908,8 @@ mod tests {
             query_worker_record_rejects_by_reason: crate::distrib::FragmentMetrics::new()
                 .query_worker_record_rejects()
                 .by_reason(),
+            query_worker_heartbeat_write_failures_total: 0,
+            query_worker_registry_read_failures_total: 0,
             fragment_inflight_by_class: [
                 (crate::distrib::AdmissionClass::Pinned, 1),
                 (crate::distrib::AdmissionClass::Resolve, 4),
@@ -23959,6 +24000,8 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             query_worker_record_rejects_by_reason: crate::distrib::FragmentMetrics::new()
                 .query_worker_record_rejects()
                 .by_reason(),
+            query_worker_heartbeat_write_failures_total: 0,
+            query_worker_registry_read_failures_total: 0,
             fragment_inflight_by_class: [
                 (crate::distrib::AdmissionClass::Pinned, 0),
                 (crate::distrib::AdmissionClass::Resolve, 0),
