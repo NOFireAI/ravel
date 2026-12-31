@@ -9883,7 +9883,7 @@ fetcher cache.
   this reason and reads up to `target_partitions` segments at a time.
 - **A delta series' exemplar is returned.** Neither surface computes on the
   value, so the refusal in
-  [Delta value kinds](#delta-value-kinds-are-refused-until-they-are-evaluated-adr-5698)
+  [Delta value kinds](#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)
   does not apply.
 - **A Parquet table of the name refuses the statement.** A tenant could create
   a Parquet table called `exemplars` before the signal table existed. On an
@@ -10302,11 +10302,11 @@ See docs/guides/caching.md for CLI flags, metrics, and known gaps, and
 docs/adrs/0046-read-cache-tier.md for the funnel/keying/eviction design
 and its rejected alternatives.
 
-## Delta value kinds are refused until they are evaluated (ADR-5698)
+## Delta value kinds: which surfaces evaluate them (ADR-5698)
 
 RSEG 8 can hold delta scalar and delta histogram series. No production path
-writes one yet, and no query surface returns a delta sample or a value
-computed from one. Where the refusal happens differs by surface.
+writes one yet. PromQL evaluates them. SQL `samples` and `ravel-cli export`
+refuse them, because neither says which samples are delta.
 
 ### SQL `samples` and `ravel-cli export`
 
@@ -10323,24 +10323,81 @@ filtered out.
 
 ### PromQL
 
-The PromQL engine reads delta series, tagged as such, and the evaluator
-refuses them. A selector or function fails with
-`ravel_promql::Error::UnsupportedValueKind` when a window it reads holds a
-delta sample of a matched series. The windows are the ones evaluation uses,
-left-open: the lookback window of an instant selector at each step, and
-`(t - range, t]` of a range selector. A query over a series whose delta
-samples are all outside its windows is answered. One function,
-`refuse_delta_samples` in `ravel-promql`, makes the decision for the instant
-and range selector reads, cached or not, so a query cannot reach a kernel
-with a delta sample. ADR-5698 decision 7 states how the samples will be
-evaluated.
+A delta sample is the change over its own interval, so the functions that read
+a counter have a rule of their own for it (ADR-5698 decision 7). The rule is
+chosen per series and per window, from the live samples in the window the
+function reduces: staleness markers are dropped first. Windows are left-open,
+`(t - range, t]`. Alert rules are evaluated through the same engine and follow
+the same rules, but alert evaluation reads no annotation, so it does not report
+the warning below.
 
-Over HTTP both refusals are the same 422, with a message that names the kind
-and nothing else.
+A window whose live samples are all delta:
+
+| Function | Float series | Native histogram series |
+|---|---|---|
+| `increase` | the compensated sum `sum_over_time` computes over the same samples, bit for bit | the sum `sum_over_time` computes, by histogram addition |
+| `rate` | that sum divided by the range in seconds | that sum divided by the range in seconds |
+| `irate` | the last sample divided by the seconds between the last two | the last histogram divided by the seconds between the last two |
+| `resets` | 0 | 0 |
+| every other range function | the stored values, as for a cumulative series | the stored values, as for a cumulative series |
+
+- `rate` and `increase` do not extrapolate, and one sample is enough. `irate`
+  has no value with fewer than two samples.
+- Histograms whose schema families or custom bounds do not add up have no
+  `increase` or `rate`, as they have no `sum_over_time`. `irate` adds nothing
+  and answers.
+- The warning that a native histogram is not a counter is not raised for a
+  delta window under `irate`, although a delta histogram is stored with the
+  gauge hint. `histogram_quantile` takes the rate's output and is unchanged.
+- The info that a metric name has no counter suffix is raised for `rate` and
+  `increase` over floats of either temporality.
+
+**A window that holds both temporalities** has no value for that series at that
+step, under every range function that reduces a series. The query carries one
+warning for the series, which names it by its label set. A range query across a
+change of temporality therefore has values, then a gap of up to one range, then
+values. `absent_over_time` does not reduce a series: the window holds samples,
+so it does not report 1. A bare range selector (`m[5m]` as an instant query)
+returns the stored samples of both.
+
+**An instant selector** returns the stored value of the most recent sample in
+the lookback, whatever its temporality, and older samples of the other one do
+not matter. When the most recent timestamp holds a live cumulative and a live
+delta sample, the series has no value there and the same warning names it. A
+staleness marker there is dropped beside a live sample of the other
+temporality. When the most recent timestamp holds only markers, the series is
+absent, as it is for a cumulative series.
+
+`absent()` sees only the result of its argument. It returns 1 when a temporality
+change leaves every matched series without a value, as `absent(rate(m[5m]))`
+does in the gap, and the warning tells the two cases apart.
+
+**A subquery** keeps the values its inner expression computed and not what they
+were computed from, and one sample can answer several of its steps. `rate`,
+`increase`, `irate` and `resets` over a subquery fail with
+`ravel_promql::Error::Unsupported`, HTTP 422, when any selector evaluated for
+the inner expression had a live delta sample in its window: its lookback for an
+instant selector, its range for a range selector. A delta sample that was
+fetched and lies outside all of those windows does not matter. The rule refuses
+no other function, so `max_over_time(rate(m[5m])[1h:1m])` over a float delta
+series is answered. A subquery whose inner expression gives native histograms is
+refused for its own reason, whatever their temporality.
+
+A selector that matches cumulative and delta series evaluates each by its own
+temporality. The rule for a window is decided in one place for the instant and
+the range endpoint and for the per-step path of aggregates and binary
+expressions (`QueryWindow::one_temporality` in `crates/ravel-promql/src/eval.rs`);
+the property tests `range_equals_instant_at_every_step_*` compare the endpoints
+at every step, bit for bit and warning for warning.
+
+### SQL errors over HTTP
+
+The refusal of a delta series is a 422 with a message that names the kind and
+nothing else.
 
 ### Exemplars
 
-Exemplars are outside both checks. `/api/v1/query_exemplars` and the SQL
+Exemplars are outside these rules. `/api/v1/query_exemplars` and the SQL
 `exemplars` table return an exemplar of a delta series as stored, because
 neither computes on its value.
 
@@ -10368,13 +10425,11 @@ the cumulative sample before the delta one at a timestamp holding both, and
 `TemporalityRuns` names each index where the temporality changes. A series
 with no delta sample holds no run.
 
-**Two samples at one timestamp.** A window that reaches a timestamp holding a
-cumulative and a delta sample is refused today, since it holds a delta sample.
-The change that evaluates delta samples (ADR-5698 decision 7) has to define
-what an instant selector returns there. It must not leave the choice to the
-evaluator's rule for equal timestamps (`pick_sample` in
-`crates/ravel-promql/src/eval.rs` serves the largest value bits), which would
-serve whichever of an increase and a running total is larger.
+**Two samples at one timestamp.** The evaluator's rule for equal timestamps
+(`pick_sample` in `crates/ravel-promql/src/eval.rs` serves the largest value
+bits) applies within one temporality only. Between the two it would serve
+whichever of an increase and a running total is larger, so an instant selector
+there has no value and a warning (the PromQL section above).
 
 **The wire.** `SeriesFrame` and `HistogramFrame` carry a `temporality` field,
 which applies to every run in the frame. The worker sends one frame per series
@@ -10394,5 +10449,9 @@ plain read would:
   window. The coordinator then reads the raw runs, so a precomputed
   `count_over_time` never counts a delta sample.
 - A selector-cache entry keeps the temporality of its samples, and each
-  request is checked against its own window, so a step is answered or refused
-  as its own read would be.
+  request is decided by its own window, so a step gets the answer, the warning
+  or the subquery refusal that its own read would give.
+- A source of hour segments ([ADR-0118](adrs/0118-exact-rollup-tier.md)) must
+  not answer for a window that holds a delta sample, since an hour row does not
+  say which samples are delta. When it declines, the raw samples are
+  evaluated by the rules above.

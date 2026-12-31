@@ -125,8 +125,8 @@ impl From<&QueryError> for ApiError {
             tracing::warn!(error = %e, "query read an object outside the reader window");
             return ApiError::Unsupported(unsupported_version_message(*version));
         }
-        // A delta series this build stores but does not evaluate (ADR-5698
-        // decision 3): the same 422 class, naming the kind.
+        // A delta series met by a sample fetch that refuses them (ADR-5698):
+        // the same 422 class, naming the kind.
         if let QueryError::Fetch(FetchError::UnsupportedValueKind { kind, .. }) = e {
             tracing::warn!(error = %e, "query matched a series whose value kind it does not evaluate");
             return ApiError::Unsupported(unsupported_value_kind_message(*kind));
@@ -1907,8 +1907,9 @@ mod tests {
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
-    /// A delta series is refused at evaluation on the PromQL path and at the
-    /// fetch everywhere else (ADR-5698); a client sees one response.
+    /// The fetch's refusal of a delta series and the evaluator's error for a
+    /// value kind render as one response. The evaluator returns that error for
+    /// no kind today.
     #[test]
     fn a_delta_refusal_renders_the_same_from_fetch_and_from_evaluation() {
         for kind in [

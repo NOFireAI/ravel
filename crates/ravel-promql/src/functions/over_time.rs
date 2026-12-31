@@ -144,7 +144,9 @@ pub(crate) const FUNCTIONS: &[FunctionDef] = &[
     },
 ];
 
-fn sum_over_time(samples: &[Sample], _w: RangeWindow) -> Option<f64> {
+/// Also `increase` over a delta window, and `rate` before its division
+/// ([`super::rate::CounterFunction::over_delta`]).
+pub(crate) fn sum_over_time(samples: &[Sample], _w: RangeWindow) -> Option<f64> {
     let mut sum = 0.0_f64;
     let mut c = 0.0_f64;
     for s in samples {
@@ -336,7 +338,8 @@ pub(crate) fn absent_over_time_instant(
 }
 
 /// Whether a matrix-typed argument matches any sample at `eval_ts_ns`, float
-/// or native histogram. A subquery yields only floats (`eval_subquery_matrix`
+/// or native histogram, cumulative or delta: a window holding both temporalities
+/// is not reduced to a value but does hold samples. A subquery yields only floats (`eval_subquery_matrix`
 /// rejects histograms upstream), so its histogram channel is skipped.
 fn matrix_arg_has_samples(
     evaluator: &Evaluator,
@@ -354,7 +357,7 @@ fn matrix_arg_has_samples(
                 return Ok(true);
             }
             Ok(!evaluator
-                .eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx, false)?
+                .eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx)?
                 .is_empty())
         }
         MatrixArg::Subquery(sq) => Ok(!evaluator

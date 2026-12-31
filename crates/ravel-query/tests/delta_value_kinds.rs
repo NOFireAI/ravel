@@ -1,7 +1,8 @@
 //! RSEG 8 on the query path (ADR-5698). A series stored under a delta kind is
 //! a typed [`FetchError::UnsupportedValueKind`] on every public sample fetch,
-//! whose callers read a sample as cumulative. The PromQL engine reads delta
-//! samples tagged as such, and evaluation refuses them. Nothing writes a delta
+//! whose callers read a sample as cumulative: SQL `samples` and `ravel-cli
+//! export` refuse it that way. The PromQL engine reads delta samples tagged as
+//! such, and evaluates them by the rules of decision 7. Nothing writes a delta
 //! kind in production, so the segment writer builds the objects here.
 //!
 //! Cumulative series read the same from an RSEG 7 and an RSEG 8 object.
@@ -16,7 +17,7 @@ use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::memory::MemoryStore;
-use ravel_promql::Value;
+use ravel_promql::{Annotations, FloatHistogram, RangeValue, Value};
 use ravel_query::{EngineConfig, FetchError, QueryEngine, QueryError, SegmentFetcher};
 use ravel_segment::{
     HistogramCounts, HistogramSample, HistogramValue, IngestBounds, ResetHint, SegmentIdentity,
@@ -43,7 +44,14 @@ fn labels(metric: &str) -> LabelSet {
 
 /// Two samples of `metric` in the shape `kind` stores.
 fn series(metric: &str, kind: ValueKind) -> SeriesInputV3 {
-    let times = [T - NS, T];
+    series_at(metric, kind, [T - NS, T])
+}
+
+/// The value of every scalar sample, and the count and sum of every histogram.
+const SCALAR: f64 = 2.5;
+const COUNT: f64 = 3.0;
+
+fn series_at(metric: &str, kind: ValueKind, times: [i64; 2]) -> SeriesInputV3 {
     let values = if kind.is_histogram() {
         let value = |count: u64| HistogramValue {
             scale: 0,
@@ -62,11 +70,18 @@ fn series(metric: &str, kind: ValueKind) -> SeriesInputV3 {
         };
         let sample = |ts_ns| HistogramSample {
             ts_ns,
-            value: value(3),
+            value: value(COUNT as u64),
         };
         SeriesValues::Histogram(times.map(sample).to_vec())
     } else {
-        SeriesValues::Scalar(times.map(|ts_ns| Sample { ts_ns, value: 2.5 }).to_vec())
+        SeriesValues::Scalar(
+            times
+                .map(|ts_ns| Sample {
+                    ts_ns,
+                    value: SCALAR,
+                })
+                .to_vec(),
+        )
     };
     let labels = labels(metric);
     SeriesInputV3 {
@@ -219,14 +234,14 @@ async fn every_sample_fetch_refuses_a_delta_series() {
     }
 }
 
-async fn instant(
+async fn instant_annotated(
     store: &Arc<MemoryStore>,
     query: &str,
     tokens: &[CommitToken],
-) -> Result<Value, QueryError> {
+) -> Result<(Value, Annotations), QueryError> {
     let backend: Arc<dyn ObjectStoreBackend> = store.clone();
     QueryEngine::new(catalog(store), backend, EngineConfig::default())
-        .instant(
+        .instant_with_stats_annotated(
             TenantId::new(TENANT).hash(),
             query,
             T / 1_000_000,
@@ -235,18 +250,29 @@ async fn instant(
             Duration::from_secs(30),
         )
         .await
-        .map(|(value, _)| value)
+        .map(|(value, annotations, _)| (value, annotations))
 }
 
-async fn range(
+async fn instant(
     store: &Arc<MemoryStore>,
     query: &str,
     tokens: &[CommitToken],
 ) -> Result<Value, QueryError> {
+    let (value, _) = instant_annotated(store, query, tokens).await?;
+    Ok(value)
+}
+
+/// Over the steps `T - 120 s` to `T`, 30 s apart. Only the last one is at or
+/// after a sample of [`series`].
+async fn range_annotated(
+    store: &Arc<MemoryStore>,
+    query: &str,
+    tokens: &[CommitToken],
+) -> Result<(RangeValue, Annotations), QueryError> {
     let backend: Arc<dyn ObjectStoreBackend> = store.clone();
     let t_ms = T / 1_000_000;
     QueryEngine::new(catalog(store), backend, EngineConfig::default())
-        .range(
+        .range_hist_with_stats_annotated(
             TenantId::new(TENANT).hash(),
             query,
             t_ms - 120_000,
@@ -257,117 +283,232 @@ async fn range(
             Duration::from_secs(30),
         )
         .await
-        .map(|(value, _)| value)
+        .map(|(value, annotations, _)| (value, annotations))
 }
 
-fn answered(value: &Value) -> usize {
+/// One element's value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Got {
+    Float(f64),
+    /// A native histogram's count and sum.
+    Histogram(f64, f64),
+}
+
+use Got::{Float, Histogram};
+
+fn got(value: f64, histogram: Option<&FloatHistogram>) -> Got {
+    histogram.map_or(Float(value), |h| Histogram(h.count, h.sum))
+}
+
+fn vector(value: &Value) -> Vec<Got> {
     match value {
-        Value::Vector(v) => v.len(),
-        Value::Matrix(m) => m.len(),
-        other => panic!("expected a vector or a matrix, got {other:?}"),
+        Value::Vector(v) => v
+            .iter()
+            .map(|s| got(s.value, s.histogram.as_ref()))
+            .collect(),
+        other => panic!("expected a vector, got {other:?}"),
     }
 }
 
-/// Every way a query reads samples refuses a delta series, scalar and
-/// histogram, in an instant and in a range query, with the evaluator's typed
-/// error, which renders as the text the fetch refusal has. The same query over
-/// the cumulative neighbour in the same object is answered.
+/// `(ts_ns, value)` of every element of every series, in time order.
+fn matrix(value: &RangeValue) -> Vec<(i64, Got)> {
+    let RangeValue::Matrix(series) = value else {
+        panic!("expected a matrix, got {value:?}");
+    };
+    let mut out: Vec<_> = series
+        .iter()
+        .flat_map(|(_, samples)| samples)
+        .map(|s| (s.ts_ns, got(s.value, s.histogram.as_ref())))
+        .collect();
+    out.sort_by_key(|(ts, _)| *ts);
+    out
+}
+
+fn answered(value: &Value) -> usize {
+    vector(value).len()
+}
+
+/// Every way a query reads samples answers a delta series, scalar and
+/// histogram, in an instant and in a range query, with the same value at the
+/// step both evaluate and no warning about its temporality. The range query has no value at the
+/// steps before the samples.
 #[tokio::test]
-async fn promql_still_refuses_a_delta_series() {
-    // Each query, with the series its instant form answers over the scalar and
-    // over the histogram neighbour. `None` is a query over histograms that is
-    // refused for their shape. The delta histogram is still refused for its
-    // temporality there, which is checked first.
-    let queries: [(&str, Option<usize>, Option<usize>); 21] = [
-        ("SERIES", Some(1), Some(1)),
-        ("SERIES offset -1ms", Some(1), Some(1)),
-        ("SERIES @ 1000", Some(1), Some(1)),
-        ("-SERIES", Some(1), Some(1)),
-        ("sum(SERIES)", Some(1), Some(1)),
-        ("absent(SERIES)", Some(0), Some(0)),
-        ("histogram_quantile(0.9, SERIES)", Some(0), Some(1)),
-        ("rate(SERIES[5m])", Some(1), Some(1)),
-        ("increase(SERIES[5m])", Some(1), Some(1)),
-        ("irate(SERIES[5m])", Some(1), Some(1)),
-        ("resets(SERIES[5m])", Some(1), Some(1)),
-        ("sum_over_time(SERIES[5m])", Some(1), Some(1)),
-        ("count_over_time(SERIES[5m])", Some(1), Some(1)),
-        ("last_over_time(SERIES[5m])", Some(1), Some(1)),
-        ("present_over_time(SERIES[5m])", Some(1), Some(1)),
-        ("absent_over_time(SERIES[5m])", Some(0), Some(0)),
-        ("predict_linear(SERIES[5m], 60)", Some(1), Some(0)),
-        ("quantile_over_time(0.5, SERIES[5m])", Some(1), Some(0)),
-        ("sum(rate(SERIES[5m]))", Some(1), Some(1)),
-        ("count_over_time(SERIES[5m:1s])", Some(1), None),
-        ("sum(SERIES) / count(SERIES)", Some(1), Some(1)),
+async fn promql_evaluates_a_delta_series() {
+    let sum = 2.0 * SCALAR;
+    let one = Histogram(COUNT, COUNT);
+    let both = Histogram(2.0 * COUNT, 2.0 * COUNT);
+    let rate = Histogram(2.0 * COUNT / 300.0, 2.0 * COUNT / 300.0);
+    let queries: [(&str, Option<Got>, Option<Got>); 23] = [
+        ("d", Some(Float(SCALAR)), Some(one)),
+        ("d @ 1000", Some(Float(SCALAR)), Some(one)),
+        ("-d", Some(Float(-SCALAR)), Some(Histogram(-COUNT, -COUNT))),
+        ("sum(d)", Some(Float(SCALAR)), Some(one)),
+        ("absent(d)", None, None),
+        ("rate(d[5m])", Some(Float(sum / 300.0)), Some(rate)),
+        ("increase(d[5m])", Some(Float(sum)), Some(both)),
+        ("irate(d[5m])", Some(Float(SCALAR)), Some(one)),
+        ("resets(d[5m])", Some(Float(0.0)), Some(Float(0.0))),
+        // One sample is enough for the first two and not for the third.
+        ("rate(d[1s])", Some(Float(SCALAR)), Some(one)),
+        ("increase(d[1s])", Some(Float(SCALAR)), Some(one)),
+        ("irate(d[1s])", None, None),
+        ("changes(d[5m])", Some(Float(0.0)), Some(Float(0.0))),
+        ("sum_over_time(d[5m])", Some(Float(sum)), Some(both)),
+        ("count_over_time(d[5m])", Some(Float(2.0)), Some(Float(2.0))),
+        ("last_over_time(d[5m])", Some(Float(SCALAR)), Some(one)),
+        (
+            "present_over_time(d[5m])",
+            Some(Float(1.0)),
+            Some(Float(1.0)),
+        ),
+        ("absent_over_time(d[5m])", None, None),
+        ("predict_linear(d[5m], 60)", Some(Float(SCALAR)), None),
+        ("quantile_over_time(0.5, d[5m])", Some(Float(SCALAR)), None),
+        ("sum(rate(d[5m]))", Some(Float(sum / 300.0)), Some(rate)),
+        (
+            "histogram_quantile(0.9, rate(d[5m]))",
+            None,
+            // Every observation is in the zero bucket.
+            Some(Float(0.0)),
+        ),
+        (
+            "sum(increase(d[5m])) / count(d)",
+            Some(Float(sum)),
+            Some(both),
+        ),
     ];
     for delta in DELTA_KINDS {
-        let cumulative = if delta.is_histogram() {
-            ValueKind::Histogram
-        } else {
-            ValueKind::Scalar
-        };
         let store = Arc::new(MemoryStore::new());
-        let inputs = vec![series("c", cumulative), series("d", delta)];
+        let inputs = vec![series("c", ValueKind::Scalar), series("d", delta)];
         let tokens = [publish(&store, 1, SegmentVersion::V8, inputs).await];
-        for (query, scalar_answer, histogram_answer) in queries {
-            let answer = if delta.is_histogram() {
-                histogram_answer
+        for (query, scalar, histogram) in &queries {
+            let want = if delta.is_histogram() {
+                histogram
             } else {
-                scalar_answer
+                scalar
             };
-            let (c, d) = (query.replace("SERIES", "c"), query.replace("SERIES", "d"));
-            for (form, refused, neighbour) in [
-                (
-                    "instant",
-                    instant(&store, &d, &tokens).await,
-                    instant(&store, &c, &tokens).await,
-                ),
-                (
-                    "range",
-                    range(&store, &d, &tokens).await,
-                    range(&store, &c, &tokens).await,
-                ),
-            ] {
-                let err = refused.expect_err(&d);
-                match &err {
-                    QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { value_kind }) => {
-                        assert_eq!(*value_kind, delta.to_string(), "{form} {d}");
-                    }
-                    other => panic!("{form} {d}: expected {delta} refused, got {other:?}"),
-                }
-                assert_eq!(
-                    err.to_string(),
-                    ravel_query::unsupported_value_kind_message(delta)
-                );
-                let Some(answer) = answer else {
-                    let shape = neighbour.expect_err(&c);
-                    assert!(
-                        matches!(
-                            shape,
-                            QueryError::Eval(ravel_promql::Error::Unsupported { .. })
-                        ),
-                        "{form} {c}: {shape:?}"
-                    );
-                    continue;
-                };
-                let value = neighbour.unwrap_or_else(|e| panic!("{form} {c}: {e}"));
-                // `QueryEngine::range` returns floats only, so a histogram
-                // result is answered there without a series, and `absent` is 1
-                // at the steps before the samples.
-                if form == "instant" || (!cumulative.is_histogram() && answer == 1) {
-                    assert_eq!(answered(&value), answer, "{form} {c}");
-                }
-            }
+            let (value, annotations) = instant_annotated(&store, query, &tokens)
+                .await
+                .unwrap_or_else(|e| panic!("instant {delta} {query}: {e}"));
+            let want: Vec<Got> = want.iter().copied().collect();
+            // A float series with no `le` label is no classic histogram.
+            let warnings =
+                usize::from(query.starts_with("histogram_quantile") && !delta.is_histogram());
+            assert_eq!(vector(&value), want, "instant {delta} {query}");
+            assert_eq!(annotations.warnings().len(), warnings, "{delta} {query}");
+
+            let (value, annotations) = range_annotated(&store, query, &tokens)
+                .await
+                .unwrap_or_else(|e| panic!("range {delta} {query}: {e}"));
+            assert_eq!(annotations.warnings().len(), warnings, "{delta} {query}");
+            let (before, at_t): (Vec<_>, Vec<_>) =
+                matrix(&value).into_iter().partition(|(ts, _)| *ts < T);
+            let at_t: Vec<Got> = at_t.into_iter().map(|(_, v)| v).collect();
+            assert_eq!(at_t, want, "range {delta} {query}");
+            // `@` has the samples at every step, and an absence is 1 where
+            // there are none.
+            let early = if query.contains('@') || query.starts_with("absent") {
+                4
+            } else {
+                0
+            };
+            assert_eq!(before.len(), early, "range {delta} {query}");
         }
     }
 }
 
-/// The refusal is per window: a query whose window holds none of a series'
-/// delta samples reads the series as it is, here without a sample, while the
-/// object holding them was still selected.
+/// `rate`, `increase`, `irate` and `resets` over a subquery that reads delta
+/// samples are refused with the typed error of an unsupported construct. Other
+/// functions over it are answered, and so is the same subquery over a
+/// cumulative series.
 #[tokio::test]
-async fn a_window_without_a_delta_sample_is_answered() {
+async fn a_counter_function_over_a_subquery_of_delta_samples_is_unsupported() {
+    let store = Arc::new(MemoryStore::new());
+    let inputs = vec![
+        series("c", ValueKind::Scalar),
+        series("d", ValueKind::DeltaScalar),
+    ];
+    let tokens = [publish(&store, 1, SegmentVersion::V8, inputs).await];
+    for function in ["rate", "increase", "irate", "resets"] {
+        let query = format!("{function}(d[5m:1s])");
+        let refused = [
+            instant(&store, &query, &tokens).await.expect_err(&query),
+            range_annotated(&store, &query, &tokens)
+                .await
+                .expect_err(&query),
+        ];
+        for err in refused {
+            match &err {
+                QueryError::Eval(ravel_promql::Error::Unsupported { construct }) => assert_eq!(
+                    *construct,
+                    format!("{function} over a subquery that reads delta samples")
+                ),
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+        let cumulative = instant(&store, &format!("{function}(c[5m:1s])"), &tokens).await;
+        assert_eq!(answered(&cumulative.expect("cumulative")), 1, "{function}");
+    }
+    for (query, want) in [
+        ("count_over_time(d[5m:1s])", 2.0),
+        ("max_over_time(increase(d[5m])[5m:1s])", 2.0 * SCALAR),
+    ] {
+        let value = instant(&store, query, &tokens).await.expect(query);
+        assert_eq!(vector(&value), [Float(want)], "{query}");
+    }
+}
+
+/// A series stored under both temporalities, in two objects: the windows that
+/// hold both have no value and one warning, in both endpoints, and an instant
+/// selector returns the newest sample.
+#[tokio::test]
+async fn a_window_across_a_change_of_temporality_has_no_value_and_a_warning() {
+    let warning = "series {__name__=\"m\"} has both cumulative and delta samples where it is \
+                   evaluated, so it has no value there";
+    for (cumulative, delta, newest) in [
+        (ValueKind::Scalar, ValueKind::DeltaScalar, Float(SCALAR)),
+        (
+            ValueKind::Histogram,
+            ValueKind::DeltaHistogram,
+            Histogram(COUNT, COUNT),
+        ),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        // Read at T - 120 s to T: the 90 s windows of the steps T - 60 s and
+        // T - 30 s hold both kinds.
+        let older = series_at("m", cumulative, [T - 130 * NS, T - 100 * NS]);
+        let newer = series_at("m", delta, [T - 70 * NS, T]);
+        let tokens = [
+            publish(&store, 1, SegmentVersion::V8, vec![older]).await,
+            publish(&store, 2, SegmentVersion::V8, vec![newer]).await,
+        ];
+        for query in ["count_over_time(m[90s])", "sum(count_over_time(m[90s]))"] {
+            let (value, annotations) = range_annotated(&store, query, &tokens).await.expect(query);
+            let want = [
+                (T - 120 * NS, Float(1.0)),
+                (T - 90 * NS, Float(2.0)),
+                (T, Float(2.0)),
+            ];
+            assert_eq!(matrix(&value), want, "{query}");
+            assert_eq!(annotations.warnings(), [warning], "{query}");
+        }
+        for query in ["rate(m[5m])", "sum(increase(m[5m]))", "irate(m[5m])"] {
+            let (value, annotations) = instant_annotated(&store, query, &tokens)
+                .await
+                .expect(query);
+            assert_eq!(vector(&value), [], "{query}");
+            assert_eq!(annotations.warnings(), [warning], "{query}");
+        }
+        let (value, annotations) = instant_annotated(&store, "m", &tokens).await.expect("m");
+        assert_eq!(vector(&value), [newest]);
+        assert!(annotations.is_empty(), "{annotations:?}");
+    }
+}
+
+/// A query whose window holds none of a series' delta samples reads the series
+/// without a sample, while the object holding them was still selected.
+#[tokio::test]
+async fn a_window_without_a_delta_sample_is_empty() {
     let store = Arc::new(MemoryStore::new());
     let inputs = vec![
         series("c", ValueKind::Scalar),
@@ -420,7 +561,7 @@ async fn a_bucket_holding_rseg_7_and_8_reads_both() {
         })
         .collect();
     got.sort();
-    let value = 2.5f64.to_bits();
+    let value = SCALAR.to_bits();
     assert_eq!(
         got,
         vec![("eight".to_string(), value), ("seven".to_string(), value)]

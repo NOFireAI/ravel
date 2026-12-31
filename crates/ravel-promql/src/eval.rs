@@ -49,18 +49,22 @@
 //! case and turn anything else into [`Error::WrongType`].
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ravel_segment::merge::Temporality;
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, TimeRange};
 
 use crate::histogram::TimedHistogram;
 use crate::matchers;
 use crate::selector_cache::{
-    CachedSelector, CachedSeries, SelectorCache, SelectorKey, refuse_delta_samples,
+    CachedSelector, CachedSeries, SelectorCache, SelectorKey, SeriesSlice,
 };
-use crate::source::{LabelMatcher, MatchOp, SeriesSource, SourceError};
+use crate::source::{
+    HistogramSeriesData, LabelMatcher, MatchOp, SeriesData, SeriesSource, SourceError,
+};
 
 /// Nanoseconds per millisecond.
 const NS_PER_MS: i64 = 1_000_000;
@@ -151,12 +155,18 @@ pub type InstantVector = Vec<InstantSample>;
 /// window. Series with no value at any step are omitted entirely.
 pub type RangeMatrix = Vec<(LabelSet, Vec<Sample>)>;
 
-/// The native-histogram counterpart of [`RangeMatrix`] for one instant: one
-/// entry per matched histogram series, each carrying that series' in-window
-/// histogram samples. Only used internally by the histogram
-/// `rate`/`increase`/`delta` path; native histograms have no range-query
-/// result rendering yet.
-pub(crate) type HistogramMatrix = Vec<(LabelSet, Vec<crate::histogram::TimedHistogram>)>;
+/// One matched series' live samples inside one matrix window, float or native
+/// histogram, before a function reduces them.
+pub(crate) struct MatrixWindow<P> {
+    /// The full label set, `__name__` included.
+    pub(crate) labels: LabelSet,
+    /// Ascending by timestamp, without staleness markers, never empty.
+    pub(crate) samples: Vec<P>,
+    /// The one temporality of `samples`, or `None` when they hold both.
+    /// [`QueryWindow::one_temporality`] turns it into the rule a function
+    /// follows.
+    pub(crate) temporality: Option<Temporality>,
+}
 
 /// One evaluated step of a histogram-aware range series: a float or a native
 /// histogram, the range counterpart of [`InstantSample`]'s `value`/`histogram`
@@ -420,6 +430,22 @@ pub(crate) fn mixed_floats_histograms_agg_warning() -> String {
     "encountered a mix of histograms and floats for aggregation".to_string()
 }
 
+/// The warning for a series whose cumulative and delta samples meet in one
+/// window, or at the one timestamp an instant selector picks, so that it has no
+/// value there (ADR-5698 decision 7). It names the series and no timestamp, so
+/// that the steps of a range query and an instant query raise the same text.
+fn mixed_temporality_warning(labels: &LabelSet) -> String {
+    let pairs: Vec<String> = labels
+        .iter()
+        .map(|label| format!("{}={:?}", label.name, label.value))
+        .collect();
+    format!(
+        "series {{{}}} has both cumulative and delta samples where it is evaluated, \
+         so it has no value there",
+        pairs.join(", ")
+    )
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -427,8 +453,10 @@ pub enum Error {
     Parse(String),
     #[error("unsupported PromQL construct: {construct}")]
     Unsupported { construct: String },
-    /// A read window holds a sample of this stored value kind, which
-    /// evaluation has no semantics for.
+    /// A sample of this stored value kind has no semantics in evaluation. The
+    /// evaluator has rules for every kind RSEG 8 stores and does not return
+    /// this; `ravel-query` keeps mapping it beside its fetch refusal of the
+    /// same text.
     #[error("a matched series has value kind {value_kind}, which queries do not support")]
     UnsupportedValueKind { value_kind: &'static str },
     #[error("series source error: {0}")]
@@ -583,6 +611,12 @@ pub struct QueryWindow {
     /// inside a subquery, whose windows no plan names, and inside a histogram
     /// form the source has already declined.
     ask_hours: Cell<bool>,
+    /// Whether a selector evaluated since [`Self::tracking_delta_reads`] last
+    /// cleared it found a live delta sample in the window it evaluated.
+    read_delta: Cell<bool>,
+    /// The series [`Self::warn_mixed_temporality`] has named, so that a series
+    /// mixed at many steps costs one lookup at each.
+    mixed_series: RefCell<HashSet<LabelSet>>,
 }
 
 impl QueryWindow {
@@ -629,6 +663,57 @@ impl QueryWindow {
             deadline,
             annotations: RefCell::new(Annotations::default()),
             ask_hours: Cell::new(true),
+            read_delta: Cell::new(false),
+            mixed_series: RefCell::default(),
+        }
+    }
+
+    /// Runs `f` and returns, beside its result, whether a selector inside it
+    /// found a live delta sample in a window it evaluated.
+    pub(crate) fn tracking_delta_reads<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
+        let enclosing = self.read_delta.replace(false);
+        let out = f();
+        let read = self.read_delta.get();
+        self.read_delta.set(enclosing || read);
+        (out, read)
+    }
+
+    /// Records whether the left-open `window` a selector is about to evaluate
+    /// over `series` holds a live delta sample. Called for each window used and
+    /// not for each read made: a cached read serves many windows and holds
+    /// samples outside all of them.
+    fn note_window<S: CachedSeries>(&self, series: &SeriesSlice<'_, S>, window: TimeRange) {
+        if !self.read_delta.get()
+            && series.has_delta()
+            && series
+                .in_window(window.start_ns, window.end_ns)
+                .holds_live_delta()
+        {
+            self.read_delta.set(true);
+        }
+    }
+
+    /// The temporality by whose rule a range function reduces a window of the
+    /// series `labels`, from the classification of the window's live samples.
+    /// A window holding both is not reduced: `None`, with a warning naming the
+    /// series (ADR-5698 decision 7). Every range function reduction, instant
+    /// and range, float and histogram, decides here.
+    pub(crate) fn one_temporality(
+        &self,
+        labels: &LabelSet,
+        window: Option<Temporality>,
+    ) -> Option<Temporality> {
+        if window.is_none() {
+            self.warn_mixed_temporality(labels);
+        }
+        window
+    }
+
+    fn warn_mixed_temporality(&self, labels: &LabelSet) {
+        let mut named = self.mixed_series.borrow_mut();
+        if !named.contains(labels) {
+            named.insert(labels.clone());
+            self.warn(mixed_temporality_warning(labels));
         }
     }
 
@@ -1177,7 +1262,7 @@ impl Evaluator {
                 // a subquery over histograms already refuses upstream in
                 // `eval_subquery_matrix`.
                 if !self
-                    .eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx, false)?
+                    .eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx)?
                     .is_empty()
                 {
                     return Err(Error::Unsupported {
@@ -1185,8 +1270,12 @@ impl Evaluator {
                             .to_string(),
                     });
                 }
-                self.eval_matrix_selector(source, ms, eval_ts_ns, ctx)
-                    .map(Value::Matrix)
+                // No function reduces the window, so it is returned as stored,
+                // whichever temporalities its samples have.
+                let windows = self.eval_matrix_selector(source, ms, eval_ts_ns, ctx)?;
+                Ok(Value::Matrix(
+                    windows.into_iter().map(|w| (w.labels, w.samples)).collect(),
+                ))
             }
             Expr::Call(c) => crate::functions::eval_call(self, source, c, eval_ts_ns, ctx),
             Expr::Binary(b) => crate::binop::eval_binary(self, source, b, eval_ts_ns, ctx),
@@ -1221,16 +1310,16 @@ impl Evaluator {
         })?;
         let mut out = Vec::with_capacity(series.len());
         for slice in series.slices(window) {
-            let (labels, samples) = slice?;
-            if let Some((value, orig_sample_ts_ns)) =
-                pick_sample(samples, sel_ts_ns, self.lookback_delta_ns)
-            {
-                out.push(InstantSample::scalar(
-                    labels.clone(),
+            ctx.note_window(&slice, window);
+            match pick_sample(&slice, sel_ts_ns, self.lookback_delta_ns) {
+                Picked::Sample(value, orig_sample_ts_ns) => out.push(InstantSample::scalar(
+                    slice.labels.clone(),
                     eval_ts_ns,
                     orig_sample_ts_ns,
                     value,
-                ));
+                )),
+                Picked::Mixed => ctx.warn_mixed_temporality(slice.labels),
+                Picked::Absent => {}
             }
         }
 
@@ -1242,16 +1331,16 @@ impl Evaluator {
             source.query_histograms(&selector_matchers, w)
         })?;
         for slice in hist_series.slices(window) {
-            let (labels, samples) = slice?;
-            if let Some((value, orig_sample_ts_ns)) =
-                pick_histogram(samples, sel_ts_ns, self.lookback_delta_ns)
-            {
-                out.push(InstantSample::histogram(
-                    labels.clone(),
+            ctx.note_window(&slice, window);
+            match pick_histogram(&slice, sel_ts_ns, self.lookback_delta_ns) {
+                Picked::Sample(value, orig_sample_ts_ns) => out.push(InstantSample::histogram(
+                    slice.labels.clone(),
                     eval_ts_ns,
                     orig_sample_ts_ns,
                     value,
-                ));
+                )),
+                Picked::Mixed => ctx.warn_mixed_temporality(slice.labels),
+                Picked::Absent => {}
             }
         }
         Ok(out)
@@ -1262,14 +1351,16 @@ impl Evaluator {
     /// Not reachable from a bare top-level expression (a bare matrix
     /// selector is always a top-level [`Error::WrongType`], matching
     /// Prometheus); reached through a registered function's matrix-typed
-    /// argument instead (`crate::functions`).
+    /// argument instead (`crate::functions`). A window holding cumulative and
+    /// delta samples is returned as such: what it means is the caller's
+    /// decision, since `absent_over_time` only asks whether it is empty.
     pub(crate) fn eval_matrix_selector(
         &self,
         source: &dyn SeriesSource,
         ms: &promql_parser::parser::MatrixSelector,
         eval_ts_ns: i64,
         ctx: &QueryWindow,
-    ) -> Result<RangeMatrix, Error> {
+    ) -> Result<Vec<MatrixWindow<Sample>>, Error> {
         let selector_matchers = build_matchers(&ms.vs)?;
         let sel_ts_ns = selector_eval_ts(&ms.vs, eval_ts_ns, ctx)?;
         let range_ns = duration_to_ns(ms.range)?;
@@ -1284,19 +1375,19 @@ impl Evaluator {
         })?;
         let mut out = Vec::with_capacity(series.len());
         for slice in series.slices(window) {
-            let (labels, samples) = slice?;
             // The window fetched from storage is inclusive on both ends
             // (`TimeRange`'s own contract); a matrix selector's window is
             // left-open like the instant lookback window, so the exclusive
             // lower bound is enforced here.
-            let samples: Vec<Sample> = samples
-                .iter()
-                .filter(|sample| sample.ts_ns > window_start)
-                .filter(|sample| sample.value.to_bits() != STALE_NAN_BITS)
-                .copied()
-                .collect();
+            let slice = slice.in_window(window_start, sel_ts_ns);
+            ctx.note_window(&slice, window);
+            let (samples, temporality) = slice.live();
             if !samples.is_empty() {
-                out.push((labels.clone(), samples));
+                out.push(MatrixWindow {
+                    labels: slice.labels.clone(),
+                    temporality: temporality.classify(0..samples.len()),
+                    samples,
+                });
             }
         }
         Ok(out)
@@ -1409,9 +1500,8 @@ impl Evaluator {
 
     /// The native-histogram counterpart of [`Self::eval_matrix_selector`] at
     /// one instant: every native histogram in the left-open window
-    /// `(sel_ts - range, sel_ts]`, per matched histogram series, with
-    /// `__name__` dropped (every function result drops it). Used by the
-    /// histogram `rate`/`increase`/`delta` path; the float and histogram
+    /// `(sel_ts - range, sel_ts]`, per matched histogram series. Used by the
+    /// range functions' histogram path; the float and histogram
     /// matrix selectors are queried independently, so a series contributes to
     /// exactly one of them.
     pub(crate) fn eval_histogram_matrix_selector(
@@ -1420,8 +1510,7 @@ impl Evaluator {
         ms: &promql_parser::parser::MatrixSelector,
         eval_ts_ns: i64,
         ctx: &QueryWindow,
-        keep_metric_name: bool,
-    ) -> Result<HistogramMatrix, Error> {
+    ) -> Result<Vec<MatrixWindow<TimedHistogram>>, Error> {
         let selector_matchers = build_matchers(&ms.vs)?;
         let sel_ts_ns = selector_eval_ts(&ms.vs, eval_ts_ns, ctx)?;
         let range_ns = duration_to_ns(ms.range)?;
@@ -1436,19 +1525,18 @@ impl Evaluator {
         })?;
         let mut out = Vec::with_capacity(series.len());
         for slice in series.slices(window) {
-            let (labels, samples) = slice?;
-            let samples: Vec<crate::histogram::TimedHistogram> = samples
-                .iter()
-                .filter(|sample| sample.ts_ns > window_start)
-                .map(|sample| (sample.ts_ns, sample.value.clone()))
-                .collect();
-            if !samples.is_empty() {
-                let labels = if keep_metric_name {
-                    labels.clone()
-                } else {
-                    drop_metric_name(labels.clone())
-                };
-                out.push((labels, samples));
+            let slice = slice.in_window(window_start, sel_ts_ns);
+            ctx.note_window(&slice, window);
+            if !slice.points.is_empty() {
+                out.push(MatrixWindow {
+                    labels: slice.labels.clone(),
+                    temporality: slice.classify(0..slice.points.len()),
+                    samples: slice
+                        .points
+                        .iter()
+                        .map(|sample| (sample.ts_ns, sample.value.clone()))
+                        .collect(),
+                });
             }
         }
         Ok(out)
@@ -1510,21 +1598,17 @@ impl Evaluator {
 
         let series = source.query(&selector_matchers, window)?;
         let mut out = Vec::with_capacity(series.len());
-        let lookback_windows = || {
-            grid.iter()
-                .map(|(_, sel_ts)| (sel_ts.saturating_sub(self.lookback_delta_ns), *sel_ts))
-        };
         for s in series {
-            refuse_delta_samples(&s, lookback_windows())?;
+            let slice = SeriesSlice::whole(&s);
             let mut samples = Vec::new();
             for (reported_ts, sel_ts) in &grid {
-                if let Some((value, _orig_sample_ts_ns)) =
-                    pick_sample(&s.samples, *sel_ts, self.lookback_delta_ns)
-                {
-                    samples.push(RangeSample::scalar(
+                match pick_sample(&slice, *sel_ts, self.lookback_delta_ns) {
+                    Picked::Sample(value, _orig_sample_ts_ns) => samples.push(RangeSample::scalar(
                         *reported_ts,
                         if negate { -value } else { value },
-                    ));
+                    )),
+                    Picked::Mixed => ctx.warn_mixed_temporality(&s.labels),
+                    Picked::Absent => {}
                 }
             }
             if !samples.is_empty() {
@@ -1541,12 +1625,14 @@ impl Evaluator {
         // across every grid step.
         let hist_series = source.query_histograms(&selector_matchers, window)?;
         for s in hist_series {
-            refuse_delta_samples(&s, lookback_windows())?;
+            let slice = SeriesSlice::whole(&s);
             let mut samples = Vec::new();
             for (reported_ts, sel_ts) in &grid {
-                if let Some((histogram, _orig_sample_ts_ns)) =
-                    pick_histogram(&s.samples, *sel_ts, self.lookback_delta_ns)
-                {
+                let picked = pick_histogram(&slice, *sel_ts, self.lookback_delta_ns);
+                if let Picked::Mixed = picked {
+                    ctx.warn_mixed_temporality(&s.labels);
+                }
+                if let Picked::Sample(histogram, _orig_sample_ts_ns) = picked {
                     // Unary minus over a native-histogram element multiplies
                     // every population by -1 (matching `negate_vector`).
                     let histogram = if negate {
@@ -1595,7 +1681,15 @@ impl Evaluator {
         points: u64,
         ctx: &QueryWindow,
         keep_metric_name: bool,
-        reduce: impl Fn(&[Sample], &[TimedHistogram], i64, i64, i64, i64) -> Option<RangeSample>,
+        reduce: impl Fn(
+            Temporality,
+            &[Sample],
+            &[TimedHistogram],
+            i64,
+            i64,
+            i64,
+            i64,
+        ) -> Option<RangeSample>,
     ) -> Result<HistogramAwareMatrix, Error> {
         let selector_matchers = build_matchers(&ms.vs)?;
         let offset_ns = signed_offset_ns(ms.vs.offset.as_ref())?;
@@ -1631,21 +1725,13 @@ impl Evaluator {
 
         let series = source.query(&selector_matchers, window)?;
         let mut out = Vec::with_capacity(series.len());
-        let step_windows = || {
-            grid.iter()
-                .map(|(_, sel_ts, window_start)| (*window_start, *sel_ts))
-        };
         for s in series {
-            refuse_delta_samples(&s, step_windows())?;
             // Staleness does not depend on the current step's window, so it
             // is filtered once per series up front; the cursor below then
             // only has to track the left-open/right-closed window bounds.
-            let live: Vec<Sample> = s
-                .samples
-                .iter()
-                .filter(|sample| sample.value.to_bits() != STALE_NAN_BITS)
-                .copied()
-                .collect();
+            // Filtering moves the samples, so it moves their runs too: `runs`
+            // is indexed by `live`, not by `s.samples`.
+            let (live, runs) = SeriesSlice::whole(&s).live();
 
             let mut lo = 0usize;
             let mut hi = 0usize;
@@ -1661,7 +1747,12 @@ impl Evaluator {
                 if window_samples.is_empty() {
                     continue;
                 }
+                let Some(temporality) = ctx.one_temporality(&s.labels, runs.classify(lo..hi))
+                else {
+                    continue;
+                };
                 if let Some(element) = reduce(
+                    temporality,
                     window_samples,
                     &[],
                     *window_start,
@@ -1692,7 +1783,7 @@ impl Evaluator {
         // histogram reduction, a float such as `count_over_time`, or a drop).
         let hist_series = source.query_histograms(&selector_matchers, window)?;
         for s in hist_series {
-            refuse_delta_samples(&s, step_windows())?;
+            let runs = s.temporality().clone();
             let live: Vec<TimedHistogram> =
                 s.samples.into_iter().map(|h| (h.ts_ns, h.value)).collect();
 
@@ -1710,7 +1801,12 @@ impl Evaluator {
                 if window_samples.is_empty() {
                     continue;
                 }
+                let Some(temporality) = ctx.one_temporality(&s.labels, runs.classify(lo..hi))
+                else {
+                    continue;
+                };
                 if let Some(element) = reduce(
+                    temporality,
                     &[],
                     window_samples,
                     *window_start,
@@ -1997,6 +2093,18 @@ fn align_up_to_step(target_ns: i64, step_ns: i64) -> Result<i64, Error> {
     i64::try_from(aligned).map_err(|_| Error::TimeOverflow)
 }
 
+/// What an instant selector finds in one series' lookback window.
+enum Picked<V> {
+    /// No sample, or the most recent one is a staleness marker.
+    Absent,
+    /// The most recent sample's value and its own timestamp.
+    Sample(V, i64),
+    /// The most recent timestamp holds a live cumulative and a live delta
+    /// sample: a running total and a change, neither of which can stand for
+    /// the other.
+    Mixed,
+}
+
 /// Pick the value at the most recent timestamp in `(sel_ts - lookback,
 /// sel_ts]`. `samples` must be sorted ascending by `ts_ns` (the
 /// `SeriesSource` contract), which is guaranteed to hold at most one sample
@@ -2012,68 +2120,97 @@ fn align_up_to_step(target_ns: i64, step_ns: i64) -> Result<i64, Error> {
 /// competing rule, so it agrees with the engine's dedup; with a deduped input
 /// the run is a single sample and the scan is a no-op.
 ///
-/// A cumulative and a delta sample may share a ts and are not duplicates, and
-/// this rule must not choose between them. A caller refuses a window holding a
-/// delta sample first ([`refuse_delta_samples`]); issue #5719 defines the
-/// answer.
+/// A cumulative and a delta sample may share a ts and are not duplicates, so
+/// that rule applies within one temporality only. When both are live the answer
+/// is [`Picked::Mixed`] (ADR-5698 decision 7). Older samples of either kind do
+/// not matter.
 ///
 /// If the resolved sample is a Prometheus staleness marker
 /// ([`STALE_NAN_BITS`]) the series is absent from that sample forward, so
-/// this returns `None`. A later real sample supersedes the marker and is
-/// picked normally; markers older than the selected sample are irrelevant.
+/// this returns [`Picked::Absent`]. A later real sample supersedes the marker
+/// and is picked normally; markers older than the selected sample are
+/// irrelevant. A marker beside a live sample of the other temporality at the
+/// same ts is dropped, and the live sample is picked.
 ///
-/// Returns `(value, orig_sample_ts_ns)`: the picked value alongside the
-/// picked sample's own timestamp (`timestamp()`'s
+/// The picked sample's own timestamp is returned because `timestamp()`'s
 /// [`InstantSample::orig_sample_ts_ns`] needs the real stored timestamp,
 /// which may differ from `sel_ts_ns` since the lookback rule picks the most
-/// recent sample at or before it, not necessarily one exactly at it).
-fn pick_sample(samples: &[Sample], sel_ts_ns: i64, lookback_delta_ns: i64) -> Option<(f64, i64)> {
+/// recent sample at or before it, not necessarily one exactly at it.
+fn pick_sample(
+    series: &SeriesSlice<'_, SeriesData>,
+    sel_ts_ns: i64,
+    lookback_delta_ns: i64,
+) -> Picked<f64> {
+    let samples = series.points;
     let idx = samples.partition_point(|s| s.ts_ns <= sel_ts_ns);
-    if idx == 0 {
-        return None;
-    }
-    let candidate_ts_ns = samples[idx - 1].ts_ns;
-    let window_start = sel_ts_ns.checked_sub(lookback_delta_ns)?;
-    if candidate_ts_ns <= window_start {
-        return None;
-    }
-    // Resolve any duplicate (series, ts) by the normative final tiebreak
-    // (greatest value.to_bits(), ADR-0010 §5) over the contiguous run of
-    // equal-ts samples ending at idx-1, not by vector position. Bit-pattern
+    let Some(candidate_ts_ns) = samples[..idx]
+        .last()
+        .map(|s| s.ts_ns)
+        .filter(|ts_ns| in_lookback(*ts_ns, sel_ts_ns, lookback_delta_ns))
+    else {
+        return Picked::Absent;
+    };
+    // Resolve any duplicate (series, ts, temporality) by the normative final
+    // tiebreak (greatest value.to_bits(), ADR-0010 §5) over the contiguous run
+    // of equal-ts samples ending at idx-1, not by vector position. Bit-pattern
     // comparison, never `==`, so NaN payloads and -0.0 stay significant and a
     // staleness marker (a NaN payload) resolves exactly as it does upstream.
-    let mut best_bits = samples[idx - 1].value.to_bits();
-    let mut i = idx - 1;
+    let mut cumulative: Option<u64> = None;
+    let mut delta: Option<u64> = None;
+    let mut i = idx;
     while i > 0 && samples[i - 1].ts_ns == candidate_ts_ns {
-        best_bits = best_bits.max(samples[i - 1].value.to_bits());
         i -= 1;
+        let best = match series.temporality_at(i) {
+            Temporality::Cumulative => &mut cumulative,
+            Temporality::Delta => &mut delta,
+        };
+        *best = (*best).max(Some(samples[i].value.to_bits()));
     }
-    if best_bits == STALE_NAN_BITS {
-        return None;
+    let live = |bits: &u64| *bits != STALE_NAN_BITS;
+    match (cumulative.filter(live), delta.filter(live)) {
+        (None, None) => Picked::Absent,
+        (Some(bits), None) | (None, Some(bits)) => {
+            Picked::Sample(f64::from_bits(bits), candidate_ts_ns)
+        }
+        (Some(_), Some(_)) => Picked::Mixed,
     }
-    Some((f64::from_bits(best_bits), candidate_ts_ns))
+}
+
+/// Whether `ts_ns`, which is not after `sel_ts_ns`, is inside the left-open
+/// lookback window that ends there.
+fn in_lookback(ts_ns: i64, sel_ts_ns: i64, lookback_delta_ns: i64) -> bool {
+    sel_ts_ns
+        .checked_sub(lookback_delta_ns)
+        .is_some_and(|window_start| ts_ns > window_start)
 }
 
 /// Pick the native histogram at the most recent timestamp in `(sel_ts -
 /// lookback, sel_ts]`, the histogram counterpart of [`pick_sample`]. Native
 /// histograms carry no staleness-marker bit pattern (that is a float NaN
 /// payload), so there is no stale-drop here; the most recent in-window sample
-/// wins. Returns `(value, orig_sample_ts_ns)`.
+/// wins, unless its timestamp holds both temporalities.
 fn pick_histogram(
-    samples: &[crate::source::HistogramSample],
+    series: &SeriesSlice<'_, HistogramSeriesData>,
     sel_ts_ns: i64,
     lookback_delta_ns: i64,
-) -> Option<(crate::histogram::FloatHistogram, i64)> {
+) -> Picked<crate::histogram::FloatHistogram> {
+    let samples = series.points;
     let idx = samples.partition_point(|s| s.ts_ns <= sel_ts_ns);
-    if idx == 0 {
-        return None;
+    let Some(candidate) = samples[..idx]
+        .last()
+        .filter(|s| in_lookback(s.ts_ns, sel_ts_ns, lookback_delta_ns))
+    else {
+        return Picked::Absent;
+    };
+    let at_candidate = samples[..idx]
+        .iter()
+        .rev()
+        .take_while(|s| s.ts_ns == candidate.ts_ns)
+        .count();
+    if series.classify(idx - at_candidate..idx).is_none() {
+        return Picked::Mixed;
     }
-    let candidate = &samples[idx - 1];
-    let window_start = sel_ts_ns.checked_sub(lookback_delta_ns)?;
-    if candidate.ts_ns <= window_start {
-        return None;
-    }
-    Some((candidate.value.clone(), candidate.ts_ns))
+    Picked::Sample(candidate.value.clone(), candidate.ts_ns)
 }
 
 /// Build the full matcher list for a vector selector, including the
@@ -2113,146 +2250,6 @@ pub(crate) fn signed_offset_ns(
     };
     let ns = i64::try_from(duration.as_nanos()).map_err(|_| Error::TimeOverflow)?;
     ns.checked_mul(sign).ok_or(Error::TimeOverflow)
-}
-
-/// The four reads that serve a whole grid from one fetch refuse a delta sample
-/// by each step's own left-open window, not by the window they fetched.
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod whole_grid_delta_tests {
-    use ravel_segment::merge::{Temporality, TemporalityRuns};
-
-    use super::*;
-    use crate::histogram::{FloatHistogram, ResetHint, Span};
-    use crate::source::{HistogramSample, HistogramSeriesData, SeriesData};
-    use crate::testsource::TestSource;
-
-    const S: i64 = 1_000_000_000;
-    /// Seconds. The windows of the steps 100, 160 and 220 are `(90, 100]`,
-    /// `(150, 160]` and `(210, 220]`, as a lookback and as a range.
-    const WINDOW: i64 = 10;
-    const CUMULATIVE: [i64; 6] = [92, 100, 153, 155, 212, 219];
-    /// Delta samples no step reads: in a gap between two windows, and at the
-    /// open left end of the first and of the second window.
-    const OUTSIDE: [i64; 5] = [90, 101, 130, 149, 150];
-    /// Delta samples a step reads: just inside a window's left end, in its
-    /// middle beside a cumulative sample, and at its closed right end.
-    const INSIDE: [i64; 5] = [91, 151, 155, 160, 220];
-
-    fn labels() -> LabelSet {
-        LabelSet::new(vec![Label {
-            name: METRIC_NAME_LABEL.to_string(),
-            value: "m".to_string(),
-        }])
-        .expect("valid labels")
-    }
-
-    /// `(ts_ns, value, temporality)` of [`CUMULATIVE`] and of a delta sample
-    /// at `delta`, in the order a source gives them.
-    fn samples(delta: Option<i64>) -> (Vec<(i64, f64)>, TemporalityRuns) {
-        let mut all: Vec<(i64, Temporality)> = CUMULATIVE
-            .iter()
-            .map(|&ts| (ts, Temporality::Cumulative))
-            .chain(delta.map(|ts| (ts, Temporality::Delta)))
-            .collect();
-        all.sort();
-        let mut runs = TemporalityRuns::cumulative();
-        for (index, &(_, temporality)) in all.iter().enumerate() {
-            runs.push(index, temporality);
-        }
-        (
-            all.iter().map(|&(ts, _)| (ts * S, ts as f64)).collect(),
-            runs,
-        )
-    }
-
-    fn scalar_source(delta: Option<i64>) -> TestSource {
-        let (samples, runs) = samples(delta);
-        let samples = samples
-            .into_iter()
-            .map(|(ts_ns, value)| Sample { ts_ns, value })
-            .collect();
-        TestSource::new().with_series_data(SeriesData::with_temporality(labels(), samples, runs))
-    }
-
-    fn histogram_source(delta: Option<i64>) -> TestSource {
-        let (samples, runs) = samples(delta);
-        let samples = samples
-            .into_iter()
-            .map(|(ts_ns, sum)| HistogramSample {
-                ts_ns,
-                value: FloatHistogram {
-                    counter_reset_hint: ResetHint::Gauge,
-                    scale: 0,
-                    zero_threshold: 0.0,
-                    zero_count: 0.0,
-                    count: 2.0,
-                    sum,
-                    positive_spans: vec![Span {
-                        offset: 1,
-                        length: 1,
-                    }],
-                    negative_spans: Vec::new(),
-                    positive_buckets: vec![2.0],
-                    negative_buckets: Vec::new(),
-                    custom_values: Vec::new(),
-                },
-            })
-            .collect();
-        TestSource::new().with_histogram_series_data(HistogramSeriesData::with_temporality(
-            labels(),
-            samples,
-            runs,
-        ))
-    }
-
-    fn range(source: &TestSource, query: &str) -> Result<RangeValue, Error> {
-        Evaluator::new()
-            .with_lookback_delta(std::time::Duration::from_secs(WINDOW.unsigned_abs()))
-            .expect("lookback")
-            .eval_range_hist_annotated(source, query, 100_000, 220_000, 60_000)
-            .map(|(value, _)| value)
-    }
-
-    fn check(query: &str, source: fn(Option<i64>) -> TestSource, kind: &str) {
-        let want = range(&source(None), query).expect("cumulative only");
-        let RangeValue::Matrix(matrix) = &want else {
-            panic!("{query}: a matrix, got {want:?}");
-        };
-        assert_eq!(matrix.len(), 1, "{query}");
-        assert_eq!(matrix[0].1.len(), 3, "{query}: every step is answered");
-        for ts in OUTSIDE {
-            let got = range(&source(Some(ts)), query)
-                .unwrap_or_else(|e| panic!("{query}: no window holds {ts}: {e}"));
-            assert_eq!(got, want, "{query}: a delta sample at {ts} is not read");
-        }
-        for ts in INSIDE {
-            match range(&source(Some(ts)), query) {
-                Err(Error::UnsupportedValueKind { value_kind }) => assert_eq!(value_kind, kind),
-                other => panic!("{query}: a window holds {ts}, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_scalar_selector_refuses_only_a_delta_sample_in_a_steps_lookback() {
-        check("m", scalar_source, "DELTA_SCALAR");
-    }
-
-    #[test]
-    fn a_histogram_selector_refuses_only_a_delta_sample_in_a_steps_lookback() {
-        check("m", histogram_source, "DELTA_HISTOGRAM");
-    }
-
-    #[test]
-    fn a_scalar_range_function_refuses_only_a_delta_sample_in_a_steps_range() {
-        check("sum_over_time(m[10s])", scalar_source, "DELTA_SCALAR");
-    }
-
-    #[test]
-    fn a_histogram_range_function_refuses_only_a_delta_sample_in_a_steps_range() {
-        check("sum_over_time(m[10s])", histogram_source, "DELTA_HISTOGRAM");
-    }
 }
 
 #[cfg(test)]
@@ -3753,7 +3750,7 @@ mod tests {
             .eval_matrix_selector(&source, &ms, sel_ts_ns, &ctx)
             .expect("evaluates");
         assert_eq!(matrix.len(), 1);
-        let (_, samples) = &matrix[0];
+        let samples = &matrix[0].samples;
         let values: Vec<f64> = samples.iter().map(|s| s.value).collect();
         assert_eq!(values, vec![2.0, 3.0], "window start itself is excluded");
     }
@@ -3787,7 +3784,7 @@ mod tests {
             .eval_matrix_selector(&source, &ms, sel_ts_ns, &ctx)
             .expect("evaluates");
         assert_eq!(matrix.len(), 1);
-        let (_, samples) = &matrix[0];
+        let samples = &matrix[0].samples;
         assert_eq!(samples.len(), 1, "the stale marker itself must not surface");
         assert_eq!(samples[0].value, 9.0);
     }

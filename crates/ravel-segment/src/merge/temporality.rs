@@ -97,18 +97,24 @@ impl TemporalityRuns {
             .map_or(Temporality::Cumulative, |run| run.temporality)
     }
 
-    /// Whether any sample whose index is in `range` is delta.
-    pub fn delta_in(&self, range: std::ops::Range<usize>) -> bool {
-        if range.is_empty() || !self.has_delta() {
-            return false;
+    /// The one temporality of the samples whose index is in `range`, or `None`
+    /// when both occur there. An empty range is cumulative. One binary search
+    /// over the runs.
+    pub fn classify(&self, range: std::ops::Range<usize>) -> Option<Temporality> {
+        if range.is_empty() {
+            return Some(Temporality::Cumulative);
         }
+        let next = self.runs.partition_point(|run| run.start <= range.start);
         // Neighbouring runs differ, so a range reaching past the run its first
-        // sample is in holds a delta sample whichever kind that run is.
-        self.at(range.start) == Temporality::Delta
-            || self
-                .runs
-                .iter()
-                .any(|run| run.start > range.start && run.start < range.end)
+        // sample is in holds both temporalities.
+        if self.runs.get(next).is_some_and(|run| run.start < range.end) {
+            return None;
+        }
+        Some(
+            next.checked_sub(1)
+                .and_then(|i| self.runs.get(i))
+                .map_or(Temporality::Cumulative, |run| run.temporality),
+        )
     }
 
     /// The runs of the samples in `range`, indexed from its start.
@@ -173,7 +179,13 @@ mod tests {
             }
             let lo = lo.min(kinds.len());
             let hi = (lo + len).min(kinds.len());
-            prop_assert_eq!(runs.delta_in(lo..hi), delta[lo..hi].contains(&true));
+            let window = &delta[lo..hi];
+            let want = match (window.contains(&false), window.contains(&true)) {
+                (true, true) => None,
+                (false, true) => Some(Temporality::Delta),
+                _ => Some(Temporality::Cumulative),
+            };
+            prop_assert_eq!(runs.classify(lo..hi), want);
             prop_assert_eq!(runs.slice(lo..hi), runs_of(&kinds[lo..hi]));
             let changes = kinds.windows(2).filter(|w| w[0] != w[1]).count();
             let want = if delta.contains(&true) { changes + 1 } else { 0 };

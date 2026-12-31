@@ -721,12 +721,28 @@ async fn distributed_and_local_results_agree_for_mixed_temporality() {
             Duration::from_secs(30),
         )
         .await
-        .map(|(value, _)| format!("{value:?}"))
+        .map(|(value, _)| match value {
+            ravel_promql::Value::Vector(v) => {
+                v.iter().map(|s| s.value.to_bits()).collect::<Vec<u64>>()
+            }
+            other => panic!("a vector, got {other:?}"),
+        })
         .map_err(|e| e.to_string())
     };
-    for (query, answers) in [("rate(c[5m])", true), ("s", false), ("rate(d[5m])", false)] {
+    // The five minutes of `s` hold both temporalities; its newest sample is
+    // cumulative.
+    for (query, want) in [
+        ("count_over_time(c[5m])", vec![5f64]),
+        ("s", vec![40.0]),
+        ("rate(s[5m])", vec![]),
+        ("increase(s[90s] offset 1m)", vec![]),
+        ("increase(d[5m])", vec![1.5]),
+        ("rate(d[5m])", vec![1.5 / 300.0]),
+        ("irate(d[5m])", vec![1.5 / 60.0]),
+    ] {
+        let want: Vec<u64> = want.into_iter().map(f64::to_bits).collect();
         let got = instant(&remote, query).await;
-        assert_eq!(got.is_ok(), answers, "{query}: {got:?}");
+        assert_eq!(got.as_ref(), Ok(&want), "{query}");
         assert_eq!(got, instant(&local, query).await, "{query}");
     }
     handle.abort();
@@ -734,8 +750,8 @@ async fn distributed_and_local_results_agree_for_mixed_temporality() {
 
 /// The worker-side count, and the precomputed table it fills, never count a
 /// delta sample: the worker declines the slice, the coordinator reads raw
-/// tagged runs, and the evaluator refuses them. The cumulative series beside
-/// them still takes the pushed path.
+/// tagged runs, and the evaluator decides each window by its temporality. The
+/// cumulative series beside them still takes the pushed path.
 #[tokio::test]
 async fn count_over_time_pushdown_declines_a_delta_series() {
     let store = Arc::new(MemoryStore::new());
@@ -751,13 +767,16 @@ async fn count_over_time_pushdown_declines_a_delta_series() {
     );
     assert!(source.precomputed_count.is_none());
     assert_eq!(count_of(&scalar_view(&source.series), "s", Delta), 2);
-    let err = Evaluator::new()
+    let got = Evaluator::new()
         .instant(&source, query, BASE_MS)
-        .expect_err("a delta sample is in the window");
-    assert!(
-        matches!(err, ravel_promql::Error::UnsupportedValueKind { .. }),
-        "{err:?}"
-    );
+        .expect("evaluate");
+    assert_eq!(got, Vec::new(), "the window holds both temporalities");
+    // (min 2 before the base, min 1]: the one delta sample at minute 1.
+    let raw = Evaluator::new()
+        .instant(&source, "count_over_time(s[1m] offset 1m)", BASE_MS)
+        .expect("evaluate");
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].value.to_bits(), 1f64.to_bits());
 
     recording.ended.lock().expect("lock").clear();
     let query = "count_over_time(c[5m])";

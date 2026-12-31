@@ -426,7 +426,7 @@ impl ServiceError {
                 ravel_query::FetchError::UnsupportedVersion { .. }
                 | ravel_query::FetchError::UnsupportedValueKind { .. },
             )
-            // The same refusal of a delta series, met at evaluation.
+            // The evaluator's error for a value kind it has no rule for.
             | QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { .. }) => {
                 ServiceErrorKind::Unsupported
             }

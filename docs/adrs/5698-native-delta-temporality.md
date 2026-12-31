@@ -160,7 +160,8 @@ flowchart LR
      samples are delta return a typed Unsupported error. A subquery reduces its
      inner expression to floats on a step grid, which loses the kind and
      can repeat one delta point at several steps; native histograms in a
-     subquery are refused today for the same kind of reason.
+     subquery are refused today for the same kind of reason. (Which delta
+     samples count is in the PromQL evaluation amendment below.)
    - `increase(m[r])`: the sum of the samples in the window, in timestamp
      order. No extrapolation.
    - `rate(m[r])`: that sum divided by the range in seconds.
@@ -177,7 +178,9 @@ flowchart LR
      to a window that mixes floats and histograms. It closes #676 for the
      temporality case only.
    A selector that matches some cumulative and some delta series evaluates
-   each series by its own kind.
+   each series by its own kind. (The answers for `absent_over_time`, for a
+   staleness marker, for two kinds at one timestamp and for a subquery are in
+   the PromQL evaluation amendment below.)
 
 8. **The kind travels with the run, not the series.** One series can hold
    both temporalities inside one window (decision 7), so a single field
@@ -362,7 +365,7 @@ sample fetches. PromQL queries, alert evaluation and distributed metric slices
 fetch delta samples tagged as such, and the PromQL evaluator refuses each
 window that holds one, with the same 422. A query over a delta series whose
 windows hold no delta sample is answered. #5719 replaces that refusal with
-decision 7.
+decision 7. (It has, see the PromQL evaluation amendment below.)
 
 The dedup key (decision 5). It is series, timestamp and temporality, within
 each channel: scalar samples and native histograms are still merged apart
@@ -386,3 +389,49 @@ fallback: it fails with a retryable 503, or returns a partial result with a
 warning under `skip-unavailable`, until both clusters run the same version.
 
 Refs: #5718
+
+## Amendment (2026-12-31, #5719): PromQL evaluation as built
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-31, #5718): the PromQL read path as built" pointer="PromQL evaluation amendment" -->
+
+This is the PromQL evaluation amendment. #5719 replaced the evaluator's refusal
+with decision 7. PromQL queries and alert evaluation answer over a delta series;
+SQL `samples` and `ravel-cli export` still refuse it. Decision 7 left four points
+open, settled here.
+
+`absent_over_time` over a window that holds both kinds. The rule "no result for
+that series" is for functions that reduce a series. `absent_over_time` asks
+whether the window holds any sample, and it does, so it does not report 1 and
+raises no warning.
+
+Staleness markers. They are dropped before the kind of a window is decided, so a
+marker written under the other kind does not make a window mixed. For an instant
+selector, a marker beside a live sample of the other kind at one timestamp is
+dropped too. A timestamp that holds only markers and is the most recent one
+makes the series absent, whatever kind they were written under, as for a
+cumulative series.
+
+Instant selectors. The answer is the stored value of the most recent sample in
+the lookback, whatever its kind. Older samples of the other kind do not matter,
+so the warning of a mixed window is not raised for them. When the most recent
+timestamp holds a live sample of each kind, the series has no result and the
+mixed-window warning names it. The rule that picks the largest value bits among
+samples at one timestamp applies within one kind. Native histograms follow the
+same rule.
+
+Subqueries. "Whose inner samples are delta" means that evaluating the inner
+expression found a live delta sample inside a window it used: the lookback of an
+instant selector, also when the sample served from it is cumulative, or the range
+of a range selector. The check is made when a window is used and not when
+samples are fetched, because a range query fetches once for many steps. It
+covers the whole inner expression, so `rate(max_over_time(m[5m])[1h:1m])` is
+refused over a delta series as `rate(m[1h:1m])` is. The rule refuses no other
+function. A subquery over native histograms stays refused for its own reason.
+
+The rule applies within floats and within native histograms. A window in which
+one series has floats and native histograms is evaluated as before (#676),
+whatever their temporality.
+
+No ingest path writes a delta series yet: #5717 and #5720 wire that.
+
+Refs: #5719

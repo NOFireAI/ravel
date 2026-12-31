@@ -31,10 +31,10 @@
 //! `R` would return no series at all; every consumer drops an empty series,
 //! so the output is the same.
 //!
-//! An entry keeps the temporality of every sample it holds, and
-//! [`CachedSelector::slices`] checks each request's own window for delta
-//! samples ([`refuse_delta_samples`]), so a step gets the same answer or the
-//! same refusal whether a cached read or its own read serves it.
+//! An entry keeps the temporality of every sample it holds, and each
+//! [`SeriesSlice`] of it names the temporality of its own samples only, so a
+//! step gets the same answer, warning or refusal whether a cached read or its
+//! own read serves it.
 //!
 //! Every entry is charged, before it is stored, against two bounds: a
 //! per-query byte cap on the cache's running total, and the query's
@@ -51,14 +51,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use ravel_memory::{MemoryBudget, MemoryExhausted, Reservation};
-use ravel_segment::merge::TemporalityRuns;
+use ravel_segment::merge::{Temporality, TemporalityRuns};
 use ravel_types::{Label, LabelSet, Sample, TimeRange};
 
-use crate::eval::Error;
+use crate::eval::STALE_NAN_BITS;
 use crate::histogram::{FloatHistogram, Span};
 use crate::source::{HistogramSample, HistogramSeriesData, LabelMatcher, MatchOp, SeriesData};
 
@@ -137,9 +138,6 @@ impl SelectorKey {
 pub(crate) trait CachedSeries: Sized {
     type Point;
     const CHANNEL: SelectorChannel;
-    /// The stored value kind of a delta sample of this series type, as
-    /// docs/segment-format.md names it.
-    const DELTA_VALUE_KIND: &'static str;
     fn labels(&self) -> &LabelSet;
     fn points(&self) -> &[Self::Point];
     fn temporality(&self) -> &TemporalityRuns;
@@ -147,6 +145,9 @@ pub(crate) trait CachedSeries: Sized {
     /// its points and its temporality runs, by allocated capacity.
     fn heap_bytes(&self) -> u64;
     fn ts_ns(point: &Self::Point) -> i64;
+    /// Whether the point is a staleness marker rather than a live sample. A
+    /// native histogram never is one: the marker is a float NaN payload.
+    fn is_marker(point: &Self::Point) -> bool;
     fn into_entry(cached: Rc<CachedSelector<Self>>) -> CacheEntry;
     fn from_entry(entry: &CacheEntry) -> Option<&Rc<CachedSelector<Self>>>;
 }
@@ -154,7 +155,6 @@ pub(crate) trait CachedSeries: Sized {
 impl CachedSeries for SeriesData {
     type Point = Sample;
     const CHANNEL: SelectorChannel = SelectorChannel::Float;
-    const DELTA_VALUE_KIND: &'static str = "DELTA_SCALAR";
     fn labels(&self) -> &LabelSet {
         &self.labels
     }
@@ -172,6 +172,9 @@ impl CachedSeries for SeriesData {
     fn ts_ns(point: &Sample) -> i64 {
         point.ts_ns
     }
+    fn is_marker(point: &Sample) -> bool {
+        point.value.to_bits() == STALE_NAN_BITS
+    }
     fn into_entry(cached: Rc<CachedSelector<Self>>) -> CacheEntry {
         CacheEntry::Float(cached)
     }
@@ -186,7 +189,6 @@ impl CachedSeries for SeriesData {
 impl CachedSeries for HistogramSeriesData {
     type Point = HistogramSample;
     const CHANNEL: SelectorChannel = SelectorChannel::Histogram;
-    const DELTA_VALUE_KIND: &'static str = "DELTA_HISTOGRAM";
     fn labels(&self) -> &LabelSet {
         &self.labels
     }
@@ -208,6 +210,9 @@ impl CachedSeries for HistogramSeriesData {
     fn ts_ns(point: &HistogramSample) -> i64 {
         point.ts_ns
     }
+    fn is_marker(_point: &HistogramSample) -> bool {
+        false
+    }
     fn into_entry(cached: Rc<CachedSelector<Self>>) -> CacheEntry {
         CacheEntry::Histogram(cached)
     }
@@ -219,34 +224,90 @@ impl CachedSeries for HistogramSeriesData {
     }
 }
 
-/// Refuses `series` when any of `windows`, each left-open `(start, end]` as
-/// evaluation reads it, holds one of its delta samples: no function or selector
-/// evaluates delta samples yet (ADR-5698 decision 7, issue #5719).
-///
-/// Every sample evaluation reads passes through this function: the per-instant
-/// reads in [`CachedSelector::slices`], and the two whole-grid reads
-/// (`eval_range_selector`, `eval_range_matrix_reduction`) with every step's
-/// window. A series with no delta sample costs one check, whatever the number
-/// of windows.
-pub(crate) fn refuse_delta_samples<S: CachedSeries>(
-    series: &S,
-    windows: impl IntoIterator<Item = (i64, i64)>,
-) -> Result<(), Error> {
-    let temporality = series.temporality();
-    if !temporality.has_delta() {
-        return Ok(());
+/// Consecutive points of one series, with the temporality of each.
+pub(crate) struct SeriesSlice<'a, S: CachedSeries> {
+    pub(crate) labels: &'a LabelSet,
+    pub(crate) points: &'a [S::Point],
+    /// The whole series' runs, indexed by its own points: `points[i]` is the
+    /// series' point `first + i`.
+    temporality: &'a TemporalityRuns,
+    first: usize,
+}
+
+impl<'a, S: CachedSeries> SeriesSlice<'a, S> {
+    /// Every point of `series`.
+    pub(crate) fn whole(series: &'a S) -> Self {
+        Self::of(series, 0..series.points().len())
     }
-    let points = series.points();
-    for (start_ns, end_ns) in windows {
-        let lo = points.partition_point(|p| S::ts_ns(p) <= start_ns);
-        let hi = points.partition_point(|p| S::ts_ns(p) <= end_ns);
-        if temporality.delta_in(lo..hi) {
-            return Err(Error::UnsupportedValueKind {
-                value_kind: S::DELTA_VALUE_KIND,
-            });
+
+    fn of(series: &'a S, range: Range<usize>) -> Self {
+        SeriesSlice {
+            labels: series.labels(),
+            temporality: series.temporality(),
+            first: range.start,
+            points: &series.points()[range],
         }
     }
-    Ok(())
+
+    /// The points inside the left-open window `(start_ns, end_ns]`.
+    pub(crate) fn in_window(&self, start_ns: i64, end_ns: i64) -> Self {
+        let lo = self.points.partition_point(|p| S::ts_ns(p) <= start_ns);
+        let hi = self.points.partition_point(|p| S::ts_ns(p) <= end_ns);
+        SeriesSlice {
+            labels: self.labels,
+            points: &self.points[lo..hi.max(lo)],
+            temporality: self.temporality,
+            first: self.first + lo,
+        }
+    }
+
+    /// The temporality of `points[index]`.
+    pub(crate) fn temporality_at(&self, index: usize) -> Temporality {
+        self.temporality.at(self.first + index)
+    }
+
+    /// [`TemporalityRuns::classify`] over the points whose index is in `range`.
+    pub(crate) fn classify(&self, range: Range<usize>) -> Option<Temporality> {
+        self.temporality
+            .classify(self.first + range.start..self.first + range.end)
+    }
+
+    /// The points that are not staleness markers, and which of those are
+    /// delta, by index into the returned points.
+    pub(crate) fn live(&self) -> (Vec<S::Point>, TemporalityRuns)
+    where
+        S::Point: Copy,
+    {
+        let mut live = Vec::with_capacity(self.points.len());
+        let mut runs = TemporalityRuns::cumulative();
+        let has_delta = self.has_delta();
+        for (index, point) in self.points.iter().enumerate() {
+            if S::is_marker(point) {
+                continue;
+            }
+            if has_delta {
+                runs.push(live.len(), self.temporality_at(index));
+            }
+            live.push(*point);
+        }
+        (live, runs)
+    }
+
+    /// Whether the series these points are from holds any delta sample, inside
+    /// the slice or outside it. One field read.
+    pub(crate) fn has_delta(&self) -> bool {
+        self.temporality.has_delta()
+    }
+
+    /// Whether any point is a live delta sample.
+    pub(crate) fn holds_live_delta(&self) -> bool {
+        self.classify(0..self.points.len()) != Some(Temporality::Cumulative)
+            && self
+                .points
+                .iter()
+                .enumerate()
+                .any(|(i, p)| !S::is_marker(p) && self.temporality_at(i) == Temporality::Delta)
+    }
 }
 
 /// `capacity` elements of `T`, saturating.
@@ -367,29 +428,25 @@ impl<S: CachedSeries> CachedSelector<S> {
     /// points at a time, which a short walk answers, and a request that moves
     /// a bound backwards or far ahead re-seats it by binary search. The slice
     /// is the same whichever way a bound was found.
-    ///
-    /// A series with a delta sample inside `(request.start_ns,
-    /// request.end_ns]` yields the error [`refuse_delta_samples`] gives.
     pub(crate) fn slices(
         &self,
         request: TimeRange,
-    ) -> impl Iterator<Item = Result<(&LabelSet, &[S::Point]), Error>> + '_ {
+    ) -> impl Iterator<Item = SeriesSlice<'_, S>> + '_ {
         let whole = request == self.window;
         self.series
             .iter()
             .zip(&self.cursors)
             .map(move |(s, cursor)| {
-                refuse_delta_samples(s, [(request.start_ns, request.end_ns)])?;
-                let points = s.points();
                 if whole {
-                    return Ok((s.labels(), points));
+                    return SeriesSlice::whole(s);
                 }
+                let points = s.points();
                 let (lo_hint, hi_hint) = cursor.get();
                 let (lo, lo_searched) = seek(points, lo_hint, |p| S::ts_ns(p) < request.start_ns);
                 let (hi, hi_searched) = seek(points, hi_hint, |p| S::ts_ns(p) <= request.end_ns);
                 cursor.set((lo, hi));
                 self.note_reseat(lo_searched || hi_searched);
-                Ok((s.labels(), &points[lo..hi.max(lo)]))
+                SeriesSlice::of(s, lo..hi.max(lo))
             })
     }
 
@@ -760,10 +817,7 @@ mod tests {
                 start_ns: 10,
                 end_ns: 30,
             })
-            .map(|slice| {
-                let (_, points) = slice.expect("cumulative");
-                points.iter().map(|p| p.ts_ns).collect()
-            })
+            .map(|slice| slice.points.iter().map(|p| p.ts_ns).collect())
             .collect();
         assert_eq!(got, vec![vec![10, 10, 20, 30, 30]]);
     }
@@ -930,12 +984,10 @@ mod tests {
         assert_eq!(stats.fallback_keys, 0);
     }
 
-    /// An entry holding both temporalities answers each request as a read of
-    /// that request's window alone would: refused when a delta sample is in
-    /// the left-open window, served otherwise, whatever the entry holds
-    /// outside it and in whatever order the requests come.
+    /// A slice names the temporality of its own samples, whatever the entry
+    /// holds outside it and in whatever order the requests come.
     #[test]
-    fn a_cached_entry_refuses_only_the_windows_holding_a_delta_sample() {
+    fn a_slice_of_a_cached_entry_keeps_each_samples_temporality() {
         use ravel_segment::merge::Temporality::{Cumulative, Delta};
         let ts = [10, 20, 30, 30, 40, 50];
         let kinds = [Cumulative, Cumulative, Cumulative, Delta, Delta, Cumulative];
@@ -943,41 +995,47 @@ mod tests {
         for (i, kind) in kinds.into_iter().enumerate() {
             runs.push(i, kind);
         }
-        let whole = TimeRange {
-            start_ns: 0,
-            end_ns: 60,
-        };
         let cached = CachedSelector::new(
-            whole,
+            TimeRange {
+                start_ns: 0,
+                end_ns: 60,
+            },
             vec![SeriesData::with_temporality(
                 LabelSet::default(),
                 samples(&ts),
                 runs,
             )],
         );
-        for (start_ns, end_ns, refused) in [
-            (0, 60, true),
-            (0, 29, false),
-            (0, 30, true),
-            (20, 29, false),
-            (30, 39, false),
-            (30, 40, true),
-            (40, 60, false),
-            (39, 60, true),
+        for (start_ns, end_ns, points, want) in [
+            (0, 60, 0..6, None),
+            (0, 29, 0..2, Some(Cumulative)),
+            (0, 30, 0..4, None),
+            (31, 49, 4..5, Some(Delta)),
+            (41, 60, 5..6, Some(Cumulative)),
+            (31, 39, 4..4, Some(Cumulative)),
+            (30, 40, 2..5, None),
         ] {
-            let got: Result<Vec<usize>, Error> = cached
-                .slices(TimeRange { start_ns, end_ns })
-                .map(|slice| slice.map(|(_, points)| points.len()))
-                .collect();
-            match got {
-                Ok(_) => assert!(!refused, "({start_ns}, {end_ns}] holds a delta sample"),
-                Err(Error::UnsupportedValueKind { value_kind }) => {
-                    assert_eq!(value_kind, "DELTA_SCALAR");
-                    assert!(refused, "({start_ns}, {end_ns}] holds no delta sample");
-                }
-                Err(other) => panic!("({start_ns}, {end_ns}]: {other:?}"),
+            let request = TimeRange { start_ns, end_ns };
+            let slice = cached.slices(request).next().expect("one series");
+            assert_eq!(slice.points.len(), points.len(), "{request:?}");
+            for (i, kind) in kinds[points.clone()].iter().enumerate() {
+                assert_eq!(slice.temporality_at(i), *kind, "{request:?} at {i}");
             }
+            assert_eq!(slice.classify(0..points.len()), want, "{request:?}");
+            let holds_delta = kinds[points].contains(&Delta);
+            assert_eq!(slice.holds_live_delta(), holds_delta, "{request:?}");
         }
+        // The left-open window inside a request drops what sits at its start.
+        let slice = cached
+            .slices(TimeRange {
+                start_ns: 30,
+                end_ns: 40,
+            })
+            .next()
+            .expect("one series")
+            .in_window(30, 40);
+        assert_eq!(slice.points.len(), 1);
+        assert_eq!(slice.classify(0..1), Some(Delta));
     }
 
     /// `cached.slices(request)` as `(ts_ns, value bits)` per series, so NaN
@@ -991,8 +1049,8 @@ mod tests {
             .slices(request)
             .take(take)
             .map(|slice| {
-                let (_, points) = slice.expect("cumulative");
-                points
+                slice
+                    .points
                     .iter()
                     .map(|p| (p.ts_ns, p.value.to_bits()))
                     .collect()

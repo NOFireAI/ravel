@@ -20,18 +20,21 @@ pub(crate) mod rate;
 mod time;
 mod transform;
 
+use ravel_segment::merge::Temporality;
 use ravel_types::{LabelSet, Sample};
 
 use crate::eval::{
-    Error, Evaluator, HistogramAwareMatrix, InstantSample, InstantVector, QueryWindow, RangeMatrix,
-    RangeSample, Value, drop_metric_name, duration_to_ns, float_matrix_into_hist,
-    hist_matrix_into_float, invalid_quantile_warning, possible_non_counter_info, resolve_eval_ts,
-    selector_eval_ts,
+    Error, Evaluator, HistogramAwareMatrix, InstantSample, InstantVector, MatrixWindow,
+    QueryWindow, RangeMatrix, RangeSample, Value, drop_metric_name, duration_to_ns,
+    float_matrix_into_hist, hist_matrix_into_float, invalid_quantile_warning,
+    possible_non_counter_info, resolve_eval_ts, selector_eval_ts,
 };
 use crate::histogram::{FloatHistogram, TimedHistogram};
 use crate::source::SeriesSource;
 
 use self::hours::Asked;
+use self::over_time::HistOverTime;
+use self::rate::CounterFunction;
 
 /// One registered function: its promql-parser name and evaluation shape.
 #[derive(Clone, Copy)]
@@ -44,7 +47,10 @@ pub(crate) struct FunctionDef {
 ///
 /// * `RangeVector`/`RangeVectorScalar`: `f(v range-vector) ->
 ///   instant-vector`, reduced from one series' matrix window per step
-///   (`predict_linear` additionally takes a scalar).
+///   (`predict_linear` additionally takes a scalar). The function pointers of
+///   this shape and of `RangeVectorFloatOrHist` are the rules for a window of
+///   cumulative samples; [`reduce_floats`] and [`reduce_histograms`] use the
+///   ones of [`CounterFunction`] over a delta window.
 /// * `VectorMap`: `f(v instant-vector) -> instant-vector`, the whole
 ///   evaluated argument vector in, a whole vector out (elementwise math,
 ///   `sort`/`sort_desc`, `timestamp`). No other arguments.
@@ -238,8 +244,11 @@ fn eval_call_raw(
                     return Ok(Value::Vector(out));
                 }
             }
-            let matrix = eval_matrix_arg(evaluator, source, arg, eval_ts_ns, ctx)?;
-            let mut out = apply_reduce(matrix, eval_ts_ns, keep_name, |samples| f(samples, window));
+            let name = call.func.name;
+            let matrix = eval_matrix_arg(evaluator, source, arg, name, eval_ts_ns, ctx)?;
+            let mut out = apply_reduce(matrix, eval_ts_ns, keep_name, ctx, |t, samples| {
+                reduce_floats(name, t, samples, window, f)
+            });
             // Histogram-only series matching the same selector: reduced by the
             // shared over_time histogram policy so the instant endpoint answers
             // the same class as the range endpoint (ADR-0108 decision 5, the
@@ -250,7 +259,7 @@ fn eval_call_raw(
                 source,
                 arg,
                 call.func.name,
-                eval_ts_ns,
+                window,
                 keep_name,
                 ctx,
                 &mut out,
@@ -261,8 +270,10 @@ fn eval_call_raw(
             let arg = matrix_arg(&call.args.args[0])?;
             let t = scalar_arg(evaluator, source, &call.args.args[1], eval_ts_ns, ctx)?;
             let window = range_window(arg, eval_ts_ns, ctx)?;
-            let matrix = eval_matrix_arg(evaluator, source, arg, eval_ts_ns, ctx)?;
-            let mut out = apply_reduce(matrix, eval_ts_ns, false, |samples| f(samples, window, t));
+            let matrix = eval_matrix_arg(evaluator, source, arg, call.func.name, eval_ts_ns, ctx)?;
+            let mut out = apply_reduce(matrix, eval_ts_ns, false, ctx, |_, samples| {
+                f(samples, window, t)
+            });
             // `predict_linear`: float-only, so any histogram-only series is
             // dropped by the shared policy (no annotation), matching the oracle.
             append_histogram_over_time(
@@ -270,7 +281,7 @@ fn eval_call_raw(
                 source,
                 arg,
                 call.func.name,
-                eval_ts_ns,
+                window,
                 false,
                 ctx,
                 &mut out,
@@ -280,8 +291,11 @@ fn eval_call_raw(
         FunctionKind::RangeVectorFloatOrHist { float, hist } => {
             let arg = matrix_arg(&call.args.args[0])?;
             let window = range_window(arg, eval_ts_ns, ctx)?;
-            let matrix = eval_matrix_arg(evaluator, source, arg, eval_ts_ns, ctx)?;
-            let mut out = apply_reduce(matrix, eval_ts_ns, false, |samples| float(samples, window));
+            let name = call.func.name;
+            let matrix = eval_matrix_arg(evaluator, source, arg, name, eval_ts_ns, ctx)?;
+            let mut out = apply_reduce(matrix, eval_ts_ns, false, ctx, |t, samples| {
+                reduce_floats(name, t, samples, window, float)
+            });
             // Gated on the *reduced* output, not the raw matrix: Prometheus'
             // own check only runs once a rate/increase value was actually
             // computed (its early return for fewer than two samples happens
@@ -297,12 +311,12 @@ fn eval_call_raw(
             // the histogram series here.
             if let MatrixArg::Selector(ms) = arg {
                 let hmatrix =
-                    evaluator.eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx, false)?;
-                for (labels, samples) in hmatrix {
-                    if let Some(h) = hist(&samples, window) {
-                        out.push(InstantSample::histogram(labels, eval_ts_ns, eval_ts_ns, h));
-                    }
-                }
+                    evaluator.eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx)?;
+                push_histogram_reductions(hmatrix, eval_ts_ns, false, ctx, &mut out, |t, hists| {
+                    reduce_histograms(name, t, hists, window, || {
+                        hist(hists, window).map_or(HistOverTime::Drop, HistOverTime::Histogram)
+                    })
+                });
             }
             Ok(Value::Vector(out))
         }
@@ -327,14 +341,14 @@ fn eval_call_raw(
             let q = scalar_arg(evaluator, source, &call.args.args[0], eval_ts_ns, ctx)?;
             let arg = matrix_arg(&call.args.args[1])?;
             let window = range_window(arg, eval_ts_ns, ctx)?;
-            let matrix = eval_matrix_arg(evaluator, source, arg, eval_ts_ns, ctx)?;
+            let matrix = eval_matrix_arg(evaluator, source, arg, call.func.name, eval_ts_ns, ctx)?;
             // `quantile_over_time` clamps a q outside [0, 1] to +-Inf and warns,
             // exactly like `quantile()`/`histogram_quantile` (Prometheus'
             // `funcQuantileOverTime` raises `InvalidQuantileWarning`). The warn
             // sits inside the reduce closure so it fires once per matched series
             // (deduped by the annotation sink) and, like Prometheus, not at all
             // when no series matched.
-            let mut out = apply_reduce(matrix, eval_ts_ns, false, |samples| {
+            let mut out = apply_reduce(matrix, eval_ts_ns, false, ctx, |_, samples| {
                 maybe_warn_invalid_quantile(q, ctx);
                 f(q, samples, window)
             });
@@ -347,7 +361,7 @@ fn eval_call_raw(
                 source,
                 arg,
                 call.func.name,
-                eval_ts_ns,
+                window,
                 false,
                 ctx,
                 &mut out,
@@ -420,39 +434,33 @@ fn eval_range_call_raw(
                 evaluator,
                 source,
                 arg,
+                call.func.name,
                 start_ns,
                 end_ns,
                 step_ns,
                 points,
                 ctx,
                 keep_name,
-                |samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
+                |t, samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
+                    let window = RangeWindow {
+                        start_ns: window_start_ns,
+                        end_ns: sel_ts_ns,
+                        range_ns,
+                        eval_ts_ns: reported_ts_ns,
+                    };
                     if !hists.is_empty() {
                         // A histogram-only window: the float reducer `f` has no
                         // histogram form, so route by member name to the shared
                         // over_time histogram policy (ADR-0108 decision 5).
-                        // `irate`/`idelta` over a histogram pair whose
-                        // counter/gauge typing does not match the operation
-                        // raises the same warning as the instant arm; the
-                        // annotation sink de-duplicates across grid steps.
-                        if let Some(warning) = maybe_hist_type_warning(name, hists) {
-                            ctx.warn(warning);
-                        }
                         return histogram_range_element(
-                            over_time::histogram_over_time(name, hists),
+                            reduce_histograms(name, t, hists, window, || {
+                                histogram_over_time_with_warning(name, hists, ctx)
+                            }),
                             reported_ts_ns,
                         );
                     }
-                    f(
-                        samples,
-                        RangeWindow {
-                            start_ns: window_start_ns,
-                            end_ns: sel_ts_ns,
-                            range_ns,
-                            eval_ts_ns: reported_ts_ns,
-                        },
-                    )
-                    .map(|v| RangeSample::scalar(reported_ts_ns, v))
+                    reduce_floats(name, t, samples, window, f)
+                        .map(|v| RangeSample::scalar(reported_ts_ns, v))
                 },
             )
         }
@@ -471,13 +479,14 @@ fn eval_range_call_raw(
                 evaluator,
                 source,
                 arg,
+                call.func.name,
                 start_ns,
                 end_ns,
                 step_ns,
                 points,
                 ctx,
                 false,
-                |samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
+                |_, samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
                     // `predict_linear` is float-only in Prometheus: a
                     // histogram-only window takes its `len(Floats) == 0`
                     // early return, dropping with no annotation.
@@ -514,17 +523,19 @@ fn eval_range_call_raw(
             // mirroring the instant arm's dispatch. A histogram window reduces
             // to one histogram element (ADR-0108 decision 4).
             let arg = matrix_arg(&call.args.args[0])?;
+            let name = call.func.name;
             let result = eval_matrix_arg_range_reduction(
                 evaluator,
                 source,
                 arg,
+                call.func.name,
                 start_ns,
                 end_ns,
                 step_ns,
                 points,
                 ctx,
                 false,
-                |samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
+                |t, samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
                     let window = RangeWindow {
                         start_ns: window_start_ns,
                         end_ns: sel_ts_ns,
@@ -532,9 +543,16 @@ fn eval_range_call_raw(
                         eval_ts_ns: reported_ts_ns,
                     };
                     if !hists.is_empty() {
-                        hist(hists, window).map(|h| RangeSample::histogram(reported_ts_ns, h))
+                        histogram_range_element(
+                            reduce_histograms(name, t, hists, window, || {
+                                hist(hists, window)
+                                    .map_or(HistOverTime::Drop, HistOverTime::Histogram)
+                            }),
+                            reported_ts_ns,
+                        )
                     } else {
-                        float(samples, window).map(|v| RangeSample::scalar(reported_ts_ns, v))
+                        reduce_floats(name, t, samples, window, float)
+                            .map(|v| RangeSample::scalar(reported_ts_ns, v))
                     }
                 },
             )?;
@@ -599,13 +617,14 @@ fn eval_range_call_raw(
                 evaluator,
                 source,
                 arg,
+                call.func.name,
                 start_ns,
                 end_ns,
                 step_ns,
                 points,
                 ctx,
                 false,
-                |samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
+                |_, samples, hists, window_start_ns, sel_ts_ns, range_ns, reported_ts_ns| {
                     // `quantile_over_time` is float-only in Prometheus: a
                     // histogram-only window takes its `len(Floats) == 0` early
                     // return, dropping the series with no annotation. The
@@ -671,12 +690,63 @@ fn eval_range_call_raw(
     }
 }
 
+/// Reduce one window of a float series by the rule for its temporality:
+/// `cumulative`, the registered function, unless the window is delta and the
+/// function is one that reads a counter ([`CounterFunction`]). Every other
+/// function operates on the stored values, whichever kind they are (ADR-5698
+/// decision 7). Shared by the instant and the range dispatch.
+fn reduce_floats(
+    name: &str,
+    temporality: Temporality,
+    samples: &[Sample],
+    window: RangeWindow,
+    cumulative: fn(&[Sample], RangeWindow) -> Option<f64>,
+) -> Option<f64> {
+    match delta_rule(name, temporality) {
+        Some(counter) => counter.over_delta(samples, window),
+        None => cumulative(samples, window),
+    }
+}
+
+/// [`reduce_floats`] for one window of a native-histogram series. `cumulative`
+/// raises its own warnings, so that a delta window under a counter function
+/// raises none that say it is not a counter.
+fn reduce_histograms(
+    name: &str,
+    temporality: Temporality,
+    hists: &[TimedHistogram],
+    window: RangeWindow,
+    cumulative: impl FnOnce() -> HistOverTime,
+) -> HistOverTime {
+    match delta_rule(name, temporality) {
+        Some(counter) => counter.over_delta_hist(hists, window),
+        None => cumulative(),
+    }
+}
+
+fn delta_rule(name: &str, temporality: Temporality) -> Option<CounterFunction> {
+    match temporality {
+        Temporality::Cumulative => None,
+        Temporality::Delta => CounterFunction::of(name),
+    }
+}
+
+/// [`over_time::histogram_over_time`], raising the warning `irate`/`idelta`
+/// give for a pair whose counter/gauge typing does not match the operation.
+fn histogram_over_time_with_warning(
+    name: &str,
+    hists: &[TimedHistogram],
+    ctx: &QueryWindow,
+) -> HistOverTime {
+    if let Some(warning) = maybe_hist_type_warning(name, hists) {
+        ctx.warn(warning);
+    }
+    over_time::histogram_over_time(name, hists)
+}
+
 /// The type-mismatch warning `irate`/`idelta` over a native-histogram window
 /// raises (Prometheus' `instantValue` histogram branch), or `None` for any
-/// other function or a type-matched pair. Shared by the instant dispatch
-/// ([`append_histogram_over_time`]) and the range dispatch
-/// ([`eval_range_call_raw`]'s `RangeVector` arm) so both endpoints annotate
-/// identically. Only `irate`/`idelta` reach this: every other range-vector
+/// other function or a type-matched pair. Only `irate`/`idelta` reach this: every other range-vector
 /// member routes its histogram window through the same
 /// [`over_time::histogram_over_time`] policy without a counter/gauge or
 /// schema-type assumption.
@@ -711,14 +781,11 @@ fn hist_type_warning_text(warning: rate::InstantHistTypeWarning) -> String {
 /// Map a native-histogram [`over_time::HistOverTime`] outcome to a range
 /// element at `reported_ts_ns` (ADR-0108 decision 5): a float or histogram
 /// result becomes the matching [`RangeSample`], a drop becomes `None`.
-fn histogram_range_element(
-    outcome: over_time::HistOverTime,
-    reported_ts_ns: i64,
-) -> Option<RangeSample> {
+fn histogram_range_element(outcome: HistOverTime, reported_ts_ns: i64) -> Option<RangeSample> {
     match outcome {
-        over_time::HistOverTime::Float(v) => Some(RangeSample::scalar(reported_ts_ns, v)),
-        over_time::HistOverTime::Histogram(h) => Some(RangeSample::histogram(reported_ts_ns, h)),
-        over_time::HistOverTime::Drop => None,
+        HistOverTime::Float(v) => Some(RangeSample::scalar(reported_ts_ns, v)),
+        HistOverTime::Histogram(h) => Some(RangeSample::histogram(reported_ts_ns, h)),
+        HistOverTime::Drop => None,
     }
 }
 
@@ -735,7 +802,7 @@ fn append_histogram_over_time(
     source: &dyn SeriesSource,
     arg: MatrixArg,
     name: &str,
-    eval_ts_ns: i64,
+    window: RangeWindow,
     keep_metric_name: bool,
     ctx: &QueryWindow,
     out: &mut InstantVector,
@@ -743,23 +810,54 @@ fn append_histogram_over_time(
     let MatrixArg::Selector(ms) = arg else {
         return Ok(());
     };
-    let hmatrix =
-        evaluator.eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx, keep_metric_name)?;
-    for (labels, samples) in hmatrix {
-        if let Some(warning) = maybe_hist_type_warning(name, &samples) {
-            ctx.warn(warning);
-        }
-        match over_time::histogram_over_time(name, &samples) {
-            over_time::HistOverTime::Float(v) => {
-                out.push(InstantSample::scalar(labels, eval_ts_ns, eval_ts_ns, v));
-            }
-            over_time::HistOverTime::Histogram(h) => {
-                out.push(InstantSample::histogram(labels, eval_ts_ns, eval_ts_ns, h));
-            }
-            over_time::HistOverTime::Drop => {}
+    let eval_ts_ns = window.eval_ts_ns;
+    let hmatrix = evaluator.eval_histogram_matrix_selector(source, ms, eval_ts_ns, ctx)?;
+    push_histogram_reductions(
+        hmatrix,
+        eval_ts_ns,
+        keep_metric_name,
+        ctx,
+        out,
+        |t, hists| {
+            reduce_histograms(name, t, hists, window, || {
+                histogram_over_time_with_warning(name, hists, ctx)
+            })
+        },
+    );
+    Ok(())
+}
+
+/// The native-histogram counterpart of [`apply_reduce`], appending to `out`.
+fn push_histogram_reductions(
+    matrix: Vec<MatrixWindow<TimedHistogram>>,
+    eval_ts_ns: i64,
+    keep_metric_name: bool,
+    ctx: &QueryWindow,
+    out: &mut InstantVector,
+    reduce: impl Fn(Temporality, &[TimedHistogram]) -> HistOverTime,
+) {
+    for window in matrix {
+        let Some(temporality) = ctx.one_temporality(&window.labels, window.temporality) else {
+            continue;
+        };
+        let element = histogram_range_element(reduce(temporality, &window.samples), eval_ts_ns);
+        if let Some(RangeSample {
+            value, histogram, ..
+        }) = element
+        {
+            out.push(InstantSample {
+                labels: if keep_metric_name {
+                    window.labels
+                } else {
+                    drop_metric_name(window.labels)
+                },
+                ts_ns: eval_ts_ns,
+                orig_sample_ts_ns: eval_ts_ns,
+                value,
+                histogram,
+            });
         }
     }
-    Ok(())
 }
 
 /// Evaluate an [`FunctionKind::VectorMap`] or [`FunctionKind::Instant`]
@@ -836,13 +934,22 @@ fn eval_matrix_arg_range_reduction(
     evaluator: &Evaluator,
     source: &dyn SeriesSource,
     arg: MatrixArg,
+    name: &str,
     start_ns: i64,
     end_ns: i64,
     step_ns: i64,
     points: u64,
     ctx: &QueryWindow,
     keep_metric_name: bool,
-    reduce: impl Fn(&[Sample], &[TimedHistogram], i64, i64, i64, i64) -> Option<RangeSample>,
+    reduce: impl Fn(
+        Temporality,
+        &[Sample],
+        &[TimedHistogram],
+        i64,
+        i64,
+        i64,
+        i64,
+    ) -> Option<RangeSample>,
 ) -> Result<HistogramAwareMatrix, Error> {
     match arg {
         MatrixArg::Selector(ms) => evaluator.eval_range_matrix_reduction(
@@ -866,16 +973,22 @@ fn eval_matrix_arg_range_reduction(
             let mut t = start_ns;
             while t <= end_ns {
                 ctx.check_deadline()?;
-                let matrix = evaluator.eval_subquery_matrix(source, sq, t, ctx)?;
+                let matrix = eval_subquery_arg(evaluator, source, sq, name, t, ctx)?;
                 let sel_ts_ns = resolve_eval_ts(sq.offset.as_ref(), sq.at.as_ref(), t, ctx)?;
                 let window_start_ns = sel_ts_ns.checked_sub(range_ns).ok_or(Error::TimeOverflow)?;
                 for (labels, samples) in matrix {
                     if samples.is_empty() {
                         continue;
                     }
-                    if let Some(element) =
-                        reduce(&samples, &[], window_start_ns, sel_ts_ns, range_ns, t)
-                    {
+                    if let Some(element) = reduce(
+                        SUBQUERY_TEMPORALITY,
+                        &samples,
+                        &[],
+                        window_start_ns,
+                        sel_ts_ns,
+                        range_ns,
+                        t,
+                    ) {
                         let labels = if keep_metric_name {
                             labels
                         } else {
@@ -1006,19 +1119,59 @@ fn has_counter_suffix(name: &str) -> bool {
         || name.ends_with("_bucket")
 }
 
-/// Evaluate a matrix-typed argument at one instant into a [`RangeMatrix`],
-/// dispatching on which kind of matrix-typed node it is.
+/// Evaluate `name`'s matrix-typed argument at one instant into one window per
+/// matched series, dispatching on which kind of matrix-typed node it is.
 fn eval_matrix_arg(
     evaluator: &Evaluator,
     source: &dyn SeriesSource,
     arg: MatrixArg,
+    name: &str,
+    eval_ts_ns: i64,
+    ctx: &QueryWindow,
+) -> Result<Vec<MatrixWindow<Sample>>, Error> {
+    match arg {
+        MatrixArg::Selector(ms) => evaluator.eval_matrix_selector(source, ms, eval_ts_ns, ctx),
+        MatrixArg::Subquery(sq) => {
+            let matrix = eval_subquery_arg(evaluator, source, sq, name, eval_ts_ns, ctx)?;
+            Ok(matrix
+                .into_iter()
+                .map(|(labels, samples)| MatrixWindow {
+                    labels,
+                    samples,
+                    temporality: Some(SUBQUERY_TEMPORALITY),
+                })
+                .collect())
+        }
+    }
+}
+
+/// A subquery's samples are values its inner expression computed, and are
+/// reduced as stored values are. The functions that would read a delta one
+/// wrongly do not get that far ([`eval_subquery_arg`]).
+const SUBQUERY_TEMPORALITY: Temporality = Temporality::Cumulative;
+
+/// Evaluate a subquery that is the argument of `name` at one instant. The grid
+/// keeps neither the temporality of what the inner expression read nor the
+/// fact that one sample can answer several of its steps, so a
+/// [`CounterFunction`] over it is refused when any window the inner expression
+/// evaluated held a delta sample (ADR-5698 decision 7).
+fn eval_subquery_arg(
+    evaluator: &Evaluator,
+    source: &dyn SeriesSource,
+    sq: &promql_parser::parser::SubqueryExpr,
+    name: &str,
     eval_ts_ns: i64,
     ctx: &QueryWindow,
 ) -> Result<RangeMatrix, Error> {
-    match arg {
-        MatrixArg::Selector(ms) => evaluator.eval_matrix_selector(source, ms, eval_ts_ns, ctx),
-        MatrixArg::Subquery(sq) => evaluator.eval_subquery_matrix(source, sq, eval_ts_ns, ctx),
+    let (matrix, read_delta) =
+        ctx.tracking_delta_reads(|| evaluator.eval_subquery_matrix(source, sq, eval_ts_ns, ctx));
+    let matrix = matrix?;
+    if read_delta && CounterFunction::of(name).is_some() {
+        return Err(Error::Unsupported {
+            construct: format!("{name} over a subquery that reads delta samples"),
+        });
     }
+    Ok(matrix)
 }
 
 /// Extract the matrix-typed node from a function argument promql-parser's own
@@ -1127,14 +1280,19 @@ fn to_instant_vector(groups: Vec<(LabelSet, f64)>, eval_ts_ns: i64) -> InstantVe
 /// input series' identity verbatim (`last_over_time`; see
 /// [`range_vector_keeps_metric_name`]).
 fn apply_reduce(
-    matrix: RangeMatrix,
+    matrix: Vec<MatrixWindow<Sample>>,
     eval_ts_ns: i64,
     keep_metric_name: bool,
-    reduce: impl Fn(&[Sample]) -> Option<f64>,
+    ctx: &QueryWindow,
+    reduce: impl Fn(Temporality, &[Sample]) -> Option<f64>,
 ) -> InstantVector {
     let mut out = Vec::with_capacity(matrix.len());
-    for (labels, samples) in matrix {
-        if let Some(value) = reduce(&samples) {
+    for window in matrix {
+        let Some(temporality) = ctx.one_temporality(&window.labels, window.temporality) else {
+            continue;
+        };
+        let labels = window.labels;
+        if let Some(value) = reduce(temporality, &window.samples) {
             out.push(InstantSample {
                 labels: if keep_metric_name {
                     labels
