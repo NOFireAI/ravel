@@ -119,8 +119,9 @@ t/<tenant_hash>/pq/t/<table>/v/<version:020>.pqm            table manifest versi
 A **table** is a name matching `[a-z_][a-z0-9_]{0,62}` that is not a
 built-in table (`samples`, `logs`, `spans`, `alerts`, `audit`) and not a
 signal name (`profiles`), nor a key segment an IAM template grants after a
-wildcard (see the IAM segment amendment below). Its state is a sequence of
-immutable manifest versions.
+wildcard (see the IAM segment amendment below), nor `exemplars` in a SQL
+`CREATE` (see the exemplars name amendment below). Its state is a sequence
+of immutable manifest versions.
 
 **Location grants.** An operator grants each tenant the blob-storage
 locations its tables may read. A grant is a credential profile plus a
@@ -1527,3 +1528,19 @@ pins the Parquet manifest versions beside the signal snapshots in its
 existing layout. The row window and commit token rules of the ADR-2904
 amendment above hold as written. The reference is the "Statements over
 several signal tables" section of `docs/query-engine.md`.
+
+## Amendment (2026-12-31, issue #5713): `exemplars` is a reserved name, and an existing table of the name is refused
+
+<!-- amendment-applies: sections="D1. A table is a pinned snapshot of Parquet files where they already are" pointer="exemplars name amendment" -->
+
+ADR-5697 decision 5 adds a signal table called `exemplars`, a name D1 allowed
+for a Parquet table. `CREATE EXTERNAL TABLE exemplars` is now refused.
+
+A tenant can already have such a table, so the name is not in the list that
+`ravel-pqtable` refuses for every operation (`RESERVED_TABLE_NAMES`): that
+would leave the table with no way to look it up or drop it. A statement that
+reads the name while the table is live is refused with an HTTP 400, or
+`INVALID_ARGUMENT` over Flight SQL, and reads neither table.
+`DROP TABLE exemplars` works as for any table, and the name then reads the
+signal table. A Flight ticket that pins a manifest version of the table is
+refused at `DoGet`.

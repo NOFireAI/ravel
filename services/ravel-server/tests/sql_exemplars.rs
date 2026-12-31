@@ -4,6 +4,9 @@
 #![cfg(feature = "sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/parquet_exemplars.rs"]
+mod parquet_exemplars;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +20,9 @@ use ravel_commit::record::NewCommitRecord;
 use ravel_commit::{keys, publish, record};
 use ravel_cpu_gate::{CpuGateConfig, InstantClock, ReadGate, ReadSite};
 use ravel_ingest::Clock;
-use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
+use ravel_object_store::fault::{
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
 use ravel_query::http::StaticBearerTokenResolver;
@@ -29,8 +34,10 @@ use ravel_segment::{
 use ravel_server::exemplars::ExemplarsState;
 use ravel_server::metrics::QueryAccountingMetrics;
 use ravel_server::sql::SqlState;
-use ravel_sql::{SqlConfig, SqlExecutor};
-use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId};
+use ravel_sql::{ParquetSources, SqlConfig, SqlError, SqlExecutor, SqlOutcome, SqlRequest};
+use ravel_tenant_resolve::Principal;
+use ravel_types::accounting::QueryAccounting;
+use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantId, TimeRange};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -107,6 +114,19 @@ async fn publish_at(
     series: Vec<SeriesInputV3>,
     exemplars: Vec<ExemplarInput>,
 ) {
+    publish_bytes_of(version, store, seq, series, exemplars, |bytes| bytes).await;
+}
+
+/// [`publish_at`] storing what `stored` makes of the segment's bytes, under a
+/// commit record that holds the hash and the size of those.
+async fn publish_bytes_of(
+    version: SegmentVersion,
+    store: &dyn ObjectStoreBackend,
+    seq: u64,
+    series: Vec<SeriesInputV3>,
+    exemplars: Vec<ExemplarInput>,
+    stored: impl FnOnce(bytes::Bytes) -> bytes::Bytes,
+) {
     let tenant_hash = tenant().hash();
     let writer_id = Uuid::from_u128(u128::from(seq));
     let written = SegmentWriter::write_histograms_with_exemplars_at(
@@ -126,6 +146,7 @@ async fn publish_at(
         exemplars,
     )
     .expect("write segment");
+    let bytes = stored(written.bytes);
     let rec = record::build(NewCommitRecord {
         tenant_hash,
         signal: Signal::Metrics,
@@ -133,8 +154,8 @@ async fn publish_at(
         writer_id,
         writer_epoch: 1,
         writer_seq: seq,
-        object_size: written.bytes.len() as u64,
-        content_hash: written.summary.blake3,
+        object_size: bytes.len() as u64,
+        content_hash: *blake3::hash(&bytes).as_bytes(),
         sample_count: written.summary.sample_count,
         series_count: written.summary.series_count,
         min_event_ts_ns: written.summary.min_event_ts_ns,
@@ -147,7 +168,7 @@ async fn publish_at(
     })
     .expect("commit record");
     let key = keys::reconstruct_data_key(&rec).expect("data key");
-    publish::put_data_object(store, &key, written.bytes)
+    publish::put_data_object(store, &key, bytes)
         .await
         .expect("put data object");
     publish::publish(store, &rec, &RetryPolicy::default())
@@ -192,29 +213,78 @@ async fn erase(store: &dyn ObjectStoreBackend, key: &str, value: &str) {
         .expect("put erasure request");
 }
 
+/// The token of `globex`, a tenant with no stored exemplar.
+const OTHER_TOKEN: &str = "globex-token";
+
+fn other_tenant() -> TenantId {
+    TenantId::new("globex".to_string())
+}
+
+/// Both tenants' tokens, `acme`'s with the capability `DROP TABLE` needs.
 fn tokens() -> Arc<StaticBearerTokenResolver> {
-    Arc::new(StaticBearerTokenResolver::new(HashMap::from([(
-        TOKEN.to_string(),
-        tenant(),
-    )])))
+    let principal = |tenant, ddl| Principal {
+        tenant,
+        ddl,
+        ipcrypt: false,
+        agents: false,
+        agents_worker: false,
+        agents_admin: false,
+        subject: None,
+    };
+    Arc::new(StaticBearerTokenResolver::with_principals(HashMap::from([
+        (TOKEN.to_string(), principal(tenant(), true)),
+        (OTHER_TOKEN.to_string(), principal(other_tenant(), false)),
+    ])))
 }
 
 fn query_accounting() -> Arc<QueryAccountingMetrics> {
     Arc::new(QueryAccountingMetrics::new(HashSet::new()))
 }
 
-fn sql_app(store: &Arc<dyn ObjectStoreBackend>, config: SqlConfig) -> Router {
+fn executor(store: &Arc<dyn ObjectStoreBackend>, config: SqlConfig) -> SqlExecutor {
     let catalog =
         Arc::new(Catalog::new(Arc::clone(store), CatalogConfig::default()).expect("catalog"));
+    SqlExecutor::new(
+        catalog,
+        SegmentFetcher::new(Arc::clone(store)),
+        LogSegmentFetcher::new(Arc::clone(store)),
+        ravel_sql::SpanSegmentFetcher::new(Arc::clone(store)),
+        config,
+        1 << 30,
+    )
+}
+
+/// `query` on `executor` over the last hour, without the HTTP layer.
+async fn execute(executor: &SqlExecutor, query: &str) -> Result<SqlOutcome, SqlError> {
+    let request = SqlRequest {
+        sql: query.to_string(),
+        window: TimeRange {
+            start_ns: NOW_NS - NS_PER_HOUR,
+            end_ns: NOW_NS,
+        },
+        window_defaulted: false,
+        min_tokens: Vec::new(),
+        now_ns: NOW_NS,
+        deadline: Duration::from_secs(30),
+        row_window: false,
+        max_rows: None,
+        budgets: None,
+    };
+    executor.execute(tenant().hash(), &request).await
+}
+
+fn sql_app(
+    store: &Arc<dyn ObjectStoreBackend>,
+    config: SqlConfig,
+    parquet: Option<ParquetSources>,
+) -> Router {
+    let executor = executor(store, config);
+    let executor = match parquet {
+        Some(sources) => executor.with_parquet_sources(sources),
+        None => executor,
+    };
     ravel_server::sql::router(SqlState {
-        executor: Arc::new(SqlExecutor::new(
-            catalog,
-            SegmentFetcher::new(Arc::clone(store)),
-            LogSegmentFetcher::new(Arc::clone(store)),
-            ravel_sql::SpanSegmentFetcher::new(Arc::clone(store)),
-            config,
-            1 << 30,
-        )),
+        executor: Arc::new(executor),
         tenant_resolver: tokens(),
         store: Arc::clone(store),
         clock: Arc::new(FixedClock),
@@ -242,6 +312,11 @@ async fn sql_with(
     config: SqlConfig,
     query: &str,
 ) -> (StatusCode, Value) {
+    post_sql(&sql_app(store, config, None), TOKEN, query).await
+}
+
+/// `query` through `app` as the tenant of `token`, over the last hour.
+async fn post_sql(app: &Router, token: &str, query: &str) -> (StatusCode, Value) {
     let payload = json!({
         "query": query,
         "start": (NOW_NS - NS_PER_HOUR) / NS_PER_SEC,
@@ -251,10 +326,10 @@ async fn sql_with(
         .method("POST")
         .uri("/api/v1/sql")
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(payload.to_string()))
         .expect("request");
-    send(sql_app(store, config), request).await
+    send(app.clone(), request).await
 }
 
 /// The rows of `query`, which must succeed.
@@ -270,6 +345,16 @@ async fn endpoint(
     read_gate: Option<Arc<ReadGate>>,
     selector: &str,
 ) -> Value {
+    let (status, value) = endpoint_answer(store, read_gate, selector).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+}
+
+async fn endpoint_answer(
+    store: &Arc<dyn ObjectStoreBackend>,
+    read_gate: Option<Arc<ReadGate>>,
+    selector: &str,
+) -> (StatusCode, Value) {
     let app = ravel_server::exemplars::router(ExemplarsState {
         catalog: Arc::new(
             Catalog::new(Arc::clone(store), CatalogConfig::default()).expect("catalog"),
@@ -298,9 +383,7 @@ async fn endpoint(
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .body(Body::empty())
         .expect("request");
-    let (status, value) = send(app, request).await;
-    assert_eq!(status, StatusCode::OK, "{value}");
-    value
+    send(app, request).await
 }
 
 /// The endpoint's exemplars as `[seconds, value, trace_id, span_id]`, sorted.
@@ -762,4 +845,418 @@ async fn exemplar_labels_match_the_endpoints_labels() {
         body["data"][0]["exemplars"][0]["labels"],
         json!({"zone": "2"})
     );
+}
+
+/// `statement`'s rows and its `(table, segments)` per `stats.signals` entry.
+async fn rows_and_segments(
+    store: &Arc<dyn ObjectStoreBackend>,
+    statement: &str,
+) -> (Value, Vec<(String, u64)>) {
+    let (status, value) = sql_with(store, SqlConfig::default(), statement).await;
+    assert_eq!(status, StatusCode::OK, "{statement}: {value}");
+    let segments = value["stats"]["signals"]
+        .as_array()
+        .expect("signals")
+        .iter()
+        .map(|signal| {
+            (
+                signal["table"].as_str().expect("table").to_string(),
+                signal["segments"].as_u64().expect("segments"),
+            )
+        })
+        .collect();
+    (value["data"]["rows"].clone(), segments)
+}
+
+/// Of the fixture's three folded segments one holds the metric `errors`. A name
+/// filter on one side of a self-join leaves the snapshot whole, because the
+/// other side reads it too. In a join with `samples` it prunes the snapshot of
+/// the table it filters and leaves the other's whole.
+///
+/// FLIP: a `pushed_down_name_filter` that returns the key of any one scan drops
+/// the 0.5 row of the first statement.
+#[tokio::test]
+async fn a_name_filter_in_a_join_prunes_only_its_own_table() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    publish_fixture(store.as_ref()).await;
+    let report = Catalog::new(Arc::clone(&store), CatalogConfig::default())
+        .expect("catalog")
+        .fold(
+            &tenant().hash(),
+            Signal::Metrics,
+            Uuid::from_u128(77),
+            // Past the seal of the segments' ingest hour.
+            NOW_NS + 2 * NS_PER_HOUR,
+            &[],
+            None,
+        )
+        .await
+        .expect("fold");
+    assert!(report.postings_built, "nothing prunes without postings");
+
+    const ERRORS_A: &str = "label(a.labels, '__name__') = 'errors'";
+    const ERRORS_B: &str = "label(b.labels, '__name__') = 'errors'";
+    let self_join = |filter: &str| {
+        format!(
+            "SELECT b.value FROM exemplars a JOIN exemplars b ON a.trace_id = b.trace_id \
+             WHERE {filter} ORDER BY b.value"
+        )
+    };
+    let with_samples = |filter: &str| {
+        format!("SELECT count(*) FROM exemplars a CROSS JOIN samples b WHERE {filter}")
+    };
+    let both = format!("{ERRORS_A} AND {ERRORS_B}");
+    for (statement, rows, segments) in [
+        (
+            self_join(ERRORS_A),
+            json!([[0.5], [4.5]]),
+            vec![("exemplars", 3)],
+        ),
+        (self_join(&both), json!([[4.5]]), vec![("exemplars", 1)]),
+        (
+            with_samples(ERRORS_A),
+            json!([[5]]),
+            vec![("samples", 3), ("exemplars", 1)],
+        ),
+        (
+            with_samples(ERRORS_B),
+            json!([[5]]),
+            vec![("samples", 1), ("exemplars", 3)],
+        ),
+    ] {
+        let segments = segments
+            .into_iter()
+            .map(|(table, count)| (table.to_string(), count))
+            .collect();
+        assert_eq!(
+            rows_and_segments(&store, &statement).await,
+            (rows, segments),
+            "{statement}"
+        );
+    }
+}
+
+/// The `(LIST, GET)` requests of a response's `resolve` phase.
+fn resolve_requests(value: &Value) -> (u64, u64) {
+    let resolve = &value["stats"]["phases"][0];
+    assert_eq!(resolve["phase"], "resolve", "{value}");
+    (
+        resolve["s3ListRequests"].as_u64().expect("lists"),
+        resolve["s3GetRequests"].as_u64().expect("gets"),
+    )
+}
+
+/// A tenant with a Parquet table called `exemplars`, created before the signal
+/// table had the name, and with stored exemplars. Every statement naming the
+/// table is a 400 that costs one LIST and one GET, the look-up, and reads
+/// neither table. It is no matter whether the server has a credential profile.
+/// `DROP TABLE exemplars` frees the name, and another tenant's table changes
+/// nothing for this one. A look-up the store fails is the store's error.
+///
+/// FLIP: without the look-up in `resolve_parquet_target` the first statement
+/// answers 200 with the count of the signal table; with a look-up that ignores
+/// its own store error the last statement does.
+#[tokio::test]
+async fn a_parquet_table_named_exemplars_is_refused_and_never_read() {
+    let counted = parquet_exemplars::counted_store();
+    let lake = parquet_exemplars::counted_store();
+    let store: Arc<dyn ObjectStoreBackend> = counted.clone();
+    publish_fixture(store.as_ref()).await;
+    let app = |lake| {
+        sql_app(
+            &store,
+            SqlConfig::default(),
+            Some(parquet_exemplars::sources(&store, lake)),
+        )
+    };
+    let (with_profile, without_profile) = (app(Some(&lake)), app(None));
+    const COUNT: &str = "SELECT count(*) FROM exemplars";
+    let refused = |status: StatusCode, value: &Value, statement: &str| {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{statement}: {value}");
+        assert_eq!(value["error"], parquet_exemplars::NAME_TAKEN, "{statement}");
+        assert_eq!(value["errorType"], "bad_data", "{statement}");
+        assert!(value.get("data").is_none(), "{statement}: {value}");
+    };
+
+    let other = other_tenant().hash();
+    parquet_exemplars::create_table(store.as_ref(), &lake, &other, NOW_NS).await;
+    let (status, value) = post_sql(&with_profile, TOKEN, COUNT).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["data"]["rows"], json!([[5]]), "another tenant's");
+    let (status, value) = post_sql(&with_profile, OTHER_TOKEN, COUNT).await;
+    refused(status, &value, COUNT);
+
+    parquet_exemplars::create_table(store.as_ref(), &lake, &tenant().hash(), NOW_NS).await;
+    let lake_reads = parquet_exemplars::reads(&lake);
+    for app in [&with_profile, &without_profile] {
+        for statement in parquet_exemplars::NAMING_STATEMENTS {
+            let (lists, gets, heads) = parquet_exemplars::reads(&counted);
+            let (status, value) = post_sql(app, TOKEN, statement).await;
+            refused(status, &value, statement);
+            assert_eq!(
+                parquet_exemplars::reads(&counted),
+                (lists + 1, gets + 1, heads),
+                "the look-up and nothing after it: {statement}"
+            );
+        }
+    }
+    assert_eq!(parquet_exemplars::reads(&lake), lake_reads);
+    let (status, value) = post_sql(&with_profile, TOKEN, "SELECT count(*) FROM samples").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+
+    let (status, value) = post_sql(&with_profile, TOKEN, "DROP TABLE exemplars").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["data"]["outcome"], "dropped", "{value}");
+    let lake_reads = parquet_exemplars::reads(&lake);
+    for statement in parquet_exemplars::NAMING_STATEMENTS {
+        let (status, value) = post_sql(&with_profile, TOKEN, statement).await;
+        assert_eq!(status, StatusCode::OK, "{statement}: {value}");
+    }
+    let (_, value) = post_sql(&with_profile, TOKEN, COUNT).await;
+    assert_eq!(value["data"]["rows"], json!([[5]]), "the signal table");
+    assert_eq!(parquet_exemplars::reads(&lake), lake_reads);
+    let (status, value) = post_sql(&with_profile, OTHER_TOKEN, COUNT).await;
+    refused(status, &value, COUNT);
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::clone(&counted),
+        FaultPlan::empty().with_rule(
+            Rule::new(Op::List, ScriptedFault::Permanent("raw text".to_string()))
+                .with_key_contains(parquet_exemplars::MANIFESTS),
+        ),
+    ));
+    let faulted: Arc<dyn ObjectStoreBackend> = faults.clone();
+    let app = sql_app(
+        &faulted,
+        SqlConfig::default(),
+        Some(parquet_exemplars::sources(&faulted, Some(&lake))),
+    );
+    let (status, value) = post_sql(&app, TOKEN, COUNT).await;
+    assert_eq!(faults.fault_count(Op::List, FaultKind::Permanent), 1);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"], ravel_sql::MSG_UNAVAILABLE, "{value}");
+}
+
+/// The look-up for a Parquet table of the name is in the `resolve` phase: one
+/// LIST when the tenant never had one, and one GET more when it has a dropped
+/// one. A server without Parquet sources makes no look-up, and neither does a
+/// statement that does not name `exemplars`.
+#[tokio::test]
+async fn the_name_look_up_is_billed_to_the_resolve_phase() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let lake = parquet_exemplars::counted_store();
+    publish_fixture(store.as_ref()).await;
+    let app = |parquet| sql_app(&store, SqlConfig::default(), parquet);
+    let sources = || Some(parquet_exemplars::sources(&store, Some(&lake)));
+    const EXEMPLARS: &str = "SELECT ts FROM exemplars";
+    let (_, value) = post_sql(&app(None), TOKEN, EXEMPLARS).await;
+    assert_eq!(resolve_requests(&value), (2, 4), "no sources: {value}");
+    let (_, value) = post_sql(&app(sources()), TOKEN, EXEMPLARS).await;
+    assert_eq!(resolve_requests(&value), (3, 4), "no such table: {value}");
+    let (_, value) = post_sql(&app(sources()), TOKEN, "SELECT ts FROM samples").await;
+    assert_eq!(resolve_requests(&value), (2, 4), "not named: {value}");
+
+    parquet_exemplars::create_table(store.as_ref(), &lake, &tenant().hash(), NOW_NS).await;
+    let (status, value) = post_sql(&app(sources()), TOKEN, "DROP TABLE exemplars").await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, value) = post_sql(&app(sources()), TOKEN, EXEMPLARS).await;
+    assert_eq!(resolve_requests(&value), (3, 5), "a dropped table: {value}");
+}
+
+/// `bytes` with a trailer version one past the newest this build reads.
+fn newer(bytes: bytes::Bytes) -> bytes::Bytes {
+    let mut bytes = bytes.to_vec();
+    let at = bytes.len() - ravel_segment::TRAILER_LEN as usize + 8;
+    let version = ravel_segment::SUPPORTED_VERSIONS.newest() + 1;
+    bytes[at..at + 2].copy_from_slice(&version.to_le_bytes());
+    bytes::Bytes::from(bytes)
+}
+
+/// A genuine segment of a version this build does not read: the table refuses
+/// it as `samples` does, with the version in the text. `/api/v1/query_exemplars`
+/// answers its corruption error.
+#[tokio::test]
+async fn an_unsupported_segment_version_is_the_error_samples_answers() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let a = series("latency", &[], ValueKind::Scalar, ago(600));
+    let ex = exemplar(&a, ago(590), 0.5, (TRACE_A, SPAN), &[]);
+    let current = SegmentVersion::CURRENT;
+    publish_bytes_of(current, store.as_ref(), 1, vec![a], vec![ex], newer).await;
+
+    let config = SqlConfig::default;
+    let (status, value) = sql_with(&store, config(), "SELECT ts FROM exemplars").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+    let version = u32::from(ravel_segment::SUPPORTED_VERSIONS.newest() + 1);
+    assert_eq!(
+        value["error"],
+        ravel_query::unsupported_version_message(version),
+        "{value}"
+    );
+    let (samples_status, samples) = sql_with(&store, config(), "SELECT ts FROM samples").await;
+    assert_eq!(
+        (samples_status, &samples["errorType"], &samples["error"]),
+        (status, &value["errorType"], &value["error"])
+    );
+    let (status, value) = endpoint_answer(&store, None, "latency").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{value}");
+}
+
+/// The same trailer over bytes that do not match the commit record's hash is
+/// damage, not another build's segment.
+#[tokio::test]
+async fn an_unsupported_version_over_damaged_bytes_is_corruption() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let a = series("latency", &[], ValueKind::Scalar, ago(600));
+    let ex = exemplar(&a, ago(590), 0.5, (TRACE_A, SPAN), &[]);
+    publish_segment(store.as_ref(), 1, vec![a], vec![ex]).await;
+    let objects = ravel_object_store::list_all(store.as_ref(), "")
+        .await
+        .expect("list");
+    let key = &objects
+        .iter()
+        .find(|meta| meta.key.ends_with(".rseg"))
+        .expect("the segment")
+        .key;
+    let stored = store
+        .get(key, ravel_object_store::GetRange::Full)
+        .await
+        .expect("get");
+    store
+        .put(key, newer(stored.data), PutOptions::default())
+        .await
+        .expect("damage the segment");
+
+    let (status, value) = sql_with(&store, SqlConfig::default(), "SELECT ts FROM exemplars").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{value}");
+    assert_eq!(value["error"], ravel_sql::MSG_CORRUPT, "{value}");
+}
+
+/// A store whose `nth` segment GET misses once, holding two segments of one
+/// exemplar each, and an executor that reads one segment at a time.
+async fn vanishing_segment(nth: u64) -> (Arc<FaultStore<MemoryStore>>, SqlExecutor) {
+    let plan = FaultPlan::empty().with_rule(
+        Rule::new(Op::Get, ScriptedFault::NotFoundBlip)
+            .with_key_contains(".rseg")
+            .with_occurrence(Occurrence::Nth(nth)),
+    );
+    let faults = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+    let store: Arc<dyn ObjectStoreBackend> = faults.clone();
+    for seq in 1..=2 {
+        let a = series("latency", &[], ValueKind::Scalar, ago(600));
+        let ex = exemplar(&a, ago(590), seq as f64, (TRACE_A, SPAN), &[]);
+        publish_segment(store.as_ref(), seq, vec![a], vec![ex]).await;
+    }
+    let config = SqlConfig {
+        engine: EngineConfig {
+            sql_partition_count: Some(1),
+            ..EngineConfig::default()
+        },
+        ..SqlConfig::default()
+    };
+    (faults, executor(&store, config))
+}
+
+/// docs/consistency-model.md: a segment that vanishes before the first batch is
+/// answered by one new resolve and one retry.
+#[tokio::test]
+async fn a_segment_gone_before_the_first_batch_is_retried_once() {
+    let (faults, executor) = vanishing_segment(1).await;
+    let outcome = execute(&executor, "SELECT value FROM exemplars")
+        .await
+        .expect("the retry answers");
+    assert_eq!(faults.fault_count(Op::Get, FaultKind::NotFoundBlip), 1);
+    assert_eq!((outcome.stats.resolves, outcome.stats.attempts), (2, 2));
+    assert_eq!(outcome.output.num_rows(), 2);
+}
+
+/// The other half: the first segment's batch is out when the second segment is
+/// found gone, so the statement is `SnapshotInvalidated`. The store misses
+/// once, so a retry would have answered.
+#[tokio::test]
+async fn a_segment_gone_after_the_first_batch_is_snapshot_invalidated() {
+    let (faults, executor) = vanishing_segment(2).await;
+    let error = execute(&executor, "SELECT value FROM exemplars")
+        .await
+        .expect_err("a batch was emitted");
+    assert_eq!(faults.fault_count(Op::Get, FaultKind::NotFoundBlip), 1);
+    assert!(matches!(error, SqlError::SnapshotInvalidated), "{error:?}");
+}
+
+/// The rows of `query` over exactly the segments of `snapshot`.
+async fn pinned_rows(
+    executor: &SqlExecutor,
+    snapshot: ravel_catalog::Snapshot,
+    query: &str,
+) -> usize {
+    use futures::TryStreamExt;
+    let accounting = QueryAccounting::new();
+    let batches: Vec<arrow::array::RecordBatch> = executor
+        .plan_pinned(tenant().hash(), snapshot, query, &accounting, &[])
+        .await
+        .expect("plan")
+        .execute()
+        .await
+        .expect("start")
+        .try_collect()
+        .await
+        .expect("rows");
+    batches.iter().map(|batch| batch.num_rows()).sum()
+}
+
+/// A real compaction of the exemplar's segment, read over the L0 segment and
+/// the L1 part together, as a snapshot in the overlap window holds them.
+///
+/// FLIP: a scan that keeps every record returns two rows.
+#[tokio::test]
+async fn an_exemplar_in_an_l0_segment_and_its_l1_part_is_one_row() {
+    use ravel_maintain::{Bucket, CompactionOutcome, CompactorConfig, FixedClock, compact_bucket};
+    use ravel_sql::SegmentLevel;
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let a = series("latency", &[], ValueKind::Scalar, ago(600));
+    let ex = exemplar(&a, ago(590), 0.5, (TRACE_A, SPAN), &[("region", "eu")]);
+    publish_segment(store.as_ref(), 1, vec![a], vec![ex]).await;
+    let b = series("latency", &[], ValueKind::Scalar, ago(500));
+    publish_segment(store.as_ref(), 2, vec![b], Vec::new()).await;
+
+    let window = TimeRange {
+        start_ns: NOW_NS - NS_PER_HOUR,
+        end_ns: NOW_NS,
+    };
+    let resolve = || async {
+        Catalog::new(Arc::clone(&store), CatalogConfig::default())
+            .expect("catalog")
+            .resolve(&tenant().hash(), Signal::Metrics, window, &[], NOW_NS)
+            .await
+            .expect("resolve")
+    };
+    let inputs = resolve().await;
+    // Past the seal of the segments' ingest hour.
+    let clock = FixedClock::new(NOW_NS + 2 * NS_PER_HOUR);
+    let bucket = Bucket::new(tenant().hash(), Signal::Metrics, 0, HOUR);
+    let outcome = compact_bucket(store.as_ref(), &clock, &CompactorConfig::default(), &bucket)
+        .await
+        .expect("compact");
+    assert!(
+        matches!(outcome, CompactionOutcome::Compacted { parts: 1, .. }),
+        "{outcome:?}"
+    );
+    let part = resolve().await;
+    let in_l0 = |snapshot: &ravel_catalog::Snapshot| -> Vec<bool> {
+        snapshot
+            .segments
+            .iter()
+            .map(|segment| matches!(segment.level, SegmentLevel::L0))
+            .collect()
+    };
+    assert_eq!(in_l0(&inputs), [true, true]);
+    assert_eq!(in_l0(&part), [false]);
+    let mut both = inputs.clone();
+    both.segments.extend(part.segments.iter().cloned());
+
+    let executor = executor(&store, SqlConfig::default());
+    const QUERY: &str = "SELECT ts, value, trace_id, exemplar_labels FROM exemplars";
+    for (snapshot, holds) in [(inputs, "L0"), (part, "L1"), (both, "L0 and L1")] {
+        assert_eq!(pinned_rows(&executor, snapshot, QUERY).await, 1, "{holds}");
+    }
 }

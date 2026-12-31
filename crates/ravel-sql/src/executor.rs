@@ -1861,7 +1861,7 @@ pub struct ExplainReport {
     /// The signal the validated statement targets, chosen from its `FROM`
     /// clause the same way execution chooses it: for a statement naming
     /// several signal tables, the first it names in the order `samples`,
-    /// `logs`, `spans`, `alerts`, `audit`.
+    /// `logs`, `spans`, `alerts`, `audit`, `exemplars`.
     pub target: TargetSignal,
     /// The effective result schema, declared typed columns (ADR-0090)
     /// included.
@@ -5524,8 +5524,16 @@ impl SqlExecutor {
     ///   planning error it would meet anyway, before anything is read. This
     ///   runs before the `others.is_empty()` short-circuit below so that a URL
     ///   table is refused whether or not a Parquet name is present.
-    /// - Without [`ParquetSources`], or when the statement names nothing but
-    ///   signal tables, this is `None` and reads nothing.
+    /// - Without [`ParquetSources`] this is `None` and reads nothing.
+    /// - A statement naming `exemplars` first looks for a live Parquet table of
+    ///   that name, which a tenant could create before the signal table
+    ///   existed: one LIST, and one GET of the newest manifest when the name
+    ///   has versions. A live one is [`ParquetQueryError::SignalNameTaken`],
+    ///   with or without credential profiles, and a failed look-up fails the
+    ///   statement. The other signal names were reserved before any tenant
+    ///   could create a table.
+    /// - When the statement names nothing but signal tables, this is then
+    ///   `None`.
     /// - With Parquet sources, a statement that names only non-signal tables
     ///   and carries a row window is [`ParquetQueryError::RowWindowUnsupported`],
     ///   before anything is read: such a statement can only succeed as a
@@ -5559,13 +5567,21 @@ impl SqlExecutor {
         let Some(sources) = &self.parquet else {
             return Ok(None);
         };
+        let accounting = phase_accounting.resolve();
+        if tables.signals.contains(&TargetSignal::Exemplars) {
+            let name = BTreeSet::from([EXEMPLARS_TABLE.to_string()]);
+            if let Some(table) =
+                parquet::first_live_table(sources, &tenant_hash, &name, accounting).await?
+            {
+                return Err(ParquetQueryError::SignalNameTaken { table }.into());
+            }
+        }
         if tables.others.is_empty() {
             return Ok(None);
         }
         if row_window && tables.signals.is_empty() {
             return Err(ParquetQueryError::RowWindowUnsupported.into());
         }
-        let accounting = phase_accounting.resolve();
         if !sources.is_configured() {
             // The first live table decides the outcome, so the resolve stops
             // there rather than listing every name.
@@ -5588,7 +5604,9 @@ impl SqlExecutor {
     /// [`parquet::resolve_pinned_tables`] redeems the pins, as the `flight`
     /// module doc, "The two-RPC problem, and the pin", states. No pins is
     /// `None`: the statement named no live Parquet table when it was planned,
-    /// and no newest manifest stands in for one.
+    /// and no newest manifest stands in for one. A pin whose table has a signal
+    /// table's name was minted by a server that had no such signal table, and
+    /// is [`ParquetQueryError::SignalNameTaken`] before anything is read.
     ///
     /// Every read here is charged to the Resolve phase.
     async fn resolve_pinned_parquet(
@@ -5605,6 +5623,15 @@ impl SqlExecutor {
         }
         if pins.is_empty() {
             return Ok(None);
+        }
+        if let Some(pin) = pins
+            .iter()
+            .find(|pin| crate::statement::signal_table(&pin.table).is_some())
+        {
+            return Err(ParquetQueryError::SignalNameTaken {
+                table: pin.table.clone(),
+            }
+            .into());
         }
         let Some(sources) = &self.parquet else {
             return Err(ParquetQueryError::NotConfigured {
