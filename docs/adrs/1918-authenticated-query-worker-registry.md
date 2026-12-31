@@ -5,6 +5,7 @@ and ADR-1689 (slice capability and fragment listener consolidation). Issue
 #1918.
 
 Amends: none
+Amended-by: ADR-5812 (when implemented)
 
 ## Context
 
