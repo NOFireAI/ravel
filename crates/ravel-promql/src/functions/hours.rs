@@ -27,7 +27,7 @@ use crate::source::{HistogramSample, SeriesSource, SourceError};
 /// What became of a call that might be answered from hour segments.
 pub(super) enum Asked<T> {
     /// The source has no hours, or the matrix does not serve the call.
-    NotAsked,
+    Skipped,
     /// The source was asked and said no.
     Declined,
     Yes(T),
@@ -62,7 +62,7 @@ pub(super) fn answer_at(
     ctx: &QueryWindow,
 ) -> Result<Asked<InstantVector>, Error> {
     let Some((hours, served)) = asks(source, call, ctx) else {
-        return Ok(Asked::NotAsked);
+        return Ok(Asked::Skipped);
     };
     let window = range_window(MatrixArg::Selector(served.selector), eval_ts_ns, ctx)?;
     match Answered::ask(hours, served, &[window])? {
@@ -83,7 +83,7 @@ pub(super) fn answer_grid(
     ctx: &QueryWindow,
 ) -> Result<Asked<HistogramAwareMatrix>, Error> {
     let Some((hours, served)) = asks(source, call, ctx) else {
-        return Ok(Asked::NotAsked);
+        return Ok(Asked::Skipped);
     };
     let mut windows = Vec::with_capacity(usize::try_from(points).unwrap_or(0));
     let mut t = start_ns;
