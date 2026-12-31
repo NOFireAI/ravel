@@ -204,8 +204,9 @@ idempotency-marker and catalog-object sweeps, the erasure pass, the query-audit
 and alert shards, the reaps of dead query worker and gateway records (one LIST
 of each prefix), the memo snapshot write and the stalled-unit count behind
 `--maintain-stalled-after-intervals`. A pass that starts at once in between runs
-only discovery, the legal-hold refresh and the retention and compaction scan. Where this guide says a sweep or the erasure
-pass runs on every tick, it runs on every pass that runs the per-interval work.
+only discovery, the legal-hold refresh and the retention and compaction scan.
+Where this guide says a sweep or the erasure pass runs on every tick, it runs on
+every pass that runs the per-interval work.
 The erasure and catalog-hold gauges keep the values that pass computed until
 the next one. The worker heartbeat and the catalog fold run on their own
 timers and are unaffected.

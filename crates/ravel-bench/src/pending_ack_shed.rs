@@ -117,8 +117,8 @@ const SCRAPE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Pushes the fleet admission reconcile tick, which PUTs this process's
 /// usage record, and the store probe out past any run's measured region. The
-/// gateway's own process record has no such setting: it is PUT at start and
-/// every 60 s after that.
+/// gateway's own process record has no such setting: it is PUT at start, which
+/// [`process_record_written`] waits for, and every 60 s after that.
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// The server's post-Snappy Remote Write cap, used for the body check.
@@ -846,6 +846,19 @@ where
         .context("server task")?
 }
 
+/// Waits for the PUT of the gateway's process record to complete. The server's
+/// start does not wait for it, so it could complete inside the measured region.
+/// It is the server's only PUT before the first request.
+async fn process_record_written(store_metrics: &StoreMetrics) -> anyhow::Result<()> {
+    tokio::time::timeout(WAIT, async {
+        while store_metrics.snapshot().put.calls == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .context("the server did not write its process record")
+}
+
 /// One arm run. The server starts and stops on `server`; the requests, the
 /// scrapes and the parked request run on the caller's runtime. On every path
 /// out after the server starts, the parked request is released and joined
@@ -866,10 +879,15 @@ pub async fn measure_arm(
         fault.clone(),
         store_metrics.clone(),
     ));
+    let server_metrics = store_metrics.clone();
     let running = on_server(server, move || {
-        start_ingest_server(store, store_metrics, tenant_index, arm, cores)
+        start_ingest_server(store, server_metrics, tenant_index, arm, cores)
     })
     .await?;
+    if let Err(err) = process_record_written(&store_metrics).await {
+        on_server(server, move || running.shutdown()).await?;
+        return Err(err);
+    }
     let http_addr = running.http_addr;
     let url = format!("http://{http_addr}/api/v1/write");
     let token = token(tenant_index);
@@ -1301,6 +1319,10 @@ mod tests {
         assert_eq!(
             run.concurrency_shed_delta, concurrency_want,
             "arm {label}: concurrency_shed delta: {run:?}"
+        );
+        assert!(
+            run.store_puts_before_region >= 1,
+            "arm {label}: the process record is written before the region: {run:?}"
         );
         assert_eq!(
             run.store_put_delta, 0,
