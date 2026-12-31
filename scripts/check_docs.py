@@ -1549,7 +1549,7 @@ PIN_FLOOR = 462
 # check, so adding one fails here until this number moves with it, where a
 # reviewer sees it; removing one fails the same way, so the number cannot
 # drift above the tree and let a later allow in unseen. None turns it off.
-PIN_ALLOW_CEILING = 213
+PIN_ALLOW_CEILING = 214
 
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",

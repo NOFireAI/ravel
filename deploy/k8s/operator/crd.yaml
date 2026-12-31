@@ -26,7 +26,7 @@
                 "description": "`RavelCluster` spec. Each field maps onto `ravel-server`'s real CLI surface\n(`services/ravel-server/src/config.rs`); the memory store is deliberately\nunrepresentable (ADR-0034 decision 2), so exactly one of `storage.s3` and\n`storage.azure` is required.",
                 "properties": {
                   "adminListener": {
-                    "description": "Turn on the cluster status listener (ADR-5647 decision 1) on the\ngateway, query and maintain pods. Unset (the default) renders nothing.\nSee [`AdminListenerSpec`] for who can reach it and which image it\nneeds.",
+                    "description": "Turn on the cluster status listener (ADR-5647 decision 1) on the\ngateway, query and maintain pods. Unset (the default) renders nothing.\n\nThe listener binds 127.0.0.1 in each pod and takes no credential.\nReach it with `kubectl port-forward` to one pod. Setting, changing or\nremoving the block rolls the pods of the three tiers.\n\nIt needs a `ravel-server` image that has `--admin-listener`, v0.41.0\nor newer. An older image rejects the unknown flag and restart-loops\nthe pod.",
                     "nullable": true,
                     "properties": {
                       "port": {

@@ -13495,8 +13495,9 @@ mod tests {
     }
 
     /// [`SERVER_LISTENER_PORTS`] is exactly the set of container ports the
-    /// server tiers declare with every listener on, so a listener added to a
-    /// tier without a row there fails here.
+    /// server tiers declare with every listener of this fixture on. A listener
+    /// that declares no container port, as the admin listener does, is not
+    /// seen here.
     #[test]
     fn server_listener_ports_match_the_declared_container_ports() {
         let objects = render(&admin_listener_spec(None, true));

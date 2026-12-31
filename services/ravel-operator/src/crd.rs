@@ -160,8 +160,14 @@ pub struct RavelClusterSpec {
 
     /// Turn on the cluster status listener (ADR-5647 decision 1) on the
     /// gateway, query and maintain pods. Unset (the default) renders nothing.
-    /// See [`AdminListenerSpec`] for who can reach it and which image it
-    /// needs.
+    ///
+    /// The listener binds 127.0.0.1 in each pod and takes no credential.
+    /// Reach it with `kubectl port-forward` to one pod. Setting, changing or
+    /// removing the block rolls the pods of the three tiers.
+    ///
+    /// It needs a `ravel-server` image that has `--admin-listener`, v0.41.0
+    /// or newer. An older image rejects the unknown flag and restart-loops
+    /// the pod.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_listener: Option<AdminListenerSpec>,
 }
@@ -169,13 +175,10 @@ pub struct RavelClusterSpec {
 /// The cluster status listener of the rendered `ravel-server` pods
 /// (`--admin-listener`), which serves `GET /api/v1/admin/cluster`.
 ///
-/// It binds 127.0.0.1 in each pod and takes no credential. The operator
-/// declares no container port, Service port or NetworkPolicy rule for it:
-/// reach it with `kubectl port-forward` to one pod. Setting, changing or
-/// removing the block rolls the gateway, query and maintain pods.
-///
-/// It needs a `ravel-server` image that has `--admin-listener`, v0.41.0 or
-/// newer. An older image rejects the unknown flag and restart-loops the pod.
+/// The operator declares no container port, Service port or NetworkPolicy rule
+/// for it. The schema shows the description of
+/// [`RavelClusterSpec::admin_listener`] and not this one, so what a user has to
+/// know is stated there.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminListenerSpec {
