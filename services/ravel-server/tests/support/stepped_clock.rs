@@ -222,6 +222,11 @@ pub async fn process_id(running: &Running) -> Uuid {
 /// Move one heartbeat interval on, and wait until each of `servers` has made
 /// its heartbeat tick and its maintenance pass at the new time. Their ticks at
 /// the old time must have finished.
+///
+/// A pass publishes its enumeration, writes its memo snapshot and then arms its
+/// timer, and the next step can come as soon as the first of these is seen. So
+/// `store` must not hold or delay that PUT: the step would then come before
+/// the timer is armed, and the pass would not run at the new time.
 pub async fn step(clock: &SteppedClock, store: &MemoryStore, servers: &[&Running]) {
     clock.advance(store, HEARTBEAT).await;
     for server in servers {

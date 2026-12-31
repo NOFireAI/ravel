@@ -1,5 +1,5 @@
 //! ADR-3130 reachability: two real `Mode::Maintain` processes built by
-//! [`ravel_server::start`], keyed from a `--maintain-key-file` parsed by the
+//! [`ravel_server::start_with_admin_listener`], keyed from a `--maintain-key-file` parsed by the
 //! production `Cli`, admit each other's signed registry records and refuse an
 //! unsigned one.
 //!

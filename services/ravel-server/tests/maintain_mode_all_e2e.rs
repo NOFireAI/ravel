@@ -1,5 +1,5 @@
 //! `--mode all` runs the maintenance loop by default (issue #3853): a real
-//! [`ravel_server::start`] in `Mode::All` with the task enabled heartbeats into
+//! [`ravel_server::start_with_admin_listener`] in `Mode::All` with the task enabled heartbeats into
 //! the maintain-worker registry, signs that record under a configured
 //! `--maintain-key-file`, and renders the maintenance families on `/metrics`.
 //! With the task off (`--disable-maintenance`), and in `Mode::Gateway` and
