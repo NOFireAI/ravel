@@ -52,7 +52,7 @@
 //! Otherwise an `info` of the wrong type, version or length, and to a reader with
 //! a key a MAC that does not verify, is [`InfoBlock::Rejected`] and the record is
 //! admitted all the same. A handle writes a block only when built
-//! [`with_info`](QueryWorkers::with_info), and no process builds one yet.
+//! [`with_info`](QueryWorkers::with_info).
 //!
 //! # The heartbeat stamp
 //!
