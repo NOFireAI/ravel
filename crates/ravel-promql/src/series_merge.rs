@@ -82,18 +82,22 @@ pub enum SeriesMergeError {
 /// [`RunPriorities::PerSample`] column.
 ///
 /// **Priorities.** They decide which duplicate a query serves, and a wrong
-/// source gives a wrong winner that nothing here can detect. Where each run's
-/// `(created_unix_ns, writer_epoch, writer_seq)` comes from:
+/// source gives a wrong winner that nothing here can detect. The source is
+/// chosen per run, not per object or series:
+/// `SeriesEntryV4::per_sample_provenance` has one element per run of the
+/// series, or none at all, and some can be `None` beside others that are not.
 ///
-/// - The object has a per-sample provenance column for the series
-///   (`SeriesEntryV4::per_sample_provenance`), which a series compacted from
-///   two or more runs has: that column, as [`RunPriorities::PerSample`].
-///   Run-wide values would replace every sample's own key.
-/// - An L0 object without one: the commit record's values, which the catalog
+/// - The run's element is a column, as for a run the compactor merged from two
+///   or more: that column, as [`RunPriorities::PerSample`]. Run-wide values
+///   would replace every sample's own key.
+/// - A run of a compacted object without one: that run's `RunEntry`. Not the
+///   compaction record's values, which are the time of the compaction.
+/// - An L0 object, whose runs of the series are one run here: the commit
+///   record's `(created_unix_ns, writer_epoch, writer_seq)`, which the catalog
 ///   entry carries. Not the object's own `RunEntry`: its `created_unix_ns` is
-///   the greatest ingest timestamp of the flush, a different clock.
-/// - A compacted object without one: the `RunEntry` of that run. Not the
-///   compaction record's, which is the time of the compaction.
+///   the greatest ingest timestamp of the flush, a different clock. No
+///   production writer emits a column in an L0 object; the segment fetcher reads one, concatenated, only
+///   when every run of the series has it.
 ///
 /// **Duplicates.** A timestamp held by several sources, or repeated in one
 /// run, yields one sample: the one with the greatest `(created_unix_ns,

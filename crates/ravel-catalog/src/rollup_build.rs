@@ -224,18 +224,21 @@ impl From<RollupNotBuilt> for Stop {
 /// + held catalogs: per series and source its runs and packed provenance,
 ///   per series its labels
 /// + the larger of
-///     one object's catalog decode, with 32 bytes for each sample that has a
-///     provenance of its own
-///     one series: at most 80 bytes per float sample decoded, 128 with
-///     provenance, or twice the decoded size of its histograms;
-///     + the open part: its rows three times and its encoding twice, the
+///     one object's catalog decode: its catalog sections decompressed, its
+///       entries, and 96 bytes for each sample with a provenance of its own
+///     one series, its pages decompressed: at most 80 bytes for each float
+///       sample decoded, 128 with provenance; for a histogram series twice
+///       the heap of its samples and five structs for each
+///     + the open part: its rows up to four times and its encoding twice, the
 ///       check below included
 /// + the parts already encoded
 /// ```
 ///
-/// so it grows with the samples of a day only through the stored object bytes.
-/// The entries of a decoded catalog are charged right after the decode that
-/// allocates them, everything else before.
+/// Packed provenance takes about what it takes in the object. No more than one
+/// series' samples are decoded at a time. A decoded catalog's entries and what
+/// is held of them are charged right after they are allocated, everything else
+/// before. The lists of source hashes, 32 bytes for each source and event hour,
+/// are not charged.
 ///
 /// **Check.** Each part is decoded again and compared with what was encoded,
 /// and a difference is an error. It costs one decode of the part and holds a
