@@ -112,10 +112,13 @@ owns a `(tenant, signal, shard)` unit:
   The units under `ownership` are as old as the last discovery cycle of the
   maintenance loop. `age_ns` in each `ok` or `degraded` section gives the age;
   an `unavailable` section has none.
-- **Processes that write no record.** A `gateway` process answers the
-  `responder` section only. It writes no worker record, so it appears in no
-  other process's answer and not in the command's output. The same holds for a
-  `query` process without `--distributed-query`.
+- **Processes that are not listed.** A `gateway` process answers the
+  `responder` section only. It writes its own record under
+  `sys/gateway/workers/`, as an `all` process with `--disable-maintenance` does,
+  but no process and no command shows that record yet. So a `gateway` process
+  appears in no other process's answer and not in the command's output. A
+  `query` process without `--distributed-query` writes no record and is not
+  listed either.
 - **Stopped processes.** A stopped worker is `stale` once its record is older
   than the 3 minute liveness window, and it is listed only until a maintaining
   process deletes its key. A key can be deleted once it is older than 6
@@ -144,8 +147,8 @@ owns a `(tenant, signal, shard)` unit:
   [Heartbeat is stale](troubleshooting.md#heartbeat-is-stale).
 - **Which units.** `ownership` covers the `(tenant, signal, shard)` units of
   the discovery loop. The query-audit shard, the alerts shard, the reap of
-  query worker keys and the `sys/compat` late-write keys also have owners, and
-  the section does not list them.
+  query worker keys, the reap of gateway record keys and the `sys/compat`
+  late-write keys also have owners, and the section does not list them.
 - **Whose view.** Ownership is computed from the live set of the process that
   answers. Two processes agree on owners only when their live sets agree, so
   compare two answers to find a split.
@@ -198,10 +201,10 @@ everything on every pass, as before. A pass that runs everything runs tenant
 discovery, each tenant's legal-hold refresh and the retention and compaction
 scan of every owned unit, and then the per-interval work: the shard sweeps, the
 idempotency-marker and catalog-object sweeps, the erasure pass, the query-audit
-and alert shards, the query-worker heartbeat reap, the memo snapshot write and
-the stalled-unit count behind `--maintain-stalled-after-intervals`. A pass that
-starts at once in between runs only discovery, the legal-hold refresh and the
-retention and compaction scan. Where this guide says a sweep or the erasure
+and alert shards, the reaps of dead query worker and gateway records (one LIST
+of each prefix), the memo snapshot write and the stalled-unit count behind
+`--maintain-stalled-after-intervals`. A pass that starts at once in between runs
+only discovery, the legal-hold refresh and the retention and compaction scan. Where this guide says a sweep or the erasure
 pass runs on every tick, it runs on every pass that runs the per-interval work.
 The erasure and catalog-hold gauges keep the values that pass computed until
 the next one. The worker heartbeat and the catalog fold run on their own

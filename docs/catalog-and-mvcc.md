@@ -206,9 +206,11 @@ afterwards, with the same four outcomes as above, so a rejected block rejects no
 record. A drained record can carry the block too.
 
 `sys/gateway/workers/<process_id>` (ADR-5812 decision 4) is the record of a
-process that serves ingest and runs no maintenance loop. No process writes,
-reads or reaps it yet. It is a protobuf `GatewayHeartbeat`, written with a plain
-`Overwrite`: `format_version` 1, `process_id`, `heartbeat_unix_ns`, `info` (the
+process that serves ingest and runs no maintenance loop: `--mode gateway`, and
+`--mode all` with `--disable-maintenance`. The process writes it at start and
+every 60 s, and overwrites it with the drained stamp on a planned stop. No
+process and no command reads it yet. It is a protobuf `GatewayHeartbeat`, written
+with a plain `Overwrite`: `format_version` 1, `process_id`, `heartbeat_unix_ns`, `info` (the
 `WorkerInfo` block of the maintain heartbeat, with the same caps) and `mac`. On
 a bucket with a deployment key, `mac` is `blake3::keyed_hash(record_key, claim)`
 with
@@ -225,9 +227,9 @@ one of another `info_version` whose MAC does not verify over the values above,
 leaves no claim to check, so the record keeps its live, drained or stale state
 and is unverified. A `heartbeat_unix_ns` of `i64::MIN` is the drained stamp. A
 key whose LIST modification time is past the liveness window is not fetched, and
-one past twice the window is for the maintain role to delete, with no GET. The
-record is not membership: neither maintenance ownership nor query routing reads
-the prefix.
+one past twice the window is deleted, with no GET, by the maintaining process
+that owns the unit named by the prefix. The record is not membership: neither
+maintenance ownership nor query routing reads the prefix.
 
 `sys/maintain/memo/<process_id>` (ADR-0065 §3) is the maintain role's durable
 per-worker memo snapshot: the same self-owned, root-level, `Overwrite` pattern

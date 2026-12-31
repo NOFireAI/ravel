@@ -4203,8 +4203,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // the maintenance context injects rather than a second clock of its own
     // (ADR-1693 decision 6).
     let maintain_clock = config.maintain.clock.0.clone();
-    // The version, mode and address both registry records and the cluster status
-    // route report.
+    // The version, mode and address that each registry record and the cluster
+    // status route report.
     let process_info =
         cluster::process_info(config.mode, config.maintain.advertised_address.as_deref());
     // One `WorkerSet` for the whole maintain-role process (ADR-0065 decision
