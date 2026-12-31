@@ -316,8 +316,8 @@ impl SnapshotParts {
     ///
     /// The entries are those of the ingest hours the resolve read from parts,
     /// before the name filter prunes and without those of a retired ingest
-    /// hour, so a filter does not change a digest and a rollup built from an
-    /// entry the resolve does not serve has another one.
+    /// hour, so a filter does not change a digest, and a rollup built from
+    /// content the resolve does not serve has another one.
     pub fn rollup_hour_digest(&self, event_hour: u32) -> Result<[u8; 32], NoRollupDigest> {
         self.rollups
             .as_ref()

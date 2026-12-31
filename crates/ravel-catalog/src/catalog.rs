@@ -2869,9 +2869,7 @@ impl Catalog {
     /// [`SnapshotParts::rollup_reference`] and
     /// [`SnapshotParts::rollup_hour_digest`]. Taken from the HEAD and parts the
     /// resolve reads anyway, so it issues the same requests; its bytes are
-    /// charged with the parts. An entry of a malformed content hash that
-    /// overlaps a whole hour of `range` fails this resolve even when
-    /// `name_filter` prunes it.
+    /// charged with the parts.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_pruned_with_rollups(
         &self,

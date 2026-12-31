@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2dbbf117dffabe7918499278158f610f58a7e8636ade5929122871e96bf5d638 # shrinks to entries = [], retired = {}, listed = [], ends = (8697599999999999, 8697599999999999)
+cc 1d4613857919ba82ad489bcae379cb61eb92c12cd4b970ef001b62b30c3d84c1 # shrinks to entries = [], retired = {}, listed = [], ends = (8758800000000000, 8755200000000000)
+cc fe653201d5693488c0e5c21a0e35548072579db8a354ed09e83d82992dd52fdf # shrinks to entries = [], retired = {}, listed = [(8710200000000000, 8720999999999999)], ends = (8697599999999999, 8715599999999999)
+cc 42f9ba761fff26a955b89691ee573261bc1ce5efa2d26a67814df386cea2d375 # shrinks to entries = [(8, 0, 0, (8701199999999999, 8711999999999998))], retired = {8}, listed = [], ends = (8697599999999999, 8704799999999999)
+cc 73ecf7a05c85bea6cc79cf94bd27b973a335e9ad43ed7ae9a7d5d26f112fe379 # shrinks to entries = [(0, 0, 0, (8722800000000000, 8722800000000001))], retired = {}, listed = [], ends = (8715600000000000, 8722800000000000)

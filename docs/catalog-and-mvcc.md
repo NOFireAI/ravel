@@ -3334,8 +3334,9 @@ was skipped, and the requests and bytes of each kind.
 **Which entries an event hour is computed from.** One function answers this for
 the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`
 (`the_completion_check_uses_the_catalog_coverage_helper`), and
-`build_rollup_day` uses the same rule. It takes every entry of every part HEAD
-names, whatever its shard, whose event-time bounds overlap the hour, less the
+`build_rollup_day` uses the same rule, as does a resolve that is asked for
+coverage digests, over the entries it reads. The function takes every entry of
+every part HEAD names, whatever its shard, whose event-time bounds overlap the hour, less the
 entries of an ingest hour the part's reference lists in `retired_hours`, and
 counts equal content hashes once
 (`sources_are_an_ascending_set_over_every_part_and_shard`,
@@ -4977,6 +4978,31 @@ decode (`an_unfolded_signal_reports_no_head`), or the first HEAD GET fails
 parts, `Catalog::resolve_pruned_with_head_timed` alone reports it, and it
 charges the memory budget nothing for it
 (`a_resolve_without_parts_reports_the_same_head_and_reserves_nothing_for_it`).
+
+What a resolve says about stored rollups (ADR-0118 decision (b) steps 4 and 6).
+No query asks for it yet. `Catalog::resolve_pruned_with_rollups`, over metrics,
+also returns two things on `SnapshotParts`. `rollup_reference` is HEAD field 14
+of the HEAD whose parts were served: the second HEAD's after a lost part, and
+none when the resolve listed the whole window, where `SnapshotParts::head` can
+still report a HEAD
+(`the_reference_belongs_to_the_head_whose_parts_were_served`).
+`rollup_hour_digest` gives, for an event hour `(kH, (k+1)H]`, the coverage
+digest of the entries step 3 reads from the parts for it, chosen by the rule of
+"Which entries an event hour is computed from" and taken before the name filter
+prunes (`a_resolve_gives_the_digests_of_the_entries_it_serves`,
+`a_name_filter_does_not_change_a_digest`). An entry of an ingest hour the
+resolve does not read from the parts is left out, so the digest is not the one
+of a rollup built with it
+(`an_entry_outside_the_extracted_ingest_hours_is_not_in_the_digest`). There is
+no digest for an hour the time range cuts
+(`a_retired_hour_and_an_hour_cut_by_the_range_give_no_match`), for one that a
+listed or token-resolved segment overlaps
+(`a_listed_segment_removes_the_digests_of_the_hours_it_overlaps`), or for any
+hour when no ingest hour was served from parts
+(`a_resolve_that_falls_back_to_listing_gives_no_digest`); the accessor says
+which. The resolve issues the requests of one that is not asked, and what it
+collects is charged with the parts
+(`an_unasked_resolve_collects_nothing_and_issues_the_same_requests`).
 
 `SegmentRef.declared_column_stats` is filled on every catalog route
 (ADR-0873 decision 4): from the commit record for a listed or token-resolved

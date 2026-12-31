@@ -2,10 +2,11 @@
 //! coverage, and how a day finds its parts").
 //!
 //! This is the one definition of which snapshot entries an event hour's rows
-//! are computed from. The day build, the fold that carries a manifest forward,
-//! the erasure completion check of ravel-maintain and a resolve that collects
-//! rollup coverage all call it, so a digest one of them accepts is the digest
-//! the others accept.
+//! are computed from. The day build, the fold that carries a manifest forward
+//! and the erasure completion check of ravel-maintain all call it, so a digest
+//! one of them accepts is the digest the others accept. A resolve that collects
+//! rollup coverage selects through the same `source_hours`, over the entries it
+//! reads.
 //!
 //! - An event hour is left-open and right-closed, `(kH, (k+1)H]`. An entry
 //!   whose last sample is exactly at `kH` is no source of hour `k`; one whose

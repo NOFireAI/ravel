@@ -261,7 +261,9 @@ impl SnapshotWindow {
     /// parts, and their entries of `[lower_hour, upper_hour]`: the ones
     /// [`Self::extract_into`] reads for the same hours, before name pruning.
     /// Each entry is visited once and nothing is requested from the store. With
-    /// no part loaded, `coverage` stays as it is.
+    /// no part loaded, `coverage` stays as it is. A content hash that is not 32
+    /// bytes gives the error `extract_into` gives; the part decoder refuses one
+    /// before either sees it.
     pub(crate) fn collect_rollup_coverage(
         &self,
         lower_hour: u32,

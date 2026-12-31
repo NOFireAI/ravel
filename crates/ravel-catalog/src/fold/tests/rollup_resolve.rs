@@ -9,6 +9,7 @@ use ravel_proto::catalog::v1::SnapshotRollupRef;
 use ravel_types::{CommitToken, TimeRange};
 
 use super::*;
+use crate::config::DEFAULT_MAX_INGEST_LAG_NS;
 use crate::snapshot::{Snapshot, SnapshotParts};
 use crate::snapshot_format::{rollup_coverage_digest, rollup_day_sources};
 use crate::{NoRollupDigest, RollupReference};
@@ -261,8 +262,8 @@ fn digests(
 /// Over several parts, both shards and two days, with the name filter pruning
 /// half of the entries.
 ///
-/// FLIP: taking the digests from `Snapshot::segments` fails every hour but the
-/// one without a source.
+/// FLIP: taking the digests from `Snapshot::segments`, which lacks metric `b`,
+/// fails the comparison.
 #[tokio::test]
 async fn a_resolve_gives_the_digests_of_the_entries_it_serves() {
     let store = folded(8).await;
@@ -788,8 +789,9 @@ proptest! {
     /// For each hour the resolve gives a digest for, the content hashes of the
     /// segments of that unpruned resolve that overlap the hour are the set
     /// behind the digest. An hour has one exactly when it lies inside the
-    /// range and no segment from outside the parts overlaps it. Both tests are
-    /// written out here with [`TimeRange::overlaps`].
+    /// range, the resolve's first ingest hour is not above the watermark, and no
+    /// segment from outside the parts overlaps the hour. The tests of the range
+    /// and the overlap are written out here with [`TimeRange::overlaps`].
     #[test]
     fn a_digest_is_that_of_the_unpruned_segments_overlapping_its_hour(
         entries in prop::collection::vec((0..3 * PART_HOURS, 0..2u32, 0..12u8, span()), 0..40),
@@ -825,6 +827,8 @@ proptest! {
             let ask = Ask { range, now: at(WATERMARK + 2), ..Ask::default() };
             resolve(&catalog_of(&store, 100), ask).await
         });
+        let first_ingest_hour = (range.start_ns - DEFAULT_MAX_INGEST_LAG_NS).div_euclid(NS_PER_HOUR);
+        let from_parts = first_ingest_hour <= i64::from(WATERMARK);
         for hour in BASE - 4..WATERMARK + 12 {
             let bounds = TimeRange { start_ns: at(hour) + 1, end_ns: at(hour + 1) };
             let mut in_parts = Vec::new();
@@ -842,10 +846,11 @@ proptest! {
             in_parts.sort_unstable();
             in_parts.dedup();
             let whole = range.start_ns <= bounds.start_ns && bounds.end_ns <= range.end_ns;
-            let expected = match (whole, elsewhere) {
-                (false, _) => Err(NoRollupDigest::CutByRange),
-                (true, true) => Err(NoRollupDigest::ListedSegment),
-                (true, false) => Ok(digest_of(&in_parts)),
+            let expected = match (whole, from_parts, elsewhere) {
+                (false, ..) => Err(NoRollupDigest::CutByRange),
+                (true, false, _) => Err(NoRollupDigest::NotFromParts),
+                (true, true, true) => Err(NoRollupDigest::ListedSegment),
+                (true, true, false) => Ok(digest_of(&in_parts)),
             };
             prop_assert_eq!(served.rollup_hour_digest(hour), expected, "hour {}", hour);
         }
