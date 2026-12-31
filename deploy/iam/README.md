@@ -713,9 +713,9 @@ before the gateways are upgraded to the release that writes it:
 
 | Role | Action | On | Statement in the template | Without it |
 |---|---|---|---|---|
-| Gateway | `s3:PutObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `GatewayWrite` | the store refuses every write of the record, so the cluster status has no gateway to show |
+| Gateway | `s3:PutObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `GatewayWrite` | the store refuses every write of the record, so no gateway has one |
 | Maintain | `s3:ListBucket` | the bucket, with `s3:prefix` matching `sys/gateway/workers/*` | `MaintainList` | the reap is refused at its LIST and deletes nothing, so the prefix keeps one key for every gateway process that ever ran |
-| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `MaintainDelete` | the LIST succeeds and each DELETE is refused, so the prefix grows the same way |
+| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `MaintainDelete` | the LIST succeeds, and the first refused DELETE ends the pass, so the prefix grows the same way |
 
 `MaintainDelete` grants `s3:DeleteObjectVersion` with it, as on every other
 prefix it names; the reap itself names no version. The gateway role gets no

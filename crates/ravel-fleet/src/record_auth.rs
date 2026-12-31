@@ -6,7 +6,7 @@
 //! record key derived from an operator key file and count every rejected record
 //! by the same closed set of reasons. A gateway record is signed under a key
 //! derived from the deployment key, or not at all on an unkeyed bucket, and its
-//! reader reports the same reasons without counting them. All three read a
+//! reader returns each reject with its reason and counts none. All three read a
 //! record with a bounded range read. Each keeps its own `blake3::derive_key`
 //! context, so a record MAC minted for one never verifies in another, even when
 //! they are keyed from the same bytes.
@@ -23,9 +23,9 @@ use uuid::Uuid;
 pub const MAX_RECORD_BYTES: u64 = 4096;
 
 /// The heartbeat stamp a stopping worker writes over its own record, in any of
-/// the three registries. `worker_set::is_stale` saturates, so for a reader clock at or
-/// after the Unix epoch and a window short of `i64::MAX` nanoseconds this stamp
-/// is outside the liveness window.
+/// the three registries. `worker_set::is_stale` saturates, so for a reader
+/// clock at or after the Unix epoch and a window short of `i64::MAX`
+/// nanoseconds this stamp is outside the liveness window.
 pub const DRAINED_STAMP_NS: i64 = i64::MIN;
 
 /// Why a live-set read skipped a sibling's registry record (ADR-1918 decision

@@ -1306,16 +1306,19 @@ mod tests {
     }
 
     /// The block keys are derived under their own context: over the same claim
-    /// bytes and file key, a MAC of a record, of this block or of a maintain
-    /// block verifies only as its own kind.
+    /// bytes and file key, a MAC of a record of any of the three registries, of
+    /// this block or of a maintain block verifies only as its own kind.
     #[test]
     fn info_macs_are_separated_from_record_and_maintain_info_macs() {
+        let maintain_info =
+            DerivedKeys::from_one(crate::worker_set::MAINTAIN_INFO_KEY_CONTEXT, &[7; 32]);
         let maintain =
-            DerivedKeys::derive(crate::worker_set::MAINTAIN_INFO_KEY_CONTEXT, &[[7; 32]])
-                .expect("one key");
+            DerivedKeys::from_one(crate::worker_set::MAINTAIN_RECORD_KEY_CONTEXT, &[7; 32]);
+        let gateway =
+            DerivedKeys::from_one(crate::gateway_workers::GATEWAY_RECORD_KEY_CONTEXT, &[7; 32]);
         let RecordKeys { keys, info } = keys();
         let claim = b"the same claim bytes";
-        let kinds = [&keys, &info, &maintain];
+        let kinds = [&keys, &info, &maintain_info, &maintain, &gateway];
         for (minted, minter) in kinds.iter().enumerate() {
             for (read, verifier) in kinds.iter().enumerate() {
                 assert_eq!(
