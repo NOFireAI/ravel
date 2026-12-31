@@ -923,6 +923,9 @@ per-tenant label. There are three exceptions:
 - The fragment capability reject counter also carries a `reason` label.
 - `ravel_query_worker_record_rejects_total` renders with the family, beside
   the fragment capability reject counter, and also carries a `reason` label.
+- `ravel_query_worker_heartbeat_write_failures_total` and
+  `ravel_query_worker_registry_read_failures_total` render with the family
+  too, with no label besides `mode`.
 
 `ravel_sql_slice_rejects_total` and `ravel_sql_slice_tls_dials_total` are
 listed here because they count the slice fetches of the SQL lane, but they are
@@ -936,6 +939,8 @@ beside `mode`.
 | `ravel_distrib_fragment_auth_failures_total` | counter | Inbound `Resolve`-scope federation requests whose presented credential did not resolve to a tenant. It does not count `Pinned` capability rejections: those are `ravel_distrib_fragment_capability_rejects_total`, and reach the coordinator as re-dispatch and fallback. |
 | `ravel_distrib_fragment_capability_rejects_total{reason}` | counter | Inbound `Pinned` fragment requests this worker refused at fragment capability verification, one series per reason, each rendered from zero: `missing`, `bad_mac`, `expired`, `tenant_mismatch`, `query_mismatch`. What each reason counts is defined in [the observability guide](observability.md#distributed-read-fan-out-ravel_distrib_). A rising `bad_mac` during a key rotation means some coordinator is minting under a key this worker does not hold. A `Pinned` fetch refused on the public listener is refused before verification and counted under no reason. |
 | `ravel_query_worker_record_rejects_total{reason}` | counter | Sibling `sys/query/workers/` records this node's live-set reads rejected, one series per reason, each rendered from zero: `missing_mac`, `bad_mac`, `oversize`, `malformed`, `stale_stamp`. On a store that reports modification times, a forged record is counted on each read until its object ages past the liveness window, about three reads per node at the default `3 * H`<!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_LIVENESS_FACTOR -->, and is then skipped before the GET; a writer that keeps rewriting it keeps it counted. A key whose modification time is outside the liveness window and a verified drained record are skipped uncounted; a fetched, verified record with any other stamp outside the window is `stale_stamp`. See [the live set](#the-live-set). |
+| `ravel_query_worker_heartbeat_write_failures_total` | counter | Heartbeat loop iterations of this node whose write of its own record failed. While it climbs, siblings drop this node from their live sets once its last stamp leaves the liveness window, and stop routing to it. |
+| `ravel_query_worker_registry_read_failures_total` | counter | Heartbeat loop iterations of this node whose registry read failed. While it climbs, this node routes from its last known live set, and runs every slice locally if no read has succeeded since it started. |
 | `ravel_sql_slice_tls_dials_total` | counter | Outbound SQL slice `DoGet` fetches this coordinator dialed over TLS to the dedicated fragment listener of a worker, one per slice fetch sent, a re-dispatch included. Defined in [the observability guide](observability.md#sql-slice-tls-dials-ravel_sql_slice_tls_dials_total). Absent on a process that serves no Flight SQL. |
 | `ravel_sql_slice_rejects_total{reason}` | counter | Inbound SQL slice `DoGet` requests refused at slice capability verification, one series per reason, each rendered from zero: `missing`, `bad_mac`, `expired`, `wrong_surface`. What each reason counts, and which refusals are counted under none, is defined in [the observability guide](observability.md#sql-slice-capability-rejects-ravel_sql_slice_rejects_total). Absent on a process that serves no Flight SQL. |
 | `ravel_distrib_fragment_inflight{class}` | gauge | Fragments in flight now, split by admission class. `class="pinned"` riding at `--max-inflight-fragments` or `class="resolve"` riding at `--max-inflight-federated-resolves` means that class's inbound slices are queueing; the two never contend for the same permits. |
@@ -951,8 +956,9 @@ beside `mode`.
 
 On a multi-node cluster, `slices_local_total` that stays high while
 `slices_remote_total` stays at zero indicates a membership problem: a clock
-skew wider than `3 * H`, or a protocol-version mismatch during a partial
-upgrade. See [observability.md](observability.md) for how to
+skew wider than `3 * H`, a protocol-version mismatch during a partial
+upgrade, registry reads that fail on this node, or heartbeat writes that fail
+on its siblings. The two failure counters above tell the last two apart. See [observability.md](observability.md) for how to
 read the other query cost families alongside these.
 
 ## Failure behavior
