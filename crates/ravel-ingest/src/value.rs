@@ -56,11 +56,22 @@ fn histogram_object_bytes(value: &HistogramValue) -> usize {
     HISTOGRAM_SAMPLE_FIXED_BYTES + HISTOGRAM_ELEMENT_BYTES * (buckets + spans + custom)
 }
 
-/// One point's value: scalar or native histogram.
+/// One point's value: scalar or native histogram, cumulative (or a gauge) or
+/// delta temporality.
+///
+/// No wire protocol produces a delta variant yet (#5720): only a direct caller
+/// of the router does. The router refuses a batch that holds one while the
+/// `rseg` version it would write is below 8 ([`crate::WriteError::DeltaRefused`]).
 #[derive(Debug, Clone)]
 pub enum IngestValue {
     Scalar(Sample),
     Histogram(HistogramSample),
+    /// The change over the interval that ends at the sample's timestamp
+    /// (ADR-5698 decision 1).
+    DeltaScalar(Sample),
+    /// [`IngestValue::DeltaScalar`] for a native histogram. The flush writes it
+    /// with `reset_hint` GAUGE whatever hint it carries here.
+    DeltaHistogram(HistogramSample),
 }
 
 /// One series' identity, labels, and value for one point, independent of
@@ -186,12 +197,13 @@ impl IngestExemplar {
 impl IngestValue {
     /// The `value_kind` this point is stored under: one per series for its
     /// whole life in a segment, so a shard buffer rejects a series that
-    /// receives two within one flush. Ingest admits no delta temporality, so
-    /// this is never a delta kind.
+    /// receives two within one flush.
     pub(crate) fn kind(&self) -> ValueKind {
         match self {
             IngestValue::Scalar(_) => ValueKind::Scalar,
             IngestValue::Histogram(_) => ValueKind::Histogram,
+            IngestValue::DeltaScalar(_) => ValueKind::DeltaScalar,
+            IngestValue::DeltaHistogram(_) => ValueKind::DeltaHistogram,
         }
     }
 }
@@ -259,8 +271,10 @@ impl IngestPoint {
     /// filled buffer waits.
     pub(crate) fn est_object_sample_bytes(&self) -> usize {
         match &self.value {
-            IngestValue::Scalar(_) => SCALAR_SAMPLE_OBJECT_BYTES,
-            IngestValue::Histogram(sample) => histogram_object_bytes(&sample.value),
+            IngestValue::Scalar(_) | IngestValue::DeltaScalar(_) => SCALAR_SAMPLE_OBJECT_BYTES,
+            IngestValue::Histogram(sample) | IngestValue::DeltaHistogram(sample) => {
+                histogram_object_bytes(&sample.value)
+            }
         }
     }
 

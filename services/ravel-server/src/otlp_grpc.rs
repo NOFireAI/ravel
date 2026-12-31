@@ -166,8 +166,10 @@ impl MetricsService for GrpcMetricsService {
                 Status::unavailable(write_err.to_string())
             }
             // Two value kinds for one series in one shard buffer (ADR-0716
-            // decision 5): the client's payload, not a server fault.
-            IngestRequestError::Write(write_err) if write_err.is_series_value_kind_mismatch() => {
+            // decision 5), or a delta point the active rseg version cannot
+            // store (ADR-5698 decision 3): the client's payload, not a server
+            // fault.
+            IngestRequestError::Write(write_err) if write_err.is_client_error() => {
                 Status::invalid_argument(write_err.to_string())
             }
             IngestRequestError::Write(write_err) => Status::internal(write_err.to_string()),

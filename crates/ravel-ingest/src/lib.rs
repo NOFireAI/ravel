@@ -18,6 +18,7 @@ mod compat_signal_tests;
 mod config;
 mod data_puts;
 mod deferral;
+mod delta;
 mod error;
 mod flush_share;
 mod format_floor;
@@ -70,6 +71,7 @@ pub use config::{
     STRICT_VISIBILITY_RESERVE_NS, buffer_memory_backstop_bytes, plausible_ingest_clock,
 };
 pub use data_puts::{DataPutTotals, DataPutsSnapshot};
+pub use delta::DeltaRefusal;
 pub use error::WriteError;
 pub use format_floor::{
     BelowFormatFloor, FloorAboveWriter, FloorAdmission, FormatFamily, FormatFloorFamilySnapshot,

@@ -17,6 +17,7 @@ use crate::clock::Clock;
 use crate::compat::{CompatSlot, IngestCompatPolicy, PublishLifetimeAboveCompat};
 use crate::config::IngestConfig;
 use crate::deferral::DeferralCapFlag;
+use crate::delta::{DeltaRefusal, rseg_admits_delta};
 use crate::error::WriteError;
 use crate::format_floor::{FormatFamily, FormatFloorPolicy};
 use crate::generation::{
@@ -730,6 +731,24 @@ impl IngestRouter {
             })
     }
 
+    /// The admission check of a write that holds a delta-temporality point
+    /// (ADR-5698 decision 3), after [`Self::admit_compat`]: refused unless the
+    /// `rseg` version in force stores the delta kinds.
+    fn admit_delta(&self, tenant: ravel_types::TenantHash) -> Result<(), WriteError> {
+        let refused = match self.switch.compat_write_version(tenant, FormatFamily::Rseg) {
+            None => DeltaRefusal::NoActivationPolicy {
+                writes: ravel_segment::SegmentVersion::CURRENT.number(),
+            },
+            Some(Ok(active)) if rseg_admits_delta(active) => return Ok(()),
+            Some(Ok(active)) => DeltaRefusal::RsegNotActive { active },
+            Some(Err(refused)) => {
+                self.metrics.record_compat_refused(refused.reason());
+                return Err(WriteError::CompatRefused(refused));
+            }
+        };
+        Err(WriteError::DeltaRefused(refused))
+    }
+
     pub fn metrics(&self) -> &IngestMetrics {
         &self.metrics
     }
@@ -1038,6 +1057,9 @@ impl IngestRouter {
             self.switch.writing_version(FormatFamily::Rseg),
         )?;
         self.admit_compat(tenant.hash())?;
+        if points.iter().any(|point| point.value.kind().is_delta()) {
+            self.admit_delta(tenant.hash())?;
+        }
         let shard_count = set.len() as u32;
         let mut by_shard: HashMap<u32, Vec<IngestPoint>> = HashMap::new();
         for point in points {

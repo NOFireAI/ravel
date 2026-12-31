@@ -342,7 +342,9 @@ fn write_error_response(err: WriteError) -> Response {
     // itself carries both kinds is refused on every resend. A batch of one
     // kind that met the other in the buffer would be accepted after the next
     // flush; its sender drops it on the 400, the loss that decision accepts.
-    if err.is_series_value_kind_mismatch() {
+    // A refused delta point (ADR-5698 decision 3) is a client error too, though
+    // Remote Write carries no temporality and so sends none.
+    if err.is_client_error() {
         return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
     if err.is_retryable() {
@@ -962,7 +964,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// The non-retryable causes other than the mismatch keep their 500.
+    /// A refused delta point is 400 with no `Retry-After`, for both causes.
+    #[test]
+    fn a_refused_delta_point_is_400() {
+        for refused in [
+            ravel_ingest::DeltaRefusal::RsegNotActive { active: 7 },
+            ravel_ingest::DeltaRefusal::NoActivationPolicy { writes: 7 },
+        ] {
+            let response = write_error_response(WriteError::DeltaRefused(refused));
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(RETRY_AFTER_HEADER));
+        }
+    }
+
+    /// The non-retryable causes other than the client errors keep their 500.
     #[test]
     fn other_permanent_write_errors_are_500() {
         for err in [

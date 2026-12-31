@@ -1551,6 +1551,21 @@ impl<H> GenerationSwitch<H> {
         )
     }
 
+    /// The version the installed activation policy answers for a `family`
+    /// write now, or why it refuses one; `None` with no policy installed.
+    pub(crate) fn compat_write_version(
+        &self,
+        tenant: TenantHash,
+        family: FormatFamily,
+    ) -> Option<Result<u16, CompatPublishRefusal>> {
+        let policy = self.compat.get()?;
+        Some(
+            policy
+                .write_version(family, self.cached_compat_epoch(tenant))
+                .map_err(|refusal| CompatPublishRefusal::Policy { family, refusal }),
+        )
+    }
+
     /// The version a `family` write admitted now is checked against the
     /// floor at: [`FormatFamily::writable_version_under`] the installed
     /// activation policy, the writer's `CURRENT` with none.

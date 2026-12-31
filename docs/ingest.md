@@ -766,7 +766,8 @@ Loop over `select!`:
   (hash collision) rejects the point with a typed error and increments
   the series_id_collisions counter instead of silently merging
   (ADR-0005 fail-loud rule).
-  The same pass checks each point's value kind (scalar or native histogram)
+  The same pass checks each point's value kind (scalar or native histogram,
+  each cumulative or delta: four kinds, "Delta-temporality points" below)
   against the kind its series_id already has in the buffer or earlier in the
   message (ADR-0716 decision 5). The check covers one shard buffer lifetime,
   which is one flush and one segment, because a segment stores one kind per
@@ -1318,7 +1319,8 @@ pipelines apply it the same way (crates/ravel-ingest/src/compat.rs):
   `CompatView::write_policy` call as the grant, with the bucket's cached
   provisioning record. The attempt is refused when that call refuses, or
   when it answers a version other than the granted one
-  (`active_version_moved`). For staleness the call refuses once
+  (`active_version_moved`, which a flush holding delta points can also get at
+  its grant, "Delta-temporality points" below). For staleness the call refuses once
   `COMPAT_VIEW_HORIZON_NS` has passed since the view's last successful
   read, or when no read has succeeded, unless the view is blind: no read
   has succeeded or found an object, the latest failed read, if any, was an
@@ -1339,6 +1341,54 @@ ravel-server renders on `/metrics` as
 the policy on every router of a keyed bucket. With no policy installed
 each pipeline writes its writer's `CURRENT` version with none of these
 checks, byte for byte as before.
+
+### Delta-temporality points (ADR-5698)
+
+`IngestValue` has four variants: `Scalar`, `Histogram`, `DeltaScalar` and
+`DeltaHistogram`. A delta point holds the change over its own interval, and is
+stored with the value and timestamp it carries. No wire protocol sends one yet:
+the OTLP and OTAP normalizers still reject delta metrics, and Remote Write
+carries no temporality. Only a direct caller of the router methods that take
+`IngestPoint`s (`write_values`, `submit_values` and their siblings) reaches what
+follows.
+
+- **Buffer and flush.** The shard buffer keeps the four kinds apart, and the
+  flush writes each series under its own RSEG `value_kind`, 2 for a delta
+  scalar and 3 for a delta histogram. A delta histogram is written with
+  `reset_hint` GAUGE, whatever hint the point carried. The byte estimates are
+  those of the cumulative kind of the same shape. A cumulative and a delta
+  point of one series in one buffer are two kinds, so they are refused as
+  `WriteError::SeriesValueKindMismatch` like a scalar and a histogram, and the
+  message names both kinds. Across two flushes they are both accepted, each in
+  its own segment.
+- **The gate.** Only `rseg` 8 and later store the delta kinds. A write holding
+  any delta point is refused whole, before any shard buffers it, with
+  `WriteError::DeltaRefused`, unless the activation policy names such a version.
+  The error is not retryable and has two causes:
+  `DeltaRefusal::RsegNotActive` when the policy names a lower version, and
+  `DeltaRefusal::NoActivationPolicy` when the router has no policy and writes
+  its built-in version 7. The activation-policy checks above come first, so a
+  stale view still answers with the retryable `CompatRefused`. The transports
+  map `DeltaRefused` to HTTP 400 or `INVALID_ARGUMENT`. After an operator
+  activates `rseg` 8, a process keeps refusing until its next refresh of
+  `sys/compat`, and a sender drops what is refused in that window.
+- **A flush granted a lower version.** The flush takes its version at permit
+  grant, so rows admitted under 8 can meet a grant of 7. One `CompatView` does
+  not go back to a lower version; a second policy installed on the router, whose
+  view has not read the activation, can. Such a flush is refused at the
+  grant, before any store call, the same way as a view that moved during a
+  publish: it counts once in
+  `ravel_compat_publish_refused_total{family="rseg",reason="active_version_moved"}`,
+  and strict waiters get the retryable `CompatRefused`. While that view still
+  lags, admission answers the resend with the non-retryable `DeltaRefused`, so
+  the sender drops the batch. Rows acknowledged in buffered mode are dropped
+  and counted, the cumulative rows of the same buffer included, in
+  `ravel_ingest_acknowledged_rows_lost_total{signal="metrics",cause="compat_refused"}`.
+- **Two values at one timestamp.** Two different delta values for one series
+  and timestamp usually come from two writers that share one identity. Both are
+  written, and the query-time order decides which is served.
+  `delta_timestamp_collisions` ("Metrics (self-observability)" below) counts
+  them.
 
 ## Log pipeline
 
@@ -2923,6 +2973,15 @@ Counters recorded today:
   strict waiter, so this is an ack-outcome counter, not a flush-outcome one.
 - `series_id_collisions`: batches rejected fail-loud on an ADR-0005 series-id
   collision or on a value-kind mismatch (ADR-0716 decision 5).
+- `delta_timestamp_collisions`: delta points whose (series, timestamp) already
+  held a different value in the same shard buffer or earlier in the same batch
+  (ADR-5698 decision 5). For each timestamp of a delta series it adds the number
+  of distinct values less one, comparing floats by bit pattern and histograms by
+  their whole content, so an identical retry adds nothing. The flush task counts
+  it, for delta series only, and adds it once the flush commits: a flush that is
+  abandoned adds nothing. A collision across two flushes is not seen. Exported
+  as `ravel_ingest_delta_timestamp_collisions_total` by `{mode, signal}`, for
+  metrics only.
 - `shard_deaths`: shard-actor deaths observed by the router. What a death means
   differs by signal. The metrics router respawns, so `IngestMetrics` counts
   every death including each respawned incarnation and the figure can exceed

@@ -61,9 +61,10 @@ pub enum WriteError {
     /// reproduces the same collision.
     #[error("series id collision: {0}")]
     SeriesIdCollision(String),
-    /// Two points in one shard buffer carried the same `series_id` but one
-    /// was scalar and the other was a histogram: a series is one value kind
-    /// within a segment (`value_kind`), and one buffer flushes to one segment.
+    /// Two points in one shard buffer carried the same `series_id` but
+    /// different value kinds (scalar or histogram, cumulative or delta): a
+    /// series is one value kind within a segment (`value_kind`), and one
+    /// buffer flushes to one segment.
     /// The shard's batch is rejected fail-loud rather than silently picking
     /// one kind and dropping the other's points. The rejection is
     /// deterministic within one buffer window, not across time: a batch of
@@ -72,9 +73,18 @@ pub enum WriteError {
     /// kinds itself is rejected in any window. Not retryable, because a
     /// client must not hot-retry it: until the buffer flushes, the same input
     /// gets the same answer. The gateway maps it to HTTP 400 / gRPC
-    /// `INVALID_ARGUMENT` ([`Self::is_series_value_kind_mismatch`]).
+    /// `INVALID_ARGUMENT` ([`Self::is_client_error`]).
     #[error("series value-kind mismatch: {0}")]
     SeriesValueKindMismatch(String),
+    /// The write holds a delta-temporality point and the `rseg` version this
+    /// process writes cannot store one (ADR-5698 decision 3). The whole write
+    /// is refused at admission, before any shard buffers it. Not retryable: the
+    /// same input gets the same answer until this process reads an activation
+    /// of `rseg` 8, which it does on its next `sys/compat` refresh after the
+    /// operator runs it. The gateway maps it to HTTP 400 / gRPC
+    /// `INVALID_ARGUMENT` ([`Self::is_client_error`]).
+    #[error(transparent)]
+    DeltaRefused(#[from] crate::delta::DeltaRefusal),
     /// The router's cached provisioning-record view for this tenant is missing,
     /// or older than the refresh interval `C` and past its grace window, and no
     /// re-read installed one it can route on, so the
@@ -187,16 +197,37 @@ impl WriteError {
             WriteError::CompatRefused(refusal) => refusal.is_retryable(),
             WriteError::SegmentBuild(_)
             | WriteError::SeriesIdCollision(_)
-            | WriteError::SeriesValueKindMismatch(_) => false,
+            | WriteError::SeriesValueKindMismatch(_)
+            | WriteError::DeltaRefused(_) => false,
             WriteError::PartialWrite { inner, .. } => inner.is_retryable(),
         }
     }
 
+    /// Whether the transports answer this as the client's error (HTTP 400,
+    /// gRPC `INVALID_ARGUMENT`): a value-kind mismatch (ADR-0716 decision 5) or
+    /// a refused delta point (ADR-5698 decision 3), bare or as the `inner` of a
+    /// [`Self::PartialWrite`]. The wrapper counts too: a sibling shard's commit
+    /// does not make the refused part acceptable.
+    pub fn is_client_error(&self) -> bool {
+        match self {
+            WriteError::SeriesValueKindMismatch(_) | WriteError::DeltaRefused(_) => true,
+            WriteError::PartialWrite { inner, .. } => inner.is_client_error(),
+            WriteError::ShardUnavailable
+            | WriteError::AckTimeout
+            | WriteError::Abandoned(_)
+            | WriteError::SegmentBuild(_)
+            | WriteError::SeriesIdCollision(_)
+            | WriteError::StaleProvisioningView
+            | WriteError::BufferBudgetExceeded
+            | WriteError::PendingAckLimitReached
+            | WriteError::DeferralCapReached
+            | WriteError::BelowFormatFloor(_)
+            | WriteError::CompatRefused(_) => false,
+        }
+    }
+
     /// Whether the cause is [`Self::SeriesValueKindMismatch`], bare or as the
-    /// `inner` of a [`Self::PartialWrite`]. The transports answer it as a
-    /// client error (HTTP 400, gRPC `INVALID_ARGUMENT`; ADR-0716 decision 5).
-    /// The wrapper counts too: a sibling shard's commit does not make the
-    /// refused part acceptable.
+    /// `inner` of a [`Self::PartialWrite`].
     pub fn is_series_value_kind_mismatch(&self) -> bool {
         match self {
             WriteError::SeriesValueKindMismatch(_) => true,
@@ -238,6 +269,42 @@ mod tests {
     #[test]
     fn series_value_kind_mismatch_is_not_retryable() {
         assert!(!WriteError::SeriesValueKindMismatch("mismatch".into()).is_retryable());
+    }
+
+    /// Both delta refusals are the client's error and not retryable, bare and
+    /// inside a partial write, and their messages name rseg 8 and differ. The
+    /// retryable and the server-fault causes are not client errors.
+    #[test]
+    fn delta_refusals_are_client_errors_and_not_retryable() {
+        use crate::delta::DeltaRefusal;
+        let not_active = WriteError::from(DeltaRefusal::RsegNotActive { active: 7 });
+        let no_policy = WriteError::from(DeltaRefusal::NoActivationPolicy { writes: 7 });
+        assert_ne!(not_active.to_string(), no_policy.to_string());
+        for err in [not_active, no_policy] {
+            assert!(!err.is_retryable(), "{err}");
+            assert!(err.is_client_error(), "{err}");
+            assert!(!err.is_series_value_kind_mismatch(), "{err}");
+            assert!(
+                err.to_string().starts_with(
+                    "delta-temporality points need rseg version 8, which is not active"
+                ),
+                "{err}"
+            );
+            let partial = WriteError::PartialWrite {
+                inner: Box::new(err),
+                durable: Vec::new(),
+            };
+            assert!(partial.is_client_error());
+            assert!(!partial.is_retryable());
+        }
+        assert!(WriteError::SeriesValueKindMismatch("x".into()).is_client_error());
+        for err in [
+            WriteError::SegmentBuild("x".into()),
+            WriteError::SeriesIdCollision("x".into()),
+            WriteError::ShardUnavailable,
+        ] {
+            assert!(!err.is_client_error(), "{err}");
+        }
     }
 
     #[test]
