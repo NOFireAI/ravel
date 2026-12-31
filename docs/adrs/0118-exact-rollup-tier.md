@@ -807,6 +807,8 @@ A1, which follows ADR-4747's own rules.
 
 ### (f) Retention and late data
 
+(How the fold applies rule 1 is in the fold reading correction below.)
+
 **Rule.**
 
 1. **Retention.** A tombstone retires one ingest-hour bucket, and the
@@ -2093,7 +2095,8 @@ Refs: #5723, #118, #4821, #5060
 <!-- amendment-applies: sections="(a) The rollup object|(b) Eligibility|(c) No silent approximation|(d) Build, supersession and sweep|(e) Erasure and legal hold|Residuals|Test plan|Amendment (2026-12-30, #5723): the tier is built now, with the rules the read path needs and a verification plan" pointer="absent-object amendment" -->
 
 (Four statements of this amendment are corrected, and rule 8 gains one
-case, in the model correction below.)
+case, in the model correction below. How the fold reads rules 7 and 8 and
+decision (f) rule 1 is in the fold reading correction below.)
 
 Epic #5723. Wave 1 of the build found one hole in this ADR and settled
 three points it had left to task R1. This amendment closes the hole and
@@ -2547,3 +2550,31 @@ question 1, "build nothing of the tier yet". That answer was replaced on
 to (g) do not use the 40 % figure.
 
 Refs: #5776
+
+## Correction (2026-12-31, #5731): how the fold reads three rules
+
+<!-- amendment-applies: sections="Amendment (2026-12-30, #5723): a named rollup object the store no longer holds, and three results of task R1|(f) Retention and late data" pointer="fold reading correction" -->
+
+Task R4a built decision (d) rules 4, 6 and 7 and the PUT of rule 8 in the
+catalog fold (`crates/ravel-catalog/src/fold/rollup_carry.rs`). Three
+places needed a reading. Decided by the session that runs the epic, not by
+the owner.
+
+1. **Rule 7, "version or magic".** Only the version marks a manifest as
+   written by a newer build. ADR-4233 fixes a family's magic for good, so
+   an unknown magic is damage: the manifest is read a second time and then
+   unnamed, like one that fails its checksum. A manifest that lists a part
+   of a newer part version counts as a newer build's, and the fold fails.
+2. **Rule 8, the repeated PUT.** The rule and its added case give no bound
+   on "PUT again". The fold stops after four PUTs, fails, and leaves HEAD
+   as it was. The next fold starts over.
+3. **Decision (f) rule 1.** A retired hour anywhere in a day's source
+   ingest-hour range, both ends included, drops the day, even when every
+   coverage digest still matches. The builder has to refuse the same days
+   by the same test. Otherwise it rebuilds a day that the next fold drops.
+
+A case the ADR does not name: a manifest, or a listed key, that belongs to
+another tenant is an isolation breach (ADR-0050 section 2) and fails the
+fold.
+
+Refs: #5731, #5723
