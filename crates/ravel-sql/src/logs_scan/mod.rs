@@ -2043,6 +2043,11 @@ struct BlockMetrics {
     /// no entry for (ADR-2707 decision 5). Published once by partition 0.
     segments_pruned_by_key_index: Count,
     blocks_pruned_by_key_index: Count,
+    /// The width of the [`first_wave`] this execution chose, 0 for a scan with
+    /// no wave. A limit can fill before every partition has opened its wave
+    /// segment, so it is not a count of segments opened. Published once by
+    /// partition 0.
+    first_wave_segments: Count,
     /// The tier-2 router's figures and the plan's SKIP_IDX drops (ADR-3692
     /// decision 4), one global counter each under
     /// [`crate::spans_scan::METRIC_KEY_INDEX_FIGURES`], registered only for a
@@ -2259,6 +2264,8 @@ impl BlockMetrics {
                 .counter("segments_pruned_by_key_index", partition),
             blocks_pruned_by_key_index: MetricBuilder::new(metrics)
                 .counter("blocks_pruned_by_key_index", partition),
+            first_wave_segments: MetricBuilder::new(metrics)
+                .counter("first_wave_segments", partition),
             fast_path_whole_object_segments: MetricBuilder::new(metrics)
                 .counter("fast_path_whole_object_segments", partition),
             fast_path_ranged_segments: MetricBuilder::new(metrics)
@@ -4330,6 +4337,9 @@ impl ExecutionPlan for LogsScanExec {
                                 self.first_wave_max_object_bytes,
                             )
                         });
+                        if partition == 0 {
+                            blocks.first_wave_segments.add(wave.len());
+                        }
                         wave_then_share(
                             &self.segments,
                             wave,
