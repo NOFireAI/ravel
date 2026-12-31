@@ -28,10 +28,10 @@ pub const DRAINED_STAMP_NS: i64 = i64::MIN;
 /// Why a live-set read skipped a sibling's registry record (ADR-1918 decision
 /// 4, ADR-3130 decision 4). Rendered as the closed `reason` label of
 /// `ravel_query_worker_record_rejects_total` and
-/// `ravel_maintain_worker_record_rejects_total`. A key that is not a UUID and
-/// a record skipped before the GET because its LIST modification time is
-/// outside the liveness window are not rejects. Serializes as
-/// [`reason`](Self::reason).
+/// `ravel_maintain_worker_record_rejects_total`. A key that is not a UUID, a
+/// record skipped before the GET because its LIST modification time is outside
+/// the liveness window, and a verified record stamped [`DRAINED_STAMP_NS`] are
+/// not rejects. Serializes as [`reason`](Self::reason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordReject {
