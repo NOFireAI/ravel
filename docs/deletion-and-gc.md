@@ -1167,9 +1167,10 @@ marker (ADR-2993, erasure amendment):
   no day: a stale day holds a request until every bucket in its ingest-hour
   range is retired
   (`a_stale_day_holds_until_every_bucket_in_its_range_is_retired`). The check is
-  in the shipping maintain loop. A fold carries a named manifest forward, and no
-  code path of this build creates the first one, so until the rollup builder
-  lands the condition reads HEAD and holds nothing on a manifest.
+  in the shipping maintain loop. A fold carries a named manifest forward. The
+  rollup build pass, `Catalog::build_rollups`, is the one code path that creates
+  a first one, and no server path calls it yet, so on a running deployment the
+  condition reads HEAD and holds nothing on a manifest.
 
   The question whether HEAD names such an object is
   asked per supersession chain and per request id, as the superseded-input

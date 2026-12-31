@@ -4796,7 +4796,8 @@ impl Catalog {
     ///
     /// `now_ns` and `folder_id` are always caller-supplied: this crate never
     /// reads a clock or generates randomness. `folder_id` should be a fresh
-    /// UUIDv4 per folder process start (proto/ravel/catalog.proto,
+    /// UUIDv4 per folder process start, and `now_ns` a new reading for each
+    /// fold: together they make HEAD's bytes new (proto/ravel/catalog.proto,
     /// `SnapshotHead.folder_id`).
     ///
     /// Compaction and retention are folded in from the same per-bucket

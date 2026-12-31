@@ -633,7 +633,7 @@ and fetches no part.
 
 The line `rollups (field 14):` names the metrics rollup manifest of this
 HEAD: its key, blake3 and size. It reads `ABSENT` when HEAD names none. No
-release builds a rollup yet, so expect `ABSENT`.
+server process builds a rollup yet, so expect `ABSENT`.
 
 When HEAD names a manifest, the report lists it after the snapshot parts:
 

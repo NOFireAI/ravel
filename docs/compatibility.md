@@ -83,13 +83,13 @@ public beside it; a constant marked crate-private is not public at all.
 | Derived-index container (count index, kind 1) | `<signal>/cidx/…cidx` | container {1}, kind {1}, count-index grammar {1} | nothing at the baseline 0; at 1, compaction and `migrate` write an index for an RLOG output whose builder finished, when `count_index_build` is on, which `ravel-server` sets by default and `ravel-cli` sets only for `maintain migrate --reencode-compaction-parts --count-index-build` (ADR-5255 decision 12) | derived; converges as A does, by retention and rewrites (ADR-5255) | `didx` | `ravel_catalog::compat::FAMILY_DIDX`, `DIDX_CONTAINER_VERSIONS`, `BASELINE_ZERO_FAMILIES`; `ravel_codec::didx::CONTAINER_VERSIONS`, `CONTAINER_VERSION_1`, `COUNT_INDEX_KIND`, `COUNT_INDEX_GRAMMAR_VERSION` |
 | Erasure request, completion | `del/` | {1} | 1, whatever `rewrite-record`'s active version: the writers stamp `FORMAT_VERSION` | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION` |
 | Retention tombstone | `retire.tmb` | {1} | 1 | C, immutable | `retention-tombstone` | `ravel_commit::record::TOMBSTONE_FORMAT_VERSION` |
-| Catalog HEAD | `catalog/<signal>/HEAD` | {1,2,3} | by content: 2 only when a part ref carries a retired hour; 3 is the version of a HEAD that names a rollup manifest, which a fold writes only over a HEAD that already names one | B | `catalog-head` | `ravel_catalog::HEAD_FORMAT_VERSIONS`, `HEAD_FORMAT_VERSION_1`, `HEAD_FORMAT_VERSION_2`, `HEAD_FORMAT_VERSION_3`, `HEAD_FOLD_MAX_WRITE_VERSION` |
+| Catalog HEAD | `catalog/<signal>/HEAD` | {1,2,3} | by content: 2 only when a part ref carries a retired hour; 3 is the version of a HEAD that names a rollup manifest, which a rollup build pass writes, and a fold only over a HEAD that already names one | B | `catalog-head` | `ravel_catalog::HEAD_FORMAT_VERSIONS`, `HEAD_FORMAT_VERSION_1`, `HEAD_FORMAT_VERSION_2`, `HEAD_FORMAT_VERSION_3`, `HEAD_FOLD_MAX_WRITE_VERSION` |
 | `.csnap` part | catalog part | {1} | 1 | B | `csnap` | `ravel_catalog::VERSION` |
 | `.npost` part | catalog part | {1} | 1 | B | `npost` | `POSTINGS_VERSION`, crate-private in `ravel-catalog`'s `snapshot_format` |
 | `.cstat` object | catalog part | {3} | 3 | B | `cstat` | `COLUMN_STATS_ACCEPTED_READ_VERSIONS`, crate-private in `ravel-catalog`'s `snapshot_format` |
 | `.kidx` leaf | catalog part | {1,2,3}: 1 for every signal but logs, 2 for every signal, 3 for metrics only | 2 | B | `kidx` | `ravel_catalog::KEY_INDEX_LEAF_FORMAT_VERSION`, `KEY_INDEX_LEAF_FORMAT_VERSION_1`, `KEY_INDEX_LEAF_FORMAT_VERSION_3`, `KEY_INDEX_LEAF_FORMAT_VERSIONS_KNOWN` |
-| `.rday` rollup part | `catalog/m/idx/` | {1}; no query reads one yet | nothing: this build has no writer | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_PART_FORMAT_VERSION`; `ravel_catalog::compat::FAMILY_ROLLUP`, `ROLLUP_FAMILY_VERSIONS` |
-| `.rroot` rollup manifest | `catalog/m/idx/` | {1}; no query reads one yet | 1, by a fold that drops days from a manifest HEAD already names; no code path creates a first one | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_MANIFEST_FORMAT_VERSION` |
+| `.rday` rollup part | `catalog/m/idx/` | {1}; no query reads one yet | nothing with `rollup` at 0; 1 with `rollup` at 1 and `catalog-head` at 3, by `Catalog::build_rollups`, which no server path calls yet | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_PART_FORMAT_VERSION`; `ravel_catalog::compat::FAMILY_ROLLUP`, `ROLLUP_FAMILY_VERSIONS` |
+| `.rroot` rollup manifest | `catalog/m/idx/` | {1}; no query reads one yet | 1, by `Catalog::build_rollups` under the same condition, and by a fold that drops days from a manifest HEAD already names, whatever `rollup` is at | derived (ADR-0118) | `rollup` | `ravel_catalog::ROLLUP_MANIFEST_FORMAT_VERSION` |
 | `sys/compat` | `sys/compat` | {1} | 1 | C, CAS-mutable | none | `ravel_catalog::compat::COMPAT_FORMAT_VERSION`, `COMPAT_MIN_READ_VERSION`, `COMPAT_MAX_READ_VERSION` |
 | Provisioning record | `t/<h>/<signal>/prov` | {1,2,3,4} | 3; 4 when it carries `compat_epoch` or `compat_fenced_unix_ns`, or was already at 4 | C, CAS-mutable | none | `ravel_catalog::PROVISIONING_FORMAT_VERSION`, `PROVISIONING_FENCED_FORMAT_VERSION`, `PROVISIONING_MIN_READ_VERSION`, `PROVISIONING_MAX_READ_VERSION` |
 | Tenant config | `t/<h>/config` | {1,2,3,4,5} | by content: 2; 3, 4 and 5 behind the storage-layout opt-in, 5 for a record that carries a declared log body path (ADR-5699) | C, CAS-mutable | none | `ravel_catalog::TENANT_CONFIG_FORMAT_VERSION`, `TENANT_CONFIG_MIN_READ_VERSION`, `TENANT_CONFIG_MAX_READ_VERSION`, `TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION`, `TENANT_CONFIG_KEY_INDEX_WRITER_VERSION`, `TENANT_CONFIG_BODY_PATH_WRITER_VERSION` |
@@ -137,7 +137,7 @@ not change what it writes.
 | Class B, catalog | `csnap`, `npost`, `cstat`, `kidx`, `catalog-head` | at or below the active version, which is a ceiling | no certificate; the release that drops a catalog version rebuilds parts below its window from commit records on its first fold |
 | Content-versioned ceiling | `catalog-head`, `compaction-record`, `rewrite-record` | the version the object's content needs, at or below the active version | as for the family's class; the record families' older readers are never retired, since a record is never rewritten (ADR-5255 decision 6 keeps the rewrite record's version-1 reader) |
 | Ceiling with no certificate and no rebuild | `didx` | the active container version, or nothing: with writable set {0, 1}, an answer of 0 or a refusal writes no index | no certificate and no rebuild, because the fold cannot rebuild an index from commit records; a release that drops a container version leaves those indexes `incompatible`, and their outputs scan until retention or a rewrite replaces them (ADR-5255 decision 6) |
-| Read, not built | `rollup` | no part and no first manifest: `ravel_catalog::build_rollup_day` computes a day's parts, and no production code calls it or stores its output. A fold that drops days from a named manifest writes the shorter one at version 1 and asks for `catalog-head` at 3, not for `rollup`. `rollup_gate` answers whether a rollup may be built and named, true only with `rollup` at 1 and `catalog-head` at 3, and no production code calls it | nothing to retire |
+| Gate with no certificate and no rebuild | `rollup` | nothing at the baseline 0. `Catalog::build_rollups` asks `rollup_gate` before any request, and the gate is open only with `rollup` at 1 and `catalog-head` at 3; it then writes parts and manifests at version 1. No server path calls it yet. A fold that drops days from a named manifest writes the shorter one at version 1 and asks for `catalog-head` at 3, not for `rollup` | nothing to retire: version 1 is the only one |
 | Immutable record, single version | `commit-record`, `retention-tombstone` | the active version | never: an immutable record is never rewritten, so its older versions never converge |
 
 The ceiling rule (ADR-4233 ceiling amendment): for a ceiling family a writer
@@ -181,10 +181,11 @@ fence for the family.
 `compat activate` takes a narrower set, the versions this build writes
 (`WritableVersions::current`), and refuses any other with `NotWritable`. On
 `main` that set is each family's baseline alone, except `rseg` {7, 8},
-`compaction-record` {1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so activating `kidx` or
-`catalog-head` at 3 is refused although a fold would accept 3 as active. The
-set of `rollup` is empty, since no production code of this build writes a
-rollup part or a first manifest, so activating it is refused as well. Outside the `format-drill` test feature `rseg` is the only
+`compaction-record` {1, 2, 3}, `rewrite-record` {1, 2}, `didx` {1}, `catalog-head` {2, 3} and `rollup` {1}, so activating `kidx` at
+3 is refused although a fold would accept 3 as active. `catalog-head` 3 and
+`rollup` 1 are in it for `Catalog::build_rollups`; `compat init` still writes 2
+for `catalog-head` and no entry for `rollup`
+(`catalog_head_3_then_rollup_1_activate_in_that_order_only`). Outside the `format-drill` test feature `rseg` is the only
 class A family with a version above its baseline to activate. `compat activate`
 refuses version 0 for any family (`ZeroTarget`). For a baseline-0 family the
 record has no entry for, it inserts the entry at version 1; for any other
@@ -197,7 +198,8 @@ command (ADR-5255 decision 6): `rewrite-record` at 2 needs
 From a store at the baseline the order is therefore `compaction-record` 2,
 then 3, then `rewrite-record` 2, then `didx` 1. The third is `rollup` at 1,
 which needs `catalog-head` active at 3
-(`rollup_family_starts_at_zero_and_needs_catalog_head_three`), the only HEAD
+(`rollup_family_starts_at_zero_and_needs_catalog_head_three`,
+`catalog_head_3_then_rollup_1_activate_in_that_order_only`), the only HEAD
 version that can name a rollup manifest. `rewrite-record` 2 waits for
 `compaction-record` 3 because a build older than the release that introduced
 `didx` writes only `rewrite-record` 1, so with `rewrite-record` active at 2
@@ -239,12 +241,35 @@ Readers first, then activations, then a writer (ADR-0118):
    what the manifest lists and its erasure completion check compares the
    manifest's digests with the HEAD's entries. Its folds carry a named manifest
    forward and drop the days that are no longer current
-   ([catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)).
-2. Activate `catalog-head` at 3. This build's `compat activate` refuses it
-   (`NotWritable`), because no command or code path of this build creates a
-   first manifest; the release that ships the builder raises that.
-3. Activate `rollup` at 1.
-4. Turn the writer on. No release has one.
+   ([catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)). Release 0.41.0
+   is not such a build: it reads HEAD version 3, but its fold refuses to replace
+   a HEAD that names a manifest, so with one such process folding a tenant the
+   tenant's metrics HEAD stops advancing while that process is the one that
+   folds. Every fold process has to run a build whose fold carries a named
+   manifest forward before step 3.
+2. Activate `catalog-head` at 3. Nothing is built yet, and a fold still writes
+   version 1 or 2 over a HEAD that names no manifest
+   (`a_build_that_reads_head_three_still_folds_below_catalog_head_three`). This
+   step cannot be undone: see "Rolling back from HEAD version 3" below.
+3. Activate `rollup` at 1. `compat activate` refuses it before step 2
+   (`PrerequisiteNotActive`).
+4. Turn the writer on. The writer is `Catalog::build_rollups`. No server path,
+   schedule or command calls it yet, so there is nothing to turn on in this
+   build, and steps 2 and 3 alone build nothing.
+
+What a fold and a build pass do at each state
+(`at_catalog_head_3_and_rollup_0_a_named_manifest_is_carried_and_nothing_built`,
+`carrying_a_manifest_needs_catalog_head_three_and_other_folds_do_not`,
+`a_closed_gate_issues_no_request`):
+
+| `catalog-head` | `rollup` | A fold, HEAD names no manifest | A fold, HEAD names a manifest | A build pass |
+|---|---|---|---|---|
+| 2 | 0 | writes HEAD 1 or 2 | fails before any PUT | no request |
+| 3 | 0 | writes HEAD 1 or 2 | carries it at HEAD 3 | no request |
+| 3 | 1 | writes HEAD 1 or 2 | carries it at HEAD 3 | builds, and writes HEAD 3 when it names a day |
+
+`rollup` at 1 with `catalog-head` at 2 is a state `compat activate` does not
+reach; the gate is closed there as well. No command lowers `rollup` to 0 again.
 
 ## Reader and writer versions under `sys/compat`
 
@@ -411,8 +436,8 @@ manifest:
   goes back to version 1 or 2 when the last day drops
   (`dropping_the_last_day_leaves_head_naming_no_manifest`), or when the store no
   longer holds a usable manifest (`the_fold_drops_a_manifest_the_store_lost`,
-  `an_unusable_manifest_is_unnamed_after_a_second_read`). Nothing adds a day
-  back: no command or code path of this build creates a manifest;
+  `an_unusable_manifest_is_unnamed_after_a_second_read`). A build pass adds days
+  back when `rollup` is active at 1, and no server path calls one yet;
 - its catalog sweep keeps the manifest and the parts it lists
   (`the_sweep_protects_every_object_a_named_manifest_lists`), and deletes
   nothing while it cannot read the manifest;
@@ -457,11 +482,12 @@ HEADs. A build that reads version 3 and predates the carry, though, refuses to
 replace a HEAD that names a manifest, so its folds of that tenant's metrics
 write nothing until this build or a later one folds it again.
 
-No command or code path creates a first manifest yet, and `rollup_gate` is closed to a writer
-that asks it until `catalog-head` is active at 3
-(`rollup_gate_is_closed_below_catalog_head_three`). Before that activation no
-HEAD is at 3, provided every writer asks the gate, and rolling back needs no
-step for the HEADs.
+`Catalog::build_rollups` is the one code path that names a first manifest. It
+asks `rollup_gate`, which is closed until `catalog-head` is active at 3
+(`rollup_gate_is_closed_below_catalog_head_three`), so before that activation no
+HEAD is at 3 and rolling back needs no step for the HEADs. After it, and until a
+build pass has named a day, no HEAD is at 3 either, and the activation alone
+stands in the way.
 
 Activation never lowers a version, and no command lowers one. A deleted or
 rolled-back `sys/compat` is restored from bucket versioning.
