@@ -116,7 +116,9 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 const SCRAPE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Pushes the fleet admission reconcile tick, which PUTs this process's
-/// usage record, and the store probe out past any run's measured region.
+/// usage record, and the store probe out past any run's measured region. The
+/// gateway's own process record has no such setting: it is PUT at start and
+/// every 60 s after that.
 const BACKGROUND_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// The server's post-Snappy Remote Write cap, used for the body check.
