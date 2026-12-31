@@ -923,9 +923,6 @@ per-tenant label. There are three exceptions:
 - The fragment capability reject counter also carries a `reason` label.
 - `ravel_query_worker_record_rejects_total` renders with the family, beside
   the fragment capability reject counter, and also carries a `reason` label.
-- `ravel_query_worker_heartbeat_write_failures_total` and
-  `ravel_query_worker_registry_read_failures_total` render with the family
-  too, with no label besides `mode`.
 
 `ravel_sql_slice_rejects_total` and `ravel_sql_slice_tls_dials_total` are
 listed here because they count the slice fetches of the SQL lane, but they are
