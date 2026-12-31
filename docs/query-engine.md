@@ -3642,7 +3642,10 @@ through: `admit(&snapshot, &origins, &config)` for the sealed-count check,
 `request_budget_exceeded(requests, budget)` for the incremental budget check,
 where `budget` is a `RequestBudget` pairing the limit with that resolve's
 fold-lag verdict (a bare `RequestLimit` converts in and blames nothing).
-`QueryEngine::resolve_bounded` (`engine.rs`) is the call site for PromQL; the
+On the PromQL side the resolve and the admission are two steps:
+`QueryEngine::resolve_unadmitted` (`engine.rs`) returns the segments inside an
+`UnadmittedSnapshot`, and each of its callers calls `admit_all` on the result
+at once, before the request-budget check that follows the resolve. The
 SQL executor, the six SQL signal table providers, and the exemplars state moved onto
 the same seam; no site still runs a pre-ADR-0073 per-surface check.
 
@@ -4786,7 +4789,7 @@ It is recorded at existing funnels only, never at scattered call sites:
   every catalog-side store call `Catalog::resolve` makes on the query's
   behalf: `s3_requests`/`s3_bytes` for the resolve LISTs and GETs, plus
   `cache_hits`/`cache_misses`/`cache_bytes` for the record cache.
-  `QueryEngine::resolve_bounded` calls `resolve_pruned_with_accounting`
+  `QueryEngine::resolve_unadmitted` calls the catalog's accounted resolve
   with the same handle the query attempt reports, so these counters are
   live in the snapshot today, not zero.
 
@@ -5017,7 +5020,7 @@ phase they cover: `catalog_resolve` (`Catalog::resolve_impl` in
 (`build_scalar_decodes`/`build_histogram_decodes`), `evaluate` (wrapping
 the evaluator call in `instant_inner`/`range_inner`). `catalog_resolve`
 lives on the catalog's own resolve body rather than ravel-query's
-`resolve_bounded` wrapper, so every caller of `Catalog::resolve*` gets it,
+`resolve_unadmitted` wrapper, so every caller of `Catalog::resolve*` gets it,
 including ravel-sql's executor, which calls
 `resolve_pruned_with_accounting` directly and never reaches the ravel-query
 wrapper.
@@ -6784,7 +6787,7 @@ leftover request, so the model is one round too many. The same sliding
   `exhaustive_scan` (every listed segment in the resolved window was
   opened), or `unclassified` (the lane's own resolve carries no signal this
   crate can use to tell a pruned fetch from a full scan). The log lane
-  always reports `unclassified`: `resolve_bounded` always resolves
+  always reports `unclassified`: `resolve_unadmitted` always resolves
   `Signal::Logs` with `name_filter: None` (ADR-1103's log discovery has no
   name-postings filter to prune against), so `Snapshot::segments_pruned` is
   structurally always 0 for that lane no matter how narrow the resolved
