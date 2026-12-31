@@ -1044,8 +1044,9 @@ fn oidc_subject(value: Option<&serde_json::Value>) -> Result<Subject, SubjectDro
 ///
 /// - `--mtls-enabled` and `--mtls-listener` must be set together; either alone
 ///   fails startup.
-/// - `--mtls-listener` must not equal `--listen-http` or `--listen-grpc`, and
-///   must not equal `--fragment-listener`.
+/// - `--mtls-listener` must not equal another listener's address, nor overlap
+///   the address of another listener that the process binds (`0.0.0.0` beside
+///   a specific IPv4 address on one port).
 /// - `--mtls-listener` must bind a loopback address unless
 ///   `--mtls-trust-forwarded-header` is also passed (issue #1703). Loopback is
 ///   the one bind where the topology itself proves only a local proxy can
