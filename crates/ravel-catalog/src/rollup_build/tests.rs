@@ -689,8 +689,8 @@ async fn a_run_with_a_provenance_column_beside_one_without() {
     );
     // Written at 20: loses to the column's 30 at 2 and to the run's 25 at 3
     // and 4, beats the column's 10 at 1. Under the first run's own write, 10,
-    // it wins at 2 as well.
-    let late = floats(&[(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0)]);
+    // it wins at 2 as well, and its 50.0 there is the maximum.
+    let late = floats(&[(1, 1.0), (2, 50.0), (3, 3.0), (4, 4.0)]);
     let built = build_day(&[compacted, l0((20, 1, 9), vec![(1, late)])]).await;
     let row = float_row(&stored_series(&built.parts)[&series_id(1)], 0);
     assert_eq!(row.sample_count, 4);
