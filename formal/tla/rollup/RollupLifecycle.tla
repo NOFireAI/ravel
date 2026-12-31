@@ -388,11 +388,15 @@ Restart(r) == IF r.cov = {} THEN IdleWorker
 \* cannot come back is lost now, except for the manifest PUT it can still make. A
 \* version can come back only while HEAD has the same writer id: no other write
 \* carries that id. And a built day no later HEAD can have is given up.
+\* A lost version is replaced by Plain, which HEAD never is. Two states that View
+\* takes as equal then differ in no value by which TLC orders the workers for
+\* SYMMETRY, so the number of distinct states does not depend on the run.
 Settle(r, h) ==
-    LET lost  == /\ r.ver # NoContent
-                 /\ r.ver.writer # h.writer
-                 /\ r.pc \notin {"judging", "storing"}
-        after == IF lost THEN Restart(r) ELSE r
+    LET lost  == r.ver # NoContent /\ r.ver.writer # h.writer
+        after == IF ~lost THEN r
+                 ELSE IF r.pc \in {"judging", "storing"}
+                 THEN [r EXCEPT !.ver = Plain]
+                 ELSE Restart(r)
     IN  IF ~Reduced THEN r
         ELSE IF after.pc = "part" /\ \A c \in after.cov : PastOf(c, h.ents)
         THEN IdleWorker ELSE after

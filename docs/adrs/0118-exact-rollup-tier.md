@@ -1066,7 +1066,8 @@ the tier as a whole.
 ## Residuals
 
 (Residual 10 is closed, and residuals 11 to 13 are added, in the
-absent-object amendment below.)
+absent-object amendment below. Residual 14 is added in the model correction
+below.)
 
 1. **`M_day` is unknown.** The dictionary and series-metadata bytes per day
    decide the rollup phase's wire bytes; no figure exists (decision (g)).
@@ -1825,7 +1826,8 @@ ADR-4747.
 
 (`NamedPartsExist`, its mutant and workload scenario 5 are replaced, and the
 wording of `NoErasedValueServedAfterDone` is widened, in the absent-object
-amendment below.)
+amendment below. The model's builder steps, its HEAD version and one more
+invariant are in the HEAD version correction below.)
 
 The model, the properties and the workload follow the method of ADR-4326:
 a TLA+ area under `formal/tla/`, a traceability table that
@@ -2481,13 +2483,13 @@ Refs: #5723, #5726, #5728
 
 ## Correction (2026-12-30, #5779): what the model of the absent-object amendment found
 
-<!-- amendment-applies: sections="Amendment (2026-12-30, #5723): a named rollup object the store no longer holds, and three results of task R1" pointer="model correction" -->
+<!-- amendment-applies: sections="Amendment (2026-12-30, #5723): a named rollup object the store no longer holds, and three results of task R1|Residuals" pointer="model correction" -->
 
 Task V4 modelled the amendment above with the sweep as shipped
-(`formal/tla/rollup/`). All ten safety properties hold. The model
-corrects four statements and finds one case rule 8 does not cover. Like
-the amendment, this was decided by the session that runs the epic and not
-by the owner.
+(`formal/tla/rollup/`). All ten safety properties hold (the HEAD version
+correction below counts eleven). The model corrects four statements and
+finds one case rule 8 does not cover. Like the amendment, this was decided
+by the session that runs the epic and not by the owner.
 
 1. **The liveness property.** "A HEAD-named object the store does not
    hold is eventually named by no HEAD" is false as worded. The sweep
@@ -2604,7 +2606,8 @@ parts and the manifest, and CASes a copy of the HEAD that is current then. The
 copy differs in field 14, `folder_id` and the format version its content gives,
 and in nothing else
 (`naming_changes_only_the_reference_the_writer_id_and_the_version`). The model
-of the absent-object amendment checked this form.
+of the absent-object amendment checked this form (in part: see the HEAD version
+correction below).
 
 It costs one HEAD write for each pass that names or drops a day, whatever the
 number of days, and none for a pass that changes nothing. A fold in flight at
