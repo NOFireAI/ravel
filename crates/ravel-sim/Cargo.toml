@@ -23,5 +23,12 @@ tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 
+[dev-dependencies]
+# tests/rollup_build_e2e.rs: the erasure request it stores and the snapshot
+# entries it reads, the builder's memory budget, and content hashes.
+ravel-proto = { workspace = true }
+ravel-memory = { workspace = true }
+blake3 = { workspace = true }
+
 [lints]
 workspace = true

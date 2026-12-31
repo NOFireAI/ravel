@@ -30,7 +30,7 @@ t/<tenant_hash>/catalog/<signal>/HEAD                                    head po
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.npost         name postings (immutable)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.cstat         column statistics (immutable; ADR-0850, ADR-0942, ADR-1413)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.kidx          per-part key-index leaf (immutable; ADR-2707)
-t/<tenant_hash>/catalog/m/idx/<day>.<hash16>.rday                        rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; no writer yet, see "Rollup objects")
+t/<tenant_hash>/catalog/m/idx/<day>.<hash16>.rday                        rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; nothing PUTs one yet, see "Rollup objects")
 t/<tenant_hash>/catalog/m/idx/<watermark>.<hash16>.rroot                 rollup manifest (immutable; ADR-0118; a fold writes a shorter one when it drops a day, none writes the first, see "Rollup objects")
 t/<tenant_hash>/pq/grants                                               Parquet table location grants record (CAS whole-record replace, format_version 1; ADR-2040 D1)
 t/<tenant_hash>/pq/t/<table>/v/<version:020>.pqm                        Parquet table manifest version (CreateIfAbsent, immutable, newest version is the table; ADR-2040 D1)
@@ -2934,10 +2934,11 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 
 **What exists.** This build has the HEAD field, both codecs, the key helpers
 (`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
-activation family and its gate (`ravel_catalog::compat::rollup_gate`). No
-production code builds a rollup part or a first manifest, and nothing calls the
-gate. The one rollup object a production path PUTs is a manifest with fewer
-days than the one HEAD already names, by a fold (below).
+activation family and its gate (`ravel_catalog::compat::rollup_gate`), and a
+function that computes the parts of a day, `ravel_catalog::build_rollup_day`
+(below). Nothing calls that function or the gate, and no production code
+encodes a first manifest. The one rollup object a production path PUTs is a
+manifest with fewer days than the one HEAD already names, by a fold (below).
 The catalog sweep and the erasure completion check, both in ravel-maintain,
 GET the manifest that a HEAD names, and no `.rday` part. `ravel-cli catalog
 inspect` GETs the manifest and the header of each part it lists, and
@@ -3062,12 +3063,62 @@ names a first one:
   a retention tombstone is not judged. See
   [deletion-and-gc.md](deletion-and-gc.md).
 
+**How a day's parts are computed.** `ravel_catalog::build_rollup_day` takes one
+day and the snapshot parts one HEAD names, reads the day's source segments and
+returns the encoded parts, the `RollupDay` a manifest would list, and what the
+build cost. It PUTs nothing and has no production caller.
+
+- **Sources.** The entries the rule below gives for the day's 24 hours, each
+  object read with one GET. The digests of the returned day come from the same
+  call that chose them
+  (`the_day_s_digests_are_those_of_the_sources_it_read`), and
+  `min_ingest_hour` and `max_ingest_hour` are the range of their
+  `ingest_hour_bucket`. An object whose blake3, footer identity, size or sample
+  time range is not what its entry says is an error
+  (`a_source_that_does_not_match_its_entry_is_an_error`).
+- **Rows.** The runs of a series from every source are merged as a query merges
+  them, with the priorities the query engine reads for each run
+  (`two_l0_objects_whose_clocks_disagree_pick_the_query_s_winner`,
+  `a_compacted_run_with_a_provenance_column_keeps_its_own_priorities`). Samples
+  of other days are dropped after the merge and staleness markers after that
+  (`a_marker_that_wins_its_timestamp_removes_the_sample_from_the_row`). An hour
+  with no sample left has no row, and a series with no row is in no part.
+  `crates/ravel-sim/tests/rollup_build_e2e.rs` compares every served row of the
+  exact acceleration matrix with the query engine's answer over the same
+  objects, by bit pattern.
+- **Parts.** Series are in id order. A part closes when the next series could
+  take it past the caller's byte ceiling, a series is in one part only, and one
+  larger than the ceiling has a part of its own
+  (`parts_are_cut_at_the_byte_ceiling_and_never_inside_a_series`). The same
+  sources give the same bytes and keys (`building_twice_gives_the_same_bytes`).
+  Each part is decoded again and compared with what was encoded before it is
+  returned.
+- **A day that is not built.** The result names one of these reasons, and the
+  day is read raw:
+
+  | Reason | When | Test |
+  |---|---|---|
+  | `DeltaSeries` | a source holds a series of a delta value kind, on whatever day its samples lie | `a_day_with_a_delta_series_is_not_built` |
+  | `FetchCeiling` | the sources' `object_size` sum passes the caller's ceiling; decided before the first GET | `a_day_above_the_fetch_ceiling_is_not_built_and_reads_nothing` |
+  | `CountOutOfRange` | a count of a row does not fit its 4 bytes | `a_count_above_four_bytes_is_a_reason_not_to_build` |
+  | `NoSource`, `NoRows` | no entry overlaps the day, or no sample of it is left | `a_day_with_no_source_or_no_row_is_not_built` |
+  | `RetiredHour` | an ingest hour in the range the day's sources sit in, both ends included, is retired; the fold drops such a day by the same test | `a_day_with_a_retired_hour_in_its_source_range_is_not_built` |
+
+- **What the caller checks.** The function cannot see a pending erasure
+  request, whether the day is settled, or whether `sys/compat`
+  lets this build write rollup objects. Exemplars are not part of a rollup, and
+  the function does not read them.
+- **Memory.** It holds the source objects' bytes and catalogs, the samples of
+  one series, and the open part, charged to the caller's memory budget, and
+  never the decoded samples of the day (`a_day_is_never_materialised`).
+
 **Which entries an event hour is computed from.** One function answers this for
 the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`
-(`the_completion_check_uses_the_catalog_coverage_helper`). It takes every entry
-of every part HEAD names, whatever its shard, whose event-time bounds overlap
-the hour, less the entries of an ingest hour the part's reference lists in
-`retired_hours`, and counts equal content hashes once
+(`the_completion_check_uses_the_catalog_coverage_helper`), and
+`build_rollup_day` uses the same rule. It takes every entry of every part HEAD
+names, whatever its shard, whose event-time bounds overlap the hour, less the
+entries of an ingest hour the part's reference lists in `retired_hours`, and
+counts equal content hashes once
 (`sources_are_an_ascending_set_over_every_part_and_shard`,
 `an_entry_of_a_retired_hour_is_no_source`). An event hour `k` is left-open and
 right-closed, `(kH, (k+1)H]`: an entry whose maximum event time is exactly `kH`

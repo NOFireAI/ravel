@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d33b6ae48aa0875704224ecdfec57c273346f54edc9ddb8fb8cde8fc36bf64d9 # shrinks to writes = [GeneratedWrite { layout: Column, created: 1, epoch: 2, series: [(3, Scalar([Sample { ts_ns: 1728003600000000002, value: 0.0 }]))] }, GeneratedWrite { layout: L0, created: 1, epoch: 1, series: [(3, Scalar([Sample { ts_ns: 1728003600000000002, value: 1.0 }]))] }]
