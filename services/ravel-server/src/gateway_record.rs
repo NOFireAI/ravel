@@ -177,13 +177,15 @@ mod tests {
 
     use super::*;
 
-    /// A drain that begins at its deadline writes no stamp, and still stops the
-    /// heartbeats; one that begins before it writes the stamp.
+    /// A drain that begins at its deadline writes no stamp, also when the task
+    /// has ended and there is nothing to wait for, and still stops the
+    /// heartbeats. One that begins before its deadline writes the stamp.
     #[tokio::test(start_paused = true)]
     async fn a_drain_with_no_time_left_writes_no_stamp_and_stops_the_heartbeats() {
-        for (left, want) in [
-            (Duration::ZERO, 7),
-            (Duration::from_secs(1), DRAINED_STAMP_NS),
+        for (left, ended, want) in [
+            (Duration::ZERO, false, 7),
+            (Duration::ZERO, true, 7),
+            (Duration::from_secs(1), false, DRAINED_STAMP_NS),
         ] {
             let store = Arc::new(MemoryStore::new());
             let clock = FixedClock::new(7);
@@ -195,13 +197,20 @@ mod tests {
                 Arc::new(clock.clone()),
             );
             tokio::time::sleep(Duration::from_millis(1)).await;
+            if ended {
+                heartbeat.task.abort();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             heartbeat.drain(Instant::now() + left).await;
             clock.set(8);
             tokio::time::sleep(3 * DEFAULT_HEARTBEAT_INTERVAL).await;
             let record = store.get(&gateway_worker_key(&id), GetRange::Full).await;
             let record: Record =
                 prost::Message::decode(record.expect("a record").data).expect("the record decodes");
-            assert_eq!(record.heartbeat_unix_ns, want, "{left:?} left");
+            assert_eq!(
+                record.heartbeat_unix_ns, want,
+                "{left:?} left, ended={ended}"
+            );
         }
     }
 }
