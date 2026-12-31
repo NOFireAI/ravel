@@ -1787,6 +1787,15 @@ impl Catalog {
         }
     }
 
+    /// [`Catalog::store`] as an owned handle, for work a fold moves to another
+    /// thread: the task-local that picks the handle is not set there.
+    pub(crate) fn store_handle(&self) -> Arc<dyn ObjectStoreBackend> {
+        match &self.fold_store {
+            Some(fold) if IN_FOLD.try_with(|()| ()).is_ok() => Arc::clone(fold),
+            _ => Arc::clone(&self.store),
+        }
+    }
+
     /// `pub(crate)`: lets `snapshot_resolve`
     /// share the decoded-HEAD cache from its own `impl Catalog` block.
     pub(crate) fn head_cache(&self) -> &HeadCache {

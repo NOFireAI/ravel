@@ -1,6 +1,8 @@
 //! How a fold carries the rollup manifest of the HEAD it replaces into the
 //! HEAD it writes (ADR-0118 decision (d) rules 4, 6 and 7), and the verified
-//! create-if-absent PUT of a rollup object (rule 8).
+//! create-if-absent PUT of a rollup object (rule 8). The builder
+//! (`rollup_builder`) reads the manifest, judges a day and PUTs an object with
+//! the same three functions.
 //!
 //! A fold only ever removes days here. It names a manifest only when the HEAD
 //! it replaces names one: the same object, or one with fewer of its days.
@@ -13,13 +15,14 @@ use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotPartRef, SnapshotRollupRef
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::{Signal, TenantHash};
 
+use super::rollup_builder::RequestTally;
 use super::{RequestCounters, part_decode_error, rollup_manifest_object_key};
 use crate::catalog::Catalog;
 use crate::compat;
 use crate::error::CatalogError;
+use crate::rollup_manifest_read::{RollupManifestUnusable, read_rollup_manifest};
 use crate::snapshot_format::{
-    RollupDay, RollupManifest, SnapshotFormatError, decode_rollup_manifest, encode_rollup_manifest,
-    stale_rollup_hours,
+    RollupDay, RollupManifest, SnapshotFormatError, encode_rollup_manifest, stale_rollup_hours,
 };
 
 /// Reads of an unusable manifest before the fold unnames it (rule 7).
@@ -30,16 +33,23 @@ const MANIFEST_READS: u32 = 2;
 /// deleted before the GET.
 const ROLLUP_PUT_ROUNDS: u32 = 4;
 
-/// The manifest a HEAD names, as one fold attempt read it.
+/// The manifest a HEAD names, as one CAS attempt read it.
 pub(super) struct NamedManifest {
     reference: SnapshotRollupRef,
-    manifest: RollupManifest,
+    pub(super) manifest: RollupManifest,
     /// Every `.rday` key a listing begun after the manifest was read found;
     /// `None` when that listing failed.
-    stored_parts: Option<HashSet<String>>,
+    pub(super) stored_parts: Option<HashSet<String>>,
 }
 
-/// Why a fold leaves a day out of the manifest it writes.
+/// The requests of [`Catalog::put_rollup_object`], failed ones included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RollupPutCost {
+    pub(super) puts: RequestTally,
+    pub(super) verify_gets: RequestTally,
+}
+
+/// Why a HEAD write leaves a day out of the manifest it names.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DayDrop {
     /// Rule 6: a completed listing does not hold this part.
@@ -88,13 +98,14 @@ pub(super) fn day_drop(
 impl Catalog {
     /// Reads the manifest `reference` names and then lists the stored `.rday`
     /// keys (ADR-0118 decision (d) rules 6 and 7). Called once per CAS attempt
-    /// that will write a HEAD, before the attempt PUTs anything.
+    /// that will write a HEAD, before the attempt PUTs anything, and once when a
+    /// build pass starts.
     ///
     /// `Ok(None)`, the new HEAD names no manifest: the store does not hold it,
     /// or two reads found bytes that are not the ones `reference` names or
     /// that do not decode.
     ///
-    /// `Err`, the fold fails its cycle and writes nothing:
+    /// `Err`, the caller stops and writes nothing:
     /// - a newer build wrote the manifest, or a part it lists, as
     ///   [`SnapshotFormatError::NewerPart`];
     /// - its header names another tenant, an isolation breach (ADR-0050
@@ -115,9 +126,17 @@ impl Catalog {
         for attempt in 1..=MANIFEST_READS {
             counters.get_requests += 1;
             counters.rollup_manifest_gets += 1;
-            let data = match self.store().get(&reference.key, GetRange::Full).await {
-                Ok(got) => got.data,
-                Err(StoreError::NotFound) => {
+            let manifest = read_rollup_manifest(self.store(), tenant, reference).await;
+            counters.catalog_get_bytes += match &manifest {
+                Ok(_) => reference.size,
+                Err(unusable) => unusable.fetched_bytes(reference),
+            };
+            match manifest {
+                Ok(manifest) => {
+                    read = Some(manifest);
+                    break;
+                }
+                Err(RollupManifestUnusable::NotFound) => {
                     tracing::warn!(
                         tenant = %tenant.to_hex(),
                         manifest_key = %reference.key,
@@ -125,14 +144,28 @@ impl Catalog {
                     );
                     return Ok(None);
                 }
-                Err(err) => return Err(CatalogError::Store(err)),
-            };
-            match self.check_manifest(tenant, reference, &data)? {
-                Ok(manifest) => {
-                    read = Some(manifest);
-                    break;
+                Err(RollupManifestUnusable::GetFailed(err)) => {
+                    return Err(CatalogError::Store(err));
                 }
-                Err(defect) => tracing::warn!(
+                Err(RollupManifestUnusable::NewerVersion(err)) => {
+                    return Err(part_decode_error(&reference.key, err.into()));
+                }
+                Err(RollupManifestUnusable::ForeignTenant { actual }) => {
+                    self.record_isolation_breach();
+                    return Err(CatalogError::FieldMismatch {
+                        key: reference.key.clone(),
+                        field: "tenant_hash",
+                        expected: tenant.to_hex(),
+                        actual,
+                    });
+                }
+                // Another read may not show these.
+                Err(
+                    defect @ (RollupManifestUnusable::SizeMismatch { .. }
+                    | RollupManifestUnusable::HashMismatch
+                    | RollupManifestUnusable::ChecksumMismatch(_)
+                    | RollupManifestUnusable::Undecodable(_)),
+                ) => tracing::warn!(
                     tenant = %tenant.to_hex(),
                     manifest_key = %reference.key,
                     attempt,
@@ -151,7 +184,7 @@ impl Catalog {
                 tenant = %tenant.to_hex(),
                 manifest_key = %reference.key,
                 %refusal,
-                "catalog fold refused by the sys/compat write policy: HEAD names a rollup manifest and carrying it forward writes HEAD version 3; nothing written"
+                "refused by the sys/compat write policy: HEAD names a rollup manifest and carrying it forward writes HEAD version 3; nothing written"
             );
             return Err(CatalogError::InvalidConfig(
                 "the sys/compat write policy refuses the HEAD version 3 this fold needs to carry a rollup manifest forward",
@@ -163,43 +196,6 @@ impl Catalog {
             manifest,
             stored_parts,
         }))
-    }
-
-    /// The manifest in `data`. The inner `Err` is a defect another read may
-    /// not show; the outer one fails the fold.
-    fn check_manifest(
-        &self,
-        tenant: &TenantHash,
-        reference: &SnapshotRollupRef,
-        data: &[u8],
-    ) -> Result<Result<RollupManifest, String>, CatalogError> {
-        if data.len() as u64 != reference.size {
-            return Ok(Err(format!(
-                "it is {} bytes long and HEAD names {}",
-                data.len(),
-                reference.size
-            )));
-        }
-        if blake3::hash(data).as_bytes().as_slice() != reference.blake3.as_slice() {
-            return Ok(Err("its blake3 is not the one HEAD names".to_string()));
-        }
-        let manifest = match decode_rollup_manifest(data) {
-            Ok(manifest) => manifest,
-            Err(err) if err.is_newer_format_version() => {
-                return Err(part_decode_error(&reference.key, err.into()));
-            }
-            Err(err) => return Ok(Err(err.to_string())),
-        };
-        if manifest.tenant_hash != tenant.0 {
-            self.record_isolation_breach();
-            return Err(CatalogError::FieldMismatch {
-                key: reference.key.clone(),
-                field: "tenant_hash",
-                expected: tenant.to_hex(),
-                actual: hex::encode(manifest.tenant_hash),
-            });
-        }
-        Ok(Ok(manifest))
     }
 
     /// Every `.rday` key under the tenant's metrics `idx/` prefix, or `None`
@@ -233,7 +229,7 @@ impl Catalog {
                 tracing::warn!(
                     error = %err,
                     tenant = %tenant.to_hex(),
-                    "listing the rollup parts failed; this fold drops no day for a missing part"
+                    "listing the rollup parts failed; no day is dropped for a missing part"
                 );
                 Ok(None)
             }
@@ -285,9 +281,14 @@ impl Catalog {
         .map_err(SnapshotFormatError::from)?;
         let key = rollup_manifest_object_key(tenant, watermark_hour, &encoded.blake3);
         let size = encoded.bytes.len() as u64;
+        let mut cost = RollupPutCost::default();
         let put = self
-            .put_rollup_object(&key, &encoded.blake3, Bytes::from(encoded.bytes), counters)
+            .put_rollup_object(&key, &encoded.blake3, encoded.bytes.into(), &mut cost)
             .await?;
+        counters.put_requests += cost.puts.requests;
+        counters.rollup_manifest_puts += cost.puts.requests;
+        counters.get_requests += cost.verify_gets.requests;
+        counters.rollup_verify_gets += cost.verify_gets.requests;
         Ok(match put {
             RollupPut::Stored => Some(SnapshotRollupRef {
                 key,
@@ -314,21 +315,21 @@ impl Catalog {
         key: &str,
         blake3: &[u8; 32],
         bytes: Bytes,
-        counters: &mut RequestCounters,
+        cost: &mut RollupPutCost,
     ) -> Result<RollupPut, CatalogError> {
         let crc = crc32c::crc32c(&bytes);
         for _ in 0..ROLLUP_PUT_ROUNDS {
-            counters.put_requests += 1;
-            counters.rollup_manifest_puts += 1;
+            cost.puts.add(1, bytes.len() as u64);
             let opts = PutOptions::create_if_absent().with_checksum(UploadChecksum::Crc32c(crc));
             match self.store().put(key, bytes.clone(), opts).await {
                 Ok(_) => return Ok(RollupPut::Stored),
                 Err(StoreError::AlreadyExists) => {}
                 Err(err) => return Err(CatalogError::Store(err)),
             }
-            counters.get_requests += 1;
-            counters.rollup_verify_gets += 1;
-            match self.store().get(key, GetRange::Full).await {
+            let read = self.store().get(key, GetRange::Full).await;
+            let read_bytes = read.as_ref().map_or(0, |got| got.data.len() as u64);
+            cost.verify_gets.add(1, read_bytes);
+            match read {
                 Ok(got) if blake3::hash(&got.data).as_bytes() == blake3 => {
                     return Ok(RollupPut::Stored);
                 }
@@ -346,7 +347,7 @@ impl Catalog {
         tracing::warn!(
             key,
             rounds = ROLLUP_PUT_ROUNDS,
-            "every PUT of a rollup object found its key taken and every read of the key found nothing; the fold fails"
+            "every PUT of a rollup object found its key taken and every read of the key found nothing; it is not stored"
         );
         Err(CatalogError::Store(StoreError::NotFound))
     }

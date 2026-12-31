@@ -1,5 +1,6 @@
 //! Computes the metrics rollup of one UTC event day from its source segments
-//! (ADR-0118 decision (a)): [`build_rollup_day`]. No production code calls it.
+//! (ADR-0118 decision (a)): [`build_rollup_day`], which
+//! [`crate::Catalog::build_rollups`] runs for each day it chooses.
 //!
 //! `source` fetches and holds the sources and decodes one series' runs;
 //! `rows` turns the merged samples into hour rows and the rows into parts.
@@ -265,9 +266,23 @@ pub async fn build_rollup_day<'a>(
     parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
     limits: RollupBuildLimits,
 ) -> Result<RollupDayBuild, RollupBuildError> {
-    let chosen = select_day_sources(day, parts)?;
     let mut cost = RollupBuildCost::default();
-    let built = build(store, budget, tenant, day, chosen, limits, &mut cost).await;
+    build_rollup_day_costed(store, budget, tenant, day, parts, limits, &mut cost).await
+}
+
+/// [`build_rollup_day`], which leaves what it did in `cost` when it fails too.
+pub(crate) async fn build_rollup_day_costed<'a>(
+    store: &dyn ObjectStoreBackend,
+    budget: &Arc<MemoryBudget>,
+    tenant: &TenantHash,
+    day: u32,
+    parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
+    limits: RollupBuildLimits,
+    cost: &mut RollupBuildCost,
+) -> Result<RollupDayBuild, RollupBuildError> {
+    let chosen = select_day_sources(day, parts)?;
+    let built = build(store, budget, tenant, day, chosen, limits, cost).await;
+    let cost = *cost;
     match built {
         Ok((day, parts, charge)) => Ok(RollupDayBuild::Built(Box::new(BuiltRollupDay {
             day,
