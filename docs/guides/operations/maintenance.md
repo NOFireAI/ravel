@@ -5085,11 +5085,11 @@ The procedure, for family F from version N to N+1:
      lost the conditional write or met a retryable store error. Rerun.
 
    The JSON report carries `family`, `active_write_version`,
-   `stamp_ahead_of_clock_ns`, `binary_rollback_limit` (the text of the
-   rollback limit an activation of `compaction-record` at 3 reaches, on the
-   run that activates it and on a rerun that resumes its pending fence
-   walk, also printed as a `binary rollback limit:` line, and `null` for
-   every other run) and `fence_walk` (`tenants`,
+   `stamp_ahead_of_clock_ns`, `binary_rollback_limit` (the text of what an
+   activation of `compaction-record` at 3, `catalog-head` at 3 or `rollup`
+   at 1 makes impossible, on the run that activates it and on a rerun that
+   resumes its pending fence walk, also printed as a `binary rollback
+   limit:` line, and `null` for every other run) and `fence_walk` (`tenants`,
    `buckets_raised`, `buckets_already_fenced`, `buckets_unprovisioned`,
    `leases_created`, `leases_replaced`, `leases_already_parked`,
    `complete`, `fence_complete_unix_ns`, `failure`). A non-null

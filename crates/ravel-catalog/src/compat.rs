@@ -1180,8 +1180,8 @@ pub enum RollupGateClosed {
 /// Whether a rollup may be built and named in a HEAD at `now_unix_ns`:
 /// `rollup` active at a version in [`ROLLUP_FAMILY_VERSIONS`] and
 /// `catalog-head` active at 3 or above. `Ok` is yes; no policy, a stale view
-/// and a missing record are all no. No production code calls this: this build
-/// builds no rollup, and a fold that carries a named manifest forward asks
+/// and a missing record are all no. [`crate::Catalog::build_rollups`] asks it
+/// before any request; a fold that carries a named manifest forward asks
 /// [`rollup_head_gate`] alone.
 pub fn rollup_gate(
     view: Option<&CompatView>,

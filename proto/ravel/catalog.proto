@@ -140,7 +140,13 @@ message SnapshotHead {
   uint32 shard_count = 4;
   uint32 watermark_hour = 5;  // max over parts
   repeated SnapshotPartRef parts = 6;
-  bytes folder_id = 7;      // 16; UUIDv4 per folder process start
+  // 16 bytes. A fold writes one UUIDv4 per folder process start and a new
+  // created_unix_ns; a write that only names rollups (field 14) keeps
+  // created_unix_ns and writes a fresh UUIDv4 for each CAS attempt. Every
+  // writer has to make HEAD's bytes new: on a store that derives versions
+  // from content, equal bytes bring an earlier version back, and a stale fold
+  // then wins its CAS (ADR-4747). No reader decides on the value.
+  bytes folder_id = 7;
   sint64 created_unix_ns = 8;  // informational
   // Additive, phase P5a. Absent when no
   // postings index has been built yet, or when the last fold's postings

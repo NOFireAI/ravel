@@ -100,8 +100,14 @@ impl FamilyVersions {
                     .collect(),
                 baseline: 0,
             }),
-            // Baseline 0, "write nothing", and this build has no rollup writer.
-            FAMILY_ROLLUP => Some(FamilyVersions::single(0)),
+            // Baseline 0, "write nothing": `ravel_catalog::compat::rollup_gate`
+            // passes 0 with the same versions, and builds nothing at 0.
+            FAMILY_ROLLUP => Some(FamilyVersions {
+                writable: std::iter::once(0)
+                    .chain(ravel_catalog::compat::ROLLUP_FAMILY_VERSIONS)
+                    .collect(),
+                baseline: 0,
+            }),
             FAMILY_COMMIT_RECORD => Some(FamilyVersions::single(record_version(
                 ravel_commit::record::FORMAT_VERSION,
             ))),
@@ -1051,7 +1057,7 @@ mod tests {
         let didx = FamilyVersions::for_family(FAMILY_DIDX).expect("didx");
         assert_eq!((didx.writable, didx.baseline), (vec![0, 1], 0));
         let rollup = FamilyVersions::for_family(FAMILY_ROLLUP).expect("rollup");
-        assert_eq!((rollup.writable, rollup.baseline), (vec![0], 0));
+        assert_eq!((rollup.writable, rollup.baseline), (vec![0, 1], 0));
         for family in MAINTAIN_FAMILIES {
             let versions = FamilyVersions::for_family(family).expect("known family");
             assert!(versions.writable.contains(&versions.baseline), "{family}");

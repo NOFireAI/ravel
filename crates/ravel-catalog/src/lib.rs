@@ -27,6 +27,7 @@ mod provisioning;
 mod read_gate;
 mod resolve_timings;
 mod rollup_build;
+mod rollup_manifest_read;
 mod seal_divergence;
 mod snapshot;
 mod snapshot_format;
@@ -97,9 +98,10 @@ pub use declared_stats::{
 pub use error::CatalogError;
 pub use fold::{
     FOLD_CATALOG_FAMILIES, FoldCompatRefusal, FoldKeyIndexTotals, FoldReport,
-    METRICS_LABEL_VALUE_FIELD, PostingsBuildError, RefoldRequest, SeriesIndexOverCapPart,
-    Transaction, fetch_segment_names, fold_key_index_totals, fold_read_versions,
-    fold_write_version, rollup_manifest_object_key, rollup_part_object_key,
+    METRICS_LABEL_VALUE_FIELD, PostingsBuildError, RefoldRequest, RequestTally, RollupDaySkip,
+    RollupPassCost, RollupPassError, RollupPassFailure, RollupPassReport, RollupPassRequest,
+    SeriesIndexOverCapPart, Transaction, fetch_segment_names, fold_key_index_totals,
+    fold_read_versions, fold_write_version, rollup_manifest_object_key, rollup_part_object_key,
 };
 pub use get_tally::tallied_get;
 pub use head_identity::HeadIdentity;
@@ -134,8 +136,11 @@ pub use provisioning::{
 };
 pub use resolve_timings::ResolveTimings;
 pub use rollup_build::{
-    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildLimits, RollupDayBuild,
-    RollupNotBuilt, build_rollup_day,
+    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildFailure, RollupBuildLimits,
+    RollupDayBuild, RollupNotBuilt, build_rollup_day,
+};
+pub use rollup_manifest_read::{
+    RollupManifestUnusable, check_rollup_manifest, read_rollup_manifest,
 };
 pub use seal_divergence::{
     EntryIdentity, SealDivergenceError, SealDivergenceReport, SnapshotCoverage, snapshot_coverage,
@@ -184,15 +189,15 @@ pub use snapshot_format::{
     verify_key_index_posting_leaf_frames,
 };
 pub use snapshot_format::{
-    DecodedRollupCatalog, EncodedRollupManifest, EncodedRollupPart, ROLLUP_HOURS_PER_DAY,
-    ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,
+    DecodedRollupCatalog, DecodedRollupPartHeader, EncodedRollupManifest, EncodedRollupPart,
+    ROLLUP_HOURS_PER_DAY, ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,
     ROLLUP_MAX_EXPANDED_LABEL_BYTES, ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC,
     ROLLUP_RESOLUTION_SECONDS, RollupDay, RollupFloatRow, RollupFloatSample, RollupFormatError,
     RollupHistogram, RollupHistogramRow, RollupHistogramSample, RollupHourRow, RollupHourRows,
     RollupManifest, RollupPart, RollupPartRef, RollupRowDefect, RollupRowIndexEntry,
     RollupSchemaFamily, RollupSeries, RollupSeriesRows, decode_rollup_manifest, decode_rollup_part,
-    decode_rollup_series_rows, encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest,
-    rollup_day_sources, stale_rollup_hours,
+    decode_rollup_part_header, decode_rollup_series_rows, encode_rollup_manifest,
+    encode_rollup_part, rollup_coverage_digest, rollup_day_sources, stale_rollup_hours,
 };
 pub use tenant_config::{
     BloomScope, ClusteringBucketWidth, ClusteringKey, ClusteringKeyState, DeclaredColumnType,

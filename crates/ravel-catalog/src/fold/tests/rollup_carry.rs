@@ -5,7 +5,7 @@ use ravel_proto::catalog::v1::SnapshotRollupRef;
 use ravel_types::SeriesId;
 
 use super::*;
-use crate::fold::rollup_carry::RollupPut;
+use crate::fold::rollup_carry::{RollupPut, RollupPutCost};
 use crate::snapshot_format::{
     HEAD_FORMAT_VERSION_3, ROLLUP_HOURS_PER_DAY, RollupDay, RollupFloatRow, RollupFloatSample,
     RollupHourRow, RollupHourRows, RollupManifest, RollupPart, RollupPartRef, RollupSeries,
@@ -917,9 +917,9 @@ async fn a_verify_read_that_finds_nothing_puts_again() {
     let store = Arc::new(MemoryStore::new());
     let rig = Rig::new(store.clone(), taken(Occurrence::Nth(1)));
     let catalog = Catalog::new(rig.clone(), config(1)).expect("catalog");
-    let mut counters = RequestCounters::default();
+    let mut cost = RollupPutCost::default();
     let put = catalog
-        .put_rollup_object(&key, &hash, bytes.clone(), &mut counters)
+        .put_rollup_object(&key, &hash, bytes.clone(), &mut cost)
         .await;
     assert_eq!(put.expect("put"), RollupPut::Stored);
     let conflicts = |rig: &Rig| {
@@ -927,10 +927,7 @@ async fn a_verify_read_that_finds_nothing_puts_again() {
             .fault_count(Op::Put, FaultKind::FailedConditionalWrite)
     };
     assert_eq!(conflicts(&rig), 1);
-    assert_eq!(
-        (counters.rollup_manifest_puts, counters.rollup_verify_gets),
-        (2, 1)
-    );
+    assert_eq!((cost.puts.requests, cost.verify_gets.requests), (2, 1));
     let stored = store.get(&key, GetRange::Full).await.expect("stored").data;
     assert_eq!(stored, bytes);
 
@@ -939,22 +936,19 @@ async fn a_verify_read_that_finds_nothing_puts_again() {
     let blip = Rule::new(Op::Get, ScriptedFault::NotFoundBlip).with_occurrence(Occurrence::Nth(1));
     let rig = Rig::new(store, FaultPlan::empty().with_rule(blip));
     let catalog = Catalog::new(rig.clone(), config(1)).expect("catalog");
-    let mut counters = RequestCounters::default();
+    let mut cost = RollupPutCost::default();
     let put = catalog
-        .put_rollup_object(&key, &hash, bytes.clone(), &mut counters)
+        .put_rollup_object(&key, &hash, bytes.clone(), &mut cost)
         .await;
     assert_eq!(put.expect("put"), RollupPut::Stored);
     assert_eq!(rig.faults.fault_count(Op::Get, FaultKind::NotFoundBlip), 1);
-    assert_eq!(
-        (counters.rollup_manifest_puts, counters.rollup_verify_gets),
-        (2, 2)
-    );
+    assert_eq!((cost.puts.requests, cost.verify_gets.requests), (2, 2));
 
     // A store that keeps answering both ways fails the write after four rounds.
     let rig = Rig::new(Arc::new(MemoryStore::new()), taken(Occurrence::Always));
     let catalog = Catalog::new(rig.clone(), config(1)).expect("catalog");
     let put = catalog
-        .put_rollup_object(&key, &hash, bytes, &mut RequestCounters::default())
+        .put_rollup_object(&key, &hash, bytes, &mut RollupPutCost::default())
         .await;
     assert!(
         matches!(&put, Err(CatalogError::Store(StoreError::NotFound))),

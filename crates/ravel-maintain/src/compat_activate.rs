@@ -7,7 +7,7 @@
 //! one above the active version, and when another family must be activated
 //! first (`didx` needs `compaction-record` at 3 and `rewrite-record` at 2,
 //! and `rewrite-record` at 2 needs `compaction-record` at 3, ADR-5255
-//! decision 6). [`activate_family`] repeats that check inside its CAS. A
+//! decision 6; `rollup` needs `catalog-head` at 3, ADR-0118). [`activate_family`] repeats that check inside its CAS. A
 //! baseline-0 family with no entry reads as active at
 //! 0, and its activation at 1 inserts the entry. The version and the store-wide
 //! `compat_epoch` move together in one `sys/compat` CAS
@@ -31,8 +31,8 @@ use ravel_catalog::compat::{
     check_activation_prerequisites, is_baseline_zero_family, read_compat, update_compat,
 };
 use ravel_catalog::{
-    CompatClock, CompatError, CompatFenceOutcome, CompatKeys, ProvisioningError,
-    fold_write_version, raise_compat_fence,
+    CompatClock, CompatError, CompatFenceOutcome, CompatKeys, HEAD_FORMAT_VERSION_3,
+    ProvisioningError, fold_write_version, raise_compat_fence,
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_proto::sys::v1 as sysproto;
@@ -54,11 +54,12 @@ pub struct WritableVersions {
 impl WritableVersions {
     /// This build's table: the maintenance families from [`FamilyVersions`],
     /// the catalog families from the fold's write version for any signal,
-    /// and the retention tombstone at its single format version.
+    /// `catalog-head` also at the version a HEAD that names a rollup manifest
+    /// has, and the retention tombstone at its single format version.
     pub fn current() -> WritableVersions {
         let mut families = BTreeMap::new();
         for family in KNOWN_FAMILIES {
-            let versions: BTreeSet<u32> = match family {
+            let mut versions: BTreeSet<u32> = match family {
                 FAMILY_CATALOG_HEAD | FAMILY_CSNAP | FAMILY_NPOST | FAMILY_CSTAT | FAMILY_KIDX => {
                     SIGNALS
                         .into_iter()
@@ -81,6 +82,11 @@ impl WritableVersions {
                     })
                     .unwrap_or_default(),
             };
+            // `fold_write_version` is what every fold needs, so it leaves out
+            // the version only a HEAD with a rollup manifest has.
+            if family == FAMILY_CATALOG_HEAD {
+                versions.insert(HEAD_FORMAT_VERSION_3);
+            }
             families.insert(family.to_string(), versions.into_iter().collect());
         }
         WritableVersions { families }
@@ -1796,6 +1802,76 @@ mod tests {
         assert!(
             matches!(err, ActivateError::NotAboveActive { active: 1, .. }),
             "{err:?}"
+        );
+    }
+
+    /// Through this build's own writable table: `rollup` 1 is refused with the
+    /// missing step until `catalog-head` is at 3, and both are accepted in
+    /// that order.
+    #[tokio::test]
+    async fn catalog_head_3_then_rollup_1_activate_in_that_order_only() {
+        use ravel_catalog::compat::FAMILY_ROLLUP;
+
+        let current = WritableVersions::current();
+        assert_eq!(current.versions(FAMILY_CATALOG_HEAD), &[2, 3]);
+        assert_eq!(current.versions(FAMILY_ROLLUP), &[1]);
+
+        let mem = initialized().await;
+        let before = record_of(mem.as_ref()).await;
+        let guarded = no_put_store(mem.clone());
+        let err = activate_current(&guarded, FAMILY_ROLLUP, 1)
+            .await
+            .expect_err("refused first");
+        assert_eq!(guarded.fault_count(Op::Put, FaultKind::Permanent), 0);
+        assert_eq!(record_of(mem.as_ref()).await, before, "nothing written");
+        let message = err.to_string();
+        assert!(
+            message.contains("compat activate --family catalog-head --version 3"),
+            "{message}"
+        );
+        match err {
+            ActivateError::PrerequisiteNotActive {
+                family,
+                version,
+                requires,
+                minimum,
+                active,
+                next,
+            } => {
+                assert_eq!((family.as_str(), version), (FAMILY_ROLLUP, 1));
+                assert_eq!(requires, FAMILY_CATALOG_HEAD);
+                assert_eq!((minimum, active, next), (3, 2, 3));
+            }
+            other => panic!("expected PrerequisiteNotActive, got {other:?}"),
+        }
+
+        for (family, previous_version, version) in
+            [(FAMILY_CATALOG_HEAD, 2, 3), (FAMILY_ROLLUP, 0, 1)]
+        {
+            let report = activate_current(mem.as_ref(), family, version)
+                .await
+                .expect("activates");
+            assert_eq!(
+                report.outcome,
+                ActivateOutcome::Activated {
+                    previous_version,
+                    version
+                }
+            );
+            assert!(report.walk.complete, "{:?}", report.walk);
+            let entry = entry(mem.as_ref(), family).await;
+            assert_eq!(entry.active_write_version, version);
+        }
+        for (family, version) in [(FAMILY_CATALOG_HEAD, 4), (FAMILY_ROLLUP, 2)] {
+            let err = activate_current(mem.as_ref(), family, version)
+                .await
+                .expect_err("not written by this build");
+            assert!(matches!(err, ActivateError::NotWritable { .. }), "{err:?}");
+        }
+        // A bucket this build initializes still starts at the baselines.
+        assert_eq!(
+            (baseline(FAMILY_CATALOG_HEAD), baseline(FAMILY_ROLLUP)),
+            (2, 0)
         );
     }
 

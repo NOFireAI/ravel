@@ -8,7 +8,7 @@
 
 #![allow(clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -93,16 +93,22 @@ impl Clock for TestClock {
 
 // ---- The stored world ---------------------------------------------------------
 
-/// One tenant's metrics in one shard.
+/// One tenant's metrics.
 struct World {
     store: Arc<MemoryStore>,
     tenant: TenantId,
+    shards: u32,
     writers: u64,
 }
 
 impl World {
     fn new() -> Self {
+        World::with_shards(1)
+    }
+
+    fn with_shards(shards: u32) -> Self {
         World {
+            shards,
             store: Arc::new(MemoryStore::new()),
             tenant: TenantId::new("rollup".to_string()),
             writers: 0,
@@ -117,12 +123,12 @@ impl World {
         Arc::<MemoryStore>::clone(&self.store)
     }
 
-    /// One write acknowledged by a router of its own, so one L0 object. The
+    /// One write acknowledged by a router of its own, so one L0 object a shard. The
     /// points arrive at `arrival_ns` and are flushed `delay` later.
     async fn write_after(&mut self, arrival_ns: i64, delay: Duration, points: &[Point]) {
         self.writers += 1;
         let config = IngestConfig {
-            shard_count: 1,
+            shard_count: self.shards,
             max_flush_delay: delay,
             ..IngestConfig::default()
         };
@@ -208,7 +214,7 @@ impl World {
 
     fn catalog(&self) -> Catalog {
         let config = CatalogConfig {
-            shard_count: 1,
+            shard_count: self.shards,
             ..CatalogConfig::default()
         };
         Catalog::new(self.backend(), config).expect("catalog")
@@ -843,14 +849,37 @@ enum Hour {
     RawHistograms(Vec<ravel_promql::HistogramSample>),
 }
 
-/// The hours of `w`: a stored row for each hour the window holds whole, and
-/// the served samples of `points` inside the window for the others.
-fn window_hours(rows: Option<&RollupHourRows>, points: &[Point], w: RangeWindow) -> Vec<Hour> {
+/// One series' rows by the hour since the epoch.
+type RowsByHour = BTreeMap<i64, RollupHourRow>;
+
+/// The rows of every series of the built days, by series and hour.
+fn rows_of_days(days: &[&BuiltRollupDay]) -> BTreeMap<SeriesId, RowsByHour> {
+    let mut rows = BTreeMap::<SeriesId, RowsByHour>::new();
+    for built in days {
+        let first = i64::from(built.day.day) * 24;
+        for (id, hours) in decoded_rows(built) {
+            let hours = (first..).zip(hours);
+            let hours = hours.filter_map(|(hour, row)| Some((hour, row?)));
+            rows.entry(id).or_default().extend(hours);
+        }
+    }
+    rows
+}
+
+/// The hours of `w`: a stored row for each hour the window holds whole and
+/// `raw_hours` does not name, and the served samples of `points` inside the
+/// window for the others.
+fn window_hours(
+    rows: Option<&RowsByHour>,
+    raw_hours: &[i64],
+    points: &[Point],
+    w: RangeWindow,
+) -> Vec<Hour> {
     let mut hours = Vec::new();
     for hour in hour_of(w.start_ns + 1)..=hour_of(w.end_ns) {
-        if w.start_ns <= hour * HOUR_NS && (hour + 1) * HOUR_NS <= w.end_ns {
-            let of_day = (hour - i64::from(DAY) * 24) as usize;
-            match rows.and_then(|rows| rows[of_day].as_ref()) {
+        let whole = w.start_ns <= hour * HOUR_NS && (hour + 1) * HOUR_NS <= w.end_ns;
+        if whole && !raw_hours.contains(&hour) {
+            match rows.and_then(|rows| rows.get(&hour)) {
                 None => {}
                 Some(RollupHourRow::Float(row)) => hours.push(Hour::Floats(library_float_row(row))),
                 Some(RollupHourRow::Histogram(row)) => {
@@ -931,14 +960,33 @@ struct Compared {
     refused: usize,
 }
 
-/// Compares every served row of the matrix over every window with the
-/// engine's answer, for every series of `points`, the samples a query serves.
+/// What the windows over [`matrix_fixtures`] compare.
+const MATRIX_COMPARED: Compared = Compared {
+    values: 1530,
+    empty: 344,
+    refused: 43,
+};
+
+/// [`compare_windows`] over [`WINDOWS`] of one built day, with no raw hour.
 async fn compare_every_served_row(
     world: &World,
     built: &BuiltRollupDay,
     points: &[Point],
 ) -> Compared {
-    let rows = decoded_rows(built);
+    compare_windows(world, &[built], points, 0, &[]).await
+}
+
+/// Compares every served row of the matrix over every window of [`WINDOWS`],
+/// `shift_ns` later, with the engine's answer, for every series of `points`,
+/// the samples a query serves. `raw_hours` are read raw.
+async fn compare_windows(
+    world: &World,
+    days: &[&BuiltRollupDay],
+    points: &[Point],
+    shift_ns: i64,
+    raw_hours: &[i64],
+) -> Compared {
+    let rows = rows_of_days(days);
     let engine = world.engine();
     let mut series = BTreeMap::<(&str, &str), Vec<Point>>::new();
     for point in points {
@@ -955,7 +1003,7 @@ async fn compare_every_served_row(
             (id, labels(metric, fixture))
         })
         .collect();
-    let stored = decoded_labels(built);
+    let stored: BTreeMap<_, _> = days.iter().flat_map(|day| decoded_labels(day)).collect();
     assert_eq!(stored.len(), rows.len());
     for (id, stored) in &stored {
         assert_eq!(Some(stored), ingested.get(id), "the labels a query matches");
@@ -984,12 +1032,15 @@ async fn compare_every_served_row(
             Err(other) => panic!("{name}: {other}"),
         };
     for (eval_min, range_min) in WINDOWS {
-        let w = window(eval_min, range_min);
+        let mut w = window(eval_min, range_min);
+        for at in [&mut w.start_ns, &mut w.end_ns, &mut w.eval_ts_ns] {
+            *at += shift_ns;
+        }
         let hours: BTreeMap<_, _> = series
             .iter()
             .map(|(key, points)| {
                 let id = series_id(&world.tenant, key.0, key.1);
-                (*key, window_hours(rows.get(&id), points, w))
+                (*key, window_hours(rows.get(&id), raw_hours, points, w))
             })
             .collect();
         let of_metric = |metric: &'static str| hours.iter().filter(move |(key, _)| key.0 == metric);
@@ -1127,6 +1178,155 @@ async fn a_built_day_answers_as_raw_for_every_served_row_with_a_late_flush() {
 #[tokio::test(start_paused = true)]
 async fn a_built_day_answers_as_raw_for_every_served_row_after_an_erasure_rewrite() {
     matrix_answers_as_raw(Layout::Rewritten).await;
+}
+
+/// Writes `points` as [`writes_of`] splits them, in the hour after the last
+/// one's, and folds.
+async fn write_and_fold(
+    world: &mut World,
+    points: &[Point],
+) -> Vec<(SnapshotPartRef, Vec<SnapshotEntry>)> {
+    let last = points.iter().map(|p| p.ts_ns).max().expect("a point");
+    let ingest_ns = (hour_of(last) + 1) * HOUR_NS;
+    for (i, write) in writes_of(points).iter().enumerate() {
+        let arrival_ns = ingest_ns + 60 * SEC_NS * (i as i64 + 1);
+        world.write(arrival_ns, write).await;
+    }
+    world.fold().await
+}
+
+/// The fixtures' second hour ends at midnight, so the windows of three hours
+/// take two rows from one day and one from the next.
+#[tokio::test(start_paused = true)]
+async fn a_window_across_two_built_days_answers_as_raw() {
+    let shift_ns = DAY_NS + 22 * HOUR_NS - BASE_NS;
+    let mut points = matrix_fixtures();
+    points.iter_mut().for_each(|p| p.ts_ns += shift_ns);
+    let mut world = World::new();
+    let parts = write_and_fold(&mut world, &points).await;
+    let first = world.build_day(DAY, &parts).await;
+    let second = world.build_day(DAY + 1, &parts).await;
+    let hours = |built: &BuiltRollupDay| -> BTreeSet<i64> {
+        let rows = rows_of_days(&[built]);
+        rows.values().flat_map(BTreeMap::keys).copied().collect()
+    };
+    let midnight = i64::from(DAY + 1) * 24;
+    assert_eq!(hours(&first), [midnight - 2, midnight - 1].into());
+    assert_eq!(hours(&second), [midnight].into());
+
+    let compared = compare_windows(&world, &[&first, &second], &points, shift_ns, &[]).await;
+    assert_eq!(compared, MATRIX_COMPARED);
+}
+
+/// A query reads an hour raw whose digest is stale, between two hours it
+/// reads from rows.
+#[tokio::test(start_paused = true)]
+async fn a_raw_hour_between_two_rollup_hours_answers_as_raw() {
+    let points = matrix_fixtures();
+    let mut world = World::new();
+    let parts = write_and_fold(&mut world, &points).await;
+    let built = world.build(&parts).await;
+    let middle = hour_of(BASE_NS + 1) + 1;
+    let three = window_hours(None, &[middle], &points, window(180, 180));
+    assert!(matches!(
+        three[..],
+        [Hour::RawFloats(_), Hour::RawHistograms(_)]
+    ));
+    let compared = compare_windows(&world, &[&built], &points, 0, &[middle]).await;
+    // Ten windows that the stored middle hour refuses are answered.
+    let expected = Compared {
+        values: 1540,
+        empty: 344,
+        refused: 33,
+    };
+    assert_eq!(compared, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_with_sources_in_two_shards_answers_as_raw() {
+    let points = matrix_fixtures();
+    let mut world = World::with_shards(2);
+    let parts = write_and_fold(&mut world, &points).await;
+    let entries = parts.iter().flat_map(|(_, entries)| entries);
+    let shards: BTreeSet<u32> = entries.map(|entry| entry.shard).collect();
+    assert_eq!(shards, [0, 1].into());
+    let built = world.build(&parts).await;
+    let compared = compare_every_served_row(&world, &built, &points).await;
+    assert_eq!(compared, MATRIX_COMPARED);
+}
+
+/// Buckets on both sides of zero and in the zero bucket, with and without a
+/// reset and a sum.
+#[tokio::test(start_paused = true)]
+async fn histograms_with_negative_buckets_and_with_no_sum_answer_as_raw() {
+    let negative = |scale: i32, v: f64| HistogramValue {
+        zero_threshold: 0.001,
+        negative_spans: vec![
+            HistogramSpan {
+                offset: -1,
+                length: 1,
+            },
+            HistogramSpan {
+                offset: 2,
+                length: 1,
+            },
+        ],
+        counts: HistogramCounts::Float {
+            zero_count: v / 4.0,
+            count: v * 3.25,
+            positive: vec![v, v / 2.0],
+            negative: vec![v / 2.0, v],
+        },
+        ..hist(scale, 1, &[v, v / 2.0], -1.5 * v)
+    };
+    let no_sum = |value: HistogramValue| HistogramValue { sum: None, ..value };
+    let at = |make: &dyn Fn(usize, f64) -> HistogramValue| -> Vec<(i64, HistogramValue)> {
+        let samples = TWO_RESETS.iter().enumerate();
+        let samples = samples.map(|(i, &(minute, v))| (minute, make(i, v)));
+        samples
+            .chain([(150, make(8, 3.1)), (175, make(9, 0.4))])
+            .collect()
+    };
+    let points = [
+        hists("negative", at(&|_, v| negative(1, v)), &[]),
+        hists(
+            "negative_scale_change",
+            at(&|i, v| negative(1 - (i as i32 / 4), v)),
+            &[],
+        ),
+        hists("no_sum", at(&|_, v| no_sum(negative(1, v))), &[]),
+        hists(
+            "no_sum_sometimes",
+            at(&|i, v| match i % 3 {
+                1 => no_sum(negative(1, v)),
+                _ => negative(1, v),
+            }),
+            &[],
+        ),
+        hists(
+            "no_sum_custom",
+            at(&|_, v| no_sum(custom(&BOUNDS, &[v, v / 2.0], 0.0))),
+            &[],
+        ),
+    ]
+    .concat();
+    let mut world = World::new();
+    let parts = write_and_fold(&mut world, &points).await;
+    let built = world.build(&parts).await;
+    let rows = decoded_rows(&built);
+    let first = |fixture| match &rows[&series_id(&world.tenant, "h", fixture)][5] {
+        Some(RollupHourRow::Histogram(row)) => row.first.value.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first("negative").negative_buckets.len(), 2);
+    assert!(first("no_sum").sum.is_nan());
+    let compared = compare_every_served_row(&world, &built, &points).await;
+    let expected = Compared {
+        values: 420,
+        empty: 75,
+        refused: 45,
+    };
+    assert_eq!(compared, expected);
 }
 
 /// The engine's answers for `m{fixture="a"}` over the hour of the day that ends
@@ -1332,7 +1532,7 @@ async fn a_series_that_changes_kind_between_hours() {
         }
         let parts = world.fold().await;
         let built = world.build(&parts).await;
-        let rows = decoded_rows(&built);
+        let rows = rows_of_days(&[&built]);
         let hours = |fixture| &rows[&series_id(&world.tenant, "k", fixture)];
         let cost = built.cost;
         let counted = (
@@ -1342,7 +1542,8 @@ async fn a_series_that_changes_kind_between_hours() {
             cost.mixed_rows,
         );
         assert_eq!(counted, (3, 2, 2, 1), "compacted: {compacted}");
-        assert_eq!(hours("within")[6], Some(RollupHourRow::MixedKinds));
+        let mixed = &hours("within")[&(i64::from(DAY) * 24 + 6)];
+        assert_eq!(*mixed, RollupHourRow::MixedKinds);
 
         let engine = world.engine();
         for (fixture, hour) in [("between", 5), ("between", 6), ("within", 5), ("marker", 5)] {
@@ -1353,7 +1554,7 @@ async fn a_series_that_changes_kind_between_hours() {
                 range_ns: HOUR_NS,
                 eval_ts_ns: end_ns,
             };
-            let hours = window_hours(Some(hours(fixture)), &[], w);
+            let hours = window_hours(Some(hours(fixture)), &[], &[], w);
             let mut combined = Vec::new();
             let functions = ["count_over_time", "last_over_time", "changes", "delta"];
             for (function, row, form) in [

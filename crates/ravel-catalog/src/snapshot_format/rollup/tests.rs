@@ -1472,6 +1472,54 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// The header of a part read alone, from the bytes before the dictionary
+    /// or from more of the object, is the header of the part; a shorter read
+    /// and a changed byte of the header are refused.
+    #[test]
+    fn a_part_header_reads_alone_and_rejects_corruption(
+        parts in any_day(DAY),
+        flips in prop::collection::vec((any::<prop::sample::Index>(), 1..=u8::MAX), 64),
+        noise in prop::collection::vec(any::<u8>(), 0..200),
+    ) {
+        prop_assert!(decode_rollup_part_header(&noise).is_err());
+        for part in &parts {
+            let encoded = encode_rollup_part(part).expect("a generated part encodes");
+            let (bytes, part_ref) = (&encoded.bytes, &encoded.part_ref);
+            let ids = part.series.iter().map(|series| series.series.series_id);
+            let expected = DecodedRollupPartHeader {
+                tenant_hash: part.tenant_hash,
+                day: part.day,
+                min_ingest_hour: part.min_ingest_hour,
+                max_ingest_hour: part.max_ingest_hour,
+                hour_sources: part.hour_sources.clone(),
+                series_count: part.series.len() as u32,
+                first_series_id: ids.clone().min().expect("a series"),
+                last_series_id: ids.max().expect("a series"),
+                dictionary_offset: part_ref.dictionary_offset,
+                dictionary_len: part_ref.dictionary_len,
+                row_index_len: part_ref.row_index_len,
+                rows_len: part_ref.size - part_ref.row_index_offset - part_ref.row_index_len,
+            };
+            prop_assert_eq!(expected.object_len(), Some(part_ref.size));
+            let header_len = part_ref.dictionary_offset as usize;
+            for len in [header_len, header_len + 1, bytes.len()] {
+                let header = decode_rollup_part_header(&bytes[..len]);
+                prop_assert_eq!(header.as_ref(), Ok(&expected));
+            }
+            for (index, mask) in &flips {
+                let index = index.index(header_len);
+                prop_assert!(decode_rollup_part_header(&bytes[..index]).is_err());
+                let mut flipped = bytes[..header_len].to_vec();
+                flipped[index] ^= mask;
+                prop_assert!(decode_rollup_part_header(&flipped).is_err(), "byte {}", index);
+            }
+        }
+    }
+}
+
 /// Every byte of one object of each kind, not a sample of them.
 #[test]
 fn every_single_byte_change_is_refused() {

@@ -22,7 +22,7 @@ use ravel_types::{LabelSet, SeriesId, Signal, TenantHash};
 
 use super::{RollupBuildCost, RollupBuildError, RollupNotBuilt, SeriesLabels, Stop, label_bytes};
 use crate::BudgetCatalogCharge;
-use crate::fold::{PostingsBuildError, fetch_segment_object};
+use crate::fold::{PostingsBuildError, fetch_segment_at, segment_object_identity};
 
 /// The kinds of the sections a catalog decode decompresses: LABEL_DICT,
 /// SERIES_IDS, SERIES_META, SERIES_IDX and SERIES_META_CHUNKS
@@ -167,20 +167,32 @@ impl HeldSource {
         labels: &mut SeriesLabels,
         cost: &mut RollupBuildCost,
     ) -> Result<HeldSource, Stop> {
-        let object = budget.reserve(entry.object_size)?;
-        cost.gets += 1;
-        let (key, data, location) = fetch_segment_object(store, tenant, Signal::Metrics, entry)
-            .await
-            .map_err(|source| {
-                let key = hex::encode(&entry.content_hash);
-                match source {
-                    PostingsBuildError::Store(source) => RollupBuildError::Store { key, source },
-                    source if is_foreign_tenant(&source) => {
-                        RollupBuildError::IsolationBreach { key }
-                    }
-                    source => RollupBuildError::Source { key, source },
+        // An entry that gives no key has only its content hash to name it by.
+        let (key, expected) =
+            segment_object_identity(tenant, Signal::Metrics, entry).map_err(|source| {
+                RollupBuildError::Source {
+                    key: format!("content hash {}", hex::encode(&entry.content_hash)),
+                    source,
                 }
             })?;
+        let object = budget.reserve(entry.object_size)?;
+        cost.gets += 1;
+        let (data, location) =
+            fetch_segment_at(store, &key, &expected)
+                .await
+                .map_err(|source| match source {
+                    PostingsBuildError::Store(source) => RollupBuildError::Store {
+                        key: key.clone(),
+                        source,
+                    },
+                    source if is_foreign_tenant(&source) => {
+                        RollupBuildError::IsolationBreach { key: key.clone() }
+                    }
+                    source => RollupBuildError::Source {
+                        key: key.clone(),
+                        source,
+                    },
+                })?;
         cost.fetched_bytes += data.len() as u64;
         if data.len() as u64 != entry.object_size {
             let field = "object size";

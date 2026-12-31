@@ -1622,7 +1622,8 @@ naming no object of the chain.
 1. HEAD has one line of versions. Every writer of HEAD reads it and writes
    conditional on the version it read: the fold (`fold.rs` near 6674 to
    6678) and the key-index rebuild (`publish_batch`,
-   `crates/ravel-catalog/src/key_index_rebuild.rs` near 966 to 1000). Store
+   `crates/ravel-catalog/src/key_index_rebuild.rs` near 966 to 1000). (The
+   rollup builder is a third: see the HEAD writer correction below.) Store
    guarantee: the version CAS and create-if-absent rows of
    `docs/object-store-contract.md` (near 610 to 618).
 2. Any attempt that listed K's bucket without K did so before this process
@@ -1658,7 +1659,8 @@ not safety.
   `folder_id` and `created_unix_ns`, "so its version does not recur"
   (`fold.rs` near 6740 to 6749). The same comment names the exception: a
   corrupt body written twice with the same bytes. An absent HEAD recurs
-  only if HEAD is deleted, which no Ravel code does.
+  only if HEAD is deleted, which no Ravel code does. (What each writer does
+  to make its bytes new is in the HEAD writer correction below.)
 - The first-sight read is issued after the listing that showed the record.
   The pass's one HEAD GET serves when it follows the listing; otherwise the
   pass issues a second GET of HEAD after its listings.
@@ -1853,7 +1855,9 @@ is kept until W1b lands.
 14. **A HEAD version that comes back.** The argument assumes it does not. A
     corrupt body written twice with the same bytes on a store whose version
     is a content ETag, or a deleted and re-created HEAD, would let a held
-    write land late. No Ravel code does either.
+    write land late. No Ravel code does either. (A write that puts a valid
+    HEAD's earlier bytes back has the same effect; the HEAD writer correction
+    below states the rule that rules it out.)
 15. **Completion records written before this rule.** Every release to date,
     and an older maintain process during a rolling upgrade, writes `.done`
     on the served set alone. Such a record's `completed_unix_ns` can
@@ -2665,7 +2669,7 @@ request rewrote", and point 7 of the rollup hold correction finds that bucket
 from the live rewrite record that names the request. A pending request can
 lose that record, or never have one, while HEAD still names a rollup part
 that holds the erased value. This section replaces the scope of the condition.
-What makes a day stale, what makes a manifest unreadable, what ends each hold
+Decided by the session that runs the epic, not by the owner. What makes a day stale, what makes a manifest unreadable, what ends each hold
 and which signal shows it stand. No persistent format changes.
 
 1. **The rule.** It is judged for the metrics signal, in every bucket the
@@ -2746,5 +2750,56 @@ and which signal shows it stand. No persistent format changes.
 7. **Reachability.** The check runs in the shipping maintain loop. It judges a
    manifest only under a HEAD that names one, and no code path creates a first
    manifest yet. The builder (#5790) lands after this change for that reason.
+   (It has landed: see the HEAD writer correction below.)
 
 Refs: #5798, #5723
+
+## Correction (2026-12-31, #5790): every writer of HEAD must make its bytes new
+
+<!-- amendment-applies: sections="Amendment (2026-12-01, #4747): a clear answer counts only from a HEAD newer than the rewrite|Correction (2026-12-31, #5798): the rollup condition does not ask which rewrite names a request" pointer="HEAD writer correction" -->
+
+The fold race amendment counts two writers of HEAD, the fold and the key-index
+rebuild, and rests on the sentence that a replaced version of a valid HEAD does
+not recur. ADR-0118's builder correction adds a third: `Catalog::build_rollups`
+names rollup days with a HEAD write of its own. Decided by the session that runs
+the epic, not by the owner. The completion rule does not change.
+
+**The rule.** Every writer of HEAD must write bytes that no earlier HEAD of the
+tenant and signal had. The conditional write alone does not give that: a store
+that derives a version from the content gives equal bytes an equal version. When
+a write puts earlier bytes back after a completion pass took its first sight, a
+fold that read those bytes and listed before the rewrite wins its CAS and names a
+superseded object after `.done`
+(`a_head_put_back_byte_for_byte_admits_a_stale_fold_after_done`,
+`crates/ravel-sim/tests/head_version_recurrence.rs`).
+
+**Why each writer keeps it.**
+
+| Writer | What makes its bytes new |
+|---|---|
+| The fold (`fold_inner`, `fold.rs`) | `folder_id`, one UUIDv4 per folder process start, with `created_unix_ns`, the fold's clock reading. The pair comes back only if one process reads the same nanosecond for two folds |
+| The key-index rebuild (`publish_batch`) | It keeps both fields and changes only leaf references (`attach`): a part gains the refs of a field it has none for, or refs whose leaf version the signal's reader refuses are replaced by ones it reads. It writes nothing when no part gains one. Over one pair of `folder_id` and `created_unix_ns`, and among builds that read the same leaf versions, a part's refs only go from absent or refused to readable, so no earlier HEAD has the same bytes |
+| The rollup builder (`put_named_head`, `rollup_builder.rs`) | A fresh `folder_id` for each CAS attempt. It keeps `created_unix_ns`, which the fold scheduler reads (`no_naming_write_restores_an_earlier_head`) |
+
+A new writer of HEAD states here how it keeps the rule.
+
+**The argument with a third writer.** Points 1 to 5 of "Why it is sound" hold as
+they stand. The builder reads HEAD and writes conditional on the version it read
+(point 1), and carries the entries of the HEAD it replaces and adds none (points
+4 and 5). A naming write does move HEAD's version, so a pass can write `.done`
+on it when HEAD names no superseded object. That is what the rule asks for: a
+fold in flight from an older version then loses its CAS and lists again
+(`a_naming_write_makes_a_held_fold_list_again`).
+
+**The exception.** A tombstoned bucket is still not judged (residual 18). When
+retention tombstones a source bucket after a build pass listed it, a request
+acknowledged after that pass's last erasure listing can get its `.done` while
+HEAD names a rollup day built from the bucket. ADR-0118 decision (e) rule 4
+accepts the same gap.
+
+Residual 14 gains one case. A caller of `build_rollups` whose source of ids gives
+an id again in a later call can bring a version back. The function refuses a
+repeat within a call and one that equals the id HEAD carries, and detects no
+other (`an_id_handed_out_twice_is_refused`).
+
+Refs: #5790, #5723
