@@ -1660,8 +1660,9 @@ impl AckedRowHandles {
         }
     }
 
-    /// Counts the rows lost because the listener join was abandoned and the
-    /// shard actors were not joined, with one ERROR line per signal (#5555).
+    /// Counts the rows a drain that ended in time left unwritten because it did
+    /// not join the listeners and the shard actors, with one ERROR line per
+    /// signal that had any.
     fn record_listener_join_abandoned(&self) {
         for (signal, counters) in self.counters() {
             counters.record_listener_join_abandoned(signal);
@@ -1911,7 +1912,12 @@ impl Running {
             log_ingest_router.as_ref(),
             span_ingest_router.as_ref(),
         );
-        let acked_rows_drain = acked_rows.clone();
+
+        // Whether the drain gave up on the listener join and then could not join
+        // every shard actor. Such a listener can acknowledge rows until the
+        // process exits, so they are counted after the drain, not inside it.
+        let left_unjoined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let left_unjoined_writer = left_unjoined.clone();
 
         // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
@@ -1995,13 +2001,10 @@ impl Running {
             );
             let all_actors_joined = metrics_joined && log_joined && span_joined;
             shard_actors_joined.store(all_actors_joined, Ordering::SeqCst);
-
-            // #5555: when the listener join was abandoned and the shard actors
-            // were not joined, rows acknowledged after the last flush are lost
-            // with the process. Count them now, before the drain returns.
-            if listener_join_abandoned && !all_actors_joined {
-                acked_rows_drain.record_listener_join_abandoned();
-            }
+            left_unjoined_writer.store(
+                listener_join_abandoned && !all_actors_joined,
+                Ordering::SeqCst,
+            );
 
             fold_tasks.shutdown().await;
             maintenance_tasks.shutdown().await;
@@ -2064,6 +2067,8 @@ impl Running {
         if timed_out {
             record_drain_overrun();
             acked_rows.record_shutdown_overrun();
+        } else if left_unjoined.load(Ordering::SeqCst) {
+            acked_rows.record_listener_join_abandoned();
         }
         let drain_err = outcome.ok().and_then(anyhow::Result::err);
         let captured = listener_err_cell

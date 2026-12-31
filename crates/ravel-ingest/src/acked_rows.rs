@@ -44,9 +44,8 @@ pub enum AckedLossCause {
     /// A buffer or a flush refused to merge the rows after they were
     /// acknowledged. Spans have no such refusal.
     MergeRefused,
-    /// The listener join was abandoned and the shard actors were not joined,
-    /// so rows acknowledged after the last flush are lost with the process.
-    /// The drain itself completed in time (#5555).
+    /// A graceful drain ended in time, but gave up on joining the listeners and
+    /// could not join the shard actors. No shard decides this one.
     ListenerJoinAbandoned,
 }
 
@@ -178,50 +177,46 @@ impl AckedRowCounters {
     }
 
     /// Counts the rows the gauge holds under
-    /// [`AckedLossCause::ShutdownOverrun`], lowers the gauge by the same
-    /// number, writes one ERROR line, and returns the number. For the process
-    /// whose graceful drain `--shutdown-timeout` ended: the buffers' owner is
-    /// gone, so there is no shard or tenant to name. At a gauge of 0 it does
-    /// nothing. An upper bound: a flush still in flight can commit after this
-    /// read, or be dropped and counted again under its own cause, and the
-    /// gauge holds the rows of an enqueue that has not completed.
+    /// [`AckedLossCause::ShutdownOverrun`], for the process whose graceful
+    /// drain `--shutdown-timeout` ended. An upper bound: a flush still in
+    /// flight can commit after this read, or be dropped and counted again under
+    /// its own cause, and the gauge holds the rows of an enqueue that has not
+    /// completed.
     pub fn record_shutdown_overrun(&self, signal: Signal) -> u64 {
-        let rows = self.snapshot().unwritten;
-        if rows == 0 {
-            return 0;
-        }
-        let cause = AckedLossCause::ShutdownOverrun;
-        self.counters.lost[cause.index()].fetch_add(rows, Ordering::Relaxed);
-        self.sub_unwritten(rows);
-        tracing::error!(
-            signal = ?signal,
-            cause = cause.as_str(),
-            rows,
+        self.record_unwritten_lost(
+            signal,
+            AckedLossCause::ShutdownOverrun,
             "ravel-ingest: the shutdown timeout ended the drain with rows acknowledged in \
-             buffered mode not yet written"
-        );
-        rows
+             buffered mode not yet written",
+        )
     }
 
-    /// Like [`Self::record_shutdown_overrun`], but for the case where the
-    /// listener join was abandoned and the shard actors were not joined, while
-    /// the drain itself completed in time. Rows still in the gauge are lost
-    /// with the process (#5555).
+    /// Counts the rows the gauge holds under
+    /// [`AckedLossCause::ListenerJoinAbandoned`], for the process whose drain
+    /// ended in time without joining its listeners and shard actors. Call it
+    /// after the whole drain. An upper bound for the reasons
+    /// [`Self::record_shutdown_overrun`] gives: the shard actors still run. A
+    /// row acknowledged after this read is not in it.
     pub fn record_listener_join_abandoned(&self, signal: Signal) -> u64 {
+        self.record_unwritten_lost(
+            signal,
+            AckedLossCause::ListenerJoinAbandoned,
+            "ravel-ingest: the drain ended without joining the listeners, with rows acknowledged \
+             in buffered mode not yet written",
+        )
+    }
+
+    /// Moves the gauge's rows to `cause`, writes one ERROR line, and returns
+    /// their number. The buffers' owner is gone, so there is no shard or tenant
+    /// to name. At a gauge of 0 it does nothing.
+    fn record_unwritten_lost(&self, signal: Signal, cause: AckedLossCause, message: &str) -> u64 {
         let rows = self.snapshot().unwritten;
         if rows == 0 {
             return 0;
         }
-        let cause = AckedLossCause::ListenerJoinAbandoned;
         self.counters.lost[cause.index()].fetch_add(rows, Ordering::Relaxed);
         self.sub_unwritten(rows);
-        tracing::error!(
-            signal = ?signal,
-            cause = cause.as_str(),
-            rows,
-            "ravel-ingest: the listener join was abandoned and the shard actors were not \
-             joined, so rows acknowledged in buffered mode are lost with the process"
-        );
+        tracing::error!(signal = ?signal, cause = cause.as_str(), rows, "{message}");
         rows
     }
 
