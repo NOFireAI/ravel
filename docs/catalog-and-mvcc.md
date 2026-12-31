@@ -49,6 +49,7 @@ sys/t/<tenant_hash>                                                     per-tena
 admission/query/<process_id>.snapshot                                   fleet-global query concurrency snapshot (root-level, per-process, Overwrite; ADR-0061 §2)
 sys/maintain/workers/<process_id>                                       maintain-worker liveness heartbeat (root-level, per-process, Overwrite, MACed; ADR-0065 §1, ADR-3130)
 sys/query/workers/<process_id>                                          query-worker liveness heartbeat, JSON (root-level, per-process, Overwrite, MACed; ADR-0071, ADR-1918)
+sys/gateway/workers/<process_id>                                        gateway process record (root-level, per-process, Overwrite, MACed on a keyed bucket; not membership; ADR-5812)
 sys/maintain/memo/<process_id>                                          maintain-worker durable memo snapshot for warm start/handoff (root-level, per-process, Overwrite; ADR-0065 §3)
 sys/maintain/claims/compaction/<work_id_hex>                            advisory compaction claim (root-level, per-work-unit, CreateIfAbsent then CAS, additive; ADR-1029 §1)
 sys/maintain/certify/<family>/cursor                                    compat certify census cursor: target version, activated epoch, start time S, pre-census certificate state, per-bucket progress by key, and a finalizing marker set to the certificate's time just before the CAS (root-level, per-family, CreateIfAbsent then CAS; deleted after the floor raises finish, so it outlives a crash between the CAS and the last raise carrying the finalizing marker, and a later run finishes those raises once a late-write pass has advanced the watermark past the certificate time; ADR-4233 decision 7)
@@ -196,6 +197,30 @@ empty address (each a u64 BE length, then the bytes) and
 reader decides on the record as if it did not know them and reads the block
 afterwards, with the same four outcomes as above, so a rejected block rejects no
 record. A drained record can carry the block too.
+
+`sys/gateway/workers/<process_id>` (ADR-5812 decision 4) is the record of a
+process that serves ingest and runs no maintenance loop. No process writes,
+reads or reaps it yet. It is a protobuf `GatewayHeartbeat`, written with a plain
+`Overwrite`: `format_version` 1, `process_id`, `heartbeat_unix_ns`, `info` (the
+`WorkerInfo` block of the maintain heartbeat, with the same caps) and `mac`. On
+a bucket with a deployment key, `mac` is `blake3::keyed_hash(record_key, claim)`
+with
+`record_key = blake3::derive_key("ravel gateway worker record v1", deployment_key)`.
+`claim` is built from field values: `format_version` (u32 BE), `process_id` (u64
+BE length, then the bytes), `heartbeat_unix_ns` (i64 BE), then `info_version`
+(u32 BE), `build_version`, `mode` and `advertised_address` (each a u64 BE
+length, then the bytes) and `process_started_unix_ns` (i64 BE). On an unkeyed
+bucket `mac` is empty. A reader with the key rejects an empty MAC as
+`missing_mac` and a wrong one as `bad_mac`; a reader without it shows the record
+as unverified. A record with another `format_version`, or with a `process_id`
+that is not the key's, is `malformed` to both. A block that does not decode, or
+one of another `info_version` whose MAC does not verify over the values above,
+leaves no claim to check, so the record keeps its live, drained or stale state
+and is unverified. A `heartbeat_unix_ns` of `i64::MIN` is the drained stamp. A
+key whose LIST modification time is past the liveness window is not fetched, and
+one past twice the window is for the maintain role to delete, with no GET. The
+record is not membership: neither maintenance ownership nor query routing reads
+the prefix.
 
 `sys/maintain/memo/<process_id>` (ADR-0065 §3) is the maintain role's durable
 per-worker memo snapshot: the same self-owned, root-level, `Overwrite` pattern

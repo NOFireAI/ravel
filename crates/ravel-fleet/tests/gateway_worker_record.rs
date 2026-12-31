@@ -230,11 +230,11 @@ async fn a_keyed_reader_rejects_a_missing_or_wrong_mac_and_a_keyless_one_shows_t
 /// Every value the MAC covers, changed on its own under the old MAC, is
 /// `bad_mac` to a reader with the key. `format_version` is refused by its value
 /// before the MAC is checked; the pinned MAC literal is what holds it in the
-/// claim.
+/// claim. `info_version` has a test of its own below.
 #[tokio::test]
 async fn each_claim_field_changed_on_its_own_is_a_bad_mac() {
     type Change = fn(&mut GatewayHeartbeat, &mut WorkerInfo);
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 8] = [
         ("process_id", |r, _| {
             r.process_id = OTHER.as_bytes().to_vec()
         }),
@@ -242,7 +242,6 @@ async fn each_claim_field_changed_on_its_own_is_a_bad_mac() {
         ("a drained stamp", |r, _| {
             r.heartbeat_unix_ns = DRAINED_STAMP_NS
         }),
-        ("info_version", |_, i| i.info_version += 1),
         ("build_version", |_, i| i.build_version = "0.42.1".into()),
         ("mode", |_, i| i.mode = "all".into()),
         ("advertised_address", |_, i| i.advertised_address.clear()),
@@ -408,6 +407,34 @@ async fn a_signed_block_of_another_version_or_over_a_cap_is_rejected_and_the_rec
             assert_eq!(read_one(ID, &bytes, reader).await, only_live(want));
         }
     }
+}
+
+/// A later release can add values to the block and to what the MAC covers. This
+/// build cannot check such a MAC, so the row stays, unverified and without the
+/// block's values, with a key and without one. A MAC that does not verify over a
+/// block of this version is still `bad_mac`.
+#[tokio::test]
+async fn a_block_of_another_version_under_an_unknown_claim_leaves_the_row_unverified() {
+    for info_version in [0, 2, u32::MAX] {
+        let mut record = written(ID, NOW, Some(KEY_A)).await;
+        record.info.as_mut().expect("a block").info_version = info_version;
+        record.mac = vec![0x5a; 32];
+        for reader in [Some(KEY_A), None] {
+            let want = GatewayWorkerRecord {
+                info: InfoBlock::Rejected,
+                ..row(ID, NOW, false)
+            };
+            assert_eq!(
+                read_one(ID, &record.encode_to_vec(), reader).await,
+                only_live(want),
+                "info_version {info_version}"
+            );
+        }
+    }
+    let mut record = written(ID, NOW, Some(KEY_A)).await;
+    record.mac = vec![0x5a; 32];
+    let read = read_one(ID, &record.encode_to_vec(), Some(KEY_A)).await;
+    assert_eq!(read, only_reject(ID, RecordReject::BadMac));
 }
 
 /// The writer refuses each value one byte over its cap. With every value at its
