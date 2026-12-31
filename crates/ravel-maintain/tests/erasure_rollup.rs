@@ -1540,6 +1540,8 @@ async fn rewrite_records(
 struct StaleAfterFirst {
     mem: Arc<MemoryStore>,
     first: PendingErasureRequest,
+    /// The HEAD of before the rewrite, which names no manifest.
+    before: SnapshotHead,
     /// The day built before the rewrite, whose part holds the erased value.
     stale: RollupDay,
     /// The key of the rewrite record that names `first`.
@@ -1577,6 +1579,7 @@ impl StaleAfterFirst {
         let world = StaleAfterFirst {
             mem,
             first,
+            before,
             stale,
             record,
         };
@@ -2000,4 +2003,21 @@ async fn a_logs_request_with_no_gated_chain_reads_no_head() {
         .expect("judge");
     assert_clear(&judged, "the server's path");
     assert_eq!(store.gets_matching("/catalog/"), BTreeMap::new());
+}
+
+/// The limit of the rollup condition. HEAD was not refolded since the first
+/// request's rewrite, so the day built from its entries is current and holds
+/// nothing. The first request waits on the entry check. A later one that no
+/// record names is not held, by either.
+#[tokio::test]
+async fn a_current_day_does_not_hold_a_later_request_before_the_refold() {
+    let world = StaleAfterFirst::new(true).await;
+    let mem = world.mem.as_ref();
+    publish(mem, &world.before, vec![world.stale.clone()]).await;
+    let later = pending_in(1, "victim", OLD_HOUR, 4_500, 5_500);
+    let both = [world.first.clone(), later.clone()];
+    let mut sights = ErasureFirstSights::default();
+    let hours = [OLD_HOUR, HOUR];
+    let (done, holds) = judged_pass(mem, &mut sights, past_horizon(), &hours, &both).await;
+    assert_eq!((done, holds), (ids(&[&later]), HashMap::new()));
 }
