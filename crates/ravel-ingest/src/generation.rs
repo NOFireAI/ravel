@@ -59,7 +59,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use prost::Message;
@@ -71,7 +71,7 @@ use ravel_object_store::instrument::StoreErrorClass;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::sys::v1 as sysproto;
 use ravel_types::{Signal, TenantHash};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::clock::Clock;
@@ -1255,6 +1255,49 @@ impl<M: Send + 'static> FlushScope<M> for ScriptedScope<M> {
     }
 }
 
+/// How a provisioning read ended, and the writes and flushes waiting for that.
+///
+/// A `Notify`, not a `watch` channel: `notify_waiters` wakes in the order the
+/// waiters arrived, while `watch` spreads them over randomly chosen lists, so a
+/// tenant's concurrent writes would reach the shards in a random order.
+#[derive(Default)]
+struct ReadEnd {
+    /// `true` once the read's view is installed, `false` when it failed or its
+    /// task died.
+    installed: OnceLock<bool>,
+    ended: Notify,
+}
+
+impl ReadEnd {
+    /// Record how the read ended and wake every waiter. The first call decides.
+    fn finish(&self, installed: bool) {
+        if self.installed.set(installed).is_ok() {
+            self.ended.notify_waiters();
+        }
+    }
+
+    async fn installed(&self) -> bool {
+        loop {
+            // Created before the check, so a read that ends in between is seen.
+            let ended = self.ended.notified();
+            if let Some(installed) = self.installed.get() {
+                return *installed;
+            }
+            ended.await;
+        }
+    }
+}
+
+/// Held by a read's task: dropping it ends the read as not installed, if the
+/// task has not ended it before.
+struct ReadTask(Arc<ReadEnd>);
+
+impl Drop for ReadTask {
+    fn drop(&mut self) {
+        self.0.finish(false);
+    }
+}
+
 /// A provisioning read in flight for one tenant. The read runs in its own task,
 /// so dropping every clone of this does not cancel it.
 #[derive(Clone)]
@@ -1263,34 +1306,30 @@ struct InFlightRead {
     issued_ns: i64,
     /// When the read started, on tokio's clock.
     started: Instant,
-    /// Reads `Some(installed)` once the read ends. Closed without a value when
-    /// the read's task died.
-    done: watch::Receiver<Option<bool>>,
+    end: Arc<ReadEnd>,
 }
 
 impl InFlightRead {
     /// Wait for the read to end: `true` once its view is installed.
-    async fn installed(&mut self) -> bool {
-        self.done
-            .wait_for(Option::is_some)
-            .await
-            .is_ok_and(|outcome| *outcome == Some(true))
+    async fn installed(&self) -> bool {
+        self.end.installed().await
     }
 
     /// Wait for the read to end, at most until `bound` after it started:
     /// `false` if it is still running then. Returns at once when the read is
     /// already that old.
-    async fn ended_within(&mut self, bound: Duration) -> bool {
+    async fn ended_within(&self, bound: Duration) -> bool {
         self.started.elapsed() < bound
             && tokio::time::timeout_at(self.started + bound, self.installed())
                 .await
                 .is_ok()
     }
 
-    /// The read's task died (a panic, or its runtime shut down) without
-    /// reporting an outcome, so nothing will end this read.
+    /// The read has ended. A read that ends normally leaves
+    /// [`Inner::refreshing`] first, so one still listed there that reads `true`
+    /// had its task die (a panic, or its runtime shut down).
     fn is_dead(&self) -> bool {
-        self.done.has_changed().is_err()
+        self.end.installed.get().is_some()
     }
 }
 
@@ -1773,9 +1812,8 @@ impl<H> GenerationSwitch<H> {
     }
 
     /// Install a generation history for a tenant, stamp the refresh time to
-    /// `now_ns` (unless a view refreshed later is cached, see
-    /// [`Self::refresh_view`]), and return the active shard-actor set. An
-    /// empty history is
+    /// `now_ns` (unless a view refreshed later is cached, which keeps its history
+    /// and stamp), and return the active shard-actor set. An empty history is
     /// ignored (the caller passes the normalized, never-empty history
     /// [`ravel_catalog::read_generations`] returns) and falls back to the
     /// default view.
@@ -1793,45 +1831,13 @@ impl<H> GenerationSwitch<H> {
         generations: Vec<ShardGeneration>,
         now_ns: i64,
     ) -> Arc<Vec<H>> {
-        self.refresh_view(
-            tenant,
-            ProvisioningView {
-                generations,
-                format_floor: None,
-                compat_epoch: None,
-            },
-            now_ns,
-        )
-    }
-
-    /// [`Self::refresh`] with the format floor read from the same record. The
-    /// cached floor becomes the higher of the cached and the read one. A
-    /// cached view refreshed after `now_ns` (a read issued later that
-    /// installed first) keeps its history and stamp.
-    pub(crate) fn refresh_view(
-        &self,
-        tenant: TenantHash,
-        view: ProvisioningView,
-        now_ns: i64,
-    ) -> Arc<Vec<H>> {
-        let ProvisioningView {
-            generations,
-            format_floor,
-            compat_epoch,
-        } = view;
         let mut inner = self.lock();
         let (format_floor, compat_epoch) =
-            inner
-                .views
-                .get(&tenant)
-                .map_or((format_floor, compat_epoch), |cached| {
-                    (
-                        cached.format_floor.max(format_floor),
-                        cached.compat_epoch.max(compat_epoch),
-                    )
-                });
-        // A background read issued after this one may have installed first;
-        // its view and stamp are the newer ones, as in `install_if_newer`.
+            inner.views.get(&tenant).map_or((None, None), |cached| {
+                (cached.format_floor, cached.compat_epoch)
+            });
+        // A read issued after `now_ns` may have installed first; its view and
+        // stamp are the newer ones, as in `install_if_newer`.
         let newer = inner
             .views
             .get(&tenant)
@@ -2083,7 +2089,7 @@ impl<H: Send + Sync + 'static> GenerationSwitch<H> {
         let Some(source) = self.refresh_source.as_ref() else {
             return self.grace_or_refuse(tenant, now_ns);
         };
-        let RefreshStart::InFlight(mut read) = self.start_refresh_at(source, tenant, now_ns) else {
+        let RefreshStart::InFlight(read) = self.start_refresh_at(source, tenant, now_ns) else {
             return self.grace_or_refuse(tenant, now_ns);
         };
         let waited_from_ns = source.clock.now_ns();
@@ -2119,7 +2125,7 @@ impl<H: Send + Sync + 'static> GenerationSwitch<H> {
     /// flight, and resolve `true` once a read succeeded and its view is
     /// installed. A switch with no refresh source resolves `false`.
     pub(crate) fn reread(self: &Arc<Self>, tenant: TenantHash) -> Reread {
-        let Some(RefreshStart::InFlight(mut read)) = self.start_refresh(tenant) else {
+        let Some(RefreshStart::InFlight(read)) = self.start_refresh(tenant) else {
             return Box::pin(std::future::ready(false));
         };
         Box::pin(async move { read.installed().await })
@@ -2170,7 +2176,7 @@ impl<H: Send + Sync + 'static> GenerationSwitch<H> {
         tenant: TenantHash,
         issued_ns: i64,
     ) -> RefreshStart {
-        let (default_count, read, done_tx) = {
+        let (default_count, read, task) = {
             let mut inner = self.lock();
             if let Some(read) = inner.refreshing.get(&tenant)
                 && !read.is_dead()
@@ -2184,14 +2190,15 @@ impl<H: Send + Sync + 'static> GenerationSwitch<H> {
             {
                 return RefreshStart::BackedOff;
             }
-            let (done_tx, done) = watch::channel(None);
+            let end = Arc::new(ReadEnd::default());
+            let task = ReadTask(Arc::clone(&end));
             let read = InFlightRead {
                 issued_ns,
                 started: Instant::now(),
-                done,
+                end,
             };
             inner.refreshing.insert(tenant, read.clone());
-            (inner.default_count, read, done_tx)
+            (inner.default_count, read, task)
         };
         let store = Arc::clone(&source.store);
         let signal = source.signal;
@@ -2218,7 +2225,7 @@ impl<H: Send + Sync + 'static> GenerationSwitch<H> {
                     }
                 }
             }
-            done_tx.send_replace(Some(installed));
+            task.0.finish(installed);
         });
         RefreshStart::InFlight(read)
     }
@@ -3025,7 +3032,7 @@ mod tests {
     /// keeps the cached history and stamp, so a slow router read does not set
     /// a stale-view hold's restart evidence back (issue #4363).
     ///
-    /// Guard: the `cached.refreshed_at_ns > now_ns` filter in `refresh_view`.
+    /// Guard: the `cached.refreshed_at_ns > now_ns` filter in `refresh`.
     /// Without it the stamp moves back to the older read's issue time and the
     /// older history routes at 8 shards.
     #[test]
@@ -3489,13 +3496,14 @@ mod tests {
                 Arc::new(SetClock(std::sync::atomic::AtomicI64::new(t0))),
             ),
         );
-        let (task, done) = watch::channel(None);
+        let end = Arc::new(ReadEnd::default());
+        let task = ReadTask(Arc::clone(&end));
         sw.lock().refreshing.insert(
             t,
             InFlightRead {
                 issued_ns: t0,
                 started: Instant::now(),
-                done,
+                end,
             },
         );
         let mut write = Box::pin(sw.route_write(t, t0));
@@ -3507,6 +3515,57 @@ mod tests {
 
         assert!(matches!(sw.route_write(t, t0).await, WriteRoute::View(_)));
         assert_eq!(store.sequence_progress(0), 1);
+    }
+
+    /// Writes that wait for one read go on in the order they arrived. It fails
+    /// against a `watch` channel, which wakes its receivers in random order.
+    #[tokio::test(start_paused = true)]
+    async fn writes_waiting_for_one_read_go_on_in_arrival_order() {
+        const WRITES: usize = 64;
+        let t = tenant(2);
+        let t0 = 10 * NS_PER_HOUR;
+        let key = provisioning_key(&t, Signal::Metrics);
+        let store = crate::read_backoff::failing_then_passing_get_store(&key, 0);
+        let sw = Arc::new(
+            index_switch(4, DEFAULT_REFRESH_INTERVAL_NS).with_refresh_source(
+                store.clone(),
+                Signal::Metrics,
+                Arc::new(SetClock(std::sync::atomic::AtomicI64::new(t0))),
+            ),
+        );
+        let end = Arc::new(ReadEnd::default());
+        sw.lock().refreshing.insert(
+            t,
+            InFlightRead {
+                issued_ns: t0,
+                started: Instant::now(),
+                end: Arc::clone(&end),
+            },
+        );
+        let went_on = Arc::new(Mutex::new(Vec::new()));
+        let writes: Vec<_> = (0..WRITES)
+            .map(|write| {
+                let (sw, went_on) = (Arc::clone(&sw), Arc::clone(&went_on));
+                tokio::spawn(async move {
+                    let _ = sw.route_write(t, t0).await;
+                    went_on.lock().expect("order lock").push(write);
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            went_on.lock().expect("order lock").is_empty(),
+            "every write waits for the read"
+        );
+        end.finish(false);
+        for write in writes {
+            write.await.expect("write task");
+        }
+        assert_eq!(
+            *went_on.lock().expect("order lock"),
+            (0..WRITES).collect::<Vec<_>>()
+        );
+        assert_eq!(store.sequence_progress(0), 0, "they had joined the read");
     }
 
     /// A record whose bytes do not decode is a `Decode` failure, counted under
