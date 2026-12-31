@@ -8474,7 +8474,8 @@ fn render_maintain_safety_family(
         "Pending selective-erasure requests whose .done the catalog HEAD check withheld in \
          this process's most recent completed maintenance cycle, by signal: the HEAD the check \
          read still names an object the request's rewrites superseded, or HEAD or a part it \
-         names could not be read, in at least one bucket the pass judged. The pass queues the \
+         names could not be read, or, for metrics, the rollup manifest HEAD names lists a stale \
+         day or cannot be used, in at least one bucket the pass judged. The pass queues the \
          hours whose HEAD entries name such an object for the scheduled fold of the pair, or, \
          in a process with no scheduled fold, logs them in a WARN line containing \
          \"no refold route\". A gauge, summed over the \

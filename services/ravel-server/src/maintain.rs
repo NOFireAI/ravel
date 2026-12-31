@@ -5361,13 +5361,13 @@ fn canonical_erasure_request_id(id: &str) -> String {
 /// snapshot resolve and the fold run -- and then judges every gathered bucket
 /// through [`ravel_maintain::erasure_rewrite::judge_erasure_completion`] and
 /// one cache: at most one HEAD GET a pass, read after the last gather, and
-/// none when no gathered bucket has a gated chain and no live rewrite names
-/// a pending request in a bucket without a tombstone. A request is
+/// none when no gathered bucket has a gated chain and, for metrics, no judged
+/// bucket leaves a pending request open. A request is
 /// recorded in `pass.catalog_blocked` if any in-scope bucket blocks it: it
 /// still serves it (a live L0 record, a live compaction part, or a live
 /// sibling rewrite that does not name it, overlapping its window), HEAD still
-/// names an object one of its rewrites superseded or cannot be read, or the
-/// first-sight condition holds it.
+/// names an object one of its rewrites superseded or cannot be read, the
+/// rollup manifest HEAD names holds it, or the first-sight condition does.
 ///
 /// **The first-sight condition (ADR-4747, the fold race amendment).** A fold
 /// that listed a bucket before its rewrite record existed can publish a HEAD

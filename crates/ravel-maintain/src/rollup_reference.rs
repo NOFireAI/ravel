@@ -4,12 +4,17 @@
 //! completion check compares the coverage digests of its days with HEAD's own
 //! snapshot entries (ADR-4747, metrics rollup amendment).
 
-use ravel_catalog::{RollupFormatError, RollupManifest, decode_rollup_manifest};
+use ravel_catalog::{
+    ROLLUP_HOURS_PER_DAY, RollupFormatError, RollupManifest, decode_rollup_manifest,
+};
 use ravel_cpu_gate::ReadSite;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::catalog::v1::SnapshotRollupRef;
+use ravel_proto::commit::v1::ErasureRequest;
 use ravel_types::TenantHash;
 
+use crate::config::NS_PER_HOUR;
+use crate::erasure_rewrite::window_overlaps;
 use crate::error::Result;
 use crate::read_gate::MaintainReadGate;
 
@@ -103,12 +108,47 @@ pub(crate) async fn read_rollup_manifest(
         .await
 }
 
+/// What the rollup condition needs of one pending request: its id and its
+/// event-time window. The predicate, which holds the subject, stays out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RollupScope {
+    pub(crate) request_id: String,
+    window_start_ns: i64,
+    window_end_ns: i64,
+}
+
+impl RollupScope {
+    pub(crate) fn from_request(request: &ErasureRequest) -> Self {
+        Self {
+            request_id: request.request_id.clone(),
+            window_start_ns: request.window_start_ns,
+            window_end_ns: request.window_end_ns,
+        }
+    }
+
+    /// Whether the request can erase a sample of event day `day` (unix days).
+    /// Event hours are left-open and right-closed (ADR-0118 decision (a)), so
+    /// the sample at midnight belongs to the day it ends.
+    pub(crate) fn covers_day(&self, day: u32) -> bool {
+        let start_ns = |day: i64| {
+            day.saturating_mul(ROLLUP_HOURS_PER_DAY as i64)
+                .saturating_mul(NS_PER_HOUR)
+        };
+        let day = i64::from(day);
+        window_overlaps(
+            (self.window_start_ns, self.window_end_ns),
+            start_ns(day).saturating_add(1),
+            start_ns(day + 1),
+        )
+    }
+}
+
 /// Why the rollup condition withheld a `.done`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RollupHold {
-    /// The manifest lists a day whose ingest-hour range holds the rewritten
-    /// bucket and one of whose coverage digests is not the one HEAD's entries
-    /// give.
+    /// The manifest lists a day the request's scope covers, whose ingest-hour
+    /// range holds the judged bucket and one of whose coverage digests is not
+    /// the one HEAD's entries give.
     StaleDay,
     /// The manifest could not be read ([`RollupManifestUnusable`]).
     ManifestUnreadable,
@@ -135,9 +175,9 @@ mod tests {
 
     use bytes::Bytes;
     use ravel_catalog::{
-        HEAD_FORMAT_VERSION_3, PartLimits, ROLLUP_HOURS_PER_DAY, RollupDay, RollupPartRef,
-        decode_part, encode_part, encode_rollup_manifest, rollup_coverage_digest,
-        rollup_day_sources, rollup_manifest_object_key, rollup_part_object_key,
+        HEAD_FORMAT_VERSION_3, PartLimits, RollupDay, RollupPartRef, decode_part, encode_part,
+        encode_rollup_manifest, rollup_coverage_digest, rollup_day_sources,
+        rollup_manifest_object_key, rollup_part_object_key,
     };
     use ravel_object_store::PutOptions;
     use ravel_object_store::memory::MemoryStore;
@@ -145,7 +185,6 @@ mod tests {
     use ravel_types::{SeriesId, Signal};
 
     use super::*;
-    use crate::config::NS_PER_HOUR;
     use crate::reachability::SnapshotReachability;
 
     const DAY: u32 = 20_000;
@@ -174,8 +213,9 @@ mod tests {
         }
     }
 
-    /// The hold the completion check of `ingest_hour` finds over a HEAD that
-    /// names `parts` and a manifest of `day` alone.
+    /// The hold the completion check of `ingest_hour` finds for a request
+    /// without a window, over a HEAD that names `parts` and a manifest of `day`
+    /// alone.
     async fn hold(
         day: RollupDay,
         parts: &[(SnapshotPartRef, Vec<SnapshotEntry>)],
@@ -214,10 +254,39 @@ mod tests {
             })
             .collect();
         SnapshotReachability::preloaded(head, decoded)
-            .rollup_hold(&store, &TENANT, Signal::Metrics, ingest_hour)
+            .rollup_hold(&store, &TENANT, Signal::Metrics, ingest_hour, &scope(0, 0))
             .await
             .expect("the check answers")
             .map(|report| (report.hold, report.detail))
+    }
+
+    fn scope(window_start_ns: i64, window_end_ns: i64) -> RollupScope {
+        RollupScope {
+            request_id: "request".to_string(),
+            window_start_ns,
+            window_end_ns,
+        }
+    }
+
+    /// A day is `(midnight, next midnight]` and a window `[start, end)`, each
+    /// side of which is unset at zero.
+    #[test]
+    fn a_scope_covers_the_days_its_window_reaches() {
+        let start = i64::from(DAY) * 24 * NS_PER_HOUR;
+        let end = start + 24 * NS_PER_HOUR;
+        for (from, to, covered) in [
+            (0, 0, true),
+            (end, 0, true),
+            (end + 1, 0, false),
+            (0, start + 2, true),
+            (0, start + 1, false),
+            (end, end + 1, true),
+            (end + 1, end + 2, false),
+            (start, start + 1, false),
+            (start + 1, start + 2, true),
+        ] {
+            assert_eq!(scope(from, to).covers_day(DAY), covered, "{from}..{to}");
+        }
     }
 
     /// Digests from the catalog's coverage helper are current for every hour,

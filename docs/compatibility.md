@@ -416,8 +416,9 @@ manifest:
 - its catalog sweep keeps the manifest and the parts it lists
   (`the_sweep_protects_every_object_a_named_manifest_lists`), and deletes
   nothing while it cannot read the manifest;
-- an erasure completion waits while the manifest lists a stale day over a
-  bucket the request rewrote
+- a metrics erasure completion waits while the manifest lists a stale day that
+  the request's window covers (any day without one) over a bucket the check
+  judges
   (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`)
   or cannot be read
   (`completion_is_withheld_when_the_manifest_cannot_be_read`), and it still
