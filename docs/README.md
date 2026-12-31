@@ -152,8 +152,8 @@ list every page by kind.
   every `ravel-server` flag, its environment variable and its default,
   generated from the binary's own definition and checked by a test.
 - [reference/ravel-server-defaults.tsv](reference/ravel-server-defaults.tsv):
-  the same defaults and eight named constants as key, value, unit and
-  source, generated and checked by the same test.
+  the same defaults and the named constants the documents state, as key,
+  value, unit and source, generated and checked by the same test.
 - [reference/ravel-cli-flags.md](reference/ravel-cli-flags.md): every
   `ravel-cli` flag by subcommand, generated the same way.
 - [reference/ravel-cli-defaults.tsv](reference/ravel-cli-defaults.tsv): the
@@ -162,6 +162,10 @@ list every page by kind.
 - [reference/ravel-operator-defaults.tsv](reference/ravel-operator-defaults.tsv):
   the `RavelCluster` field defaults the guides state, in the same form,
   generated and checked by a `ravel-operator` test.
+- [reference/ravel-mcp-defaults.tsv](reference/ravel-mcp-defaults.tsv) and
+  [reference/ravel-sql-defaults.tsv](reference/ravel-sql-defaults.tsv): the
+  constants of the MCP and SQL crates the documents state, in the same form,
+  each generated and checked by a test in its own crate.
 - [sql-conformance.md](sql-conformance.md): every SQL construct Ravel
   claims, classified as supported, intentionally rejected, or unclassified,
   generated from the conformance suite's recorded verdicts.

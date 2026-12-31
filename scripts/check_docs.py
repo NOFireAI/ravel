@@ -1543,18 +1543,20 @@ def check_adrlink(repo):
 
 # The number of pin markers the tree holds. Raise it when pins are added; a
 # drop below it means the rule stopped reading them.
-PIN_FLOOR = 462
+PIN_FLOOR = 511
 
 # The number of allow markers the tree holds, exactly. An allow skips the
 # check, so adding one fails here until this number moves with it, where a
 # reviewer sees it; removing one fails the same way, so the number cannot
 # drift above the tree and let a later allow in unseen. None turns it off.
-PIN_ALLOW_CEILING = 214
+PIN_ALLOW_CEILING = 188
 
 PIN_MANIFESTS = (
     "docs/reference/ravel-server-defaults.tsv",
     "docs/reference/ravel-cli-defaults.tsv",
     "docs/reference/ravel-operator-defaults.tsv",
+    "docs/reference/ravel-mcp-defaults.tsv",
+    "docs/reference/ravel-sql-defaults.tsv",
 )
 _PIN_DOCS = frozenset({
     "docs/consistency-model.md",
