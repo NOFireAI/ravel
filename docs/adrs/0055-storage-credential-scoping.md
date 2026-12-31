@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-0051, ADR-0057, ADR-0058, ADR-0061, ADR-0062, ADR-0064, ADR-0065, ADR-0066, ADR-0085, ADR-1693, ADR-2040, ADR-3130, ADR-5255, ADR-5812 (when implemented)
+Amended-by: ADR-0051, ADR-0057, ADR-0058, ADR-0061, ADR-0062, ADR-0064, ADR-0065, ADR-0066, ADR-0085, ADR-1693, ADR-2040, ADR-3130, ADR-5255, ADR-5812
 
 This is one of the highest-leverage structural fixes in the isolation
 posture, with a wide blast radius: the control-plane objects ADR-0050
@@ -172,6 +172,8 @@ to reject an in-process authorization side channel.
 
 The logs count index's `cidx/` keyspace is granted to Maintain (read, write, delete) and Query (read); see the count-index amendment below.
 
+The gateway process records under `sys/gateway/workers/*` are granted to Gateway (write) and Maintain (list, delete); see the gateway-record amendment below.
+
 **Correction:**
 the table above was missing four read/write grants in its first accepted
 version, each a genuine gap that would have made the role split unshippable
@@ -328,8 +330,9 @@ and only over
 (query-audit shard amendment below), `del/*.dreq` (selective-erasure
 `del/` amendment below), and the Parquet table manifests `t/<hash>/pq/t/**`
 (2026-10-02 amendment below) — never `sys/` (other than the heartbeat keys of the
-worker-heartbeat amendment below and the query-worker records of the
-query-worker reap amendment below), `prov`, `catalog/` (narrowed to
+worker-heartbeat amendment below, the query-worker records of the
+query-worker reap amendment below and the gateway records of the
+gateway-record amendment below), `prov`, `catalog/` (narrowed to
 `catalog/*/HEAD` for `maintain.json` by the 2026-09-23 amendment below), or
 the legal-hold shard `u/0000/**` of the audit prefix. The last of those holds for a
 different reason than the other three. Take the delete `Allow` patterns of
@@ -1185,6 +1188,8 @@ through `t/*` and `sys/*`; the operations below are the others:
 - `sys/maintain/claims/compaction/*`: Maintain gets and puts.
 - `sys/query/workers/*`: Query lists, gets and puts; Maintain lists and
   deletes.
+- `sys/gateway/workers/*`: Gateway puts; Maintain lists and deletes (see the
+  gateway-record amendment below).
 - `admission/query/*`: Query lists, gets and puts.
 - `t/*/config`: Gateway, Query and Maintain get; Admin puts.
 - `t/*/enc`: Gateway, Query and Maintain get and put.
@@ -2024,3 +2029,32 @@ config record `t/<hash>/config`, under the Admin credential and through the
 same `write_config` as the commands the 2026-10-01 amendment names: one GET,
 then a PUT with `CreateIfAbsent` or `CasVersion`. `AdminWrite` already grants
 `t/*/config`, so no template changes, and no server role writes the record.
+
+## Amendment (2026-12-31): the gateway-record amendment (ADR-5812, issues #5840 and #5842)
+
+<!-- amendment-applies: sections="1. Four roles, mapped to existing process boundaries|2. Durable-data delete stays exclusively with Maintain|Amendment (2026-10-01): the control-plane keys each role reads and writes" pointer="gateway-record amendment" -->
+
+A process that serves ingest and runs no maintenance loop (`--mode gateway`,
+and `--mode all` with `--disable-maintenance`) writes one record of its own at
+`sys/gateway/workers/<process_id>`: at start, every 60 s, and once more with a
+drained stamp on a planned stop (ADR-5812 decision 4). The maintain process
+that owns the unit named by the prefix deletes a key once its last write is
+more than 6 minutes old, judged from LIST metadata alone.
+
+Two templates change:
+
+- **Gateway.** `GatewayWrite` gains `s3:PutObject` on `sys/gateway/workers/*`.
+  The role gets no list, get or delete there.
+- **Maintain.** `MaintainList` gains the prefix and `MaintainDelete` gains
+  `sys/gateway/workers/*`. The role gets no get or put there.
+
+Query gets nothing. Admin already lists and reads `sys/*`. None of
+`sys/tenancy`, `sys/qualification`, `sys/gc` or `prov` is reachable by the new
+pattern, so the protection of §2 and §3 is unchanged.
+
+A policy cannot name an id made at process start, so the Gateway grant covers
+the key of every gateway process, and a holder of the role can overwrite the
+record of another. That is accepted, because no process decides anything from
+a gateway record. An operator with hand-written policies adds the three grants
+before the gateways are upgraded; `deploy/iam/README.md` says what happens
+without each of them.

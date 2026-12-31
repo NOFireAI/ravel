@@ -4,7 +4,7 @@ Status: Accepted
 
 Amends: ADR-0055 (the role templates, `sys/maintain/`)
 Supersedes: ADR-0034 (the single-replica maintain pin and Recreate)
-Amended-by: ADR-1693, ADR-3130, ADR-3819, ADR-3853, ADR-5812 (when implemented)
+Amended-by: ADR-1693, ADR-3130, ADR-3819, ADR-3853, ADR-5812
 
 ## Context
 
@@ -135,7 +135,9 @@ under one of the reader's keys; a rejected record is skipped and counted by
 reason. A stale worker is treated as gone —
 its work is taken over, and if it was merely slow, the overlap is idempotent
 (the same fail-open direction ADR-0057 chose, for the same reason: a slow
-heartbeat anywhere must not freeze maintenance everywhere).
+heartbeat anywhere must not freeze maintenance everywhere). The planned-stop
+amendment below adds an information block to the payload, and a last write with
+which a worker that stops on purpose leaves the live set at once.
 
 This is deliberately not called a lease in code (`WorkerSet`,
 `sys/maintain/workers/`): the existing `LeaseCheck` trait is the GC
@@ -720,3 +722,30 @@ three places for that route:
 
 Partial failure and resume are unchanged: a crashed unit restarts the
 bucket from the L0 objects and converges through `CreateIfAbsent`.
+
+## Amendment (2026-12-31): the planned-stop amendment (ADR-5812, issues #5838 and #5841)
+
+<!-- amendment-applies: sections="1. Worker membership via self-owned heartbeat keys" pointer="planned-stop amendment" -->
+
+**Payload.** The heartbeat carries a second message beside the fields that
+decide membership: the build version, the mode, the advertised address and the
+process start, under a MAC of its own. A reader decides membership from the
+other fields alone, so the block changes no live set (ADR-5812 decision 1).
+
+**A worker that stops on purpose leaves at once.** Decision 1 treats a worker
+as gone when its stamp is older than `3 * H`, so the units of a worker that was
+stopped on purpose waited for that window. Server shutdown now overwrites the
+record with a drained stamp, `i64::MIN`, after the scheduled fold, maintenance
+and scrub tasks are joined, or abandoned at nine tenths of
+`--shutdown-timeout`. The other workers drop it on their next registry read,
+at most one interval `H` later. A caught panic of the maintenance loop writes
+no stamp, because the loop restarts under the same id.
+
+The window still decides in every other case: a crash, a drain that ran out of
+time before the write, a write that the store refused or did not answer in
+time, and a heartbeat still unanswered at that point, after which no stamp is
+written. A reader of an earlier release drops the drained worker on the same
+read and counts it as `stale_stamp`.
+
+An abandoned cycle can still work on a unit that another worker has taken over,
+until the process exits. That is the overlap decision 2 already accepts.

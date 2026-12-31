@@ -7,7 +7,7 @@ message in `proto/ravel/sys.proto` (additive field, `format_version` 1 to 2).
 Issue #3130, epic #1918.
 
 Amends: ADR-0055 (maintenance in `--mode all`), ADR-0058 (decision 4's runbook step), ADR-0063 (maintenance in `--mode all`), ADR-0065 (decision 1), ADR-0066 (`WorkerHeartbeat` version 2), ADR-1693 (decision 3, maintenance in `--mode all`), ADR-4233 (maintenance in `--mode all`), ADR-4561 (the flush-lifetime refusal follows the maintenance loop)
-Amended-by: ADR-5812 (when implemented)
+Amended-by: ADR-5812
 
 ## Context
 
@@ -105,7 +105,8 @@ Two constraints differ from ADR-1918:
    classification table (`docs/adrs/0066-format-migration-machinery.md`,
    whose read set `{1}` would otherwise contradict this decision) are amended
    in the implementation commit, the row in place with an ADR-3130 note as the
-   ADR-1746 and ADR-2135 rows there already are.
+   ADR-1746 and ADR-2135 rows there already are. The drained-stamp amendment
+   below adds fields 6 and 7 with no version change.
 
 3. **Keys are required where membership happens, not where identity is
    made.** `WorkerSet::new` keeps building identity in every mode. Writing a
@@ -139,7 +140,9 @@ Two constraints differ from ADR-1918:
      `stale_stamp`. The object's mtime was fresh and a live process stamps
      every write with its current clock, so this is a replayed older record
      or a clock skewed past the window. The maintain registry has no drained
-     stamp, so nothing is exempt here.
+     stamp, so nothing is exempt here. (The drained-stamp amendment below adds
+     that stamp and exempts it, and adds a block that these checks do not
+     read.)
 
    These are the reasons and the order ADR-1918 decision 4 uses for the query
    registry, restated so this ADR stands on its own. A rejected record is
@@ -456,3 +459,34 @@ does not need. Deriving the key from a value every process already shares,
 such as the deployment key, was not done: it would make processes admit
 each other without the operator choosing to, and decision 1 keeps the
 maintain key a separate, deliberately provisioned secret.
+
+## Amendment (2026-12-31): the drained-stamp amendment (ADR-5812, issues #5838 and #5841)
+
+<!-- amendment-applies: sections="Decision" pointer="drained-stamp amendment" -->
+
+**Decision 2: two fields, no version change.** `WorkerHeartbeat` gains
+`info = 6` (`WorkerInfo`: `info_version`, `build_version`, `mode`,
+`advertised_address`, `process_started_unix_ns`) and `info_mac = 7`.
+`info_mac` is `blake3::keyed_hash(info_key, info_claim)` with
+`info_key = blake3::derive_key("ravel maintain worker info v1", file_key)`, and
+the claim binds the record's id and both stamps (ADR-5812 decision 1).
+`format_version` stays 2, and the claim that `mac` covers does not change. For
+`mac`, an added field with no version change was rejected, because an older
+reader that ignored it would admit a forged member. This block decides nothing,
+so an older reader that ignores it computes the same live set.
+
+**Decision 4: the drained stamp.** The checks and their order stand, with one
+more case before `stale_stamp`: the MAC verifies and `heartbeat_unix_ns` is
+`DRAINED_STAMP_NS` (`i64::MIN`). The record is then out of the live set and is
+not counted. A worker that stops on purpose writes it (the planned-stop
+amendment of ADR-0065). A reader of an earlier release counts the same record
+as `stale_stamp` on each read while the key's modification time is inside the
+window.
+
+The checks read none of the block. A block that is missing or does not verify
+rejects no record and is counted under no reason. The cluster status shows the
+row without those fields, and with `info_rejected` when a block is there and is
+not accepted.
+
+A holder of the maintain role without the key file cannot sign a drained
+record.

@@ -5,7 +5,7 @@ and ADR-1689 (slice capability and fragment listener consolidation). Issue
 #1918.
 
 Amends: none
-Amended-by: ADR-5812 (when implemented)
+Amended-by: ADR-5812
 
 ## Context
 
@@ -88,7 +88,8 @@ material only, not a merge candidate.
    (u64 big-endian) `process_id` and `fragment_endpoint`, followed by
    `protocol_version` (u32 BE) and `started_unix_ns` (i64 BE). Every field the
    reader acts on is covered. Binding `process_id`, which must equal the key's
-   UUID, stops a signed record from being moved to another key.
+   UUID, stops a signed record from being moved to another key. The information
+   block amendment below adds two members to the object, outside this claim.
 
 2. **The record key is derived from the fragment key file, never the raw key.**
    For each file key, `record_key = blake3::derive_key("ravel query worker
@@ -262,3 +263,24 @@ flowchart LR
   (#3129). The maintain-worker registry (`crates/ravel-fleet/src/worker_set.rs`,
   `sys/maintain/workers/`) has the same shape under the maintain role, and no
   shared key exists there to derive from (#3130).
+
+## Amendment (2026-12-31): the information block amendment (ADR-5812, issue #5839)
+
+<!-- amendment-applies: sections="Decision" pointer="information block amendment" -->
+
+The heartbeat object gains two members beside `mac`. `info` is an object with
+`info_version`, `build_version`, `mode` and `process_started_unix_ns`, and
+`info_mac` is 64 hex characters: `blake3::keyed_hash(info_key, info_claim)` with
+`info_key = blake3::derive_key("ravel query worker info v1", file_key)` over the
+same `--fragment-key-file` keys. ADR-5812 decision 3 has the claim, which binds
+the record's `process_id` and `started_unix_ns`.
+
+The fields of `QueryWorkerRecord`, the claim of decision 1 and the protocol
+version do not change. A reader admits or rejects a record by decision 4 before
+it looks at the block. A block that is missing or does not verify rejects no
+record and is counted under no reason; the cluster status shows it as
+`info_rejected`, or as a row without those fields. An older reader ignores both
+members.
+
+`started_unix_ns` keeps its name and stays the heartbeat stamp. The start of the
+process is `process_started_unix_ns` in the block.
