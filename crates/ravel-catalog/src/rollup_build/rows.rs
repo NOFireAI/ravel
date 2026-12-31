@@ -40,7 +40,7 @@ pub(super) fn day_rows(day: u32, merged: &MergedSeries) -> Result<RollupHourRows
     Ok(rows)
 }
 
-fn stored_row(row: HourRow) -> RollupHourRow {
+pub(super) fn stored_row(row: HourRow) -> RollupHourRow {
     match row {
         HourRow::Float(row) => RollupHourRow::Float(stored_float_row(&row)),
         HourRow::Histogram(row) => RollupHourRow::Histogram(Box::new(stored_histogram_row(*row))),
