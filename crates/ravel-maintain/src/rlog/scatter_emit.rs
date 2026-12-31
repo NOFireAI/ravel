@@ -2014,8 +2014,34 @@ mod tests {
         (rows, rebuilt, schema, total / 6)
     }
 
+    /// How many tests share the settings cross. One test over the whole cross
+    /// is the longest in the crate, and nextest runs separate tests in
+    /// parallel.
+    const CROSS_SHARDS: usize = 4;
+
     #[tokio::test]
-    async fn builders_cut_encode_and_stamp_identically_under_every_setting() {
+    async fn builders_cut_encode_and_stamp_identically_under_every_setting_shard_0() {
+        builders_agree_on_cross_shard(0).await;
+    }
+
+    #[tokio::test]
+    async fn builders_cut_encode_and_stamp_identically_under_every_setting_shard_1() {
+        builders_agree_on_cross_shard(1).await;
+    }
+
+    #[tokio::test]
+    async fn builders_cut_encode_and_stamp_identically_under_every_setting_shard_2() {
+        builders_agree_on_cross_shard(2).await;
+    }
+
+    #[tokio::test]
+    async fn builders_cut_encode_and_stamp_identically_under_every_setting_shard_3() {
+        builders_agree_on_cross_shard(3).await;
+    }
+
+    /// Compares both builders under every [`CROSS_SHARDS`]th setting of the
+    /// cross, starting at `shard`.
+    async fn builders_agree_on_cross_shard(shard: usize) {
         let (rows, rebuilt, schema, memory_target) = prepared(900, 64);
         let t = rebuilt.len() as u64;
         let shape = Shape {
@@ -2031,9 +2057,16 @@ mod tests {
             .count();
         assert!(residual_rows > 0, "{residual_rows} residual rows");
         let cross = parity::settings_cross();
+        let settings: Vec<_> = cross
+            .iter()
+            .enumerate()
+            .skip(shard)
+            .step_by(CROSS_SHARDS)
+            .collect();
+        assert_eq!(settings.len(), cross.len() / CROSS_SHARDS);
         let mut failures = Vec::new();
         let mut checked = 0;
-        for (k, s) in cross.iter().enumerate() {
+        for &(k, s) in &settings {
             let row = row_path(s, &rebuilt, &shape).await;
             for batch in [1, 7, 8192] {
                 let col = columnar_path(s, &rows, &rebuilt, batch, &shape).await;
@@ -2066,10 +2099,10 @@ mod tests {
             failures.is_empty(),
             "{} of {} runs diverge; first: {}",
             failures.len(),
-            cross.len() * 3,
+            settings.len() * 3,
             failures[0]
         );
-        assert_eq!(checked, cross.len() * 3);
+        assert_eq!(checked, settings.len() * 3);
     }
 
     #[tokio::test]
