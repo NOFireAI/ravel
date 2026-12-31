@@ -96,8 +96,8 @@ pub enum SeriesMergeError {
 ///   record's `(created_unix_ns, writer_epoch, writer_seq)`, which the catalog
 ///   entry carries. Not the object's own `RunEntry`: its `created_unix_ns` is
 ///   the greatest ingest timestamp of the flush, a different clock. No
-///   production writer emits a column in an L0 object; the segment fetcher reads one, concatenated, only
-///   when every run of the series has it.
+///   production writer emits a column in an L0 object; the segment fetcher
+///   reads one, concatenated, only when every run of the series has it.
 ///
 /// **Duplicates.** A timestamp held by several sources, or repeated in one
 /// run, yields one sample: the one with the greatest `(created_unix_ns,
