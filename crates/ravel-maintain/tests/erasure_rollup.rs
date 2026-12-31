@@ -1259,43 +1259,9 @@ async fn erasure_pass(
     hours: &[u32],
     request: &PendingErasureRequest,
 ) -> (bool, HashMap<String, RollupHold>) {
-    let clock = FixedClock::new(now_ns);
     let requests = std::slice::from_ref(request);
-    let mut memo = MaintainMemo::with_default_interval();
-    for &hour in hours {
-        let bucket = bucket_at(hour);
-        erasure_rewrite_bucket(
-            store,
-            &clock,
-            &cfg(),
-            &NoLeases,
-            &bucket,
-            requests,
-            &mut memo,
-        )
-        .await
-        .expect("rewrite");
-    }
-    let mut gathered = Vec::new();
-    for &hour in hours {
-        let bucket = bucket_at(hour);
-        let one =
-            gather_erasure_completion(sights, store, &clock, &cfg(), &NoLeases, &bucket, requests)
-                .await
-                .expect("gather");
-        gathered.push(one);
-    }
-    let mut reach = SnapshotReachability::new();
-    let mut blocked = false;
-    let mut holds = HashMap::new();
-    for one in &gathered {
-        let judged = judge_erasure_completion(&mut reach, sights, store, one)
-            .await
-            .expect("judge");
-        blocked |= judged.unresolved || !judged.blocked.is_empty();
-        holds.extend(judged.held_by_rollup);
-    }
-    if blocked {
+    let (done, holds) = judged_pass(store, sights, now_ns, hours, requests).await;
+    if done.is_empty() {
         return (false, holds);
     }
     let completion = ErasureCompletion {
@@ -1470,4 +1436,317 @@ async fn erasure_refold_leaves_no_rollup_holding_the_erased_value() {
     assert_eq!(holders(store, left.clone()).await, BTreeSet::new());
     assert!(!left.contains(&stale_manifest.key));
     assert!(named_by_head(store).await.is_subset(&left));
+}
+
+/// A pending request for `name` over the event times `from..to`, as offsets in
+/// nanoseconds from the start of `hour`.
+fn pending_in(n: u128, name: &str, hour: u32, from: i64, to: i64) -> PendingErasureRequest {
+    let start = i64::from(hour) * NS_PER_HOUR;
+    let mut request = pending(n, name);
+    request.request.window_start_ns = start + from;
+    request.request.window_end_ns = start + to;
+    request
+}
+
+/// One erasure pass at `now_ns` over `hours` with every request of `pending`,
+/// through the calls the server's pass makes: rewrite every bucket, then gather
+/// and judge each. Returns the requests no bucket blocked, whose `.done` the
+/// server writes at the end of such a pass, and the rollup holds.
+async fn judged_pass(
+    store: &dyn ObjectStoreBackend,
+    sights: &mut ErasureFirstSights,
+    now_ns: i64,
+    hours: &[u32],
+    pending: &[PendingErasureRequest],
+) -> (HashSet<String>, HashMap<String, RollupHold>) {
+    let clock = FixedClock::new(now_ns);
+    let mut memo = MaintainMemo::with_default_interval();
+    for &hour in hours {
+        let bucket = bucket_at(hour);
+        erasure_rewrite_bucket(
+            store,
+            &clock,
+            &cfg(),
+            &NoLeases,
+            &bucket,
+            pending,
+            &mut memo,
+        )
+        .await
+        .expect("rewrite");
+    }
+    let mut gathered = Vec::new();
+    for &hour in hours {
+        let bucket = bucket_at(hour);
+        let one =
+            gather_erasure_completion(sights, store, &clock, &cfg(), &NoLeases, &bucket, pending)
+                .await
+                .expect("gather");
+        gathered.push(one);
+    }
+    let mut reach = SnapshotReachability::new();
+    let mut done: HashSet<String> = pending
+        .iter()
+        .map(|p| p.request.request_id.clone())
+        .collect();
+    let mut holds = HashMap::new();
+    for one in &gathered {
+        let judged = judge_erasure_completion(&mut reach, sights, store, one)
+            .await
+            .expect("judge");
+        assert!(!judged.unresolved);
+        done.retain(|id| !judged.blocked.contains(id));
+        holds.extend(judged.held_by_rollup);
+    }
+    (done, holds)
+}
+
+/// The rewrite records stored for the bucket of `hour`: each key with the
+/// request ids its `drops` name and the number of its parts.
+async fn rewrite_records(
+    store: &dyn ObjectStoreBackend,
+    hour: u32,
+) -> BTreeMap<String, (HashSet<String>, usize)> {
+    let prefix = keys::commit_shard_hour_prefix(&tenant_hash(), SIGNAL, SHARD, hour).unwrap();
+    let mut records = BTreeMap::new();
+    for meta in list_all(store, &prefix).await.expect("LIST") {
+        if keys::parse_rewrite_record_key(&meta.key).is_err() {
+            continue;
+        }
+        let record = erasure::decode_rewrite(&get_full(store, &meta.key).await).expect("a record");
+        let named = record.drops.into_iter().map(|d| d.request_id).collect();
+        records.insert(meta.key, (named, record.parts.len()));
+    }
+    records
+}
+
+/// A bucket of [`OLD_HOUR`] whose last sample is the erased value, rewritten
+/// for a request over the event times of that sample only, and refolded. The
+/// HEAD names a manifest that still lists the day built before the rewrite, as
+/// a fold that failed to drop it would leave it.
+struct StaleAfterFirst {
+    mem: Arc<MemoryStore>,
+    first: PendingErasureRequest,
+    /// The day built before the rewrite, whose part holds the erased value.
+    stale: RollupDay,
+    /// The key of the rewrite record that names `first`.
+    record: String,
+}
+
+impl StaleAfterFirst {
+    /// `survivors` is whether the bucket also holds samples no request over
+    /// "victim" matches, all before the window of `first`.
+    async fn new(survivors: bool) -> Self {
+        let mem = Arc::new(MemoryStore::new());
+        let ns = i64::from(OLD_HOUR) * NS_PER_HOUR;
+        let mut series = vec![raw_series("victim", &[], &[(ns + 5_000, ERASED)])];
+        if survivors {
+            series.push(raw_series("keep", &[], &[(ns + 1_000, 1.0)]));
+            series.push(raw_series("victim2", &[], &[(ns + 2_000, 7.0)]));
+        }
+        let old = InputSpec::new_at(OLD_HOUR, Uuid::from_u128(0xB0), 1, 1, series);
+        seed_input(mem.as_ref(), &old).await;
+        let recent = InputSpec::new_at(HOUR, Uuid::from_u128(0xB1), 1, 1, series_of(HOUR));
+        seed_input(mem.as_ref(), &recent).await;
+
+        let before = fold(&mem, sealed_now_ns(), 1, &[]).await;
+        let stale = build_day(mem.as_ref(), &before, day_of(OLD_HOUR)).await;
+        assert!(holds_erased(mem.as_ref(), &stale.parts[0].key).await);
+        let first = pending_in(0, "victim", OLD_HOUR, 4_000, 6_000);
+        rewrite(mem.as_ref(), OLD_HOUR, std::slice::from_ref(&first)).await;
+        let records = rewrite_records(mem.as_ref(), OLD_HOUR).await;
+        let parts = usize::from(survivors);
+        assert_eq!(
+            records.values().collect::<Vec<_>>(),
+            [&(ids(&[&first]), parts)]
+        );
+        let record = records.into_keys().next().unwrap();
+        let world = StaleAfterFirst {
+            mem,
+            first,
+            stale,
+            record,
+        };
+        world.refold(3).await;
+        world
+    }
+
+    /// Fold `hours` after [`sealed_now_ns`], re-listing [`OLD_HOUR`], and name
+    /// the stale day again: the real fold drops it.
+    async fn refold(&self, hours: i64) {
+        let now = sealed_now_ns() + hours * NS_PER_HOUR;
+        let head = fold(&self.mem, now, hours as u128, &[OLD_HOUR]).await;
+        assert_eq!(head.rollups, None, "the fold dropped the only day");
+        publish(self.mem.as_ref(), &head, vec![self.stale.clone()]).await;
+    }
+
+    /// HEAD still names the part that holds the erased value.
+    async fn assert_still_named(&self) {
+        assert!(
+            named_by_head(self.mem.as_ref())
+                .await
+                .contains(&self.stale.parts[0].key)
+        );
+    }
+
+    async fn sweep(&self) {
+        sweep_superseded(
+            self.mem.as_ref(),
+            &FixedClock::new(past_horizon()),
+            &cfg(),
+            &NoLeases,
+            &tenant_hash(),
+            SIGNAL,
+            SHARD,
+        )
+        .await
+        .expect("superseded sweep");
+    }
+
+    fn held(&self) -> (RollupHold, String) {
+        (RollupHold::StaleDay, self.first.request.request_id.clone())
+    }
+}
+
+/// A request over a window is applied by a first rewrite. A second request then
+/// rewrites the bucket, and its record does not name the first request, whose
+/// window no surviving sample reaches. The sweep deletes the first record past
+/// the horizon, so no stored record names the first request. HEAD still lists
+/// the day built before the first rewrite, and `.done` waits for the fold that
+/// drops it.
+///
+/// Rules out a check that judges the manifest only for a request a live rewrite
+/// record or a gated chain names.
+#[tokio::test]
+async fn a_second_rewrite_that_does_not_name_the_request_keeps_the_rollup_hold() {
+    let world = StaleAfterFirst::new(true).await;
+    let mem = world.mem.as_ref();
+    let hours = [OLD_HOUR, HOUR];
+    let (hold, first_id) = world.held();
+    let second = pending(1, "victim2");
+    let both = [world.first.clone(), second.clone()];
+
+    rewrite(mem, OLD_HOUR, &both).await;
+    let mut records = rewrite_records(mem, OLD_HOUR).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records.remove(&world.record),
+        Some((ids(&[&world.first]), 1))
+    );
+    assert_eq!(
+        records.into_values().collect::<Vec<_>>(),
+        [(ids(&[&second]), 1)],
+        "the second record does not name the first request"
+    );
+    world.refold(6).await;
+
+    let mut sights = ErasureFirstSights::default();
+    let now = past_horizon();
+    let (done, _) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    assert!(!done.contains(&first_id), "both records are stored");
+    world.sweep().await;
+    let records = rewrite_records(mem, OLD_HOUR).await;
+    assert!(!records.contains_key(&world.record), "the record is swept");
+    assert_eq!(records.len(), 1);
+
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    world.assert_still_named().await;
+    assert!(!done.contains(&first_id), "no record names the request");
+    assert_eq!(holds.get(&first_id), Some(&hold));
+
+    // The next fold that writes a HEAD drops the day.
+    let head = fold(&world.mem, now + 9 * NS_PER_HOUR, 9, &[OLD_HOUR]).await;
+    assert_eq!(head.rollups, None);
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    assert!(done.contains(&first_id));
+    assert_eq!(holds, HashMap::new());
+}
+
+/// As above for a bucket the first rewrite emptied and whose inputs are already
+/// swept, so the chain that names the first request holds no object. The pass
+/// that publishes the second rewrite still withholds `.done`, with the first
+/// record stored. A manifest without the day releases it.
+#[tokio::test]
+async fn an_emptied_bucket_rewritten_again_keeps_the_rollup_hold() {
+    let world = StaleAfterFirst::new(false).await;
+    let mem = world.mem.as_ref();
+    let hours = [OLD_HOUR, HOUR];
+    let (hold, first_id) = world.held();
+    world.sweep().await;
+    let data = format!("t/{}/{}/l0/", tenant_hash().to_hex(), SIGNAL.key_prefix());
+    let inputs = list_all(mem, &data).await.expect("LIST");
+    assert_eq!(inputs.len(), 1, "only the input of HOUR is left");
+
+    let mut sights = ErasureFirstSights::default();
+    let now = past_horizon();
+    let alone = std::slice::from_ref(&world.first);
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, alone).await;
+    assert_eq!(done, HashSet::new());
+    assert_eq!(holds, HashMap::from([(first_id.clone(), hold)]));
+
+    let both = [world.first.clone(), pending(1, "victim2")];
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    let records = rewrite_records(mem, OLD_HOUR).await;
+    assert_eq!(records.len(), 2, "this pass published the second record");
+    assert!(records.contains_key(&world.record));
+    world.assert_still_named().await;
+    assert!(!done.contains(&first_id), "the chain holds no object");
+    assert_eq!(holds.get(&first_id), Some(&hold));
+
+    let head = read_head(mem).await;
+    let recent = build_day(mem, &head, day_of(HOUR)).await;
+    publish(mem, &head, vec![recent]).await;
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    assert!(done.contains(&first_id));
+    assert_eq!(holds, HashMap::new());
+}
+
+/// A request for a subject an earlier request already erased, over a window no
+/// surviving sample reaches. No rewrite record names it, and it waits with the
+/// earlier one while HEAD lists the day built before the rewrite, or names a
+/// manifest that cannot be read. A readable manifest whose digests match
+/// releases both.
+#[tokio::test]
+async fn a_later_request_for_an_erased_subject_is_held_by_the_rollup() {
+    let world = StaleAfterFirst::new(true).await;
+    let mem = world.mem.as_ref();
+    let hours = [OLD_HOUR, HOUR];
+    let later = pending_in(1, "victim", OLD_HOUR, 4_500, 5_500);
+    let both = [world.first.clone(), later.clone()];
+    let held = |hold: RollupHold| -> HashMap<String, RollupHold> {
+        let both = ids(&[&both[0], &both[1]]);
+        both.into_iter().map(|id| (id, hold)).collect()
+    };
+
+    let mut sights = ErasureFirstSights::default();
+    let now = past_horizon();
+    for swept in [false, true] {
+        if swept {
+            world.sweep().await;
+        }
+        let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+        let records = rewrite_records(mem, OLD_HOUR).await;
+        assert_eq!(
+            records.values().collect::<Vec<_>>(),
+            [&(ids(&[&both[0]]), 1)],
+            "no record names the later request"
+        );
+        world.assert_still_named().await;
+        assert_eq!(done, HashSet::new(), "inputs swept: {swept}");
+        assert_eq!(holds, held(RollupHold::StaleDay));
+    }
+
+    let head = read_head(mem).await;
+    let current = build_day(mem, &head, day_of(OLD_HOUR)).await;
+    let manifest = publish(mem, &head, vec![current]).await;
+    let good = get_full(mem, &manifest.key).await;
+    mem.delete(&manifest.key).await.unwrap();
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    assert_eq!(done, HashSet::new(), "an unreadable manifest");
+    assert_eq!(holds, held(RollupHold::ManifestUnreadable));
+
+    put(mem, &manifest.key, good).await;
+    let (done, holds) = judged_pass(mem, &mut sights, now, &hours, &both).await;
+    assert_eq!(done, ids(&[&both[0], &both[1]]));
+    assert_eq!(holds, HashMap::new());
 }
