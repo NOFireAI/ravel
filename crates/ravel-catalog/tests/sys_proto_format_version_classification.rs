@@ -66,6 +66,8 @@ fn classification_table() -> BTreeMap<&'static str, Class> {
         ("AdmissionUsageSnapshot", Immutable(&[1])),
         // ADR-3130 decision 2: version 2 carries the MAC, and a reader refuses
         // a version-1 record as missing_mac, so {1} is no longer read.
+        // ADR-5812 decision 1 adds info and info_mac without a bump: membership
+        // is decided from fields 1 to 5, and no peer rewrites the record.
         ("WorkerHeartbeat", Immutable(&[2])),
         // Read-modify-write under CAS. ProvisioningRecord accepts {1, 2, 3}
         // after ADR-1746 Release A (the FormatFloor basis fields), and its

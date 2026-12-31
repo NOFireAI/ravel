@@ -98,9 +98,10 @@ worker-membership keyspace. Every maintain-role process writes, on a heartbeat
 interval `H` (default 60s<!-- pin: const:fleet.heartbeat_interval -->), a small versioned-tag protobuf `WorkerHeartbeat`
 (`format_version` 2, `process_id`, `started_unix_ns`, `heartbeat_unix_ns`,
 `mac`, and the optional `info` and `info_mac` described below) to the key named
-by its own stable process id, with a plain `Overwrite` (no CAS). The maintain role's IAM grant lets any holder write any key under
-the prefix, so the key name proves nothing; the record is authenticated
-instead (ADR-3130). `mac` is `blake3::keyed_hash(record_key, claim)` with
+by its own stable process id, with a plain `Overwrite` (no CAS). The maintain
+role's IAM grant lets any holder write any key under the prefix, so the key
+name proves nothing; the record is authenticated instead (ADR-3130).
+`mac` is `blake3::keyed_hash(record_key, claim)` with
 `record_key = blake3::derive_key("ravel maintain worker record v1", file_key)`
 and `claim` built from field values, not protobuf bytes: `format_version` (u32
 BE), `process_id` (u64 BE length, then the bytes), `started_unix_ns` (i64 BE),
