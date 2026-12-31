@@ -1,11 +1,12 @@
 # ADR-5699: A declared log body path gets a typed column; the body text stays whole
 
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
-decision 9, the function of decision 3, the RLOG 6 object of decision 5 and
-extraction at ingest flush; not the SQL columns of decision 6 nor the backfill of
-decision 7). Epic #5699. The number is the epic issue number. It bumps
-the RLOG trailer to version 6 (class A, family `rlog`) and adds a
-version-stamped member to the tenant configuration record.
+decision 9, the function of decision 3, the RLOG 6 object of decision 5,
+extraction at ingest flush and the backfill of decision 7 in every rewrite; not
+the SQL columns of decision 6 nor the operator job of decision 7). Epic #5699.
+The number is the epic issue number. It bumps the RLOG trailer to version 6
+(class A, family `rlog`) and adds a version-stamped member to the tenant
+configuration record.
 
 Amends: none
 
@@ -216,8 +217,8 @@ flowchart LR
    SQL needs POSTINGS, which stay opt-in per field (ADR-0049); without
    them the column route still reads every block, at column cost.
 
-7. **Compaction backfills** (not built yet: until #5762 every rewrite
-   drops body-path columns, see the RLOG 6 amendment below). Compaction still
+7. **Compaction backfills** (built for every rewrite, see the backfill
+   amendment below; the operator job is not built yet). Compaction still
    reads no tenant
    configuration. Its output lists a body path when any input lists it,
    with that input's type. Rows from inputs that do not
@@ -460,7 +461,8 @@ task (#5763) decides what a name used by both resolves to.
 <!-- amendment-applies: sections="Decision" pointer="RLOG 6 amendment" -->
 
 Decision 5 is built. Nothing gives a production writer a path yet (the ingest
-flush does since the flush amendment below): extraction at flush is #5761, and
+flush does since the flush amendment below, a rewrite since the backfill
+amendment below): extraction at flush is #5761, and
 the backfill of decision 7 is #5762. Eight points the decision left open are
 settled.
 
@@ -469,7 +471,8 @@ settled.
    no JSON token has cannot be listed. A reader refuses an object whose list and
    origin 1 FIELD_DIR entries are not the same set, so no reader has to decide
    what a column without an entry, or an entry without a column, means.
-2. **A rewrite drops body paths until #5762.** Compaction, `maintain migrate`,
+2. **A rewrite drops body paths until #5762** (no longer: see the backfill
+   amendment below). Compaction, `maintain migrate`,
    its part re-encode and the erasure rewrite write an object with no body-path
    column and an empty BODY_PATHS, even when every input lists the same path,
    and none of an input's body-path fields is named in the output's KEY_IDX.
@@ -491,7 +494,8 @@ settled.
    on it prunes through POSTINGS or KEY_IDX, or not at all.
 6. **A compaction at 5 accepts a version 6 input.** RSEG refuses an input above
    the version a run writes. RLOG does not: what the rewrite down loses is the
-   body-path columns, which every rewrite drops today anyway. The re-encode of
+   body-path columns, which every rewrite drops today anyway (one that writes 6
+   keeps them since the backfill amendment below). The re-encode of
    compacted parts keeps its own rule for both formats and holds a bucket with a
    part above its target.
 7. **At version 5 a declared path costs nothing.** The writer ignores the paths
@@ -548,3 +552,64 @@ The ingest log flush gives the writer the tenant's declared body paths when
    declaration cannot hold one (declaration amendment, point 2). A path removed
    and declared again under another type gives objects written before and after
    the change, each listing one type.
+
+## Amendment (2026-12-31): the backfill in every rewrite (issue #5762)
+
+<!-- amendment-applies: sections="Decision" pointer="backfill amendment" -->
+<!-- amendment-supersedes: phrase="A rewrite drops body paths until #5762" pointer="backfill amendment" -->
+<!-- amendment-supersedes: phrase="which every rewrite drops today anyway" pointer="backfill amendment" -->
+
+Decision 7 is built for every rewrite of a log object that writes version 6:
+compaction on each of its routes, the L0 migration, the re-encode of compacted
+parts, and the erasure rewrite. The operator job, `maintain migrate
+--body-paths`, is still to come. Until it is built, a bucket in which no object
+lists a declared path stays on the fallback. Eight points the decision left open
+are settled.
+
+1. **Order.** The output lists the union of the inputs' (path, type) pairs sorted
+   by the encoded path's bytes, then by type (`str`, `i64`, `bool`). It is a
+   function of the set alone, so a retried merge, or one that reads its inputs in
+   another order, writes the same list and column ids. A flush keeps the
+   declaration's order, so the two can differ for one set of paths; a reader
+   resolves a path through FIELD_DIR and assumes neither.
+2. **Values come from the body, for every row.** The writer that extracts at
+   flush extracts here too. A cell of an input that lists the path is not copied,
+   so a column has one definition and the merge keeps no second code path for the
+   rows that have cells already.
+3. **POSTINGS are recovered per column.** A `str` path is indexed when an input
+   has POSTINGS for that path's own column, found by the read that recovers the
+   indexed attributes. An attribute under the path's reserved name is another
+   column, and neither gives the other posting lists. The erasure rewrite
+   recovers no indexed field and gives body paths none.
+4. **No key index.** No path is key-indexed by a rewrite, and an input's field
+   under the reserved prefix is left out. KEY_IDX proves absence: a field that is
+   named without entries for every row reads as absent from the rest.
+5. **Scratch runs list nothing.** The first level of a two-level merge writes
+   runs that are read once. Their rows keep the body, so only the published parts
+   are extracted, and a body is parsed once for each encode of the part it is in:
+   once in all, and once more for each stored-size probe that covers the row and
+   does not close its part. The derived defaults run no probe.
+6. **Part cutting counts the cells.** The row encode resolves all rows of a part
+   before it writes a block, so the cells of a part are live together: 40 bytes
+   for each value, twice for an `i64` or a `bool`, whose value is also kept for the
+   block statistics. That is 5,120 bytes per row for 64 `i64` paths. The two
+   estimates a part is cut on counted none of it. They do now, before any body is
+   parsed, as if every listed path were present, up to the number of values the
+   body can hold by its length and its `:` bytes. A merge with 64 such paths
+   therefore writes more and smaller parts, and took no more heap in the measured
+   case, which has no attributes: at a 20 MiB part target the heap maximum was
+   45.4 MB with the paths and 46.3 MB without, and 171.5 MB when the cells were
+   left out of the estimate (measured on 20,000 records of about 600
+   bytes, `filling_64_i64_paths_stays_inside_the_part_memory_target`). With no
+   listed path both estimates are what they were. More parts bring a very large
+   unit closer to the part-index limit: a unit whose parts average under about a
+   ten-thousandth of its records can be refused with `PartRangeWindow`
+   (ADR-3853), and an erasure rewrite cannot write more than 10,000 parts.
+7. **The cap.** The union is not bounded by the declaration's 64. Past 1000 columns
+   the writer lists the first paths in the order of point 1 and leaves the rest
+   out of BODY_PATHS, which sends them to the fallback; attributes then go to
+   `attrs_raw`. The merge logs the number left out once and does not fail.
+8. **BLOOM scope.** A merge recovers the scope from one input's covered list. A
+   string body-path column that is not covered now rules out `BloomScope::All`,
+   which an input whose string attributes are all covered, or that has none, would
+   otherwise read as.

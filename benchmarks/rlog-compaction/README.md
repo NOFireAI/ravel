@@ -592,7 +592,11 @@ module doc is normative for the definitions; in short:
 - **(c) column ids.** Output dynamic column ids are assigned as the writer
   assigns them over the whole bucket. A block is in the conflict tier when
   a name it uses has two types in the bucket, and in the renumber tier when
-  a column it uses gets another output id.
+  a column it uses gets another output id. Body paths take the first ids,
+  sorted by encoded path and then type. A block of an input that lacks a body
+  path the output lists is therefore in the renumber tier when it uses a
+  column whose id that path moves, and a body path under two types is no
+  conflict.
 - **(d) column cap.** A `(name, type)` the block uses falls past the
   output's dynamic-column cap.
 - **(e) shared dictionary.** The block shares a row-group dictionary page,

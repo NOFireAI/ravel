@@ -1616,10 +1616,14 @@ body is parsed and the object is the one the flush writes without this feature
   same entry. Under the default bloom scope a `str` column's tokens are in BLOOM
   too. A body-path column gets no KEY_IDX field and no declared-column
   stamp.
-- **Not yet built.** No query reads these columns. Objects stored before
-  the declaration are not changed, and compaction, `maintain migrate` and the
-  erasure rewrite write their output without the columns, so the values are then
-  in the body text only.
+- **What a rewrite does.** Compaction, format migration and the erasure rewrite,
+  when they write version 6, list every path one of their input objects lists, and
+  fill its column for every row from the body text
+  ([log-segment-format.md](log-segment-format.md#rewrites)). They do not read the
+  declaration, so objects stored before it keep no column until a rewrite merges
+  them with one that has it.
+- **Not yet built.** No query reads these columns, and no job adds a declared
+  path to stored objects of which none lists it.
 - **Personal data.** Declaring a body path that holds personal data makes a
   second copy of it. No attribute rule covers the copy: pseudonymization of
   attributes does not change it and an erasure predicate does not match on it.

@@ -669,8 +669,10 @@ keys into a JSON log body, a type (`str`, `i64` or `bool`) and a SQL column
 name. It is a message of its own and not a kind of `TypedAttrColumn`, so code
 that reads `typed_attr_columns` cannot take one for an attribute key. The log
 flush reads the declaration and copies the values into columns of an RLOG 6
-object ([ingest.md](ingest.md#declared-body-paths-adr-5699)). No fold or query
-reads it.
+object ([ingest.md](ingest.md#declared-body-paths-adr-5699)). No fold,
+compaction or query reads it: a rewrite of log objects takes its body paths from
+what its inputs list
+([log-segment-format.md](log-segment-format.md#rewrites)).
 
 - `TenantConfig::set_body_paths` replaces the list and refuses a non-empty one
   with `BodyPathError::WriterCannotEmit` unless given `ReadersRolledOut`;

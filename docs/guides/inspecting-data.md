@@ -357,9 +357,10 @@ Field by field:
   `name`.
 - `body_paths`: printed for a version 6 object only. One line per body path the
   object extracted, with `path` and `type`. A path that is not listed was not
-  extracted for this object, which says nothing about what its bodies hold. Only
-  the ingest log flush extracts paths, the ones the tenant declares, so the list
-  of a compacted object, an alert object or an audit object is empty:
+  extracted for this object, which says nothing about what its bodies hold. The
+  ingest log flush extracts the paths the tenant declares. A compacted object
+  lists every path that one of the objects it was made from listed, up to the
+  1,000-column cap. The list of an alert object or an audit object is empty:
 
   ```
   field_dir (2 entry(ies)):

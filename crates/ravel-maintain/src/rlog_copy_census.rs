@@ -32,13 +32,17 @@
 //! of every input's FIELD_DIR, sorted by name bytes then type byte, reordered
 //! by [`CensusParams::output_chunk_order`] (empty for the compactor), and the
 //! first [`CensusParams::max_dynamic_columns`] get ids from
-//! `FIRST_DYNAMIC_COL` upward. A block uses a column when PAGE_DIR holds a page
+//! `FIRST_DYNAMIC_COL` upward. The body paths any input lists come before every
+//! attribute, sorted by encoded path then type, as a merge writing RLOG 6 lays
+//! them out. A block uses a column when PAGE_DIR holds a page
 //! of it for the block or its SKIP_IDX entry carries a stat for it. A block
 //! fails (c) in the conflict tier when a name it uses is carried with another
 //! type anywhere in the bucket, since its merged-view values and stats then
 //! change. It fails (c) in the renumber tier when a column it uses gets a
 //! different output id: a copy would need its pages re-labelled and its bloom
-//! rebuilt. A block with columns in both tiers counts as a conflict.
+//! rebuilt. So does every block of an input that does not list a body path the
+//! output lists, whose values have to be read out of its bodies first. A path
+//! listed under two types is two columns and no conflict. A block with columns in both tiers counts as a conflict.
 //!
 //! **(d) Column cap.** A block fails (d) when a `(name, type)` it uses falls
 //! past the output's dynamic-column cap and so has no output column.
@@ -112,7 +116,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bytes::Bytes;
 use ravel_logseg::block::{ColumnPlan, PageCounters, read_block_pages};
 use ravel_logseg::encoding::Enc;
-use ravel_logseg::field_dir::{FieldDir, FieldEntry};
+use ravel_logseg::field_dir::{FieldDir, FieldEntry, FieldOrigin};
 use ravel_logseg::footer::{self, SectionDesc, SortDescriptor, SuffixOutcome, kind};
 use ravel_logseg::page::{DEFAULT_MAX_UNCOMP, read_page};
 use ravel_logseg::page_dir::{PageDir, PageLoc};
@@ -180,7 +184,8 @@ pub enum Reason {
     Overlap,
     /// (b) sort descriptor or clustering generation differs from the output's.
     Descriptor,
-    /// (c) a used column gets another output id.
+    /// (c) a used column gets another output id, or the input lacks a body
+    /// path column the output fills.
     ColumnRenumber,
     /// (c) a used name is carried with another type in the bucket.
     ColumnConflict,
@@ -469,6 +474,7 @@ pub async fn census(
     for (i, c) in cats.iter().enumerate() {
         block_base.push(blocks.len());
         let layout = block_layout(c)?;
+        let lacks_path = columns.body_paths_held(c) < columns.body_paths;
         for (b, l0) in c.l0.iter().enumerate() {
             let ga = *c.gref.get(l0.min_stream_ref as usize).ok_or_else(|| {
                 MaintainError::Invariant(format!("{}: block min_stream_ref out of range", c.key))
@@ -479,7 +485,8 @@ pub async fn census(
             let fixed = if c.sort_descriptor != out_desc || c.clustering_generation != out_gen {
                 Some(Reason::Descriptor)
             } else {
-                columns.verdict(c, layout.cols.get(b).map_or(&[][..], Vec::as_slice))?
+                let cols = layout.cols.get(b).map_or(&[][..], Vec::as_slice);
+                columns.verdict(c, cols, lacks_path)?
             };
             blocks.push(Blk {
                 input: i,
@@ -613,9 +620,7 @@ async fn load_input(
             .map(|e| (e.first_blk, e.last_blk))
             .collect(),
         dynamic_columns: fields.len(),
-        // A merge drops every body path column (docs/log-segment-format.md,
-        // "Rewrites"), so none is part of the output this models.
-        fields: fields.entries().to_vec(),
+        fields: fields.all_entries().to_vec(),
         l0: skip.l0,
         page_dir,
     })
@@ -695,21 +700,39 @@ fn output_clustering(cats: &[Input]) -> (Option<SortDescriptor>, u64) {
     })
 }
 
+/// One output column: whether an attribute holds it (body paths sort first),
+/// its FIELD_DIR name and its type byte.
+type ColumnKey = (bool, String, u8);
+
+fn column_key(f: &FieldEntry) -> ColumnKey {
+    (
+        f.origin == FieldOrigin::Attribute,
+        f.name.clone(),
+        f.ty.to_u8(),
+    )
+}
+
 /// The output's dynamic column assignment over the whole bucket.
 struct OutputColumns {
-    id_of: HashMap<(String, u8), u32>,
+    id_of: HashMap<ColumnKey, u32>,
+    /// Attribute names carried under more than one type.
     multi_typed: HashSet<String>,
+    /// Body path columns among `id_of`.
+    body_paths: usize,
     overflow: u64,
 }
 
 impl OutputColumns {
     fn new(cats: &[Input], params: &CensusParams) -> Self {
-        let distinct: BTreeSet<(String, u8)> = cats
+        let distinct: BTreeSet<ColumnKey> = cats
             .iter()
-            .flat_map(|c| c.fields.iter().map(|f| (f.name.clone(), f.ty.to_u8())))
+            .flat_map(|c| c.fields.iter().map(column_key))
             .collect();
+        let total = distinct.len();
+        let (attributes, body): (Vec<_>, Vec<_>) =
+            distinct.into_iter().partition(|(attribute, ..)| *attribute);
         let mut types: HashMap<&str, u32> = HashMap::new();
-        for (name, _) in &distinct {
+        for (_, name, _) in &attributes {
             *types.entry(name.as_str()).or_default() += 1;
         }
         let multi_typed = types
@@ -717,33 +740,45 @@ impl OutputColumns {
             .filter(|(_, n)| *n > 1)
             .map(|(name, _)| name.to_string())
             .collect();
-        let total = distinct.len();
         let mut position: HashMap<&str, usize> = HashMap::new();
         for (i, name) in params.output_chunk_order.iter().enumerate() {
             position.entry(name.as_str()).or_insert(i);
         }
-        let (mut ordered, rest): (Vec<_>, Vec<_>) = distinct
+        let (mut ordered, rest): (Vec<_>, Vec<_>) = attributes
             .into_iter()
-            .partition(|(name, _)| position.contains_key(name.as_str()));
-        ordered.sort_by_key(|(name, _)| position.get(name.as_str()).copied());
+            .partition(|(_, name, _)| position.contains_key(name.as_str()));
+        ordered.sort_by_key(|(_, name, _)| position.get(name.as_str()).copied());
         ordered.extend(rest);
-        let id_of: HashMap<(String, u8), u32> = ordered
+        let body_paths = body.len().min(params.max_dynamic_columns);
+        let id_of: HashMap<ColumnKey, u32> = body
             .into_iter()
+            .chain(ordered)
             .take(params.max_dynamic_columns)
             .enumerate()
-            .map(|(i, pair)| (pair, FIRST_DYNAMIC_COL + i as u32))
+            .map(|(i, key)| (key, FIRST_DYNAMIC_COL + i as u32))
             .collect();
         let overflow = total.saturating_sub(id_of.len()) as u64;
         OutputColumns {
             id_of,
             multi_typed,
+            body_paths,
             overflow,
         }
     }
 
-    /// The (c) or (d) verdict for a block of `c` using dynamic columns `cols`.
-    fn verdict(&self, c: &Input, cols: &[u32]) -> Result<Option<Reason>> {
-        let mut renumber = false;
+    /// How many of the output's body path columns `c` has.
+    fn body_paths_held(&self, c: &Input) -> usize {
+        c.fields
+            .iter()
+            .filter(|f| f.origin == FieldOrigin::BodyPath)
+            .filter(|f| self.id_of.contains_key(&column_key(f)))
+            .count()
+    }
+
+    /// The (c) or (d) verdict for a block of `c` using dynamic columns `cols`,
+    /// where `lacks_path` says `c` lacks a body path column of the output.
+    fn verdict(&self, c: &Input, cols: &[u32], lacks_path: bool) -> Result<Option<Reason>> {
+        let mut renumber = lacks_path;
         let mut capped = false;
         for &col in cols {
             let f = c
@@ -756,10 +791,10 @@ impl OutputColumns {
                         c.key
                     ))
                 })?;
-            if self.multi_typed.contains(&f.name) {
+            if f.origin == FieldOrigin::Attribute && self.multi_typed.contains(&f.name) {
                 return Ok(Some(Reason::ColumnConflict));
             }
-            match self.id_of.get(&(f.name.clone(), f.ty.to_u8())) {
+            match self.id_of.get(&column_key(f)) {
                 Some(&id) if id == col => {}
                 Some(_) => renumber = true,
                 None => capped = true,
@@ -1717,6 +1752,58 @@ mod tests {
         assert_eq!(c.metadata_decided_blocks, c.classification.total.blocks);
         assert_eq!(c.exact_blocks, 0);
         assert_eq!(c.exact_cost, PhaseCost::default());
+    }
+
+    /// Body paths take the output's first columns, so an input that lacks one
+    /// the output lists has no block that could be copied, and an input whose
+    /// list is the output's keeps its ids. A path listed under two types is no
+    /// conflict.
+    #[tokio::test]
+    async fn a_listed_body_path_an_input_lacks_is_renumber_tier() {
+        use ravel_logseg::{BodyPathColumn, BodyPathType, WriteVersion};
+
+        let s = streams_by_id(2);
+        let with = |stream: u32, seq: u64, types: &[BodyPathType]| {
+            let mut w = RlogWriter::new(
+                RlogConfig::default(),
+                ObjectIdentity {
+                    tenant_hash: [7; 16],
+                    shard: 0,
+                    writer_id: [seq as u8; 16],
+                    writer_epoch: 1,
+                    writer_seq: seq,
+                },
+            )
+            .with_write_version(WriteVersion::new(6).expect("in the window"))
+            .with_body_paths(
+                types
+                    .iter()
+                    .map(|&ty| BodyPathColumn {
+                        path: vec!["id".into()],
+                        ty,
+                        postings: false,
+                        key_index: false,
+                    })
+                    .collect(),
+            );
+            for t in 0..1100 {
+                let mut r = record(s[stream as usize], t, vec![]);
+                r.body = format!(r#"{{"id":{t}}}"#);
+                w.push(r).expect("push");
+            }
+            w.finish().expect("finish")
+        };
+        let both = [BodyPathType::Str, BodyPathType::I64];
+        for (second, copyable, renumbered) in [(&both[..], 2200, 0), (&[], 1100, 1100)] {
+            let store = MemoryStore::new();
+            let (keys, _) = bucket(&store, vec![with(0, 1, &both), with(1, 2, second)]).await;
+            let c = census(&store, &keys, &params(1024)).await.expect("census");
+            assert_eq!(c.output_dynamic_columns, 2);
+            assert_eq!(c.classification.copyable.rows, copyable);
+            only(&c, Reason::ColumnRenumber);
+            let renumber = c.classification.reason(Reason::ColumnRenumber);
+            assert_eq!(renumber.rows, renumbered);
+        }
     }
 
     #[tokio::test]
