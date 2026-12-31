@@ -48,6 +48,7 @@ sys/compat                                                              store-wi
 sys/t/<tenant_hash>                                                     per-tenant recovery manifest (keyed buckets only, write-once; ADR-0050 §3)
 admission/query/<process_id>.snapshot                                   fleet-global query concurrency snapshot (root-level, per-process, Overwrite; ADR-0061 §2)
 sys/maintain/workers/<process_id>                                       maintain-worker liveness heartbeat (root-level, per-process, Overwrite, MACed; ADR-0065 §1, ADR-3130)
+sys/query/workers/<process_id>                                          query-worker liveness heartbeat, JSON (root-level, per-process, Overwrite, MACed; ADR-0071, ADR-1918)
 sys/maintain/memo/<process_id>                                          maintain-worker durable memo snapshot for warm start/handoff (root-level, per-process, Overwrite; ADR-0065 §3)
 sys/maintain/claims/compaction/<work_id_hex>                            advisory compaction claim (root-level, per-work-unit, CreateIfAbsent then CAS, additive; ADR-1029 §1)
 sys/maintain/certify/<family>/cursor                                    compat certify census cursor: target version, activated epoch, start time S, pre-census certificate state, per-bucket progress by key, and a finalizing marker set to the certificate's time just before the CAS (root-level, per-family, CreateIfAbsent then CAS; deleted after the floor raises finish, so it outlives a crash between the CAS and the last raise carrying the finalizing marker, and a later run finishes those raises once a late-write pass has advanced the watermark past the certificate time; ADR-4233 decision 7)
@@ -161,6 +162,34 @@ counts no reject. A reader built before the stamp also leaves it out, because
 the stamp is outside the liveness window, and counts it as `stale_stamp`. Once
 the key's LIST modification time is past the window the key is skipped and
 later reaped like any other.
+
+`sys/query/workers/<process_id>` (ADR-0071, ADR-1918) is the matching registry
+of the processes that serve distributed queries. Every 60s<!-- pin: const:fleet.heartbeat_interval -->
+each writes a JSON object, not protobuf, with a plain `Overwrite`: `mac`, `process_id`, `fragment_endpoint`, `protocol_version` and
+`started_unix_ns`, which is the heartbeat stamp in spite of its name. The object
+has no format version. `mac` is 64 hex characters,
+`blake3::keyed_hash(record_key, claim)` with
+`record_key = blake3::derive_key("ravel query worker record v1", file_key)` over
+the `--fragment-key-file` keys and `claim` built from `process_id` and
+`fragment_endpoint` (each a u64 BE length, then the bytes), `protocol_version`
+(u32 BE) and `started_unix_ns` (i64 BE). A reader ignores members it does not
+know. Query routing is decided from this registry, and maintenance ownership
+is not.
+
+ADR-5812 adds two members, and no process writes either yet. `info` is an
+object with `info_version` 1, `build_version`, `mode` and
+`process_started_unix_ns`, the process start, which is not re-stamped; the caps
+are those of the maintain block. `info_mac` is 64 hex characters,
+`blake3::keyed_hash(info_key, info_claim)` with
+`info_key = blake3::derive_key("ravel query worker info v1", file_key)`.
+`info_claim` is the record's `process_id` (u64 BE length, then the bytes) and
+`started_unix_ns` (i64 BE, once: this record has one stamp where the maintain
+heartbeat has two), then `info_version` (u32 BE), `build_version`, `mode` and an
+empty address (each a u64 BE length, then the bytes) and
+`process_started_unix_ns` (i64 BE). `mac` does not cover the two members. A
+reader decides on the record as if it did not know them and reads the block
+afterwards, with the same four outcomes as above, so a rejected block rejects no
+record. A drained record can carry the block too.
 
 `sys/maintain/memo/<process_id>` (ADR-0065 §3) is the maintain role's durable
 per-worker memo snapshot: the same self-owned, root-level, `Overwrite` pattern
