@@ -23,13 +23,13 @@ use axum::routing::get;
 use parking_lot::Mutex;
 use ravel_fleet::cluster_status::{
     ClaimRow, ClaimRowState, ClaimUnit, Claims, ClusterStatus, DISCOVERY_LOOP_SCOPE, KeySource,
-    MaintainWorker, MaintainWorkerState, MaintainWorkers, Ownership, OwnershipMembers, QueryWorker,
-    QueryWorkerState, QueryWorkersStatus, Reason, Responder, Schema, Section, TenantUnits, UnitRow,
-    ownership_share,
+    MaintainWorkers, Ownership, OwnershipMembers, QueryWorkersStatus, Reason, Responder, Schema,
+    Section, TenantUnits, UnitRow, maintain_rows, ownership_share, query_rows,
 };
-use ravel_fleet::query_workers::{QueryRegistryRead, QueryWorkerEntry};
-use ravel_fleet::record_auth::{RecordReject, UnfetchedRecord};
-use ravel_fleet::worker_set::{MaintainRegistryRead, MaintainWorkerRecord};
+use ravel_fleet::query_workers::QueryRegistryRead;
+use ravel_fleet::record_auth::RecordReject;
+use ravel_fleet::worker_info::ProcessInfo;
+use ravel_fleet::worker_set::MaintainRegistryRead;
 use ravel_maintain::worker_set::{WorkerSet, owner, unit_key};
 use ravel_maintain::{Clock, HeldClaim, HeldClaims};
 use ravel_types::{Signal, TenantHash};
@@ -54,12 +54,34 @@ pub const FILE_KEY_HINT: &str = "a record is signed under a key this process doe
      process that wrote it has a different --maintain-key-file or none. Each side leaves the \
      other out of its live set, so both sides maintain the same units";
 
+/// The `error` of an `ownership` section whose latest discovery cycle panicked.
+/// The panic message itself stays off this listener, which takes no credential.
+pub const CYCLE_PANICKED_ERROR: &str = "the last discovery cycle of the maintenance loop panicked; \
+     the panic is on the process's stderr and the loop restarts by itself";
+
+/// What this process says about itself: in the information block of its
+/// registry records (ADR-5812) and in the `responder` section.
+/// `advertised_address` is `--advertise-address`.
+pub fn process_info(mode: Mode, advertised_address: Option<&str>) -> ProcessInfo {
+    ProcessInfo {
+        build_version: env!("CARGO_PKG_VERSION").to_string(),
+        mode: crate::metrics::mode_name(mode).to_string(),
+        advertised_address: advertised_address.unwrap_or_default().to_string(),
+    }
+}
+
 /// The outcome of a repeated read: the content of the last one that succeeded,
-/// and the error of the latest one when it failed.
+/// and the failure of the latest one when it failed.
 #[derive(Debug, Clone)]
 pub struct LastRead<T> {
     good: Option<GoodRead<T>>,
-    error: Option<String>,
+    failure: Option<Failure>,
+}
+
+#[derive(Debug, Clone)]
+struct Failure {
+    reason: Reason,
+    error: String,
 }
 
 #[derive(Debug, Clone)]
@@ -72,7 +94,7 @@ impl<T> Default for LastRead<T> {
     fn default() -> Self {
         LastRead {
             good: None,
-            error: None,
+            failure: None,
         }
     }
 }
@@ -84,12 +106,13 @@ impl<T> LastRead<T> {
             read_unix_ns,
             content: Arc::new(content),
         });
-        self.error = None;
+        self.failure = None;
     }
 
     /// Record a read that failed, keeping the content of the last good one.
-    pub fn failed(&mut self, error: String) {
-        self.error = Some(error);
+    /// `reason` is the one the section gives until a read succeeds.
+    pub fn failed(&mut self, reason: Reason, error: String) {
+        self.failure = Some(Failure { reason, error });
     }
 
     /// The content of the last read that succeeded.
@@ -97,30 +120,24 @@ impl<T> LastRead<T> {
         self.good.as_ref().map(|good| good.content.as_ref())
     }
 
-    /// The section this read answers. `never_good` is the reason given when
-    /// reads have failed and none has succeeded.
-    fn section<C>(
-        &self,
-        now_ns: i64,
-        never_good: Reason,
-        view: impl FnOnce(&T) -> C,
-    ) -> Section<C> {
-        match (&self.good, &self.error) {
+    /// The section this read answers.
+    fn section<C>(&self, now_ns: i64, view: impl FnOnce(&T) -> C) -> Section<C> {
+        match (&self.good, &self.failure) {
             (Some(good), None) => Section::Ok {
                 read_unix_ns: good.read_unix_ns,
                 age_ns: now_ns.saturating_sub(good.read_unix_ns),
                 content: view(&good.content),
             },
-            (Some(good), Some(error)) => Section::Degraded {
+            (Some(good), Some(failure)) => Section::Degraded {
                 read_unix_ns: good.read_unix_ns,
                 age_ns: now_ns.saturating_sub(good.read_unix_ns),
-                reason: Reason::StoreError,
-                error: error.clone(),
+                reason: failure.reason,
+                error: failure.error.clone(),
                 content: view(&good.content),
             },
-            (None, Some(error)) => Section::Unavailable {
-                reason: never_good,
-                error: Some(error.clone()),
+            (None, Some(failure)) => Section::Unavailable {
+                reason: failure.reason,
+                error: Some(failure.error.clone()),
             },
             (None, None) => unavailable(Reason::NotReadYet),
         }
@@ -166,7 +183,7 @@ pub struct UnitEnumeration {
 #[derive(Debug, Clone, Default)]
 struct Discovery {
     /// Cycles finished since the process started, those whose tenant listing
-    /// failed included.
+    /// failed and those that panicked included.
     cycles: u64,
     units: LastRead<UnitEnumeration>,
 }
@@ -221,7 +238,7 @@ impl MaintainStatus {
     /// Publish that a registry read failed. The membership stays as it was.
     pub(crate) fn publish_registry_failure(&self, error: String) {
         self.membership
-            .send_modify(|membership| membership.registry.failed(error));
+            .send_modify(|membership| membership.registry.failed(Reason::StoreError, error));
     }
 
     /// Start collecting a discovery cycle's pairs, dropping any an earlier
@@ -262,7 +279,24 @@ impl MaintainStatus {
     pub(crate) fn publish_cycle_failure(&self, error: String) {
         self.discovery.send_modify(|discovery| {
             discovery.cycles += 1;
-            discovery.units.failed(error);
+            discovery.units.failed(Reason::StoreError, error);
+        });
+    }
+
+    /// The number of discovery cycles finished so far.
+    pub(crate) fn cycles_finished(&self) -> u64 {
+        self.discovery.borrow().cycles
+    }
+
+    /// Publish that the cycle which began after `finished_before` cycles
+    /// panicked. The last enumeration stays, also when it is this cycle's own.
+    /// The cycle counts once, whether or not it published before it panicked.
+    pub(crate) fn publish_cycle_panic(&self, finished_before: u64) {
+        self.discovery.send_modify(|discovery| {
+            discovery.cycles = finished_before + 1;
+            discovery
+                .units
+                .failed(Reason::CyclePanicked, CYCLE_PANICKED_ERROR.to_string());
         });
     }
 }
@@ -286,7 +320,8 @@ pub struct QuerySource {
 /// Everything the route reads.
 #[derive(Clone)]
 pub struct ClusterState {
-    pub mode: Mode,
+    /// What this process's own registry records say about it.
+    pub process: ProcessInfo,
     pub worker: Arc<WorkerSet>,
     pub clock: Arc<dyn Clock>,
     /// `None` when the process runs no maintenance loop.
@@ -306,8 +341,10 @@ impl ClusterState {
             content: Responder {
                 id: self.worker.process_id(),
                 query_worker_id: self.query.as_ref().map(|query| query.worker_id),
-                mode: crate::metrics::mode_name(self.mode).to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
+                mode: self.process.mode.clone(),
+                version: self.process.build_version.clone(),
+                advertised_address: Some(self.process.advertised_address.clone())
+                    .filter(|address| !address.is_empty()),
                 started_unix_ns,
                 uptime_ns: now_ns.saturating_sub(started_unix_ns),
             },
@@ -316,7 +353,7 @@ impl ClusterState {
             None => unavailable(Reason::NotDistributedQuery),
             Some(query) => {
                 let registry = query.registry.borrow().clone();
-                registry.section(now_ns, Reason::StoreError, |read| {
+                registry.section(now_ns, |read| {
                     query_workers(read, query.liveness_window_ns, now_ns)
                 })
             }
@@ -333,19 +370,15 @@ impl ClusterState {
                 let membership = status.membership.borrow().clone();
                 let units = status.discovery.borrow().units.clone();
                 (
-                    membership
-                        .registry
-                        .section(now_ns, Reason::StoreError, |read| {
-                            maintain_workers(
-                                read,
-                                *key_source,
-                                self.worker.liveness_window_ns(),
-                                now_ns,
-                            )
-                        }),
-                    units.section(now_ns, Reason::StoreError, |units| {
-                        ownership(units, &membership, tenant)
+                    membership.registry.section(now_ns, |read| {
+                        maintain_workers(
+                            read,
+                            *key_source,
+                            self.worker.liveness_window_ns(),
+                            now_ns,
+                        )
                     }),
+                    units.section(now_ns, |units| ownership(units, &membership, tenant)),
                     Section::Ok {
                         read_unix_ns: now_ns,
                         age_ns: 0,
@@ -371,35 +404,6 @@ fn maintain_workers(
     liveness_window_ns: i64,
     now_ns: i64,
 ) -> MaintainWorkers {
-    let fetched = |record: &MaintainWorkerRecord, state| MaintainWorker {
-        id: record.process_id,
-        state,
-        verified: record.verified,
-        started_unix_ns: Some(record.started_unix_ns),
-        heartbeat_unix_ns: Some(record.heartbeat_unix_ns),
-        last_modified_unix_ns: None,
-        age_ns: now_ns.saturating_sub(record.heartbeat_unix_ns),
-    };
-    let live = read
-        .live
-        .iter()
-        .map(|record| fetched(record, MaintainWorkerState::Live));
-    let stale = read
-        .stale
-        .iter()
-        .map(|record| fetched(record, MaintainWorkerState::Stale));
-    let unfetched = read.unfetched.iter().map(|record| {
-        let modified = last_modified_unix_ns(record);
-        MaintainWorker {
-            id: record.process_id,
-            state: MaintainWorkerState::Stale,
-            verified: false,
-            started_unix_ns: None,
-            heartbeat_unix_ns: None,
-            last_modified_unix_ns: Some(modified),
-            age_ns: now_ns.saturating_sub(modified),
-        }
-    });
     let bad_mac = read
         .rejects
         .iter()
@@ -413,7 +417,7 @@ fn maintain_workers(
         key_source,
         hint: hint.filter(|_| bad_mac).map(str::to_string),
         liveness_window_ns,
-        workers: live.chain(stale).chain(unfetched).collect(),
+        workers: maintain_rows(read, now_ns),
         rejects: read.rejects.clone(),
     }
 }
@@ -423,56 +427,11 @@ fn query_workers(
     liveness_window_ns: i64,
     now_ns: i64,
 ) -> QueryWorkersStatus {
-    // A registry read returns only entries whose id is the UUID their key
-    // names, so the parse drops none.
-    let fetched = |entry: &QueryWorkerEntry, state: QueryWorkerState| {
-        let heartbeat =
-            (state != QueryWorkerState::Drained).then_some(entry.record.started_unix_ns);
-        Some(QueryWorker {
-            id: Uuid::parse_str(&entry.record.process_id).ok()?,
-            state,
-            verified: entry.verified,
-            fragment_endpoint: Some(entry.record.fragment_endpoint.clone()),
-            protocol_version: Some(entry.record.protocol_version),
-            heartbeat_unix_ns: heartbeat,
-            last_modified_unix_ns: None,
-            age_ns: heartbeat.map(|at| now_ns.saturating_sub(at)),
-        })
-    };
-    let unfetched = read.unfetched.iter().map(|record| {
-        let modified = last_modified_unix_ns(record);
-        QueryWorker {
-            id: record.process_id,
-            state: QueryWorkerState::Stale,
-            verified: false,
-            fragment_endpoint: None,
-            protocol_version: None,
-            heartbeat_unix_ns: None,
-            last_modified_unix_ns: Some(modified),
-            age_ns: Some(now_ns.saturating_sub(modified)),
-        }
-    });
     QueryWorkersStatus {
         liveness_window_ns,
-        workers: [
-            (&read.live, QueryWorkerState::Live),
-            (&read.drained, QueryWorkerState::Drained),
-            (&read.stale, QueryWorkerState::Stale),
-        ]
-        .into_iter()
-        .flat_map(|(entries, state)| {
-            entries
-                .iter()
-                .filter_map(move |entry| fetched(entry, state))
-        })
-        .chain(unfetched)
-        .collect(),
+        workers: query_rows(read, now_ns),
         rejects: read.rejects.clone(),
     }
-}
-
-fn last_modified_unix_ns(record: &UnfetchedRecord) -> i64 {
-    record.last_modified_unix_ms.saturating_mul(1_000_000)
 }
 
 fn ownership(
@@ -624,6 +583,7 @@ mod tests {
     use std::time::Duration;
 
     use parking_lot::RwLock;
+    use ravel_fleet::cluster_status::{MaintainWorkerState, QueryWorker, QueryWorkerState};
     use ravel_fleet::query_workers::{QueryWorkers, RecordKeys, query_worker_key};
     use ravel_fleet::record_auth::RejectedRecord;
     use ravel_object_store::fault::{
@@ -712,6 +672,64 @@ mod tests {
         assert_eq!(owned, &computed);
     }
 
+    /// A panicked cycle keeps the last enumeration, its own when it had
+    /// published one, counts once either way, and gives way to the next cycle's
+    /// outcome, good or failed.
+    #[test]
+    fn a_panicked_cycle_counts_once_and_keeps_the_last_enumeration() {
+        let status = MaintainStatus::new(Vec::new());
+        let units = || {
+            let units = status.discovery.borrow().units.clone();
+            units.section(0, |units| units.cycle)
+        };
+        let panicked = |cycle| Section::Degraded {
+            read_unix_ns: 10 * cycle as i64,
+            age_ns: -10 * cycle as i64,
+            reason: Reason::CyclePanicked,
+            error: CYCLE_PANICKED_ERROR.to_string(),
+            content: cycle,
+        };
+        assert_eq!(units(), unavailable(Reason::NotReadYet));
+        status.publish_cycle_panic(status.cycles_finished());
+        assert_eq!(
+            units(),
+            Section::Unavailable {
+                reason: Reason::CyclePanicked,
+                error: Some(CYCLE_PANICKED_ERROR.to_string()),
+            }
+        );
+
+        // Cycle 2 finishes. Cycle 3 publishes and then panics.
+        status.publish_cycle(20);
+        let before = status.cycles_finished();
+        assert_eq!(before, 2);
+        status.publish_cycle(30);
+        status.publish_cycle_panic(before);
+        assert_eq!(units(), panicked(3));
+
+        // Cycle 4 panics before it publishes, and cycle 5's listing fails.
+        status.publish_cycle_panic(status.cycles_finished());
+        assert_eq!(units(), panicked(3));
+        status.publish_cycle_failure("listing down".to_string());
+        assert!(matches!(
+            units(),
+            Section::Degraded {
+                reason: Reason::StoreError,
+                content: 3,
+                ..
+            }
+        ));
+        status.publish_cycle(60);
+        assert_eq!(
+            units(),
+            Section::Ok {
+                read_unix_ns: 60,
+                age_ns: -60,
+                content: 6
+            }
+        );
+    }
+
     /// The query worker heartbeat loop's own reads, across a failed one: every
     /// record state on its own row, `not_read_yet` before the first read, and
     /// the last good content and time while reads fail. The routing set the
@@ -757,7 +775,7 @@ mod tests {
         let routing = Arc::new(RwLock::new(Arc::new(Vec::new())));
         let (registry_tx, registry) = watch::channel(LastRead::default());
         let state = ClusterState {
-            mode: Mode::Query,
+            process: process_info(Mode::Query, None),
             worker: Arc::new(WorkerSet::with_defaults(T0)),
             clock: clock.clone(),
             maintain: None,
@@ -793,9 +811,13 @@ mod tests {
             verified: true,
             fragment_endpoint: Some(worker.fragment_endpoint().to_string()),
             protocol_version: Some(4),
+            started_unix_ns: None,
             heartbeat_unix_ns: stamp,
             last_modified_unix_ns: None,
             age_ns: stamp.map(|at| T0 - at),
+            version: None,
+            mode: None,
+            info_rejected: false,
         };
         let mut live_rows = vec![
             row(&own, QueryWorkerState::Live, Some(T0)),
@@ -814,9 +836,13 @@ mod tests {
                 verified: false,
                 fragment_endpoint: None,
                 protocol_version: None,
+                started_unix_ns: None,
                 heartbeat_unix_ns: None,
                 last_modified_unix_ns: Some(T0 - 4 * NS_PER_MIN),
                 age_ns: Some(4 * NS_PER_MIN),
+                version: None,
+                mode: None,
+                info_rejected: false,
             },
         ]);
         let content = QueryWorkersStatus {

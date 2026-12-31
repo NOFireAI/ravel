@@ -64,6 +64,7 @@ use futures::{Stream, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use ravel_catalog::Catalog;
 use ravel_cpu_gate::MonotonicClock;
+use ravel_fleet::cluster_status::Reason;
 use ravel_fleet::query_workers::{QueryRegistryRead, QueryWorkerRecord, QueryWorkers};
 use ravel_fleet::worker_set;
 use ravel_ingest::Clock;
@@ -2562,7 +2563,7 @@ pub fn spawn_heartbeat(
                 Err(err) => {
                     metrics.record_query_worker_registry_read_failure();
                     tracing::warn!(error = %err, "query worker live_set read failed; keeping prior membership");
-                    registry.send_modify(|last| last.failed(err.to_string()));
+                    registry.send_modify(|last| last.failed(Reason::StoreError, err.to_string()));
                 }
             }
             tokio::select! {
