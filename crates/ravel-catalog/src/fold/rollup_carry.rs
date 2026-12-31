@@ -343,6 +343,11 @@ impl Catalog {
                 Err(err) => return Err(CatalogError::Store(err)),
             }
         }
+        tracing::warn!(
+            key,
+            rounds = ROLLUP_PUT_ROUNDS,
+            "every PUT of a rollup object found its key taken and every read of the key found nothing; the fold fails"
+        );
         Err(CatalogError::Store(StoreError::NotFound))
     }
 }
