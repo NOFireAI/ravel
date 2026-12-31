@@ -23,6 +23,9 @@ ravel-commit = { workspace = true }
 ravel-object-store = { workspace = true }
 ravel-segment = { workspace = true }
 ravel-logseg = { workspace = true }
+# The cross-source sample merge and the hour statistics a rollup row stores
+# (ADR-0118 decision (a)). ravel-promql does not depend on this crate.
+ravel-promql = { workspace = true }
 # The RSPAN footer and its KEY_IDX section entry, read by the fold's key-index
 # leaf build for spans (ADR-2707 decision 4).
 ravel-rspan = { workspace = true }
@@ -63,6 +66,8 @@ tracing-subscriber = { workspace = true }
 # examples/compat_fence_bucket.rs parks the alert lease beside the
 # provisioning fence, as `compat activate` does (ADR-4233 decision 4).
 ravel-alerting = { workspace = true }
+# The heap peak of tests/rollup_build_memory.rs. The pin ravel-ingest uses.
+dhat = "0.3.3"
 
 [lints]
 workspace = true

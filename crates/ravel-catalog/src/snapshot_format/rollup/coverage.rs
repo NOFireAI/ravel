@@ -2,9 +2,9 @@
 //! coverage, and how a day finds its parts").
 //!
 //! This is the one definition of which snapshot entries an event hour's rows
-//! are computed from. The fold that carries a manifest forward and the erasure
-//! completion check of ravel-maintain both call it, so a digest one of them
-//! accepts is the digest the other accepts.
+//! are computed from. The day build, the fold that carries a manifest forward
+//! and the erasure completion check of ravel-maintain all call it, so a digest
+//! one of them accepts is the digest the others accept.
 //!
 //! - An event hour is left-open and right-closed, `(kH, (k+1)H]`. An entry
 //!   whose last sample is exactly at `kH` is no source of hour `k`; one whose
@@ -42,13 +42,36 @@ pub fn rollup_day_sources<'a>(
     day: u32,
     parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
 ) -> Result<[Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY], RollupFormatError> {
+    Ok(select_day_sources(day, parts)?.hours)
+}
+
+/// What [`select_day_sources`] chose for one day.
+pub(crate) struct DaySources<'a> {
+    /// The result of [`rollup_day_sources`].
+    pub(crate) hours: [Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY],
+    /// The entries behind those hashes, in the order given. Two of them can
+    /// have equal hashes.
+    pub(crate) entries: Vec<&'a SnapshotEntry>,
+    /// Every retired ingest hour of every part given, unordered.
+    pub(crate) retired_hours: Vec<u32>,
+}
+
+/// [`rollup_day_sources`] with the entries it chose, so a builder reads the
+/// set its digests name.
+pub(crate) fn select_day_sources<'a>(
+    day: u32,
+    parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
+) -> Result<DaySources<'a>, RollupFormatError> {
     check_day(day)?;
     let whole_day = TimeRange {
         start_ns: event_hour(day, 0).start_ns,
         end_ns: event_hour(day, ROLLUP_HOURS_PER_DAY - 1).end_ns,
     };
     let mut sources: [Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY] = Default::default();
+    let mut chosen = Vec::new();
+    let mut retired_hours = Vec::new();
     for (part_ref, entries) in parts {
+        retired_hours.extend_from_slice(&part_ref.retired_hours);
         for entry in entries {
             let span = TimeRange {
                 start_ns: entry.min_event_ts_ns,
@@ -63,10 +86,15 @@ pub fn rollup_day_sources<'a>(
                 continue;
             }
             let content_hash = fixed("snapshot entry content_hash", &entry.content_hash)?;
+            let mut overlaps = false;
             for (hour, hashes) in sources.iter_mut().enumerate() {
                 if span.overlaps(&event_hour(day, hour)) {
                     hashes.push(content_hash);
+                    overlaps = true;
                 }
+            }
+            if overlaps {
+                chosen.push(entry);
             }
         }
     }
@@ -74,7 +102,11 @@ pub fn rollup_day_sources<'a>(
         hashes.sort_unstable();
         hashes.dedup();
     }
-    Ok(sources)
+    Ok(DaySources {
+        hours: sources,
+        entries: chosen,
+        retired_hours,
+    })
 }
 
 /// The event hours of `listed`, ascending, whose coverage digest is not the

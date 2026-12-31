@@ -268,9 +268,10 @@ pub struct HistogramSortKey {
 }
 
 /// Bit-pattern projection of [`HistogramCounts`]. Variant order (`Int` before
-/// `Float`) gives the two kinds a stable, deterministic relative rank; nothing in the format requires one kind to structurally
-/// outrank the other, so any fixed order is correct as long as it never
-/// changes (it decides duplicate-sample winners).
+/// `Float`) gives the two kinds a stable, deterministic relative rank;
+/// nothing in the format requires one kind to structurally outrank the other,
+/// so any fixed order is correct as long as it never changes (it decides
+/// duplicate-sample winners).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum CountsSortKey {
     Int {

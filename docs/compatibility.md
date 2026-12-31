@@ -137,7 +137,7 @@ not change what it writes.
 | Class B, catalog | `csnap`, `npost`, `cstat`, `kidx`, `catalog-head` | at or below the active version, which is a ceiling | no certificate; the release that drops a catalog version rebuilds parts below its window from commit records on its first fold |
 | Content-versioned ceiling | `catalog-head`, `compaction-record`, `rewrite-record` | the version the object's content needs, at or below the active version | as for the family's class; the record families' older readers are never retired, since a record is never rewritten (ADR-5255 decision 6 keeps the rewrite record's version-1 reader) |
 | Ceiling with no certificate and no rebuild | `didx` | the active container version, or nothing: with writable set {0, 1}, an answer of 0 or a refusal writes no index | no certificate and no rebuild, because the fold cannot rebuild an index from commit records; a release that drops a container version leaves those indexes `incompatible`, and their outputs scan until retention or a rewrite replaces them (ADR-5255 decision 6) |
-| Read, not built | `rollup` | no part and no first manifest: this build has no builder. A fold that drops days from a named manifest writes the shorter one at version 1 and asks for `catalog-head` at 3, not for `rollup`. `rollup_gate` answers whether a rollup may be built and named, true only with `rollup` at 1 and `catalog-head` at 3, and no production code calls it | nothing to retire |
+| Read, not built | `rollup` | no part and no first manifest: `ravel_catalog::build_rollup_day` computes a day's parts, and no production code calls it or stores its output. A fold that drops days from a named manifest writes the shorter one at version 1 and asks for `catalog-head` at 3, not for `rollup`. `rollup_gate` answers whether a rollup may be built and named, true only with `rollup` at 1 and `catalog-head` at 3, and no production code calls it | nothing to retire |
 | Immutable record, single version | `commit-record`, `retention-tombstone` | the active version | never: an immutable record is never rewritten, so its older versions never converge |
 
 The ceiling rule (ADR-4233 ceiling amendment): for a ceiling family a writer
@@ -183,8 +183,8 @@ fence for the family.
 `main` that set is each family's baseline alone, except `rseg` {7, 8},
 `compaction-record` {1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so activating `kidx` or
 `catalog-head` at 3 is refused although a fold would accept 3 as active. The
-set of `rollup` is empty, since this build has no builder, so activating it
-is refused as well. Outside the `format-drill` test feature `rseg` is the only
+set of `rollup` is empty, since no production code of this build writes a
+rollup part or a first manifest, so activating it is refused as well. Outside the `format-drill` test feature `rseg` is the only
 class A family with a version above its baseline to activate. `compat activate`
 refuses version 0 for any family (`ZeroTarget`). For a baseline-0 family the
 record has no entry for, it inserts the entry at version 1; for any other

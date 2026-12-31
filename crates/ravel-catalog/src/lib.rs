@@ -26,6 +26,7 @@ mod metrics_meta;
 mod provisioning;
 mod read_gate;
 mod resolve_timings;
+mod rollup_build;
 mod seal_divergence;
 mod snapshot;
 mod snapshot_format;
@@ -132,6 +133,10 @@ pub use provisioning::{
     validate_or_adopt, validate_or_adopt_fenced,
 };
 pub use resolve_timings::ResolveTimings;
+pub use rollup_build::{
+    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildLimits, RollupDayBuild,
+    RollupNotBuilt, build_rollup_day,
+};
 pub use seal_divergence::{
     EntryIdentity, SealDivergenceError, SealDivergenceReport, SnapshotCoverage, snapshot_coverage,
     verify_seal_divergence,
