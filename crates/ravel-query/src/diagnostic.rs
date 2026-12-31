@@ -851,6 +851,7 @@ mod tests {
             scan: max_accounting,
             key_index: max_accounting,
             fetch: max_accounting,
+            rollup: max_accounting,
             plan_wire: crate::phase_accounting::PlanWireSplit::default(),
             probe_wire: crate::phase_accounting::ProbeWireSplit::default(),
             refetch: crate::refetch::RefetchCounts::default(),

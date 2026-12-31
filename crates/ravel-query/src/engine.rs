@@ -4104,17 +4104,7 @@ pub(crate) fn combine_phase_accounting(
     a: &PhaseAccountingSnapshot,
     b: &PhaseAccountingSnapshot,
 ) -> PhaseAccountingSnapshot {
-    PhaseAccountingSnapshot {
-        resolve: a.resolve.saturating_add(&b.resolve),
-        plan: a.plan.saturating_add(&b.plan),
-        probe: a.probe.saturating_add(&b.probe),
-        scan: a.scan.saturating_add(&b.scan),
-        key_index: a.key_index.saturating_add(&b.key_index),
-        fetch: a.fetch.saturating_add(&b.fetch),
-        plan_wire: a.plan_wire.saturating_add(&b.plan_wire),
-        probe_wire: a.probe_wire.saturating_add(&b.probe_wire),
-        refetch: a.refetch.saturating_add(&b.refetch),
-    }
+    a.saturating_add(b)
 }
 
 /// Builds one resolve attempt's [`QueryIoShape`] (issue #1214) entirely from

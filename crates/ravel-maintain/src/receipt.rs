@@ -17,7 +17,9 @@
 //!
 //! Every value is a string. `<table>` is one of `samples`, `logs`, `spans`,
 //! `alerts`, `audit` and `exemplars`, and `<phase>` one of `resolve`, `plan`, `probe`,
-//! `scan`, `keyIndex` and `fetch`, so the set of key names is closed.
+//! `scan`, `keyIndex`, `fetch` and `rollup`, so the set of key names is
+//! closed. A record written before a phase was added has no key for it, which
+//! says that its writer did not know the phase.
 //!
 //! A receipt may add:
 //!
@@ -420,16 +422,18 @@ pub enum ReceiptPhase {
     Scan,
     KeyIndex,
     Fetch,
+    Rollup,
 }
 
 impl ReceiptPhase {
-    pub const ALL: [ReceiptPhase; 6] = [
+    pub const ALL: [ReceiptPhase; 7] = [
         ReceiptPhase::Resolve,
         ReceiptPhase::Plan,
         ReceiptPhase::Probe,
         ReceiptPhase::Scan,
         ReceiptPhase::KeyIndex,
         ReceiptPhase::Fetch,
+        ReceiptPhase::Rollup,
     ];
 
     pub fn name(self) -> &'static str {
@@ -440,6 +444,7 @@ impl ReceiptPhase {
             ReceiptPhase::Scan => "scan",
             ReceiptPhase::KeyIndex => "keyIndex",
             ReceiptPhase::Fetch => "fetch",
+            ReceiptPhase::Rollup => "rollup",
         }
     }
 

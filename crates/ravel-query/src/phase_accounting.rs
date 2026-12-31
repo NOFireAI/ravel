@@ -3,7 +3,7 @@
 //! against a 3,469-object tenant and the pooled counter could not say which
 //! phase issued them).
 //!
-//! [`PhaseAccounting`] wraps six independent, unmodified
+//! [`PhaseAccounting`] wraps independent, unmodified
 //! [`QueryAccounting`] handles, one per [`QueryPhase`], rather than adding
 //! per-phase fields to `QueryAccounting` itself: that type lives in
 //! `ravel-types`, outside this crate's assigned scope for issue #796, and its
@@ -34,6 +34,10 @@
 //!   `LogSegmentFetcher::scan_accounted_with_tenant_subset` on
 //!   [`ProbePhase::Fetch`](crate::log_fetcher::ProbePhase::Fetch). Phase 1 (the
 //!   ordinary scan) keeps charging [`QueryPhase::Scan`].
+//! - [`QueryPhase::Rollup`]: the manifest and rollup-part reads of the exact
+//!   rollup tier (ADR-0118 decision (c)). Rollups are not read yet, so nothing
+//!   charges it. The raw hours of a statement that a rollup answers in part
+//!   stay in the phases above, so the two tiers' costs are not pooled.
 //!
 //! Decode (turning fetched bytes into typed samples/rows) is deliberately not
 //! a phase here: it issues no store request, so it has no request or
@@ -80,18 +84,23 @@ pub enum QueryPhase {
     /// statement rather than by subtracting a second proxy statement. A
     /// statement with no late materialization never writes it.
     Fetch,
+    /// The exact rollup tier's own reads (ADR-0118 decision (c)): the rollup
+    /// manifest and the rollup parts. No code reads a rollup yet, so nothing
+    /// charges it and it is zero on every query.
+    Rollup,
 }
 
 impl QueryPhase {
     /// Every phase, in the fixed order [`PhaseAccountingSnapshot`]'s fields
     /// and [`PhaseAccounting::snapshot`] agree on.
-    pub const ALL: [QueryPhase; 6] = [
+    pub const ALL: [QueryPhase; 7] = [
         QueryPhase::Resolve,
         QueryPhase::Plan,
         QueryPhase::Probe,
         QueryPhase::Scan,
         QueryPhase::KeyIndex,
         QueryPhase::Fetch,
+        QueryPhase::Rollup,
     ];
 
     /// Stable name for a report table column or a JSON key, exactly the
@@ -105,6 +114,7 @@ impl QueryPhase {
             QueryPhase::Scan => "scan",
             QueryPhase::KeyIndex => "keyIndex",
             QueryPhase::Fetch => "fetch",
+            QueryPhase::Rollup => "rollup",
         }
     }
 
@@ -119,6 +129,7 @@ impl QueryPhase {
             QueryPhase::Scan => 3,
             QueryPhase::KeyIndex => 4,
             QueryPhase::Fetch => 5,
+            QueryPhase::Rollup => 6,
         }
     }
 }
@@ -137,8 +148,10 @@ impl From<QueryPhase> for GetPhase {
             QueryPhase::Probe | QueryPhase::KeyIndex => GetPhase::Probe,
             // Phase 2 is a data read: its GETs time under the scan latency
             // bucket, since the store's histogram has no fetch slot (the same
-            // reason KEY_IDX reads time under `probe`).
-            QueryPhase::Scan | QueryPhase::Fetch => GetPhase::Scan,
+            // reason KEY_IDX reads time under `probe`). It has no rollup slot
+            // either, and a rollup part holds the hour rows an answer is
+            // computed from, so a rollup read times as a data read too.
+            QueryPhase::Scan | QueryPhase::Fetch | QueryPhase::Rollup => GetPhase::Scan,
         }
     }
 }
@@ -547,10 +560,10 @@ fn with_get(
     counts
 }
 
-/// Six independent [`QueryAccounting`] handles, one per [`QueryPhase`]
+/// Independent [`QueryAccounting`] handles, one per [`QueryPhase`]
 /// (issue #796). Cheap to clone: each phase handle is itself an `Arc`-backed
 /// clone, exactly like `QueryAccounting`, so cloning the whole struct clones
-/// six `Arc`s and nothing else. Created once per query attempt, alongside
+/// `Arc`s and nothing else. Created once per query attempt, alongside
 /// the query's other fresh per-attempt state (see `engine.rs`'s
 /// `resolve_snapshot_with_retry`), and passed explicitly into every component
 /// that touches the object store on that phase's behalf -- never held in a
@@ -558,15 +571,12 @@ fn with_get(
 /// `ravel_types::accounting`'s module docs).
 #[derive(Debug, Clone, Default)]
 pub struct PhaseAccounting {
-    resolve: QueryAccounting,
-    plan: QueryAccounting,
-    probe: QueryAccounting,
-    scan: QueryAccounting,
-    key_index: QueryAccounting,
-    fetch: QueryAccounting,
+    /// One handle per [`QueryPhase`], indexed by [`QueryPhase::index`]. Read
+    /// with [`Self::phase`].
+    phases: [QueryAccounting; QueryPhase::ALL.len()],
     /// True when the phases above are clones of one shared
     /// `QueryAccounting` (built by [`pooled_over`](Self::pooled_over)),
-    /// rather than six independent handles. Set once at construction, so
+    /// rather than independent handles. Set once at construction, so
     /// [`pooled_snapshot`](Self::pooled_snapshot) can tell which reduction is
     /// correct without the caller having to remember which constructor built
     /// this handle.
@@ -608,14 +618,14 @@ impl PhaseAccounting {
         PhaseAccounting::default()
     }
 
-    /// A handle whose six phases are all clones of `accounting`, so every
+    /// A handle whose phases are all clones of `accounting`, so every
     /// store call the fetch pipeline charges to any phase lands directly on
     /// that one shared handle -- live, at the instant it is recorded, not in a
     /// per-phase buffer folded in only once the fetch returns.
     ///
     /// The pooled read entry points (`SegmentFetcher::fetch_*_accounted`) use
     /// this. They discard the per-phase split anyway -- they immediately
-    /// [`pooled`](Self::pooled) the six handles back into one -- so sharing
+    /// [`pooled`](Self::pooled) the phase handles back into one -- so sharing
     /// loses nothing, and it lets a query that is timed out or dropped
     /// mid-fetch still show the requests and bytes the in-flight fetch had
     /// already issued, instead of recording that cost only if the fetch runs to
@@ -625,17 +635,12 @@ impl PhaseAccounting {
     ///
     /// Never fold a handle built this way back through
     /// [`snapshot`](Self::snapshot) and [`pooled`](PhaseAccountingSnapshot::pooled):
-    /// its six phases are one counter, so pooling its snapshot would count
-    /// every request and byte six times. Read `accounting.snapshot()` instead.
+    /// its phases are one counter, so pooling its snapshot would count every
+    /// request and byte once per phase. Read `accounting.snapshot()` instead.
     #[must_use]
     pub fn pooled_over(accounting: &QueryAccounting) -> Self {
         PhaseAccounting {
-            resolve: accounting.clone(),
-            plan: accounting.clone(),
-            probe: accounting.clone(),
-            scan: accounting.clone(),
-            key_index: accounting.clone(),
-            fetch: accounting.clone(),
+            phases: std::array::from_fn(|_| accounting.clone()),
             shared: true,
             decoded_cache: Arc::default(),
             dictionary_probe: Arc::default(),
@@ -695,7 +700,7 @@ impl PhaseAccounting {
             requests.saturating_sub(known_requests),
             wire_bytes.saturating_sub(known_bytes),
         );
-        self.scan.merge_snapshot(&QueryAccountingSnapshot {
+        self.scan().merge_snapshot(&QueryAccountingSnapshot {
             s3_requests: with_get(spent.s3_requests, &unattributed.s3_requests),
             s3_bytes: with_get(spent.s3_bytes, &unattributed.s3_bytes),
             ..*spent
@@ -759,17 +764,10 @@ impl PhaseAccounting {
         &self.dictionary_probe
     }
 
-    /// Set the [`AccessIntent`] on all six phase handles, so every cache read
+    /// Set the [`AccessIntent`] on every phase handle, so every cache read
     /// the query makes in any phase carries it.
     pub fn set_access_intent(&self, intent: AccessIntent) {
-        for phase in [
-            &self.resolve,
-            &self.plan,
-            &self.probe,
-            &self.scan,
-            &self.key_index,
-            &self.fetch,
-        ] {
+        for phase in &self.phases {
             phase.set_access_intent(intent);
         }
     }
@@ -778,25 +776,25 @@ impl PhaseAccounting {
     /// [`Self::set_access_intent`] set on every phase.
     #[must_use]
     pub fn access_intent(&self) -> AccessIntent {
-        self.scan.access_intent()
+        self.scan().access_intent()
     }
 
     /// The resolve phase's handle.
     #[must_use]
     pub fn resolve(&self) -> &QueryAccounting {
-        &self.resolve
+        self.phase(QueryPhase::Resolve)
     }
 
     /// The plan phase's handle.
     #[must_use]
     pub fn plan(&self) -> &QueryAccounting {
-        &self.plan
+        self.phase(QueryPhase::Plan)
     }
 
     /// The probe phase's handle.
     #[must_use]
     pub fn probe(&self) -> &QueryAccounting {
-        &self.probe
+        self.phase(QueryPhase::Probe)
     }
 
     /// The scan phase's handle. Decode call sites downstream of a scan (see
@@ -804,13 +802,13 @@ impl PhaseAccounting {
     /// decode-only byte counters.
     #[must_use]
     pub fn scan(&self) -> &QueryAccounting {
-        &self.scan
+        self.phase(QueryPhase::Scan)
     }
 
     /// The key-index phase's handle.
     #[must_use]
     pub fn key_index(&self) -> &QueryAccounting {
-        &self.key_index
+        self.phase(QueryPhase::KeyIndex)
     }
 
     /// The fetch phase's handle: TopK late materialization's phase-2 row fetch
@@ -818,33 +816,34 @@ impl PhaseAccounting {
     /// passed this handle too, for their decode-only byte counters.
     #[must_use]
     pub fn fetch(&self) -> &QueryAccounting {
-        &self.fetch
+        self.phase(QueryPhase::Fetch)
+    }
+
+    /// The rollup phase's handle: the manifest and rollup-part reads of the
+    /// exact rollup tier (ADR-0118 decision (c)).
+    #[must_use]
+    pub fn rollup(&self) -> &QueryAccounting {
+        self.phase(QueryPhase::Rollup)
     }
 
     /// The handle for a given phase. Used where a call site's phase is
     /// chosen dynamically rather than named directly.
     #[must_use]
     pub fn phase(&self, phase: QueryPhase) -> &QueryAccounting {
-        match phase {
-            QueryPhase::Resolve => &self.resolve,
-            QueryPhase::Plan => &self.plan,
-            QueryPhase::Probe => &self.probe,
-            QueryPhase::Scan => &self.scan,
-            QueryPhase::KeyIndex => &self.key_index,
-            QueryPhase::Fetch => &self.fetch,
-        }
+        &self.phases[phase.index()]
     }
 
     /// Point-in-time copy of every phase's counters.
     #[must_use]
     pub fn snapshot(&self) -> PhaseAccountingSnapshot {
         PhaseAccountingSnapshot {
-            resolve: self.resolve.snapshot(),
-            plan: self.plan.snapshot(),
-            probe: self.probe.snapshot(),
-            scan: self.scan.snapshot(),
-            key_index: self.key_index.snapshot(),
-            fetch: self.fetch.snapshot(),
+            resolve: self.resolve().snapshot(),
+            plan: self.plan().snapshot(),
+            probe: self.probe().snapshot(),
+            scan: self.scan().snapshot(),
+            key_index: self.key_index().snapshot(),
+            fetch: self.fetch().snapshot(),
+            rollup: self.rollup().snapshot(),
             plan_wire: self.plan_wire.snapshot(),
             probe_wire: self.probe_wire.snapshot(),
             refetch: self.refetch.snapshot(),
@@ -856,23 +855,23 @@ impl PhaseAccounting {
     /// cost so far" (a running budget check, for instance) should call this
     /// instead of `snapshot().pooled()`.
     ///
-    /// [`pooled_over`](Self::pooled_over)'s six phases are clones of one
-    /// shared `QueryAccounting`, so `snapshot().pooled()` would read that same
-    /// underlying counter six times and sum it, reporting 6x the real total;
-    /// this reads it once instead. A [`new`](Self::new) handle's six phases
-    /// are genuinely independent, so its pooled total is the real sum of the
-    /// six, exactly what `snapshot().pooled()` already computes.
+    /// [`pooled_over`](Self::pooled_over)'s phases are clones of one shared
+    /// `QueryAccounting`, so `snapshot().pooled()` would read that same
+    /// underlying counter once per phase and sum it, reporting a multiple of
+    /// the real total; this reads it once instead. A [`new`](Self::new)
+    /// handle's phases are genuinely independent, so its pooled total is the
+    /// real sum of them, exactly what `snapshot().pooled()` already computes.
     #[must_use]
     pub fn pooled_snapshot(&self) -> QueryAccountingSnapshot {
         if self.shared {
-            self.resolve.snapshot()
+            self.resolve().snapshot()
         } else {
             self.snapshot().pooled()
         }
     }
 }
 
-/// Point-in-time copy of a [`PhaseAccounting`]'s six phase snapshots (issue
+/// Point-in-time copy of a [`PhaseAccounting`]'s phase snapshots (issue
 /// #796). Plain `QueryAccountingSnapshot` fields, so this is `Copy` and needs
 /// no allocation, mirroring `QueryAccountingSnapshot` itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -883,6 +882,7 @@ pub struct PhaseAccountingSnapshot {
     pub scan: QueryAccountingSnapshot,
     pub key_index: QueryAccountingSnapshot,
     pub fetch: QueryAccountingSnapshot,
+    pub rollup: QueryAccountingSnapshot,
     /// The plan phase's RLOG wire bytes split by what they read (issue
     /// #5064). Not part of [`pooled`](Self::pooled): it splits bytes
     /// [`Self::plan`] already counts.
@@ -909,6 +909,26 @@ impl PhaseAccountingSnapshot {
             QueryPhase::Scan => &self.scan,
             QueryPhase::KeyIndex => &self.key_index,
             QueryPhase::Fetch => &self.fetch,
+            QueryPhase::Rollup => &self.rollup,
+        }
+    }
+
+    /// Field-wise saturating sum of two snapshots, phase by phase. The one
+    /// place two splits are added, and a struct literal with no `..`, so a
+    /// phase left out does not compile.
+    #[must_use]
+    pub fn saturating_add(&self, other: &PhaseAccountingSnapshot) -> PhaseAccountingSnapshot {
+        PhaseAccountingSnapshot {
+            resolve: self.resolve.saturating_add(&other.resolve),
+            plan: self.plan.saturating_add(&other.plan),
+            probe: self.probe.saturating_add(&other.probe),
+            scan: self.scan.saturating_add(&other.scan),
+            key_index: self.key_index.saturating_add(&other.key_index),
+            fetch: self.fetch.saturating_add(&other.fetch),
+            rollup: self.rollup.saturating_add(&other.rollup),
+            plan_wire: self.plan_wire.saturating_add(&other.plan_wire),
+            probe_wire: self.probe_wire.saturating_add(&other.probe_wire),
+            refetch: self.refetch.saturating_add(&other.refetch),
         }
     }
 
@@ -920,12 +940,11 @@ impl PhaseAccountingSnapshot {
     /// so splitting the counters changes no existing number.
     #[must_use]
     pub fn pooled(&self) -> QueryAccountingSnapshot {
-        self.resolve
-            .saturating_add(&self.plan)
-            .saturating_add(&self.probe)
-            .saturating_add(&self.scan)
-            .saturating_add(&self.key_index)
-            .saturating_add(&self.fetch)
+        QueryPhase::ALL
+            .into_iter()
+            .fold(QueryAccountingSnapshot::default(), |total, phase| {
+                total.saturating_add(self.phase(phase))
+            })
     }
 }
 
@@ -1132,7 +1151,7 @@ mod tests {
         for (i, phase) in QueryPhase::ALL.iter().enumerate() {
             assert_eq!(snap.phase(*phase), 1 << i, "{} slot", phase.name());
         }
-        assert_eq!(snap.total(), 63);
+        assert_eq!(snap.total(), 127);
     }
 
     #[test]
@@ -1150,6 +1169,7 @@ mod tests {
                     QueryPhase::Scan => &snap.scan,
                     QueryPhase::KeyIndex => &snap.key_index,
                     QueryPhase::Fetch => &snap.fetch,
+                    QueryPhase::Rollup => &snap.rollup,
                 }
             );
         }
