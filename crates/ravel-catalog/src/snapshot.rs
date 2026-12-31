@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::count_index_groups::{CountIndexCarriage, CountIndexGroup, count_index_groups};
 use crate::declared_stats::DeclaredColumnStats;
 use crate::head_identity::HeadIdentity;
+use crate::rollup_coverage::{NoRollupDigest, RollupCoverage, RollupReference};
 
 /// Which storage level a [`SegmentRef`] names
 /// (docs/catalog-and-mvcc.md "Snapshot resolution").
@@ -243,11 +244,14 @@ pub struct SnapshotParts {
     /// another signal. Shared by clones, as the charge is.
     count_indexes: Arc<CountIndexCarriage>,
     head: Option<HeadIdentity>,
+    /// `None` when the resolve was not asked for it. Shared by clones.
+    pub(crate) rollups: Option<Arc<RollupCoverage>>,
     charge: Option<Arc<ravel_memory::Reservation>>,
 }
 
 impl SnapshotParts {
-    /// Handles and origins with no count-index carriage and no HEAD: every
+    /// Handles and origins with no count-index carriage, no HEAD and no rollup
+    /// coverage: every
     /// group [`Self::count_index_groups`] returns for this value is
     /// [`CountIndexClaim::NotCollected`](crate::CountIndexClaim::NotCollected),
     /// and [`Self::head`] is `None`. A caller that reads count-index claims or
@@ -259,6 +263,7 @@ impl SnapshotParts {
             origin,
             count_indexes: Arc::default(),
             head: None,
+            rollups: None,
             charge: None,
         }
     }
@@ -287,6 +292,39 @@ impl SnapshotParts {
         self.head.as_ref()
     }
 
+    pub(crate) fn with_rollups(mut self, rollups: Option<RollupCoverage>) -> Self {
+        self.rollups = rollups.map(Arc::new);
+        self
+    }
+
+    /// The rollup manifest named by the HEAD whose parts the resolve served.
+    /// Unlike [`Self::head`], a HEAD that was read and served no part is not
+    /// asked. Collected by [`crate::Catalog::resolve_pruned_with_rollups`].
+    pub fn rollup_reference(&self) -> RollupReference<'_> {
+        match &self.rollups {
+            None => RollupReference::NotCollected,
+            Some(rollups) => rollups
+                .reference()
+                .map_or(RollupReference::Absent, RollupReference::Named),
+        }
+    }
+
+    /// The coverage digest of the entries this resolve serves for event hour
+    /// `event_hour`, `(kH, (k+1)H]` in hours since the Unix epoch, or why there
+    /// is none. A stored rollup of the hour is exact when the manifest lists
+    /// the same digest for it.
+    ///
+    /// The entries are those of the ingest hours the resolve read from parts,
+    /// before the name filter prunes and without those of a retired ingest
+    /// hour, so a filter does not change a digest, and a rollup built from
+    /// content the resolve does not serve has another one.
+    pub fn rollup_hour_digest(&self, event_hour: u32) -> Result<[u8; 32], NoRollupDigest> {
+        self.rollups
+            .as_ref()
+            .ok_or(NoRollupDigest::NotCollected)?
+            .hour_digest(event_hour)
+    }
+
     /// The count-index references of the loaded parts for the hours the
     /// resolve collected: none of a retired hour, of an hour the resolve did
     /// not serve from the parts, or of a resolve of a signal other than logs.
@@ -307,8 +345,9 @@ impl SnapshotParts {
         self
     }
 
-    /// The bytes these handles and origins hold, as charged: struct sizes plus
-    /// every owned string and byte buffer.
+    /// The bytes these handles, origins, count-index carriage and rollup
+    /// coverage hold, as charged: struct sizes plus every owned string and byte
+    /// buffer.
     pub fn heap_bytes(&self) -> u64 {
         let leaf = |r: &SnapshotKeyIndexLeafRef| {
             std::mem::size_of::<SnapshotKeyIndexLeafRef>()
@@ -327,7 +366,8 @@ impl SnapshotParts {
             })
             .sum();
         let origin = self.origin.len() * std::mem::size_of::<Option<SegmentPartOrigin>>();
-        (parts + origin + self.count_indexes.heap_bytes()) as u64
+        let rollups = self.rollups.as_ref().map_or(0, |r| r.heap_bytes());
+        (parts + origin + self.count_indexes.heap_bytes() + rollups) as u64
     }
 
     /// The bytes this value's reservation holds, 0 when it carries none.
@@ -337,13 +377,14 @@ impl SnapshotParts {
 }
 
 impl PartialEq for SnapshotParts {
-    /// Compares the handles, origins, count-index carriage and HEAD
-    /// identity; the charge is bookkeeping.
+    /// Compares the handles, origins, count-index carriage, HEAD identity and
+    /// rollup coverage; the charge is bookkeeping.
     fn eq(&self, other: &Self) -> bool {
         self.parts == other.parts
             && self.origin == other.origin
             && self.count_indexes == other.count_indexes
             && self.head == other.head
+            && self.rollups == other.rollups
     }
 }
 

@@ -38,8 +38,9 @@ use crate::head_identity::DecodedHead;
 use crate::provisioning::{ShardGeneration, shard_ceiling};
 use crate::read_gate::run_snapshot_decode;
 use crate::resolve_timings::between;
+use crate::rollup_coverage::RollupCoverage;
 use crate::snapshot::{SegmentLevel, SegmentPartOrigin, SegmentRef, SnapshotPartHandle};
-use crate::snapshot_format::{self, PartLimits, PostingsLimits};
+use crate::snapshot_format::{self, PartLimits, PostingsLimits, source_hours};
 
 /// Leading sentinel that marks a `name_filter` string as a literal-prefix
 /// range key rather than an exact `__name__` value (ADR-0061 decision 3).
@@ -87,6 +88,9 @@ pub(crate) struct SnapshotWindow {
     /// The HEAD ref of each part in `parts`, same order: what the per-part
     /// handles a key-index router reads are built from (ADR-3692 decision 1).
     part_refs: Vec<SnapshotPartRef>,
+    /// The HEAD that names `parts`: the second one when a part of the first
+    /// was gone.
+    head: Arc<DecodedHead>,
     /// Decoded, part-bound name postings, or `None` when postings are absent, unreadable, corrupt, or
     /// don't cleanly bind to `parts`. Always safe to treat as absent:
     /// postings are a pure pruning optimization, never a correctness
@@ -239,29 +243,48 @@ impl SnapshotWindow {
         }
         for part in &self.parts {
             builder.add_refs(part.header.count_indexes.iter());
-            let entries = &part.entries;
-            let start = entries.partition_point(|e| e.ingest_hour_bucket < lower_hour);
-            let end = entries.partition_point(|e| e.ingest_hour_bucket <= upper_hour);
-            for entry in &entries[start..end] {
+            for entry in entries_between(part, lower_hour, upper_hour) {
                 if entry.level != 1 || !builder.collects(entry.ingest_hour_bucket) {
                     continue;
                 }
-                let content_hash: [u8; 32] =
-                    entry.content_hash.as_slice().try_into().map_err(|_| {
-                        CatalogError::FieldMismatch {
-                            key: format!(
-                                "snapshot entry (level 1, shard {}, hour {})",
-                                entry.shard, entry.ingest_hour_bucket
-                            ),
-                            field: "content_hash",
-                            expected: "32 bytes".to_string(),
-                            actual: format!("{} bytes", entry.content_hash.len()),
-                        }
-                    })?;
-                builder.add_l1(entry.shard, entry.ingest_hour_bucket, content_hash);
+                builder.add_l1(
+                    entry.shard,
+                    entry.ingest_hour_bucket,
+                    entry_content_hash(entry)?,
+                );
             }
         }
         Ok(builder.build())
+    }
+
+    /// Gives `coverage` the rollup reference of the HEAD that names the loaded
+    /// parts, and their entries of `[lower_hour, upper_hour]`: the ones
+    /// [`Self::extract_into`] reads for the same hours, before name pruning.
+    /// Each entry is visited once and nothing is requested from the store. With
+    /// no part loaded, `coverage` stays as it is. A content hash that is not 32
+    /// bytes gives the error `extract_into` gives; the part decoder refuses one
+    /// before either sees it.
+    pub(crate) fn collect_rollup_coverage(
+        &self,
+        lower_hour: u32,
+        upper_hour: u32,
+        coverage: &mut RollupCoverage,
+    ) -> Result<(), CatalogError> {
+        if self.parts.is_empty() {
+            return Ok(());
+        }
+        let mut sources = Vec::new();
+        for (part, part_ref) in self.parts.iter().zip(&self.part_refs) {
+            for entry in entries_between(part, lower_hour, upper_hour) {
+                let hours = source_hours(entry, &part_ref.retired_hours)
+                    .and_then(|hours| coverage.whole_hours_of(hours));
+                if let Some(hours) = hours {
+                    sources.push((hours, entry_content_hash(entry)?));
+                }
+            }
+        }
+        coverage.serve_from_parts(self.head.rollups.clone(), &sources);
+        Ok(())
     }
 
     /// One handle per loaded part, in this window's part order (ADR-3692
@@ -522,6 +545,7 @@ impl Catalog {
                         parts,
                         part_blake3: ref_blake3s(&refs),
                         part_refs: refs,
+                        head: head.clone(),
                         postings,
                     }),
                     Some(head),
@@ -568,6 +592,7 @@ impl Catalog {
                                 parts,
                                 part_blake3: ref_blake3s(&refs),
                                 part_refs: refs,
+                                head: fresh_head.clone(),
                                 postings,
                             }),
                             Some(fresh_head),
@@ -1175,28 +1200,43 @@ fn head_shard_count_mismatch(
     }
 }
 
+/// How a [`CatalogError::FieldMismatch`] names a snapshot entry.
+fn entry_label(entry: &SnapshotEntry) -> String {
+    format!(
+        "snapshot entry (level {}, shard {}, hour {})",
+        entry.level, entry.shard, entry.ingest_hour_bucket
+    )
+}
+
+fn entry_content_hash(entry: &SnapshotEntry) -> Result<[u8; 32], CatalogError> {
+    entry
+        .content_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| CatalogError::FieldMismatch {
+            key: entry_label(entry),
+            field: "content_hash",
+            expected: "32 bytes".to_string(),
+            actual: format!("{} bytes", entry.content_hash.len()),
+        })
+}
+
+/// The entries of `part` whose ingest hour is in `[lower_hour, upper_hour]`.
+/// A part's entries are sorted hour-major, so they are one slice.
+fn entries_between(part: &ChargedPart, lower_hour: u32, upper_hour: u32) -> &[SnapshotEntry] {
+    let entries = &part.entries;
+    let start = entries.partition_point(|e| e.ingest_hour_bucket < lower_hour);
+    let end = entries.partition_point(|e| e.ingest_hour_bucket <= upper_hour);
+    &entries[start..end]
+}
+
 pub(crate) fn build_segment_ref_from_entry(
     tenant: &TenantHash,
     signal: Signal,
     entry: &SnapshotEntry,
 ) -> Result<SegmentRef, CatalogError> {
-    let entry_label = || {
-        format!(
-            "snapshot entry (level {}, shard {}, hour {})",
-            entry.level, entry.shard, entry.ingest_hour_bucket
-        )
-    };
-    let content_hash: [u8; 32] =
-        entry
-            .content_hash
-            .clone()
-            .try_into()
-            .map_err(|_| CatalogError::FieldMismatch {
-                key: entry_label(),
-                field: "content_hash",
-                expected: "32 bytes".to_string(),
-                actual: format!("{} bytes", entry.content_hash.len()),
-            })?;
+    let entry_label = || entry_label(entry);
+    let content_hash = entry_content_hash(entry)?;
 
     // Level 1 is a compaction (L1) part. Its identity is carried in the
     // writer_* slots by the fold (`build_l1_snapshot_entry`): writer_id holds
@@ -1444,6 +1484,59 @@ mod tests {
             cached().is_none(),
             "the bypass NotFound did not restamp the absence"
         );
+    }
+
+    /// A decoded part refuses a short content hash, so the window is built by
+    /// hand. The error is the one the same entry gives `extract_into`; in a
+    /// retired hour both skip it.
+    #[test]
+    fn a_malformed_content_hash_fails_the_rollup_coverage_as_it_fails_the_extraction() {
+        let entry = SnapshotEntry {
+            ingest_hour_bucket: 5,
+            writer_id: vec![1; 16],
+            content_hash: vec![7; 31],
+            min_event_ts_ns: 5 * NS_PER_HOUR + 1,
+            max_event_ts_ns: 5 * NS_PER_HOUR + 1,
+            ..SnapshotEntry::default()
+        };
+        let part = Arc::new(Charged::for_test(DecodedPart {
+            header: SnapshotPartHeader::default(),
+            entries: vec![entry],
+        }));
+        let range = TimeRange {
+            start_ns: 0,
+            end_ns: 10 * NS_PER_HOUR,
+        };
+        for retired_hours in [vec![], vec![5]] {
+            let refused = retired_hours.is_empty();
+            let window = SnapshotWindow {
+                watermark_hour: 10,
+                parts: vec![part.clone()],
+                part_blake3: vec![vec![0; 32]],
+                part_refs: vec![SnapshotPartRef {
+                    retired_hours,
+                    ..SnapshotPartRef::default()
+                }],
+                head: Arc::new(head_with_tenant(tenant().0).into()),
+                postings: None,
+            };
+            let extracted = window.extract_into(
+                &tenant(),
+                Signal::Metrics,
+                0,
+                10,
+                &range,
+                None,
+                &mut 0,
+                &mut HashMap::new(),
+                None,
+            );
+            let mut coverage = RollupCoverage::new(range);
+            let collected = window.collect_rollup_coverage(0, 10, &mut coverage);
+            assert_eq!(collected.is_err(), refused);
+            assert_eq!(format!("{collected:?}"), format!("{extracted:?}"));
+            assert_eq!(coverage.hour_digest(5).is_err(), refused);
+        }
     }
 
     /// A HEAD with one syntactically valid but unfetched part ref: enough to
@@ -1936,6 +2029,7 @@ mod tests {
             parts,
             part_blake3,
             part_refs: Vec::new(),
+            head: Arc::new(head_with_tenant(tenant().0).into()),
             postings: Some(Arc::new(Charged::for_test(postings))),
         }
     }
@@ -2197,6 +2291,7 @@ mod tests {
             parts: vec![part0, part1],
             part_blake3,
             part_refs: Vec::new(),
+            head: Arc::new(head_with_tenant(tenant().0).into()),
             postings: Some(Arc::new(Charged::for_test(postings))),
         };
 

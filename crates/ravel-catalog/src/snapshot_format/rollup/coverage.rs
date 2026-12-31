@@ -4,7 +4,9 @@
 //! This is the one definition of which snapshot entries an event hour's rows
 //! are computed from. The day build, the fold that carries a manifest forward
 //! and the erasure completion check of ravel-maintain all call it, so a digest
-//! one of them accepts is the digest the others accept.
+//! one of them accepts is the digest the others accept. A resolve that collects
+//! rollup coverage selects through the same `source_hours`, over the entries it
+//! reads.
 //!
 //! - An event hour is left-open and right-closed, `(kH, (k+1)H]`. An entry
 //!   whose last sample is exactly at `kH` is no source of hour `k`; one whose
@@ -17,21 +19,28 @@
 //!   once.
 
 use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotPartRef};
-use ravel_types::TimeRange;
 
 use super::{
     HOUR_NS, ROLLUP_HOURS_PER_DAY, RollupDay, RollupFormatError, check_day, fixed,
     rollup_coverage_digest,
 };
 
-/// The nanoseconds of event hour `hour` of `day`. [`TimeRange`] is closed at
-/// both ends, so the left-open hour starts one nanosecond after its bound.
-fn event_hour(day: u32, hour: usize) -> TimeRange {
-    let start_ns = (i64::from(day) * ROLLUP_HOURS_PER_DAY as i64 + hour as i64) * HOUR_NS;
-    TimeRange {
-        start_ns: start_ns + 1,
-        end_ns: start_ns + HOUR_NS,
-    }
+/// The first and last event hour, in hours since the Unix epoch, that samples
+/// between `min_ts_ns` and `max_ts_ns`, both included, can sit in. A sample
+/// exactly at `kH` is in hour `k - 1`, since hour `k` is `(kH, (k+1)H]`.
+pub(crate) fn overlapped_hours(min_ts_ns: i64, max_ts_ns: i64) -> (i64, i64) {
+    let hour_of = |ts_ns: i64| ts_ns.saturating_sub(1).div_euclid(HOUR_NS);
+    (hour_of(min_ts_ns), hour_of(max_ts_ns))
+}
+
+/// The event hours `entry` is a source of, as [`overlapped_hours`], or `None`
+/// for an entry of an ingest hour in `retired_hours`, the list of its part's
+/// reference. The day build and a resolve both select through this.
+pub(crate) fn source_hours(entry: &SnapshotEntry, retired_hours: &[u32]) -> Option<(i64, i64)> {
+    retired_hours
+        .binary_search(&entry.ingest_hour_bucket)
+        .is_err()
+        .then(|| overlapped_hours(entry.min_event_ts_ns, entry.max_event_ts_ns))
 }
 
 /// The sources of each event hour of `day` (unix days): content hashes,
@@ -63,39 +72,26 @@ pub(crate) fn select_day_sources<'a>(
     parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
 ) -> Result<DaySources<'a>, RollupFormatError> {
     check_day(day)?;
-    let whole_day = TimeRange {
-        start_ns: event_hour(day, 0).start_ns,
-        end_ns: event_hour(day, ROLLUP_HOURS_PER_DAY - 1).end_ns,
-    };
+    let day_start = i64::from(day) * ROLLUP_HOURS_PER_DAY as i64;
     let mut sources: [Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY] = Default::default();
     let mut chosen = Vec::new();
     let mut retired_hours = Vec::new();
     for (part_ref, entries) in parts {
         retired_hours.extend_from_slice(&part_ref.retired_hours);
         for entry in entries {
-            let span = TimeRange {
-                start_ns: entry.min_event_ts_ns,
-                end_ns: entry.max_event_ts_ns,
+            let Some((first, last)) = source_hours(entry, &part_ref.retired_hours) else {
+                continue;
             };
-            if !span.overlaps(&whole_day)
-                || part_ref
-                    .retired_hours
-                    .binary_search(&entry.ingest_hour_bucket)
-                    .is_ok()
-            {
+            let first = first.max(day_start);
+            let last = last.min(day_start + ROLLUP_HOURS_PER_DAY as i64 - 1);
+            if first > last {
                 continue;
             }
             let content_hash = fixed("snapshot entry content_hash", &entry.content_hash)?;
-            let mut overlaps = false;
-            for (hour, hashes) in sources.iter_mut().enumerate() {
-                if span.overlaps(&event_hour(day, hour)) {
-                    hashes.push(content_hash);
-                    overlaps = true;
-                }
+            for hour in first..=last {
+                sources[(hour - day_start) as usize].push(content_hash);
             }
-            if overlaps {
-                chosen.push(entry);
-            }
+            chosen.push(entry);
         }
     }
     for hashes in &mut sources {

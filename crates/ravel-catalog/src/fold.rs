@@ -25902,5 +25902,6 @@ pub(crate) mod tests {
     mod refold_without_advance;
     mod rollup_builder;
     mod rollup_carry;
+    mod rollup_resolve;
     mod series_index;
 }
