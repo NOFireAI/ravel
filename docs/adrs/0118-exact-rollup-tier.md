@@ -2764,7 +2764,14 @@ check read.
 **Two negative configurations are added.** `naming-write-keeps-writer-id`
 violates the new invariant. `completion-returns-early-without-chain` violates
 `DoneImpliesNoStaleDayNamed`; as with `completion-skips-manifest`, the fold's
-drop is switched off beside it, because a correct fold names no stale day.
+drop is switched off beside it, because a correct fold names no stale day. So the
+area has twelve negative configurations, where the absent-object amendment gives
+task V2 ten mutants. Whether each of the two gets a mutant is for that task.
+
+**The figures** of point 5 of the model correction are those of the model before
+this change. `exhaustive.cfg` now ends with no violation at 34,591,901 distinct
+states under a budget of 7,200 s (`formal/tla/rollup/bands.tsv`, measured
+2026-12-31 in one run with 2 workers).
 
 **The new invariant rests on an assumption.** The first sight protects a chain
 only while the object it superseded is stored. Once that object is deleted,

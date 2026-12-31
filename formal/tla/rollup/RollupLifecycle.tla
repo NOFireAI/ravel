@@ -943,6 +943,14 @@ Named(k) == \E c \in Head.days : k \in RollupKeysOf(c)
 \* (d) rule 6. A second builder of the same coverage can PUT the object again
 \* while HEAD names it. HEAD then names an object the store holds, and no fold
 \* has a reason to unname it.
+AbsentPartEventuallyUnnamed ==
+    \A c \in Covs : (Named(PartKey(c)) /\ ~Has(PartKey(c)))
+                        ~> (~Named(PartKey(c)) \/ Has(PartKey(c)))
+AbsentManifestEventuallyUnnamed ==
+    \A c \in Covs : (Named(RootKey(c)) /\ ~Has(RootKey(c)))
+                        ~> (~Named(RootKey(c)) \/ Has(RootKey(c)))
+
+\* Both, as unenrolled/ asks it. The checked configurations take one each.
 AbsentObjectEventuallyUnnamed ==
     \A k \in RollupKeys : (Named(k) /\ ~Has(k)) ~> (~Named(k) \/ Has(k))
 

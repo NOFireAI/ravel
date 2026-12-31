@@ -1,6 +1,8 @@
-# Measured 2026-12-31 (results.md). Each configuration but exhaustive.cfg gave the
-# same distinct count with 1 worker and with 2, VIEW and SYMMETRY included, so the
-# count is pinned exactly, with no margin. exhaustive.cfg was run to the end once,
+# Measured 2026-12-31 (results.md). Each configuration but the two named next gave
+# the same distinct count with 1 worker and with 2, VIEW and SYMMETRY included, so
+# the count is pinned exactly, with no margin. positive/held-fold-unreduced.cfg moves
+# by a few states from run to run, because without Reduced TLC can order the two
+# workers by a value VIEW drops; its band is 0.5 % each way. exhaustive.cfg was run to the end once,
 # by TLC directly, with 2 workers and not with 1: 4663 s, part of it beside other
 # work. Its budget_s is that time with room for a slower host.
 # Depth is waived with '-': TLC's reported depth depends on the workers, and CI
@@ -13,4 +15,6 @@ positive/late-commit.cfg	994244	994244	-	-
 positive/held-fold.cfg	392863	392863	-	-
 positive/unfolded-erasure.cfg	621494	621494	-	-
 positive/batch-sweep.cfg	260008	260008	-	-
-positive/absent-object-unnamed.cfg	513607	513607	-	-
+positive/held-fold-unreduced.cfg	1296000	1309000	-	-
+positive/absent-part-unnamed.cfg	513607	513607	-	-
+positive/absent-manifest-unnamed.cfg	513607	513607	-	-

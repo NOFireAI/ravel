@@ -168,6 +168,7 @@ on a shorter trace. [results.md](results.md) has the run of every combination.
 leave `ChangedHourDropsDay` out of their lists. The fold switch breaks that
 invariant by itself, before `.done` is written, and it would be the one reported.
 Either completion switch alone violates nothing: a correct fold names no stale day.
+So no invariant fails when the check only ignores a named manifest that is absent.
 
 Five statements needed a reading:
 
@@ -188,14 +189,15 @@ Five statements needed a reading:
 
 ## Liveness
 
-Two properties hold under `FairSpec`. Each has a file of its own, on the same
-instance, because both together do not fit the 300 s budget:
+Two properties hold under `FairSpec`. They are checked on one instance in three
+files, because all together do not fit the 300 s budget:
 
 - `StaleDayEventuallyDroppedAndSwept` (`live.cfg`): a day HEAD names whose coverage differs
   from the sealed entries in the store is later in no manifest, with both its
   objects deleted.
-- `AbsentObjectEventuallyUnnamed` (`positive/absent-object-unnamed.cfg`): an object
-  HEAD names and the store does not hold is later unnamed, or held again.
+- `AbsentObjectEventuallyUnnamed`: an object HEAD names and the store does not hold
+  is later unnamed, or held again. `positive/absent-part-unnamed.cfg` checks it for
+  the parts and `positive/absent-manifest-unnamed.cfg` for the manifests.
 
 The amendment words the second one without "or held again", and in that form it is
 false (`unenrolled/absent-object-restored.cfg`). The sweep deletes the objects of a
@@ -321,15 +323,16 @@ In every configuration:
 - Without an erasure in the events, `NameJudge` is not a step: no request can be
   listed.
 
-Under the constant `Reduced`, which every safety configuration sets and the
-liveness ones do not:
+Under the constant `Reduced`, which every safety configuration but
+`positive/held-fold-unreduced.cfg` sets and the liveness ones do not:
 
 - An ingest hour has always ended. `HourEnds` can always run just before a fold.
 - A CAS that wins restarts every worker whose version cannot come back, which is one
   with another writer id than the new HEAD. All such a worker could still do is lose
   its own CAS. A worker between `NameRead` and its manifest PUT goes on to that PUT,
   which other steps can see. With `NamingWriteKeepsWriterId` the writer id stays, so
-  the held fold stays too.
+  the held fold stays too. `positive/held-fold-unreduced.cfg` keeps the fold in
+  flight across the naming writes with the guard in place, and holds.
 - A worker gives up a built day that no later HEAD can have.
 - The first sight is taken in the step that publishes the rewrite. No version comes
   back, so a completion that a later sight permits is also permitted by this one.

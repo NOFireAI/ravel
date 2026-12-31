@@ -18,8 +18,12 @@ script directly.
 | `smoke.cfg` | 1 | 5250231 | 851209 | 60 | 1 min 45 s |
 | `live.cfg` | 2 | 1642491 | 513607 | 50 | 2 min 6 s |
 | `live.cfg` | 1 | 1642491 | 513607 | 50 | 3 min 43 s |
-| `positive/absent-object-unnamed.cfg` | 2 | 1642491 | 513607 | 50 | 3 min 56 s |
-| `positive/absent-object-unnamed.cfg` | 1 | 1642491 | 513607 | 50 | 6 min 13 s |
+| `positive/absent-part-unnamed.cfg` | 2 | 1642491 | 513607 | 50 | 1 min 49 s |
+| `positive/absent-part-unnamed.cfg` | 1 | 1642491 | 513607 | 50 | 5 min 17 s |
+| `positive/absent-manifest-unnamed.cfg` | 2 | 1642491 | 513607 | 50 | 1 min 54 s |
+| `positive/absent-manifest-unnamed.cfg` | 1 | 1642491 | 513607 | 50 | 3 min 38 s |
+| `positive/held-fold-unreduced.cfg` | 2 | 9650109 | 1304569 | 57 | 59 s |
+| `positive/held-fold-unreduced.cfg` | 1 | 9636189 | 1302697 | 57 | 3 min 34 s |
 | `positive/late-commit.cfg` | 2 | 6262112 | 994244 | 60 | 1 min 21 s |
 | `positive/late-commit.cfg` | 1 | 6262107 | 994244 | 60 | 2 min 5 s |
 | `positive/held-fold.cfg` | 2 | 2950770 | 392863 | 47 | 22 s |
@@ -31,12 +35,16 @@ script directly.
 | `exhaustive.cfg` | 2 | 263935798 | 34591901 | 68 | 1 h 17 min 43 s |
 
 Each search ran to the end. The distinct count is the same with 1 worker and with
-2 where both were run, so `bands.tsv` pins it exactly. The generated count moves by
+2 where both were run, so `bands.tsv` pins it exactly. The exception is
+`positive/held-fold-unreduced.cfg`: without `Reduced`, TLC can order the two workers
+by a value `VIEW` drops, and the count moves by about 0.1 %. Its band is 0.5 % each
+way. The generated count moves by
 a few states because the workers race for the state that stands for its view.
 
-`positive/absent-object-unnamed.cfg` uses the largest part of its 300 s budget. A
-run on this host at a lower load took 3 min 14 s. Both liveness properties in one
-file took 7 min 49 s.
+The three liveness files are one instance. In one file the properties took
+7 min 49 s. `live.cfg` depends most on the load of the host: with 2 workers it took
+between 1 min 49 s and 4 min 44 s of its 300 s. In the runs after the split of the
+second property, each of the three took less than 2 min.
 
 ### The change of 2026-12-31
 
@@ -106,7 +114,9 @@ of states in the trace, the initial state included.
 6. a builder leaves out the day because its part is gone. HEAD's content is V again;
 7. the held fold's CAS on V wins, and HEAD names `a1` after `.done`.
 
-With a fresh writer id the model holds (`positive/held-fold.cfg`). The violation is
+With a fresh writer id the model holds (`positive/held-fold.cfg`, and
+`positive/held-fold-unreduced.cfg`, where the held fold stays in flight and tries its
+CAS). The violation is
 also found with an `unfolded` record (trace 18), and without the constant `Reduced`,
 where the first sight is a step of its own (trace 20).
 
@@ -157,8 +167,8 @@ configurations that showed those assumptions were needed. Their traces:
    re-verify and its delete.
 
 The same events and crashes are inside `exhaustive.cfg`, where
-`AbsentObjectReadsRaw` holds, and `positive/absent-object-unnamed.cfg` reaches 2 and
-3, where `AbsentObjectEventuallyUnnamed` holds.
+`AbsentObjectReadsRaw` holds, and the three liveness files reach 2 and 3, where
+`AbsentObjectEventuallyUnnamed` holds.
 
 ### The two liveness findings
 
