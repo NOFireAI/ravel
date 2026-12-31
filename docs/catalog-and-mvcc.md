@@ -3048,17 +3048,18 @@ names a first one:
 
 - The erasure completion check GETs the manifest once per HEAD read
   (`completion_reads_the_rollup_manifest_once_per_head_read`). It withholds a
-  request's `.done` while the manifest lists a day whose ingest-hour range
-  holds a bucket the request rewrote and one of whose coverage digests is not
-  the one that HEAD's own snapshot entries give, and while it cannot use the
-  manifest, for any cause in the table above
+  metrics request's `.done` while the manifest lists a day that the request's
+  window covers (any day without a window), whose ingest-hour range holds a
+  bucket the check judges, and one of whose coverage digests is not the one that
+  HEAD's own snapshot entries give, and while it cannot use the manifest, for
+  any cause in the table above
   (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`,
   `completion_is_withheld_when_the_manifest_cannot_be_read`). It does so for
-  each request a live rewrite record of a bucket without a retention tombstone
-  names, also after the superseded-input sweep deleted that rewrite's inputs
-  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). It reads neither
-  HEAD nor the manifest for a request no rewrite names
-  (`a_request_with_no_rewrite_reads_no_head_and_no_manifest`). See
+  every pending metrics request, whether or not a rewrite record names it
+  (`a_request_with_no_rewrite_is_judged_by_the_manifest`), also after the
+  superseded-input sweep deleted a rewrite's inputs
+  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A bucket holding
+  a retention tombstone is not judged. See
   [deletion-and-gc.md](deletion-and-gc.md).
 
 **Which entries an event hour is computed from.** One function answers this for

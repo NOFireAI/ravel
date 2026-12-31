@@ -1230,8 +1230,9 @@ an absent HEAD is a first sight and never completes a request (ADR-4747
 decision (a), rule 1, and its fold race amendment, decision items 1 to
 3). The pass asks for the refold of the hours it blocks on. With no
 refold route, `.done` is withheld and the request is counted. (The first
-of the two cases below changed on 2026-12-30: see the rollup hold
-correction at the end of this ADR.) Two cases
+of the two cases below changed on 2026-12-30 and again on 2026-12-31: see
+the rollup hold correction and the rollup scope correction at the end of
+this ADR.) Two cases
 read no HEAD, as ADR-4747 states: a request with no gated chain, none of
 whose rewrites' objects is left to name, completes as before (fold race
 amendment, decision item 5), and a tombstoned bucket blocks no request
@@ -1360,7 +1361,8 @@ part holds sample values, so ADR-4747's rollup amendment withholds `.done`
 while the manifest lists a stale day over a bucket the request rewrote, or
 cannot be read. Since task #5730 that condition is judged for every
 pending request that a live rewrite record names in a bucket without a
-retention tombstone, whether or not a chain is gated: a chain stops being
+retention tombstone (every pending metrics request since #5798, see the
+rollup scope correction below), whether or not a chain is gated: a chain stops being
 gated once the superseded-input sweep has deleted the rewrite's inputs,
 and the rollup part can outlast them (ADR-4747, the correction of
 2026-12-30, point 7).
@@ -1376,11 +1378,35 @@ and shared with every other request of the tenant and signal:
   `catalog_head_unreadable`. Before, this request completed.
 
 A request that no live rewrite record names, and a request all of whose
-rewritten buckets hold a tombstone, still read no HEAD. The first-sight
+rewritten buckets hold a tombstone, still read no HEAD. (Not so for the
+first: see the rollup scope correction below.) The first-sight
 rule is not applied without a gated chain. Tests
-`the_rollup_hold_outlives_the_superseded_inputs_stale_day`,
-`an_undecodable_head_withholds_done_for_an_ungated_request` and
-`a_request_with_no_rewrite_reads_no_head_and_no_manifest`
+`the_rollup_hold_outlives_the_superseded_inputs_stale_day` and
+`an_undecodable_head_withholds_done_for_an_ungated_request`
 (`crates/ravel-maintain/tests/erasure_rollup.rs`) hold these.
 
 Refs: #5730, #5723
+
+## Correction (2026-12-31, #5798): every pending metrics request can read HEAD
+
+<!-- amendment-applies: sections="Amendment (2026-12-01, #4747): completion waits for the catalog HEAD|Correction (2026-12-30, #5730): a request with no gated chain can read HEAD" pointer="rollup scope correction" -->
+
+The correction above ties the HEAD read to a live rewrite record that names
+the request. A request can lose that record to a second rewrite, or never
+have one, while a named rollup part still holds the erased value (ADR-4747,
+the correction of 2026-12-31, which lists the three cases and the rule).
+Which requests read HEAD now:
+
+- **Metrics:** every pending request, in each bucket the completion check
+  judges, unless the served set or the entry check already holds it there.
+  One HEAD GET per pass serves them all
+  (`the_rollup_condition_costs_one_head_read_a_pass_while_a_request_is_pending`).
+  A HEAD that cannot be read withholds `.done` for each of them, whether or
+  not a rewrite names it. An absent HEAD, and one that names no manifest,
+  hold none of them on this condition.
+- **Logs and spans:** only a request with a gated chain, as before #5730,
+  because their HEAD names no rollup manifest
+  (`a_logs_request_with_no_gated_chain_reads_no_head`).
+- **A bucket holding a retention tombstone** still reads no HEAD.
+
+Refs: #5798, #5723

@@ -745,6 +745,9 @@ erased value, a sixth carrier beside the five ADR-4747 names. #118 comment
    that the manifest named by that same HEAD lists, whose source ingest-hour
    range holds a bucket the request rewrote, carries for each of its hours
    the coverage digest recomputed from that HEAD's own snapshot entries.
+   (ADR-4747's correction of 2026-12-31 widens "a bucket the request
+   rewrote" to every bucket the check judges, for the days the request's
+   window covers.)
    Those entries hold no superseded entry once rule 1 passes, so matching
    digests prove the day holds none either. The check reads HEAD and the
    covering `.csnap` parts already: once per tenant and signal through the
@@ -1794,7 +1797,8 @@ Decision (e) leaves two things to the owner. Both are asked here, once.
   the HEAD the check read lists a day, whose source ingest-hour range
   holds a bucket the request rewrote, with an hour whose coverage digest
   differs from the one recomputed from that HEAD's snapshot entries, and
-  withheld when a manifest GET fails.
+  withheld when a manifest GET fails. (The scope was widened on
+  2026-12-31: see ADR-4747's correction of that date.)
 - **The tombstoned bucket.** ADR-4747's check returns clear for a bucket
   under a retention tombstone before it reads HEAD (its residual 18,
   "Unchanged"). **Recommendation:** the rollup follows that rule as it
@@ -1888,7 +1892,7 @@ Invariants, each named for what this ADR decides:
 | `RollupHourMatchesResolvedEntries` | (b) step 6, (f) rule 4 | a reader takes an hour from a rollup only when the stored digest equals the digest of the entries it resolved |
 | `TokenStatementReadsRaw` | (b) step 2 | a statement with a commit token takes no hour from a rollup |
 | `PendingErasureReadsRaw` | (b) step 3, (e) rule 1 | while a request is pending no statement takes an hour from a rollup |
-| `DoneImpliesNoStaleDayNamed` | (e) rule 4 | when `.done` exists, the HEAD the check read names no day with a stale hour over a rewritten bucket |
+| `DoneImpliesNoStaleDayNamed` | (e) rule 4 | when `.done` exists, the HEAD the check read names no day with a stale hour that the request's window covers and whose source ingest-hour range holds a judged bucket (the scope is ADR-4747's correction of 2026-12-31; this row first said "over a rewritten bucket") |
 | `ChangedHourDropsDay` | (d) rule 4, (e) rule 3 | after any HEAD write, the manifest that HEAD names lists no day with an hour whose digest differs from the digest of that HEAD's own entries |
 | `OneSourcePerHour` | (b), "each hour is answered by exactly one source" | every hour of a statement's window is read from exactly one of rollup and raw, for every series |
 | `RawOnlyRowReadsRaw` | (b), the matrix | a statement under a RAW ONLY row takes no hour from a rollup |

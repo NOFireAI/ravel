@@ -1107,18 +1107,27 @@ marker (ADR-2993, erasure amendment):
   ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
   WARN line. A third condition covers the metrics rollup, whose rows hold
-  sample values (ADR-4747, the metrics rollup amendment). It is judged on the
-  same HEAD, for each request the entry check left open that a live rewrite
-  record names in a bucket without a retention tombstone. It does not need a
-  superseded input to be left: the superseded-input sweep deletes those without
-  reading the manifest, and a rollup part built from them can outlive them. An
+  sample values (ADR-4747, the metrics rollup amendment and the rollup scope
+  correction). It is for the metrics signal only. In each bucket the check
+  judges, it is judged on the same HEAD for every pending request that the
+  served set and the entry check left open. No rewrite record has to name the
+  request: a second rewrite can omit it, and a request for a subject already
+  erased is never named, while a rollup part built before the first rewrite is
+  still named
+  (`a_second_rewrite_that_does_not_name_the_request_keeps_the_rollup_hold`,
+  `an_emptied_bucket_rewritten_again_keeps_the_rollup_hold`,
+  `a_later_request_for_an_erased_subject_is_held_by_the_rollup`). Nor does it
+  need a superseded input to be left: the superseded-input sweep deletes those
+  without reading the manifest. An
   absent HEAD, and one that names no rollup manifest, meet it. `.done` is
   withheld while any of these holds:
 
-  - **A stale day.** The manifest lists a day whose ingest-hour range holds a
-    bucket the request rewrote, and at least one of the day's hours has a
+  - **A stale day.** The manifest lists a day that the request's scope covers
+    (its window, or every day without one) and whose ingest-hour range holds the
+    judged bucket, and at least one of the day's hours has a
     coverage digest that differs from the one that HEAD's own snapshot entries
-    give. The hold ends at the first pass that reads a HEAD whose manifest no
+    give. A request whose window misses every stale day is not held
+    (`a_request_whose_window_misses_every_stale_day_completes`). The hold ends at the first pass that reads a HEAD whose manifest no
     longer lists such a day, or that names no manifest, and not when the
     superseded inputs are deleted
     (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A fold that
@@ -1134,7 +1143,7 @@ marker (ADR-2993, erasure amendment):
     does not end it
     (`the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`). A
     manifest from a newer build needs a build that reads it.
-  - **An unreadable HEAD.** With no superseded input left to check, HEAD does
+  - **An unreadable HEAD.** With no superseded input to check, HEAD does
     not decode, is of a newer version, or names another tenant or signal, or a
     snapshot part it names cannot be read when a day has to be compared
     (`an_undecodable_head_withholds_done_for_an_ungated_request`).
@@ -1148,14 +1157,19 @@ marker (ADR-2993, erasure amendment):
   condition costs one GET of the manifest per HEAD read
   (`completion_reads_the_rollup_manifest_once_per_head_read`). In a pass that
   has no superseded input to check, it also costs the one HEAD GET, and one GET
-  of each snapshot part HEAD names when the manifest lists a day over a
-  rewritten bucket
-  (`a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get`).
-  A request no live rewrite names costs neither. A bucket
-  holding a retention tombstone is passed before HEAD is read, so it reads no
-  manifest either. The check is in the shipping maintain loop. A fold carries a
-  named manifest forward, and no code path of this build creates the first
-  one.
+  of each snapshot part HEAD names when the manifest lists a day in an open
+  request's scope over a judged bucket. Every request and bucket of the pass
+  shares these, and a pass with nothing pending costs none
+  (`the_rollup_condition_costs_one_head_read_a_pass_while_a_request_is_pending`).
+  A logs or spans request with no superseded input to check reads no HEAD
+  (`a_logs_request_with_no_gated_chain_reads_no_head`). A bucket
+  holding a retention tombstone is passed before HEAD is read, so it asks about
+  no day: a stale day holds a request until every bucket in its ingest-hour
+  range is retired
+  (`a_stale_day_holds_until_every_bucket_in_its_range_is_retired`). The check is
+  in the shipping maintain loop. A fold carries a named manifest forward, and no
+  code path of this build creates the first one, so until the rollup builder
+  lands the condition reads HEAD and holds nothing on a manifest.
 
   The question whether HEAD names such an object is
   asked per supersession chain and per request id, as the superseded-input

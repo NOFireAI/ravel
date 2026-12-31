@@ -312,8 +312,9 @@ as four rules:
    amendment below). (For a tombstoned bucket, see the fold race
    amendment's residual 18 and the implementation correction below.) Rule 1
    has a third condition, on the rollup days HEAD's manifest lists (see the
-   metrics rollup amendment below, and the rollup hold correction for a
-   request with no gated chain).
+   metrics rollup amendment below, the rollup hold correction for a
+   request with no gated chain, and the rollup scope correction for which
+   requests and days it is judged for).
 2. Completion does not wait for the stale catalog objects to be swept.
    Their deletion stays in the physical stage, with a bound counted from
    `.done` (decision (e)).
@@ -1601,8 +1602,8 @@ stand.
 5. A request with no gated chain is not touched by this amendment: no
    object of its rewrites is left to name, the check reads no HEAD for it,
    and it completes as before. (The third condition of rule 1 reads HEAD for
-   such a request when a live rewrite names it: see the rollup hold
-   correction below.)
+   such a request when it is for metrics: see the rollup hold correction and
+   the rollup scope correction below.)
 6. A request held only by this condition is counted on a gauge by signal
    and logged with its hours on every pass. It also counts on the no-route
    counter of decision (a) when this process does not fold the pair: the
@@ -2521,9 +2522,11 @@ correction below.)
   Neither that request nor a tombstoned bucket (below) gets the second
   check. On both, a fold defect is caught only by the reader, which serves
   no rollup hour whose digest differs from the entries it resolved. Rules 2
-  to 4 stand. (Overtaken for a request that a live rewrite names: the third
-  condition is judged for it with no gated chain too, see point 7 of the
-  rollup hold correction below. A tombstoned bucket is as stated here.)
+  to 4 stand. (Overtaken: the third condition is judged for a request with no
+  gated chain too, see point 7 of the rollup hold correction below, and for one
+  that no rewrite names, on every day its scope covers and not only over "a
+  bucket the request rewrote", see the rollup scope correction below. A
+  tombstoned bucket is as stated here.)
 - **Cost (decision (a), Consequences), predicted.** One manifest GET per HEAD
   read that names a manifest. The recomputation needs the `.csnap` parts
   over the day's ingest hours. The entry check already reads every part HEAD
@@ -2625,8 +2628,9 @@ exempt from the third condition. No persistent format changes.
 
    So the third condition is judged for every pending request that a live
    rewrite record names in a bucket without a retention tombstone, whether or
-   not a chain is gated for it. The rewrite records say which buckets, not the
-   superseded inputs. The condition itself is unchanged
+   not a chain is gated for it. (It no longer depends on a rewrite record: see
+   the rollup scope correction below.) The rewrite records say which buckets,
+   not the superseded inputs. The condition itself is unchanged
    (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`,
    `the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`).
    - *HEAD.* An absent HEAD, and one that names no manifest, meet the
@@ -2644,22 +2648,103 @@ exempt from the third condition. No persistent format changes.
      names, which the entry check would have read with a chain to gate
      (`a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get`).
      A pass adds nothing for a request with no rewrite, or whose rewritten
-     buckets all hold a tombstone
-     (`a_request_with_no_rewrite_reads_no_head_and_no_manifest`).
-   - *What it does not cover.* A request with a window that a first rewrite
-     applied is not named by a second rewrite of the bucket when the rows left
-     do not reach its window. Once the sweep deletes the first record, no live
-     record names the request there, and the condition is not judged for it in
-     that bucket. Two more cases, found by reading and pinned by no test:
-     when the first rewrite left no part and its inputs are already swept,
-     the hold lapses in the pass that publishes the second rewrite, before
-     the first record is deleted; and a later windowed request for a subject
-     that an earlier request already erased is named by no record, because
-     no surviving row reaches its window, so its `.done` is written while
-     the earlier request, still held, keeps the subject out of queries.
-     Each needs a stale day or an unreadable manifest to still be named,
-     which no fold can cause yet, since no code path creates a first
-     manifest. Issue
-     #5798 closes all three before the builder (#5790) lands.
+     buckets all hold a tombstone. (The first half is overtaken: see the rollup
+     scope correction below.)
+   - *Scope.* Three requests that no live rewrite record names slipped past this
+     rule. The rollup scope correction below replaces its first sentence and
+     its cost, and closes them.
 
 Refs: #5730, #5723
+
+## Correction (2026-12-31, #5798): the rollup condition does not ask which rewrite names a request
+
+<!-- amendment-applies: sections="(a) Completion rule|Amendment (2026-12-01, #4747): a clear answer counts only from a HEAD newer than the rewrite|Amendment (2026-12-30, ADR-0118): the metrics rollup as a carrier|Correction (2026-12-30, #5730): what ends a rollup hold, and the exception on the `.csnap` row" pointer="rollup scope correction" -->
+
+The metrics rollup amendment judges the third condition over "a bucket the
+request rewrote", and point 7 of the rollup hold correction finds that bucket
+from the live rewrite record that names the request. A pending request can
+lose that record, or never have one, while HEAD still names a rollup part
+that holds the erased value. This section replaces the scope of the condition.
+What makes a day stale, what makes a manifest unreadable, what ends each hold
+and which signal shows it stand. No persistent format changes.
+
+1. **The rule.** It is judged for the metrics signal, in every bucket the
+   completion check judges, for every pending request that the served set and the
+   entry check left open there. `.done` is withheld:
+   - while the manifest HEAD names cannot be used, or HEAD cannot be read; and
+   - while the manifest lists a stale day that the request's scope covers and
+     whose source ingest-hour range holds the bucket. The scope is the request's
+     window, or every day without one. An event day is left-open and
+     right-closed, so the sample at midnight belongs to the day it ends
+     (`a_request_whose_window_misses_every_stale_day_completes`).
+
+   No rewrite record is asked which requests it applied
+   (`rollup_scopes`, `crates/ravel-maintain/src/erasure_rewrite.rs`). The rule
+   withholds more than the old one: a stale day over a bucket the request never
+   touched now holds it. It withholds nothing for a stale day under a correct
+   fold, which names none.
+2. **The three cases it closes.** Each needs a stale day, or an unreadable
+   manifest, to still be named.
+   - *A second rewrite omits the request.* The request has a window, the rows
+     its rewrite left do not reach it, and another request rewrites the bucket
+     again. The second record's `drops` do not name the first request, and the
+     sweep deletes the first record past the horizon
+     (`a_second_rewrite_that_does_not_name_the_request_keeps_the_rollup_hold`).
+   - *An emptied bucket is rewritten again.* The first rewrite left no part and
+     its inputs are swept. The hold lapsed in the pass that published the second
+     rewrite, with the first record still stored: its chain names the request and
+     holds no object (`an_emptied_bucket_rewritten_again_keeps_the_rollup_hold`).
+   - *A later request for an erased subject.* No surviving row reaches its
+     window, so no record ever names it
+     (`a_later_request_for_an_erased_subject_is_held_by_the_rollup`).
+3. **A retired bucket.** Residual 18 stands: a tombstoned bucket is passed
+   before HEAD is read, and asks about no day. For a day that means:
+   - a day all of whose source buckets are tombstoned holds no request, unless
+     another bucket the check judges has an ingest hour in the day's range;
+   - a day with a tombstoned and a live source bucket holds it. A coverage
+     digest covers every source of an event hour, so a digest that differs does
+     not say over which bucket.
+
+   The manifest gives a range of ingest hours and no shard, so a live bucket in
+   the range counts as a source whether or not the day was built from it
+   (`a_stale_day_holds_until_every_bucket_in_its_range_is_retired`). A bucket
+   retention has deleted is no longer listed and is exempt as it was under its
+   tombstone, which is the last object of a bucket retention deletes. The
+   ingest hour open at the request's acknowledgement is the exception: the
+   pass judges it whether or not it is listed, so it can hold the request
+   until a fold drops the day.
+4. **Metrics only.** A logs or spans HEAD names no rollup manifest: the fold
+   carries a manifest and builds none, and the rollup keys exist for metrics
+   alone. So a logs or spans request with no gated chain reads no HEAD again, as
+   before #5730, and a HEAD that cannot be read does not hold it
+   (`a_logs_request_with_no_gated_chain_reads_no_head`).
+5. **Cost, per pass of one tenant and signal.**
+
+   | Pass | Before | Now |
+   |---|---|---|
+   | nothing pending | 0 | 0 |
+   | metrics, a request open in a judged bucket and named by no live record | 0 | one HEAD GET; one manifest GET when HEAD names one |
+   | metrics, a request open and named by a live record | one HEAD GET; one manifest GET when HEAD names one | the same |
+   | logs or spans, a request named by a live record, no gated chain | one HEAD GET | 0 |
+
+   The digest comparison needs one GET of each `.csnap` part HEAD names, only
+   when the manifest lists a day in an open request's scope over a judged bucket.
+   All three are shared by every request and bucket of the pass, and there is no
+   LIST and no write
+   (`the_rollup_condition_costs_one_head_read_a_pass_while_a_request_is_pending`).
+   A HEAD GET that fails defers the pass, as it does with a gated chain.
+6. **What this does not judge.** A day that is current under the HEAD read holds
+   nothing. Until a fold re-lists the hour of an earlier request's rewrite, HEAD
+   names the objects from before it, and a day built from them is current. The
+   earlier request waits on the entry check. A later request that no record names
+   does not: the entry check gates a chain for the requests its records name, so
+   it holds nothing for the later one, and its `.done` is written while the
+   earlier request, still pending, keeps the subject out of queries
+   (`a_current_day_does_not_hold_a_later_request_before_the_refold`). That is the
+   entry check's scope, for a snapshot entry as for a rollup part, and is not
+   changed here.
+7. **Reachability.** The check runs in the shipping maintain loop. It judges a
+   manifest only under a HEAD that names one, and no code path creates a first
+   manifest yet. The builder (#5790) lands after this change for that reason.
+
+Refs: #5798, #5723
