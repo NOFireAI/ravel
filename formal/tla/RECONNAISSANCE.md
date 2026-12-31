@@ -627,7 +627,8 @@ nothing re-resolves during scan/fetch.
 
 **Across the whole query: exactly once.**
 `ravel_query::engine::QueryEngine::resolve_snapshot_with_retry` resolves
-(`resolve_bounded`), runs `attempt`, and on
+(`resolve_unadmitted`, named `resolve_bounded` at the commit above; admission is
+now a separate step after it), runs `attempt`, and on
 `QueryError::Fetch(FetchError::Store { source: StoreError::NotFound })`
 re-resolves against a *fresh* snapshot and re-runs the whole attempt once. A
 second `NotFound` yields `QueryError::SnapshotInvalidated`, mapped to HTTP 503

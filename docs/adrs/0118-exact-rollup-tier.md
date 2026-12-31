@@ -2486,10 +2486,10 @@ Refs: #5723, #5726, #5728
 <!-- amendment-applies: sections="Amendment (2026-12-30, #5723): a named rollup object the store no longer holds, and three results of task R1|Residuals" pointer="model correction" -->
 
 Task V4 modelled the amendment above with the sweep as shipped
-(`formal/tla/rollup/`). All ten safety properties hold (the HEAD version
-correction below counts eleven). The model corrects four statements and
-finds one case rule 8 does not cover. Like the amendment, this was decided
-by the session that runs the epic and not by the owner.
+(`formal/tla/rollup/`). All ten safety properties hold (eleven were
+checked: see the HEAD version correction below). The model corrects four
+statements and finds one case rule 8 does not cover. Like the amendment,
+this was decided by the session that runs the epic and not by the owner.
 
 1. **The liveness property.** "A HEAD-named object the store does not
    hold is eventually named by no HEAD" is false as worded. The sweep
@@ -2728,3 +2728,51 @@ delete a part between that listing and the CAS; the absent-object amendment
 covers a named object that is gone.
 
 Refs: #5790, #5723
+
+## Correction (2026-12-31, #5877): the model derives HEAD's version from its content
+
+<!-- amendment-applies: sections="Amendment (2026-12-30, #5723): the tier is built now, with the rules the read path needs and a verification plan|Correction (2026-12-30, #5779): what the model of the absent-object amendment found|Correction (2026-12-31, #5790): the builder names a day with a HEAD write of its own" pointer="HEAD version correction" -->
+
+This is the HEAD version correction. It changes the model in
+`formal/tla/rollup/` and three statements about it. No decision and no code
+changes.
+
+1. **HEAD's version.** The model gave each HEAD write a new version from a
+   counter, so no version could come back and the case of the builder
+   correction was outside it. The version is now the content of HEAD, which
+   includes a writer id, as an S3 ETag is a hash of the bytes. The model has the
+   first-sight rule of ADR-4747, a sweep step that deletes the input a rewrite
+   superseded, and a fold that can be held across two naming writes.
+2. **The builder's order.** The build-now amendment lists the build as "PUT the
+   parts and the manifest, then the HEAD CAS". The shipped attempt reads HEAD,
+   its manifest and the stored parts, then lists the erasure requests, then PUTs
+   the manifest, then CASes on the version of that HEAD, and judges built and
+   listed days alike. The builder correction says that the model checked this
+   form. It had checked the separate HEAD write, but not the second listing of
+   the requests, the drop of a listed day, or an attempt that repeats without a
+   new build. It has them now.
+3. **The count of properties.** "All ten safety properties hold" in the model
+   correction leaves one out. That model checked eleven: ten that each have a
+   guard and a negative configuration, and `NoErasedValueServedAfterDone`. With
+   the invariant of the next point it is twelve.
+
+**One invariant is added.** `DoneImpliesNoSupersededEntryNamed`: once `.done`
+exists, HEAD names no object the request's rewrite superseded. It is about the
+current HEAD, and `DoneImpliesNoStaleDayNamed` is about the HEAD the completion
+check read.
+
+**Two negative configurations are added.** `naming-write-keeps-writer-id`
+violates the new invariant. `completion-returns-early-without-chain` violates
+`DoneImpliesNoStaleDayNamed`; as with `completion-skips-manifest`, the fold's
+drop is switched off beside it, because a correct fold names no stale day.
+
+**The new invariant rests on an assumption.** The first sight protects a chain
+only while the object it superseded is stored. Once that object is deleted,
+nothing but the age gate of the superseded-input sweep keeps an older fold from
+naming it. The model states this as a constant: no HEAD write that lists the
+object is in flight when the sweep deletes it. Without it
+(`unenrolled/fold-outlives-horizon.cfg`) `.done` is written while HEAD names a
+deleted object. This is residual 17 of ADR-4747. Nothing in the code enforces
+the bound.
+
+Refs: #5877, #5735, #5723

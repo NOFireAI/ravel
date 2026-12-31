@@ -9,7 +9,8 @@ behaviour) and `CompactionClaims.tla` (ADR-1029, the advisory compaction
 claim, which the server maintenance tick and the CLI take through
 ravel-maintain's `ClaimGuard`). The agents area (ADR-3331) models a runtime
 that is not built yet, so it is checked as a design. The rollup area (ADR-0118)
-also models a design that is not built yet. `REPORT.md` is the suite-wide
+models a builder, a fold, an erasure check and a sweep that are in the code, and a
+reader that is not built yet. `REPORT.md` is the suite-wide
 report over the six areas ADR-1113 planned; `TRACEABILITY.md` indexes every
 area's Rust traceability table.
 
@@ -51,7 +52,7 @@ adds rollup:
 | [resharding](resharding/) | generation-versioned online resharding | `OnlineResharding.tla` | smoke, exhaustive, 5 negative, plus several ungated liveness and simulation configs | shipped |
 | [maintenance](maintenance/) | maintenance ownership and advisory compaction claims | `MaintenanceOwnership.tla`, `CompactionClaims.tla` | smoke, exhaustive (per spec), 12 negative | shipped |
 | [agents](agents/) | agent HEAD enqueue, request identity, takeover, turn completion, cancellation, timers, the effect journal and dispatch policies, one agent end to end (ADR-3331) | `AgentProtocol.tla`, `AgentEffects.tla`, `AgentIntegrated.tla` | smoke, live, exhaustive (safety-only for the effects and integrated models; the protocol exhaustive config at MaxTimerGen 1; the integrated exhaustive config is unenrolled because it does not finish in 3000 s), 3 positive, 42 negative (24 broken-behavior, 18 reachability probes) | kernel, store and runtime rows traced against the landed crates; 14 test-debt rows; figures in [results.md](agents/results.md) |
-| [rollup](rollup/) | the exact metrics rollup day: build, fold supersession, erasure, retention, catalog sweep, read (ADR-0118) | `RollupLifecycle.tla` | smoke, exhaustive, live, 1 positive (the late commit), 10 negative, 7 unenrolled (the one assumption, 3 reachability probes, 3 liveness findings, each expected to fail) | design model; its one assumption bounds a cached HEAD's life ([README](rollup/README.md)); figures in [results.md](rollup/results.md); traceability table owed by #5735 |
+| [rollup](rollup/) | the exact metrics rollup day: build, fold supersession, erasure, retention, catalog sweep, read (ADR-0118) | `RollupLifecycle.tla` | smoke, exhaustive, live, 5 positive (the late commit, two erasures of a record above the first watermark, a sweep that re-verifies once per batch, the second liveness property), 12 negative, 8 unenrolled (2 assumptions, 3 reachability probes, 3 liveness findings, each expected to fail) | the builder, fold, erasure check and sweep follow the code, the reader the ADR; its two assumptions bound a cached HEAD's life and the time a fold is in flight ([README](rollup/README.md)); figures in [results.md](rollup/results.md); traceability table owed by #5735 |
 
 Each area's own `README.md` explains its abstraction boundary and what it
 does and does not model; `results.md` carries its recorded figures;

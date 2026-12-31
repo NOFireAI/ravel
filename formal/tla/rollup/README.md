@@ -2,7 +2,7 @@
 
 A TLA+ model of the life of one exact metrics rollup day, as
 [ADR-0118](../../../docs/adrs/0118-exact-rollup-tier.md) decides it, its
-absent-object amendment included (issues #5728 and #5779, epic #5723): the build,
+amendments and corrections included (issues #5728, #5779 and #5877, epic #5723): the build,
 the HEAD write that names the day, the fold that drops it, erasure, retention, the
 catalog sweep and a read.
 
@@ -12,25 +12,45 @@ entry point that extends it. The spec instantiates the shared
 `PutCasVersion`, every other object by `PutCreateIfAbsent`, and the sweep deletes
 with `Delete`.
 
-## Status: checked by TLC as a design
+## Status: checked by TLC
 
 TLC has run every configuration of this area. [results.md](results.md) has the
-figures, and `bands.tsv` pins the distinct-state counts of the four passing
-configurations: smoke, live, exhaustive and `positive/late-commit.cfg`.
+figures, and `bands.tsv` pins the distinct-state counts of the passing
+configurations: smoke, live, exhaustive and the ones in `positive/`.
 
-The ADR's code does not exist yet, so this is a model of a design. This area has
-no `traceability.md` and no `antithesis-mutants.tsv`; issue #5735 adds both.
+The fold's drop, the builder, the completion check and the sweep are in the code,
+and the model follows their order of reads and writes. No server path calls the
+builder yet. The reader is modelled from the ADR: no query code reads a rollup.
+This area has no `traceability.md` and no `antithesis-mutants.tsv`; issue #5735
+adds both.
 
 ## What this model claims
 
 The claim is bounded: the properties below hold for the finite instance each
-`.cfg` states, under one assumption, the bound on a cached HEAD's life. It is not
-a proof for other sizes and says nothing about the Rust code.
+`.cfg` states, under two assumptions, a bound on a cached HEAD's life and one on
+how long a HEAD write is in flight. It is not a proof for other sizes and proves
+nothing about the Rust code.
 
-The sweep is modelled as shipped. Its age gate counts from the object's PUT, it
-does not spare an object a builder has adopted, and its re-verify and its delete
-are two steps. HEAD, and a reader's cached HEAD, can therefore name an object the
-store does not hold. The properties hold with that.
+The sweep's age gate counts from the object's PUT, it does not spare an object a
+builder has adopted, and its re-verify and its delete are two steps, all as
+shipped. HEAD, and a reader's cached HEAD, can therefore name an object the store
+does not hold. The properties hold with that.
+
+One thing differs. The shipped sweep reads HEAD once more for its whole batch of
+candidates and then deletes them one after the other. The model reads HEAD again
+before each delete, which is the stronger sweep: it never deletes a second object
+of a day that HEAD named after the first delete. `positive/batch-sweep.cfg` has the
+shipped form with an erasure and a crash, reaches more states, and holds. The other
+configurations, `live.cfg` included, have the stronger sweep.
+
+### HEAD's version
+
+HEAD's version is its content, as an S3 ETag is a hash of the bytes. The content
+includes a writer id, for a fold's `folder_id` and `created_unix_ns` and for the
+fresh `folder_id` of a naming write. The shared store module gives every write a
+counter version, so the area maps one to the other (`CounterVersion`): a CAS
+succeeds when HEAD's content is the content the writer read, however many writes
+came between. No other area is affected.
 
 ## What the model contains
 
@@ -39,10 +59,16 @@ store does not hold. The properties hold with that.
   `a1` (both series), `a1r` (its erasure rewrite), `l1` (a late record in a sealed
   bucket), `b2` (the record retention retires) and `u3` (a record in the unsealed
   hour).
-- One HEAD, which holds a watermark, the entries of the hours up to it, the
+- `a1` starts in one of three places (`ErasedRecord`): in the first HEAD
+  (`folded`); in hour 3, above the first watermark (`unfolded`); or there with its
+  samples and the request's window outside the day (`outside`). A fold held since
+  before the rewrite can bring `a1` into HEAD only in the last two. In the last,
+  the builder does not refuse the day while the request is pending.
+- One HEAD, which holds a writer id, a watermark, the entries of the hours up to it, the
   retired buckets, and at most one rollup day through one manifest.
 - Fold workers that fold, build and crash; one erasure completion check; one
-  catalog sweep; the sweep of the erasure request; one reader with a cached HEAD.
+  catalog sweep; the sweep of the erasure request; the delete of the superseded
+  input; one reader with a cached HEAD.
 - A coverage digest modelled as the entry set it hashes.
 - Time as ages. A tick ages every rollup object, the `.done` and the cached HEAD,
   and an age stops one past the horizon, so time has no bound and the state graph
@@ -57,18 +83,36 @@ The watermark advances. `HourEnds` ends an ingest hour, and a fold uses the ende
 hour up: a fold that finds none returns without a step, writes no HEAD and looks
 for no object. The first advance seals hour 3 and folds `u3` when it is there. An
 advance after that seals hours that hold nothing of the day, so the modelled
-watermark stays at 3. A configuration without `unsealed` starts there.
+watermark stays at 3. A configuration in which hour 3 holds no record starts there.
 
-| Step | Actions | Existing function its future code extends |
+| Step | Actions | Function |
 |---|---|---|
-| build | `BuildPutPart`, `BuildPutManifest`, `BuildReadHead`, `BuildCas`, `Crash` | `Catalog::fold` in `crates/ravel-catalog/src/fold.rs` |
-| fold supersession, the fold that records a retired hour, and the drop of an absent object ((d) rule 6) | `HourEnds`, `FoldRead`, `FoldList`, `FoldCas` | `Catalog::fold` in `crates/ravel-catalog/src/fold.rs` |
+| choice and build of a day | `BuildPutPart` | `rollup_pass`, `choose_days` and `build_and_store` in `crates/ravel-catalog/src/fold/rollup_builder.rs` |
+| one attempt to name | `NameRead`, `NameJudge`, `NamePutManifest`, `NameCas` | `name_days`, `days_to_name`, `store_manifest` and `put_named_head` in the same file |
+| a worker that stops | `Crash` | none |
+| fold supersession, the fold that records a retired hour, and the drop of an absent object ((d) rule 6) | `HourEnds`, `FoldRead`, `FoldList`, `FoldCas`, `QuietFold` | `Catalog::fold` in `crates/ravel-catalog/src/fold.rs`, with `crates/ravel-catalog/src/fold/rollup_carry.rs` |
 | late commit, commit in the unsealed hour | `LateCommit`, `UnsealedCommit` | none: these are existing commits, seen by the fold and by resolve |
-| erasure | `RequestErasure`, `PublishRewrite`, `CompletionRead`, `CompletionWrite` | `bucket_erasure_completion_with_reach` and `judge_erasure_completion` in `crates/ravel-maintain/src/erasure_rewrite.rs` |
-| removal of the request | `SweepRequest` | none: `sweep_erasure_requests` in `crates/ravel-maintain/src/sweep.rs` is unchanged |
-| retention | `Tombstone` | none: `retention_sweep_bucket` in `crates/ravel-maintain/src/retention.rs` is unchanged |
+| erasure | `RequestErasure`, `PublishRewrite`, `TakeFirstSight`, `LoseFirstSight`, `CompletionRead`, `CompletionWrite` | `gather_erasure_completion`, `judge_erasure_completion` and `withhold_by_rollup` in `crates/ravel-maintain/src/erasure_rewrite.rs` |
+| delete of the superseded input | `SweepSuperseded` | `sweep_superseded` in `crates/ravel-maintain/src/sweep.rs` |
+| removal of the request | `SweepRequest` | `sweep_erasure_requests` in `crates/ravel-maintain/src/sweep.rs` |
+| retention | `Tombstone` | `retention_sweep_bucket` in `crates/ravel-maintain/src/retention.rs` |
 | catalog sweep | `SweepVerify`, `SweepDelete` | `sweep_unreferenced_catalog_objects` and `read_head_reference` in `crates/ravel-maintain/src/sweep.rs` |
-| read | `RefreshCache`, `Resolve`, `ReadManifestAndChoose`, `EndStatement` | `prefetch_metric_plans` and `resolve_bounded` in `crates/ravel-query/src/engine.rs` |
+| read | `RefreshCache`, `Resolve`, `ReadManifestAndChoose`, `EndStatement` | not built. It will extend `prefetch_metric_plans` and `resolve_unadmitted` in `crates/ravel-query/src/engine.rs`. Admission is a separate step after the resolve (`crates/ravel-query/src/segment_admission.rs`) and is not modelled |
+
+`BuildPutPart` picks a day the manifest does not list, or lists with other
+sources, and PUTs its part. An attempt to name then has four steps. `NameRead`
+reads HEAD, its manifest and the stored parts. `NameJudge` lists the erasure
+requests. `NamePutManifest` and `NameCas` write, the CAS on the version of the HEAD
+that `NameRead` read. Every day, built or listed, is judged against that HEAD: its
+part is stored, no source is retired and its digests match. So an attempt can also
+drop a listed day, and a pass that built nothing can run for that alone. A lost CAS
+repeats the attempt and not the build.
+
+The completion check has two conditions. The entry condition applies while a
+rewrite's chain is gated, which here is while `a1` is stored: HEAD does not name
+`a1`, and HEAD's version differs from the first sight, the version read after the
+rewrite record was listed. The rollup condition applies always: the named manifest
+is there and lists no stale day.
 
 `FoldRead` reads HEAD, GETs the manifest and lists the entries. A manifest that is
 not found leaves the next HEAD without one. `FoldList` then lists the `.rday` keys
@@ -81,21 +125,23 @@ at `FoldRead`, so no listing judges a manifest read after it.
 An invariant over a read uses `stmt`, which holds what the statement's own steps
 observed. The one over the completion check uses `check`, which holds the HEAD
 the check read, and the one over the sweep uses `sweep`, which holds the days that
-the HEAD it re-verified against names. Each invariant but the last has one
-negative configuration.
+the HEAD it re-verified against names. `DoneImpliesNoSupersededEntryNamed` is over
+the current HEAD. Each invariant but the last has a negative configuration of its
+own.
 
 | Invariant | Guard it depends on | Negative configuration |
 |---|---|---|
 | `RollupHourMatchesResolvedEntries` | the digest comparison in `WantedHours` | `reader-skips-digest-check` |
 | `TokenStatementReadsRaw` | the token test in `AsksRollup` | `reader-ignores-token` |
 | `PendingErasureReadsRaw` | the pending test in `AsksRollup` | `reader-ignores-pending-erasure` |
-| `DoneImpliesNoStaleDayNamed` | the drop in `FoldRead` and the manifest test in `CompletionRead` | `completion-skips-manifest` (both off) |
+| `DoneImpliesNoStaleDayNamed` | the drop in `FoldRead` and the manifest test in `CompletionRead` | `completion-skips-manifest` (both off); `completion-returns-early-without-chain` (the drop off, and the manifest test off without a gated chain) |
+| `DoneImpliesNoSupersededEntryNamed` | the fresh writer id in `NameCas` and the first sight in `CompletionRead` | `naming-write-keeps-writer-id` |
 | `ChangedHourDropsDay` | the drop in `FoldRead` | `fold-keeps-stale-day` |
 | `OneSourcePerHour` | the edge-hour test in `WantedHours` | `edge-hour-also-from-rollup` |
 | `RawOnlyRowReadsRaw` | the row test in `AsksRollup` | `raw-only-row-served` |
 | `SweepDeletesOnlyUnnamed` | the reference set in `SweepVerify` | `sweep-ignores-manifest` |
 | `AbsentObjectReadsRaw` | the not-found test in `ReadManifestAndChoose` | `reader-serves-past-absent-part` |
-| `RetiredDayNeverRenamed` | the retired test in `BuildPutPart` | `builder-rebuilds-retired-day` |
+| `RetiredDayNeverRenamed` | the retired test in `BuildPutPart` and `NameRead` | `builder-rebuilds-retired-day` |
 | `NoErasedValueServedAfterDone` | the pending test in `AsksRollup`; and one of the drop in `FoldRead`, the manifest test in `CompletionRead` and the digest comparison in `WantedHours` | none of its own |
 
 `reader-serves-past-absent-part.cfg` corresponds to the runtime mutant
@@ -118,12 +164,15 @@ It has no configuration in `negative/`. `reader-ignores-pending-erasure.cfg`
 removes the guard that decides it, but `PendingErasureReadsRaw` fails first there,
 on a shorter trace. [results.md](results.md) has the run of every combination.
 
-`completion-skips-manifest.cfg` leaves `ChangedHourDropsDay` out of its list. The
-fold switch breaks that invariant by itself, before `.done` is written, and it
-would be the one reported.
+`completion-skips-manifest.cfg` and `completion-returns-early-without-chain.cfg`
+leave `ChangedHourDropsDay` out of their lists. The fold switch breaks that
+invariant by itself, before `.done` is written, and it would be the one reported.
+Either completion switch alone violates nothing: a correct fold names no stale day.
 
-Four statements needed a reading:
+Five statements needed a reading:
 
+- `DoneImpliesNoStaleDayNamed`: the rule of (e) 4 covers a day the request's
+  window overlaps. The invariant asks it of every day, and it holds.
 - `PendingErasureReadsRaw`: pending means pending in the statement's own
   resolve, as decision (b) step 3 says: a listed `.dreq`, with or without its
   `.done`. A request that lands after the resolve does not change that statement.
@@ -139,13 +188,14 @@ Four statements needed a reading:
 
 ## Liveness
 
-`live.cfg` checks two properties under `FairSpec`:
+Two properties hold under `FairSpec`. Each has a file of its own, on the same
+instance, because both together do not fit the 300 s budget:
 
-- `StaleDayEventuallyDroppedAndSwept`: a day HEAD names whose coverage differs
+- `StaleDayEventuallyDroppedAndSwept` (`live.cfg`): a day HEAD names whose coverage differs
   from the sealed entries in the store is later in no manifest, with both its
   objects deleted.
-- `AbsentObjectEventuallyUnnamed`: an object HEAD names and the store does not
-  hold is later unnamed, or held again.
+- `AbsentObjectEventuallyUnnamed` (`positive/absent-object-unnamed.cfg`): an object
+  HEAD names and the store does not hold is later unnamed, or held again.
 
 The amendment words the second one without "or held again", and in that form it is
 false (`unenrolled/absent-object-restored.cfg`). Two builders work on one
@@ -157,16 +207,18 @@ to unname it. The day is whole and nothing wrong is served.
 `FairSpec` assumes weak fairness of:
 
 - `FoldRead`, `FoldList` and `FoldCas` of each worker;
-- `BuildPutManifest`, `BuildReadHead` and `BuildCas` of each worker, because a
-  build is part of the fold process;
+- `NameRead` of a worker that has built, `NameJudge`, `NamePutManifest` and
+  `NameCas`, because a pass that has built goes on to its end;
 - `HourEnds`, because a fold needs the watermark to advance. Without it the second
   property is false (`unenrolled/live-still-watermark.cfg`): HEAD names an absent
   object and no fold writes another HEAD;
 - `SweepVerify` and `SweepDelete`;
 - `Tick`, because no object passes the age gate if time stops.
 
-Starting a build has no fairness, and `live.cfg` allows two builds. A safety
-configuration has no bound on them.
+Starting a builder's pass has no fairness. That includes a pass that would only
+drop a day whose object is gone, so with a builder that runs again and again the
+second property needs less than is assumed here. `live.cfg` allows two builds. A
+safety configuration has no bound on them.
 
 ### The heal can repeat
 
@@ -230,6 +282,30 @@ No check in `gc_config.rs` compares them: `sys/gc` accepts a recorded
 margin at the defaults, and nothing refuses a configuration that breaks it
 (residual 12 of the ADR).
 
+## How long a fold is in flight
+
+`DoneImpliesNoSupersededEntryNamed` needs the constant `FoldEndsWithinHorizon`: no
+HEAD write that lists the superseded input is in flight when the sweep deletes that
+input. It is TRUE in every configuration the harness runs. With it FALSE
+(`unenrolled/fold-outlives-horizon.cfg`) the invariant fails with every guard in
+place:
+
+1. a fold reads HEAD and lists `a1`;
+2. the rewrite `a1r` is published;
+3. the superseded-input sweep deletes `a1`, which HEAD does not name;
+4. the fold's CAS wins, because HEAD has not changed, and HEAD names `a1`;
+5. no chain is gated, because `a1` is gone, so the completion check asks neither for
+   a first sight nor what HEAD's entries are, and `.done` is written.
+
+HEAD then names an object the store does not hold. A read of it finds nothing, so
+this trace serves no erased value.
+
+The sweep deletes `a1` only once the rewrite record is a `protection_horizon` old,
+25 h 5 min by default. The model does not count that age, so the trace shows that
+the age gate is the only protection and not that a horizon was exceeded. The fold
+would have to stay between its listing and its CAS for that long. Nothing in the
+code refuses such a CAS. It is residual 17 of ADR-4747.
+
 ## Reductions
 
 These make the searches end. None changes a safety verdict.
@@ -243,20 +319,36 @@ In every configuration:
   first.
 - A statement has at most one of a token, a raw-only row and an edge hour. Each
   alone is enough to read raw.
+- Without an erasure in the events, `NameJudge` is not a step: no request can be
+  listed.
 
-Under the constant `Reduced`, which every safety configuration sets and `live.cfg`
-does not:
+Under the constant `Reduced`, which every safety configuration sets and the
+liveness ones do not:
 
 - An ingest hour has always ended. `HourEnds` can always run just before a fold.
-- A CAS that wins sends every worker that holds the old version back to idle. All
-  such a worker could still do is lose its own CAS.
+- A CAS that wins restarts every worker whose version cannot come back, which is one
+  with another writer id than the new HEAD. All such a worker could still do is lose
+  its own CAS. A worker between `NameRead` and its manifest PUT goes on to that PUT,
+  which other steps can see. With `NamingWriteKeepsWriterId` the writer id stays, so
+  the held fold stays too.
+- A worker gives up a built day that no later HEAD can have.
+- The first sight is taken in the step that publishes the rewrite. No version comes
+  back, so a completion that a later sight permits is also permitted by this one.
+  In the negative configuration that keeps the writer id a version does come back;
+  it was also run without `Reduced` and fails in the same way.
+- A sight is not lost in a restart, which only makes a completion wait.
+- The delete of the superseded input waits while a completion check is between its
+  read and its write. The check has read all it uses by then.
 - The sweep leaves a dead object alone, and `View` drops it: an object of a
   coverage that no HEAD can have again and that no HEAD, worker, statement or
   sweep step names.
 
 In `View`, for safety only:
 
-- Version numbers become one question, whether a worker's version is still HEAD's.
+- Writer ids become one question, whether a version that a worker or the first sight
+  holds has HEAD's writer id. If so its days stay, and if not it never comes back.
+- The first sight goes once no step will read it, and so does whether `a1` is stored
+  once the check has passed.
 - Of the HEAD the completion check read, only the verdict of
   `DoneImpliesNoStaleDayNamed` stays, which is its only reader.
 - An answered statement, or one that can only read raw, keeps nothing but itself.
@@ -280,8 +372,15 @@ comparison with the model without these reductions.
 - The listing of the `.rday` keys is one step. With one part, a longer traversal
   sees that key at one moment of it, which is the same thing.
 - A fold whose edition equals HEAD in all that the model holds ends without a
-  write. The design writes the advanced watermark, and a worker that holds the
-  old version then loses its CAS.
+  write. The code writes the advanced watermark, and a worker that holds the
+  old version then loses its CAS. `QuietFold` is that write, and it is a step only
+  while HEAD is the first sight and names no superseded entry, where `.done` could
+  not follow without it.
+- A fold that takes up a tombstone always records the retired bucket. A metrics fold
+  without key-index leaves removes the entries and records no retired hour (ADR-0118,
+  builder correction), which is not modelled.
+- An erased record above the first watermark is not combined with a record that
+  arrives in the unsealed hour.
 - An early re-fold request and a held-open hour, which let a fold write a HEAD
   without an advance, are not modelled.
 - The listing fallback for an unreadable snapshot part is not modelled. The
@@ -289,9 +388,8 @@ comparison with the model without these reductions.
 - A day is buildable at any time: the seal, compaction and settle rules of (d)
   rule 2 and (f) rule 3 are not modelled. The builder's refusals for a pending
   erasure and a retired bucket are.
-- Naming a day is a HEAD write of its own, not part of a fold's edition, and does
-  not wait for an advance.
-- The build reads HEAD and PUTs the part in one step. The fold reads HEAD, GETs
+- The build reads HEAD and PUTs the part in one step. `NameRead` reads HEAD, the
+  manifest and the listing of the parts in one step. The fold reads HEAD, GETs
   the manifest and lists the entries in one step. The erasure rewrite publishes in
   one step. A statement's resolve reads the cached HEAD, the unsealed hour and the
   `.dreq` in one step, and its GETs of the manifest and the part are one step.
@@ -301,8 +399,12 @@ comparison with the model without these reductions.
   the `.done` and the horizon alone; the other conditions of
   `sweep_erasure_requests`, which only keep a `.dreq` for longer, are not
   modelled.
-- The first-sight rule of ADR-4747, legal holds and the deletion of superseded
-  data objects are not modelled. The lifecycle area covers the last two.
+- The age gate of the superseded-input sweep is not counted: the delete can come at
+  any time after the rewrite, apart from `FoldEndsWithinHorizon`. Of the first-sight
+  rule, the order of the pass's stamps is not modelled: a sight is one read of HEAD.
+- A bucket is judged whether it is tombstoned or not. The code judges no tombstoned
+  bucket (residual 18 of ADR-4747).
+- Legal holds are not modelled. The lifecycle area covers them.
 - The sample-level checks of (b) step 7, admission, distribution and the
   `sys/compat` gates are not modelled.
 - A statement's token, matrix row and window are drawn at its last step. No

@@ -889,10 +889,9 @@ TokenStatementReadsRaw == (Answered /\ stmt.token) => stmt.rollup = {}
 \* (b) step 3, (e) rule 1. Pending is what the statement's resolve saw.
 PendingErasureReadsRaw == (Answered /\ stmt.pending) => stmt.rollup = {}
 
-\* (e) rule 4. The HEAD is the one the check read before it wrote .done. A day the
-\* request's window does not overlap is outside the rule.
-CheckedHeadIsClean ==
-    RequestCoversDay => \A c \in check.head.days : c = Digest(check.head.ents)
+\* (e) rule 4. The HEAD is the one the check read before it wrote .done. The rule
+\* covers a day the request's window overlaps. The invariant asks it of every day.
+CheckedHeadIsClean == \A c \in check.head.days : c = Digest(check.head.ents)
 DoneImpliesNoStaleDayNamed == Has(DoneKey) => CheckedHeadIsClean
 
 \* ADR-4747 (a), rule 1 with the first-sight condition: after .done no HEAD names an
