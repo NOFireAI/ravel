@@ -1310,6 +1310,9 @@ fn deriv_raw_only_summed_hour_moments_differ() {
 #[path = "fixtures/stale_dedup.rs"]
 mod stale_dedup;
 
+#[path = "exact_hour_statistics/hour_source.rs"]
+mod hour_source;
+
 use stale_dedup::{
     Candidate, SOURCE_A, SOURCE_B, STALE_DEDUP_EXPECTED, STALE_DEDUP_FIXTURES, StaleDedupFixture,
     merged,
