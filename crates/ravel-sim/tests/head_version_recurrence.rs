@@ -42,9 +42,9 @@ use ravel_maintain::erasure_rewrite::{
     ErasureFirstSights, gather_erasure_completion, judge_erasure_completion,
 };
 use ravel_maintain::{
-    Bucket, CompactionOutcome, CompactorConfig, FixedClock, MaintainMemo, NoLeases,
-    SnapshotReachability, compact_bucket, erasure_rewrite_bucket, pending_erasure_requests,
-    sweep_unreferenced_catalog_objects,
+    Bucket, CompactionOutcome, CompactorConfig, FixedClock, LateCommitFence, MaintainMemo,
+    NoLeases, SnapshotReachability, compact_bucket, erasure_rewrite_bucket,
+    pending_erasure_requests, sweep_unreferenced_catalog_objects,
 };
 use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
@@ -480,6 +480,9 @@ impl World {
         };
         let request = RollupPassRequest {
             max_days: 10,
+            start_day: None,
+            max_bucket_lists: u64::MAX,
+            min_compaction_inputs: CompactorConfig::default().min_compaction_inputs,
             limits: RollupBuildLimits {
                 max_part_bytes: 1 << 20,
                 max_fetched_bytes: 1 << 30,
@@ -729,6 +732,66 @@ async fn settled_world(by_content: bool, points: Vec<IngestPoint>, now_ns: i64) 
     world.compact(DAY_INGEST_HOUR, now_ns).await;
     world.fold(world.view(None), now_ns, 1).await;
     world
+}
+
+/// The builder takes a bucket without a compaction record as settled exactly
+/// when the compactor, with its late-commit fence on, plans no compaction of it.
+/// The bucket's writes hold samples of [`DAY`] and of the day after it.
+#[tokio::test(start_paused = true)]
+async fn the_builder_and_the_compactor_agree_on_a_bucket_too_small_to_compact() {
+    let config = CompactorConfig {
+        late_commit_fence: LateCommitFence::Enforce,
+        ..CompactorConfig::default()
+    };
+    let hour = DAY * 24 + 25;
+    let bucket = Bucket::new(hash(), Signal::Metrics, 0, hour);
+    let cutoff_ms = u64::try_from(bucket.late_commit_cutoff_ns(&config) / 1_000_000);
+    let cutoff_ms = cutoff_ms.expect("after 1970");
+    let now_ns = hour_ns(DAY * 24 + 54);
+    for (on_time, late, expected) in [
+        (1, 0, CompactionOutcome::BelowMinInputs { count: 1 }),
+        (1, 2, CompactionOutcome::BelowMinInputs { count: 1 }),
+        (0, 2, CompactionOutcome::AllInputsLate { count: 2 }),
+        (
+            2,
+            1,
+            CompactionOutcome::Compacted {
+                parts: 1,
+                publish: ravel_maintain::PublishOutcome::Published,
+            },
+        ),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        let world = World {
+            store: Arc::clone(&store),
+            by_content: false,
+        };
+        let stamps =
+            std::iter::repeat_n(cutoff_ms - 1, on_time).chain(std::iter::repeat_n(cutoff_ms, late));
+        for (seed, stamp_ms) in stamps.enumerate() {
+            store.set_clock_ms(stamp_ms);
+            let midnight = point("kept", hour_ns(DAY * 24 + 24));
+            let next = point("kept", hour_ns(DAY * 24 + 24) + 1);
+            write_as(&store, seed as u64, hour, vec![midnight, next]).await;
+        }
+        world.fold(world.view(None), now_ns, 1).await;
+        let ids = SeededRng::new(7);
+        let report = world.build_rollups(world.view(None), now_ns, &ids).await;
+        let clock = FixedClock::new(now_ns);
+        let outcome = compact_bucket(&*store, &clock, &config, &bucket).await;
+        assert_eq!(outcome.expect("compact"), expected);
+        if on_time == 2 {
+            let raw = RollupDaySkip::NotCompacted {
+                shard: 0,
+                hour,
+                inputs: on_time,
+            };
+            let both = BTreeMap::from([(DAY, raw.clone()), (DAY + 1, raw)]);
+            assert_eq!(report.skipped, both);
+        } else {
+            assert_eq!(report.named, [DAY, DAY + 1], "{on_time} {late}");
+        }
+    }
 }
 
 /// The case of [`a_head_put_back_byte_for_byte_admits_a_stale_fold_after_done`]

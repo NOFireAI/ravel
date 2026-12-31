@@ -4124,9 +4124,12 @@ async fn gate_head_chains(
 /// The first sight of one rewrite record (ADR-4747): the HEAD of its tenant
 /// and signal as read by a GET issued after this process listed the record.
 /// Versions are compared for equality only, as opaque store versions. The
-/// rule assumes a HEAD version that was replaced is never written again: on a
-/// store that derives the version from the bytes, a valid HEAD carries its
-/// folder id and creation time, so two folds do not write equal bytes.
+/// rule assumes a HEAD version that was replaced is never written again. On a
+/// store that derives the version from the bytes, each of the three writers of
+/// HEAD has to give it new bytes: a fold by its folder id and creation time, the
+/// key-index rebuild by leaf references that are only added or made readable,
+/// and the rollup builder by a fresh folder id for each CAS attempt (ADR-4747,
+/// the HEAD writer correction).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FirstSight {
     /// HEAD answered NotFound.

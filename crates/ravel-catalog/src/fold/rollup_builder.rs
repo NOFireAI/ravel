@@ -12,11 +12,10 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::stream::{self, StreamExt};
-use ravel_commit::keys;
+use ravel_commit::keys::{self, BucketEntry};
 use ravel_commit::rng::RngSource;
 use ravel_memory::{MemoryBudget, Reservation};
-use ravel_object_store::{PutMode, PutOptions, StoreError, UploadChecksum, Version};
+use ravel_object_store::{ObjectMeta, PutMode, PutOptions, StoreError, UploadChecksum, Version};
 use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotHead, SnapshotPartRef, SnapshotRollupRef};
 use ravel_proto::commit::v1::ErasureRequest;
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
@@ -32,8 +31,8 @@ use crate::catalog::{Catalog, as_fold};
 use crate::compat::{RollupGateClosed, rollup_gate};
 use crate::error::CatalogError;
 use crate::rollup_build::{
-    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildLimits, RollupDayBuild,
-    RollupNotBuilt, build_rollup_day_costed,
+    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildFailure, RollupBuildLimits,
+    RollupDayBuild, RollupNotBuilt, build_rollup_day_costed,
 };
 use crate::snapshot_format::{
     self, ROLLUP_HOURS_PER_DAY, ROLLUP_MAX_DAY, RollupDay, RollupManifest, SnapshotFormatError,
@@ -41,15 +40,31 @@ use crate::snapshot_format::{
 };
 use crate::tenant_config::{TenantConfigError, read_config_values, resolve_retention_window};
 
-const HOURS_PER_DAY: u32 = ROLLUP_HOURS_PER_DAY as u32;
+const NS_PER_SECOND: i64 = 1_000_000_000;
 const NS_PER_DAY: i64 = NS_PER_HOUR * ROLLUP_HOURS_PER_DAY as i64;
 
 /// What one [`Catalog::build_rollups`] call may do.
 #[derive(Debug, Clone)]
 pub struct RollupPassRequest {
-    /// Days handed to the build at most, oldest first. A day a rule refuses
-    /// does not count.
+    /// Days handed to the build at most. A day a rule refuses does not count; a
+    /// day whose build fails does.
     pub max_days: usize,
+    /// The day to begin at, from an earlier report's
+    /// [`next_start_day`](RollupPassReport::next_start_day). The pass goes from
+    /// there to the newest day and then on from the oldest. `None` begins at
+    /// the oldest. A caller that passes `None` every time lets the oldest
+    /// `max_days` days, when their builds fail in every pass, keep all others
+    /// from being built.
+    pub start_day: Option<u32>,
+    /// Once the pass has issued this many LIST requests for source buckets it
+    /// lists no further bucket, except for the first day it judges, which may
+    /// pass the limit. A bucket's last LIST may too: the pages of one walk are
+    /// not split.
+    pub max_bucket_lists: u64,
+    /// The compactor's `min_compaction_inputs`. Pass the compactor's value;
+    /// another value costs a rebuild, never an answer: a higher one builds days
+    /// that compaction then makes stale, a lower one leaves days raw.
+    pub min_compaction_inputs: usize,
     pub limits: RollupBuildLimits,
     /// What the builds charge, see [`crate::build_rollup_day`], "Where to run
     /// it". The snapshot parts are charged to the catalog's own budget.
@@ -95,14 +110,14 @@ pub struct RollupPassCost {
     pub snapshot_part_gets: RequestTally,
     pub manifest_gets: RequestTally,
     pub manifest_puts: RequestTally,
-    /// The `idx/` walk for the stored `.rday` keys, one for each read of a
-    /// named manifest.
+    /// The `idx/` walk for the stored `.rday` keys: one when the pass starts
+    /// from a HEAD whose manifest it can use, and one in each naming attempt.
     pub idx_lists: RequestTally,
     /// The bytes are not known and stay 0.
     pub tenant_config_gets: RequestTally,
     pub erasure_lists: RequestTally,
     pub erasure_gets: RequestTally,
-    /// Commit prefixes of the source buckets of days about to be built.
+    /// Commit prefixes of the source buckets of the days judged.
     pub bucket_lists: RequestTally,
     pub source_gets: RequestTally,
     pub part_puts: RequestTally,
@@ -119,26 +134,42 @@ pub enum RollupDaySkip {
     NotSealed { needed: u32, sealed: Option<u32> },
     #[error("ingest hour {hour}, inside the range of the day's sources, is retired")]
     RetiredHour { hour: u32 },
-    /// A source bucket of the day can be past its retention and already gone
-    /// from HEAD, which does not record it.
+    /// The day's first instant is past the retention: a source bucket of the
+    /// day can be retired and already gone from HEAD, which does not record it.
     #[error("a source bucket of the day may be past its retention")]
     RetentionPassed,
     #[error("erasure request {request_id} overlaps the day")]
     ErasureListed { request_id: String },
     #[error("the pass reached its day limit")]
     OverLimit,
+    /// Not judged, or not to the end.
+    #[error("the pass reached its limit of bucket LISTs before it had judged the day")]
+    ListLimit,
     #[error("listing a source bucket failed: {error}")]
     BucketListFailed { error: String },
     #[error("the source bucket of shard {shard}, hour {hour}, has a retention tombstone")]
     Tombstoned { shard: u32, hour: u32 },
-    #[error("the source bucket of shard {shard}, hour {hour}, has no compaction or rewrite record")]
-    NotCompacted { shard: u32, hour: u32 },
+    /// `inputs` is the count of commit records the compactor would take; 0 when
+    /// the bucket lists no commit record at all.
+    #[error(
+        "the source bucket of shard {shard}, hour {hour}, has no compaction or rewrite record \
+         and {inputs} commit records to compact"
+    )]
+    NotCompacted {
+        shard: u32,
+        hour: u32,
+        inputs: usize,
+    },
     #[error(transparent)]
     NotBuilt(#[from] RollupNotBuilt),
+    /// `cause` is for the caller to branch on, `error` for a log.
     #[error("the build failed: {error}")]
-    BuildFailed { error: String },
-    #[error("storing a part failed: {error}")]
-    PartPutFailed { error: String },
+    BuildFailed {
+        cause: RollupBuildFailure,
+        error: String,
+    },
+    #[error("storing part {key:?} failed: {error}")]
+    PartPutFailed { key: String, error: String },
     #[error("other bytes are stored under part key {key:?}")]
     PartDamaged { key: String },
     /// The entries of the HEAD the pass would have replaced give the day other
@@ -168,7 +199,17 @@ pub struct RollupPassReport {
     /// Listed days the pass's HEAD write left out.
     pub dropped: Vec<u32>,
     pub skipped: BTreeMap<u32, RollupDaySkip>,
-    /// HEAD writes that took effect: 0 or 1.
+    /// The first day a limit kept the pass from judging or building. Pass it as
+    /// the next request's [`start_day`](RollupPassRequest::start_day). `None`
+    /// when the pass got to every day. It is set before the naming, so a pass
+    /// that fails there has it too. A caller that loses it starts at the oldest
+    /// day again.
+    pub next_start_day: Option<u32>,
+    /// HEAD writes the store acknowledged to this pass: 0 or 1. A write whose
+    /// response was lost can have taken effect and count 0 here: the store's own
+    /// retry reports a conflict, and the next attempt finds the manifest
+    /// already named and writes nothing. `named` is right then, and `dropped`
+    /// is empty.
     pub head_writes: u64,
     pub cost: RollupPassCost,
 }
@@ -224,7 +265,7 @@ impl LoadedHead {
 
 /// The source buckets of one day.
 #[derive(Default)]
-struct DayBuckets(BTreeSet<(u32, u32)>);
+pub(super) struct DayBuckets(pub(super) BTreeSet<(u32, u32)>);
 
 impl DayBuckets {
     /// `None` for a day with no source.
@@ -239,7 +280,21 @@ impl DayBuckets {
 enum BucketState {
     Settled,
     Tombstoned,
-    NotCompacted,
+    NotCompacted { inputs: usize },
+}
+
+impl BucketState {
+    fn refusal(self, (shard, hour): (u32, u32)) -> Option<RollupDaySkip> {
+        match self {
+            BucketState::Settled => None,
+            BucketState::Tombstoned => Some(RollupDaySkip::Tombstoned { shard, hour }),
+            BucketState::NotCompacted { inputs } => Some(RollupDaySkip::NotCompacted {
+                shard,
+                hour,
+                inputs,
+            }),
+        }
+    }
 }
 
 /// Whether `request` can erase a sample of `day`. The request's window holds
@@ -266,7 +321,9 @@ fn event_day(ts_ns: i64) -> Option<u32> {
 
 /// The source buckets of every day that has a source, by the rule of
 /// [`crate::rollup_day_sources`].
-fn source_buckets(parts: &[(&SnapshotPartRef, &[SnapshotEntry])]) -> BTreeMap<u32, DayBuckets> {
+pub(super) fn source_buckets(
+    parts: &[(&SnapshotPartRef, &[SnapshotEntry])],
+) -> BTreeMap<u32, DayBuckets> {
     let mut days: BTreeMap<u32, DayBuckets> = BTreeMap::new();
     for (part_ref, entries) in parts {
         for entry in *entries {
@@ -333,8 +390,8 @@ fn days_to_name(
 
 impl Catalog {
     /// Builds the rollups of `tenant`'s settled metrics days that lack a
-    /// current one, oldest first, and names them in HEAD (ADR-0118 decision
-    /// (d) and the builder correction). No server path calls it yet.
+    /// current one and names them in HEAD (ADR-0118 decision (d) and the builder
+    /// correction). No server path calls it yet.
     ///
     /// **Gate.** `rollup_gate` decides before any request. Closed, the report
     /// says why.
@@ -346,14 +403,17 @@ impl Catalog {
     ///   both HEAD's watermark and the hour the seal margin alone reaches
     ///   ([`RollupPassRequest::skip_ingest_lag_wait`] keeps the second half),
     /// - no ingest hour between the sources' lowest and highest is retired, and
-    ///   none that can hold a sample of the day is past the retention,
+    ///   the day's first instant is not past the retention,
     /// - no listed erasure request overlaps the day; one with a `.done` counts
     ///   until its record is swept,
-    /// - every source bucket lists a compaction or rewrite record and no
-    ///   tombstone.
+    /// - every source bucket lists no tombstone, and either a compaction or
+    ///   rewrite record or fewer commit records that the compactor would take
+    ///   than [`RollupPassRequest::min_compaction_inputs`].
     ///
-    /// Only the last rule costs a LIST for each source bucket, and only for a
-    /// day that passed the others within the limit.
+    /// Only the last rule costs LISTs, one walk for each source bucket, one
+    /// after the other, up to the day's first unsettled bucket. The days that
+    /// passed the other rules are taken from [`RollupPassRequest::start_day`]
+    /// on, until `max_days` or `max_bucket_lists` ends the pass's choice.
     ///
     /// **Failures.** A failure while one day's buckets are listed, or while it
     /// is built or stored, skips that day. A failure on HEAD, a snapshot part,
@@ -369,6 +429,11 @@ impl Catalog {
     /// content, and a version that comes back lets a stale fold win its CAS. A
     /// repeat within the call, or of the id HEAD carries, is
     /// [`RollupPassFailure::RepeatedWriterId`].
+    ///
+    /// **Memory.** The entries of every snapshot part HEAD names stay charged to
+    /// the catalog's budget for the whole pass. When a refold replaces the parts
+    /// meanwhile, the naming holds the new set beside the first one, and while
+    /// it reads yet another HEAD, the parts that HEAD changed as well.
     ///
     /// **Where to run it.** On a tokio runtime. Each day is built on a
     /// `spawn_blocking` thread, which runs on when this future is dropped.
@@ -433,22 +498,47 @@ impl Catalog {
         candidates.retain(|day, _| !current.contains(day));
         report.considered = candidates.keys().copied().collect();
 
-        let settled = self
+        let chosen = self
             .choose_days(tenant, now_ns, request, &loaded, candidates, report)
             .await?;
+        let mut order: Vec<(u32, DayBuckets)> = chosen.into_iter().collect();
+        let first = request.start_day.unwrap_or(0);
+        let before = order.partition_point(|(day, _)| *day < first);
+        order.rotate_left(before);
         let mut built = BTreeMap::new();
         let mut bucket_states = HashMap::new();
         let mut attempted = 0;
-        for (day, buckets) in settled {
-            if attempted >= request.max_days {
-                report.skipped.insert(day, RollupDaySkip::OverLimit);
-                continue;
+        let mut limit = None;
+        for (at, (day, buckets)) in order.into_iter().enumerate() {
+            if limit.is_none() && attempted >= request.max_days {
+                limit = Some(RollupDaySkip::OverLimit);
             }
-            let unsettled = self
-                .unsettled_bucket(tenant, &buckets, &mut bucket_states, &mut report.cost)
-                .await?;
-            if let Some(reason) = unsettled {
-                report.skipped.insert(day, reason);
+            if limit.is_none() {
+                let max_lists = (at > 0).then_some(request.max_bucket_lists);
+                let min_inputs = request.min_compaction_inputs;
+                let cost = &mut report.cost;
+                match self
+                    .unsettled_bucket(
+                        tenant,
+                        &buckets,
+                        min_inputs,
+                        max_lists,
+                        &mut bucket_states,
+                        cost,
+                    )
+                    .await?
+                {
+                    None => {}
+                    Some(RollupDaySkip::ListLimit) => limit = Some(RollupDaySkip::ListLimit),
+                    Some(reason) => {
+                        report.skipped.insert(day, reason);
+                        continue;
+                    }
+                }
+            }
+            if let Some(limit) = &limit {
+                report.next_start_day.get_or_insert(day);
+                report.skipped.insert(day, limit.clone());
                 continue;
             }
             attempted += 1;
@@ -536,10 +626,12 @@ impl Catalog {
         report.cost.tenant_config_gets.add(1, 0);
         let config = read_config_values(self.store(), tenant).await?;
         let retention_ns = resolve_retention_window(config.as_ref(), request.default_retention_ns);
-        keep(&mut candidates, &|day, hours| {
-            let first = i64::from(*hours.start().min(&(day * HOURS_PER_DAY)));
-            let retires_ns = ((first + 1) * NS_PER_HOUR).saturating_add(retention_ns?);
-            (retires_ns <= now_ns).then_some(RollupDaySkip::RetentionPassed)
+        keep(&mut candidates, &|day, _| {
+            // Retention retires a bucket once its newest event is past, and a
+            // source of the day has one after the day's midnight.
+            let first_ns = i64::from(day) * NS_PER_DAY;
+            let past = first_ns.saturating_add(retention_ns?) < now_ns;
+            past.then_some(RollupDaySkip::RetentionPassed)
         });
         if candidates.is_empty() {
             return Ok(candidates);
@@ -552,68 +644,87 @@ impl Catalog {
         Ok(candidates)
     }
 
-    /// Why the first unsettled one of `buckets` is not settled. `states` holds
-    /// what the pass has listed so far.
+    /// Why one of `buckets` is not settled, `None` when all are. `states` holds
+    /// what the pass has listed so far, and only a bucket that is not in it is
+    /// listed. [`RollupDaySkip::ListLimit`] when `max_lists` requests are spent
+    /// before that is known.
     async fn unsettled_bucket(
         &self,
         tenant: &TenantHash,
         buckets: &DayBuckets,
+        min_inputs: usize,
+        max_lists: Option<u64>,
         states: &mut HashMap<(u32, u32), BucketState>,
         cost: &mut RollupPassCost,
     ) -> Result<Option<RollupDaySkip>, RollupPassFailure> {
-        let unknown: Vec<(u32, u32)> = buckets
-            .0
-            .iter()
-            .filter(|bucket| !states.contains_key(bucket))
-            .copied()
-            .collect();
-        let accounting = QueryAccounting::new();
-        let accounting = &accounting;
-        let listed: Vec<Result<_, CatalogError>> = stream::iter(unknown)
-            .map(|(shard, hour)| async move {
-                let prefix = keys::commit_shard_hour_prefix(tenant, Signal::Metrics, shard, hour)?;
-                let listing = self.guarded_list_all(tenant, &prefix, accounting).await?;
-                let state = if lists_a_tombstone(&listing) {
-                    BucketState::Tombstoned
-                } else if lists_a_rewrite_or_compaction(&listing) {
-                    BucketState::Settled
-                } else {
-                    BucketState::NotCompacted
-                };
-                Ok(((shard, hour), state))
-            })
-            .buffered(self.config().fold_bucket_concurrency.max(1))
-            .collect()
-            .await;
-        let pages = accounting.snapshot().s3_requests(AccountedOp::List);
-        cost.bucket_lists.add(pages, 0);
-        let mut failed = None;
-        for bucket in listed {
-            match bucket {
-                Ok((bucket, state)) => {
-                    states.insert(bucket, state);
-                }
+        let mut known = buckets.0.iter();
+        let refused = known.find_map(|bucket| states.get(bucket)?.refusal(*bucket));
+        if refused.is_some() {
+            return Ok(refused);
+        }
+        for &(shard, hour) in &buckets.0 {
+            if states.contains_key(&(shard, hour)) {
+                continue;
+            }
+            if max_lists.is_some_and(|max| cost.bucket_lists.requests >= max) {
+                return Ok(Some(RollupDaySkip::ListLimit));
+            }
+            let prefix = keys::commit_shard_hour_prefix(tenant, Signal::Metrics, shard, hour)
+                .map_err(CatalogError::from)?;
+            let accounting = QueryAccounting::new();
+            let listing = self.guarded_list_all(tenant, &prefix, &accounting).await;
+            let pages = accounting.snapshot().s3_requests(AccountedOp::List);
+            cost.bucket_lists.add(pages, 0);
+            let state = match listing {
+                Ok(listing) => self.bucket_state(hour, &listing, min_inputs),
                 Err(CatalogError::Store(err)) => {
-                    failed.get_or_insert(RollupDaySkip::BucketListFailed {
-                        error: err.to_string(),
-                    });
+                    let error = err.to_string();
+                    return Ok(Some(RollupDaySkip::BucketListFailed { error }));
                 }
                 Err(err) => return Err(err.into()),
+            };
+            states.insert((shard, hour), state);
+            let refused = state.refusal((shard, hour));
+            if refused.is_some() {
+                return Ok(refused);
             }
         }
-        if failed.is_some() {
-            return Ok(failed);
+        Ok(None)
+    }
+
+    /// Whether compaction is done with the sealed bucket of ingest hour `hour`,
+    /// by its listing. `min_inputs` is the compactor's minimum, and the count
+    /// held against it is the one the compactor plans from with its late-commit
+    /// fence on (ADR-4561 R1, R2 and R4): the commit records the store stamped
+    /// before the hour's seal, cut to a whole second.
+    fn bucket_state(&self, hour: u32, listing: &[ObjectMeta], min_inputs: usize) -> BucketState {
+        if lists_a_tombstone(listing) {
+            return BucketState::Tombstoned;
         }
-        Ok(buckets.0.iter().find_map(|bucket| {
-            let (shard, hour) = *bucket;
-            match states.get(bucket) {
-                Some(BucketState::Settled) => None,
-                Some(BucketState::Tombstoned) => Some(RollupDaySkip::Tombstoned { shard, hour }),
-                Some(BucketState::NotCompacted) | None => {
-                    Some(RollupDaySkip::NotCompacted { shard, hour })
-                }
+        if lists_a_rewrite_or_compaction(listing) {
+            return BucketState::Settled;
+        }
+        let config = self.config();
+        let seal_ns = ((i64::from(hour) + 1) * NS_PER_HOUR)
+            .saturating_add(config.max_flush_lifetime_ns)
+            .saturating_add(config.clock_skew_allowance_ns);
+        let cutoff_ns = seal_ns - seal_ns.rem_euclid(NS_PER_SECOND);
+        let (mut commits, mut inputs) = (0, 0);
+        for meta in listing {
+            let entry = keys::partition_bucket_entry(&meta.key);
+            if matches!(entry, Ok(BucketEntry::CommitRecord(_))) {
+                commits += 1;
+                let stamp_ns = meta.last_modified_unix_ms.saturating_mul(1_000_000);
+                inputs += usize::from(stamp_ns < cutoff_ns);
             }
-        }))
+        }
+        // HEAD names a source in the bucket, so a listing without any record is
+        // of a bucket that is gone.
+        if commits > 0 && inputs < min_inputs {
+            BucketState::Settled
+        } else {
+            BucketState::NotCompacted { inputs }
+        }
     }
 
     /// Builds `day` on a blocking thread and stores its parts. Returns the
@@ -646,6 +757,7 @@ impl Catalog {
                 }
                 Err(err) => {
                     return Err(RollupDaySkip::PartPutFailed {
+                        key: key.clone(),
                         error: err.to_string(),
                     });
                 }
@@ -683,8 +795,10 @@ impl Catalog {
             (outcome, cost)
         })
         .await;
-        let failed = |error: String| RollupDaySkip::BuildFailed { error };
-        let (outcome, build_cost) = joined.map_err(|err| failed(err.to_string()))?;
+        let (outcome, build_cost) = joined.map_err(|err| RollupDaySkip::BuildFailed {
+            cause: RollupBuildFailure::Other,
+            error: err.to_string(),
+        })?;
         cost.source_gets
             .add(build_cost.gets, build_cost.fetched_bytes);
         match outcome {
@@ -694,7 +808,10 @@ impl Catalog {
                 if matches!(err, RollupBuildError::IsolationBreach { .. }) {
                     self.record_isolation_breach();
                 }
-                Err(failed(err.to_string()))
+                Err(RollupDaySkip::BuildFailed {
+                    cause: err.failure(),
+                    error: err.to_string(),
+                })
             }
         }
     }
@@ -707,7 +824,11 @@ impl Catalog {
     /// erasure requests, and the CAS on the version of that HEAD. A request
     /// acknowledged after the listing has rewritten nothing this HEAD names, so
     /// a day built from these entries is unnamed by the fold that takes up the
-    /// rewrite, and the completion check holds `.done` until then.
+    /// rewrite, and the completion check holds `.done` until then. The exception
+    /// is a source bucket that retention tombstones after the pass listed it:
+    /// the completion check judges no tombstoned bucket, so `.done` can come
+    /// while the day is still named (ADR-0118 decision (e) rule 4, ADR-4747
+    /// residual 18).
     async fn name_days(
         &self,
         tenant: &TenantHash,
@@ -738,9 +859,18 @@ impl Catalog {
             let named = self
                 .load_named(tenant, &head, now_ns, &mut report.cost)
                 .await?;
+            // A built part can be an object the sweep deleted after the pass
+            // found it stored, also when no manifest was read.
+            let unread;
+            let stored_parts = match &named {
+                Some(named) => named.stored_parts.as_ref(),
+                None => {
+                    unread = self.stored_rollup_parts(tenant, &mut report.cost).await?;
+                    unread.as_ref()
+                }
+            };
             let requests = self.erasure_requests(tenant, &mut report.cost).await?;
             let listed = named.as_ref().map_or(&[][..], |n| &n.manifest.days);
-            let stored_parts = named.as_ref().and_then(|n| n.stored_parts.as_ref());
             let entries: Vec<(&SnapshotPartRef, &[SnapshotEntry])> = head
                 .parts
                 .iter()
@@ -943,6 +1073,18 @@ impl Catalog {
             .add(counters.rollup_manifest_gets, counters.catalog_get_bytes);
         cost.idx_lists.add(counters.rollup_list_requests, 0);
         named
+    }
+
+    /// The stored `.rday` keys, `None` when the store failed the listing.
+    async fn stored_rollup_parts(
+        &self,
+        tenant: &TenantHash,
+        cost: &mut RollupPassCost,
+    ) -> Result<Option<HashSet<String>>, CatalogError> {
+        let mut counters = RequestCounters::default();
+        let stored = self.list_rollup_parts(tenant, &mut counters).await;
+        cost.idx_lists.add(counters.rollup_list_requests, 0);
+        stored
     }
 
     /// Every listed erasure request of the tenant's metrics, the ones with a

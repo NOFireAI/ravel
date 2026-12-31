@@ -136,8 +136,8 @@ pub use provisioning::{
 };
 pub use resolve_timings::ResolveTimings;
 pub use rollup_build::{
-    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildLimits, RollupDayBuild,
-    RollupNotBuilt, build_rollup_day,
+    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildFailure, RollupBuildLimits,
+    RollupDayBuild, RollupNotBuilt, build_rollup_day,
 };
 pub use rollup_manifest_read::{
     RollupManifestUnusable, check_rollup_manifest, read_rollup_manifest,

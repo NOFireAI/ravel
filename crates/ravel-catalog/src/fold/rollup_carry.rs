@@ -202,7 +202,7 @@ impl Catalog {
     /// when the store failed a page of the walk: a partial listing would report
     /// parts it did not reach as missing. Any other error fails the fold, a
     /// listed key of another tenant (ADR-0050 section 2) above all.
-    async fn list_rollup_parts(
+    pub(super) async fn list_rollup_parts(
         &self,
         tenant: &TenantHash,
         counters: &mut RequestCounters,

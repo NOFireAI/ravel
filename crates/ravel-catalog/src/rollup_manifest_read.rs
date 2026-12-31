@@ -1,6 +1,9 @@
-//! The one read of a rollup manifest a HEAD names (`SnapshotHead` field 14,
-//! ADR-0118): GET, size, blake3, decode, tenant, with a typed cause for each
-//! way it can fail.
+//! The catalog's read of a rollup manifest a HEAD names (`SnapshotHead` field
+//! 14, ADR-0118): GET, size, blake3, decode, tenant, with a typed cause for
+//! each way it can fail. Two more reads of a named manifest exist, which do not
+//! call this one: `ravel-maintain`'s `rollup_reference.rs`, for the catalog
+//! sweep and the erasure completion check, and `ravel-cli`'s `catalog.rs`, for
+//! `catalog inspect` and `erase`.
 
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
 use ravel_proto::catalog::v1::SnapshotRollupRef;

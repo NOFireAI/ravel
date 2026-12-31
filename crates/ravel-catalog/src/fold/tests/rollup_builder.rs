@@ -11,12 +11,12 @@ use ravel_object_store::{Etag, PageToken, PutOutcome};
 use ravel_proto::commit::v1::{ErasurePredicateMatcher, ErasureRequest};
 
 use super::*;
-use crate::fold::rollup_builder::request_overlaps_day;
+use crate::fold::rollup_builder::{request_overlaps_day, source_buckets};
 use crate::snapshot_format::{
     HEAD_FORMAT_VERSION_3, RollupDay, decode_rollup_manifest, decode_rollup_part,
     rollup_coverage_digest, rollup_day_sources,
 };
-use crate::{RollupBuildLimits, RollupNotBuilt};
+use crate::{RollupBuildFailure, RollupBuildLimits, RollupNotBuilt};
 
 /// Unix days, each with one source bucket in shard 0 at its hour 5.
 const DAY_A: u32 = 100;
@@ -253,6 +253,9 @@ async fn world(days: &[u32]) -> Arc<MemoryStore> {
 fn request() -> RollupPassRequest {
     RollupPassRequest {
         max_days: 10,
+        start_day: None,
+        max_bucket_lists: u64::MAX,
+        min_compaction_inputs: 2,
         limits: RollupBuildLimits {
             max_part_bytes: 1 << 20,
             max_fetched_bytes: 1 << 30,
@@ -388,6 +391,24 @@ fn erasure_skip(id: u128) -> RollupDaySkip {
     }
 }
 
+fn not_compacted(hour: u32, inputs: usize) -> RollupDaySkip {
+    RollupDaySkip::NotCompacted {
+        shard: 0,
+        hour,
+        inputs,
+    }
+}
+
+/// The keys of the source objects HEAD names for ingest hour `hour`.
+async fn source_keys(store: &MemoryStore, hour: u32) -> Vec<String> {
+    let entries = collect_head_entries(store, &head_of(store).await).await;
+    let of_hour = entries.iter().filter(|e| e.ingest_hour_bucket == hour);
+    let hashes: Vec<String> = of_hour.map(|e| hex::encode(&e.content_hash[..8])).collect();
+    let mut keys = keys_with(store, ".rseg").await;
+    keys.retain(|key| hashes.iter().any(|hash| key.contains(hash)));
+    keys
+}
+
 fn skips<const N: usize>(skipped: [(u32, RollupDaySkip); N]) -> BTreeMap<u32, RollupDaySkip> {
     skipped.into()
 }
@@ -402,15 +423,22 @@ async fn a_closed_gate_issues_no_request() {
     let stale_since = now_ns - compat::COMPAT_VIEW_HORIZON_NS;
     let inactive = compat::RollupGateClosed::RollupInactive;
     let below = compat::RollupGateClosed::CatalogHeadBelow { active: 2 };
+    let stale = compat::RollupGateClosed::Refused(compat::CompatRefusal::ViewStale {
+        last_read_unix_ns: Some(stale_since),
+        now_unix_ns: now_ns,
+    });
+    let no_record = refreshed_compat_view(Arc::new(MemoryStore::new()), now_ns, None).await;
     for (policy, expected) in [
-        (None, Some(compat::RollupGateClosed::NoPolicy)),
+        (None, compat::RollupGateClosed::NoPolicy),
         // The clock of this view stands where its last read was; the pass runs
         // at a later one.
-        (Some(view(stale_since, 3, Some(1)).await), None),
-        (Some(view(now_ns, 3, Some(0)).await), Some(inactive.clone())),
-        (Some(view(now_ns, 3, None).await), None),
-        (Some(view(now_ns, 2, Some(1)).await), Some(below)),
-        (Some(view(now_ns, 2, Some(0)).await), Some(inactive)),
+        (Some(view(stale_since, 3, Some(1)).await), stale),
+        (Some(view(now_ns, 3, Some(0)).await), inactive.clone()),
+        // A record without an entry for the family, and no record at all.
+        (Some(view(now_ns, 3, None).await), inactive.clone()),
+        (Some(no_record), inactive.clone()),
+        (Some(view(now_ns, 2, Some(1)).await), below),
+        (Some(view(now_ns, 2, Some(0)).await), inactive),
     ] {
         let rig = Rig::new(&store);
         let report = Catalog::new(rig.clone(), config(1))
@@ -420,17 +448,8 @@ async fn a_closed_gate_issues_no_request() {
             .await
             .expect("a closed gate is no error");
         assert_eq!(rig.requests(), 0, "{expected:?}");
-        let closed = report.gate_closed.clone().expect("closed");
-        match expected {
-            Some(expected) => assert_eq!(closed, expected),
-            None => assert!(
-                matches!(closed, compat::RollupGateClosed::Refused(_))
-                    || closed == compat::RollupGateClosed::RollupInactive,
-                "{closed:?}"
-            ),
-        }
         let only_the_reason = RollupPassReport {
-            gate_closed: Some(closed),
+            gate_closed: Some(expected),
             ..Default::default()
         };
         assert_eq!(report, only_the_reason);
@@ -480,6 +499,7 @@ async fn the_day_limit_takes_the_oldest_first() {
         (DAY_C, RollupDaySkip::OverLimit),
     ]);
     assert_eq!(report.skipped, left);
+    assert_eq!(report.next_start_day, Some(DAY_C));
     assert_eq!(report.cost.bucket_lists.requests, 1, "of day B alone");
     assert_eq!(rig.count(Op::List, "/c/"), 1);
     assert_eq!(named_days(&store).await, [DAY_B]);
@@ -568,11 +588,9 @@ async fn a_day_is_not_built_before_it_is_settled() {
     // No compaction record.
     let store = Arc::new(MemoryStore::new());
     uncompacted(&store, 1, source, source).await;
+    uncompacted(&store, 2, source, source).await;
     fold_at(store.clone(), needed, &[]).await;
-    let raw = RollupDaySkip::NotCompacted {
-        shard: 0,
-        hour: source,
-    };
+    let raw = not_compacted(source, 2);
     assert_eq!(both(&store, needed).await, [Some(raw.clone()), Some(raw)]);
 
     // A listed erasure request.
@@ -591,6 +609,355 @@ async fn a_day_is_not_built_before_it_is_settled() {
     };
     let refused = [Some(retired.clone()), Some(retired)];
     assert_eq!(both(&store, needed).await, refused);
+}
+
+/// `on_time` and `late` commit records, stamped by the store just before and at
+/// the end of what the compactor's fence takes, are in the bucket when the fold
+/// runs; `unfolded` more on-time ones land after it.
+async fn uncompacted_bucket(on_time: u64, late: u64, unfolded: u64) -> Arc<MemoryStore> {
+    let store = Arc::new(MemoryStore::new());
+    let source = hour(DAY_A, 5);
+    let config = config(1);
+    let seal_ns = i64::from(source + 1) * NS_PER_HOUR
+        + config.max_flush_lifetime_ns
+        + config.clock_skew_allowance_ns;
+    let cutoff_ms = u64::try_from(seal_ns / 1_000_000).expect("after 1970");
+    let write = |stamp_ms: u64, seqs: std::ops::Range<u64>| {
+        let store = Arc::clone(&store);
+        async move {
+            store.set_clock_ms(stamp_ms);
+            for seq in seqs {
+                uncompacted(&store, 1 + seq, source, source).await;
+            }
+        }
+    };
+    write(cutoff_ms - 1, 0..on_time).await;
+    write(cutoff_ms, 10..10 + late).await;
+    fold_at(store.clone(), last_hour(DAY_A), &[]).await;
+    write(cutoff_ms - 1, 20..20 + unfolded).await;
+    store
+}
+
+/// A bucket without a compaction record is settled when the compactor's plan
+/// would hold fewer inputs than its minimum. The count is of the listing, where
+/// HEAD can hold fewer records or late ones.
+#[tokio::test]
+async fn a_bucket_too_small_to_compact_is_settled() {
+    let source = hour(DAY_A, 5);
+    for ((on_time, late, unfolded), min_compaction_inputs, inputs) in [
+        ((1, 0, 0), 2, None),
+        ((2, 0, 0), 2, Some(2)),
+        ((2, 0, 0), 3, None),
+        ((1, 0, 0), 1, Some(1)),
+        // HEAD holds one record and the bucket two.
+        ((1, 0, 1), 2, Some(2)),
+        // HEAD holds three records and compaction takes one.
+        ((1, 2, 0), 2, None),
+        ((2, 1, 0), 2, Some(2)),
+        ((0, 2, 0), 2, None),
+    ] {
+        let store = uncompacted_bucket(on_time, late, unfolded).await;
+        let request = RollupPassRequest {
+            min_compaction_inputs,
+            ..request()
+        };
+        let report = try_pass(
+            store.clone(),
+            last_hour(DAY_A),
+            &request,
+            &SeededRng::new(1),
+        )
+        .await
+        .expect("pass");
+        let case = format!("{on_time} {late} {unfolded} {min_compaction_inputs}");
+        let refused = inputs.map(|inputs| (DAY_A, not_compacted(source, inputs)));
+        assert_eq!(report.skipped, refused.into_iter().collect(), "{case}");
+        let named = if inputs.is_none() {
+            vec![DAY_A]
+        } else {
+            vec![]
+        };
+        assert_eq!(named_days(&store).await, named, "{case}");
+        assert_eq!(report.cost.bucket_lists.requests, 1);
+    }
+}
+
+/// HEAD names a source in the bucket and the bucket lists nothing.
+#[tokio::test]
+async fn a_bucket_that_lists_no_record_is_not_settled() {
+    let store = uncompacted_bucket(1, 0, 0).await;
+    for key in keys_with(&store, ".cmt").await {
+        store.delete(&key).await.expect("delete");
+    }
+    let report = pass(store.clone(), last_hour(DAY_A), 1).await;
+    let gone = not_compacted(hour(DAY_A, 5), 0);
+    assert_eq!(report.skipped, skips([(DAY_A, gone)]));
+    assert_eq!(report.cost.source_gets.requests, 0);
+}
+
+/// Three buckets, of which only the middle or only the last one is not settled.
+#[tokio::test]
+async fn one_unsettled_bucket_of_several_keeps_the_day_raw() {
+    let hours = [3, 5, 9].map(|at| hour(DAY_A, at));
+    for (at, tombstone) in [(1, false), (2, false), (1, true), (2, true)] {
+        let store = Arc::new(MemoryStore::new());
+        for (index, &source) in hours.iter().enumerate() {
+            if index == at && !tombstone {
+                uncompacted(&store, 1, source, source).await;
+                uncompacted(&store, 2, source, source).await;
+            } else {
+                compacted(&store, 0, source, source).await;
+            }
+        }
+        fold_at(store.clone(), last_hour(DAY_A), &[]).await;
+        let reason = if tombstone {
+            publish_tombstone(&store, 0, hours[at]).await;
+            let hour = hours[at];
+            RollupDaySkip::Tombstoned { shard: 0, hour }
+        } else {
+            not_compacted(hours[at], 2)
+        };
+        let rig = Rig::new(&store);
+        let report = pass(rig.clone(), last_hour(DAY_A), 1).await;
+        assert_eq!(report.skipped, skips([(DAY_A, reason)]));
+        assert_eq!(report.built, Vec::<u32>::new());
+        assert_eq!(named_days(&store).await, Vec::<u32>::new());
+        // The listing ends at the unsettled bucket.
+        assert_eq!(rig.count(Op::List, "/c/"), at as u64 + 1);
+    }
+}
+
+/// Day A is refused by the last rule and the limit is one day. The bucket at
+/// hour 0 of day B holds a source of A and one of B.
+#[tokio::test]
+async fn a_refused_day_does_not_count_and_a_shared_bucket_is_listed_once() {
+    let store = Arc::new(MemoryStore::new());
+    let shared = hour(DAY_B, 0);
+    uncompacted(&store, 1, hour(DAY_A, 5), hour(DAY_A, 5)).await;
+    uncompacted(&store, 2, hour(DAY_A, 5), hour(DAY_A, 5)).await;
+    compacted(&store, 0, shared, hour(DAY_A, 23)).await;
+    uncompacted(&store, 3, shared, shared).await;
+    compacted(&store, 0, hour(DAY_C, 5), hour(DAY_C, 5)).await;
+    fold_at(store.clone(), last_hour(DAY_C), &[]).await;
+    let one = RollupPassRequest {
+        max_days: 1,
+        ..request()
+    };
+    let rig = Rig::new(&store);
+    let report = try_pass(rig.clone(), last_hour(DAY_C), &one, &SeededRng::new(1)).await;
+    let report = report.expect("pass");
+    assert_eq!(report.built, [DAY_B]);
+    let left = skips([
+        (DAY_A, not_compacted(hour(DAY_A, 5), 2)),
+        (DAY_C, RollupDaySkip::OverLimit),
+    ]);
+    assert_eq!(report.skipped, left);
+    assert_eq!(report.next_start_day, Some(DAY_C));
+    assert_eq!(
+        rig.count(Op::List, "/c/"),
+        2,
+        "one of A, and the shared one"
+    );
+
+    // Both days settled, and three buckets between them with the shared one.
+    let store = Arc::new(MemoryStore::new());
+    compacted(&store, 0, hour(DAY_A, 5), hour(DAY_A, 5)).await;
+    compacted(&store, 0, shared, hour(DAY_A, 23)).await;
+    uncompacted(&store, 3, shared, shared).await;
+    compacted(&store, 0, hour(DAY_B, 5), hour(DAY_B, 5)).await;
+    fold_at(store.clone(), last_hour(DAY_B), &[]).await;
+    let rig = Rig::new(&store);
+    let report = pass(rig.clone(), last_hour(DAY_B), 1).await;
+    assert_eq!(report.named, [DAY_A, DAY_B]);
+    assert_eq!(rig.count(Op::List, "/c/"), 3);
+    assert_eq!(report.cost.bucket_lists.requests, 3);
+
+    // A bucket already found unsettled refuses the next day without a LIST.
+    let store = Arc::new(MemoryStore::new());
+    compacted(&store, 0, shared, hour(DAY_A, 23)).await;
+    uncompacted(&store, 2, shared, shared).await;
+    // Day B's first bucket, listed before the shared one.
+    compacted(&store, 0, shared - 1, shared).await;
+    fold_at(store.clone(), last_hour(DAY_B), &[]).await;
+    publish_tombstone(&store, 0, shared).await;
+    let rig = Rig::new(&store);
+    let report = pass(rig.clone(), last_hour(DAY_B), 1).await;
+    let retired = RollupDaySkip::Tombstoned {
+        shard: 0,
+        hour: shared,
+    };
+    let both = skips([(DAY_A, retired.clone()), (DAY_B, retired)]);
+    assert_eq!(report.skipped, both);
+    assert_eq!(rig.count(Op::List, "/c/"), 1);
+}
+
+/// Day A's source is corrupt, so its build fails in every pass.
+#[tokio::test]
+async fn a_day_that_always_fails_does_not_keep_the_others_from_being_named() {
+    let day_d = DAY_C + 1;
+    let store = world(&[DAY_A, DAY_B, DAY_C, day_d]).await;
+    let bad = source_keys(&store, hour(DAY_A, 5)).await.remove(0);
+    let garbage = Bytes::from_static(b"not a segment");
+    let put = store.put(&bad, garbage, PutOptions::default()).await;
+    put.expect("put");
+    let mut start_day = None;
+    let mut next = Vec::new();
+    for seed in 0..5 {
+        let one = RollupPassRequest {
+            max_days: 1,
+            start_day,
+            ..request()
+        };
+        let report = try_pass(store.clone(), last_hour(day_d), &one, &SeededRng::new(seed)).await;
+        start_day = report.expect("pass").next_start_day;
+        next.push(start_day);
+    }
+    assert_eq!(named_days(&store).await, [DAY_B, DAY_C, day_d]);
+    let days = [Some(DAY_B), Some(DAY_C), Some(day_d), Some(DAY_A), None];
+    assert_eq!(next, days);
+}
+
+/// Three buckets a day.
+#[tokio::test]
+async fn the_list_limit_cuts_a_day_off_and_the_next_pass_starts_there() {
+    let store = Arc::new(MemoryStore::new());
+    for day in [DAY_A, DAY_B, DAY_C] {
+        for at in [3, 5, 9] {
+            compacted(&store, 0, hour(day, at), hour(day, at)).await;
+        }
+    }
+    fold_at(store.clone(), last_hour(DAY_C), &[]).await;
+    let cut = RollupDaySkip::ListLimit;
+    // The first day may pass the limit. The second one is cut off before its
+    // second bucket, or before its first. The start past every day is the oldest.
+    let passes = [
+        (
+            4,
+            None,
+            4,
+            DAY_A,
+            skips([(DAY_B, cut.clone()), (DAY_C, cut.clone())]),
+            Some(DAY_B),
+        ),
+        (0, Some(DAY_B), 3, DAY_B, skips([(DAY_C, cut)]), Some(DAY_C)),
+        (3, Some(DAY_C + 1), 3, DAY_C, skips([]), None),
+    ];
+    for (seed, pass) in (1..).zip(passes) {
+        let (max_bucket_lists, start_day, lists, built, skipped, next) = pass;
+        let limited = RollupPassRequest {
+            max_bucket_lists,
+            start_day,
+            ..request()
+        };
+        let rig = Rig::new(&store);
+        let report = try_pass(
+            rig.clone(),
+            last_hour(DAY_C),
+            &limited,
+            &SeededRng::new(seed),
+        )
+        .await;
+        let report = report.expect("pass");
+        assert_eq!(rig.count(Op::List, "/c/"), lists);
+        assert_eq!(report.cost.bucket_lists.requests, lists);
+        assert_eq!((report.built, report.skipped), (vec![built], skipped));
+        assert_eq!(report.next_start_day, next);
+    }
+    assert_eq!(named_days(&store).await, [DAY_A, DAY_B, DAY_C]);
+}
+
+/// The LISTs of a pass over 365 days, all named already or none settled.
+#[tokio::test]
+async fn the_lists_of_a_pass_over_a_year_are_exact() {
+    const DAYS: u32 = 365;
+    let days: Vec<u32> = (DAY_A..DAY_A + DAYS).collect();
+    let sealed = last_hour(DAY_A + DAYS - 1);
+    let store = world(&days).await;
+    let all = RollupPassRequest {
+        max_days: 365,
+        ..request()
+    };
+    let report = try_pass(store.clone(), sealed, &all, &SeededRng::new(1)).await;
+    assert_eq!(report.expect("pass").named, days);
+    let rig = Rig::new(&store);
+    let report = pass(rig.clone(), sealed, 2).await;
+    assert_eq!(report.considered, Vec::<u32>::new());
+    assert_eq!(rig.count(Op::List, ""), 1, "one page of idx/");
+    assert_eq!(rig.count(Op::List, "/idx/"), 1);
+
+    let store = Arc::new(MemoryStore::new());
+    for &day in &days {
+        for seq in [1, 2] {
+            let seq = u64::from(day) * 10 + seq;
+            uncompacted(&store, seq, hour(day, 5), hour(day, 5)).await;
+        }
+        compacted(&store, 0, hour(day, 9), hour(day, 9)).await;
+    }
+    fold_at(store.clone(), sealed, &[]).await;
+    for (max_bucket_lists, lists, next) in [(u64::MAX, 365, None), (100, 100, Some(DAY_A + 100))] {
+        let limited = RollupPassRequest {
+            max_bucket_lists,
+            ..request()
+        };
+        let rig = Rig::new(&store);
+        let report = try_pass(rig.clone(), sealed, &limited, &SeededRng::new(1)).await;
+        let report = report.expect("pass");
+        assert_eq!(
+            (report.considered.len(), report.next_start_day),
+            (365, next)
+        );
+        assert_eq!(rig.count(Op::List, "/c/"), lists);
+        assert_eq!(rig.count(Op::List, ""), lists + 1, "and one of del/");
+    }
+}
+
+/// The days of one entry are those [`rollup_day_sources`] finds it a source of.
+#[test]
+fn a_source_belongs_to_the_days_its_event_bounds_reach() {
+    let (start, end) = (day_start_ns(DAY_A), day_start_ns(DAY_B));
+    for (min, max, days) in [
+        // A sample at midnight belongs to the day it ends.
+        (start, start, vec![DAY_A - 1]),
+        (start + 1, start + 1, vec![DAY_A]),
+        (end, end, vec![DAY_A]),
+        (end + 1, end + 1, vec![DAY_B]),
+        (start, end, vec![DAY_A - 1, DAY_A]),
+        (start + 1, end, vec![DAY_A]),
+        (end, end + 1, vec![DAY_A, DAY_B]),
+        (start + 1, day_start_ns(DAY_C), vec![DAY_A, DAY_B]),
+        // Before 1970, and across it.
+        (-5, -1, vec![]),
+        (-5, 0, vec![]),
+        (-5, 1, vec![0]),
+        (i64::MIN, day_start_ns(1) + 1, vec![0, 1]),
+        (0, 0, vec![]),
+    ] {
+        let entry = SnapshotEntry {
+            shard: 3,
+            ingest_hour_bucket: hour(DAY_A, 7),
+            content_hash: vec![7; 32],
+            min_event_ts_ns: min,
+            max_event_ts_ns: max,
+            ..Default::default()
+        };
+        let part_ref = SnapshotPartRef::default();
+        let entries = [entry];
+        let parts = [(&part_ref, &entries[..])];
+        let buckets = source_buckets(&parts);
+        assert_eq!(
+            buckets.keys().copied().collect::<Vec<_>>(),
+            days,
+            "{min}..{max}"
+        );
+        for (_, buckets) in buckets {
+            assert_eq!(buckets.0, BTreeSet::from([(3, hour(DAY_A, 7))]));
+        }
+        for day in [0, 1, DAY_A - 1, DAY_A, DAY_B, DAY_C] {
+            let hours = rollup_day_sources(day, parts).expect("sources");
+            let source = hours.iter().any(|hour| !hour.is_empty());
+            assert_eq!(source, days.contains(&day), "{min}..{max} on {day}");
+        }
+    }
 }
 
 /// The window's start is inclusive, its end exclusive, zero is unset, and the
@@ -938,6 +1305,44 @@ async fn a_retired_source_bucket_drops_the_day_and_never_rebuilds() {
     assert_eq!(report.expect("pass").skipped, BTreeMap::new());
 }
 
+/// A sample five minutes into the day came in through the last ingest hour of
+/// the day before. Retention takes that bucket 55 minutes before it can take one
+/// of the day's own hours, and HEAD then shows the day without a trace of it.
+#[tokio::test]
+async fn a_day_past_the_retention_of_its_first_instant_is_not_named_again() {
+    const MINUTE_NS: i64 = NS_PER_HOUR / 60;
+    let store = Arc::new(MemoryStore::new());
+    let early = hour(DAY_A, 0) - 1;
+    let skewed_ns = day_start_ns(DAY_A) + 5 * MINUTE_NS;
+    publish_real_compaction(&store, 0, early, skewed_ns, &["m"]).await;
+    compacted(&store, 0, hour(DAY_A, 5), hour(DAY_A, 5)).await;
+    let sealed = last_hour(DAY_A);
+    fold_at(store.clone(), sealed, &[]).await;
+    let retained = |past_midnight_ns: i64| RollupPassRequest {
+        default_retention_ns: Some(now_at_seal(sealed) - day_start_ns(DAY_A) - past_midnight_ns),
+        ..request()
+    };
+    let run = |store: Arc<MemoryStore>, past_ns: i64| async move {
+        let request = retained(past_ns);
+        let report = try_pass(store, sealed, &request, &SeededRng::new(1)).await;
+        report.expect("pass")
+    };
+    // The day's first instant is just not past yet.
+    assert_eq!(run(store.clone(), 0).await.named, [DAY_A]);
+
+    // Six minutes later the skewed sample is past, and its bucket retired.
+    publish_tombstone(&store, 0, early).await;
+    fold_at(store.clone(), sealed, &[early]).await;
+    assert_eq!(named_days(&store).await, Vec::<u32>::new());
+    for past_ns in [1, 6 * MINUTE_NS, 59 * MINUTE_NS] {
+        let report = run(store.clone(), past_ns).await;
+        assert_eq!(report.considered, [DAY_A], "hour 5 is still a source");
+        let passed = skips([(DAY_A, RollupDaySkip::RetentionPassed)]);
+        assert_eq!(report.skipped, passed, "{past_ns}");
+        assert_eq!(named_days(&store).await, Vec::<u32>::new());
+    }
+}
+
 /// HEAD's `retired_hours` alone, on a part that keeps its entries.
 #[tokio::test]
 async fn a_day_whose_ingest_range_holds_a_retired_hour_is_not_built() {
@@ -1061,6 +1466,41 @@ async fn an_existing_part_with_the_right_bytes_is_adopted() {
     assert_eq!(named(&store).await[0].parts[0].key, key);
 }
 
+/// The pass adopts a stored part, and the sweep deletes it before the first or,
+/// after a lost CAS, the second naming attempt. HEAD names no manifest.
+#[tokio::test]
+async fn a_first_manifest_does_not_name_a_part_the_sweep_deleted() {
+    let (key, bytes) = object_of_a_pass(".rday").await;
+    for attempt in [1, 2] {
+        let store = world(&[DAY_A]).await;
+        let put = store.put(&key, bytes.clone(), PutOptions::default());
+        put.await.expect("put");
+        let lost = Rule::new(Op::Put, ScriptedFault::FailedConditionalWrite)
+            .with_key_contains("/HEAD")
+            .with_occurrence(Occurrence::Nth(1));
+        let rig = Rig::faulty(&store, FaultPlan::empty().with_rule(lost));
+        let (sweeping, swept) = (Arc::clone(&store), key.clone());
+        rig.before(Op::Get, "/HEAD", 1 + attempt, move || async move {
+            sweeping.delete(&swept).await.expect("delete");
+        });
+        let report = pass(rig.clone(), last_hour(DAY_A), 1).await;
+        assert_eq!(rig.hooks_left(), 0);
+        assert_eq!(report.cost.verify_gets.requests, 1, "the part was there");
+        assert_eq!(report.built, [DAY_A]);
+        let missing = RollupDaySkip::PartMissing { key: key.clone() };
+        assert_eq!(report.skipped, skips([(DAY_A, missing)]));
+        assert_eq!(rig.count(Op::Put, "/HEAD"), attempt as u64 - 1);
+        assert_eq!(report.cost.idx_lists.requests, attempt as u64);
+        assert!(head_of(&store).await.rollups.is_none());
+
+        assert_eq!(
+            pass(store.clone(), last_hour(DAY_A), 2).await.named,
+            [DAY_A]
+        );
+        assert_eq!(named_days(&store).await, [DAY_A]);
+    }
+}
+
 #[tokio::test]
 async fn two_builders_of_one_day_write_the_same_bytes_and_name_one_manifest() {
     let store = world(&[DAY_A]).await;
@@ -1110,11 +1550,20 @@ async fn a_failure_of_one_day_does_not_stop_the_others() {
         assert_eq!(rig.faults.fault_count(op, FaultKind::Timeout), 1, "{key}");
         let skipped = report.skipped.get(&DAY_A).expect("day A fails");
         match reason {
-            "build" => assert!(
-                matches!(skipped, RollupDaySkip::BuildFailed { error } if error.contains(source_key)),
-                "{skipped:?}"
+            "build" => {
+                let RollupDaySkip::BuildFailed { cause, error } = skipped else {
+                    panic!("{skipped:?}");
+                };
+                let timed_out = RollupBuildFailure::Store {
+                    key: source_key.clone(),
+                    not_found: false,
+                };
+                assert_eq!(cause, &timed_out);
+                assert!(error.contains(source_key), "{error}");
+            }
+            "put" => assert!(
+                matches!(skipped, RollupDaySkip::PartPutFailed { key, .. } if key.ends_with(".rday"))
             ),
-            "put" => assert!(matches!(skipped, RollupDaySkip::PartPutFailed { .. })),
             _ => assert!(matches!(skipped, RollupDaySkip::BucketListFailed { .. })),
         }
         assert_eq!(report.named, [DAY_B], "{key}");
@@ -1136,6 +1585,45 @@ async fn a_failure_of_one_day_does_not_stop_the_others() {
         RollupDaySkip::NotBuilt(RollupNotBuilt::FetchCeiling { ceiling, .. }) if *ceiling == one_object
     ));
     assert_eq!(report.named, [DAY_B]);
+}
+
+#[tokio::test]
+async fn a_build_failure_names_its_cause() {
+    let sealed = last_hour(DAY_A);
+    let source = hour(DAY_A, 5);
+    let cause = |report: RollupPassReport| match report.skipped.get(&DAY_A) {
+        Some(RollupDaySkip::BuildFailed { cause, .. }) => cause.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    let store = world(&[DAY_A]).await;
+    let small = RollupPassRequest {
+        budget: Arc::new(MemoryBudget::new(10)),
+        ..request()
+    };
+    let report = try_pass(store.clone(), sealed, &small, &SeededRng::new(1)).await;
+    let refused = cause(report.expect("pass"));
+    let size = collect_head_entries(store.as_ref(), &head_of(&store).await).await[0].object_size;
+    let no_room = RollupBuildFailure::Memory {
+        requested: size,
+        reserved: 0,
+        limit: 10,
+    };
+    assert_eq!(refused, no_room);
+
+    let key = source_keys(&store, source).await.remove(0);
+    let garbage = Bytes::from_static(b"not a segment");
+    let put = store.put(&key, garbage, PutOptions::default()).await;
+    put.expect("put");
+    let corrupt = RollupBuildFailure::Source {
+        key: Some(key.clone()),
+    };
+    assert_eq!(cause(pass(store.clone(), sealed, 1).await), corrupt);
+
+    store.delete(&key).await.expect("delete");
+    let not_found = true;
+    let gone = RollupBuildFailure::Store { key, not_found };
+    assert_eq!(cause(pass(store, sealed, 1).await), gone);
 }
 
 /// Every other store failure ends the pass, and HEAD stays as it was.
@@ -1263,6 +1751,59 @@ async fn the_requests_of_a_built_day_are_exact() {
     assert_eq!(rig.count(Op::List, "/del/"), 0);
     let parts = head_of(&store).await.parts.len();
     assert_eq!(rig.requests(), 3 + parts);
+}
+
+/// The same for the pass that names the first manifest of a HEAD.
+#[tokio::test]
+async fn the_requests_of_a_first_naming_are_exact() {
+    let store = world(&[DAY_A]).await;
+    let rig = Rig::new(&store);
+    let report = pass(rig.clone(), last_hour(DAY_A), 1).await;
+    assert_eq!(report.named, [DAY_A]);
+    let of_part = RollupPassCost {
+        // Pinned above; the requests are counted below.
+        head_gets: report.cost.head_gets,
+        head_puts: report.cost.head_puts,
+        snapshot_part_gets: report.cost.snapshot_part_gets,
+        manifest_puts: report.cost.manifest_puts,
+        source_gets: report.cost.source_gets,
+        part_puts: report.cost.part_puts,
+        tenant_config_gets: RequestTally {
+            requests: 1,
+            bytes: 0,
+        },
+        idx_lists: RequestTally {
+            requests: 1,
+            bytes: 0,
+        },
+        erasure_lists: RequestTally {
+            requests: 2,
+            bytes: 0,
+        },
+        bucket_lists: RequestTally {
+            requests: 1,
+            bytes: 0,
+        },
+        ..Default::default()
+    };
+    assert_eq!(report.cost, of_part);
+    for (op, key, count) in [
+        (Op::Get, "/HEAD", 2),
+        (Op::Put, "/HEAD", 1),
+        (Op::Get, ".csnap", 1),
+        (Op::Get, ".rroot", 0),
+        (Op::Put, ".rroot", 1),
+        (Op::List, "/idx/", 1),
+        (Op::List, "/del/", 2),
+        (Op::List, "/c/", 1),
+        (Op::Put, ".rday", 1),
+        (Op::Get, "", 5),
+        (Op::Put, "", 3),
+        (Op::List, "", 4),
+        (Op::Head, "", 0),
+    ] {
+        assert_eq!(rig.count(op, key), count, "{op:?} {key}");
+    }
 }
 
 /// `decode_rollup_manifest` accepts what the pass wrote, whatever read it.
