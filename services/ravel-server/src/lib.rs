@@ -1489,7 +1489,9 @@ fn unit_task_join_budget(shutdown_timeout: Duration) -> Duration {
 
 /// Stop the three tasks that read the maintain live set to pick units, all at
 /// once, and join each until `deadline`. A join cut off there is abandoned: the
-/// task was signalled, and runs on until its cycle or the process ends.
+/// task was signalled, and runs on until its cycle or the process ends. A drain
+/// that reaches this step after `deadline` signals the tasks and abandons the
+/// joins at once, an idle task's too.
 async fn join_unit_tasks(
     fold: fold::FoldTasks,
     maintenance: maintain::MaintenanceTasks,
@@ -1512,8 +1514,8 @@ async fn join_unit_tasks(
     if !abandoned.is_empty() {
         tracing::warn!(
             tasks = abandoned.join(", "),
-            "background tasks were still in a cycle at their shutdown deadline; abandoning their \
-             joins and proceeding with the drain"
+            "background tasks had not stopped by their shutdown deadline; abandoning their joins \
+             and proceeding with the drain"
         );
     }
 }
@@ -2114,7 +2116,7 @@ impl Running {
             // writes it on its own window.
             metadata_sink_task.shutdown().await;
 
-            // The query-audit pipeline drains last of all, inside this block so
+            // The query-audit pipeline is the last step of this block, so
             // `--shutdown-timeout` bounds it too and an audit drain that hangs
             // cannot outlive the grace period. Every query surface that could
             // submit to it has been signalled to stop, and on the normal path
@@ -6043,8 +6045,9 @@ mod shutdown_drain_tests {
 
     /// The joins of the tasks that pick units end one stamp budget before the
     /// drain does, so the drained stamp adds nothing to `--shutdown-timeout`,
-    /// and after the listener join can have ended, so a listener abandoned at
-    /// its sub-budget leaves them time.
+    /// and later than the listener sub-budget. A listener abandoned at that
+    /// sub-budget leaves them time when the flush before it took less than the
+    /// difference.
     #[test]
     fn unit_task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
         for timeout in [1, 5, 25, 300].map(Duration::from_secs) {
