@@ -60,7 +60,8 @@ use crate::hour_stats::{HourFault, HourSource};
 /// the window held any.
 /// Instant selection still applies the tie rule above: `pick_sample` picks
 /// one sample per series at the selected timestamp regardless of why the
-/// samples it is choosing among share that timestamp.
+/// samples it is choosing among share that timestamp, except that it does not
+/// choose between a cumulative and a delta sample.
 ///
 /// Regardless of which case applies, `samples` MUST be sorted ascending by
 /// `ts_ns` by the time it reaches the evaluator (the sort MUST be stable
@@ -369,8 +370,8 @@ pub trait SeriesSource: Send + Sync {
     /// phantom zero-valued series.
     ///
     /// A count has no temporality, so an implementor holding a delta sample of
-    /// any matched series returns `None`: evaluation then reads the samples
-    /// and refuses them itself.
+    /// any matched series returns `None`: evaluation then reads the samples,
+    /// and gives a window that holds both temporalities no value.
     ///
     /// `Ok(None)` means "no precomputed answer available for this call, fetch
     /// and reduce normally" and is the ONLY way to request the fallback; it

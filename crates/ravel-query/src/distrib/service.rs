@@ -1390,7 +1390,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                 )]);
             }
             // A partial has no temporality, and one count over both kinds would
-            // answer for a delta sample the evaluator refuses. Declining sends
+            // answer for a window the evaluator gives no value. Declining sends
             // the coordinator to the raw runs, which are tagged.
             if scalar
                 .iter()

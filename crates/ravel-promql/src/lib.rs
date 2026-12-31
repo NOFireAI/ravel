@@ -25,6 +25,9 @@
 mod aggregate;
 mod binop;
 pub mod complexity_guard;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod delta_tests;
 mod eval;
 mod functions;
 pub mod histogram;

@@ -151,8 +151,9 @@ numbers.
   (`v8_object_without_delta_series_differs_from_v7_only_in_version_field`). The
   object's content hash, which its commit record holds, differs with them.
 - No writer in this build produces kind 2 or 3: ingest rejects delta points, and
-  a rewrite only carries a kind its input already has. A query that matches a
-  series of kind 2 or 3 is refused as unsupported and names the kind.
+  a rewrite only carries a kind its input already has. PromQL evaluates
+  a series of kind 2 or 3. SQL `samples` and `ravel-cli export` refuse it as
+  unsupported and name the kind (docs/query-engine.md, "Delta value kinds").
 
 ![RSEG object byte layout](diagrams/rseg-layout.svg)
 

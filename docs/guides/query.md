@@ -257,14 +257,16 @@ that names the construct, never a panic and never silently wrong data:
 | `x{job="a" or job="b"}`, an or-grouped matcher | `label matcher or-group` |
 | `a + fill(0) b`, vector-matching fill values | `fill-in values` |
 | `avg_over_time(x[5m:1m])` over native histograms, a subquery over native histograms | `subquery over native histograms` |
+| `rate(x[5m:1m])` over a [delta series](#delta-series), also `increase`, `irate` and `resets` | `rate over a subquery that reads delta samples` |
 
 The experimental aggregation operators `limitk` and `limit_ratio` parse but are
 also rejected with a typed error naming the operator: they are outside the
 stable language and out of the scored surface, and not implemented (see
 [the query engine spec](../query-engine.md)).
 
-Subqueries are supported. Ravel refuses only a subquery whose inner expression
-matches native-histogram data.
+Subqueries are supported. Ravel refuses only the two subqueries in the table: one
+whose inner expression matches native-histogram data, and a counter function
+over one that reads delta samples.
 
 A bare vector selector has these properties:
 
@@ -285,6 +287,39 @@ A bare vector selector has these properties:
   timestamp in `(T - 5m, T]`. The start of the window is exclusive: a sample
   at the start, 5 minutes old, is not used. A series with no sample in that
   window is omitted from the result. It is not reported as absent or zero.
+
+### Delta series
+
+A delta-temporality sample is the change over its own interval, where a
+cumulative sample is a running total. No ingest path writes delta series yet:
+[ingest rejects them](ingest.md#delta-temporality-metrics). PromQL already
+evaluates a stored one:
+
+- `increase(m[5m])` is the sum of the points in the window, and `rate(m[5m])`
+  is that sum divided by 300. Neither extrapolates, and one point is enough.
+  `irate` needs two points. `resets` is 0.
+- **A sparse series gives gaps.** A step whose window holds no point has no
+  value. Use a range at least as long as the interval between points.
+- **An instant selector shows one interval's change.** `m` returns the most
+  recent point, not a running total, and `sum(m)` adds one change per series.
+  For the change over a period, use `increase`.
+- Every other range function works on the points as stored: `max_over_time` is
+  the largest single change.
+
+When a sender switches a series between cumulative and delta, a window that
+holds both has no value for that series, and the response carries a warning
+that names it. The gap is at most one range long. An alert rule evaluated in
+that gap sees no value for the series, and does not report the warning.
+`absent(rate(m[5m]))` returns 1 in the gap if no other series has a value;
+`absent_over_time(m[5m])` does not.
+
+`rate`, `increase`, `irate` and `resets` over a subquery that reads delta points
+are rejected with a 422. Put the function inside the subquery instead:
+`max_over_time(rate(m[5m])[1h:1m])` is answered for a float series.
+
+SQL over `samples` and `ravel-cli export` refuse a delta series.
+[The query engine spec](../query-engine.md#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)
+has the full rules.
 
 ## PromQL over logs
 
