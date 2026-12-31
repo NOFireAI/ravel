@@ -23,6 +23,9 @@ ravel-commit = { workspace = true }
 ravel-object-store = { workspace = true }
 ravel-segment = { workspace = true }
 ravel-logseg = { workspace = true }
+# The cross-source sample merge and the hour statistics a rollup row stores
+# (ADR-0118 decision (a)). ravel-promql does not depend on this crate.
+ravel-promql = { workspace = true }
 # The RSPAN footer and its KEY_IDX section entry, read by the fold's key-index
 # leaf build for spans (ADR-2707 decision 4).
 ravel-rspan = { workspace = true }

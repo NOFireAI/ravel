@@ -64,6 +64,7 @@ pub use postings::{
     postings_declared_tenant_hash,
 };
 
+pub(crate) use rollup::{DaySources, PartSizeBound, select_day_sources};
 pub use rollup::{
     DecodedRollupCatalog, EncodedRollupManifest, EncodedRollupPart, ROLLUP_HOURS_PER_DAY,
     ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,

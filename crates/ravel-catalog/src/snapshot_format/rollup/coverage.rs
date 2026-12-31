@@ -42,12 +42,31 @@ pub fn rollup_day_sources<'a>(
     day: u32,
     parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
 ) -> Result<[Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY], RollupFormatError> {
+    Ok(select_day_sources(day, parts)?.hours)
+}
+
+/// What [`select_day_sources`] chose for one day.
+pub(crate) struct DaySources<'a> {
+    /// The result of [`rollup_day_sources`].
+    pub(crate) hours: [Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY],
+    /// The entries behind those hashes, in the order given. Two of them can
+    /// have equal hashes.
+    pub(crate) entries: Vec<&'a SnapshotEntry>,
+}
+
+/// [`rollup_day_sources`] with the entries it chose, so a builder reads the
+/// set its digests name.
+pub(crate) fn select_day_sources<'a>(
+    day: u32,
+    parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
+) -> Result<DaySources<'a>, RollupFormatError> {
     check_day(day)?;
     let whole_day = TimeRange {
         start_ns: event_hour(day, 0).start_ns,
         end_ns: event_hour(day, ROLLUP_HOURS_PER_DAY - 1).end_ns,
     };
     let mut sources: [Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY] = Default::default();
+    let mut chosen = Vec::new();
     for (part_ref, entries) in parts {
         for entry in entries {
             let span = TimeRange {
@@ -63,10 +82,15 @@ pub fn rollup_day_sources<'a>(
                 continue;
             }
             let content_hash = fixed("snapshot entry content_hash", &entry.content_hash)?;
+            let mut overlaps = false;
             for (hour, hashes) in sources.iter_mut().enumerate() {
                 if span.overlaps(&event_hour(day, hour)) {
                     hashes.push(content_hash);
+                    overlaps = true;
                 }
+            }
+            if overlaps {
+                chosen.push(entry);
             }
         }
     }
@@ -74,7 +98,10 @@ pub fn rollup_day_sources<'a>(
         hashes.sort_unstable();
         hashes.dedup();
     }
-    Ok(sources)
+    Ok(DaySources {
+        hours: sources,
+        entries: chosen,
+    })
 }
 
 /// The event hours of `listed`, ascending, whose coverage digest is not the

@@ -1,7 +1,7 @@
 //! The rollup part (`.rday`): the RRD1 envelope, the dictionary and row index
 //! a reader GETs together, and one checksummed rows block per series.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use prost::Message;
@@ -403,6 +403,162 @@ fn decode_row_index(
     Ok(entries)
 }
 
+/// What a part's header says beside the content of [`RollupPart`].
+struct PartShape {
+    series_count: u32,
+    first_series_id: SeriesId,
+    last_series_id: SeriesId,
+    dictionary_len: u64,
+    row_index_len: u64,
+    rows_len: u64,
+}
+
+fn part_header(part: &RollupPart, shape: &PartShape) -> RollupPartHeader {
+    RollupPartHeader {
+        format_version: u32::from(ROLLUP_PART_FORMAT_VERSION),
+        tenant_hash: part.tenant_hash.to_vec(),
+        signal: metrics_signal(),
+        day: part.day,
+        resolution_seconds: ROLLUP_RESOLUTION_SECONDS,
+        series_count: shape.series_count,
+        first_series_id: shape.first_series_id.0.to_vec(),
+        last_series_id: shape.last_series_id.0.to_vec(),
+        dictionary_len: shape.dictionary_len,
+        row_index_len: shape.row_index_len,
+        rows_len: shape.rows_len,
+        min_ingest_hour: part.min_ingest_hour,
+        max_ingest_hour: part.max_ingest_hour,
+        hour_sources: part
+            .hour_sources
+            .iter()
+            .map(|sources| RollupHourSources {
+                content_hash: sources.iter().map(|hash| hash.to_vec()).collect(),
+            })
+            .collect(),
+    }
+}
+
+fn row_index_len(series: usize) -> u64 {
+    4 + (series * ROW_INDEX_ENTRY_LEN + CRC_LEN) as u64
+}
+
+fn uvarint_len(value: u64) -> u64 {
+    u64::from(64 - (value | 1).leading_zeros()).div_ceil(7)
+}
+
+/// What the series of a part add to its size.
+#[derive(Default)]
+struct PartSizes {
+    /// The dictionary's strings with their length prefixes.
+    string_bytes: u64,
+    /// The dictionary's series records without the string references.
+    record_bytes: u64,
+    string_refs: u64,
+    rows_bytes: u64,
+    series: usize,
+    expanded_label_bytes: u64,
+}
+
+impl PartSizes {
+    fn plus(&self, added: &PartSizes) -> PartSizes {
+        PartSizes {
+            string_bytes: self.string_bytes + added.string_bytes,
+            record_bytes: self.record_bytes + added.record_bytes,
+            string_refs: self.string_refs + added.string_refs,
+            rows_bytes: self.rows_bytes + added.rows_bytes,
+            series: self.series + added.series,
+            expanded_label_bytes: self.expanded_label_bytes + added.expanded_label_bytes,
+        }
+    }
+}
+
+/// An upper bound on the encoded size of a part, kept while series are added
+/// to it. Exact but for the header's varints and the dictionary's string
+/// references, which are taken at the widest any of them can be.
+pub(crate) struct PartSizeBound {
+    day: u32,
+    header_len: u64,
+    strings: HashSet<Box<str>>,
+    sizes: PartSizes,
+}
+
+impl PartSizeBound {
+    /// The bound of `part` with none of its series.
+    pub(crate) fn new(part: &RollupPart) -> Self {
+        let widest = PartShape {
+            series_count: u32::MAX,
+            first_series_id: SeriesId([0xff; 16]),
+            last_series_id: SeriesId([0xff; 16]),
+            dictionary_len: u64::MAX,
+            row_index_len: u64::MAX,
+            rows_len: u64::MAX,
+        };
+        let header_len = part_header(part, &widest).encoded_len();
+        PartSizeBound {
+            day: part.day,
+            header_len: (PREFIX_LEN + header_len + CRC_LEN) as u64,
+            strings: HashSet::new(),
+            sizes: PartSizes::default(),
+        }
+    }
+
+    /// Adds `series` when the part then stays within `max_bytes` and the
+    /// expanded-label ceiling. `false` leaves the bound as it was, and the part
+    /// has to close first. An empty part takes any series. Refuses a row the
+    /// encoder refuses.
+    pub(crate) fn try_add(
+        &mut self,
+        series: &RollupSeriesRows,
+        max_bytes: u64,
+    ) -> Result<bool, RollupFormatError> {
+        let rows_bytes = encode_hour_rows(self.day, &series.hours)?.len() as u64;
+        let labels = &series.series.labels;
+        let added = PartSizes {
+            string_bytes: 0,
+            record_bytes: 16 + uvarint_len(labels.len() as u64),
+            string_refs: 2 * labels.len() as u64,
+            rows_bytes,
+            series: 1,
+            expanded_label_bytes: labels
+                .iter()
+                .map(|l| l.name.len() as u64 + l.value.len() as u64 + LABEL_OVERHEAD_BYTES)
+                .sum(),
+        };
+        let mut next = self.sizes.plus(&added);
+        let new_strings: HashSet<&str> = labels
+            .iter()
+            .flat_map(|l| [l.name.as_str(), l.value.as_str()])
+            .filter(|string| !self.strings.contains(*string))
+            .collect();
+        for string in &new_strings {
+            next.string_bytes += uvarint_len(string.len() as u64) + string.len() as u64;
+        }
+        let strings = self.strings.len() + new_strings.len();
+        let fits = self.bytes_of(&next, strings) <= max_bytes
+            && next.expanded_label_bytes <= ROLLUP_MAX_EXPANDED_LABEL_BYTES;
+        if !fits && self.sizes.series > 0 {
+            return Ok(false);
+        }
+        self.strings.extend(new_strings.into_iter().map(Box::from));
+        self.sizes = next;
+        Ok(true)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes_of(&self.sizes, self.strings.len())
+    }
+
+    fn bytes_of(&self, sizes: &PartSizes, strings: usize) -> u64 {
+        let widest_ref = uvarint_len(strings.saturating_sub(1) as u64);
+        let dictionary = 4 + sizes.string_bytes + 4 + sizes.record_bytes + CRC_LEN as u64;
+        self.header_len
+            + dictionary
+            + sizes.string_refs * widest_ref
+            + row_index_len(sizes.series)
+            + sizes.rows_bytes
+    }
+}
+
 /// Encodes a rollup part. The series are sorted by id first, so their order
 /// in `part` does not change the bytes. Refuses whatever the decoder refuses,
 /// and a count that does not fit its 4 bytes.
@@ -437,32 +593,21 @@ pub(super) fn encode_with(
         .iter()
         .map(|s| encode_rows(part.day, &s.hours))
         .collect::<Result<Vec<_>, _>>()?;
-    let row_index_len = 4 + series.len() * ROW_INDEX_ENTRY_LEN + CRC_LEN;
+    let row_index_len = row_index_len(series.len());
     let mut series_count = Vec::with_capacity(4);
     put_len(&mut series_count, "row index", series.len())?;
 
-    let header = RollupPartHeader {
-        format_version: u32::from(ROLLUP_PART_FORMAT_VERSION),
-        tenant_hash: part.tenant_hash.to_vec(),
-        signal: metrics_signal(),
-        day: part.day,
-        resolution_seconds: ROLLUP_RESOLUTION_SECONDS,
-        series_count: series.len() as u32,
-        first_series_id: first_series_id.0.to_vec(),
-        last_series_id: last_series_id.0.to_vec(),
-        dictionary_len: dictionary.len() as u64,
-        row_index_len: row_index_len as u64,
-        rows_len: blocks.iter().map(|block| block.len() as u64).sum(),
-        min_ingest_hour: part.min_ingest_hour,
-        max_ingest_hour: part.max_ingest_hour,
-        hour_sources: part
-            .hour_sources
-            .iter()
-            .map(|sources| RollupHourSources {
-                content_hash: sources.iter().map(|hash| hash.to_vec()).collect(),
-            })
-            .collect(),
-    };
+    let header = part_header(
+        part,
+        &PartShape {
+            series_count: series.len() as u32,
+            first_series_id,
+            last_series_id,
+            dictionary_len: dictionary.len() as u64,
+            row_index_len,
+            rows_len: blocks.iter().map(|block| block.len() as u64).sum(),
+        },
+    );
     let mut bytes = write_envelope(
         ROLLUP_PART_MAGIC,
         ROLLUP_PART_FORMAT_VERSION,
@@ -473,7 +618,7 @@ pub(super) fn encode_with(
     let row_index_start = bytes.len();
     let row_index_offset = row_index_start as u64;
     bytes.extend_from_slice(&series_count);
-    let mut offset = row_index_offset + row_index_len as u64;
+    let mut offset = row_index_offset + row_index_len;
     for (s, block) in series.iter().zip(&blocks) {
         bytes.extend_from_slice(&s.series.series_id.0);
         bytes.extend_from_slice(&offset.to_le_bytes());
@@ -496,7 +641,7 @@ pub(super) fn encode_with(
         dictionary_offset,
         dictionary_len: dictionary.len() as u64,
         row_index_offset,
-        row_index_len: row_index_len as u64,
+        row_index_len,
     };
     Ok(EncodedRollupPart { bytes, part_ref })
 }

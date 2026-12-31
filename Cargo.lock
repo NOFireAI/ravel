@@ -4756,6 +4756,7 @@ dependencies = [
  "ravel-logseg",
  "ravel-memory",
  "ravel-object-store",
+ "ravel-promql",
  "ravel-proto",
  "ravel-rspan",
  "ravel-segment",

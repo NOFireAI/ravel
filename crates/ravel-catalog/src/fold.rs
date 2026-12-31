@@ -8430,8 +8430,9 @@ pub async fn fetch_segment_names(
 
 /// One entry's segment, fetched whole with one GET, its footer opened and
 /// its identity checked, with the data object key it was read from: the
-/// fetch half of [`fetch_segment_names`].
-async fn fetch_segment_object(
+/// fetch half of [`fetch_segment_names`]. The bytes are not compared with the
+/// entry's content hash.
+pub(crate) async fn fetch_segment_object(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
     signal: Signal,

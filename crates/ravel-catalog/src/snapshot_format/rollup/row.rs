@@ -1,7 +1,7 @@
 //! Hour rows: the wire structs, their byte layout, and the validation both
 //! the encoder and the decoder run. A row means what the evaluator's hour
-//! statistics mean (`ravel_promql::hour_stats`), which this crate does not
-//! depend on.
+//! statistics mean (`ravel_promql::hour_stats`); `crate::rollup_build` converts
+//! one to the other.
 
 use ravel_segment::{HistogramSpan, ResetHint};
 
