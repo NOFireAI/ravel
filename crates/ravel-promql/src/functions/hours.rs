@@ -291,6 +291,7 @@ impl<'s, 'e> Answered<'s, 'e> {
         if self.served.float_row == FloatRow::AbsentOverTime {
             let mut samples = Vec::new();
             for window in windows {
+                ctx.check_deadline()?;
                 if self.is_absent(*window, ctx)? {
                     samples.push(RangeSample::scalar(window.eval_ts_ns, 1.0));
                 }
