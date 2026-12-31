@@ -29,6 +29,7 @@ use ravel_commit::keys::{
     maint_cursor_key, retention_tombstone_key, rewrite_record_key,
 };
 use ravel_fleet::claim::COMPACTION_CLAIMS_PREFIX;
+use ravel_fleet::gateway_workers::{GATEWAY_WORKERS_PREFIX, gateway_worker_key};
 use ravel_fleet::query_workers::{QUERY_WORKERS_PREFIX, query_worker_key};
 use ravel_fleet::worker_set::heartbeat_key;
 use ravel_object_store::external::probe::PROBE_PREFIX;
@@ -226,14 +227,16 @@ const NON_TENANT_WITNESS_KEYS: [&str; 7] = [
 /// what matters is that the key is the constructor's output and not a literal.
 const WITNESS_PROCESS_ID: u128 = 7;
 
-/// The two fleet heartbeat keys, built by the constructors the heartbeat
-/// writers and reapers themselves call: `heartbeat_key` for
+/// The three fleet registry keys, built by the constructors the record writers
+/// themselves call: `heartbeat_key` for
 /// `sys/maintain/workers/<process_id>` (`crates/ravel-fleet/src/worker_set.rs`,
-/// ADR-0065 decision 1) and `query_worker_key` for
+/// ADR-0065 decision 1), `query_worker_key` for
 /// `sys/query/workers/<process_id>` (`crates/ravel-fleet/src/query_workers.rs`,
-/// ADR-0071).
+/// ADR-0071) and `gateway_worker_key` for
+/// `sys/gateway/workers/<process_id>`
+/// (`crates/ravel-fleet/src/gateway_workers.rs`, ADR-5812 decision 4).
 ///
-/// These were literals in `NON_TENANT_WITNESS_KEYS` until issue #1975. A
+/// The first two were literals in `NON_TENANT_WITNESS_KEYS` until issue #1975. A
 /// literal is not evidence about the key a reaper deletes: it agrees with a
 /// pattern written against the same literal whether or not the code still
 /// builds that shape. `ravel-fleet` does not depend on `ravel-commit`, so
@@ -243,6 +246,7 @@ fn fleet_witness_keys() -> Vec<String> {
     vec![
         heartbeat_key(&process_id),
         query_worker_key(&process_id.to_string()),
+        gateway_worker_key(&process_id),
     ]
 }
 
@@ -2349,6 +2353,9 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
     // statements (key_epoch_put_grants_are_exactly_the_expected_statements),
     // and t/*/m/meta the metric metadata record the ingest metadata sink
     // writes (metric_metadata_record_is_written_by_gateway_and_read_by_query).
+    // sys/gateway/workers/* is this process's own registry record (ADR-5812
+    // decision 4), on the put axis alone
+    // (gateway_record_grants_are_a_gateway_put_and_a_maintain_list_and_delete).
     ExpectedRolePatterns {
         role: "gateway",
         list_prefixes: &[
@@ -2407,6 +2414,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/catalog/*/idx/*",
             "sys/tenancy",
             "sys/t/*",
+            "sys/gateway/workers/*",
             "t/*/m/meta",
             "t/*/ag/*",
             PROV_M_PATTERN,
@@ -2638,6 +2646,12 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
     // record and writes none. Asserted call by call by
     // maintain_template_covers_every_query_worker_reap_call.
     //
+    // sys/gateway/workers/* appears on the same two axes for the same reason:
+    // reap_dead_gateway_workers in crates/ravel-fleet/src/gateway_workers.rs
+    // LISTs the prefix and DELETEs each key past the reap horizon, and the
+    // gateway role can do neither (ADR-5812 decision 4). Asserted by
+    // gateway_record_grants_are_a_gateway_put_and_a_maintain_list_and_delete.
+    //
     // sys/maintain/memo/* appears on the list axis for the warm start, which
     // LISTs the prefix before it GETs each snapshot (both under the wider
     // sys/maintain/* read). Asserted by
@@ -2692,6 +2706,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "sys/maintain/memo/*",
             "sys/maintain/certify/*",
             "sys/query/workers/*",
+            "sys/gateway/workers/*",
             "quarantine/t/*/*/l0/*",
             "t/*/a/",
             "quarantine/t/*/a/",
@@ -2789,6 +2804,7 @@ const EXPECTED_PATTERNS: [ExpectedRolePatterns; 4] = [
             "t/*/catalog/*/idx/*",
             "sys/maintain/workers/*",
             "sys/query/workers/*",
+            "sys/gateway/workers/*",
             "quarantine/t/*/*/l0/*",
             "t/*/pq/t/*",
             "sys/maintain/certify/*",
@@ -4797,6 +4813,173 @@ fn maintain_template_covers_every_query_worker_reap_call() {
          section 1, HTTP DDL amendment); the maintain role reaps its dead \
          registrations. Grants: {query_deletes:?}"
     );
+}
+
+/// Every way `policy` departs from the grants on `sys/gateway/workers/`
+/// (ADR-5812 decision 4). The gateway role PUTs its own process's record
+/// (`GatewayWorker` in `crates/ravel-fleet/src/gateway_workers.rs`) and has no
+/// list, get or delete there. The maintain role lists the prefix and deletes
+/// from it (`reap_dead_gateway_workers`, which reads and writes no record). The
+/// admin role lists and reads it for `read_gateway_registry`, through its
+/// `sys/*` grants, and writes and deletes nothing there. The query role reaches
+/// it on no axis. A gateway or maintain pattern that reaches the record reaches
+/// no key outside the prefix.
+fn gateway_record_grant_defects(policy: &Policy) -> Vec<String> {
+    let role = policy.role;
+    let record = gateway_worker_key(&Uuid::from_u128(WITNESS_PROCESS_ID));
+    let (list, get, put, delete) = match role {
+        "gateway" => (false, false, true, false),
+        "maintain" => (true, false, false, true),
+        "admin" => (true, true, false, false),
+        _ => (false, false, false, false),
+    };
+    let outside: Vec<&String> = key_domain()
+        .iter()
+        .filter(|key| !key.starts_with(GATEWAY_WORKERS_PREFIX))
+        .collect();
+    assert!(!outside.is_empty(), "the key domain models no other key");
+
+    let mut defects = Vec::new();
+    for (axis, key, patterns, granted) in [
+        (
+            "LIST",
+            GATEWAY_WORKERS_PREFIX,
+            list_prefix_patterns(policy, Some("Allow")),
+            list,
+        ),
+        (
+            "GET",
+            record.as_str(),
+            key_patterns_for(policy, &["s3:GetObject"], Some("Allow")),
+            get,
+        ),
+        (
+            "PUT",
+            record.as_str(),
+            key_patterns_for(policy, &["s3:PutObject"], Some("Allow")),
+            put,
+        ),
+        (
+            "DELETE",
+            record.as_str(),
+            delete_key_patterns(policy, "Allow"),
+            delete,
+        ),
+    ] {
+        let reaching: Vec<&String> = patterns.iter().filter(|p| glob_matches(p, key)).collect();
+        if reaching.is_empty() == granted {
+            defects.push(format!(
+                "{role}: {axis} on {key} is {}, expected {granted}",
+                !granted
+            ));
+        }
+        if role == "admin" {
+            continue;
+        }
+        for pattern in reaching {
+            if let Some(other) = outside.iter().find(|other| glob_matches(pattern, other)) {
+                defects.push(format!("{role}: {axis} {pattern} also reaches {other}"));
+            }
+        }
+    }
+    defects
+}
+
+/// The four templates grant exactly what `gateway_record_grant_defects`
+/// describes, and that check is live: each of the three grants removed fails it,
+/// and so does each one widened to `sys/*`, the gateway given the list, the get
+/// or the delete, and the maintain role given the get or the put.
+#[test]
+fn gateway_record_grants_are_a_gateway_put_and_a_maintain_list_and_delete() {
+    for role in ALL_ROLES {
+        assert_eq!(
+            gateway_record_grant_defects(&load_policy(role)),
+            Vec::<String>::new()
+        );
+    }
+
+    const PATTERN: &str = "sys/gateway/workers/*";
+    let resource = |pattern: &str| serde_json::json!(format!("{BUCKET_KEY_PREFIX}{pattern}"));
+    // `sid`'s resources with the record's own pattern replaced, or added when
+    // the statement has none.
+    let resources = |role, sid, replacement: Option<&str>| {
+        template_with_statement_edit(role, sid, |stmt| {
+            if !stmt["Resource"].is_array() {
+                stmt["Resource"] = serde_json::json!([stmt["Resource"].take()]);
+            }
+            let all = stmt["Resource"].as_array_mut().expect("Resource array");
+            all.retain(|r| *r != resource(PATTERN));
+            all.extend(replacement.map(resource));
+        })
+    };
+    let prefixes = |role, sid, replacement: Option<&str>| {
+        template_with_statement_edit(role, sid, |stmt| {
+            let all = stmt["Condition"]["StringLike"]["s3:prefix"]
+                .as_array_mut()
+                .expect("s3:prefix array");
+            all.retain(|p| p != PATTERN);
+            all.extend(replacement.map(|p| serde_json::json!(p)));
+        })
+    };
+    let record = gateway_worker_key(&Uuid::from_u128(WITNESS_PROCESS_ID));
+    let on = |role: &str, axis: &str, key: &str, granted: bool| {
+        vec![format!(
+            "{role}: {axis} on {key} is {granted}, expected {}",
+            !granted
+        )]
+    };
+
+    let missing_or_extra = [
+        (
+            resources("gateway", "GatewayWrite", None),
+            on("gateway", "PUT", &record, false),
+        ),
+        (
+            prefixes("maintain", "MaintainList", None),
+            on("maintain", "LIST", GATEWAY_WORKERS_PREFIX, false),
+        ),
+        (
+            resources("maintain", "MaintainDelete", None),
+            on("maintain", "DELETE", &record, false),
+        ),
+        (
+            prefixes("gateway", "GatewayList", Some(PATTERN)),
+            on("gateway", "LIST", GATEWAY_WORKERS_PREFIX, true),
+        ),
+        (
+            resources("gateway", "GatewayRead", Some(PATTERN)),
+            on("gateway", "GET", &record, true),
+        ),
+        (
+            resources("gateway", "GatewayAdmissionDelete", Some(PATTERN)),
+            on("gateway", "DELETE", &record, true),
+        ),
+        (
+            resources("maintain", "MaintainRead", Some(PATTERN)),
+            on("maintain", "GET", &record, true),
+        ),
+        (
+            resources("maintain", "MaintainWrite", Some(PATTERN)),
+            on("maintain", "PUT", &record, true),
+        ),
+    ];
+    for (policy, want) in missing_or_extra {
+        assert_eq!(gateway_record_grant_defects(&policy), want);
+    }
+
+    for (axis, policy) in [
+        ("PUT", resources("gateway", "GatewayWrite", Some("sys/*"))),
+        ("LIST", prefixes("maintain", "MaintainList", Some("sys/*"))),
+        (
+            "DELETE",
+            resources("maintain", "MaintainDelete", Some("sys/*")),
+        ),
+    ] {
+        let defects = gateway_record_grant_defects(&policy);
+        assert_eq!(defects.len(), 1, "{defects:?}");
+        let wide = format!("{}: {axis} sys/* also reaches", policy.role);
+        assert!(defects[0].starts_with(&wide), "{defects:?}");
+    }
 }
 
 /// Assert every `role` pattern on `axis` that reaches `witness` reaches no key in

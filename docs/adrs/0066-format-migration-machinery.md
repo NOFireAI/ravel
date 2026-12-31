@@ -224,6 +224,7 @@ which fails if a new versioned message lands unclassified):
 | `IpcryptPolicyMarker` | never rewritten (CreateIfAbsent; `set-policy` replaces it under CAS with a body built from the local policy file, never from the stored bytes) | `sys/ipcrypt/policy` | {1} (row added by the ADR-4233 R1 rows amendment below) |
 | `AdmissionUsageSnapshot` | never rewritten (sole-writer Overwrite, fresh dump) | ADR-0057 snapshot, `PutMode::Overwrite` | {1} |
 | `WorkerHeartbeat` | never rewritten (sole-writer Overwrite, fresh dump) | ADR-0065 heartbeat, `PutMode::Overwrite` | **{2}** (version 2 adds the record MAC and version 1 is refused as `missing_mac`: ADR-3130 decision 2) |
+| `GatewayHeartbeat` | never rewritten (sole-writer Overwrite, fresh dump) | `sys/gateway/workers/<process_id>`, `PutMode::Overwrite`; no process writes the record yet | {1} (row added by ADR-5812 decision 4) |
 | `ProvisioningRecord` | **CAS-mutable** | `provisioning::append_generation`, `raise_format_floor` | **{1, 2, 3}** (3 read, not written: ADR-1746 Release A; 3 is written since the Release B amendment below; {1, 2, 3, 4} since the ADR-4233 R1 rows amendment below) |
 | `CompatRecord` | **CAS-mutable** | `sys/compat`, `compat::create_compat` then `update_compat` | {1} (row added by the ADR-4233 R1 rows amendment below) |
 | `TenantConfigRecord` | **CAS-mutable** | `tenant_config::set_tenant_config` | **{1, 2, 3}** (3 read, and written only behind the `StorageLayoutWrite` opt-in: ADR-2135's rollout opt-in amendment; {1, 2, 3, 4} since the ADR-4233 R1 rows amendment below) |
