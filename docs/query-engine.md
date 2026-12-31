@@ -844,7 +844,9 @@ over 4 MiB there is no wave (ADR-5480, first wave amendment;
 `the_wave_is_no_wider_than_the_get_permits`,
 `a_scan_with_no_wave_is_dealt_in_snapshot_order`). A scan whose limit is at
 least those rows has no wave
-(`a_scan_no_limit_can_end_early_keeps_its_order`). A unit names its segment
+(`a_scan_no_limit_can_end_early_keeps_its_order`).
+`stats.pruning.firstWaveSegments` reports the wave's width, 0 for none
+(`sql_response_carries_the_width_of_the_first_wave`). A unit names its segment
 by the snapshot index in every case
 (`a_partition_opens_its_wave_segment_then_its_snapshot_share`). Assigning
 whole segments removes both probe classes the plan-then-stripe
@@ -5886,6 +5888,15 @@ and block-level reported independently:
   threshold skipped was not opened and is not counted. The `scan` entry's
   `unplannedWireBytes` and `unplannedGetRequests` are the GETs of these
   opens.
+- `firstWaveSegments`: the width of the first wave of small objects each logs
+  scan chose, the scan's `first_wave_segments` counter, summed over every logs
+  scan in the plan. 0 means no scan had a wave: no limit could end one early,
+  one of a scan's `k` smallest objects was over 4 MiB, or the scan had a
+  confirmed TopK or took the plan pass. It is the width chosen and not the
+  number of objects opened, because a limit can fill before every partition
+  has opened its wave object (ADR-5480, first wave amendment;
+  `a_wave_object_that_leaves_the_fetch_unfilled_lifts_the_budget`,
+  `an_object_over_the_cap_among_the_smallest_leaves_a_wave_of_none`).
 - `wantedBytesSegments`: an object of two counts, `ranged` and `whole`: the
   segments the wanted-bytes rule decided, by how it read them. The segments
   opened before the estimate held eight are in neither. Both are zero while

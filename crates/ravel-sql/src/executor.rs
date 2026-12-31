@@ -1067,6 +1067,12 @@ pub struct SqlStats {
     /// scan in the plan. Counted with or without a TopK; zero for a
     /// statement on the whole-segment fast path, which publishes no unit.
     pub unplanned_segments_opened: u64,
+    /// Segments in the first wave each logs scan chose (ADR-5480, first wave
+    /// amendment): each scan's `first_wave_segments` counter, summed over
+    /// every logs scan in the plan. It is the width of the wave, not a count
+    /// of segments opened: a limit can fill before every partition has opened
+    /// its wave segment. A scan with no wave adds 0.
+    pub first_wave_segments: u64,
     /// What the wanted-bytes rule decided and measured over the successful
     /// attempt's logs scans (ADR-2677, wanted-bytes amendment). The GETs it
     /// issued are in [`ScanWireSplit::wanted`].
@@ -1530,6 +1536,7 @@ struct BlockCounts {
     threshold_units_fetched: u64,
     threshold_units_decoded: u64,
     unplanned_segments_opened: u64,
+    first_wave_segments: u64,
     wanted_bytes: crate::WantedBytesStats,
     plan_route: LogsPlanRoute,
     scan_wire: ScanWireSplit,
@@ -1565,21 +1572,24 @@ struct BlockCounts {
 /// `segments_pruned_by_stats` / `blocks_skipped_by_threshold` /
 /// `segments_skipped_by_threshold` / `blocks_skipped_before_fetch` /
 /// `threshold_units_fetched` / `threshold_units_decoded` /
-/// `segments_unplanned` / the eight [`LogsPlanRoute`] names /
-/// `threshold_unit_wire_bytes` /
+/// `segments_unplanned` / `first_wave_segments` / the twelve
+/// [`LogsPlanRoute`] names / `threshold_unit_wire_bytes` /
 /// `threshold_unit_get_requests` / `unplanned_wire_bytes` /
-/// `unplanned_get_requests` / `int_values_buffers` /
+/// `unplanned_get_requests` / the five [`WantedReads`] names / the nine
+/// [`crate::WantedBytesStats`] names / `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
 /// `contains_cells_tested` / `str_cells_validated` /
 /// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
-/// scan's `histogram_series_skipped`. Only `LogsScanExec` publishes the first
-/// thirty names (crate::logs_scan) and only `RsegScanExec` the last
-/// (crate::scan), so each sum is that scan's total however the optimizer
-/// nested it, and a plan carrying neither scan contributes nothing. The
-/// `segments_pruned_by_key_index` and `blocks_pruned_by_key_index` sums come
-/// from both `SpansScanExec` (crate::spans_scan) and `LogsScanExec` the same
-/// way, and the `segments_answered_from_stamp` and
+/// scan's `histogram_series_skipped`. `LogsScanExec` (crate::logs_scan)
+/// publishes the first forty-nine names, alone but for `rowpath_batches` and
+/// `columnar_batches`, and only `RsegScanExec` the last (crate::scan), so each
+/// sum is its scans' total however the optimizer nested them, and a plan
+/// carrying none of them contributes nothing. The `rowpath_batches`,
+/// `columnar_batches`, `segments_pruned_by_key_index` and
+/// `blocks_pruned_by_key_index` sums come from both `SpansScanExec`
+/// (crate::spans_scan) and `LogsScanExec` the same way, and the
+/// `segments_answered_from_stamp` and
 /// `segments_answered_from_cstat` sums from `MetadataOnlyExec`
 /// (crate::metadata_agg) alone. Reads the counters the nodes already
 /// maintain rather than counting a second time.
@@ -1611,6 +1621,7 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.threshold_units_fetched += sum("threshold_units_fetched");
         counts.threshold_units_decoded += sum("threshold_units_decoded");
         counts.unplanned_segments_opened += sum("segments_unplanned");
+        counts.first_wave_segments += sum("first_wave_segments");
         counts.plan_route = LogsPlanRoute {
             sub_bound_segments: counts.plan_route.sub_bound_segments
                 + sum(crate::logs_scan::METRIC_SUB_BOUND_SEGMENTS),
@@ -3503,6 +3514,7 @@ impl SqlExecutor {
                     stats.threshold_units_fetched = blocks.threshold_units_fetched;
                     stats.threshold_units_decoded = blocks.threshold_units_decoded;
                     stats.unplanned_segments_opened = blocks.unplanned_segments_opened;
+                    stats.first_wave_segments = blocks.first_wave_segments;
                     stats.wanted_bytes = blocks.wanted_bytes;
                     stats.plan_route = blocks.plan_route;
                     stats.int_values_buffers = blocks.int_values_buffers;
