@@ -423,7 +423,7 @@ other build would then have to skip the comparison; and stating the response
 floor once in `docs/reference/mcp.md` in place of once per tool row, which
 would remove 12 of the 26 allows and leave the other 14 unchecked.
 
-As built on 2026-12-31: 8 rows for `ravel-mcp` and 5 for `ravel-sql`, and 511
+As built on 2026-12-31: 8 rows for `ravel-mcp` and 5 for `ravel-sql`, and 514
 pins and 188 allows over 30 documents.
 
 Refs: #5829

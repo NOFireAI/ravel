@@ -564,8 +564,9 @@ Defaults and floors:
   `budget.actual` counts the catalog resolve only: the metric metadata
   and tenant configuration reads are not counted, and every page says so
   in `warnings`.
-- `ravel_find_labels`: at most 2,000 segments admitted for label
-  resolution, fewer when your `max_segments` is lower. It
+- `ravel_find_labels`: at most
+  2,000 <!-- pin: const:mcp.find_labels.resolution_segments --> segments
+  admitted for label resolution, fewer when your `max_segments` is lower. It
   takes no `max_rows`, and a page is bounded by bytes alone. A page cut
   short reports through `presentation.bytes_cap_hit` and
   `presentation.rows_omitted`. A page with `bytes_cap_hit` false is the
