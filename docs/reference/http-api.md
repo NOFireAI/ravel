@@ -591,8 +591,10 @@ nothing under `span`. The names of stored attributes are not listed. `limit`,
 | `status` | `error`, `ok` and `unset`, with type `keyword`. No object is read |
 | anything else | None. `metrics.note` says that the tag's values are not enumerated. No object is read |
 
-- `q` is a filter as [search](#tempo-search) takes it. Only spans that match
-  it give values. A `q` outside the subset is a 400 on every tag.
+- `q` is a filter as [search](#tempo-search) takes it. For
+  `resource.service.name` and `name`, only spans that match it give values. It
+  does not filter the values of `status`. A `q` outside the subset is a 400 on
+  every tag.
 - `limit` is 1 to 5,000 on both tag routes, and 1,000 when absent. When more
   values exist, `metrics.truncated` is `true`.
 - `start` and `end` are as for search, and are checked on every tag. For

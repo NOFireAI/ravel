@@ -1,20 +1,21 @@
 name: interop-nightly
 
-# Nightly home for the four #[ignore] Docker-backed interop tests under
+# Nightly home for the five #[ignore] Docker-backed interop tests under
 # services/ravel-server/tests/ (issue #1716):
 #
 #   remote_write_prometheus_e2e.rs: real_prometheus_rw1_remote_write_is_queryable,
 #                                    real_prometheus_rw2_remote_write_is_queryable
 #   flight_sql_e2e.rs:               flight_sql_against_rustfs_returns_rows_and_isolates_tenants
 #   otap_collector_e2e.rs:           real_collector_otelarrow_export_is_queryable
+#   grafana_tempo_e2e.rs:            grafana_reads_traces_and_searches_from_ravel
 #
 # None of these run in ci.yml: each needs a real Docker daemon pulling a real
 # third-party image, which is exactly what `#[ignore]` and the in-process
-# sibling suites (remote_write.rs, flight_sql.rs, otap_grpc.rs) exist to avoid
-# paying on every push and pull request. GitHub-hosted `ubuntu-latest` runners
+# sibling suites (remote_write.rs, flight_sql.rs, otap_grpc.rs, tempo_api.rs)
+# exist to avoid paying on every push and pull request. GitHub-hosted `ubuntu-latest` runners
 # carry a usable Docker daemon and network egress that the fleet executors this
 # repo also runs on do not (see each test file's module doc), so this lane is
-# the only place these four tests execute at all.
+# the only place these five tests execute at all.
 #
 # Not a required check and not gated on any PR: triggers are `schedule` and
 # `workflow_dispatch` only, matching the house style in fuzz-nightly.yml and
@@ -33,7 +34,7 @@ on:
 # granted on the `report` job alone, which is the only job that files or
 # comments on the tracking issue and the only job that runs no third-party
 # code (fuzz-nightly.yml's split, and for the same reason: `interop` runs
-# dependency build scripts, cargo-fetched crates, and three third-party Docker
+# dependency build scripts, cargo-fetched crates, and five third-party Docker
 # images, all with the job's token in the environment).
 permissions:
   contents: read
@@ -43,14 +44,14 @@ jobs:
     runs-on: ubuntu-latest
     # Every step below executes third-party code with the job's token in the
     # environment: dependency build scripts for the `flight-sql`/`otap`
-    # feature graph and four pulled Docker images (Prometheus, RustFS, the AWS
-    # CLI, the OTel Collector Contrib distribution). `persist-credentials:
+    # feature graph and five pulled Docker images (Prometheus, RustFS, the AWS
+    # CLI, the OTel Collector Contrib distribution, Grafana). `persist-credentials:
     # false` on the checkout keeps that token out of .git/config where any of
     # that code could read it.
     permissions:
       contents: read
     # Cold feature build (flight-sql pulls in ravel-sql/datafusion, otap pulls
-    # in ravel-otap/arrow) plus three image pulls and four Docker-backed
+    # in ravel-otap/arrow) plus five image pulls and five Docker-backed
     # tests; generous headroom over the warm-cache steady state.
     timeout-minutes: 45
     steps:
@@ -74,39 +75,42 @@ jobs:
           # would be fine too; matching ci.yml's condition anyway keeps the
           # rule in one place.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # One nextest invocation covers all four tests: each of the three test
+      # One nextest invocation covers all five tests: each of the four test
       # binaries here contains only the ignored test(s) named in the header
       # comment above (two in remote_write_prometheus_e2e, one each in the
-      # other two), so `--run-ignored all` runs exactly those four and nothing
+      # other three), so `--run-ignored all` runs exactly those five and nothing
       # else, with no `-E` filter needed to exclude some other default test.
       # `flight-sql` and `otap` are both required: flight_sql_e2e.rs is
       # `#![cfg(feature = "flight-sql")]` and otap_collector_e2e.rs is
-      # `#![cfg(feature = "otap")]`; remote_write_prometheus_e2e.rs carries no
+      # `#![cfg(feature = "otap")]`. grafana_tempo_e2e.rs is
+      # `#![cfg(feature = "sql")]`, which `flight-sql` implies;
+      # remote_write_prometheus_e2e.rs carries no
       # feature gate and is unaffected by either being on.
       # `--no-capture` surfaces each test's own progress output (container
       # startup, health-check polling) in the log; `--color never` overrides
       # cargo's default TTY-detected coloring so the pass-count grep in the
       # next step is not fed ANSI escapes around the digits and words of the
       # summary line (see ci.yml's contract-suite steps for the same rule).
-      - name: Run the four Docker-backed interop tests
+      - name: Run the five Docker-backed interop tests
         run: |
           set -o pipefail
           cargo nextest run --locked -p ravel-server --features flight-sql,otap \
             --test remote_write_prometheus_e2e \
             --test flight_sql_e2e \
             --test otap_collector_e2e \
+            --test grafana_tempo_e2e \
             --run-ignored all --no-capture --color never 2>&1 \
             | tee interop-output.txt
-      # nextest's summary reads e.g. "4 tests run: 4 passed, 0 skipped" (see
+      # nextest's summary reads e.g. "5 tests run: 5 passed, 0 skipped" (see
       # ci.yml's contract-suite steps for the same libtest-vs-nextest wording
       # note). Grepping the tee'd file rather than trusting `cargo nextest`'s
       # own exit code catches the same class of silent miss those steps guard
       # against: a build that skips a test through some feature-gate mistake
-      # would still exit 0 with fewer than four tests reported.
-      - name: Assert the four interop tests ran
+      # would still exit 0 with fewer than five tests reported.
+      - name: Assert the five interop tests ran
         run: |
-          if ! grep -qE "4 tests run: 4 passed" interop-output.txt; then
-            echo "::error::interop-nightly did not report 4 tests run: 4 passed"
+          if ! grep -qE "5 tests run: 5 passed" interop-output.txt; then
+            echo "::error::interop-nightly did not report 5 tests run: 5 passed"
             exit 1
           fi
 
@@ -172,14 +176,16 @@ jobs:
 
           - Run: $run_url
 
-          This lane runs the four \`#[ignore]\` Docker-backed interop tests
+          This lane runs the five \`#[ignore]\` Docker-backed interop tests
           under services/ravel-server/tests/ (remote_write_prometheus_e2e.rs's
           two Prometheus remote-write tests, flight_sql_e2e.rs's RustFS Flight
-          SQL test, otap_collector_e2e.rs's OTel Collector OTAP test) with
+          SQL test, otap_collector_e2e.rs's OTel Collector OTAP test,
+          grafana_tempo_e2e.rs's Grafana Tempo data source test) with
           \`cargo nextest run --run-ignored all\`, against pinned mirror
           images (quay.io/prometheus/prometheus, ghcr.io/rustfs/rustfs,
           public.ecr.aws/aws-cli/aws-cli,
-          ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib).
+          ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib,
+          mirror.gcr.io/grafana/grafana).
           A failure here means a real interop regression, an expired image
           pin, or a Docker/network problem on the runner.
 

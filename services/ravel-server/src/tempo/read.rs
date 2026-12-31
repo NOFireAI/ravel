@@ -205,7 +205,7 @@ impl Reads {
 
     /// What the finished statements left, `None` before the first.
     /// `max_segments` stays whole: it bounds the snapshot one statement may
-    /// resolve, and both resolve the same one.
+    /// resolve, and each statement resolves its own.
     fn budgets_left(&self) -> Option<RequestBudgets> {
         if self.phases.is_empty() {
             return None;

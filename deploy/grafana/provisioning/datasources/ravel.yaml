@@ -5,7 +5,11 @@
 # Grafana directly. Grafana appends `/api/v1/query` (etc.) to the URL, so the
 # URL is the base only.
 #
-# SECURITY: the bearer token below is a fixed development credential
+# The second datasource reads the traces of the same tenant through Ravel's
+# Tempo routes, which are under /tempo. The first one links an exemplar to it by
+# the exemplar's `trace_id` label (docs/guides/correlation.md).
+#
+# SECURITY: the bearer token below, in both datasources, is a fixed development credential
 # (`demo-token`, matching ravel-server's --tenant-token in the compose file). It
 # is checked in on purpose, in the same class as the RustFS dev secret; it is not
 # for any network-reachable deployment.
@@ -25,5 +29,19 @@ datasources:
       # the Prometheus buildinfo endpoint it does not serve.
       prometheusType: Prometheus
       timeInterval: 10s
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: ravel-traces
+    secureJsonData:
+      httpHeaderValue1: Bearer demo-token
+
+  - name: Ravel traces
+    uid: ravel-traces
+    type: tempo
+    access: proxy
+    url: http://ravel-server:4318/tempo
+    editable: true
+    jsonData:
+      httpHeaderName1: Authorization
     secureJsonData:
       httpHeaderValue1: Bearer demo-token

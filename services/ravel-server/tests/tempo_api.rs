@@ -1692,7 +1692,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `(phase, requests)` of each read, in order. Every read moved bytes.
+/// `(phase, requests)` of each read, in order. Each must report `wireBytes`,
+/// whatever its value.
 fn phases(answer: &Value) -> Vec<(String, u64)> {
     items(&answer["metrics"]["phases"], |phase| {
         assert!(phase["wireBytes"].as_u64().is_some(), "{phase}");
