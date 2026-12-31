@@ -302,7 +302,11 @@ this order:
    ravel-server holds its byte charge meanwhile. The write then routes on the
    view the read installed, by the same two rules (younger than `C`, or inside
    its grace window), or is refused with `StaleProvisioningView`. It does not
-   start another read.
+   start another read. The read it joined can be older than the write: after a
+   store recovers, such a write still waits for that read's store request to
+   be answered or time out.
+
+Writes that wait for one read go on in the order they arrived.
 
 The horizon does not depend on why the read is missing: a read that failed and
 one that has not answered leave the router with the same cached view and the
