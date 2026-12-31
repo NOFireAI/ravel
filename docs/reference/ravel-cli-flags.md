@@ -419,7 +419,7 @@ Activate a family's next write version (ADR-4233 decision 3), CASing the active 
 | `--activated-by` |  | `operator` | The operator identity recorded in `activated_by` |
 | `--alert-rule-tenant` |  | none | A tenant hash named by the alert rules file whose lease is parked on an rlog activation even before it holds an alert key. Repeatable |
 | `--clock-skew-allowance` |  | `1m` | The deployment's clock skew allowance. A humantime duration |
-| `--family` |  | required | The family to activate: rseg, rlog, rspan, a catalog family, a record family, or didx |
+| `--family` |  | required | The family to activate: rseg, rlog, rspan, a catalog family, a record family, didx, or rollup. Do not activate catalog-head at 3 or rollup at 1 on this build: nothing in it uses them, and neither can be undone |
 | `--json` |  | off | Emit the report as JSON |
 | `--pre-baseline-processes-terminated` |  | off | Attest that every pre-baseline (v0.33.x) process is terminated (ADR-4233 decision 4). Required; recorded in `activated_by` |
 | `--version` |  | required | The version to activate, exactly one above the current active one |

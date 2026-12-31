@@ -1,5 +1,6 @@
 //! Computes the metrics rollup of one UTC event day from its source segments
-//! (ADR-0118 decision (a)): [`build_rollup_day`]. No production code calls it.
+//! (ADR-0118 decision (a)): [`build_rollup_day`], which
+//! [`crate::Catalog::build_rollups`] runs for each day it chooses.
 //!
 //! `source` fetches and holds the sources and decodes one series' runs;
 //! `rows` turns the merged samples into hour rows and the rows into parts.
@@ -171,6 +172,58 @@ pub enum RollupBuildError {
     RoundTrip { key: String },
 }
 
+/// What a caller of [`crate::Catalog::build_rollups`] can do about a build that
+/// failed, without reading the error's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollupBuildFailure {
+    /// The memory budget refused `requested` bytes, with `reserved` of `limit`
+    /// held.
+    Memory {
+        requested: u64,
+        reserved: u64,
+        limit: u64,
+    },
+    /// The store did not return the source under `key`. `not_found` when it
+    /// says there is no such object.
+    Store { key: String, not_found: bool },
+    /// The sources are corrupt, contradict their snapshot entries or each
+    /// other, or are of a format this build does not read. `key` is `None` when
+    /// it takes more than one source to see it.
+    Source { key: Option<String> },
+    /// The object under `key` names another tenant.
+    ForeignTenant { key: String },
+    /// None of the above: a snapshot entry or a rollup part breaks the format, a
+    /// part did not decode to what was encoded, or the build task ended early.
+    Other,
+}
+
+impl RollupBuildError {
+    pub(crate) fn failure(&self) -> RollupBuildFailure {
+        match self {
+            Self::Memory(refused) => RollupBuildFailure::Memory {
+                requested: refused.requested,
+                reserved: refused.reserved,
+                limit: refused.limit,
+            },
+            Self::Store { key, source } => RollupBuildFailure::Store {
+                key: key.clone(),
+                not_found: matches!(source, StoreError::NotFound),
+            },
+            Self::Source { key, .. }
+            | Self::ContentHashMismatch { key }
+            | Self::EntryMismatch { key, .. } => RollupBuildFailure::Source {
+                key: Some(key.clone()),
+            },
+            Self::EntriesDisagree { .. }
+            | Self::LabelsDisagree { .. }
+            | Self::Merge { .. }
+            | Self::HourRow { .. } => RollupBuildFailure::Source { key: None },
+            Self::IsolationBreach { key } => RollupBuildFailure::ForeignTenant { key: key.clone() },
+            Self::Format(_) | Self::RoundTrip { .. } => RollupBuildFailure::Other,
+        }
+    }
+}
+
 impl From<MemoryExhausted> for RollupBuildError {
     fn from(refused: MemoryExhausted) -> Self {
         RollupBuildError::Memory(refused)
@@ -265,9 +318,23 @@ pub async fn build_rollup_day<'a>(
     parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
     limits: RollupBuildLimits,
 ) -> Result<RollupDayBuild, RollupBuildError> {
-    let chosen = select_day_sources(day, parts)?;
     let mut cost = RollupBuildCost::default();
-    let built = build(store, budget, tenant, day, chosen, limits, &mut cost).await;
+    build_rollup_day_costed(store, budget, tenant, day, parts, limits, &mut cost).await
+}
+
+/// [`build_rollup_day`], which leaves what it did in `cost` when it fails too.
+pub(crate) async fn build_rollup_day_costed<'a>(
+    store: &dyn ObjectStoreBackend,
+    budget: &Arc<MemoryBudget>,
+    tenant: &TenantHash,
+    day: u32,
+    parts: impl IntoIterator<Item = (&'a SnapshotPartRef, &'a [SnapshotEntry])>,
+    limits: RollupBuildLimits,
+    cost: &mut RollupBuildCost,
+) -> Result<RollupDayBuild, RollupBuildError> {
+    let chosen = select_day_sources(day, parts)?;
+    let built = build(store, budget, tenant, day, chosen, limits, cost).await;
+    let cost = *cost;
     match built {
         Ok((day, parts, charge)) => Ok(RollupDayBuild::Built(Box::new(BuiltRollupDay {
             day,

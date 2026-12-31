@@ -4,10 +4,9 @@
 //! manifest (`.rroot`, [`encode_rollup_manifest`]) names the parts of every
 //! day. `docs/catalog-and-mvcc.md`, "Rollup objects", is the normative layout.
 //!
-//! A fold decodes the manifest its HEAD names and encodes one with fewer days
-//! when it drops some. [`crate::build_rollup_day`] encodes parts and has no
-//! production caller; no production code encodes a first manifest, and no query
-//! reads either object.
+//! [`crate::Catalog::build_rollups`] encodes parts and the manifests that name
+//! them. A fold decodes the manifest its HEAD names and encodes one with fewer
+//! days when it drops some. No query reads either object.
 //!
 //! Neither object is compressed, so the bytes are a function of the input
 //! alone and every range the manifest or the row index gives is a range of the
@@ -31,9 +30,10 @@ pub use manifest::{
 };
 pub(crate) use part::PartSizeBound;
 pub use part::{
-    DecodedRollupCatalog, EncodedRollupPart, RollupPart, RollupPartRef, RollupRowIndexEntry,
-    RollupSeries, RollupSeriesRows, decode_rollup_part, decode_rollup_series_rows,
-    encode_rollup_part, rollup_coverage_digest,
+    DecodedRollupCatalog, DecodedRollupPartHeader, EncodedRollupPart, RollupPart, RollupPartRef,
+    RollupRowIndexEntry, RollupSeries, RollupSeriesRows, decode_rollup_part,
+    decode_rollup_part_header, decode_rollup_series_rows, encode_rollup_part,
+    rollup_coverage_digest,
 };
 pub use row::{
     RollupFloatRow, RollupFloatSample, RollupHistogram, RollupHistogramRow, RollupHistogramSample,

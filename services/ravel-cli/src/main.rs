@@ -2677,7 +2677,9 @@ enum CompatCommand {
     /// and to buckets it first touches after the activation.
     Activate {
         /// The family to activate: rseg, rlog, rspan, a catalog family, a
-        /// record family, or didx.
+        /// record family, didx, or rollup. Do not activate catalog-head at 3
+        /// or rollup at 1 on this build: nothing in it uses them, and neither
+        /// can be undone.
         #[arg(long)]
         family: String,
         /// The version to activate, exactly one above the current active one.

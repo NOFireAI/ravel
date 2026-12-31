@@ -30,8 +30,8 @@ t/<tenant_hash>/catalog/<signal>/HEAD                                    head po
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.npost         name postings (immutable)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.cstat         column statistics (immutable; ADR-0850, ADR-0942, ADR-1413)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.kidx          per-part key-index leaf (immutable; ADR-2707)
-t/<tenant_hash>/catalog/m/idx/<day>.<hash16>.rday                        rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; nothing PUTs one yet, see "Rollup objects")
-t/<tenant_hash>/catalog/m/idx/<watermark>.<hash16>.rroot                 rollup manifest (immutable; ADR-0118; a fold writes a shorter one when it drops a day, none writes the first, see "Rollup objects")
+t/<tenant_hash>/catalog/m/idx/<day>.<hash16>.rday                        rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; PUT by `Catalog::build_rollups`, which no server path calls yet, see "Rollup objects")
+t/<tenant_hash>/catalog/m/idx/<watermark>.<hash16>.rroot                 rollup manifest (immutable; ADR-0118; PUT by `Catalog::build_rollups`, which no server path calls yet, and by a fold that drops a day, see "Rollup objects")
 t/<tenant_hash>/pq/grants                                               Parquet table location grants record (CAS whole-record replace, format_version 1; ADR-2040 D1)
 t/<tenant_hash>/pq/t/<table>/v/<version:020>.pqm                        Parquet table manifest version (CreateIfAbsent, immutable, newest version is the table; ADR-2040 D1)
 t/<tenant_hash>/ag/<agent_id>/head                                      Ravel Agents HEAD (CreateIfAbsent once, then CAS whole-record replace, format_version 1, never deleted; the ADR-0066 R1 CAS-mutable exception per ADR-3331 decision 3; ADR-3331 decision 2)
@@ -2729,7 +2729,8 @@ stamps, returns 3 exactly when the HEAD names a rollup manifest
 (`SnapshotHead` field 14, "Rollup objects" below), whether or not a part
 ref carries a retired hour; otherwise 2 when some part ref carries a
 retired hour, and 1 when none does
-(`head_version_is_three_exactly_when_rollups_are_named`). A fold writes 3
+(`head_version_is_three_exactly_when_rollups_are_named`). The first HEAD at 3
+is a build pass's ("Rollup objects" below). A fold writes 3
 only over a HEAD that already names a manifest, and asks the `sys/compat`
 policy for it separately (`HEAD_FOLD_MAX_WRITE_VERSION` is 2;
 `carrying_a_manifest_needs_catalog_head_three_and_other_folds_do_not`).
@@ -2962,17 +2963,19 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 
 **What exists.** This build has the HEAD field, both codecs, the key helpers
 (`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
-activation family and its gate (`ravel_catalog::compat::rollup_gate`), and a
-function that computes the parts of a day, `ravel_catalog::build_rollup_day`
-(below). Nothing calls that function or the gate, and no production code
-encodes a first manifest. The one rollup object a production path PUTs is a
-manifest with fewer days than the one HEAD already names, by a fold (below).
+activation family and its gate (`ravel_catalog::compat::rollup_gate`), a
+function that computes the parts of a day, `ravel_catalog::build_rollup_day`,
+and the build pass that chooses days, stores their parts and names them,
+`Catalog::build_rollups` (both below). The pass is a library call: no server
+path, schedule or command makes it, so on a running deployment the one rollup
+object a path PUTs is a manifest with fewer days than the one HEAD already
+names, by a fold (below), and no query reads a rollup.
 The catalog sweep and the erasure completion check, both in ravel-maintain,
 GET the manifest that a HEAD names, and no `.rday` part. `ravel-cli catalog
 inspect` GETs the manifest and the header of each part it lists, and
 `ravel-cli erase status` GETs the manifest when a legal hold reaches the
-catalog. Two paths publish a
-HEAD that names a manifest, and only over one that already did. The fold
+catalog. Three paths publish a HEAD that names a manifest: a build pass, and,
+over a HEAD that already named one, the next two. The fold
 carries the manifest forward as described below. The key-index rebuild
 (`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
 version 3 stay when that HEAD had them
@@ -2982,8 +2985,7 @@ resolve accepts a HEAD that names a manifest and ignores the field
 
 **What this build does under a HEAD that names a manifest.** The fold, the
 catalog sweep and the erasure completion check read the manifest. They take the
-branches below only under a HEAD that names one, and no code path of this build
-names a first one:
+branches below only under a HEAD that names one:
 
 - A fold that writes a HEAD carries the manifest forward and leaves out the
   days it can no longer vouch for (ADR-0118 decision (d) rules 4, 6 and 7,
@@ -3094,7 +3096,7 @@ names a first one:
 **How a day's parts are computed.** `ravel_catalog::build_rollup_day` takes one
 day and the snapshot parts one HEAD names, reads the day's source segments and
 returns the encoded parts, the `RollupDay` a manifest would list, and what the
-build cost. It PUTs nothing and has no production caller.
+build cost. It PUTs nothing; `Catalog::build_rollups` below calls it.
 
 - **Sources.** The entries the rule below gives for the day's 24 hours, each
   object read with one GET. The digests of the returned day come from the same
@@ -3134,11 +3136,165 @@ build cost. It PUTs nothing and has no production caller.
 
 - **What the caller checks.** The function cannot see a pending erasure
   request, whether the day is settled, or whether `sys/compat`
-  lets this build write rollup objects. Exemplars are not part of a rollup, and
+  lets this build write rollup objects. `Catalog::build_rollups` decides all
+  three. Exemplars are not part of a rollup, and
   the function does not read them.
 - **Memory.** It holds the source objects' bytes and catalogs, the samples of
   one series, and the open part, charged to the caller's memory budget, and
   never the decoded samples of the day (`a_day_is_never_materialised`).
+
+**The build pass.** `Catalog::build_rollups` is one pass over one tenant's
+metrics: it chooses days, builds each with `build_rollup_day` on a blocking
+thread, PUTs the parts, and names the days with a HEAD write of its own. Its
+report lists the days considered, built, named and dropped, why each other day
+was skipped, and the requests and bytes of each kind.
+
+- **Gate.** `rollup_gate` answers first: `rollup` active at 1 and
+  `catalog-head` at 3. Closed, for whatever reason, the pass issues no request
+  (`a_closed_gate_issues_no_request`).
+- **Which days.** A day is considered when an entry of HEAD is a source of it
+  and the manifest does not list it, or lists it with other sources. Of those
+  it builds the days that are settled, within the limits below
+  (`a_day_is_not_built_before_it_is_settled` has the cases of rules 1, 3 and 4):
+
+  1. *Sealed.* The hour that holds the day's end plus `max_ingest_lag`, and the
+     last ingest hour that holds a source, are at or below both HEAD's watermark
+     and the hour the seal margin alone reaches at the pass's clock, so an hour
+     an operator sealed early and a fold still holds open counts as not sealed.
+     The override `skip_ingest_lag_wait` leaves out the first of the two hours
+     and changes no other rule.
+  2. *Not retired.* No ingest hour between the lowest and the highest that hold
+     a source is in `retired_hours`
+     (`a_day_whose_ingest_range_holds_a_retired_hour_is_not_built`), and the
+     first instant of the event day plus the tenant's retention is not past at
+     the pass's clock. The second half is there because a metrics fold removes a
+     retired bucket's entries and HEAD then does not say that there were any
+     (`a_retired_source_bucket_drops_the_day_and_never_rebuilds`). Retention
+     takes a bucket once its newest event is past, and a source in the last
+     ingest hour of the day before can have one minutes into the day
+     (`a_day_past_the_retention_of_its_first_instant_is_not_named_again`). The
+     rule also leaves out a day of backfilled samples older than the retention.
+  3. *No erasure request.* No listed request can erase a sample of the day. A
+     request counts while its record is listed, also when its `.done` exists
+     (`a_listed_request_with_a_done_still_blocks_its_day`). Its window holds its
+     start and not its end, and an unset side is open; the day is left-open and
+     right-closed (`a_request_overlaps_the_days_its_window_reaches`).
+  4. *Compacted, or too small to be.* No bucket that holds a source lists a
+     retention tombstone, and each lists a compaction or rewrite record or fewer
+     commit records that the compactor would take as inputs than
+     `min_compaction_inputs` (`a_bucket_too_small_to_compact_is_settled`). The
+     count is of the bucket's LIST, not of HEAD's entries, and leaves out the
+     records the store stamped at or after the bucket's late-commit cutoff, as
+     the compactor's plan does with its fence on
+     (`the_builder_and_the_compactor_agree_on_a_bucket_too_small_to_compact`).
+     The minimum is a field of the request. Pass the compactor's value; another
+     value costs a rebuild, never an answer, since the digests decide what is
+     named. A bucket of late records alone has no input and is settled. A bucket
+     that compaction refuses for a reason its listing does not show, such as
+     inputs it cannot write, looks like one compaction has not reached, and keeps
+     its days raw. So does a bucket that lists no record
+     (`a_bucket_that_lists_no_record_is_not_settled`).
+
+- **Limits.** The days that pass rules 1 to 3 are taken in order from the
+  request's `start_day` to the newest and then on from the oldest. Rule 4 is
+  judged bucket by bucket, one LIST walk after the other, and a day's listing
+  ends at its first unsettled bucket
+  (`one_unsettled_bucket_of_several_keeps_the_day_raw`). A day it refuses does
+  not count towards `max_days`
+  (`a_refused_day_does_not_count_and_a_shared_bucket_is_listed_once`); a day
+  whose build fails does. After `max_bucket_lists` LIST requests no further
+  bucket is listed, except for the first day the pass judges, so a day with more
+  buckets than the limit can complete. The first day a limit cuts off, and
+  every day after it in that order, is skipped as `OverLimit` or `ListLimit`,
+  and the report returns that first day as `next_start_day`
+  (`the_day_limit_takes_the_oldest_first`,
+  `the_list_limit_cuts_a_day_off_and_the_next_pass_starts_there`). The caller
+  passes it to the next pass. Without it, days whose builds fail in every pass
+  could use up `max_days` each time
+  (`a_day_that_always_fails_does_not_keep_the_others_from_being_named`). It is
+  kept in memory only: a caller that loses it starts at the oldest day.
+
+- **Storing.** Each part is PUT create-if-absent. A part that is already there
+  is read and compared: the same bytes are used
+  (`an_existing_part_with_the_right_bytes_is_adopted`), other bytes are neither
+  named nor overwritten and the day is skipped
+  (`a_damaged_object_under_the_key_is_not_adopted`). A store error while one
+  day's buckets are listed, or a failure while it is built or stored, skips that
+  day (`a_failure_of_one_day_does_not_stop_the_others`). A bucket listing that
+  returns a key outside the bucket ends the pass. A failed build carries a
+  typed cause beside its text: a memory refusal, a store error, a corrupt or
+  unreadable source, a source of another tenant, or none of these, with the
+  object's key where one object is at fault
+  (`a_build_failure_names_its_cause`). A failure on HEAD, a
+  snapshot part, the manifest, the tenant config or the erasure listing ends the
+  pass with an error (`a_failure_of_head_the_manifest_or_the_erasure_listing_ends_the_pass`).
+- **Naming.** One HEAD write a pass, for all its days. An attempt GETs HEAD,
+  reads the manifest it names as a fold does, lists the stored parts whether or
+  not HEAD names a manifest
+  (`a_first_manifest_does_not_name_a_part_the_sweep_deleted`), lists the erasure
+  requests after that, and judges every day, the built ones and the listed ones, against that
+  HEAD's own entries by the fold's test
+  (`naming_recomputes_every_day_against_the_head_it_writes`). A built day that a
+  request now overlaps is left out
+  (`a_request_acknowledged_between_the_build_and_the_naming_drops_the_day`).
+  Then it PUTs the manifest and CASes a copy of that HEAD in which only
+  `rollups`, `folder_id` and `format_version` differ
+  (`naming_changes_only_the_reference_the_writer_id_and_the_version`). A lost
+  CAS repeats all of it but the builds, at most eight times
+  (`a_pass_that_loses_every_cas_gives_up`). When the days stay the same nothing
+  is written (`a_settled_day_is_built_and_named`).
+- **A HEAD version must not come back.** The erasure completion check takes a
+  changed HEAD version to mean that a fold which listed before the change loses
+  its CAS (ADR-4747). On a store whose versions derive from content that needs
+  bytes no earlier HEAD had. A naming write keeps `created_unix_ns`, which the
+  server's fold scheduler reads as the time of the last fold, so it takes a
+  fresh `folder_id` for each attempt (`no_naming_write_restores_an_earlier_head`,
+  `a_fold_in_flight_across_two_naming_writes_cannot_publish_a_stale_entry`). The
+  caller passes the source of ids; one it hands out twice in a call fails the
+  pass (`an_id_handed_out_twice_is_refused`).
+- **Cost.** `the_requests_of_a_built_day_are_exact` pins it for a pass over a
+  HEAD that names a manifest, `the_requests_of_a_first_naming_are_exact` for one
+  over a HEAD that names none, each with one built day and one CAS attempt.
+  `B` is the number of source buckets, `S` of source objects, `R` of listed
+  erasure requests, `C` of `.csnap` parts, `D` of the day's rollup parts. A LIST
+  is a walk, one request for each page.
+
+  | Request | HEAD names a manifest | HEAD names none |
+  |---|---|---|
+  | GET of HEAD | 2 | 2 |
+  | GET of a `.csnap` part | C | C |
+  | GET of the manifest | 2 | 0 |
+  | LIST of `idx/` | 2 | 1 |
+  | GET of the tenant config | 1 | 1 |
+  | LIST of `del/` | 2 | 2 |
+  | GET of an erasure request | 2 R | 2 R |
+  | LIST of a source bucket | B | B |
+  | GET of a source object | S | S |
+  | PUT of a rollup part | D | D |
+  | PUT of the manifest | 1 | 1 |
+  | PUT of HEAD | 1 | 1 |
+
+  Each further CAS attempt reads HEAD, its changed `.csnap` parts, the manifest
+  it names, `idx/` and `del/` again, and repeats the two last PUTs. When the
+  manifest it writes has the bytes of one already stored, a GET of that object
+  follows the PUT.
+
+  Buckets are listed for the days that pass rules 1 to 3 and are reached within
+  the limits, each bucket once a pass. A day that is not settled costs at least
+  one LIST in every pass that judges it, unless the pass has already found one
+  of its buckets unsettled for an earlier day. `max_bucket_lists` bounds the sum,
+  but for the first day judged and the pages of the last walk. For a tenant with
+  365 days (`the_lists_of_a_pass_over_a_year_are_exact`):
+
+  | The 365 days | LISTs of buckets | Other LISTs |
+  |---|---|---|
+  | all listed in the manifest and current | 0 | one walk of `idx/` |
+  | none settled, HEAD names no manifest, no limit reached | 365, one a day | one walk of `del/` |
+  | none settled, HEAD names no manifest, `max_bucket_lists` at 100 | 100 | one walk of `del/` |
+
+  In the last two rows the first bucket of each day is the unsettled one. A day
+  whose first unsettled bucket is its `n`th costs `n`. A pass that considers no
+  day costs the GETs of HEAD, its parts and the manifest and one walk of `idx/`.
 
 **Which entries an event hour is computed from.** One function answers this for
 the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`

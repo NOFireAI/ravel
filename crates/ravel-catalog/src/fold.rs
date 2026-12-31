@@ -58,6 +58,11 @@ use crate::tenant_config::DeclaredTypedColumn;
 
 mod count_index_refs;
 use count_index_refs::CountIndexRefs;
+mod rollup_builder;
+pub use rollup_builder::{
+    RequestTally, RollupDaySkip, RollupPassCost, RollupPassError, RollupPassFailure,
+    RollupPassReport, RollupPassRequest,
+};
 mod rollup_carry;
 mod series_index;
 pub use series_index::SeriesIndexOverCapPart;
@@ -569,6 +574,9 @@ const NEWER_PART_PEEK_PREFIX_LEN: u64 = 4096;
 pub(crate) struct RequestCounters {
     list_requests: u64,
     get_requests: u64,
+    /// Object bytes the GETs of HEAD, of a snapshot part and of a rollup
+    /// manifest returned. The other GETs in `get_requests` are not in it.
+    catalog_get_bytes: u64,
     pub(crate) put_requests: u64,
     pub(crate) key_index_ranged_gets: u64,
     pub(crate) key_index_bytes_read: u64,
@@ -4788,7 +4796,8 @@ impl Catalog {
     ///
     /// `now_ns` and `folder_id` are always caller-supplied: this crate never
     /// reads a clock or generates randomness. `folder_id` should be a fresh
-    /// UUIDv4 per folder process start (proto/ravel/catalog.proto,
+    /// UUIDv4 per folder process start, and `now_ns` a new reading for each
+    /// fold: together they make HEAD's bytes new (proto/ravel/catalog.proto,
     /// `SnapshotHead.folder_id`).
     ///
     /// Compaction and retention are folded in from the same per-bucket
@@ -6993,6 +7002,7 @@ impl Catalog {
         match self.store().get(head_key, GetRange::Full).await {
             Ok(got) => {
                 counters.get_requests += 1;
+                counters.catalog_get_bytes += got.data.len() as u64;
                 match snapshot_format::decode_head(&got.data) {
                     Ok(head) => Ok(HeadState::Valid {
                         head: Box::new(head),
@@ -7114,6 +7124,7 @@ impl Catalog {
     ) -> Result<ChargedEntries, CatalogError> {
         let got = self.store().get(&part_ref.key, GetRange::Full).await?;
         counters.get_requests += 1;
+        counters.catalog_get_bytes += got.data.len() as u64;
         self.decode_part_bytes(tenant, part_ref, &got.data)
     }
 
@@ -8438,13 +8449,38 @@ pub(crate) async fn fetch_segment_object(
     signal: Signal,
     entry: &SnapshotEntry,
 ) -> Result<(String, Bytes, ravel_segment::FooterLocation), PostingsBuildError> {
+    let (data_key, expected) = segment_object_identity(tenant, signal, entry)?;
+    let (data, location) = fetch_segment_at(store, &data_key, &expected).await?;
+    Ok((data_key, data, location))
+}
+
+/// The second half of [`fetch_segment_object`]: one GET of the object at
+/// `data_key`, its footer opened and its identity checked.
+pub(crate) async fn fetch_segment_at(
+    store: &dyn ObjectStoreBackend,
+    data_key: &str,
+    expected: &ExpectedIdentity,
+) -> Result<(Bytes, ravel_segment::FooterLocation), PostingsBuildError> {
+    let got = store.get(data_key, GetRange::Full).await?;
+    let location = ravel_segment::open_from_full(&got.data, ReaderLimits::default())?;
+    ravel_segment::check_identity(&location.footer, expected)?;
+    Ok((got.data, location))
+}
+
+/// The key of the data object `entry` names, and the identity its footer has
+/// to carry.
+pub(crate) fn segment_object_identity(
+    tenant: &TenantHash,
+    signal: Signal,
+    entry: &SnapshotEntry,
+) -> Result<(String, ExpectedIdentity), PostingsBuildError> {
     let content_hash: [u8; 32] = entry
         .content_hash
         .as_slice()
         .try_into()
         .map_err(|_| PostingsBuildError::BadContentHashLen(entry.content_hash.len()))?;
 
-    let (data_key, expected) = if entry.level == 0 {
+    if entry.level == 0 {
         let writer_id_bytes: [u8; 16] = entry
             .writer_id
             .as_slice()
@@ -8467,7 +8503,7 @@ pub(crate) async fn fetch_segment_object(
             writer_epoch: entry.writer_epoch,
             writer_seq: entry.writer_seq,
         };
-        (data_key, expected)
+        Ok((data_key, expected))
     } else {
         let input_set_hash: [u8; 32] = entry
             .writer_id
@@ -8492,13 +8528,8 @@ pub(crate) async fn fetch_segment_object(
             writer_epoch: 0,
             writer_seq: 0,
         };
-        (data_key, expected)
-    };
-    let got = store.get(&data_key, GetRange::Full).await?;
-
-    let location = ravel_segment::open_from_full(&got.data, ReaderLimits::default())?;
-    ravel_segment::check_identity(&location.footer, &expected)?;
-    Ok((data_key, got.data, location))
+        Ok((data_key, expected))
+    }
 }
 
 /// The distinct `__name__` values of a segment held whole: the decode half
@@ -12623,31 +12654,34 @@ pub(crate) mod tests {
         }
 
         // The clock is fixed at `now`, within the view's horizon of every fold.
-        let policed = async |hour: u32| {
-            let now = now_at_seal(hour);
-            let view = refreshed_compat_view(
-                Arc::new(MemoryStore::new()),
-                now,
-                Some(&BASELINE_CATALOG_VERSIONS),
-            )
-            .await;
-            let catalog = Catalog::new(store.clone(), kidx_config())
-                .expect("catalog")
-                .with_compat_policy(Some(view));
-            let report = catalog
-                .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
-                .await
-                .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
-            assert!(!report.no_op, "hour {hour}");
-            read_signal_head(store.as_ref(), Signal::Logs).await
-        };
-        let first = policed(DAY_D + 25).await;
-        assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1);
+        for active in [2, 3] {
+            let store = OpLogStore::empty();
+            declare_user_id_key_index(store.as_ref()).await;
+            publish_retire_fixture(store.as_ref()).await;
+            let mut versions = BASELINE_CATALOG_VERSIONS;
+            versions[0] = (compat::FAMILY_CATALOG_HEAD, active);
+            let policed = async |hour: u32| {
+                let now = now_at_seal(hour);
+                let view =
+                    refreshed_compat_view(Arc::new(MemoryStore::new()), now, Some(&versions)).await;
+                let catalog = Catalog::new(store.clone(), kidx_config())
+                    .expect("catalog")
+                    .with_compat_policy(Some(view));
+                let report = catalog
+                    .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
+                    .await
+                    .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
+                assert!(!report.no_op, "hour {hour}");
+                read_signal_head(store.as_ref(), Signal::Logs).await
+            };
+            let first = policed(DAY_D + 25).await;
+            assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1, "{active}");
 
-        publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
-        publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
-        let second = policed(DAY_D + 26).await;
-        assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2);
+            publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
+            publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
+            let second = policed(DAY_D + 26).await;
+            assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2, "{active}");
+        }
     }
 
     #[test]
@@ -25866,6 +25900,7 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod refold_without_advance;
+    mod rollup_builder;
     mod rollup_carry;
     mod series_index;
 }

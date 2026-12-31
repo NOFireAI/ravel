@@ -7354,7 +7354,9 @@ Surface: 132 constructs over 276 corpus entries in 10 corpus files.
 
 This matrix documents what the evaluator does today, for each range-vector
 function: whether its value over a window can be rebuilt bit for bit from
-per-hour sufficient statistics. No rollup object exists, and requests with
+per-hour sufficient statistics. `Catalog::build_rollups` can store such
+statistics as rollup objects (ADR-0118), but no server path, schedule or command
+of this build calls it and no query reads one. Requests with
 `min_commit_token` read raw whatever the matrix says (ADR-3694 decision 8).
 
 The test is `crates/ravel-promql/tests/exact_hour_statistics.rs`. It splits

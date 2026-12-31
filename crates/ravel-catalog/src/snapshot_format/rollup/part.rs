@@ -646,9 +646,46 @@ pub(super) fn encode_with(
     Ok(EncodedRollupPart { bytes, part_ref })
 }
 
-/// Decodes and validates a whole rollup part. Every byte is untrusted and
-/// every byte lies under a checksum this checks.
-pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError> {
+/// The header of a rollup part, checked. What a manifest's [`RollupPartRef`]
+/// does not carry: the tenant, the sources and the row bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedRollupPartHeader {
+    pub tenant_hash: [u8; 16],
+    /// UTC event day, unix days.
+    pub day: u32,
+    pub min_ingest_hour: u32,
+    pub max_ingest_hour: u32,
+    /// As [`RollupPart::hour_sources`].
+    pub hour_sources: Vec<Vec<[u8; 32]>>,
+    pub series_count: u32,
+    pub first_series_id: SeriesId,
+    pub last_series_id: SeriesId,
+    /// Bytes of the envelope with its header and checksum: where the
+    /// dictionary starts.
+    pub dictionary_offset: u64,
+    pub dictionary_len: u64,
+    pub row_index_len: u64,
+    pub rows_len: u64,
+}
+
+impl DecodedRollupPartHeader {
+    /// Bytes of the whole object, or `None` when the declared sections pass
+    /// `u64`.
+    pub fn object_len(&self) -> Option<u64> {
+        self.dictionary_offset
+            .checked_add(self.dictionary_len)?
+            .checked_add(self.row_index_len)?
+            .checked_add(self.rows_len)
+    }
+}
+
+/// Decodes and validates the header of a rollup part from the object's first
+/// bytes: at least those before its dictionary, whose offset the manifest
+/// gives ([`RollupPartRef::dictionary_offset`]). Bytes after them are not
+/// looked at. The header's checksum covers every byte this reads.
+pub fn decode_rollup_part_header(
+    bytes: &[u8],
+) -> Result<DecodedRollupPartHeader, RollupFormatError> {
     let (header, dictionary_start) = read_envelope(
         "rollup part",
         ROLLUP_PART_MAGIC,
@@ -667,7 +704,6 @@ pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError>
     )?;
     check_day(header.day)?;
     check_ingest_hours(header.min_ingest_hour, header.max_ingest_hour)?;
-    let tenant_hash = fixed("tenant_hash", &header.tenant_hash)?;
     let hour_sources = header
         .hour_sources
         .iter()
@@ -677,18 +713,28 @@ pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError>
         })
         .collect::<Result<Vec<Vec<[u8; 32]>>, _>>()?;
     check_sources(&hour_sources)?;
+    Ok(DecodedRollupPartHeader {
+        tenant_hash: fixed("tenant_hash", &header.tenant_hash)?,
+        day: header.day,
+        min_ingest_hour: header.min_ingest_hour,
+        max_ingest_hour: header.max_ingest_hour,
+        hour_sources,
+        series_count: header.series_count,
+        first_series_id: SeriesId(fixed("first_series_id", &header.first_series_id)?),
+        last_series_id: SeriesId(fixed("last_series_id", &header.last_series_id)?),
+        dictionary_offset: dictionary_start as u64,
+        dictionary_len: header.dictionary_len,
+        row_index_len: header.row_index_len,
+        rows_len: header.rows_len,
+    })
+}
 
+/// Decodes and validates a whole rollup part. Every byte is untrusted and
+/// every byte lies under a checksum this checks.
+pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError> {
+    let header = decode_rollup_part_header(bytes)?;
     let size = bytes.len() as u64;
-    let dictionary_offset = dictionary_start as u64;
-    let row_index_offset = dictionary_offset
-        .checked_add(header.dictionary_len)
-        .ok_or(RollupFormatError::Truncated)?;
-    let rows_offset = row_index_offset
-        .checked_add(header.row_index_len)
-        .ok_or(RollupFormatError::Truncated)?;
-    let end = rows_offset
-        .checked_add(header.rows_len)
-        .ok_or(RollupFormatError::Truncated)?;
+    let end = header.object_len().ok_or(RollupFormatError::Truncated)?;
     if end > size {
         return Err(RollupFormatError::Truncated);
     }
@@ -697,14 +743,14 @@ pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError>
     }
     let blake3 = *blake3::hash(bytes).as_bytes();
     let part_ref = RollupPartRef {
-        key: rollup_part_object_key(&TenantHash(tenant_hash), header.day, &blake3),
+        key: rollup_part_object_key(&TenantHash(header.tenant_hash), header.day, &blake3),
         blake3,
         size,
-        first_series_id: SeriesId(fixed("first_series_id", &header.first_series_id)?),
-        last_series_id: SeriesId(fixed("last_series_id", &header.last_series_id)?),
-        dictionary_offset,
+        first_series_id: header.first_series_id,
+        last_series_id: header.last_series_id,
+        dictionary_offset: header.dictionary_offset,
         dictionary_len: header.dictionary_len,
-        row_index_offset,
+        row_index_offset: header.dictionary_offset + header.dictionary_len,
         row_index_len: header.row_index_len,
     };
     let range = |range: Range<u64>| {
@@ -731,11 +777,11 @@ pub fn decode_rollup_part(bytes: &[u8]) -> Result<RollupPart, RollupFormatError>
         })
         .collect::<Result<Vec<_>, RollupFormatError>>()?;
     Ok(RollupPart {
-        tenant_hash,
+        tenant_hash: header.tenant_hash,
         day: header.day,
         min_ingest_hour: header.min_ingest_hour,
         max_ingest_hour: header.max_ingest_hour,
-        hour_sources,
+        hour_sources: header.hour_sources,
         series,
     })
 }

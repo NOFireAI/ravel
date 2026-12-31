@@ -640,7 +640,9 @@ every other read cost is reported, and the MetricsBench read-back reads
 
 (Rules 6 to 8, for a named object the sweep has deleted or the fold
 cannot use, are in the absent-object amendment below. Rule 3's adoption
-gains a check there.)
+gains a check there. The builder correction below changes rules 1 and 2: the
+builder names days with a HEAD write of its own and not in the fold's next
+edition, and a bucket too small to compact needs no compaction record.)
 
 **Rule.**
 
@@ -703,7 +705,8 @@ it touches and so makes every rollup over those hours stale until rebuilt.
 (The rule for a tombstoned bucket and the text of task A1 are settled in
 the build-now amendment below. What "pending" means in rule 2, and how
 long the tier reads raw under rule 6, are fixed in the absent-object
-amendment below.)
+amendment below. The overlap test of rule 2 is in the builder correction
+below.)
 
 A rollup row holds sample values verbatim (the min and max folds, the
 first, last and second-last samples) and sums from which a value can be
@@ -810,7 +813,8 @@ A1, which follows ADR-4747's own rules.
 
 ### (f) Retention and late data
 
-(How the fold applies rule 1 is in the fold reading correction below.)
+(How the fold applies rule 1 is in the fold reading correction below, and how
+the builder applies rules 1 and 3 in the builder correction below.)
 
 **Rule.**
 
@@ -2582,3 +2586,142 @@ another tenant is an isolation breach (ADR-0050 section 2) and fails the
 fold.
 
 Refs: #5731, #5723
+
+## Correction (2026-12-31, #5790): the builder names a day with a HEAD write of its own
+
+<!-- amendment-applies: sections="(d) Build, supersession and sweep|(e) Erasure and legal hold|(f) Retention and late data" pointer="builder correction" -->
+
+Task R4b built decision (d) rules 1 to 3 as a library call,
+`Catalog::build_rollups` (`crates/ravel-catalog/src/fold/rollup_builder.rs`).
+No server path calls it yet. Decided by the session that runs the epic, not by
+the owner.
+
+**What changes in rule 1.** The rule has the fold name a built day in its next
+HEAD edition. That edition can be an hour away, because a fold whose watermark
+did not move writes no HEAD, and the built day would have to be kept in memory
+from one fold to the next. The builder instead reads HEAD, builds, PUTs the
+parts and the manifest, and CASes a copy of the HEAD that is current then. The
+copy differs in field 14, `folder_id` and the format version its content gives,
+and in nothing else
+(`naming_changes_only_the_reference_the_writer_id_and_the_version`). The model
+of the absent-object amendment checked this form.
+
+It costs one HEAD write for each pass that names or drops a day, whatever the
+number of days, and none for a pass that changes nothing. A fold in flight at
+that moment loses its CAS and lists again.
+
+**What stays.** The digests are recomputed for every day, built or listed,
+against the entries of the HEAD the write replaces, and a day that differs is
+left out (`naming_recomputes_every_day_against_the_head_it_writes`). A lost CAS
+repeats the read of HEAD, of the manifest, of the erasure requests and the
+judgement, and not the builds.
+
+**A HEAD version must not come back.** The first-sight rule of ADR-4747 lets
+`.done` be written once HEAD's version differs from the one first seen, because
+a fold that listed before the rewrite then loses its CAS. On a store that
+derives a version from the bytes, two writes that change only field 14 could
+bring the first version back: one names a day, a later one leaves it out again
+because its part is gone, and the bytes are the first ones. The fold in flight
+wins its CAS and publishes the entry of an object the rewrite superseded, after
+`.done` (`a_head_put_back_byte_for_byte_admits_a_stale_fold_after_done`, which
+copies HEAD by hand and shows the case). So every CAS attempt of a naming write
+carries a fresh `folder_id`
+(`no_naming_write_restores_an_earlier_head`,
+`a_fold_in_flight_across_two_naming_writes_cannot_publish_a_stale_entry`).
+`created_unix_ns` is not touched: the server's `head_is_fresh` reads it as the
+time of the last fold, and a new value would make the scheduler skip folds.
+No reader decides on `folder_id`: `ravel-cli` prints it, and
+`canonical_head_digest` zeroes it before it hashes. The builder itself compares
+it with a new id, to refuse a repeat. The rule for all writers of HEAD is in ADR-4747's
+HEAD writer correction.
+
+The crate makes no randomness, so the caller passes the source of ids. One that
+comes back within a call, or that HEAD carries already, fails the pass
+(`an_id_handed_out_twice_is_refused`). A repeat across two calls is not detected.
+
+**A request acknowledged after the listing.** An attempt reads HEAD and then
+lists the erasure requests. A request that lands after that listing is not seen,
+and the manifest can name a day that holds its value. `.done` still waits, with
+the one exception below: the
+request's rewrite supersedes an object, HEAD names that object until a fold
+takes the rewrite up, and the completion check withholds `.done` while it does.
+A naming write adds no entry, so it cannot end that wait. The fold that takes
+the rewrite up changes the day's digests and drops the day in the same CAS, or
+loses to the naming write, reads HEAD again and drops it then
+(`a_request_acknowledged_after_the_last_listing_holds_its_done`).
+
+The exception is a source bucket that retention tombstones after the pass listed
+it. The completion check judges no tombstoned bucket, so `.done` can be written
+while HEAD still names the bucket's entries and a day built from them. Decision
+(e) rule 4 states this gap for a rollup day, and ADR-4747 accepts it for the
+entries (residual 18). The day goes when a fold takes the tombstone up. The
+builder's own listing refuses a bucket that is tombstoned by then
+(`one_unsettled_bucket_of_several_keeps_the_day_raw`).
+
+**How the builder reads the rules that left room.**
+
+1. *Rule (d) 2 (i) and (f) 3, sealed.* An hour is sealed when it is at or below
+   HEAD's watermark and at or below the hour the seal margin alone reaches at
+   the pass's clock. An operator's seal can raise the watermark past hours a
+   fold still holds open. The override of (f) 3 leaves out the wait for
+   `max_ingest_lag` and keeps the rest.
+2. *Rule (d) 2 (ii), compacted. This correction changes the rule.* As written,
+   every bucket that holds a source needs its compaction record. The compactor
+   writes none for a bucket with fewer inputs than `min_compaction_inputs` (2 by
+   default), so a quiet shard would have kept its days raw for good. The clause
+   is there to avoid building a day twice; exactness comes from the digests. The
+   rule is now: a sealed source bucket without a tombstone is settled when its
+   listing holds a compaction or rewrite record, or fewer commit records that the
+   compactor would take as inputs than its minimum
+   (`a_bucket_too_small_to_compact_is_settled`,
+   `the_builder_and_the_compactor_agree_on_a_bucket_too_small_to_compact`). The
+   count is of the LIST and not of HEAD's entries, which can lack a record that
+   landed after the fold. A commit record that the late-commit fence keeps out
+   of every plan (ADR-4561 R2) is not counted, so a bucket of late records alone
+   is settled. The caller passes the minimum. A value other than the compactor's,
+   or a compactor that runs with its late-commit fence off and so compacts late
+   records too, costs a rebuild and changes no answer. Two kinds of bucket stay unsettled
+   although no compaction record comes: one the compactor refuses for a reason
+   its listing does not show, such as inputs it cannot write, and one whose
+   listing holds no record at all
+   (`a_bucket_that_lists_no_record_is_not_settled`).
+3. *Rule (e) 2, the overlap.* A request overlaps a day when its own window can
+   hold a sample of the left-open day. `bucket_may_overlap`, which the rule
+   names, answers for an ingest bucket and would block days the request cannot
+   reach. A request is pending while its record is listed, also beside its
+   `.done` (`a_listed_request_with_a_done_still_blocks_its_day`).
+4. *Rule (f) 1, a day at the end of its retention.* "Not rebuilt" cannot be
+   read off HEAD alone. A metrics fold without key-index leaves removes the
+   entries of a tombstoned bucket and records no retired hour, so HEAD shows the
+   day with fewer sources and nothing else. The builder also leaves out a day
+   once its first instant plus the tenant's retention is past
+   (`a_retired_source_bucket_drops_the_day_and_never_rebuilds`). That leaves out
+   days whose samples were older than the retention when they arrived. The end
+   of the day's first ingest hour would be too late a bound: retention retires a
+   bucket once its newest event is past, and an ingest hour before the day can
+   hold a source whose newest event is minutes into it
+   (`a_day_past_the_retention_of_its_first_instant_is_not_named_again`). A
+   bucket retired for another reason than the current retention, such as a
+   retention raised after the tombstone, is not seen.
+5. *Rule (d) 3, the key is taken by other bytes.* The day is skipped and the key
+   reported. The object is not overwritten, so the day stays raw until the sweep
+   deletes it.
+
+**A day that fails must not stop the others.** Rule (d) 1 bounds the days of a
+pass. Taken oldest first, the same days would use up that bound in every pass
+when their builds always fail, as over a corrupt source, and no newer day would
+be built. The request therefore names the day to begin at, the pass goes on from
+the oldest day after the newest, and the report names the first day a limit cut
+off (`a_day_that_always_fails_does_not_keep_the_others_from_being_named`). The
+caller keeps that day in memory. A second limit bounds the LISTs of source
+buckets; the first day a pass judges may exceed it, so a day with more buckets
+than the limit can still be built
+(`the_list_limit_cuts_a_day_off_and_the_next_pass_starts_there`).
+
+**A part that is gone.** Each naming attempt lists the stored parts, whether HEAD
+names a manifest or not, and leaves out a built day whose part is not there
+(`a_first_manifest_does_not_name_a_part_the_sweep_deleted`). The sweep can still
+delete a part between that listing and the CAS; the absent-object amendment
+covers a named object that is gone.
+
+Refs: #5790, #5723

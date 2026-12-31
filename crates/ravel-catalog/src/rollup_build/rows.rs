@@ -230,7 +230,8 @@ impl<'a> PartWriter<'a> {
             .push(self.budget.reserve(encoded.bytes.len() as u64)?);
         cost.encoded_bytes += encoded.bytes.len() as u64;
         self.parts.push(encoded);
-        self.open.series.clear();
+        // A cleared vector keeps its buffer, which no reservation would cover.
+        self.open.series = Vec::new();
         self.open_charge.clear();
         self.open_bytes = 0;
         self.size = PartSizeBound::new(&self.open);
