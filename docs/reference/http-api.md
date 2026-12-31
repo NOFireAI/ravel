@@ -1161,7 +1161,7 @@ Every section carries `status`:
 | `not_distributed_query` | This process runs without `--distributed-query`. |
 | `not_read_yet` | No registry read, or no discovery cycle, has finished since the process started. |
 | `store_error` | The object store failed or refused the latest read. `error` holds the text. |
-| `cycle_panicked` | `ownership` only. The latest discovery cycle of the maintenance loop panicked. `error` is a fixed sentence that points to the process log. |
+| `cycle_panicked` | `ownership` only. The latest discovery cycle of the maintenance loop panicked. `error` is a fixed sentence that points to the process's stderr. |
 
 An `ok` or `degraded` section also carries `read_unix_ns`, the time of the read
 its content comes from, and `age_ns`, the age of that read when the answer was
@@ -1264,7 +1264,7 @@ enumeration, or `unavailable` when there is none, with the reason
 `cycle_panicked`. If the cycle had finished its own enumeration before it
 panicked, the section shows that one. The loop restarts after the panic, and
 the next cycle that lists the tenants makes the section `ok` again. The panic
-message is in the process log and not in the answer, and
+message is on the process's stderr and not in the answer, and
 `ravel_maintain_loop_panics_total` on `/metrics` counts those cycles.
 
 With `tenant_hash`, `tenant` holds the hash, `unknown_tenant` and `units`. Each
