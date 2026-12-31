@@ -3590,10 +3590,10 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///
 /// A request whose window overlaps nothing live here, none of whose rewrites'
 /// superseded objects HEAD still names, and that step 4 does not hold, is not
-/// blocked. A `.done` is
-/// safe for a request only when NO in-scope bucket blocks it. So a request over
-/// an hour the fold's reconcile window no longer reaches completes only after
-/// a fold re-lists that hour; with no fold of that hour it stays pending.
+/// blocked. A `.done` is safe for a request only when NO in-scope bucket blocks
+/// it. So a request over an hour the fold's reconcile window no longer reaches
+/// completes only after a fold re-lists that hour; with no fold of that hour it
+/// stays pending.
 ///
 /// A bucket the gate may not judge yet ([`crate::may_judge_completion`]: not
 /// sealed, or under the late-commit fence not yet plannable) is handled before
@@ -3617,11 +3617,11 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///
 /// This entry point builds a fresh [`SnapshotReachability`] per call. So each
 /// call that reaches the HEAD check, and each for metrics that leaves a request
-/// open, issues one HEAD GET, up to one GET of
-/// every snapshot part HEAD names (every one when a chain is gated and the
-/// answer is clear) and, for a metrics request the entry check left open under
-/// a HEAD that names a rollup manifest, one GET of it, and a pass
-/// over N such buckets of one tenant and signal reads HEAD N times. The chain
+/// open, issues one HEAD GET, up to one GET of every snapshot part HEAD names
+/// (every one when a chain is gated and the answer is clear) and, for a metrics
+/// request the entry check left open under a HEAD that names a rollup manifest,
+/// one GET of it, and a pass over N such buckets of one tenant and signal reads
+/// HEAD N times. The chain
 /// gather adds, per call, one LIST of the bucket's commit prefix, one GET of
 /// each compaction and rewrite record listed, one of each record a chain walk
 /// reaches, and one of the commit record of each raw input those records
@@ -4259,10 +4259,9 @@ impl ErasureFirstSights {
 /// One bucket gathered by [`gather_erasure_completion`] for
 /// [`judge_erasure_completion`]: the served-set answer, the chains to gate
 /// with their target request ids, the requests the rollup condition is judged
-/// for, the heads
-/// (the rewrite records the chain gather read that no other of them names as
-/// superseded), whether the gather determined those heads, and the stamp drawn
-/// after the gather's last LIST returned.
+/// for, the heads (the rewrite records the chain gather read that no other of
+/// them names as superseded), whether the gather determined those heads, and the
+/// stamp drawn after the gather's last LIST returned.
 #[derive(Debug, Clone)]
 pub struct GatheredErasureCompletion {
     bucket: Bucket,
