@@ -14,6 +14,7 @@
 //! holds only their sum, so the rows under the matrix's condition refuse a row
 //! with two or more.
 
+mod answer;
 mod float;
 mod histogram;
 mod verdict;
@@ -23,10 +24,16 @@ use ravel_types::Sample;
 use crate::histogram::FloatHistogram;
 use crate::source::HistogramSample;
 
+pub use answer::{
+    Hour, HourAnswer, HourData, HourFault, HourRequest, HourSeries, HourSource, touched_hours,
+    whole_hours,
+};
+pub(crate) use answer::{check_hours, window_segments};
 pub use float::{FloatHourRow, FloatSegment, combine_float};
+pub(crate) use histogram::last_two;
 pub use histogram::{HistogramHourRow, HistogramSegment, SchemaFamily, combine_histogram};
-pub(crate) use verdict::is_matrix_selector;
 pub use verdict::{FloatRow, HISTOGRAM_FORMS, HistogramForm, RollupVerdict, float_verdict};
+pub(crate) use verdict::{SERVED_QUANTILE, ServedCall, is_matrix_selector};
 
 /// One hour in nanoseconds.
 pub const HOUR_NS: i64 = 3_600_000_000_000;

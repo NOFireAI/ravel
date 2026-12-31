@@ -517,11 +517,19 @@ pub(crate) fn instant_value_hist_type_warning(
     samples: &[TimedHistogram],
     is_rate: bool,
 ) -> Option<InstantHistTypeWarning> {
-    if samples.len() < 2 {
+    let [.., (prev_ts, previous), (last_ts, last)] = samples else {
         return None;
-    }
-    let (last_ts, last) = &samples[samples.len() - 1];
-    let (prev_ts, previous) = &samples[samples.len() - 2];
+    };
+    hist_pair_type_warning((*prev_ts, previous), (*last_ts, last), is_rate)
+}
+
+/// [`instant_value_hist_type_warning`] for a window's last two histograms, the
+/// only ones it depends on.
+pub(crate) fn hist_pair_type_warning(
+    (prev_ts, previous): (i64, &FloatHistogram),
+    (last_ts, last): (i64, &FloatHistogram),
+    is_rate: bool,
+) -> Option<InstantHistTypeWarning> {
     if last_ts - prev_ts == 0 {
         return None;
     }
