@@ -9,7 +9,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use super::read::{self, Metrics, Reads};
+use super::read::{self, BodyMetrics, Metrics, Reads};
 use super::traceql::{Status, TextField};
 use crate::service::{ApiError, ServiceError};
 use crate::sql::SqlState;
@@ -23,7 +23,7 @@ const MAX_LIMIT: usize = 5_000;
 #[derive(Serialize)]
 struct NamesResponse {
     scopes: [ScopeJson; 3],
-    metrics: Metrics,
+    metrics: BodyMetrics,
 }
 
 #[derive(Serialize)]
@@ -36,7 +36,7 @@ struct ScopeJson {
 #[serde(rename_all = "camelCase")]
 struct ValuesResponse {
     tag_values: Vec<ValueJson>,
-    metrics: Metrics,
+    metrics: BodyMetrics,
 }
 
 #[derive(Serialize)]
@@ -47,20 +47,26 @@ struct ValueJson {
 
 pub(super) async fn names(State(state): State<SqlState>, req: Request<Body>) -> Response {
     match run_names(&state, &req) {
-        Ok(body) => axum::Json(body).into_response(),
+        Ok((scopes, metrics)) => metrics.respond(NamesResponse {
+            scopes,
+            metrics: metrics.body(),
+        }),
         Err(err) => err.into_response(),
     }
 }
 
 /// The names are fixed, so `limit`, `start` and `end` are checked and change
 /// nothing.
-fn run_names(state: &SqlState, req: &Request<Body>) -> Result<NamesResponse, ServiceError> {
+fn run_names(
+    state: &SqlState,
+    req: &Request<Body>,
+) -> Result<([ScopeJson; 3], Metrics), ServiceError> {
     let (service, _) = super::service_for(state, req.headers())?;
     let params = read::params(req.uri().query(), &NAMES_PARAMS)?;
     read::count(&params, "limit", DEFAULT_LIMIT, MAX_LIMIT)?;
     read::window(&params, service.now_ns())?;
-    Ok(NamesResponse {
-        scopes: [
+    Ok((
+        [
             ScopeJson {
                 name: "intrinsic",
                 tags: &["duration", "name", "status"],
@@ -74,8 +80,8 @@ fn run_names(state: &SqlState, req: &Request<Body>) -> Result<NamesResponse, Ser
                 tags: &[],
             },
         ],
-        metrics: Metrics::default(),
-    })
+        Metrics::default(),
+    ))
 }
 
 pub(super) async fn values(
@@ -84,7 +90,10 @@ pub(super) async fn values(
     req: Request<Body>,
 ) -> Response {
     match run_values(&state, tag, req).await {
-        Ok(body) => axum::Json(body).into_response(),
+        Ok((tag_values, metrics)) => metrics.respond(ValuesResponse {
+            tag_values,
+            metrics: metrics.body(),
+        }),
         Err(err) => err.into_response(),
     }
 }
@@ -93,7 +102,7 @@ async fn run_values(
     state: &SqlState,
     tag: Result<Path<String>, PathRejection>,
     req: Request<Body>,
-) -> Result<ValuesResponse, ServiceError> {
+) -> Result<(Vec<ValueJson>, Metrics), ServiceError> {
     let (service, principal) = super::service_for(state, req.headers())?;
     let Path(tag) = tag.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let params = read::params(req.uri().query(), &VALUES_PARAMS)?;
@@ -112,30 +121,23 @@ async fn run_values(
         "resource.service.name" => TextField::ServiceName.sql(),
         "name" => TextField::Name.sql(),
         "status" => {
-            return Ok(ValuesResponse {
-                tag_values: Status::ALL
-                    .into_iter()
-                    .take(limit)
-                    .map(|status| ValueJson {
-                        r#type: "keyword",
-                        value: status.as_str().to_string(),
-                    })
-                    .collect(),
-                metrics: Metrics {
+            let statuses = Status::ALL
+                .into_iter()
+                .take(limit)
+                .map(|status| ValueJson {
+                    r#type: "keyword",
+                    value: status.as_str().to_string(),
+                })
+                .collect();
+            return Ok((
+                statuses,
+                Metrics {
                     truncated: limit < Status::ALL.len(),
                     ..Metrics::default()
                 },
-            });
+            ));
         }
-        _ => {
-            return Ok(ValuesResponse {
-                tag_values: Vec::new(),
-                metrics: Metrics {
-                    note: Some(format!("the values of tag {tag:?} are not enumerated")),
-                    ..Metrics::default()
-                },
-            });
-        }
+        _ => return Ok((Vec::new(), Metrics::not_enumerated(&tag))),
     };
 
     let filter = filter
@@ -160,11 +162,11 @@ async fn run_values(
     }
     let truncated = tag_values.len() > limit;
     tag_values.truncate(limit);
-    Ok(ValuesResponse {
+    Ok((
         tag_values,
-        metrics: Metrics {
+        Metrics {
             truncated,
             ..reads.metrics()
         },
-    })
+    ))
 }

@@ -194,7 +194,11 @@ source. The conventional label is `trace_id`. The trace id and the span id
 ride in `labels` under the `trace_id` and `span_id` keys. Both ids are
 hex-encoded. An all-zero id is absent, so Ravel omits its label.
 
-To configure the metric-to-trace link, do these steps.
+The [quickstart](getting-started.md) provisions both data sources and the link
+between them, in `deploy/grafana/provisioning/datasources/ravel.yaml`. The
+metrics data source is `Ravel` and the Tempo data source is `Ravel traces`.
+
+To configure the metric-to-trace link in another Grafana, do these steps.
 
 1. Open the Prometheus data source configuration in Grafana.
 2. Find the Exemplars section in the configuration.

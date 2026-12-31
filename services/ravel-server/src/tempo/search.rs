@@ -18,7 +18,7 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use super::read::{self, Metrics, Reads};
+use super::read::{self, BodyMetrics, Metrics, Reads};
 use super::traceql::{self, Condition, DurationOp, Filter, Status, TextField};
 use crate::exemplars::Params;
 use crate::service::{ApiError, ServiceError};
@@ -47,7 +47,7 @@ const NS_PER_MS: i64 = 1_000_000;
 #[derive(Serialize)]
 struct SearchResponse {
     traces: Vec<TraceJson>,
-    metrics: Metrics,
+    metrics: BodyMetrics,
 }
 
 #[derive(Serialize)]
@@ -60,7 +60,7 @@ struct TraceJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     root_trace_name: Option<String>,
     start_time_unix_nano: String,
-    duration_ms: i64,
+    duration_ms: u32,
     span_set: SpanSetJson,
     span_sets: [SpanSetJson; 1],
 }
@@ -107,12 +107,18 @@ struct Search {
 
 pub(super) async fn handle(State(state): State<SqlState>, req: Request<Body>) -> Response {
     match run(&state, req).await {
-        Ok(body) => axum::Json(body).into_response(),
+        Ok((traces, metrics)) => metrics.respond(SearchResponse {
+            traces,
+            metrics: metrics.body(),
+        }),
         Err(err) => err.into_response(),
     }
 }
 
-async fn run(state: &SqlState, req: Request<Body>) -> Result<SearchResponse, ServiceError> {
+async fn run(
+    state: &SqlState,
+    req: Request<Body>,
+) -> Result<(Vec<TraceJson>, Metrics), ServiceError> {
     let (service, principal) = super::service_for(state, req.headers())?;
     let params = read::params(req.uri().query(), &PARAMS)?;
     let search = Search {
@@ -139,13 +145,11 @@ async fn run(state: &SqlState, req: Request<Body>) -> Result<SearchResponse, Ser
         );
     }
     traces.sort_by_key(|(id, found, _)| (std::cmp::Reverse(found.start_ns), *id));
-    Ok(SearchResponse {
-        traces: traces
-            .into_iter()
-            .map(|(id, found, spans)| trace_json(id, found, spans))
-            .collect(),
-        metrics: reads.metrics(),
-    })
+    let traces = traces
+        .into_iter()
+        .map(|(id, found, spans)| trace_json(id, found, spans))
+        .collect();
+    Ok((traces, reads.metrics()))
 }
 
 /// The filter of `q`, or of the legacy parameters.
@@ -438,6 +442,7 @@ async fn found_traces(
 }
 
 fn trace_json(id: TraceId, found: Found, spans: Vec<SpanJson>) -> TraceJson {
+    let ms = found.end_ns.saturating_sub(found.start_ns).max(0) / NS_PER_MS;
     let (root_service_name, root_trace_name) = match found.root {
         Some(root) => (root.service, Some(root.name)),
         None => (None, None),
@@ -451,7 +456,9 @@ fn trace_json(id: TraceId, found: Found, spans: Vec<SpanJson>) -> TraceJson {
         root_service_name,
         root_trace_name,
         start_time_unix_nano: found.start_ns.to_string(),
-        duration_ms: found.end_ns.saturating_sub(found.start_ns).max(0) / NS_PER_MS,
+        // Tempo's field is 32 bits wide, and Grafana refuses the whole answer
+        // for a larger number.
+        duration_ms: u32::try_from(ms).unwrap_or(u32::MAX),
         span_set: set.clone(),
         span_sets: [set],
     }
