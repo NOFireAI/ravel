@@ -50,11 +50,12 @@ use ravel_commit::record::{self, NewCommitRecord};
 use ravel_commit::rng::RngSource;
 #[cfg(test)]
 use ravel_logseg::LogRecord;
-use ravel_logseg::footer::{SortDescriptor, WriteVersion};
+use ravel_logseg::body_path::encode_body_path;
+use ravel_logseg::footer::{SortDescriptor, VERSION_6, WriteVersion};
 use ravel_logseg::record::canonical_value_bytes;
 use ravel_logseg::{
-    ColumnarLogBatch, DynCells, DynColumn, FieldType, LogRowRef, LogSegError, ObjectIdentity,
-    RlogConfig, RlogWriter, StrColumnDict, VAR_BYTES_MAX, VarBytes,
+    BodyPathColumn, BodyPathType, ColumnarLogBatch, DynCells, DynColumn, FieldType, LogRowRef,
+    LogSegError, ObjectIdentity, RlogConfig, RlogWriter, StrColumnDict, VAR_BYTES_MAX, VarBytes,
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_otlp::logs_normalize::NormalizedLogRecord;
@@ -62,7 +63,7 @@ use ravel_proto::commit::v1::CommitRecord;
 use ravel_types::logstream::{AttrValue, LogStreamId};
 use ravel_types::{CommitToken, Signal, TenantHash, TenantId, shard_for_log};
 
-use crate::indexed_fields::IndexedFieldsOverlay;
+use crate::indexed_fields::{DeclaredColumns, IndexedFieldsOverlay};
 use crate::log_coalesce::PieceTail;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -321,6 +322,33 @@ pub(crate) fn est_columnar_bytes(batch: &ColumnarLogBatch) -> usize {
             .map(|(k, v)| size_of::<(String, AttrValue)>() + k.len() + attr_value_len(v))
             .sum::<usize>();
     fixed + text + ids + streams + columns + dicts + residual
+}
+
+/// The charge for the columns the writer builds for `paths` over a batch of
+/// `rows` rows whose bodies are `body_bytes` long together, counted as
+/// [`est_columnar_bytes`] counts a batch's own dynamic columns, by length and
+/// without the spare capacity of a column that grew by doubling: the [`DynColumn`]
+/// struct, the name, the validity bitmap, which covers null rows too, and the
+/// cells by length, taken as if no row were null. The string values of every
+/// path together are at most the bodies' bytes, because each is a different
+/// token of a body and unescaping one never lengthens it.
+fn body_cells_held_bytes(paths: &[BodyPathColumn], rows: usize, body_bytes: usize) -> usize {
+    if paths.is_empty() {
+        return 0;
+    }
+    let columns: usize = paths
+        .iter()
+        .map(|p| {
+            let cells = match p.ty {
+                BodyPathType::Str => (rows + 1) * size_of::<u32>(),
+                BodyPathType::I64 => rows * size_of::<i64>(),
+                BodyPathType::Bool => rows * size_of::<bool>(),
+            };
+            size_of::<DynColumn>() + encode_body_path(&p.path).len() + rows.div_ceil(8) + cells
+        })
+        .sum();
+    let strings = paths.iter().any(|p| p.ty == BodyPathType::Str);
+    columns + if strings { body_bytes } else { 0 }
 }
 
 /// The bytes a [`VarBytes`] holds: its value bytes plus 4 per `u32` offset.
@@ -1448,9 +1476,21 @@ impl LogFlushCtx {
         // durable read the indexed-field resolution above just performed (fast
         // path hit, or the `refresh` that ran on a miss). An empty list leaves
         // every column of this object uncovered, the permanent legal default.
-        let (typed_columns, layout, key_index_fields) = self
+        // The declared body paths (ADR-5699) come with them. They are not in
+        // the declared-column statistics below, so no stamp names one.
+        let DeclaredColumns {
+            typed_columns,
+            layout,
+            key_index: key_index_fields,
+            mut body_paths,
+        } = self
             .indexed_fields
             .declared_layout_cached(&tenant_hash, flush_open_ns);
+        // The writer ignores them below version 6; cleared here so that such a
+        // flush does not charge for cells it never builds.
+        if write_version.number() < VERSION_6 {
+            body_paths.clear();
+        }
         // ADR-2135 decisions 1 and 5: the tenant's clustering key and bloom
         // scope from that same entry, key column types and `undeclared` names
         // taken from the typed columns stamped below. A layout that does not
@@ -1518,10 +1558,12 @@ impl LogFlushCtx {
                 let encode_cpu = EncodeJobCpu::start(Arc::clone(&encode_timings));
                 #[cfg(feature = "stage-timing")]
                 let mut encode_timer = EncodeTimer::start(encode_timings);
+                let mut body_cells = 0usize;
                 let mut writer = RlogWriter::new(rlog_config, identity)
                     .with_write_version(write_version)
                     .with_indexed_fields(indexed_fields)
                     .with_key_index_fields(key_index_fields)
+                    .with_body_paths(body_paths.clone())
                     .with_sort_descriptor(writer_layout.descriptor, writer_layout.generation)
                     .with_bloom_scope(writer_layout.bloom_scope);
                 let mut push = |batch: ColumnarLogBatch| {
@@ -1541,6 +1583,8 @@ impl LogFlushCtx {
                         #[cfg(not(feature = "stage-timing"))]
                         fold.observe_batch(&batch);
                     }
+                    body_cells +=
+                        body_cells_held_bytes(&body_paths, batch.num_rows, batch.body.data().len());
                     writer.push_columnar(batch)
                 };
                 let push_result = match payload {
@@ -1557,6 +1601,13 @@ impl LogFlushCtx {
                         .try_for_each(push)
                         .map_err(RlogEncodeError::Push),
                 };
+                // The cells of the declared body paths, which `finish` builds and
+                // frees, held on the gauge that already holds the payload's
+                // attribute cells. A payload with no charge has no gauge.
+                let body_cells_charge = charges
+                    .first()
+                    .filter(|_| body_cells > 0)
+                    .map(|c| c.budget().charge_for_flush(body_cells as u64));
                 #[cfg(not(feature = "stage-timing"))]
                 let finish_result = push_result.and_then(|()| {
                     match pages {
@@ -1577,6 +1628,7 @@ impl LogFlushCtx {
                     })
                     .map_err(RlogEncodeError::Finish)
                 });
+                drop(body_cells_charge);
                 // `Encode` closes here, immediately after `finish_with_stats`
                 // returns: the hash below and the bloom-sample fold and
                 // `record_postings` after the job are bookkeeping on an
@@ -1665,7 +1717,9 @@ impl LogFlushCtx {
                     Duration::from_nanos(stats.bloom_total_ns),
                 );
                 // Write-side POSTINGS metrics: section bytes, per-field distinct
-                // counts, and the cap-exceeded counter.
+                // counts, the cap-exceeded counter, and the bodies the declared
+                // body paths could not parse. The retries below resend this
+                // object, so each of them counts once per flush.
                 self.metrics.record_postings(stats);
                 (bytes, content_hash)
             }

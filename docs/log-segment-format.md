@@ -86,9 +86,11 @@ whatever paths are declared
 
 A writer given declared body paths (`RlogWriter::with_body_paths`) at version 5
 ignores them, reads no body and writes the bytes it writes without them
-(`a_version_5_write_is_the_same_with_and_without_declared_paths`). **No
-production caller declares a path to a writer yet**, so an RLOG 6 object a
-deployment writes today holds attribute columns only and lists no body path.
+(`a_version_5_write_is_the_same_with_and_without_declared_paths`). **The ingest
+log flush is the one production caller that gives a writer body paths**, the
+ones the tenant declares ([ingest.md](ingest.md#declared-body-paths-adr-5699)).
+An RLOG 6 object from any other writer (compaction, `migrate`, the erasure
+rewrite, alerts, audit) holds attribute columns only and lists no body path.
 
 **Version lifecycle and migration (ADR-0066 and ADR-4233, normative).** RLOG is
 a Class A bulk data-object format. The window is at most N/N-1 in a release

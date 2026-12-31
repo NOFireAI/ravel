@@ -75,6 +75,7 @@ mod listen;
 pub mod logs_direct;
 pub mod logs_ingest;
 pub mod maintain;
+mod maintain_record;
 pub mod maintain_scratch;
 #[cfg(feature = "mcp")]
 pub mod mcp;
@@ -1469,8 +1470,79 @@ fn listener_join_budget(shutdown_timeout: Duration) -> Duration {
 /// 3). For that whole window a sibling coordinator can still route a fragment
 /// to this draining worker; the stamp-before-close ordering above is what
 /// keeps the healthy path from paying it.
+///
+/// The same slice bounds the maintain worker's drained stamp
+/// ([`write_drained_stamp`]), which is written inside the drain, so it adds
+/// nothing to that sum.
 fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout / 10
+}
+
+/// How long after the drain started the joins of the scheduled fold,
+/// maintenance and scrub tasks are given up (ADR-5812 decision 2). It leaves
+/// one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows them:
+/// the drained stamp, and beside it the metadata sink's final flush and then
+/// the query-audit drain. Those two also wait for the alert tasks, whose join
+/// has no deadline of its own: an alert tick that runs long can still leave
+/// them nothing.
+fn unit_task_join_budget(shutdown_timeout: Duration) -> Duration {
+    shutdown_timeout - heartbeat_stop_budget(shutdown_timeout)
+}
+
+/// Stop the three tasks that read the maintain live set to pick units, all at
+/// once, and join each until `deadline`. A join cut off there is abandoned: the
+/// task was signalled, and runs on until its cycle or the process ends. A drain
+/// that reaches this step after `deadline` signals the tasks and abandons the
+/// joins at once, an idle task's too.
+async fn join_unit_tasks(
+    fold: fold::FoldTasks,
+    maintenance: maintain::MaintenanceTasks,
+    scrub: scrub::ScrubTask,
+    deadline: tokio::time::Instant,
+) {
+    let (fold, maintenance, scrub) = tokio::join!(
+        tokio::time::timeout_at(deadline, fold.shutdown()),
+        tokio::time::timeout_at(deadline, maintenance.shutdown()),
+        tokio::time::timeout_at(deadline, scrub.shutdown()),
+    );
+    let abandoned: Vec<&str> = [
+        ("scheduled fold", fold.is_err()),
+        ("maintenance", maintenance.is_err()),
+        ("scrub", scrub.is_err()),
+    ]
+    .into_iter()
+    .filter_map(|(task, cut_off)| cut_off.then_some(task))
+    .collect();
+    if !abandoned.is_empty() {
+        tracing::warn!(
+            tasks = abandoned.join(", "),
+            "background tasks had not stopped by their shutdown deadline; abandoning their joins \
+             and proceeding with the drain"
+        );
+    }
+}
+
+/// Write the drained stamp of a process that ran the maintenance loop, so a
+/// sibling drops it on its next registry read (ADR-5812 decision 2). Given up
+/// at `deadline`: the record then ages out of sibling live sets, as after a
+/// crash.
+async fn write_drained_stamp(
+    record: &maintain_record::WorkerRecord,
+    deadline: tokio::time::Instant,
+) {
+    match tokio::time::timeout_at(deadline, record.drain()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(
+            error = %err,
+            "maintain worker drain write on shutdown failed; siblings drop this worker once its \
+             last heartbeat is outside the liveness window"
+        ),
+        Err(_) => tracing::warn!(
+            "maintain worker drain write did not finish within its bound; unless the store still \
+             applies it, siblings drop this worker once its last heartbeat is outside the \
+             liveness window"
+        ),
+    }
 }
 
 /// Await every (already-signalled) listener task and return the first error a
@@ -1775,6 +1847,12 @@ impl Running {
     /// bound instead. Nothing on the path awaits an object-store operation
     /// without a bound above it.
     ///
+    /// The scheduled fold, maintenance and scrub tasks are joined until one
+    /// shared deadline inside the drain ([`unit_task_join_budget`]), and are
+    /// abandoned with a warning when a cycle outlasts it. A process that ran the
+    /// maintenance loop then stops its heartbeats and overwrites its registry
+    /// record with a drained stamp ([`write_drained_stamp`]).
+    ///
     /// The flush runs BEFORE the listener join precisely so the listener join
     /// cannot consume the budget the flush needs: a connection held open to its
     /// wall deadline (above `--shutdown-timeout` by default) cannot stop the
@@ -1919,6 +1997,26 @@ impl Running {
         let left_unjoined = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let left_unjoined_writer = left_unjoined.clone();
 
+        // Every deadline below counts from here, so a slow early step shortens
+        // the later ones instead of moving them past `--shutdown-timeout`.
+        let drain_started = tokio::time::Instant::now();
+        let drain_deadline = drain_started + shutdown_timeout;
+        let unit_task_deadline = drain_started + unit_task_join_budget(shutdown_timeout);
+
+        // The drained stamp runs beside the drain and not in it: the steps after
+        // the joins do not wait for its PUT, and a stamp cut off is a warning
+        // and not an overrun of the drain.
+        let worker_record = maintenance_tasks.worker_record();
+        let (unit_tasks_joined, unit_tasks_done) = oneshot::channel::<()>();
+        let drained_stamp = async move {
+            let Some(record) = worker_record else { return };
+            // An error is a drain that was cut off before it reached the joins.
+            if unit_tasks_done.await.is_ok() {
+                let bound = tokio::time::Instant::now() + heartbeat_stop_budget(shutdown_timeout);
+                write_drained_stamp(&record, bound.min(drain_deadline)).await;
+            }
+        };
+
         // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
         // open to its wall deadline cannot starve the remaining steps.
@@ -2006,14 +2104,29 @@ impl Running {
                 Ordering::SeqCst,
             );
 
-            fold_tasks.shutdown().await;
-            maintenance_tasks.shutdown().await;
-            alert_tasks.shutdown().await;
-            jwks_refresh_task.shutdown().await;
-            store_probe_task.shutdown().await;
-            admission_reconcile_task.shutdown().await;
-            query_admission_reconcile_task.shutdown().await;
-            scrub_task.shutdown().await;
+            // The drained stamp may be written once the tasks that pick units
+            // are stopped. The other tasks stop beside them, so none is
+            // signalled later for a cycle that takes long to end.
+            tokio::join!(
+                async {
+                    join_unit_tasks(
+                        fold_tasks,
+                        maintenance_tasks,
+                        scrub_task,
+                        unit_task_deadline,
+                    )
+                    .await;
+                    // Refused only when no stamp is due.
+                    let _ = unit_tasks_joined.send(());
+                },
+                async {
+                    alert_tasks.shutdown().await;
+                    jwks_refresh_task.shutdown().await;
+                    store_probe_task.shutdown().await;
+                    admission_reconcile_task.shutdown().await;
+                    query_admission_reconcile_task.shutdown().await;
+                },
+            );
             lifecycle_refresh_task.shutdown().await;
             // Last among the task shutdowns: its final flush writes whatever the
             // in-progress window observed, so it runs after the ingest surfaces
@@ -2026,7 +2139,7 @@ impl Running {
             // writes it on its own window.
             metadata_sink_task.shutdown().await;
 
-            // The query-audit pipeline drains last of all, inside this block so
+            // The query-audit pipeline is the last step of this block, so
             // `--shutdown-timeout` bounds it too and an audit drain that hangs
             // cannot outlive the grace period. Every query surface that could
             // submit to it has been signalled to stop, and on the normal path
@@ -2061,8 +2174,10 @@ impl Running {
             Ok(())
         };
 
-        let outcome: Result<anyhow::Result<()>, tokio::time::error::Elapsed> =
-            tokio::time::timeout(shutdown_timeout, drain).await;
+        let (outcome, ()): (Result<anyhow::Result<()>, tokio::time::error::Elapsed>, ()) = tokio::join!(
+            tokio::time::timeout_at(drain_deadline, drain),
+            drained_stamp
+        );
         let timed_out = outcome.is_err();
         if timed_out {
             record_drain_overrun();
@@ -5951,6 +6066,25 @@ mod shutdown_drain_tests {
                 t - budget
             );
         }
+    }
+
+    /// The joins of the tasks that pick units end one stamp budget before the
+    /// drain does, so the drained stamp adds nothing to `--shutdown-timeout`,
+    /// and later than the listener sub-budget. A listener abandoned at that
+    /// sub-budget leaves them time when the flush before it took less than the
+    /// difference.
+    #[test]
+    fn unit_task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
+        for timeout in [1, 5, 25, 300].map(Duration::from_secs) {
+            let joins = unit_task_join_budget(timeout);
+            assert_eq!(joins + heartbeat_stop_budget(timeout), timeout);
+            assert!(listener_join_budget(timeout) < joins);
+        }
+        assert_eq!(
+            unit_task_join_budget(DEFAULT_SHUTDOWN_TIMEOUT),
+            Duration::from_millis(22_500),
+            "the figure docs/architecture.md gives"
+        );
     }
 
     /// `drain_router` calls the router's flush even when another task still

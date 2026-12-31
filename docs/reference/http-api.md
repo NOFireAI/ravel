@@ -1200,9 +1200,10 @@ Each row of `workers` in the two registry sections has an `id`, a `state` and
   no unit. Its record carries no heartbeat time, so the row has no
   `heartbeat_unix_ns` and no `age_ns`. Once the key's modification time is
   outside the window, a drained worker is `stale` and unverified like any
-  other. A query worker writes this record when it shuts down cleanly. No
-  process writes it for a maintain worker yet, so a maintain worker that stops
-  turns `stale`.
+  other. A query worker and a maintain worker write this record when they shut
+  down, a maintain worker also when the shutdown cut off its maintenance cycle.
+  A worker that crashed, whose shutdown ran out of time before that last write,
+  or whose store did not take it, turns `stale` instead.
 
 | Field | Maintain worker | Query worker |
 | --- | --- | --- |

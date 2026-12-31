@@ -574,8 +574,8 @@ groups:
             rule assumes one Ravel cluster per Prometheus: where one Prometheus
             scrapes several, add by (<cluster label>) to both sides. The ten
             minutes assume the default heartbeat interval of 60 s, which no flag
-            changes: a stopped worker leaves a live set at the first
-            successful read after its 180 s liveness window.
+            changes: a stopped worker leaves a live set at the latest at the
+            first successful read after its 180 s liveness window.
           runbook: docs/guides/operations/troubleshooting.md#live-worker-counts-differ
       - alert: RavelMaintainTenantsUnmaintained
         expr: |

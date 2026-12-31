@@ -357,8 +357,9 @@ Field by field:
   `name`.
 - `body_paths`: printed for a version 6 object only. One line per body path the
   object extracted, with `path` and `type`. A path that is not listed was not
-  extracted for this object, which says nothing about what its bodies hold. No
-  release writes such a path yet, so the list of a stored object is empty:
+  extracted for this object, which says nothing about what its bodies hold. Only
+  the ingest log flush extracts paths, the ones the tenant declares, so the list
+  of a compacted object, an alert object or an audit object is empty:
 
   ```
   field_dir (2 entry(ies)):
@@ -1024,10 +1025,11 @@ The exit codes are:
 ### Workers
 
 A worker is `live` when its last heartbeat is inside the liveness window, and
-`stale` when it is not. A query worker that shut down cleanly is `drained` until
-its key is older than the window, and `stale` after that. A maintain worker
-whose record says that it stopped is shown as `drained` in the same way and owns
-nothing, but no server writes such a record yet.
+`stale` when it is not. A worker that shut down cleanly is `drained` until its
+key is older than the window, and `stale` after that. A `drained` maintain worker
+owns nothing. A worker that crashed, whose shutdown ran out of time before its
+last write, or whose store did not take it, goes from `live` to `stale`, and so
+does a maintain worker of a release that does not write the drained record.
 
 A `worker` line names every field of its row and prints `-` for a field that the
 row does not have. `--json` leaves such a field out. `version`, `mode` and

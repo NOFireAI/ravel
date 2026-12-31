@@ -121,6 +121,8 @@ async fn body_path_declaration_round_trips_through_the_cli() {
     assert!(out.contains("format version 5"), "{out}");
     assert!(out.contains("roll every reader out first"), "{out}");
     assert!(out.contains("second copy of the personal data"), "{out}");
+    let applies = "only while `rlog` is active at version 6";
+    assert!(out.contains(applies), "{out}");
     run_ok(
         &fake,
         &[
@@ -164,6 +166,7 @@ async fn body_path_declaration_round_trips_through_the_cli() {
         ),
         "{listed}"
     );
+    assert!(listed.contains(applies), "{listed}");
 
     for (name, left) in [("user_id", 5), ("dotted", 2)] {
         run_ok(

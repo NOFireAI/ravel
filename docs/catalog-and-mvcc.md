@@ -138,8 +138,8 @@ time (`<= 0`) gets neither the GET skip nor the reap, so a dead process's key
 is never deleted and every read GETs it and counts it as `stale_stamp`.
 
 The heartbeat has two additions from ADR-5812. Every process that runs the
-maintenance loop writes the first, the information block, on each heartbeat. No
-process writes the second, the drained stamp, yet.
+maintenance loop writes the first, the information block, on each heartbeat. It
+writes the second, the drained stamp, once, when it stops on purpose.
 `info` (field 6, message `WorkerInfo`) is an information block:
 `info_version` 1, `build_version` (at most 64 bytes), `mode` (at most 16
 bytes), `advertised_address` (at most 255 bytes, empty when not set) and
@@ -164,7 +164,11 @@ verifies such a record lists it as drained, leaves it out of the live set and
 counts no reject. A reader built before the stamp also leaves it out, because
 the stamp is outside the liveness window, and counts it as `stale_stamp`. Once
 the key's LIST modification time is past the window the key is skipped and
-later reaped like any other.
+later reaped like any other. The stamp is written after the fold, maintenance
+and scrub tasks are joined, or after nine tenths of `--shutdown-timeout` when
+they take longer. It is missing after a crash, when the shutdown runs out of
+time before it, and when the store does not take the write in time. The worker
+then leaves the live set after the window.
 
 `sys/query/workers/<process_id>` (ADR-0071, ADR-1918) is the matching registry
 of the processes that serve distributed queries. Every 60s<!-- pin: const:fleet.heartbeat_interval -->
@@ -661,8 +665,10 @@ column outside the key is allowed.
 A **declared log body path** (field 16, `BodyPathColumn`) is a path of object
 keys into a JSON log body, a type (`str`, `i64` or `bool`) and a SQL column
 name. It is a message of its own and not a kind of `TypedAttrColumn`, so code
-that reads `typed_attr_columns` cannot take one for an attribute key. This
-release stores the declaration only: no flush, fold or query reads it.
+that reads `typed_attr_columns` cannot take one for an attribute key. The log
+flush reads the declaration and copies the values into columns of an RLOG 6
+object ([ingest.md](ingest.md#declared-body-paths-adr-5699)). No fold or query
+reads it.
 
 - `TenantConfig::set_body_paths` replaces the list and refuses a non-empty one
   with `BodyPathError::WriterCannotEmit` unless given `ReadersRolledOut`;
@@ -692,7 +698,10 @@ records, `.cstat` entries, KEY_IDX fields), a body path's name is
 in bytes, a colon and the key. `["user","id"]` is `__ravel_body:4:user2:id` and
 `["user.id"]` is `__ravel_body:7:user.id`. The name is at most 128 bytes, the
 KEY_IDX field-name limit; a path that needs more is refused at declaration,
-never shortened. No object carries such a name yet.
+never shortened. No object carries such a name yet: the log flush writes no
+stamp and no KEY_IDX field for a body path. An entry of the tenant's
+indexed-field list can be one, and then asks for POSTINGS on that path's `str`
+column.
 
 A new attribute declaration cannot use that prefix, which is inside `__ravel_`.
 A record stored before `__ravel_` was reserved can hold such a key. It still

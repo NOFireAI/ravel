@@ -129,6 +129,7 @@ use crate::alert_state_memo::{MemoError, read_alert_state_memo};
 use crate::alerting::ALERT_SHARD;
 use crate::cluster::MaintainStatus;
 use crate::fold::{FOLD_UNIT_SHARD, RefoldQueue};
+use crate::maintain_record::WorkerRecord;
 use crate::tenant_discovery::{TenantDiscoveryMetrics, discover_and_restrict_by_lifecycle};
 
 /// Default `maintain_interval`: 5 minutes.
@@ -1900,6 +1901,8 @@ impl MaintenanceTaskConfig {
 pub struct MaintenanceTasks {
     shutdown: Vec<oneshot::Sender<()>>,
     handles: Vec<JoinHandle<()>>,
+    /// `Some` exactly when the maintenance loop was spawned.
+    record: Option<Arc<WorkerRecord>>,
 }
 
 impl MaintenanceTasks {
@@ -1907,9 +1910,21 @@ impl MaintenanceTasks {
         MaintenanceTasks {
             shutdown: Vec::new(),
             handles: Vec::new(),
+            record: None,
         }
     }
 
+    /// The registry record the loop's heartbeats write, for the drained stamp
+    /// that [`crate::Running::shutdown`] writes after it has joined these
+    /// tasks. `None` when no maintenance loop was spawned.
+    pub(crate) fn worker_record(&self) -> Option<Arc<WorkerRecord>> {
+        self.record.clone()
+    }
+
+    /// Signal every task to stop and join it. The signals are sent when the
+    /// future is first polled. A task sees its signal only between two cycles,
+    /// so the join takes as long as the cycle that runs: call it under a
+    /// deadline. Dropping the future then detaches the tasks.
     pub async fn shutdown(self) {
         for tx in self.shutdown {
             let _ = tx.send(());
@@ -2047,6 +2062,11 @@ pub fn spawn(
         status.held_claims(),
     );
     let compat_live_rx = status.subscribe();
+    let record = Arc::new(WorkerRecord::new(
+        store.for_task(StoreTask::Control),
+        worker.clone(),
+        membership.clone(),
+    ));
 
     let (tx, rx) = oneshot::channel();
     let ctx = LoopContext {
@@ -2062,6 +2082,7 @@ pub fn spawn(
         ownership,
         worker,
         membership,
+        record: record.clone(),
         rng,
         // `config.clock`, passed by the caller so the scheduled fold reads the
         // same instance (ADR-1693 decision 6); tests inject their own.
@@ -2082,6 +2103,7 @@ pub fn spawn(
     let mut tasks = MaintenanceTasks {
         shutdown: vec![tx],
         handles: vec![handle],
+        record: Some(record),
     };
     if let Some(compat_ctx) = compat_ctx {
         let (compat_tx, compat_rx) = oneshot::channel();
@@ -2167,6 +2189,9 @@ struct LoopContext {
     /// Signs this process's registry record and verifies its siblings'
     /// (ADR-3130 decision 3); its reject counters are `ownership`'s.
     membership: MaintainMembership,
+    /// Writes this process's registry record. Shared by every attempt and by
+    /// the shutdown sequence, which stops it.
+    record: Arc<WorkerRecord>,
     rng: Arc<dyn RngSource>,
     clock: Arc<dyn Clock>,
     /// Publishes each registry read. The loop's own discovery reads the live
@@ -2433,6 +2458,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         ownership,
         worker,
         membership,
+        record,
         rng,
         clock,
         status,
@@ -2530,11 +2556,17 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    biased;
+                    // A process whose shutdown gave up on this attempt's join
+                    // stops the record instead of signalling this task.
+                    () = record.stopped() => return,
+                    _ = &mut heartbeat_shutdown_rx => return,
                     _ = heartbeat.tick() => {
                         let now = clock.now_ns();
-                        match worker.write_heartbeat(store.as_ref(), &membership, now).await {
-                            Ok(_) => ownership.set_heartbeat_last_success(now),
-                            Err(err) => {
+                        match record.beat(now).await {
+                            None => return,
+                            Some(Ok(())) => ownership.set_heartbeat_last_success(now),
+                            Some(Err(err)) => {
                                 ownership.inc_heartbeat_write_failures();
                                 tracing::warn!(
                                     error = %err,
@@ -2581,7 +2613,6 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                             }
                         }
                     }
-                    _ = &mut heartbeat_shutdown_rx => return,
                 }
             }
         })
@@ -6269,6 +6300,17 @@ fn jittered(base: Duration, rng: &dyn RngSource) -> Duration {
 #[allow(clippy::expect_used)]
 pub(crate) fn test_membership() -> MaintainMembership {
     MaintainMembership::new(MaintainRecordKeys::from_file_keys(&[[0x4D; 32]]).expect("one key"))
+}
+
+/// The registry record of `worker` in `store`, signed under
+/// [`test_membership`].
+#[cfg(test)]
+fn test_record(store: &Arc<dyn ObjectStoreBackend>, worker: &Arc<WorkerSet>) -> Arc<WorkerRecord> {
+    Arc::new(WorkerRecord::new(
+        Arc::clone(store),
+        Arc::clone(worker),
+        test_membership(),
+    ))
 }
 
 #[cfg(test)]
@@ -14022,6 +14064,7 @@ mod tests {
         let status = Arc::new(MaintainStatus::new(worker.solo_live_set()));
         let handle = tokio::spawn(run_loop(
             LoopContext {
+                record: test_record(&store, &worker),
                 store,
                 fallback_allow: None,
                 compactor,
@@ -17147,6 +17190,7 @@ mod tests {
         let status = Arc::new(MaintainStatus::new(worker.solo_live_set()));
         let handle = tokio::spawn(run_loop(
             LoopContext {
+                record: test_record(&store, &worker),
                 store,
                 fallback_allow: None,
                 compactor,
@@ -17239,6 +17283,7 @@ mod tests {
         let status = Arc::new(MaintainStatus::new(worker.solo_live_set()));
         let handle = tokio::spawn(run_loop(
             LoopContext {
+                record: test_record(&store, &worker),
                 store,
                 fallback_allow: None,
                 compactor,
@@ -17327,6 +17372,7 @@ mod tests {
 
         let context_for = |worker: Arc<WorkerSet>, ownership: Arc<MaintenanceOwnershipMetrics>| {
             LoopContext {
+                record: test_record(&store, &worker),
                 store: Arc::clone(&store),
                 fallback_allow: None,
                 compactor: Arc::new(CompactorConfig::default()),
@@ -17455,6 +17501,7 @@ mod tests {
         ));
         let worker = Arc::new(solo_worker());
         let ctx = LoopContext {
+            record: test_record(&store, &worker),
             store,
             fallback_allow: None,
             compactor: Arc::new(CompactorConfig::default()),

@@ -2,7 +2,9 @@
 //! rules a new one is held to, and the reserved name a body column has outside
 //! the RLOG FIELD_DIR.
 //!
-//! No writer, flush, fold or query reads a declaration or a reserved name yet.
+//! The log flush of `ravel-ingest` reads the declaration, and looks for the
+//! reserved name in the tenant's indexed-field list. No fold or query reads
+//! either yet.
 
 use std::collections::{HashMap, HashSet};
 

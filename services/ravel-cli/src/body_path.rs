@@ -12,8 +12,8 @@
 //! A path is a list of keys, given as repeated `--key` flags or as one JSON
 //! array, never as a dotted string: a key may contain a dot.
 //!
-//! No writer, flush or query uses a declared body path yet, and the commands say
-//! so.
+//! The ingest log flush extracts a declared path only while `rlog` is active at
+//! version 6, and no query reads the column yet; the commands say so.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -121,7 +121,7 @@ pub async fn declare_to(
          Over personal data that is a second copy of the personal data, and attribute \
          pseudonymization and attribute erasure predicates do not cover it (ADR-5699 decision 8)"
     )?;
-    not_used_yet(out)
+    when_it_applies(out)
 }
 
 /// `body-path list`: print the tenant's declared body paths. A stored list that
@@ -156,7 +156,7 @@ pub async fn list_to(
              `body-path remove --tenant {tenant} --name <name>`"
         );
     }
-    not_used_yet(out)
+    when_it_applies(out)
 }
 
 /// `body-path remove`: remove the declared body path with this SQL column name.
@@ -197,11 +197,12 @@ fn path_line(name: &str, ty: &str, path: &[String]) -> anyhow::Result<String> {
     Ok(format!("  {name}:{ty} {}", serde_json::to_string(path)?))
 }
 
-fn not_used_yet(out: &mut dyn Write) -> anyhow::Result<()> {
+fn when_it_applies(out: &mut dyn Write) -> anyhow::Result<()> {
     writeln!(
         out,
-        "note: this release only stores the declaration: no log object gets the column and no \
-         query sees it yet"
+        "note: ingest copies declared body paths into the log objects it writes only while \
+         `rlog` is active at version 6 (see `ravel-cli compat status`), and about 60 seconds \
+         after a change. Stored objects are not changed, and no query reads the columns yet"
     )?;
     Ok(())
 }

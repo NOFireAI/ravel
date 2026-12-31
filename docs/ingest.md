@@ -1528,6 +1528,77 @@ record's own list, which keeps a stored key resolvable here by construction;
 a column declared only by server flag stays covered by bloom under
 `undeclared`, which costs pruning precision, never rows.
 
+#### Declared body paths (ADR-5699)
+
+A tenant can declare fields inside its JSON log bodies, each a path of object
+keys with a type (`str`, `i64` or `bool`). The log flush copies their values
+into typed columns of the object it writes when two switches are both on: the
+tenant's config record declares at least one path, and `rlog` is active at
+version 6 in `sys/compat`, as resolved for that flush. With either one off no
+body is parsed and the object is the one the flush writes without this feature
+(`no_extraction_below_version_6_or_without_a_declaration`,
+`crates/ravel-ingest/tests/body_path_flush.rs`).
+
+- **What a column holds.** The value of the path in the stored body text, by the
+  rules of [log-segment-format.md](log-segment-format.md): null when the body is
+  not one JSON object, when it lacks the path, or when the value has another
+  type. A map body and a string body that hold the same text give the same
+  values. The object lists the paths it extracted in BODY_PATHS, also when
+  every value is null. The body column is not changed.
+- **When a declaration applies.** The paths come from the one config GET that
+  supplies the indexed fields, and are cached with them: a flush uses a changed
+  declaration once the entry is past its 60 s horizon, whatever was in force
+  when its rows were written. A failed re-read keeps the last paths, and is
+  tried again after 1 s. A process with no cached config for the tenant, because
+  it never read one or dropped it for an idle tenant, extracts nothing while the
+  read fails.
+- **What a declaration cannot do.** No stored declaration fails a flush. A list
+  that `TenantConfig::body_paths` refuses is logged and extracts nothing, and
+  the rest of the record applies as usual. A stored list of more than 64 paths,
+  which `body-path declare` refuses to write, is cut to its first 64 in
+  declaration order. Both are logged once per config read.
+- **Indexes.** An `i64` or `bool` column has SKIP_IDX statistics. A `str` column
+  gets POSTINGS only when the tenant's resolved indexed-field list, durable or
+  from the server flags, contains the path's reserved name, for example
+  `__ravel_body:4:user4:name` for `["user","name"]`
+  ([catalog-and-mvcc.md](catalog-and-mvcc.md)). A log attribute stored under
+  that same name is another column and gets posting lists of its own from the
+  same entry. Under the default bloom scope a `str` column's tokens are in BLOOM
+  too. A body-path column gets no KEY_IDX field and no declared-column
+  stamp.
+- **Not yet built.** No query reads these columns. Objects stored before
+  the declaration are not changed, and compaction, `maintain migrate` and the
+  erasure rewrite write their output without the columns, so the values are then
+  in the body text only.
+- **Personal data.** Declaring a body path that holds personal data makes a
+  second copy of it. No attribute rule covers the copy: pseudonymization of
+  attributes does not change it and an erasure predicate does not match on it.
+  Erasing the record removes the body and the copy together.
+
+A body whose first non-space byte is `{` and that is not one valid JSON object,
+or nests more than 128 deep, adds one to `LogIngestMetrics::body_json_parse_failures_total`, exported as
+`ravel_ingest_body_json_parse_failures_total`. It is counted once per flush, at
+encode: a retried PUT sends the same object and adds nothing, and a flush
+abandoned after its encode stays counted.
+
+**Memory.** The cells live while the flush encodes. A null cell holds one
+validity bit and 4 bytes per 64 rows, 0.19 bytes. An `i64` cell with a value
+adds 8 bytes, a `bool` one 1 byte, and a `str` one 4 bytes and the string; the
+strings of all paths together are at most the bytes of the bodies. The flush
+charges them on the ADR-0069 gauge until the encode ends, next to the charge
+that holds the payload's attribute cells, and counts them as if no cell were
+null: with 64 `i64` paths 520 bytes per row, 64 x 8.125. The charge counts lengths. A
+column grows by doubling, so its allocation can be up to twice its values' bytes,
+and that spare capacity is not charged. The charge does not
+refuse or delay the flush, so the gauge can pass its ceiling by that much, and
+new writes are shed until it is refunded.
+
+As for attribute columns, the encode also holds a working set for the one block
+it is writing, which no charge counts: about 118 bytes per `i64` value of the
+block, so up to 62 MB with 64 `i64` paths that every one of its at most 8,192
+records has. 64 `i64` attribute columns take the same
+(`crates/ravel-ingest/tests/body_path_cells_memory.rs`).
+
 The layout is unresolved when the key names a column that is not a declared
 typed column, when the key is one the RLOG writer refuses to record (an empty
 or repeated column name, a column count outside 1 to 4, or generation 0), or
@@ -2009,6 +2080,10 @@ for. The gauge, its configured ceiling, and the shed counter render on
 `/metrics` as `ravel_ingest_buffer_bytes`, `ravel_ingest_buffer_bytes_limit`,
 and `ravel_ingest_buffer_shed_total`.
 
+One charge is taken by a flush rather than a request. A log flush that extracts
+declared body paths charges the cells it builds while it encodes, on top of the
+ceiling if they do not fit ("Declared body paths" above).
+
 The router charge above happens after decode/normalize, so on its own it left
 the transient decompression buffers outside the ceiling: the OTLP HTTP gzip
 buffer, which inflates ahead of decode and can reach
@@ -2172,6 +2247,11 @@ terms:
    buffered workload, the charged figure was 38.4 MB against a 69.3 MB
    resident delta. Size a metrics host for roughly twice this ceiling, not
    for the ceiling itself.
+
+   A log flush that extracts declared body paths can take the gauge past the
+   ceiling: up to 520 bytes per row for 64 `i64` paths, or 4.125 bytes per row
+   and path plus the bytes of the bodies once for `str` paths, for each flush
+   that is encoding ("Declared body paths" above).
 
    That two-times figure is a metrics measurement and does not transfer to
    logs. `attr_value_len` charges the per-element struct header at every
@@ -2787,6 +2867,10 @@ Counters recorded today:
   move either. Exported as `ravel_ingest_flush_gate_faults_total` by
   `{mode, signal}`; an increase on a process that is not shutting down is a
   server defect to investigate.
+- `body_json_parse_failures_total` (log pipeline only): records whose body
+  starts like a JSON object and is not one, in flushes that extract declared
+  body paths ("Declared body paths" above). Exported as
+  `ravel_ingest_body_json_parse_failures_total` by `{mode, signal}`.
 - `acked_rows`: rows acknowledged in buffered mode, on the metrics, log and
   span snapshots alike. `lost_by_cause` counts those dropped before their
   commit was confirmed, by one of twelve causes, and `unwritten` is the number

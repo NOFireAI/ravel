@@ -42,7 +42,14 @@
 //! bytes fit instead of shedding. One charge larger than the whole ceiling is
 //! admitted once nothing else is held, so a waiter can always make progress;
 //! [`IngestByteBudget::peak_bytes`] records the highest gauge reading, which
-//! only exceeds the ceiling in that case.
+//! exceeds the ceiling only in that case and by the flush charges below.
+//!
+//! # Flush charges (ADR-5699)
+//!
+//! A log flush that copies declared body paths into columns builds cells the
+//! admission charge does not count, because which paths a tenant declares is
+//! known only when the flush resolves its config. It charges them on this gauge
+//! while it encodes (`charge_for_flush`), without shedding or waiting.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -180,6 +187,20 @@ impl IngestByteBudget {
         }
     }
 
+    /// Charges `bytes` whatever the ceiling, neither shedding nor waiting, for
+    /// memory a flush needs in order to finish: refusing it would drop rows
+    /// already admitted, and waiting for it could wait on the flush's own
+    /// charges. The gauge can pass the ceiling by it, and [`Self::try_charge`]
+    /// sheds new writes until it is back under.
+    pub(crate) fn charge_for_flush(self: &Arc<Self>, bytes: u64) -> IngestByteCharge {
+        self.in_flight.fetch_add(bytes, Ordering::AcqRel);
+        self.note_peak();
+        IngestByteCharge {
+            budget: Arc::clone(self),
+            bytes,
+        }
+    }
+
     /// Adds `bytes` to the gauge once `in_flight + bytes` fits under the
     /// ceiling, or once the gauge holds no more than `own` (the caller's
     /// already-held bytes, so a resize of the only held charge never waits on
@@ -241,8 +262,9 @@ impl IngestByteBudget {
     }
 
     /// The highest gauge reading since construction. Under a bounded ceiling
-    /// it exceeds the ceiling only when a single charge larger than the
-    /// ceiling was admitted alone.
+    /// it exceeds the ceiling only when a single waiting charge larger than the
+    /// ceiling was admitted alone, or by what flushes in progress charged for
+    /// the body-path columns they were building.
     pub fn peak_bytes(&self) -> u64 {
         self.peak.load(Ordering::Acquire)
     }
@@ -539,6 +561,27 @@ mod tests {
         assert_eq!(budget.peak_bytes(), 5_000);
         drop(big);
         assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    /// A flush charge is never refused and never waits, sheds the next write
+    /// while it holds the gauge over the ceiling, and refunds what it charged.
+    #[test]
+    fn a_flush_charge_passes_the_ceiling_and_sheds_new_writes_until_refunded() {
+        let budget = IngestByteBudget::shared(IngestByteBudgetLimit::Bounded(1_000));
+        let payload = budget.try_charge(900).expect("under ceiling");
+        let cells = budget.charge_for_flush(300);
+        assert_eq!(budget.in_flight_bytes(), 1_200);
+        assert_eq!(budget.peak_bytes(), 1_200);
+        assert_eq!(
+            budget.shed_total(),
+            0,
+            "the flush charge itself never sheds"
+        );
+        assert!(budget.try_charge(1).is_err());
+        drop(cells);
+        assert_eq!(budget.in_flight_bytes(), 900);
+        let _next = budget.try_charge(100).expect("room again");
+        drop(payload);
     }
 
     #[test]

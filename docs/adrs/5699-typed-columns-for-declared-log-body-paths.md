@@ -1,8 +1,9 @@
 # ADR-5699: A declared log body path gets a typed column; the body text stays whole
 
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
-decision 9, the function of decision 3 and the RLOG 6 object of decision 5; no
-production writer is given a path yet). Epic #5699. The number is the epic issue number. It bumps
+decision 9, the function of decision 3, the RLOG 6 object of decision 5 and
+extraction at ingest flush; not the SQL columns of decision 6 nor the backfill of
+decision 7). Epic #5699. The number is the epic issue number. It bumps
 the RLOG trailer to version 6 (class A, family `rlog`) and adds a
 version-stamped member to the tenant configuration record.
 
@@ -154,7 +155,8 @@ flowchart LR
    - Outside FIELD_DIR a column is known by name and type only: the
      declared-column stamps in commit records, `.cstat` entries and
      KEY_IDX fields carry no origin. A body-path column therefore appears
-     in all three under a name built from its encoded path inside a
+     in all three (an ingest flush writes it in none of them yet, see the
+     flush amendment below) under a name built from its encoded path inside a
      sub-prefix of the reserved column prefix, which attribute
      declarations may not use (`RESERVED_COLUMN_PREFIX`,
      `check_typed_attr_columns`). That rule binds new declarations only: a
@@ -457,9 +459,10 @@ task (#5763) decides what a name used by both resolves to.
 
 <!-- amendment-applies: sections="Decision" pointer="RLOG 6 amendment" -->
 
-Decision 5 is built. Nothing gives a production writer a path yet: extraction at
-flush is #5761, and the backfill of decision 7 is #5762. Eight points the
-decision left open are settled.
+Decision 5 is built. Nothing gives a production writer a path yet (the ingest
+flush does since the flush amendment below): extraction at flush is #5761, and
+the backfill of decision 7 is #5762. Eight points the decision left open are
+settled.
 
 1. **BODY_PATHS is `LogFooter` field 19**, a repeated message of the path's keys
    and a type. The type is an enum of its own (`str`, `i64`, `bool`), so a type
@@ -497,3 +500,51 @@ decision left open are settled.
    and do not parse (`WriteStats::bodies_unparsed`) and the paths the column cap
    left out (`WriteStats::body_paths_over_cap`). The metric decision 4 names is
    exported by #5761.
+
+## Amendment (2026-12-31): extraction at the ingest flush (issue #5761)
+
+<!-- amendment-applies: sections="Decision" pointer="flush amendment" -->
+<!-- amendment-supersedes: phrase="A body-path column therefore appears in all three" pointer="flush amendment" -->
+<!-- amendment-supersedes: phrase="Nothing gives a production writer a path yet" pointer="flush amendment" -->
+
+The ingest log flush gives the writer the tenant's declared body paths when
+`rlog` is active at 6. Seven points are settled.
+
+1. **The declaration rides the config read that exists.** The paths come from
+   the GET that supplies the indexed fields, with its 60 s horizon, its 1 s
+   backoff and its rule that a failed read serves the last values. No request is
+   added.
+2. **No declaration fails a flush.** A stored list that does not validate is
+   logged and extracts nothing, and leaves the rest of the record in force. A
+   stored list longer than 64 is cut to its first 64 in declaration order, with
+   a warning that says how many were left out.
+3. **POSTINGS are asked for by name.** A `str` path gets POSTINGS when the
+   tenant's resolved indexed-field list contains its reserved name
+   (`__ravel_body:` and the encoded path), so ADR-0049's opt-in per field needs
+   no second list and no new field in the declaration. An `i64` or `bool` path
+   gets none, whatever the list says. An attribute stored under that same name
+   is indexed too, as the list has always asked, in posting lists of its own:
+   POSTINGS are per column id.
+4. **No stamp and no key index.** Decision 5 says a body-path column appears in
+   the declared-column stamps, in `.cstat` and in KEY_IDX. The flush writes it in
+   none of them. A column without a stamp is one a reader does not know the
+   range of, so its segment is scanned, which is correct. Nothing declares a key
+   index on a body path. A later task can add either, under the name decision 5
+   gives.
+5. **A parse failure is counted once per flush.** The counter of decision 4 rises
+   when the object is encoded, by the number of its bodies that start with `{`
+   and are not one JSON object, or nest more than 128 deep. A retried PUT adds nothing. A flush abandoned
+   after its encode stays counted.
+6. **The cells are charged while the flush encodes.** The attribute cells of a
+   flush are on the ADR-0069 gauge from admission. The body-path cells are not
+   known then, so the flush charges them itself, for the encode, as if no cell
+   were null: 520 bytes per row for 64 `i64` paths, computed from 8 bytes and one
+   validity bit per cell. It counts lengths, as the attribute estimate does, and
+   not the spare capacity of a growing column. The charge does not wait and does not refuse, because
+   the rows are already accepted, so the gauge can pass its ceiling by it. The
+   working set over the block being encoded is not charged, for body paths as for
+   attributes.
+7. **One path is never extracted under two types by a flush.** A live
+   declaration cannot hold one (declaration amendment, point 2). A path removed
+   and declared again under another type gives objects written before and after
+   the change, each listing one type.

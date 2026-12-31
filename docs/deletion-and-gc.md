@@ -885,7 +885,11 @@ every bound is measured.
 What a matcher tests depends on the signal: series labels for metrics; for
 logs, a record's own attributes or its merged resource, scope and record
 attributes (a record attribute wins on a key collision); for spans, the
-span's attributes, which already merge resource and scope at ingest. Only a
+span's attributes, which already merge resource and scope at ingest. A column
+copied from a declared log body path (ADR-5699) is not an attribute, so no
+matcher tests it, like the body it was copied from. Declaring a path that holds
+personal data makes a second copy of that data, and a rewrite that drops a
+record drops its body and the copy together. Only a
 string value matches. Query-time exclusion and the rewrite apply the same
 rule, so a subject named only in a log record's resource or scope attributes
 is dropped by the rewrite and stays erased after the request is swept
