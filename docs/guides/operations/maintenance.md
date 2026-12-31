@@ -119,10 +119,10 @@ owns a `(tenant, signal, shard)` unit:
 - **Stopped processes.** A stopped worker is `stale` once its record is older
   than the 3 minute liveness window, and it is listed only until a maintaining
   process deletes its key. A key can be deleted once it is older than 6
-  minutes. After that the worker is absent. A query worker that shut down
-  cleanly shows as `drained` before it turns `stale`. Both readers can show a
-  maintain worker as `drained` too, but no process writes that record yet, so a
-  maintain worker that shut down turns `stale` like one that crashed.
+  minutes. After that the worker is absent. A worker that shut down cleanly shows
+  as `drained` before it turns `stale`, and the other maintaining processes drop
+  a drained maintain worker on their next registry read. A worker that crashed,
+  or that stopped without that last write, goes from `live` to `stale`.
 - **Processes of an earlier release.** A row has no `version`, `mode` or
   `advertised_address` when the process that wrote the record runs a release
   that does not report them. During a rolling upgrade, a `live` row with neither
@@ -934,6 +934,10 @@ one before it:
 | The survivor's next heartbeat tick, which is when it re-lists and recomputes the live set | 60 s <!-- pin: const:fleet.heartbeat_interval --> | 60 |
 | The survivor's next fold tick, `--fold-interval-secs` plus up to 10% jitter | 300 s <!-- pin: server:--fold-interval-secs --> + 30 s | 330 |
 | **Sum** | <!-- pin-allow: derived: the sum of the rows above --> | **570** |
+
+This is the bound after a crash. A replica that stops on purpose and writes its
+drained record leaves the live set at the survivor's next heartbeat tick, so the
+first term is 0 and the bound is 390 s.
 
 570 s bounds the survivor's first fold tick over the pair. The re-fold lands
 within 630 s (10 min 30 s) of departure in every case, ignoring clock skew

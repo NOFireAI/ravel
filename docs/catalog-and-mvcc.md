@@ -138,8 +138,8 @@ time (`<= 0`) gets neither the GET skip nor the reap, so a dead process's key
 is never deleted and every read GETs it and counts it as `stale_stamp`.
 
 The heartbeat has two additions from ADR-5812. Every process that runs the
-maintenance loop writes the first, the information block, on each heartbeat. No
-process writes the second, the drained stamp, yet.
+maintenance loop writes the first, the information block, on each heartbeat. It
+writes the second, the drained stamp, once, when it stops on purpose.
 `info` (field 6, message `WorkerInfo`) is an information block:
 `info_version` 1, `build_version` (at most 64 bytes), `mode` (at most 16
 bytes), `advertised_address` (at most 255 bytes, empty when not set) and
@@ -164,7 +164,11 @@ verifies such a record lists it as drained, leaves it out of the live set and
 counts no reject. A reader built before the stamp also leaves it out, because
 the stamp is outside the liveness window, and counts it as `stale_stamp`. Once
 the key's LIST modification time is past the window the key is skipped and
-later reaped like any other.
+later reaped like any other. The stamp is written after the fold, maintenance
+and scrub tasks are joined, or after nine tenths of `--shutdown-timeout` when
+they take longer. It is missing after a crash, when the shutdown runs out of
+time before it, and when the store does not take the write in time. The worker
+then leaves the live set after the window.
 
 `sys/query/workers/<process_id>` (ADR-0071, ADR-1918) is the matching registry
 of the processes that serve distributed queries. Every 60s<!-- pin: const:fleet.heartbeat_interval -->

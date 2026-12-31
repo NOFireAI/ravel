@@ -6,6 +6,11 @@
 //! decides what siblings read, so both go through one [`WorkerRecord`], which
 //! issues one PUT at a time and no live stamp once [`WorkerRecord::drain`] has
 //! been called.
+//!
+//! One case is left. The S3 client gives up on an attempt after its request
+//! timeout and sends the overwrite again. The store can still apply the
+//! abandoned attempt of a heartbeat later, and so over the drained stamp. The
+//! siblings then drop the worker after the liveness window, as after a crash.
 
 use std::sync::Arc;
 
@@ -18,7 +23,7 @@ pub(crate) struct WorkerRecord {
     store: Arc<dyn ObjectStoreBackend>,
     worker: Arc<WorkerSet>,
     membership: MaintainMembership,
-    /// Held across every PUT of the record, until the store has answered it.
+    /// Held across every PUT of the record, until the store client returns.
     put: Mutex<()>,
     /// Set by the first [`WorkerRecord::drain`], and not cleared.
     stopped: watch::Sender<bool>,

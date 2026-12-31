@@ -54,7 +54,8 @@
 //! exactly as it would be without one, and counts no reject. A record stamped
 //! [`DRAINED_STAMP_NS`] that passes the checks up to `bad_mac` belongs to a
 //! worker that stopped on purpose ([`WorkerSet::mark_drained`]): it is outside
-//! the live set and counts no reject either. No process writes the stamp yet.
+//! the live set and counts no reject either. A process that runs the maintenance
+//! loop writes the stamp when it shuts down.
 //!
 //! # Work partitioning via rendezvous hash (decision 2)
 //!

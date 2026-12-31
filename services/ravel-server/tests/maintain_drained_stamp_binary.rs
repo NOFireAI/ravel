@@ -67,6 +67,9 @@ fn server_args(endpoint: &str, key_file: &str) -> Vec<String> {
         "127.0.0.1:0",
         "--listen-grpc",
         "127.0.0.1:0",
+        // The write of the stamp gets a tenth of it.
+        "--shutdown-timeout",
+        "100s",
     ]
     .map(str::to_string)
     .to_vec()

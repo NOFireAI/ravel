@@ -1244,10 +1244,10 @@ can have two owners or none. The usual reasons are:
   every label, `mode` and `instance` included, and compares all the processes
   it finds. Add `by (<cluster label>)` to both sides.
 
-A worker that stopped on purpose leaves a live set at the next successful read.
-One that crashed, or whose store did not take its drained record, leaves it at the
-first successful read after its 3 minute liveness window. Reads are 60 s apart. A
-restart alone therefore does not hold the condition for ten minutes.
+A worker that wrote its drained record as it stopped leaves a live set at the next
+successful read. One that crashed, or that stopped without that write, leaves it
+at the first successful read after its 3 minute liveness window. Reads are 60 s
+apart. A restart alone therefore does not hold the condition for ten minutes.
 
 Equal counts do not prove equal live sets. Two processes that do not admit each
 other both read `1`, and the alert stays silent.
