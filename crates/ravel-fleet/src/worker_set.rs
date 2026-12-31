@@ -125,7 +125,9 @@ pub use crate::record_auth::{
     UnfetchedRecord,
 };
 use crate::record_auth::{DerivedKeys, read_bounded};
-use crate::worker_info::{InfoBlock, ProcessInfo, ProcessInfoTooLong, ReportedInfo};
+use crate::worker_info::{
+    InfoBlock, ProcessInfo, ProcessInfoTooLong, ReportedInfo, push_info, push_sized,
+};
 
 /// Default heartbeat interval `H` (ADR-0065 decision 1): 60 seconds.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
@@ -298,18 +300,8 @@ fn info_claim(fields: &MembershipFields, info: &WorkerInfo) -> Vec<u8> {
     push_sized(&mut claim, &fields.process_id);
     claim.extend_from_slice(&fields.started_unix_ns.to_be_bytes());
     claim.extend_from_slice(&fields.heartbeat_unix_ns.to_be_bytes());
-    claim.extend_from_slice(&info.info_version.to_be_bytes());
-    push_sized(&mut claim, info.build_version.as_bytes());
-    push_sized(&mut claim, info.mode.as_bytes());
-    push_sized(&mut claim, info.advertised_address.as_bytes());
-    claim.extend_from_slice(&info.process_started_unix_ns.to_be_bytes());
+    push_info(&mut claim, info);
     claim
-}
-
-fn push_sized(claim: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    claim.extend_from_slice(&len.to_be_bytes());
-    claim.extend_from_slice(bytes);
 }
 
 /// Fields 1 to 5 of a [`WorkerHeartbeat`], the ones membership is decided from.

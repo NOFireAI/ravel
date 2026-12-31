@@ -1,10 +1,12 @@
-//! The information block of a maintain heartbeat (ADR-5812 decision 1): the
-//! release a process runs, its mode and the address an operator set for it.
+//! The information block of a registry record (ADR-5812): the release a process
+//! runs, its mode, when it started and, in a maintain heartbeat (decision 1),
+//! the address an operator set for it. A query worker record (decision 3)
+//! carries no such address: it names a fragment endpoint already.
 //!
 //! The block has its own version and its own MAC, and
-//! [`worker_set`](crate::worker_set) reads it only after it has decided whether
-//! to admit the record. It describes a member and decides nothing about
-//! membership or ownership.
+//! [`worker_set`](crate::worker_set) and [`query_workers`](crate::query_workers)
+//! read it only after they have decided whether to admit the record. It
+//! describes a member and decides nothing about membership or ownership.
 
 use ravel_proto::sys::v1::WorkerInfo;
 
@@ -119,6 +121,24 @@ impl ReportedInfo {
             process_started_unix_ns: self.process_started_unix_ns,
         }
     }
+}
+
+/// Append the block's part of an information block claim: `info_version` (u32
+/// BE), `build_version`, `mode` and `advertised_address` (each a u64 BE length,
+/// then the bytes) and `process_started_unix_ns` (i64 BE).
+pub(crate) fn push_info(claim: &mut Vec<u8>, info: &WorkerInfo) {
+    claim.extend_from_slice(&info.info_version.to_be_bytes());
+    push_sized(claim, info.build_version.as_bytes());
+    push_sized(claim, info.mode.as_bytes());
+    push_sized(claim, info.advertised_address.as_bytes());
+    claim.extend_from_slice(&info.process_started_unix_ns.to_be_bytes());
+}
+
+/// Append the length of `bytes` (u64 BE), then `bytes`.
+pub(crate) fn push_sized(claim: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    claim.extend_from_slice(&len.to_be_bytes());
+    claim.extend_from_slice(bytes);
 }
 
 /// What a reader found in the block of a record it decoded.

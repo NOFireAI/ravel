@@ -41,6 +41,18 @@
 //! lands. A holder of the fragment key file can sign any record it likes; it
 //! is a cluster member (ADR-1689's trust model).
 //!
+//! # Information block (ADR-5812 decision 3)
+//!
+//! A record can carry two more JSON members beside `mac`: `info`, an object with
+//! `info_version`, `build_version`, `mode` and `process_started_unix_ns`, and
+//! `info_mac`, a MAC over it as 64 hex characters. The record MAC does not cover
+//! them. A reader decides whether to admit the record without looking at either,
+//! and reads the block afterwards into [`QueryWorkerEntry::info`], so a bad
+//! block costs the record nothing but its block. A handle writes one only when
+//! built [`with_info`](QueryWorkers::with_info).
+//!
+//! # The heartbeat stamp
+//!
 //! `started_unix_ns` is the liveness timestamp: the writer stamps it with the
 //! current clock on every heartbeat (mirroring the maintain heartbeat's
 //! `heartbeat_unix_ns`), so a process that keeps beating stays live and one
@@ -91,6 +103,9 @@ use std::time::Duration;
 use ravel_object_store::{
     ObjectMeta, ObjectStoreBackend, PutMode, PutOptions, StoreError, list_all,
 };
+use ravel_proto::sys::v1::WorkerInfo;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -99,6 +114,9 @@ pub use crate::record_auth::{
     UnfetchedRecord,
 };
 use crate::record_auth::{DerivedKeys, read_bounded};
+use crate::worker_info::{
+    InfoBlock, ProcessInfo, ProcessInfoTooLong, ReportedInfo, push_info, push_sized,
+};
 use crate::worker_set::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LIVENESS_FACTOR, is_stale, mtime_stale, reap_horizon_ns,
 };
@@ -188,13 +206,23 @@ impl QueryWorkerRecord {
 /// key is never a key either of them uses.
 pub const RECORD_KEY_CONTEXT: &str = "ravel query worker record v1";
 
+/// The `blake3::derive_key` context the information block keys are derived under
+/// (ADR-5812 decision 3). Distinct from [`RECORD_KEY_CONTEXT`] and from the
+/// maintain registry's contexts, so a block MAC verifies as neither a record MAC
+/// nor a maintain block MAC under the same file key.
+pub const INFO_KEY_CONTEXT: &str = "ravel query worker info v1";
+
 /// The record keys of one process (ADR-1918 decision 2): one per
 /// `--fragment-key-file` key, each derived as
 /// `blake3::derive_key(RECORD_KEY_CONTEXT, file_key)`. The first mints; a
 /// record verifies under any of them. Never empty.
+///
+/// It also holds the information block keys, derived from the same file keys
+/// under [`INFO_KEY_CONTEXT`].
 #[derive(Clone)]
 pub struct RecordKeys {
     keys: DerivedKeys,
+    info: DerivedKeys,
 }
 
 /// [`RecordKeys::from_file_keys`] was given no key.
@@ -213,7 +241,8 @@ impl RecordKeys {
     /// Derive one record key per fragment file key, in order.
     pub fn from_file_keys(file_keys: &[[u8; 32]]) -> Result<Self, NoRecordKeys> {
         let keys = DerivedKeys::derive(RECORD_KEY_CONTEXT, file_keys).ok_or(NoRecordKeys)?;
-        Ok(RecordKeys { keys })
+        let info = DerivedKeys::derive(INFO_KEY_CONTEXT, file_keys).ok_or(NoRecordKeys)?;
+        Ok(RecordKeys { keys, info })
     }
 
     /// How many keys verify.
@@ -261,13 +290,105 @@ fn record_claim(record: &QueryWorkerRecord) -> Vec<u8> {
     claim
 }
 
-/// The heartbeat object as stored: the record's fields plus its MAC.
+/// The bytes an information block MAC covers (ADR-5812 decision 3): the record's
+/// `process_id` (u64 BE length, then the bytes) and `started_unix_ns` (i64 BE,
+/// once: this record has one stamp where the maintain heartbeat has two), then
+/// `info_version` (u32 BE), `build_version`, `mode` and an empty address (each a
+/// u64 BE length, then the bytes; the address is the length 0 alone) and
+/// `process_started_unix_ns` (i64 BE). The id and the stamp tie a block to the
+/// one record it was written in.
+fn info_claim(record: &QueryWorkerRecord, info: &WorkerInfo) -> Vec<u8> {
+    let mut claim = Vec::new();
+    push_sized(&mut claim, record.process_id.as_bytes());
+    claim.extend_from_slice(&record.started_unix_ns.to_be_bytes());
+    push_info(&mut claim, info);
+    claim
+}
+
+/// The part of the heartbeat object membership is decided from: the record's
+/// fields plus its MAC. It must not name `info` or `info_mac`: as unknown
+/// members they can neither fail this decode by their type nor by appearing
+/// twice.
 #[derive(Serialize, Deserialize)]
 struct SignedRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mac: Option<String>,
     #[serde(flatten)]
     record: QueryWorkerRecord,
+}
+
+/// The `info` member of a heartbeat object.
+#[derive(Serialize, Deserialize)]
+struct InfoMember {
+    info_version: u32,
+    build_version: String,
+    mode: String,
+    process_started_unix_ns: i64,
+}
+
+impl InfoMember {
+    fn from_block(info: &WorkerInfo) -> Self {
+        InfoMember {
+            info_version: info.info_version,
+            build_version: info.build_version.clone(),
+            mode: info.mode.clone(),
+            process_started_unix_ns: info.process_started_unix_ns,
+        }
+    }
+
+    fn into_block(self) -> WorkerInfo {
+        WorkerInfo {
+            info_version: self.info_version,
+            build_version: self.build_version,
+            mode: self.mode,
+            advertised_address: String::new(),
+            process_started_unix_ns: self.process_started_unix_ns,
+        }
+    }
+}
+
+/// The heartbeat object as stored. Without a block it is the
+/// [`SignedRecord`] alone.
+#[derive(Serialize)]
+struct StoredRecord {
+    #[serde(flatten)]
+    signed: SignedRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info: Option<InfoMember>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    info_mac: Option<String>,
+}
+
+/// The block's two members of a heartbeat object. A member that appears twice
+/// fails the decode, and so does an `info` that is not an [`InfoMember`]
+/// object; `info_mac` decodes whatever its type.
+#[derive(Deserialize)]
+struct BlockMembers {
+    #[serde(default, deserialize_with = "info_object")]
+    info: Option<InfoMember>,
+    #[serde(default)]
+    info_mac: Option<serde_json::Value>,
+}
+
+/// Decode an [`InfoMember`] from a JSON object only. The derived decoder would
+/// also take an array of the four values, and an `Option` would take `null` for
+/// an absent member.
+fn info_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<InfoMember>, D::Error> {
+    struct ObjectVisitor;
+
+    impl<'de> Visitor<'de> for ObjectVisitor {
+        type Value = InfoMember;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an information block object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<InfoMember, A::Error> {
+            InfoMember::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(ObjectVisitor).map(Some)
 }
 
 /// One query worker's record, as a detail read returns it.
@@ -277,6 +398,9 @@ pub struct QueryWorkerEntry {
     /// Whether the record's MAC verified. `false` only when the reader was
     /// given no keys and so checked none.
     pub verified: bool,
+    /// The record's information block, which has no part in which list of a
+    /// [`QueryRegistryRead`] the entry is in. Its `advertised_address` is empty.
+    pub info: InfoBlock,
 }
 
 /// What one listing of `sys/query/workers/` and the GETs it calls for show. A
@@ -410,6 +534,8 @@ async fn read_sibling(
     })
 }
 
+/// Decide on the record from its [`SignedRecord`] members, then read its
+/// information block.
 fn decode_record(
     bytes: &[u8],
     process_id: Uuid,
@@ -429,9 +555,38 @@ fn decode_record(
         }
     }
     Ok(QueryWorkerEntry {
+        info: read_info(bytes, &signed.record, keys),
         record: signed.record,
         verified: keys.is_some(),
     })
+}
+
+/// The information block of the object at `bytes`, which already decoded to
+/// `record`.
+fn read_info(bytes: &[u8], record: &QueryWorkerRecord, keys: Option<&RecordKeys>) -> InfoBlock {
+    let Ok(members) = serde_json::from_slice::<BlockMembers>(bytes) else {
+        return InfoBlock::Rejected;
+    };
+    let Some(info) = members.info.map(InfoMember::into_block) else {
+        return InfoBlock::Absent;
+    };
+    let Some(reported) = ReportedInfo::from_block(&info) else {
+        return InfoBlock::Rejected;
+    };
+    let Some(keys) = keys else {
+        return InfoBlock::Unverified(reported);
+    };
+    let verified = members
+        .info_mac
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(|mac| blake3::Hash::from_hex(mac.as_bytes()).ok())
+        .is_some_and(|mac| keys.info.verifies(&info_claim(record, &info), &mac));
+    if verified {
+        InfoBlock::Verified(reported)
+    } else {
+        InfoBlock::Rejected
+    }
 }
 
 /// One query-role process's membership handle (ADR-0071), the query-side analog
@@ -447,6 +602,7 @@ pub struct QueryWorkers {
     liveness_factor: u32,
     keys: RecordKeys,
     rejects: Arc<RecordRejectMetrics>,
+    info: Option<ReportedInfo>,
 }
 
 impl QueryWorkers {
@@ -471,6 +627,7 @@ impl QueryWorkers {
             liveness_factor: liveness_factor.max(1),
             keys,
             rejects: Arc::new(RecordRejectMetrics::new()),
+            info: None,
         }
     }
 
@@ -488,6 +645,30 @@ impl QueryWorkers {
             DEFAULT_HEARTBEAT_INTERVAL,
             DEFAULT_LIVENESS_FACTOR,
         )
+    }
+
+    /// The same worker with `info` and the process start time in an information
+    /// block of every record it writes (ADR-5812 decision 3). Without this the
+    /// records carry no block. Refuses a value over its cap.
+    ///
+    /// `process_started_unix_ns` is written as given on every heartbeat, unlike
+    /// the record's `started_unix_ns`. `info.advertised_address` is checked
+    /// against its cap and then dropped: the block of this record has no
+    /// address.
+    pub fn with_info(
+        mut self,
+        info: ProcessInfo,
+        process_started_unix_ns: i64,
+    ) -> Result<Self, ProcessInfoTooLong> {
+        info.check_caps()?;
+        self.info = Some(ReportedInfo {
+            process: ProcessInfo {
+                advertised_address: String::new(),
+                ..info
+            },
+            process_started_unix_ns,
+        });
+        Ok(self)
     }
 
     /// Count [`live_set`](Self::live_set) rejects into `rejects` instead of
@@ -572,11 +753,19 @@ impl QueryWorkers {
     ) -> Result<(), StoreError> {
         let record = self.record_at(stamp_ns);
         let key = query_worker_key(&record.process_id);
-        let signed = SignedRecord {
-            mac: Some(self.keys.mac(&record).to_hex().to_string()),
-            record,
+        let info = self.info.as_ref().map(ReportedInfo::to_block);
+        let stored = StoredRecord {
+            info: info.as_ref().map(InfoMember::from_block),
+            info_mac: info.as_ref().map(|info| {
+                let mac = self.keys.info.mac(&info_claim(&record, info));
+                mac.to_hex().to_string()
+            }),
+            signed: SignedRecord {
+                mac: Some(self.keys.mac(&record).to_hex().to_string()),
+                record,
+            },
         };
-        let bytes = serde_json::to_vec(&signed)
+        let bytes = serde_json::to_vec(&stored)
             .map_err(|e| StoreError::Permanent(format!("encode query worker heartbeat: {e}")))?;
         store
             .put(
@@ -635,7 +824,8 @@ impl QueryWorkers {
     /// same request cost and with the same reject counting.
     ///
     /// `live` includes this process. Its own key is not read, so that entry is
-    /// the record it would write at `now_ns`, not what the store holds.
+    /// the record it would write at `now_ns`, information block included, not
+    /// what the store holds.
     pub async fn registry_read(
         &self,
         store: &dyn ObjectStoreBackend,
@@ -653,6 +843,10 @@ impl QueryWorkers {
         read.live.push(QueryWorkerEntry {
             record: self.record_at(now_ns),
             verified: true,
+            info: self
+                .info
+                .clone()
+                .map_or(InfoBlock::Absent, InfoBlock::Verified),
         });
         sort_live(&mut read.live);
         Ok(read)
@@ -1097,6 +1291,47 @@ mod tests {
         assert!(keys().verifies(&signed.record, &presented));
     }
 
+    /// The block keys are derived under their own context: over the same claim
+    /// bytes and file key, a MAC of a record, of this block or of a maintain
+    /// block verifies only as its own kind.
+    #[test]
+    fn info_macs_are_separated_from_record_and_maintain_info_macs() {
+        let maintain =
+            DerivedKeys::derive(crate::worker_set::MAINTAIN_INFO_KEY_CONTEXT, &[[7; 32]])
+                .expect("one key");
+        let RecordKeys { keys, info } = keys();
+        let claim = b"the same claim bytes";
+        let kinds = [&keys, &info, &maintain];
+        for (minted, minter) in kinds.iter().enumerate() {
+            for (read, verifier) in kinds.iter().enumerate() {
+                assert_eq!(
+                    verifier.verifies(claim, &minter.mac(claim)),
+                    minted == read,
+                    "minted as {minted}, read as {read}"
+                );
+            }
+        }
+    }
+
+    /// A handle with no information value writes the bytes the build before the
+    /// information block wrote for the same id, stamp and key, drained or not.
+    /// The literals were captured from commit 6f8e3e617, the last one without
+    /// the block.
+    #[tokio::test]
+    async fn a_record_without_information_keeps_its_released_bytes() {
+        const LIVE: &str = r#"{"mac":"d149002b78dbfde09e60ee4d51b24b87223639d2b9566adc969f88cc67e05378","process_id":"00000000-0000-0000-0000-000000000002","fragment_endpoint":"10.0.0.1:9443","protocol_version":1,"started_unix_ns":60000000000000}"#;
+        const DRAINED: &str = r#"{"mac":"64db9fa8d9bcf48cb0b00dc81923f15590dc962a269ab23c373b82da4dbc48c9","process_id":"00000000-0000-0000-0000-000000000002","fragment_endpoint":"10.0.0.1:9443","protocol_version":1,"started_unix_ns":-9223372036854775808}"#;
+        let store = MemoryStore::new();
+        let me = at(LIVE_A);
+        let key = query_worker_key(&LIVE_A.to_string());
+        me.write_heartbeat(&store, FIX_NOW_NS).await.expect("beat");
+        let got = store.get(&key, GetRange::Full).await.expect("get record");
+        assert_eq!(std::str::from_utf8(&got.data).expect("utf8"), LIVE);
+        me.mark_drained(&store).await.expect("drain");
+        let got = store.get(&key, GetRange::Full).await.expect("get record");
+        assert_eq!(std::str::from_utf8(&got.data).expect("utf8"), DRAINED);
+    }
+
     /// A far-future-dated record must be excluded exactly like a far-past one,
     /// not treated as live forever (symmetric staleness, ADR-0065 direction).
     #[tokio::test]
@@ -1504,6 +1739,7 @@ mod tests {
                 started_unix_ns: stamp_ns,
             },
             verified,
+            info: InfoBlock::Absent,
         }
     }
 
