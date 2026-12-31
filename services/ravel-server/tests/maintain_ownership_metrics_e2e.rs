@@ -196,10 +196,12 @@ async fn two_maintain_workers_reach_and_report_full_ownership_on_real_metrics() 
             "a's record is {age} heartbeats old"
         );
     }
-    // The timers of both loops are due by now, and the pass takes the live set
-    // of the last heartbeat or of one at this instant: b alone in both.
-    clock.advance(&store, PASS_EVERY + HEARTBEAT).await;
-    pass_current(&clock, &[&b]).await;
+    // The first pass seen here can have started earlier, over the live set with
+    // a in it. The second starts after it, so over b alone.
+    for _ in 0..2 {
+        clock.advance(&store, PASS_EVERY + HEARTBEAT).await;
+        pass_current(&clock, &[&b]).await;
+    }
     assert_eq!(
         sample_value(&scrape(&b).await, units_owned),
         Some(expected_total),
@@ -389,10 +391,11 @@ async fn publish_l0_segment_with_samples(
 ///   (`DEFAULT_PROTECTION_HORIZON_NS`, about 25h) has already elapsed by the
 ///   time the server's first tick runs. That tick's sweep therefore deletes
 ///   bucket B's two now-superseded L0 commit records and their two data
-///   objects immediately, without the test stepping over the horizon, and `ravel_maintain_objects_deleted_total` must read exactly 2 for
-///   both the `superseded_records_deleted` and `superseded_data_deleted`
-///   kinds, and exactly 0 for the other two kinds (nothing orphaned or
-///   unreferenced in this scenario).
+///   objects immediately, without the test stepping over the horizon, and
+///   `ravel_maintain_objects_deleted_total` must read exactly 2 for both the
+///   `superseded_records_deleted` and `superseded_data_deleted` kinds, and
+///   exactly 0 for the other two kinds (nothing orphaned or unreferenced in
+///   this scenario).
 ///
 /// Bucket A's own fresh compaction (mid-test) is deliberately never swept
 /// within this test's window: its compaction record's `created_unix_ns` is
@@ -591,10 +594,9 @@ const MIN_COMPACTION_INPUTS: usize = 5;
 /// memo marks every one of these below-threshold interior buckets terminal, and
 /// each later tick skips it without evaluating it. The gauge must still read
 /// exactly 10 on those ticks, so the hold loop below re-reads it after each of
-/// five more ticks and requires the exact total every time. A
-/// sum built only from buckets a tick actually evaluated reads 0 there, which
-/// is the sawtooth an operator would see for 71 of every 72 ticks at the
-/// production defaults.
+/// five more ticks and requires the exact total every time. A sum built only
+/// from buckets a tick actually evaluated reads 0 there, which is the sawtooth
+/// an operator would see for 71 of every 72 ticks at the production defaults.
 ///
 /// `ravel_maintain_full_sweep_passes_total` is read alongside as the proof that
 /// the hold window really is on the memo cadence rather than still cold: it
