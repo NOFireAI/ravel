@@ -28,7 +28,7 @@ script directly.
 | `positive/unfolded-erasure.cfg` | 1 | 3909165 | 621494 | 59 | 1 min 9 s |
 | `positive/batch-sweep.cfg` | 2 | 1876743 | 260008 | 52 | 17 s |
 | `positive/batch-sweep.cfg` | 1 | 1876743 | 260008 | 52 | 31 s |
-| `exhaustive.cfg` | 2 | EXHAUSTIVE |
+| `exhaustive.cfg` | 2 | 263935798 | 34591901 | 68 | 1 h 17 min 43 s |
 
 Each search ran to the end. The distinct count is the same with 1 worker and with
 2 where both were run, so `bands.tsv` pins it exactly. The generated count moves by
@@ -49,16 +49,17 @@ Its figures on the same host:
 | `smoke.cfg` | 517279 | 851209 |
 | `live.cfg` | 241743 (both properties) | 513607 (one property) |
 | `positive/late-commit.cfg` | 705466 | 994244 |
-| `exhaustive.cfg` | 26562507 | EXHDISTINCT |
+| `exhaustive.cfg` | 26562507 | 34591901 |
 
 ### The full event set
 
 `exhaustive.cfg` has every event of the model, the late commit included, and one
 crash. It was run once, with TLC directly, because it does not fit one local
-command. It has not run on a hosted runner. An earlier version of this model ran
-`positive/late-commit.cfg` in 2 min 55 s here and in 131 s on the hosted runner
-with all its cores, so the hosted run should take less than the time above. Its
-`budget_s` is 5400.
+command. Other builds slowed it for about 15 minutes. This version has not run on a
+hosted runner. An earlier version of this model ran `positive/late-commit.cfg` in
+2 min 55 s here and in 131 s on the hosted runner with all its cores, so the hosted
+run may take less than the time above. Its `budget_s` is 7200, inside the
+160 minutes of the nightly job.
 
 ### What is not searched
 
@@ -119,8 +120,8 @@ where the first sight is a step of its own (trace 20).
    while HEAD names the day built from `a1`.
 
 The fold's defect alone holds (93652 distinct states), and so does the early return
-with a correct fold (88945). With both, but without the delete of `a1`, the model
-also held, in a run made before the last change to `Settle` (94226).
+with a correct fold (88945). With both, but without the step that deletes `a1`, the
+model also holds (92536).
 
 ## Unenrolled configurations
 

@@ -1,13 +1,14 @@
 # Measured 2026-12-31 (results.md). Each configuration but exhaustive.cfg gave the
 # same distinct count with 1 worker and with 2, VIEW and SYMMETRY included, so the
 # count is pinned exactly, with no margin. exhaustive.cfg was run to the end once,
-# by TLC directly, with 2 workers and not with 1.
+# by TLC directly, with 2 workers and not with 1: 4663 s, part of it beside other
+# work. Its budget_s is that time with room for a slower host.
 # Depth is waived with '-': TLC's reported depth depends on the workers, and CI
 # runs with RAVEL_TLA_WORKERS=auto.
 cfg	min_distinct	max_distinct	min_depth	max_depth	budget_s
 smoke.cfg	851209	851209	-	-
 live.cfg	513607	513607	-	-
-exhaustive.cfg	26562507	26562507	-	-	5400
+exhaustive.cfg	34591901	34591901	-	-	7200
 positive/late-commit.cfg	994244	994244	-	-
 positive/held-fold.cfg	392863	392863	-	-
 positive/unfolded-erasure.cfg	621494	621494	-	-
