@@ -12,8 +12,8 @@ name: interop-nightly
 # None of these run in ci.yml: each needs a real Docker daemon pulling a real
 # third-party image, which is exactly what `#[ignore]` and the in-process
 # sibling suites (remote_write.rs, flight_sql.rs, otap_grpc.rs, tempo_api.rs)
-# exist to avoid paying on every push and pull request. GitHub-hosted `ubuntu-latest` runners
-# carry a usable Docker daemon and network egress that the fleet executors this
+# exist to avoid paying on every push and pull request. GitHub-hosted
+# `ubuntu-latest` runners carry a usable Docker daemon and network egress that the fleet executors this
 # repo also runs on do not (see each test file's module doc), so this lane is
 # the only place these five tests execute at all.
 #
@@ -45,9 +45,9 @@ jobs:
     # Every step below executes third-party code with the job's token in the
     # environment: dependency build scripts for the `flight-sql`/`otap`
     # feature graph and five pulled Docker images (Prometheus, RustFS, the AWS
-    # CLI, the OTel Collector Contrib distribution, Grafana). `persist-credentials:
-    # false` on the checkout keeps that token out of .git/config where any of
-    # that code could read it.
+    # CLI, the OTel Collector Contrib distribution, Grafana).
+    # `persist-credentials: false` on the checkout keeps that token out of
+    # .git/config where any of that code could read it.
     permissions:
       contents: read
     # Cold feature build (flight-sql pulls in ravel-sql/datafusion, otap pulls

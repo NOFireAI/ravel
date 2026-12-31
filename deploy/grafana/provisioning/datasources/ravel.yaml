@@ -9,10 +9,10 @@
 # Tempo routes, which are under /tempo. The first one links an exemplar to it by
 # the exemplar's `trace_id` label (docs/guides/correlation.md).
 #
-# SECURITY: the bearer token below, in both datasources, is a fixed development credential
-# (`demo-token`, matching ravel-server's --tenant-token in the compose file). It
-# is checked in on purpose, in the same class as the RustFS dev secret; it is not
-# for any network-reachable deployment.
+# SECURITY: the bearer token below, in both datasources, is a fixed development
+# credential (`demo-token`, matching ravel-server's --tenant-token in the compose
+# file). It is checked in on purpose, in the same class as the RustFS dev secret;
+# it is not for any network-reachable deployment.
 apiVersion: 1
 
 datasources:

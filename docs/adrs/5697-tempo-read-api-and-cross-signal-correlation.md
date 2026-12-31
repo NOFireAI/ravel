@@ -168,7 +168,9 @@ aggregates, non-string attribute values) is a 400 whose body names the
 unsupported construct and its position. There is no partial evaluation: a
 query is answered exactly or refused.
 
-(The three-read amendment below replaces the reads, not the limits.)
+(The three-read amendment below replaces the reads, not the limits. The
+real-Grafana amendment below moves what the response says in `metrics` to a
+header.)
 Search is two reads through `QueryService` under the normal budgets.
 The first is one `spans` scan with the filter, which yields the matching
 spans and the newest `limit` distinct trace ids. The second reads the root
@@ -185,7 +187,8 @@ stored has no root fields, and its duration covers the spans found.
 ### 4. Tags are answered from what the scan can prove
 
 (The recorded-fixture amendment below fixes the tag names, the `q`
-parameter and the limit.)
+parameter and the limit. The real-Grafana amendment below moves the note and
+the truncation mark to a header.)
 
 Tag names: the intrinsics of decision 3 and `resource.service.name`.
 Attribute names are not enumerated. Tag values are served for
@@ -410,6 +413,8 @@ provisional. Where it differs from decisions 2, 3 and 4, it wins.
 
 ### Still not verified
 
+(The real-Grafana amendment below answers the first item.)
+
 - Whether Grafana reads `spanSets` or `spanSet`. Both are returned.
 - Whether the builder lets a user type a span tag the tag list does not
   offer. If it does not, attribute filters are reachable only from the
@@ -477,6 +482,8 @@ deliberate, stated deviation and not an error:
 - Values compare as strings. `{span.http.status_code="200"}` matches an
   integer 200. A numeric literal (`span.http.status_code=200`) stays
   refused, as decision 3 says.
+
+(The real-Grafana amendment below moves `attributeScopes` to a header.)
 
 The same holds for `!=` and for `q` on the tag value route. The
 deviation is visible in two places: `docs/guides/traces.md` states it
@@ -722,6 +729,8 @@ Search tab opens, so the default request did this to every span of the last
 hour.
 
 ### The reads
+
+(The real-Grafana amendment below moves the phases to a header.)
 
 Search is up to three reads, named by their phase in `metrics.phases`:
 

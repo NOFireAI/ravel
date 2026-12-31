@@ -139,9 +139,9 @@ string, and on POST, the body. `/api/v1/sql`, `/api/v1/esql` and
 | GET | `/tempo/api/status/buildinfo` | none | JSON: `version` (Ravel's own), and `revision`, `branch`, `buildUser`, `buildDate`, `goVersion`, all empty | 200, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/v2/traces/{trace_id}` | path `trace_id` (1 to 32 hex characters), plus optional `start`, `end` | The OTLP trace under `trace` and an empty `metrics`: protobuf or JSON, per [`Accept`](#tempo-routes) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/traces/{trace_id}` | as for the v2 route | The bare OTLP trace: protobuf, or JSON with top-level `batches`, per [`Accept`](#tempo-routes) | 200, 400, 401, 404, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
-| GET | `/tempo/api/search` | Optional `q`, or `tags`, `minDuration`, `maxDuration`; `limit`, `spss`, `start`, `end` | JSON: [`traces`, `metrics`](#tempo-search) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
-| GET | `/tempo/api/v2/search/tags` | Optional `limit`, `start`, `end` | JSON: [`scopes`, `metrics`](#tempo-tags) | 200, 400, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
-| GET | `/tempo/api/v2/search/tag/{tag}/values` | path `tag`, plus optional `limit`, `tag`, `q`, `start`, `end` | JSON: [`tagValues`, `metrics`](#tempo-tags) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/search` | Optional `q`, or `tags`, `minDuration`, `maxDuration`; `limit`, `spss`, `start`, `end` | JSON: [`traces`, `metrics`](#tempo-search); [`x-ravel-tempo-metrics`](#tempo-metrics-header) on a 200 | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/search/tags` | Optional `limit`, `start`, `end` | JSON: [`scopes`, `metrics`](#tempo-tags); [`x-ravel-tempo-metrics`](#tempo-metrics-header) on a 200 | 200, 400, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/search/tag/{tag}/values` | path `tag`, plus optional `limit`, `tag`, `q`, `start`, `end` | JSON: [`tagValues`, `metrics`](#tempo-tags); [`x-ravel-tempo-metrics`](#tempo-metrics-header) on a 200 | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | POST | `/mcp` | One MCP JSON-RPC message (revision `2026-07-28` or `2025-11-25`) | JSON or `text/event-stream`, per revision; a tool result carries the result envelope | 200, 400, 401, 403, 405, 413, 500 | Yes | `all`, `query` | `mcp` |
 | GET | `/api/v1/agents/health` | none | JSON: `feature`, `mode`, `activation_concurrency`, `poll_concurrency`, `memory_budget_bytes` and the five `quotas` as `--agents-*` set them | 200 | No | `all`, `query`, and only with `--agents`; also on the mTLS listener | `agents` |
 | POST | `/api/v1/agents/create` | JSON: `agent` (`kind`, `key`) | JSON: `agent_id`, `incarnation`, `created` | 200, 401, 403, 404, 413, 422, 500, 503 | Yes, `agents` | `all`, `query`, only with `--agents`; also on the mTLS listener | `agents` |
@@ -539,15 +539,7 @@ These are 400 `bad_data` too:
       ]
     }
   ],
-  "metrics": {
-    "attributeScopes": "merged",
-    "defaultWindow": "1h",
-    "phases": [
-      {"phase": "newest", "requests": 7, "wireBytes": 2262},
-      {"phase": "match", "requests": 5, "wireBytes": 1974},
-      {"phase": "roots", "requests": 5, "wireBytes": 1974}
-    ]
-  }
+  "metrics": {"inspectedBytes": "6210"}
 }
 ```
 
@@ -564,12 +556,14 @@ These are 400 `bad_data` too:
   the trace inside the window. A trace whose root span is outside it has no
   `rootServiceName` and no `rootTraceName`. Of several root spans, the one
   that starts first gives the root fields, and the lower span id on a tie.
+- `durationMs` is at most 4294967295, about 49.7 days, because Tempo's field
+  has 32 bits. A longer trace has that value.
 - `serviceStats` is not returned.
-- `metrics.defaultWindow` is present when the request gave no `start`.
-- `metrics.phases` has the object-store requests of each read and the bytes
-  they transferred. `newest` finds the traces, `match` lists their matching
-  spans, and `roots` reads the root spans, the time bounds and the `matched`
-  counts. `match` and `roots` are absent when nothing matched.
+- `metrics.inspectedBytes` is the bytes that the reads transferred from the
+  object store, as a string. It is absent when they transferred none. Tempo's
+  other `metrics` members are not returned.
+- The rest of what Ravel says of a search is in the
+  [`x-ravel-tempo-metrics` header](#tempo-metrics-header).
 
 The three reads share the server's query deadline and its request and byte
 budgets. Each writes its own query audit record. A read over a budget or over
@@ -589,23 +583,55 @@ nothing under `span`. The names of stored attributes are not listed. `limit`,
 | --- | --- |
 | `resource.service.name`, `name` | The distinct values in the window, sorted, with type `string` |
 | `status` | `error`, `ok` and `unset`, with type `keyword`. No object is read |
-| anything else | None. `metrics.note` says that the tag's values are not enumerated. No object is read |
+| anything else | None. `note` in the [header](#tempo-metrics-header) says that the tag's values are not enumerated. No object is read |
 
 - `q` is a filter as [search](#tempo-search) takes it. For
   `resource.service.name` and `name`, only spans that match it give values. It
   does not filter the values of `status`. A `q` outside the subset is a 400 on
   every tag.
 - `limit` is 1 to 5,000 on both tag routes, and 1,000 when absent. When more
-  values exist, `metrics.truncated` is `true`.
+  values exist, `truncated` in the header is `true`.
 - `start` and `end` are as for search, and are checked on every tag. For
-  `resource.service.name` and `name`, `metrics.defaultWindow` is present when
-  the request gave no `start`. For any other tag no window is read, and it is
-  absent.
+  `resource.service.name` and `name`, `defaultWindow` in the header is present
+  when the request gave no `start`. For any other tag no window is read, and it
+  is absent.
+- `metrics.inspectedBytes` is as for search. The list of names and the values
+  of `status` read no object, so their `metrics` is empty.
 - A `tag` parameter must repeat the tag of the path.
 - A parameter that is not listed here, or one given twice, is a 400.
 
 Tempo's v1 tag routes, `/tempo/api/search/tags` and
 `/tempo/api/search/tag/{tag}/values`, are not served and return 404.
+
+#### Tempo metrics header
+
+The bodies of the search and tag routes hold only members that Tempo's own
+messages define, because Grafana refuses a search answer with any other. What
+only Ravel says is in the response header `x-ravel-tempo-metrics`, as compact
+JSON. For the search above it is this value, on one line:
+
+```json
+{
+  "attributeScopes": "merged",
+  "defaultWindow": "1h",
+  "phases": [
+    {"phase": "newest", "requests": 7, "wireBytes": 2262},
+    {"phase": "match", "requests": 5, "wireBytes": 1974},
+    {"phase": "roots", "requests": 5, "wireBytes": 1974}
+  ]
+}
+```
+
+| Member | Present | Meaning |
+| --- | --- | --- |
+| `attributeScopes` | On every 200 | `merged`: a scope prefix [does not restrict](../guides/traces.md#search-from-grafana) what a condition matches |
+| `defaultWindow` | When a window was read and the request gave no `start` | `1h` |
+| `truncated` | When more tag values exist than are listed | `true` |
+| `note` | On a value list whose tag is not enumerated | A sentence that names the tag. A tag name over 128 characters is cut to its first 128 |
+| `phases` | When a read ran | The object-store requests of each read and the bytes they transferred. In a search, `newest` finds the traces, `match` lists their matching spans, and `roots` reads the root spans, the time bounds and the `matched` counts. `match` and `roots` are absent when nothing matched. A value list has one read, `values` |
+
+A character outside printable ASCII is a `\u` escape. The value is at most 2,048
+bytes. An error response has no such header.
 
 ### `/mcp`
 
