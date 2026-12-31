@@ -536,7 +536,7 @@ server's ceiling and the value you sent. The server's ceilings come from two
 places, both server-wide: its query engine configuration sets the ceiling
 for `deadline_ms`, `max_bytes_scanned`, `max_store_requests` and
 `max_segments`, and its MCP budget configuration sets the ceiling for
-`max_response_bytes`, 4 MiB in this build, which has no setting to change
+`max_response_bytes`, 4 MiB <!-- pin: const:mcp.max_response_bytes_ceiling --> in this build, which has no setting to change
 it. `max_rows` has a fixed ceiling of 5,000. No per-tenant
 ceiling applies in this build. You can lower `deadline_ms`, `max_rows`,
 `max_bytes_scanned`, `max_store_requests`, `max_segments` and
@@ -549,11 +549,13 @@ search, and the search only gets the time the lookup left. Its
 
 Defaults and floors:
 
-- `max_rows`: 200, with a ceiling of 5,000.
-- `max_response_bytes`: 512 KiB, with a floor of 256 KiB. If you send a value
+- `max_rows`: 200<!-- pin: const:mcp.max_rows -->, with a ceiling of 5,000.
+- `max_response_bytes`: 512 KiB<!-- pin: const:mcp.max_response_bytes -->, with a
+  floor of 256 KiB<!-- pin: const:mcp.max_response_bytes_floor -->. If you send a value
   below the floor, the server raises it to the floor and
   `presentation.floor_applied` states so.
-- `ravel_describe_data`: 100 metric families per page. An optional
+- `ravel_describe_data`: 100 <!-- pin: const:mcp.describe_data.families_per_page -->
+  metric families per page. An optional
   `cursor` input asks for the next page. The response carries
   `presentation.cursor` when more families exist or when
   `max_response_bytes` cut the page. Request the next page

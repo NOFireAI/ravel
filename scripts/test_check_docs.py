@@ -44,6 +44,10 @@ PIN_MANIFEST_FILES = {
         PIN_HEADER + "cli:cluster status:--claim-hours\t72\tcount\tx\n",
     "docs/reference/ravel-operator-defaults.tsv":
         PIN_HEADER + "crd:spec.ingest.subsetSize\t2\tcount\tx\n",
+    "docs/reference/ravel-mcp-defaults.tsv":
+        PIN_HEADER + "const:mcp.max_response_bytes\t524288\tbytes\tx\n",
+    "docs/reference/ravel-sql-defaults.tsv":
+        PIN_HEADER + "const:sql.max_statement_complexity\t1000\tcount\tx\n",
 }
 
 
@@ -1045,10 +1049,10 @@ class TestPin(RepoCase):
                            "pin-allow reason starts with no known class")
 
     def test_missing_or_unreadable_manifest_fails(self):
-        server, cli, operator = check_docs.PIN_MANIFESTS
+        server, cli = check_docs.PIN_MANIFESTS[:2]
         page = {self.PAGE: "The default is 4 <!-- pin: server:--shards -->.\n"}
         found = self.findings({
-            **page, server: PIN_MANIFEST_FILES[server], operator: PIN_MANIFEST_FILES[operator]})
+            **page, **{k: v for k, v in PIN_MANIFEST_FILES.items() if k != cli}})
         self.assertEqual([(f.path, f.key) for f in self.rules(found, "PIN")],
                          [(cli, "cannot read the manifest: FileNotFoundError")])
         for body in ("", "key\tvalue\n", PIN_HEADER, PIN_HEADER + "a\tfour\tcount\tx\n",
@@ -1070,6 +1074,22 @@ class TestPin(RepoCase):
         found = self.findings({self.PAGE: f"The default is 2 {mark}.\n", **others})
         self.assertEqual([(f.path, f.key) for f in self.rules(found, "PIN")],
                          [(operator, "cannot read the manifest: FileNotFoundError")])
+
+    def test_optional_crate_manifests_are_read_and_required(self):
+        for rel, key, good, bad in (
+                ("docs/reference/ravel-mcp-defaults.tsv",
+                 "const:mcp.max_response_bytes", "512 KiB", "256 KiB"),
+                ("docs/reference/ravel-sql-defaults.tsv",
+                 "const:sql.max_statement_complexity", "1,000", "1,024")):
+            mark = f"<!-- pin: {key} -->"
+            self.assertEqual(self.pin(f"The default is {good} {mark}.\n"), [], key)
+            self.assertOne(self.pin(f"The default is {bad} {mark}.\n"), "is not the default")
+            # self.pin leaves its files behind, so the missing one is removed.
+            os.remove(os.path.join(self.root, rel))
+            others = {k: v for k, v in PIN_MANIFEST_FILES.items() if k != rel}
+            found = self.findings({self.PAGE: f"The default is {good} {mark}.\n", **others})
+            self.assertEqual([(f.path, f.key) for f in self.rules(found, "PIN")],
+                             [(rel, "cannot read the manifest: FileNotFoundError")])
 
     def test_out_of_scope_page_is_not_read(self):
         bad = "The default is 9, and 5 <!-- pin: server:--shards -->.\n"

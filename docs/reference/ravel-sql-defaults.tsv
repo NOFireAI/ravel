@@ -1,0 +1,6 @@
+key	value	unit	source
+const:sql.bounded_groups_max_limit	1024	count	ravel_sql::SqlConfig::default().bounded_groups_max_limit
+const:sql.bounded_top_keys_max_limit	1024	count	ravel_sql::SqlConfig::default().bounded_top_keys_max_limit
+const:sql.late_materialization_extra_columns	8	count	ravel_sql::SqlConfig::default().late_materialization_extra_columns
+const:sql.max_statement_complexity	1000	count	ravel_sql::complexity_guard::MAX_STATEMENT_COMPLEXITY
+const:sql.partition_topk_max_limit	1024	count	ravel_sql::SqlConfig::default().partition_topk_max_limit

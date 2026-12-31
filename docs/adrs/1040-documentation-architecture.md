@@ -464,4 +464,8 @@ still does not judge whether a reason is true.
 2026-12-30 (#5705): the rule reads a third manifest,
 `docs/reference/ravel-operator-defaults.tsv`, with the `crd:` keys.
 
+2026-12-31 (#5829): the rule reads two more manifests,
+`docs/reference/ravel-mcp-defaults.tsv` with the `const:mcp.` keys and
+`docs/reference/ravel-sql-defaults.tsv` with the `const:sql.` keys.
+
 Refs: #5704

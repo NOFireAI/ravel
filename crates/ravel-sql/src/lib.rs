@@ -75,6 +75,8 @@ mod dedup;
 pub mod distributed;
 #[cfg(feature = "flight-sql")]
 pub mod distributed_rlog;
+#[cfg(test)]
+mod documented_defaults;
 mod empty_compare;
 mod error;
 pub mod esql;

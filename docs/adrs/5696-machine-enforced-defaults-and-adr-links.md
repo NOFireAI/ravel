@@ -115,7 +115,8 @@ compiled out under any feature that adds a flag, as the flag page test is
 today. A flag that exists only in a feature build has no manifest key; a
 document that states its default carries `pin-allow` with that reason.
 (The constant behind such a flag can still have a row: see the feature
-constant amendment below.)
+constant amendment below. The constants of two optional crates have a
+manifest of their own: see the optional crate amendment below.)
 
 A numeric value is normalised to one base unit per kind (nanoseconds,
 bytes, a count, parts per million), so the build-free check compares
@@ -385,7 +386,8 @@ carries a pin on that key. `const:otap.max_decoded_batch_bytes` is the one
 such row today. Its flag, `--otap-max-decoded-batch-bytes`, has no
 `server:` key. A constant that is itself behind a feature, or that lives in
 an optional crate, has no row, and a document that states it carries
-`pin-allow`.
+`pin-allow`. (The optional crate amendment below changes this for a crate
+with a manifest of its own.)
 
 As built on 2026-12-30: three manifests (183 rows for `ravel-server`, 124
 for `ravel-cli`, 31 for `ravel-operator`), 442 pins and 191 allows over 29
@@ -394,3 +396,34 @@ the last three counts on every run and fails below the pin and pair floors
 written in it.
 
 Refs: #5785
+
+## Amendment (2026-12-31, #5829): `ravel-mcp` and `ravel-sql` each have a manifest
+
+<!-- amendment-applies: sections="1. A defaults manifest per binary, generated from code|Amendment (2026-12-30, #5785): a constant behind a feature-only flag may have a row" pointer="optional crate amendment" -->
+
+This is the optional crate amendment. Both crates are optional dependencies
+of `ravel-server`, so the server's manifest, rendered with no optional
+feature, cannot name their constants. The documents stated 13 of them behind
+26 `pin-allow` markers, and nothing compared those figures with the code.
+
+Each of the two crates now has a manifest, written and compared by a test in
+that crate under the same `RAVEL_UPDATE_CLI_REFERENCE` variable:
+`docs/reference/ravel-mcp-defaults.tsv` (keys `const:mcp.*`) and
+`docs/reference/ravel-sql-defaults.tsv` (keys `const:sql.*`). The server's
+manifest does not change. A constant of another optional crate still has no
+row until that crate has a manifest.
+
+What decision 1 protects still holds. A row names only an item that compiles
+in every build of its crate, so every build renders the same file. A constant
+behind a cargo feature still has no row, and a document that states it
+carries `pin-allow`.
+
+Rejected: rendering the server's manifest with the features on, because every
+other build would then have to skip the comparison; and stating the response
+floor once in `docs/reference/mcp.md` in place of once per tool row, which
+would remove 12 of the 26 allows and leave the other 14 unchecked.
+
+As built on 2026-12-31: 8 rows for `ravel-mcp` and 5 for `ravel-sql`, and 511
+pins and 188 allows over 30 documents.
+
+Refs: #5829

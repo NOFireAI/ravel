@@ -239,7 +239,7 @@ global sort reads it through a partition concatenation
 (`CoalescePartitionsExec`), projections and cooperative wrappers only gets a
 per-partition top-`k` sort below the global one, so the global sort reads
 `k` rows per partition instead of every batch the scan emits. It applies
-when `k` is at most `partition_topk_max_limit` (default 1024<!-- pin-allow: no manifest key: ravel_sql::config::DEFAULT_PARTITION_TOPK_MAX_LIMIT -->; `None` turns
+when `k` is at most `partition_topk_max_limit` (default 1024<!-- pin: const:sql.partition_topk_max_limit -->; `None` turns
 it off), since each partition holds its own `k`-row heap.
 
 Every other filter stays `Inexact`. An `attrs['k'] = 'v'` equality and
@@ -8749,7 +8749,7 @@ columns nobody looks at until ten rows have been chosen.
 
 `TopKLateMaterialization` is a physical optimizer rule (installed by
 `build_session` when `SqlConfig::late_materialization_extra_columns` is `Some`,
-which it is by default at 8<!-- pin-allow: no manifest key: ravel_sql::DEFAULT_LATE_MATERIALIZATION_EXTRA_COLUMNS -->) that splits such a plan in two. It fires only on a
+which it is by default at 8<!-- pin: const:sql.late_materialization_extra_columns -->) that splits such a plan in two. It fires only on a
 `SortExec` that has a `fetch`, does not preserve partitioning, reaches a
 `LogsScanExec` through nothing but filters and schema-preserving plumbing, and
 projects more than the threshold's worth of columns beyond what its filter and
@@ -9138,7 +9138,7 @@ oversights.
 
 `FirstGroupsLimit` is a physical optimizer rule (installed by `build_session`
 right after `BoundedTopKAggregate` when `SqlConfig::bounded_groups_max_limit`
-is above 0; the default is 1024 <!-- pin-allow: no manifest key: ravel_sql::config::DEFAULT_BOUNDED_GROUPS_MAX_LIMIT --> and ravel-server has no flag for it) that
+is above 0; the default is 1024 <!-- pin: const:sql.bounded_groups_max_limit --> and ravel-server has no flag for it) that
 stops a `GROUP BY ... LIMIT n` with no `ORDER BY` from building every group
 in its final aggregate to return `n` rows. It places a `FirstGroupsExec`,
 shown by `EXPLAIN` as `FirstGroupsExec: n=<bound>`, as the direct child of a
@@ -9188,7 +9188,7 @@ ADR-0954 refusal-retry.
 
 `TopKeysAggregateLimit` is a physical optimizer rule (installed by
 `build_session` right after `FirstGroupsLimit` when
-`SqlConfig::bounded_top_keys_max_limit` is above 0; the default is 1024 <!-- pin-allow: no manifest key: ravel_sql::config::DEFAULT_BOUNDED_TOP_KEYS_MAX_LIMIT --> and
+`SqlConfig::bounded_top_keys_max_limit` is above 0; the default is 1024 <!-- pin: const:sql.bounded_top_keys_max_limit --> and
 ravel-server has no flag for it) that stops a `GROUP BY ... ORDER BY <group
 key> LIMIT n` from building every group in its final aggregate to return `n`
 rows. It replaces a final-stage `AggregateExec` (`FinalPartitioned`, `Final`,

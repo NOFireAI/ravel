@@ -85,8 +85,10 @@ connection, a pushed-but-broken main).
   ADR-0051, not by ADR-0052 or ADR-0053" names ADR-0051 only.
   Its rule `PIN` holds each default a document states to the generated
   manifests, `docs/reference/ravel-server-defaults.tsv`,
-  `docs/reference/ravel-cli-defaults.tsv` and
-  `docs/reference/ravel-operator-defaults.tsv`. It reads `docs/guides/`,
+  `docs/reference/ravel-cli-defaults.tsv`,
+  `docs/reference/ravel-operator-defaults.tsv`,
+  `docs/reference/ravel-mcp-defaults.tsv` and
+  `docs/reference/ravel-sql-defaults.tsv`. It reads `docs/guides/`,
   `docs/consistency-model.md`, `docs/ingest.md`, `docs/catalog-and-mvcc.md`,
   `docs/deletion-and-gc.md`, `docs/query-engine.md`,
   `docs/object-store-contract.md` and `docs/reference/mcp.md`.

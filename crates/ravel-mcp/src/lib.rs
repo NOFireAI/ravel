@@ -12,6 +12,8 @@ pub mod budget;
 pub mod catalog;
 pub mod compact;
 pub mod cursor;
+#[cfg(test)]
+mod documented_defaults;
 pub mod draft;
 pub mod envelope;
 pub mod resume_tuple;
