@@ -1,6 +1,8 @@
 //! Issue #5671: a maintaining process counts the heartbeat ticks whose
 //! heartbeat write or registry read failed, and both counters are on the real
-//! `GET /metrics`.
+//! `GET /metrics`. Issue #5809: beside them is the age of the last successful
+//! heartbeat write, computed at the scrape, which also grows while a write is
+//! held in the store and returns nothing.
 //!
 //! Each test starts a real `Mode::Maintain` server over a [`FaultStore`] and
 //! lets the heartbeat task the maintenance loop spawns do the failing calls.
