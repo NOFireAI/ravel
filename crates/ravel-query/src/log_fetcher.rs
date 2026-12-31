@@ -10494,7 +10494,7 @@ impl BlockRangeFetcher {
         let raw = self
             .decode_section_on_gate(key, &stored, &desc, accounting)
             .await?;
-        FieldDir::decode(&raw, MAX_FIELDS).map_err(|source| corrupt(key, source))
+        FieldDir::decode_for(footer, &raw, MAX_FIELDS).map_err(|source| corrupt(key, source))
     }
 
     /// Place one directory section into `asm`, fetching it through the read
@@ -14697,7 +14697,7 @@ mod plan_block_stats_tests {
         let f = footer::open(bytes).expect("footer");
         let desc = f.section(kind::FIELD_DIR).expect("FIELD_DIR");
         let raw = read_section(bytes, desc, &RlogConfig::default()).expect("field dir raw");
-        let dir = FieldDir::decode(&raw, 1 << 20).expect("field dir decode");
+        let dir = FieldDir::decode(&raw, 1 << 20, f.version).expect("field dir decode");
         (
             dir.column(LATENCY, FieldType::F64)
                 .expect("latency column")
@@ -19637,7 +19637,7 @@ mod version_refusal_tests {
     /// recomputed) and records the hash of those bytes; otherwise only the two
     /// version bytes change and the recorded hash is the original object's.
     async fn stamped(genuine: bool) -> (Arc<MemoryStore>, SegmentRef, u16) {
-        let version = ravel_logseg::footer::VERSION + 1;
+        let version = ravel_logseg::footer::SUPPORTED_VERSIONS.newest() + 1;
         assert!(!ravel_logseg::footer::SUPPORTED_VERSIONS.contains(version));
         let original = object();
         let mut bytes = original.clone();
@@ -20558,6 +20558,7 @@ mod tail_scope_range_class_tests {
     /// PAGE_DIR `[96, 112)` clear of it, and a trailer `[112, 128)`.
     fn overlapping_footer() -> footer::LogFooter {
         footer::LogFooter {
+            version: footer::VERSION,
             tenant_hash: TENANT.0,
             shard: 0,
             writer_id: [2u8; 16],
@@ -20583,6 +20584,7 @@ mod tail_scope_range_class_tests {
             part_index: 0,
             sort_descriptor: None,
             clustering_generation: 0,
+            body_paths: Vec::new(),
             unknown_section_kinds: Vec::new(),
         }
     }

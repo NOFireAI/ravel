@@ -298,6 +298,7 @@ fn layout(object: &[u8]) -> Layout {
     let field_dir = FieldDir::decode(
         &read_section(object, &section(kind::FIELD_DIR), &cfg).expect("FIELD_DIR"),
         u64::MAX,
+        f.version,
     )
     .expect("decode FIELD_DIR");
     let page_dir =

@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use crate::body_path::BodyPathType;
 use crate::field_dir::FieldDir;
 use crate::record::{
     COL_ATTRS_RAW, COL_BODY, COL_FLAGS, COL_OBSERVED_TS, COL_SEVERITY_NUM, COL_SEVERITY_TEXT,
@@ -40,6 +41,8 @@ pub struct ColumnSelection {
     fixed: BTreeSet<u32>,
     /// Requested dynamic attribute names, resolved per object against FIELD_DIR.
     attrs: BTreeSet<String>,
+    /// Requested body-path columns, resolved per object against FIELD_DIR.
+    body_paths: BTreeSet<(Vec<String>, BodyPathType)>,
 }
 
 impl ColumnSelection {
@@ -53,6 +56,7 @@ impl ColumnSelection {
             all_attrs: false,
             fixed: BTreeSet::new(),
             attrs: BTreeSet::new(),
+            body_paths: BTreeSet::new(),
         }
     }
 
@@ -65,6 +69,7 @@ impl ColumnSelection {
             all_attrs: false,
             fixed: BTreeSet::new(),
             attrs: BTreeSet::new(),
+            body_paths: BTreeSet::new(),
         }
     }
 
@@ -154,6 +159,14 @@ impl ColumnSelection {
         self
     }
 
+    /// Decode the column of the values of type `ty` at body path `path`. An
+    /// object without that column adds nothing: a caller reads the body there.
+    #[must_use]
+    pub fn with_body_path(mut self, path: Vec<String>, ty: BodyPathType) -> Self {
+        self.body_paths.insert((path, ty));
+        self
+    }
+
     fn with_fixed(mut self, column_id: u32) -> Self {
         self.fixed.insert(column_id);
         self
@@ -164,9 +177,14 @@ impl ColumnSelection {
         &self.fixed
     }
 
-    /// The requested dynamic attribute names.
+    /// The requested dynamic attribute names. Body paths are not among them.
     pub(crate) fn attr_names(&self) -> &BTreeSet<String> {
         &self.attrs
+    }
+
+    /// The requested body-path columns.
+    pub(crate) fn body_paths(&self) -> &BTreeSet<(Vec<String>, BodyPathType)> {
+        &self.body_paths
     }
 
     /// Resolve to the concrete block column ids for one object, or `None` when
@@ -201,6 +219,11 @@ impl ColumnSelection {
                 if self.attrs.contains(&e.name) {
                     out.insert(e.column_id);
                 }
+            }
+        }
+        for (path, ty) in &self.body_paths {
+            if let Some(e) = field_dir.body_path_column(path, *ty) {
+                out.insert(e.column_id);
             }
         }
         Some(out)

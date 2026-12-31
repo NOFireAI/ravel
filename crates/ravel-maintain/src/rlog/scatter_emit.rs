@@ -1210,15 +1210,10 @@ mod parity {
     /// Every write version the compactor can select: the build's supported
     /// window.
     fn write_versions() -> Vec<WriteVersion> {
-        #[cfg(not(feature = "format-drill"))]
-        let versions = vec![WriteVersion::CURRENT];
-        #[cfg(feature = "format-drill")]
-        let versions = vec![
-            WriteVersion::CURRENT,
-            WriteVersion::new(ravel_logseg::footer::VERSION_DRILL)
-                .expect("drill version in window"),
-        ];
-        versions
+        let window = ravel_logseg::footer::SUPPORTED_VERSIONS;
+        (window.oldest()..=window.newest())
+            .map(|v| WriteVersion::new(v).expect("version in window"))
+            .collect()
     }
 
     fn region_key() -> SortDescriptor {

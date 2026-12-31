@@ -576,7 +576,7 @@ fn dir_and_bloom(object: &[u8]) -> (FieldDir, Vec<u8>) {
         &cfg,
     )
     .expect("read FIELD_DIR");
-    let dir = FieldDir::decode(&dir_raw, u64::MAX).expect("decode FIELD_DIR");
+    let dir = FieldDir::decode(&dir_raw, u64::MAX, ftr.version).expect("decode FIELD_DIR");
     let bloom =
         read_section(object, ftr.section(kind::BLOOM).expect("BLOOM"), &cfg).expect("read BLOOM");
     (dir, bloom)

@@ -2430,7 +2430,7 @@ async fn straddling_object_skip_idx_read_at_every_size() {
 /// above the threshold and read whole at or below it.
 #[tokio::test]
 async fn skip_idx_version_refusal_is_settled() {
-    let version = ravel_logseg::footer::VERSION + 1;
+    let version = ravel_logseg::footer::SUPPORTED_VERSIONS.newest() + 1;
     assert!(!ravel_logseg::footer::SUPPORTED_VERSIONS.contains(version));
     let rows = window_parts();
     let plain: Vec<Vec<u8>> = rows.iter().map(|r| rlog(r, 3)).collect();

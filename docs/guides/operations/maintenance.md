@@ -4894,15 +4894,18 @@ under the Admin credential, the `ravel-cli` default. Every subcommand takes
 | 4 | Pending: resumable work is unfinished. `activate`'s fence walk stopped, or `certify` stopped on its budget or has a finalization waiting for a late-write pass. Rerun the same command. |
 | 5 | Refused: a precondition the operator must fix, and `sys/compat` was not changed. The reason is printed. |
 
-On this release four families have a writable version above their
-baseline: `rseg` (8), `compaction-record` (2, for
+On this release five families have a writable version above their
+baseline: `rseg` (8), `rlog` (6), `compaction-record` (2, for
 `--reencode-compaction-parts`, and 3), `rewrite-record` (2) and `didx` (1).
 Activating the last three follows the order in
 [Activating the count index](#activating-the-count-index-didx). `rseg` at 8
 needs no other family first, and no data needs it yet: RSEG 8 adds the value
 kinds of delta-temporality metrics, which this release does not ingest. `rlog`
-and `rspan` each write one version, so `compat activate` refuses each of them
-with `NotWritable` (exit 5).
+at 6 needs no other family first either, and no data needs it yet: RLOG 6 adds
+typed columns for declared log body paths, and this release writes none. It
+covers the logs, alerts and audit signals together, and once one RLOG 6 object
+exists a release that reads only RLOG 5 cannot read it. `rspan` writes one
+version, so `compat activate` refuses it with `NotWritable` (exit 5).
 
 The procedure, for family F from version N to N+1:
 
@@ -5499,7 +5502,7 @@ no tenant was checked.
   number of tenants and the reader window, then starts.
 - `refuse` exits non-zero before any listener binds. The error names each
   signal and version, for example
-  `signal alerts version 4 (1 entries in 1 tenants; reader window RLOG 5..=5)`.
+  `signal alerts version 4 (1 entries in 1 tenants; reader window RLOG 5..=6)`.
 - A store error, a corrupt HEAD, or a snapshot part that does not match the
   blake3 its HEAD names is a check that could not run, not a clean result.
   `warn` logs it with the tenant and signal; `refuse` exits non-zero and says

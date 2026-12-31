@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use bytes::Bytes;
 use ravel_catalog::compat::{
     COMPAT_FORMAT_VERSION, CompatClock, CompatKeys, CompatView, FAMILY_COMPACTION_RECORD,
-    FAMILY_RSEG, activate_family, create_compat,
+    FAMILY_RLOG, FAMILY_RSEG, activate_family, create_compat,
 };
 use ravel_catalog::{AbsentPolicy, validate_or_adopt};
 use ravel_commit::keys;
@@ -55,6 +55,36 @@ fn compat_keys() -> CompatKeys {
 /// tenant's metrics shards, then activate RSEG one step at a time up to
 /// `rseg` and the compaction record at 2 (the re-encode writes no other).
 pub async fn activate_rseg(store: &dyn ObjectStoreBackend, rseg: u16) {
+    activate_versions(store, Signal::Metrics, FAMILY_RSEG, VERSION_V7, rseg).await;
+}
+
+/// [`activate_rseg`] for the tenant's logs shards and RLOG, from version 5.
+pub async fn activate_rlog(store: &dyn ObjectStoreBackend, rlog: u16) {
+    let baseline = ravel_logseg::WriteVersion::CURRENT.number();
+    activate_versions(store, Signal::Logs, FAMILY_RLOG, baseline, rlog).await;
+}
+
+/// Activate RLOG `version` in a `sys/compat` [`activate_rlog`] made.
+pub async fn activate_rlog_to(store: &dyn ObjectStoreBackend, version: u32) {
+    activate_family(
+        store,
+        &compat_keys(),
+        FAMILY_RLOG,
+        version,
+        "test",
+        COMPAT_NOW_NS,
+    )
+    .await
+    .expect("activate");
+}
+
+async fn activate_versions(
+    store: &dyn ObjectStoreBackend,
+    signal: Signal,
+    segment_family: &str,
+    baseline: u16,
+    active: u16,
+) {
     let family = |name: &str, version: u32| sysproto::CompatFamily {
         family: name.to_string(),
         active_write_version: version,
@@ -68,7 +98,7 @@ pub async fn activate_rseg(store: &dyn ObjectStoreBackend, rseg: u16) {
             baseline_release_major: 0,
             baseline_release_minor: 34,
             families: vec![
-                family(FAMILY_RSEG, u32::from(VERSION_V7)),
+                family(segment_family, u32::from(baseline)),
                 family(FAMILY_COMPACTION_RECORD, 1),
             ],
             max_publish_lifetime_ns: NS_PER_HOUR,
@@ -80,15 +110,15 @@ pub async fn activate_rseg(store: &dyn ObjectStoreBackend, rseg: u16) {
     validate_or_adopt(
         store,
         &tenant_hash(),
-        Signal::Metrics,
+        signal,
         SHARD + 1,
         1,
         AbsentPolicy::CreateFromConfig,
     )
     .await
     .expect("provision");
-    let mut steps: Vec<(&str, u32)> = (VERSION_V7 + 1..=rseg)
-        .map(|v| (FAMILY_RSEG, u32::from(v)))
+    let mut steps: Vec<(&str, u32)> = (baseline + 1..=active)
+        .map(|v| (segment_family, u32::from(v)))
         .collect();
     steps.push((FAMILY_COMPACTION_RECORD, 2));
     for (name, version) in steps {
@@ -552,6 +582,38 @@ pub async fn seed_rlog_input_at_hour(
     unchecked_stream_attrs: bool,
     segment_format_version: u32,
 ) -> String {
+    seed_rlog_input_from(
+        store,
+        writer_id,
+        epoch,
+        seq,
+        hour,
+        records,
+        segment_format_version,
+        |w| {
+            if unchecked_stream_attrs {
+                w.with_unchecked_stream_attrs()
+            } else {
+                w
+            }
+        },
+    )
+    .await
+}
+
+/// [`seed_rlog_input_at_hour`] with the object's writer passed through
+/// `configure` before it takes the records.
+#[allow(clippy::too_many_arguments)]
+pub async fn seed_rlog_input_from(
+    store: &dyn ObjectStoreBackend,
+    writer_id: Uuid,
+    epoch: u64,
+    seq: u64,
+    hour: u32,
+    records: &[ravel_logseg::LogRecord],
+    segment_format_version: u32,
+    configure: impl FnOnce(ravel_logseg::RlogWriter) -> ravel_logseg::RlogWriter,
+) -> String {
     use ravel_logseg::writer::ObjectIdentity;
     use ravel_logseg::{RlogConfig, RlogWriter};
     let th = tenant_hash();
@@ -562,10 +624,7 @@ pub async fn seed_rlog_input_at_hour(
         writer_epoch: epoch,
         writer_seq: seq,
     };
-    let mut w = RlogWriter::new(RlogConfig::default(), identity);
-    if unchecked_stream_attrs {
-        w = w.with_unchecked_stream_attrs();
-    }
+    let mut w = configure(RlogWriter::new(RlogConfig::default(), identity));
     for r in records {
         w.push(r.clone()).expect("push log record");
     }

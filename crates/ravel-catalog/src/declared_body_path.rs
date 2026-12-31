@@ -23,7 +23,7 @@ const _: () = assert!(MAX_BODY_PATH_KEYS <= ravel_logseg::body_path::MAX_BODY_JS
 
 /// The prefix of every [`body_column_name`], inside [`RESERVED_COLUMN_PREFIX`],
 /// which a new attribute declaration may not start with.
-pub const BODY_COLUMN_PREFIX: &str = "__ravel_body:";
+pub const BODY_COLUMN_PREFIX: &str = ravel_logseg::body_path::BODY_COLUMN_PREFIX;
 
 /// The longest [`body_column_name`], in bytes: the longest field name a KEY_IDX
 /// section holds.
@@ -133,9 +133,12 @@ pub enum BodyPathError {
 
 /// The name a body path's column has where a column is known by name and type
 /// only: declared-column stamps in commit records, `.cstat` entries and KEY_IDX
-/// fields (ADR-5699 decision 5). It is [`BODY_COLUMN_PREFIX`], then for each key
-/// its length in bytes in decimal, a colon and the key: `["user", "id"]` is
+/// fields (ADR-5699 decision 5). It is [`BODY_COLUMN_PREFIX`], then the name the
+/// column has in the RLOG FIELD_DIR
+/// ([`encode_body_path`](ravel_logseg::body_path::encode_body_path)): for each
+/// key its length in bytes in decimal, a colon and the key. `["user", "id"]` is
 /// `__ravel_body:4:user2:id` and `["user.id"]` is `__ravel_body:7:user.id`.
+/// FIELD_DIR needs no prefix, because its origin byte says what an entry is.
 ///
 /// The length says where a key ends whatever it contains, so two paths never
 /// share a name. An empty path or key is refused, and a path whose name would be
@@ -146,16 +149,13 @@ pub fn body_column_name<K: AsRef<str>>(path: &[K]) -> Result<String, BodyPathErr
     if path.is_empty() {
         return Err(BodyPathError::EmptyPath);
     }
-    let mut name = String::from(BODY_COLUMN_PREFIX);
-    for key in path {
-        let key = key.as_ref();
-        if key.is_empty() {
-            return Err(BodyPathError::EmptyPathKey { path: owned() });
-        }
-        name.push_str(&key.len().to_string());
-        name.push(':');
-        name.push_str(key);
+    if path.iter().any(|key| key.as_ref().is_empty()) {
+        return Err(BodyPathError::EmptyPathKey { path: owned() });
     }
+    let name = format!(
+        "{BODY_COLUMN_PREFIX}{}",
+        ravel_logseg::body_path::encode_body_path(path)
+    );
     if name.len() > MAX_BODY_COLUMN_NAME_LEN {
         return Err(BodyPathError::PathTooLong {
             path: owned(),

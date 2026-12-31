@@ -21,17 +21,16 @@ use crate::block::{
     ColumnPlan, FastMap, PageChoice, PageEncodeExecutor, RunCell,
 };
 use crate::bloom::{BloomBuilder, TokenSink};
+use crate::body_columns::{BodyColumns, BodyPathColumn, BodyRow, is_reserved_key_name};
 use crate::columnar_batch::{ColumnarLogBatch, DynCells, DynColumn, StrColumnDict};
 use crate::encoding::Enc;
 use crate::error::LogSegError;
-use crate::field_dir::{FieldDir, FieldEntry};
+use crate::field_dir::{FieldDir, FieldEntry, FieldOrigin};
 use crate::footer::{
-    COMP_NONE, COMP_ZSTD, LogFooter, SectionDesc, SortDescriptor, SortKeyType, WriteVersion, kind,
-    write_footer_and_trailer_versioned,
+    COMP_NONE, COMP_ZSTD, LogFooter, SectionDesc, SortDescriptor, SortKeyType, WriteVersion,
+    has_body_paths, kind, write_footer_and_trailer,
 };
-use crate::key_index::{
-    KEY_IDX_BUCKET_MAX_ENTRIES, Key8, KeyIndexPlan, KeyType, TRACE_ID_FIELD, key8_of,
-};
+use crate::key_index::{KEY_IDX_BUCKET_MAX_ENTRIES, Key8, KeyIndexPlan, KeyType, key8_of};
 use crate::page::{SealedPage, seal_page};
 use crate::page_dir::{ChunkEntry, GroupEntry, PageDir, PageEntry};
 use crate::postings::{DEFAULT_STRIDE, FieldTerms, encode_postings_section, term_key};
@@ -139,6 +138,8 @@ pub struct RlogWriter {
     indexed_fields: Vec<String>,
     /// The exact-key fields KEY_IDX indexes ([`RlogWriter::with_key_index_fields`]).
     key_index_fields: Vec<(String, KeyType)>,
+    /// The declared body paths ([`RlogWriter::with_body_paths`]).
+    body_paths: Vec<BodyPathColumn>,
     /// The most entries one KEY_IDX bucket of a field may hold before the field
     /// is left out of this object's index: the codec's
     /// [`KEY_IDX_BUCKET_MAX_ENTRIES`], lowered only by tests.
@@ -183,11 +184,13 @@ pub trait BodyTokenSink: TokenSink {
 /// a key for it, so a reader scans it instead of pruning on it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum BloomScope {
-    /// `body`, `severity_text`, and every string attribute column.
+    /// `body`, `severity_text`, and every string attribute and body path
+    /// column.
     #[default]
     All,
     /// `body`, `severity_text`, and every string attribute column whose name
-    /// is not in `declared`, the tenant's declared typed columns.
+    /// is not in `declared`, the tenant's declared typed columns. No body path
+    /// column: each is declared.
     Undeclared { declared: Vec<String> },
     /// `body` and `severity_text` only.
     Text,
@@ -221,8 +224,9 @@ pub struct WriteStats {
     /// Largest distinct-value count of any single non-capped indexed field in
     /// this object, or 0 when no field emitted a posting list.
     pub postings_distinct_max: u32,
-    /// Distinct `(name, type)` pairs that received a real dynamic column in
-    /// this object (docs/log-segment-format.md "FIELD_DIR"). Shaped like the
+    /// Dynamic columns in this object (docs/log-segment-format.md "FIELD_DIR"):
+    /// one per distinct attribute `(name, type)` pair that got one, and one per
+    /// extracted body path. Shaped like the
     /// POSTINGS counters above: aggregate-only, no per-field label (the
     /// ADR-0044 allowlist forbids one), so a `/metrics` renderer sees a used
     /// count and, paired with `dynamic_columns_overflowed`, budget pressure
@@ -234,6 +238,14 @@ pub struct WriteStats {
     /// budget, which is otherwise silent (ADR-0100 decision 1). Same
     /// aggregate-only, no-per-field-label shaping as the fields above.
     pub dynamic_columns_overflowed: u32,
+    /// Declared body paths the `max_dynamic_columns` budget left without a
+    /// column, so not extracted and not listed in BODY_PATHS. Always 0 under a
+    /// write version that extracts none.
+    pub body_paths_over_cap: u32,
+    /// Records whose body starts like a JSON object and does not parse as one
+    /// value, so every extracted path is null for them. Always 0 when the
+    /// object extracts no path.
+    pub bodies_unparsed: u64,
     /// Total nanoseconds spent building this object's bloom filters: the sum,
     /// across every block, of that block's `BloomBuilder::new` through
     /// `finish` window in the block-write loop. Excludes `write_block` /
@@ -731,6 +743,7 @@ impl RlogWriter {
             batches: Vec::new(),
             indexed_fields: Vec::new(),
             key_index_fields: Vec::new(),
+            body_paths: Vec::new(),
             key_idx_bucket_cap: KEY_IDX_BUCKET_MAX_ENTRIES,
             sort_descriptor: None,
             clustering_generation: 0,
@@ -745,8 +758,9 @@ impl RlogWriter {
     }
 
     /// Emits `version` in the trailer instead of [`WriteVersion::CURRENT`]
-    /// (ADR-4233 decision 2). Every other byte of the object is the same for
-    /// every version the window holds.
+    /// (ADR-4233 decision 2). Version 6 also puts an origin byte in every
+    /// FIELD_DIR entry and is the first that holds body path columns
+    /// ([`RlogWriter::with_body_paths`]); every other byte is the same for both.
     pub fn with_write_version(mut self, version: WriteVersion) -> Self {
         self.write_version = version;
         self
@@ -852,6 +866,50 @@ impl RlogWriter {
     pub fn with_key_index_fields(mut self, fields: Vec<(String, KeyType)>) -> Self {
         self.key_index_fields = fields;
         self
+    }
+
+    /// Declares the body paths to copy out of every record's JSON body into
+    /// typed columns (ADR-5699 decision 3), in the order they take column ids:
+    /// before any attribute, so they meet the `max_dynamic_columns` budget
+    /// first. A path past the budget gets no column and is not listed in
+    /// BODY_PATHS. The stored body text is the same whatever is declared.
+    ///
+    /// Under a write version with no BODY_PATHS (version 5) the declaration does
+    /// nothing: no body is read and the object's bytes are those of a writer
+    /// given no paths.
+    ///
+    /// A column gets a NumStat, POSTINGS and KEY_IDX by the rules of an
+    /// attribute column of its type. BLOOM covers a `Str` one under
+    /// [`BloomScope::All`] only, as it does a declared attribute. The build
+    /// refuses, with [`LogSegError::LimitExceeded`], a path that is empty or has
+    /// an empty key, a `(path, type)` given twice, a path given a key index
+    /// under two types, a key index on a `Bool` path, and key-indexed paths that
+    /// take KEY_IDX past its field count or name length.
+    pub fn with_body_paths(mut self, paths: Vec<BodyPathColumn>) -> Self {
+        self.body_paths = paths;
+        self
+    }
+
+    /// The body path columns and the KEY_IDX plan of this build. An attribute
+    /// key field under the prefix of a body path's name is left out of an object
+    /// that can hold body paths, because KEY_IDX could not tell the two apart.
+    fn body_and_key_plans(&self) -> Result<(BodyColumns, Option<KeyIndexPlan>), LogSegError> {
+        if !has_body_paths(self.write_version.number()) {
+            let body = BodyColumns::new(&[], 0)?;
+            return Ok((body, KeyIndexPlan::new(&self.key_index_fields, &[])?));
+        }
+        let mut body = BodyColumns::new(&self.body_paths, self.cfg.max_dynamic_columns)?;
+        let attrs: Vec<(String, KeyType)> = self
+            .key_index_fields
+            .iter()
+            .filter(|(name, _)| !is_reserved_key_name(name))
+            .cloned()
+            .collect();
+        let plan = KeyIndexPlan::new(&attrs, &body.key_fields())?;
+        if let Some(plan) = &plan {
+            body.bind_key_fields(plan);
+        }
+        Ok((body, plan))
     }
 
     /// Buffers one record.
@@ -1237,12 +1295,16 @@ impl RlogWriter {
         // tracked through the stamp like any other merged-view name, but get no
         // dynamic column of their own, so declaring one changes no other
         // section's bytes.
-        let mut key_plan = KeyIndexPlan::new(&self.key_index_fields)?;
+        let (mut body_columns, mut key_plan) = self.body_and_key_plans()?;
         let key_names: std::collections::HashSet<&str> = self
             .key_index_fields
             .iter()
             .map(|(name, _)| name.as_str())
-            .filter(|name| *name != TRACE_ID_FIELD)
+            .filter(|name| {
+                key_plan
+                    .as_ref()
+                    .is_some_and(|p| p.attr_field(name).is_some())
+            })
             .collect();
 
         // Dynamic column assignment: distinct (name, type) sorted by
@@ -1302,11 +1364,14 @@ impl RlogWriter {
         // pairs that fold into `attrs_raw` (docs/adrs/0100 decision 1).
         let distinct_total = distinct.len();
         let mut column_of: ColumnIndex = HashMap::new();
-        let mut columns: Vec<(String, FieldType, u32)> = Vec::new();
+        // The body paths' columns, then the attributes'. Only the attributes
+        // are known by name here: `column_of` never holds a body path.
+        let mut columns: Vec<(String, FieldType, u32)> = body_columns.columns().collect();
         for (idx, (name, ty_byte)) in dynamic_column_order(distinct, self.cfg.chunk_order)
             .into_iter()
             .enumerate()
         {
+            let idx = body_columns.len() + idx;
             if idx >= self.cfg.max_dynamic_columns {
                 break;
             }
@@ -1319,7 +1384,8 @@ impl RlogWriter {
             columns.push((name, ty, column_id));
         }
         let dynamic_columns_used = columns.len() as u32;
-        let dynamic_columns_overflowed = distinct_total.saturating_sub(columns.len()) as u32;
+        let attr_columns = columns.get(body_columns.len()..).unwrap_or(&[]);
+        let dynamic_columns_overflowed = distinct_total.saturating_sub(attr_columns.len()) as u32;
         let ty_of_column: FastMap<u32, FieldType> =
             columns.iter().map(|(_, ty, id)| (*id, *ty)).collect();
 
@@ -1340,7 +1406,7 @@ impl RlogWriter {
         // out when it overflows `max_dynamic_columns`; then no stat is written
         // for it anywhere, and an absent stat is "no information" (no prune),
         // not an under-bound.
-        let numstat_names: std::collections::HashSet<&str> = columns
+        let numstat_names: std::collections::HashSet<&str> = attr_columns
             .iter()
             .filter(|(_, ty, _)| matches!(ty, FieldType::I64 | FieldType::F64 | FieldType::Bool))
             .map(|(name, _, _)| name.as_str())
@@ -1349,13 +1415,18 @@ impl RlogWriter {
         // Columns whose name is in the caller's indexed-field list get postings.
         // A name past the dynamic-column budget above has no matching column_id
         // here, so it has no postings -- legal degradation, not an error.
-        let indexed_column_ids: BTreeSet<u32> = columns
+        let indexed_column_ids: BTreeSet<u32> = attr_columns
             .iter()
             .filter(|(name, _, _)| indexed_names.contains(name.as_str()))
             .map(|(_, _, cid)| *cid)
+            .chain(body_columns.posting_ids())
             .collect();
-        let (bloom_covered, bloom_skip) =
-            bloom_coverage(&columns, &self.bloom_scope, self.token_blooms);
+        let (bloom_covered, bloom_skip) = bloom_coverage(
+            &columns,
+            body_columns.len(),
+            &self.bloom_scope,
+            self.token_blooms,
+        );
 
         // Tracked names (indexed union numstat), interned once into a flat table
         // so a record's tracked occurrences key by a small slot index instead of
@@ -1404,8 +1475,10 @@ impl RlogWriter {
         // declared.
         let mut row_keys: Vec<Vec<(u32, Key8)>> = Vec::new();
         for r in &self.records {
-            let mut keys = Vec::new();
-            rows.push(resolve_row(
+            let mut body_row = BodyRow::default();
+            body_columns.read_row(&r.body, &mut body_row);
+            let mut keys = body_row.keys;
+            let mut row = resolve_row(
                 r,
                 &sorted_ids,
                 &column_of,
@@ -1414,7 +1487,15 @@ impl RlogWriter {
                 &stream_seeds,
                 &mut stamp,
                 &mut keys,
-            )?);
+            )?;
+            // Body path ids are below every attribute's.
+            if !body_row.columns.is_empty() {
+                body_row.columns.append(&mut row.columns);
+                row.columns = body_row.columns;
+                row.indexed_terms.append(&mut body_row.indexed);
+                row.stat_winners.append(&mut body_row.stat);
+            }
+            rows.push(row);
             if key_plan.is_some() {
                 row_keys.push(keys);
             }
@@ -1706,13 +1787,20 @@ impl RlogWriter {
         drop(last_blk);
         drop(streams);
 
-        // FIELD_DIR: one entry per in-budget column, sorted by (name, type).
+        // FIELD_DIR: one entry per in-budget column, sorted by (origin, name,
+        // type).
         let field_entries: Vec<FieldEntry> = columns
             .iter()
-            .map(|(name, ty, cid)| {
+            .enumerate()
+            .map(|(i, (name, ty, cid))| {
                 let present = col_present.get(cid).copied().unwrap_or(0);
                 let null_count = record_count.saturating_sub(present);
                 FieldEntry {
+                    origin: if i < body_columns.len() {
+                        FieldOrigin::BodyPath
+                    } else {
+                        FieldOrigin::Attribute
+                    },
                     name: name.clone(),
                     ty: *ty,
                     column_id: *cid,
@@ -1768,7 +1856,10 @@ impl RlogWriter {
             self.cfg.zstd_level,
         )?;
         drop(stream_dir_entries);
-        let field_dir_stored = compress(&field_dir.encode(), self.cfg.zstd_level)?;
+        let field_dir_stored = compress(
+            &field_dir.encode(self.write_version.number()),
+            self.cfg.zstd_level,
+        )?;
         drop(field_dir);
         push_section(
             &mut object,
@@ -1837,6 +1928,7 @@ impl RlogWriter {
         drop(field_dir_stored);
 
         let footer = LogFooter {
+            version: self.write_version.number(),
             tenant_hash: self.identity.tenant_hash,
             shard: self.identity.shard,
             writer_id: self.identity.writer_id,
@@ -1859,9 +1951,10 @@ impl RlogWriter {
             part_index,
             sort_descriptor: self.sort_descriptor.clone(),
             clustering_generation: self.clustering_generation,
+            body_paths: body_columns.body_paths(),
             unknown_section_kinds: Vec::new(),
         };
-        write_footer_and_trailer_versioned(&mut object, &footer, self.write_version.number());
+        write_footer_and_trailer(&mut object, &footer);
         Ok((
             object,
             WriteStats {
@@ -1872,6 +1965,8 @@ impl RlogWriter {
                 postings_distinct_max,
                 dynamic_columns_used,
                 dynamic_columns_overflowed,
+                body_paths_over_cap: body_columns.over_cap(),
+                bodies_unparsed: body_columns.unparsed(),
                 #[cfg(feature = "stage-timing")]
                 bloom_total_ns,
                 #[cfg(feature = "stage-timing")]
@@ -1997,12 +2092,16 @@ impl RlogWriter {
         // tracked through the stamp like any other merged-view name, but get no
         // dynamic column of their own, so declaring one changes no other
         // section's bytes.
-        let mut key_plan = KeyIndexPlan::new(&self.key_index_fields)?;
+        let (mut body_columns, mut key_plan) = self.body_and_key_plans()?;
         let key_names: std::collections::HashSet<&str> = self
             .key_index_fields
             .iter()
             .map(|(name, _)| name.as_str())
-            .filter(|name| *name != TRACE_ID_FIELD)
+            .filter(|name| {
+                key_plan
+                    .as_ref()
+                    .is_some_and(|p| p.attr_field(name).is_some())
+            })
             .collect();
 
         // Dynamic column assignment: distinct (name, type) over every batch's
@@ -2032,11 +2131,14 @@ impl RlogWriter {
         }
         let distinct_total = distinct.len();
         let mut column_of: ColumnIndex = HashMap::new();
-        let mut columns: Vec<(String, FieldType, u32)> = Vec::new();
+        // The body paths' columns, then the attributes'. Only the attributes
+        // are known by name here: `column_of` never holds a body path.
+        let mut columns: Vec<(String, FieldType, u32)> = body_columns.columns().collect();
         for (idx, (name, ty_byte)) in dynamic_column_order(distinct, self.cfg.chunk_order)
             .into_iter()
             .enumerate()
         {
+            let idx = body_columns.len() + idx;
             if idx >= self.cfg.max_dynamic_columns {
                 break;
             }
@@ -2049,7 +2151,8 @@ impl RlogWriter {
             columns.push((name, ty, column_id));
         }
         let dynamic_columns_used = columns.len() as u32;
-        let dynamic_columns_overflowed = distinct_total.saturating_sub(columns.len()) as u32;
+        let attr_columns = columns.get(body_columns.len()..).unwrap_or(&[]);
+        let dynamic_columns_overflowed = distinct_total.saturating_sub(attr_columns.len()) as u32;
         let plan_of_cid: FastMap<u32, usize> = columns
             .iter()
             .enumerate()
@@ -2057,18 +2160,23 @@ impl RlogWriter {
             .collect();
         let num_plans = columns.len();
 
-        let numstat_names: std::collections::HashSet<&str> = columns
+        let numstat_names: std::collections::HashSet<&str> = attr_columns
             .iter()
             .filter(|(_, ty, _)| matches!(ty, FieldType::I64 | FieldType::F64 | FieldType::Bool))
             .map(|(name, _, _)| name.as_str())
             .collect();
-        let indexed_column_ids: BTreeSet<u32> = columns
+        let indexed_column_ids: BTreeSet<u32> = attr_columns
             .iter()
             .filter(|(name, _, _)| indexed_names.contains(name.as_str()))
             .map(|(_, _, cid)| *cid)
+            .chain(body_columns.posting_ids())
             .collect();
-        let (bloom_covered, bloom_skip) =
-            bloom_coverage(&columns, &self.bloom_scope, self.token_blooms);
+        let (bloom_covered, bloom_skip) = bloom_coverage(
+            &columns,
+            body_columns.len(),
+            &self.bloom_scope,
+            self.token_blooms,
+        );
 
         // Tracked names (indexed union numstat), interned once into a flat table
         // so a row's tracked occurrences key by a small slot index instead of a
@@ -2208,6 +2316,21 @@ impl RlogWriter {
 
         clock.lap(Section::SortGroup);
 
+        // The body paths' cells, one column per path and batch, built in the
+        // shape of a batch's own dynamic columns.
+        let body_cells: Vec<Vec<DynColumn>> = batches
+            .iter()
+            .map(|b| body_columns.read_batch(&b.body))
+            .collect::<Result<_, LogSegError>>()?;
+        let body_rank: Vec<Vec<Vec<u32>>> = body_cells
+            .iter()
+            .map(|cols| {
+                cols.iter()
+                    .map(|c| presence_word_prefix(c.validity.bytes()))
+                    .collect()
+            })
+            .collect();
+
         // Per (batch, dyn column) constants the per-row loop below would
         // otherwise re-derive per cell: the in-budget dynamic column the
         // column's own `(name, type)` takes, and the tracked slot of its name.
@@ -2265,6 +2388,12 @@ impl RlogWriter {
         for (bi, b) in batches.iter().enumerate() {
             let base = bases[bi];
             let t = &tiers[bi];
+            for c in &body_cells[bi] {
+                let present = (0..b.num_rows).filter(|&row| c.validity.get(row));
+                for (slot, row) in present.enumerate() {
+                    g_est_dyn[base + row] += c.cells.estimate(slot);
+                }
+            }
             for (ci, c) in b.dyn_columns.iter().enumerate() {
                 let in_budget = column_lookup(&column_of, &c.name, c.field_type.to_u8()).is_some();
                 if let (false, Some(rc)) = (in_budget, t.cell_run[ci]) {
@@ -2357,7 +2486,8 @@ impl RlogWriter {
         let mut global_dict: Vec<Vec<Vec<u8>>> = vec![Vec::new(); num_plans];
         let mut col_dict_ids: Vec<Vec<Option<u32>>> = vec![Vec::new(); num_plans];
         {
-            for (pi, (_, ty, _)) in columns.iter().enumerate() {
+            // A body path's column has no dictionary to take.
+            for (pi, (_, ty, _)) in columns.iter().enumerate().skip(body_columns.len()) {
                 plan_uses_dict[pi] = matches!(ty, FieldType::Str | FieldType::Bytes);
             }
             // Which plans keep the dictionary path is decided over every
@@ -2760,6 +2890,22 @@ impl RlogWriter {
                     }
                 };
 
+                for (i, c) in body_cells[bi].iter().enumerate() {
+                    if !c.validity.get(local) {
+                        continue;
+                    }
+                    let dense = presence_rank(&body_rank[bi][i], c.validity.bytes(), local);
+                    let cid = FIRST_DYNAMIC_COL + i as u32;
+                    blk_cells.push((cid, CellRef::of(&c.cells, dense)));
+                    body_columns.project(
+                        i,
+                        &c.cells,
+                        dense,
+                        &mut blk_indexed,
+                        &mut blk_stat,
+                        &mut row_keys,
+                    );
+                }
                 stamp.begin();
                 for (ci, c) in b.dyn_columns.iter().enumerate() {
                     if !c.validity.get(local) {
@@ -3178,6 +3324,8 @@ impl RlogWriter {
         drop(global_dict);
         drop(col_meta);
         drop(col_rank);
+        drop(body_cells);
+        drop(body_rank);
         // So is the per-block scratch (stream_seeds via the per-row stamp
         // finish, the flat stat and indexed-term arrays via the drains and
         // the postings pass, the stamp scratch via `stamp.begin`/`stamp.finish`).
@@ -3217,13 +3365,20 @@ impl RlogWriter {
         drop(last_blk);
         drop(streams);
 
-        // FIELD_DIR: one entry per in-budget column, sorted by (name, type).
+        // FIELD_DIR: one entry per in-budget column, sorted by (origin, name,
+        // type).
         let field_entries: Vec<FieldEntry> = columns
             .iter()
-            .map(|(name, ty, cid)| {
+            .enumerate()
+            .map(|(i, (name, ty, cid))| {
                 let present = col_present.get(cid).copied().unwrap_or(0);
                 let null_count = (total_rows as u64).saturating_sub(present);
                 FieldEntry {
+                    origin: if i < body_columns.len() {
+                        FieldOrigin::BodyPath
+                    } else {
+                        FieldOrigin::Attribute
+                    },
                     name: name.clone(),
                     ty: *ty,
                     column_id: *cid,
@@ -3270,7 +3425,7 @@ impl RlogWriter {
 
         let stream_dir_raw = StreamDir::encode_borrowed(&stream_dir_entries);
         drop(stream_dir_entries);
-        let field_dir_raw = field_dir.encode();
+        let field_dir_raw = field_dir.encode(self.write_version.number());
         drop(field_dir);
         clock.lap(Section::Framing);
         let stream_dir_stored = compress(&stream_dir_raw, self.cfg.zstd_level)?;
@@ -3354,6 +3509,7 @@ impl RlogWriter {
         drop(field_dir_stored);
 
         let footer = LogFooter {
+            version: self.write_version.number(),
             tenant_hash: self.identity.tenant_hash,
             shard: self.identity.shard,
             writer_id: self.identity.writer_id,
@@ -3372,9 +3528,10 @@ impl RlogWriter {
             part_index,
             sort_descriptor: self.sort_descriptor.clone(),
             clustering_generation: self.clustering_generation,
+            body_paths: body_columns.body_paths(),
             unknown_section_kinds: Vec::new(),
         };
-        write_footer_and_trailer_versioned(&mut object, &footer, self.write_version.number());
+        write_footer_and_trailer(&mut object, &footer);
         clock.lap(Section::Framing);
         Ok((
             object,
@@ -3386,6 +3543,8 @@ impl RlogWriter {
                 postings_distinct_max,
                 dynamic_columns_used,
                 dynamic_columns_overflowed,
+                body_paths_over_cap: body_columns.over_cap(),
+                bodies_unparsed: body_columns.unparsed(),
                 #[cfg(feature = "stage-timing")]
                 bloom_total_ns,
                 #[cfg(feature = "stage-timing")]
@@ -4769,13 +4928,13 @@ fn dynamic_column_order(
     ordered
 }
 
-/// FIELD_DIR over `entries`, sorted by `(name bytes, type)`: the format's
+/// FIELD_DIR over `entries`, sorted by `(origin, name bytes, type)`: the format's
 /// entry order, which [`dynamic_column_order`] does not keep for the ids.
 fn sorted_field_dir(mut entries: Vec<FieldEntry>) -> FieldDir {
     entries.sort_unstable_by(|a, b| {
-        a.name
-            .as_bytes()
-            .cmp(b.name.as_bytes())
+        a.origin
+            .cmp(&b.origin)
+            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()))
             .then_with(|| a.ty.to_u8().cmp(&b.ty.to_u8()))
     });
     FieldDir::new(entries)
@@ -4785,8 +4944,13 @@ fn sorted_field_dir(mut entries: Vec<FieldEntry>) -> FieldDir {
 /// the dynamic Str columns the scope keeps, ascending; and the dynamic Str
 /// column ids left out, ascending, which no filter may hold a key for. Without
 /// `token_blooms` both lists are empty: the caller inserts no key at all.
+///
+/// The first `body` of `columns` are body paths'. Every one is declared, so a
+/// scope that leaves out declared columns leaves them out, whatever their
+/// encoded paths look like beside an attribute's name.
 fn bloom_coverage(
     columns: &[(String, FieldType, u32)],
+    body: usize,
     scope: &BloomScope,
     token_blooms: bool,
 ) -> (Vec<u32>, Vec<u32>) {
@@ -4795,11 +4959,11 @@ fn bloom_coverage(
     }
     let mut covered = vec![COL_SEVERITY_TEXT, COL_BODY];
     let mut skipped = Vec::new();
-    for (name, ty, cid) in columns {
+    for (i, (name, ty, cid)) in columns.iter().enumerate() {
         if matches!(ty, FieldType::Str) {
             let keep = match scope {
                 BloomScope::All => true,
-                BloomScope::Undeclared { declared } => !declared.contains(name),
+                BloomScope::Undeclared { declared } => i >= body && !declared.contains(name),
                 BloomScope::Text => false,
             };
             if keep {
@@ -6200,7 +6364,7 @@ mod tests {
         let end = start + fd_desc.len as usize;
         let raw = zstd::bulk::decompress(&obj[start..end], fd_desc.uncomp_len as usize)
             .expect("decompress");
-        let fd = FieldDir::decode(&raw, 10_000).expect("decode");
+        let fd = FieldDir::decode(&raw, 10_000, footer.version).expect("decode");
         assert!(fd.column("x", FieldType::Str).is_some());
         assert!(fd.column("x", FieldType::I64).is_some());
         // Plus one: `base_record`'s stream blob carries `lib` as a scope-level
@@ -6692,7 +6856,7 @@ mod tests {
         let end = start + fd_desc.len as usize;
         let raw = zstd::bulk::decompress(&obj[start..end], fd_desc.uncomp_len as usize)
             .expect("decompress");
-        let fd = FieldDir::decode(&raw, 10_000).expect("decode");
+        let fd = FieldDir::decode(&raw, 10_000, footer.version).expect("decode");
         assert_eq!(fd.len(), 1000);
     }
 
@@ -6973,7 +7137,7 @@ mod tests {
         let end = start + fd_desc.len as usize;
         let raw = zstd::bulk::decompress(&obj[start..end], fd_desc.uncomp_len as usize)
             .expect("decompress");
-        FieldDir::decode(&raw, 1 << 20).expect("decode")
+        FieldDir::decode(&raw, 1 << 20, footer.version).expect("decode")
     }
 
     #[test]
@@ -7414,7 +7578,7 @@ mod tests {
             keys
         };
         let plan = |keys: &[Key8]| {
-            let mut plan = KeyIndexPlan::new(&[("f".into(), KeyType::I64)])
+            let mut plan = KeyIndexPlan::new(&[("f".into(), KeyType::I64)], &[])
                 .expect("valid field set")
                 .expect("one field");
             let (field, _) = plan.attr_field("f").expect("declared");
@@ -8710,6 +8874,8 @@ mod tests {
                 postings_distinct_max: r_distinct_max,
                 dynamic_columns_used: r_dyn_used,
                 dynamic_columns_overflowed: r_dyn_overflowed,
+                body_paths_over_cap: r_over_cap,
+                bodies_unparsed: r_unparsed,
                 #[cfg(feature = "stage-timing")]
                     bloom_total_ns: _r_bloom_total_ns,
                 #[cfg(feature = "stage-timing")]
@@ -8723,6 +8889,8 @@ mod tests {
                 postings_distinct_max: c_distinct_max,
                 dynamic_columns_used: c_dyn_used,
                 dynamic_columns_overflowed: c_dyn_overflowed,
+                body_paths_over_cap: c_over_cap,
+                bodies_unparsed: c_unparsed,
                 #[cfg(feature = "stage-timing")]
                     bloom_total_ns: _c_bloom_total_ns,
                 #[cfg(feature = "stage-timing")]
@@ -8743,6 +8911,8 @@ mod tests {
                 c_dyn_overflowed,
                 "dynamic_columns_overflowed"
             );
+            prop_assert_eq!(r_over_cap, c_over_cap, "body_paths_over_cap");
+            prop_assert_eq!(r_unparsed, c_unparsed, "bodies_unparsed");
             #[cfg(feature = "stage-timing")]
             prop_assert_eq!(
                 r_bloom_blocks,
@@ -9772,91 +9942,108 @@ mod tests {
         );
     }
 
-    /// Default build: the window is version 5 alone, `WriteVersion` of the
-    /// drill version (6) fails typed, and an object that is version 5's bytes
-    /// under trailer version 6, exactly what the drill writer emits, is
-    /// refused by the reader.
-    #[cfg(not(feature = "format-drill"))]
-    #[test]
-    fn default_build_window_is_one_version_and_refuses_the_drill_version() {
-        use crate::footer::{SUPPORTED_VERSIONS, VERSION};
-        assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION);
-        assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION);
-        assert!(matches!(
-            WriteVersion::new(VERSION + 1),
-            Err(LogSegError::UnsupportedVersion(6))
-        ));
-        for obj in write_every_path(&window_records(40), WriteVersion::CURRENT) {
-            open(&obj).expect("v5 opens");
-            match open(&restamped(&obj, VERSION + 1)) {
-                Err(LogSegError::UnsupportedVersion(v)) => assert_eq!(v, VERSION + 1),
-                other => panic!("default build admitted version 6: {other:?}"),
-            }
-        }
+    fn all_records(obj: &[u8]) -> Vec<LogRecord> {
+        RlogReader::new(obj, &RlogConfig::default())
+            .expect("reader")
+            .scan(&Predicate::And(vec![]))
+            .expect("scan")
+            .0
     }
 
-    /// `drill` is `current` with only the trailer version raised to the drill
+    /// Versions 5 and 6 hold the same records in the same blocks: with no body
+    /// path, a version 6 object differs only in its FIELD_DIR (the origin
+    /// bytes), what follows from that section's length, and its trailer. A
+    /// build with no drill version refuses to write or read 7.
+    #[test]
+    fn versions_5_and_6_differ_only_in_field_dir_and_trailer() {
+        use crate::footer::{VERSION, VERSION_6};
+        let records = window_records(300);
+        let v6 = WriteVersion::new(VERSION_6).expect("v6 in window");
+        let olds = write_every_path(&records, WriteVersion::CURRENT);
+        let news = write_every_path(&records, v6);
+        for (old, new) in olds.iter().zip(&news) {
+            assert_eq!(trailer_version(old), VERSION);
+            assert_eq!(trailer_version(new), VERSION_6);
+            let (f5, f6) = (open(old).expect("v5"), open(new).expect("v6"));
+            assert!(f6.body_paths.is_empty());
+            let entries = read_field_dir(old, &f5).len() as u64;
+            assert!(entries > 0);
+            for s5 in &f5.sections {
+                let s6 = f6.section(s5.kind).expect("same sections");
+                match s5.kind {
+                    kind::FIELD_DIR => assert_eq!(s6.uncomp_len, s5.uncomp_len + entries),
+                    _ => assert_eq!(s6, s5),
+                }
+            }
+            assert_eq!(all_records(old), all_records(new));
+            #[cfg(not(feature = "format-drill"))]
+            assert!(matches!(
+                open(&restamped(new, 7)),
+                Err(LogSegError::UnsupportedVersion(7))
+            ));
+        }
+        #[cfg(not(feature = "format-drill"))]
+        assert!(matches!(
+            WriteVersion::new(7),
+            Err(LogSegError::UnsupportedVersion(7))
+        ));
+    }
+
+    /// `drill` is `newest` with only the trailer version raised to the drill
     /// version and the footer crc recomputed over it; both open, report their
     /// own version, and decode to the same footer and the same records.
     #[cfg(feature = "format-drill")]
-    fn assert_window_pair(current: &[u8], drill: &[u8]) {
-        use crate::footer::{VERSION, VERSION_DRILL};
-        assert_eq!(current.len(), drill.len(), "object lengths differ");
-        let n = current.len();
+    fn assert_window_pair(newest: &[u8], drill: &[u8]) {
+        use crate::footer::{VERSION_6, VERSION_DRILL};
+        assert_eq!(newest.len(), drill.len(), "object lengths differ");
+        let n = newest.len();
         assert!(
-            current[..n - 12] == drill[..n - 12],
+            newest[..n - 12] == drill[..n - 12],
             "bytes before the trailer crc differ"
         );
         assert_eq!(
-            current[n - 6..],
+            newest[n - 6..],
             drill[n - 6..],
             "signal, reserved or magic differ"
         );
-        assert_eq!(trailer_version(current), VERSION);
+        assert_eq!(trailer_version(newest), VERSION_6);
         assert_eq!(trailer_version(drill), VERSION_DRILL);
         assert_eq!(
             drill,
-            restamped(current, VERSION_DRILL).as_slice(),
+            restamped(newest, VERSION_DRILL).as_slice(),
             "drill crc is not the footer crc over the drill version"
         );
 
-        assert_eq!(
-            open(current).expect("v5 opens"),
-            open(drill).expect("v6 opens")
-        );
-        let cfg = RlogConfig::default();
-        let scan = |obj: &[u8]| {
-            RlogReader::new(obj, &cfg)
-                .expect("reader")
-                .scan(&Predicate::And(vec![]))
-                .expect("scan")
-                .0
-        };
-        let current_records = scan(current);
-        assert!(!current_records.is_empty());
-        assert_eq!(current_records, scan(drill));
+        let mut restated = open(drill).expect("v7 opens");
+        restated.version = VERSION_6;
+        assert_eq!(open(newest).expect("v6 opens"), restated);
+        let records = all_records(newest);
+        assert!(!records.is_empty());
+        assert_eq!(records, all_records(drill));
     }
 
     #[cfg(feature = "format-drill")]
     #[test]
-    fn writer_emits_each_window_version_and_reader_admits_both_under_format_drill() {
-        use crate::footer::{SUPPORTED_VERSIONS, VERSION, VERSION_DRILL};
+    fn writer_emits_the_drill_version_and_reader_admits_it_under_format_drill() {
+        use crate::footer::{SUPPORTED_VERSIONS, VERSION, VERSION_6, VERSION_DRILL};
         assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION_DRILL);
         assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION);
         let drill = WriteVersion::new(VERSION_DRILL).expect("drill version is in the window");
-        assert_eq!(drill.number(), 6);
+        assert_eq!(drill.number(), 7);
 
         let records = window_records(300);
-        let current = write_every_path(&records, WriteVersion::CURRENT);
+        let v6 = WriteVersion::new(VERSION_6).expect("v6 in window");
+        let newest = write_every_path(&records, v6);
         let drilled = write_every_path(&records, drill);
-        for (current, drilled) in current.iter().zip(&drilled) {
-            assert_window_pair(current, drilled);
+        for (newest, drilled) in newest.iter().zip(&drilled) {
+            assert_window_pair(newest, drilled);
         }
     }
 
     #[cfg(feature = "format-drill")]
     mod window_versions_proptest {
         use super::*;
+        use crate::footer::VERSION_6;
         use proptest::prelude::*;
 
         fn arb_record() -> impl Strategy<Value = LogRecord> {
@@ -9882,18 +10069,19 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(48))]
 
-            /// Random record batches written at version 5 and at the drill
+            /// Random record batches written at version 6 and at the drill
             /// version: both open and decode to the same records, and the
             /// bytes differ only in trailer version and crc.
             #[test]
-            fn random_batches_round_trip_at_both_window_versions(
+            fn random_batches_round_trip_at_version_6_and_the_drill_version(
                 records in proptest::collection::vec(arb_record(), 1..40),
             ) {
                 let drill = WriteVersion::new(crate::footer::VERSION_DRILL).expect("in window");
-                let current = write_every_path(&records, WriteVersion::CURRENT);
+                let v6 = WriteVersion::new(VERSION_6).expect("v6 in window");
+        let newest = write_every_path(&records, v6);
                 let drilled = write_every_path(&records, drill);
-                for (current, drilled) in current.iter().zip(&drilled) {
-                    assert_window_pair(current, drilled);
+                for (newest, drilled) in newest.iter().zip(&drilled) {
+                    assert_window_pair(newest, drilled);
                 }
             }
         }

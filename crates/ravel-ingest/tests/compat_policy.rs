@@ -248,7 +248,7 @@ fn stale(refused: &CompatPublishRefusal, family: FormatFamily) -> bool {
 #[tokio::test]
 async fn a_log_write_under_an_rlog_version_this_build_cannot_write_is_refused_at_admission() {
     let acme = tenant("acme");
-    let active = FormatFamily::Rlog.writable_version() + 1;
+    let active = u32::from(ravel_logseg::footer::SUPPORTED_VERSIONS.newest()) + 1;
     let (store, _, policy) = setup(&acme, Signal::Logs, FAMILY_RLOG, active).await;
     let (router, _) = log_router(&store, policy);
 
@@ -424,6 +424,59 @@ async fn log_and_span_flushes_under_a_fresh_baseline_view_publish_at_current() {
         vec![rspan]
     );
     assert_eq!(router.metrics_snapshot().compat_publish_refused.total(), 0);
+}
+
+/// A log flush writes the active `rlog` version: 5 while 5 is active, though
+/// this build also writes 6, and 6 once 6 is active. The commit record and the
+/// object's trailer both say so. The version 6 object lists no body path and
+/// has no column for one: ingest declares none.
+#[tokio::test]
+async fn a_log_flush_writes_the_active_rlog_version() {
+    let acme = tenant("acme");
+    for active in [5u32, 6] {
+        let (store, _, policy) = setup(&acme, Signal::Logs, FAMILY_RLOG, active).await;
+        let (router, _) = log_router(&store, policy);
+        let record = NormalizedLogRecord {
+            body: r#"{"user":{"id":7}}"#.to_string(),
+            ..log_record()
+        };
+        router
+            .write(
+                acme.clone(),
+                vec![record],
+                WriteMode::StrictArrival,
+                ACK_DEADLINE,
+            )
+            .await
+            .expect("written");
+        assert_eq!(
+            committed_versions(&store, &acme, Signal::Logs).await,
+            vec![active]
+        );
+        let mut trailers = Vec::new();
+        for key in objects(&store, &acme, Signal::Logs).await {
+            if key.contains("/l0/") {
+                let object = store
+                    .get(&key, ravel_object_store::GetRange::Full)
+                    .await
+                    .expect("data object")
+                    .data;
+                let config = ravel_logseg::RlogConfig::default();
+                let reader = ravel_logseg::RlogReader::new(&object, &config).expect("open");
+                assert_eq!(reader.body_paths(), []);
+                assert!(reader.directories().field_dir().is_empty());
+                let everything = ravel_logseg::Predicate::And(Vec::new());
+                let rows = reader.scan(&everything).expect("scan").0;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].body, r#"{"user":{"id":7}}"#);
+                trailers.push(u32::from(
+                    ravel_logseg::footer::trailer_version(&object).expect("trailer"),
+                ));
+            }
+        }
+        assert_eq!(trailers, vec![active]);
+        assert_eq!(router.metrics_snapshot().compat_publish_refused.total(), 0);
+    }
 }
 
 /// A metric flush writes the active `rseg` version: 7 while 7 is active,

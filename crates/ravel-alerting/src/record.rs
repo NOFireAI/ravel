@@ -563,9 +563,7 @@ mod tests {
     }
 
     /// `write_alert_record_at` emits the version it is given in the RLOG
-    /// trailer, for every version in this build's window. Without the
-    /// `ravel-logseg/format-drill` feature the window is one version wide;
-    /// with it, the drill version is a second, distinct case.
+    /// trailer, for every version in this build's window.
     #[test]
     fn write_alert_record_at_emits_the_given_version_in_the_trailer() {
         let rule = Rule {

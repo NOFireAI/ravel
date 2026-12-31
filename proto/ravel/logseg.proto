@@ -74,6 +74,28 @@ message LogFooter {
   // nonzero generation. A present descriptor with generation 0 is corrupt.
   SortDescriptor sort_descriptor = 17;
   uint64 clustering_generation = 18;
+
+  // BODY_PATHS (ADR-5699 decision 5), added in RLOG trailer v6: every declared
+  // body path the writer extracted for every record of this object and gave a
+  // column, whether or not a record had a value there. Each entry has exactly
+  // one FIELD_DIR column of origin 1, and each such column one entry. A path
+  // that is not listed was not extracted, so its value is read from the body
+  // text. A v5 trailer over a footer that carries this field is corrupt.
+  repeated BodyPath body_paths = 19;
+}
+
+// Type of the values extracted at a body path. JSON has no token for the other
+// column types.
+enum BodyPathValueType {
+  BODY_PATH_VALUE_TYPE_UNSPECIFIED = 0;
+  BODY_PATH_VALUE_TYPE_STR = 1;
+  BODY_PATH_VALUE_TYPE_I64 = 2;
+  BODY_PATH_VALUE_TYPE_BOOL = 3;
+}
+
+message BodyPath {
+  repeated string path = 1;   // object keys, outermost first; none is empty
+  BodyPathValueType type = 2;
 }
 
 // Width of the time bucket that leads a clustered sort key.

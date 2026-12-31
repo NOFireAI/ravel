@@ -5083,7 +5083,7 @@ mod tests {
             .expect("FIELD_DIR present");
         let field_dir = ravel_logseg::read_section(&data_bytes, field_dir, &RlogConfig::default())
             .expect("FIELD_DIR decompresses");
-        let ids = ravel_logseg::field_dir::FieldDir::decode(&field_dir, 1 << 16)
+        let ids = ravel_logseg::field_dir::FieldDir::decode(&field_dir, 1 << 16, footer.version)
             .expect("FIELD_DIR decodes")
             .entries()
             .iter()

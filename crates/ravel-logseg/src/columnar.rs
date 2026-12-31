@@ -40,6 +40,7 @@
 use std::sync::Arc;
 
 use crate::block::{BytesColRef, DecodedBlock, DictColumn, I64Column};
+use crate::body_path::BodyPathType;
 use crate::decoded_cache::{DecodedEntry, MemoSource};
 use crate::dict_values::DictValues;
 use crate::field_dir::FieldDir;
@@ -660,6 +661,23 @@ impl<'a> ColumnarBlockView<'a> {
         })
     }
 
+    /// The column of the values of type `ty` at body path `path`, resolved once
+    /// for the whole block. `None` says only that this object has no such
+    /// column: whether it extracted the path is
+    /// [`RlogReader::body_paths`](crate::RlogReader::body_paths)'s to say.
+    pub fn resolve_body_path<K: AsRef<str>>(
+        &self,
+        path: &[K],
+        ty: BodyPathType,
+    ) -> Option<AttrColumn> {
+        self.field_dir
+            .body_path_column(path, ty)
+            .map(|e| AttrColumn {
+                column_id: e.column_id,
+                ty: e.ty,
+            })
+    }
+
     /// Every FIELD_DIR column carrying attribute `key`, one per stored type.
     pub fn attr_columns_for<'k>(
         &self,
@@ -676,7 +694,8 @@ impl<'a> ColumnarBlockView<'a> {
     }
 
     /// Every dynamic attribute column this object defines, as
-    /// `(attribute name, column)`, in FIELD_DIR order.
+    /// `(attribute name, column)`, in FIELD_DIR order. A body path's column is
+    /// not an attribute and is not here.
     ///
     /// A column here is not necessarily decoded: the scan's column selection
     /// may have skipped it, in which case every cell of it reads `None`.

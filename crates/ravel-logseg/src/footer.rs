@@ -7,10 +7,13 @@
 //! reader protocol on a whole object and validates the section table before
 //! returning any descriptor.
 
+use std::collections::HashSet;
+
 use prost::Message;
 use ravel_codec::key_idx::key_idx_prefix_range;
 use ravel_proto::logseg::v1 as pb;
 
+use crate::body_path::{BodyPathType, encode_body_path};
 use crate::error::LogSegError;
 use crate::source::ByteSource;
 
@@ -38,15 +41,22 @@ pub const MAGIC: [u8; 4] = *b"RLG1";
 /// two, and reserved encoding tags 10-13.
 ///
 /// Versions 3 and 4 are not readable: ADR-0892 and ADR-2135 deleted their
-/// readers, so the window below is a single version, matching RSPAN and RSEG.
-/// A stored object of any other version is rejected with
-/// [`LogSegError::UnsupportedVersion`].
+/// readers. This is the older of the two versions this build reads and writes,
+/// and the one a writer emits until `rlog` is activated at [`VERSION_6`]
+/// (ADR-4233 decision 2). A stored object of a version outside
+/// [`SUPPORTED_VERSIONS`] is rejected with [`LogSegError::UnsupportedVersion`].
 pub const VERSION: u16 = 5;
 
-/// The set of RLOG trailer versions this build's reader accepts. Writers always
-/// emit the current version [`VERSION`]; readers accept that version and
-/// nothing else. The window is at most two versions wide by construction and
-/// never accepts anything below its floor, so a retired version stays rejected.
+/// RLOG trailer version 6 (ADR-5699 decision 5): version 5 with an origin byte
+/// in every FIELD_DIR entry and the BODY_PATHS list in the footer, so an object
+/// can hold typed columns copied out of the JSON body text beside its attribute
+/// columns. Nothing else in the layout changes. Written only once an operator
+/// activates `rlog` at 6.
+pub const VERSION_6: u16 = 6;
+
+/// The set of RLOG trailer versions this build's reader accepts. The window is
+/// contiguous and never accepts anything below its floor, so a retired version
+/// stays rejected.
 /// This is the single source the reader gate and the CLI
 /// `audit-versions`/`migrate` paths all read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +66,7 @@ pub struct SupportedVersions {
 }
 
 impl SupportedVersions {
-    /// A window accepting exactly one version. This is the shape today: RLOG is
-    /// still pre-release, so each bump deletes the previous version's reader
-    /// (ADR-0032 for v1, ADR-0095 for v2, ADR-0892 for v3). There is no N-1 to
-    /// accept and the reader behaves identically to the old single-version gate.
+    /// A window accepting exactly one version.
     pub const fn single(version: u16) -> Self {
         Self {
             newest: version,
@@ -67,10 +74,8 @@ impl SupportedVersions {
         }
     }
 
-    /// The N/N-1 window: accept `newest` and the immediately preceding version.
-    /// Reserved for first public release, which is the only point ADR-0027
-    /// decision 7 and ADR-0066 decision 1 open it; no RLOG version uses it
-    /// today (ADR-0892).
+    /// The N/N-1 window: accept `newest` and the immediately preceding version
+    /// (ADR-0066 decision 1).
     pub const fn n_and_prev(newest: u16) -> Self {
         // `newest` is always a real format version (>= 1), so the predecessor
         // never underflows.
@@ -80,7 +85,8 @@ impl SupportedVersions {
         }
     }
 
-    /// The current (newest, always-written) version.
+    /// The newest accepted version, which a writer emits only once it is
+    /// activated.
     pub const fn newest(&self) -> u16 {
         self.newest
     }
@@ -96,33 +102,37 @@ impl SupportedVersions {
     }
 }
 
-/// RLOG's supported-version window: `{5}` since ADR-2135, which deleted the
-/// version-4 reader under the same pre-release posture ADR-0892 applied to
-/// version 3, keeping RLOG in line with RSPAN and RSEG. Without the
-/// test-only `format-drill` feature the window is `{VERSION}`: the reader
-/// accepts that and nothing else, and a writer given no version emits
-/// [`WriteVersion::CURRENT`], which equals it. This is the window the reader
-/// gate, `audit-versions` and `migrate` read. A writer chooses its version from
-/// it ([`WriteVersion::new`] refuses anything outside it); under `format-drill`
-/// `newest()` is the drill version while `WriteVersion::CURRENT` stays
-/// `VERSION`, so code that needs "the version this build writes" reads
-/// `WriteVersion::CURRENT`, not `newest()`.
+/// RLOG's supported-version window, `{5, 6}`: the reader accepts these, and a
+/// writer may be told to emit any of them ([`WriteVersion::new`] refuses
+/// anything else). This is the window the reader gate, `audit-versions` and
+/// `migrate` read. `newest()` is not the version this build writes by default:
+/// that is [`WriteVersion::CURRENT`].
 #[cfg(not(feature = "format-drill"))]
-pub const SUPPORTED_VERSIONS: SupportedVersions = SupportedVersions::single(VERSION);
+pub const SUPPORTED_VERSIONS: SupportedVersions = SupportedVersions::n_and_prev(VERSION_6);
 
-/// Under the test-only `format-drill` feature the window is two wide,
-/// `{VERSION_DRILL, VERSION}` (ADR-4233 decision 9).
+/// Under the test-only `format-drill` feature the window has the drill version
+/// on top, so it is one wider than a release build's (ADR-4233 decision 9).
 #[cfg(feature = "format-drill")]
-pub const SUPPORTED_VERSIONS: SupportedVersions = SupportedVersions::n_and_prev(VERSION_DRILL);
+pub const SUPPORTED_VERSIONS: SupportedVersions = SupportedVersions {
+    newest: VERSION_DRILL,
+    oldest: VERSION,
+};
 
-/// The drill version (ADR-4233 decision 9): [`VERSION`]'s bytes under trailer
-/// version 6, so compatibility tests run against two real window versions.
-/// No reader behaviour differs between the two; only the trailer field (and
-/// the footer crc over it) does. Exists only under the test-only
-/// `format-drill` feature, which `scripts/guards/check-release-profile.sh`
-/// refuses in the published-image build.
+/// The drill version (ADR-4233 decision 9): [`VERSION_6`]'s bytes under a
+/// trailer version one higher, so the release after the newest real version can
+/// be rehearsed without bumping a production one. No reader behaviour differs
+/// between the two; only the trailer field (and the footer crc over it) does.
+/// Exists only under the test-only `format-drill` feature, which
+/// `scripts/guards/check-release-profile.sh` refuses in the published-image
+/// build.
 #[cfg(feature = "format-drill")]
-pub const VERSION_DRILL: u16 = VERSION + 1;
+pub const VERSION_DRILL: u16 = VERSION_6 + 1;
+
+/// Whether an object of `version` has the FIELD_DIR origin byte and may list
+/// body paths.
+pub(crate) const fn has_body_paths(version: u16) -> bool {
+    version >= VERSION_6
+}
 
 /// The trailer version an [`crate::writer::RlogWriter`] emits (ADR-4233
 /// decision 2). Holds only a version inside [`SUPPORTED_VERSIONS`]: the one
@@ -132,9 +142,9 @@ pub const VERSION_DRILL: u16 = VERSION + 1;
 pub struct WriteVersion(u16);
 
 impl WriteVersion {
-    /// What a writer emits unless told otherwise: [`VERSION`], under
-    /// `format-drill` too, since a writer emits the older window version until
-    /// the newer is activated (ADR-4233 decision 2).
+    /// What a writer emits unless told otherwise: [`VERSION`], since a writer
+    /// emits the oldest window version until a newer one is activated (ADR-4233
+    /// decision 2).
     pub const CURRENT: WriteVersion = WriteVersion(VERSION);
 
     /// `version` as a write version, or [`LogSegError::UnsupportedVersion`]
@@ -210,9 +220,22 @@ pub struct SectionDesc {
     pub prefix_len: u32,
 }
 
+/// One BODY_PATHS entry: a declared body path every record of the object was
+/// extracted for, and the type of its column (ADR-5699 decision 5).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BodyPath {
+    /// Object keys, outermost first.
+    pub path: Vec<String>,
+    pub ty: BodyPathType,
+}
+
 /// The decoded footer (mirrors `ravel.logseg.v1.LogFooter`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogFooter {
+    /// The trailer version the footer was read under, or is to be written
+    /// under. It is in the trailer, not in the footer message, and it selects
+    /// the FIELD_DIR grammar.
+    pub version: u16,
     pub tenant_hash: [u8; 16],
     pub shard: u32,
     pub writer_id: [u8; 16],
@@ -241,6 +264,10 @@ pub struct LogFooter {
     /// `None` with a nonzero generation; a descriptor with generation 0 is
     /// refused as corrupt.
     pub clustering_generation: u64,
+    /// The body paths this object holds a column for, and extracted for every
+    /// one of its records. Always empty in a version 5 object. A path that is
+    /// not here says nothing about the bodies: it was not extracted.
+    pub body_paths: Vec<BodyPath>,
     /// Section kind ids this object's directory names that this build does
     /// not recognize (ADR-4233 decision 4, hazard H6, reader side). Every
     /// such kind is skipped over, bounds-checked but otherwise untouched
@@ -404,6 +431,59 @@ impl SortDescriptor {
     }
 }
 
+/// Decodes BODY_PATHS. Refuses an entry of an unknown type, with no key or with
+/// an empty key, one given twice, more entries than an object can have columns,
+/// and any entry under a version that has none.
+fn body_paths_from_proto(
+    entries: Vec<pb::BodyPath>,
+    version: u16,
+) -> Result<Vec<BodyPath>, LogSegError> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !has_body_paths(version) {
+        return Err(LogSegError::Corrupted(format!(
+            "footer of a version {version} object lists {} body paths",
+            entries.len()
+        )));
+    }
+    if entries.len() as u64 > crate::writer::MAX_DYNAMIC_COLUMNS {
+        return Err(LogSegError::Corrupted(format!(
+            "footer lists {} body paths, more than an object has columns",
+            entries.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::with_capacity(entries.len());
+    for e in entries {
+        let ty = match pb::BodyPathValueType::try_from(e.r#type) {
+            Ok(pb::BodyPathValueType::Str) => BodyPathType::Str,
+            Ok(pb::BodyPathValueType::I64) => BodyPathType::I64,
+            Ok(pb::BodyPathValueType::Bool) => BodyPathType::Bool,
+            Ok(pb::BodyPathValueType::Unspecified) | Err(_) => {
+                return Err(LogSegError::Corrupted(format!(
+                    "footer body path {:?} type {} unknown",
+                    e.path, e.r#type
+                )));
+            }
+        };
+        if e.path.is_empty() || e.path.iter().any(String::is_empty) {
+            return Err(LogSegError::Corrupted(format!(
+                "footer body path {:?} is empty or has an empty key",
+                e.path
+            )));
+        }
+        if !seen.insert((encode_body_path(&e.path), ty)) {
+            return Err(LogSegError::Corrupted(format!(
+                "footer body path {:?} listed twice as {ty:?}",
+                e.path
+            )));
+        }
+        out.push(BodyPath { path: e.path, ty });
+    }
+    Ok(out)
+}
+
 impl LogFooter {
     /// The descriptor for a known section kind, if present.
     pub fn section(&self, kind: u32) -> Option<&SectionDesc> {
@@ -442,10 +522,25 @@ impl LogFooter {
             part_index: self.part_index,
             sort_descriptor: self.sort_descriptor.as_ref().map(SortDescriptor::to_proto),
             clustering_generation: self.clustering_generation,
+            body_paths: self
+                .body_paths
+                .iter()
+                .map(|b| {
+                    let ty = match b.ty {
+                        BodyPathType::Str => pb::BodyPathValueType::Str,
+                        BodyPathType::I64 => pb::BodyPathValueType::I64,
+                        BodyPathType::Bool => pb::BodyPathValueType::Bool,
+                    };
+                    pb::BodyPath {
+                        path: b.path.clone(),
+                        r#type: ty as i32,
+                    }
+                })
+                .collect(),
         }
     }
 
-    fn from_proto(p: pb::LogFooter) -> Result<Self, LogSegError> {
+    fn from_proto(p: pb::LogFooter, version: u16) -> Result<Self, LogSegError> {
         let tenant_hash = <[u8; 16]>::try_from(p.tenant_hash.as_slice())
             .map_err(|_| LogSegError::Corrupted("footer tenant_hash not 16 bytes".into()))?;
         let writer_id = <[u8; 16]>::try_from(p.writer_id.as_slice())
@@ -469,6 +564,7 @@ impl LogFooter {
             .map(|d| SortDescriptor::from_proto(d, p.clustering_generation))
             .transpose()?;
         Ok(LogFooter {
+            version,
             tenant_hash,
             shard: p.shard,
             writer_id,
@@ -487,6 +583,7 @@ impl LogFooter {
             part_index: p.part_index,
             sort_descriptor,
             clustering_generation: p.clustering_generation,
+            body_paths: body_paths_from_proto(p.body_paths, version)?,
             unknown_section_kinds: Vec::new(),
         })
     }
@@ -512,16 +609,15 @@ pub(crate) fn footer_crc(
     crc32c::crc32c_append(crc, &MAGIC)
 }
 
-/// Appends the footer protobuf bytes and the 16-byte trailer to `out`.
+/// Appends the footer protobuf bytes and the 16-byte trailer, of the version
+/// `footer` names, to `out`.
 pub fn write_footer_and_trailer(out: &mut Vec<u8>, footer: &LogFooter) {
-    write_footer_and_trailer_versioned(out, footer, VERSION);
+    write_footer_and_trailer_versioned(out, footer, footer.version);
 }
 
-/// [`write_footer_and_trailer`] with the trailer version named explicitly.
+/// [`write_footer_and_trailer`] with a trailer version other than the footer's.
 ///
-/// The writer emits its [`WriteVersion`] through this. It takes a bare `u16`
-/// so a test can also stamp a
-/// version the reader does not accept, and assert the typed rejection, without
+/// It takes a bare `u16` so a test can stamp a version the reader does not accept, and assert the typed rejection, without
 /// a second copy of the trailer arithmetic: a hand-rolled trailer whose
 /// `footer_crc32c` did not cover the substituted version byte would be refused
 /// as corruption and prove nothing about the version gate.
@@ -711,7 +807,7 @@ pub fn open_from_suffix(suffix: &[u8], total_size: u64) -> Result<SuffixOutcome,
 
     let proto = pb::LogFooter::decode(footer_bytes)
         .map_err(|e| LogSegError::Corrupted(format!("footer decode: {e}")))?;
-    let footer = LogFooter::from_proto(proto)?;
+    let footer = LogFooter::from_proto(proto, version)?;
 
     let unknown_section_kinds =
         validate_sections(&footer, footer_start as u64, DEFAULT_MAX_SECTION_UNCOMP)?;
@@ -842,6 +938,7 @@ mod tests {
 
     fn sample_footer(sections: Vec<SectionDesc>) -> LogFooter {
         LogFooter {
+            version: VERSION,
             tenant_hash: [1u8; 16],
             shard: 7,
             writer_id: [2u8; 16],
@@ -860,6 +957,7 @@ mod tests {
             part_index: 0,
             sort_descriptor: None,
             clustering_generation: 0,
+            body_paths: Vec::new(),
             unknown_section_kinds: Vec::new(),
         }
     }
@@ -1031,32 +1129,30 @@ mod tests {
         ));
     }
 
-    /// Today's RLOG window is a single version: ADR-0892 deleted the version-3
-    /// reader and ADR-2135 the version-4 one, so nothing but [`VERSION`] is
-    /// accepted.
+    /// The window is versions 5 and 6, both readable and both writable, and a
+    /// writer emits 5 unless told otherwise. The numbers are spelled out so a
+    /// bump that forgets to revisit this window fails here.
     #[cfg(not(feature = "format-drill"))]
     #[test]
-    fn todays_window_accepts_only_the_current_version() {
-        assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION);
-        assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION);
-        assert!(SUPPORTED_VERSIONS.contains(VERSION));
-        assert!(!SUPPORTED_VERSIONS.contains(VERSION - 2));
-        assert!(!SUPPORTED_VERSIONS.contains(VERSION + 1));
+    fn the_window_is_versions_5_and_6() {
+        assert_eq!((VERSION, VERSION_6), (5, 6));
+        assert_eq!(SUPPORTED_VERSIONS.oldest(), 5);
+        assert_eq!(SUPPORTED_VERSIONS.newest(), 6);
+        for v in [5, 6] {
+            assert!(SUPPORTED_VERSIONS.contains(v));
+            assert_eq!(WriteVersion::new(v).expect("writable").number(), v);
+        }
+        assert!(!SUPPORTED_VERSIONS.contains(7));
+        assert_eq!(WriteVersion::CURRENT.number(), 5);
     }
 
-    /// The predecessor version is EXCLUDED, in the shape RSEG pins its own
-    /// exclusion of `VERSION_V6` (`ravel-segment/src/format.rs`). ADR-0892
-    /// decision 6: deleting a reader without pinning its absence lets the
-    /// window silently reopen, and `SupportedVersions::n_and_prev` is one token
-    /// away in the same file. Swapping `single(VERSION)` back to
-    /// `n_and_prev(VERSION)` fails here. The versions are spelled out so a bump
-    /// that forgets to revisit this window fails too: 5 is the only version,
-    /// and 4 (ADR-2135) and 3 (ADR-0892) are both outside it.
+    /// The retired versions are outside the window: ADR-2135 deleted the
+    /// version-4 reader and ADR-0892 the version-3 one. `format-drill` widens
+    /// the window at the top only.
     #[test]
     fn the_previous_version_is_excluded_from_the_window() {
+        assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION);
         assert_eq!(VERSION, 5);
-        assert!(SUPPORTED_VERSIONS.contains(5));
-        assert!(!SUPPORTED_VERSIONS.contains(VERSION - 1));
         assert!(!SUPPORTED_VERSIONS.contains(4));
         assert!(!SUPPORTED_VERSIONS.contains(3));
     }
@@ -1606,7 +1702,7 @@ mod tests {
                 key_columns: columns.clone(),
             });
             f.clustering_generation = generation;
-            match LogFooter::from_proto(f.to_proto()) {
+            match LogFooter::from_proto(f.to_proto(), VERSION) {
                 Err(LogSegError::Corrupted(m)) => {
                     assert_eq!(m, format!("footer sort descriptor: {want}"), "{columns:?}")
                 }

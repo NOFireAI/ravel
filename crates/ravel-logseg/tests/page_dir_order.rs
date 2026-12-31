@@ -556,6 +556,7 @@ fn observe(object: &[u8]) -> Result<(Observed, u64), LogSegError> {
             &RlogConfig::default(),
         )?,
         1 << 16,
+        ftr.version,
     )?;
     let bloom_desc = ftr.section(kind::BLOOM).expect("BLOOM");
     let bloom_bytes = slice(

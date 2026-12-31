@@ -1,7 +1,8 @@
 # ADR-5699: A declared log body path gets a typed column; the body text stays whole
 
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
-decision 9 and the function of decision 3). Epic #5699. The number is the epic issue number. It bumps
+decision 9, the function of decision 3 and the RLOG 6 object of decision 5; no
+production writer is given a path yet). Epic #5699. The number is the epic issue number. It bumps
 the RLOG trailer to version 6 (class A, family `rlog`) and adds a
 version-stamped member to the tenant configuration record.
 
@@ -182,7 +183,8 @@ flowchart LR
    compaction, `maintain migrate`, the force-2 re-encode, erasure, and the
    audit, alert and legal-hold writers); only logs objects ever carry a
    BODY_PATHS entry, and the others write it empty. The `format-drill`
-   test version moves from 6 to 7.
+   test version moves from 6 to 7. What the reader checks and what the
+   writer refuses is in the RLOG 6 amendment below.
 
 6. **The answer does not depend on when the path was declared.** A
    declared body column is exposed as a named SQL and ES|QL column
@@ -212,7 +214,9 @@ flowchart LR
    SQL needs POSTINGS, which stay opt-in per field (ADR-0049); without
    them the column route still reads every block, at column cost.
 
-7. **Compaction backfills.** Compaction still reads no tenant
+7. **Compaction backfills** (not built yet: until #5762 every rewrite
+   drops body-path columns, see the RLOG 6 amendment below). Compaction still
+   reads no tenant
    configuration. Its output lists a body path when any input lists it,
    with that input's type. Rows from inputs that do not
    list the path are extracted from their body text by the same function
@@ -448,3 +452,48 @@ settled.
 A SQL name is compared with the attribute columns of the tenant's record. The
 attribute columns a server declares by flag are not in the record, so the SQL
 task (#5763) decides what a name used by both resolves to.
+
+## Amendment (2026-12-31): RLOG 6 as built (issue #5760)
+
+<!-- amendment-applies: sections="Decision" pointer="RLOG 6 amendment" -->
+
+Decision 5 is built. Nothing gives a production writer a path yet: extraction at
+flush is #5761, and the backfill of decision 7 is #5762. Eight points the
+decision left open are settled.
+
+1. **BODY_PATHS is `LogFooter` field 19**, a repeated message of the path's keys
+   and a type. The type is an enum of its own (`str`, `i64`, `bool`), so a type
+   no JSON token has cannot be listed. A reader refuses an object whose list and
+   origin 1 FIELD_DIR entries are not the same set, so no reader has to decide
+   what a column without an entry, or an entry without a column, means.
+2. **A rewrite drops body paths until #5762.** Compaction, `maintain migrate`,
+   its part re-encode and the erasure rewrite write an object with no body-path
+   column and an empty BODY_PATHS, even when every input lists the same path,
+   and none of an input's body-path fields is named in the output's KEY_IDX.
+   Carrying the entry over for one input would answer null for the rows of the
+   others. The values are still in the body text, and the fallback of decision 6
+   covers the object.
+3. **KEY_IDX and the reserved prefix.** A KEY_IDX field is a name with no
+   origin, so an attribute stored under a key that starts with `__ravel_body:`
+   could take a body path's field name. A version 6 writer leaves such an
+   attribute out of KEY_IDX; the attribute's column stays. In a version 5 object
+   the field may be there and is the attribute's, so a probe for a body path has
+   to find the path in BODY_PATHS first.
+4. **One path cannot be key-indexed under two types in one object.** The two
+   fields would have one name, and the writer refuses them. BODY_PATHS and
+   FIELD_DIR do hold a path under two types, as decision 7 needs, so #5762 must
+   index at most one of the two.
+5. **BLOOM follows the declared-attribute rule.** A string body-path column is
+   covered under `BloomScope::All` only, so under the reduced scope a predicate
+   on it prunes through POSTINGS or KEY_IDX, or not at all.
+6. **A compaction at 5 accepts a version 6 input.** RSEG refuses an input above
+   the version a run writes. RLOG does not: what the rewrite down loses is the
+   body-path columns, which every rewrite drops today anyway. The re-encode of
+   compacted parts keeps its own rule for both formats and holds a bucket with a
+   part above its target.
+7. **At version 5 a declared path costs nothing.** The writer ignores the paths
+   it is given, reads no body, and writes the bytes it writes without them.
+8. **Two counts, no metric.** The writer reports the bodies that start with `{`
+   and do not parse (`WriteStats::bodies_unparsed`) and the paths the column cap
+   left out (`WriteStats::body_paths_over_cap`). The metric decision 4 names is
+   exported by #5761.

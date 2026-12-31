@@ -72,11 +72,11 @@ public beside it; a constant marked crate-private is not public at all.
 | Format | Key | Read set | Written | Class | Compat family | Constants |
 |---|---|---|---|---|---|---|
 | RSEG trailer | `m/l0`, `m/l1` `.rseg` | {7, 8} | 7 until `rseg` is activated at 8, then 8 | A | `rseg` | `ravel_segment::SUPPORTED_VERSIONS`, `SegmentVersion::WINDOW`, `SegmentVersion::CURRENT`, `VERSION_V7`, `VERSION_V8`, `VERSION_V6` (no longer read; `VERSION` and `VERSION_V2` to `VERSION_V5`, also no longer read, are crate-private in `format`), `ravel_ingest::SEGMENT_FORMAT_VERSION`, `ravel_maintain::build::OUTPUT_FORMAT_VERSION` |
-| RLOG trailer | logs, alerts and audit data objects | {5} | 5 | A | `rlog` | `ravel_logseg::footer::VERSION`, `ravel_logseg::footer::SUPPORTED_VERSIONS`, `ravel_ingest::LOG_SEGMENT_FORMAT_VERSION`, `ravel_maintain::rlog::OUTPUT_FORMAT_VERSION` |
+| RLOG trailer | logs, alerts and audit data objects | {5, 6} | 5 until `rlog` is activated at 6, then 6 | A | `rlog` | `ravel_logseg::footer::VERSION`, `VERSION_6`, `SUPPORTED_VERSIONS`, `ravel_ingest::LOG_SEGMENT_FORMAT_VERSION`, `ravel_maintain::rlog::OUTPUT_FORMAT_VERSION` |
 | RLOG POSTINGS | inside RLOG | {1,2} | 2 | A, nested | `rlog` | `ravel_logseg::postings::POSTINGS_VERSION`, `POSTINGS_VERSION_V1` |
 | RLOG and RSPAN KEY_IDX | inside RLOG and RSPAN | {1,2} | 2 (RLOG), 1 (RSPAN) | A, nested | `rlog`, `rspan` | `ravel_codec::key_idx::KEY_IDX_VERSIONS`, `KEY_IDX_VERSION_1`, `KEY_IDX_VERSION_2`, `ravel_logseg::key_index::RLOG_KEY_IDX_VERSION` |
 | RSPAN trailer | spans data objects | {5} | 5 | A | `rspan` | `ravel_rspan::footer::VERSION`, `ravel_rspan::footer::SUPPORTED_VERSIONS`, `ravel_ingest::SPAN_SEGMENT_FORMAT_VERSION`, `ravel_maintain::rspan_codec::OUTPUT_FORMAT_VERSION` |
-| Format-drill version (RSEG 9, RLOG 6, RSPAN 6) | test builds only | the release build's set and N+1, N its newest version | N+1 once activated | A | `rseg`, `rlog`, `rspan` | `ravel_segment::VERSION_DRILL`, `ravel_logseg::footer::VERSION_DRILL`, `ravel_rspan::footer::VERSION_DRILL` |
+| Format-drill version (RSEG 9, RLOG 7, RSPAN 6) | test builds only | the release build's set and N+1, N its newest version | N+1 once activated | A | `rseg`, `rlog`, `rspan` | `ravel_segment::VERSION_DRILL`, `ravel_logseg::footer::VERSION_DRILL`, `ravel_rspan::footer::VERSION_DRILL` |
 | Commit record | `c/<shard>/<hour>/…cmt` | {1} | 1 | C, immutable | `commit-record` | `ravel_commit::record::FORMAT_VERSION` |
 | Compaction record | `l1.<h16>.cmt` | {1,2,3} | by content: 1, or 2 for a `--reencode-compaction-parts` run; 3 for a compaction or `migrate` record carrying `count_index` (ADR-5255 decision 5), written only with `count_index_build` on, which `ravel-server` sets by default and `ravel-cli` sets only for `maintain migrate --reencode-compaction-parts --count-index-build` (the `ravel-bench` S1c census sets it with no compat policy, so it names none), `didx` active at 1 and the run's `compaction-record` ceiling at 3 or more | C, immutable | `compaction-record` | `ravel_commit::record::COMPACTION_FORMAT_VERSION`, `COMPACTION_SUPERSEDING_FORMAT_VERSION`, `COMPACTION_COUNT_INDEX_FORMAT_VERSION` |
 | Rewrite record | `rw.` | {1,2} | by content: 1; 2 (a record carrying `count_index`, ADR-5255 decision 5), written by the erasure rewrite when it builds the index over the rows it keeps | C, immutable | `rewrite-record` | `ravel_commit::erasure::FORMAT_VERSION`, `REWRITE_COUNT_INDEX_FORMAT_VERSION` |
@@ -182,11 +182,12 @@ fence for the family.
 `compat activate` takes a narrower set, the versions this build writes
 (`WritableVersions::current`), and refuses any other with `NotWritable`. On
 `main` that set is each family's baseline alone, except `rseg` {7, 8},
-`compaction-record` {1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so activating `kidx` or
+`rlog` {5, 6}, `compaction-record` {1, 2, 3}, `rewrite-record` {1, 2} and `didx` {1}, so activating `kidx` or
 `catalog-head` at 3 is refused although a fold would accept 3 as active. The
 set of `rollup` is empty, since no production code of this build writes a
-rollup part or a first manifest, so activating it is refused as well. Outside the `format-drill` test feature `rseg` is the only
-class A family with a version above its baseline to activate. `compat activate`
+rollup part or a first manifest, so activating it is refused as well. Outside
+the `format-drill` test feature `rseg` and `rlog` are the class A families with
+a version above their baseline to activate. `compat activate`
 refuses version 0 for any family (`ZeroTarget`). For a baseline-0 family the
 record has no entry for, it inserts the entry at version 1; for any other
 family without an entry it refuses `FamilyNotInRecord`. Three activations
@@ -229,6 +230,29 @@ An unkeyed deployment has no `sys/compat`, cannot activate, and stays at 7. The
 `ravel-cli` load and maintenance commands install no policy for metrics, so they
 write 7 after an activation too. A `ravel-cli` compaction refuses a bucket that
 already holds an RSEG 8 input rather than rewrite it down.
+
+### RLOG 6
+
+RLOG 6 (ADR-5699 decision 5) is RLOG 5 with an `origin` byte in every FIELD_DIR
+entry and a footer list of the JSON body paths the object holds as columns
+([log-segment-format.md](log-segment-format.md#versions-5-and-6)). It is the
+version of every object of the logs, alerts and audit signals, and it is
+activated on its own: no other family has to be active first. Until `rlog` is
+active at 6 every writer writes 5. From the activation on, the ingest log flush,
+compaction, `migrate` with its part re-encode, the erasure rewrite, the audit
+and legal-hold writers and the alert evaluator write 6 in a process that reads
+`sys/compat`, and a bucket that holds objects at both versions reads and
+compacts as one. Nothing needs a rewrite: a version 5 object stays valid.
+Activating it changes no answer today, because no writer in this build is given
+a body path to extract.
+
+An unkeyed deployment has no `sys/compat`, cannot activate, and stays at 5. The
+`ravel-cli` load and maintenance commands install no policy for logs, except a
+`maintain migrate --reencode-compaction-parts --count-index-build` run, so the
+others write 5 after an activation too. Unlike RSEG, a compaction that writes 5
+accepts an RLOG 6 input: every record and attribute survives, and the only loss
+is a body-path column, which copies what the body text still holds. A re-encode
+of compacted parts holds a bucket that has a part above its target, as for RSEG.
 
 ### Order for the rollup formats
 

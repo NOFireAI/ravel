@@ -1922,7 +1922,7 @@ async fn an_out_of_window_rlog_answers_422_over_promql() {
     let th = tid.hash();
     let now = now_ns();
     let ts = now - NS_PER_MIN;
-    let version = ravel_logseg::footer::VERSION + 1;
+    let version = ravel_logseg::footer::SUPPORTED_VERSIONS.newest() + 1;
     assert!(!ravel_logseg::footer::SUPPORTED_VERSIONS.contains(version));
 
     let resource = vec![(

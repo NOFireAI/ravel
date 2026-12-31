@@ -399,7 +399,7 @@ fn assert_stats_cover(bytes: &[u8], blocks: &[u32], got: &[Option<(Key8, Option<
         &cfg,
     )
     .expect("field dir section");
-    let dir = FieldDir::decode(&raw, 1 << 20).expect("decode field dir");
+    let dir = FieldDir::decode(&raw, 1 << 20, ftr.version).expect("decode field dir");
     let column = dir.column(FIELD, FieldType::I64).map(|e| e.column_id);
     for (row, value) in got.iter().enumerate() {
         let Some((_, Some(v))) = value else { continue };

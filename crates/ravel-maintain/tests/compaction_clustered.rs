@@ -284,7 +284,7 @@ fn covered_names(object: &[u8]) -> Vec<String> {
         &cfg,
     )
     .expect("FIELD_DIR");
-    let dir = FieldDir::decode(&dir_raw, u64::MAX).expect("decode FIELD_DIR");
+    let dir = FieldDir::decode(&dir_raw, u64::MAX, ftr.version).expect("decode FIELD_DIR");
     let bloom =
         read_section(object, ftr.section(kind::BLOOM).expect("BLOOM"), &cfg).expect("BLOOM");
     let section = RlogBloomSection::parse(&bloom, &dir).expect("parse BLOOM");
