@@ -2,8 +2,8 @@
 //! metrics. This is the designated proof that the
 //! gauges are actually wired and reachable through the real `/metrics`
 //! surface, not merely unit-tested against `MaintenanceOwnershipMetrics`
-//! directly: it spins up TWO real `Mode::Maintain` `ravel_server::start`
-//! roles (each with its own real spawned maintenance supervisor and
+//! directly: it spins up TWO real `Mode::Maintain`
+//! `ravel_server::start_with_admin_listener` roles (each with its own real spawned maintenance supervisor and
 //! `WorkerSet`) sharing one store partition, waits for them to converge on
 //! `ravel_maintain_workers_live == 2` via their own real heartbeat/liveness
 //! protocol, and asserts the ownership split and the new metric families all
