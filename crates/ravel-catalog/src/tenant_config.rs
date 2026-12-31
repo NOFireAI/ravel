@@ -1065,8 +1065,8 @@ impl TenantConfig {
         Ok(())
     }
 
-    /// Remove the declared body path whose SQL column name is `name`, and return
-    /// whether there was one. Needs no opt-in, and works on a stored list
+    /// Remove every declared body path whose SQL column name is `name` (a stored
+    /// list can repeat one), and return whether there was any. Needs no opt-in, and works on a stored list
     /// [`TenantConfig::body_paths`] refuses.
     pub fn remove_body_path(&mut self, name: &str) -> bool {
         let stored = &self.stored_body_paths;

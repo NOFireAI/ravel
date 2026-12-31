@@ -781,7 +781,8 @@ async fn a_stored_list_over_the_size_limits_still_reads() {
     assert_eq!(paths.len(), 66);
     assert_eq!(read(&store).await.body_paths(), Ok(paths.clone()));
 
-    // A new path is held to them, whichever setter call produced the list.
+    // A new path is held to them, by the setter and by the write gate. The flag
+    // keeps the write from putting the stored list back in place of this one.
     let before = stored_bytes(&store).await;
     let mut config = read(&store).await;
     paths.push(user_id());
@@ -794,6 +795,7 @@ async fn a_stored_list_over_the_size_limits_still_reads() {
         ty: user_id().ty.to_proto() as i32,
         name: user_id().name,
     });
+    config.stored_body_paths.from_setter = true;
     let err = set_tenant_config(&store, &tenant(), &config, 4)
         .await
         .expect_err("the write gate checks an added path too");
