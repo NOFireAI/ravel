@@ -216,9 +216,48 @@ async fn assert_live_with(id: Uuid, bytes: Vec<u8>, block: InfoBlock, case: &str
     assert_eq!((read.drained, read.stale), (vec![], vec![]), "{case}");
 }
 
+/// A protobuf decoder merges a repeated message field into the first one, so
+/// bytes appended to a signed record can change a block value without touching
+/// the record's MAC. The block MAC covers the merged values and rejects them.
+#[tokio::test]
+async fn a_block_field_appended_to_a_signed_record_is_rejected() {
+    let mut bytes = written(ID, NOW, &[KEY_A]).await.encode_to_vec();
+    assert_live_with(
+        ID,
+        bytes.clone(),
+        InfoBlock::Verified(reported()),
+        "nothing appended",
+    )
+    .await;
+    let appended = WorkerHeartbeat {
+        info: Some(WorkerInfo {
+            advertised_address: "elsewhere.example:1".into(),
+            ..WorkerInfo::default()
+        }),
+        ..WorkerHeartbeat::default()
+    };
+    bytes.extend_from_slice(&appended.encode_to_vec());
+    let merged = WorkerHeartbeat::decode(bytes.as_slice()).expect("decode");
+    assert_eq!(
+        merged.info.expect("a block").advertised_address,
+        "elsewhere.example:1",
+        "the appended value replaces the signed one"
+    );
+    assert_live_with(ID, bytes, InfoBlock::Rejected, "an appended address").await;
+}
+
+/// A block MAC with no block beside it is a record without a block.
+#[tokio::test]
+async fn a_block_mac_without_a_block_is_an_absent_block() {
+    let mut record = written(ID, NOW, &[KEY_A]).await;
+    record.info = None;
+    assert_eq!(record.info_mac.len(), 32);
+    assert_live_with(ID, record.encode_to_vec(), InfoBlock::Absent, "MAC alone").await;
+}
+
 /// A `WorkerSet` with no information value writes the bytes the build before
 /// the information block wrote for the same id, stamps and key. The literal was
-/// captured from commit 169d25127, the last one without the block.
+/// captured from commit 169d251a3, the last one without the block.
 #[tokio::test]
 async fn a_heartbeat_without_information_keeps_its_released_bytes() {
     const RELEASED: &str = "080212100123456789abcdef0123456789abcdef19f9bfafd6913600002100c0afd691360000\
