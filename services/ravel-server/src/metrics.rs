@@ -12230,6 +12230,10 @@ pub struct MetricsState {
     /// `Some` exactly where `maintenance_safety` above is: ADR-0065's
     /// stuck-owner mitigation counters.
     pub maintenance_ownership: Option<Arc<crate::maintain::MaintenanceOwnershipMetrics>>,
+    /// The clock the maintenance loop and its heartbeat task stamp with
+    /// ([`crate::MaintenanceTaskConfig::clock`]): the ages rendered from
+    /// `maintenance_safety` and `maintenance_ownership` are computed on it.
+    pub maintain_clock: crate::maintain::SharedClock,
     /// `Some` exactly where `maintenance_safety` above is: the ADR-0065
     /// decision 4 RLOG k-way
     /// merge peak-bytes tracker, the same handle `ravel_maintain::rlog`'s real
@@ -12473,18 +12477,18 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
             });
 
     let maintain_safety_snapshot = state.maintenance_safety.as_ref().map(|metrics| {
-        // The wall clock the running service's maintenance loop reads.
+        // The clock the maintenance loop reads.
         MaintenanceSafetySnapshot::from_metrics(
             metrics,
-            ravel_maintain::Clock::now_ns(&crate::maintain::WallClock),
+            ravel_maintain::Clock::now_ns(&state.maintain_clock),
         )
     });
 
     let maintain_ownership_snapshot = state.maintenance_ownership.as_ref().map(|metrics| {
-        // The wall clock the running service's heartbeat task reads.
+        // The clock the heartbeat task stamps with.
         MaintenanceOwnershipSnapshot::from_metrics(
             metrics,
-            ravel_maintain::Clock::now_ns(&crate::maintain::WallClock),
+            ravel_maintain::Clock::now_ns(&state.maintain_clock),
         )
     });
 
@@ -12969,6 +12973,7 @@ pub(crate) mod scrape_test_support {
             catalog,
             tenant_discovery: None,
             maintenance_safety: None,
+            maintain_clock: Default::default(),
             // `Some` where `start` runs the maintenance loop, as a maintain
             // process does.
             maintenance_ownership: (mode == Mode::Maintain)
@@ -22812,6 +22817,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             tenant_discovery: None,
             maintenance_safety: None,
             maintenance_ownership: None,
+            maintain_clock: Default::default(),
             merge_memory: None,
             scrub: None,
             cache_metrics: None,
@@ -22976,6 +22982,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             tenant_discovery: None,
             maintenance_safety: None,
             maintenance_ownership: None,
+            maintain_clock: Default::default(),
             merge_memory: None,
             scrub: None,
             cache_metrics: None,

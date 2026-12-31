@@ -1297,6 +1297,7 @@ fn metrics_router(catalog: Arc<Catalog>) -> Router {
         tenant_discovery: None,
         maintenance_safety: None,
         maintenance_ownership: None,
+        maintain_clock: Default::default(),
         merge_memory: None,
         scrub: None,
         cache_metrics: None,

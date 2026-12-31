@@ -162,12 +162,33 @@ pub(crate) fn unit_fan_out(compactor: &CompactorConfig, configured: usize) -> us
         })
 }
 
-/// The loop context's injected `Arc<dyn Clock>` as the cloneable concrete
-/// clock [`run_tick_with_clock`] takes. Clones share the one underlying clock.
+/// One clock shared by its clones: what [`MaintenanceTaskConfig::clock`]
+/// carries, and the cloneable concrete clock [`run_tick_with_clock`] takes.
+/// The default is the wall clock.
 #[derive(Clone)]
-struct SharedClock(Arc<dyn Clock>);
+pub struct SharedClock(pub Arc<dyn Clock>);
+
+impl Default for SharedClock {
+    fn default() -> Self {
+        SharedClock(Arc::new(WallClock))
+    }
+}
+
+impl std::fmt::Debug for SharedClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedClock")
+    }
+}
 
 impl Clock for SharedClock {
+    fn now_ns(&self) -> i64 {
+        self.0.now_ns()
+    }
+}
+
+/// For the query-worker heartbeat, whose stamps the cluster status route ages
+/// on this clock.
+impl ravel_ingest::Clock for SharedClock {
     fn now_ns(&self) -> i64 {
         self.0.now_ns()
     }
@@ -1807,6 +1828,13 @@ pub struct MaintenanceTaskConfig {
     /// units ([`crate::compat_maintain`]). Spawned only with `keys` set and a
     /// compat policy on [`compactor`](Self::compactor).
     pub compat: crate::compat_maintain::CompatMaintainConfig,
+    /// The clock `ravel_server::start` hands the maintenance, scheduled fold,
+    /// scrub and query-worker heartbeat loops, the cluster status route, and
+    /// the `/metrics` ages of the maintenance loop. No flag sets it: the binary
+    /// keeps the default, the wall clock. The loops' cadences run on tokio's
+    /// clock, so a test that injects its own moves both. The `sys/compat` view
+    /// and the `/metrics` ages read from it keep a wall clock of their own.
+    pub clock: SharedClock,
 }
 
 impl Default for MaintenanceTaskConfig {
@@ -1823,6 +1851,7 @@ impl Default for MaintenanceTaskConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             worker_record_keys: None,
             compat: crate::compat_maintain::CompatMaintainConfig::default(),
+            clock: SharedClock::default(),
         }
     }
 }
@@ -2027,9 +2056,8 @@ pub fn spawn(
         worker,
         membership,
         rng,
-        // The one blessed wall clock in this process, injected by the caller so
-        // the scheduled fold reads the same instance (ADR-1693 decision 6);
-        // tests inject a `FixedClock` here instead.
+        // `config.clock`, passed by the caller so the scheduled fold reads the
+        // same instance (ADR-1693 decision 6); tests inject their own.
         clock,
         status,
         refold,

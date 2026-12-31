@@ -704,6 +704,7 @@ async fn serve(mut cli: Cli, shutdown_started: &mut Option<Instant>) -> anyhow::
                     .then_some(ravel_server::compat_maintain::BACKGROUND_MIGRATE_BUDGET),
                 ..Default::default()
             },
+            clock: Default::default(),
         },
         alerting: AlertEvalConfig {
             enabled: !alert_rules.is_empty(),

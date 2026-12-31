@@ -608,6 +608,7 @@ fn metrics_app(store: Arc<dyn ObjectStoreBackend>, cache: &ReadCache) -> Router 
         tenant_discovery: None,
         maintenance_safety: None,
         maintenance_ownership: None,
+        maintain_clock: Default::default(),
         merge_memory: None,
         scrub: None,
         cache_metrics: Some(cache.ram_metrics()),

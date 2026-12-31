@@ -3967,6 +3967,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         tenant_discovery: tenant_discovery_metrics.clone(),
         maintenance_safety: maintenance_safety_metrics.clone(),
         maintenance_ownership: maintenance_ownership_metrics.clone(),
+        maintain_clock: config.maintain.clock.clone(),
         merge_memory: merge_memory_tracker.clone(),
         scrub: scrub_metrics.clone(),
         cache_metrics: cache.as_ref().map(|c| c.ram_metrics()),
@@ -4039,6 +4040,10 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         use ravel_commit::rng::RngSource as _;
         ravel_commit::rng::SystemRng.new_uuid()
     };
+    // The one clock of the maintenance side: the fold reads the same instance
+    // the maintenance context injects rather than a second clock of its own
+    // (ADR-1693 decision 6).
+    let maintain_clock = config.maintain.clock.0.clone();
     // One `WorkerSet` for the whole maintain-role process (ADR-0065 decision
     // 1): a single membership identity shared by the maintenance supervisor
     // (which writes the heartbeat on its `H` cadence), the scrub loop, and the
@@ -4050,7 +4055,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // before the query block because the SQL spill root is keyed by the same
     // `process_id` (ADR-0954, amended by issue #2416).
     let maintain_worker = Arc::new(ravel_maintain::WorkerSet::new(
-        <SystemClock as ravel_ingest::Clock>::now_ns(&SystemClock),
+        maintain_clock.now_ns(),
         config.maintain.heartbeat_interval,
         ravel_maintain::worker_set::DEFAULT_LIVENESS_FACTOR,
         config.maintain.unit_concurrency,
@@ -4874,10 +4879,6 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let maintain_status = Arc::new(cluster::MaintainStatus::new(
         maintain_worker.solo_live_set(),
     ));
-    // The one blessed wall clock for both loops: the fold reads the same
-    // instance the maintenance context injects rather than a second clock of
-    // its own (ADR-1693 decision 6).
-    let maintain_clock: Arc<dyn ravel_maintain::Clock> = Arc::new(maintain::WallClock);
 
     let fold_tasks = if config.mode.runs_scheduled_fold() {
         // Background class (ADR-0070): fold is deferred maintenance traffic.
@@ -5380,7 +5381,9 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             let handle = distrib::spawn_heartbeat(
                 workers,
                 stores.control.clone(),
-                Arc::new(SystemClock),
+                // The cluster status route ages this loop's stamps on the
+                // maintenance clock.
+                Arc::new(config.maintain.clock.clone()),
                 distrib_live_workers.clone(),
                 registry_tx,
                 metrics.clone(),
@@ -5554,7 +5557,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             // amendment): the tenant's retention window caps the rotation
             // length below --scrub-period when it is shorter.
             Arc::new(config.maintain.retention.clone()),
-            // The same wall clock the maintenance and fold loops read.
+            // The same clock the maintenance and fold loops read.
             maintain_clock.clone(),
             // Each verified object's full-object hash runs on the read gate.
             ravel_maintain::read_gate::MaintainReadGate::new(cpu_gates.read.clone()),
