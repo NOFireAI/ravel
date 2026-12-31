@@ -29,7 +29,7 @@ use tracing::Instrument;
 /// sections a below-threshold v5 object carries; SERIES_META's absence (it is
 /// replaced by SERIES_IDX + SERIES_META_CHUNKS) marks a sparse object at or
 /// above the 4096-series threshold.
-const SECTION_LABEL_DICT: u32 = 1;
+pub(crate) const SECTION_LABEL_DICT: u32 = 1;
 const SECTION_SERIES_IDS: u32 = 5;
 const SECTION_SERIES_META: u32 = 6;
 const SECTION_SERIES_IDX: u32 = 8;
@@ -151,6 +151,18 @@ fn meta_chunks_inflated_len(
             .map(|len| ravel_memory::decoded_charge(len, limits.max_section_uncompressed_bytes))
             .fold(0u64, u64::saturating_add),
     )
+}
+
+/// [`catalog_decode_len`] for a caller holding the whole object.
+pub(crate) fn whole_object_catalog_decode_len(
+    footer: &Footer,
+    object: &Bytes,
+    limits: ReaderLimits,
+) -> u64 {
+    let mut regions = FetchedRegions::default();
+    regions.insert(0, object.clone());
+    let inflated = meta_chunks_inflated_len(footer, &regions, limits);
+    catalog_decode_len(footer, limits, inflated)
 }
 
 /// Heap bytes one decoded catalog entry holds once the fetched section bytes
@@ -1559,6 +1571,19 @@ impl SegmentFetcher {
         self
     }
 
+    /// An exemplar reader over this fetcher's store, GET limiter, memory
+    /// budget and read gate, reserving each buffer it fetches or decodes as
+    /// this fetcher's own reads do. It does not consult the read cache.
+    pub fn exemplar_reader(&self) -> crate::exemplar_read::ExemplarReader {
+        crate::exemplar_read::ExemplarReader::new(
+            std::sync::Arc::clone(&self.store),
+            std::sync::Arc::clone(&self.get_limiter),
+            std::sync::Arc::clone(&self.memory_budget),
+        )
+        .with_read_gate(self.read_gate.clone())
+        .with_buffer_reservations()
+    }
+
     /// Number of catalog label sets materialized across every
     /// `decode_selected` this fetcher (or a clone) has run (issue #1076).
     /// A materializing decode adds its whole candidate-series count; a
@@ -2402,26 +2427,8 @@ impl SegmentFetcher {
                 }
             };
 
-            match &seg_ref.level {
-                SegmentLevel::L0 => {
-                    let expected = expected_identity(tenant_hash, seg_ref);
-                    check_identity(&loc.footer, &expected)
-                        .map_err(|source| corrupt(key, source))?;
-                }
-                SegmentLevel::L1 {
-                    input_set_hash,
-                    part_index,
-                } => {
-                    verify_l1_identity(
-                        &loc.footer,
-                        tenant_hash,
-                        seg_ref,
-                        input_set_hash,
-                        *part_index,
-                    )
-                    .map_err(|source| corrupt(key, source))?;
-                }
-            }
+            verify_segment_identity(&loc.footer, tenant_hash, seg_ref)
+                .map_err(|source| corrupt(key, source))?;
             accounting.add_segments_opened(1);
             // This segment's own GET cost (suffix read plus any footer-chase or
             // whole-object read above), scoped to the span, not the query total.
@@ -4276,6 +4283,23 @@ impl RunHistogramDecode {
     }
 }
 
+/// Verifies an opened footer against the commit or compaction record `seg_ref`
+/// was rebuilt from (ADR-0010 section 7): the writer identity for an L0
+/// object, [`verify_l1_identity`] for an L1 part.
+pub(crate) fn verify_segment_identity(
+    footer: &Footer,
+    tenant_hash: TenantHash,
+    seg_ref: &SegmentRef,
+) -> Result<(), ravel_segment::SegmentError> {
+    match &seg_ref.level {
+        SegmentLevel::L0 => check_identity(footer, &expected_identity(tenant_hash, seg_ref)),
+        SegmentLevel::L1 {
+            input_set_hash,
+            part_index,
+        } => verify_l1_identity(footer, tenant_hash, seg_ref, input_set_hash, *part_index),
+    }
+}
+
 /// Verify an L1 part's v5 footer against the compaction record's identity
 /// fields the [`SegmentRef`] carries (readers verify
 /// tenant/shard/ingest_hour/input_set_hash/part_index against the record,
@@ -4886,7 +4910,7 @@ pub(crate) fn gate_not_run(err: CpuGateError) -> StoreError {
 /// run is that phase's compute time and the rest of the call (the permit
 /// wait, the handoff to the blocking pool and the return, or only the call
 /// overhead for an inline job) its wait time: four clock readings.
-async fn run_gate_job<F, R>(
+pub(crate) async fn run_gate_job<F, R>(
     gate: &ReadGate,
     site: ReadSite,
     size: JobSize,
@@ -4927,7 +4951,7 @@ where
 /// Runs a catalog decode `job` in place, as a fetcher without a read gate
 /// does. Inside a phase scope it is that phase's compute time (two clock
 /// readings), with no wait.
-fn run_decode_inline<R>(job: impl FnOnce() -> R) -> R {
+pub(crate) fn run_decode_inline<R>(job: impl FnOnce() -> R) -> R {
     let scope = crate::timings::current_phase_scope();
     let _compute = scope.as_ref().map(|s| s.timings.phase_compute(s.phase));
     job()
@@ -4949,7 +4973,7 @@ pub(crate) fn gate_failed(key: &str, err: CpuGateError) -> FetchError {
     }
 }
 
-fn corrupt(key: &str, source: ravel_segment::SegmentError) -> FetchError {
+pub(crate) fn corrupt(key: &str, source: ravel_segment::SegmentError) -> FetchError {
     FetchError::Corrupt {
         key: key.to_string(),
         source,

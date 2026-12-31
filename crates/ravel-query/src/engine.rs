@@ -924,6 +924,11 @@ impl QueryEngine {
         self
     }
 
+    /// The gate [`Self::with_read_gate`] installed.
+    pub fn read_gate(&self) -> Option<&Arc<ReadGate>> {
+        self.read_gate.as_ref()
+    }
+
     /// The PromQL evaluator for one query: this engine's default subquery
     /// step and the query's deadline, with a range query's selector-cache
     /// entries reserved against the same memory budget the fetchers draw from

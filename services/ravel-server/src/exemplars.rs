@@ -82,7 +82,8 @@
 //! that does not ask for them pays nothing (this endpoint is separate). A
 //! query that does pays, per matched segment, one whole-object `GET` plus a
 //! catalog decode and one `EXEMPLARS`-section decode; segments with no
-//! `EXEMPLARS` section return early after the catalog check. Every `GET`, its
+//! `EXEMPLARS` section return early, before any decode. The decodes run on the
+//! read CPU gate when the query engine has one. Every `GET`, its
 //! bytes, and the decoded section bytes are recorded into `QueryAccounting`
 //! like any other fetch, and the whole request runs under the same wall
 //! deadline, `max_segments` sealed-set budget, and `max_s3_requests` budget
@@ -104,22 +105,21 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use ravel_catalog::{BudgetCatalogCharge, Catalog, SegmentLevel, SegmentRef};
+use ravel_catalog::{Catalog, SegmentRef};
 use ravel_ingest::Clock;
 use ravel_maintain::QueryAuditSink;
-use ravel_object_store::get_latency::{GetPhase, InGetPhase};
-use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
-use ravel_promql::{LabelMatcher, MatchOp, matches_series, plan_selectors};
+use ravel_object_store::{ObjectStoreBackend, StoreError};
+use ravel_promql::{LabelMatcher, MatchOp, plan_selectors};
 use ravel_query::erasure::ErasurePredicate;
+use ravel_query::exemplar_read::{
+    ExemplarDedupKey, ExemplarReader, ExemplarSelection, exemplar_dedup_key,
+};
 use ravel_query::http::TenantResolver;
 use ravel_query::{
-    EngineConfig, QueryAdmissionController, QueryConcurrencyLimit, QueryEngine, QueryError, admit,
-    request_budget_exceeded, snapshot_erasure_predicates,
+    EngineConfig, FetchError, QueryAdmissionController, QueryConcurrencyLimit, QueryEngine,
+    QueryError, admit, request_budget_exceeded, snapshot_erasure_predicates,
 };
-use ravel_segment::{
-    ExemplarRecord, ExpectedIdentity, Footer, ReaderLimits, SeriesEntryV4, check_identity,
-    decode_catalog_v5_charged, decode_exemplars_section, open_from_full,
-};
+use ravel_segment::ExemplarRecord;
 use ravel_types::accounting::{AccountedOp, QueryAccounting, QueryAccountingSnapshot};
 use ravel_types::{
     CommitToken, LabelSet, METRIC_NAME_LABEL, SeriesId, Signal, TenantHash, TimeRange,
@@ -135,14 +135,6 @@ use crate::service::{
 /// in legitimate use. Mirrors the defensive bound the sibling `/api/v1/sql`
 /// and `/api/v1/analytics` handlers apply.
 const MAX_BODY_BYTES: usize = 1 << 20;
-
-/// RSEG section-kind numbers this endpoint slices out of the footer. The
-/// values are frozen by docs/segment-format.md; `ravel_segment::section_kind`
-/// is crate-private, so they are mirrored here rather than imported. Both are
-/// also validated by the ravel-segment decoders this module calls, so a drift
-/// here would surface as a decode error, never as silently wrong data.
-const SECTION_KIND_LABEL_DICT: u32 = 1;
-const SECTION_KIND_EXEMPLARS: u32 = 10;
 
 const NS_PER_SEC: f64 = 1_000_000_000.0;
 const NS_PER_MS: i64 = 1_000_000;
@@ -199,6 +191,9 @@ pub struct ExemplarsState {
     /// `read_segment_exemplars`) acquires a permit here rather than escaping
     /// the process-wide bound as an uncounted GET.
     pub get_limiter: Arc<ravel_query::GetLimiter>,
+    /// The read CPU gate (ADR-1702) a segment's section decodes run on. `None`
+    /// decodes on the request's task.
+    pub read_gate: Option<Arc<ravel_cpu_gate::ReadGate>>,
     /// Cap on the exemplars one request may materialize, enforced
     /// incrementally so the accumulation never grows past it. Defaults to
     /// [`DEFAULT_MAX_EXEMPLARS`]; `EngineConfig` has no exemplar knob to read
@@ -250,6 +245,7 @@ impl ExemplarsState {
             deadline: config.deadline,
             engine_config: *config,
             get_limiter,
+            read_gate: engine.read_gate().cloned(),
             max_exemplars: DEFAULT_MAX_EXEMPLARS,
             audit_sink: Arc::new(ravel_maintain::NoopQueryAuditSink),
             query_admission: QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
@@ -589,31 +585,6 @@ async fn collect_once(
     Ok((group_by_series(collected), stats))
 }
 
-/// Whether an exemplar owned by `labels` at `ts_ns` is erased by any pending
-/// predicate (ADR-0064 decision 1). Erased when a predicate's conjunction
-/// matches the series labels and, if the predicate is windowed, `ts_ns` falls
-/// in its half-open window; a windowless predicate erases every matching record
-/// regardless of timestamp. This is the metric-shape analogue of
-/// `ravel_query::erasure::is_erased_span`, which `ravel_query` keeps for the
-/// span surface but does not expose for a bare `(LabelSet, ts_ns)` pair.
-fn is_erased_exemplar(labels: &LabelSet, ts_ns: i64, preds: &[ErasurePredicate]) -> bool {
-    preds
-        .iter()
-        .any(|p| p.matches_labels(labels) && (!p.has_window() || p.ts_in_window(ts_ns)))
-}
-
-/// The cross-segment exemplar dedup key. Two records collapse only when they
-/// are byte-identical in every field the writer preserves: series id,
-/// timestamp, trace id, span id, the value (by bit pattern, never `==`, per
-/// the storage float rules), and the attributes verbatim (order and any
-/// duplicate names included). The ADR-0018 overlap double is byte-identical by
-/// construction, so it still collapses to one; two records that share
-/// `(series, ts, trace)` but differ in span id, value, or attributes are
-/// genuinely distinct (a retried write preserves both verbatim and checks
-/// nothing else) and both survive. Widening this key can only ever increase
-/// the kept count, so the `max_exemplars` cap still counts distinct exemplars.
-type ExemplarDedupKey = (SeriesId, i64, [u8; 16], [u8; 8], u64, Vec<(String, String)>);
-
 /// Outcome of a single [`collect_once`] attempt that is not a success.
 enum CollectError {
     /// A pinned object GET returned `NotFound`: the snapshot went stale under
@@ -629,15 +600,12 @@ impl From<ServiceError> for CollectError {
     }
 }
 
-/// Reads one segment's exemplars for the matched series, appending the ones
-/// not already in `seen` to `collected`. Returns early with nothing when the
-/// object carries no `EXEMPLARS` section (the common case), after only the
-/// whole-object `GET` and footer parse.
+/// Reads one segment's exemplars for the matched series through
+/// [`ExemplarReader`], appending the ones not already in `seen` to
+/// `collected`, and refuses to grow `collected` past `state.max_exemplars`.
 ///
-/// Appending here rather than returning a per-segment vector is what keeps
-/// `state.max_exemplars` an actual memory bound: one object's decoded
-/// `EXEMPLARS` section can be far larger than the cap by itself, so the
-/// rejection has to fire mid-section, not after the segment is done.
+/// `state.store` is the reader's store, so a caller that swapped in a store
+/// enforcing its own budget sees every GET this issues.
 #[allow(clippy::too_many_arguments)]
 async fn read_segment_exemplars(
     state: &ExemplarsState,
@@ -651,183 +619,49 @@ async fn read_segment_exemplars(
     seen: &mut HashSet<ExemplarDedupKey>,
     collected: &mut Vec<(SeriesId, LabelSet, ExemplarRecord)>,
 ) -> Result<(), CollectError> {
-    let data_object_key = seg.data_object_key.as_str();
-    let limits = ReaderLimits::default();
-
-    // One whole-object GET per matched segment (ADR-0044): the request is
-    // recorded once issued, before the store call is awaited, as the sample
-    // fetcher's `store_get` records it; the transferred bytes and one opened
-    // segment only on success. A `NotFound` here means a pinned object vanished
-    // under a concurrent publish-and-sweep: surface it as `SnapshotStale` so
-    // the caller re-resolves once, exactly as the sample path does. Any other
-    // store fault is fatal.
-    // ADR-1195: this raw GET goes through the process-wide `GetLimiter` too,
-    // like every fetcher-issued GET, so it counts against
-    // `--store-get-concurrency` instead of escaping the bound uncounted.
-    let _permit = state.get_limiter.acquire().await;
-    accounting.record_s3_request(AccountedOp::Get);
-    let got = match state
-        .store
-        .get(data_object_key, GetRange::Full)
-        .in_get_phase(GetPhase::Scan)
+    let reader = ExemplarReader::new(
+        Arc::clone(&state.store),
+        Arc::clone(&state.get_limiter),
+        Arc::clone(state.catalog.memory_budget()),
+    )
+    .with_read_gate(state.read_gate.clone());
+    let selection = Arc::new(ExemplarSelection {
+        matcher_sets: matcher_sets.to_vec(),
+        series_ids: None,
+        erasure: preds.to_vec(),
+        start_ns,
+        end_ns,
+    });
+    let read = match reader
+        .read_segment(tenant_hash, seg, &selection, accounting)
         .await
     {
-        Ok(got) => got,
-        Err(StoreError::NotFound) => return Err(CollectError::SnapshotStale),
-        Err(source) => {
-            return Err(CollectError::Api(fetch_store_error(
-                data_object_key,
-                source,
+        Ok(read) => read,
+        // A pinned object vanished under a concurrent publish-and-sweep: the
+        // caller resolves once more, as the sample path does.
+        Err(FetchError::Store {
+            source: StoreError::NotFound,
+            ..
+        }) => return Err(CollectError::SnapshotStale),
+        Err(err) => {
+            return Err(CollectError::Api(ServiceError::from_query(
+                QueryError::Fetch(err),
             )));
         }
     };
-    accounting.add_s3_bytes(AccountedOp::Get, got.data.len() as u64);
-    accounting.add_segments_opened(1);
-    let object = got.data;
-
-    let loc = open_from_full(&object, limits).map_err(|source| corrupt(data_object_key, source))?;
-    let footer = &loc.footer;
-
-    // ADR-0010 section 7 footer identity check, the same one the sample path
-    // performs in `SegmentFetcher::open_segment`. Key-prefix reconstruction
-    // above catches a wrong-prefix object; this catches an object whose
-    // *content* belongs to another tenant sitting under this tenant's key (a
-    // writer or key-reconstruction fault). Without it `/api/v1/query` returns
-    // `Corrupt` on the same input while this endpoint would serve the foreign
-    // exemplars, trace ids included. Level-aware, matching the fetcher.
-    verify_segment_identity(footer, tenant_hash, seg)
-        .map_err(|source| corrupt(data_object_key, source))?;
-
-    // No EXEMPLARS section means the object has no exemplars (ADR-0047
-    // decision 1); skip the catalog decode entirely.
-    let Some((exemplars_bytes, exemplars_uncompressed)) =
-        section_slice(&object, footer, SECTION_KIND_EXEMPLARS)
-            .map_err(|e| corrupt(data_object_key, e))?
-    else {
-        return Ok(());
-    };
-    // LABEL_DICT is mandatory in a well-formed object; if it is somehow
-    // absent, pass an empty slice and let `decode_exemplars_section` report
-    // the typed `MissingSection` rather than guessing.
-    let label_dict_bytes = section_slice(&object, footer, SECTION_KIND_LABEL_DICT)
-        .map_err(|e| corrupt(data_object_key, e))?
-        .map(|(bytes, _)| bytes)
-        .unwrap_or(&[]);
-
-    // The catalog maps each exemplar's `series_index` back to its series id
-    // and labels. `decode_catalog_v5_charged` returns entries in the object's
-    // sorted SERIES_IDS order, which is exactly the index space the EXEMPLARS
-    // section records reference. The decode runs through the process memory
-    // budget so the per-sample provenance it materializes (ADR-0092) is charged
-    // before it allocates, rather than decoded uncharged for a surface that
-    // never reads it (issue #4194): over budget, the decode is refused before
-    // the allocation; in budget, the provenance is dropped right after, so it
-    // is not held for the rest of the walk.
-    let mut charge = BudgetCatalogCharge::new(state.catalog.memory_budget());
-    let mut entries: Vec<SeriesEntryV4> =
-        match decode_catalog_v5_charged(footer, loc.version, &object, limits, &mut charge) {
-            Ok(entries) => entries,
-            Err(ravel_segment::SegmentError::CatalogChargeRefused) => {
-                // `admit` records the exhaustion before it returns false, so a
-                // `CatalogChargeRefused` always carries one; the `None` arm
-                // surfaces a typed error rather than panicking if that ever
-                // ceases to hold.
-                return Err(CollectError::Api(match charge.refused() {
-                    Some(exhausted) => memory_exhausted(*exhausted),
-                    None => corrupt(
-                        data_object_key,
-                        ravel_segment::SegmentError::CatalogChargeRefused,
-                    ),
-                }));
-            }
-            Err(source) => return Err(CollectError::Api(corrupt(data_object_key, source))),
+    for (slot, rec) in read.records {
+        let Some((series_id, labels)) = read.series.get(slot) else {
+            continue;
         };
-    for entry in &mut entries {
-        entry.per_sample_provenance = Vec::new();
-    }
-    drop(charge);
-
-    // Precompute which series indices any selector matches, so each exemplar
-    // record is a single set lookup rather than a re-match.
-    let matched: Vec<bool> = entries
-        .iter()
-        .map(|e| {
-            matcher_sets
-                .iter()
-                .any(|matchers| matches_series(matchers, &e.entry.labels))
-        })
-        .collect();
-    // `series_matched` counts the series the selectors matched, not every
-    // series the object happens to carry: the latter is a property of how
-    // ingest packed the segment, not of what this query asked for, and
-    // reporting it would inflate the ADR-0044 cost surface by the object's
-    // whole cardinality on every fetch.
-    accounting.add_series_matched(matched.iter().filter(|m| **m).count() as u64);
-
-    // Whole-section decode: query_exemplars matches a *set* of series, and one
-    // pass over the section filtered by `matched` is strictly fewer passes
-    // than one early-exit `probe_exemplars_by_series` per matched series over
-    // the same already-fetched bytes.
-    let records = decode_exemplars_section(footer, label_dict_bytes, exemplars_bytes, limits)
-        .map_err(|source| corrupt(data_object_key, source))?;
-    accounting.add_decompressed_bytes(exemplars_uncompressed);
-
-    for rec in records {
-        let idx = usize::try_from(rec.series_index).unwrap_or(usize::MAX);
-        // A record's series_index is validated in range against the footer's
-        // series_count by the decoder; entries has exactly that many rows, so
-        // this lookup cannot miss on a well-formed object. Guard anyway.
-        let Some(entry) = entries.get(idx) else {
-            return Err(corrupt(
-                data_object_key,
-                ravel_segment::SegmentError::ExemplarSeriesIndexOutOfRange(rec.series_index),
-            )
-            .into());
-        };
-        if !matched[idx] {
+        // Keep the first occurrence of a full record identity (module doc,
+        // data fact 2). A duplicate costs no budget and no `LabelSet` clone.
+        if !seen.insert(exemplar_dedup_key(*series_id, &rec)) {
             continue;
         }
-        // Exclude a record owned by an erased subject (ADR-0064 decision 1).
-        // This filters against `entry.entry.labels`, the exact series-label
-        // view this endpoint materializes into `seriesLabels` below, so a green
-        // result means the shipping surface never emits the erased subject's
-        // exemplars: a windowless predicate erases every matching record
-        // regardless of timestamp, a windowed one only records whose `ts_ns`
-        // fall in its half-open window. Mirrors `is_erased_span` and the metric
-        // `retain_*` rule in `ravel_query::erasure`.
-        if is_erased_exemplar(&entry.entry.labels, rec.ts_ns, preds) {
-            continue;
-        }
-        // Clamp to the query's time range by the exemplar's own timestamp
-        // (Prometheus' [start, end] contract). This is independent of the
-        // object-level pruning above: an exemplar's ts_ns can sit outside its
-        // object's event bounds.
-        if rec.ts_ns < start_ns || rec.ts_ns > end_ns {
-            continue;
-        }
-        // Dedup on the full record identity (see [`ExemplarDedupKey`]), keeping
-        // the first occurrence (module doc, data fact 2). Only a byte-identical
-        // record collapses; a record differing in span id, value, or attributes
-        // is genuinely distinct and kept. A duplicate costs no budget and no
-        // `LabelSet` clone.
-        let dedup_key: ExemplarDedupKey = (
-            entry.entry.series_id,
-            rec.ts_ns,
-            rec.trace_id,
-            rec.span_id,
-            rec.value.to_bits(),
-            rec.attrs.clone(),
-        );
-        if !seen.insert(dedup_key) {
-            continue;
-        }
-        // Reject before growing past the cap, the way the engine's
-        // `max_series` does: the accumulation never exceeds the budget it is
-        // being checked against.
         if collected.len() >= state.max_exemplars {
             return Err(too_many_exemplars(state.max_exemplars).into());
         }
-        collected.push((entry.entry.series_id, entry.entry.labels.clone(), rec));
+        collected.push((*series_id, labels.clone(), rec));
     }
     Ok(())
 }
@@ -962,145 +796,6 @@ fn shared_equality_name_filter(matcher_sets: &[Vec<LabelMatcher>]) -> Option<Str
         }
     }
     shared.map(str::to_string)
-}
-
-// ---------------------------------------------------------------------------
-// Segment identity verification (ADR-0010 section 7)
-// ---------------------------------------------------------------------------
-
-/// Verifies the opened footer's identity against the commit/compaction record
-/// the [`SegmentRef`] was reconstructed from, the same level-aware check the
-/// sample path runs in `SegmentFetcher::open_segment`. An L0 ref checks the
-/// footer's writer identity via [`check_identity`]; an L1 part has no writer
-/// identity of its own, so tenant/shard/ingest_hour/input_set_hash/part_index
-/// and `level == 1` are checked instead. Returns
-/// [`SegmentError::IdentityMismatch`](ravel_segment::SegmentError) naming the
-/// first mismatching field, which the caller maps to a `Corrupt` fetch error.
-fn verify_segment_identity(
-    footer: &Footer,
-    tenant_hash: TenantHash,
-    seg: &SegmentRef,
-) -> Result<(), ravel_segment::SegmentError> {
-    match &seg.level {
-        SegmentLevel::L0 => {
-            let expected = ExpectedIdentity {
-                tenant_hash: tenant_hash.0,
-                shard: seg.shard,
-                writer_id: seg.writer_id.to_string(),
-                writer_epoch: seg.writer_epoch,
-                writer_seq: seg.writer_seq,
-            };
-            check_identity(footer, &expected)
-        }
-        SegmentLevel::L1 {
-            input_set_hash,
-            part_index,
-        } => verify_l1_identity(footer, tenant_hash, seg, input_set_hash, *part_index),
-    }
-}
-
-/// L1-part footer identity check, mirroring `ravel_query`'s crate-private
-/// `verify_l1_identity` (which this endpoint cannot import). A part carries no
-/// writer identity, so these five fields plus `level == 1` are its identity.
-fn verify_l1_identity(
-    footer: &Footer,
-    tenant_hash: TenantHash,
-    seg: &SegmentRef,
-    input_set_hash: &[u8; 32],
-    part_index: u32,
-) -> Result<(), ravel_segment::SegmentError> {
-    if footer.tenant_hash.as_slice() != tenant_hash.0.as_slice() {
-        return Err(ravel_segment::SegmentError::IdentityMismatch("tenant_hash"));
-    }
-    if footer.shard != seg.shard {
-        return Err(ravel_segment::SegmentError::IdentityMismatch("shard"));
-    }
-    if footer.ingest_hour_bucket != seg.ingest_hour_bucket {
-        return Err(ravel_segment::SegmentError::IdentityMismatch(
-            "ingest_hour_bucket",
-        ));
-    }
-    if footer.input_set_hash.as_slice() != input_set_hash.as_slice() {
-        return Err(ravel_segment::SegmentError::IdentityMismatch(
-            "input_set_hash",
-        ));
-    }
-    if footer.part_index != part_index {
-        return Err(ravel_segment::SegmentError::IdentityMismatch("part_index"));
-    }
-    if footer.level != 1 {
-        return Err(ravel_segment::SegmentError::IdentityMismatch("level"));
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Segment section access
-// ---------------------------------------------------------------------------
-
-/// Finds the section of `kind` in the footer and returns its stored byte
-/// slice (as sliced from the whole object by the descriptor's offset/len,
-/// which is exactly the form `decode_exemplars_section`/`decode_catalog_v5`'s
-/// section decoders expect) together with its declared uncompressed length,
-/// or `None` when the section is absent.
-///
-/// The `Section` proto element type is deliberately never named: iterating
-/// `footer.sections` and reading the public `kind`/`offset`/`len`/
-/// `uncompressed_len` fields lets rustc infer it, so this stays out of a
-/// direct `ravel-proto` dependency.
-fn section_slice<'a>(
-    object: &'a [u8],
-    footer: &ravel_segment::Footer,
-    kind: u32,
-) -> Result<Option<(&'a [u8], u64)>, ravel_segment::SegmentError> {
-    let Some(section) = footer.sections.iter().find(|s| s.kind == kind) else {
-        return Ok(None);
-    };
-    let offset = usize::try_from(section.offset)
-        .map_err(|_| ravel_segment::SegmentError::SectionOutOfBounds)?;
-    let len = usize::try_from(section.len)
-        .map_err(|_| ravel_segment::SegmentError::SectionOutOfBounds)?;
-    let end = offset
-        .checked_add(len)
-        .ok_or(ravel_segment::SegmentError::SectionOutOfBounds)?;
-    let slice = object
-        .get(offset..end)
-        .ok_or(ravel_segment::SegmentError::SectionOutOfBounds)?;
-    Ok(Some((slice, section.uncompressed_len)))
-}
-
-// ---------------------------------------------------------------------------
-// Store/segment error mapping
-// ---------------------------------------------------------------------------
-
-fn fetch_store_error(key: &str, source: StoreError) -> ServiceError {
-    ServiceError::from_query(QueryError::Fetch(ravel_query::FetchError::Store {
-        key: key.to_string(),
-        source,
-    }))
-}
-
-fn corrupt(key: &str, source: ravel_segment::SegmentError) -> ServiceError {
-    ServiceError::from_query(QueryError::Fetch(ravel_query::FetchError::Corrupt {
-        key: key.to_string(),
-        source,
-    }))
-}
-
-/// A catalog decode the memory budget refused, mapped to the same
-/// `FetchMemoryExhausted` the sample read path returns when a fetch overruns the
-/// budget (issue #4194). It carries the same status contract through the shared
-/// query-error mapping, so an over-budget exemplar query answers with memory
-/// pressure rather than being misreported as corruption.
-fn memory_exhausted(exhausted: ravel_memory::MemoryExhausted) -> ServiceError {
-    ServiceError::from_query(QueryError::Fetch(
-        ravel_query::FetchError::FetchMemoryExhausted {
-            requested: exhausted.requested,
-            reserved: exhausted.reserved,
-            limit: exhausted.limit,
-            cause: exhausted.cause,
-        },
-    ))
 }
 
 /// The result-cap rejection: the shape `TooManySegments` and the engine's
@@ -1462,10 +1157,11 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::Request;
-    use ravel_catalog::{Catalog, CatalogConfig};
+    use ravel_catalog::{Catalog, CatalogConfig, SegmentLevel};
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
     use ravel_commit::{keys, publish, record};
+    use ravel_object_store::GetRange;
     use ravel_object_store::fault::{
         FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
     };
@@ -1883,6 +1579,7 @@ mod tests {
             deadline,
             engine_config,
             get_limiter: Arc::new(ravel_query::GetLimiter::new(8).expect("nonzero permits")),
+            read_gate: None,
             max_exemplars,
             audit_sink: Arc::new(ravel_maintain::NoopQueryAuditSink),
             query_admission: QueryAdmissionController::shared(QueryConcurrencyLimit::Unlimited),
@@ -2153,6 +1850,7 @@ mod tests {
                 ..EngineConfig::default()
             },
             get_limiter: Arc::new(ravel_query::GetLimiter::new(8).expect("nonzero permits")),
+            read_gate: None,
             max_exemplars: DEFAULT_MAX_EXEMPLARS,
             audit_sink: Arc::new(RecordingSink {
                 events: Arc::clone(&events),
