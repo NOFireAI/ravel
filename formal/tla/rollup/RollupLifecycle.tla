@@ -1,12 +1,16 @@
 --------------------------- MODULE RollupLifecycle ---------------------------
 (*****************************************************************************)
-(* The lifecycle of an exact metrics rollup day (ADR-0118, issues #5728 and  *)
-(* #5779).                                                                   *)
+(* The lifecycle of an exact metrics rollup day (ADR-0118, issues #5728,     *)
+(* #5779 and #5877).                                                         *)
 (*                                                                           *)
 (* One tenant, one signal, one catalog HEAD that names at most one rollup    *)
 (* day through one manifest. The fold process builds and drops the day, the  *)
 (* catalog sweep deletes its objects, the erasure completion check reads its *)
 (* manifest, and one reader with a cached HEAD chooses a source per hour.    *)
+(*                                                                           *)
+(* HEAD's version is a function of its content, as an S3 ETag is, and not    *)
+(* the counter the store module gives a write. HEAD's content includes the   *)
+(* id of its writer. See "HEAD's version" below.                             *)
 (*                                                                           *)
 (* The sweep is the shipped one: it takes an object's age from its PUT, it   *)
 (* does not spare an object a builder has adopted, and its re-verify and its *)
@@ -35,21 +39,27 @@ CONSTANTS
     Workers,            \* fold workers
     EnvEvents,          \* which environment events may happen, a subset of
                         \* {"late", "unsealed", "erase", "tombstone"}
+    ErasedRecord,       \* where the record that holds the erased series starts:
+                        \* "folded": in the first HEAD, a source of the day;
+                        \* "unfolded": in the store and above the first HEAD's
+                        \*   watermark, a source of the day once folded;
+                        \* "outside": as "unfolded", with its samples and the
+                        \*   request's window outside the day.
     ReaderOn,           \* TRUE enables the reader's actions
     MaxCrashes,         \* bound on fold worker crashes
     MaxBuilds,          \* bound on builds started, 0 for no bound. Without a
                         \* VIEW each HEAD write is a new version, so a search
                         \* without one needs the bound to end.
-    Reduced,            \* TRUE takes three shortcuts that change no safety
-                        \* verdict (README.md, "Reductions"): an ingest hour has
-                        \* always ended, a worker whose CAS is already lost is
-                        \* idle at once, and the sweep leaves a dead object
-                        \* alone. FALSE for liveness.
+    Reduced,            \* TRUE takes shortcuts that change no safety verdict
+                        \* (README.md, "Reductions"). FALSE for liveness.
     ProtectionHorizon,  \* the age gate of both sweeps, in ticks
-    (* An assumption, TRUE in every checked configuration. unenrolled/ holds a
-       configuration with it FALSE. *)
+    (* Two assumptions, TRUE in every checked configuration. unenrolled/ holds a
+       configuration with each of them FALSE. *)
     CacheLifeBelowHorizon, \* no statement resolves from a cached HEAD as old as
                         \* the horizon. FALSE puts no limit on that age.
+    FoldEndsWithinHorizon, \* no HEAD write attempt is in flight for as long as
+                        \* the horizon (ADR-4747 residual 17). FALSE puts no
+                        \* limit on it.
     (* Guard switches, FALSE in the correct model. *)
     ReaderSkipsDigestCheck,
     ReaderIgnoresToken,
@@ -60,9 +70,14 @@ CONSTANTS
     EdgeHourAlsoFromRollup,
     RawOnlyRowServed,
     SweepIgnoresManifest,
-    BuilderRebuildsRetiredDay
+    BuilderRebuildsRetiredDay,
+    NamingWriteKeepsWriterId,
+    CompletionReturnsEarlyWithoutChain
 
 ASSUME EnvEvents \subseteq {"late", "unsealed", "erase", "tombstone"}
+ASSUME ErasedRecord \in {"folded", "unfolded", "outside"}
+\* The erasure rewrites a sealed bucket, so no record joins the erased one's.
+ASSUME "unsealed" \in EnvEvents => ErasedRecord = "folded"
 ASSUME ProtectionHorizon \in Nat \ {0} /\ MaxCrashes \in Nat /\ MaxBuilds \in Nat
 
 VARIABLES
@@ -74,7 +89,8 @@ VARIABLES
     worker,     \* [Workers -> worker record]: a fold or build in progress
     sweep,      \* the catalog sweep: its step, the key it re-verified and the
                 \* days the HEAD it read then names
-    check,      \* the erasure completion check: its step, the HEAD it read
+    check,      \* the erasure completion check: its step, the HEAD it read and
+                \* the first sight it took for the rewrite record
     cache,      \* the reader's cached HEAD, until a statement takes it, and its
                 \* age, until that statement ends
     stmt        \* the reader's statement: its step and what it observed
@@ -87,22 +103,30 @@ Entries    == {"a1", "a1r", "l1", "b2", "u3"}
 Buckets    == {<<"A", 1>>, <<"B", 1>>, <<"B", 2>>, <<"A", 3>>}
 
 \* The ingest-hour watermark of a HEAD. Hours 1 and 2 are sealed from the start.
-\* Hour 3 is the last that can hold an entry of the day, so a watermark that
-\* moves past it stays 3 here. Only "unsealed" puts a record in hour 3; without
-\* it the watermark starts at 3, because the move would change nothing.
+\* Hour 3 is the last that can hold a modelled entry, so a watermark that moves
+\* past it stays 3 here. Without a record for hour 3 the watermark starts at 3,
+\* because the move would change nothing.
 LastHour  == 3
-FirstMark == IF "unsealed" \in EnvEvents THEN 2 ELSE LastHour
+FirstMark == IF "unsealed" \in EnvEvents \/ ErasedRecord # "folded"
+             THEN 2 ELSE LastHour
 
 \* a1: a record holding both series. a1r: the erasure rewrite of a1. l1: a late
 \* record in the sealed bucket (B, 1). b2: a record of event hour 2. u3: a
 \* record of event hour 2 that arrives in ingest hour 3 while it is unsealed.
-BucketOf(e) == CASE e = "a1"  -> <<"A", 1>>
-                 [] e = "a1r" -> <<"A", 1>>
+\* A record whose samples are outside the day covers none of its hours.
+ErasedBucket == IF ErasedRecord = "folded" THEN <<"A", 1>> ELSE <<"A", 3>>
+BucketOf(e) == CASE e \in {"a1", "a1r"} -> ErasedBucket
                  [] e = "l1"  -> <<"B", 1>>
                  [] e = "b2"  -> <<"B", 2>>
                  [] e = "u3"  -> <<"A", 3>>
-HoursOf(e)  == IF e \in {"a1", "a1r", "l1"} THEN {1} ELSE {2}
+HoursOf(e)  == CASE e \in {"a1", "a1r"} ->
+                        IF ErasedRecord = "outside" THEN {} ELSE {1}
+                 [] e = "l1" -> {1}
+                 [] OTHER    -> {2}
 SeriesOf(e) == IF e = "a1" THEN Series ELSE {"keep"}
+
+\* The request's window overlaps the day (ADR-0118 (e) rule 2).
+RequestCoversDay == ErasedRecord # "outside"
 
 RetiredBucket == <<"B", 2>>
 
@@ -112,7 +136,10 @@ Digest(es) == [h \in EventHours |-> {e \in es : h \in HoursOf(e)}]
 \* Every coverage a build can have under these constants: the builder reads only
 \* HEAD's entries, and builds without b2 only when it ignores a retired bucket.
 Covs == {<<x \cup l, y \cup u>> :
-           x \in {{"a1"}} \cup (IF "erase" \in EnvEvents THEN {{"a1r"}} ELSE {}),
+           x \in (IF ErasedRecord # "folded" THEN {{}} ELSE {})
+                 \cup (IF ErasedRecord # "outside" THEN {{"a1"}} ELSE {})
+                 \cup (IF ErasedRecord # "outside" /\ "erase" \in EnvEvents
+                       THEN {{"a1r"}} ELSE {}),
            l \in {{}} \cup (IF "late" \in EnvEvents THEN {{"l1"}} ELSE {}),
            y \in {{"b2"}} \cup (IF BuilderRebuildsRetiredDay THEN {{}} ELSE {}),
            u \in {{}} \cup (IF "unsealed" \in EnvEvents THEN {{"u3"}} ELSE {})}
@@ -134,35 +161,59 @@ Keys == {HeadKey, DreqKey, DoneKey, TombKey}
             \cup {EntryKey(e) : e \in Entries} \cup RollupKeys
 
 \* One record shape for every object. Only HEAD uses the fields after the kind:
-\* its watermark, the entries its parts hold, the retired buckets it records, and
-\* the rollup day its manifest lists (the empty set when HEAD names no manifest).
+\* its writer id, its watermark, the entries its parts hold, the retired buckets
+\* it records, and the rollup day its manifest lists (the empty set when HEAD
+\* names no manifest). The writer id is 0 in a HEAD that is not written yet and in
+\* a copy whose version nobody asks for.
 Rec(k, wm, es, rs, ds) ==
-    [kind |-> k, wm |-> wm, ents |-> es, retired |-> rs, days |-> ds]
+    [kind |-> k, writer |-> 0, wm |-> wm, ents |-> es, retired |-> rs, days |-> ds]
 NoContent  == Rec("none", 0, {}, {}, {})
 Plain      == Rec("object", 0, {}, {}, {})
-Content == [kind: {"none", "object", "head"}, wm: 0..LastHour,
+Content == [kind: {"none", "object", "head"}, writer: Nat, wm: 0..LastHour,
             ents: SUBSET Entries, retired: SUBSET Buckets, days: SUBSET Covs]
-InitHead   == Rec("head", FirstMark, {"a1", "b2"}, {}, {})
+InitHead   == [Rec("head", FirstMark,
+                   {"b2"} \cup (IF ErasedRecord = "folded" THEN {"a1"} ELSE {}),
+                   {}, {})
+               EXCEPT !.writer = 1]
 
 S == INSTANCE RavelObjectStore WITH Clients <- {"reader"}
 
 Has(k) == store[k].present
 Head   == store[HeadKey].content
+Unsigned(h) == [h EXCEPT !.writer = 0]
+
+(* --- HEAD's version ------------------------------------------------------ *)
+
+\* The version a client sees of HEAD is its whole content, which stands for a
+\* hash of the bytes: equal contents have equal versions and different contents
+\* have different ones. The store module keeps its own counter underneath. A CAS
+\* on a content is passed on with the counter version of the object when the
+\* content matches, and with 0, which no present object has, when it does not.
+\* So a HEAD whose earlier content is written again has its earlier version
+\* again. The View store of crates/ravel-sim/tests/head_version_recurrence.rs
+\* does the same over a MemoryStore.
+CounterVersion(seen) == IF Head = seen THEN store[HeadKey].version ELSE 0
+
+\* The id a new write of HEAD carries. A fold's folder_id and created_unix_ns
+\* together, and the folder_id of a naming write, belong to one write.
+FreshWriter == versionCounter + 1
 
 (* --- Derived views ------------------------------------------------------- *)
 
-\* The entries a fold's listing yields for the hours up to a watermark: present,
-\* not superseded by the rewrite, not in a tombstoned bucket.
+\* Present and not superseded by the rewrite.
+Live(e) == Has(EntryKey(e)) /\ ~(e = "a1" /\ Has(EntryKey("a1r")))
+
+\* The entries a fold's listing yields for the hours up to a watermark: live and
+\* not in a tombstoned bucket.
 SealedLive(wm) == {e \in Entries :
                      /\ BucketOf(e)[2] <= wm
-                     /\ Has(EntryKey(e))
-                     /\ ~(e = "a1" /\ Has(EntryKey("a1r")))
+                     /\ Live(e)
                      /\ ~(Has(TombKey) /\ BucketOf(e) = RetiredBucket)}
 
 TombstonedBuckets == IF Has(TombKey) THEN {RetiredBucket} ELSE {}
 
 \* The entries resolve adds from the store above a HEAD's watermark.
-UnsealedLive(wm) == {e \in Entries : BucketOf(e)[2] > wm /\ Has(EntryKey(e))}
+UnsealedLive(wm) == {e \in Entries : BucketOf(e)[2] > wm /\ Live(e)}
 
 \* "Pending" is a listed .dreq, whether or not its .done exists: what
 \* list_pending_erasure returns, and the reading ADR-0118 uses throughout.
@@ -177,7 +228,11 @@ MaxAge == ProtectionHorizon + 1
 Aging(k) == Has(k) /\ (k = DoneKey => Has(DreqKey))
 
 IdleSweep  == [pc |-> "idle", keys |-> {}, seen |-> {}]
-IdleWorker == [pc |-> "idle", cov |-> {}, ver |-> 0, next |-> NoContent]
+\* cov: the day this worker built and has not named. ver: the HEAD its attempt read,
+\* whole, because that is its version. next: the HEAD it is about to write. drop:
+\* its attempt leaves out a day the manifest lists.
+IdleWorker == [pc |-> "idle", cov |-> {}, ver |-> NoContent,
+               next |-> NoContent, drop |-> FALSE]
 IdleStmt   == [pc |-> "idle", days |-> {}, resolved |-> Digest({}),
                pending |-> FALSE, afterDone |-> FALSE, token |-> FALSE,
                row |-> "served", edge |-> {}, absent |-> FALSE,
@@ -189,12 +244,16 @@ NoCache    == [head |-> NoContent, age |-> 0]
 \* there and changes `stmt` alone, so no order of the others is lost.
 Quiet == stmt.pc # "answered"
 
-\* A coverage no later HEAD can have. HEAD's entries change one way only: a1 and
-\* b2 leave for good, a1r, l1 and u3 arrive for good.
-Past(c) ==
+\* A coverage no HEAD after one with the entries `ents` can have. HEAD's entries
+\* change one way only: b2 leaves for good, l1 and u3 arrive for good, a1 comes
+\* before a1r, and a1r stays.
+ErasedStage(es) == IF "a1r" \in es THEN 2 ELSE IF "a1" \in es THEN 1 ELSE 0
+PastOf(c, ents) ==
     LET es == c[1] \cup c[2] IN
-    \/ \E e \in {"a1", "b2"} \cap es : e \notin Head.ents
-    \/ \E e \in {"l1", "u3"} \cap Head.ents : e \notin es
+    \/ "b2" \in es /\ "b2" \notin ents
+    \/ \E e \in {"l1", "u3"} \cap ents : e \notin es
+    \/ ErasedRecord # "outside" /\ ErasedStage(es) < ErasedStage(ents)
+Past(c) == PastOf(c, Head.ents)
 
 \* The objects of c are dead: nothing names them, holds them or can name them
 \* again.
@@ -210,6 +269,8 @@ storeUnchanged ==
     UNCHANGED <<store, lastModified, versionCounter, uploads, listState>>
 
 (* --- Initial state ------------------------------------------------------- *)
+
+NoCheck == [pc |-> "idle", head |-> NoContent, sight |-> NoContent]
 
 InitPresent == {HeadKey, EntryKey("a1"), EntryKey("b2")}
 
@@ -232,7 +293,7 @@ Init ==
     /\ crashes = 0
     /\ worker = [w \in Workers |-> IdleWorker]
     /\ sweep = IdleSweep
-    /\ check = [pc |-> "idle", head |-> NoContent]
+    /\ check = NoCheck
     /\ cache = NoCache
     /\ stmt = IdleStmt
 
@@ -260,8 +321,31 @@ UnsealedCommit ==
 RequestErasure ==
     "erase" \in EnvEvents /\ ~Has(DoneKey) /\ PutPlain(DreqKey)
 
-\* The erasure rewrite of a1. The lifecycle area models its two steps.
-PublishRewrite == ErasureIncomplete /\ PutPlain(EntryKey("a1r"))
+\* The erasure rewrite of a1. The lifecycle area models its two steps. Under
+\* Reduced the erasure pass takes its first sight in the same step: a later one
+\* permits no completion that this one does not (README.md, "Reductions").
+PublishRewrite ==
+    /\ Quiet
+    /\ ErasureIncomplete
+    /\ ~Has(EntryKey("a1r"))
+    /\ S!PutCreateIfAbsent(EntryKey("a1r"), Plain)
+    /\ check' = IF Reduced THEN [check EXCEPT !.sight = Head] ELSE check
+    /\ UNCHANGED <<age, due, builds, crashes, worker, sweep, cache, stmt>>
+
+\* The superseded-input sweep deletes a1 once the rewrite record is a horizon old
+\* and HEAD does not name a1 (`SnapshotReachability`). The age is not modelled, so
+\* the delete can come at any time after the rewrite. What the horizon stands for
+\* is the assumption FoldEndsWithinHorizon: no attempt that listed a1 before the
+\* rewrite is still in flight.
+SweepSuperseded ==
+    /\ Quiet
+    /\ Has(EntryKey("a1r"))
+    /\ Has(EntryKey("a1"))
+    /\ "a1" \notin Head.ents
+    /\ FoldEndsWithinHorizon => \A w \in Workers : "a1" \notin worker[w].next.ents
+    /\ Reduced => check.pc = "idle"
+    /\ S!Delete(EntryKey("a1"))
+    /\ UNCHANGED <<age, due, builds, crashes, worker, sweep, check, cache, stmt>>
 
 \* A retention tombstone on the bucket of b2.
 Tombstone == "tombstone" \in EnvEvents /\ PutPlain(TombKey)
@@ -295,16 +379,40 @@ HourEnds ==
 
 (* --- HEAD writes --------------------------------------------------------- *)
 
-\* The one HEAD write: a CAS on the version the worker read. A worker that loses
-\* it starts again from a new read. Under Reduced a win sends every worker that
-\* holds the old version there at once.
+\* What a worker does after a lost CAS: a fold starts again from a new read, and
+\* so does a naming attempt, which keeps the day it built.
+Restart(r) == IF r.cov = {} THEN IdleWorker
+              ELSE [IdleWorker EXCEPT !.pc = "part", !.cov = r.cov]
+
+\* The worker record r beside a HEAD h, under Reduced. An attempt whose version
+\* cannot come back is lost now, except for the manifest PUT it can still make. A
+\* version can come back only while HEAD has the same writer id: no other write
+\* carries that id. And a built day no later HEAD can have is given up.
+Settle(r, h) ==
+    LET lost  == /\ r.ver # NoContent
+                 /\ r.ver.writer # h.writer
+                 /\ r.pc \notin {"judging", "storing"}
+        after == IF lost THEN Restart(r) ELSE r
+    IN  IF ~Reduced THEN r
+        ELSE IF after.pc = "part" /\ \A c \in after.cov : PastOf(c, h.ents)
+        THEN IdleWorker ELSE after
+
+\* The one HEAD write of a worker: a CAS on the version its attempt read. A naming
+\* write carries a writer id of its own, as a fold's does.
 CasHead(w) ==
-    /\ Quiet
-    /\ S!PutCasVersion(HeadKey, worker[w].ver, worker[w].next)
-    /\ worker' = [v \in Workers |->
-                    IF v = w \/ (Reduced /\ worker[v].ver # 0)
-                    THEN IdleWorker ELSE worker[v]]
-    /\ UNCHANGED <<age, builds, crashes, sweep, check, cache, stmt>>
+    LET r    == worker[w]
+        won  == Head = r.ver
+        id   == IF NamingWriteKeepsWriterId /\ r.pc = "naming"
+                THEN r.ver.writer ELSE FreshWriter
+        next == [r.next EXCEPT !.writer = id]
+        head == IF won THEN next ELSE Head
+    IN  /\ Quiet
+        /\ S!PutCasVersion(HeadKey, CounterVersion(r.ver), next)
+        /\ worker' = [v \in Workers |->
+                        IF v # w THEN Settle(worker[v], head)
+                        ELSE IF won THEN IdleWorker
+                        ELSE Settle(Restart(r), head)]
+        /\ UNCHANGED <<age, builds, crashes, sweep, check, cache, stmt>>
 
 (* --- Fold ---------------------------------------------------------------- *)
 
@@ -326,11 +434,11 @@ FoldRead(w) ==
     /\ Quiet
     /\ due
     /\ worker[w].pc = "idle"
-    /\ Head.days # {} \/ FoldedHead # Head
+    /\ Head.days # {} \/ FoldedHead # Unsigned(Head)
     /\ worker' = [worker EXCEPT ![w] =
-                    [pc |-> IF FoldedHead.days = {} THEN "folding" ELSE "listing",
-                     cov |-> {}, ver |-> store[HeadKey].version,
-                     next |-> FoldedHead]]
+                    [IdleWorker EXCEPT
+                       !.pc = IF FoldedHead.days = {} THEN "folding" ELSE "listing",
+                       !.ver = Head, !.next = FoldedHead]]
     /\ storeUnchanged
     /\ UNCHANGED <<age, due, builds, crashes, sweep, check, cache, stmt>>
 
@@ -340,7 +448,7 @@ FoldRead(w) ==
 \* change only the version, and the fold ends here.
 FoldList(w) ==
     LET next == [worker[w].next EXCEPT !.days = {c \in @ : Has(PartKey(c))}]
-        same == worker[w].ver = store[HeadKey].version /\ next = Head
+        same == worker[w].ver = Head /\ next = Unsigned(Head)
     IN  /\ Quiet
         /\ worker[w].pc = "listing"
         /\ worker' = [worker EXCEPT ![w] =
@@ -353,11 +461,44 @@ FoldList(w) ==
 \* A fold that wins its CAS has used the ended hour up.
 FoldCas(w) ==
     /\ worker[w].pc = "folding"
-    /\ due' = IF ~Reduced /\ S!CasResult(HeadKey, worker[w].ver) = "Ok"
+    /\ due' = IF ~Reduced /\ S!CasResult(HeadKey, CounterVersion(worker[w].ver)) = "Ok"
               THEN FALSE ELSE due
     /\ CasHead(w)
 
+\* The write of a fold that changes only what the model does not hold, such as a
+\* watermark past hour 3: HEAD's writer id moves and nothing else. It matters for
+\* the first-sight rule alone, so it is a step only while HEAD is the first sight
+\* and the entry check would pass. Any other version it moves on is a worker's,
+\* and that worker then does what it would do had it not read HEAD.
+QuietFold ==
+    LET next == [Head EXCEPT !.writer = FreshWriter] IN
+    /\ Quiet
+    /\ due
+    /\ check.sight = Head
+    /\ "a1" \notin Head.ents
+    /\ S!PutCasVersion(HeadKey, store[HeadKey].version, next)
+    /\ worker' = [w \in Workers |-> Settle(worker[w], next)]
+    /\ due' = IF Reduced THEN due ELSE FALSE
+    /\ UNCHANGED <<age, builds, crashes, sweep, check, cache, stmt>>
+
 (* --- Build --------------------------------------------------------------- *)
+
+\* A build pass is `Catalog::build_rollups`: BuildPutPart is its choice of the day
+\* and its build, and the rest is one attempt of `name_days`, which reads HEAD
+\* with its manifest and the stored parts, lists the erasure requests, PUTs the
+\* manifest and CASes on the version of that HEAD.
+
+\* The days HEAD's manifest lists, none when the store does not hold it.
+ListedDays == IF \A c \in Head.days : Has(RootKey(c)) THEN Head.days ELSE {}
+
+\* The builder's test of a day, built or listed, against HEAD (`day_drop`): its
+\* part is stored, no source bucket is retired ((f) rule 1), and every hour's
+\* digest is that of HEAD's own entries ((d) rule 1).
+Retired == Head.retired # {} /\ ~BuilderRebuildsRetiredDay
+Current(c) == Has(PartKey(c)) /\ ~Retired /\ c = Digest(Head.ents)
+
+\* A listed request blocks a day its window overlaps ((e) rule 2).
+BuildRefused == ErasurePending /\ RequestCoversDay
 
 \* A PUT of a rollup object. AlreadyExists is success ((d) rule 3) and leaves
 \* the object's age as it was. The check of an adopted object's bytes ((d) rule
@@ -367,44 +508,71 @@ PutRollup(k) ==
     /\ age' = [age EXCEPT ![k] = IF Has(k) THEN @ ELSE 0]
     /\ UNCHANGED <<due, crashes, sweep, check, cache, stmt>>
 
-\* The build reads HEAD, computes the coverage and PUTs the part. It refuses a
-\* day with a pending erasure ((e) rule 2) or a retired bucket ((f) rule 1).
+\* The pass reads HEAD, computes the coverage and PUTs the part. It builds a day
+\* that the manifest does not list, or lists with other sources. A listed day
+\* whose part is gone is not built in the pass that drops it.
 BuildPutPart(w) ==
     LET cov == Digest(Head.ents) IN
     /\ Quiet
     /\ worker[w].pc = "idle"
     /\ MaxBuilds = 0 \/ builds < MaxBuilds
-    /\ Head.days = {}
-    /\ ~ErasurePending
-    /\ Head.retired = {} \/ BuilderRebuildsRetiredDay
+    /\ \A c \in ListedDays : Has(PartKey(c)) /\ c # cov
+    /\ ~BuildRefused
+    /\ ~Retired
     /\ PutRollup(PartKey(cov))
     /\ builds' = IF MaxBuilds = 0 THEN 0 ELSE builds + 1
     /\ worker' = [worker EXCEPT ![w] =
-                    [pc |-> "part", cov |-> {cov}, ver |-> 0, next |-> NoContent]]
+                    [IdleWorker EXCEPT !.pc = "part", !.cov = {cov}]]
 
-BuildPutManifest(w) ==
-    /\ Quiet
-    /\ worker[w].pc = "part"
-    /\ \E c \in worker[w].cov : PutRollup(RootKey(c))
-    /\ worker' = [worker EXCEPT ![w].pc = "manifest"]
-    /\ UNCHANGED builds
+\* The attempt's reads of HEAD, its manifest and the stored parts, and its verdict
+\* on every day, built or listed, against that HEAD. A listed day that is still
+\* current wins over a built one. An attempt that would leave the manifest as it
+\* is ends here without a write; so does one with nothing to name under a manifest
+\* the store does not hold, which is left to the fold.
+\* A worker that built nothing starts here only to drop a listed day. Where no
+\* request can ever be listed, the listing of them is not a step of its own.
+NameRead(w) ==
+    LET r     == worker[w]
+        kept  == {c \in ListedDays : Current(c)}
+        fresh == {c \in r.cov : Current(c)}
+        write == kept = {} /\ (fresh # {} \/ ListedDays # {})
+    IN  /\ Quiet
+        /\ r.pc = "part" \/ (r.pc = "idle" /\ write)
+        /\ worker' = [worker EXCEPT ![w] =
+                        IF write
+                        THEN [pc |-> IF fresh = {} THEN "naming"
+                                     ELSE IF "erase" \in EnvEvents THEN "judging"
+                                     ELSE "storing",
+                              cov |-> r.cov, ver |-> Head,
+                              next |-> [Unsigned(Head) EXCEPT !.days = fresh],
+                              drop |-> ListedDays # {}]
+                        ELSE IdleWorker]
+        /\ storeUnchanged
+        /\ UNCHANGED <<age, due, builds, crashes, sweep, check, cache, stmt>>
 
-\* The next edition reads HEAD again and names the day only when its digests
-\* still equal those of that HEAD's entries ((d) rule 1). Otherwise the objects
-\* stay unnamed. Nothing here looks for the objects.
-BuildReadHead(w) ==
+\* The attempt's listing of the erasure requests, after its read of HEAD. A built
+\* day that a listed request overlaps is left out ((e) rule 2).
+NameJudge(w) ==
+    LET r == worker[w] IN
     /\ Quiet
-    /\ worker[w].pc = "manifest"
+    /\ r.pc = "judging"
     /\ worker' = [worker EXCEPT ![w] =
-                    IF Head.days = {} /\ worker[w].cov = {Digest(Head.ents)}
-                    THEN [pc |-> "naming", cov |-> worker[w].cov,
-                          ver |-> store[HeadKey].version,
-                          next |-> [Head EXCEPT !.days = worker[w].cov]]
-                    ELSE IdleWorker]
+                    IF ~BuildRefused THEN [r EXCEPT !.pc = "storing"]
+                    ELSE IF ~r.drop THEN IdleWorker
+                    ELSE Settle([r EXCEPT !.pc = "naming", !.next.days = {}], Head)]
     /\ storeUnchanged
     /\ UNCHANGED <<age, due, builds, crashes, sweep, check, cache, stmt>>
 
-BuildCas(w) == worker[w].pc = "naming" /\ CasHead(w) /\ UNCHANGED due
+\* The PUT of the manifest, after the verdict and before the CAS.
+NamePutManifest(w) ==
+    LET r == worker[w] IN
+    /\ Quiet
+    /\ r.pc = "storing"
+    /\ \E c \in r.next.days : PutRollup(RootKey(c))
+    /\ worker' = [worker EXCEPT ![w] = Settle([r EXCEPT !.pc = "naming"], Head)]
+    /\ UNCHANGED builds
+
+NameCas(w) == worker[w].pc = "naming" /\ CasHead(w) /\ UNCHANGED due
 
 \* A worker loses its local state between any two of its steps.
 Crash(w) ==
@@ -418,19 +586,59 @@ Crash(w) ==
 
 (* --- Erasure completion -------------------------------------------------- *)
 
-\* The check reads HEAD and its manifest. It passes when HEAD names no entry
-\* the rewrite superseded, the manifest is there, and every hour of a named day
-\* carries the digest of that HEAD's own entries ((e) rule 4). A check that does
-\* not pass changes nothing and is not a step.
+\* The chain of the rewrite is gated while the object it superseded is stored.
+ChainGated == Has(EntryKey("a1"))
+
+\* The first-sight rule of ADR-4747: a pass that lists the rewrite record and has no
+\* first sight for it takes one, HEAD's version as read after that listing. The
+\* pass that takes it cannot complete on it.
+TakeFirstSight ==
+    /\ Quiet
+    /\ check.pc = "idle"
+    /\ ErasureIncomplete
+    /\ Has(EntryKey("a1r"))
+    /\ ChainGated
+    /\ check.sight = NoContent
+    /\ check' = [check EXCEPT !.sight = Head]
+    /\ storeUnchanged
+    /\ UNCHANGED <<age, due, builds, crashes, worker, sweep, cache, stmt>>
+
+\* First sights are in memory: a restart of the process loses them.
+LoseFirstSight ==
+    /\ Quiet
+    /\ ~Reduced
+    /\ check.pc = "idle"
+    /\ check.sight # NoContent
+    /\ check' = NoCheck
+    /\ storeUnchanged
+    /\ UNCHANGED <<age, due, builds, crashes, worker, sweep, cache, stmt>>
+
+\* The entry check, for a gated chain only: HEAD names nothing the rewrite
+\* superseded, and its version is not the one first seen.
+EntryCheckPasses ==
+    ChainGated => /\ "a1" \notin Head.ents
+                  /\ check.sight # NoContent
+                  /\ check.sight # Head
+
+\* The rollup condition, with or without a gated chain: the manifest is there, and
+\* every hour of a named day the request covers carries the digest of that HEAD's
+\* own entries ((e) rule 4).
+RollupCheckPasses ==
+    \/ CompletionSkipsManifest
+    \/ CompletionReturnsEarlyWithoutChain /\ ~ChainGated
+    \/ \A c \in Head.days : /\ Has(RootKey(c))
+                            /\ RequestCoversDay => c = Digest(Head.ents)
+
+\* The check reads HEAD and its manifest. A check that does not pass changes
+\* nothing but a first sight and is not a step.
 CompletionRead ==
     /\ Quiet
     /\ check.pc = "idle"
     /\ ErasureIncomplete
     /\ Has(EntryKey("a1r"))
-    /\ "a1" \notin Head.ents
-    /\ CompletionSkipsManifest
-         \/ \A c \in Head.days : Has(RootKey(c)) /\ c = Digest(Head.ents)
-    /\ check' = [pc |-> "passed", head |-> Head]
+    /\ EntryCheckPasses
+    /\ RollupCheckPasses
+    /\ check' = [pc |-> "passed", head |-> Unsigned(Head), sight |-> NoContent]
     /\ storeUnchanged
     /\ UNCHANGED <<age, due, builds, crashes, worker, sweep, cache, stmt>>
 
@@ -497,7 +705,7 @@ RefreshCache ==
     /\ ReaderOn
     /\ stmt.pc = "idle"
     /\ Head.days # {}
-    /\ cache' = [head |-> Head, age |-> 0]
+    /\ cache' = [head |-> Unsigned(Head), age |-> 0]
     /\ cache' # cache
     /\ storeUnchanged
     /\ UNCHANGED <<age, due, builds, crashes, worker, sweep, check, stmt>>
@@ -587,10 +795,15 @@ Next ==
          \/ FoldList(w)
          \/ FoldCas(w)
          \/ BuildPutPart(w)
-         \/ BuildPutManifest(w)
-         \/ BuildReadHead(w)
-         \/ BuildCas(w)
+         \/ NameRead(w)
+         \/ NameJudge(w)
+         \/ NamePutManifest(w)
+         \/ NameCas(w)
          \/ Crash(w)
+    \/ QuietFold
+    \/ SweepSuperseded
+    \/ TakeFirstSight
+    \/ LoseFirstSight
     \/ CompletionRead
     \/ CompletionWrite
     \/ SweepRequest
@@ -605,15 +818,17 @@ Spec == Init /\ [][Next]_vars
 
 \* Weak fairness of the fold process (a build is part of it: (d) rule 1), of the
 \* sweep, of the end of an ingest hour, without which no fold runs, and of time,
-\* without which no object passes the age gate.
+\* without which no object passes the age gate. A pass that has built goes on to its
+\* end. No fairness starts one, also not one that would only drop a day.
 FairnessButHourEnds ==
     /\ \A w \in Workers :
          /\ WF_vars(FoldRead(w))
          /\ WF_vars(FoldList(w))
          /\ WF_vars(FoldCas(w))
-         /\ WF_vars(BuildPutManifest(w))
-         /\ WF_vars(BuildReadHead(w))
-         /\ WF_vars(BuildCas(w))
+         /\ WF_vars(worker[w].pc = "part" /\ NameRead(w))
+         /\ WF_vars(NameJudge(w))
+         /\ WF_vars(NamePutManifest(w))
+         /\ WF_vars(NameCas(w))
     /\ WF_vars(\E k \in RollupKeys : SweepVerify(k))
     /\ WF_vars(\E k \in RollupKeys : SweepDelete(k))
     /\ WF_vars(Tick)
@@ -635,16 +850,19 @@ TypeOK ==
     /\ builds \in 0..MaxBuilds
     /\ crashes \in 0..MaxCrashes
     /\ \A w \in Workers :
-         /\ worker[w].pc \in {"idle", "listing", "folding", "part", "manifest",
-                              "naming"}
+         /\ worker[w].pc \in {"idle", "listing", "folding", "part", "judging",
+                              "storing", "naming"}
          /\ worker[w].cov \subseteq Covs
+         /\ worker[w].ver \in Content
          /\ worker[w].next \in Content
+         /\ worker[w].drop \in BOOLEAN
     /\ sweep.pc \in {"idle", "verified"}
     /\ sweep.keys \subseteq RollupKeys
     /\ sweep.seen \subseteq Covs
     /\ (sweep.pc = "idle") = (sweep.keys = {})
     /\ check.pc \in {"idle", "passed", "done"}
     /\ check.head \in Content
+    /\ check.sight \in Content
     /\ cache.head \in Content
     /\ cache.age \in 0..MaxAge
     /\ stmt.pc \in {"idle", "resolved", "answered"}
@@ -667,9 +885,16 @@ TokenStatementReadsRaw == (Answered /\ stmt.token) => stmt.rollup = {}
 \* (b) step 3, (e) rule 1. Pending is what the statement's resolve saw.
 PendingErasureReadsRaw == (Answered /\ stmt.pending) => stmt.rollup = {}
 
-\* (e) rule 4. The HEAD is the one the check read before it wrote .done.
-CheckedHeadIsClean == \A c \in check.head.days : c = Digest(check.head.ents)
+\* (e) rule 4. The HEAD is the one the check read before it wrote .done. A day the
+\* request's window does not overlap is outside the rule.
+CheckedHeadIsClean ==
+    RequestCoversDay => \A c \in check.head.days : c = Digest(check.head.ents)
 DoneImpliesNoStaleDayNamed == Has(DoneKey) => CheckedHeadIsClean
+
+\* ADR-4747 (a), rule 1 with the first-sight condition: after .done no HEAD names an
+\* object the request's rewrite superseded. This is the current HEAD, not the one
+\* the check read.
+DoneImpliesNoSupersededEntryNamed == Has(DoneKey) => "a1" \notin Head.ents
 
 \* (d) rule 4, (e) rule 3.
 ChangedHourDropsDay ==
@@ -725,13 +950,26 @@ AbsentObjectUnnamedAsWorded ==
 
 (* --- View ---------------------------------------------------------------- *)
 
-\* Versions matter only through a worker's CAS, which asks whether the version
-\* it read is still HEAD's. The view keeps that answer and drops the numbers.
-\* For safety configurations only, with three more things dropped (README.md,
-\* "Reductions"): under Reduced, the dead objects, which no step then reads; of
-\* the HEAD the completion check read, all but the verdict of the invariant, its
-\* only reader; and everything but the statement once it is answered, or once no
-\* answer of it can hold a rollup hour.
+\* Of a version somebody holds, whether it is HEAD's or can be again. It can while
+\* HEAD has the writer id it has: under one id only naming writes happen, and they
+\* change the days alone, so the days tell the versions apart. Under another id it
+\* never comes back, and which one it was does not matter.
+VersionView(v) == IF v = NoContent THEN <<"none", {}>>
+                  ELSE IF v.writer = Head.writer THEN <<"held", v.days>>
+                  ELSE <<"gone", {}>>
+
+\* The first sight is read only with a gated chain and before the check has passed.
+\* One that names a1 is never equal to a HEAD the entry check can pass on.
+SightView == IF check.pc # "idle" \/ ~ChainGated THEN <<"none", {}>>
+             ELSE IF "a1" \in check.sight.ents THEN <<"gone", {}>>
+             ELSE VersionView(check.sight)
+
+\* The writer ids are dropped for VersionView. For safety configurations only, with
+\* four more things dropped (README.md, "Reductions"): under Reduced, the dead
+\* objects, which no step then reads; of the HEAD the completion check read, all
+\* but the verdict of the invariant, its only reader; whether a1 is stored once the
+\* check has passed; and everything but the statement once it is answered, or once
+\* no answer of it can hold a rollup hour.
 BoundToRaw ==
     /\ stmt.pc = "resolved"
     /\ \/ ~AsksRollup(FALSE, "served")
@@ -739,12 +977,13 @@ BoundToRaw ==
 
 View ==
     LET dead == {k \in RollupKeys : Has(k) /\ Reduced /\ Dead(CovOf(k))}
+        read == IF check.pc = "idle" THEN {} ELSE {EntryKey("a1")}
     IN  IF Answered \/ BoundToRaw THEN <<stmt>>
-        ELSE << {k \in Keys \ dead : Has(k)}, Head,
+        ELSE << {k \in Keys \ (dead \cup read) : Has(k)}, Unsigned(Head),
                 [w \in Workers |-> <<worker[w].pc, worker[w].cov, worker[w].next,
-                                     worker[w].ver = store[HeadKey].version>>],
+                                     worker[w].drop, VersionView(worker[w].ver)>>],
                 [k \in AgedKeys |-> IF k \in dead THEN 0 ELSE age[k]],
                 due, builds, crashes, sweep, check.pc, CheckedHeadIsClean,
-                cache, stmt >>
+                SightView, cache, stmt >>
 
 =============================================================================
