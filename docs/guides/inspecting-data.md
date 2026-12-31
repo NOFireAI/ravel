@@ -357,8 +357,9 @@ Field by field:
   `name`.
 - `body_paths`: printed for a version 6 object only. One line per body path the
   object extracted, with `path` and `type`. A path that is not listed was not
-  extracted for this object, which says nothing about what its bodies hold. No
-  release writes such a path yet, so the list of a stored object is empty:
+  extracted for this object, which says nothing about what its bodies hold. Only
+  the ingest log flush extracts paths, the ones the tenant declares, so the list
+  of a compacted object, an alert object or an audit object is empty:
 
   ```
   field_dir (2 entry(ies)):

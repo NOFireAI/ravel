@@ -36,8 +36,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use ravel_catalog::{DeclaredColumnType, DeclaredTypedColumn, TenantConfig, read_config_values};
+use ravel_catalog::{
+    DeclaredColumnType, DeclaredTypedColumn, MAX_BODY_PATHS, TenantConfig, body_column_name,
+    read_config_values,
+};
 use ravel_logseg::key_index::{KeyType, TRACE_ID_FIELD, validate_fields};
+use ravel_logseg::{BodyPathColumn, BodyPathType};
 use ravel_object_store::ObjectStoreBackend;
 use ravel_types::TenantHash;
 
@@ -59,6 +63,35 @@ pub const DEFAULT_INDEXED_FIELDS_REREAD_BACKOFF_NS: i64 = 1_000_000_000;
 /// any window) without a separate branch.
 const NEVER: i64 = i64::MIN;
 
+/// What one `TenantConfig` read declares about a tenant's log columns beside the
+/// indexed-field list. The default, nothing declared, is what a base-only entry
+/// holds: no config was ever read for that tenant, so its objects are written as
+/// those of a tenant with no record until a read succeeds.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeclaredColumns {
+    /// The tenant's durable declared typed columns (ADR-0090), read from the
+    /// same `TenantConfig` GET that resolves the indexed fields (ADR-0873 wave
+    /// 5a: "the same durable-config bounded-staleness read that already supplies
+    /// indexed fields"). Empty when the config declares none. Advisory like the
+    /// indexed fields: a stale or empty list only costs a segment its stamp
+    /// coverage (it scans), never a wrong answer, so it follows the identical
+    /// failure discipline.
+    pub(crate) typed_columns: Vec<DeclaredTypedColumn>,
+    /// The tenant's clustering key and bloom scope (ADR-2135), resolved from
+    /// the same read against `typed_columns`. The default layout is never set,
+    /// scope `all`.
+    pub(crate) layout: StorageLayout,
+    /// The RLOG KEY_IDX field set (ADR-2707 decisions 3 and 6) resolved from
+    /// the same read: the typed columns flagged `key_index` and, when
+    /// `index_trace_id` is set, `trace_id`. Advisory like the rest: a missing
+    /// field only costs an object its exact-key index.
+    pub(crate) key_index: Vec<(String, KeyType)>,
+    /// The declared body paths (ADR-5699) as the writer takes them, resolved by
+    /// [`body_path_columns`]. Advisory like the rest: an object that does not
+    /// list a path still holds the values in its body text.
+    pub(crate) body_paths: Vec<BodyPathColumn>,
+}
+
 /// One tenant's cached resolved indexed-field list plus the timestamps the fast
 /// path, the backoff, and idle eviction key off.
 ///
@@ -78,23 +111,7 @@ const NEVER: i64 = i64::MIN;
 #[derive(Debug, Clone)]
 struct CacheEntry {
     fields: Vec<String>,
-    /// The tenant's durable declared typed columns (ADR-0090), read from the
-    /// same `TenantConfig` GET that resolves `fields` (ADR-0873 wave 5a: "the
-    /// same durable-config bounded-staleness read that already supplies indexed
-    /// fields"). Empty when the config declares none, or on a base-only entry
-    /// captured before any successful read. Advisory like `fields`: a stale or
-    /// empty list only costs a segment its stamp coverage (it scans), never a
-    /// wrong answer, so it follows the identical failure discipline.
-    typed_columns: Vec<DeclaredTypedColumn>,
-    /// The tenant's clustering key and bloom scope (ADR-2135), resolved from
-    /// the same read against `typed_columns`. The default layout (never set,
-    /// scope `all`) on a base-only entry.
-    layout: StorageLayout,
-    /// The RLOG KEY_IDX field set (ADR-2707 decisions 3 and 6) resolved from
-    /// the same read: the typed columns flagged `key_index` and, when
-    /// `index_trace_id` is set, `trace_id`. Empty on a base-only entry. Advisory
-    /// like the rest: a missing field only costs an object its exact-key index.
-    key_index: Vec<(String, KeyType)>,
+    declared: DeclaredColumns,
     refreshed_at_ns: i64,
     attempted_at_ns: i64,
     last_touched_ns: i64,
@@ -220,34 +237,26 @@ impl IndexedFieldsOverlay {
     }
 
     /// The tenant's declared typed columns (ADR-0873 wave 5a), storage layout
-    /// (ADR-2135) and KEY_IDX field set (ADR-2707) as last resolved into the
-    /// cache, all from one entry.
+    /// (ADR-2135), KEY_IDX field set (ADR-2707) and body paths (ADR-5699) as
+    /// last resolved into the cache, all from one entry.
     /// Read after the flush has already resolved this tenant's indexed fields
     /// for the same tick (fast path or `refresh`), so the entry exists and both
-    /// came from the same durable read; returns an empty list and the default
-    /// layout when no entry exists yet. Stamps `last_touched_ns` so this read
+    /// came from the same durable read; returns the default, nothing declared,
+    /// when no entry exists yet. Stamps `last_touched_ns` so this read
     /// keeps an entry live exactly as a field read does. `now_ns` is the
     /// flush's pinned clock.
     pub(crate) fn declared_layout_cached(
         &self,
         tenant: &TenantHash,
         now_ns: i64,
-    ) -> (
-        Vec<DeclaredTypedColumn>,
-        StorageLayout,
-        Vec<(String, KeyType)>,
-    ) {
+    ) -> DeclaredColumns {
         let mut inner = self.lock();
         match inner.cache.get_mut(tenant) {
             Some(entry) => {
                 entry.last_touched_ns = now_ns;
-                (
-                    entry.typed_columns.clone(),
-                    entry.layout.clone(),
-                    entry.key_index.clone(),
-                )
+                entry.declared.clone()
             }
-            None => (Vec::new(), StorageLayout::default(), Vec::new()),
+            None => DeclaredColumns::default(),
         }
     }
 
@@ -290,48 +299,22 @@ impl IndexedFieldsOverlay {
         // path that installs a fresh value and clears the backoff.
         match read_config_values(store, tenant).await {
             Ok(config) => {
-                // The declared typed columns ride the same read (ADR-0873 wave
-                // 5a); an absent list is the ordinary "no declared columns"
-                // state, never an error.
-                let typed_columns = config
-                    .as_ref()
-                    .and_then(|c| c.typed_attr_columns.clone())
-                    .unwrap_or_default();
-                // The clustering key and bloom scope ride it too (ADR-2135),
-                // the key validated against those same typed columns.
-                let layout = config
-                    .as_ref()
-                    .map(|c| StorageLayout::resolve(c, &typed_columns))
-                    .unwrap_or_default();
-                let key_index = config
-                    .as_ref()
-                    .map(|c| key_index_fields(c, tenant))
-                    .unwrap_or_default();
-                let durable = config.and_then(|c| c.indexed_fields);
-                match durable {
+                let fields = match config.as_ref().and_then(|c| c.indexed_fields.clone()) {
                     // A present durable override: validate before it can replace
                     // the resolved list, exactly as the CLI path validates its
                     // parsed policy. A malformed record is treated as a failed read.
                     Some(list) if validate_indexed_list(&list).is_err() => {
-                        self.serve_on_failure(tenant, now_ns)
+                        return self.serve_on_failure(tenant, now_ns);
                     }
-                    Some(list) => {
-                        self.install_fresh(tenant, list, typed_columns, layout, key_index, now_ns)
-                    }
+                    Some(list) => list,
                     // No override: the base's own tenant-override-or-default
                     // resolution stands unchanged.
-                    None => {
-                        let base_fields = self.base.fields_for(tenant);
-                        self.install_fresh(
-                            tenant,
-                            base_fields,
-                            typed_columns,
-                            layout,
-                            key_index,
-                            now_ns,
-                        )
-                    }
-                }
+                    None => self.base.fields_for(tenant),
+                };
+                let declared = config
+                    .map(|c| resolve_declared(&c, tenant, &fields))
+                    .unwrap_or_default();
+                self.install_fresh(tenant, fields, declared, now_ns)
             }
             Err(_) => self.serve_on_failure(tenant, now_ns),
         }
@@ -345,12 +328,10 @@ impl IndexedFieldsOverlay {
         &self,
         tenant: &TenantHash,
         fields: Vec<String>,
-        typed_columns: Vec<DeclaredTypedColumn>,
-        layout: StorageLayout,
-        key_index: Vec<(String, KeyType)>,
+        declared: DeclaredColumns,
         now_ns: i64,
     ) -> RefreshOutcome {
-        if let StorageLayout::Unresolved(error) = &layout {
+        if let StorageLayout::Unresolved(error) = &declared.layout {
             tracing::warn!(
                 tenant_hash = %tenant.to_hex(),
                 %error,
@@ -363,9 +344,7 @@ impl IndexedFieldsOverlay {
             *tenant,
             CacheEntry {
                 fields: fields.clone(),
-                typed_columns,
-                layout,
-                key_index,
+                declared,
                 refreshed_at_ns: now_ns,
                 attempted_at_ns: NEVER,
                 last_touched_ns: now_ns,
@@ -402,9 +381,7 @@ impl IndexedFieldsOverlay {
                 // No config ever read for this tenant: no declared columns are
                 // known, so no segment it flushes is stamped until a read
                 // succeeds. Fail-closed to uncovered, never to a wrong stamp.
-                typed_columns: Vec::new(),
-                layout: StorageLayout::default(),
-                key_index: Vec::new(),
+                declared: DeclaredColumns::default(),
                 refreshed_at_ns: NEVER,
                 attempted_at_ns: now_ns,
                 last_touched_ns: now_ns,
@@ -427,6 +404,88 @@ impl IndexedFieldsOverlay {
             .retain(|_, entry| now_ns.saturating_sub(entry.last_touched_ns) <= ttl_ns);
         before - inner.cache.len()
     }
+}
+
+/// Everything `config` declares about the tenant's log columns beside the
+/// indexed-field list, `indexed` being that list as resolved from the same read.
+/// Each part resolves on its own: one that does not resolve leaves the others
+/// as they are.
+fn resolve_declared(
+    config: &TenantConfig,
+    tenant: &TenantHash,
+    indexed: &[String],
+) -> DeclaredColumns {
+    // An absent list is the ordinary "no declared columns" state, never an error.
+    let typed_columns = config.typed_attr_columns.clone().unwrap_or_default();
+    // The key is validated against those same typed columns (ADR-2135).
+    let layout = StorageLayout::resolve(config, &typed_columns);
+    DeclaredColumns {
+        layout,
+        key_index: key_index_fields(config, tenant),
+        body_paths: body_path_columns(config, tenant, indexed),
+        typed_columns,
+    }
+}
+
+/// The body paths `config` declares (ADR-5699 decision 2), in declaration order,
+/// as a log flush gives them to the RLOG writer. No declaration can make that
+/// writer refuse the flush: a list [`TenantConfig::body_paths`] refuses is
+/// logged and extracts nothing, a list longer than [`MAX_BODY_PATHS`] (that
+/// accessor does not hold a stored list to the limit) is cut to its first
+/// entries with a warning, and no path asks for a key index, because a
+/// declaration has no such flag.
+///
+/// A `str` path gets POSTINGS when `indexed`, the tenant's resolved
+/// indexed-field list, names its reserved column ([`body_column_name`]), which
+/// keeps POSTINGS opt-in per field (ADR-0049). A path whose reserved name is
+/// over its length limit has no name to be listed under, so it gets none.
+fn body_path_columns(
+    config: &TenantConfig,
+    tenant: &TenantHash,
+    indexed: &[String],
+) -> Vec<BodyPathColumn> {
+    let mut declared = match config.body_paths() {
+        Ok(declared) => declared,
+        Err(error) => {
+            tracing::warn!(
+                tenant_hash = %tenant.to_hex(),
+                %error,
+                "tenant declared body paths do not resolve; log objects are written without them"
+            );
+            return Vec::new();
+        }
+    };
+    let left_out = declared.len().saturating_sub(MAX_BODY_PATHS);
+    if left_out > 0 {
+        tracing::warn!(
+            tenant_hash = %tenant.to_hex(),
+            left_out,
+            limit = MAX_BODY_PATHS,
+            "tenant declares more body paths than a log object extracts; the ones declared last \
+             are left out"
+        );
+        declared.truncate(MAX_BODY_PATHS);
+    }
+    declared
+        .into_iter()
+        .filter_map(|declared| {
+            let ty = match declared.ty {
+                DeclaredColumnType::Str => BodyPathType::Str,
+                DeclaredColumnType::I64 => BodyPathType::I64,
+                DeclaredColumnType::Bool => BodyPathType::Bool,
+                // `body_paths` refuses a list that holds one.
+                DeclaredColumnType::Bytes => return None,
+            };
+            let postings = ty == BodyPathType::Str
+                && body_column_name(&declared.path).is_ok_and(|name| indexed.contains(&name));
+            Some(BodyPathColumn {
+                path: declared.path,
+                ty,
+                postings,
+                key_index: false,
+            })
+        })
+        .collect()
 }
 
 /// The RLOG KEY_IDX field set `config` declares: each typed column flagged
@@ -805,15 +864,15 @@ mod tests {
 
         let out = overlay.refresh(good.as_ref(), &t, 10_000).await;
         assert!(matches!(out, RefreshOutcome::Fresh(_)));
-        assert_eq!(overlay.declared_layout_cached(&t, 10_000).1, want);
+        assert_eq!(overlay.declared_layout_cached(&t, 10_000).layout, want);
 
         let out = overlay.refresh(failing.as_ref(), &t, 20_000).await;
         assert!(matches!(out, RefreshOutcome::Fallback(_)));
-        assert_eq!(overlay.declared_layout_cached(&t, 20_000).1, want);
+        assert_eq!(overlay.declared_layout_cached(&t, 20_000).layout, want);
 
         assert_eq!(overlay.evict_idle(40_000, 1_000), 1);
         assert_eq!(
-            overlay.declared_layout_cached(&t, 40_000).1,
+            overlay.declared_layout_cached(&t, 40_000).layout,
             StorageLayout::default()
         );
     }
@@ -861,7 +920,11 @@ mod tests {
             let overlay = overlay_over(Arc::new(crate::NoIndexedFields));
             let out = overlay.refresh(store.as_ref(), &t, 10_000).await;
             assert!(matches!(out, RefreshOutcome::Fresh(_)));
-            let (typed, _, key_index) = overlay.declared_layout_cached(&t, 10_000);
+            let DeclaredColumns {
+                typed_columns: typed,
+                key_index,
+                ..
+            } = overlay.declared_layout_cached(&t, 10_000);
             (typed.len(), key_index)
         };
 

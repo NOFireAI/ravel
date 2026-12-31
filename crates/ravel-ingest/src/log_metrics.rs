@@ -313,8 +313,8 @@ pub struct LogIngestMetrics {
     /// Indexed fields dropped from POSTINGS for exceeding the per-field
     /// distinct-value cap (ADR-0049 decision 4), summed over objects.
     postings_capped_fields_total: AtomicU64,
-    /// Distinct `(name, type)` pairs that received a real dynamic column,
-    /// summed over flushed objects (ADR-0100 decision 1).
+    /// Distinct `(name, type)` pairs that received a real dynamic column and
+    /// extracted body paths, summed over flushed objects (ADR-0100 decision 1).
     dynamic_columns_used_total: AtomicU64,
     /// Distinct `(name, type)` pairs that overflowed the `max_dynamic_columns`
     /// budget and folded into `attrs_raw`, summed over flushed objects
@@ -327,6 +327,10 @@ pub struct LogIngestMetrics {
     /// approaching `max_dynamic_columns` before any object overflows it
     /// (ADR-0100 decision 1).
     dynamic_columns_used_max: AtomicU64,
+    /// Records whose body starts like a JSON object and does not parse as one
+    /// value, summed over the objects that extract a declared body path
+    /// (ADR-5699 decision 4). Every declared path is null for such a record.
+    body_json_parse_failures_total: AtomicU64,
     /// Per-shard count of flushes whose flush task has been spawned but has
     /// not yet acked its waiters (ADR-0067 decisions 1-2, the log-pipeline
     /// counterpart of [`crate::IngestMetrics`]'s own gauge), counted from the
@@ -517,6 +521,8 @@ pub struct LogIngestMetricsSnapshot {
     pub dynamic_columns_used_total: u64,
     pub dynamic_columns_overflowed_total: u64,
     pub dynamic_columns_used_max: u64,
+    /// Exported as `ravel_ingest_body_json_parse_failures_total`.
+    pub body_json_parse_failures_total: u64,
     /// Sum across shards of [`LogIngestMetrics::in_flight_flushes_by_shard`] at
     /// snapshot time. The per-shard breakdown does not fit this struct's flat
     /// Copy shape; call `in_flight_flushes_by_shard` directly for that.
@@ -1248,7 +1254,9 @@ impl LogIngestMetrics {
     /// (`postings_bytes == 0`) still records here: it moves no counter, so an
     /// unindexed tenant leaves every total untouched. Unlike the single-counter
     /// `record_*` methods this moves several counters at once, one per field of
-    /// the stats.
+    /// the stats. Called once per flush, when its encode completed and before its
+    /// object is put, so a retried put adds nothing and a flush that is then
+    /// abandoned stays counted.
     pub(crate) fn record_postings(&self, stats: ravel_logseg::writer::WriteStats) {
         if stats.postings_bytes > 0 {
             self.postings_objects.fetch_add(1, Ordering::Relaxed);
@@ -1274,6 +1282,8 @@ impl LogIngestMetrics {
         );
         self.dynamic_columns_used_max
             .fetch_max(u64::from(stats.dynamic_columns_used), Ordering::Relaxed);
+        self.body_json_parse_failures_total
+            .fetch_add(stats.bodies_unparsed, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> LogIngestMetricsSnapshot {
@@ -1345,6 +1355,9 @@ impl LogIngestMetrics {
                 .dynamic_columns_overflowed_total
                 .load(Ordering::Relaxed),
             dynamic_columns_used_max: self.dynamic_columns_used_max.load(Ordering::Relaxed),
+            body_json_parse_failures_total: self
+                .body_json_parse_failures_total
+                .load(Ordering::Relaxed),
             in_flight_flushes_total: self
                 .in_flight_flushes_by_shard()
                 .into_iter()
@@ -1636,7 +1649,7 @@ mod tests {
                     dynamic_columns_used: 7,
                     dynamic_columns_overflowed: 2,
                     body_paths_over_cap: 0,
-                    bodies_unparsed: 0,
+                    bodies_unparsed: 4,
                     #[cfg(feature = "stage-timing")]
                     bloom_total_ns: 0,
                     #[cfg(feature = "stage-timing")]
@@ -1652,6 +1665,7 @@ mod tests {
                 dynamic_columns_used_total: 7,
                 dynamic_columns_overflowed_total: 2,
                 dynamic_columns_used_max: 7,
+                body_json_parse_failures_total: 4,
                 ..Default::default()
             },
         );

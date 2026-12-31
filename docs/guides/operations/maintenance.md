@@ -4912,11 +4912,13 @@ Activating the last three follows the order in
 [Activating the count index](#activating-the-count-index-didx). `rseg` at 8
 needs no other family first, and no data needs it yet: RSEG 8 adds the value
 kinds of delta-temporality metrics, which this release does not ingest. `rlog`
-at 6 needs no other family first either, and no data needs it yet: RLOG 6 adds
-typed columns for declared log body paths, and this release writes none. It
-covers the logs, alerts and audit signals together, and once one RLOG 6 object
-exists a release that reads only RLOG 5 cannot read it. `rspan` writes one
-version, so `compat activate` refuses it with `NotWritable` (exit 5).
+at 6 needs no other family first either. RLOG 6 adds typed columns for
+[declared log body paths](configuration.md#declared-log-body-paths): once it is
+active, the ingest log flush writes them for a tenant that declares a path. No
+query reads them yet, so no data needs the activation. It covers the logs,
+alerts and audit signals together, and once one RLOG 6 object exists a release
+that reads only RLOG 5 cannot read it. `rspan` writes one version, so `compat
+activate` refuses it with `NotWritable` (exit 5).
 
 The procedure, for family F from version N to N+1:
 
