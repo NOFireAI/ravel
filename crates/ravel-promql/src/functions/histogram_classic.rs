@@ -328,12 +328,23 @@ fn histogram_quantile(phi: f64, vector: InstantVector, ctx: &QueryWindow) -> Vec
         ctx.warn(invalid_quantile_warning(phi));
     }
     let (native, classic) = split_native_classic(vector);
-    let mut out = Vec::new();
-    let mut seen: HashSet<LabelSet> = HashSet::new();
-    for (labels, h) in native {
-        out.push((labels.clone(), native_quantile(phi, &h)));
-        seen.insert(labels);
-    }
+    let native = native
+        .into_iter()
+        .map(|(labels, h)| (labels, native_quantile(phi, &h)))
+        .collect();
+    join_native_classic(phi, native, classic, ctx)
+}
+
+/// `histogram_quantile`'s output from the native series' own quantiles, their
+/// labels without `__name__`, and the classic bucket series.
+pub(super) fn join_native_classic(
+    phi: f64,
+    native: Vec<(LabelSet, f64)>,
+    classic: InstantVector,
+    ctx: &QueryWindow,
+) -> Vec<(LabelSet, f64)> {
+    let seen: HashSet<LabelSet> = native.iter().map(|(labels, _)| labels.clone()).collect();
+    let mut out = native;
     let GroupedBuckets {
         groups,
         bad_le_label,

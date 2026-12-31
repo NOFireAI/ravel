@@ -13,6 +13,7 @@ use ravel_types::{LabelSet, Sample};
 use regex::Regex;
 
 use crate::histogram::FloatHistogram;
+use crate::hour_stats::{HourFault, HourSource};
 
 /// One matched series: its label set and samples.
 ///
@@ -226,6 +227,11 @@ pub enum SourceError {
     /// message names no label value.
     #[error("series source error: a selector fetched as a pushed aggregation has no raw samples")]
     PushedSelectorHasNoRawSource,
+    /// An [`HourSource`] said yes and gave an answer that breaks its contract
+    /// (ADR-0118). The evaluator does not read raw samples in its place, since
+    /// they may not have been fetched.
+    #[error("series source error: hour segments cannot answer the window: {0}")]
+    Hours(#[from] HourFault),
 }
 
 /// Storage abstraction queried by [`crate::eval::Evaluator`]. See the module
@@ -304,5 +310,17 @@ pub trait SeriesSource: Send + Sync {
         _end_ns: i64,
     ) -> Result<Option<Vec<(LabelSet, u64)>>, SourceError> {
         Ok(None)
+    }
+
+    /// This source as one that answers range functions from hour segments
+    /// (ADR-0118), or `None`, the default, when it only holds raw samples.
+    ///
+    /// The evaluator calls this at most once each time it evaluates a function
+    /// call, and not inside a subquery. It does so before it looks at the call, so it should cost no
+    /// more than a field read. With `None` nothing else changes. With `Some`,
+    /// [`HourSource::hours`] is asked for the calls the exact acceleration
+    /// matrix serves, and may still say no to each.
+    fn hour_source(&self) -> Option<&dyn HourSource> {
+        None
     }
 }
