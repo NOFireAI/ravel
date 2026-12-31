@@ -1,6 +1,6 @@
 //! `Catalog::build_rollups`: which days it builds, what it names, and what it
-//! costs. The tests that need ingest, compaction, erasure or a query are
-//! in `crates/ravel-sim/tests`.
+//! costs. The tests that need ingest, compaction, erasure or a query are in
+//! `crates/ravel-sim/tests`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -844,6 +844,55 @@ async fn a_fold_after_the_naming_write_carries_the_manifest() {
     assert_eq!(head.watermark_hour, next);
     assert_eq!(head.rollups, named_by_the_pass);
     assert_eq!(named_days(&store).await, [DAY_A]);
+}
+
+/// With `catalog-head` at 3 and `rollup` at 0 a fold carries the manifest an
+/// earlier pass named, and no further day is built.
+#[tokio::test]
+async fn at_catalog_head_3_and_rollup_0_a_named_manifest_is_carried_and_nothing_built() {
+    let store = world(&[DAY_A, DAY_B]).await;
+    let first = RollupPassRequest {
+        max_days: 1,
+        ..request()
+    };
+    let sealed = last_hour(DAY_B);
+    let report = try_pass(store.clone(), sealed, &first, &SeededRng::new(1)).await;
+    assert_eq!(report.expect("pass").named, [DAY_A]);
+
+    let next = sealed + 1;
+    compacted(&store, 0, next, hour(DAY_C, 1)).await;
+    let now_ns = now_at_seal(next);
+    let catalog = |store: Arc<dyn ObjectStoreBackend>, view| {
+        let catalog = Catalog::new(store, config(2)).expect("catalog");
+        catalog.with_compat_policy(Some(view))
+    };
+    let rollup_off = view(now_ns, 3, Some(0)).await;
+    let folded = catalog(store.clone(), rollup_off.clone())
+        .fold(
+            &tenant(),
+            Signal::Metrics,
+            Uuid::new_v4(),
+            now_ns,
+            &[],
+            None,
+        )
+        .await;
+    assert!(!folded.expect("fold").no_op);
+    let head = head_of(&store).await;
+    assert_eq!(head.watermark_hour, next);
+    assert_eq!(head.format_version, HEAD_FORMAT_VERSION_3);
+    assert_eq!(named_days(&store).await, [DAY_A]);
+
+    let rig = Rig::new(&store);
+    let report = catalog(rig.clone(), rollup_off)
+        .build_rollups(&tenant(), now_ns, &request(), &SeededRng::new(2))
+        .await
+        .expect("pass");
+    let inactive = Some(compat::RollupGateClosed::RollupInactive);
+    assert_eq!((report.gate_closed, rig.requests()), (inactive, 0));
+
+    let report = pass(store.clone(), next, 3).await;
+    assert_eq!(report.named, [DAY_B], "DAY_B was there to build");
 }
 
 /// The day has sources in two ingest hours and retention reaches the first.

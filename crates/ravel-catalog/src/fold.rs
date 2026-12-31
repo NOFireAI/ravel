@@ -12653,31 +12653,34 @@ pub(crate) mod tests {
         }
 
         // The clock is fixed at `now`, within the view's horizon of every fold.
-        let policed = async |hour: u32| {
-            let now = now_at_seal(hour);
-            let view = refreshed_compat_view(
-                Arc::new(MemoryStore::new()),
-                now,
-                Some(&BASELINE_CATALOG_VERSIONS),
-            )
-            .await;
-            let catalog = Catalog::new(store.clone(), kidx_config())
-                .expect("catalog")
-                .with_compat_policy(Some(view));
-            let report = catalog
-                .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
-                .await
-                .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
-            assert!(!report.no_op, "hour {hour}");
-            read_signal_head(store.as_ref(), Signal::Logs).await
-        };
-        let first = policed(DAY_D + 25).await;
-        assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1);
+        for active in [2, 3] {
+            let store = OpLogStore::empty();
+            declare_user_id_key_index(store.as_ref()).await;
+            publish_retire_fixture(store.as_ref()).await;
+            let mut versions = BASELINE_CATALOG_VERSIONS;
+            versions[0] = (compat::FAMILY_CATALOG_HEAD, active);
+            let policed = async |hour: u32| {
+                let now = now_at_seal(hour);
+                let view =
+                    refreshed_compat_view(Arc::new(MemoryStore::new()), now, Some(&versions)).await;
+                let catalog = Catalog::new(store.clone(), kidx_config())
+                    .expect("catalog")
+                    .with_compat_policy(Some(view));
+                let report = catalog
+                    .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
+                    .await
+                    .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
+                assert!(!report.no_op, "hour {hour}");
+                read_signal_head(store.as_ref(), Signal::Logs).await
+            };
+            let first = policed(DAY_D + 25).await;
+            assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1, "{active}");
 
-        publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
-        publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
-        let second = policed(DAY_D + 26).await;
-        assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2);
+            publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
+            publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
+            let second = policed(DAY_D + 26).await;
+            assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2, "{active}");
+        }
     }
 
     #[test]
