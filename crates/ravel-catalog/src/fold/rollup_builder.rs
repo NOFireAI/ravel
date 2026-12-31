@@ -245,7 +245,7 @@ enum BucketState {
 /// Whether `request` can erase a sample of `day`. The request's window holds
 /// its start and not its end, and a side at 0 is unset; the day is left-open
 /// and right-closed, so the sample at midnight belongs to the day it ends.
-fn request_overlaps_day(request: &ErasureRequest, day: u32) -> bool {
+pub(super) fn request_overlaps_day(request: &ErasureRequest, day: u32) -> bool {
     let start = i64::from(day) * NS_PER_DAY;
     let (from, to) = (request.window_start_ns, request.window_end_ns);
     (from == 0 || from <= start + NS_PER_DAY) && (to == 0 || to > start + 1)

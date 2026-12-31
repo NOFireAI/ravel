@@ -25896,6 +25896,7 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod refold_without_advance;
+    mod rollup_builder;
     mod rollup_carry;
     mod series_index;
 }
