@@ -471,6 +471,7 @@ and an Azure one in
 | `spec.retention.tenants` | map | `{}` <!-- pin: crd:spec.retention.tenants --> | Per-tenant overrides, tenant name to duration. |
 | `spec.probes.dedicatedHealthPort` | boolean | `true` <!-- pin: crd:spec.probes.dedicatedHealthPort --> | Probe the dedicated health listener on 4316 instead of the main HTTP port. Requires a server image of v0.19.0 or newer, which has `--listen-health`. Set `false` to keep probes on the main HTTP port. An existing cluster keeps its stored value; see "The dedicated health port" below. |
 | `spec.noDeclaredStatAggregates` | boolean | `false` <!-- pin: crd:spec.noDeclaredStatAggregates --> | `true` renders `--no-declared-stat-aggregates` on the gateway and maintain pods, never on the query pods. Apply `crd.yaml` and upgrade the operator first, and set it in the same change as a server image that has the flag. See "Withholding stamp sums" below. |
+| `spec.adminListener.port` | integer | required under `adminListener` <!-- pin-allow: no default: the field is required under adminListener --> | Renders `--admin-listener 127.0.0.1:<port>` on the gateway, query and maintain pods. Without `spec.adminListener` no pod gets the flag. The listener takes no credential and is reached with `kubectl port-forward`. From `1` to `65535`; 4316, 4317, 4318 and 4319 are refused. Requires a server image of v0.41.0 or newer. Setting or changing it rolls the pods of all three tiers. See [Cluster status and the admin listener](#cluster-status-and-the-admin-listener). |
 
 `spec.storage` sets exactly one of `s3` and `azure`: a CEL rule on
 `storage` refuses a spec with neither or both at admission, and the
@@ -1790,15 +1791,70 @@ in the observability guide for the full metric and site list.
 who owns which maintenance unit. See
 [the admin listener](operations/deployment.md#the-admin-listener).
 
-**The operator does not set the flag yet.** `RavelCluster` has no field for it
-and no field for extra server arguments. On a cluster that the operator
-manages, run `ravel-cli cluster status` instead: it reads the same records
-from the bucket and needs no server. It runs under the Admin storage role,
-which the operator does not provision. See
+`spec.adminListener` turns it on for a cluster that the operator manages:
+
+```yaml
+spec:
+  adminListener:
+    port: 4320
+```
+
+The operator then renders `--admin-listener 127.0.0.1:4320` on the gateway,
+query and maintain pods, and nothing on the ingest-router. The listener takes
+no credential, so it binds loopback in each pod, and the operator declares no
+container port, Service port or NetworkPolicy rule for it. Reach it with
+`kubectl port-forward`, which connects from inside the pod's network
+namespace. Anyone whom Kubernetes RBAC allows to forward ports to the pod can
+read the answer.
+
+List the maintain pods, then forward the port of one of them:
+
+```sh
+kubectl get pods \
+  -l app.kubernetes.io/instance=<name>,app.kubernetes.io/component=maintain
+kubectl port-forward pod/<pod> 4320:4320
+```
+
+In a second shell:
+
+```sh
+curl http://127.0.0.1:4320/api/v1/admin/cluster
+```
+
+One answer is the view of one pod, and `responder.id` says which process that
+was. Ask a maintain pod for maintain workers, ownership and claims, and a query
+pod of a cluster with `spec.query.distributedQuery` enabled for query workers.
+A gateway pod answers the `responder` section only.
+
+Turn it on in this order:
+
+1. Apply the new `deploy/k8s/operator/crd.yaml`. An API server that still holds
+   the old schema drops the unknown field.
+2. Upgrade the operator. An operator without the field ignores it and renders
+   no flag.
+3. Set the field on a cluster whose `spec.image` has the flag, v0.41.0 or
+   newer, or in the same change that moves `spec.image` to such a release. An
+   older server rejects the unknown flag at startup and the pod restart-loops.
+
+Setting, changing or removing the field changes the arguments of the gateway,
+query and maintain Deployments, so it rolls the pods of all three.
+
+The API server refuses a port outside 1 to 65535. The operator refuses the
+ports it assigns to other server listeners, whether or not the cluster turns
+that listener on: 4316 (health), 4317 (gRPC), 4318 (HTTP) and 4319 (fragment).
+The cluster then reports `Degraded=True` with reason
+`AdminListenerPortInvalid` and a message that names the port and what uses it.
+Until you change the port the operator applies nothing for that cluster, and
+its running Deployments stay as they are.
+
+`ravel-cli cluster status` needs no listener: it reads the worker records and
+claims from the bucket. It runs under the Admin storage role, which the operator
+does not provision. See
 [who maintains a bucket](operations/maintenance.md#who-maintains-a-bucket).
 
-If you write the server Deployment yourself, expose the listener inside the
-cluster only:
+If you write the server Deployment yourself, you can bind loopback and use
+`kubectl port-forward` in the same way. To let other pods read the route, expose
+the listener inside the cluster only:
 
 - Bind a non-loopback address, such as `--admin-listener 0.0.0.0:4320`, on a
   port that no other listener of the pod uses. Another pod cannot reach a
