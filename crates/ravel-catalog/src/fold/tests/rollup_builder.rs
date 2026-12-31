@@ -1,6 +1,6 @@
 //! `Catalog::build_rollups`: which days it builds, what it names, and what it
 //! costs. The tests that need ingest, compaction, erasure or a query are
-//! `crates/ravel-sim/tests/rollup_pass_e2e.rs`.
+//! in `crates/ravel-sim/tests`.
 
 use std::future::Future;
 use std::pin::Pin;
