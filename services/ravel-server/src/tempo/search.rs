@@ -47,6 +47,7 @@ const NS_PER_MS: i64 = 1_000_000;
 #[derive(Serialize)]
 struct SearchResponse {
     traces: Vec<TraceJson>,
+    #[serde(skip)]
     metrics: Metrics,
 }
 
