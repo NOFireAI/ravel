@@ -78,7 +78,7 @@
 //! Federated runs join the same k-way merge the local fetch feeds, keyed by
 //! `(series_id, ts)`. Within one cluster, two samples at the same
 //! `(series_id, ts)` resolve under the deterministic total order in
-//! `is_greater` (`created_unix_ns`, `writer_epoch`, `writer_seq`, in-page
+//! `serves_over` (`created_unix_ns`, `writer_epoch`, `writer_seq`, in-page
 //! index) -- a globally meaningful order because those provenance fields are
 //! assigned by one cluster's writers.
 //!
