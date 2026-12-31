@@ -7,7 +7,7 @@ record for gateway processes under a new key prefix, and one new flag.
 Migration class C (ADR-0066 decision 4), additive. Two IAM templates change.
 Epic #5812.
 
-Amends: ADR-0055 (the Gateway and Maintain templates, `sys/gateway/workers/`, when implemented), ADR-0065 (decision 1, the heartbeat payload, when implemented), ADR-0066 (a `GatewayHeartbeat` row in the R1 table, when implemented), ADR-1918 (decision 1, the record object, when implemented), ADR-3130 (decisions 2 and 4, when implemented), ADR-5647 (decisions 2 and 3, Consequences, when implemented)
+Amends: ADR-0055 (the Gateway and Maintain templates, `sys/gateway/workers/`, when implemented), ADR-0065 (decision 1, the heartbeat payload, when implemented), ADR-0066 (a `GatewayHeartbeat` row in the R1 table, when implemented), ADR-1918 (decision 1, the record object, when implemented), ADR-3130 (decisions 2 and 4, when implemented), ADR-5647 (decisions 2, 3, 5, 7 and 8, Consequences, when implemented)
 
 ## Context
 
@@ -24,7 +24,7 @@ statement below was read from the tree at `69932f27c`.
 1. **A maintain reader that holds keys admits `format_version` 2 only.**
    `decode_record` returns `missing_mac` for any other version
    (`crates/ravel-fleet/src/worker_set.rs:582-585`). The check is the same in
-   the last release (`v0.40.0`, `worker_set.rs:659`). A reader with no keys,
+   the last release (`v0.41.0`, `worker_set.rs:583`). A reader with no keys,
    which is `ravel-cli` without `--maintain-key-file`, checks no version
    (`worker_set.rs:582`). The heartbeat task and scrub both use this decoder
    (`services/ravel-server/src/maintain.rs:2458`,
@@ -126,7 +126,11 @@ The reader decides membership first, from fields 1 to 5 alone, exactly as
 today. Only then does it look at the block:
 
 - no `info`: the row has no version, mode or address;
-- `info` with a good `info_mac` and `info_version` 1: the row carries them;
+- `info` with `info_version` 1 and an `info_mac` that a key of the reader
+  verifies: the row carries them;
+- `info` with `info_version` 1 and a reader that holds no key: the row
+  carries them too, under the `verified: false` that the row has already
+  (ADR-5647 decision 7), and `info_rejected` is not set;
 - anything else: the row carries none of them and `info_rejected: true`.
 
 A bad block does not reject the record, and no reject counter counts it.
@@ -168,9 +172,21 @@ has no deadline of its own.
   task is at most one interval later. Neither release waits for the window,
   so the two do not disagree on owners for 180 s.
 
-A task that outlives its join bound could still be working a unit when a
-sibling takes it. That is the overlap ADR-0065 decision 1 already accepts
-for a slow worker. If
+The write runs inside the drain that `--shutdown-timeout` bounds
+(`lib.rs:2044`). Today the joins of the three tasks have no bound of their
+own (`maintain.rs:1877-1884`), and the loop sees the shutdown only between
+cycles, so a stop during a long cycle would use up the whole drain and the
+write would not be attempted. The three joins therefore get a shared
+deadline that leaves one `heartbeat_stop_budget` before the outer one. When
+it passes, the joins are abandoned with a warning, the heartbeat task is
+stopped so that it cannot write a later live stamp, and the drained stamp is
+written. The total stays inside `--shutdown-timeout`, so the grace-period sum
+that `default_shutdown_timeout_is_below_the_kubernetes_grace_period` pins
+does not change.
+
+An abandoned task could still be working a unit when a sibling takes it, until
+the process exits. That is the overlap ADR-0065 decision 1 already accepts
+for a slow worker. If an earlier step of the drain uses up the time, if
 the write is cut off, or the process crashes, nothing changes from today: the
 member is `stale` after 180 s and its key is reaped after 360 s. `drained` is
 shown only while the key's modification time is inside the window, as
@@ -198,7 +214,8 @@ The four record fields, their claim and `protocol_version` do not change. A
 released reader ignores both members and verifies `mac` as before (Context
 4), by serde's default for a struct that denies no unknown field. That is
 read from the code and not pinned, so the first implementation task adds a
-test that decodes a release N object through the `v0.40.0` envelope shape,
+test that decodes a release N object through the envelope shape of the last
+release before N (`v0.41.0` when this was written),
 and the writer does not land before it passes. `started_unix_ns` keeps its
 name and stays the heartbeat stamp: it is in the claim, and renaming it or
 adding a field to the claim is `bad_mac` on every released reader. A drained
@@ -329,13 +346,19 @@ only tests parse an answer. A field with no value is left out, as today
 - `responder` gains `advertised_address`.
 - A `maintain_workers` row gains `version`, `mode`, `advertised_address` and
   `info_rejected`, and the state `drained`. A record written by release N-1,
-  and a key not fetched, has none of the first three.
+  and a key not fetched, has none of the first three. A `drained` row leaves
+  out `heartbeat_unix_ns` and `age_ns`, as a drained query row does, so
+  `age_ns` becomes optional in this row type.
 - A `query_workers` row gains `started_unix_ns` (the process start),
   `version`, `mode` and `info_rejected`.
-- A new section `gateways`: rows of `id`, `state` (`live`, `drained`,
-  `stale`), `verified`, `started_unix_ns`, `heartbeat_unix_ns`, `version`,
-  `mode`, `advertised_address`, and `rejects`. The command fills it. The
-  route returns it `unavailable` with the new reason `admin_role_only`.
+- A new section `gateways`: `liveness_window_ns`, `rejects`, and rows of
+  `id`, `state` (`live`, `drained`, `stale`), `verified`, `started_unix_ns`,
+  `heartbeat_unix_ns`, `last_modified_unix_ns`, `age_ns`, `version`, `mode`
+  and `advertised_address`. As in the other two registries, a key whose
+  modification time is past the window is not fetched: its row is `stale` and
+  has only `id`, `last_modified_unix_ns` and the age since then. The command
+  fills the section. The route returns it `unavailable` with the new reason
+  `admin_role_only`.
 - `ownership` gains the reason `cycle_panicked`. Today a discovery cycle that
   panics publishes nothing, so the section keeps its status and only `age_ns`
   grows (ADR-5647, as-built amendment, decision 5). With schema 2 such a cycle
@@ -407,14 +430,19 @@ only tests parse an answer. A field with no value is left out, as today
 - Two IAM templates and `deploy/iam/README.md` change. A deployment that
   does not apply them gets no gateway rows and a warning in the gateway log.
 - Each gateway issues one PUT per 60 s. One maintain process issues one more
-  LIST per maintenance pass. Heartbeat and registry read counts for maintain
+  LIST per maintenance pass. `ravel-cli cluster status` issues the LIST pages
+  of `sys/gateway/workers/` and one GET for each key inside the liveness
+  window, on top of the count ADR-5647 decision 8 gives. The route still
+  issues none. Heartbeat and registry read counts for maintain
   and query workers do not change; tests pin them as ADR-5647 decision 8
   does.
 - Tests: property tests for both decoders with and without the block and
   with a corrupt one; a released-shape fixture (fields 1 to 5 only) that a
   release N reader admits; a record with the block that a reader built
-  without fields 6 and 7 admits; the drained stamp on both paths, and no
-  drained write after a caught panic.
+  without fields 6 and 7 admits; a reader with no key, which shows the block
+  and sets no `info_rejected`; the drained stamp on both paths, including a
+  stop during a cycle that outlasts the join deadline, and no drained write
+  after a caught panic.
 - Docs updated with the code: `docs/catalog-and-mvcc.md` (both records, the
   new prefix), `docs/compatibility.md`, `docs/reference/http-api.md`,
   `docs/reference/ravel-server-flags.md`,
