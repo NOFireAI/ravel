@@ -354,8 +354,10 @@ pub struct IngestMetrics {
     stale_provisioning_flushes: AtomicU64,
     /// Flushes routed on a last-known-good provisioning view past the refresh
     /// interval `C`, inside the bounded grace window, because the
-    /// provisioning re-read could not complete but the cached view's validity
+    /// provisioning re-read failed, was backed off, or was still running
+    /// `STALE_VIEW_READ_WAIT` after it started, and the cached view's validity
     /// horizon had not been crossed (`GenerationSwitch::try_grace_extend`).
+    /// Counts writes, once each.
     /// Degraded, not failed: distinct from `stale_provisioning_flushes`, which
     /// counts a flush that failed closed outright. A sustained rise here means
     /// the store is slow/throttled and this router is degraded-but-available

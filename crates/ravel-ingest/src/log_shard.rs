@@ -1416,8 +1416,7 @@ impl LogFlushCtx {
         // 3) once per object and hand it to the writer. An empty list leaves the
         // object without a POSTINGS section, which is always legal (decision 5).
         //
-        // Cache-aside over the durable per-tenant override (ADR-0079), the same
-        // two-step dance `log_router.rs::active_set` uses: a sync fast path on a
+        // Cache-aside over the durable per-tenant override (ADR-0079): a sync fast path on a
         // fresh cached entry, else an async single-GET refresh installed and
         // proceeded on. `now_ns` is the flush's own pinned `flush_open_ns`
         // (log_shard.rs's pinned-identity contract forbids re-reading the clock

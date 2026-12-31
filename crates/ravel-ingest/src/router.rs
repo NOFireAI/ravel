@@ -21,7 +21,7 @@ use crate::error::WriteError;
 use crate::format_floor::{FormatFamily, FormatFloorPolicy};
 use crate::generation::{
     BucketCompatCache, DEFAULT_REFRESH_INTERVAL_NS, FlushScope, GenerationSwitch, LiveSender,
-    Routed, SwitchScope, ViewRead,
+    SwitchScope, WriteRoute,
 };
 use crate::metrics::{IngestMetrics, IngestMetricsSnapshot};
 use crate::pending_ack::{PendingAckBudget, PendingAckPermit};
@@ -756,43 +756,25 @@ impl IngestRouter {
         }
     }
 
-    /// Resolve the tenant's active shard-actor set for a write at `now_ns`,
-    /// re-reading the provisioning record when the cached view is older than the
-    /// refresh interval `C` (ADR-0052 section 3). When the re-read cannot
-    /// complete, falls back to [`GenerationSwitch::try_grace_extend`]'s bounded
-    /// grace window before failing closed: continuing on the
-    /// last-known-good view is only safe while that method's horizon predicate
-    /// holds, so a genuinely unknowable generation change still fails the flush
-    /// exactly as before.
+    /// Resolve the tenant's active shard-actor set for a write at `now_ns`
+    /// through [`GenerationSwitch::route_write`], which says when the write
+    /// waits for a re-read of the provisioning record, when it routes on the
+    /// cached view, and when it is refused (ADR-0052 section 3). This counts
+    /// the write once: as grace-extended, or as refused.
     async fn active_set(
         &self,
         tenant: ravel_types::TenantHash,
         now_ns: i64,
     ) -> Result<Arc<Vec<ShardHandle>>, WriteError> {
-        match self.switch.route_cached(tenant, now_ns) {
-            Routed::Fresh(set) => Ok(set),
-            Routed::Stale => {
-                // Inside a read backoff window no GET is issued; the grace
-                // window still applies before the write is refused.
-                match self
-                    .switch
-                    .read_view(self.store.as_ref(), self.signal, tenant, now_ns)
-                    .await
-                {
-                    ViewRead::Loaded(view) => Ok(self.switch.refresh_view(tenant, view, now_ns)),
-                    ViewRead::Failed | ViewRead::BackedOff => {
-                        match self.switch.try_grace_extend(tenant, now_ns) {
-                            Some(set) => {
-                                self.metrics.record_grace_extended_stale_flush();
-                                Ok(set)
-                            }
-                            None => {
-                                self.metrics.record_stale_provisioning_flush();
-                                Err(WriteError::StaleProvisioningView)
-                            }
-                        }
-                    }
-                }
+        match self.switch.route_write(tenant, now_ns).await {
+            WriteRoute::View(set) => Ok(set),
+            WriteRoute::Grace(set) => {
+                self.metrics.record_grace_extended_stale_flush();
+                Ok(set)
+            }
+            WriteRoute::Refused => {
+                self.metrics.record_stale_provisioning_flush();
+                Err(WriteError::StaleProvisioningView)
             }
         }
     }
@@ -1037,9 +1019,9 @@ impl IngestRouter {
         self.stage_timings
             .record(MetricStage::Admit, admit_start.elapsed());
 
-        // Route this write against the tenant's current generation view,
-        // re-reading the provisioning record when the cache is older than `C`
-        // and failing closed if that read cannot complete (ADR-0052 section 3).
+        // Route this write against the tenant's current generation view. On a
+        // cached view older than `C` this can wait for a provisioning read
+        // (`GenerationSwitch::route_write`), holding the charge taken above.
         #[cfg(feature = "stage-timing")]
         let route_start = std::time::Instant::now();
         let tenant_hash = tenant.hash();
@@ -1820,6 +1802,47 @@ mod tests {
         let snapshot = router.metrics_snapshot();
         assert_eq!(snapshot.stale_provisioning_flushes, 1);
         assert_eq!(snapshot.grace_extended_stale_flushes, 1);
+    }
+
+    /// Issue #5817, the metrics side of
+    /// `log_router::tests::a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window() {
+        use crate::generation::STALE_VIEW_READ_WAIT;
+
+        let tenant = TenantId::new("acme");
+        let key = ravel_catalog::provisioning_key(&tenant.hash(), Signal::Metrics);
+        let (store, gate) = crate::read_backoff::silent_get_store(&key, 0);
+        let base_hour = crate::config::MIN_PLAUSIBLE_INGEST_CLOCK_NS / NS_PER_HOUR + 10;
+        let t0 = base_hour * NS_PER_HOUR;
+        let stale = t0 + DEFAULT_REFRESH_INTERVAL_NS + 1;
+        let router = IngestRouter::new(
+            IngestConfig {
+                shard_count: 4,
+                ..IngestConfig::default()
+            },
+            store.clone(),
+            Signal::Metrics,
+            Arc::new(FrozenClock(AtomicI64::new(stale))),
+            Arc::new(PendingAckBudget::new(0)),
+        );
+        router.refresh_generations(tenant.hash(), vec![], t0);
+
+        for (writes, waits) in [(1, STALE_VIEW_READ_WAIT), (2, Duration::ZERO)] {
+            let start = tokio::time::Instant::now();
+            let write = buffered_write(&router, &tenant, stale);
+            tokio::time::timeout(100 * STALE_VIEW_READ_WAIT, write)
+                .await
+                .expect("the unanswered GET held the write")
+                .expect("inside the grace window the write is acknowledged");
+            // hygiene-allow: wall-clock -- `start` is tokio's paused clock.
+            assert_eq!(start.elapsed(), waits, "write {writes}");
+            assert_eq!(gate.held_count(), 1, "one GET, still unanswered");
+            let snapshot = router.metrics_snapshot();
+            assert_eq!(snapshot.grace_extended_stale_flushes, writes);
+            assert_eq!(snapshot.stale_provisioning_flushes, 0);
+        }
+        assert_eq!(store.sequence_progress(0), 0, "no GET was ever answered");
     }
 
     /// A one-shard router whose shard's mailbox holds one message and never

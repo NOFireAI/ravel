@@ -28,7 +28,7 @@ use crate::deferral::DeferralCapFlag;
 use crate::format_floor::{FormatFamily, FormatFloorPolicy};
 use crate::generation::{
     BucketCompatCache, DEFAULT_REFRESH_INTERVAL_NS, FlushScope, GenerationSwitch, LiveSender,
-    Routed, SwitchScope, ViewRead,
+    SwitchScope, WriteRoute,
 };
 use crate::indexed_fields::IndexedFieldsOverlay;
 use crate::log_error::LogWriteError;
@@ -507,48 +507,25 @@ impl LogIngestRouter {
         self.metrics.condemned_shards() == 0
     }
 
-    /// Resolve the tenant's active shard-actor set for a write at `now_ns`,
-    /// re-reading the provisioning record when the cached view is older than the
-    /// refresh interval `C` (ADR-0052 section 3). When the re-read cannot
-    /// complete, falls back to [`GenerationSwitch::try_grace_extend`]'s bounded
-    /// grace window before failing closed: continuing on the
-    /// last-known-good view is only safe while that method's horizon predicate
-    /// holds, so a genuinely unknowable generation change still fails the flush
-    /// exactly as before.
+    /// Resolve the tenant's active shard-actor set for a write at `now_ns`
+    /// through [`GenerationSwitch::route_write`], which says when the write
+    /// waits for a re-read of the provisioning record, when it routes on the
+    /// cached view, and when it is refused (ADR-0052 section 3). This counts
+    /// the write once: as grace-extended, or as refused.
     async fn active_set(
         &self,
         tenant: ravel_types::TenantHash,
         now_ns: i64,
     ) -> Result<Arc<Vec<LogShardHandle>>, LogWriteError> {
-        match self.switch.route_cached(tenant, now_ns) {
-            Routed::Fresh(set) => Ok(set),
-            Routed::Stale => {
-                // Inside a read backoff window no GET is issued; the grace
-                // window still applies before the write is refused.
-                match self
-                    .switch
-                    .read_view(
-                        self.store.as_ref(),
-                        ravel_types::Signal::Logs,
-                        tenant,
-                        now_ns,
-                    )
-                    .await
-                {
-                    ViewRead::Loaded(view) => Ok(self.switch.refresh_view(tenant, view, now_ns)),
-                    ViewRead::Failed | ViewRead::BackedOff => {
-                        match self.switch.try_grace_extend(tenant, now_ns) {
-                            Some(set) => {
-                                self.metrics.record_grace_extended_stale_flush();
-                                Ok(set)
-                            }
-                            None => {
-                                self.metrics.record_stale_provisioning_flush();
-                                Err(LogWriteError::StaleProvisioningView)
-                            }
-                        }
-                    }
-                }
+        match self.switch.route_write(tenant, now_ns).await {
+            WriteRoute::View(set) => Ok(set),
+            WriteRoute::Grace(set) => {
+                self.metrics.record_grace_extended_stale_flush();
+                Ok(set)
+            }
+            WriteRoute::Refused => {
+                self.metrics.record_stale_provisioning_flush();
+                Err(LogWriteError::StaleProvisioningView)
             }
         }
     }
@@ -683,9 +660,9 @@ impl LogIngestRouter {
         self.stage_timings
             .record(LogStage::Admit, admit_start.elapsed());
 
-        // Route against the tenant's current generation view, re-reading the
-        // provisioning record when the cache is older than `C` and failing
-        // closed if that read cannot complete (ADR-0052 section 3).
+        // Route against the tenant's current generation view. On a cached view
+        // older than `C` this can wait for a provisioning read
+        // (`GenerationSwitch::route_write`), holding the charge taken above.
         #[cfg(feature = "stage-timing")]
         let route_start = std::time::Instant::now();
         let tenant_hash = tenant.hash();
@@ -872,8 +849,8 @@ impl LogIngestRouter {
         // condition also notes the shards it was dispatched to, for the marker
         // property (`idempotency::receipt_commits_are_durable`); a failed
         // request writes no marker. The default build compiles the assertion
-        // out, leaving `tenant_hash` unread.
-        let _ = tenant_hash;
+        // out, leaving `tenant_hash` and the router's store unread.
+        let _ = (tenant_hash, &self.store);
         ravel_invariant::inv_sometimes!(
             {
                 if first_error.is_none() {
@@ -1925,6 +1902,7 @@ mod tests {
     use ravel_types::logstream::AttrValue;
 
     use super::*;
+    use crate::generation::STALE_VIEW_READ_WAIT;
 
     /// Nanoseconds per unix hour, matching `generation.rs`'s private constant
     /// of the same value (`activation_hour`'s unit).
@@ -2140,6 +2118,346 @@ mod tests {
         let snapshot = router.metrics.snapshot();
         assert_eq!(snapshot.stale_provisioning_flushes, 1);
         assert_eq!(snapshot.grace_extended_stale_flushes, 1);
+    }
+
+    /// A clock whose reading a test sets.
+    struct SetClock(std::sync::atomic::AtomicI64);
+    impl Clock for SetClock {
+        fn now_ns(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A log router on a [`SetClock`], its store and gate, and one tenant.
+    struct SilentRig {
+        router: LogIngestRouter,
+        store: Arc<FaultStore<MemoryStore>>,
+        gate: ravel_object_store::fault::GateHandle,
+        clock: Arc<SetClock>,
+        tenant: ravel_types::TenantId,
+    }
+
+    /// When every [`SilentRig`] refreshed its cached view, on an hour boundary.
+    const REFRESHED_NS: i64 = crate::config::MIN_PLAUSIBLE_INGEST_CLOCK_NS + 10 * NS_PER_HOUR;
+
+    impl SilentRig {
+        /// A tenant with no cached view, at [`REFRESHED_NS`], whose provisioning
+        /// GETs are held and, once released, fail the first `faults` times.
+        fn new(faults: usize) -> Self {
+            let tenant = ravel_types::TenantId::new("acme");
+            let key = ravel_catalog::provisioning_key(&tenant.hash(), ravel_types::Signal::Logs);
+            let (store, gate) = crate::read_backoff::silent_get_store(&key, faults);
+            let clock = Arc::new(SetClock(std::sync::atomic::AtomicI64::new(REFRESHED_NS)));
+            let router = LogIngestRouter::new(
+                IngestConfig {
+                    shard_count: 4,
+                    ..IngestConfig::default()
+                },
+                store.clone(),
+                clock.clone(),
+                Arc::new(PendingAckBudget::new(0)),
+            );
+            SilentRig {
+                router,
+                store,
+                gate,
+                clock,
+                tenant,
+            }
+        }
+
+        /// A view refreshed at [`REFRESHED_NS`] is cached, and `now_ns` is now.
+        fn with_view(self, now_ns: i64) -> Self {
+            self.router
+                .refresh_generations(self.tenant.hash(), vec![], REFRESHED_NS);
+            self.set_now(now_ns);
+            self
+        }
+
+        /// A cached view older than the refresh interval, inside its horizon.
+        fn stale(faults: usize) -> Self {
+            Self::new(faults).with_view(REFRESHED_NS + DEFAULT_REFRESH_INTERVAL_NS + 1)
+        }
+
+        fn set_now(&self, now_ns: i64) {
+            self.clock.0.store(now_ns, Ordering::SeqCst);
+        }
+
+        async fn write(&self) -> Result<LogWriteReceipt, LogWriteError> {
+            self.router
+                .write(
+                    self.tenant.clone(),
+                    vec![silent_store_record()],
+                    WriteMode::Buffered,
+                    Duration::from_secs(1),
+                )
+                .await
+        }
+
+        /// [`Self::write`], which must end while the GET is unanswered, and
+        /// the paused time it took.
+        async fn timed_write(&self) -> (Result<LogWriteReceipt, LogWriteError>, Duration) {
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(100 * STALE_VIEW_READ_WAIT, self.write())
+                .await
+                .expect("the unanswered GET held the write");
+            (result, start.elapsed())
+        }
+
+        /// Provisioning GETs issued: those held and those released.
+        fn gets_issued(&self) -> u64 {
+            self.gate.held_count() as u64 + self.store.sequence_progress(0)
+        }
+
+        fn release_the_get(&self) {
+            let held = self.gate.held();
+            assert_eq!(held.len(), 1, "one provisioning GET in flight");
+            assert!(self.gate.release(held[0]));
+        }
+
+        /// Records the shard actors took, once they have emptied their
+        /// mailboxes.
+        async fn buffered_records(&self) -> u64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.router.metrics_snapshot().buffered_records_total
+        }
+
+        /// Writes `(routed on grace, refused)`.
+        fn counted(&self) -> (u64, u64) {
+            let snapshot = self.router.metrics_snapshot();
+            (
+                snapshot.grace_extended_stale_flushes,
+                snapshot.stale_provisioning_flushes,
+            )
+        }
+    }
+
+    fn silent_store_record() -> NormalizedLogRecord {
+        let res = vec![("host".to_string(), AttrValue::Str("h0".to_string()))];
+        NormalizedLogRecord {
+            stream_id: ravel_types::logstream::log_stream_id(&res, "scope", "", &[]),
+            stream_attrs: stream_attrs_bytes(&res, "scope", "", &[]).into(),
+            ts_ns: REFRESHED_NS,
+            observed_ts_ns: REFRESHED_NS,
+            severity_num: 9,
+            severity_text: String::new(),
+            body: "b".to_string(),
+            trace_id: None,
+            span_id: None,
+            flags: 0,
+            attrs: Vec::new(),
+        }
+    }
+
+    /// Issue #5817: a provisioning GET that gets no answer delays a write on a
+    /// stale view inside its grace window by [`STALE_VIEW_READ_WAIT`] and no
+    /// more, and the write is counted once as grace-extended. A write that
+    /// joins the read part way through waits only for what is left of the
+    /// bound, and one that joins it after the bound does not wait. None of them
+    /// issues a second GET.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window() {
+        const PART: Duration = Duration::from_millis(100);
+        let rig = SilentRig::stale(0);
+        let late = async {
+            tokio::time::sleep(PART).await;
+            rig.timed_write().await
+        };
+        let ((first, first_took), (joined, joined_took)) = tokio::join!(rig.timed_write(), late);
+        first.expect("inside the grace window the write is acknowledged");
+        joined.expect("inside the grace window the write is acknowledged");
+        assert_eq!(first_took, STALE_VIEW_READ_WAIT);
+        assert_eq!(joined_took, STALE_VIEW_READ_WAIT - PART);
+        assert_eq!(rig.gate.held_count(), 1, "the GET is still unanswered");
+        assert_eq!(rig.gets_issued(), 1);
+        assert_eq!(rig.counted(), (2, 0));
+
+        tokio::time::sleep(PART).await;
+        let (after, took) = rig.timed_write().await;
+        after.expect("inside the grace window the write is acknowledged");
+        assert_eq!(took, Duration::ZERO, "the read is already past the bound");
+        assert_eq!(rig.gets_issued(), 1, "it joined the read in flight");
+        assert_eq!(rig.counted(), (3, 0));
+        assert_eq!(rig.buffered_records().await, 3);
+    }
+
+    /// With no view it may route on, a write waits for the silent GET, here for
+    /// ten times the bound, and is refused only once that GET has failed.
+    async fn waits_for_the_read_and_is_refused(rig: SilentRig) {
+        let mut write = Box::pin(rig.write());
+        let waited = tokio::time::timeout(10 * STALE_VIEW_READ_WAIT, write.as_mut()).await;
+        assert!(waited.is_err(), "routed or refused while the read runs");
+        assert_eq!(rig.gets_issued(), 1);
+        assert_eq!(rig.counted(), (0, 0));
+        rig.release_the_get();
+        assert!(matches!(
+            write.await,
+            Err(LogWriteError::StaleProvisioningView)
+        ));
+        assert_eq!(rig.gets_issued(), 1);
+        assert_eq!(
+            rig.store
+                .fault_count(Op::Get, ravel_object_store::fault::FaultKind::Transient),
+            1
+        );
+        assert_eq!(rig.counted(), (0, 1));
+        assert_eq!(rig.buffered_records().await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn past_the_horizon_a_write_waits_for_a_silent_provisioning_read() {
+        let rig = SilentRig::new(16).with_view(REFRESHED_NS + 2 * NS_PER_HOUR);
+        waits_for_the_read_and_is_refused(rig).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_no_cached_view_a_write_waits_for_a_silent_provisioning_read() {
+        waits_for_the_read_and_is_refused(SilentRig::new(16)).await;
+    }
+
+    /// A read that ends more than the refresh interval after it was issued
+    /// installs a view that is already stale. The write that waited for it
+    /// routes on it by the grace rule, or is refused once that view is past its
+    /// horizon too, and starts no second read in either case.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_outlives_the_refresh_interval_is_not_repeated() {
+        for (read_took_ns, routed) in [
+            (DEFAULT_REFRESH_INTERVAL_NS + 1, true),
+            (2 * NS_PER_HOUR, false),
+        ] {
+            let rig = SilentRig::new(0);
+            let mut write = Box::pin(rig.write());
+            let waited = tokio::time::timeout(2 * STALE_VIEW_READ_WAIT, write.as_mut()).await;
+            assert!(waited.is_err(), "there is no view to route on yet");
+            rig.set_now(REFRESHED_NS + read_took_ns);
+            rig.release_the_get();
+            assert_eq!(write.await.is_ok(), routed, "{read_took_ns}");
+            assert_eq!(rig.gets_issued(), 1);
+            assert_eq!(rig.counted(), if routed { (1, 0) } else { (0, 1) });
+        }
+    }
+
+    /// With a store that answers, the first write after the refresh interval
+    /// waits for the re-read and routes on the generation it finds, not on the
+    /// cached one, and is not counted as grace-extended.
+    #[tokio::test(start_paused = true)]
+    async fn with_a_healthy_store_a_stale_view_routes_on_the_new_generation() {
+        const ANSWERED_AFTER: Duration = Duration::from_millis(249);
+        let rig = SilentRig::stale(0);
+        let hour = u32::try_from(REFRESHED_NS / NS_PER_HOUR).expect("hour");
+        ravel_catalog::validate_or_adopt(
+            rig.store.inner(),
+            &rig.tenant.hash(),
+            ravel_types::Signal::Logs,
+            4,
+            1,
+            ravel_catalog::AbsentPolicy::CreateFromConfig,
+        )
+        .await
+        .expect("provision");
+        ravel_catalog::append_generation(
+            rig.store.inner(),
+            &rig.tenant.hash(),
+            ravel_types::Signal::Logs,
+            8,
+            hour,
+            REFRESHED_NS - 2 * NS_PER_HOUR,
+        )
+        .await
+        .expect("append generation 1");
+
+        let answer = async {
+            tokio::time::sleep(ANSWERED_AFTER).await;
+            rig.release_the_get();
+        };
+        let ((written, took), ()) = tokio::join!(rig.timed_write(), answer);
+        written.expect("routed");
+        assert_eq!(took, ANSWERED_AFTER);
+        assert_eq!(rig.router.peek_shard_count(rig.tenant.hash()), Some(8));
+        let shard = shard_for_log(&silent_store_record().stream_id, 8);
+        assert_ne!(shard, shard_for_log(&silent_store_record().stream_id, 4));
+        let enqueued: Vec<(u32, u64)> = rig
+            .router
+            .metrics()
+            .shard_skew_by_shard()
+            .into_iter()
+            .map(|(shard, stats)| (shard, stats.messages_enqueued))
+            .filter(|(_, messages)| *messages > 0)
+            .collect();
+        assert_eq!(enqueued, vec![(shard, 1)]);
+        assert_eq!(rig.counted(), (0, 0));
+        assert_eq!(rig.gets_issued(), 1);
+    }
+
+    /// 32 writes that find the view stale at once share one GET, whether it is
+    /// answered or not.
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_writes_on_a_stale_view_issue_one_provisioning_get() {
+        const WRITES: usize = 32;
+        for answered in [false, true] {
+            let rig = SilentRig::stale(0);
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_eq!(rig.gate.held_count(), 1, "GETs in flight");
+                if answered {
+                    rig.release_the_get();
+                }
+            };
+            let writes = futures::future::join_all((0..WRITES).map(|_| rig.timed_write()));
+            let (written, ()) = tokio::join!(writes, answer);
+            assert!(
+                written.iter().all(|(result, _)| result.is_ok()),
+                "{written:?}"
+            );
+            assert_eq!(rig.gets_issued(), 1);
+            let on_grace = if answered { 0 } else { WRITES as u64 };
+            assert_eq!(rig.counted(), (on_grace, 0));
+        }
+    }
+
+    /// The read belongs to the tenant, not to the write that started it: a
+    /// client that goes away leaves it running, and the next write routes on
+    /// the view it installed without a GET of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_write_does_not_cancel_the_provisioning_read() {
+        let rig = SilentRig::stale(0);
+        let gone = tokio::time::timeout(Duration::from_millis(1), rig.write()).await;
+        assert!(gone.is_err(), "the write was waiting when it was dropped");
+        rig.release_the_get();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            rig.router.peek_shard_count(rig.tenant.hash()).is_some(),
+            "the read installed its view"
+        );
+
+        let (written, took) = rig.timed_write().await;
+        written.expect("routed on the installed view");
+        assert_eq!(took, Duration::ZERO);
+        assert_eq!(rig.gets_issued(), 1);
+        assert_eq!(rig.counted(), (0, 0));
+    }
+
+    /// Inside the read backoff window a write on a stale view issues no GET and
+    /// does not wait: the grace rule decides at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_inside_the_read_backoff_window_does_not_wait() {
+        let rig = SilentRig::stale(16);
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            rig.release_the_get();
+        };
+        let ((first, took), ()) = tokio::join!(rig.timed_write(), answer);
+        first.expect("the failed read leaves the grace window");
+        assert_eq!(
+            took,
+            Duration::from_millis(1),
+            "it does not wait out the bound"
+        );
+        let (second, took) = rig.timed_write().await;
+        second.expect("inside the grace window");
+        assert_eq!(took, Duration::ZERO);
+        assert_eq!(rig.gets_issued(), 1);
+        assert_eq!(rig.counted(), (2, 0));
     }
 
     /// Issue #389 regression, driven through the real charge path

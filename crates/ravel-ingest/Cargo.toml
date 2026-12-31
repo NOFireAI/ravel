@@ -90,7 +90,9 @@ ravel-sql = { path = "../ravel-sql", version = "0.41.0" }
 # Match ravel-sql's datafusion pin exactly (same arrow line) so the test's
 # SessionContext/collect interop with ravel-sql's plan types.
 datafusion = { version = "55.2", default-features = false, features = ["sql"] }
-tokio = { workspace = true }
+# test-util: `start_paused` tests pin how long a write waits for a provisioning
+# read.
+tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 proptest = { workspace = true }
 # Captures the once-per-refresh unresolved-layout warning in

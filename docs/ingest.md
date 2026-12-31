@@ -264,31 +264,57 @@ generation-versioned per (tenant, signal) in the provisioning record
 generation's set and routes subsequent writes to it while the old set keeps
 draining and flushing under its original shard indices; no data is moved or
 re-keyed. A router routes on its cached generation view while it is younger than
-the refresh interval `C` (default 60s<!-- pin: const:ingest.provisioning_refresh_interval -->); once older, it re-reads the provisioning
-record before routing and fails the flush closed (typed error, the
-`ravel_ingest_stale_provisioning_flushes_total` counter) if that re-read cannot
-complete, so it never routes on a stale view. Operators append a generation with
+the refresh interval `C` (default 60s<!-- pin: const:ingest.provisioning_refresh_interval -->); once older, a write has the
+provisioning record re-read, and is refused (typed error, the
+`ravel_ingest_stale_provisioning_flushes_total` counter) if that gives it no
+view the next section lets it route on. Operators append a generation with
 `ravel-cli provision reshard`; the record enforces the append-only,
 future-activation mutation model. See ADR-0052 for the full design.
 
 #### Bounded grace window on a stuck re-read
 
 Fail-closed staleness has an availability failure mode: if the store is slow
-or unreachable for longer than `C`, every re-read attempt fails and the router
-fails every subsequent flush closed for as long as that lasts -- under
+or unreachable for longer than `C`, no re-read succeeds and the router
+would refuse or hold every write for as long as that lasts -- under
 sustained store latency, a total ingest outage rather than a degraded one.
-`GenerationSwitch::try_grace_extend` bounds that cost. When a re-read cannot
-complete, the router does not immediately fail the flush; it asks the switch
-whether continuing to route on the last-known-good cached view is still
-provably correct. Continue-on-stale is safe only when the cached generation's
-validity horizon has not been crossed AND no pending generation change is
+`GenerationSwitch::try_grace_extend` bounds that cost: it says whether
+continuing to route on the last-known-good cached view is still provably
+correct. `GenerationSwitch::route_write` asks it, for all three signals, in
+this order:
+
+1. A write that finds a view younger than `C` routes on it and waits for no
+   read.
+2. A write that finds no view, or an older one, joins the provisioning read in
+   flight for its tenant and signal, or starts one. There is one such read at a
+   time, shared with the flush-open check below. It runs in its own task, so a
+   client that disconnects does not cancel it for the others.
+3. The write waits for that read until 250 ms after the read started
+   (`STALE_VIEW_READ_WAIT`), and routes on the view the read installs. The
+   bound counts from the start of the read, not from the arrival of the write:
+   a write that arrives when the read is already older than that goes straight
+   to step 4.
+4. If the read failed, is backed off (next section), or is still running at the
+   bound, the write asks for the grace window, and routes on the cached view if
+   it is granted.
+5. If it is not granted, because no view is cached or the cached one is past the
+   horizon, a write whose read is still running waits for the read to end. The
+   router puts no bound of its own on that wait, and a write sent to
+   ravel-server holds its byte charge meanwhile. The write then routes on the
+   view the read installed, by the same two rules (younger than `C`, or inside
+   its grace window), or is refused with `StaleProvisioningView`. It does not
+   start another read.
+
+The horizon does not depend on why the read is missing: a read that failed and
+one that has not answered leave the router with the same cached view and the
+same bound on what it may have missed. Continue-on-stale is safe only when the
+cached generation's validity horizon has not been crossed AND no pending generation change is
 knowable: concretely, `hour_of(now_ns) < hour_of(view.refreshed_at_ns) +
 min_lead_hours(C)`, where `min_lead_hours(C) = ceil(C) + 1` reuses the ADR's
 own reshard lead-time floor in reverse -- a generation appended after the
 router's last successful refresh cannot activate before that horizon, so a
 cached view is provably still exactly what a fresh read would return for any
 hour strictly before it. Once the horizon is crossed, an unseen append becomes
-possible and the switch returns no set, so the flush fails closed. The
+possible and the switch grants no set, which is step 5 above. The
 horizon is tested where the routed rows' flush can open, not at routing time:
 the switch routes only when `hour_of(now_ns + flush_trigger_age_bound) <
 hour_of(view.refreshed_at_ns) + min_lead_hours(C)`, where
@@ -300,8 +326,10 @@ buffered mode although its undeferred flush trigger would open past the
 horizon, where the scan-set check below holds the flush, and drops it if no
 provisioning read succeeds within the bound of that hold and a read issued
 after the hold was spent failed, or `max_flush_lifetime` more passed with no
-read confirming the view, or a teardown drain did not confirm it, so in the last `flush_trigger_age_bound` before the horizon a write is refused
-with the retryable `StaleProvisioningView` (503) and nothing is buffered. That
+read confirming the view, or a teardown drain did not confirm it, so in the
+last `flush_trigger_age_bound` before the horizon the window is not
+granted, and a write that no re-read helps is refused with the retryable
+`StaleProvisioningView` (503) and nothing of it is buffered. That
 refusal covers only the undeferred trigger. A buffer held below
 `--idle-flush-byte-floor` (the ADR-1737 sub-floor hold, about
 `max_flush_lifetime`, 1 h by default) or whose flush is deferred (by the
@@ -327,11 +355,11 @@ checksum, say) would otherwise be read again on every write for that tenant.
 After a failed re-read the switch records a retry time for the tenant: 1
 second after the failure, doubling on each consecutive failure up to 30
 seconds. A failure counts as consecutive only when its read was issued at or
-after the current retry time: reads already in flight when the window was
-armed, which fail at the same moment, leave the window as it is, so a burst
-of concurrent writes failing once backs off for 1 second, not 30. Until then a write that finds a stale view issues no GET; it still
+after the current retry time. A burst of concurrent writes shares one read, so
+one failure backs off for 1 second, not 30. Until then a write that finds a
+stale view issues no GET and waits for none; it still
 tries the grace window above and otherwise fails closed with
-`StaleProvisioningView` as before. The flush-open background re-read obeys
+`StaleProvisioningView`. The flush-open background re-read obeys
 the same window. A successful read removes the entry, and idle-tenant
 eviction removes one whose last failure is older than the idle threshold, so
 the switch holds an entry only for a tenant whose last read failed.

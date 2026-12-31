@@ -14,8 +14,9 @@
 //! synchronous fast path ([`IndexedFieldsOverlay::fields_for_cached`]) and an
 //! async, caller-driven refresh on a stale/missing entry
 //! ([`IndexedFieldsOverlay::refresh`]), populated lazily the first time a tenant
-//! flushes. [`crate::log_router::LogIngestRouter`]'s `active_set` is the existing
-//! precedent for the two-step dance; `LogFlushCtx::run_flush` follows it.
+//! flushes. [`crate::GenerationSwitch`]'s `route_write` is the existing
+//! precedent for the two-step dance, though a write there joins a read that runs
+//! in its own task; `LogFlushCtx::run_flush` follows it.
 //!
 //! **Failure discipline (ADR-0079 Safety), deliberately unlike
 //! `GenerationSwitch::try_grace_extend`.** A failed `TenantConfig` read or a

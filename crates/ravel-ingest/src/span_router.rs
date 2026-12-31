@@ -26,7 +26,7 @@ use crate::deferral::DeferralCapFlag;
 use crate::format_floor::{FormatFamily, FormatFloorPolicy};
 use crate::generation::{
     BucketCompatCache, DEFAULT_REFRESH_INTERVAL_NS, FlushScope, GenerationSwitch, LiveSender,
-    Routed, SwitchScope, ViewRead,
+    SwitchScope, WriteRoute,
 };
 use crate::pending_ack::{PendingAckBudget, PendingAckPermit};
 use crate::router::WriteMode;
@@ -229,7 +229,6 @@ pub struct SpanIngestRouter {
     /// Shared with every shard actor through a weak [`SwitchScope`], which the
     /// scan-set check at flush open reads (ADR-1642 scan-set amendment).
     switch: Arc<GenerationSwitch<SpanShardHandle>>,
-    store: Arc<dyn ObjectStoreBackend>,
     clock: Arc<dyn Clock>,
     metrics: Arc<SpanIngestMetrics>,
     config: IngestConfig,
@@ -352,7 +351,6 @@ impl SpanIngestRouter {
 
         SpanIngestRouter {
             switch,
-            store,
             clock,
             metrics,
             config,
@@ -474,48 +472,25 @@ impl SpanIngestRouter {
         self.metrics.condemned_shards() == 0
     }
 
-    /// Resolve the tenant's active shard-actor set for a write at `now_ns`,
-    /// re-reading the provisioning record when the cached view is older than the
-    /// refresh interval `C` (ADR-0052 section 3). When the re-read cannot
-    /// complete, falls back to [`GenerationSwitch::try_grace_extend`]'s bounded
-    /// grace window before failing closed: continuing on the
-    /// last-known-good view is only safe while that method's horizon predicate
-    /// holds, so a genuinely unknowable generation change still fails the flush
-    /// exactly as before.
+    /// Resolve the tenant's active shard-actor set for a write at `now_ns`
+    /// through [`GenerationSwitch::route_write`], which says when the write
+    /// waits for a re-read of the provisioning record, when it routes on the
+    /// cached view, and when it is refused (ADR-0052 section 3). This counts
+    /// the write once: as grace-extended, or as refused.
     async fn active_set(
         &self,
         tenant: ravel_types::TenantHash,
         now_ns: i64,
     ) -> Result<Arc<Vec<SpanShardHandle>>, SpanWriteError> {
-        match self.switch.route_cached(tenant, now_ns) {
-            Routed::Fresh(set) => Ok(set),
-            Routed::Stale => {
-                // Inside a read backoff window no GET is issued; the grace
-                // window still applies before the write is refused.
-                match self
-                    .switch
-                    .read_view(
-                        self.store.as_ref(),
-                        ravel_types::Signal::Spans,
-                        tenant,
-                        now_ns,
-                    )
-                    .await
-                {
-                    ViewRead::Loaded(view) => Ok(self.switch.refresh_view(tenant, view, now_ns)),
-                    ViewRead::Failed | ViewRead::BackedOff => {
-                        match self.switch.try_grace_extend(tenant, now_ns) {
-                            Some(set) => {
-                                self.metrics.record_grace_extended_stale_flush();
-                                Ok(set)
-                            }
-                            None => {
-                                self.metrics.record_stale_provisioning_flush();
-                                Err(SpanWriteError::StaleProvisioningView)
-                            }
-                        }
-                    }
-                }
+        match self.switch.route_write(tenant, now_ns).await {
+            WriteRoute::View(set) => Ok(set),
+            WriteRoute::Grace(set) => {
+                self.metrics.record_grace_extended_stale_flush();
+                Ok(set)
+            }
+            WriteRoute::Refused => {
+                self.metrics.record_stale_provisioning_flush();
+                Err(SpanWriteError::StaleProvisioningView)
             }
         }
     }
@@ -632,9 +607,9 @@ impl SpanIngestRouter {
                 .map_err(|_| SpanWriteError::BufferBudgetExceeded)?,
         );
 
-        // Route against the tenant's current generation view, re-reading the
-        // provisioning record when the cache is older than `C` and failing
-        // closed if that read cannot complete (ADR-0052 section 3).
+        // Route against the tenant's current generation view. On a cached view
+        // older than `C` this can wait for a provisioning read
+        // (`GenerationSwitch::route_write`), holding the charge taken above.
         let set = self.active_set(tenant.hash(), self.clock.now_ns()).await?;
         // ADR-1746 decision 4, as in `IngestRouter`: refused against the RSPAN
         // floor of the view just routed with, before any shard buffers it.
@@ -1302,9 +1277,9 @@ mod tests {
     }
 
     /// Staleness fail-closed, with the bounded grace window:
-    /// once the router's cached view for a tenant ages past `C`, the router
-    /// re-reads the provisioning record before routing; if that re-read
-    /// cannot complete (here a store fault on the record GET), the router
+    /// once the router's cached view for a tenant ages past `C`, a write waits
+    /// for a re-read of the provisioning record; if that re-read
+    /// fails (here a store fault on the record GET), the router
     /// falls back to [`crate::generation::GenerationSwitch::try_grace_extend`]
     /// rather than failing the flush immediately. Inside the grace horizon
     /// (`hour_of(now_ns) < hour_of(refreshed_at_ns) + min_lead_hours(C)`) the
@@ -1447,6 +1422,49 @@ mod tests {
         assert_eq!(snapshot.stale_provisioning_flushes, 1);
         assert_eq!(snapshot.grace_extended_stale_flushes, 1);
         router.shutdown().await;
+    }
+
+    /// Issue #5817, the span side of
+    /// `log_router::tests::a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window() {
+        use crate::generation::STALE_VIEW_READ_WAIT;
+
+        let tenant = TenantId::new("acme");
+        let key = ravel_catalog::provisioning_key(&tenant.hash(), ravel_types::Signal::Spans);
+        let (store, gate) = crate::read_backoff::silent_get_store(&key, 0);
+        let t0 = BASE_NS + 10 * NS_PER_HOUR;
+        let router = SpanIngestRouter::new(
+            IngestConfig {
+                shard_count: 4,
+                ..IngestConfig::default()
+            },
+            store.clone(),
+            Arc::new(ManualClock::new(t0 + DEFAULT_REFRESH_INTERVAL_NS + 1)),
+            Arc::new(crate::pending_ack::PendingAckBudget::new(0)),
+        );
+        router.refresh_generations(tenant.hash(), vec![sg(0, 4, BASE_HOUR)], t0);
+
+        for (writes, waits) in [(1, STALE_VIEW_READ_WAIT), (2, Duration::ZERO)] {
+            let start = tokio::time::Instant::now();
+            let write = router.write(
+                tenant.clone(),
+                vec![norm_span(trace_id(1), 1, 1_000)],
+                WriteMode::Buffered,
+                Duration::from_secs(1),
+            );
+            tokio::time::timeout(100 * STALE_VIEW_READ_WAIT, write)
+                .await
+                .expect("the unanswered GET held the write")
+                .expect("inside the grace window the write is acknowledged");
+            // hygiene-allow: wall-clock -- `start` is tokio's paused clock.
+            assert_eq!(start.elapsed(), waits, "write {writes}");
+            assert_eq!(gate.held_count(), 1, "one GET, still unanswered");
+            let snapshot = router.metrics_snapshot();
+            assert_eq!(snapshot.grace_extended_stale_flushes, writes);
+            assert_eq!(snapshot.stale_provisioning_flushes, 0);
+        }
+        assert_eq!(store.sequence_progress(0), 0, "no GET was ever answered");
     }
 
     fn floor_zero_write_gate(permits: usize) -> Arc<WriteGate> {

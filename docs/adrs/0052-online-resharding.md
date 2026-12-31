@@ -412,7 +412,7 @@ future, deliberate, compaction-shaped process.
 
 Two of section 3's assumptions turned out to be load-bearing in a way that turns ordinary operational conditions into an outage (the grace-window case) or a silent-invisibility correctness gap (the read-slack case). This amendment revises the normative posture accordingly. Both changes ship together and MUST NOT be reverted independently: the grace window's safety depends on the widened read slack.
 
-Bounded degraded-grace routing. Section 2's rule that a router whose cached provisioning view has aged past the refresh interval C MUST fail every flush closed is relaxed to a bounded grace window. A router that fails to re-read past C MAY continue routing on its last-known-good view while hour_of(now) < hour_of(refreshed_at) + min_lead_hours(C), where min_lead_hours(C) = ceil(C) + 1; beyond that horizon it MUST fail closed as before. This converts sustained store slowness from a total ingest outage into bounded degraded throughput while a provably-still-current shard_count is in effect, and emits the grace_extended_stale_flushes counter so operators observe degraded mode. It is safe because an activation the router has not yet seen has activation_hour >= hour_of(refreshed_at) + L >= the grace horizon under synced clocks, so grace never routes past an unseen generation change.
+Bounded degraded-grace routing. Section 2's rule that a router whose cached provisioning view has aged past the refresh interval C MUST fail every flush closed is relaxed to a bounded grace window. A router that fails to re-read past C MAY continue routing on its last-known-good view while hour_of(now) < hour_of(refreshed_at) + min_lead_hours(C), where min_lead_hours(C) = ceil(C) + 1; beyond that horizon it MUST fail closed as before. This converts sustained store slowness from a total ingest outage into bounded degraded throughput while a provably-still-current shard_count is in effect, and emits the grace_extended_stale_flushes counter so operators observe degraded mode. It is safe because an activation the router has not yet seen has activation_hour >= hour_of(refreshed_at) + L >= the grace horizon under synced clocks, so grace never routes past an unseen generation change. When a re-read that has neither succeeded nor failed counts as missing is set by the read-wait amendment below.
 
 New assumption (normative). Under clock skew between the reshard-append process and a router, an unseen generation can activate up to TOLERATED_CLOCK_SKEW_HOURS before the grace horizon, so grace can route the old shard_count into an hour the successor generation nominally owns. This does not split-brain the tenant's data only because the widened read-side slack S covers that overshoot. Therefore this amendment adds the assumption that the reshard-append process's clock is within TOLERATED_CLOCK_SKEW_HOURS of every router's clock (satisfied by any NTP-disciplined fleet with large margin: real skew is sub-second against a one-hour budget). The base fail-closed design did not depend on the append process's clock for read-side coverage; the grace window introduces this dependency, and it is discharged by the read-slack change below.
 
@@ -443,3 +443,35 @@ scan-set amendment (2026-10-03) records the mechanism, the treatment of strict
 waiters and byte charges, and what stays unbounded. Sections 3 and 4 are
 otherwise unchanged: `S`, `FLUSH_BOUND_SLACK_HOURS`,
 `TOLERATED_CLOCK_SKEW_HOURS` and `scan_count` keep their values and meaning.
+
+## Amendment (2026-12-31): the read-wait amendment, grace applies to a re-read that has not answered (issue #5817)
+
+<!-- amendment-applies: sections="Amendment: bounded degraded-grace routing and clock-skew-covering read slack" pointer="read-wait amendment" -->
+
+The degraded-grace amendment lets a router that "fails to re-read past C"
+continue on its cached view. The implementation asked for grace only after the
+read had failed, so a store that dropped packets instead of answering held every
+write until its read timed out, although the horizon rule already proved the
+cached view current. In the outage test of issue #5691 admissions stopped 2 s
+into a 60 s cut and stayed stopped with the ingest buffer at 35 percent.
+
+Decision. Grace applies when the re-read has not completed within 250 ms of its
+start, not only when it has failed or is backed off. A write on a view older
+than `C` joins the one provisioning read in flight for its tenant and signal, or
+starts it, and waits for it until that bound. The bound counts from the start of
+the read, so of the writes that grace covers, one silent read delays only those
+that arrive in its first 250 ms. A write that grace refuses, because no view is cached or the view is
+past its horizon, keeps waiting for the read to end and then routes on what it
+installed or is refused; the bound neither routes nor refuses it.
+
+Why this is safe. The horizon rule reads the time of the last successful refresh
+and the current time, and an unseen generation cannot activate before
+`hour_of(refreshed_at) + min_lead_hours(C)`. Nothing in that depends on why the
+newer read is missing. The horizon, the grace lead, the read slack `S` and the
+clock-skew assumption are unchanged.
+
+Rejected alternative: route on the cached view at once and let the read finish
+in the background. The first write of a tenant idle for longer than `C` would
+then route on a view up to the horizon old although the store is healthy, so
+degraded routing would become the ordinary case for idle tenants and the
+grace-extended counter would no longer indicate a store problem.

@@ -75,11 +75,12 @@ pub enum WriteError {
     /// `INVALID_ARGUMENT` ([`Self::is_series_value_kind_mismatch`]).
     #[error("series value-kind mismatch: {0}")]
     SeriesValueKindMismatch(String),
-    /// The router's cached provisioning-record view for this tenant is older
-    /// than the refresh interval `C`, so it fails the flush closed rather than
-    /// route on a view that could have missed a shard-generation activation
-    /// (ADR-0052 section 3). Retryable: once the background refresher re-reads
-    /// the record, the tenant's next write routes on a current view.
+    /// The router's cached provisioning-record view for this tenant is missing,
+    /// or older than the refresh interval `C` and past its grace window, and no
+    /// re-read installed one it can route on, so the
+    /// write is refused rather than routed on a view that could have missed a
+    /// shard-generation activation (ADR-0052 section 3). Retryable: a later
+    /// write starts a new re-read once the read backoff allows one.
     #[error("provisioning view stale: refusing to route on a view older than the refresh interval")]
     StaleProvisioningView,
     /// The process-wide ingest buffer byte budget is at its ceiling
@@ -348,7 +349,10 @@ mod tests {
             }
 
             fn sleep(&self, _dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-                Box::pin(async {})
+                // Never resolves: a sleep that completes at once makes the shard
+                // actors spin without yielding, which starves the provisioning
+                // read this write waits for.
+                Box::pin(std::future::pending())
             }
         }
 
