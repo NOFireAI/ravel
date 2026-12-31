@@ -7,9 +7,10 @@
 //! a real scrape. The server's heartbeat period is 60 s and no setting changes
 //! it, so [`run_until_held`] steps tokio's clock instead of waiting.
 //!
-//! The server does not expose the live set its router reads. The test of that
-//! set therefore calls `spawn_heartbeat` itself, holding the same handle the
-//! router is given, and renders nothing.
+//! The server does not expose the live set its router reads, so the test of
+//! that set calls `spawn_heartbeat` itself, with a live set of its own. So does
+//! the drain test: a server that has shut down answers no scrape. Both read the
+//! counters off [`FragmentMetrics`], which `/metrics` renders from.
 //!
 //! No retry layer sits between the loop and the store handed to `start`, so an
 //! iteration issues one PUT and one LIST under `sys/query/workers/` and the
