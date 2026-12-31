@@ -438,7 +438,8 @@ says, or are not said by it:
   out for the maintenance paths because it does not cross a spawn. One catalog
   serves queries and folds, and both use its guarded reads, so
   `Catalog::with_fold_store` picks the handle by a task-local that is set while
-  the fold is polled. That holds only while the fold path spawns nothing. The
+  the fold is polled. That holds only while the fold path spawns nothing (one
+  exception: the owned-handle correction below). The
   test `the_catalog_spawns_no_task` in
   `services/ravel-server/tests/metrics_endpoint.rs` fails if a spawn appears in
   the non-test code of `ravel-catalog`, the only crate that can call
@@ -660,3 +661,14 @@ decision 7 are not as it says, or are not said by it:
 
 The rest of decision 7 stands. Without `--bill` the report still ends in the line
 "no bill joined".
+
+## Correction (2026-12-31, #5790): one spawn takes the fold's handle along
+
+<!-- amendment-applies: sections="Correction (2026-12-27): where the server's task boundaries differ from decision 1" pointer="owned-handle correction" -->
+
+The metrics rollup builder of `ravel-catalog` runs as a fold and builds a day on
+a blocking thread, where the task-local is not set. It takes the handle with
+`Catalog::store_handle` before the spawn and moves it in, so the build's
+requests count under the fold
+(`every_request_of_a_pass_goes_through_the_fold_handle`). The test
+`the_catalog_spawns_no_task` allows that one spawn and fails on any other.

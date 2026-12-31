@@ -491,6 +491,28 @@ async fn a_settled_day_is_built_and_named() {
     assert_eq!(again, idle);
 }
 
+/// The build runs on another thread, where the task-local that picks the fold's
+/// handle is not set (ADR-5559 decision 1).
+#[tokio::test]
+async fn every_request_of_a_pass_goes_through_the_fold_handle() {
+    let store = world(&[DAY_A]).await;
+    let (query, fold) = (Rig::new(&store), Rig::new(&store));
+    let now_ns = now_at_seal(last_hour(DAY_A));
+    let report = Catalog::new(query.clone(), config(2))
+        .expect("catalog")
+        .with_fold_store(fold.clone())
+        .with_compat_policy(Some(view(now_ns, 3, Some(1)).await))
+        .build_rollups(&tenant(), now_ns, &request(), &SeededRng::new(1))
+        .await
+        .expect("pass");
+    assert_eq!(report.named, [DAY_A]);
+    assert!(
+        fold.count(Op::Get, ".rseg") > 0,
+        "the build read its source"
+    );
+    assert_eq!(query.requests(), 0);
+}
+
 #[tokio::test]
 async fn the_day_limit_takes_the_oldest_first() {
     let store = world(&[DAY_A, DAY_B, DAY_C]).await;

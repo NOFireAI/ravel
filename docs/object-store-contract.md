@@ -2663,12 +2663,14 @@ Some calls count under a task whose name does not say so:
   its statement runs.
 
 The fold handle is chosen by a `tokio` task-local that is set while the fold is
-polled, so the choice holds only while the fold spawns nothing: a spawned task
-would issue its calls through the catalog's own handle. The test
+polled, so a spawned task that asked the catalog for a handle would get the
+catalog's own. The test
 `the_catalog_spawns_no_task` in `services/ravel-server/tests/metrics_endpoint.rs`
 fails if a line of `ravel-catalog`'s non-test source names a spawn or a
-`JoinSet`. It reads the source text, so it does not see a spawn made through a
-helper of another crate.
+`JoinSet`, with one exception: the rollup builder takes the fold's handle before
+its one spawn and moves it in
+(`every_request_of_a_pass_goes_through_the_fold_handle`). The test reads the
+source text, so it does not see a spawn made through a helper of another crate.
 
 The tagged handle carries the tag across a `tokio::spawn`, and installs it in a
 task-local for the duration of each call, where `InstrumentedStore`, the
