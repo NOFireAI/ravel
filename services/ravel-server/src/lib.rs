@@ -1482,7 +1482,9 @@ fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
 /// maintenance and scrub tasks are given up (ADR-5812 decision 2). It leaves
 /// one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows them:
 /// the drained stamp, and beside it the metadata sink's final flush and then
-/// the query-audit drain.
+/// the query-audit drain. Those two also wait for the alert tasks, whose join
+/// has no deadline of its own: an alert tick that runs long can still leave
+/// them nothing.
 fn unit_task_join_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout - heartbeat_stop_budget(shutdown_timeout)
 }

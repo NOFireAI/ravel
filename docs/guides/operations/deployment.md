@@ -738,8 +738,9 @@ They take over its units in the cycles that follow.
   duplicates work and does not corrupt committed state. A compaction claim that
   the cycle held makes the others skip that bucket until the claim expires.
 - The same warning appears when the steps before took nine tenths of the time or
-  more, for example a connection that stayed open. The tasks are then told to
-  stop and not waited for, also when they were idle.
+  more, for example a slow ingest flush together with a connection that stayed
+  open. The tasks are then told to stop and not waited for, also when they were
+  idle.
 - The record is not marked when the process crashes, when the rest of the drain
   uses up its time first, or when the store does not take the write within a
   tenth of `--shutdown-timeout`. The other processes then drop the worker when
