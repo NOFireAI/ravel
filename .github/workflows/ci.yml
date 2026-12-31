@@ -1939,7 +1939,8 @@ jobs:
   #                                              per-stage ingest breakdown,
   #                                              ADR-0104. RUNS its test, does
   #                                              not merely compile it. The
-  #                                              same leg lints ravel-logseg,
+  #                                              stage-timing-crates leg lints
+  #                                              ravel-logseg,
   #                                              ravel-ingest and
   #                                              ravel-maintain with the
   #                                              feature on and RUNS their
@@ -1977,13 +1978,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    # 30m per leg. The whole job measured 28m35s to 38m on a cold cache when
-    # it was one job, and no leg carries more than about a third of it.
+    # 30m per leg. GitHub reports a leg that reaches it as cancelled, and the
+    # merge queue then drops the pull request.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        lane: [parquet-baseline, sql-latency, sql-latency-wide, stage-timing, saturation, walk-expiry, cli-sql-explain]
+        lane: [parquet-baseline, sql-latency, sql-latency-wide, stage-timing, stage-timing-crates, saturation, walk-expiry, cli-sql-explain]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -2022,7 +2023,7 @@ jobs:
           LANE: ${{ matrix.lane }}
         run: |
           case "$LANE" in
-            parquet-baseline|sql-latency|sql-latency-wide|stage-timing|saturation|walk-expiry|cli-sql-explain)
+            parquet-baseline|sql-latency|sql-latency-wide|stage-timing|stage-timing-crates|saturation|walk-expiry|cli-sql-explain)
               echo "lane: $LANE" ;;
             *)
               echo "::error::unknown features lane '$LANE'; no step would run for it"
@@ -2091,7 +2092,7 @@ jobs:
         if: matrix.lane == 'stage-timing'
         run: cargo test --locked --doc --profile ci -p ravel-bench --features stage-timing
       - name: Clippy ravel-logseg + ravel-ingest + ravel-maintain --features stage-timing
-        if: matrix.lane == 'stage-timing'
+        if: matrix.lane == 'stage-timing-crates'
         run: cargo clippy --locked --profile ci -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing --all-targets -- -D warnings
         # The step above enables ravel-logseg/stage-timing,
         # ravel-ingest/stage-timing and ravel-maintain/stage-timing
@@ -2107,10 +2108,10 @@ jobs:
         # issue #1522, so including it would make this lane red for a reason
         # unrelated to the seam.
       - name: Test ravel-logseg + ravel-ingest + ravel-maintain --features stage-timing
-        if: matrix.lane == 'stage-timing'
+        if: matrix.lane == 'stage-timing-crates'
         run: cargo nextest run --locked --cargo-profile ci -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing
       - name: Doctests ravel-logseg + ravel-ingest + ravel-maintain --features stage-timing
-        if: matrix.lane == 'stage-timing'
+        if: matrix.lane == 'stage-timing-crates'
         run: cargo test --locked --doc --profile ci -p ravel-logseg -p ravel-ingest -p ravel-maintain --features stage-timing
       # The ADR-1702 task 11 saturation bins carry
       # `required-features = ["saturation"]`, so outside this leg only the
