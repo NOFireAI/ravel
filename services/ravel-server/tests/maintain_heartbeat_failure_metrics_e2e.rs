@@ -454,21 +454,33 @@ async fn a_successful_write_after_failures_brings_the_write_age_back() {
         MemoryStore::new(),
         FaultPlan::empty().with_sequence(writes),
     ));
+    // The fifth write would succeed. Holding it keeps the scrape below ahead of
+    // that success however slow the machine is.
+    let gate = store.hold(
+        Op::Put,
+        Some(WORKERS_PREFIX.to_string()),
+        Occurrence::Nth(5),
+    );
     let running = start(&store).await;
 
-    // The fourth PUT is at least three intervals after the first.
-    wait_until("four failed heartbeat writes", || {
-        store.sequence_progress(0) >= 4
-    })
-    .await;
+    // The fifth PUT is at least four intervals after the first.
+    tokio::time::timeout(POLL_INTERVAL * POLL_ATTEMPTS, gate.wait_until_held(1))
+        .await
+        .expect("the fifth heartbeat write is held");
     let failing = scrape(&running).await;
-    let injected = store.fault_count(Op::Put, FaultKind::Permanent);
-    assert!(injected >= 3, "the scripted PUT faults fired: {injected}");
+    assert_eq!(
+        store.fault_count(Op::Put, FaultKind::Permanent),
+        4,
+        "the four scripted PUT faults fired"
+    );
     let grown = sample(&failing, WRITE_AGE);
     assert!(
-        grown >= 2,
-        "four failed ticks span at least 3 s from the task start, the gauge reads {grown}"
+        grown >= 3,
+        "four failed ticks span at least 4 s from the task start, the gauge reads {grown}"
     );
+    let held = gate.held_details();
+    assert_eq!(held.len(), 1, "only the fifth write is held");
+    assert!(gate.release(held[0].0), "the held write is released");
 
     // The sixth PUT belongs to the sixth tick, so the fifth tick, whose write
     // passed through, has finished by then.

@@ -1124,6 +1124,8 @@ way. `RavelMaintainHeartbeatStale` covers that case: it reads the age of the
 last successful write, which grows while a call is in flight; see
 [heartbeat is stale](#heartbeat-is-stale). It does not cover a process whose
 `/metrics` is not scraped at all, because it then has no sample to compare.
+`RavelMaintainWorkersDisagree` does not cover it when the whole store hangs:
+every process then keeps its last live set, and the counts stay equal.
 Check `ravel_store_reachable` as well. Its probe reads `sys/tenancy`, so it
 does not see a fault limited to `sys/maintain/workers/`.
 
@@ -1148,7 +1150,9 @@ still counts itself as live and as the owner of those units.
 The gauge is computed at each scrape, not by the heartbeat tick. It therefore
 also grows while a write is in flight against a store that hangs or answers
 slowly, and while the registry read of the same tick is in flight, because the
-next write waits for it. No tick fails in either case, so
+next write waits for it. A call that hangs returns an error after up to about
+200 s, and the tick is counted as failed only then. A hanging store therefore
+gives fewer than three failed ticks in five minutes, and
 [heartbeat writes fail](#heartbeat-writes-fail) stays silent.
 
 A write that succeeds counts from the tick that started it, not from the
@@ -1158,10 +1162,10 @@ compare with their own clock.
 **Confirm.**
 
 - Read `increase(ravel_maintain_heartbeat_write_failures_total[5m])` for the
-  process the alert names. Above 0, the writes return errors: follow
-  [heartbeat writes fail](#heartbeat-writes-fail). At 0 with a growing age, no
-  write has returned at all: a call is in flight, or the heartbeat task does
-  not run.
+  process the alert names. At 3 or more, the store answers with errors: follow
+  [heartbeat writes fail](#heartbeat-writes-fail). Below 3, a call hangs or is
+  slow, or the heartbeat task does not run. The call can be the write or the
+  registry read of the same tick.
 - Request `GET /api/v1/admin/cluster` on the `--admin-listener` address of a
   different maintaining process, or run
   `ravel-cli cluster status --maintain-key-file <path>`. The process shows as

@@ -521,9 +521,10 @@ groups:
             than the liveness window, so other processes can take over units
             it still works on
           description: >-
-            More than 180 s have passed since the last successful write of
-            this process's record under sys/maintain/workers/, or since its
-            heartbeat task started if no write has succeeded. The gauge is
+            More than 180 s have passed since the heartbeat tick of the last
+            successful write of this process's record under
+            sys/maintain/workers/, or since its heartbeat task started if no
+            write has succeeded. The gauge is
             computed at each scrape, so it also grows while a write is in
             flight against a store that hangs or answers slowly, which
             RavelMaintainHeartbeatWritesFailing does not see. The threshold
