@@ -40,7 +40,8 @@ use crate::error::SqlError;
 use crate::executor::{SqlExecutor, StatementTables, TargetSignal};
 use crate::parquet::MAX_STATEMENT_TABLE_NAMES;
 use crate::session::{
-    ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE, SessionTable,
+    ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE,
+    SessionTable,
 };
 
 /// The tables a [`LoweredStatement`] reads.

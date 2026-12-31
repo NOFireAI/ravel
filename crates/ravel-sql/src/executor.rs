@@ -193,8 +193,8 @@ use crate::pushdown::extract;
 use crate::result_digest::PlanStability;
 use crate::scan_budget::EnforcedBudgets;
 use crate::session::{
-    EXEMPLARS_TABLE, LOGS_TABLE, REWRITE_ONLY_AGGREGATES, SAMPLES_TABLE, SessionTable, SpillDecision,
-    build_bucket_retry_session, build_session_with_tables,
+    EXEMPLARS_TABLE, LOGS_TABLE, REWRITE_ONLY_AGGREGATES, SAMPLES_TABLE, SessionTable,
+    SpillDecision, build_bucket_retry_session, build_session_with_tables,
 };
 use crate::spans_fetcher::SpanSegmentFetcher;
 use crate::spans_provider::SpansTableProvider;
@@ -2030,7 +2030,8 @@ impl From<PhaseAccountingSnapshot> for PhaseCosts {
 /// (the memory pool's peak report, which no rendered field carries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignalStats {
-    /// The table name: `samples`, `logs`, `spans`, `alerts` or `audit`.
+    /// The table name: `samples`, `logs`, `spans`, `alerts`, `audit` or
+    /// `exemplars`.
     pub table: &'static str,
     /// Segments this table's resolve returned, of every origin. The entries
     /// sum to [`SqlStats::segments`].
@@ -5305,7 +5306,11 @@ impl SqlExecutor {
         let mut exemplars_name_filter = None;
         if let Some(sql) = statement.sql() {
             for (lane, table, filter) in [
-                (TargetSignal::Metrics, SAMPLES_TABLE, &mut samples_name_filter),
+                (
+                    TargetSignal::Metrics,
+                    SAMPLES_TABLE,
+                    &mut samples_name_filter,
+                ),
                 (
                     TargetSignal::Exemplars,
                     EXEMPLARS_TABLE,
@@ -5425,9 +5430,7 @@ impl SqlExecutor {
                 TargetSignal::Logs
                 | TargetSignal::Alerts
                 | TargetSignal::Audit
-                | TargetSignal::Exemplars => {
-                    estimate_logs_cost(&snapshot, catalog_requests)
-                }
+                | TargetSignal::Exemplars => estimate_logs_cost(&snapshot, catalog_requests),
                 TargetSignal::Spans => estimate_spans_cost(&snapshot, catalog_requests),
                 TargetSignal::Parquet => CostEstimate::new(0, 0, 0, 0, 0),
             });
@@ -5880,9 +5883,7 @@ impl SqlExecutor {
             .filter(|(scanned, _)| scanned == table)
             .map(|(_, key)| key);
         let first = own.next()??;
-        own
-            .all(|key| key.as_ref() == Some(&first))
-            .then_some(first)
+        own.all(|key| key.as_ref() == Some(&first)).then_some(first)
     }
 
     /// The intent a resolved statement's reads carry: [`classify_access_intent`],
@@ -6514,15 +6515,15 @@ impl SqlExecutor {
                 self.log_fetcher.clone(),
                 QueryAccounting::new(),
             ))),
-            TargetSignal::Exemplars => SessionTable::Exemplars(Arc::new(
-                ExemplarsTableProvider::new(
+            TargetSignal::Exemplars => {
+                SessionTable::Exemplars(Arc::new(ExemplarsTableProvider::new(
                     empty_snapshot(),
                     tenant_hash,
                     self.fetcher.clone(),
                     &self.config.engine,
                     PhaseAccounting::new(),
-                ),
-            )),
+                )))
+            }
             TargetSignal::Audit => SessionTable::Audit(Arc::new(AuditTableProvider::new(
                 empty_snapshot(),
                 tenant_hash,

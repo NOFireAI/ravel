@@ -322,10 +322,10 @@ impl ScanState {
         let mut kept = Vec::with_capacity(read.records.len());
         for (slot, record) in std::mem::take(&mut read.records) {
             let Some((series_id, _)) = read.series.get(slot) else {
-                return Err(
-                    SqlError::Internal("an exemplar names no series it was read with".into())
-                        .into(),
-                );
+                return Err(SqlError::Internal(
+                    "an exemplar names no series it was read with".into(),
+                )
+                .into());
             };
             let key = exemplar_dedup_key(*series_id, &record);
             if self.seen.contains(&key) {
@@ -401,7 +401,9 @@ fn build_batch(
                 SqlError::Internal("an exemplar names no series it was read with".into()).into(),
             );
         };
-        series_id.append_value(id.0).map_err(DataFusionError::from)?;
+        series_id
+            .append_value(id.0)
+            .map_err(DataFusionError::from)?;
         append_id(&mut trace_id, &record.trace_id)?;
         append_id(&mut span_id, &record.span_id)?;
 

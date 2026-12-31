@@ -2576,6 +2576,20 @@ mod tests {
         ));
     }
 
+    /// `exemplars` cannot be created, and a table that already has the name
+    /// can still be dropped.
+    #[test]
+    fn exemplars_is_refused_by_create_and_admitted_by_drop() {
+        assert!(matches!(
+            reject_ddl(
+                "CREATE EXTERNAL TABLE exemplars STORED AS PARQUET LOCATION 's3://bucket/prefix/'"
+            ),
+            DdlValidationError::InvalidTableName(_)
+        ));
+        let intent = validate_ddl("DROP TABLE exemplars").expect("must be accepted");
+        assert!(matches!(intent, DdlIntent::Drop { .. }), "{intent:?}");
+    }
+
     #[test]
     fn drop_reserved_table_name_is_rejected() {
         assert!(matches!(

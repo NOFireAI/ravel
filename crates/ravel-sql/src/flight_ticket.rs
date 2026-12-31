@@ -1655,7 +1655,7 @@ pub enum FlightTicketError {
     #[error("ticket carries signal group tag {0} twice")]
     DuplicateSignalGroup(u8),
     /// The signal groups were not in the statement lane order (samples, logs,
-    /// spans, alerts, audit).
+    /// spans, alerts, audit, exemplars).
     #[error("ticket signal groups are out of lane order")]
     SignalGroupsOutOfOrder,
     /// [`FlightTicket::snapshot`] was asked for the single snapshot of a

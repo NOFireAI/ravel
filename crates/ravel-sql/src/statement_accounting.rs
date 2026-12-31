@@ -296,7 +296,7 @@ mod tests {
             );
         }
         assert_eq!(view.parquet().pooled_snapshot().total_s3_requests(), 0);
-        assert_eq!(view.pooled_snapshot().total_s3_bytes(), 0b11111);
+        assert_eq!(view.pooled_snapshot().total_s3_bytes(), 0b111111);
     }
 
     #[test]

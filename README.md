@@ -181,11 +181,11 @@ surfaces also need a runtime flag.
 | Prometheus Remote Write 1.0 and 2.0 | metrics | `none` | yes | none |
 | OTAP ingest, gRPC | metrics | `otap` | yes | `--otap` |
 | PromQL HTTP API | metrics, logs | `none` | yes | none |
-| SQL, `POST /api/v1/sql` | metrics, logs, traces, alerts, audit | `sql` | yes | none |
+| SQL, `POST /api/v1/sql` | metrics, exemplars, logs, traces, alerts, audit | `sql` | yes | none |
 | Trace lookup, `GET /api/traces/<trace_id>` | traces | `sql` | yes | none |
 | Tempo-compatible trace lookup, `GET /tempo/api/v2/traces/<trace_id>` | traces | `sql` | yes | none |
 | Tempo-compatible search and tags, `GET /tempo/api/search`, `GET /tempo/api/v2/search/...` | traces | `sql` | yes | none |
-| Flight SQL, gRPC | metrics, logs, traces, alerts, audit | `flight-sql` | yes | none |
+| Flight SQL, gRPC | metrics, exemplars, logs, traces, alerts, audit | `flight-sql` | yes | none |
 | Parquet tables over SQL | Parquet files in a granted location | `sql` | yes | `--parquet-profiles` |
 | ES&vert;QL, `POST /api/v1/esql` | logs | `esql` | no | none |
 | Ravel Agents, `/api/v1/agents/` | durable agent state | `agents` | yes | `--agents` |
@@ -198,7 +198,17 @@ is also in the 0.41.0 image the quickstart pins. Query surfaces serve in
 `--mode all` and `--mode query`.
 
 - SQL tables: `samples` (metrics, without native histograms, which PromQL
-  serves), `logs`, `spans`, `alerts`, and `audit`.
+  serves), `exemplars`, `logs`, `spans`, `alerts`, and `audit`. A join of
+  `exemplars` and `spans` goes from a metric to its traces
+  ([correlation guide](docs/guides/correlation.md#from-a-metric-to-its-traces-in-sql)):
+
+  ```sql
+  SELECT exemplars.ts, exemplars.value, spans.name, spans.duration_ns
+  FROM exemplars JOIN spans ON exemplars.trace_id = spans.trace_id
+  WHERE label(exemplars.labels, '__name__') = 'http_request_duration_seconds_bucket'
+  ORDER BY exemplars.value DESC
+  ```
+
 - `SELECT count(*) FROM logs WHERE has_word(body, '<word>')`, alone or with a
   `ts` range, is answered from a count index in place of a scan, for the
   compacted hours an index covers. The word is one token; any other filter,

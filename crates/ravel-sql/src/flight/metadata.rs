@@ -36,7 +36,9 @@ use crate::audit_schema::audit_schema;
 use crate::exemplars_schema::exemplars_schema;
 use crate::logs_schema::logs_schema;
 use crate::schema::public_schema;
-use crate::session::{ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE};
+use crate::session::{
+    ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE,
+};
 use crate::spans_schema::spans_schema;
 
 /// The single catalog name every tenant sees.

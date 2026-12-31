@@ -2,7 +2,7 @@
 
 An exemplar links a metric sample to the trace that produced it. Ravel
 stores exemplars from OTLP ingest, caps them at admission, and serves them
-over the Prometheus exemplar endpoint.
+over the Prometheus exemplar endpoint and as the SQL table `exemplars`.
 
 ## What an exemplar is
 
@@ -142,6 +142,51 @@ readable from two segments at once. Ravel deduplicates on the exemplar's full
 stored identity, which covers the series, the timestamp, the trace id, the
 span id, the value, and the attributes. An exact duplicate collapses to one
 exemplar. Two exemplars that differ in any stored field both survive.
+
+The endpoint returns the exemplars of a series whatever its temporality. An
+exemplar of a delta series is returned as stored.
+
+## From a metric to its traces in SQL
+
+The SQL table `exemplars` holds one row per stored exemplar. A join with
+`spans` on `trace_id` goes from a metric to the traces behind it in one
+statement.
+
+```sh
+curl -X POST http://127.0.0.1:4318/api/v1/sql \
+  -H "Authorization: Bearer devtoken" \
+  -H "Content-Type: application/json" \
+  -d @- <<'JSON'
+{
+  "query": "SELECT exemplars.ts, exemplars.value, spans.name, spans.duration_ns FROM exemplars JOIN spans ON exemplars.trace_id = spans.trace_id WHERE label(exemplars.labels, '__name__') = 'http_request_duration_seconds_bucket' ORDER BY exemplars.value DESC",
+  "start": <unix seconds>,
+  "end": <unix seconds>
+}
+JSON
+```
+
+The table has these columns:
+
+- `ts` and `value` are the timestamp and the value of the exemplar.
+- `series_id` and `labels` identify the metric series.
+- `trace_id` and `span_id` are binary. Each one is NULL when the exemplar
+  carries no such id. A filter can use a hex string:
+  `WHERE trace_id = 'abababababababababababababababab'`.
+- `exemplar_labels` holds the other attributes of the exemplar, for example
+  `label(exemplar_labels, 'region')`.
+
+Bound the statement with a window and a selector. The join does not send the
+trace ids that it finds to the `spans` side. ADR-2983 describes that transfer,
+and it is not built. The `spans` side therefore reads all the spans in the
+window, so its cost follows the length of the window and not the number of
+exemplars.
+
+The window selects the stored objects to read. An object can also hold
+exemplars outside the window. To exclude them, add a predicate on
+`exemplars.ts`.
+
+The table and the endpoint read the same data through the same code. An
+exemplar that a pending erasure hides is absent from both.
 
 ## Configure the Grafana link
 

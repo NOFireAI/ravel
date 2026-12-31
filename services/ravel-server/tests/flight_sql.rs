@@ -736,16 +736,129 @@ async fn a_flight_sql_alerts_query_returns_the_published_rows() {
     server.stop().await;
 }
 
+/// Flight SQL reads the `exemplars` table (ADR-5697 decision 5), with the hex
+/// trace id literal the HTTP surface takes. The other exemplar carries no
+/// trace id, so the filter is what leaves one row of two.
+#[tokio::test]
+async fn a_flight_sql_exemplars_query_returns_the_stored_exemplar() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    let tenant_hash = tenant.hash();
+    let labels = labels_for("latency");
+    let series_id = SeriesId::compute(&tenant, "latency", &labels).expect("series id");
+    let writer_id = Uuid::from_u128(4_000);
+    let exemplar = |ts_ns, trace_id| ravel_segment::ExemplarInput {
+        series_id,
+        ts_ns,
+        value: 0.5,
+        trace_id,
+        span_id: [0; 8],
+        attrs: Vec::new(),
+    };
+    let written = SegmentWriter::write_histograms_with_exemplars(
+        vec![ravel_segment::SeriesInputV3 {
+            series_id,
+            labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
+            values: ravel_segment::SeriesValues::Scalar(vec![Sample {
+                ts_ns: 100,
+                value: 1.0,
+            }]),
+        }],
+        SegmentIdentity {
+            tenant_hash: tenant_hash.0,
+            shard: 0,
+            writer_id: writer_id.to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+        },
+        vec![exemplar(110, [0xAA; 16]), exemplar(120, [0; 16])],
+    )
+    .expect("write segment");
+    let rec = record::build(NewCommitRecord {
+        tenant_hash,
+        signal: Signal::Metrics,
+        shard: 0,
+        writer_id,
+        writer_epoch: 1,
+        writer_seq: 1,
+        object_size: written.bytes.len() as u64,
+        content_hash: written.summary.blake3,
+        sample_count: written.summary.sample_count,
+        series_count: written.summary.series_count,
+        min_event_ts_ns: written.summary.min_event_ts_ns,
+        max_event_ts_ns: written.summary.max_event_ts_ns,
+        min_ingest_ts_ns: 0,
+        max_ingest_ts_ns: 0,
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
+        created_unix_ns: 10,
+        ingest_hour_bucket: 0,
+    })
+    .expect("valid commit record");
+    let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+    store
+        .put(&data_key, written.bytes, PutOptions::default())
+        .await
+        .expect("put data object");
+    publish::publish(store.as_ref(), &rec, &RetryPolicy::default())
+        .await
+        .expect("publish");
+
+    let state = sql_state(store, HashMap::from([("acme-token".to_string(), tenant)]));
+    let server = FlightServer::start(&state).await;
+    let mut client = server.client().await;
+    for (query, expected_rows) in [
+        ("SELECT ts, trace_id FROM exemplars".to_string(), 2),
+        (
+            format!(
+                "SELECT ts, trace_id FROM exemplars WHERE trace_id = '{}'",
+                "aa".repeat(16)
+            ),
+            1,
+        ),
+    ] {
+        let command = CommandStatementQuery {
+            query: query.clone(),
+            transaction_id: None,
+        };
+        let info = client
+            .get_flight_info(authed(descriptor(&command), "acme-token"))
+            .await
+            .expect("flight info")
+            .into_inner();
+        let ticket = info
+            .endpoint
+            .first()
+            .expect("one endpoint")
+            .ticket
+            .clone()
+            .expect("a ticket");
+        let stream = client
+            .do_get(authed(ticket, "acme-token"))
+            .await
+            .expect("do get")
+            .into_inner();
+        let (rows, columns) = decode(stream).await.expect("decode");
+        assert_eq!(rows, expected_rows, "{query}");
+        assert_eq!(columns, vec!["ts".to_string(), "trace_id".to_string()]);
+    }
+    server.stop().await;
+}
+
 /// ADR-1101 decision 1: `GetTables` lists every registered table over the
 /// wire. It listed only `samples` before, which under-reported `logs` and
 /// `spans` as well: a Flight client discovering the surface could not see four
-/// of the five tables it can query.
+/// of the tables it can query.
 ///
 /// The wire order is by table name, which is what the Flight SQL specification
 /// requires of a `CommandGetTables` response and what
 /// `GetTablesBuilder::build` produces regardless of append order.
 #[tokio::test]
-async fn get_tables_lists_the_five_registered_tables() {
+async fn get_tables_lists_the_six_registered_tables() {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("acme".to_string());
     let mut tokens = HashMap::new();
@@ -780,6 +893,7 @@ async fn get_tables_lists_the_five_registered_tables() {
         vec![
             "alerts".to_string(),
             "audit".to_string(),
+            "exemplars".to_string(),
             "logs".to_string(),
             "samples".to_string(),
             "spans".to_string()
@@ -836,7 +950,7 @@ async fn a_ticket_replayed_by_another_tenant_is_denied_over_the_wire() {
 
 /// The catalog surface requires credentials, and answers the registered table
 /// set when it has them. The names and their schemas are pinned by
-/// `get_tables_lists_the_five_registered_tables` below; what this one owns is
+/// `get_tables_lists_the_six_registered_tables` below; what this one owns is
 /// the default-deny.
 #[tokio::test]
 async fn the_table_listing_requires_credentials() {
@@ -889,7 +1003,7 @@ async fn the_table_listing_requires_credentials() {
     .await
     .expect("decode");
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
-    assert_eq!(rows, 5, "one row per registered table");
+    assert_eq!(rows, 6, "one row per registered table");
 
     server.stop().await;
 }
