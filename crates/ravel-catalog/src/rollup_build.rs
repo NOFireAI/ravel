@@ -225,7 +225,8 @@ impl From<RollupNotBuilt> for Stop {
 ///   per series its labels
 /// + the larger of
 ///     one object's catalog decode: its catalog sections decompressed, its
-///       entries, and 96 bytes for each sample with a provenance of its own
+///       entries, 96 bytes for each sample with a provenance of its own, and
+///       128 more for each sample of the longest run that has one
 ///     one series, its pages decompressed: at most 80 bytes for each float
 ///       sample decoded, 128 with provenance; for a histogram series twice
 ///       the heap of its samples and five structs for each
@@ -234,11 +235,12 @@ impl From<RollupNotBuilt> for Stop {
 /// + the parts already encoded
 /// ```
 ///
-/// Packed provenance takes about what it takes in the object. No more than one
-/// series' samples are decoded at a time. A decoded catalog's entries and what
-/// is held of them are charged right after they are allocated, everything else
-/// before. The lists of source hashes, 32 bytes for each source and event hour,
-/// are not charged.
+/// Packed provenance is four integer columns in the codecs the object uses,
+/// without the object's section compression. No more than one series' samples
+/// are decoded at a time. A decoded catalog's entries, what is held of them and
+/// a series' new rows are charged right after they are allocated, the other
+/// terms before. The lists of source hashes, 32 bytes for each source and event
+/// hour, are not charged.
 ///
 /// **Check.** Each part is decoded again and compared with what was encoded,
 /// and a difference is an error. It costs one decode of the part and holds a

@@ -2937,8 +2937,8 @@ It is two kinds of immutable catalog object, plus one HEAD field:
 activation family and its gate (`ravel_catalog::compat::rollup_gate`), and a
 function that computes the parts of a day, `ravel_catalog::build_rollup_day`
 (below). Nothing calls that function or the gate, and no production code
-encodes a first manifest. The one rollup object a production path PUTs is a manifest with fewer
-days than the one HEAD already names, by a fold (below).
+encodes a first manifest. The one rollup object a production path PUTs is a
+manifest with fewer days than the one HEAD already names, by a fold (below).
 The catalog sweep and the erasure completion check, both in ravel-maintain,
 GET the manifest that a HEAD names, and no `.rday` part. `ravel-cli catalog
 inspect` GETs the manifest and the header of each part it lists, and
@@ -3113,9 +3113,10 @@ build cost. It PUTs nothing and has no production caller.
 **Which entries an event hour is computed from.** One function answers this for
 the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`
 (`the_completion_check_uses_the_catalog_coverage_helper`), and
-`build_rollup_day` uses the same rule. It takes every entry of every part HEAD names, whatever its shard, whose event-time bounds overlap
-the hour, less the entries of an ingest hour the part's reference lists in
-`retired_hours`, and counts equal content hashes once
+`build_rollup_day` uses the same rule. It takes every entry of every part HEAD
+names, whatever its shard, whose event-time bounds overlap the hour, less the
+entries of an ingest hour the part's reference lists in `retired_hours`, and
+counts equal content hashes once
 (`sources_are_an_ascending_set_over_every_part_and_shard`,
 `an_entry_of_a_retired_hour_is_no_source`). An event hour `k` is left-open and
 right-closed, `(kH, (k+1)H]`: an entry whose maximum event time is exactly `kH`
