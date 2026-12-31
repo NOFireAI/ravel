@@ -70,6 +70,7 @@ const DAY_INGEST_HOUR: u32 = DAY * 24 + 6;
 /// The ingest hour of the erased sample, a day later: above the first fold's
 /// watermark, and outside the day.
 const ERASED_INGEST_HOUR: u32 = DAY * 24 + 30;
+const BOTH_HOURS: [u32; 2] = [DAY_INGEST_HOUR, ERASED_INGEST_HOUR];
 
 fn hour_ns(hour: u32) -> i64 {
     i64::from(hour) * HOUR_NS
@@ -557,10 +558,15 @@ impl World {
         swept.await.expect("sweep").deleted
     }
 
-    /// One pass of the erasure worker over both buckets, in the order the
-    /// first-sight rule asks for. Returns whether it writes `.done`: no bucket
+    /// One pass of the erasure worker over the buckets of `hours`, in the order
+    /// the first-sight rule asks for. Returns whether it writes `.done`: no bucket
     /// blocks the request and no bucket is unresolved.
-    async fn erasure_pass(&self, sights: &mut ErasureFirstSights, now_ns: i64) -> bool {
+    async fn erasure_pass(
+        &self,
+        sights: &mut ErasureFirstSights,
+        hours: &[u32],
+        now_ns: i64,
+    ) -> bool {
         let store = self.view(None);
         let clock = FixedClock::new(now_ns);
         let config = completion_config();
@@ -568,8 +574,9 @@ impl World {
             .await
             .expect("pending");
         assert_eq!(pending.len(), 1);
-        let buckets = [DAY_INGEST_HOUR, ERASED_INGEST_HOUR]
-            .map(|hour| Bucket::new(hash(), Signal::Metrics, 0, hour));
+        let buckets: Vec<Bucket> = (hours.iter())
+            .map(|hour| Bucket::new(hash(), Signal::Metrics, 0, *hour))
+            .collect();
         let mut memo = MaintainMemo::with_default_interval();
         for bucket in &buckets {
             erasure_rewrite_bucket(
@@ -649,10 +656,10 @@ async fn race(by_content: bool, put_back: bool) -> Outcome {
     let others = async {
         hold.reached.notified().await;
         let mut sights = ErasureFirstSights::default();
-        let first = world.erasure_pass(&mut sights, now_ns).await;
+        let first = world.erasure_pass(&mut sights, &BOTH_HOURS, now_ns).await;
         let reference = world.store_rollup().await;
         world.name(Some(reference)).await;
-        let second = world.erasure_pass(&mut sights, now_ns).await;
+        let second = world.erasure_pass(&mut sights, &BOTH_HOURS, now_ns).await;
         if put_back {
             world.name(None).await;
         }
@@ -753,11 +760,14 @@ async fn a_fold_in_flight_across_two_naming_writes_cannot_publish_a_stale_entry(
         hold.reached.notified().await;
         let ids = SeededRng::new(7);
         let mut sights = ErasureFirstSights::default();
-        assert!(!world.erasure_pass(&mut sights, now_ns).await);
+        assert!(!world.erasure_pass(&mut sights, &BOTH_HOURS, now_ns).await);
 
         let report = world.build_rollups(world.view(None), now_ns, &ids).await;
         assert_eq!((report.named, report.head_writes), (vec![DAY], 1));
-        assert!(world.erasure_pass(&mut sights, now_ns).await, ".done");
+        assert!(
+            world.erasure_pass(&mut sights, &BOTH_HOURS, now_ns).await,
+            ".done"
+        );
 
         let day = world.named_days().await.remove(0);
         store.delete(&day.parts[0].key).await.expect("delete");
@@ -845,7 +855,11 @@ async fn erasure_through_a_built_day(lands: RequestLands) {
             let report = world.build_rollups(world.view(None), now_ns, &ids).await;
             assert_eq!(report.named, [DAY]);
             submit(store, &request_without_window()).await;
-            assert!(!world.erasure_pass(&mut sights, now_ns).await);
+            assert!(
+                !world
+                    .erasure_pass(&mut sights, &[DAY_INGEST_HOUR], now_ns)
+                    .await
+            );
         }
         RequestLands::BeforeTheCas => {
             let hold = Arc::new(Hold::default());
@@ -853,7 +867,11 @@ async fn erasure_through_a_built_day(lands: RequestLands) {
             let request = async {
                 hold.reached.notified().await;
                 submit(store, &request_without_window()).await;
-                assert!(!world.erasure_pass(&mut sights, now_ns).await);
+                assert!(
+                    !world
+                        .erasure_pass(&mut sights, &[DAY_INGEST_HOUR], now_ns)
+                        .await
+                );
                 hold.release.notify_one();
             };
             let (report, ()) = tokio::join!(naming, request);
@@ -865,7 +883,12 @@ async fn erasure_through_a_built_day(lands: RequestLands) {
     let named = world.named_days().await.remove(0);
     assert_eq!(world.series_head_names().await, both);
     for _ in 0..2 {
-        assert!(!world.erasure_pass(&mut sights, now_ns).await, "{lands:?}");
+        assert!(
+            !world
+                .erasure_pass(&mut sights, &[DAY_INGEST_HOUR], now_ns)
+                .await,
+            "{lands:?}"
+        );
     }
     let report = world.build_rollups(world.view(None), now_ns, &ids).await;
     assert_eq!(report.head_writes, 0);
@@ -876,7 +899,10 @@ async fn erasure_through_a_built_day(lands: RequestLands) {
     // The pass that first sees the new HEAD may be the one that answers.
     let mut done = false;
     for _ in 0..2 {
-        done = done || world.erasure_pass(&mut sights, later_ns).await;
+        done = done
+            || world
+                .erasure_pass(&mut sights, &[DAY_INGEST_HOUR], later_ns)
+                .await;
     }
     assert!(done);
     write_done(store, &request_without_window(), later_ns).await;
