@@ -99,7 +99,7 @@ impl UnadmittedSnapshot {
     /// segment, not to the subset returned here.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the rollup reader of issue #5732 calls it")
+        expect(dead_code, reason = "no production caller until issue #5732")
     )]
     pub(crate) fn admit_subset(
         &self,

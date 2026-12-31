@@ -2118,9 +2118,9 @@ impl QueryEngine {
         // across both lanes, using each lane's total resolved segment count
         // (not just the sealed subset admission checks) as a conservative
         // approximation -- `AdmittedResolve` does not carry the
-        // sealed/exempt split. The metrics term is
-        // the count resolved before the key-index routes: `segments_fetched`
-        // has the routes' pruned segments taken out, so they are added back.
+        // sealed/exempt split. The metrics term is the count resolved before
+        // the key-index routes: `segments_fetched` has the routes' pruned
+        // segments taken out, so they are added back.
         let metrics_resolved = stats
             .segments_fetched
             .saturating_add(stats.segments_pruned_by_label_index)
@@ -3009,10 +3009,10 @@ impl QueryEngine {
         }
     }
 
-    /// Resolves a snapshot, admits it against `max_segments`, runs `attempt` once,
-    /// and on a store `NotFound` (a pinned segment vanished under a
-    /// concurrent GC/compaction) re-resolves and retries the whole query
-    /// exactly once before giving up with `SnapshotInvalidated`
+    /// Resolves a snapshot, admits it against `max_segments`, runs `attempt`
+    /// once, and on a store `NotFound` (a pinned segment vanished under a
+    /// concurrent GC/compaction) re-resolves, admits and retries the whole
+    /// query exactly once before giving up with `SnapshotInvalidated`
     /// (docs/catalog-and-mvcc.md).
     #[allow(clippy::too_many_arguments)]
     async fn resolve_snapshot_with_retry<T, F, Fut>(
@@ -3347,9 +3347,8 @@ impl QueryEngine {
             // The exact count, never an estimate: it gates a downstream
             // fold-benefit decision (issue #1214).
             unfolded_segments_resolved: segments.unfolded_segments(),
-            // Taken here, where the `now_ns` the resolve ran at is in hand: a
-            // refusal downstream names the tail (ADR-1306 decision 6), and
-            // deriving it there would cost another store request.
+            // Measured at the `now_ns` this resolve ran at, for the refusals
+            // downstream that name the tail (ADR-1306 decision 6).
             fold_lag: segments.fold_lag(now_ns, self.config.fold_lag_threshold()),
             segments,
             generations,

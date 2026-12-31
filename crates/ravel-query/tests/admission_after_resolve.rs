@@ -592,11 +592,11 @@ fn cases(segments: Segments, statement: Statement) -> Vec<Limits> {
         // No sealed segment: the limit is under, at and over the recent 2.
         (Segments::Recent, false) => &[0, 1, 2, 3],
         // 3 and 4 sealed on the two lanes, 7 together.
-        (Segments::Sealed, true) => &[2, 3, 4, 6, 7, 8],
+        (Segments::Sealed, true) => &[2, 3, 4, 5, 6, 7, 8],
         // 2 and 2 recent, 4 together.
         (Segments::Recent, true) => &[0, 3, 4, 5],
         // 3 of 5 and 4 of 6 sealed, 11 together.
-        (Segments::Both, true) => &[2, 3, 4, 10, 11, 12],
+        (Segments::Both, true) => &[2, 3, 4, 5, 10, 11, 12],
     };
     let mut cases: Vec<Limits> = counts.iter().copied().map(Limits::segments).collect();
     if segments == Segments::Both {
@@ -650,6 +650,7 @@ TwoSelectors Sealed segments<=4: 200 | resolve=4/603 plan=6/2310 | l0=3 predicte
 Mixed Sealed segments<=2: 422 query matched 3 segments, exceeding the limit of 2 | resolve=5/714 | l0=- predicted=- opened=-
 Mixed Sealed segments<=3: 422 query matched 4 segments, exceeding the limit of 3 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
 Mixed Sealed segments<=4: 422 query matched 7 segments, exceeding the limit of 4 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
+Mixed Sealed segments<=5: 422 query matched 7 segments, exceeding the limit of 5 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
 Mixed Sealed segments<=6: 422 query matched 7 segments, exceeding the limit of 6 | resolve=9/1213 plan=3/1155 | l0=3 predicted=3 opened=3
 Mixed Sealed segments<=7: 200 | resolve=9/1213 plan=7/3222 scan=4/2067 | l0=3 predicted=3 opened=3 fetched=7 pruned=0
 Mixed Sealed segments<=8: 200 | resolve=9/1213 plan=7/3222 scan=4/2067 | l0=3 predicted=3 opened=3 fetched=7 pruned=0
@@ -714,6 +715,7 @@ TwoSelectors Both segments<=3 bytes<=1: 422 query scanned 1562 bytes, exceeding 
 Mixed Both segments<=2: 422 query matched 3 segments, exceeding the limit of 2 | resolve=7/1288 | l0=- predicted=- opened=-
 Mixed Both segments<=3: 422 query matched 4 segments, exceeding the limit of 3 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=4: 422 query matched 11 segments, exceeding the limit of 4 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
+Mixed Both segments<=5: 422 query matched 11 segments, exceeding the limit of 5 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=10: 422 query matched 11 segments, exceeding the limit of 10 | resolve=13/2361 plan=5/1925 | l0=5 predicted=5 opened=5
 Mixed Both segments<=11: 200 | resolve=13/2361 plan=11/5028 scan=6/3103 | l0=5 predicted=5 opened=5 fetched=11 pruned=0
 Mixed Both segments<=12: 200 | resolve=13/2361 plan=11/5028 scan=6/3103 | l0=5 predicted=5 opened=5 fetched=11 pruned=0
