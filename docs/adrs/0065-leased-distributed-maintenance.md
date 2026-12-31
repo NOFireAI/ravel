@@ -744,7 +744,8 @@ no stamp, because the loop restarts under the same id.
 The window still decides in every other case: a crash, a drain that ran out of
 time before the write, a write that the store refused or did not answer in
 time, and a heartbeat still unanswered at that point, after which no stamp is
-written. A reader of an earlier release drops the drained worker on the same
+written. It also decides when the store applies a heartbeat attempt that its
+client gave up on, and so overwrites the stamp. A reader of an earlier release drops the drained worker on the same
 read and counts it as `stale_stamp`.
 
 An abandoned cycle can still work on a unit that another worker has taken over,

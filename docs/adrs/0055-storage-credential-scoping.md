@@ -69,7 +69,9 @@ per-role grants below. Two facts from that inventory drive this ADR's shape:
    dead-worker reaper deletes `sys/maintain/workers/*`; see the
    worker-heartbeat amendment below. The maintain role also deletes dead
    query-worker records under `sys/query/workers/*`; see the query-worker
-   reap amendment below. The Parquet bucket probe deletes its own
+   reap amendment below. It deletes dead gateway records under
+   `sys/gateway/workers/*` too; see the gateway-record amendment below. The
+   Parquet bucket probe deletes its own
    `sys/pq-probe/*` scratch object, under Admin and, for HTTP Parquet DDL,
    under Query; see the HTTP DDL amendment below.) This means a
    deny-delete policy on the first four prefixes costs no legitimate
@@ -579,9 +581,9 @@ stays the documented, informationally-probed gap ADR-0042 already named.
   `ravel-cli parquet sweep` retires (2026-10-02 amendment below) — the same
   set Ravel's own maintenance code deletes from today — plus superseded
   catalog snapshot parts and index objects (`catalog/*/snap/*`,
-  `catalog/*/idx/*`), the dead worker records under `sys/maintain/workers/*`
-  and `sys/query/workers/*`, and the `quarantine/` copies the reaper retires,
-  and nothing else.
+  `catalog/*/idx/*`), the dead process records under `sys/maintain/workers/*`,
+  `sys/query/workers/*` and `sys/gateway/workers/*` (gateway-record amendment
+  below), and the `quarantine/` copies the reaper retires, and nothing else.
 - **`sys/tenancy`, `sys/qualification`, `sys/gc`, `prov`, `catalog/*`, and
   the legal-hold shard of the audit prefix (`u/0000/**`) are undeletable by
   any role's policy.** (`catalog/*` is narrowed to `catalog/*/HEAD` by the
@@ -680,7 +682,7 @@ Before/after, expressed as the operations.md IAM wildcards:
 - Deny-delete (all four roles): `t/*/u/*` → `t/*/u/*/0000/*`.
 - Maintain delete grant (`MaintainDelete` only): add `t/*/u/*/0001/*`.
 
-This does not weaken the brick-the-deployment protection or the delete-deny asks: `sys/*` (less the heartbeat keys of the worker-heartbeat amendment below and the query-worker records of the query-worker reap amendment below), `prov`,
+This does not weaken the brick-the-deployment protection or the delete-deny asks: `sys/*` (less the heartbeat keys of the worker-heartbeat amendment below, the query-worker records of the query-worker reap amendment below and the gateway records of the gateway-record amendment below), `prov`,
 `catalog/*` (narrowed to `catalog/*/HEAD` by the 2026-09-23 amendment below),
 and the legal-hold shard remain undeletable by any role. It only
 lets the one role that already owns every delete (Maintain) reclaim the
@@ -812,7 +814,7 @@ Net effect on §1's role table: Admin's write column gains `t/*/*/del/*`
 (create-only); Query's and Maintain's read columns gain `t/*/*/del/*`;
 Maintain's delete column (`MaintainDelete`) gains `t/*/*/del/*.dreq`; and §3's
 `DenyDeleteProtected` deny list gains `t/*/*/del/*.done` for every role. This
-does not weaken the brick-the-deployment protection or any prior delete-deny ask: `sys/*` (less the heartbeat keys of the worker-heartbeat amendment below and the query-worker records of the query-worker reap amendment below), `prov`,
+does not weaken the brick-the-deployment protection or any prior delete-deny ask: `sys/*` (less the heartbeat keys of the worker-heartbeat amendment below, the query-worker records of the query-worker reap amendment below and the gateway records of the gateway-record amendment below), `prov`,
 `catalog/*` (narrowed to `catalog/*/HEAD` by the 2026-09-23 amendment below),
 the legal-hold shard, and now `.done` completion markers remain
 undeletable by any role, and the one new deletable object (`.dreq`) is deleted
@@ -1171,8 +1173,8 @@ key-epoch record reads as "no per-tenant key was ever configured", so
 `verify-custody` stops checking the tenant and the next startup rewrites its
 history from epoch 0.
 
-With these grants and those of the 2026-10-02 amendment below, twenty
-control-plane keys and prefixes are read or written on a role's normal path,
+With these grants, those of the 2026-10-02 amendment below and those of the
+gateway-record amendment below, twenty-one control-plane keys and prefixes are read or written on a role's normal path,
 and every one is granted to the roles that use it. Admin reads all of them
 through `t/*` and `sys/*`; the operations below are the others:
 
@@ -2032,7 +2034,7 @@ then a PUT with `CreateIfAbsent` or `CasVersion`. `AdminWrite` already grants
 
 ## Amendment (2026-12-31): the gateway-record amendment (ADR-5812, issues #5840 and #5842)
 
-<!-- amendment-applies: sections="1. Four roles, mapped to existing process boundaries|2. Durable-data delete stays exclusively with Maintain|Amendment (2026-10-01): the control-plane keys each role reads and writes" pointer="gateway-record amendment" -->
+<!-- amendment-applies: sections="What each role actually does, read from the code|1. Four roles, mapped to existing process boundaries|2. Durable-data delete stays exclusively with Maintain|Consequences|Amendment: the audit deny-delete narrows to the legal-hold shard; Maintain gains query-audit delete|Amendment: the selective-erasure `del/` paths|Amendment (2026-10-01): the control-plane keys each role reads and writes" pointer="gateway-record amendment" -->
 
 A process that serves ingest and runs no maintenance loop (`--mode gateway`,
 and `--mode all` with `--disable-maintenance`) writes one record of its own at
