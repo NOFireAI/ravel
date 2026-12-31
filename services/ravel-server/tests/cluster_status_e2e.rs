@@ -667,11 +667,20 @@ async fn two_keyless_all_servers_name_the_other_record_as_bad_mac() {
 }
 
 #[tokio::test]
-async fn a_stopped_server_turns_stale_after_the_liveness_window() {
+async fn a_server_that_leaves_no_drained_stamp_turns_stale_after_the_liveness_window() {
     let store = Arc::new(MemoryStore::new());
     let clock = SteppedClock::new(&store);
     support::publish_segment(&store, &TenantId::new("stale")).await;
-    let a = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    // Its third registry PUT is the drained stamp, after two heartbeats. The
+    // store refuses it, so the record is what a crash leaves.
+    let refuse_the_stamp = Rule::new(Op::Put, ScriptedFault::Transient("down".to_string()))
+        .with_key_contains(WORKERS_PREFIX)
+        .with_occurrence(Occurrence::Nth(3));
+    let a_store = Arc::new(FaultStore::new(
+        store.clone(),
+        FaultPlan::empty().with_rule(refuse_the_stamp),
+    ));
+    let a = start(clocked(&clock, Mode::Maintain, key(1)), &a_store).await;
     let b = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
     registry_current(&clock, &[&a, &b]).await;
     step(&clock, &store, &[&a, &b]).await;
@@ -682,6 +691,7 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
     assert_eq!(ok(&both.ownership).share.workers.len(), 2);
 
     stop(a).await;
+    assert_eq!(a_store.fault_count(Op::Put, FaultKind::Transient), 1);
     let modified_ns = clock.now_ns();
     let key_meta = list_all(store.as_ref(), &heartbeat_key(&a_id))
         .await
