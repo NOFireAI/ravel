@@ -18,6 +18,8 @@ use uuid::Uuid;
 #[path = "clock.rs"]
 mod clock;
 
+// Not every binary uses every name.
+#[allow(unused_imports)]
 pub use clock::{HEARTBEAT, HEARTBEAT_NS, PASS_INTERVAL, SteppedClock, T0_NS};
 
 /// The cluster status route on the admin listener.
