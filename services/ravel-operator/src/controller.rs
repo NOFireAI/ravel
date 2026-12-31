@@ -72,7 +72,7 @@ use crate::reconcile::{
     MaintainTier, QUERY_MEMORY_BUDGET_EXCEEDS_LIMIT_REASON, QUERY_MEMORY_HEADROOM_LOW_REASON,
     QUERY_MEMORY_LIMIT_UNPARSEABLE_REASON, QueryMemoryBudgetCheck, desired_tier_service_accounts,
     maintain_key_secret_name, pod_identity, pod_identity_service_accounts_marker,
-    tier_service_accounts_to_sweep, validate_storage_auth,
+    tier_service_accounts_to_sweep, validate_admin_listener, validate_storage_auth,
 };
 
 /// Server-side-apply field manager name.
@@ -1873,6 +1873,8 @@ async fn reconcile_inner(
     // all `podIdentity` without `--credentials-sidecar-image`: the qualify
     // Job needs the sidecar as much as the tiers do.
     validate_storage_auth(&obj.spec, ctx.credentials_sidecar_image.as_deref())?;
+    // An admin listener port no server pod can start with.
+    validate_admin_listener(&obj.spec)?;
     // Read the resourceVersion of every credential Secret the spec references
     // BEFORE the qualification gate (finding 3): the shared storage.s3 credential
     // plus any per-tier override (ADR-0055 section 5). Resolving credentials
@@ -3902,6 +3904,9 @@ fn degraded_reason(err: &Error) -> (String, String) {
         Error::Render(RenderError::AzureTierOverride { .. }) => {
             ("AzureTierOverride".to_string(), err.to_string())
         }
+        Error::Render(RenderError::AdminListenerPortInvalid { .. }) => {
+            ("AdminListenerPortInvalid".to_string(), err.to_string())
+        }
         // The message names the two webhook variables and asks whether the
         // operator's own ServiceAccount carries an association.
         Error::PodIdentityCredentialsUnavailable(_) => (
@@ -4651,6 +4656,39 @@ mod tests {
         assert_eq!(plaintext_reason, "PlaintextS3Endpoint");
     }
 
+    /// Issue #5810: a refused `spec.adminListener.port` reaches the
+    /// RavelCluster as `Degraded=True` and `Available=False` with its own
+    /// reason and a message naming the field, the port and what uses it.
+    #[test]
+    fn a_reserved_admin_listener_port_degrades_the_cluster_with_its_own_reason() {
+        let mut spec = spec_with_affinity(None);
+        spec.admin_listener = Some(crate::crd::AdminListenerSpec { port: 4319 });
+        let err = Error::Render(
+            validate_admin_listener(&spec).expect_err("the fragment port must refuse"),
+        );
+        let (reason, message) = degraded_reason(&err);
+        let status = build_degraded_status(
+            Some(7),
+            &reason,
+            &message,
+            PersistedStatus::default(),
+            Vec::new(),
+        );
+        for (condition, value) in [("Degraded", "True"), ("Available", "False")] {
+            let condition = find(&status.conditions, condition);
+            assert_eq!(condition.status, value);
+            assert_eq!(condition.reason, "AdminListenerPortInvalid");
+        }
+        let degraded = find(&status.conditions, "Degraded");
+        for needle in ["spec.adminListener.port 4319", "fragment listener"] {
+            assert!(
+                degraded.message.contains(needle),
+                "the condition must name {needle}, got: {}",
+                degraded.message
+            );
+        }
+    }
+
     /// Issue #1707 finding 1: the operator's OWN S3 client -- the one holding
     /// the cluster's credentials for `sys/auth` and the `shardOverrides`
     /// reshard -- decided `allow_http` from endpoint PRESENCE, so a cluster
@@ -4775,6 +4813,7 @@ mod tests {
             retention: None,
             shard_overrides: None,
             no_declared_stat_aggregates: false,
+            admin_listener: None,
         }
     }
 
@@ -8379,6 +8418,7 @@ mod tests {
                 retention: None,
                 shard_overrides: None,
                 no_declared_stat_aggregates: false,
+                admin_listener: None,
             }
         }
 
