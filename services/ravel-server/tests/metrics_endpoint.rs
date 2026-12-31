@@ -4103,6 +4103,10 @@ fn spawn_lines(source: &str) -> Vec<(usize, &str)> {
 /// spawned task does not see: its calls would count under the task of the
 /// query handle. `Catalog::store`, which makes the choice, is private to
 /// `ravel-catalog`, so this reads that crate's source (ADR-5559 decision 1).
+///
+/// The rollup builder has the one spawn: it takes `Catalog::store_handle`
+/// before it and moves the handle in. That its requests count under the fold is
+/// pinned by `every_request_of_a_pass_goes_through_the_fold_handle` there.
 #[test]
 fn the_catalog_spawns_no_task() {
     let sample = "\
@@ -4126,6 +4130,7 @@ fn i(set: JoinSet<()>) {}
     let mut found = Vec::new();
     let mut picks_the_handle = 0;
     let mut enters_a_fold = 0;
+    let mut takes_its_handle_along = 0;
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).expect("read the source directory") {
             let path = entry.expect("directory entry").path();
@@ -4143,12 +4148,21 @@ fn i(set: JoinSet<()>) {}
             picks_the_handle += source.matches("IN_FOLD.try_with(").count();
             enters_a_fold += source.matches("as_fold(self").count();
             for (line, text) in spawn_lines(&source) {
+                if name == "rollup_builder.rs" && text.contains("spawn_blocking(") {
+                    takes_its_handle_along += 1;
+                    continue;
+                }
                 found.push(format!("{}:{line}: {}", path.display(), text.trim()));
             }
         }
     }
-    // The scan reached the file that picks the handle and the one that folds.
-    assert_eq!((picks_the_handle, enters_a_fold), (1, 2));
+    // The scan reached the file that picks the handle, borrowed and owned, and
+    // the two that enter a fold.
+    assert_eq!((picks_the_handle, enters_a_fold), (2, 3));
+    assert_eq!(
+        takes_its_handle_along, 1,
+        "a second spawn needs its own proof"
+    );
     assert_eq!(
         found,
         Vec::<String>::new(),

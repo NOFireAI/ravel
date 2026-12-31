@@ -2669,8 +2669,9 @@ request rewrote", and point 7 of the rollup hold correction finds that bucket
 from the live rewrite record that names the request. A pending request can
 lose that record, or never have one, while HEAD still names a rollup part
 that holds the erased value. This section replaces the scope of the condition.
-Decided by the session that runs the epic, not by the owner. What makes a day stale, what makes a manifest unreadable, what ends each hold
-and which signal shows it stand. No persistent format changes.
+What makes a day stale, what makes a manifest unreadable, what ends each hold
+and which signal shows it stand. No persistent format changes. Decided by the
+session that runs the epic, not by the owner.
 
 1. **The rule.** It is judged for the metrics signal, in every bucket the
    completion check judges, for every pending request that the served set and the
