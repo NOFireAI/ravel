@@ -1480,9 +1480,9 @@ fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
 
 /// How long after the drain started the joins of the scheduled fold,
 /// maintenance and scrub tasks are given up (ADR-5812 decision 2). It leaves
-/// one [`heartbeat_stop_budget`] of `--shutdown-timeout` for the drained stamp,
-/// the metadata sink's final flush and the query-audit drain, which run
-/// together after it.
+/// one [`heartbeat_stop_budget`] of `--shutdown-timeout` for what follows them:
+/// the drained stamp, and beside it the metadata sink's final flush and then
+/// the query-audit drain.
 fn unit_task_join_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout - heartbeat_stop_budget(shutdown_timeout)
 }
@@ -6039,6 +6039,24 @@ mod shutdown_drain_tests {
                 t - budget
             );
         }
+    }
+
+    /// The joins of the tasks that pick units end one stamp budget before the
+    /// drain does, so the drained stamp adds nothing to `--shutdown-timeout`,
+    /// and after the listener join can have ended, so a listener abandoned at
+    /// its sub-budget leaves them time.
+    #[test]
+    fn unit_task_join_budget_leaves_the_stamp_its_budget_inside_the_drain() {
+        for timeout in [1, 5, 25, 300].map(Duration::from_secs) {
+            let joins = unit_task_join_budget(timeout);
+            assert_eq!(joins + heartbeat_stop_budget(timeout), timeout);
+            assert!(listener_join_budget(timeout) < joins);
+        }
+        assert_eq!(
+            unit_task_join_budget(DEFAULT_SHUTDOWN_TIMEOUT),
+            Duration::from_millis(22_500),
+            "the figure docs/architecture.md gives"
+        );
     }
 
     /// `drain_router` calls the router's flush even when another task still

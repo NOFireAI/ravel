@@ -637,8 +637,8 @@ async fn a_caught_panic_writes_no_stamp_and_a_shutdown_in_the_backoff_writes_one
         }
         assert_eq!(panics, Some(u64::from(panic)));
         let stamps = store.inner().stamps();
-        assert_eq!(stamps.len(), panic as usize, "one heartbeat per attempt");
         assert!(!stamps.contains(&DRAINED), "panic {panic}: {stamps:?}");
+        assert_eq!(stamps.len(), panic as usize, "one heartbeat per attempt");
         if panic < LAST {
             elapse(Duration::from_secs(1 << (panic - 1))).await;
             wait_until("the loop to restart", || {

@@ -309,7 +309,13 @@ order:
 2. It signals the listeners closed.
 3. It attempts to flush every ingest shard actor (metrics, logs, and spans)
    before it waits on those sockets.
-4. It stops the background tasks.
+4. It stops the background tasks. The scheduled fold, maintenance and scrub
+   tasks see the stop between two cycles, so a cycle that runs too long is
+   abandoned with a warning. A process that runs the maintenance loop then stops
+   its heartbeats and overwrites its `sys/maintain/workers/` record with a
+   drained stamp, so the other maintaining processes drop it on their next
+   registry read. The final metadata flush and the query-audit drain do not wait
+   for that write.
 5. With `--listen-health` set, it stops that listener.
 6. After the drain returns, `main` flushes the OTLP trace exporter and writes
    out the [diagnostic log queue](guides/observability.md#diagnostic-log-ravel_log_lines_dropped_total),
@@ -321,6 +327,8 @@ Each step has a bound:
 |---|---|
 | Heartbeat drain write, which runs ahead of the drain | A tenth of `--shutdown-timeout` (2.5s at the default) |
 | Drain, from the close signal onwards | `--shutdown-timeout` (default 25s) |
+| Joins of the scheduled fold, maintenance and scrub tasks, inside the drain | Nine tenths of `--shutdown-timeout` after the drain started (22.5s at the default) |
+| Maintain drained stamp, inside the drain and after those joins | A tenth of `--shutdown-timeout` (2.5s at the default), and not past the end of the drain |
 | Stop of the `--listen-health` listener, when that flag is set | Up to 6s (a 5s shutdown deadline plus a 1s join margin) |
 | Trace exporter flush | Provider shutdown is hard-capped at 5s |
 | Write-out of the diagnostic log queue | Ends when the queue is empty, and at the latest at the later of two instants: `--shutdown-timeout` after the shutdown started, or the smaller of 1s and a twenty-fifth of `--shutdown-timeout` (1s at the default) after steps 1 to 5 ended |
