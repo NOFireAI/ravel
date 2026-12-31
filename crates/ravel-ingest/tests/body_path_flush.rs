@@ -468,10 +468,10 @@ async fn a_reordered_flush_keeps_each_value_with_its_record() {
         })
         .collect();
     // `values` and `bodies_of` answer in ascending time order: 23 down to 0.
-    let present = |n: &usize| n % 5 != 0;
+    let present = |n: &usize| !n.is_multiple_of(5);
     let ids: Vec<_> = (0..24)
         .rev()
-        .map(|n| present(&n).then(|| ColumnValue::I64(n as i64)))
+        .map(|n| present(&n).then_some(ColumnValue::I64(n as i64)))
         .collect();
     let names: Vec<_> = (0..24)
         .rev()

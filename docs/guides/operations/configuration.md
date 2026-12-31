@@ -2619,8 +2619,9 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
   [indexed fields](#indexed-fields): `__ravel_body:` followed by each key's
   length in bytes, a colon and the key, so `["http.route"]` is
   `__ravel_body:10:http.route`. A flag value replaces the shipped default list,
-  so name the default fields too. The flag splits its value on commas, so a path
-  key that contains a comma cannot be listed there. A log attribute stored under that same name
+  so name the default fields too. `--indexed-field-tenant`
+  splits its value on commas, so a path key that contains a comma can be listed
+  only with `--indexed-field`. A log attribute stored under that same name
   gets an index of its own.
 - `ravel_ingest_body_json_parse_failures_total` counts the log records whose
   body starts with `{` and is not one valid JSON object, or nests more than 128
