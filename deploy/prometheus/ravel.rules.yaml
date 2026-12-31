@@ -524,15 +524,15 @@ groups:
             More than 180 s have passed since the heartbeat tick of the last
             successful write of this process's record under
             sys/maintain/workers/, or since its heartbeat task started if no
-            write has succeeded. The gauge is
-            computed at each scrape, so it also grows while a write is in
-            flight against a store that hangs or answers slowly, which
-            RavelMaintainHeartbeatWritesFailing does not see. The threshold
-            assumes the default heartbeat interval of 60 s, which no flag
-            changes: 180 s is the liveness window of three intervals, after
-            which other processes drop this one from their live set and take
-            over its units. This process still counts itself as live and as
-            the owner of those units.
+            write has succeeded. The gauge is computed at each scrape, so it
+            also grows while a write is in flight against a store that hangs
+            or answers slowly, which RavelMaintainHeartbeatWritesFailing does
+            not see. The threshold assumes the default heartbeat interval of
+            60 s, which no flag changes: 180 s is the liveness window of three
+            intervals, after which a process that can still read the registry
+            drops this one from its live set and takes over its units. This
+            process still counts itself as live and as the owner of those
+            units.
           as_documented: >-
             The guide states this condition as a level that holds for one
             minute, so for: is 1m.

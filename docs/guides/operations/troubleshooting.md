@@ -1106,7 +1106,9 @@ units, so two processes can work on one unit.
   different maintaining process, or run
   `ravel-cli cluster status --maintain-key-file <path>`. The failing process
   shows as `stale`, or is absent once its key was deleted. Do not ask the
-  failing process: it lists itself as live.
+  failing process: it lists itself as live. When the registry reads of the
+  other process fail as well, its `maintain_workers` section is `degraded` and
+  can still list the failing process as `live`.
 
 **Action.** Check the write grant of the maintain role on
 `sys/maintain/workers/`, then the reachability of the store. The next
@@ -1143,9 +1145,11 @@ the 3 minute liveness window, which is three heartbeat intervals of 60 s; no
 flag changes the interval. The gauge is the whole seconds from the heartbeat
 tick of the last successful write to the scrape. While no write has succeeded,
 it counts from the start of the heartbeat task. A failed write does not reset
-it. The other maintaining processes drop a process whose record is older than
-the window from their live set and take over its units, while this process
-still counts itself as live and as the owner of those units.
+it. A maintaining process that can still read the registry drops a process
+whose record is older than the window from its live set and takes over its
+units, while this process still counts itself as live and as the owner of
+those units. When the store hangs for every process, each keeps its last live
+set and none takes over.
 
 The gauge is computed at each scrape, not by the heartbeat tick. It therefore
 also grows while a write is in flight against a store that hangs or answers
@@ -1168,9 +1172,15 @@ compare with their own clock.
   registry read of the same tick.
 - Request `GET /api/v1/admin/cluster` on the `--admin-listener` address of a
   different maintaining process, or run
-  `ravel-cli cluster status --maintain-key-file <path>`. The process shows as
-  `stale`, or is absent once its key was deleted. Do not ask the process
-  itself: it lists itself as live.
+  `ravel-cli cluster status --maintain-key-file <path>`. When the fault affects
+  this process only, it shows as `stale`, or is absent once its key was
+  deleted. Do not ask the process itself: it lists itself as live.
+- A `live` row does not clear the alert when the whole store hangs. The other
+  process then answers from its last good read and still lists this one as
+  `live`. Look at the `maintain_workers` section of its answer: an `age_ns`
+  above the 60 s heartbeat interval that keeps growing, or the status
+  `degraded`, shows that the view is old. The command reads the same store, so
+  it can hang or report `store_error`.
 - Check `ravel_store_reachable`. Its probe reads `sys/tenancy`, so it does not
   see a fault limited to `sys/maintain/workers/`.
 
