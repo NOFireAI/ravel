@@ -233,26 +233,37 @@ already holds an RSEG 8 input rather than rewrite it down.
 
 ### Order for the rollup formats
 
+**Do not activate `catalog-head` at 3 or `rollup` at 1 yet.** No server path,
+schedule or command of this build calls the builder, so there is nothing to gain
+from either, and neither activation can be undone.
+
 Readers first, then activations, then a writer (ADR-0118):
 
 1. Deploy, everywhere, a build that reads HEAD version 3 and both rollup
-   objects, and whose catalog sweep and erasure completion check read the
-   manifest a HEAD names. This build is such a build: its catalog sweep keeps
-   what the manifest lists and its erasure completion check compares the
-   manifest's digests with the HEAD's entries. Its folds carry a named manifest
-   forward and drop the days that are no longer current
-   ([catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)). Release 0.41.0
-   is not such a build: it reads HEAD version 3, but its fold refuses to replace
-   a HEAD that names a manifest, so with one such process folding a tenant the
-   tenant's metrics HEAD stops advancing while that process is the one that
-   folds. Every fold process has to run a build whose fold carries a named
-   manifest forward before step 3.
+   objects. Two more things have to hold before step 3. Release 0.41.0 reads
+   HEAD version 3 and is not enough: it has neither.
+
+   - Every process that folds runs a build whose fold carries a named manifest
+     forward and drops the days that are no longer current (the changelog
+     entry "A catalog fold carries forward the rollup manifest its HEAD names";
+     [catalog-and-mvcc.md](catalog-and-mvcc.md#rollup-objects)). The fold of
+     0.41.0 refuses to replace a HEAD that names a manifest, so the tenant's
+     metrics HEAD stops advancing while such a process is the one that folds.
+   - Every process that runs maintenance, that is the erasure completion check
+     and the catalog sweep, runs a build with the changelog entry "A metrics
+     erasure no longer completes while a stale rollup day is still named". Its
+     completion check judges every pending metrics request against the named
+     manifest (`a_request_with_no_rewrite_is_judged_by_the_manifest`). An older
+     check does not, so it can write `.done` while a named rollup still holds the
+     erased value.
+
+   This build has both.
 2. Activate `catalog-head` at 3. Nothing is built yet, and a fold still writes
    version 1 or 2 over a HEAD that names no manifest
    (`a_build_that_reads_head_three_still_folds_below_catalog_head_three`). This
    step cannot be undone: see "Rolling back from HEAD version 3" below.
 3. Activate `rollup` at 1. `compat activate` refuses it before step 2
-   (`PrerequisiteNotActive`).
+   (`PrerequisiteNotActive`). This step cannot be undone either.
 4. Turn the writer on. The writer is `Catalog::build_rollups`. No server path,
    schedule or command calls it yet, so there is nothing to turn on in this
    build, and steps 2 and 3 alone build nothing.
@@ -412,6 +423,8 @@ binary cannot read, not the binary install.
 | F activated, roll back to a pre-baseline release | no, outside the contract | excluded by the termination prerequisite; the fences make its admission, folds, maintenance under `m`, `l` and `s`, queries and alert evaluation fail closed on fenced buckets, and nothing stops its other paths (see [Residuals](#residuals)) |
 | F certified, B+2 installed, roll back to B+1 | yes, a rollback | B+1 reads N+1 |
 | `compaction-record` activated at 3, roll back to a build that cannot write version 3 | no; roll forward only | the older build cannot write the active version and refuses compaction publishes (`ActiveVersionNotWritable`), whether or not a version 3 record exists; once one exists it also refuses to read it. `compat activate` prints this limit when it activates 3 (ADR-5255 decision 6) |
+| `catalog-head` activated at 3, roll back to a build that reads HEAD versions 1 and 2 only | no; roll back only to a build that reads 3 | the older build refuses every fold, of every signal (`ActiveVersionNotWritable`). `compat activate` prints this limit when it activates 3 (`catalog_head_3_and_rollup_1_print_what_they_make_impossible`) |
+| a rollup is named, roll back to 0.41.0 | no | its fold refuses to replace a HEAD that names a manifest, and its completion check can write `.done` too early: see step 1 of [Order for the rollup formats](#order-for-the-rollup-formats). `compat activate` prints this limit when it activates `rollup` at 1 |
 | a HEAD is at version 3, roll back to a build that reads 1 and 2 only | no, a downgrade | see "Rolling back from HEAD version 3" below |
 
 ### Rolling back from HEAD version 3

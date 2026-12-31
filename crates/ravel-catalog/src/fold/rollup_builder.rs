@@ -201,9 +201,9 @@ pub struct RollupPassReport {
     pub skipped: BTreeMap<u32, RollupDaySkip>,
     /// The first day a limit kept the pass from judging or building. Pass it as
     /// the next request's [`start_day`](RollupPassRequest::start_day). `None`
-    /// when the pass got to every day. It is set before the naming, so a pass
-    /// that fails there has it too. A caller that loses it starts at the oldest
-    /// day again.
+    /// when the pass got to every day, or ended before a limit cut one off. It is
+    /// set before the naming, so a pass that fails there has it too. A caller
+    /// that loses it starts at the oldest day again.
     pub next_start_day: Option<u32>,
     /// HEAD writes the store acknowledged to this pass: 0 or 1. A write whose
     /// response was lost can have taken effect and count 0 here: the store's own

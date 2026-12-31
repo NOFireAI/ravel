@@ -3125,9 +3125,8 @@ was skipped, and the requests and bytes of each kind.
   `catalog-head` at 3. Closed, for whatever reason, the pass issues no request
   (`a_closed_gate_issues_no_request`).
 - **Which days.** A day is considered when an entry of HEAD is a source of it
-  and the manifest does not list it, or lists it with other sources. Of those,
-  oldest first and at most `max_days` a pass
-  (`the_day_limit_takes_the_oldest_first`), it builds a day that is settled
+  and the manifest does not list it, or lists it with other sources. Of those
+  it builds the days that are settled, within the limits below
   (`a_day_is_not_built_before_it_is_settled` has the cases of rules 1, 3 and 4):
 
   1. *Sealed.* The hour that holds the day's end plus `max_ingest_lag`, and the
@@ -3138,21 +3137,54 @@ was skipped, and the requests and bytes of each kind.
      and changes no other rule.
   2. *Not retired.* No ingest hour between the lowest and the highest that hold
      a source is in `retired_hours`
-     (`a_day_whose_ingest_range_holds_a_retired_hour_is_not_built`), and no
-     ingest hour from the day's first hour, or the first source hour when that
-     is earlier, is past the tenant's retention. The second half is there
-     because a metrics fold removes a retired bucket's entries and HEAD then
-     does not say that there were any
-     (`a_retired_source_bucket_drops_the_day_and_never_rebuilds`). It also
-     leaves out a day of backfilled samples older than the retention.
+     (`a_day_whose_ingest_range_holds_a_retired_hour_is_not_built`), and the
+     first instant of the event day plus the tenant's retention is not past at
+     the pass's clock. The second half is there because a metrics fold removes a
+     retired bucket's entries and HEAD then does not say that there were any
+     (`a_retired_source_bucket_drops_the_day_and_never_rebuilds`). Retention
+     takes a bucket once its newest event is past, and a source in the last
+     ingest hour of the day before can have one minutes into the day
+     (`a_day_past_the_retention_of_its_first_instant_is_not_named_again`). The
+     rule also leaves out a day of backfilled samples older than the retention.
   3. *No erasure request.* No listed request can erase a sample of the day. A
      request counts while its record is listed, also when its `.done` exists
      (`a_listed_request_with_a_done_still_blocks_its_day`). Its window holds its
      start and not its end, and an unset side is open; the day is left-open and
      right-closed (`a_request_overlaps_the_days_its_window_reaches`).
-  4. *Compacted.* Every bucket that holds a source lists a compaction or rewrite
-     record, and no retention tombstone. A bucket that compaction leaves alone,
-     such as one below `min_compaction_inputs`, keeps its days raw.
+  4. *Compacted, or too small to be.* No bucket that holds a source lists a
+     retention tombstone, and each lists a compaction or rewrite record or fewer
+     commit records that the compactor would take as inputs than
+     `min_compaction_inputs` (`a_bucket_too_small_to_compact_is_settled`). The
+     count is of the bucket's LIST, not of HEAD's entries, and leaves out the
+     records the store stamped at or after the bucket's late-commit cutoff, as
+     the compactor's plan does with its fence on
+     (`the_builder_and_the_compactor_agree_on_a_bucket_too_small_to_compact`).
+     The minimum is a field of the request. Pass the compactor's value; another
+     value costs a rebuild, never an answer, since the digests decide what is
+     named. A bucket of late records alone has no input and is settled. A bucket
+     that compaction refuses for a reason its listing does not show, such as
+     inputs it cannot write, looks like one compaction has not reached, and keeps
+     its days raw. So does a bucket that lists no record
+     (`a_bucket_that_lists_no_record_is_not_settled`).
+
+- **Limits.** The days that pass rules 1 to 3 are taken in order from the
+  request's `start_day` to the newest and then on from the oldest. Rule 4 is
+  judged bucket by bucket, one LIST walk after the other, and a day's listing
+  ends at its first unsettled bucket
+  (`one_unsettled_bucket_of_several_keeps_the_day_raw`). A day it refuses does
+  not count towards `max_days`
+  (`a_refused_day_does_not_count_and_a_shared_bucket_is_listed_once`); a day
+  whose build fails does. After `max_bucket_lists` LIST requests no further
+  bucket is listed, except for the first day the pass judges, so a day with more
+  buckets than the limit can complete. The first day a limit cuts off, and
+  every day after it in that order, is skipped as `OverLimit` or `ListLimit`,
+  and the report returns that first day as `next_start_day`
+  (`the_day_limit_takes_the_oldest_first`,
+  `the_list_limit_cuts_a_day_off_and_the_next_pass_starts_there`). The caller
+  passes it to the next pass. Without it, days whose builds fail in every pass
+  could use up `max_days` each time
+  (`a_day_that_always_fails_does_not_keep_the_others_from_being_named`). It is
+  kept in memory only: a caller that loses it starts at the oldest day.
 
 - **Storing.** Each part is PUT create-if-absent. A part that is already there
   is read and compared: the same bytes are used
@@ -3160,12 +3192,18 @@ was skipped, and the requests and bytes of each kind.
   named nor overwritten and the day is skipped
   (`a_damaged_object_under_the_key_is_not_adopted`). A failure while one day is
   listed, built or stored skips that day
-  (`a_failure_of_one_day_does_not_stop_the_others`). A failure on HEAD, a
+  (`a_failure_of_one_day_does_not_stop_the_others`). A failed build carries a
+  typed cause beside its text: a memory refusal, a store error, a corrupt or
+  unreadable source, a source of another tenant, or none of these, with the
+  object's key where one object is at fault
+  (`a_build_failure_names_its_cause`). A failure on HEAD, a
   snapshot part, the manifest, the tenant config or the erasure listing ends the
   pass with an error (`a_failure_of_head_the_manifest_or_the_erasure_listing_ends_the_pass`).
 - **Naming.** One HEAD write a pass, for all its days. An attempt GETs HEAD,
-  reads the manifest it names as a fold does, lists the erasure requests after
-  that, and judges every day, the built ones and the listed ones, against that
+  reads the manifest it names as a fold does, lists the stored parts whether or
+  not HEAD names a manifest
+  (`a_first_manifest_does_not_name_a_part_the_sweep_deleted`), lists the erasure
+  requests after that, and judges every day, the built ones and the listed ones, against that
   HEAD's own entries by the fold's test
   (`naming_recomputes_every_day_against_the_head_it_writes`). A built day that a
   request now overlaps is left out
@@ -3185,15 +3223,47 @@ was skipped, and the requests and bytes of each kind.
   `a_fold_in_flight_across_two_naming_writes_cannot_publish_a_stale_entry`). The
   caller passes the source of ids; one it hands out twice in a call fails the
   pass (`an_id_handed_out_twice_is_refused`).
-- **Cost.** `the_requests_of_a_built_day_are_exact` pins it for a pass that
-  builds one day over a HEAD that names a manifest, with one CAS attempt: two
-  GETs of HEAD and one PUT, one GET of each `.csnap` part, two GETs of the
-  manifest and one PUT, two LIST walks of `idx/`, one GET of the tenant config,
-  two LIST walks of `del/` and two GETs of each request there, one LIST walk of
-  each source bucket, one GET of each source object and one PUT of each part. A
-  day that rules 1 to 3 or the limit stop costs no LIST of a bucket. A pass that
-  considers no day costs the GETs of HEAD, its parts and the manifest and one
-  walk of `idx/`. A bucket two days share is listed once a pass.
+- **Cost.** `the_requests_of_a_built_day_are_exact` pins it for a pass over a
+  HEAD that names a manifest, `the_requests_of_a_first_naming_are_exact` for one
+  over a HEAD that names none, each with one built day and one CAS attempt.
+  `B` is the number of source buckets, `S` of source objects, `R` of listed
+  erasure requests, `C` of `.csnap` parts, `D` of the day's rollup parts. A LIST
+  is a walk, one request for each page.
+
+  | Request | HEAD names a manifest | HEAD names none |
+  |---|---|---|
+  | GET of HEAD | 2 | 2 |
+  | GET of a `.csnap` part | C | C |
+  | GET of the manifest | 2 | 0 |
+  | LIST of `idx/` | 2 | 1 |
+  | GET of the tenant config | 1 | 1 |
+  | LIST of `del/` | 2 | 2 |
+  | GET of an erasure request | 2 R | 2 R |
+  | LIST of a source bucket | B | B |
+  | GET of a source object | S | S |
+  | PUT of a rollup part | D | D |
+  | PUT of the manifest | 1 | 1 |
+  | PUT of HEAD | 1 | 1 |
+
+  Each further CAS attempt reads HEAD, its changed `.csnap` parts, the manifest
+  it names, `idx/` and `del/` again, and repeats the two last PUTs.
+
+  Buckets are listed for the days that pass rules 1 to 3 and are reached within
+  the limits, each bucket once a pass. A day that is not settled costs at least
+  one LIST in every pass that judges it, unless the pass has already found one
+  of its buckets unsettled for an earlier day. `max_bucket_lists` bounds the sum,
+  but for the first day judged and the pages of the last walk. For a tenant with
+  365 days (`the_lists_of_a_pass_over_a_year_are_exact`):
+
+  | The 365 days | LISTs of buckets | Other LISTs |
+  |---|---|---|
+  | all listed in the manifest and current | 0 | one walk of `idx/` |
+  | none settled, HEAD names no manifest, no limit reached | 365, one a day | one walk of `del/` |
+  | none settled, HEAD names no manifest, `max_bucket_lists` at 100 | 100 | one walk of `del/` |
+
+  In the last two rows the first bucket of each day is the unsettled one. A day
+  whose first unsettled bucket is its `n`th costs `n`. A pass that considers no
+  day costs the GETs of HEAD, its parts and the manifest and one walk of `idx/`.
 
 **Which entries an event hour is computed from.** One function answers this for
 the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`
