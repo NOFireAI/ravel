@@ -26622,9 +26622,41 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// [`Cli::binds_listen_grpc`] says what [`crate::start`] does.
+    /// Set on the child [`binds_listen_grpc_matches_the_started_server`]
+    /// starts; without it the child test does nothing.
+    const GRPC_BINDS_CHILD_ENV: &str = "RAVEL_TEST_GRPC_BINDS_CHILD";
+
+    /// [`Cli::binds_listen_grpc`] says what [`crate::start`] does. A started
+    /// server stamps the process-global store-probe gauge that a `metrics`
+    /// test reads as unstamped, so the servers run in a child process.
+    #[test]
+    fn binds_listen_grpc_matches_the_started_server() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "config::tests::binds_listen_grpc_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(GRPC_BINDS_CHILD_ENV, "1")
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains(&format!("GRPC-BINDS-CHILD checked={}", GRPC_BINDS.len())),
+            "child failed: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[tokio::test]
-    async fn binds_listen_grpc_matches_the_started_server() {
+    #[ignore = "runs only as the child of binds_listen_grpc_matches_the_started_server"]
+    async fn binds_listen_grpc_child() {
+        if std::env::var_os(GRPC_BINDS_CHILD_ENV).is_none() {
+            return;
+        }
         // The test key of `BOTH_USAGES_PEM`, which a started listener loads.
         const KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgonxTB6rEt10ZCoQ+
@@ -26662,6 +26694,7 @@ L1ACQVzux8AvoQAB2A9c890hWPmhRANCAAQHF0p+BdFVa6wOH4/e9vBYV2a3We8/
             );
             assert_eq!(cli.binds_listen_grpc(), bound, "--mode {mode}");
         }
+        println!("GRPC-BINDS-CHILD checked={}", GRPC_BINDS.len());
     }
 
     /// One link-local address on two interfaces is two addresses to the
