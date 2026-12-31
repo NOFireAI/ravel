@@ -135,7 +135,7 @@ grants below are what remains deletable after that deny applies.
   of the maintain membership) and judges each key by its LIST
   metadata, so `MaintainList` also carries `sys/query/workers/*` and
   `MaintainRead` does not. The grants on `sys/gateway/workers/*` have the same
-  shape for the same kind of reap, which no process runs yet (see "Gateway
+  shape for the same kind of reap, under a unit of its own (see "Gateway
   process records" below).
   The catalog half of that list also needs reads, which are easy to miss
   because two of the three fail silently rather than refusing the pass:
@@ -713,17 +713,21 @@ rather than refused; see "Bootstrap keys" below.
 
 ### Gateway process records: `sys/gateway/workers/*`
 
-A process that serves ingest and runs no maintenance loop will write one small
-record of its own at `sys/gateway/workers/<process_id>` (ADR-5812 decision 4).
-The templates carry its grants already. No process writes, reads or reaps the
-record yet. An operator with hand-written policies adds these three grants
-before the gateways are upgraded to the release that writes it:
+A process that serves ingest and runs no maintenance loop (`--mode gateway`, and
+`--mode all` with `--disable-maintenance`) writes one small record of its own at
+`sys/gateway/workers/<process_id>` (ADR-5812 decision 4): at start, every 60 s,
+and once more with a drained stamp on a planned stop. The maintaining process
+that owns the unit named by the prefix deletes a record once its last write is
+more than 6 minutes old. No process reads the record yet.
+
+The templates carry the grants. An operator with hand-written policies adds these
+three before the gateways are upgraded to a release that writes the record:
 
 | Role | Action | On | Statement in the template | Without it |
 |---|---|---|---|---|
-| Gateway | `s3:PutObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `GatewayWrite` | the store refuses every write of the record, so no gateway has one |
-| Maintain | `s3:ListBucket` | the bucket, with `s3:prefix` matching `sys/gateway/workers/*` | `MaintainList` | the reap is refused at its LIST and deletes nothing, so the prefix keeps one key for every gateway process that ever ran |
-| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `MaintainDelete` | the LIST succeeds, and the first refused DELETE ends the pass, so the prefix grows the same way |
+| Gateway | `s3:PutObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `GatewayWrite` | the store refuses every write of the record, so no gateway has one. The gateway logs a warning that names the key, serves as before, and tries again every 60 s |
+| Maintain | `s3:ListBucket` | the bucket, with `s3:prefix` matching `sys/gateway/workers/*` | `MaintainList` | the reap is refused at its LIST, logs a warning on every pass that runs it and deletes nothing, so the prefix keeps one key for every gateway process that ever wrote one |
+| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `MaintainDelete` | the LIST succeeds, and the first refused DELETE ends the reap with one error that names the prefix, so the prefix grows the same way |
 
 `MaintainDelete` grants `s3:DeleteObjectVersion` with it, as on every other
 prefix it names; the reap itself names no version. The gateway role gets no
@@ -731,14 +735,25 @@ list, get or delete on the prefix, and the maintain role no get or put: the
 reap judges a key by its LIST metadata. Admin needs no new grant, because
 `AdminList` and `AdminRead` cover `sys/*`. The record takes no part in
 maintenance ownership or in query routing, so a missing grant changes neither.
+Nor does it stop the reap of `sys/query/workers/*`, which runs apart from this
+one.
 
 The gateway's PUT covers the key of every gateway process, because a policy
 cannot name an id made at process start. A holder of the role can therefore
-overwrite another process's record. Where the bucket has a deployment key
-(`--tenant-hash-key-file`), a reader with that key shows a record whose MAC it
-could check as verified, and refuses a wrong MAC. On an unkeyed bucket the
-records have no MAC, and a holder of the role can forge any row. Read an
-unverified row as a claim and not as a fact. No process acts on these records.
+overwrite another process's record. What such a holder can forge depends on the
+deployment key (`--tenant-hash-key-file`):
+
+- Without the deployment key it cannot forge a verified row. A reader with the
+  key refuses a record whose MAC is missing or wrong.
+- It can produce an unverified row on every bucket, keyed or not, and as live or
+  as drained. On an unkeyed bucket the records have no MAC. On a keyed one it
+  writes a record with any 32 bytes as the MAC and an information block that does
+  not decode or has another `info_version`: a reader then has no claim to check
+  the MAC against, and shows the row as unverified and without the block's
+  values.
+
+Read an unverified row as a claim and not as a fact. No process decides anything
+from what a record says.
 
 ### Which credential each `ravel-cli` command takes
 

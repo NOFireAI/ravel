@@ -746,6 +746,12 @@ They take over its units in the cycles that follow.
   tenth of `--shutdown-timeout`. The other processes then drop the worker when
   its last heartbeat is older than the 3 minute liveness window.
 
+A process that serves ingest and runs no maintenance loop marks its record under
+`sys/gateway/workers/` as drained too, after the drain has waited for its
+listeners and flushed its ingest data. That write has at most a tenth of
+`--shutdown-timeout`, runs beside the rest of the drain, and is skipped when the
+drain has no time left.
+
 At the shipped defaults, the worst case from SIGTERM to exit is `32.5s`:
 
 - the `25s` drain,
@@ -953,8 +959,20 @@ ravel-server --mode maintain ... \
 A process that runs the maintenance loop writes the address into its record
 under `sys/maintain/workers/`, so the other maintaining processes and
 `ravel-cli cluster status` show it. Any principal that can read that prefix can
-read it. A process that does not run the loop reports the address in the
-`responder` section of its own answer only.
+read it.
+
+A process that serves ingest and runs no maintenance loop (`--mode gateway`, and
+`--mode all` with `--disable-maintenance`) writes the address, with its release
+and mode, into its record under `sys/gateway/workers/`. No process and no command
+shows that record yet, but any principal that can read the prefix can read it. Of
+the shipped roles only Admin can: the Gateway role writes the record and cannot
+read it, and the Maintain role lists and deletes the keys. When you upgrade
+gateways from a release that writes no such record under policies of your own,
+[add its three grants](../../../deploy/iam/README.md#gateway-process-records-sysgatewayworkers)
+first.
+
+A `--mode query` process reports the address in the `responder` section of its
+own answer only.
 
 <a id="the-dedicated-fragment-listener"></a>
 

@@ -3575,7 +3575,8 @@ async fn retries_and_wire_bytes_of_an_http_store_render_by_task() {
 }
 
 /// The calls [`ParkedPasses`] holds back, by what issues them: every pass of
-/// the maintain loop that runs the interval work starts with the reap's LIST,
+/// the maintain loop that runs the interval work starts with the LIST of the
+/// query worker reap,
 /// every other pass of it and every tick of the three fold loops with the
 /// tenant discovery's, a cycle of the store probe is one GET, and a flush of
 /// the metadata sink starts with the GET of a tenant's metadata record.
@@ -3982,11 +3983,12 @@ async fn store_calls_are_attributed_to_their_task() {
             // the catalog's snapshots and postings and the erasure requests,
             // twice, per signal; the idempotency markers of logs and spans;
             // the count indexes of logs; three of alerts; the two buckets; the
-            // query-audit shard's two; the query-worker reap.
+            // query-audit shard's two; the reaps of query worker and of
+            // gateway records.
             (
                 "maintenance",
                 "list",
-                7 * (SIGNALS + 1) + 2 * SIGNALS + 2 * SIGNALS + 2 + 1 + 3 + 2 + 2 + 1,
+                7 * (SIGNALS + 1) + 2 * SIGNALS + 2 * SIGNALS + 2 + 1 + 3 + 2 + 2 + (1 + 1),
             ),
             // The tenants; the hours of each signal; and for logs and spans,
             // with no provisioning record, whether they have data.

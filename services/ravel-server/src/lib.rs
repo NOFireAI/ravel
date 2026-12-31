@@ -56,6 +56,7 @@ pub mod fold;
 pub mod fold_on_demand;
 pub mod format_window;
 pub mod fragment_cert;
+mod gateway_record;
 pub mod gc_config;
 pub mod health;
 pub mod health_listener;
@@ -1028,6 +1029,13 @@ impl ServerConfig {
             Mode::Gateway | Mode::Query => false,
         }
     }
+
+    /// Whether [`start`] keeps a record of this process under
+    /// `sys/gateway/workers/` (ADR-5812 decision 4): it serves ingest and runs
+    /// no maintenance loop, whose heartbeat would register it.
+    fn registers_as_gateway(&self) -> bool {
+        matches!(self.mode, Mode::All | Mode::Gateway) && !self.runs_maintenance()
+    }
 }
 
 /// The warning [`start`] logs once when a [`Mode::All`] process maintains
@@ -1352,6 +1360,9 @@ pub struct Running {
     /// routers so a draining process stops advertising itself to sibling
     /// coordinators.
     query_worker_heartbeat: Option<QueryWorkerHeartbeat>,
+    /// The writer of this process's `sys/gateway/workers/` record, `Some` in a
+    /// process that serves ingest and runs no maintenance loop.
+    gateway_heartbeat: Option<gateway_record::GatewayHeartbeat>,
     /// The ADR-1702 runtime heartbeat task, `Some` when [`start`] spawned it.
     /// A caller of [`start_with_heartbeat`] owns its own task instead. Held
     /// to the end of [`Running::shutdown`], so the heartbeat keeps beating
@@ -1472,8 +1483,9 @@ fn listener_join_budget(shutdown_timeout: Duration) -> Duration {
 /// keeps the healthy path from paying it.
 ///
 /// The same slice bounds the maintain worker's drained stamp
-/// ([`write_drained_stamp`]), which is written inside the drain, so it adds
-/// nothing to that sum.
+/// ([`write_drained_stamp`]) and a gateway's
+/// ([`gateway_record::GatewayHeartbeat::drain`]). Both are written inside the
+/// drain, so they add nothing to that sum.
 fn heartbeat_stop_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout / 10
 }
@@ -1844,6 +1856,9 @@ impl Running {
     /// maintenance loop then stops its heartbeats and overwrites its registry
     /// record with a drained stamp ([`write_drained_stamp`]).
     ///
+    /// A process with a gateway record does the same with it once the ingest
+    /// routers are drained ([`gateway_record::GatewayHeartbeat::drain`]).
+    ///
     /// The flush runs BEFORE the listener join precisely so the listener join
     /// cannot consume the budget the flush needs: a connection held open to its
     /// wall deadline (above `--shutdown-timeout` by default) cannot stop the
@@ -1884,6 +1899,7 @@ impl Running {
             shutdown_timeout,
             drain_settle_interval,
             query_worker_heartbeat,
+            gateway_heartbeat,
             runtime_heartbeat_task: _runtime_heartbeat_task,
             compat_refresh_task: _compat_refresh_task,
             ingest_hold_detector_task,
@@ -2002,6 +2018,21 @@ impl Running {
             }
         };
 
+        // Beside the drain for the same reason. It comes after the listener join
+        // and the ingest drain, so its PUT competes with neither.
+        let (ingest_drained, ingest_done) = oneshot::channel::<()>();
+        let gateway_stamp = async move {
+            let Some(heartbeat) = gateway_heartbeat else {
+                return;
+            };
+            // An error is a drain that was cut off first. Dropping the
+            // heartbeat stops its task.
+            if ingest_done.await.is_ok() {
+                let bound = tokio::time::Instant::now() + heartbeat_stop_budget(shutdown_timeout);
+                heartbeat.drain(bound.min(drain_deadline)).await;
+            }
+        };
+
         // The drain, bounded as a whole by `--shutdown-timeout`, with the
         // listener join carved out its OWN inner sub-budget so a connection held
         // open to its wall deadline cannot starve the remaining steps.
@@ -2082,6 +2113,8 @@ impl Running {
                 metrics_joined && log_joined && span_joined,
                 Ordering::SeqCst,
             );
+            // Refused only when no stamp is due.
+            let _ = ingest_drained.send(());
 
             // The drained stamp may be written once the tasks that pick units
             // are stopped. The other tasks stop beside them, so none is
@@ -2153,9 +2186,14 @@ impl Running {
             Ok(())
         };
 
-        let (outcome, ()): (Result<anyhow::Result<()>, tokio::time::error::Elapsed>, ()) = tokio::join!(
+        let (outcome, (), ()): (
+            Result<anyhow::Result<()>, tokio::time::error::Elapsed>,
+            (),
+            (),
+        ) = tokio::join!(
             tokio::time::timeout_at(drain_deadline, drain),
-            drained_stamp
+            drained_stamp,
+            gateway_stamp
         );
         let timed_out = outcome.is_err();
         if timed_out {
@@ -4189,6 +4227,21 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         .with_info(process_info.clone())
         .map_err(refused_info)?,
     );
+    let gateway_writer = config
+        .registers_as_gateway()
+        .then(|| {
+            ravel_fleet::gateway_workers::GatewayWorker::new(
+                maintain_worker.process_id(),
+                process_info.clone(),
+                maintain_worker.started_unix_ns(),
+                config
+                    .deployment_key
+                    .as_deref()
+                    .map(ravel_fleet::gateway_workers::GatewayRecordKey::from_deployment_key),
+            )
+        })
+        .transpose()
+        .map_err(refused_info)?;
     // This process's hold on its `--cache-dir` SQL spill root, assigned in the
     // query block below before any route is served and moved onto `Running`.
     #[cfg(feature = "sql")]
@@ -5765,6 +5818,16 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         idle_tenant_state::spawn(evictors, config.idle_tenant_state_ttl)
     };
 
+    // Spawned last, so a start that fails registers nothing. The task writes the
+    // record; the start does not wait for it.
+    let gateway_heartbeat = gateway_writer.map(|writer| {
+        gateway_record::GatewayHeartbeat::spawn(
+            writer,
+            stores.control.clone(),
+            maintain_clock.clone(),
+        )
+    });
+
     Ok(Running {
         http_addr,
         grpc_addr,
@@ -5820,6 +5883,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         shutdown_timeout: config.shutdown_timeout,
         drain_settle_interval: config.drain_settle_interval,
         query_worker_heartbeat,
+        gateway_heartbeat,
         runtime_heartbeat_task: None,
         compat_refresh_task,
         compat_view,

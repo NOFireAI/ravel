@@ -407,7 +407,7 @@ message WorkerInfo {
 // The registry record of a process that serves ingest and runs no maintenance
 // loop, at `sys/gateway/workers/<process_id>` (ADR-5812 decision 4). It says
 // that the process exists and what it is; it is not membership, and nothing
-// decides on it. No process writes it yet.
+// decides on it.
 //
 // The writer replaces its own object whole with PutMode::Overwrite and no
 // process rewrites another's, so the record is never rewritten in the sense of

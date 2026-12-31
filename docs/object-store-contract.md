@@ -506,7 +506,7 @@ ends one operation in practice.
   the late-commit fence (`ravel-maintain`'s `read.rs` and `sweep.rs`), the
   late-write pass (`late_writes.rs`), the sweeps' age checks (`sweep.rs`,
   `ravel-pqtable`'s `sweep.rs`), the memo-snapshot staleness skip
-  (`memo_snapshot.rs`), and the worker-set and query-worker reaps
+  (`memo_snapshot.rs`), and the worker-set, query-worker and gateway-record reaps
   (`ravel-fleet`, `ravel-ingest`'s `reconcile.rs`), `ravel-cli maintain
   backlog`'s late-stamp classifier (`backlog.rs`), `ravel-cli commit
   reconstruct`, which writes a data object's stamp into the rebuilt commit
@@ -2645,7 +2645,9 @@ Some calls count under a task whose name does not say so:
   exception: `late_write_pass` and `certify` in `ravel-maintain` take one store
   for `sys/compat`, `sys/gc`, the certify cursor under `sys/maintain/certify/`
   and the tenants' objects, so all of their calls count under `maintenance`. So do the
-  calls of the loop's reap of dead query workers under `sys/query/workers/`.
+  calls of the loop's two registry reaps, of dead query workers under
+  `sys/query/workers/` and of dead gateway processes under
+  `sys/gateway/workers/`.
 - Two rewrites count under `maintenance` and not under `compaction`, although
   each writes a bucket's data again as a compaction does: the erasure rewrite
   (`erasure_rewrite_bucket`, called with the loop's own store in
