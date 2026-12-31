@@ -8,6 +8,7 @@ issue (new heartbeat fields) is out of scope and needs its own ADR.
 Epic #5647.
 
 Amends: none
+Amended-by: ADR-5812 (when implemented)
 
 ## Context
 

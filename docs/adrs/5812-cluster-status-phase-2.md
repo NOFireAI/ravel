@@ -1,6 +1,6 @@
 # ADR-5812: Cluster status phase 2: version, mode, address, draining, gateways
 
-Status: Proposed (2026-12-30); not built.
+Status: Accepted (2026-12-31); not built.
 Adds an authenticated information block to the two worker registry records
 with no `format_version` change, a drained stamp for maintain workers, a
 record for gateway processes under a new key prefix, and one new flag.
@@ -336,6 +336,11 @@ only tests parse an answer. A field with no value is left out, as today
   `stale`), `verified`, `started_unix_ns`, `heartbeat_unix_ns`, `version`,
   `mode`, `advertised_address`, and `rejects`. The command fills it. The
   route returns it `unavailable` with the new reason `admin_role_only`.
+- `ownership` gains the reason `cycle_panicked`. Today a discovery cycle that
+  panics publishes nothing, so the section keeps its status and only `age_ns`
+  grows (ADR-5647, as-built amendment, decision 5). With schema 2 such a cycle
+  leaves the section `degraded` on the previous enumeration, or `unavailable`
+  when there is none, with this reason. A panic is not `store_error`.
 - The command verifies gateway records when given its existing
   `--tenant-hash-key-file` (`services/ravel-cli/src/main.rs:91-98`). Its
   text output prints `-` for a field that is absent.
