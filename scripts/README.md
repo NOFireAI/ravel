@@ -520,7 +520,7 @@ connection, a pushed-but-broken main).
   or another path of its filter, and uploads the rows and the store's log when
   the job fails or is cancelled. `scripts/compat/drill-iam.test.sh` runs the cases in
   CI on canned results and against a fake store. Its case
-  `the_old_fixture_differs_from_head_by_the_four_cidx_grants` fails on any
+  `the_old_fixture_differs_from_head_by_the_known_grants` fails on any
   other change to `deploy/iam/maintain.json` too; update the expected
   difference in the case then, not the pinned copy.
 - `scripts/compat/retention-upgrade-drill.sh <phase> --leg walk|corrected|walk-fold|walk-index|corrected-index|late-write|erasure`:

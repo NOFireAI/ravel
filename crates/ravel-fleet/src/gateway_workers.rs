@@ -26,8 +26,9 @@
 //! and one that does not verify as [`RecordReject::BadMac`]. A reader without it
 //! checks no MAC and returns every record that decodes with `verified` false.
 //!
-//! A record whose information block does not decode has a claim nobody can
-//! rebuild. A reader still returns it in the list its stamp puts it in, with
+//! A reader cannot rebuild the claim of a record whose information block does not
+//! decode, or is of a later version that puts more values under the MAC. It
+//! still returns the record in the list its stamp puts it in, with
 //! [`InfoBlock::Rejected`] and `verified` false, whether or not it holds the key.
 //! A row with `verified` false may be forged by any holder of the gateway role's
 //! PUT grant.
@@ -44,7 +45,8 @@ pub use crate::record_auth::{
 };
 use crate::record_auth::{DerivedKeys, read_bounded};
 use crate::worker_info::{
-    InfoBlock, ProcessInfo, ProcessInfoTooLong, ReportedInfo, push_info, push_sized,
+    InfoBlock, ProcessInfo, ProcessInfoTooLong, ReportedInfo, WORKER_INFO_VERSION, push_info,
+    push_sized,
 };
 use crate::worker_set::{is_stale, mtime_stale, reap_horizon_ns};
 
@@ -189,7 +191,8 @@ pub struct GatewayWorkerRecord {
     pub process_id: Uuid,
     pub heartbeat_unix_ns: i64,
     /// Whether the record's MAC verified. `false` when the reader was given no
-    /// key, and when the information block does not decode.
+    /// key, and when the information block does not decode or is of another
+    /// version whose MAC this build cannot check.
     pub verified: bool,
     /// The record's information block, which has no part in which list of a
     /// [`GatewayRegistryRead`] the record is in.
@@ -309,10 +312,15 @@ fn decode_record(
         (Err(_), _) => (false, InfoBlock::Rejected),
         (Ok(record), None) => (false, shown(record.info.as_ref(), InfoBlock::Unverified)),
         (Ok(record), Some((GatewayRecordKey(keys), mac))) => {
-            if !keys.verifies(&record_claim(&record), &mac) {
+            if keys.verifies(&record_claim(&record), &mac) {
+                (true, shown(record.info.as_ref(), InfoBlock::Verified))
+            } else if has_other_version(record.info.as_ref()) {
+                // A later version can put values under the MAC that this build
+                // does not know, so there is no claim to check here either.
+                (false, InfoBlock::Rejected)
+            } else {
                 return Err(RecordReject::BadMac);
             }
-            (true, shown(record.info.as_ref(), InfoBlock::Verified))
         }
     };
     Ok(GatewayWorkerRecord {
@@ -321,6 +329,11 @@ fn decode_record(
         verified,
         info,
     })
+}
+
+/// Whether the block is of a version this build does not write.
+fn has_other_version(info: Option<&WorkerInfo>) -> bool {
+    info.is_some_and(|info| info.info_version != WORKER_INFO_VERSION)
 }
 
 /// The block as a reader shows it, `as_checked` when its version and lengths

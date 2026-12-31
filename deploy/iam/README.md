@@ -9,6 +9,14 @@ KMS key placeholder before use. `crates/ravel-commit/tests/iam_templates.rs`
 pins the resource and action set of every statement in the six files; a hand
 edit that drifts from the pinned shape fails that suite.
 
+AWS counts the characters of a policy without its white space. A customer
+managed policy holds 6,144 of them, and all inline policies of one role together
+hold 10,240. `maintain.json` names the bucket 70 times and has 5,867 characters
+with the name `my-ravel-bucket`, so as a managed policy it fits a bucket name of
+at most 18 characters. For a longer name, put it on the role as an inline policy
+(`aws iam put-role-policy`) or split its statements over two managed policies.
+The other three fit a managed policy with a name of up to 46 characters.
+
 ## Commit records (`t/*/*/c/*`) are deletable by design
 
 `DenyDeleteProtected` in `maintain.json` denies delete on `sys/tenancy`,
@@ -723,6 +731,14 @@ list, get or delete on the prefix, and the maintain role no get or put: the
 reap judges a key by its LIST metadata. Admin needs no new grant, because
 `AdminList` and `AdminRead` cover `sys/*`. The record takes no part in
 maintenance ownership or in query routing, so a missing grant changes neither.
+
+The gateway's PUT covers the key of every gateway process, because a policy
+cannot name an id made at process start. A holder of the role can therefore
+overwrite another process's record. Where the bucket has a deployment key
+(`--tenant-hash-key-file`), a reader with that key shows a record whose MAC it
+could check as verified, and refuses a wrong MAC. On an unkeyed bucket the
+records have no MAC, and a holder of the role can forge any row. Read an
+unverified row as a claim and not as a fact. No process acts on these records.
 
 ### Which credential each `ravel-cli` command takes
 

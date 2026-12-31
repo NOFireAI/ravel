@@ -424,7 +424,9 @@ message GatewayHeartbeat {
   sfixed64 heartbeat_unix_ns = 3;
   // What the process says about itself. A block that does not decode, has
   // another info_version or a string over its cap is rejected on its own: the
-  // reader still reports whether the process is live, drained or stale.
+  // reader still reports whether the process is live, drained or stale. When
+  // the mac cannot be checked because of the block, the record is shown as
+  // unverified.
   WorkerInfo info = 4;
   // blake3::keyed_hash(record_key, claim), 32 bytes, when the writer has the
   // deployment key; empty on an unkeyed bucket, where a reader shows the record
