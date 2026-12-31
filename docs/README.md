@@ -52,8 +52,8 @@ list every page by kind.
   acknowledgement, every rejection a client can see, and commit tokens.
 - [guides/query.md](guides/query.md): how to read data back. The query
   routes, PromQL support and its rejected constructs, budgets, SQL over the
-  `samples`, `logs`, `spans`, `alerts` and `audit` tables, and the HTTP
-  status codes.
+  `samples`, `logs`, `spans`, `alerts`, `audit` and `exemplars` tables, and
+  the HTTP status codes.
 - [guides/traces.md](guides/traces.md): fetching one trace with
   `GET /api/traces/<trace_id>` or, from Grafana, the two `/tempo` trace
   routes, searching traces and listing tag values from Grafana, querying

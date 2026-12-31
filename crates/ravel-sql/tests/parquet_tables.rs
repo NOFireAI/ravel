@@ -2696,6 +2696,145 @@ async fn a_parquet_only_statement_registers_no_signal_table() {
     assert!(outcome.signals.is_empty(), "{:?}", outcome.signals);
 }
 
+/// The Parquet table `exemplars` a tenant could create before the signal table
+/// had the name, over [`hits_files`], for `acme`.
+async fn exemplars_parquet_table(lake: &Lake) -> TenantHash {
+    let acme = tenant("acme");
+    let mut files = Vec::new();
+    for (key, bytes) in hits_files() {
+        files.push(lake.put_file(key, bytes).await);
+    }
+    lake.grant(&acme).await;
+    lake.create(&acme, "exemplars", files).await;
+    acme
+}
+
+/// Execute, explain and both pinned resolves refuse a statement that names
+/// `exemplars` while a live Parquet table has the name, with and without a
+/// credential profile, alone and beside another Parquet table. Each reads the
+/// name's manifests, one LIST and one GET on Ravel's store, and nothing else.
+///
+/// FLIP: a resolve that short-circuits on a statement naming only signal
+/// tables before the look-up returns the signal table's rows.
+#[tokio::test]
+async fn a_taken_exemplars_name_is_refused_on_every_resolve_path() {
+    for configured in [true, false] {
+        let lake = Lake::new(configured, SqlConfig::default());
+        let acme = exemplars_parquet_table(&lake).await;
+        for sql in [
+            "SELECT count(*) FROM exemplars",
+            "SELECT e.value FROM exemplars e JOIN hits h ON e.value = h.score",
+        ] {
+            let request = request(sql);
+            let accounting = ravel_types::accounting::QueryAccounting::new();
+            let (gets, lists, lake_gets) = reads(&lake);
+            let executor = &lake.executor;
+            let refusals = [
+                executor.execute(acme, &request).await.err(),
+                executor.explain(acme, &request).await.err(),
+                executor
+                    .resolve_pinned(acme, &request, &accounting)
+                    .await
+                    .err(),
+                executor
+                    .resolve_pinned_lanes(acme, &request, &accounting)
+                    .await
+                    .err(),
+            ];
+            for refusal in &refusals {
+                let refusal = refusal.as_ref().expect("refused");
+                assert!(
+                    matches!(
+                        parquet_error(refusal),
+                        Some(ParquetQueryError::SignalNameTaken { table }) if table == "exemplars"
+                    ),
+                    "{sql}: {refusal}"
+                );
+                assert_eq!(refusal.class(), ErrorClass::BadRequest);
+            }
+            let calls = refusals.len() as u64;
+            assert_eq!(
+                reads(&lake),
+                (gets + calls, lists + calls, lake_gets),
+                "one GET and one LIST for each call: {sql}"
+            );
+        }
+        drop_table(&lake, &acme, "exemplars").await;
+        let freed = lake
+            .execute(&acme, "SELECT count(*) FROM exemplars")
+            .await
+            .expect("the signal table");
+        assert_eq!(rows(&freed), vec!["0"]);
+        assert_eq!(freed.target, TargetSignal::Exemplars);
+    }
+}
+
+/// A ticket of a server that had no `exemplars` signal table pins the Parquet
+/// table of that name. `DoGet` refuses it before it reads either store, for
+/// the table alone and for a join with a signal table.
+///
+/// FLIP: without the name check in `resolve_pinned_parquet` the first ticket is
+/// `FAILED_PRECONDITION`, the planner's untyped error.
+#[cfg(feature = "flight-sql")]
+#[tokio::test]
+async fn a_ticket_that_pins_a_parquet_table_named_exemplars_is_refused() {
+    use arrow_flight::Ticket;
+    use arrow_flight::sql::{ProstMessageExt, TicketStatementQuery};
+    use prost::Message as _;
+    use ravel_sql::{ParquetPin, TicketSurface};
+    use util::flight_harness::statement_ticket;
+
+    let lake = Lake::configured();
+    exemplars_parquet_table(&lake).await;
+    let acme = TenantId::new("acme");
+    let harness = flight_harness(&lake, &acme);
+    let minted = harness
+        .get_flight_info("acme", "SELECT 1")
+        .await
+        .expect("flight info");
+    let keys = flight_ticket_keys();
+    let mut ticket = keys
+        .decode(
+            &statement_ticket(&minted).statement_handle,
+            TicketSurface::Client,
+        )
+        .expect("the service's own ticket");
+    ticket.segments.clear();
+    ticket.parquet_tables = vec![ParquetPin {
+        table: "exemplars".to_string(),
+        version: 1,
+    }];
+    for (statement, message) in [
+        (
+            "SELECT count(*) FROM exemplars",
+            Some("DROP TABLE exemplars"),
+        ),
+        (
+            "SELECT count(*) FROM exemplars e JOIN spans s ON e.id = s.duration_ns",
+            None,
+        ),
+    ] {
+        ticket.statement = statement.to_string();
+        let old = Ticket::new(
+            TicketStatementQuery {
+                statement_handle: keys
+                    .encode(&ticket, TicketSurface::Client)
+                    .expect("encode")
+                    .into(),
+            }
+            .as_any()
+            .encode_to_vec(),
+        );
+        let before = reads(&lake);
+        let status = harness.do_get("acme", &old).await.expect_err("refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        if let Some(message) = message {
+            assert!(status.message().contains(message), "{status}");
+        }
+        assert_eq!(reads(&lake), before, "{statement}");
+    }
+}
+
 /// Each node named `name` in `plan`'s physical plan, as its one-line display
 /// and its output partition count.
 async fn scan_nodes(plan: &PinnedQuery, name: &str) -> Vec<(String, usize)> {

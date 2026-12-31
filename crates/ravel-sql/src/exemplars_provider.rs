@@ -132,7 +132,7 @@ impl TableProvider for ExemplarsTableProvider {
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let scan: Arc<dyn ExecutionPlan> = Arc::new(ExemplarsScanExec::new(
             self.tenant_hash,
-            self.fetcher.exemplar_reader(),
+            self.fetcher.exemplar_reader().with_typed_version_refusals(),
             self.snapshot.segments.clone(),
             self.selection(extract(filters)),
             state.config().target_partitions(),

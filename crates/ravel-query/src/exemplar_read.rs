@@ -29,8 +29,8 @@ use ravel_types::{LabelSet, SeriesId, TenantHash};
 
 use crate::erasure::ErasurePredicate;
 use crate::fetcher::{
-    FetchError, SECTION_LABEL_DICT, corrupt, gate_failed, run_decode_inline, run_gate_job,
-    verify_segment_identity, whole_object_catalog_decode_len,
+    FetchError, SECTION_LABEL_DICT, content_hash_matches, corrupt, gate_failed, run_decode_inline,
+    run_gate_job, verify_segment_identity, whole_object_catalog_decode_len,
 };
 use crate::limiter::GetLimiter;
 
@@ -112,6 +112,7 @@ pub struct ExemplarReader {
     read_gate: Option<Arc<ReadGate>>,
     limits: ReaderLimits,
     reserve_buffers: bool,
+    typed_version_refusals: bool,
 }
 
 impl ExemplarReader {
@@ -130,6 +131,7 @@ impl ExemplarReader {
             read_gate: None,
             limits: ReaderLimits::default(),
             reserve_buffers: false,
+            typed_version_refusals: false,
         }
     }
 
@@ -148,6 +150,36 @@ impl ExemplarReader {
     pub fn with_buffer_reservations(mut self) -> Self {
         self.reserve_buffers = true;
         self
+    }
+
+    /// Refuses an object whose trailer declares a version outside this build's
+    /// window as the `samples` read does: [`FetchError::UnsupportedVersion`]
+    /// when its bytes match the recorded content hash and
+    /// [`FetchError::ContentHashMismatch`] when they do not. Without this it is
+    /// [`FetchError::Corrupt`], which is what the endpoint answers.
+    #[must_use]
+    pub fn with_typed_version_refusals(mut self) -> Self {
+        self.typed_version_refusals = true;
+        self
+    }
+
+    /// The error for an object of `seg` that did not open.
+    fn open_refused(&self, seg: &SegmentRef, object: &Bytes, source: SegmentError) -> FetchError {
+        let key = seg.data_object_key.as_str();
+        match source {
+            SegmentError::UnsupportedVersion(version) if self.typed_version_refusals => {
+                let key = key.to_string();
+                if content_hash_matches(seg, object) {
+                    FetchError::UnsupportedVersion {
+                        key,
+                        version: u32::from(version),
+                    }
+                } else {
+                    FetchError::ContentHashMismatch { key, version }
+                }
+            }
+            source => corrupt(key, source),
+        }
     }
 
     fn reserve(&self, bytes: u64) -> Result<Option<Reservation>, FetchError> {
@@ -178,7 +210,8 @@ impl ExemplarReader {
         let key = seg.data_object_key.as_str();
         let _object_reservation = self.reserve(seg.object_size)?;
         let object = self.get_object(key, accounting).await?;
-        let loc = open_from_full(&object, self.limits).map_err(|source| corrupt(key, source))?;
+        let loc = open_from_full(&object, self.limits)
+            .map_err(|source| self.open_refused(seg, &object, source))?;
         // ADR-0010 section 7: an object of another tenant sitting under this
         // tenant's key is refused before anything in it is decoded.
         verify_segment_identity(&loc.footer, tenant_hash, seg)

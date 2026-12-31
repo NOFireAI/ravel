@@ -279,7 +279,9 @@ fn segment_bytes(read: &SegmentExemplars) -> usize {
 
 struct ScanState {
     reads: BoxStream<'static, DFResult<ChargedSegment>>,
-    pending: VecDeque<RecordBatch>,
+    /// Batches built and not emitted yet, each with the charge for its own
+    /// bytes. Taking a batch out drops its charge.
+    pending: VecDeque<(RecordBatch, MemoryReservation)>,
     series: HashSet<SeriesId>,
     seen: HashSet<ExemplarDedupKey>,
     seen_reservation: MemoryReservation,
@@ -290,7 +292,7 @@ struct ScanState {
 impl ScanState {
     async fn next_batch(&mut self) -> DFResult<Option<RecordBatch>> {
         loop {
-            if let Some(batch) = self.pending.pop_front() {
+            if let Some((batch, _charge)) = self.pending.pop_front() {
                 return Ok(Some(batch));
             }
             match self.reads.next().await {
@@ -345,8 +347,9 @@ impl ScanState {
         }
         for rows in kept.chunks(BATCH_ROWS) {
             let batch = build_batch(&read, rows, Arc::clone(&self.schema))?;
-            reservation.try_grow(batch.get_array_memory_size())?;
-            self.pending.push_back(batch);
+            let charge = reservation.new_empty();
+            charge.try_grow(batch.get_array_memory_size())?;
+            self.pending.push_back((batch, charge));
         }
         Ok(())
     }
@@ -450,4 +453,73 @@ fn build_batch(
         )?,
     ];
     RecordBatch::try_new(schema, columns).map_err(DataFusionError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use ravel_types::LabelSet;
+
+    /// Every batch a segment leaves in the queue stays charged to the pool, and
+    /// its charge goes when it is emitted. What is left then is the key set.
+    ///
+    /// FLIP: dropping the segment's charge when `admit` returns, with none per
+    /// batch, leaves the pool at the key set's bytes while three batches wait.
+    #[tokio::test]
+    async fn queued_batches_stay_charged_until_each_is_emitted() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let read = SegmentExemplars {
+            series: vec![(SeriesId([1; 16]), LabelSet::new(Vec::new()).expect("empty"))],
+            records: (0..2 * BATCH_ROWS as i64 + 1)
+                .map(|ts_ns| {
+                    let record = ExemplarRecord {
+                        series_index: 0,
+                        ts_ns,
+                        value: 1.0,
+                        trace_id: [2; 16],
+                        span_id: [3; 8],
+                        attrs: Vec::new(),
+                    };
+                    (0, record)
+                })
+                .collect(),
+        };
+        let reservation = MemoryConsumer::new("segment").register(&pool);
+        reservation
+            .try_grow(segment_bytes(&read))
+            .expect("unbounded");
+        let mut state = ScanState {
+            reads: stream::empty().boxed(),
+            pending: VecDeque::new(),
+            series: HashSet::new(),
+            seen: HashSet::new(),
+            seen_reservation: MemoryConsumer::new("seen").register(&pool),
+            limits: ExemplarLimits {
+                max_series: 1,
+                max_samples: usize::MAX,
+            },
+            schema: exemplars_schema(),
+        };
+        state
+            .admit(ChargedSegment { read, reservation })
+            .expect("admit");
+
+        let mut queued: Vec<usize> = state
+            .pending
+            .iter()
+            .map(|(batch, _)| batch.get_array_memory_size())
+            .collect();
+        assert_eq!(queued.len(), 3);
+        let keys = state.seen_reservation.size();
+        while !queued.is_empty() {
+            assert_eq!(pool.reserved(), keys + queued.iter().sum::<usize>());
+            let batch = state.next_batch().await.expect("a batch").expect("queued");
+            assert_eq!(batch.get_array_memory_size(), queued.remove(0));
+        }
+        assert_eq!(pool.reserved(), keys);
+        assert!(state.next_batch().await.expect("the end").is_none());
+    }
 }

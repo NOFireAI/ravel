@@ -4,11 +4,11 @@
 //! A [`ScanBudget`] carries the effective `max_bytes_scanned` and
 //! `max_s3_requests` and the statement total they are compared against, the
 //! sum over every table the statement reads ([`StatementAccounting`]). Each
-//! scan calls [`ScanBudget::check`] once per completed fetch, before decoding
-//! what it fetched, so a statement that has passed either budget is refused
-//! with a typed error before its scans issue another fetch, rather than
-//! truncated. The samples, logs, spans, alerts, audit and exemplars scans all check
-//! through this one type.
+//! scan calls [`ScanBudget::check`] once per completed fetch, so a statement
+//! that has passed either budget is refused with a typed error rather than
+//! truncated. The samples, logs, spans, alerts and audit scans check before
+//! they decode what they fetched. The exemplars scan checks after, because its
+//! read fetches and decodes a segment in one call.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};

@@ -417,7 +417,7 @@
 
 - id: guide-query-signal-beside-parquet-runs
   doc: docs/guides/query.md
-  quote: "A query can join Parquet tables with each other and with any of the five, over this endpoint and Flight SQL."
+  quote: "A query can join Parquet tables with each other and with any of the six signal tables, over this endpoint and Flight SQL."
   kind: positive
   binds:
     - crates/ravel-sql/tests/parquet_tables.rs::a_parquet_table_joined_with_logs_returns_exact_rows
@@ -439,7 +439,7 @@
 
 - id: guide-query-signal-beside-parquet-resolve-check
   doc: docs/guides/query.md
-  quote: "the `max_s3_requests` check made as each of the five resolves, which counts the Parquet manifest reads"
+  quote: "the `max_s3_requests` check made as each signal table resolves, which counts the Parquet manifest reads"
   kind: positive
   binds:
     - crates/ravel-sql/tests/parquet_tables.rs::a_lanes_resolve_budget_check_counts_the_parquet_resolve_reads

@@ -141,6 +141,52 @@ async fn an_audited_sql_statement_records_the_executors_object_set_digest() {
     server.stop().await;
 }
 
+/// A join of `exemplars` and `spans` records the objects and the HEAD of each
+/// under the table's own name, and names nothing unknown.
+///
+/// FLIP: a `ReceiptTable` without `Exemplars` leaves the per-table attributes
+/// out and names `objects.tables` unknown.
+#[tokio::test]
+async fn a_join_of_exemplars_and_spans_records_each_tables_objects() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let (exemplars, spans) = publish_exemplar_and_span(store.as_ref()).await;
+    let server = Server::start(&store, redacted()).await;
+    let (status, value) = server
+        .sql(
+            "SELECT e.value, s.name FROM exemplars e JOIN spans s ON e.trace_id = s.trace_id",
+            0,
+            NOW_S,
+        )
+        .await;
+    assert_eq!(status, 200, "{value}");
+    assert_eq!(
+        value["data"]["rows"],
+        serde_json::json!([[0.5, "checkout"]]),
+        "{value}"
+    );
+    server.stop().await;
+
+    let record = stored_record(store.as_ref()).await;
+    assert_eq!(unknown(&record), Vec::<&str>::new());
+    let digest = |keys: &[&str]| hex::encode(object_set_digest(keys.iter().copied()));
+    let mut both = [exemplars.as_str(), spans.as_str()];
+    both.sort_unstable();
+    let (both, exemplars, spans) = (digest(&both), digest(&[&exemplars]), digest(&[&spans]));
+    assert_eq!(
+        attrs_under(&record, &["objects."]),
+        [
+            ("objects.count", "2"),
+            ("objects.digest", both.as_str()),
+            ("objects.exemplars.count", "1"),
+            ("objects.exemplars.digest", exemplars.as_str()),
+            ("objects.exemplars.head", "none"),
+            ("objects.spans.count", "1"),
+            ("objects.spans.digest", spans.as_str()),
+            ("objects.spans.head", "none"),
+        ]
+    );
+}
+
 /// The record names the objects the statement read, not the ones a resolve
 /// after it would find: a segment committed while the statement is fetching is
 /// in neither the answer nor the digest.
