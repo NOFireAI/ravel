@@ -9,8 +9,9 @@ use proptest::prelude::*;
 use ravel_logseg::body_path::{BODY_COLUMN_PREFIX, encode_body_path};
 use ravel_logseg::field_dir::{FieldDir, FieldEntry, FieldOrigin};
 use ravel_logseg::footer::{
-    BodyPath, COMP_NONE, LogFooter, MAGIC, RESERVED, SIGNAL_LOGS, TRAILER_LEN, VERSION, VERSION_6,
-    WriteVersion, kind, open, write_footer_and_trailer,
+    BodyPath, COMP_NONE, LogFooter, MAGIC, RESERVED, SIGNAL_LOGS, SortBucketWidth, SortDescriptor,
+    SortKeyColumn, SortKeyType, TRAILER_LEN, VERSION, VERSION_6, WriteVersion, kind, open,
+    write_footer_and_trailer,
 };
 use ravel_logseg::key_index::{KeyType, key_index_fields, key8_i64, key8_str, probe_ranged};
 use ravel_logseg::postings::{PostingsSection, term_key};
@@ -317,6 +318,91 @@ fn rlog6_round_trips_body_path_columns_and_body_paths_list() {
         assert_eq!(stats.bodies_unparsed, 1, "{shape:?}");
         assert_eq!(stats.body_paths_over_cap, 0, "{shape:?}");
     }
+}
+
+/// Records of two streams in descending time order, pushed in two parts: the
+/// writer stores them in another order, by stream and time or by a clustering
+/// key, and each keeps the value of its own body.
+#[test]
+fn a_reordered_record_keeps_its_own_body_values() {
+    let paths = [
+        column(&["user", "id"], BodyPathType::I64),
+        column(&["user", "name"], BodyPathType::Str),
+    ];
+    let records: Vec<LogRecord> = (0..24)
+        .map(|n: usize| {
+            let body = match n % 5 {
+                0 => format!(r#"{{"other":{n}}}"#),
+                _ => format!(r#"{{"user":{{"id":{n},"name":"u{n}"}}}}"#),
+            };
+            let key = ["us", "eu", "ap"][n % 3];
+            let attrs = vec![("k".to_string(), AttrValue::Str(key.into()))];
+            let service = AttrValue::Str(["api", "db"][n % 2].into());
+            LogRecord {
+                stream_id: LogStreamId([0x20 - (n % 2) as u8; 16]),
+                stream_attrs: stream_attrs_bytes(
+                    &[("service.name".to_string(), service)],
+                    "scope",
+                    "1.0",
+                    &[],
+                ),
+                ..rec(24 - n, &body, attrs)
+            }
+        })
+        .collect();
+    // `body_values` answers in ascending time order: 23 down to 0.
+    let ids: Vec<_> = (0..24)
+        .rev()
+        .map(|n| if n % 5 == 0 { None } else { i(n) })
+        .collect();
+    let names: Vec<_> = (0..24)
+        .rev()
+        .map(|n| {
+            if n % 5 == 0 {
+                None
+            } else {
+                s(&format!("u{n}"))
+            }
+        })
+        .collect();
+    let by_key = SortDescriptor {
+        bucket_width: SortBucketWidth::SixHours,
+        key_columns: vec![SortKeyColumn {
+            name: "k".into(),
+            ty: SortKeyType::Str,
+        }],
+    };
+
+    let mut orders = Vec::new();
+    for descriptor in [None, Some(by_key)] {
+        for shape in SHAPES {
+            let mut w = writer(RlogConfig::default(), VERSION_6, &paths)
+                .with_sort_descriptor(descriptor.clone(), 1);
+            push(&mut w, shape, &records[..13]);
+            push(&mut w, shape, &records[13..]);
+            let object = w.finish_with_stats().expect("finish").0;
+            let what = format!("{shape:?}, by key: {}", descriptor.is_some());
+            assert_eq!(
+                body_values(&object, &["user", "id"], BodyPathType::I64),
+                ids,
+                "{what}"
+            );
+            assert_eq!(
+                body_values(&object, &["user", "name"], BodyPathType::Str),
+                names,
+                "{what}"
+            );
+            let cfg = RlogConfig::default();
+            let reader = RlogReader::new(&object, &cfg).expect("reader");
+            let stored = reader.scan(&Predicate::And(vec![])).expect("scan").0;
+            orders.push(stored.iter().map(|r| r.ts_ns).collect::<Vec<_>>());
+        }
+    }
+    let pushed: Vec<i64> = records.iter().map(|r| r.ts_ns).collect();
+    for order in &orders {
+        assert_ne!(*order, pushed, "the writer moved the records");
+    }
+    assert_ne!(orders[0], orders[3], "the clustering key was applied");
 }
 
 #[test]

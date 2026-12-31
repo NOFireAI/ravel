@@ -257,8 +257,10 @@ compaction, `migrate` with its part re-encode, the erasure rewrite, the audit
 and legal-hold writers and the alert evaluator write 6 in a process that reads
 `sys/compat`, and a bucket that holds objects at both versions reads and
 compacts as one. Nothing needs a rewrite: a version 5 object stays valid.
-Activating it changes no answer today, because no writer in this build is given
-a body path to extract.
+Activating it changes no answer today: from then on the ingest log flush copies
+the body paths a tenant declares into columns
+([ingest.md](ingest.md#declared-body-paths-adr-5699)), and no query of this
+build reads one. The other writers are given no body path.
 
 An unkeyed deployment has no `sys/compat`, cannot activate, and stays at 5. The
 `ravel-cli` load and maintenance commands install no policy for logs, except a

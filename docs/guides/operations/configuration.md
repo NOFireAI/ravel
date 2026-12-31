@@ -2567,8 +2567,17 @@ object written before keeps its own field list, and
 ### Declared log body paths
 
 A tenant can declare a field inside a JSON log body, with a type and a SQL
-column name. **This release only stores the declaration.** No log object gets
-the column and no query sees it yet.
+column name. The ingest log flush then copies the field into a typed column of
+each log object it writes. **No query reads the column yet**, so today a
+declaration costs ingest work and storage and speeds up nothing.
+
+Two switches must both be on:
+
+1. Declare the path, with the command below.
+2. Activate `rlog` at version 6
+   ([rolling a format bump](maintenance.md#rolling-a-format-bump)). Until then a
+   declaration is stored and nothing is extracted. Read what the activation
+   means for a rollback first: an earlier release cannot read an RLOG 6 object.
 
 ```sh
 ravel-cli body-path declare --tenant <tenant> --key user --key id \
@@ -2597,10 +2606,27 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
   record, and that tenant's ingest and lifecycle fail closed. Upgrade every
   process that reads the bucket first. `remove` needs no opt-in, and without its
   last body path the record returns to the version its other fields need.
-- **Declaring a path over personal data makes a second copy of it.** Once a
-  release writes the column, it holds the value again beside the whole body
-  text. By design, attribute pseudonymization and attribute erasure predicates
-  do not cover it, and erasing a record removes both copies.
+- **Declaring a path over personal data makes a second copy of it.** The column
+  holds the value again, beside the whole body text. By design, attribute
+  pseudonymization does not change it and attribute erasure predicates do not
+  match it. Erasing the record removes both copies.
+- A changed declaration applies to the log objects that a flush writes from
+  about 60 seconds later, longer while the tenant's config record cannot be
+  read. Objects already stored are not changed.
+- Compaction, `maintain migrate` and an erasure rewrite write their output
+  without the columns. The values stay in the body text.
+- To index a `str` path for equality, add its reserved name to the tenant's
+  [indexed fields](#indexed-fields): `__ravel_body:` followed by each key's
+  length in bytes, a colon and the key, so `["http.route"]` is
+  `__ravel_body:10:http.route`. A flag value replaces the shipped default list,
+  so name the default fields too. The flag splits its value on commas, so a path
+  key that contains a comma cannot be listed there. A log attribute stored under that same name
+  gets an index of its own.
+- `ravel_ingest_body_json_parse_failures_total` counts the log records whose
+  body starts with `{` and is not one valid JSON object, or nests more than 128
+  deep. Their columns are null.
+- Each declared path uses one of an object's 1,000 dynamic columns, before any
+  attribute does.
 
 `declare` and `remove` swap the record with a compare-and-set against the
 version they read. A refused declaration, or a record another command changed in

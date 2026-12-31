@@ -1839,6 +1839,9 @@ pub struct IngestPipelineSnapshot {
     /// (issue #5304). `Some` only for logs, the one pipeline whose buffers
     /// merge pieces.
     pub piece_merges: Option<ravel_ingest::PieceMergesSnapshot>,
+    /// Records whose JSON body did not parse in a flush that extracts declared
+    /// body paths (ADR-5699 decision 4); `None` for the pipelines with no body.
+    pub body_json_parse_failures: Option<u64>,
     /// Rows acknowledged in buffered mode: lost, by cause, and not yet
     /// written (ADR-5479 decision 5).
     pub acked_rows: ravel_ingest::AckedRowsSnapshot,
@@ -1967,6 +1970,7 @@ impl IngestPipelineSnapshot {
             log_latency: None,
             lines_refused_without_waiter: None,
             piece_merges: None,
+            body_json_parse_failures: None,
             acked_rows: snapshot.acked_rows,
         }
     }
@@ -2033,6 +2037,7 @@ impl IngestPipelineSnapshot {
             log_latency: Some(snapshot.latency),
             lines_refused_without_waiter: Some(snapshot.lines_refused_without_waiter),
             piece_merges: Some(snapshot.piece_merges),
+            body_json_parse_failures: Some(snapshot.body_json_parse_failures_total),
             acked_rows: snapshot.acked_rows,
         }
     }
@@ -2090,6 +2095,7 @@ impl IngestPipelineSnapshot {
             log_latency: None,
             lines_refused_without_waiter: None,
             piece_merges: None,
+            body_json_parse_failures: None,
             acked_rows: snapshot.acked_rows,
         }
     }
@@ -2226,6 +2232,36 @@ fn render_log_piece_merge_families(
                 merges.refused(reason),
             );
         }
+    }
+}
+
+/// `ravel_ingest_body_json_parse_failures_total` (ADR-5699 decision 4), one
+/// sample per pipeline that stores a body, zero included.
+fn render_body_json_parse_failures(
+    out: &mut String,
+    mode: Mode,
+    pipelines: &[IngestPipelineSnapshot],
+) {
+    const NAME: &str = "ravel_ingest_body_json_parse_failures_total";
+    let failures: Vec<_> = pipelines
+        .iter()
+        .filter_map(|p| p.body_json_parse_failures.map(|n| (p.signal, n)))
+        .collect();
+    if failures.is_empty() {
+        return;
+    }
+    write_header(
+        out,
+        NAME,
+        "Log records whose body starts with { and is not one valid JSON object nested at most 128 \
+         deep, so every declared body path is null for them, by signal. Only a flush that extracts a declared body path \
+         counts: the tenant declares one and rlog 6 is active. Counted once per flush, when its \
+         object is encoded and before it is stored, so a retried store call adds nothing and a \
+         flush that is then abandoned stays counted.",
+        "counter",
+    );
+    for (signal, n) in failures {
+        write_sample(out, NAME, &[Label::Mode(mode), Label::Signal(signal)], n);
     }
 }
 
@@ -2687,6 +2723,7 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
     }
 
     render_log_piece_merge_families(out, mode, pipelines);
+    render_body_json_parse_failures(out, mode, pipelines);
 
     write_header(
         out,
@@ -3762,7 +3799,7 @@ fn render_logs_postings_family(out: &mut String, mode: Mode, pipelines: &[Ingest
         ),
         (
             "ravel_logs_dynamic_columns_used_total",
-            "Distinct (name, type) attribute pairs that received a real dynamic column, summed over flushed log objects, by signal (ADR-0100 decision 1).",
+            "Distinct (name, type) attribute pairs that received a real dynamic column, plus one per extracted body path, summed over flushed log objects, by signal (ADR-0100 decision 1).",
             |p| p.dynamic_columns_used_total,
         ),
         (
@@ -4925,7 +4962,7 @@ fn render_ingest_buffer_budget_family(
     write_header(
         out,
         "ravel_ingest_buffer_bytes",
-        "Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state (the process-wide ingest byte budget gauge, ADR-0069).",
+        "Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state, plus the declared body-path columns of the log flushes being encoded, which can take it past the limit (the process-wide ingest byte budget gauge, ADR-0069).",
         "gauge",
     );
     write_sample(
@@ -14562,6 +14599,45 @@ mod tests {
             assert!(
                 line.contains("signal=\"logs\""),
                 "postings is a log-only family: {line}"
+            );
+        }
+    }
+
+    /// The body parse failure counter (ADR-5699 decision 4) renders one sample,
+    /// from the log snapshot, zero included; metrics and spans have no body and
+    /// render none, and a render of those two alone has no such family.
+    #[test]
+    fn body_json_parse_failures_render_from_the_log_snapshot() {
+        let others = || {
+            vec![
+                IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot::default()),
+                IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot::default()),
+            ]
+        };
+        let mut out = String::new();
+        render_body_json_parse_failures(&mut out, Mode::Gateway, &others());
+        assert_eq!(out, "");
+        for failures in [0, 4] {
+            let logs = IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot {
+                body_json_parse_failures_total: failures,
+                ..Default::default()
+            });
+            let mut out = String::new();
+            let mut pipelines = others();
+            pipelines.push(logs);
+            render_body_json_parse_failures(&mut out, Mode::Gateway, &pipelines);
+            let name = "ravel_ingest_body_json_parse_failures_total";
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 3, "{out}");
+            assert!(lines[0].starts_with(&format!("# HELP {name} ")), "{out}");
+            assert!(
+                lines[0].contains("a retried store call adds nothing"),
+                "{out}"
+            );
+            assert_eq!(lines[1], format!("# TYPE {name} counter"));
+            assert_eq!(
+                lines[2],
+                format!("{name}{{mode=\"gateway\",signal=\"logs\"}} {failures}")
             );
         }
     }

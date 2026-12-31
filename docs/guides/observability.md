@@ -265,6 +265,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_log_piece_merges_total` | Merges a log shard buffer made of a run of small columnar pieces once the run reached a mark, 4,096 rows or 4 MiB of buffered estimate. Stays at 0 while no run reaches a mark or a rule refuses every run that does. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
 | `ravel_ingest_log_piece_merge_inputs_total` | Columnar pieces folded into those merges. Divided by `ravel_ingest_log_piece_merges_total`, it is pieces per merge. |
 | `ravel_ingest_log_piece_merges_refused_total` | Runs of small columnar pieces that reached a mark and were left unmerged, by `reason`: `dictionary` (a piece carries column dictionaries), `two_blobs` (two pieces give one stream id different attribute blobs), `directory_bytes` (the merged batch would hold more column directory and bitmap bytes than the pieces, as with pieces of disjoint columns) or `copy_cost` (the merge would copy more than 64 rows and cells per column instance it removes, as with pieces of few dense columns). Every reason renders, from 0. A run that never reaches a mark is not counted, nor a run refused only for malformed input. Only runs of submitted pieces are counted: pieces handed back between shards form runs of their own, which merge but are not counted. |
+| `ravel_ingest_body_json_parse_failures_total` | Log records whose body starts with `{` and is not one valid JSON object nested at most 128 deep, so every [declared body path](operations/configuration.md#declared-log-body-paths) is null for them. Only flushes that extract a declared body path count: the tenant declares one and `rlog` is active at version 6. Counted once per flush, when its object is encoded: a retried store call adds nothing, and a flush abandoned after that stays counted. |
 | `ravel_ingest_logs_direct_decode_requests_total` | OTLP/HTTP log requests `--logs-direct-decode` wrote as columnar pieces, counted when the router accepted the pieces, before the write is acknowledged. Stays at 0 under `--logs-direct-decode=false`. |
 | `ravel_ingest_logs_direct_decode_fallbacks_total` | OTLP/HTTP log requests `--logs-direct-decode` handed to the row path, by `reason`: the walker's bail reason, `shard_count_mismatch` (the tenant's shard count moved between the walk and the submit) or `piece_filter` (the active-stream cap filter could not rebuild a piece). Every reason renders, from 0. Stays at 0 under `--logs-direct-decode=false`. |
 | `ravel_ingest_shard_deaths_total` | Shard-actor deaths observed by the router. What a death means differs by signal (the `signal` label). On `signal="metrics"` the router respawns, so the counter counts every death including each respawned incarnation and can exceed the shard count. A low steady rate there is transient respawn recovery, because the respawn budget decays to zero after a shard runs a whole `max_flush_lifetime` without dying, so deaths spread that far apart never accumulate into a condemnation, and a sustained climb on one shard is a poison-pill input. On `signal="logs"` and `signal="spans"` the routers never respawn, so a death is already a condemnation: it is counted once per shard per live generation, never more, and the matching `ravel_ingest_shards_condemned_total` sample moves on the same death. Any increase on those two signals is permanent shard loss, not recovery. |
@@ -306,7 +307,7 @@ and counts under `source="default"`. A buffered write never counts on
 | `ravel_ingest_head_refusal_undrained_total` | HTTP/1 ingest requests shed by the in-flight ceiling and answered without reading their body (`mode` and `reason` labels only: `unauthenticated`, `over_cap`, `busy`, `timeout`). |
 | `ravel_ingest_pending_strict_acks` | Gauge. Strict ingest requests holding a pending-ack permit until their durability acknowledgement, process-wide (`mode` label only). |
 | `ravel_ingest_pending_ack_shed_total` | Strict ingest writes refused by the process-wide pending strict-acknowledgement ceiling (`--max-pending-strict-acks`), `mode` label only. |
-| `ravel_ingest_buffer_bytes` | Gauge. Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state (`mode` label only). |
+| `ravel_ingest_buffer_bytes` | Gauge. Estimated buffered ingest bytes currently held across all tenants and signals, plus in-flight OTLP HTTP gzip and Remote Write snappy decode state, plus the [declared body-path](operations/configuration.md#declared-log-body-paths) columns of the log flushes being encoded. That last part is never refused, so it can take the gauge past `ravel_ingest_buffer_bytes_limit`; new writes are then shed until the encode ends (`mode` label only). |
 | `ravel_ingest_buffer_bytes_limit` | Gauge. Configured ingest buffer byte budget ceiling (`--max-ingest-buffer-bytes`), where `0` means unlimited (`mode` label only). |
 | `ravel_ingest_buffer_shed_total` | Ingest requests shed before buffering by the process-wide ingest byte budget ceiling (`--max-ingest-buffer-bytes`), `mode` label only. |
 
@@ -318,6 +319,7 @@ absent, not zero:
 | `ravel_ingest_collisions_total` | No `signal="spans"` series. | Spans derive no identity that can collide. |
 | `ravel_ingest_lines_refused_without_waiter_total` | Only `signal="logs"`, every reason from zero. | Only the log router counts these refusals. |
 | The three `ravel_ingest_log_piece_merge*` families | Only `signal="logs"`, every refusal reason from zero. | Only log shard buffers merge columnar pieces. |
+| `ravel_ingest_body_json_parse_failures_total` | Only `signal="logs"`, from zero. | Only a log record has a body. |
 | `ravel_ingest_idempotency_lookup_failures_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | `ravel_ingest_idempotency_newer_marker_refusals_total` | Only `signal="logs"` and `signal="spans"`. | Metrics requests take no idempotency key. |
 | The two exemplar families | Only `signal="metrics"`. | Exemplars ride on metric points. |
@@ -573,13 +575,14 @@ zero. These families are ingest-side and render where ingest runs.
 | `ravel_logs_postings_indexed_fields_total` | Cumulative count of indexed fields that emitted a posting list, summed over objects, by signal. |
 | `ravel_logs_postings_distinct_values_total` | Cumulative distinct-value count across non-capped indexed fields, summed over objects, by signal. |
 | `ravel_logs_postings_capped_fields_total` | Indexed fields dropped from POSTINGS for exceeding the per-field distinct-value cap, summed over objects, by signal. |
-| `ravel_logs_dynamic_columns_used_total` | Distinct (name, type) attribute pairs that received a real dynamic column, summed over flushed log objects, by signal. |
+| `ravel_logs_dynamic_columns_used_total` | Distinct (name, type) attribute pairs that received a real dynamic column, plus one per extracted body path, summed over flushed log objects, by signal. |
 | `ravel_logs_dynamic_columns_overflowed_total` | Distinct (name, type) attribute pairs that overflowed the max_dynamic_columns budget and folded into attrs_raw, summed over flushed log objects, by signal. |
 | `ravel_logs_dynamic_columns_used_max` | Gauge. Largest per-object dynamic-column count seen so far, by signal: the budget-pressure signal that rises before any object overflows max_dynamic_columns. |
 
 - A climbing `ravel_logs_dynamic_columns_overflowed_total`, or a
   `ravel_logs_dynamic_columns_used_max` gauge near the configured budget,
-  means that a tenant's attribute set has outgrown its `max_dynamic_columns`.
+  means that a tenant's attribute set, with its declared body paths, has
+  outgrown its `max_dynamic_columns`.
   Ravel then folds attributes into the raw column.
 - A climbing `ravel_logs_postings_capped_fields_total` means that a single
   high-cardinality field hits the per-field distinct-value cap.

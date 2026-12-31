@@ -429,7 +429,7 @@ async fn log_and_span_flushes_under_a_fresh_baseline_view_publish_at_current() {
 /// A log flush writes the active `rlog` version: 5 while 5 is active, though
 /// this build also writes 6, and 6 once 6 is active. The commit record and the
 /// object's trailer both say so. The version 6 object lists no body path and
-/// has no column for one: ingest declares none.
+/// has no column for one: the tenant declares none.
 #[tokio::test]
 async fn a_log_flush_writes_the_active_rlog_version() {
     let acme = tenant("acme");
