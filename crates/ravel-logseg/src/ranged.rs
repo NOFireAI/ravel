@@ -174,7 +174,7 @@ impl RlogRangeReader {
         page_dir_raw: Option<&[u8]>,
     ) -> Result<Self, LogSegError> {
         let stream_dir = StreamDir::decode(stream_dir_raw, MAX_STREAMS)?;
-        let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELDS)?;
+        let field_dir = FieldDir::decode_for(footer, field_dir_raw, MAX_FIELDS)?;
         let skip = SkipIndex::decode(skip_idx_raw, MAX_BLOCKS)?;
         let blocks = footer
             .section(kind::BLOCKS)

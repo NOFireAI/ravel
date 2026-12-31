@@ -85,6 +85,8 @@ fn record_at(id: Uuid, format_version: u32, heartbeat_unix_ns: i64) -> WorkerHea
         started_unix_ns: NOW,
         heartbeat_unix_ns,
         mac: Vec::new(),
+        info: None,
+        info_mac: Vec::new(),
     }
 }
 
@@ -558,6 +560,8 @@ async fn record_key_context_is_the_adr_literal() {
         started_unix_ns: NOW - 7,
         heartbeat_unix_ns: NOW,
         mac: sign(hand, NOW - 7, NOW),
+        info: None,
+        info_mac: Vec::new(),
     };
     put_record(&store, hand, &record).await;
 

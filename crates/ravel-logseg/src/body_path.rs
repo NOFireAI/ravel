@@ -1,9 +1,11 @@
 //! The value of a declared log body path, read from the stored body text
-//! (ADR-5699 decision 3).
+//! (ADR-5699 decision 3), and the encoding of a path as one string.
 //!
-//! [`body_path_value`] is a single-pass scanner. It builds no tree, keeps one
-//! bit per open container instead of recursing, and records where the value is
-//! while it checks the rest of the text.
+//! [`body_path_value`] answers one path. [`BodyPathSet::extract`] answers any
+//! number of them in one pass and says whether the text was an object. Both run
+//! the same single-pass scanner. It builds no tree, keeps one bit per open
+//! container instead of recursing, and records where a value is while it checks
+//! the rest of the text.
 //!
 //! The rules:
 //!
@@ -22,6 +24,9 @@
 
 use std::borrow::Cow;
 
+use crate::error::LogSegError;
+use crate::record::FieldType;
+
 /// The most objects and arrays a body may have open at one point, the outer
 /// object included. OTLP ingest stores bodies nested up to 100 levels
 /// (`MAX_ATTRIBUTE_NESTING_DEPTH` in `ravel-otlp`), so this must not go below
@@ -30,7 +35,7 @@ use std::borrow::Cow;
 pub const MAX_BODY_JSON_DEPTH: u32 = 128;
 
 /// The declared type of a body path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BodyPathType {
     /// A JSON string.
     Str,
@@ -38,6 +43,83 @@ pub enum BodyPathType {
     I64,
     /// `true` or `false`.
     Bool,
+}
+
+impl BodyPathType {
+    const COUNT: usize = 3;
+
+    /// The type a column of these values is stored under.
+    pub fn field_type(self) -> FieldType {
+        match self {
+            BodyPathType::Str => FieldType::Str,
+            BodyPathType::I64 => FieldType::I64,
+            BodyPathType::Bool => FieldType::Bool,
+        }
+    }
+
+    /// The body path type stored under `ty`, `None` for the two types a body
+    /// path cannot have.
+    pub fn from_field_type(ty: FieldType) -> Option<BodyPathType> {
+        match ty {
+            FieldType::Str => Some(BodyPathType::Str),
+            FieldType::I64 => Some(BodyPathType::I64),
+            FieldType::Bool => Some(BodyPathType::Bool),
+            FieldType::F64 | FieldType::Bytes => None,
+        }
+    }
+}
+
+/// The prefix of the name a body path's column has where a column is known by
+/// name and type only, KEY_IDX among them (ADR-5699 decision 5). FIELD_DIR does
+/// not use it: an entry there has an origin.
+pub const BODY_COLUMN_PREFIX: &str = "__ravel_body:";
+
+/// `path` as one string: for each key its length in bytes in decimal, a colon
+/// and the key, so `["user", "id"]` is `4:user2:id` and `["user.id"]` is
+/// `7:user.id`. The length says where a key ends whatever it contains, so two
+/// paths never share an encoding. This is the name of a body-path FIELD_DIR
+/// entry, and after [`BODY_COLUMN_PREFIX`] it is the reserved name.
+///
+/// An empty path or key has an encoding too, and [`decode_body_path`] refuses
+/// it: a caller checks its paths first.
+pub fn encode_body_path<K: AsRef<str>>(path: &[K]) -> String {
+    let mut out = String::new();
+    for key in path {
+        let key = key.as_ref();
+        out.push_str(&key.len().to_string());
+        out.push(':');
+        out.push_str(key);
+    }
+    out
+}
+
+/// The path `encoded` stands for. Refused with [`LogSegError::Corrupted`]: an
+/// empty path, an empty key, a length with a leading zero or none at all, and a
+/// length that runs past the end or into the middle of a character. So a string
+/// this accepts is the one [`encode_body_path`] gives for its result.
+pub fn decode_body_path(encoded: &str) -> Result<Vec<String>, LogSegError> {
+    let bad = |why: &str| LogSegError::Corrupted(format!("body path {encoded:?}: {why}"));
+    let mut path = Vec::new();
+    let mut rest = encoded;
+    while !rest.is_empty() {
+        let (len, tail) = rest
+            .split_once(':')
+            .ok_or_else(|| bad("a key has no length"))?;
+        if len.is_empty() || len.starts_with('0') || !len.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("a key length is not a positive decimal number"));
+        }
+        let (key, tail) = len
+            .parse()
+            .ok()
+            .and_then(|len: usize| tail.split_at_checked(len))
+            .ok_or_else(|| bad("a key length does not end at a character of the path"))?;
+        path.push(key.to_string());
+        rest = tail;
+    }
+    if path.is_empty() {
+        return Err(bad("no keys"));
+    }
+    Ok(path)
 }
 
 /// The value at a body path. A string borrows the body text unless it holds an
@@ -62,18 +144,190 @@ pub fn body_path_value<'a, K: AsRef<str>>(
     if path.is_empty() {
         return None;
     }
-    match find(text, path, ty)? {
-        Found::Str(token) if token.escaped => {
-            let mut out = String::with_capacity(token.raw.len());
-            unescape(token.raw, |piece| {
-                out.push_str(piece);
-                true
-            })?;
-            Some(BodyPathValue::Str(Cow::Owned(out)))
+    let mut target = OnePath {
+        rest: path,
+        ty,
+        found: None,
+    };
+    match scan(text, &mut target) {
+        BodyJson::Object => target.found?.value(),
+        BodyJson::NotObject | BodyJson::Malformed => None,
+    }
+}
+
+/// What a body text is to the scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyJson {
+    /// One valid JSON object, no deeper than [`MAX_BODY_JSON_DEPTH`].
+    Object,
+    /// The first byte that is not JSON whitespace is not `{`, or there is none.
+    /// Nothing after that byte was read.
+    NotObject,
+    /// It starts like an object and is not a valid one, or is nested too deep.
+    Malformed,
+}
+
+/// Declared body paths prepared for [`Self::extract`].
+///
+/// One call scans the text once, whatever the number of paths, where one
+/// [`body_path_value`] call per path scans it once per path. Beyond that single
+/// scan it searches, for each key of an object on a declared path, the sorted
+/// keys the paths have at that place, and before each text it clears one flag
+/// per place and one slot per path.
+#[derive(Clone, Debug)]
+pub struct BodyPathSet {
+    paths: usize,
+    /// The declared paths as a tree by key. Node 0 is the outer object.
+    nodes: Vec<PathNode>,
+}
+
+#[derive(Clone, Debug)]
+struct PathNode {
+    parent: usize,
+    /// `(key, node)`, ascending by key.
+    children: Vec<(String, usize)>,
+    /// Per [`BodyPathType`], the declared path that ends here with it.
+    ends: [Option<usize>; BodyPathType::COUNT],
+}
+
+/// The state [`BodyPathSet::extract`] keeps between calls, so that a call
+/// allocates nothing once it has seen a set of this size.
+#[derive(Clone, Debug, Default)]
+pub struct BodyPathScratch {
+    /// Per declared path, its value in the last text.
+    slots: Vec<Option<Slot>>,
+    /// Per tree node, whether its key has occurred.
+    seen: Vec<bool>,
+}
+
+/// A value without a borrow of its text, so a scratch outlives the text.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Str {
+        start: usize,
+        end: usize,
+        escaped: bool,
+    },
+    I64(i64),
+    Bool(bool),
+}
+
+/// What [`BodyPathSet::extract`] found in one text.
+#[derive(Clone, Copy, Debug)]
+pub struct ExtractedBody<'s, 'a> {
+    text: &'a str,
+    json: BodyJson,
+    slots: &'s [Option<Slot>],
+}
+
+impl<'a> ExtractedBody<'_, 'a> {
+    pub fn json(&self) -> BodyJson {
+        self.json
+    }
+
+    /// The value of the set's path `index`, in the order the set was given:
+    /// what [`body_path_value`] returns for it. Allocates only for a string
+    /// that holds an escape.
+    pub fn value(&self, index: usize) -> Option<BodyPathValue<'a>> {
+        match (*self.slots.get(index)?)? {
+            Slot::Str {
+                start,
+                end,
+                escaped,
+            } => Found::Str(StrToken {
+                raw: self.text.get(start..end)?,
+                escaped,
+            })
+            .value(),
+            Slot::I64(v) => Some(BodyPathValue::I64(v)),
+            Slot::Bool(v) => Some(BodyPathValue::Bool(v)),
         }
-        Found::Str(token) => Some(BodyPathValue::Str(Cow::Borrowed(token.raw))),
-        Found::I64(v) => Some(BodyPathValue::I64(v)),
-        Found::Bool(v) => Some(BodyPathValue::Bool(v)),
+    }
+}
+
+impl BodyPathSet {
+    /// Paths may share a prefix, be a prefix of one another, and repeat under
+    /// another type. A `(path, type)` pair given twice has its value at the
+    /// first place only, and an empty path is null in every text.
+    pub fn new<'p, K: AsRef<str> + 'p>(
+        paths: impl IntoIterator<Item = (&'p [K], BodyPathType)>,
+    ) -> Self {
+        let node = |parent| PathNode {
+            parent,
+            children: Vec::new(),
+            ends: [None; BodyPathType::COUNT],
+        };
+        let mut nodes = vec![node(0)];
+        let mut count = 0;
+        for (index, (path, ty)) in paths.into_iter().enumerate() {
+            count = index + 1;
+            let mut at = 0;
+            for key in path {
+                let key = key.as_ref();
+                let next = nodes.len();
+                let found = nodes[at]
+                    .children
+                    .binary_search_by(|(k, _)| k.as_str().cmp(key));
+                at = match found {
+                    Ok(i) => nodes[at].children[i].1,
+                    Err(i) => {
+                        nodes[at].children.insert(i, (key.to_string(), next));
+                        nodes.push(node(at));
+                        next
+                    }
+                };
+            }
+            if !path.is_empty() {
+                nodes[at].ends[ty as usize].get_or_insert(index);
+            }
+        }
+        BodyPathSet {
+            paths: count,
+            nodes,
+        }
+    }
+
+    /// Reads every path of the set from `text` in one pass, by the rules in the
+    /// module documentation. A text that is not a valid object is null at every
+    /// path. Allocates nothing once `scratch` has served a set of this size.
+    pub fn extract<'s, 'a>(
+        &self,
+        text: &'a str,
+        scratch: &'s mut BodyPathScratch,
+    ) -> ExtractedBody<'s, 'a> {
+        let BodyPathScratch { slots, seen } = scratch;
+        slots.clear();
+        slots.resize(self.paths, None);
+        seen.clear();
+        seen.resize(self.nodes.len(), false);
+        let json = scan(
+            text,
+            &mut ManyPaths {
+                nodes: &self.nodes,
+                at: 0,
+                matched: 0,
+                slots,
+                seen,
+            },
+        );
+        if json != BodyJson::Object {
+            slots.fill(None);
+        }
+        ExtractedBody { text, json, slots }
+    }
+
+    /// [`Self::extract`] over stored body bytes. JSON text is UTF-8, so bytes
+    /// that are not are malformed when they start like an object.
+    pub fn extract_bytes<'s, 'a>(
+        &self,
+        body: &'a [u8],
+        scratch: &'s mut BodyPathScratch,
+    ) -> ExtractedBody<'s, 'a> {
+        if body.get(skip_space(body, 0)) != Some(&b'{') {
+            return self.extract("", scratch);
+        }
+        // `{` alone is malformed, as such bytes are.
+        self.extract(std::str::from_utf8(body).unwrap_or("{"), scratch)
     }
 }
 
@@ -101,10 +355,166 @@ impl StrToken<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Found<'a> {
     Str(StrToken<'a>),
     I64(i64),
     Bool(bool),
+}
+
+impl<'a> Found<'a> {
+    fn value(self) -> Option<BodyPathValue<'a>> {
+        Some(match self {
+            Found::Str(token) if token.escaped => {
+                let mut out = String::with_capacity(token.raw.len());
+                unescape(token.raw, |piece| {
+                    out.push_str(piece);
+                    true
+                })?;
+                BodyPathValue::Str(Cow::Owned(out))
+            }
+            Found::Str(token) => BodyPathValue::Str(Cow::Borrowed(token.raw)),
+            Found::I64(v) => BodyPathValue::I64(v),
+            Found::Bool(v) => BodyPathValue::Bool(v),
+        })
+    }
+}
+
+/// The token a value starts with.
+#[derive(Clone, Copy)]
+enum Token<'a> {
+    Object,
+    Array,
+    /// A string and the position of its first character in the text.
+    Str(StrToken<'a>, usize),
+    /// A number with no fraction and no exponent.
+    Integer(&'a str),
+    /// Any other number.
+    Decimal,
+    Bool(bool),
+    Null,
+}
+
+/// The paths a scan answers. The scanner shows it the keys of the objects on
+/// those paths, and the value of each key it matches.
+trait Targets<'a> {
+    /// Whether a path goes through `key`, a key of the innermost object
+    /// entered and not left.
+    fn key(&mut self, key: StrToken<'_>) -> bool;
+
+    /// The value of the last key matched. Whether to enter it, which only an
+    /// object can be.
+    fn value(&mut self, token: Token<'a>) -> bool;
+
+    /// The end of the innermost object entered.
+    fn leave(&mut self);
+}
+
+/// [`body_path_value`]'s target.
+struct OnePath<'p, 'a, K> {
+    /// The part of the path not matched yet. Empty once the value is decided.
+    rest: &'p [K],
+    ty: BodyPathType,
+    found: Option<Found<'a>>,
+}
+
+impl<'a, K: AsRef<str>> Targets<'a> for OnePath<'_, 'a, K> {
+    #[inline(always)]
+    fn key(&mut self, key: StrToken<'_>) -> bool {
+        match self.rest.split_first() {
+            Some((want, tail)) if key.equals(want.as_ref()) => {
+                self.rest = tail;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    fn value(&mut self, token: Token<'a>) -> bool {
+        if !self.rest.is_empty() {
+            let object = matches!(token, Token::Object);
+            if !object {
+                self.rest = &[];
+            }
+            return object;
+        }
+        self.found = match (self.ty, token) {
+            (BodyPathType::Str, Token::Str(v, _)) => Some(Found::Str(v)),
+            (BodyPathType::I64, Token::Integer(v)) => v.parse().ok().map(Found::I64),
+            (BodyPathType::Bool, Token::Bool(v)) => Some(Found::Bool(v)),
+            _ => None,
+        };
+        false
+    }
+
+    #[inline(always)]
+    fn leave(&mut self) {
+        self.rest = &[];
+    }
+}
+
+/// [`BodyPathSet::extract`]'s target.
+struct ManyPaths<'r> {
+    nodes: &'r [PathNode],
+    /// The node of the innermost object entered.
+    at: usize,
+    /// The node of the last key matched.
+    matched: usize,
+    slots: &'r mut [Option<Slot>],
+    seen: &'r mut [bool],
+}
+
+impl<'a> Targets<'a> for ManyPaths<'_> {
+    #[inline(always)]
+    fn key(&mut self, key: StrToken<'_>) -> bool {
+        let children = &self.nodes[self.at].children;
+        let found = if key.escaped {
+            children.iter().position(|(k, _)| key.equals(k))
+        } else {
+            children
+                .binary_search_by(|(k, _)| k.as_str().cmp(key.raw))
+                .ok()
+        };
+        let Some(child) = found.map(|i| children[i].1) else {
+            return false;
+        };
+        self.matched = child;
+        // Only a key's first occurrence counts.
+        !std::mem::replace(&mut self.seen[child], true)
+    }
+
+    #[inline(always)]
+    fn value(&mut self, token: Token<'a>) -> bool {
+        let node = &self.nodes[self.matched];
+        let (ty, slot) = match token {
+            Token::Object if !node.children.is_empty() => {
+                self.at = self.matched;
+                return true;
+            }
+            Token::Str(StrToken { raw, escaped }, start) => {
+                let end = start + raw.len();
+                let slot = Slot::Str {
+                    start,
+                    end,
+                    escaped,
+                };
+                (BodyPathType::Str, Some(slot))
+            }
+            Token::Integer(v) => (BodyPathType::I64, v.parse().ok().map(Slot::I64)),
+            Token::Bool(v) => (BodyPathType::Bool, Some(Slot::Bool(v))),
+            Token::Object | Token::Array | Token::Decimal | Token::Null => return false,
+        };
+        if let Some(path) = node.ends[ty as usize] {
+            self.slots[path] = slot;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn leave(&mut self) {
+        self.at = self.nodes[self.at].parent;
+    }
 }
 
 /// What the scanner expects next.
@@ -131,28 +541,34 @@ fn string_stops(word: u64) -> u64 {
     (quote_or_control | backslash) & !word & (ONES * 0x80)
 }
 
-/// Checks the whole text and returns the token at `path` if it has type
-/// `ty`. `None` is a malformed text or a null value.
-fn find<'a, K: AsRef<str>>(text: &'a str, path: &[K], ty: BodyPathType) -> Option<Found<'a>> {
+/// Checks the whole text and shows `targets` the keys and values on its paths.
+/// What `targets` recorded counts only when this returns [`BodyJson::Object`].
+fn scan<'a>(text: &'a str, targets: &mut impl Targets<'a>) -> BodyJson {
     let bytes = text.as_bytes();
-    let (first, mut pos) = token(bytes, 0)?;
-    if first != b'{' {
-        return None;
+    let pos = skip_space(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return BodyJson::NotObject;
     }
-    pos += 1;
+    match scan_object(text, pos + 1, targets) {
+        Some(end) if skip_space(bytes, end) == bytes.len() => BodyJson::Object,
+        _ => BodyJson::Malformed,
+    }
+}
+
+/// [`scan`] from after the outer opening brace. The position after the closing
+/// one, or `None` for a malformed text.
+#[inline(always)]
+fn scan_object<'a>(text: &'a str, mut pos: usize, targets: &mut impl Targets<'a>) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut depth: u32 = 1;
     // One bit per open container, the innermost lowest: 1 is an object.
     let mut objects: u128 = 1;
-    // The part of the path not matched yet, and the depth of the object
-    // whose keys are compared with its first key. Empty once the value is
-    // decided.
-    let mut rest: &[K] = path;
-    let mut search_depth: u32 = 1;
-    let mut found = None;
+    // The depth of the innermost object `targets` entered.
+    let mut entered: u32 = 1;
     let mut step = Step::FirstKey;
     loop {
-        // Whether the value about to be read is the one the path names.
-        let mut on_path = false;
+        // Whether the value about to be read is that of a key `targets` matched.
+        let mut wanted = false;
         match step {
             Step::FirstKey | Step::Key => {
                 let (byte, at) = token(bytes, pos)?;
@@ -171,16 +587,11 @@ fn find<'a, K: AsRef<str>>(text: &'a str, path: &[K], ty: BodyPathType) -> Optio
                     return None;
                 }
                 pos = at + 1;
-                if depth == search_depth
-                    && let Some((want, tail)) = rest.split_first()
-                    && (StrToken {
+                if depth == entered {
+                    wanted = targets.key(StrToken {
                         raw: text.get(start..end)?,
                         escaped,
-                    })
-                    .equals(want.as_ref())
-                {
-                    on_path = true;
-                    rest = tail;
+                    });
                 }
             }
             Step::FirstElement => {
@@ -198,13 +609,14 @@ fn find<'a, K: AsRef<str>>(text: &'a str, path: &[K], ty: BodyPathType) -> Optio
                     b',' if in_object => step = Step::Key,
                     b',' => step = Step::Element,
                     b'}' | b']' if in_object == (byte == b'}') => {
-                        if depth == search_depth {
-                            rest = &[];
+                        if depth == entered {
+                            targets.leave();
+                            entered -= 1;
                         }
                         depth -= 1;
                         objects >>= 1;
                         if depth == 0 {
-                            break;
+                            return Some(pos);
                         }
                     }
                     _ => return None,
@@ -213,7 +625,6 @@ fn find<'a, K: AsRef<str>>(text: &'a str, path: &[K], ty: BodyPathType) -> Optio
             }
         }
 
-        let is_value = on_path && rest.is_empty();
         step = Step::AfterValue;
         let (byte, start) = token(bytes, pos)?;
         match byte {
@@ -230,50 +641,49 @@ fn find<'a, K: AsRef<str>>(text: &'a str, path: &[K], ty: BodyPathType) -> Optio
                 } else {
                     Step::FirstElement
                 };
-                if on_path && object {
-                    search_depth = depth;
-                } else if on_path {
-                    rest = &[];
+                let token = if object { Token::Object } else { Token::Array };
+                if wanted && targets.value(token) {
+                    entered = depth;
                 }
-                continue;
             }
             b'"' => {
                 let (end, escaped) = string_end(bytes, start + 1)?;
                 pos = end + 1;
-                if is_value && ty == BodyPathType::Str {
+                if wanted {
                     let raw = text.get(start + 1..end)?;
-                    found = Some(Found::Str(StrToken { raw, escaped }));
+                    targets.value(Token::Str(StrToken { raw, escaped }, start + 1));
                 }
             }
             b't' => {
                 pos = literal(bytes, start, b"true")?;
-                if is_value && ty == BodyPathType::Bool {
-                    found = Some(Found::Bool(true));
+                if wanted {
+                    targets.value(Token::Bool(true));
                 }
             }
             b'f' => {
                 pos = literal(bytes, start, b"false")?;
-                if is_value && ty == BodyPathType::Bool {
-                    found = Some(Found::Bool(false));
+                if wanted {
+                    targets.value(Token::Bool(false));
                 }
             }
-            b'n' => pos = literal(bytes, start, b"null")?,
+            b'n' => {
+                pos = literal(bytes, start, b"null")?;
+                if wanted {
+                    targets.value(Token::Null);
+                }
+            }
             _ => {
                 let (end, integer) = number_end(bytes, start)?;
                 pos = end;
-                if is_value && integer && ty == BodyPathType::I64 {
-                    found = text.get(start..end)?.parse().ok().map(Found::I64);
+                if wanted {
+                    targets.value(if integer {
+                        Token::Integer(text.get(start..end)?)
+                    } else {
+                        Token::Decimal
+                    });
                 }
             }
         }
-        if on_path {
-            rest = &[];
-        }
-    }
-    if skip_space(bytes, pos) == bytes.len() {
-        found
-    } else {
-        None
     }
 }
 
@@ -823,6 +1233,127 @@ mod tests {
         prop::collection::vec(prop::sample::select(&KEYS[..]).prop_map(String::from), 1..4)
     }
 
+    /// Every type at each of `paths`, as [`BodyPathSet::extract`] reads them
+    /// and as one [`body_path_value`] call each does.
+    fn one_pass_agrees(
+        text: &str,
+        paths: &[Vec<String>],
+        scratch: &mut BodyPathScratch,
+    ) -> Result<(), TestCaseError> {
+        let mut declared: Vec<(&[String], BodyPathType)> = Vec::new();
+        for path in paths {
+            for ty in [Bool, Str, I64] {
+                if !declared.contains(&(path.as_slice(), ty)) {
+                    declared.push((path, ty));
+                }
+            }
+        }
+        let set = BodyPathSet::new(declared.iter().copied());
+        let got = set.extract(text, scratch);
+        for (index, &(path, ty)) in declared.iter().enumerate() {
+            prop_assert_eq!(
+                got.value(index),
+                body_path_value(text, path, ty),
+                "{} at {:?} as {:?}",
+                text,
+                path,
+                ty
+            );
+        }
+        let start = text.trim_start_matches([' ', '\t', '\n', '\r']);
+        let want = match (start.starts_with('{'), parse(text, 0)) {
+            (false, _) => BodyJson::NotObject,
+            (true, Some(_)) => BodyJson::Object,
+            (true, None) => BodyJson::Malformed,
+        };
+        prop_assert_eq!(got.json(), want, "{}", text);
+        Ok(())
+    }
+
+    #[test]
+    fn one_pass_reads_paths_that_share_keys() {
+        let text = r#"{"a":{"b":{"c":1},"b":2,"d":"x\ny"},"a":{"e":true},"e":false,"f":"p"}"#;
+        let declared: &[(&[&str], BodyPathType, Option<BodyPathValue<'_>>)] = &[
+            (&["f"], Str, s("p")),
+            (&["a", "b", "c"], I64, i(1)),
+            // A prefix of the path above, whose first value is an object.
+            (&["a", "b"], I64, None),
+            (&["a", "d"], Str, s("x\ny")),
+            // The same path under another type.
+            (&["a", "d"], I64, None),
+            // Only a second `a` has it.
+            (&["a", "e"], Bool, None),
+            (&["e"], Bool, b(false)),
+            (&["missing"], Str, None),
+            (&[], Str, None),
+        ];
+        let set = BodyPathSet::new(declared.iter().map(|(path, ty, _)| (*path, *ty)));
+        let mut scratch = BodyPathScratch::default();
+        for _ in 0..2 {
+            let got = set.extract(text, &mut scratch);
+            assert_eq!(got.json(), BodyJson::Object);
+            for (index, (path, ty, want)) in declared.iter().enumerate() {
+                assert_eq!(&got.value(index), want, "{path:?} as {ty:?}");
+            }
+            assert_eq!(got.value(declared.len()), None);
+            // A text that fails after the values leaves none of them behind.
+            let got = set.extract(&text[..text.len() - 1], &mut scratch);
+            assert_eq!(got.json(), BodyJson::Malformed);
+            assert!((0..declared.len()).all(|index| got.value(index).is_none()));
+        }
+    }
+
+    #[test]
+    fn body_bytes_that_are_not_utf_8_are_malformed_only_as_an_object() {
+        let set = BodyPathSet::new([(&["a"][..], I64)]);
+        let mut scratch = BodyPathScratch::default();
+        for (body, json, value) in [
+            (&b" {\"a\":1}"[..], BodyJson::Object, i(1)),
+            (b" {\"a\":1,\"b\":\"\xff\"}", BodyJson::Malformed, None),
+            (b"\xff{\"a\":1}", BodyJson::NotObject, None),
+            (b"", BodyJson::NotObject, None),
+        ] {
+            let got = set.extract_bytes(body, &mut scratch);
+            assert_eq!((got.json(), got.value(0)), (json, value), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_encodes_as_length_prefixed_keys_and_back() {
+        for (path, want) in [
+            (&["user", "id"][..], "4:user2:id"),
+            (&["user.id"], "7:user.id"),
+            (&["2:id"], "4:2:id"),
+            (&["é", "😀:"], "2:é5:😀:"),
+            (&["0123456789"], "10:0123456789"),
+        ] {
+            assert_eq!(encode_body_path(path), want);
+            assert_eq!(decode_body_path(want).expect(want), path);
+        }
+        for bad in [
+            "",
+            "0:",
+            "4:user0:",
+            "4user",
+            "4",
+            ":user",
+            "04:user",
+            "+4:user",
+            "5:user",
+            "1:é",
+            "4:user2",
+            "4:user2:i",
+            "-1:a",
+            "99999999999999999999999:a",
+            "4:userx",
+        ] {
+            assert!(
+                matches!(decode_body_path(bad), Err(LogSegError::Corrupted(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
     fn agrees(text: &str, path: &[String]) -> Result<(), TestCaseError> {
         for ty in [Str, I64, Bool] {
             prop_assert_eq!(
@@ -889,6 +1420,75 @@ mod tests {
         }
     }
 
+    fn paths() -> impl Strategy<Value = Vec<Vec<String>>> {
+        prop::collection::vec(path(), 0..8)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn one_pass_agrees_with_one_call_per_path(
+            before in space(), text in object(value()), paths in paths(),
+        ) {
+            let mut scratch = BodyPathScratch::default();
+            one_pass_agrees(&format!("{before}{text}"), &paths, &mut scratch)?;
+        }
+
+        /// One scratch serves a valid text, a cut one and a corrupted one.
+        #[test]
+        fn one_pass_agrees_over_malformed_texts(
+            text in object(value()),
+            at in any::<prop::sample::Index>(),
+            byte in prop_oneof![
+                any::<u8>(),
+                prop::sample::select(&b"{}[]\",:\\ut0-.e \n\x1f"[..]),
+            ],
+            other in prop::collection::vec(
+                prop::sample::select(&b"{}[]\"\"\",::\\ud80c1-.etrufalsn b"[..]), 0..24),
+            paths in paths(),
+        ) {
+            let mut scratch = BodyPathScratch::default();
+            one_pass_agrees(&text, &paths, &mut scratch)?;
+            let cut = text.floor_char_boundary(at.index(text.len()));
+            one_pass_agrees(&text[..cut], &paths, &mut scratch)?;
+            let mut bytes = text.into_bytes();
+            let at = at.index(bytes.len());
+            bytes[at] = byte;
+            one_pass_agrees(&String::from_utf8_lossy(&bytes), &paths, &mut scratch)?;
+            one_pass_agrees(&String::from_utf8_lossy(&other), &paths, &mut scratch)?;
+        }
+
+        #[test]
+        fn a_path_survives_its_encoding(path in prop::collection::vec("[0-9:a-cé]{1,12}", 1..5)) {
+            prop_assert_eq!(decode_body_path(&encode_body_path(&path)).expect("decode"), path);
+        }
+
+        #[test]
+        fn a_decoded_path_encodes_as_the_same_string(
+            keys in prop::collection::vec(
+                (
+                    prop_oneof![3 => Just(""), 1 => Just("0"), 1 => Just("+")],
+                    "[0-9:a-cé]{0,3}",
+                    prop_oneof![3 => Just(0), 1 => Just(-1), 1 => Just(1)],
+                ),
+                1..3,
+            ),
+        ) {
+            // Each key's length is right, one off, or written another way.
+            let mut text = String::new();
+            let mut canonical = true;
+            for (pad, key, off) in &keys {
+                text.push_str(&format!("{pad}{}:{key}", (key.len() as i32 + off).max(0_i32)));
+                canonical &= pad.is_empty() && *off == 0 && !key.is_empty();
+            }
+            match decode_body_path(&text) {
+                Ok(path) => prop_assert_eq!(encode_body_path(&path), text),
+                Err(_) => prop_assert!(!canonical, "{} is refused", text),
+            }
+        }
+    }
+
     proptest! {
         // The reference parses a value again at each level around it, and the
         // interesting inputs are the few depths around the limit.
@@ -899,7 +1499,10 @@ mod tests {
             arrays in prop::collection::vec(any::<bool>(), 120..136),
         ) {
             let deep = nested(arrays.len(), |level| arrays[level], "0");
-            agrees(&format!("{{\"a\":1,\"a\":[],{}", &deep[1..]), &["a".to_string()])?;
+            let text = format!("{{\"a\":1,\"a\":[],{}", &deep[1..]);
+            agrees(&text, &["a".to_string()])?;
+            let paths = [vec!["a".to_string()], vec!["k".to_string(); arrays.len()]];
+            one_pass_agrees(&text, &paths, &mut BodyPathScratch::default())?;
         }
     }
 }

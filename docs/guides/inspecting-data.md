@@ -195,7 +195,7 @@ Field by field:
 The command shows what one log segment contains.
 
 Log data lives in RLOG objects (`.rlog`), the columnar log segment format
-([docs/log-segment-format.md](../log-segment-format.md), trailer version 5).
+([docs/log-segment-format.md](../log-segment-format.md), trailer version 5 or 6).
 RLOG shares the 16-byte trailer, the protobuf footer, and the crc32c
 discipline with RSEG, and it has its own sections. The ingest path writes RLOG
 objects. The `logs` SQL table on `POST /api/v1/sql` reads them back.
@@ -261,8 +261,8 @@ Field by field:
 
 - `total_size`, `version`, `signal`: the byte length of the object, the
   trailer format version, and the signal byte (`2` = logs). The version is
-  `5`. The reader accepts only this one version, and any other version gets a
-  typed error. Like RSEG, the object is footer-first-readable: the 16-byte
+  `5`, or `6` in an object written after `rlog` was activated at 6. The reader
+  accepts those two versions, and any other version gets a typed error. Like RSEG, the object is footer-first-readable: the 16-byte
   trailer at the end gives the length and crc of the footer, and a reader
   validates the footer in one suffix GET before it fetches anything else.
 - `tenant_hash`, `shard`, `writer_id`, `writer_epoch`, `writer_seq`: the
@@ -351,7 +351,22 @@ Field by field:
   columns start at 10; fixed columns 0..=9 are implicit and never listed),
   `name`, `type`, `present_blocks` (blocks with at least one value), and the
   object-wide `null_count`. A key seen with two value types appears as two
-  entries (per-type splitting).
+  entries (per-type splitting). In a version 6 object each line also gives
+  `origin=attribute`, or `origin=body_path` for a column copied out of the JSON
+  body, which prints `path=` with the path's keys as a JSON array in place of
+  `name`.
+- `body_paths`: printed for a version 6 object only. One line per body path the
+  object extracted, with `path` and `type`. A path that is not listed was not
+  extracted for this object, which says nothing about what its bodies hold. No
+  release writes such a path yet, so the list of a stored object is empty:
+
+  ```
+  field_dir (2 entry(ies)):
+    column_id=11 origin=attribute name=code type=i64 present_blocks=2 null_count=0
+    column_id=10 origin=body_path path=["user","id"] type=str present_blocks=2 null_count=0
+  body_paths (1 path(s)):
+    path=["user","id"] type=str
+  ```
 - `bloom_coverage`: the columns that the filters of BLOOM cover, named through
   FIELD_DIR (`kind=fixed` for the fixed columns, otherwise the type of the
   attribute column). The default scope covers `body`, `severity_text`, and
@@ -427,8 +442,9 @@ section, a column, and an encoding.
 - `--json` prints the same report as one JSON document, with the per-object
   figures under `objects` and the sums under `total`.
 
-The figures below come from one small example object, and yours differ. Under
-version 5 the BLOOM figure includes the covered-column list and its crc32c.
+The figures below come from one small example object, and yours differ. The
+BLOOM figure includes the covered-column list and its crc32c. A body path's
+column is listed by its path, with type `body_str`, `body_i64` or `body_bool`.
 
 ```sh
 ravel-cli rlog footprint a.rlog

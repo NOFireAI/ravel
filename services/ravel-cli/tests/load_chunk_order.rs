@@ -124,7 +124,7 @@ async fn field_dir_ids_at(
     let f = footer::open(data).expect("footer");
     let desc = f.section(kind::FIELD_DIR).expect("FIELD_DIR");
     let raw = read_section(data, desc, &RlogConfig::default()).expect("read FIELD_DIR");
-    FieldDir::decode(&raw, 10_000)
+    FieldDir::decode(&raw, 10_000, f.version)
         .expect("decode FIELD_DIR")
         .entries()
         .iter()

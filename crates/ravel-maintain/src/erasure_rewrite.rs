@@ -8989,8 +8989,8 @@ mod tests {
             .expect("every RLOG object carries a FIELD_DIR section");
         let field_dir_raw = ravel_logseg::read_section(bytes, field_dir_desc, &cfg)
             .expect("read FIELD_DIR section");
-        let field_dir =
-            FieldDir::decode(&field_dir_raw, u64::MAX).expect("decode FIELD_DIR section");
+        let field_dir = FieldDir::decode(&field_dir_raw, u64::MAX, footer.version)
+            .expect("decode FIELD_DIR section");
         let raw = ravel_logseg::read_section(bytes, bloom_desc, &cfg).expect("read BLOOM section");
         let section = RlogBloomSection::parse(&raw, &field_dir).expect("parse BLOOM section");
         let bloom_hit = (0..section.len()).any(|i| {

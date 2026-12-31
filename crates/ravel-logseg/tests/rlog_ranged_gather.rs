@@ -123,7 +123,7 @@ fn columned(object: &[u8]) -> HashSet<(String, u8)> {
         &RlogConfig::default(),
     )
     .expect("FIELD_DIR");
-    FieldDir::decode(&bytes, u64::MAX)
+    FieldDir::decode(&bytes, u64::MAX, ftr.version)
         .expect("decode FIELD_DIR")
         .entries()
         .iter()

@@ -82,7 +82,11 @@ impl<'a> RlogBloomSection<'a> {
                 "bloom covered column list crc mismatch".into(),
             ));
         }
-        let mut dynamic_ids: Vec<u32> = field_dir.entries().iter().map(|e| e.column_id).collect();
+        let mut dynamic_ids: Vec<u32> = field_dir
+            .all_entries()
+            .iter()
+            .map(|e| e.column_id)
+            .collect();
         dynamic_ids.sort_unstable();
         for pair in covered.windows(2) {
             if pair[1] <= pair[0] {
@@ -169,11 +173,12 @@ impl<'a> RlogBloomSection<'a> {
 mod tests {
     use super::*;
     use crate::bloom::BloomBuilder;
-    use crate::field_dir::FieldEntry;
+    use crate::field_dir::{FieldEntry, FieldOrigin};
     use crate::record::{COL_BODY, COL_SEVERITY_TEXT, FieldType};
 
     fn field_dir() -> FieldDir {
         FieldDir::new(vec![FieldEntry {
+            origin: FieldOrigin::Attribute,
             name: "k".into(),
             ty: FieldType::Str,
             column_id: FIRST_DYNAMIC_COL,

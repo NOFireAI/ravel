@@ -579,6 +579,10 @@ pub struct QueryWindow {
     /// immutably everywhere and this is the one interior-mutable sink, like
     /// `budget` above.
     annotations: RefCell<Annotations>,
+    /// Whether a range function may be answered from hour segments. False
+    /// inside a subquery, whose windows no plan names, and inside a histogram
+    /// form the source has already declined.
+    ask_hours: Cell<bool>,
 }
 
 impl QueryWindow {
@@ -624,7 +628,20 @@ impl QueryWindow {
             budget: Cell::new(budget),
             deadline,
             annotations: RefCell::new(Annotations::default()),
+            ask_hours: Cell::new(true),
         }
+    }
+
+    pub(crate) fn may_ask_hours(&self) -> bool {
+        self.ask_hours.get()
+    }
+
+    /// Runs `f` with every range function inside it read from raw samples.
+    pub(crate) fn without_hours<T>(&self, f: impl FnOnce() -> T) -> T {
+        let enclosing = self.ask_hours.replace(false);
+        let out = f();
+        self.ask_hours.set(enclosing);
+        out
     }
 
     /// The selector cache's read counts for this query, or `None` when the
@@ -1363,7 +1380,7 @@ impl Evaluator {
                     pad_after.saturating_add(end_ns.saturating_sub(t)),
                 )));
             }
-            let value = self.eval_expr(source, &sq.expr, t, ctx);
+            let value = ctx.without_hours(|| self.eval_expr(source, &sq.expr, t, ctx));
             ctx.inner_grid_pad.set(enclosing_pad);
             let value = value?;
             // Native-histogram series inside a subquery window are not yet

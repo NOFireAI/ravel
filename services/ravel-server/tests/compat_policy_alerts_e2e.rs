@@ -4,13 +4,14 @@
 //! the policy, and it holds the alert lease in the parked form because `rlog`
 //! is recorded as activated (decision 4).
 //!
-//! This build's RLOG window is one version wide, so the version the policy
-//! names equals the built-in one and the trailer assertions here pin the
-//! policy wiring, not the version choice. A record carrying a second, distinct
-//! version is the drill case, which lands with #4249.
+//! The policy names version 6, above the built-in 5, so the trailer
+//! assertions here pin the version choice. The version 5 half is
+//! `a_tick_writes_the_active_rlog_version_and_reads_a_mixed_history` in
+//! `alerting.rs`.
 //!
-//! The history holds one firing transition for the configured rule and no
-//! `up` series, so the first evaluated tick resolves it and writes a record.
+//! The history holds one firing transition for the configured rule, written at
+//! version 5, and no `up` series, so the first evaluated tick resolves it and
+//! writes a record: the tick reads one version and writes the other.
 //! The unwritable-version case is `compat_policy_refused_e2e.rs`, in its own
 //! binary because the alert and compat counters are process-global.
 
@@ -78,7 +79,9 @@ async fn alert_objects(store: &dyn ObjectStoreBackend) -> Vec<(String, u16, u32)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_keyed_server_renders_the_compat_view_and_writes_alerts_at_the_policy_version() {
     let store = Arc::new(MemoryStore::new());
-    let policy_version = ravel_logseg::WriteVersion::CURRENT.number();
+    let policy_version = ravel_logseg::footer::VERSION_6;
+    let seeded_version = ravel_logseg::WriteVersion::CURRENT.number();
+    assert_ne!(policy_version, seeded_version);
     create_compat(
         store.as_ref(),
         &CompatKeys::from_file_keys(&[DEPLOYMENT_KEY]).expect("key"),
@@ -95,7 +98,7 @@ async fn a_keyed_server_renders_the_compat_view_and_writes_alerts_at_the_policy_
     )
     .await
     .expect("create sys/compat");
-    seed_alert_object_at_version(store.as_ref(), policy_version).await;
+    seed_alert_object_at_version(store.as_ref(), seeded_version).await;
     let before = alert_objects(store.as_ref()).await;
     assert_eq!(before.len(), 1, "one seeded firing transition");
 

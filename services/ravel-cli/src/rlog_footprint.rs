@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ravel_logseg::encoding::Enc;
-use ravel_logseg::field_dir::FieldDir;
+use ravel_logseg::field_dir::{FieldDir, FieldOrigin};
 use ravel_logseg::footer::{self, LogFooter, SectionDesc, TRAILER_LEN, kind};
 use ravel_logseg::page_dir::PageDir;
 use ravel_logseg::reader::read_section_from;
@@ -299,7 +299,8 @@ pub async fn object_footprint(src: &ObjectSource<'_>) -> anyhow::Result<ObjectFo
     ensure_placed(src, &mut sparse, s, e).await?;
     let field_raw =
         read_section_from(&sparse, field_desc, &cfg).map_err(|e| ctx("FIELD_DIR", &e))?;
-    let field_dir = FieldDir::decode(&field_raw, MAX_FIELDS).map_err(|e| ctx("FIELD_DIR", &e))?;
+    let field_dir =
+        FieldDir::decode_for(&footer, &field_raw, MAX_FIELDS).map_err(|e| ctx("FIELD_DIR", &e))?;
 
     let page_desc = section(kind::PAGE_DIR)?;
     let (s, e) = section_range(page_desc)?;
@@ -458,8 +459,8 @@ fn section_name(k: u32) -> String {
 }
 
 /// A column's name and kind: `fixed` for the ten fixed columns, the FIELD_DIR
-/// type for a dynamic one, and `column_<id>`/`unknown` for an id FIELD_DIR
-/// does not name.
+/// type for an attribute, the path as [`body_path_text`] and `body_<type>` for a
+/// body path, and `column_<id>`/`unknown` for an id FIELD_DIR does not name.
 pub fn column_name(column_id: u32, field_dir: &FieldDir) -> (String, String) {
     let fixed = match column_id {
         COL_TS => Some("ts"),
@@ -478,10 +479,23 @@ pub fn column_name(column_id: u32, field_dir: &FieldDir) -> (String, String) {
         return (name.to_string(), "fixed".to_string());
     }
     match field_dir.by_column_id(column_id) {
+        Some(entry) if entry.origin == FieldOrigin::BodyPath => (
+            body_path_text(&entry.name),
+            format!("body_{}", field_type_name(entry.ty)),
+        ),
         Some(entry) => (entry.name.clone(), field_type_name(entry.ty).to_string()),
         // PAGE_DIR naming a column FIELD_DIR does not: still counted, by id.
         None => (format!("column_{column_id}"), "unknown".to_string()),
     }
+}
+
+/// A body path as a JSON array of its keys, from its FIELD_DIR name. The name
+/// itself when it does not decode, which no FIELD_DIR a reader accepts holds.
+pub fn body_path_text(encoded: &str) -> String {
+    ravel_logseg::body_path::decode_body_path(encoded)
+        .ok()
+        .and_then(|path| serde_json::to_string(&path).ok())
+        .unwrap_or_else(|| encoded.to_string())
 }
 
 fn field_type_name(ty: FieldType) -> &'static str {

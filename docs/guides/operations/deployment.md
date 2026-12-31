@@ -1033,8 +1033,29 @@ The public gRPC listener keeps the client Flight SQL surface:
 A coordinator dials each worker's advertised `fragment_endpoint` over TLS, on
 both lanes. A worker advertises its dedicated listener there.
 
-Startup refuses a `--fragment-listener` address equal to `--listen-http`,
-`--listen-grpc` or `--mtls-listener`, so the surfaces always stay separate.
+Startup refuses a `--fragment-listener`, `--mtls-listener` or
+`--listen-health` address that collides with another listener. Each is
+compared with `--listen-http` and `--listen-grpc`, and the three are compared
+with each other. Two addresses on the same non-zero port collide in these
+cases:
+
+- **They are equal.** Startup refuses this in every mode, including beside a
+  `--listen-grpc` address that the process does not bind.
+- **They overlap.** Both are of one family and either is unspecified, such as
+  `0.0.0.0:9000` and `127.0.0.1:9000`. Startup refuses this only when the
+  process binds both listeners.
+
+Every mode binds `--listen-http`. The process binds `--listen-grpc` in these
+modes:
+
+| Mode | Binds `--listen-grpc` |
+| --- | --- |
+| `all`, `gateway` | Yes |
+| `query` | With `--distributed-query`, or in a build that serves Flight SQL, as the published image does |
+| `maintain` | No |
+
+An IPv4 address and an IPv6 address on one port pass this check and are left
+to the bind.
 
 ### TLS on the fragment listener
 

@@ -2624,8 +2624,8 @@ async fn generation_scan_shards(
 /// `maintain audit-versions`: a safety audit of the on-object format versions
 /// live for a tenant, across all three signals. Any live object at a version
 /// outside its reader's window is an anomaly. For RSEG (metrics) the window is
-/// {7, 8}, so an object at either is in the histogram and not an anomaly. For RLOG (logs) and RSPAN (spans) it reports the live population
-/// by trailer version, since neither format has a dual-reader path today: a
+/// {7, 8} and for RLOG (logs) {5, 6}, so an object at either is in the
+/// histogram and not an anomaly. RSPAN (spans) has a window of one version. A
 /// live object at an unsupported version is unreadable, so this is a safety
 /// audit, not a migration tool.
 ///
@@ -2707,9 +2707,8 @@ pub async fn audit_versions(
     let mut failures = Vec::new();
     if anomalies > 0 {
         failures.push(format!(
-            "audit-versions found {anomalies} live object(s) at an unsupported version; there is \
-             no dual-reader or migration path (ADR-0027 for RSEG, ADR-0032 and ADR-0095 for RLOG, \
-             ADR-0041 for RSPAN)"
+            "audit-versions found {anomalies} live object(s) at an unsupported version; this \
+             build can neither read nor migrate them (docs/compatibility.md)"
         ));
     }
     if contradicted > 0 {

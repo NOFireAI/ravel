@@ -196,7 +196,7 @@ fn assert_parity(case: &Case, cut: usize) -> Result<u32, String> {
             case.blocks.len()
         ));
     }
-    let (.., dynamic_columns_overflowed) = row_stats;
+    let (.., dynamic_columns_overflowed, _, _) = row_stats;
     Ok(dynamic_columns_overflowed)
 }
 

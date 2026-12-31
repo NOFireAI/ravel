@@ -22,6 +22,8 @@
 //!   unit of expensive maintenance work, suppressing duplicate merges in the
 //!   windows rendezvous ownership cannot reach. It is neither membership nor a
 //!   lease; see its module docs for the three-way disambiguation.
+//! - [`worker_info`] is the ADR-5812 information block a maintain heartbeat can
+//!   carry beside its membership fields.
 //! - [`cluster_status`] is the ADR-5647 cluster status answer: serde types and
 //!   the ownership share calculation, with no store access.
 
@@ -29,4 +31,5 @@ pub mod claim;
 pub mod cluster_status;
 pub mod query_workers;
 pub mod record_auth;
+pub mod worker_info;
 pub mod worker_set;

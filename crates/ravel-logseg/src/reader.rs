@@ -26,7 +26,7 @@ use crate::decoded_cache::{DecodedCacheAttach, DecodedEntry};
 use crate::dict_values::{DictValues, EntryTexts};
 use crate::error::LogSegError;
 use crate::field_dir::FieldDir;
-use crate::footer::{COMP_ZSTD, LogFooter, SectionDesc, kind, open_source};
+use crate::footer::{BodyPath, COMP_ZSTD, LogFooter, SectionDesc, kind, open_source};
 use crate::page::{DEFAULT_MAX_UNCOMP, read_page};
 use crate::page_dir::{PageDir, PageLoc};
 pub use crate::phrase::{AnyPhraseMatcher, PhraseMatcher, WordTreeMatcher, phrase_match};
@@ -155,6 +155,7 @@ pub struct RlogReader<'a, S: ByteSource + ?Sized = [u8]> {
     source: &'a S,
     stream_dir: Arc<StreamDir>,
     field_dir: Arc<FieldDir>,
+    body_paths: Arc<[BodyPath]>,
     skip: Arc<SkipIndex>,
     blocks_offset: u64,
     /// The object's decoded PAGE_DIR (ADR-0699 decision 2), through which
@@ -200,6 +201,7 @@ pub struct RlogReader<'a, S: ByteSource + ?Sized = [u8]> {
 pub struct SegmentDirectories {
     stream_dir: Arc<StreamDir>,
     field_dir: Arc<FieldDir>,
+    body_paths: Arc<[BodyPath]>,
     skip: Arc<SkipIndex>,
     blocks_offset: u64,
     page_dir: Arc<PageDir>,
@@ -244,6 +246,13 @@ impl SegmentDirectories {
     /// full reader (same caller as [`Self::skip_index`]).
     pub fn field_dir(&self) -> &FieldDir {
         &self.field_dir
+    }
+
+    /// The body paths this object extracted for every record and holds a column
+    /// for ([`LogFooter::body_paths`]). A path that is not here has to be read
+    /// from the body text.
+    pub fn body_paths(&self) -> &[BodyPath] {
+        &self.body_paths
     }
 
     /// Bytes zstd produced decoding STREAM_DIR, FIELD_DIR, SKIP_IDX, and
@@ -391,7 +400,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let field_raw = read_section_from(source, &field_desc, cfg)?;
         open_decompressed_bytes += section_decompressed_len(&field_desc, &field_raw);
         decoded_bytes += field_raw.len() as u64;
-        let field_dir = FieldDir::decode(&field_raw, MAX_FIELDS)?;
+        let field_dir = FieldDir::decode_for(&footer, &field_raw, MAX_FIELDS)?;
         let skip_desc = *section(&footer, kind::SKIP_IDX)?;
         let skip_raw = read_section_from(source, &skip_desc, cfg)?;
         open_decompressed_bytes += section_decompressed_len(&skip_desc, &skip_raw);
@@ -422,6 +431,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         Ok(SegmentDirectories {
             stream_dir: Arc::new(stream_dir),
             field_dir: Arc::new(field_dir),
+            body_paths: footer.body_paths.into(),
             skip: Arc::new(skip),
             blocks_offset: blocks.offset,
             page_dir,
@@ -450,6 +460,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
             source,
             stream_dir: Arc::clone(&dirs.stream_dir),
             field_dir: Arc::clone(&dirs.field_dir),
+            body_paths: Arc::clone(&dirs.body_paths),
             skip: Arc::clone(&dirs.skip),
             blocks_offset: dirs.blocks_offset,
             page_dir: Arc::clone(&dirs.page_dir),
@@ -504,6 +515,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let field_desc = *section(&footer, kind::FIELD_DIR)?;
         let field_dir = match field_dir {
             Some(field_dir) => {
+                field_dir.check_body_paths(&footer.body_paths)?;
                 decoded_bytes = decoded_bytes.saturating_add(field_desc.uncomp_len);
                 field_dir
             }
@@ -511,7 +523,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
                 let field_raw = read_section_from(source, &field_desc, cfg)?;
                 open_decompressed_bytes += section_decompressed_len(&field_desc, &field_raw);
                 decoded_bytes += field_raw.len() as u64;
-                Arc::new(FieldDir::decode(&field_raw, MAX_FIELDS)?)
+                Arc::new(FieldDir::decode_for(&footer, &field_raw, MAX_FIELDS)?)
             }
         };
         let skip_desc = *section(&footer, kind::SKIP_IDX)?;
@@ -526,6 +538,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         let dirs = SegmentDirectories {
             stream_dir: Arc::new(stream_dir),
             field_dir,
+            body_paths: footer.body_paths.clone().into(),
             skip,
             blocks_offset: blocks.offset,
             page_dir,
@@ -551,6 +564,7 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         SegmentDirectories {
             stream_dir: Arc::clone(&self.stream_dir),
             field_dir: Arc::clone(&self.field_dir),
+            body_paths: Arc::clone(&self.body_paths),
             skip: Arc::clone(&self.skip),
             blocks_offset: self.blocks_offset,
             page_dir: Arc::clone(&self.page_dir),
@@ -579,9 +593,17 @@ impl<'a, S: ByteSource + ?Sized> RlogReader<'a, S> {
         self.page_dir.groups.len()
     }
 
-    /// The column plans for every dynamic column, for block decode.
+    /// The column plans for every dynamic column, body paths' included, for block
+    /// decode.
     fn plans(&self) -> Vec<ColumnPlan> {
         column_plans(&self.field_dir)
+    }
+
+    /// The body paths this object extracted for every record and holds a column
+    /// for ([`LogFooter::body_paths`]). A path that is not here has to be read
+    /// from the body text.
+    pub fn body_paths(&self) -> &[BodyPath] {
+        &self.body_paths
     }
 
     /// This object's FIELD_DIR. Test-only: production resolution of a
@@ -4282,7 +4304,7 @@ fn overflow_attr(
 /// so both decode blocks through one column-plan derivation.
 pub(crate) fn column_plans(field_dir: &FieldDir) -> Vec<ColumnPlan> {
     field_dir
-        .entries()
+        .all_entries()
         .iter()
         .map(|e| ColumnPlan {
             column_id: e.column_id,
@@ -7990,7 +8012,7 @@ mod tests {
         let footer = open(obj).expect("open");
         let desc = footer.section(kind::FIELD_DIR).expect("field_dir");
         let raw = read_section(obj, desc, &cfg).expect("read field_dir");
-        FieldDir::decode(&raw, 1 << 20).expect("decode field_dir")
+        FieldDir::decode(&raw, 1 << 20, footer.version).expect("decode field_dir")
     }
 
     /// The POSTINGS section bytes of an object, for a `PostingsSection::parse`.
@@ -8298,7 +8320,7 @@ mod tests {
         let end = start + fd_desc.len as usize;
         let raw = zstd::bulk::decompress(&obj[start..end], fd_desc.uncomp_len as usize)
             .expect("decompress");
-        let fd = FieldDir::decode(&raw, 1 << 20).expect("decode");
+        let fd = FieldDir::decode(&raw, 1 << 20, footer.version).expect("decode");
         let cid = fd
             .column("service.name", FieldType::Str)
             .expect("column exists")
@@ -12965,6 +12987,7 @@ mod tests {
         // corrupt one, is a residual of every row.
         let twice = FieldDir::new(vec![
             crate::field_dir::FieldEntry {
+                origin: crate::field_dir::FieldOrigin::Attribute,
                 name: "k".into(),
                 ..entry("j")
             },

@@ -33,10 +33,10 @@ stage-timing = ["dep:rustix"]
 # reader's refusal can be exercised. Off by default; only dev-dependencies may
 # enable it, never a production crate.
 test-support = []
-# Test-only (ADR-4233 decision 9, issue #4242): adds the drill version, v5's
-# bytes under trailer version 6, widens the reader window to {6, 5} and lets
-# `WriteVersion::new(6)` succeed, so compatibility tests run against two real
-# versions. Off by default; scripts/guards/check-release-profile.sh refuses it
+# Test-only (ADR-4233 decision 9, issue #4242): adds the drill version, v6's
+# bytes under trailer version 7, widens the reader window to {7, 6, 5} and lets
+# `WriteVersion::new(7)` succeed, so compatibility tests can rehearse the
+# release after the newest real version. Off by default; scripts/guards/check-release-profile.sh refuses it
 # in the published-image build and in any default or non-dev feature set.
 format-drill = []
 

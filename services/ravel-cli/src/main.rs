@@ -9,7 +9,7 @@ use ravel_cli::{
     rlog_footprint, store, tenancy, tenant_token,
 };
 use ravel_logseg::block::NumStat;
-use ravel_logseg::field_dir::FieldDir;
+use ravel_logseg::field_dir::{FieldDir, FieldOrigin};
 use ravel_logseg::footer::{self, COMP_NONE, COMP_ZSTD, SortBucketWidth, SortKeyType, kind};
 use ravel_logseg::key_index;
 use ravel_logseg::page_dir::PageDir;
@@ -6095,8 +6095,8 @@ fn rlog_stat_value(ty: FieldType, bits: u64) -> String {
 /// Inspects a whole RLOG object (docs/log-segment-format.md): footer identity
 /// and summary, the sort descriptor and clustering generation (ADR-2135), the
 /// section table, the level-0 skip index (one line per block plus its numeric
-/// column stats), the stream directory, the field directory, the columns
-/// BLOOM covers, the PAGE_DIR row groups and per-group extents (#3275), and,
+/// column stats), the stream directory, the field directory, the body paths a
+/// version 6 object lists, the columns BLOOM covers, the PAGE_DIR row groups and per-group extents (#3275), and,
 /// when the object carries one, the crc-verified KEY_IDX
 /// summary. Every decode is the reader's own path, so a corrupt SKIP_IDX or a
 /// section crc mismatch surfaces as a typed error with a non-zero exit, never a
@@ -6215,21 +6215,44 @@ fn rlog_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         );
     }
 
-    // Field directory: dynamic attribute columns.
+    // Field directory: dynamic columns, attributes then body paths. Version 5
+    // has attributes only and no origin to print.
     let field_raw = read_section(bytes, section(kind::FIELD_DIR)?, &cfg)
         .map_err(|err| anyhow::anyhow!("failed to read field directory section: {err}"))?;
-    let field_dir = FieldDir::decode(&field_raw, RLOG_MAX_FIELDS)
+    let field_dir = FieldDir::decode_for(&footer, &field_raw, RLOG_MAX_FIELDS)
         .map_err(|err| anyhow::anyhow!("failed to decode field directory: {err}"))?;
     println!("field_dir ({} entry(ies)):", field_dir.len());
-    for entry in field_dir.entries() {
+    let has_origins = footer.version >= footer::VERSION_6;
+    for entry in field_dir.all_entries() {
+        let named = match entry.origin {
+            FieldOrigin::Attribute if has_origins => {
+                format!("origin=attribute name={}", entry.name)
+            }
+            FieldOrigin::Attribute => format!("name={}", entry.name),
+            FieldOrigin::BodyPath => format!(
+                "origin=body_path path={}",
+                rlog_footprint::body_path_text(&entry.name)
+            ),
+        };
         println!(
-            "  column_id={} name={} type={} present_blocks={} null_count={}",
+            "  column_id={} {named} type={} present_blocks={} null_count={}",
             entry.column_id,
-            entry.name,
             rlog_field_type_name(entry.ty),
             entry.present_blocks,
             entry.null_count,
         );
+    }
+
+    // BODY_PATHS: what the object extracted from every record's body.
+    if has_origins {
+        println!("body_paths ({} path(s)):", footer.body_paths.len());
+        for b in &footer.body_paths {
+            println!(
+                "  path={} type={}",
+                serde_json::to_string(&b.path)?,
+                rlog_field_type_name(b.ty.field_type())
+            );
+        }
     }
 
     // BLOOM coverage: the columns the filters cover, named through FIELD_DIR.

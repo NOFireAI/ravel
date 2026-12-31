@@ -97,10 +97,11 @@ so no role holds a delete grant for the prefix.
 worker-membership keyspace. Every maintain-role process writes, on a heartbeat
 interval `H` (default 60s<!-- pin: const:fleet.heartbeat_interval -->), a small versioned-tag protobuf `WorkerHeartbeat`
 (`format_version` 2, `process_id`, `started_unix_ns`, `heartbeat_unix_ns`,
-`mac`) to the key named by its own stable process id, with a plain `Overwrite`
-(no CAS). The maintain role's IAM grant lets any holder write any key under
-the prefix, so the key name proves nothing; the record is authenticated
-instead (ADR-3130). `mac` is `blake3::keyed_hash(record_key, claim)` with
+`mac`, and the optional `info` and `info_mac` described below) to the key named
+by its own stable process id, with a plain `Overwrite` (no CAS). The maintain
+role's IAM grant lets any holder write any key under the prefix, so the key
+name proves nothing; the record is authenticated instead (ADR-3130).
+`mac` is `blake3::keyed_hash(record_key, claim)` with
 `record_key = blake3::derive_key("ravel maintain worker record v1", file_key)`
 and `claim` built from field values, not protobuf bytes: `format_version` (u32
 BE), `process_id` (u64 BE length, then the bytes), `started_unix_ns` (i64 BE),
@@ -133,6 +134,33 @@ time fresh, so its key is neither skipped nor reaped, and every read GETs it
 and counts it as `stale_stamp`. A backend that reports no usable modification
 time (`<= 0`) gets neither the GET skip nor the reap, so a dead process's key
 is never deleted and every read GETs it and counts it as `stale_stamp`.
+
+The heartbeat has two additions from ADR-5812, and no process writes either
+yet. `info` (field 6, message `WorkerInfo`) is an information block:
+`info_version` 1, `build_version` (at most 64 bytes), `mode` (at most 16
+bytes), `advertised_address` (at most 255 bytes, empty when not set) and
+`process_started_unix_ns`, which equals the record's `started_unix_ns`.
+`info_mac` (field 7) is `blake3::keyed_hash(info_key, info_claim)` with
+`info_key = blake3::derive_key("ravel maintain worker info v1", file_key)`; the
+first key mints and any key verifies. `info_claim` is built from field values:
+the record's `process_id` (u64 BE length, then the bytes), `started_unix_ns`
+and `heartbeat_unix_ns` (i64 BE each), then `info_version` (u32 BE),
+`build_version`, `mode` and `advertised_address` (each a u64 BE length, then
+the bytes) and `process_started_unix_ns` (i64 BE). `format_version` stays 2 and
+`mac` does not cover the block. A reader decides on the record from fields 1 to
+5 and looks at the block afterwards. The block is then absent, verified, shown
+as unverified by a reader that holds no key, or rejected: it does not decode,
+its `info_version` is not 1, a string is over its cap, or `info_mac` verifies
+under none of the reader's keys. A rejected block rejects no record and counts
+in no reject counter, so the live set is the same with and without it.
+
+The second addition is the drained stamp: a `heartbeat_unix_ns` of `i64::MIN`,
+under the same `mac`, marks a worker that stopped on purpose. A reader that
+verifies such a record lists it as drained, leaves it out of the live set and
+counts no reject. A reader built before the stamp also leaves it out, because
+the stamp is outside the liveness window, and counts it as `stale_stamp`. Once
+the key's LIST modification time is past the window the key is skipped and
+later reaped like any other.
 
 `sys/maintain/memo/<process_id>` (ADR-0065 §3) is the maintain role's durable
 per-worker memo snapshot: the same self-owned, root-level, `Overwrite` pattern

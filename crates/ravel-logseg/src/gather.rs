@@ -1307,7 +1307,7 @@ mod tests {
     use super::*;
     use crate::block::PlainColumn;
     use crate::dict_values::Validity;
-    use crate::field_dir::FieldEntry;
+    use crate::field_dir::{FieldEntry, FieldOrigin};
     use crate::run_batch_builder::SetCap;
     use crate::stream_dir::StreamEntry;
     use ravel_types::logstream::LogStreamId;
@@ -1331,6 +1331,7 @@ mod tests {
             columns
                 .iter()
                 .map(|&(name, ty, column_id)| FieldEntry {
+                    origin: FieldOrigin::Attribute,
                     name: name.to_string(),
                     ty,
                     column_id,

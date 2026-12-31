@@ -249,7 +249,7 @@ impl Fixture {
                 let desc = *footer.section(k).expect("section");
                 read_section(&obj, &desc, &cfg).expect("read section")
             };
-            let column_id = FieldDir::decode(&section(kind::FIELD_DIR), u64::MAX)
+            let column_id = FieldDir::decode(&section(kind::FIELD_DIR), u64::MAX, footer.version)
                 .expect("decode FIELD_DIR")
                 .column(KEY, FieldType::Str)
                 .expect("a Str svc column")

@@ -13,6 +13,7 @@
 
 mod histogram_classic;
 mod histogram_native;
+mod hours;
 pub(crate) mod label;
 pub(crate) mod over_time;
 pub(crate) mod rate;
@@ -29,6 +30,8 @@ use crate::eval::{
 };
 use crate::histogram::{FloatHistogram, TimedHistogram};
 use crate::source::SeriesSource;
+
+use self::hours::Asked;
 
 /// One registered function: its promql-parser name and evaluation shape.
 #[derive(Clone, Copy)]
@@ -131,7 +134,7 @@ pub(crate) type InstantFn = fn(
 /// evaluation instant for this step (`predict_linear`'s intercept anchor,
 /// which is the query's own instant, not the offset/`@`-shifted lookup
 /// time `end_ns` may be).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeWindow {
     pub start_ns: i64,
     pub end_ns: i64,
@@ -177,6 +180,25 @@ pub(crate) fn eval_call(
     ctx: &QueryWindow,
 ) -> Result<Value, Error> {
     let def = lookup(call.func.name).ok_or_else(|| unregistered_function_error(call.func.name))?;
+    match hours::answer_at(source, call, eval_ts_ns, ctx)? {
+        Asked::Yes(vector) => Ok(Value::Vector(vector)),
+        Asked::Declined => {
+            ctx.without_hours(|| eval_call_raw(evaluator, source, def, call, eval_ts_ns, ctx))
+        }
+        Asked::Skipped => eval_call_raw(evaluator, source, def, call, eval_ts_ns, ctx),
+    }
+}
+
+/// [`eval_call`] for a call that no hour source answers itself. A call among
+/// its arguments may still be answered by one.
+fn eval_call_raw(
+    evaluator: &Evaluator,
+    source: &dyn SeriesSource,
+    def: FunctionDef,
+    call: &promql_parser::parser::Call,
+    eval_ts_ns: i64,
+    ctx: &QueryWindow,
+) -> Result<Value, Error> {
     match def.kind {
         FunctionKind::RangeVector(f) => {
             let arg = matrix_arg(&call.args.args[0])?;
@@ -363,6 +385,32 @@ pub(crate) fn eval_range_call(
     ctx: &QueryWindow,
 ) -> Result<HistogramAwareMatrix, Error> {
     let def = lookup(call.func.name).ok_or_else(|| unregistered_function_error(call.func.name))?;
+    let raw = || {
+        eval_range_call_raw(
+            evaluator, source, def, call, start_ns, end_ns, step_ns, points, ctx,
+        )
+    };
+    match hours::answer_grid(source, call, start_ns, end_ns, step_ns, points, ctx)? {
+        Asked::Yes(matrix) => Ok(matrix),
+        Asked::Declined => ctx.without_hours(raw),
+        Asked::Skipped => raw(),
+    }
+}
+
+/// [`eval_range_call`] for a call that no hour source answers itself, as
+/// [`eval_call_raw`] is for [`eval_call`].
+#[allow(clippy::too_many_arguments)]
+fn eval_range_call_raw(
+    evaluator: &Evaluator,
+    source: &dyn SeriesSource,
+    def: FunctionDef,
+    call: &promql_parser::parser::Call,
+    start_ns: i64,
+    end_ns: i64,
+    step_ns: i64,
+    points: u64,
+    ctx: &QueryWindow,
+) -> Result<HistogramAwareMatrix, Error> {
     match def.kind {
         FunctionKind::RangeVector(f) => {
             let arg = matrix_arg(&call.args.args[0])?;
@@ -627,27 +675,35 @@ pub(crate) fn eval_range_call(
 /// raises (Prometheus' `instantValue` histogram branch), or `None` for any
 /// other function or a type-matched pair. Shared by the instant dispatch
 /// ([`append_histogram_over_time`]) and the range dispatch
-/// ([`eval_range_call`]'s `RangeVector` arm) so both endpoints annotate
+/// ([`eval_range_call_raw`]'s `RangeVector` arm) so both endpoints annotate
 /// identically. Only `irate`/`idelta` reach this: every other range-vector
 /// member routes its histogram window through the same
 /// [`over_time::histogram_over_time`] policy without a counter/gauge or
 /// schema-type assumption.
 fn maybe_hist_type_warning(name: &str, hists: &[TimedHistogram]) -> Option<String> {
-    let is_rate = match name {
-        "irate" => true,
-        "idelta" => false,
-        _ => return None,
-    };
-    match rate::instant_value_hist_type_warning(hists, is_rate)? {
-        rate::InstantHistTypeWarning::NotCounter => {
-            Some(rate::native_histogram_not_counter_warning())
-        }
-        rate::InstantHistTypeWarning::NotGauge => Some(rate::native_histogram_not_gauge_warning()),
+    let is_rate = instant_value_is_rate(name)?;
+    rate::instant_value_hist_type_warning(hists, is_rate).map(hist_type_warning_text)
+}
+
+/// Whether `name` is `irate` rather than `idelta`; `None` for any other
+/// function.
+fn instant_value_is_rate(name: &str) -> Option<bool> {
+    match name {
+        "irate" => Some(true),
+        "idelta" => Some(false),
+        _ => None,
+    }
+}
+
+fn hist_type_warning_text(warning: rate::InstantHistTypeWarning) -> String {
+    match warning {
+        rate::InstantHistTypeWarning::NotCounter => rate::native_histogram_not_counter_warning(),
+        rate::InstantHistTypeWarning::NotGauge => rate::native_histogram_not_gauge_warning(),
         rate::InstantHistTypeWarning::MixedSchemas => {
-            Some(rate::mixed_exponential_custom_schemas_warning())
+            rate::mixed_exponential_custom_schemas_warning()
         }
         rate::InstantHistTypeWarning::MismatchedCustomBounds => {
-            Some(rate::mismatched_custom_buckets_warning())
+            rate::mismatched_custom_buckets_warning()
         }
     }
 }

@@ -1417,7 +1417,7 @@ fn resolve_requests(record: &Record) -> [u64; 3] {
 /// Each PromQL surface records the HEAD its own metrics resolve read, and a
 /// fold between two queries changes what the second records.
 ///
-/// FLIP: dropping the HEAD that `QueryEngine::resolve_bounded` gets from either
+/// FLIP: dropping the HEAD that `QueryEngine::resolve_unadmitted` gets from either
 /// resolve records `none` on the surfaces whose lanes use it.
 #[tokio::test]
 async fn a_promql_query_records_the_head_of_its_metrics_resolve() {
