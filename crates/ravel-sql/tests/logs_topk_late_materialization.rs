@@ -1684,7 +1684,7 @@ async fn phase_two_reads_only_the_winners_pages_and_opens_the_object_once() {
         all_block_bytes - block_bytes,
         "scan phase holds phase 1's BLOCKS bytes only"
     );
-    // The six phases still sum to every wire byte the statement moved: moving
+    // The phases still sum to every wire byte the statement moved: moving
     // phase 2 to its own phase moved no byte out of the total.
     assert_eq!(
         with.wire.total(),

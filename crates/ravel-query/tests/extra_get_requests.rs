@@ -491,6 +491,7 @@ async fn a_ranged_metrics_fetch_charges_each_phase_its_own_extra_requests() {
             (QueryPhase::Scan, 1, 2),
             (QueryPhase::KeyIndex, 0, 0),
             (QueryPhase::Fetch, 0, 0),
+            (QueryPhase::Rollup, 0, 0),
         ],
         "each phase's calls, and 2 extra requests per call of 3"
     );

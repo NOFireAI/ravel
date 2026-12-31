@@ -425,7 +425,7 @@ async fn published_store() -> (Arc<dyn ObjectStoreBackend>, Vec<String>) {
     (mem, data_keys)
 }
 
-fn phases(figures: [(&str, u64, u64); 6]) -> Vec<(String, u64, u64)> {
+fn phases(figures: [(&str, u64, u64); 7]) -> Vec<(String, u64, u64)> {
     figures
         .into_iter()
         .map(|(phase, gets, http)| (phase.to_string(), gets, http))
@@ -443,6 +443,7 @@ fn one_request_per_call() -> Vec<(String, u64, u64)> {
         ("scan", 3, 3),
         ("keyIndex", 0, 0),
         ("fetch", 0, 0),
+        ("rollup", 0, 0),
     ])
 }
 
@@ -506,6 +507,7 @@ async fn each_phase_reports_its_get_calls_plus_its_own_extra_http_requests() {
             ("scan", 3, 9),
             ("keyIndex", 0, 0),
             ("fetch", 0, 0),
+            ("rollup", 0, 0),
         ]),
         "{got}"
     );

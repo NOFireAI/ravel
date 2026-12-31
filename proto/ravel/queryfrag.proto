@@ -546,7 +546,7 @@ message SliceReport {
 }
 
 message PhaseReport {
-  string phase = 1;                // a QueryPhase name: resolve, plan, probe, scan, keyIndex, fetch
+  string phase = 1;                // a QueryPhase name: resolve, plan, probe, scan, keyIndex, fetch, rollup
   uint64 busy_ns = 2;
   uint64 union_ns = 3;
   optional uint64 wait_ns = 4;     // absent where not measured

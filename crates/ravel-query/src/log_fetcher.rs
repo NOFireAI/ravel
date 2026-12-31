@@ -5462,7 +5462,7 @@ impl BlockRangeStats {
 
 /// The query phase a tail-section probe miss is charged to (#883).
 ///
-/// Three of [`QueryPhase`]'s six phases can issue a suffix probe here: `Plan`,
+/// Three of [`QueryPhase`]'s phases can issue a suffix probe here: `Plan`,
 /// `Scan` and `Fetch`. `Resolve` reads commit records, `Probe` is the RSEG
 /// segment-catalog fetch and `KeyIndex` reads KEY_IDX, none of which touches an
 /// RLOG object's tail. Naming the ones that

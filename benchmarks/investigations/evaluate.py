@@ -55,11 +55,13 @@ UNSUPPORTED = "unsupported-on-this-build"
 # A server refusal of a statement statements.toml marks
 # expect_refusal_on_main: the SQL complexity guard working as designed.
 GUARD = "refused-by-guard"
-PHASES = ("resolve", "plan", "probe", "scan", "keyIndex", "fetch")
+PHASES = ("resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup")
 # A build before #797 has no fetch phase: it charged late materialization's
 # phase 2 to scan, so its totals are complete without one, and an absent fetch
-# phase reads as zeros. A present one must carry every field.
-OPTIONAL_PHASES = ("fetch",)
+# phase reads as zeros. A build before #5856 has no rollup phase and reads no
+# rollup, so an absent one reads as zeros too. A present one must carry every
+# field.
+OPTIONAL_PHASES = ("fetch", "rollup")
 PHASE_FIELDS = ("s3GetRequests", "s3GetWireBytes", "s3ListRequests", "segmentsOpened",
                 "decompressedOutputBytes", "cacheServedBytes")
 # States whose oracle is the unfolded state's own answer to the same

@@ -520,7 +520,7 @@ mod run_tests {
         else {
             panic!("a cost by phase");
         };
-        assert_eq!(phases.len(), 6);
+        assert_eq!(phases.len(), 7);
         for cost in phases {
             let scan = cost.phase == ReceiptPhase::Scan;
             let want = if scan { (3, 310, 1, 10) } else { (0, 0, 0, 0) };

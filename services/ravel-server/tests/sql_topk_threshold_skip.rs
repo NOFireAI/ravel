@@ -521,7 +521,7 @@ async fn select_star_topk_reports_a_nonzero_fetch_phase_that_sums_to_accounting(
         .collect();
     assert_eq!(
         names,
-        vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch"],
+        vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"],
         "{value}"
     );
 

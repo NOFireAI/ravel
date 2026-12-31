@@ -713,7 +713,7 @@ async fn the_cost_by_phase_is_the_responses_and_no_table_is_named_for_none() {
     let phases = value["stats"]["ioShape"]["phases"]
         .as_array()
         .expect("phases");
-    assert_eq!(phases.len(), 6);
+    assert_eq!(phases.len(), 7);
     for phase in phases {
         let name = phase["phase"].as_str().expect("name");
         for (ours, theirs) in [

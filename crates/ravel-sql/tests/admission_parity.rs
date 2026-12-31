@@ -1,8 +1,8 @@
 //! SQL/PromQL admission parity (ADR-0073 decision 4):
 //! the SQL executor's whole-snapshot check in
-//! `crates/ravel-sql/src/executor.rs`'s `resolve` now calls the same
-//! `ravel_query::admit` seam PromQL's `QueryEngine::resolve_bounded` already
-//! used. Every test here runs the identical published
+//! `crates/ravel-sql/src/executor.rs`'s `resolve` calls the same
+//! `ravel_query::admit` seam PromQL passes as a step of its own, after
+//! `QueryEngine::resolve_unadmitted`. Every test here runs the identical published
 //! segments and `EngineConfig` through both engines and asserts they reach
 //! the same admission verdict.
 //!

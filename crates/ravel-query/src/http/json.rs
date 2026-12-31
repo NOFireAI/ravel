@@ -133,7 +133,7 @@ pub struct QueryStatsJson {
     #[serde(rename = "dictionaryProbeSwitchedOff")]
     pub dictionary_probe_switched_off: bool,
     pub accounting: QueryAccountingJson,
-    /// The same GETs and bytes `accounting` pools, split across the five
+    /// The same GETs and bytes `accounting` pools, split across the
     /// phases of a query's object-store cost (issue #935, ADR-0927 decision 7;
     /// the split itself is issue #796's `PhaseAccounting`, which until now
     /// reached no reader outside the engine's own unit tests). One entry per
@@ -426,8 +426,8 @@ impl Serialize for PhasesJson {
 
 /// One phase's sums. `waitMs` and `computeMs` are `null` for resolve, whose
 /// waits and decodes run inside the catalog. `computeMs` is also `null` for
-/// plan and keyIndex. Both are also `null` for fetch, which no PromQL path
-/// times.
+/// plan and keyIndex. Both are also `null` for fetch and rollup, which no
+/// PromQL path times.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PhaseTimesJson {
@@ -787,8 +787,10 @@ impl QueryAccountingJson {
 pub struct PhaseCostJson {
     /// The phase, as [`QueryPhase::name`] spells it: `resolve` (catalog
     /// snapshot resolve), `plan` (footer and skip-index probing to build a
-    /// fetch plan), `probe` (segment catalog fetch), or `scan` (block, page,
-    /// and chunk data reads). See `crate::phase_accounting`'s module docs for
+    /// fetch plan), `probe` (segment catalog fetch), `scan` (block, page,
+    /// and chunk data reads), `keyIndex` (key-index reads), `fetch` (late
+    /// materialization's row fetch, SQL only) or `rollup` (rollup manifest and
+    /// part reads). See `crate::phase_accounting`'s module docs for
     /// the full phase boundaries. Or `unattributed`: GETs a slice worker
     /// reported in no phase this process knows, whose other counters stay
     /// under `scan`.
@@ -1638,10 +1640,12 @@ mod tests {
         matched: u64,
     }
 
-    /// A `QueryStats` whose six phase handles carry a distinct, exactly known
+    /// A `QueryStats` whose phase handles carry a distinct, exactly known
     /// figure in every counter `stats.phases` renders, so a test can name the
     /// expected number per phase per field and a swapped or pooled phase is a
-    /// failing assertion rather than a plausible-looking total.
+    /// failing assertion rather than a plausible-looking total. `rollup` stays
+    /// at zero, as on every query while no code reads a rollup;
+    /// `every_phase_is_in_every_total` charges it.
     ///
     /// Each phase gets its own value for every field, and no two phases share
     /// a value in the same field, so an off-by-one in `QueryPhase::index` or a
@@ -1760,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn phase_accounting_renders_all_six_phases_exactly_once() {
+    fn phase_accounting_renders_all_seven_phases_exactly_once() {
         // ACCEPTANCE TEST (issue #935). `PhaseAccounting` splits every
         // `QueryAccounting` counter six ways on every PromQL query, and until
         // this field existed the split reached no reader outside the engine's
@@ -1776,7 +1780,7 @@ mod tests {
         let value = serde_json::to_value(&json).expect("serializes");
 
         let phases = value["phases"].as_array().expect("phases is an array");
-        assert_eq!(phases.len(), 6, "six phases, no more and no fewer");
+        assert_eq!(phases.len(), 7, "seven phases, no more and no fewer");
 
         // The exact names, in order. Not a set comparison: the order is
         // `QueryPhase::ALL`'s, and a report that pairs a phase name with the
@@ -1787,13 +1791,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch"]
+            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
         );
 
         // Each name appears exactly once. A figure emitted twice is as much a
         // defect as one emitted wrong: a consumer summing the array would
         // double-count that phase.
-        for want in ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"] {
+        for want in ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"] {
             assert_eq!(
                 names.iter().filter(|n| **n == want).count(),
                 1,
@@ -1885,6 +1889,20 @@ mod tests {
                 decompressed: 7_000,
                 reused: 320,
                 opened: 21,
+                matched: 0,
+            },
+            ExpectedPhase {
+                phase: "rollup",
+                gets: 0,
+                wire_bytes: 0,
+                lists: 0,
+                hits: 0,
+                misses: 0,
+                cache_bytes: 0,
+                late_bytes: 0,
+                decompressed: 0,
+                reused: 0,
+                opened: 0,
                 matched: 0,
             },
         ];

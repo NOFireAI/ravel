@@ -3847,7 +3847,7 @@ impl SqlExecutor {
         // Kept on the pooled `&QueryAccounting` signature (the public Flight
         // SQL `GetFlightInfo`-side resolve, whose caller has no phase-split
         // handle to hand in): `pooled_over` shares this same handle's counters
-        // across all six phases and every lane.
+        // across every phase and every lane.
         let resolved = self
             .resolve(
                 tenant_hash,
@@ -5417,8 +5417,9 @@ impl SqlExecutor {
             unfolded_segments_resolved += count_unfolded_segments(&origins.origins);
             // Sealed, below-watermark segments count against `max_segments`;
             // recent and token-resolved segments are exempt (ADR-0073 decision
-            // 2), the same seam `ravel_query::engine::resolve_bounded` uses for
-            // PromQL. Their cost is bounded separately by the
+            // 2). PromQL passes the same seam as a step of its own, after
+            // `QueryEngine::resolve_unadmitted` returns. Their cost is bounded
+            // separately by the
             // request budget checked incrementally during fetch (see scan.rs).
             //
             // Checked against the request's EFFECTIVE `max_segments`: a caller's

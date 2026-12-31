@@ -8452,6 +8452,7 @@ fn arb_phase_report() -> impl Strategy<Value = pb::PhaseReport> {
             "scan",
             "keyIndex",
             "fetch",
+            "rollup",
             "Scan",
             "nextPhase",
             "",
@@ -8622,6 +8623,7 @@ fn slice_report_is_additive_both_ways() {
         QueryPhase::Scan,
         QueryPhase::KeyIndex,
         QueryPhase::Fetch,
+        QueryPhase::Rollup,
     ] {
         assert_eq!(
             report.phase(other),
@@ -8868,6 +8870,7 @@ fn check_report_identities(
     assert_eq!(shape(QueryPhase::Scan), Some((true, true)), "{leg}");
     assert_eq!(shape(QueryPhase::KeyIndex), None, "{leg}");
     assert_eq!(shape(QueryPhase::Fetch), None, "{leg}");
+    assert_eq!(shape(QueryPhase::Rollup), None, "{leg}");
     report
 }
 

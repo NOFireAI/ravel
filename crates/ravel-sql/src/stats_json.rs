@@ -552,7 +552,7 @@ mod tests {
     use super::*;
 
     /// Every phase renders exactly once, in
-    /// `resolve`/`plan`/`probe`/`scan`/`keyIndex`/`fetch` order, with no phase
+    /// `resolve`/`plan`/`probe`/`scan`/`keyIndex`/`fetch`/`rollup` order, with no phase
     /// missing and none duplicated: a phase emitted twice or missing here fails
     /// a client's per-phase sum the same way a wrong number does.
     #[test]
@@ -566,7 +566,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch"]
+            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
         );
     }
 
@@ -881,6 +881,7 @@ mod tests {
                 ("scan", 3, 7),
                 ("keyIndex", 0, 0),
                 ("fetch", 0, 0),
+                ("rollup", 0, 0),
             ]
         );
     }
@@ -924,10 +925,10 @@ mod tests {
                 )
             })
             .collect();
-        // resolve, plan, probe, scan, keyIndex, fetch.
+        // resolve, plan, probe, scan, keyIndex, fetch, rollup.
         assert_eq!(
             figures,
-            vec![(0, 0), (0, 0), (0, 0), (142, 3), (0, 0), (7, 1)]
+            vec![(0, 0), (0, 0), (0, 0), (142, 3), (0, 0), (7, 1), (0, 0)]
         );
         assert_eq!(
             refetch_json(&snapshot),
@@ -1203,7 +1204,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"]
+            ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
         );
         let mut phase_keys = figure_keys.clone();
         phase_keys.insert("phase");

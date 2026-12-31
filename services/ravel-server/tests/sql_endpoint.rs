@@ -2648,7 +2648,7 @@ async fn sql_response_carries_phase_and_io_shape_stats() {
         .collect();
     assert_eq!(
         names,
-        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"],
+        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"],
         "{value}"
     );
     assert_eq!(
@@ -3901,7 +3901,7 @@ async fn a_samples_logs_join_returns_exact_rows_over_http() {
 /// `stats.signals` over HTTP (issue #2912): a `samples JOIN logs` statement
 /// renders one entry per table, `samples` then `logs`, each with exactly
 /// `table`, `segments`, `segmentsPruned` and `phases`; each `phases` list names
-/// the six phases `stats.phases` names, and the two entries sum to
+/// the phases `stats.phases` names, and the two entries sum to
 /// `stats.phases` per phase and per field, and to `stats.pruning.segments`.
 #[tokio::test]
 async fn stats_signals_is_rendered_in_the_json_response() {
@@ -3937,7 +3937,7 @@ async fn stats_signals_is_rendered_in_the_json_response() {
     let phase_names: Vec<&Value> = phases.iter().map(|p| &p["phase"]).collect();
     assert_eq!(
         phase_names,
-        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"],
+        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"],
         "{value}"
     );
     for entry in signals {
@@ -5600,7 +5600,7 @@ async fn io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged() {
     let names: Vec<&Value> = phases.iter().map(|entry| &entry["phase"]).collect();
     assert_eq!(
         names,
-        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"],
+        ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"],
         "{io}"
     );
     // Resolve: the HEAD object and the commit record GETs, the commit and

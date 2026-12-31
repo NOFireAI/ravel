@@ -109,6 +109,7 @@ fn want(
         ("scan".to_string(), scan),
         ("keyIndex".to_string(), key_index),
         ("fetch".to_string(), fetch),
+        ("rollup".to_string(), 0),
     ])
 }
 
@@ -839,7 +840,7 @@ fn server_cache(max_bytes: u64) -> ReadCache {
     ravel_server::store::build_cache(&cli, max_bytes).expect("a nonzero cache is built")
 }
 
-const DATA_PHASES: [&str; 5] = ["plan", "probe", "scan", "keyIndex", "fetch"];
+const DATA_PHASES: [&str; 6] = ["plan", "probe", "scan", "keyIndex", "fetch", "rollup"];
 
 /// ADR-3692 acceptance row 4 (a warm spans lookup reads no data object) on
 /// an unfolded tail: the same trace lookup twice through one read cache. The

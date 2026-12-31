@@ -666,6 +666,7 @@ async fn one_scan_reports_its_exact_requests_per_phase() {
         ("scan", 0, 3),
         ("keyIndex", 0, 0),
         ("fetch", 0, 0),
+        ("rollup", 0, 0),
     ]
     .map(|(name, lists, gets)| (name.to_string(), lists, gets));
     assert_eq!(phases(&value), expected, "{value}");

@@ -219,7 +219,7 @@ async fn a_planned_open_refetches_the_plans_bytes_on_the_scan_entry() {
 
     let snap = phase.snapshot();
     assert_refetch_within_gets(&snap);
-    // resolve, plan, probe, scan, keyIndex, fetch.
+    // resolve, plan, probe, scan, keyIndex, fetch, rollup.
     assert_eq!(
         per_entry(&snap),
         vec![
@@ -227,6 +227,7 @@ async fn a_planned_open_refetches_the_plans_bytes_on_the_scan_entry() {
             (6, 4_267, 1, 248),
             (0, 0, 0, 0),
             (5, 3_757, 5, 3_754),
+            (0, 0, 0, 0),
             (0, 0, 0, 0),
             (0, 0, 0, 0),
         ]

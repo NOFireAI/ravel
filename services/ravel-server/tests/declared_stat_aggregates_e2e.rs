@@ -669,6 +669,7 @@ fn phases_of(compaction_records: u64, plan: u64, scan: u64) -> Vec<(String, u64)
         ("scan", scan),
         ("keyIndex", 0),
         ("fetch", 0),
+        ("rollup", 0),
     ]
     .into_iter()
     .map(|(phase, gets)| (phase.to_string(), gets))

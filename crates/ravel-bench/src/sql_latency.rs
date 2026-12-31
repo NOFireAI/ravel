@@ -6382,7 +6382,7 @@ mod tests {
         assert_eq!(
             attributed + cold.wire_bytes_unattributed,
             cold.object_store_bytes,
-            "the six phases plus the catalog residual are the pooled total"
+            "the phases plus the catalog residual are the pooled total"
         );
         assert_eq!(
             cold.object_store_get_bytes, cold.object_store_bytes,
@@ -6436,7 +6436,7 @@ mod tests {
         );
     }
 
-    /// The same flip in the other direction: keep all six phases but charge a
+    /// The same flip in the other direction: keep every phase but charge a
     /// phase's GET bytes to a second phase as well, which is what a call site
     /// that recorded into the wrong handle alongside the right one would
     /// produce. The pooled GET total does not move, so the attributed sum rises
@@ -6602,7 +6602,7 @@ mod tests {
     /// against a 400-byte all-kinds total whose GET share is 360, and the ratio
     /// its own scan and decode figures produce.
     fn synthetic_run_accounting() -> RunAccounting {
-        let by_phase = [0u64, 100, 50, 150, 0, 0];
+        let by_phase = [0u64, 100, 50, 150, 0, 0, 0];
         RunAccounting {
             object_store_get_requests: 4,
             object_store_list_requests: 1,

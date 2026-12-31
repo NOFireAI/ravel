@@ -462,14 +462,14 @@ mod tests {
 
         let stats = &json["data"]["stats"];
         let phases = stats["phases"].as_array().expect("phases array present");
-        assert_eq!(phases.len(), 6, "six phases, body: {json}");
+        assert_eq!(phases.len(), 7, "seven phases, body: {json}");
         let names: Vec<&str> = phases
             .iter()
             .map(|p| p["phase"].as_str().expect("phase name"))
             .collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch"]
+            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
         );
 
         // Every phase's every figure, at the exact value this fixture produces.
@@ -534,7 +534,7 @@ mod tests {
                 opened: 0,
                 matched: 0,
             },
-            // `keyIndex` and `fetch` are both all zeros on this metrics range
+            // `keyIndex`, `fetch` and `rollup` are all zeros on this metrics
             // query; `zip` stops at this array's length, and the names check
             // above already pins their presence and order.
         ];
@@ -600,7 +600,8 @@ mod tests {
     }
 
     /// The `stats` members after `dictionaryProbeSwitchedOff` in both bodies
-    /// below, as the router rendered them before `stats.timings` existed.
+    /// below, as the router rendered them before `stats.timings` existed, plus
+    /// the `rollup` entry of `phases` added since.
     macro_rules! stats_before_timings {
         () => {
             concat!(
@@ -612,7 +613,8 @@ mod tests {
                 r#"{"phase":"probe","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":102,"segmentsOpened":0,"seriesMatched":1},"#,
                 r#"{"phase":"scan","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":32,"reusedRegionBytes":25,"segmentsOpened":0,"seriesMatched":0},"#,
                 r#"{"phase":"keyIndex","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0},"#,
-                r#"{"phase":"fetch","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0}]"#,
+                r#"{"phase":"fetch","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0},"#,
+                r#"{"phase":"rollup","s3GetRequests":0,"s3GetWireBytes":0,"s3ListRequests":0,"cacheHits":0,"cacheMisses":0,"cacheServedBytes":0,"lateServedBytes":0,"decompressedOutputBytes":0,"reusedRegionBytes":0,"segmentsOpened":0,"seriesMatched":0}]"#,
                 r#","io":{"dependencyDepth":1,"listPageDepth":2,"serviceBatches":1,"unfoldedSegmentsResolved":1,"unfoldedRecordsServedFromCache":0,"planClass":"exhaustive_scan"}"#,
                 r#","estimate":{"estimatedRequests":26747,"estimatedStoreBytes":682,"estimatedDecompressedBytes":134217728,"segments":1,"series":1},"partial":false}},"partial":false}"#,
             )
@@ -1769,6 +1771,7 @@ mod tests {
             ("scan", Some(0), Some(0)),
             ("keyIndex", Some(0), None),
             ("fetch", None, None),
+            ("rollup", None, None),
         ] {
             assert_eq!(
                 phase_ns(&timings, phase),
@@ -1885,7 +1888,7 @@ mod tests {
                 phase.name()
             );
         }
-        for phase in [QueryPhase::KeyIndex, QueryPhase::Fetch] {
+        for phase in [QueryPhase::KeyIndex, QueryPhase::Fetch, QueryPhase::Rollup] {
             assert_eq!(sealed.phase(phase).gets, 0, "{}", phase.name());
         }
     }
@@ -2082,9 +2085,9 @@ mod tests {
     /// Issue #4818: `timings.phases` has one member per `QueryPhase`, keyed by
     /// its name in `QueryPhase::ALL` order, read on the raw response text (a
     /// parsed `serde_json::Value` sorts its keys here). `waitMs` is `null` for
-    /// resolve and fetch and a number for every other phase; `computeMs` is
-    /// `null` for resolve, plan, keyIndex and fetch and a number for probe and
-    /// scan.
+    /// resolve, fetch and rollup and a number for every other phase;
+    /// `computeMs` is `null` for resolve, plan, keyIndex, fetch and rollup and
+    /// a number for probe and scan.
     #[tokio::test]
     async fn phases_object_has_every_query_phase() {
         use crate::phase_accounting::QueryPhase;
@@ -2122,13 +2125,13 @@ mod tests {
         let phases = &json["data"]["stats"]["timings"]["phases"];
         assert!(phases["resolve"]["waitMs"].is_null(), "{phases}");
         for phase in &want[1..] {
-            if *phase == "fetch" {
+            if ["fetch", "rollup"].contains(phase) {
                 assert!(phases[phase]["waitMs"].is_null(), "{phase}: {phases}");
             } else {
                 assert!(phases[phase]["waitMs"].is_f64(), "{phase}: {phases}");
             }
         }
-        for phase in ["resolve", "plan", "keyIndex", "fetch"] {
+        for phase in ["resolve", "plan", "keyIndex", "fetch", "rollup"] {
             assert!(phases[phase]["computeMs"].is_null(), "{phase}: {phases}");
         }
         for phase in ["probe", "scan"] {
@@ -2181,6 +2184,7 @@ mod tests {
                 ("scan", 0, 0),
                 ("keyIndex", 0, 0),
                 ("fetch", 0, 0),
+                ("rollup", 0, 0),
             ],
             "body: {json}"
         );

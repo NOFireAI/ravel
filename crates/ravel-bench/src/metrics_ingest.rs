@@ -1316,7 +1316,8 @@ pub struct ReadbackQueryCost {
     /// that carries none. Empty for the `/api/v1/series` read, whose answer
     /// has no stats.
     pub stats: Vec<serde_json::Value>,
-    /// Per phase (`resolve`, `plan`, `probe`, `scan`, `keyIndex`), the sum
+    /// Per phase (`resolve`, `plan`, `probe`, `scan`, `keyIndex`, `fetch`,
+    /// `rollup`; the names the answers carry), the sum
     /// over `stats` of each answer's `data.stats.phases` entry. `resolve` is
     /// the catalog's share. `None` for the series read, and when any answer
     /// lacks a phase list or a phase lacks a figure, never a partial sum.
@@ -9004,7 +9005,7 @@ mod tests {
     /// [`query_stub`] does. The `n`th `count_over_time` answer it serves,
     /// from 1, carries `data.stats` with `segmentsFetched` `n`,
     /// `io.unfoldedSegmentsResolved` `100 + n`, `accounting.requests` `n`
-    /// and the six PromQL phases at `n` GETs each, so every call's stats
+    /// and the PromQL phases at `n` GETs each, so every call's stats
     /// differ from every other's.
     fn day_limited_query_stub(
         points: Vec<LogicalPoint>,
@@ -9112,7 +9113,7 @@ mod tests {
                             };
                             let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                             let phases: Vec<serde_json::Value> =
-                                ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"]
+                                ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
                                     .into_iter()
                                     .map(|phase| {
                                         serde_json::json!({
@@ -9239,7 +9240,7 @@ mod tests {
     /// A two-day read-back records every `/api/v1/query` call of each
     /// windowed count as its own entry, in query order, with its window
     /// beside it and the `data.stats` members a `ravel_cost` record copies:
-    /// every entry carries the six PromQL phases, the stub's per-call
+    /// every entry carries the PromQL phases, the stub's per-call
     /// `segmentsFetched` runs 1, 2, 3, ... across all calls (so no entry is
     /// a sum and no call is dropped), `unfoldedSegmentsResolved` is copied
     /// out of `io`, and a member the answer lacks is `null`. Both series
@@ -9356,7 +9357,7 @@ mod tests {
                     .collect();
                 assert_eq!(
                     phases,
-                    ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"],
+                    ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"],
                     "{name}"
                 );
                 assert_eq!(got["segmentsFetched"], call, "{name}: {got}");

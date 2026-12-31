@@ -108,6 +108,7 @@ async fn an_analytics_record_names_what_it_cannot_supply() {
                 "cost.resolve",
                 "get=4,list=2,head=0,wire_bytes=283,retried=0,retried_wire_bytes=0"
             ),
+            ("cost.rollup", nothing),
             ("cost.scan", nothing),
         ]
     );
