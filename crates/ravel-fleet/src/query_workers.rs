@@ -94,10 +94,11 @@ use ravel_object_store::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::record_auth::{DerivedKeys, read_bounded};
 pub use crate::record_auth::{
-    MAX_RECORD_BYTES, RecordReject, RecordRejectMetrics, RejectedRecord, UnfetchedRecord,
+    DRAINED_STAMP_NS, MAX_RECORD_BYTES, RecordReject, RecordRejectMetrics, RejectedRecord,
+    UnfetchedRecord,
 };
+use crate::record_auth::{DerivedKeys, read_bounded};
 use crate::worker_set::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LIVENESS_FACTOR, is_stale, mtime_stale, reap_horizon_ns,
 };
@@ -106,12 +107,6 @@ use crate::worker_set::{
 /// additive control-plane prefix under `sys/query/`, sibling to the maintain
 /// role's `sys/maintain/workers/`. Fixed verbatim; #864 and #865 depend on it.
 pub const QUERY_WORKERS_PREFIX: &str = "sys/query/workers/";
-
-/// The heartbeat stamp a draining worker writes over its own record
-/// ([`QueryWorkers::mark_drained`]). `worker_set::is_stale` saturates, so this
-/// stamp is past the liveness window for every reader clock and every window
-/// short of `i64::MAX` nanoseconds.
-pub const DRAINED_STAMP_NS: i64 = i64::MIN;
 
 /// The liveness window, in nanoseconds, for a heartbeat interval and liveness
 /// factor: `liveness_factor * H`, the factor clamped to at least 1. The one

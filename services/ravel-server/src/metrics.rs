@@ -17084,6 +17084,8 @@ mod tests {
             started_unix_ns: now_ns,
             heartbeat_unix_ns: now_ns,
             mac: Vec::new(),
+            info: None,
+            info_mac: Vec::new(),
         };
         let opts = || PutOptions {
             mode: PutMode::Overwrite,

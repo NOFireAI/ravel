@@ -245,6 +245,8 @@ async fn put_unsigned(store: &MemoryStore, forged: Uuid, format_version: u32) {
         started_unix_ns: now,
         heartbeat_unix_ns: now,
         mac: Vec::new(),
+        info: None,
+        info_mac: Vec::new(),
     };
     store
         .put(
