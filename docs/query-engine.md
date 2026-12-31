@@ -5633,7 +5633,11 @@ another scan of the same statement (a self-join, a `UNION ALL`) are two
 partitions, so re-reads between them are `otherPartition`. A re-executed
 partition of one scan is the same partition. The shared plan pass runs
 inside whichever partition polls it first, so plan reads carry that
-partition. The row fetch carries no partition.
+partition, though each segment's read and decode runs in a task of its own,
+at most `plan_concurrency` of them at a time, so that the decodes can use
+several threads (`plan_reads_run_on_several_threads`,
+`at_most_the_bound_of_plan_reads_is_in_flight`). The row fetch carries no
+partition.
 
 The bound: the tracker stores at most 8,192 intervals per object and
 131,072 per statement (`REFETCH_MAX_INTERVALS_PER_OBJECT`,
