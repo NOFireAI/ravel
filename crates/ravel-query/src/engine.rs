@@ -49,7 +49,7 @@ use crate::phase_accounting::{
     PhaseAccounting, PhaseAccountingSnapshot, QueryPhase, UnattributedGets,
 };
 use crate::request_budgets::RequestBudgets;
-use crate::segment_admission::{self, RequestBudget};
+use crate::segment_admission::{self, AdmittedSnapshot, RequestBudget, UnadmittedSnapshot};
 use crate::timings::{FallbackReason, QueryRoute, QueryStage, QueryTimings};
 
 mod sample_fold;
@@ -644,8 +644,52 @@ impl LiveQueryAccounting {
     }
 }
 
-/// One admitted resolve's outputs, as `resolve_bounded` returns them.
-struct ResolvedBounded {
+/// One resolve's outputs before admission, as `resolve_unadmitted` returns
+/// them. The segments are out of reach until [`Self::admit_all`] has checked
+/// them against `max_segments`; everything else can be read first.
+struct UnadmittedResolve {
+    segments: UnadmittedSnapshot,
+    generations: Vec<ShardGeneration>,
+    unfolded_segments_resolved: u64,
+    fold_lag: FoldLag,
+    /// Whether every positive equality of the statement is a name, which
+    /// [`AdmittedResolve::postings_filtered`] depends on.
+    names_only: bool,
+    parts: Option<SnapshotParts>,
+    head: CatalogHead,
+}
+
+impl UnadmittedResolve {
+    /// Admits every resolved segment. Sealed, below-watermark segments count
+    /// against `max_segments`; recent and token-resolved ones are exempt
+    /// (ADR-0073 decision 2), and the request budget bounds their cost.
+    fn admit_all(self, config: &EngineConfig) -> Result<AdmittedResolve, QueryError> {
+        let AdmittedSnapshot { snapshot, origins } = self.segments.admit_all(config)?;
+        let postings_filtered = if self.names_only && snapshot.segments_pruned > 0 {
+            snapshot
+                .segments
+                .iter()
+                .zip(&origins.origins)
+                .filter(|(_, origin)| **origin == SegmentOrigin::SealedBelowWatermark)
+                .map(|(seg, _)| seg.data_object_key.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        Ok(AdmittedResolve {
+            snapshot,
+            generations: self.generations,
+            unfolded_segments_resolved: self.unfolded_segments_resolved,
+            fold_lag: self.fold_lag,
+            postings_filtered,
+            parts: self.parts,
+            head: self.head,
+        })
+    }
+}
+
+/// One resolve's outputs after admission.
+struct AdmittedResolve {
     snapshot: Snapshot,
     /// The shard-generation history THIS resolve computed its scan set from
     /// (ADR-0103 decision 1(b)).
@@ -2017,7 +2061,7 @@ impl QueryEngine {
         // never registers a handle at all and a cancellation records zero.
         self.install_live_usage(&log_accounting);
         self.enter_stage(QueryStage::Resolve);
-        let ResolvedBounded {
+        let AdmittedResolve {
             snapshot: log_snapshot,
             unfolded_segments_resolved: log_unfolded,
             // This lane's own resolve verdict: a log selector resolves a
@@ -2027,7 +2071,7 @@ impl QueryEngine {
             head: log_head,
             ..
         } = self
-            .resolve_bounded(
+            .resolve_unadmitted(
                 tenant_hash,
                 Signal::Logs,
                 log_padded,
@@ -2038,7 +2082,8 @@ impl QueryEngine {
                 false, // with_parts: the log lane routes nothing here.
                 log_accounting.resolve(),
             )
-            .await?;
+            .await?
+            .admit_all(&self.config)?;
         self.enter_stage(QueryStage::Fetch);
 
         // Checked here, right after the log lane's own resolve returns, for
@@ -2068,12 +2113,12 @@ impl QueryEngine {
 
         // ADR-1103 decision 4 step 4: a query with both a metrics and a log
         // selector must not spend two full `max_segments` budgets. Each
-        // `resolve_bounded` call above already checked its OWN sealed-segment
-        // count individually (`segment_admission::admit`); this adds the
-        // cumulative check across both lanes, using each lane's total
-        // resolved segment count (not just the sealed subset `admit` checks)
-        // as a conservative approximation -- `resolve_bounded` does not
-        // return the sealed/exempt split to its caller. The metrics term is
+        // lane has already admitted its OWN sealed-segment count
+        // (`UnadmittedResolve::admit_all`); this adds the cumulative check
+        // across both lanes, using each lane's total resolved segment count
+        // (not just the sealed subset admission checks) as a conservative
+        // approximation -- `AdmittedResolve` does not carry the
+        // sealed/exempt split. The metrics term is
         // the count resolved before the key-index routes: `segments_fetched`
         // has the routes' pruned segments taken out, so they are added back.
         let metrics_resolved = stats
@@ -2199,7 +2244,7 @@ impl QueryEngine {
         // Fold the log lane's own io_shape contribution into the metrics
         // lane's, mirroring the `combine_phase_accounting` fold above. The
         // two lanes run STRICTLY SERIALLY, never alongside each other (see
-        // the comment above `resolve_bounded` at the top of this function:
+        // the comment above `resolve_unadmitted` at the top of this function:
         // the log lane's resolve is only reached after the metrics lane's
         // `prefetch_metric_plans` call has already been awaited to
         // completion). Each field's combining rule follows from ONE
@@ -2274,7 +2319,7 @@ impl QueryEngine {
             .io_shape
             .list_page_depth
             .saturating_add(log_counts.list_page_depth);
-        // The log lane's `resolve_bounded` call above always passes
+        // The log lane's `resolve_unadmitted` call above always passes
         // `name_filter: None` (ADR-1103's log discovery has no name-postings
         // filter to prune against), so `Snapshot::segments_pruned` is
         // structurally always 0 for this lane regardless of how narrow the
@@ -2964,7 +3009,7 @@ impl QueryEngine {
         }
     }
 
-    /// Resolves a snapshot, enforces `max_segments`, runs `attempt` once,
+    /// Resolves a snapshot, admits it against `max_segments`, runs `attempt` once,
     /// and on a store `NotFound` (a pinned segment vanished under a
     /// concurrent GC/compaction) re-resolves and retries the whole query
     /// exactly once before giving up with `SnapshotInvalidated`
@@ -3036,7 +3081,7 @@ impl QueryEngine {
         let concurrency = self.config.promql_fetch_fanout().max(1) as u64;
         let whole_object_threshold = self.fetcher.whole_object_threshold();
         let shared_get_permits = self.get_limiter.permits() as u64;
-        // Fresh handle per attempt, created before `resolve_bounded` runs so
+        // Fresh handle per attempt, created before `resolve_unadmitted` runs so
         // the same handle that goes on to fetch segments also receives
         // resolve's own catalog-side counters (ADR-0044 decision 1: "created
         // once per query" -- here, per the query attempt that wins). A
@@ -3051,7 +3096,7 @@ impl QueryEngine {
         // through the live view.
         self.install_live_usage(&first_accounting);
         self.enter_stage(QueryStage::Resolve);
-        let ResolvedBounded {
+        let AdmittedResolve {
             snapshot: first,
             generations: first_generations,
             unfolded_segments_resolved: first_unfolded,
@@ -3060,7 +3105,7 @@ impl QueryEngine {
             parts: first_parts,
             head: first_head,
         } = self
-            .resolve_bounded(
+            .resolve_unadmitted(
                 tenant_hash,
                 signal,
                 window,
@@ -3071,7 +3116,8 @@ impl QueryEngine {
                 with_parts,
                 first_accounting.resolve(),
             )
-            .await?;
+            .await?
+            .admit_all(&self.config)?;
         // Checked here, right after the resolve returns, not only at the
         // segment-fetch boundaries below: a query whose snapshot resolves to
         // zero segments never reaches those checks, so a caller with a
@@ -3122,7 +3168,7 @@ impl QueryEngine {
                 let second_accounting = self.promql_accounting();
                 self.install_live_usage(&second_accounting);
                 self.enter_stage(QueryStage::Resolve);
-                let ResolvedBounded {
+                let AdmittedResolve {
                     snapshot: second,
                     generations: second_generations,
                     unfolded_segments_resolved: second_unfolded,
@@ -3131,7 +3177,7 @@ impl QueryEngine {
                     parts: second_parts,
                     head: second_head,
                 } = self
-                    .resolve_bounded(
+                    .resolve_unadmitted(
                         tenant_hash,
                         signal,
                         window,
@@ -3142,7 +3188,8 @@ impl QueryEngine {
                         with_parts,
                         second_accounting.resolve(),
                     )
-                    .await?;
+                    .await?
+                    .admit_all(&self.config)?;
                 if let Some(err) = segment_admission::request_budget_exceeded(
                     second_accounting.snapshot().pooled().total_s3_requests(),
                     RequestBudget::new(self.config.max_s3_requests, second_fold_lag),
@@ -3233,8 +3280,10 @@ impl QueryEngine {
     // `resolve_pruned_with_accounting` directly and never reaches this wrapper
     // (ADR-0044 decision 5). Instrumenting here too would span a
     // resolve reached through ravel-query twice.
+    /// One catalog resolve, admitting nothing: the caller admits the result
+    /// before it can reach a segment ([`UnadmittedResolve`]).
     #[allow(clippy::too_many_arguments)]
-    async fn resolve_bounded(
+    async fn resolve_unadmitted(
         &self,
         tenant_hash: TenantHash,
         signal: Signal,
@@ -3245,7 +3294,7 @@ impl QueryEngine {
         names_only: bool,
         with_parts: bool,
         accounting: &QueryAccounting,
-    ) -> Result<ResolvedBounded, QueryError> {
+    ) -> Result<UnadmittedResolve, QueryError> {
         // Both entry points return the shard-generation history THIS resolve
         // computed its scan set from (ADR-0103 decision 1(b)): the
         // pushdown eligibility gate reads exactly this copy, never a separately
@@ -3293,45 +3342,18 @@ impl QueryEngine {
         if let Some(timings) = &self.timings {
             timings.record_resolve_parts(resolve_parts);
         }
-        // Sealed, below-watermark segments count against `max_segments`;
-        // recent and token-resolved segments are exempt (ADR-0073 decision
-        // 2). Their cost is bounded separately by the request budget
-        // checked incrementally during fetch, below.
-        segment_admission::admit(&snapshot, &origins, &self.config)?;
-        // Exact count of segments this resolve took from the recent
-        // (unfolded) listing path rather than a folded snapshot part
-        // (`QueryIoShape::unfolded_segments_resolved`, issue #1214): gates a
-        // downstream fold-benefit decision, so this must be the real count,
-        // never an estimate.
-        let unfolded_segments_resolved = crate::io_shape::count_unfolded_segments(&origins.origins);
-        // Computed here, from the origins this resolve already produced and
-        // the `now_ns` it resolved at, because this is the last point either
-        // is in hand: a refusal downstream needs the tail to name fold lag
-        // (ADR-1306 decision 6), and re-deriving it there would cost a store
-        // request this seam already paid for.
-        let fold_lag = segment_admission::resolved_fold_lag(
-            &snapshot,
-            &origins,
-            now_ns,
-            self.config.fold_lag_threshold(),
-        );
-        let postings_filtered = if names_only && snapshot.segments_pruned > 0 {
-            snapshot
-                .segments
-                .iter()
-                .zip(&origins.origins)
-                .filter(|(_, origin)| **origin == SegmentOrigin::SealedBelowWatermark)
-                .map(|(seg, _)| seg.data_object_key.clone())
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-        Ok(ResolvedBounded {
-            snapshot,
+        let segments = UnadmittedSnapshot::new(snapshot, origins);
+        Ok(UnadmittedResolve {
+            // The exact count, never an estimate: it gates a downstream
+            // fold-benefit decision (issue #1214).
+            unfolded_segments_resolved: segments.unfolded_segments(),
+            // Taken here, where the `now_ns` the resolve ran at is in hand: a
+            // refusal downstream names the tail (ADR-1306 decision 6), and
+            // deriving it there would cost another store request.
+            fold_lag: segments.fold_lag(now_ns, self.config.fold_lag_threshold()),
+            segments,
             generations,
-            unfolded_segments_resolved,
-            fold_lag,
-            postings_filtered,
+            names_only,
             head: head.map_or(CatalogHead::None, CatalogHead::Read),
             parts,
         })
@@ -4765,7 +4787,7 @@ fn positive_equality_values(matchers: &[LabelMatcher]) -> Vec<(&str, &str)> {
 
 /// The segments of `snapshot` that `keep` marks, with its erasure and
 /// postings figures.
-fn snapshot_subset(snapshot: &Snapshot, keep: &[bool]) -> Snapshot {
+pub(crate) fn snapshot_subset(snapshot: &Snapshot, keep: &[bool]) -> Snapshot {
     Snapshot {
         segments: snapshot
             .segments

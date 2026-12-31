@@ -1,17 +1,18 @@
 //! Unified snapshot admission seam (ADR-0073 decision 4): the sealed-set
 //! count check and the request-spend budget check, one call per resolve
 //! replacing the eight divergent per-surface checks the ADR describes. This
-//! crate's PromQL engine is the only site wired up here
-//! (`crates/ravel-query/src/engine.rs`'s `resolve_bounded`); the SQL
-//! executor, the five SQL providers, and the exemplars state move onto this
-//! seam.
+//! crate's PromQL engine resolves into an [`UnadmittedSnapshot`]
+//! (`crates/ravel-query/src/engine.rs`'s `resolve_unadmitted`) and admits it
+//! as a separate step; the SQL executor calls [`admit`] on its own resolve.
 
 use std::time::Duration;
 
-use ravel_catalog::{SegmentOrigin, SegmentOrigins, Snapshot};
+use ravel_catalog::{SegmentOrigin, SegmentOrigins, SegmentRef, Snapshot};
 
 use crate::config::{EngineConfig, RequestLimit};
+use crate::engine::snapshot_subset;
 use crate::error::{FoldLag, QueryError};
+use crate::io_shape::count_unfolded_segments;
 
 /// Nanoseconds in one ingest-hour bucket. `ingest_hour_bucket` counts whole
 /// hours since the epoch, so bucket `H` starts at `H * NS_PER_HOUR` and ends at
@@ -53,6 +54,93 @@ pub fn admit(
         sealed_count,
         exempt_count: origins.exempt_count,
     })
+}
+
+/// A resolved snapshot no admission has run over yet, with the origins
+/// admission counts by.
+///
+/// The fields are private to this module: a holder gets a [`Snapshot`] to
+/// fetch from only through [`Self::admit_all`] or [`Self::admit_subset`], and
+/// before that sees single segments only in the latter's predicate. The
+/// engine has no path that fetches a resolve without admitting it, so no
+/// method hands the segments out unchecked.
+#[must_use]
+pub(crate) struct UnadmittedSnapshot {
+    snapshot: Snapshot,
+    origins: SegmentOrigins,
+}
+
+/// The segments one admission let through, with their origins.
+#[derive(Debug)]
+pub(crate) struct AdmittedSnapshot {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) origins: SegmentOrigins,
+}
+
+impl UnadmittedSnapshot {
+    pub(crate) fn new(snapshot: Snapshot, origins: SegmentOrigins) -> Self {
+        UnadmittedSnapshot { snapshot, origins }
+    }
+
+    /// [`admit`] over every resolved segment.
+    pub(crate) fn admit_all(self, config: &EngineConfig) -> Result<AdmittedSnapshot, QueryError> {
+        admit(&self.snapshot, &self.origins, config)?;
+        Ok(AdmittedSnapshot {
+            snapshot: self.snapshot,
+            origins: self.origins,
+        })
+    }
+
+    /// [`admit`] over the segments `wanted` picks, counting those alone. It
+    /// borrows, so one statement can admit a second set, or everything, later
+    /// (ADR-0118 rule 13, steps ii and iv).
+    ///
+    /// The resolve's `SnapshotParts::origin` is parallel to every resolved
+    /// segment, not to the subset returned here.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the rollup reader of issue #5732 calls it")
+    )]
+    pub(crate) fn admit_subset(
+        &self,
+        config: &EngineConfig,
+        wanted: impl FnMut(&SegmentRef) -> bool,
+    ) -> Result<AdmittedSnapshot, QueryError> {
+        let keep: Vec<bool> = self.snapshot.segments.iter().map(wanted).collect();
+        let snapshot = snapshot_subset(&self.snapshot, &keep);
+        let origins: Vec<SegmentOrigin> = self
+            .origins
+            .origins
+            .iter()
+            .zip(&keep)
+            .filter(|(_, kept)| **kept)
+            .map(|(origin, _)| *origin)
+            .collect();
+        let sealed_count = origins
+            .iter()
+            .filter(|origin| **origin == SegmentOrigin::SealedBelowWatermark)
+            .count() as u64;
+        UnadmittedSnapshot::new(
+            snapshot,
+            SegmentOrigins {
+                sealed_count,
+                exempt_count: origins.len() as u64 - sealed_count,
+                origins,
+            },
+        )
+        .admit_all(config)
+    }
+
+    /// [`resolved_fold_lag`] of this resolve, which a request-budget check
+    /// needs whether or not admission has run.
+    pub(crate) fn fold_lag(&self, now_ns: i64, fold_lag_threshold: Duration) -> FoldLag {
+        resolved_fold_lag(&self.snapshot, &self.origins, now_ns, fold_lag_threshold)
+    }
+
+    /// [`count_unfolded_segments`] of this resolve.
+    pub(crate) fn unfolded_segments(&self) -> u64 {
+        count_unfolded_segments(&self.origins.origins)
+    }
 }
 
 /// True when this resolve's own outputs prove it read a folded snapshot part,
@@ -191,7 +279,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        RequestBudget, admit, request_budget_exceeded, resolved_fold_lag, resolved_unsealed_tail,
+        RequestBudget, UnadmittedSnapshot, admit, request_budget_exceeded, resolved_fold_lag,
+        resolved_unsealed_tail,
     };
     use crate::config::{
         BUDGETED_REQUESTS_PER_UNSEALED_FLUSH, ByteLimit, EngineConfig, RequestLimit, SealMargin,
@@ -815,5 +904,64 @@ mod tests {
             }
             other => panic!("a lowered max_segments must reject 5 sealed segments, got {other:?}"),
         }
+    }
+
+    /// Admission over part of a resolve counts the sealed segments of that
+    /// part: the refusal names their number and not the resolve's, a recent
+    /// segment in the part stays exempt, and the same resolve is admitted
+    /// again over another part and then over everything.
+    #[test]
+    fn admission_over_a_subset_counts_the_subset() {
+        const SEALED: SegmentOrigin = SegmentOrigin::SealedBelowWatermark;
+        const RECENT: SegmentOrigin = SegmentOrigin::Recent;
+        let (snapshot, origins) = snapshot_of(&[
+            (1, SEALED),
+            (1, SEALED),
+            (2, SEALED),
+            (3, SEALED),
+            (3, SEALED),
+            (3, SEALED),
+            (4, RECENT),
+            (4, RECENT),
+        ]);
+        let limit = |max_segments| EngineConfig {
+            max_segments,
+            ..EngineConfig::default()
+        };
+        let refusal = |result: Result<super::AdmittedSnapshot, QueryError>| {
+            result.expect_err("refused").to_string()
+        };
+        let resolved = UnadmittedSnapshot::new(snapshot.clone(), origins.clone());
+
+        // Hours 3 and 4: 3 sealed of the resolve's 6, and both recent ones.
+        let raw_hours = |segment: &ravel_catalog::SegmentRef| segment.ingest_hour_bucket >= 3;
+        assert_eq!(
+            refusal(resolved.admit_subset(&limit(2), raw_hours)),
+            "query matched 3 segments, exceeding the limit of 2"
+        );
+        let admitted = resolved
+            .admit_subset(&limit(3), raw_hours)
+            .expect("3 sealed segments fit 3");
+        assert_eq!(admitted.snapshot.segments, snapshot.segments[3..]);
+        assert_eq!(admitted.origins.origins, origins.origins[3..]);
+        assert_eq!(
+            (admitted.origins.sealed_count, admitted.origins.exempt_count),
+            (3, 2)
+        );
+
+        // The same resolve again, over another part: nothing carries over.
+        let first_hour = resolved
+            .admit_subset(&limit(2), |segment| segment.ingest_hour_bucket == 1)
+            .expect("2 sealed segments fit 2");
+        assert_eq!(first_hour.snapshot.segments, snapshot.segments[..2]);
+        let none = resolved
+            .admit_subset(&limit(0), |_| false)
+            .expect("no segment fits 0");
+        assert!(none.snapshot.segments.is_empty());
+
+        // Everything, by either route, counts all 6 sealed segments.
+        let all = "query matched 6 segments, exceeding the limit of 3";
+        assert_eq!(refusal(resolved.admit_subset(&limit(3), |_| true)), all);
+        assert_eq!(refusal(resolved.admit_all(&limit(3))), all);
     }
 }
