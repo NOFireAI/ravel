@@ -133,8 +133,7 @@ fn units_of(tenant: &TenantId, live: &BTreeSet<Uuid>, id: Uuid) -> u64 {
 /// admitting a version-1 record unsigned as every reader before ADR-3130 did:
 /// a forged member is admitted, `workers_live` reads more than 2 at the next
 /// heartbeat tick, and the unit split moves. Scrub's own read feeds neither
-/// gauge; the next test covers it. On the dispatch ref it does not build:
-/// `Cli` has no `--maintain-key-file` and the reject family does not exist.
+/// gauge; the next test covers it.
 #[tokio::test]
 async fn unsigned_registry_record_is_refused_by_both_maintain_processes() {
     let tenant = TenantId::new("registry-auth-e2e");

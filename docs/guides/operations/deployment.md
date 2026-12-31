@@ -908,11 +908,11 @@ Each answer is one process's view, so you often want to ask a second process
 next. `--advertise-address <HOST[:PORT]>` tells readers where that process is.
 Set it on each process to the host and port at which an operator reaches that
 process's admin listener, for example the pod's own DNS name or the host's
-internal name:
+internal name. Here `10.20.0.7` is an address that only operators reach:
 
 ```sh
 ravel-server --mode maintain ... \
-  --admin-listener 0.0.0.0:4320 --advertise-address maintain-0.internal:4320
+  --admin-listener 10.20.0.7:4320 --advertise-address maintain-0.internal:4320
 ```
 
 - The flag is unset by default, every mode accepts it, and there is no
