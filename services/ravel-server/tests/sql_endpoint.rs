@@ -2748,6 +2748,7 @@ const PRUNING_KEYS: &[&str] = &[
     "thresholdUnitsFetched",
     "thresholdUnitsDecoded",
     "unplannedSegmentsOpened",
+    "firstWaveSegments",
     "wantedBytesSegments",
     "probesDeclined",
     "wantedFraction",
@@ -2886,6 +2887,45 @@ async fn sql_response_carries_the_speculative_budget_of_a_limited_logs_scan() {
         "{value}"
     );
     assert!(figure("speculativeWaits") < 40, "{value}");
+}
+
+/// ADR-5480, first wave amendment, on the real response: a `LIMIT` below the
+/// rows of 11 one-row objects at 4 partitions chooses a wave of 4, and
+/// `stats.pruning.firstWaveSegments` is that width, not the 11 objects. The
+/// same statement without the `LIMIT` has no wave and reports 0. Both take the
+/// whole-segment fast path and open no segment unplanned.
+#[tokio::test]
+async fn sql_response_carries_the_width_of_the_first_wave() {
+    const OBJECTS: usize = 11;
+    const PARTITIONS: usize = 4;
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    for index in 0..OBJECTS {
+        let records = [log_record("api", 100 + index as i64, "hello world")];
+        publish_log_segment(store.as_ref(), &tenant, index, &records).await;
+    }
+    let mut config = SqlConfig::default();
+    config.engine.sql_partition_count = Some(PARTITIONS);
+    let (app, _) = build_router_with_config(store, tokens(&[("acme-token", "acme")]), config);
+
+    let all = "SELECT ts, body FROM logs";
+    let limited = format!("{all} LIMIT {}", OBJECTS - 1);
+    for (query, rows, wave) in [
+        (limited.as_str(), OBJECTS - 1, PARTITIONS),
+        (all, OBJECTS, 0),
+    ] {
+        let (status, raw) = post(&app, Some("acme-token"), None, body(query)).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let value: Value = serde_json::from_slice(&raw).expect("JSON body");
+        let returned = value["data"]["rows"].as_array().expect("rows").len();
+        assert_eq!(returned, rows, "{query}: {value}");
+        assert_eq!(value["stats"]["partitions"]["planned"], PARTITIONS);
+        let pruning = stats_object(&raw, &value, "pruning", PRUNING_KEYS);
+        assert_eq!(pruning["firstWaveSegments"], wave, "{query}: {value}");
+        assert_eq!(pruning["segments"], OBJECTS, "{query}: {value}");
+        assert_eq!(pruning["fastPathScans"], 1, "{query}: {value}");
+        assert_eq!(pruning["unplannedSegmentsOpened"], 0, "{query}: {value}");
+    }
 }
 
 /// The `samples` table has no column that can hold a native histogram, so a
