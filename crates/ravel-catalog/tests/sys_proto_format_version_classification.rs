@@ -69,6 +69,9 @@ fn classification_table() -> BTreeMap<&'static str, Class> {
         // ADR-5812 decision 1 adds info and info_mac without a bump: membership
         // is decided from fields 1 to 5, and no peer rewrites the record.
         ("WorkerHeartbeat", Immutable(&[2])),
+        // ADR-5812 decision 4: the owning gateway process replaces its record
+        // whole and no peer rewrites it.
+        ("GatewayHeartbeat", Immutable(&[1])),
         // Read-modify-write under CAS. ProvisioningRecord accepts {1, 2, 3}
         // after ADR-1746 Release A (the FormatFloor basis fields), and its
         // writer stamps 3 since Release B; {1, 2, 3, 4} after ADR-4233
@@ -315,13 +318,14 @@ fn a_new_versioned_agents_message_is_detected_as_unclassified() {
 /// here, which is the point: a table that merely restated the constants would
 /// track any change silently and guard nothing.
 ///
-/// The seven messages absent from this list are read outside ravel-catalog
+/// The eight messages absent from this list are read outside ravel-catalog
 /// (ravel-fleet, ravel-maintain, ravel-server, ravel-ingest, ravel-ipcrypt).
 /// Asserting their slices against their constants would need a dev-dependency
 /// on each of those crates, so their entries stay literal. `GcConfig`'s is
 /// checked against its reader's constants from source text by
-/// `gc_config_read_set_matches_its_readers_constants`; the other six are
-/// maintained by hand.
+/// `gc_config_read_set_matches_its_readers_constants`, and
+/// `GatewayHeartbeat`'s by `gateway_heartbeat_read_set_matches_its_readers_constant`;
+/// the other six are maintained by hand.
 #[test]
 fn catalog_read_sets_match_their_readers_constants() {
     use ravel_catalog as cat;
@@ -398,6 +402,24 @@ fn gc_config_read_set_matches_its_readers_constants() {
         "GcConfig: the table's read set disagrees with ravel-maintain's \
          GC_FORMAT_VERSION_V1..=GC_FORMAT_VERSION (ADR-0066 decision 4)."
     );
+}
+
+/// `GatewayHeartbeat`'s read set is the one version its reader in ravel-fleet
+/// accepts, `GATEWAY_RECORD_FORMAT_VERSION`, read from source text for want of a
+/// dependency on that crate.
+#[test]
+fn gateway_heartbeat_read_set_matches_its_readers_constant() {
+    let path = format!(
+        "{}/../ravel-fleet/src/gateway_workers.rs",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read the GatewayHeartbeat reader at {path}: {e}"));
+    let version = u32_const(&source, "GATEWAY_RECORD_FORMAT_VERSION");
+    match classification_table().get("GatewayHeartbeat") {
+        Some(Class::Immutable(v)) => assert_eq!(*v, [version]),
+        other => panic!("GatewayHeartbeat must be classified Immutable, got {other:?}"),
+    }
 }
 
 /// The value of the one `pub const NAME: u32 = N;` declaration in `source`.
