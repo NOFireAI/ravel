@@ -3336,9 +3336,9 @@ the fold and for the erasure completion check, `ravel_catalog::rollup_day_source
 (`the_completion_check_uses_the_catalog_coverage_helper`), and
 `build_rollup_day` uses the same rule, as does a resolve that is asked for
 coverage digests, over the entries it reads. The function takes every entry of
-every part HEAD names, whatever its shard, whose event-time bounds overlap the hour, less the
-entries of an ingest hour the part's reference lists in `retired_hours`, and
-counts equal content hashes once
+every part HEAD names, whatever its shard, whose event-time bounds overlap the
+hour, less the entries of an ingest hour the part's reference lists in
+`retired_hours`, and counts equal content hashes once
 (`sources_are_an_ascending_set_over_every_part_and_shard`,
 `an_entry_of_a_retired_hour_is_no_source`). An event hour `k` is left-open and
 right-closed, `(kH, (k+1)H]`: an entry whose maximum event time is exactly `kH`
