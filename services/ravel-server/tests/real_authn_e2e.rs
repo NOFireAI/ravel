@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, get_current_timestamp};
+use ravel_fleet::gateway_workers::GATEWAY_WORKERS_PREFIX;
 use ravel_object_store::memory::MemoryStore;
 use ravel_query::http::{OidcJwksCache, OidcResolver, TenantResolver};
 use ravel_server::config::AuthResolverSettings;
@@ -239,11 +240,15 @@ fn bearer_only_resolver() -> Arc<dyn TenantResolver> {
     .resolver
 }
 
+/// The keys in `store` but the server's own process record, which its heartbeat
+/// task writes on its own time and no request causes.
 async fn store_key_count(store: &MemoryStore) -> usize {
     ravel_object_store::list_all(store, "")
         .await
         .expect("list store")
-        .len()
+        .iter()
+        .filter(|meta| !meta.key.starts_with(GATEWAY_WORKERS_PREFIX))
+        .count()
 }
 
 /// A minimal but non-empty OTLP metrics export: one resource, one gauge point

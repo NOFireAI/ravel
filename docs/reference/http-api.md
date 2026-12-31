@@ -1132,8 +1132,9 @@ that this process failed to assemble the answer.
   loop. The first cycle starts about one `--maintain-interval-secs` after the
   process does. Its owners are computed over the live workers of the
   `maintain_workers` section.
-- A gateway answers `responder` only. Gateways write no registry record, so
-  they appear in no section of any other process.
+- A gateway answers `responder` only. The record it writes under
+  `sys/gateway/workers/` is in no section, so it does not appear in the answer
+  of any other process.
 - A worker that stopped is `stale` once it has not beaten for the liveness
   window (3 minutes), and only until a maintaining process deletes its
   registry key. A key becomes eligible once it is older than 6 minutes: the

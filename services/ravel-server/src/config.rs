@@ -1643,8 +1643,10 @@ pub struct ListenerArgs {
     /// and not dialed: `GET /api/v1/admin/cluster` reports it for the process
     /// that answers, and a process that runs the maintenance loop also writes it
     /// to its `sys/maintain/workers/` record, where the other maintaining
-    /// processes and `ravel-cli cluster status` read it. Accepted in every mode,
-    /// also without `--admin-listener`. A host without a port is reported
+    /// processes and `ravel-cli cluster status` read it. A process that serves
+    /// ingest and runs no maintenance loop writes it to its
+    /// `sys/gateway/workers/` record. Accepted in every mode, also without
+    /// `--admin-listener`. A host without a port is reported
     /// without one, and an IPv6 literal, written bare (`fd00::1`) or bracketed
     /// (`[fd00::1]:4320`), is reported bracketed. Startup refuses a wildcard
     /// address (`0.0.0.0` or `::`), port 0, and a value longer than 255 bytes.

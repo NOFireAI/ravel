@@ -13,7 +13,8 @@
 //! [`crate::query_workers`] list their own prefixes, and reject a gateway record
 //! copied under either.
 //!
-//! No process writes, reads or reaps the record yet.
+//! `ravel-server` writes it and, in the maintaining process that owns the unit
+//! named by the prefix, reaps it. No process reads it yet.
 //!
 //! # Record authentication
 //!
@@ -30,8 +31,9 @@
 //! decode, or is of a later version that puts more values under the MAC. It
 //! still returns the record in the list its stamp puts it in, with
 //! [`InfoBlock::Rejected`] and `verified` false, whether or not it holds the key.
-//! A row with `verified` false may be forged by any holder of the gateway role's
-//! PUT grant.
+//! A row with `verified` false, live or drained, may be forged by any holder of
+//! the gateway role's PUT grant, on a keyed bucket too: the block and the MAC are
+//! the writer's to choose.
 
 use prost::Message;
 use ravel_object_store::{ObjectStoreBackend, PutMode, PutOptions, StoreError, list_all};

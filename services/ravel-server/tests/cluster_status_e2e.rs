@@ -1601,11 +1601,11 @@ async fn records_without_a_block_drained_and_with_a_bad_block_have_their_own_row
     stop(running).await;
 }
 
-/// `start` refuses a value a record could not carry, in a mode that writes one
-/// and in one that does not.
+/// `start` refuses a value a record could not carry, in the two modes that write
+/// one and in one that does not.
 #[tokio::test]
 async fn a_start_with_an_address_over_the_cap_is_refused() {
-    for mode in [Mode::Maintain, Mode::Gateway] {
+    for mode in [Mode::Maintain, Mode::Gateway, Mode::Query] {
         let mut config = config(mode, key(1).filter(|_| mode == Mode::Maintain));
         config.maintain.advertised_address = Some("a".repeat(256));
         let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
