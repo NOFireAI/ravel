@@ -428,6 +428,10 @@ covers the whole inner expression, so `rate(max_over_time(m[5m])[1h:1m])` is
 refused over a delta series as `rate(m[1h:1m])` is. The rule refuses no other
 function. A subquery over native histograms stays refused for its own reason.
 
+Warnings. One query names at most 10 series, the first in label order, and one
+more warning counts the others, so that a fleet that switches temporality does
+not put a warning per series in every response.
+
 The rule applies within floats and within native histograms. A window in which
 one series has floats and native histograms is evaluated as before (#676),
 whatever their temporality.
