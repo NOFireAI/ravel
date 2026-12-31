@@ -14,6 +14,7 @@
 //! holds only their sum, so the rows under the matrix's condition refuse a row
 //! with two or more.
 
+mod answer;
 mod float;
 mod histogram;
 mod verdict;
@@ -23,10 +24,16 @@ use ravel_types::Sample;
 use crate::histogram::FloatHistogram;
 use crate::source::HistogramSample;
 
+pub use answer::{
+    Hour, HourAnswer, HourData, HourFault, HourRequest, HourSeries, HourSource, touched_hours,
+    whole_hours,
+};
+pub(crate) use answer::{check_hours, window_segments};
 pub use float::{FloatHourRow, FloatSegment, combine_float};
+pub(crate) use histogram::last_two;
 pub use histogram::{HistogramHourRow, HistogramSegment, SchemaFamily, combine_histogram};
-pub(crate) use verdict::is_matrix_selector;
 pub use verdict::{FloatRow, HISTOGRAM_FORMS, HistogramForm, RollupVerdict, float_verdict};
+pub(crate) use verdict::{SERVED_QUANTILE, ServedCall, is_matrix_selector};
 
 /// One hour in nanoseconds.
 pub const HOUR_NS: i64 = 3_600_000_000_000;
@@ -61,7 +68,8 @@ pub enum HourRowError {
     NotAscending { previous_ns: i64, ts_ns: i64 },
 }
 
-/// Why a combination returned no answer. The window has to be read raw.
+/// Why a combination returned no answer. These segments cannot answer the
+/// window. In the evaluator a refusal fails the query ([`HourFault::Refused`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CombineRefusal {
     /// The matrix's verdict for the row is RAW ONLY.
