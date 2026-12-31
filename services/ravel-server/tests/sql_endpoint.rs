@@ -2890,14 +2890,17 @@ async fn sql_response_carries_the_speculative_budget_of_a_limited_logs_scan() {
 }
 
 /// ADR-5480, first wave amendment, on the real response: a `LIMIT` below the
-/// rows of 11 one-row objects at 4 partitions chooses a wave of 4, and
-/// `stats.pruning.firstWaveSegments` is that width, not the 11 objects. The
-/// same statement without the `LIMIT` has no wave and reports 0. Both take the
-/// whole-segment fast path and open no segment unplanned.
+/// rows of 24 one-row objects at 20 partitions and the 16 GET permits of the
+/// test's fetcher chooses a wave of 16, and `stats.pruning.firstWaveSegments`
+/// is that width, not the partitions or the objects. The same statement
+/// without the `LIMIT` has no wave and reports 0. Both take the whole-segment
+/// fast path and open no segment unplanned.
 #[tokio::test]
 async fn sql_response_carries_the_width_of_the_first_wave() {
-    const OBJECTS: usize = 11;
-    const PARTITIONS: usize = 4;
+    const OBJECTS: usize = 24;
+    const PARTITIONS: usize = 20;
+    const WAVE: usize = 16;
+    assert_eq!(ravel_query::DEFAULT_LOG_MAX_CONCURRENT_GETS, WAVE);
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("acme".to_string());
     for index in 0..OBJECTS {
@@ -2910,10 +2913,7 @@ async fn sql_response_carries_the_width_of_the_first_wave() {
 
     let all = "SELECT ts, body FROM logs";
     let limited = format!("{all} LIMIT {}", OBJECTS - 1);
-    for (query, rows, wave) in [
-        (limited.as_str(), OBJECTS - 1, PARTITIONS),
-        (all, OBJECTS, 0),
-    ] {
+    for (query, rows, wave) in [(limited.as_str(), OBJECTS - 1, WAVE), (all, OBJECTS, 0)] {
         let (status, raw) = post(&app, Some("acme-token"), None, body(query)).await;
         assert_eq!(status, StatusCode::OK, "{query}");
         let value: Value = serde_json::from_slice(&raw).expect("JSON body");
