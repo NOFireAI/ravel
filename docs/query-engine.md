@@ -46,7 +46,8 @@ HTTP /api/v1/query, /query_range, /labels, /label/{name}/values, /series
   -> all selectors' scalar runs (plus every remote cluster's federated
      runs) folded by series id, with the result one lazy k-way merge over
      the pooled runs gives (`merge_soa_runs`: each run already ascending by
-     ts; one sample per ts, ascending). Duplicate timestamps (across
+     ts; one sample per ts, ascending; the per-series merge is
+     `ravel_segment::merge::merge_series_runs`). Duplicate timestamps (across
      segments, within one run, and across clusters) resolve under the
      total order in docs/catalog-and-mvcc.md, not by arrival order.
      max_series/max_samples are enforced over this one fold -- a
@@ -2623,7 +2624,9 @@ object's scalar and histogram runs into one per-series accumulator as that
 object's fetch completes (`RunFold` in `engine/sample_fold.rs`), keeping on a
 duplicate `(series, timestamp)` the sample the dedup order serves, so the
 result is the one `merge_soa_runs` gives over every object at once, whatever
-order the objects complete in. Cross-selector and federation scalar runs fold
+order the objects complete in. The dedup order and the merge of two held
+levels are in `crates/ravel-segment/src/merge/`, beside the merge
+`merge_soa_runs` calls. Cross-selector and federation scalar runs fold
 into the same accumulator. The fold charges its containers, against the
 same budget, by capacity: each level's buffer (and each held histogram
 value's heap bytes), each series' spine of levels, the `by_series` and
@@ -4745,7 +4748,7 @@ a cluster-identity component in the order, which would need its own ADR: the
 behavior above is *defined* only for
 disjoint cross-cluster series identity, and this limitation is recorded both
 here and as a code comment at the merge site (`is_greater` in
-crates/ravel-query/src/engine.rs).
+crates/ravel-segment/src/merge/runs.rs).
 
 The discovery endpoints (`/api/v1/series`, `/api/v1/labels`,
 `/api/v1/label/<name>/values`) federate too, but their
@@ -7385,9 +7388,10 @@ port of the ADR-0010 order, so B wins each shared timestamp whatever the value
 bits, and gives the merged series, its markers included, both to
 `Evaluator::instant` and, as hour segments, to the library. Every EXACT and
 EXACT UNDER CONDITION float row then agrees with the evaluator on every window.
-`merge_soa_runs` is in `ravel-query` and is not called here, and the matrix
-selection keeps every sample at a shared timestamp (ADR-1103), so the evaluator
-is given the merged series. Five of the eight windows are not aligned to hours:
+`merge_soa_runs` is in `ravel-query`, the per-series merge it calls is
+`ravel_segment::merge::merge_series_runs`, and neither is called here. The
+matrix selection keeps every sample at a shared timestamp (ADR-1103), so the
+evaluator is given the merged series. Five of the eight windows are not aligned to hours:
 `(34m,167m]`, `(25m,50m]`, `(35m,95m]`, `(85m,95m]` and `(70m,130m]`. Their
 partial edge hours go to the combination as raw samples, so an accelerated read
 of such a window still reads its edge hours raw. The test also summarises them

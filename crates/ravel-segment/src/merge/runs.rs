@@ -58,10 +58,9 @@ pub(super) fn is_greater(a: &Candidate, b: &Candidate) -> bool {
 /// representable, since either would leave the winner at an overlapping
 /// timestamp silently ambiguous.
 ///
-/// [`RunWide`](Self::RunWide) is the common path and the only one any object
-/// in existence produces: it holds three integers inline, allocates nothing,
-/// and derives the fourth element of the key from array position exactly as
-/// before. [`PerSample`](Self::PerSample) is for a run that merged several
+/// [`RunWide`](Self::RunWide) is the common path: it holds three integers
+/// inline, allocates nothing, and derives the fourth element of the key from
+/// array position. [`PerSample`](Self::PerSample) is for a run that merged several
 /// writes' samples, where positions no longer reconstruct that fourth element
 /// (ADR-0092 "Why 11.46 is not the target", decision 1).
 #[derive(Debug, Clone)]
@@ -120,8 +119,8 @@ impl RunPriorities {
 /// One decoded run of a single series, kept in on-disk order (ascending ts,
 /// duplicate timestamps preserved; docs/segment-format.md "Sample order within
 /// a page"). `priorities` says where each sample's ADR-0010 §5 dedup key comes
-/// from: one run-wide prefix plus array position (every run any object holds
-/// today), or an explicit per-sample column (a run-merged run, issue #315).
+/// from: one run-wide prefix plus array position, or an explicit per-sample
+/// column (a run-merged run, issue #315).
 #[derive(Debug, Clone)]
 pub struct SeriesRun {
     pub timestamps: Vec<i64>,
@@ -158,14 +157,12 @@ impl YieldBudget {
 /// sorted ascending by ts (RSEG page order), so a min-heap keyed by ts
 /// suffices; there is no full sort. At each distinct timestamp every
 /// candidate across all runs (including duplicate timestamps within a run)
-/// is considered and the greatest under [`is_greater`] wins, never arrival
-/// order. Every emitted sample is counted through `budget`.
+/// is considered and the greatest under [`serves_over`] wins, whatever order
+/// the runs are given in. Every emitted sample is counted through `budget`.
 ///
 /// A candidate's priority comes from its run's [`RunPriorities`], so a
 /// run-merged run's explicit per-sample column is read per sample while a
-/// run-wide run still derives the fourth element from position. The comparison
-/// itself is unchanged: the same four-element tuple, same `f64::to_bits`
-/// tie-break.
+/// run-wide run derives the fourth element from position.
 ///
 /// Each run's `values` must be as long as its `timestamps`; a shorter one
 /// panics on the index. `ravel_promql::series_merge::merge_series` checks it.
@@ -257,7 +254,7 @@ pub fn merge_series_runs(
 /// Bit-pattern total order over one [`HistogramValue`]'s full structure:
 /// every float field compared by its raw bit pattern (never `==`/`PartialOrd`
 /// on `f64` itself), so NaN payloads and -0.0 are significant, matching
-/// `f64::to_bits()`'s role in the scalar tiebreak ([`is_greater`]).
+/// `f64::to_bits()`'s role in the scalar tiebreak ([`serves_over`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct HistogramSortKey {
     scale: i32,
@@ -270,9 +267,8 @@ pub struct HistogramSortKey {
     reset_hint_rank: u8,
 }
 
-/// Bit-pattern projection of [`HistogramCounts`]. Variant
-/// order (`Int` before `Float`) gives the two kinds a stable, deterministic
-/// relative rank; nothing in the format requires one kind to structurally
+/// Bit-pattern projection of [`HistogramCounts`]. Variant order (`Int` before
+/// `Float`) gives the two kinds a stable, deterministic relative rank; nothing in the format requires one kind to structurally
 /// outrank the other, so any fixed order is correct as long as it never
 /// changes (it decides duplicate-sample winners).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -291,9 +287,9 @@ enum CountsSortKey {
     },
 }
 
-/// Stable, deterministic rank for [`ResetHint`] (which has no
-/// `Ord` of its own): only used to make [`HistogramSortKey`] total, not tied
-/// to the format's wire encoding.
+/// Stable, deterministic rank for [`ResetHint`] (which has no `Ord` of its
+/// own): only used to make [`HistogramSortKey`] total, not tied to the format's
+/// wire encoding.
 fn reset_hint_rank(hint: ResetHint) -> u8 {
     match hint {
         ResetHint::Unknown => 0,
@@ -373,10 +369,10 @@ pub struct HistogramSeriesRun {
 }
 
 /// Histogram counterpart to [`merge_series_runs`]: identical k-way merge
-/// shape (min-heap by ts, drain same-ts heads, [`histogram_is_greater`]
-/// picks the winner), substituting [`HistogramCandidate`] for [`Candidate`]
-/// and yielding [`HistogramSample`]s. Priorities are read
-/// through [`RunPriorities`] per sample, exactly as on the scalar path.
+/// shape (min-heap by ts, drain same-ts heads, pick the winner by priority and
+/// then by [`histogram_sort_key`]), yielding [`HistogramSample`]s. Priorities
+/// are read through [`RunPriorities`] per sample, exactly as on the scalar
+/// path.
 pub fn merge_histogram_series_runs(
     runs: &[HistogramSeriesRun],
     budget: &mut YieldBudget,

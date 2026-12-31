@@ -57,9 +57,8 @@ impl FoldValue for f64 {
 }
 
 impl FoldValue for HistogramValue {
-    /// The histogram merge's order, which
-    /// compares the priority first and the structural key only on a priority
-    /// tie, so the key is built only then.
+    /// The histogram merge's order. It compares the priority first and the
+    /// structural key only on a priority tie, so the key is built only then.
     #[inline]
     fn serves_over(
         a_priority: (i64, u64, u64, u32),

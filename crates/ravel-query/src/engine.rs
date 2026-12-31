@@ -1710,9 +1710,9 @@ impl QueryEngine {
             // function of its labels, so cross-cluster duplicate identities
             // collapse cleanly here (the first copy is kept, and every copy
             // carries the same `LabelSet`) -- the sample-level tie-break
-            // ambiguity documented at `is_greater` does not arise for
-            // discovery, which enumerates identities and carries no per-sample
-            // provenance.
+            // ambiguity documented at `is_greater` in ravel-segment's merge does
+            // not arise for discovery, which enumerates identities and carries
+            // no per-sample provenance.
             fetched.absorb(fed_series)?;
             Ok((
                 (
@@ -2603,7 +2603,7 @@ impl QueryEngine {
             // Every distinct matcher set's scalar runs were folded into
             // `scalar_fold` as their objects completed; federation's runs join
             // it below, so the one fold unions across selectors, segments, AND
-            // clusters under the one deterministic `is_greater` total order,
+            // clusters under the one deterministic `serves_over` total order,
             // exactly as a single `merge_soa_runs` over the pooled runs would.
             // Two plans that select the same series decode byte-identical raw
             // runs (the decode is a pure function of segment bytes + series
@@ -5084,8 +5084,8 @@ fn merge_histogram_series_runs(
 /// already sorted ascending by ts and the merge emits in ts order. The
 /// max-samples budget is enforced by counting yielded samples
 /// ([`YieldBudget`]); duplicate timestamps resolve under the full total
-/// order in [`ravel_segment::merge::serves_over`]. `max_series` is enforced incrementally, the
-/// moment a new series id would push the map past the cap
+/// order in [`ravel_segment::merge::serves_over`]. `max_series` is enforced
+/// incrementally, the moment a new series id would push the map past the cap
 /// (ADR-0051 S7 / S4-07), so peak map size is bounded by the cap rather than
 /// by however many distinct series the fetch actually returned.
 // `pub(crate)` (not private) so the ADR-0071 distributed acceptance test
@@ -5204,7 +5204,7 @@ fn merge_histogram_soa_runs(
 // there is no provenance left to compare (the type carries only `labels` and
 // already-merged `samples`, ravel-promql's `source.rs` doc). A same-label
 // collision across clusters is unspecified-by-design, exactly like the
-// scalar merge's per-timestamp winner (`is_greater`'s bit-pattern tiebreak);
+// scalar merge's per-timestamp winner (`serves_over`'s bit-pattern tiebreak);
 // the fix is to keep every sample from both clusters (this is a union, not a
 // pick), breaking only an exact-timestamp overlap with the same
 // deterministic-bit-pattern philosophy `histogram_is_greater` uses for the
@@ -5212,9 +5212,9 @@ fn merge_histogram_soa_runs(
 
 /// Bit-pattern total order over one [`FloatHistogram`]'s structure, the
 /// evaluator-float-model counterpart of
-/// [`ravel_segment::merge::histogram_sort_key`]: every float field compared by its raw bit
-/// pattern, never `==`/`PartialOrd` on `f64` itself, so NaN payloads and
-/// -0.0 are significant.
+/// [`ravel_segment::merge::histogram_sort_key`]: every float field compared by
+/// its raw bit pattern, never `==`/`PartialOrd` on `f64` itself, so NaN
+/// payloads and -0.0 are significant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FloatHistogramSortKey {
     scale: i32,
