@@ -1326,7 +1326,7 @@ enum SqlCommand {
         #[arg(long)]
         sql_aggregate_partitions: Option<usize>,
         /// Per-query SQL memory limit in bytes. Unset, the server's
-        /// calculation on this host, with a 256 MiB fallback.
+        /// calculation on this host, and at least 256 MiB.
         #[arg(long, value_name = "BYTES")]
         sql_max_query_bytes: Option<usize>,
     },

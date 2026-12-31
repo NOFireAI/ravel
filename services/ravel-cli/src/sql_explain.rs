@@ -19,7 +19,9 @@ use anyhow::Context;
 use ravel_catalog::{Catalog, CatalogConfig, DeclaredColumnType, read_config_values};
 use ravel_object_store::{ForTask, ObjectStoreBackend, StoreTask};
 use ravel_query::{LogSegmentFetcher, SegmentFetcher};
-use ravel_server::config::{HostProfile, PerformanceFlags, resolve_performance_defaults};
+use ravel_server::config::{
+    DEFAULT_SQL_MAX_QUERY_BYTES, HostProfile, PerformanceFlags, resolve_performance_defaults,
+};
 use ravel_sql::{
     DeclaredColumn, DeclaredType, ParquetPlan, PinnedLanes, PinnedPlanInputs, SpanSegmentFetcher,
     SqlConfig, SqlError, SqlExecutor, SqlRequest, StaticDeclaredColumns, validate_query,
@@ -190,7 +192,13 @@ fn query_memory_limit(host: &HostProfile, sql_max_query_bytes: Option<usize>) ->
         sql_max_query_bytes,
         ..PerformanceFlags::default()
     };
-    resolve_performance_defaults(host, flags).sql_max_query_bytes
+    let resolved = resolve_performance_defaults(host, flags).sql_max_query_bytes;
+    // The server's rule sets memory aside for caches this process does not
+    // hold, so on a small host it can leave less than the fallback, down to 0.
+    match sql_max_query_bytes {
+        Some(_) => resolved,
+        None => resolved.max(DEFAULT_SQL_MAX_QUERY_BYTES),
+    }
 }
 
 /// The engine configuration with `--sql-partitions` applied, refused by the
@@ -293,6 +301,24 @@ mod tests {
             expected.sql_max_query_bytes
         );
         assert_eq!(query_memory_limit(&host, Some(123456)), 123456);
+    }
+
+    /// On a host whose computed limit is below 256 MiB the command runs with
+    /// 256 MiB, and an explicit value below that is still used as given.
+    #[test]
+    fn query_memory_limit_has_a_floor_on_a_small_host() {
+        for mib in [256, 512] {
+            let total = Some(mib * 1024 * 1024);
+            let host = HostProfile::new(4, total, total, None, None, None, None, None, None);
+            let computed = resolve_performance_defaults(&host, PerformanceFlags::default());
+            assert!(
+                computed.sql_max_query_bytes < 256 * 1024 * 1024,
+                "the server's rule gives {} on a {mib} MiB host",
+                computed.sql_max_query_bytes
+            );
+            assert_eq!(query_memory_limit(&host, None), 256 * 1024 * 1024);
+            assert_eq!(query_memory_limit(&host, Some(123456)), 123456);
+        }
     }
 
     /// The configuration the command runs with carries the limit resolved for

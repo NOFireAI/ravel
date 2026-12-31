@@ -1873,9 +1873,11 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
 - Without `--sql-max-query-bytes`, the per-query memory ceiling is computed
   with the server's rule from the memory the CLI detects where it runs: on
   Linux the host's memory or the container's limit, whichever is smaller.
-  That is not the ceiling of any running server, which also depends on that
-  server's flags and on the memory free when it started. Where little memory
-  is detected, the computed ceiling can be lower than 256 MiB. Outside Linux
+  The memory free when the command starts counts too. That is not the ceiling
+  of any running server, which also depends on that server's flags and on the
+  memory free when it started. A computed ceiling below 256 MiB is raised to
+  256 MiB, also in a container with less memory than that, where a statement
+  that uses it all can be killed. Outside Linux
   the memory is unknown and the ceiling is 256 MiB. To match a server, pass
   its effective limit in bytes, for example `--sql-max-query-bytes 1073741824`
   for 1 GiB. An explicit value is used as given.
