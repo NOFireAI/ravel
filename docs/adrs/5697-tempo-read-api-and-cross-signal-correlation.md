@@ -1,7 +1,8 @@
 # ADR-5697: Tempo-compatible trace read API and cross-signal correlation
 
-Status: Accepted (2026-12-30). Partly implemented: the probe and
-trace-by-id routes of decisions 1 and 2 (#5711), search and tags of
+Status: Accepted (2026-12-30). Implemented (2026-12-31); open: the logs
+phase of decision 7 is not measured on real storage (#5792). Built: the probe
+and trace-by-id routes of decisions 1 and 2 (#5711), search and tags of
 decisions 3 and 4 (#5714), the `exemplars` table of decision 5 (#5713), both
 halves of decision 6 (the SQL window rule, #5709, and the block prune,
 #5710), and the MCP tool of decision 7 (#5712), mounted with the process's
@@ -168,6 +169,8 @@ aggregates, non-string attribute values) is a 400 whose body names the
 unsupported construct and its position. There is no partial evaluation: a
 query is answered exactly or refused.
 
+(The real-Grafana amendment below moves what the response says in `metrics`
+to a header.)
 (The three-read amendment below replaces the reads, not the limits.)
 Search is two reads through `QueryService` under the normal budgets.
 The first is one `spans` scan with the filter, which yields the matching
@@ -185,7 +188,8 @@ stored has no root fields, and its duration covers the spans found.
 ### 4. Tags are answered from what the scan can prove
 
 (The recorded-fixture amendment below fixes the tag names, the `q`
-parameter and the limit.)
+parameter and the limit. The real-Grafana amendment below moves the note and
+the truncation mark to a header.)
 
 Tag names: the intrinsics of decision 3 and `resource.service.name`.
 Attribute names are not enumerated. Tag values are served for
@@ -410,6 +414,8 @@ provisional. Where it differs from decisions 2, 3 and 4, it wins.
 
 ### Still not verified
 
+(The real-Grafana amendment below answers the first item.)
+
 - Whether Grafana reads `spanSets` or `spanSet`. Both are returned.
 - Whether the builder lets a user type a span tag the tag list does not
   offer. If it does not, attribute filters are reachable only from the
@@ -481,7 +487,8 @@ deliberate, stated deviation and not an error:
 The same holds for `!=` and for `q` on the tag value route. The
 deviation is visible in two places: `docs/guides/traces.md` states it
 beside the search route, and every search and tag response carries
-`"attributeScopes":"merged"` in its `metrics` object. Refusing the
+`"attributeScopes":"merged"` in its `metrics` object (the real-Grafana
+amendment below moves it to a header). Refusing the
 scoped forms was the alternative; it loses because the builder writes
 `span.<key>` for every tag filter, so refusing them refuses the builder.
 
@@ -723,6 +730,8 @@ hour.
 
 ### The reads
 
+(The real-Grafana amendment below moves the phases to a header.)
+
 Search is up to three reads, named by their phase in `metrics.phases`:
 
 1. `newest` groups the matching spans by `trace_id`, takes the largest
@@ -812,3 +821,95 @@ Date: 2026-12-31. Issue: #5713.
   the store's error.
 - **A rolling upgrade.** A server of the older version still answers the name
   from the Parquet table until it is replaced.
+
+## Amendment (#5864): the real-Grafana amendment, Ravel's own facts leave the body
+
+<!-- amendment-applies: sections="3. Search is a closed TraceQL subset, not a TraceQL engine|4. Tags are answered from what the scan can prove|Amendment (#5708): what Grafana sends, from a recorded fixture|Amendment (review of #5706): stored span attributes are one merged string map|Amendment (#5714): the three-read amendment, search aggregates before it lists" pointer="real-Grafana amendment" -->
+<!-- amendment-supersedes: phrase="in its `metrics` object" pointer="real-Grafana amendment" -->
+
+Date: 2026-12-31. Issues: #5864, #5827.
+
+The recorded fixture shows what Grafana sends, and not whether it can read
+what Ravel answers. `grafana_reads_traces_and_searches_from_ravel` in
+`services/ravel-server/tests/grafana_tempo_e2e.rs` asks that of a pinned
+Grafana.
+
+### What was observed, and where
+
+1. **A Grafana 13.4.1 container, before this change** (the run that #5864
+   reports). The health check passed. Trace by id passed for a stored and for
+   an unknown id. The first search failed inside Grafana with
+   `unknown field "attributeScopes" in tempopb.SearchMetrics`.
+2. **The plugin's own code, after this change, without Grafana.** The host that
+   made this change has no Docker. The test's requests went to a small HTTP
+   server around the Go code of `grafana-tempo-datasource` at commit
+   1b5ba775af36. Its version is 13.5.1, the one the image bundles, and its
+   changelog lists one change after that, a configuration schema. Every check of the test passed:
+   health, trace by id, the four searches and the two tag lists. With
+   `attributeScopes` put back in the body, the same run failed with the message
+   of item 1.
+
+3. **The pinned Grafana 13.4.1 container, after this change.** The whole test
+   passed: health, trace by id for a stored and an unknown id, the four
+   searches and the two tag lists. This is `interop-nightly` run 52929521450 on
+   the branch of this change, 2026-12-31, with five of five tests run.
+   `interop-nightly.yml` repeats it every night.
+
+### Bodies hold what Tempo's messages define
+
+The plugin decodes a search answer with `jsonpb.Unmarshal` into
+`tempopb.SearchResponse` (`pkg/tempo/search.go`), which refuses an unknown
+member at any depth. So the bodies of the search and tag routes hold only the
+members of Tempo's messages. The plugin passes the tag bodies on undecoded, and
+the same rule holds for them, so that a later decoder does not break them.
+
+- `metrics.inspectedBytes` is the wire bytes of all reads of the request, as a
+  string, and is absent at 0. Ravel does not fill the other members of
+  `metrics`, because it does not measure what they count.
+- `attributeScopes`, `defaultWindow`, `phases`, `truncated` and `note` move,
+  with the same names and values, to the response header
+  `x-ravel-tempo-metrics`, as compact JSON. Characters outside printable ASCII
+  are `\u` escapes. A tag name in `note` is cut to its first 128 characters,
+  which keeps the value under 2,048 bytes. An error response has no such
+  header.
+- `durationMs` is a `uint32` in Tempo's message, and the decoder refuses a
+  larger number, so one trace over 49.7 days failed a whole search. Such a trace
+  has the value 4294967295. The `durationNanos` of its spans stay exact.
+
+`tempo_json_bodies_hold_only_members_tempo_defines` in
+`services/ravel-server/tests/tempo_api.rs` checks the member names without
+Docker.
+
+### Answers to what was open
+
+Each is read in the plugin's source at the commit above, and the run of item 2
+used the traces table.
+
+- **`spanSets` or `spanSet`.** Both, by table. The traces table takes `spanSet`
+  and falls back to `spanSets`. The spans table reads `spanSets` alone. Ravel
+  keeps returning both.
+- **Trace ids of 32 digits.** Taken as they are. The id is an opaque string in
+  the traces table, and the editor treats a query of hex digits alone as a trace
+  id. The run opened a trace by its 32 digits.
+- **The frames.** A trace is one frame `Trace`, a row for each span. A search is
+  one frame `Traces` with `traceID`, `startTime`, `traceService`, `traceName`,
+  `traceDuration` and `nested`, newest first. Each value of `nested` is a list
+  of `Spans` frames, with a column for each attribute that a listed span
+  carries.
+
+### Found and not changed
+
+The plugin skips the spans of a resource that has no attributes
+(`resourceSpansToRows` in `pkg/tempo/trace_transform.go`). Ravel puts only
+`service.name` on a resource, so a trace whose spans have no service name opens
+in Grafana as an empty trace, without an error. The placement rule of the
+merged-attributes amendment stands until that is decided.
+
+### Not shown by any run
+
+- Whether the builder lets a user type a span tag. The plugin's source allows
+  a typed value in the tag field (`SearchField.tsx`); nobody has tried it in a
+  browser.
+- The exemplar link that `deploy/grafana/provisioning/datasources/ravel.yaml`
+  provisions. The test provisions its own data source.
+- Grafana with streaming enabled.

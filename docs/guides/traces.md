@@ -155,7 +155,8 @@ curl -sG -H "Authorization: Bearer demo-token" \
 ```
 
 **The window.** Without `start`, search and the value lists read the last hour
-before `end`, and the response carries `"defaultWindow": "1h"` in `metrics`.
+before `end`, and the response carries `"defaultWindow": "1h"` in its
+[`x-ravel-tempo-metrics` header](../reference/http-api.md#tempo-metrics-header).
 Grafana 13.4.1 sends its time range with a search and not with the value
 lists, so a service that sent nothing in the last hour is absent from the
 list. A span belongs to the window by its start time. A trace
@@ -186,8 +187,8 @@ subset.
 **Attributes match differently from Tempo.** Ravel stores the resource, scope
 and span attributes of a span as one map of strings, so `span.<key>`,
 `resource.<key>` and `.<key>` mean the same. Every search and tag response
-says so with `"attributeScopes": "merged"` in `metrics`. There are three
-differences:
+says so with `"attributeScopes": "merged"` in its `x-ravel-tempo-metrics`
+header. There are three differences:
 
 - The scope does not restrict where the attribute was set.
   `{resource.http.method="POST"}` matches a span whose `http.method` was a
@@ -241,6 +242,9 @@ read back and the trace sent include these:
   bytes, is dropped at ingest. All events of a span are dropped when together
   they encode to more than 65,536 bytes, and so are all its links.
 - The schema URLs of resources and scopes are absent.
+- Spans without a service name come back under a resource with no attributes.
+  Grafana's Tempo plugin 13.5.1 skips such spans, so a trace that has only such
+  spans opens there as an empty trace.
 - The dropped-attribute, dropped-event and dropped-link counts of a span are
   absent, and so are the dropped-attribute counts of resources and scopes.
 
