@@ -473,6 +473,93 @@ async fn started_server_runs_sql_metrics_catalog_decodes_through_its_read_gate()
     running.shutdown().await.expect("graceful shutdown");
 }
 
+/// An `exemplars` statement against a started server decodes a segment's
+/// catalog and `EXEMPLARS` section in one `segment_section` run at the read
+/// gate. The three segments with no such section decode nothing. Fails with
+/// the gate left off the metrics fetcher in `build_sql_state_inner`, or not
+/// passed on by `SegmentFetcher::exemplar_reader`: the site then reads
+/// `(0, 0)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn started_server_runs_sql_exemplar_decodes_through_its_read_gate() {
+    use ravel_segment::{ExemplarInput, SeriesInputV3, SeriesValues, ValueKind};
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new(TENANT);
+    publish_metric_segments(store.as_ref(), &tenant).await;
+    let labels = LabelSet::new(vec![Label {
+        name: "__name__".to_string(),
+        value: "latency".to_string(),
+    }])
+    .expect("valid labels");
+    let series_id = SeriesId::compute(&tenant, "latency", &labels).expect("series id");
+    let writer_id = Uuid::from_u128(7_000);
+    let written = SegmentWriter::write_histograms_with_exemplars(
+        vec![SeriesInputV3 {
+            series_id,
+            labels,
+            value_kind: ValueKind::Scalar,
+            values: SeriesValues::Scalar(vec![Sample {
+                ts_ns: 1,
+                value: 1.0,
+            }]),
+        }],
+        SegmentIdentity {
+            tenant_hash: tenant.hash().0,
+            shard: 0,
+            writer_id: writer_id.to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+        },
+        vec![ExemplarInput {
+            series_id,
+            ts_ns: 1,
+            value: 0.5,
+            trace_id: [1; 16],
+            span_id: [1; 8],
+            attrs: Vec::new(),
+        }],
+    )
+    .expect("write segment");
+    publish_object(
+        store.as_ref(),
+        &tenant,
+        Signal::Metrics,
+        writer_id,
+        written.bytes.to_vec(),
+        1,
+        1,
+        u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
+    )
+    .await;
+    let running = ravel_server::start(
+        server_config(HashMap::from([(TOKEN.to_string(), tenant)])),
+        store.clone(),
+        store.clone(),
+        Arc::new(ravel_object_store::StoreMetrics::default()),
+        None,
+    )
+    .await
+    .expect("server starts");
+    let base = format!("http://{}", running.http_addr);
+    let client = reqwest::Client::new();
+
+    assert_eq!(
+        read_gate_site(&client, &base, "segment_section").await,
+        (0, 0)
+    );
+    assert_eq!(run_sql(&client, &base, "SELECT ts FROM exemplars").await, 1);
+    assert_eq!(
+        read_gate_site(&client, &base, "segment_section").await,
+        (0, 1)
+    );
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
 /// The statements each arm of the inline A/B runs, with each one's row count.
 const INLINE_AB_STATEMENTS: [(&str, i64); 3] = [
     ("SELECT ts, body FROM logs ORDER BY ts", BLOCKS as i64),
