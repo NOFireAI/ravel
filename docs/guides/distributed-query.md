@@ -278,7 +278,9 @@ federation and the client Flight SQL surface stay on the public gRPC listener.
 Required flags and certificate:
 
 - `--fragment-tls-cert`, `--fragment-tls-key`, and `--fragment-tls-ca` are all
-  required. The address must differ from every other listener.
+  required. The address must not equal or
+  [overlap](operations/deployment.md#the-dedicated-fragment-listener) that of
+  another listener.
 - The certificate must carry a `ravel-fragment` dNSName subject alternative
   name. Every coordinator verifies against that one fixed name.
 - Ravel mints no certificates. The operator provisions them, and rotation is a
