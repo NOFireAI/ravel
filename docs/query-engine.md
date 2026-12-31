@@ -4189,9 +4189,10 @@ slice; what differs for logs and spans follows the list:
   partial frames are encoded and before this summary is, or at the failure
   on a failing path.
 - `phases`: one `PhaseReport` for each of `resolve`, `plan`, `probe` and
-  `scan`; the worker opens no `keyIndex` or `fetch` interval and reports
-  neither. All times are integer nanoseconds: `busy_ns` is the summed
-  duration of the phase's intervals and `union_ns` the wall they cover.
+  `scan`; the worker opens no `keyIndex`, `fetch` or `rollup` interval and
+  reports none of the three. All times are integer nanoseconds: `busy_ns` is
+  the summed duration of the phase's intervals and `union_ns` the wall they
+  cover.
   `wait_ns` (GET limiter and read gate waits) is absent for resolve, and
   `compute_ns` (synchronous decode sections) is absent for resolve and plan,
   exactly where the PromQL timing block renders `null`. `get_requests` and
@@ -4823,7 +4824,7 @@ figure alone cannot say which stage is responsible for a runaway
 request count.
 
 `crates/ravel-query/src/phase_accounting.rs`'s `PhaseAccounting` wraps
-six independent `QueryAccounting` handles, one per phase, using this
+seven independent `QueryAccounting` handles, one per phase, using this
 doc's own vocabulary:
 
 - **resolve** -- the catalog snapshot resolve's commit-record GETs
@@ -4861,22 +4862,33 @@ doc's own vocabulary:
   (`ReadPhases::FETCH` charges both to `fetch`), so the phase-2 reads never
   land on `probe` or `scan`. The pages it decodes are charged here too:
   its `page_bytes_decoded` is phase 2's alone.
+- **rollup** -- the phase for a PromQL query's reads of rollup manifests and
+  rollup parts: their requests, wire bytes and cache-served bytes (ADR-0118
+  decision (c)). Reads of the raw hours beside a rollup stay in the phases
+  above. No query reads a rollup yet, so every figure of this phase is 0. A
+  SQL statement does not read rollups and charges nothing here. The phase is
+  in the pooled total, so its requests and bytes count toward
+  `max_s3_requests` and `max_bytes_scanned`
+  (`the_rollup_phase_counts_toward_every_budget`). The store's GET latency
+  histogram has no rollup slot, so a read charged here is timed there under
+  `scan`.
 
 The time each of these phases spent on a PromQL request (busy, union, wait
 and compute) is in `stats.timings.phases`; see "Per-phase sums" under
 "Stage timings (ADR-4802)" below.
 
 Decode (turning fetched bytes into typed samples/rows) is deliberately
-not a seventh phase: it issues no store request, so it has nothing to
+not a phase of its own: it issues no store request, so it has nothing to
 attribute a request or wire-byte counter to. Its own byte figures
 (`decompressed_bytes`, `page_bytes_fetched`/`page_bytes_decoded`) stay on
 whichever handle its call site is passed -- by convention the `scan`
 handle, since decode follows a scan in this crate's fetch pipelines, and
 the `fetch` handle for late materialization's phase-2 decode.
 
-`PhaseAccountingSnapshot::pooled()` sums all six phases back to one
-pooled number: `QueryStats::accounting` is computed as
-`phase_accounting.pooled()`. `QueryStats` additionally carries the
+`PhaseAccountingSnapshot::pooled()` sums every phase of `QueryPhase::ALL`
+back to one pooled number (`every_phase_is_in_every_total`):
+`QueryStats::accounting` is computed as `phase_accounting.pooled()`.
+`QueryStats` additionally carries the
 full `phase_accounting: PhaseAccountingSnapshot` for callers that want
 the split.
 
@@ -5187,8 +5199,9 @@ cost fields alongside the existing `segmentsFetched`/`segmentsPruned`
   phase-2 row fetch of the winners, ADR-0774: every probe,
   footer, section and page read the winners' row fetch issues, held apart from
   the ordinary phase-1 `scan`; 0 on any statement that runs no late
-  materialization). The rendering iterates `QueryPhase::ALL`, so a phase added to
-  the enum cannot be silently dropped. On the PromQL endpoints, the GETs of a
+  materialization), `rollup` (rollup manifest and rollup part reads; 0 on
+  every query, because no query reads a rollup yet). The rendering iterates
+  `QueryPhase::ALL`, so a phase added to the enum cannot be silently dropped. On the PromQL endpoints, the GETs of a
   distributed or federated query that no known phase claims follow the phases
   as one more entry, `unattributed`, with only its `s3GetRequests` and
   `s3GetWireBytes` set ("The worker's slice report (ADR-4802)"). The entry is
@@ -5353,10 +5366,11 @@ Each entry has exactly four fields, rendered by `stats_json::signals_json`:
   (`Snapshot.segments_pruned`). It is reported per table only; `stats` has
   no statement total of it.
 - `phases`: the table's own cost in the same per-phase shape as
-  `stats.phases`: the same six phases in the same order, the same fields,
+  `stats.phases`: the same seven phases in the same order, the same fields,
   rendered by the same `phase_costs_json`. ADR-2904 decision 7 lists four
-  phases; the entry carries `keyIndex` and `fetch` too because the same
-  decision asks for the same per-phase shape.
+  phases; the entry carries `keyIndex`, `fetch` and `rollup` too because the
+  same decision asks for the same per-phase shape. `rollup` is 0 here: a SQL
+  statement does not read rollups.
 
 On `/api/v1/sql` and the ES|QL endpoint, every entry of `stats.phases` and of
 each table's `phases` also carries `s3HeadRequests`, the HEAD requests the
@@ -6115,7 +6129,7 @@ milliseconds, the way `/api/v1/sql`'s `stats.timings` renders them:
   each an integer or `null` in the same way, then `peakReservedBytes`,
   `timerReads`.
 - `phases`: one member per query phase, keyed `resolve`, `plan`, `probe`,
-  `scan`, `keyIndex`, `fetch` in that order (the names and order of
+  `scan`, `keyIndex`, `fetch`, `rollup` in that order (the names and order of
   `QueryPhase::ALL`, the same phases as `stats.phases`), each
   `{ busyMs, unionMs, waitMs, computeMs }` (below).
 - `fanout`: `{ wireUnionMs, slices, slicesOmitted, ledger }`, present only when the
@@ -6298,6 +6312,8 @@ Per phase:
 - **fetch**: TopK late materialization's row fetch. No PromQL path opens a
   fetch interval, so `busyMs` and `unionMs` read 0, and `waitMs` and
   `computeMs` are `null`.
+- **rollup**: rollup manifest and rollup part reads. No PromQL path opens a
+  rollup interval, so it reads as `fetch` does.
 
 **Phases against stages.** Every plan, probe, scan and keyIndex interval
 opens and closes inside the fetch stage, so each of their `unionMs` is at
@@ -6566,9 +6582,9 @@ docs/reference/http-api.md for the route).
   plus the seven stages is exactly `wallMs` and the stage in flight's time
   sits inside its stage's figure. It carries the response block's `null`s:
   `waitMs` and `computeMs` are `null` where nothing times them, and the
-  fetch phase's `busyMs` and `unionMs` read 0 because no PromQL path opens
-  a fetch interval. Its six counts are `null` where the query ended before
-  reaching them ("Stage timings (ADR-4802)", Counts).
+  fetch and rollup phases' `busyMs` and `unionMs` read 0 because no PromQL
+  path opens an interval of either. Its six counts are `null` where the query
+  ended before reaching them ("Stage timings (ADR-4802)", Counts).
 - `phases`: one entry per query phase in the shape of a `stats.phases`
   entry, read from the live per-phase handles of every lane and attempt
   the request ran, summed phase by phase and not pooled, with the
@@ -6606,12 +6622,12 @@ every count). A record that holds at least `MIN_RECORD_FANOUT_SLICES`, 4,
 entries lists at least 4 whatever their figures: the worst case, not a cap.
 With every figure at `u64::MAX`, every phase reported and 128-byte worker
 names of control bytes, which JSON escapes to six bytes each, a record of 8
-entries lists 4 and counts 4, in 14,455 bytes; with 5 listed it would be
-16,807 (14,474 and 16,826 when `slicesOmitted` is already `u64::MAX`;
+entries lists 4 and counts 4, in 15,796 bytes; with 5 listed it would be
+18,342 (15,815 and 18,361 when `slicesOmitted` is already `u64::MAX`;
 `a_worst_case_record_fits_its_bound`). Ordinary entries cost far less: one
 with walls of a few ms, 37 segments, a 14-byte worker name and a raw
 slice's report is 698 bytes, and 8 of them beside the rest of the record at
-its worst case are all listed, in 10,639 bytes
+its worst case are all listed, in 11,204 bytes
 (`eight_ordinary_slices_fit_the_record`). The response block keeps its own
 cap of 64, so a record can list fewer entries than its response.
 
@@ -6894,8 +6910,8 @@ error naming the limit, is a separate decision on this release's evidence.
 `ravel_query::io_shape::statement_io_shape`) has four parts:
 
 - `phases`: one entry per phase in `stats.phases` order (`resolve`, `plan`,
-  `probe`, `scan`, `keyIndex`, `fetch`), each with `phase` and the figures
-  below.
+  `probe`, `scan`, `keyIndex`, `fetch`, `rollup`), each with `phase` and the
+  figures below.
 - `totals`: the same figures for the statement.
 - `budgets`: the budget for each figure, `null` where it has none.
 - `wouldExceed`: one entry per budget the totals went past, in the order

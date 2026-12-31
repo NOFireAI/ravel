@@ -459,7 +459,9 @@ fn cost(record: &Record, phase: &str) -> BTreeMap<String, u64> {
         .collect()
 }
 
-const PHASES: [&str; 7] = ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"];
+const PHASES: [&str; 7] = [
+    "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup",
+];
 
 /// The request counts of each phase that has any, as `[get, list, head,
 /// retried]`.

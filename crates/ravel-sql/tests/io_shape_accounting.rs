@@ -347,7 +347,9 @@ async fn wire_rendering_names_each_phase_exactly_once_on_a_real_query() {
         .collect();
     assert_eq!(
         names,
-        vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
+        vec![
+            "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+        ]
     );
 }
 

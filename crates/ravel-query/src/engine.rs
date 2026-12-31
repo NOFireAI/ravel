@@ -629,7 +629,7 @@ impl LiveQueryAccounting {
     /// Register `accounting` (the lane or attempt about to run) with this
     /// view. Clones the handle, so the two share one counter block and every
     /// increment the lane makes is visible through [`Self::snapshot`].
-    fn install(&self, accounting: &PhaseAccounting) {
+    pub(crate) fn install(&self, accounting: &PhaseAccounting) {
         self.lock().push(accounting.clone());
     }
 

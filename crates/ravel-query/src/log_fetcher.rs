@@ -5464,8 +5464,8 @@ impl BlockRangeStats {
 ///
 /// Three of [`QueryPhase`]'s phases can issue a suffix probe here: `Plan`,
 /// `Scan` and `Fetch`. `Resolve` reads commit records, `Probe` is the RSEG
-/// segment-catalog fetch and `KeyIndex` reads KEY_IDX, none of which touches an
-/// RLOG object's tail. Naming the ones that
+/// segment-catalog fetch, `KeyIndex` reads KEY_IDX and `Rollup` is for rollup
+/// objects, none of which touches an RLOG object's tail. Naming the ones that
 /// can, rather than taking a `QueryPhase` with impossible arms, keeps the charge
 /// total: every value here maps to a real phase, so a miss can never be recorded
 /// against a phase that issued no request.

@@ -954,10 +954,12 @@ fn phase_field(body: &JsonValue, name: &str, key: &str) -> u64 {
 
 /// `segmentsOpened` of every phase of a `/api/v1/query` response.
 fn segments_opened_by_phase(body: &JsonValue) -> Vec<(&'static str, u64)> {
-    ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
-        .into_iter()
-        .map(|name| (name, phase_field(body, name, "segmentsOpened")))
-        .collect()
+    [
+        "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup",
+    ]
+    .into_iter()
+    .map(|name| (name, phase_field(body, name, "segmentsOpened")))
+    .collect()
 }
 
 // ---------------------------------------------------------------------------

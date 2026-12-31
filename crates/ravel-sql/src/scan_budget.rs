@@ -628,10 +628,58 @@ mod tests {
         );
     }
 
+    /// Spend charged to `rollup` alone reaches both budgets of a statement: 4
+    /// GETs of 100 bytes each are refused at 399 bytes and at 3 requests, and
+    /// admitted at 400 and 4. On split handles and on one shared handle.
+    ///
+    /// FLIP: `PhaseAccountingSnapshot::pooled` without `Rollup` admits all
+    /// four budgets on the split handles.
+    #[test]
+    fn the_rollup_phase_counts_toward_every_budget() {
+        let shared = ravel_types::accounting::QueryAccounting::new();
+        for statement in [
+            StatementAccounting::new(),
+            StatementAccounting::One(PhaseAccounting::pooled_over(&shared)),
+        ] {
+            let rollup = statement.lane(TargetSignal::Metrics).rollup();
+            for _ in 0..4 {
+                rollup.record_s3_request(AccountedOp::Get);
+                rollup.add_s3_bytes(AccountedOp::Get, 100);
+            }
+            let check = |bytes, requests| {
+                ScanBudget::new(&engine(bytes, requests), statement.clone(), None).check()
+            };
+            check(400, 4).expect("400 of 400 bytes, 4 of 4 requests");
+            let err = check(399, 4).expect_err("400 of 399 bytes");
+            assert!(
+                matches!(
+                    err,
+                    SqlError::TooManyBytesScanned {
+                        scanned: 400,
+                        max: 399
+                    }
+                ),
+                "{err:?}"
+            );
+            let err = check(400, 3).expect_err("4 of 3 requests");
+            assert!(
+                matches!(
+                    err,
+                    SqlError::RequestBudgetExceeded {
+                        requests: 4,
+                        max: 3,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
     /// A pooled handle is read once, not once per phase.
     ///
-    /// FLIP: `statement.snapshot().pooled()` reads the shared counter five
-    /// times, 50 bytes become 250 and the first check refuses.
+    /// FLIP: `statement.snapshot().pooled()` reads the shared counter once
+    /// per phase, 50 bytes become 350 and the first check refuses.
     #[test]
     fn a_pooled_handle_counts_once() {
         let shared = ravel_types::accounting::QueryAccounting::new();

@@ -1128,8 +1128,10 @@ mod tests {
             .as_object()
             .expect("the split is an object");
         let names: std::collections::BTreeSet<&str> = split.keys().map(String::as_str).collect();
-        let expected: std::collections::BTreeSet<&str> =
-            ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"].into();
+        let expected: std::collections::BTreeSet<&str> = [
+            "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup",
+        ]
+        .into();
         assert_eq!(names, expected);
         for phase in QueryPhase::ALL {
             assert_eq!(split[phase.name()]["store_requests"], json!(0));
@@ -1285,7 +1287,9 @@ mod tests {
         let names: Vec<&str> = figures.iter().map(|(phase, _, _)| phase.name()).collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
+            vec![
+                "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+            ]
         );
     }
 

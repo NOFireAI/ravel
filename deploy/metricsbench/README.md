@@ -1688,9 +1688,9 @@ and `fold_state` names the gauge stamped as `ravel_catalog_fold`. When the
 `readback-folded.json` also records, per read-back query (`series` and each
 `samples.N`), `readback.query_cost`: `stats`, the answers' `data.stats`,
 one per window (empty for `series`, whose answer has none); `phases`, per
-phase (`resolve`, `plan`, `probe`, `scan`, `keyIndex`) the sum over those
-answers of `s3_get_requests`, `s3_get_wire_bytes` and `s3_list_requests`
-as the server counts them (`resolve` is the catalog's share; `null` for
+phase (`resolve`, `plan`, `probe`, `scan`, `keyIndex`, `fetch`, `rollup`)
+the sum over those answers of `s3_get_requests`, `s3_get_wire_bytes` and
+`s3_list_requests` as the server counts them (`resolve` is the catalog's share; `null` for
 `series`, and when any answer lacks a phase list or a figure, never a
 partial sum); and the receiver's process-wide counters across the query,
 which count every request the process served in that interval:
@@ -1711,7 +1711,8 @@ carries `window` (`end_ms` and `range_ms`, the `count_over_time` window
 the call evaluated), `query_ms` (that call's wall time), then, copied from
 the answer's `data.stats` as a `ravel_cost` record copies them, each `null`
 (never 0) when the answer has no such member: `accounting`, `phases`
-(Ravel's PromQL phases `resolve`, `plan`, `probe`, `scan` and `keyIndex`),
+(one entry per Ravel query phase: `resolve`, `plan`, `probe`, `scan`,
+`keyIndex`, `fetch` and `rollup`),
 `segmentsFetched`, `segmentsPruned`, `segmentsPrunedByDictionary`,
 `segmentsPrunedByLabelIndex`, `labelIndexValues`, `estimate`, `io`, and
 `unfoldedSegmentsResolved`, copied out of `io`. The `series` and

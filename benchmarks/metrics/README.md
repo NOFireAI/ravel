@@ -665,9 +665,9 @@ read-back, in a replay or `--readback-only`, also records
 `readback.query_cost`, keyed as `query_ms` (`series`, `samples.N`): `stats`,
 the `data.stats` of each answer in query order (`null` for an answer with
 none; empty for the series read, whose answer has no stats); `phases`, per
-phase (`resolve`, `plan`, `probe`, `scan`, `keyIndex`) the sum over those
-answers of the phase's `s3_get_requests`, `s3_get_wire_bytes` and
-`s3_list_requests`, `null` for the series read and whenever an answer lacks
+phase (`resolve`, `plan`, `probe`, `scan`, `keyIndex`, `fetch`, `rollup`)
+the sum over those answers of the phase's `s3_get_requests`,
+`s3_get_wire_bytes` and `s3_list_requests`, `null` for the series read and whenever an answer lacks
 a phase list or a figure, never a partial sum; and the receiver's
 process-wide counters across the query, which count every request the
 process served in that interval, not only this one:

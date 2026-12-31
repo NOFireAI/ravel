@@ -469,7 +469,9 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
+            vec![
+                "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+            ]
         );
 
         // Every phase's every figure, at the exact value this fixture produces.

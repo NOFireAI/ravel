@@ -1571,6 +1571,98 @@ mod tests {
         })
     }
 
+    /// Writes `receipt` as one audit record, the way every query surface does,
+    /// and reads its attributes back from the stored RLOG object.
+    async fn stored_attrs(receipt: &QueryReceipt) -> Vec<(String, AttrValue)> {
+        use crate::audit_write::{AuditWrite, write_audit_object_with_compat};
+        use crate::query_audit::QUERY_AUDIT_SHARD;
+        use ravel_commit::{keys, record};
+        use ravel_logseg::{Predicate, RlogConfig, RlogReader};
+        use ravel_object_store::{GetRange, ObjectStoreBackend, list_all, memory::MemoryStore};
+
+        let store = MemoryStore::new();
+        let event = submitted(&receipted(), "SELECT 1", receipt).await;
+        write_audit_object_with_compat(
+            &store,
+            &TENANT,
+            AuditWrite {
+                shard: QUERY_AUDIT_SHARD,
+                record_id: uuid::Uuid::from_u128(1),
+                now_ns: event.now_ns,
+                stream_id: event.stream_id,
+                stream_attrs: event.stream_attrs,
+                severity_num: event.severity_num,
+                severity_text: event.severity_text,
+                body: event.body,
+                attrs: event.attrs,
+            },
+            None,
+        )
+        .await
+        .expect("write record");
+        let prefix =
+            keys::commit_shard_prefix(&TENANT, ravel_types::Signal::Audit, QUERY_AUDIT_SHARD)
+                .expect("prefix");
+        let commits = list_all(&store, &prefix).await.expect("list");
+        assert_eq!(commits.len(), 1, "one record written");
+        let commit = store
+            .get(&commits[0].key, GetRange::Full)
+            .await
+            .expect("commit");
+        let commit = record::decode(&commit.data).expect("decode commit");
+        let key = keys::reconstruct_data_key(&commit).expect("data key");
+        let object = store.get(&key, GetRange::Full).await.expect("object");
+        let reader =
+            RlogReader::new(object.data.as_ref(), &RlogConfig::default()).expect("open rlog");
+        let (mut rows, _) = reader.scan(&Predicate::And(Vec::new())).expect("scan");
+        assert_eq!(rows.len(), 1, "one row stored");
+        rows.remove(0).attrs
+    }
+
+    /// A build from before the `rollup` phase wrote six cost keys. Its record
+    /// reads back with those six figures and no `query.cost.rollup`, which is
+    /// absent and not a zero, and is not named unknown. A record of this build
+    /// is the same record with one more key under the same receipt version, so
+    /// a reader that looks up the six keys finds the same figures in both.
+    ///
+    /// Flip-line proof: drop the `filter` that builds the old record, and its
+    /// `query.cost.rollup` reads a figure where `None` is wanted.
+    #[tokio::test]
+    async fn a_receipt_without_the_rollup_phase_is_still_read() {
+        let new = full();
+        let Some(ReceiptCost::Phases(phases)) = new.cost.clone() else {
+            panic!("the fixture has a cost per phase");
+        };
+        let old = QueryReceipt {
+            cost: Some(ReceiptCost::Phases(
+                phases
+                    .into_iter()
+                    .filter(|cost| cost.phase != ReceiptPhase::Rollup)
+                    .collect(),
+            )),
+            ..full()
+        };
+        let (old, new) = (stored_attrs(&old).await, stored_attrs(&new).await);
+
+        let figures = "get=1,list=2,head=3,wire_bytes=4,retried=5,retried_wire_bytes=6";
+        for attrs in [&old, &new] {
+            assert_eq!(value(attrs, ATTR_RECEIPT_VERSION), Some("1"));
+            assert_eq!(value(attrs, "query.cost.basis"), Some("phases"));
+            for phase in ["resolve", "plan", "probe", "scan", "keyIndex", "fetch"] {
+                let key = format!("query.cost.{phase}");
+                assert_eq!(value(attrs, &key), Some(figures), "{key}");
+            }
+        }
+        assert_eq!(value(&old, "query.cost.rollup"), None);
+        assert!(!unknown(&old).contains(&"cost.rollup"));
+        assert_eq!(value(&new, "query.cost.rollup"), Some(figures));
+        let without_rollup: Vec<_> = new
+            .into_iter()
+            .filter(|(key, _)| key != "query.cost.rollup")
+            .collect();
+        assert_eq!(old, without_rollup, "one more key and nothing else");
+    }
+
     /// The event the pipeline receives for `text` under `policy`.
     async fn submitted(policy: &AuditTextPolicy, text: &str, receipt: &QueryReceipt) -> AuditEvent {
         let kept = Arc::new(Kept::default());

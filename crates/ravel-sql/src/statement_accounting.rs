@@ -309,15 +309,13 @@ mod tests {
             .map(|signal| view.lane(*signal))
             .chain([view.parquet(), view.statement()]);
         for handle in handles {
-            for phase in [
-                handle.resolve(),
-                handle.plan(),
-                handle.probe(),
-                handle.scan(),
-                handle.key_index(),
-                handle.fetch(),
-            ] {
-                assert_eq!(phase.access_intent(), AccessIntent::BulkScan);
+            for phase in QueryPhase::ALL {
+                assert_eq!(
+                    handle.phase(phase).access_intent(),
+                    AccessIntent::BulkScan,
+                    "{}",
+                    phase.name()
+                );
             }
         }
         assert_eq!(view.access_intent(), AccessIntent::BulkScan);

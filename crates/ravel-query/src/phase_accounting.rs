@@ -1154,6 +1154,70 @@ mod tests {
         assert_eq!(snap.total(), 127);
     }
 
+    /// `max_bytes_scanned` and `max_s3_requests` read a total over the phases,
+    /// so spend charged to `rollup` alone must reach both: 4 GETs of 100 bytes
+    /// each are in every pooled total, refused one byte or one request below
+    /// their sum and admitted at it.
+    ///
+    /// Flip-line proof: in [`PhaseAccountingSnapshot::pooled`], skip `Rollup`
+    /// and the request figure reads 0; keep its requests but drop its bytes
+    /// and the byte figure reads 0.
+    #[test]
+    fn the_rollup_phase_counts_toward_every_budget() {
+        use crate::config::{ByteLimit, RequestLimit};
+        use crate::engine::{LiveQueryAccounting, bytes_scanned_exceeded};
+        use crate::error::QueryError;
+        use crate::segment_admission::request_budget_exceeded;
+
+        let charge = |handles: &PhaseAccounting| {
+            for _ in 0..4 {
+                handles.rollup().record_s3_request(AccountedOp::Get);
+                handles.rollup().add_s3_bytes(AccountedOp::Get, 100);
+            }
+        };
+        let handles = PhaseAccounting::new();
+        let live = LiveQueryAccounting::new();
+        live.install(&handles);
+        charge(&handles);
+        let shared = QueryAccounting::new();
+        let pooled_over = PhaseAccounting::pooled_over(&shared);
+        charge(&pooled_over);
+
+        for (total, figures) in [
+            ("snapshot().pooled()", handles.snapshot().pooled()),
+            ("pooled_snapshot()", handles.pooled_snapshot()),
+            ("pooled_over", pooled_over.pooled_snapshot()),
+            ("the shared counter", shared.snapshot()),
+            ("LiveQueryAccounting", live.snapshot()),
+        ] {
+            let (requests, bytes) = (figures.total_s3_requests(), figures.total_s3_bytes());
+            assert_eq!((requests, bytes), (4, 400), "{total}");
+            assert!(
+                matches!(
+                    bytes_scanned_exceeded(bytes, ByteLimit::Bounded(399)),
+                    Some(QueryError::TooManyBytesScanned {
+                        scanned: 400,
+                        max: 399
+                    })
+                ),
+                "{total}"
+            );
+            assert!(bytes_scanned_exceeded(bytes, ByteLimit::Bounded(400)).is_none());
+            assert!(
+                matches!(
+                    request_budget_exceeded(requests, RequestLimit::Bounded(3)),
+                    Some(QueryError::RequestBudgetExceeded {
+                        requests: 4,
+                        max: 3,
+                        ..
+                    })
+                ),
+                "{total}"
+            );
+            assert!(request_budget_exceeded(requests, RequestLimit::Bounded(4)).is_none());
+        }
+    }
+
     #[test]
     fn phase_accessor_matches_named_accessor() {
         let phase = PhaseAccounting::new();

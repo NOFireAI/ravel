@@ -566,8 +566,114 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
+            vec![
+                "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+            ]
         );
+    }
+
+    /// One phase charged at a time, over [`QueryPhase::ALL`]: every total a
+    /// statement takes over the phases holds that phase's own figures, and
+    /// `stats.phases` and `stats.ioShape` show them on that phase's entry and
+    /// zeros on the rest.
+    ///
+    /// FLIP: drop `rollup` from `PhaseAccountingSnapshot::saturating_add` and
+    /// the statement total reads zero at `rollup`.
+    #[test]
+    fn every_phase_is_in_every_total() {
+        use crate::executor::TargetSignal;
+        use crate::statement_accounting::{StatementAccounting, add_phases};
+        use ravel_query::io_shape::{IoBudgets, IoShapePermits, statement_io_shape};
+
+        for phase in QueryPhase::ALL {
+            let name = phase.name();
+            let statement = StatementAccounting::new();
+            let handle = statement.lane(TargetSignal::Logs).phase(phase);
+            for (op, requests, bytes) in [
+                (AccountedOp::Get, 2, 1_001),
+                (AccountedOp::List, 3, 0),
+                (AccountedOp::Head, 5, 0),
+            ] {
+                for _ in 0..requests {
+                    handle.record_s3_request(op);
+                }
+                handle.add_s3_bytes(op, bytes);
+            }
+            handle.add_s3_get_extra_requests(7);
+            let want = handle.snapshot();
+
+            // The totals.
+            let snapshot = statement.snapshot();
+            assert_eq!(*snapshot.phase(phase), want, "{name}: statement phase");
+            assert_eq!(snapshot.pooled(), want, "{name}: snapshot().pooled()");
+            assert_eq!(statement.pooled_snapshot(), want, "{name}: pooled total");
+            assert_eq!(
+                add_phases(&snapshot, &snapshot).pooled(),
+                want.saturating_add(&want),
+                "{name}: two attempts"
+            );
+
+            // `stats.phases`.
+            let entries = phase_costs_json(&snapshot.into());
+            assert_eq!(entries.len(), QueryPhase::ALL.len(), "{name}");
+            for (entry, of) in entries.iter().zip(QueryPhase::ALL) {
+                let charged = u64::from(of == phase);
+                assert_eq!(entry["phase"].as_str(), Some(of.name()));
+                for (key, figure) in [
+                    ("s3GetRequests", 2),
+                    ("s3GetHttpRequests", 9),
+                    ("s3GetWireBytes", 1_001),
+                    ("s3ListRequests", 3),
+                    ("s3HeadRequests", 5),
+                ] {
+                    assert_eq!(
+                        entry[key].as_u64(),
+                        Some(figure * charged),
+                        "{name}: {key} on {}",
+                        of.name()
+                    );
+                }
+            }
+
+            // `stats.ioShape`, with a discarded attempt of the same spend.
+            let report = io_report_json(&IoShapeReport::new(
+                statement_io_shape(
+                    &snapshot,
+                    &snapshot,
+                    IoShapePermits {
+                        resolve: 1,
+                        fetch: 1,
+                    },
+                ),
+                IoBudgets::derive(
+                    &ravel_query::IoBudgetConfig::default(),
+                    ravel_query::RequestLimit::Bounded(10),
+                    1,
+                ),
+            ));
+            let shape = report["phases"].as_array().expect("phases");
+            assert_eq!(shape.len(), QueryPhase::ALL.len(), "{name}");
+            for (key, figure) in [
+                ("requests", 20),
+                ("wireBytes", 2_002),
+                ("retriedRequests", 10),
+                ("retriedWireBytes", 1_001),
+            ] {
+                assert_eq!(
+                    report["totals"][key].as_u64(),
+                    Some(figure),
+                    "{name}: ioShape total {key}"
+                );
+                for (entry, of) in shape.iter().zip(QueryPhase::ALL) {
+                    assert_eq!(
+                        entry[key].as_u64(),
+                        Some(figure * u64::from(of == phase)),
+                        "{name}: ioShape {key} on {}",
+                        of.name()
+                    );
+                }
+            }
+        }
     }
 
     /// A query's per-phase requests and bytes sum back to the pooled total
@@ -1204,7 +1310,9 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
+            [
+                "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+            ]
         );
         let mut phase_keys = figure_keys.clone();
         phase_keys.insert("phase");

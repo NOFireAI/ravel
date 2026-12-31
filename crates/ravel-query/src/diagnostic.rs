@@ -657,7 +657,7 @@ mod tests {
         assert!(four <= MAX_DIAGNOSTIC_RECORD_BYTES, "{four} bytes: {json}");
         assert!(five > MAX_DIAGNOSTIC_RECORD_BYTES, "{five} bytes with five");
         // The figures docs/query-engine.md states.
-        assert_eq!((four, five), (14_455, 16_807));
+        assert_eq!((four, five), (15_796, 18_342));
 
         // (b) u64::MAX omitted before: 4 listed, the count saturated.
         let record = worst_case_record(worst, u64::MAX);
@@ -669,7 +669,7 @@ mod tests {
         );
         let four = bytes(&json);
         let five = bytes(&record.to_json_listing(MIN_RECORD_FANOUT_SLICES + 1));
-        assert_eq!((four, five), (14_474, 16_826));
+        assert_eq!((four, five), (15_815, 18_361));
     }
 
     /// Issue #4818: 8 ordinary entries, beside the rest of the record at its
@@ -686,12 +686,14 @@ mod tests {
         )
         .expect("entry serializes");
         // The figures docs/query-engine.md states.
-        assert_eq!((entry, bytes(&json)), (698, 10_639));
+        assert_eq!((entry, bytes(&json)), (698, 11_204));
     }
 
     /// Entries 0 and 1 ordinary, 2 to 6 at their worst case, 7 to 11
     /// ordinary, entry 1 replaced by `tuned` when that is `Some`. The ledger
-    /// is zero and nothing is unattributed, which leaves room to tune.
+    /// is zero, nothing is unattributed, the record's `fetch` and `rollup`
+    /// phases are zero and no slice reports `rollup`, which leaves room to
+    /// tune.
     fn prefix_record(tuned: Option<crate::timings::SliceEntry>) -> QueryDiagnosticRecord {
         let mut slices: Vec<_> = (0..12)
             .map(|index| match index {
@@ -705,14 +707,23 @@ mod tests {
         if let Some(tuned) = tuned {
             slices[1] = tuned;
         }
+        for report in slices.iter_mut().filter_map(|slice| slice.report.as_mut()) {
+            report.phases[QueryPhase::Rollup.index()] = None;
+        }
         let mut record = worst_case_record(slices, 0);
         record.unattributed = UnattributedGets::default();
+        record.phases.fetch = QueryAccountingSnapshot::default();
+        record.phases.rollup = QueryAccountingSnapshot::default();
+        for phase in [QueryPhase::Fetch, QueryPhase::Rollup] {
+            record.timings.phases[phase.index()] = PhaseTimes::default();
+        }
         record.timings.fanout.as_mut().expect("fanout").ledger =
             crate::timings::FanoutLedger::default();
         record
     }
 
-    /// Entry 1 with every figure at `u64::MAX`, every phase reported, status
+    /// Entry 1 with every figure at `u64::MAX`, every phase reported until
+    /// [`prefix_record`] takes `rollup` out, status
     /// `ok` and an ASCII worker name of `control` bytes 0x01, which JSON
     /// escapes to six bytes each, then `plain` bytes `w`.
     fn tuned_slice(control: usize, plain: usize) -> crate::timings::SliceEntry {
@@ -736,7 +747,7 @@ mod tests {
         let sizes: Vec<usize> = (0..=12)
             .map(|k| bytes(&record.to_json_listing(k)))
             .collect();
-        assert_eq!((sizes[6], sizes[7]), (15_390, 17_723));
+        assert_eq!((sizes[6], sizes[7]), (15_429, 17_762));
         for (k, size) in sizes.iter().enumerate() {
             assert_eq!(predicted(&record, k), *size, "{k} listed");
         }
@@ -759,17 +770,17 @@ mod tests {
         );
 
         // The exact boundary. Entry 1 at its largest figures with an empty
-        // worker name leaves 146 bytes of slack at 6 listed, more than 127
-        // plain bytes fill, so its 26-byte ASCII name is 24 control bytes
-        // (144 serialized) and 2 plain ones.
+        // worker name leaves 107 bytes of slack at 6 listed. Its 22-byte ASCII
+        // name is 17 control bytes (102 serialized) and 5 plain ones, so the
+        // fit counts the escaped length.
         let untuned = bytes(&prefix_record(Some(tuned_slice(0, 0))).to_json_listing(6));
-        assert_eq!(untuned, 16_238);
-        let exact = prefix_record(Some(tuned_slice(24, 2)));
+        assert_eq!(untuned, 16_277);
+        let exact = prefix_record(Some(tuned_slice(17, 5)));
         let json = exact.to_json();
         assert_eq!(bytes(&json), MAX_DIAGNOSTIC_RECORD_BYTES);
         assert_eq!(listed(&json), (0..6).collect::<Vec<_>>());
         // One byte more on that name: 5 listed.
-        let over = prefix_record(Some(tuned_slice(24, 3)));
+        let over = prefix_record(Some(tuned_slice(17, 6)));
         let json = over.to_json();
         assert_eq!(listed(&json), (0..5).collect::<Vec<_>>());
         assert_eq!(json["timings"]["fanout"]["slicesOmitted"].as_u64(), Some(7));

@@ -9112,18 +9112,19 @@ mod tests {
                                 serde_json::json!([{"metric": {}, "value": [0, count.to_string()]}])
                             };
                             let n = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                            let phases: Vec<serde_json::Value> =
-                                ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
-                                    .into_iter()
-                                    .map(|phase| {
-                                        serde_json::json!({
-                                            "phase": phase,
-                                            "s3GetRequests": n,
-                                            "s3GetWireBytes": 100 * n,
-                                            "s3ListRequests": 0,
-                                        })
-                                    })
-                                    .collect();
+                            let phases: Vec<serde_json::Value> = [
+                                "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup",
+                            ]
+                            .into_iter()
+                            .map(|phase| {
+                                serde_json::json!({
+                                    "phase": phase,
+                                    "s3GetRequests": n,
+                                    "s3GetWireBytes": 100 * n,
+                                    "s3ListRequests": 0,
+                                })
+                            })
+                            .collect();
                             (
                                 axum::http::StatusCode::OK,
                                 axum::Json(serde_json::json!({
@@ -9357,7 +9358,9 @@ mod tests {
                     .collect();
                 assert_eq!(
                     phases,
-                    ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"],
+                    [
+                        "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+                    ],
                     "{name}"
                 );
                 assert_eq!(got["segmentsFetched"], call, "{name}: {got}");

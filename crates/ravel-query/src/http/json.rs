@@ -1763,6 +1763,181 @@ mod tests {
         }
     }
 
+    /// Charges every counter a phase's total or rendered entry reads, each at
+    /// its own figure: 2 GETs, 3 LISTs and 5 HEADs, 1,001 GET bytes.
+    fn charge_every_counter(handle: &ravel_types::accounting::QueryAccounting) {
+        for (op, requests, bytes) in [
+            (AccountedOp::Get, 2, 1_001),
+            (AccountedOp::List, 3, 37),
+            (AccountedOp::Head, 5, 41),
+        ] {
+            for _ in 0..requests {
+                handle.record_s3_request(op);
+            }
+            handle.add_s3_bytes(op, bytes);
+        }
+        handle.add_s3_get_extra_requests(7);
+        handle.record_cache_hit();
+        handle.record_cache_miss();
+        handle.record_cache_miss();
+        handle.add_cache_bytes(11);
+        handle.add_late_served_bytes(13);
+        handle.add_decompressed_bytes(17);
+        handle.add_segments_opened(19);
+        handle.add_series_matched(23);
+        handle.add_bytes_reused(29);
+    }
+
+    /// One phase charged at a time, over [`QueryPhase::ALL`]: every total this
+    /// crate takes over the phases equals that phase's own figures, and every
+    /// rendered block shows them on that phase's entry and zeros on the rest.
+    ///
+    /// Flip-line proof: in `PhaseAccountingSnapshot::pooled`, fold over
+    /// `QueryPhase::ALL[..6]` and the first assertion fails at `rollup`.
+    #[test]
+    fn every_phase_is_in_every_total() {
+        use super::super::receipt::{Read, Run};
+        use crate::engine::{LiveQueryAccounting, combine_phase_accounting};
+        use crate::io_shape::{IoShapePermits, statement_io_shape};
+        use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter};
+        use ravel_logseg::AttrValue;
+        use ravel_maintain::receipt::{ReceiptOutcome, WindowBasis};
+        use ravel_types::accounting::QueryAccounting;
+
+        let alone = QueryAccounting::new();
+        charge_every_counter(&alone);
+        let want = alone.snapshot();
+        assert_eq!(
+            (want.total_s3_requests(), want.total_s3_bytes()),
+            (10, 1_079)
+        );
+
+        for phase in QueryPhase::ALL {
+            let name = phase.name();
+            let handles = PhaseAccounting::new();
+            charge_every_counter(handles.phase(phase));
+            let snapshot = handles.snapshot();
+
+            // The totals.
+            assert_eq!(snapshot.pooled(), want, "{name}: snapshot().pooled()");
+            assert_eq!(handles.pooled_snapshot(), want, "{name}: pooled_snapshot()");
+            let shared = QueryAccounting::new();
+            let pooled_over = PhaseAccounting::pooled_over(&shared);
+            charge_every_counter(pooled_over.phase(phase));
+            assert_eq!(shared.snapshot(), want, "{name}: the shared counter");
+            assert_eq!(pooled_over.pooled_snapshot(), want, "{name}: pooled_over");
+            let twice = want.saturating_add(&want);
+            let combined = combine_phase_accounting(&snapshot, &snapshot);
+            assert_eq!(*combined.phase(phase), twice, "{name}: combined phase");
+            assert_eq!(combined.pooled(), twice, "{name}: combined total");
+            let live = LiveQueryAccounting::new();
+            live.install(&handles);
+            assert_eq!(live.snapshot(), want, "{name}: live total");
+            assert_eq!(live.phase_snapshot(), snapshot, "{name}: live phases");
+            let wire = PhaseWireByteCounter::new();
+            wire.record(phase, 1_001);
+            let wire = wire.snapshot();
+            assert_eq!((wire.total(), wire.total_requests()), (1_001, 1), "{name}");
+            let permits = IoShapePermits {
+                resolve: 1,
+                fetch: 1,
+            };
+            let totals = statement_io_shape(&snapshot, &snapshot, permits).totals;
+            assert_eq!(
+                (totals.requests(), totals.wire_bytes),
+                (20, 2_002),
+                "{name}: I/O shape"
+            );
+            assert_eq!(
+                (totals.retried_requests, totals.retried_wire_bytes),
+                (10, 1_001),
+                "{name}: I/O shape, discarded share"
+            );
+
+            // `stats.phases` and `stats.accounting`.
+            let stats = crate::QueryStats {
+                accounting: snapshot.pooled(),
+                phase_accounting: snapshot,
+                ..Default::default()
+            };
+            let receipt = Run::new(
+                WindowBasis::Request,
+                None,
+                None,
+                &crate::RequestBudgets::default().clamp(&crate::EngineConfig::default()),
+            );
+            let split = receipt
+                .receipt(ReceiptOutcome::Ok, Some(&Read::of(&stats)), &snapshot, None)
+                .attrs();
+            let total = receipt
+                .receipt(ReceiptOutcome::Error, None, &snapshot, None)
+                .attrs();
+            let rendered = serde_json::to_value(QueryStatsJson::from(stats)).expect("serializes");
+            let entries = rendered["phases"].as_array().expect("phases is an array");
+            assert_eq!(entries.len(), QueryPhase::ALL.len(), "{name}");
+            for (entry, of) in entries.iter().zip(QueryPhase::ALL) {
+                let charged = u64::from(of == phase);
+                assert_eq!(
+                    *entry,
+                    serde_json::json!({
+                        "phase": of.name(),
+                        "s3GetRequests": 2 * charged,
+                        "s3GetWireBytes": 1_001 * charged,
+                        "s3ListRequests": 3 * charged,
+                        "cacheHits": charged,
+                        "cacheMisses": 2 * charged,
+                        "cacheServedBytes": 11 * charged,
+                        "lateServedBytes": 13 * charged,
+                        "decompressedOutputBytes": 17 * charged,
+                        "reusedRegionBytes": 29 * charged,
+                        "segmentsOpened": 19 * charged,
+                        "seriesMatched": 23 * charged,
+                    }),
+                    "{name}: stats.phases"
+                );
+            }
+            let accounting = &rendered["accounting"];
+            for (key, figure) in [
+                ("s3GetRequests", 2),
+                ("s3GetBytes", 1_001),
+                ("s3ListRequests", 3),
+                ("s3HeadRequests", 5),
+                ("cacheBytes", 11),
+            ] {
+                assert_eq!(accounting[key].as_u64(), Some(figure), "{name}: {key}");
+            }
+
+            // The audit receipt: the split of a run that answered, the one
+            // total of a run that failed.
+            let cost = |attrs: &[(String, AttrValue)], key: &str| {
+                attrs.iter().find_map(|(name, value)| match value {
+                    AttrValue::Str(text) if *name == format!("query.cost.{key}") => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+            };
+            for of in QueryPhase::ALL {
+                let figures = if of == phase {
+                    "get=2,list=3,head=5,wire_bytes=1001,retried=0,retried_wire_bytes=0"
+                } else {
+                    "get=0,list=0,head=0,wire_bytes=0,retried=0,retried_wire_bytes=0"
+                };
+                assert_eq!(
+                    cost(&split, of.name()).as_deref(),
+                    Some(figures),
+                    "{name}: receipt key {}",
+                    of.name()
+                );
+            }
+            assert_eq!(
+                cost(&total, "total").as_deref(),
+                Some("get=2,list=3,head=5,wire_bytes=1001"),
+                "{name}: receipt total"
+            );
+        }
+    }
+
     #[test]
     fn phase_accounting_renders_all_seven_phases_exactly_once() {
         // ACCEPTANCE TEST (issue #935). `PhaseAccounting` splits every
@@ -1791,13 +1966,17 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"]
+            vec![
+                "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"
+            ]
         );
 
         // Each name appears exactly once. A figure emitted twice is as much a
         // defect as one emitted wrong: a consumer summing the array would
         // double-count that phase.
-        for want in ["resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup"] {
+        for want in [
+            "resolve", "plan", "probe", "scan", "keyIndex", "fetch", "rollup",
+        ] {
             assert_eq!(
                 names.iter().filter(|n| **n == want).count(),
                 1,
