@@ -716,9 +716,9 @@ rather than refused; see "Bootstrap keys" below.
 A process that serves ingest and runs no maintenance loop (`--mode gateway`, and
 `--mode all` with `--disable-maintenance`) writes one small record of its own at
 `sys/gateway/workers/<process_id>` (ADR-5812 decision 4): at start, every 60 s,
-and once more with a drained stamp on a planned stop. The maintain process that
-owns the unit named by the prefix deletes a record 6 minutes after its last
-write. No process reads the record yet.
+and once more with a drained stamp on a planned stop. The maintaining process
+that owns the unit named by the prefix deletes a record once its last write is
+more than 6 minutes old. No process reads the record yet.
 
 The templates carry the grants. An operator with hand-written policies adds these
 three before the gateways are upgraded to a release that writes the record:
@@ -752,8 +752,8 @@ deployment key (`--tenant-hash-key-file`):
   the MAC against, and shows the row as unverified and without the block's
   values.
 
-Read an unverified row as a claim and not as a fact. No process acts on these
-records.
+Read an unverified row as a claim and not as a fact. No process decides anything
+from what a record says.
 
 ### Which credential each `ravel-cli` command takes
 

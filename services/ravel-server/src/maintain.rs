@@ -2939,10 +2939,10 @@ pub async fn reap_gateway_worker_records(
 ///
 /// Before discovery the cycle runs the two one-per-deployment registry reaps
 /// ([`reap_query_worker_heartbeats`], [`reap_gateway_worker_records`]), each
-/// gated on this process owning it and judged at the caller's injected `clock`. Every tenant tick reads that same
-/// clock ([`run_tick_with_clock`]), so the running service passes the real
-/// [`WallClock`] and a test's clock governs every time-gated decision in the
-/// cycle.
+/// gated on this process owning it and judged at the caller's injected `clock`.
+/// Every tenant tick reads that same clock ([`run_tick_with_clock`]), so the
+/// running service passes the real [`WallClock`] and a test's clock governs
+/// every time-gated decision in the cycle.
 ///
 /// `refold`, when given, is passed to every tenant tick
 /// ([`run_tick_with_refold`]); the running service gives one only when its

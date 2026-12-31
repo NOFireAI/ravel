@@ -748,9 +748,9 @@ They take over its units in the cycles that follow.
 
 A process that serves ingest and runs no maintenance loop marks its record under
 `sys/gateway/workers/` as drained too, after the drain has waited for its
-listeners and flushed its ingest data. That write has at most a tenth of `--shutdown-timeout`,
-runs beside the rest of the drain, and is skipped when the drain has no time
-left.
+listeners and flushed its ingest data. That write has at most a tenth of
+`--shutdown-timeout`, runs beside the rest of the drain, and is skipped when the
+drain has no time left.
 
 At the shipped defaults, the worst case from SIGTERM to exit is `32.5s`:
 

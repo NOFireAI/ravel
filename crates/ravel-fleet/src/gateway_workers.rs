@@ -13,8 +13,8 @@
 //! [`crate::query_workers`] list their own prefixes, and reject a gateway record
 //! copied under either.
 //!
-//! `ravel-server` writes it and, in the maintain process that owns the unit named
-//! by the prefix, reaps it. No process reads it yet.
+//! `ravel-server` writes it and, in the maintaining process that owns the unit
+//! named by the prefix, reaps it. No process reads it yet.
 //!
 //! # Record authentication
 //!

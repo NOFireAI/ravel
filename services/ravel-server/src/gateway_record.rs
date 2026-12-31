@@ -2,8 +2,8 @@
 //! decision 4): a task with live stamps, and [`GatewayHeartbeat::drain`], which
 //! the shutdown sequence calls once, with the drained stamp.
 //!
-//! No other process acts on the record, so nothing here can fail a start, a
-//! request or a shutdown: every outcome is a log line.
+//! Nothing is decided from what the record says, so nothing here can fail a
+//! start, a request or a shutdown: a failure is a log line.
 //!
 //! As for the maintain record, the store can still apply an attempt its client
 //! gave up on, and so a live stamp over the drained one. The record is then
@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-/// How the last heartbeat PUT went. A warning is logged when it changes.
+/// How the last heartbeat PUT went. A line is logged when it changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Written,
