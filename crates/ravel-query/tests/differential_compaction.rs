@@ -15,7 +15,7 @@
 //! The comparison uses an in-test dedup oracle that is a deterministic
 //! function of the per-(series, timestamp) candidate multiset under the
 //! ADR-0010 §5 total order `(created_unix_ns, writer_epoch, writer_seq,
-//! in-page index)` then value bits (exactly `engine::is_greater`). Because
+//! in-page index)` then value bits (exactly `ravel_query::serves_over`). Because
 //! it is a pure function of that multiset, equal fetched candidate sets
 //! yield equal outputs and unequal ones do not: it proves the fetcher's
 //! per-run L1 emission and the resolver's include-parts/exclude-inputs

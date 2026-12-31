@@ -439,12 +439,26 @@ pub struct RunEntry {
 /// writer_seq, in_page_index)`, greatest wins. Every object an L0 flush or a
 /// v6 verbatim compaction produces omits these columns entirely; the run-wide
 /// provenance on [`RunEntry`] plus array position reconstructs the key there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SampleProvenance {
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
     pub in_page_index: u32,
+}
+
+impl SampleProvenance {
+    /// The key as the plain tuple the merge's comparison uses. Field order
+    /// here IS the comparison order, so the tuple is a reordering-free
+    /// projection.
+    pub fn as_tuple(&self) -> (i64, u64, u64, u32) {
+        (
+            self.created_unix_ns,
+            self.writer_epoch,
+            self.writer_seq,
+            self.in_page_index,
+        )
+    }
 }
 
 /// A decoded v4 SERIES_META entry: `entry` is the folded per-series view

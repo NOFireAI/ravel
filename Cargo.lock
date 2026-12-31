@@ -5297,6 +5297,7 @@ dependencies = [
  "promql-parser",
  "proptest",
  "ravel-memory",
+ "ravel-segment",
  "ravel-types",
  "regex",
  "thiserror",

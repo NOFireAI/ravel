@@ -5,7 +5,6 @@
 mod cache_correctness;
 mod config;
 pub mod count_index_read;
-mod dedup_order;
 mod diagnostic;
 pub mod distrib;
 mod engine;
@@ -45,7 +44,6 @@ pub use config::{
     derive_max_s3_requests_for, fold_lag_tail_threshold, healthy_tail_max, request_budget_parts,
     resolve_logs_fetch,
 };
-pub use dedup_order::{DedupKey, serves_over};
 pub use diagnostic::{
     MAX_DIAGNOSTIC_RECORD_BYTES, NoopQueryDiagnosticSink, QueryDiagnosticGuard,
     QueryDiagnosticRecord, QueryDiagnosticSink, QueryEndpoint, parse_query_id, query_id_hex,
@@ -92,6 +90,8 @@ pub use query_admission::{
     QueryAdmissionController, QueryConcurrencyLimit, QueryPermit, QueryRejected,
     query_admission_snapshot_key, reconcile_query_admission_once,
 };
+/// The duplicate-sample order, which lives with the merge that applies it.
+pub use ravel_segment::merge::{DedupKey, serves_over};
 pub use refetch::{
     REFETCH_MAX_INTERVALS, REFETCH_MAX_INTERVALS_PER_OBJECT, RefetchCause, RefetchCounts,
     RefetchPartition, RefetchScope, RefetchTracker,

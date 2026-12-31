@@ -1116,37 +1116,17 @@ pub(crate) mod ram_recheck_seam {
 /// greatest wins.
 ///
 /// A run whose samples all came from the same write shares the first three
-/// elements and derives the fourth from array position, which is what every
-/// object in existence carries and what the run-wide provenance fields on
+/// elements and derives the fourth from array position, which is what the
+/// run-wide provenance fields on
 /// [`FetchedSeries`]/[`FetchedSeriesSoa`]/[`FetchedHistogramSeries`] express.
 /// This type exists for the shape those fields cannot express: a run that
 /// merged several inputs' samples, where each sample keeps the provenance of
 /// the write it came from and array position no longer reconstructs the fourth
-/// element (ADR-0092 "Why 11.46 is not the target", decision 1). Issue #315
-/// makes L1 compaction emit it. The scan-time erasure mask also gives a
-/// run-wide run this shape when it drops samples, so every survivor keeps the
-/// key its original position implied (`erasure::compact_parallel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SamplePriority {
-    pub created_unix_ns: i64,
-    pub writer_epoch: u64,
-    pub writer_seq: u64,
-    pub in_page_index: u32,
-}
-
-impl SamplePriority {
-    /// The key as the plain tuple the merge's comparison uses. Field order
-    /// here IS the comparison order, so the tuple is a reordering-free
-    /// projection.
-    pub fn as_tuple(&self) -> (i64, u64, u64, u32) {
-        (
-            self.created_unix_ns,
-            self.writer_epoch,
-            self.writer_seq,
-            self.in_page_index,
-        )
-    }
-}
+/// element (ADR-0092 "Why 11.46 is not the target", decision 1). The scan-time
+/// erasure mask also gives a run-wide run this shape when it drops samples, so
+/// every survivor keeps the key its original position implied
+/// (`erasure::compact_parallel`).
+pub use ravel_segment::SampleProvenance as SamplePriority;
 
 /// One matched series' decoded samples plus the provenance fields needed for
 /// cross-segment duplicate-sample resolution (docs/catalog-and-mvcc.md).
@@ -4142,17 +4122,6 @@ impl SegmentFetcher {
     }
 }
 
-/// Maps one segment [`SampleProvenance`] to the query merge's
-/// [`SamplePriority`]; the four fields are the same comparison tuple.
-fn to_sample_priority(p: &SampleProvenance) -> SamplePriority {
-    SamplePriority {
-        created_unix_ns: p.created_unix_ns,
-        writer_epoch: p.writer_epoch,
-        writer_seq: p.writer_seq,
-        in_page_index: p.in_page_index,
-    }
-}
-
 /// The per-sample priority column for one L1 run (one emission unit per run):
 /// `Some` when the catalog carried the optional provenance columns for that
 /// run, `None` (the common shape) when the run keeps its run-wide provenance.
@@ -4162,10 +4131,7 @@ fn run_priority_column(
     provenance: &[Option<Vec<SampleProvenance>>],
     run_index: usize,
 ) -> Option<Vec<SamplePriority>> {
-    provenance
-        .get(run_index)
-        .and_then(|opt| opt.as_ref())
-        .map(|col| col.iter().map(to_sample_priority).collect())
+    provenance.get(run_index).cloned().flatten()
 }
 
 /// The per-sample priority column for an L0 emission unit (one series, runs
@@ -4182,7 +4148,7 @@ fn concat_priority_column(
     }
     let mut out = Vec::new();
     for col in provenance.iter().flatten() {
-        out.extend(col.iter().map(to_sample_priority));
+        out.extend_from_slice(col);
     }
     Some(out)
 }
