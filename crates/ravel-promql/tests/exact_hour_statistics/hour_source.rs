@@ -295,9 +295,9 @@ impl SeriesSource for HoursSource {
         let inside = |ts: i64| window.start_ns <= ts && ts <= window.end_ns;
         Ok(self
             .matched(matchers)
-            .map(|s| SeriesData {
-                labels: s.labels.clone(),
-                samples: (s.floats.iter().filter(|p| inside(p.ts_ns)).copied()).collect(),
+            .map(|s| {
+                let samples = s.floats.iter().filter(|p| inside(p.ts_ns)).copied();
+                SeriesData::cumulative(s.labels.clone(), samples.collect())
             })
             .collect())
     }
@@ -311,9 +311,9 @@ impl SeriesSource for HoursSource {
         let inside = |ts: i64| window.start_ns <= ts && ts <= window.end_ns;
         Ok(self
             .matched(matchers)
-            .map(|s| HistogramSeriesData {
-                labels: s.labels.clone(),
-                samples: (s.histograms.iter().filter(|p| inside(p.ts_ns)).cloned()).collect(),
+            .map(|s| {
+                let samples = s.histograms.iter().filter(|p| inside(p.ts_ns)).cloned();
+                HistogramSeriesData::cumulative(s.labels.clone(), samples.collect())
             })
             .collect())
     }
