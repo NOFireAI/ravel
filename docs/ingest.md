@@ -306,7 +306,9 @@ this order:
    store recovers, such a write still waits for that read's store request to
    be answered or time out.
 
-Writes that wait for one read go on in the order they arrived.
+Writes that wait for one read are woken in the order they arrived. On
+ravel-server's multi-thread runtime they can still reach the shards in another
+order, as any concurrent writes can.
 
 The horizon does not depend on why the read is missing: a read that failed and
 one that has not answered leave the router with the same cached view and the

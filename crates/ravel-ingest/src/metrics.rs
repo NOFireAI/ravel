@@ -1373,7 +1373,7 @@ impl IngestMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One flush routed on a last-known-good provisioning view inside the
+    /// One write routed on a last-known-good provisioning view inside the
     /// bounded grace window (ADR-0052 degraded-safe fallback).
     pub(crate) fn record_grace_extended_stale_flush(&self) {
         self.grace_extended_stale_flushes
