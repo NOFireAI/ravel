@@ -446,6 +446,18 @@ fn mixed_temporality_warning(labels: &LabelSet) -> String {
     )
 }
 
+/// How many series the mixed-temporality warnings of one query name. One more
+/// warning counts the rest.
+pub(crate) const MAX_NAMED_MIXED_SERIES: usize = 10;
+
+/// The warning for the `unnamed` series past [`MAX_NAMED_MIXED_SERIES`].
+fn more_mixed_temporality_warning(unnamed: usize) -> String {
+    format!(
+        "no value for {unnamed} more series for the same reason: both cumulative and delta \
+         samples where they are evaluated"
+    )
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -614,8 +626,8 @@ pub struct QueryWindow {
     /// Whether a selector evaluated since [`Self::tracking_delta_reads`] last
     /// cleared it found a live delta sample in the window it evaluated.
     read_delta: Cell<bool>,
-    /// The series [`Self::warn_mixed_temporality`] has named, so that a series
-    /// mixed at many steps costs one lookup at each.
+    /// The series that had no value at some step because both temporalities met
+    /// there. [`Self::into_annotations`] makes the warnings from them.
     mixed_series: RefCell<HashSet<LabelSet>>,
 }
 
@@ -695,7 +707,7 @@ impl QueryWindow {
 
     /// The temporality by whose rule a range function reduces a window of the
     /// series `labels`, from the classification of the window's live samples.
-    /// A window holding both is not reduced: `None`, with a warning naming the
+    /// A window holding both is not reduced: `None`, with a warning for the
     /// series (ADR-5698 decision 7). Every range function reduction, instant
     /// and range, float and histogram, decides here.
     pub(crate) fn one_temporality(
@@ -710,11 +722,27 @@ impl QueryWindow {
     }
 
     fn warn_mixed_temporality(&self, labels: &LabelSet) {
-        let mut named = self.mixed_series.borrow_mut();
-        if !named.contains(labels) {
-            named.insert(labels.clone());
-            self.warn(mixed_temporality_warning(labels));
+        let mut mixed = self.mixed_series.borrow_mut();
+        if !mixed.contains(labels) {
+            mixed.insert(labels.clone());
         }
+    }
+
+    /// The annotations of a finished evaluation. The mixed-temporality warnings
+    /// name the first series in label order, so that the choice depends on
+    /// neither the order of evaluation nor the endpoint.
+    fn into_annotations(self) -> Annotations {
+        let mut annotations = self.annotations.into_inner();
+        let mut mixed: Vec<LabelSet> = self.mixed_series.into_inner().into_iter().collect();
+        mixed.sort_unstable_by(|a, b| a.iter().cmp(b.iter()));
+        for labels in mixed.iter().take(MAX_NAMED_MIXED_SERIES) {
+            annotations.add_warning(mixed_temporality_warning(labels));
+        }
+        let unnamed = mixed.len().saturating_sub(MAX_NAMED_MIXED_SERIES);
+        if unnamed > 0 {
+            annotations.add_warning(more_mixed_temporality_warning(unnamed));
+        }
+        annotations
     }
 
     pub(crate) fn may_ask_hours(&self) -> bool {
@@ -1027,7 +1055,7 @@ impl Evaluator {
         let t_ns = ms_to_ns(t_ms)?;
         let ctx = QueryWindow::new(t_ns, t_ns, self.max_total_eval_points, self.deadline, None);
         let value = self.eval_expr(source, &expr, t_ns, &ctx)?;
-        Ok((value, ctx.annotations.into_inner()))
+        Ok((value, ctx.into_annotations()))
     }
 
     /// Evaluate `query` as an instant vector at `t_ms`.
@@ -1105,7 +1133,7 @@ impl Evaluator {
         step_ms: i64,
     ) -> Result<(RangeValue, Annotations), Error> {
         let (value, ctx) = self.eval_range_in_window(source, query, start_ms, end_ms, step_ms)?;
-        Ok((value, ctx.annotations.into_inner()))
+        Ok((value, ctx.into_annotations()))
     }
 
     /// [`Self::eval_range_hist_annotated`]'s body, returning the whole query
@@ -4132,7 +4160,7 @@ mod tests {
         match evaluator.eval_range_in_window(source, query, start_ms, end_ms, step_ms) {
             Ok((value, ctx)) => {
                 let stats = ctx.selector_cache_stats();
-                (Ok((value, ctx.annotations.into_inner())), stats)
+                (Ok((value, ctx.into_annotations())), stats)
             }
             Err(e) => (Err(e), None),
         }

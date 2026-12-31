@@ -11,7 +11,9 @@ use ravel_segment::merge::Temporality::{self, Cumulative, Delta};
 use ravel_segment::merge::TemporalityRuns;
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, TimeRange};
 
-use crate::eval::{Annotations, Error, Evaluator, RangeValue, STALE_NAN_BITS, Value};
+use crate::eval::{
+    Annotations, Error, Evaluator, MAX_NAMED_MIXED_SERIES, RangeValue, STALE_NAN_BITS, Value,
+};
 use crate::histogram::{CUSTOM_BUCKETS_SCALE, FloatHistogram, ResetHint, Span};
 use crate::hour_stats::{HourAnswer, HourRequest, HourSource};
 use crate::source::{
@@ -430,6 +432,37 @@ fn other_functions_read_the_stored_values_of_a_delta_series() {
             at(&of(Cumulative), &query, 300),
             "{query}"
         );
+    }
+}
+
+/// The series past the cap are counted in one warning. The source holds them in
+/// reverse label order, and the named ones are the first in label order.
+#[test]
+fn mixed_temporality_warnings_name_ten_series_and_count_the_rest() {
+    assert_eq!(MAX_NAMED_MIXED_SERIES, 10);
+    let evaluator = Evaluator::new();
+    let samples = [(100, 1.0, Cumulative), (160, 2.0, Delta)];
+    for (series, unnamed) in [(10, None), (11, Some(1)), (25, Some(15))] {
+        let source = (0..series).rev().fold(TestSource::new(), |source, i| {
+            source.with_series_data(floats(&format!("s{i:02}"), &samples))
+        });
+        let mut want: Vec<_> = (0..10)
+            .map(|i| mixed_warning(&format!("s{i:02}")))
+            .collect();
+        want.extend(unnamed.map(|n| {
+            format!(
+                "no value for {n} more series for the same reason: both cumulative and delta \
+                 samples where they are evaluated"
+            )
+        }));
+        for query in ["rate(m[5m])", "sum(rate(m[5m]))"] {
+            let instant = instant_with(&evaluator, &source, query, 300).expect(query);
+            let range = range_with(&evaluator, &source, query, (300, 320, 10)).expect(query);
+            for (values, annotations) in [instant, range] {
+                assert!(values.is_empty(), "{query}: {values:?}");
+                assert_eq!(annotations.warnings(), want, "{query}, {series} series");
+            }
+        }
     }
 }
 

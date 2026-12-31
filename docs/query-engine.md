@@ -10354,7 +10354,9 @@ A window whose live samples are all delta:
 
 **A window that holds both temporalities** has no value for that series at that
 step, under every range function that reduces a series. The query carries one
-warning for the series, which names it by its label set. A range query across a
+warning for the series, which names it by its label set. At most 10 series are
+named, the first in label order, and one more warning counts the others
+(`MAX_NAMED_MIXED_SERIES`). A range query across a
 change of temporality therefore has values, then a gap of up to one range, then
 values. `absent_over_time` does not reduce a series: the window holds samples,
 so it does not report 1. A bare range selector (`m[5m]` as an instant query)
