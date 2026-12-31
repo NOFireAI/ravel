@@ -26572,6 +26572,8 @@ mod tests {
 
     /// Every mode, without and with `--distributed-query` where the mode takes
     /// it, and whether the process binds `--listen-grpc`.
+    /// `tests/grpc_listener_overlap_startup.rs` compares the refusal with what
+    /// a started server binds.
     const GRPC_BINDS: [(&str, bool, bool); 6] = [
         ("all", false, true),
         ("all", true, true),
@@ -26649,52 +26651,6 @@ mod tests {
                     "{flag} '0.0.0.0:9000' must not overlap --listen-grpc '127.0.0.1:9000': "
                 )),
                 "{err}"
-            );
-        }
-    }
-
-    /// [`Cli::binds_listen_grpc`] says what [`crate::start`] does.
-    #[tokio::test]
-    async fn binds_listen_grpc_matches_the_started_server() {
-        // The test key of `BOTH_USAGES_PEM`, which a started listener loads.
-        const KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgonxTB6rEt10ZCoQ+
-L1ACQVzux8AvoQAB2A9c890hWPmhRANCAAQHF0p+BdFVa6wOH4/e9vBYV2a3We8/
-+XoQmKdUGN8vOrlnREuOj4pqI54CjnYZ1OLRQF3JRynJ5y/yWL+i3rFE
------END PRIVATE KEY-----
-";
-        let files = ListenerFiles::new();
-        std::fs::write(files.material.key.path(), KEY_PEM).expect("write key");
-        for (mode, distributed, grpc_binds) in GRPC_BINDS {
-            let listeners: &[_] = if distributed {
-                &[("--fragment-listener", "127.0.0.1:0")]
-            } else {
-                &[]
-            };
-            let cli = files.cli(mode, listeners);
-            let mut config = crate::startup_test_support::server_config(cli.mode);
-            config.distrib = cli.parse_distrib_settings().expect("distrib settings");
-            let store: Arc<dyn ravel_object_store::ObjectStoreBackend> =
-                Arc::new(ravel_object_store::memory::MemoryStore::new());
-            let running = crate::start(
-                config,
-                store.clone(),
-                store,
-                Arc::new(crate::StoreMetrics::default()),
-                None,
-            )
-            .await
-            .expect("server starts");
-            let bound = running.grpc_addr.is_some();
-            running.shutdown().await.expect("server shuts down");
-            assert_eq!(
-                bound, grpc_binds,
-                "--mode {mode}, distributed {distributed}"
-            );
-            assert_eq!(
-                cli.binds_listen_grpc(cfg!(feature = "flight-sql")),
-                bound,
-                "--mode {mode}"
             );
         }
     }
