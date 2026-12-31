@@ -3,6 +3,8 @@
 //! HEAD fields against the same rules decode enforces, so an object this
 //! crate writes can never fail its own decode validation.
 
+use super::RollupFormatError;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SnapshotFormatError {
     #[error("part object is smaller than the minimum envelope prefix: {size} bytes")]
@@ -351,16 +353,9 @@ pub enum SnapshotFormatError {
         field: &'static str,
         version: u32,
     },
-    /// The HEAD a fold would replace names a rollup manifest (`SnapshotHead`
-    /// field 14, ADR-0118), which this build's fold cannot carry forward: it
-    /// computes no day's source coverage, so its HEAD would unname every
-    /// rollup. The fold refuses the cycle instead (ADR-4233 decision 4, H1).
-    /// Task R4 (#5731) replaces this refusal with ADR-0118 decision (d) rules
-    /// 6 and 7.
-    #[error(
-        "HEAD names rollup manifest {manifest_key:?}, which this build's fold cannot carry forward; fold with a build that maintains rollups (the fold must not publish a HEAD that drops the manifest)"
-    )]
-    HeadNamesRollupManifest { manifest_key: String },
+    /// A rollup part or manifest codec refused its input (ADR-0118).
+    #[error("rollup object: {0}")]
+    Rollup(#[from] RollupFormatError),
 }
 
 /// The highest `SnapshotEntry.level` `part.rs`'s entry validation accepts
@@ -408,9 +403,8 @@ impl SnapshotFormatError {
             SnapshotFormatError::ColumnStatsUnknownDeclaredType { declared_type, .. } => {
                 *declared_type > MAX_DECLARED_TYPE
             }
-            // Only a build newer than this one names a manifest.
-            SnapshotFormatError::NewerPart { .. }
-            | SnapshotFormatError::HeadNamesRollupManifest { .. } => true,
+            SnapshotFormatError::Rollup(err) => err.is_newer_format_version(),
+            SnapshotFormatError::NewerPart { .. } => true,
 
             SnapshotFormatError::TooSmall { .. }
             | SnapshotFormatError::BadMagic
@@ -540,6 +534,9 @@ impl SnapshotFormatError {
                 "declared_type",
                 *declared_type,
             ),
+            SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
+                version, ..
+            }) => (CatalogPartKind::RollupManifest, "format_version", *version),
             SnapshotFormatError::NewerPart {
                 kind,
                 field,
@@ -567,6 +564,9 @@ pub enum CatalogPartKind {
     ColumnStats,
     /// A key-index leaf (`.kidx`).
     KeyIndexLeaf,
+    /// A rollup manifest (`.rroot`), also when the newer version is the one it
+    /// lists for a rollup part: the fold opens no `.rday`.
+    RollupManifest,
 }
 
 impl std::fmt::Display for CatalogPartKind {
@@ -576,6 +576,7 @@ impl std::fmt::Display for CatalogPartKind {
             CatalogPartKind::Postings => ".npost",
             CatalogPartKind::ColumnStats => ".cstat",
             CatalogPartKind::KeyIndexLeaf => ".kidx",
+            CatalogPartKind::RollupManifest => ".rroot",
         })
     }
 }
@@ -627,6 +628,10 @@ mod tests {
                 name: "c".to_string(),
                 declared_type: MAX_DECLARED_TYPE + 1,
             },
+            SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
+                object: "rollup manifest",
+                version: 2,
+            }),
         ];
         for err in &newer {
             assert!(err.is_newer_format_version(), "{err:?}");
@@ -649,6 +654,11 @@ mod tests {
                 envelope: VERSION,
             },
             SnapshotFormatError::BadMagic,
+            SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
+                object: "rollup manifest",
+                version: 0,
+            }),
+            SnapshotFormatError::Rollup(RollupFormatError::BadMagic),
             SnapshotFormatError::DecodeJob(ravel_cpu_gate::CpuGateError::Cancelled),
         ];
         for err in &not_newer {
@@ -673,6 +683,7 @@ mod tests {
                     u32::from(column_stats_max) + 1
                 )),
                 Some((CatalogPartKind::ColumnStats, MAX_DECLARED_TYPE + 1)),
+                Some((CatalogPartKind::RollupManifest, 2)),
             ]
         );
     }
