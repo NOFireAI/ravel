@@ -5,10 +5,10 @@
 //! read-your-write (ADR-0073 "Context").
 //!
 //! Every test names the exact line whose reversion makes it fail:
-//! `crates/ravel-query/src/engine.rs`'s `resolve_bounded`, which used to
-//! compare `snapshot.segments.len()` against `self.config.max_segments` and
-//! now calls `segment_admission::admit(&snapshot, &origins, &self.config)`,
-//! counting only `origins.sealed_count`.
+//! `crates/ravel-query/src/segment_admission.rs`'s `admit`, which each engine
+//! resolve reaches through `UnadmittedResolve::admit_all` and which compares
+//! `origins.sealed_count`, not `snapshot.segments.len()`, against
+//! `config.max_segments`.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_arguments)]
 
 use std::collections::HashSet;
@@ -155,7 +155,7 @@ fn matrix_bits(value: &Value) -> Vec<(String, i64, u64)> {
 /// Sealed (below-watermark) segments still count against `max_segments`;
 /// recent (above-watermark, never folded) segments must not (ADR-0073
 /// decision 2). One sealed segment plus five recent segments, `max_segments:
-/// 1`: `resolve_bounded` counts only `origins.sealed_count` (1), not the
+/// 1`: admission counts only `origins.sealed_count` (1), not the
 /// whole snapshot's 6 segments, so the query is admitted.
 #[tokio::test]
 async fn recent_hours_exempt_from_segment_cap() {
