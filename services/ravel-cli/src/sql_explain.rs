@@ -193,8 +193,8 @@ fn query_memory_limit(host: &HostProfile, sql_max_query_bytes: Option<usize>) ->
         ..PerformanceFlags::default()
     };
     let resolved = resolve_performance_defaults(host, flags).sql_max_query_bytes;
-    // The server's rule sets memory aside for caches this process does not
-    // hold, so on a small host it can leave less than the fallback, down to 0.
+    // The server's rule deducts an overhead reserve and cache shares, so on a
+    // small host it can leave less than the fallback, down to 0.
     match sql_max_query_bytes {
         Some(_) => resolved,
         None => resolved.max(DEFAULT_SQL_MAX_QUERY_BYTES),
