@@ -12,7 +12,7 @@ use ravel_types::CommitToken;
 /// One `min_commit_token`: the token, and the table it is qualified with, if
 /// any. The qualifier is kept as sent; the statement path matches it exactly
 /// against the canonical lower-case table names (`samples`, `logs`, `spans`,
-/// `alerts`, `audit`).
+/// `alerts`, `audit`, `exemplars`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinCommitToken {
     /// The table this token bounds, or `None` for an unqualified token.

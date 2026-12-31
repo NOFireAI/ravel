@@ -9848,7 +9848,7 @@ fetcher cache.
   the window under the statement's budgets, as a `samples` scan does. The
   `max_series` and `max_samples` ceilings are those of `samples`, counted on
   the exemplars' series and rows, and exceeding one refuses the statement.
-- **Copies collapse.** A row that two segments hold, as an L1 part and its
+- **Copies collapse.** A row that two segments hold, as an L1 segment and its
   inputs do during the overlap window, is returned once. The key is the full
   stored identity, as on the endpoint. The scan has one output partition for
   this reason and reads up to `target_partitions` segments at a time.

@@ -175,11 +175,10 @@ The table has these columns:
 - `exemplar_labels` holds the other attributes of the exemplar, for example
   `label(exemplar_labels, 'region')`.
 
-Bound the statement with a window and a selector. The join does not send the
-trace ids that it finds to the `spans` side. ADR-2983 describes that transfer,
-and it is not built. The `spans` side therefore reads all the spans in the
-window, so its cost follows the length of the window and not the number of
-exemplars.
+Bound the statement with a window and a selector. Ravel does not yet send
+the trace ids that the join finds to the `spans` side. The `spans` side
+therefore reads all the spans in the window, so its cost follows the length of
+the window and not the number of exemplars.
 
 The window selects the stored objects to read. An object can also hold
 exemplars outside the window. To exclude them, add a predicate on

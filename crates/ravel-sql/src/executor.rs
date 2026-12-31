@@ -899,8 +899,8 @@ pub struct SqlRequest {
     /// server's configured ceilings (ADR-1374 decision 3, prerequisite 1).
     /// `None` runs under the server config unchanged.
     ///
-    /// Every signal table's scan (`samples`, `logs`, `spans`, `alerts` and
-    /// `audit`) checks the effective `max_bytes_scanned` and
+    /// Every signal table's scan (`samples`, `logs`, `spans`, `alerts`,
+    /// `audit` and `exemplars`) checks the effective `max_bytes_scanned` and
     /// `max_store_requests` against the statement total, summed over every
     /// table the statement reads, each time one of its segment reads
     /// completes, and refuses with the same typed errors as the server
