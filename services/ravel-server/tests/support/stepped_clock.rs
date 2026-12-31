@@ -1,17 +1,26 @@
 //! One clock for a started server, its [`MemoryStore`] and tokio's timers,
-//! moved only by the test. Needs a current-thread runtime, which is what
-//! `tokio::time::pause` accepts.
+//! moved only by the test, and the waits for what a move makes due. Needs a
+//! current-thread runtime, which is what `tokio::time::pause` accepts.
 //! Included with `#[path]` by each test binary that needs it.
 
 #![allow(dead_code, clippy::expect_used)]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ravel_fleet::cluster_status::{ClusterStatus, Section};
+use ravel_maintain::worker_set::{DEFAULT_LIVENESS_FACTOR, DEFAULT_UNIT_CONCURRENCY, WorkerSet};
 use ravel_maintain::{Clock, FixedClock};
 use ravel_object_store::fault::GateHandle;
 use ravel_object_store::memory::MemoryStore;
+use ravel_object_store::{ObjectStoreBackend, StoreMetrics};
 use ravel_server::maintain::SharedClock;
+use ravel_server::{Running, ServerConfig};
+use uuid::Uuid;
+
+/// The cluster status route on the admin listener.
+pub const ROUTE: &str = "/api/v1/admin/cluster";
 
 /// Where every [`SteppedClock`] starts: a whole millisecond, so a store
 /// modification time equals the clock reading it was made at, and years before
@@ -23,6 +32,10 @@ pub const T0_NS: i64 = 1_700_000_000 * 1_000_000_000;
 /// only a step makes a tick due.
 pub const HEARTBEAT: Duration = Duration::from_secs(300);
 pub const HEARTBEAT_NS: i64 = 300 * 1_000_000_000;
+
+/// The liveness window of a server on [`HEARTBEAT`], in heartbeats: a record
+/// this old is live, and one a heartbeat older is not.
+pub const WINDOW_BEATS: u32 = 3;
 
 /// A maintenance interval that, with its 10% jitter, elapses once in every
 /// step of [`HEARTBEAT`].
@@ -46,6 +59,28 @@ impl SteppedClock {
     /// The handle a `MaintenanceTaskConfig` carries.
     pub fn shared(&self) -> SharedClock {
         SharedClock(Arc::new(self.0.clone()))
+    }
+
+    /// `config` with its maintenance loop on this clock: a heartbeat and a pass
+    /// in every step of [`HEARTBEAT`], and no scrub tick, which would read the
+    /// registry too, before an hour has passed.
+    pub fn drive(&self, mut config: ServerConfig) -> ServerConfig {
+        config.maintain.clock = self.shared();
+        config.maintain.interval = PASS_INTERVAL;
+        config.maintain.heartbeat_interval = HEARTBEAT;
+        config.scrub_period = Duration::from_secs(7 * 86_400);
+        config
+    }
+
+    /// A worker of the test's own, started now, on the servers' heartbeat
+    /// interval.
+    pub fn worker(&self) -> WorkerSet {
+        WorkerSet::new(
+            self.now_ns(),
+            HEARTBEAT,
+            DEFAULT_LIVENESS_FACTOR,
+            DEFAULT_UNIT_CONCURRENCY,
+        )
     }
 
     pub fn now_ns(&self) -> i64 {
@@ -90,4 +125,110 @@ pub fn release(gate: &GateHandle) {
     let held = gate.held();
     assert_eq!(held.len(), 1, "one call is held");
     assert!(gate.release(held[0]), "the held call is released");
+}
+
+/// Start `config` over `store` as both handles, with the admin listener whose
+/// cluster route the waits below read.
+pub async fn start<S: ObjectStoreBackend + 'static>(
+    config: ServerConfig,
+    store: &Arc<S>,
+) -> Running {
+    let backend: Arc<dyn ObjectStoreBackend> = store.clone();
+    ravel_server::start_with_admin_listener(
+        config,
+        backend.clone(),
+        backend,
+        Arc::new(StoreMetrics::default()),
+        None,
+        "127.0.0.1:0".parse().expect("loopback"),
+    )
+    .await
+    .expect("server starts")
+}
+
+pub async fn stop(running: Running) {
+    running.shutdown().await.expect("clean shutdown");
+}
+
+pub async fn get(addr: SocketAddr, path_and_query: &str) -> reqwest::Response {
+    reqwest::get(format!("http://{addr}{path_and_query}"))
+        .await
+        .expect("request")
+}
+
+/// The answer to `ROUTE` plus `query`, decoded with the type the CLI reads it
+/// with.
+pub async fn cluster(running: &Running, query: &str) -> ClusterStatus {
+    let addr = running.admin_addr.expect("an admin listener is bound");
+    let response = get(addr, &format!("{ROUTE}{query}")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    response.json().await.expect("the answer decodes")
+}
+
+/// Poll the route until `ready`, for up to [`MAX_POLLS`] polls.
+pub async fn wait_cluster(
+    running: &Running,
+    query: &str,
+    what: &str,
+    mut ready: impl FnMut(&ClusterStatus) -> bool,
+) -> ClusterStatus {
+    let mut last = None;
+    for _ in 0..MAX_POLLS {
+        let status = cluster(running, query).await;
+        if ready(&status) {
+            return status;
+        }
+        last = Some(status);
+        tokio::time::sleep(POLL_PAUSE).await;
+    }
+    panic!("waiting for {what}; last answer: {last:#?}");
+}
+
+/// Whether the section holds a read made at `now` that succeeded.
+pub fn read_now<T>(section: &Section<T>, now: i64) -> bool {
+    matches!(section, Section::Ok { read_unix_ns, .. } if *read_unix_ns == now)
+}
+
+/// Wait until each of `servers` has read the registry at the clock's time.
+pub async fn registry_current(clock: &SteppedClock, servers: &[&Running]) {
+    for server in servers {
+        wait_cluster(server, "", "a registry read at this instant", |status| {
+            read_now(&status.maintain_workers, clock.now_ns())
+        })
+        .await;
+    }
+}
+
+/// Wait until each of `servers` has finished a maintenance pass at the clock's
+/// time.
+pub async fn pass_current(clock: &SteppedClock, servers: &[&Running]) {
+    for server in servers {
+        wait_cluster(server, "", "a pass at this instant", |status| {
+            read_now(&status.ownership, clock.now_ns())
+        })
+        .await;
+    }
+}
+
+/// The id `running` registers under.
+pub async fn process_id(running: &Running) -> Uuid {
+    match cluster(running, "").await.responder {
+        Section::Ok { content, .. } => content.id,
+        other => panic!("no responder: {other:#?}"),
+    }
+}
+
+/// Move one heartbeat interval on, and wait until each of `servers` has made
+/// its heartbeat tick and its maintenance pass at the new time. Their ticks at
+/// the old time must have finished.
+pub async fn step(clock: &SteppedClock, store: &MemoryStore, servers: &[&Running]) {
+    clock.advance(store, HEARTBEAT).await;
+    for server in servers {
+        wait_cluster(server, "", "a tick and a pass at this instant", |status| {
+            read_now(&status.maintain_workers, clock.now_ns())
+                && read_now(&status.ownership, clock.now_ns())
+        })
+        .await;
+    }
 }

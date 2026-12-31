@@ -3,26 +3,36 @@
 //! [`ravel_server::EPHEMERAL_MAINTAIN_KEY_WARNING`] once, and runs the
 //! maintenance loop under it. Its own binary because it installs a
 //! process-global log subscriber to count that warning.
+//!
+//! The server, its store and tokio's timers share one [`SteppedClock`], which
+//! stands still until the test moves it.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/stepped_clock.rs"]
+mod stepped_clock;
 #[path = "support/maintain_mode_all.rs"]
 mod support;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use clap::Parser;
 use prost::Message;
-use ravel_maintain::worker_set::{MaintainMembership, MaintainRecordKeys, WorkerSet};
+use ravel_fleet::record_auth::RecordReject;
+use ravel_maintain::worker_set::{MaintainMembership, MaintainRecordKeys, heartbeat_key};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_server::{Cli, Mode};
 use ravel_types::TenantId;
+use uuid::Uuid;
 
-use support::{
-    WORKERS_PREFIX, config, now_ns, publish_segment, registered, start, wait_for_sample,
-};
+use stepped_clock::{SteppedClock, WINDOW_BEATS, process_id, registry_current, start, step, stop};
+use support::{SHARD_COUNT, config, publish_segment, registered, sample_value, scrape};
+
+const WORKERS_LIVE: &str = "ravel_maintain_workers_live{mode=\"all\"}";
+const FULL_SWEEPS: &str = "ravel_maintain_full_sweep_passes_total{mode=\"all\"}";
+const BAD_MAC: &str = "ravel_maintain_worker_record_rejects_total{mode=\"all\",reason=\"bad_mac\"}";
 
 #[derive(Clone)]
 struct CapturedLog(Arc<Mutex<Vec<u8>>>);
@@ -40,12 +50,10 @@ impl std::io::Write for CapturedLog {
     }
 }
 
-/// The `heartbeat_unix_ns` of the one registry record.
-async fn heartbeat_stamp(store: &MemoryStore) -> i64 {
-    let ids = registered(store).await;
-    let id = ids.iter().next().expect("one registry record");
+/// The `heartbeat_unix_ns` of the record of process `id`.
+async fn heartbeat_stamp(store: &MemoryStore, id: &Uuid) -> i64 {
     let got = store
-        .get(&format!("{WORKERS_PREFIX}{id}"), GetRange::Full)
+        .get(&heartbeat_key(id), GetRange::Full)
         .await
         .expect("get record");
     let record = ravel_proto::sys::v1::WorkerHeartbeat::decode(got.data.as_ref()).expect("decodes");
@@ -56,10 +64,12 @@ async fn heartbeat_stamp(store: &MemoryStore) -> i64 {
 /// Fails against `enabled: matches!(cli.mode, Mode::Maintain)` (no record, no
 /// family, no warning) and against a key generated per maintenance pass or
 /// heartbeat rather than once per process (the warning counts once per
-/// generation, so it reads 3 or more across the passes and heartbeats this
-/// test waits out). A sibling holding some other key does not admit the
-/// record, so the process signed under a key no file supplied.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// generation, so it reads 5 or more across the passes and heartbeats this
+/// test steps through). A sibling holding some other key does not admit the
+/// record, so the process signed under a key no file supplied. The process
+/// refuses the sibling's record in turn, once in every registry read of the
+/// liveness window, and past the window no longer reads it.
+#[tokio::test]
 async fn mode_all_without_a_key_file_maintains_under_one_ephemeral_key() {
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let writer = CapturedLog(buffer.clone());
@@ -81,49 +91,72 @@ async fn mode_all_without_a_key_file_maintains_under_one_ephemeral_key() {
 
     let tenant = TenantId::new("mode-all-ephemeral-key");
     let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
     publish_segment(store.as_ref(), &tenant).await;
-    let running = start(
-        config(Mode::All, &tenant, cli.runs_maintenance(), keys),
-        &store,
-    )
-    .await
-    .expect("an all process without a key file starts");
-
-    let (live, body) =
-        wait_for_sample(&running, "ravel_maintain_workers_live{mode=\"all\"}", 1).await;
-    assert!(
-        live,
-        "the all process renders its maintenance ownership: {body}"
-    );
-    let (swept, body) = wait_for_sample(
-        &running,
-        "ravel_maintain_full_sweep_passes_total{mode=\"all\"}",
-        1,
-    )
-    .await;
-    assert!(swept, "the all process runs a maintenance pass: {body}");
-
-    // Several heartbeats and 1 s maintenance passes go by.
-    let first = heartbeat_stamp(store.as_ref()).await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let later = heartbeat_stamp(store.as_ref()).await;
-    assert!(
-        later > first,
-        "the process kept heartbeating: {first} then {later}"
-    );
-    assert_eq!(registered(store.as_ref()).await.len(), 1);
-
-    let reader = WorkerSet::with_defaults(now_ns());
+    let sibling = clock.worker();
     let other = MaintainMembership::new(
         MaintainRecordKeys::from_file_keys(&[[0x6B; 32]]).expect("one key"),
     );
-    let read = reader
-        .live_set(store.as_ref(), &other, now_ns())
+    sibling
+        .write_heartbeat(store.as_ref(), &other, clock.now_ns())
+        .await
+        .expect("the sibling registers");
+
+    let running = start(
+        clock.drive(config(Mode::All, &tenant, cli.runs_maintenance(), keys)),
+        &store,
+    )
+    .await;
+    registry_current(&clock, &[&running]).await;
+    let id = process_id(&running).await;
+
+    for beat in 0..=WINDOW_BEATS + 2 {
+        if beat > 0 {
+            step(&clock, &store, &[&running]).await;
+        }
+        assert_eq!(
+            heartbeat_stamp(store.as_ref(), &id).await,
+            clock.now_ns(),
+            "the process heartbeats at beat {beat}"
+        );
+        let body = scrape(&running).await;
+        assert_eq!(
+            sample_value(&body, WORKERS_LIVE),
+            Some(1),
+            "the process counts itself alone at beat {beat}"
+        );
+        assert_eq!(
+            sample_value(&body, BAD_MAC),
+            Some(u64::from(beat.min(WINDOW_BEATS)) + 1),
+            "one refusal in every read up to the window, at beat {beat}"
+        );
+        assert_eq!(
+            sample_value(&body, FULL_SWEEPS),
+            Some(if beat == 0 {
+                0
+            } else {
+                3 * u64::from(SHARD_COUNT)
+            }),
+            "the first pass sweeps every shard of the three signals, at beat {beat}"
+        );
+    }
+    assert_eq!(
+        registered(store.as_ref()).await,
+        BTreeSet::from([id, sibling.process_id()])
+    );
+
+    let read = sibling
+        .live_set(store.as_ref(), &other, clock.now_ns())
         .await
         .expect("live set reads");
-    assert_eq!(read, vec![reader.process_id()], "no file key verifies it");
+    assert_eq!(read, vec![sibling.process_id()], "no file key verifies it");
+    assert_eq!(
+        other.record_rejects().get(RecordReject::BadMac),
+        1,
+        "the record was read and refused"
+    );
 
-    running.shutdown().await.expect("clean shutdown");
+    stop(running).await;
 
     let logged = String::from_utf8(buffer.lock().expect("log buffer lock").clone())
         .expect("log bytes are utf-8");

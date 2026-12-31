@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
 pub const SHARD_COUNT: u32 = 2;
-/// A 3 s liveness window: wide against scheduler delay, short enough that a
-/// few heartbeats cost a few seconds.
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// For a test that waits for no tick. One that does puts the config on a
+/// `SteppedClock`, which replaces both intervals.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 pub const WORKERS_PREFIX: &str = "sys/maintain/workers/";
 
 /// A `mode` config over `tenant` whose maintenance task is `enabled`, with a
@@ -128,8 +128,8 @@ pub async fn start(
 }
 
 /// One segment and its commit record in `(tenant, Metrics, shard 0)`, so tenant
-/// discovery finds the tenant.
-pub async fn publish_segment(store: &MemoryStore, tenant: &TenantId) {
+/// discovery finds the tenant and that unit holds data. Returns the data key.
+pub async fn publish_segment(store: &MemoryStore, tenant: &TenantId) -> String {
     let tenant_hash = tenant.hash();
     let writer_id = Uuid::from_u128(7);
     let created_unix_ns = 500_000 * NS_PER_HOUR;
@@ -191,13 +191,7 @@ pub async fn publish_segment(store: &MemoryStore, tenant: &TenantId) {
     publish::publish(store, &rec, &RetryPolicy::default())
         .await
         .expect("publish commit record");
-}
-
-pub fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock after epoch")
-        .as_nanos() as i64
+    data_key
 }
 
 /// The trailing integer of the one line starting with `line_prefix`.
@@ -227,22 +221,4 @@ pub async fn registered(store: &MemoryStore) -> BTreeSet<Uuid> {
         .iter()
         .filter_map(|meta| meta.key.rsplit('/').next()?.parse().ok())
         .collect()
-}
-
-/// Poll `/metrics` until `line_prefix` reads at least `at_least`, for up to
-/// 20 s; the last body either way.
-pub async fn wait_for_sample(
-    running: &ravel_server::Running,
-    line_prefix: &str,
-    at_least: u64,
-) -> (bool, String) {
-    let mut body = String::new();
-    for _ in 0..100 {
-        body = scrape(running).await;
-        if sample_value(&body, line_prefix).is_some_and(|n| n >= at_least) {
-            return (true, body);
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    (false, body)
 }
