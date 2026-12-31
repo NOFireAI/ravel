@@ -865,8 +865,10 @@ records it rejects, which worker owns which maintenance unit, and the
 compaction claims this process holds. No other listener serves that route.
 
 The listener is plain HTTP and takes no credential. Anyone who can reach the
-address can read the answer, and the answer names process ids, fragment
-endpoints and tenant hashes. Where you bind it is the only access control:
+address can read the answer. The answer names process ids, fragment endpoints
+and tenant hashes. It also shows, per process, the release that the process
+runs and the address set with `--advertise-address`. Where you bind the
+listener is the only access control:
 
 - Bind it to loopback when the reader runs on the same host.
 - In Kubernetes, bind it to loopback in the pod and read it through
@@ -899,6 +901,38 @@ reader that polls it adds no storage cost.
 
 What a process can answer depends on its mode. See
 [limits of the cluster view](maintenance.md#limits-of-the-cluster-view).
+
+### The address a process reports
+
+Each answer is one process's view, so you often want to ask a second process
+next. `--advertise-address <HOST[:PORT]>` tells readers where that process is.
+Set it on each process to the host and port at which an operator reaches that
+process's admin listener, for example the pod's own DNS name or the host's
+internal name:
+
+```sh
+ravel-server --mode maintain ... \
+  --admin-listener 0.0.0.0:4320 --advertise-address maintain-0.internal:4320
+```
+
+- The flag is unset by default, every mode accepts it, and there is no
+  fallback. Without it no address is reported: the bind address is not used,
+  because `0.0.0.0` or `127.0.0.1` tells another host nothing.
+- The value is shown and not dialed. It opens no listener and changes no
+  routing or ownership.
+- A host without a port is reported without one. The process does not add the
+  port of its admin listener.
+- Startup refuses a wildcard address, port 0, and a value longer than 255
+  bytes.
+- When the listener binds loopback and you read it through
+  `kubectl port-forward`, no host and port reaches it from outside. Leave the
+  flag unset, or set the pod's name so that a row says which pod to forward to.
+
+A process that runs the maintenance loop writes the address into its record
+under `sys/maintain/workers/`, so the other maintaining processes and
+`ravel-cli cluster status` show it. Any principal that can read that prefix can
+read it. A process that does not run the loop reports the address in the
+`responder` section of its own answer only.
 
 <a id="the-dedicated-fragment-listener"></a>
 

@@ -943,12 +943,12 @@ responder: unavailable reason=no_server
 
 maintain_workers: ok
   key_source=file
-  worker 0000...0001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z
+  worker 0000...0001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z last_modified=- version=0.42.0 mode=maintain advertised_address=maintain-0.internal:4320 info_rejected=-
   reject sys/maintain/workers/0000...0004 reason=bad_mac
   hint: a record is signed under a key this file does not hold. ...
 
 query_workers: ok
-  worker 5c1e... state=live verified=true age=1s heartbeat=2027-01-15T08:29:59.000Z fragment_endpoint=10.0.0.1:9443 protocol_version=3
+  worker 5c1e... state=live verified=true age=1s heartbeat=2027-01-15T08:29:59.000Z started=2027-01-15T06:31:00.000Z last_modified=- fragment_endpoint=10.0.0.1:9443 protocol_version=3 version=0.42.0 mode=query info_rejected=-
 
 ownership: ok
   scope=(tenant, signal, shard) units of the discovery loop
@@ -1025,7 +1025,19 @@ The exit codes are:
 
 A worker is `live` when its last heartbeat is inside the liveness window, and
 `stale` when it is not. A query worker that shut down cleanly is `drained` until
-its key is older than the window, and `stale` after that.
+its key is older than the window, and `stale` after that. A maintain worker
+whose record says that it stopped is shown as `drained` in the same way and owns
+nothing, but no server writes such a record yet.
+
+A `worker` line names every field of its row and prints `-` for a field that the
+row does not have. `--json` leaves such a field out. `version`, `mode` and
+`advertised_address`, and `started` of a query worker, come from an information
+block in the record. They are `-` when the server that wrote the record runs a
+release that writes no block, when the key was not read, and when the block was
+rejected, which `info_rejected=true` says. A rejected block does not reject the
+record: the worker keeps its state and its units. `advertised_address` is also
+`-` when that server runs without `--advertise-address`. The
+[route reference](../reference/http-api.md#worker-records) describes each field.
 
 Liveness is judged against the clock of the host the command runs on. The first
 line prints that time. If that clock is wrong by more than the window, in either
@@ -1039,7 +1051,7 @@ direction, a running worker is shown as `stale`.
 - Without a key file, the command checks no signature. Each record that decodes
   is shown with `verified=false`, and `key_source=none` says why for the
   maintain workers. Any process that can write to the prefix can write such a
-  record.
+  record. The version, mode and address on such a line are unchecked too.
 - A key whose modification time is outside the liveness window is not read. It is
   shown as `stale`, with `last_modified` in place of a heartbeat, and stays
   `verified=false` even with the right key file.

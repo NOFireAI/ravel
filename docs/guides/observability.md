@@ -2054,9 +2054,9 @@ on that address. The answer is that one process's view, in five sections:
 
 | Section | Answers |
 |---|---|
-| `responder` | Which process answered: its ids, mode, version and start time. |
-| `maintain_workers` | Which maintain workers are live or stale, which records this process rejects, and why. |
-| `query_workers` | The same for query workers, with each fragment endpoint, and which workers drained. Needs `--distributed-query`. |
+| `responder` | Which process answered: its ids, mode, version, start time and `--advertise-address`. |
+| `maintain_workers` | Which maintain workers are live, drained or stale, the version, mode, address and start time each one reports, which records this process rejects, and why. |
+| `query_workers` | The same for query workers, with each fragment endpoint and without the address. Needs `--distributed-query`. |
 | `ownership` | How many units each live worker owns, and with `?tenant_hash=` who owns each unit of one tenant. |
 | `claims` | Which compaction claims this process holds now. |
 

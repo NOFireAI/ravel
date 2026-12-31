@@ -1108,8 +1108,9 @@ holds. It is read-only, and it answers from memory: a request to it issues no
 object-store request.
 
 The listener is plain HTTP and reads no credential. The answer names process
-ids, fragment endpoints and tenant hashes. Bind the listener to loopback or to
-an address that only operators reach. Startup refuses an `--admin-listener`
+ids, fragment endpoints and tenant hashes, and the release and
+`--advertise-address` that processes report. Bind the listener to loopback or
+to an address that only operators reach. Startup refuses an `--admin-listener`
 that has the same non-zero port as `--listen-http`, `--listen-grpc`,
 `--mtls-listener`, `--fragment-listener` or `--listen-health` when the two IP
 addresses are equal, or when they are of the same family and either is
@@ -1149,16 +1150,18 @@ Every section carries `status`:
 - `ok`: the content comes from the latest read, and that read succeeded.
 - `degraded`: the latest read failed and an earlier one succeeded. The content
   and `read_unix_ns` are those of the last good read, `reason` is
-  `store_error`, and `error` is the text of the latest error.
+  `store_error` or, for `ownership`, `cycle_panicked`, and `error` is the text
+  of the latest error.
 - `unavailable`: there is no content. `reason` says why, and `error` is present
-  when a read failed.
+  when a read failed or a discovery cycle panicked.
 
 | `reason` | Meaning |
 | --- | --- |
 | `not_maintaining` | This process runs no maintenance loop. |
 | `not_distributed_query` | This process runs without `--distributed-query`. |
 | `not_read_yet` | No registry read, or no discovery cycle, has finished since the process started. |
-| `store_error` | The object store failed or refused the read, and no earlier read succeeded. `error` holds the text. |
+| `store_error` | The object store failed or refused the latest read. `error` holds the text. |
+| `cycle_panicked` | `ownership` only. The latest discovery cycle of the maintenance loop panicked. `error` is a fixed sentence that points to the process log. |
 
 An `ok` or `degraded` section also carries `read_unix_ns`, the time of the read
 its content comes from, and `age_ns`, the age of that read when the answer was
@@ -1166,9 +1169,14 @@ made. For `responder` and `claims`, which come from this process's own state,
 the read is the request itself. Times and durations are integer nanoseconds. An
 optional field that has no value is left out.
 
+`schema` is 2. Schema 1 had no `version`, `mode`, `advertised_address` or
+`info_rejected` in a worker row, no `started_unix_ns` in a query worker's row,
+no `advertised_address` in `responder`, no `drained` maintain worker and no
+reason `cycle_panicked`.
+
 | Section | Answered by | Content |
 | --- | --- | --- |
-| `responder` | every process | `id` (the maintain worker id, which every process has), `query_worker_id` with `--distributed-query`, `mode`, `version`, `started_unix_ns`, `uptime_ns` |
+| `responder` | every process | `id` (the maintain worker id, which every process has), `query_worker_id` with `--distributed-query`, `mode`, `version`, `advertised_address` with `--advertise-address`, `started_unix_ns`, `uptime_ns` |
 | `maintain_workers` | a process that runs the maintenance loop | `key_source`, `hint`, `liveness_window_ns`, `workers`, `rejects` |
 | `query_workers` | a process with `--distributed-query` | `liveness_window_ns`, `workers`, `rejects` |
 | `ownership` | a process that runs the maintenance loop | `scope`, `members`, `cycle`, `complete`, `tenants_left_out`, `pairs_left_out`, `workers`, `largest_over_mean`, `tenant` |
@@ -1188,14 +1196,40 @@ Each row of `workers` in the two registry sections has an `id`, a `state` and
 - `stale` with `verified: false`: the key's modification time is already
   outside the window, so the record was not fetched. The row has the id from
   the key and `last_modified_unix_ns`, and no heartbeat.
-- `drained` (query workers only): the worker stopped on purpose. Its record
-  carries no time. Once the key's modification time is outside the window, a
-  drained worker is `stale` and unverified like any other.
+- `drained`: the worker stopped on purpose. It is not in the live set and owns
+  no unit. Its record carries no heartbeat time, so the row has no
+  `heartbeat_unix_ns` and no `age_ns`. Once the key's modification time is
+  outside the window, a drained worker is `stale` and unverified like any
+  other. A query worker writes this record when it shuts down cleanly. No
+  process writes it for a maintain worker yet, so a maintain worker that stops
+  turns `stale`.
 
-A maintain worker's row has `started_unix_ns` and `heartbeat_unix_ns`. A query
-worker's row has `fragment_endpoint`, `protocol_version` and
-`heartbeat_unix_ns`. It has no start time, because the record does not hold
-one. `age_ns` is the age of the heartbeat, or of the modification time.
+| Field | Maintain worker | Query worker |
+| --- | --- | --- |
+| `started_unix_ns` | The process start. | The process start, from the information block. |
+| `heartbeat_unix_ns` | The time of the last heartbeat. | The same. |
+| `last_modified_unix_ns` | The key's modification time, for a record that was not fetched. | The same. |
+| `age_ns` | The age of the heartbeat, or of the modification time. | The same. |
+| `fragment_endpoint`, `protocol_version` | Not present. | What the worker advertises to coordinators. |
+| `version` | The release the process runs, from the information block. | The same. |
+| `mode` | `maintain` or `all`, from the information block. | `query` or `all`, from the information block. |
+| `advertised_address` | The process's `--advertise-address`, from the information block. | Not present. The `responder` section of that process has it. |
+| `info_rejected` | `true` when the record has an information block that this process rejected. | The same. |
+
+The information block is a part of the record with its own MAC. It is checked
+after the record itself and decides nothing: a rejected block leaves the
+worker's `state` and the ownership as they are. The fields that come from the
+block are left out in these cases:
+
+- The record has no block, because an earlier release wrote it. `info_rejected`
+  is left out too.
+- The record was not fetched.
+- The block was rejected: it does not decode, it has another `info_version`, a
+  value is over its size limit, or its MAC verifies under none of the keys.
+  Then `info_rejected` is `true`. It is left out in every other case, not
+  `false`.
+- The value is empty. `advertised_address` is, when the process runs without
+  `--advertise-address`.
 
 `rejects` lists each other record whose key names a process id, by `key` and
 `reason`: `bad_mac`, `missing_mac`, `malformed` or `oversize`. A rejected
@@ -1225,8 +1259,12 @@ the unit counts cover the other units only. A cycle whose tenant listing failed
 leaves the section `degraded` on the previous enumeration, or `unavailable`
 with `store_error` when there is none.
 
-A discovery cycle that panics publishes nothing, so the section keeps the
-status it had and only its `age_ns` grows.
+A discovery cycle that panics leaves the section `degraded` on the previous
+enumeration, or `unavailable` when there is none, with the reason
+`cycle_panicked`. If the cycle had finished its own enumeration before it
+panicked, the section shows that one. The loop restarts after the panic, and
+the next cycle that lists the tenants makes the section `ok` again. The panic
+message is in the process log and not in the answer, and
 `ravel_maintain_loop_panics_total` on `/metrics` counts those cycles.
 
 With `tenant_hash`, `tenant` holds the hash, `unknown_tenant` and `units`. Each
@@ -1255,18 +1293,20 @@ does not make.
 ### Example
 
 `GET /api/v1/admin/cluster?tenant_hash=10025476981032547698103254769810` to one
-of two maintaining servers, for a tenant with one shard per signal:
+of two maintaining servers, for a tenant with one shard per signal. The other
+server still runs an earlier release, whose record has no information block:
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "responder": {
     "status": "ok",
     "read_unix_ns": 1798502460000000000,
     "age_ns": 0,
     "id": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8",
     "mode": "maintain",
-    "version": "0.41.0",
+    "version": "0.42.0",
+    "advertised_address": "maintain-0.internal:4320",
     "started_unix_ns": 1798498860000000000,
     "uptime_ns": 3600000000000
   },
@@ -1283,7 +1323,10 @@ of two maintaining servers, for a tenant with one shard per signal:
         "verified": true,
         "started_unix_ns": 1798498860000000000,
         "heartbeat_unix_ns": 1798502430000000000,
-        "age_ns": 30000000000
+        "age_ns": 30000000000,
+        "version": "0.42.0",
+        "mode": "maintain",
+        "advertised_address": "maintain-0.internal:4320"
       },
       {
         "id": "c41d9f36-85b2-4b7a-a0e4-7f2d1c3b5e90",

@@ -1629,12 +1629,12 @@ pub struct ListenerArgs {
     /// maintenance unit, and the compaction claims it holds (ADR-5647). It
     /// serves nothing else, in every mode, and no other listener serves the
     /// route. It is plain HTTP and takes no credential, and the response names
-    /// process ids, fragment endpoints, tenant hashes, and the release and
-    /// `--advertise-address` of each process: bind it to loopback or to an
-    /// address only operators reach. Startup refuses an address that
-    /// has the same non-zero port as another listener and either the same IP
-    /// address or, within one address family, an unspecified address
-    /// (`0.0.0.0` or `::`) on either side. Unset, nothing binds.
+    /// process ids, fragment endpoints and tenant hashes, and the release and
+    /// `--advertise-address` that processes report: bind it to loopback or to
+    /// an address only operators reach. Startup refuses an address that has the
+    /// same non-zero port as another listener and either the same IP address
+    /// or, within one address family, an unspecified address (`0.0.0.0` or
+    /// `::`) on either side. Unset, nothing binds.
     #[arg(long = "admin-listener", value_name = "ADDR")]
     pub admin_listener: Option<SocketAddr>,
 
@@ -27862,7 +27862,8 @@ mod tests {
             ("host:http", "bad port 'http'"),
             ("fd00::1:x:4320", "must be bracketed"),
             ("[fd00::1", "needs a closing ']'"),
-            ("http://host:4320", "not a URL"),
+            ("http://host:4320", "must be bracketed"),
+            ("host/path", "not a URL"),
             ("", "the host is empty"),
         ] {
             let err = cli(&["--advertise-address", value])

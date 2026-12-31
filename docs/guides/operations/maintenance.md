@@ -76,9 +76,10 @@ owns a `(tenant, signal, shard)` unit:
 
 - **Ask a running process.** Start it with `--admin-listener <addr>` and
   request `GET /api/v1/admin/cluster` on that address. A process that runs the
-  maintenance loop answers with the maintain workers it sees, live and stale,
-  the records it rejects and why, the number of units each live worker owns,
-  and the claims it holds. `?tenant_hash=<32 hex>` adds the owner of each of
+  maintenance loop answers with the maintain workers it sees, each with its
+  state and with the release, mode and address it reports, the records it
+  rejects and why, the number of units each live worker owns, and the claims it
+  holds. `?tenant_hash=<32 hex>` adds the owner of each of
   one tenant's units. The
   [route reference](../../reference/http-api.md#cluster-status-route) has the
   fields, and [the admin listener](deployment.md#the-admin-listener) says
@@ -119,7 +120,13 @@ owns a `(tenant, signal, shard)` unit:
   than the 3 minute liveness window, and it is listed only until a maintaining
   process deletes its key. A key can be deleted once it is older than 6
   minutes. After that the worker is absent. A query worker that shut down
-  cleanly shows as `drained` before it turns `stale`.
+  cleanly shows as `drained` before it turns `stale`. Both readers can show a
+  maintain worker as `drained` too, but no process writes that record yet, so a
+  maintain worker that shut down turns `stale` like one that crashed.
+- **Processes of an earlier release.** A row has no `version`, `mode` or
+  `advertised_address` when the process that wrote the record runs a release
+  that does not report them. During a rolling upgrade, a `live` row with neither
+  `version` nor `info_rejected` is a process that is not upgraded yet.
 - **The answering process.** A process does not read its own row from the
   bucket. It lists itself as live even while its heartbeat writes fail. To see
   whether its record reaches the bucket, ask another process that holds the
