@@ -52,7 +52,7 @@
 //! Otherwise an `info` of the wrong type, version or length, and to a reader with
 //! a key a MAC that does not verify, is [`InfoBlock::Rejected`] and the record is
 //! admitted all the same. A handle writes a block only when built
-//! [`with_info`](QueryWorkers::with_info).
+//! [`with_info`](QueryWorkers::with_info), and no process builds one yet.
 //!
 //! # The heartbeat stamp
 //!
@@ -1318,8 +1318,7 @@ mod tests {
 
     /// A handle with no information value writes the bytes the build before the
     /// information block wrote for the same id, stamp and key, drained or not.
-    /// The literals were captured from commit 6f8e3e617, the last one without
-    /// the block.
+    /// The literals were captured from commit 6f8e3e617, which has no block.
     #[tokio::test]
     async fn a_record_without_information_keeps_its_released_bytes() {
         const LIVE: &str = r#"{"mac":"d149002b78dbfde09e60ee4d51b24b87223639d2b9566adc969f88cc67e05378","process_id":"00000000-0000-0000-0000-000000000002","fragment_endpoint":"10.0.0.1:9443","protocol_version":1,"started_unix_ns":60000000000000}"#;
