@@ -1,7 +1,8 @@
 //! The cluster status answer (ADR-5647 decision 2): the JSON shape of both
 //! `GET /api/v1/admin/cluster` in `ravel-server` and `ravel-cli cluster status
-//! --json`, and the ownership share calculation for its `ownership` section.
-//! Nothing here touches a store.
+//! --json`, the rows a registry read gives its two worker sections, and the
+//! ownership share calculation for its `ownership` section. Nothing here touches
+//! a store.
 //!
 //! In the JSON, ids are hyphenated UUID strings, tenant hashes and work ids are
 //! lowercase hex, signals are their lowercase names, and times and durations
@@ -12,11 +13,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::claim::WorkId;
-use crate::record_auth::RejectedRecord;
-use crate::worker_set::owner;
+use crate::query_workers::{QueryRegistryRead, QueryWorkerEntry};
+use crate::record_auth::{RejectedRecord, UnfetchedRecord};
+use crate::worker_info::InfoBlock;
+use crate::worker_set::{MaintainRegistryRead, MaintainWorkerRecord, owner};
 
 /// The `schema` value of [`ClusterStatus`].
-pub const CLUSTER_STATUS_SCHEMA: u32 = 1;
+pub const CLUSTER_STATUS_SCHEMA: u32 = 2;
 
 /// What [`Ownership::scope`] says for the discovery loop's units.
 pub const DISCOVERY_LOOP_SCOPE: &str = "(tenant, signal, shard) units of the discovery loop";
@@ -103,6 +106,8 @@ pub enum Reason {
     NotReadYet,
     /// The store failed or refused the read.
     StoreError,
+    /// The latest discovery cycle of the maintenance loop panicked.
+    CyclePanicked,
     /// The answer was read from the bucket and no server answered.
     NoServer,
     /// Ownership read from the bucket is computed for one tenant; pass
@@ -120,6 +125,9 @@ pub struct Responder {
     pub query_worker_id: Option<Uuid>,
     pub mode: String,
     pub version: String,
+    /// `--advertise-address`. Absent when the flag is not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_address: Option<String>,
     pub started_unix_ns: i64,
     pub uptime_ns: i64,
 }
@@ -149,15 +157,19 @@ pub struct MaintainWorkers {
     pub rejects: Vec<RejectedRecord>,
 }
 
-/// Whether a maintain worker's record is inside the liveness window.
+/// Whether a maintain worker beats, stopped on purpose, or went quiet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaintainWorkerState {
     Live,
+    Drained,
     Stale,
 }
 
-/// One maintain worker.
+/// One maintain worker. `version`, `mode` and `advertised_address` come from the
+/// record's information block (ADR-5812 decision 1): each is absent for a record
+/// with no block, for a rejected block, for a value the block leaves empty and
+/// for a key that was not fetched. They are as trustworthy as `verified` says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintainWorker {
     #[serde(with = "text")]
@@ -168,15 +180,26 @@ pub struct MaintainWorker {
     /// Absent for a key that was not fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_unix_ns: Option<i64>,
-    /// Absent for a key that was not fetched.
+    /// Absent for a drained record and for a key that was not fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_unix_ns: Option<i64>,
     /// The key's modification time, for a key that was not fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified_unix_ns: Option<i64>,
     /// Age of the heartbeat, or of the modification time of a key that was not
-    /// fetched.
-    pub age_ns: i64,
+    /// fetched. Absent for a drained record, which carries no heartbeat time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_address: Option<String>,
+    /// The record carries an information block the reader rejected. Omitted from
+    /// the JSON when `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub info_rejected: bool,
 }
 
 /// The query-worker registry.
@@ -196,8 +219,10 @@ pub enum QueryWorkerState {
     Stale,
 }
 
-/// One query worker. It has no start time: `QueryWorkerRecord` re-stamps
-/// `started_unix_ns` on every heartbeat, so that value is the heartbeat here.
+/// One query worker. `started_unix_ns`, `version` and `mode` come from the
+/// record's information block (ADR-5812 decision 3), under the rules of
+/// [`MaintainWorker`]. The record's own `started_unix_ns` is re-stamped on every
+/// heartbeat, so that value is `heartbeat_unix_ns` here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryWorker {
     #[serde(with = "text")]
@@ -211,15 +236,26 @@ pub struct QueryWorker {
     /// Absent for a key that was not fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u32>,
+    /// When the process started, from the information block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_unix_ns: Option<i64>,
     /// Absent for a drained record and for a key that was not fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_unix_ns: Option<i64>,
     /// The key's modification time, for a key that was not fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified_unix_ns: Option<i64>,
-    /// Absent for a drained record, which carries no time.
+    /// Absent for a drained record, which carries no heartbeat time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The record carries an information block the reader rejected. Omitted from
+    /// the JSON when `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub info_rejected: bool,
 }
 
 /// Which live set the owners were computed from.
@@ -374,6 +410,10 @@ fn is_zero(count: &u64) -> bool {
     *count == 0
 }
 
+fn is_false(flag: &bool) -> bool {
+    !flag
+}
+
 /// What a claim's payload says about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -422,6 +462,146 @@ pub struct ClaimUnit {
     pub shard: u32,
     /// The ingest hour bucket.
     pub hour: u32,
+}
+
+/// What a row shows of its record's information block.
+#[derive(Default)]
+struct ShownInfo {
+    version: Option<String>,
+    mode: Option<String>,
+    advertised_address: Option<String>,
+    process_started_unix_ns: Option<i64>,
+    rejected: bool,
+}
+
+impl ShownInfo {
+    fn of(info: &InfoBlock) -> Self {
+        let reported = match info {
+            InfoBlock::Absent => return ShownInfo::default(),
+            InfoBlock::Rejected => {
+                return ShownInfo {
+                    rejected: true,
+                    ..ShownInfo::default()
+                };
+            }
+            InfoBlock::Verified(reported) | InfoBlock::Unverified(reported) => reported,
+        };
+        let set = |value: &String| (!value.is_empty()).then(|| value.clone());
+        ShownInfo {
+            version: set(&reported.process.build_version),
+            mode: set(&reported.process.mode),
+            advertised_address: set(&reported.process.advertised_address),
+            process_started_unix_ns: Some(reported.process_started_unix_ns),
+            rejected: false,
+        }
+    }
+}
+
+/// The rows of a maintain registry read, with ages at `now_ns`: the live
+/// records, the drained ones, the stale ones, then the keys that were not
+/// fetched.
+pub fn maintain_rows(read: &MaintainRegistryRead, now_ns: i64) -> Vec<MaintainWorker> {
+    let fetched = |record: &MaintainWorkerRecord, state: MaintainWorkerState| {
+        let heartbeat = (state != MaintainWorkerState::Drained).then_some(record.heartbeat_unix_ns);
+        let info = ShownInfo::of(&record.info);
+        MaintainWorker {
+            id: record.process_id,
+            state,
+            verified: record.verified,
+            started_unix_ns: Some(record.started_unix_ns),
+            heartbeat_unix_ns: heartbeat,
+            last_modified_unix_ns: None,
+            age_ns: heartbeat.map(|at| now_ns.saturating_sub(at)),
+            version: info.version,
+            mode: info.mode,
+            advertised_address: info.advertised_address,
+            info_rejected: info.rejected,
+        }
+    };
+    let unfetched = read.unfetched.iter().map(|record| {
+        let modified = last_modified_unix_ns(record);
+        MaintainWorker {
+            id: record.process_id,
+            state: MaintainWorkerState::Stale,
+            verified: false,
+            started_unix_ns: None,
+            heartbeat_unix_ns: None,
+            last_modified_unix_ns: Some(modified),
+            age_ns: Some(now_ns.saturating_sub(modified)),
+            version: None,
+            mode: None,
+            advertised_address: None,
+            info_rejected: false,
+        }
+    });
+    [
+        (&read.live, MaintainWorkerState::Live),
+        (&read.drained, MaintainWorkerState::Drained),
+        (&read.stale, MaintainWorkerState::Stale),
+    ]
+    .into_iter()
+    .flat_map(|(records, state)| records.iter().map(move |record| fetched(record, state)))
+    .chain(unfetched)
+    .collect()
+}
+
+/// The rows of a query registry read, in the order of [`maintain_rows`].
+pub fn query_rows(read: &QueryRegistryRead, now_ns: i64) -> Vec<QueryWorker> {
+    // A registry read returns only entries whose id is the UUID their key
+    // names, so the parse drops none.
+    let fetched = |entry: &QueryWorkerEntry, state: QueryWorkerState| {
+        let heartbeat =
+            (state != QueryWorkerState::Drained).then_some(entry.record.started_unix_ns);
+        let info = ShownInfo::of(&entry.info);
+        Some(QueryWorker {
+            id: Uuid::parse_str(&entry.record.process_id).ok()?,
+            state,
+            verified: entry.verified,
+            fragment_endpoint: Some(entry.record.fragment_endpoint.clone()),
+            protocol_version: Some(entry.record.protocol_version),
+            started_unix_ns: info.process_started_unix_ns,
+            heartbeat_unix_ns: heartbeat,
+            last_modified_unix_ns: None,
+            age_ns: heartbeat.map(|at| now_ns.saturating_sub(at)),
+            version: info.version,
+            mode: info.mode,
+            info_rejected: info.rejected,
+        })
+    };
+    let unfetched = read.unfetched.iter().map(|record| {
+        let modified = last_modified_unix_ns(record);
+        QueryWorker {
+            id: record.process_id,
+            state: QueryWorkerState::Stale,
+            verified: false,
+            fragment_endpoint: None,
+            protocol_version: None,
+            started_unix_ns: None,
+            heartbeat_unix_ns: None,
+            last_modified_unix_ns: Some(modified),
+            age_ns: Some(now_ns.saturating_sub(modified)),
+            version: None,
+            mode: None,
+            info_rejected: false,
+        }
+    });
+    [
+        (&read.live, QueryWorkerState::Live),
+        (&read.drained, QueryWorkerState::Drained),
+        (&read.stale, QueryWorkerState::Stale),
+    ]
+    .into_iter()
+    .flat_map(|(entries, state)| {
+        entries
+            .iter()
+            .filter_map(move |entry| fetched(entry, state))
+    })
+    .chain(unfetched)
+    .collect()
+}
+
+fn last_modified_unix_ns(record: &UnfetchedRecord) -> i64 {
+    record.last_modified_unix_ms.saturating_mul(1_000_000)
 }
 
 /// Count the units each member of `live_set` owns, by [`owner`]. `units` are
@@ -576,7 +756,9 @@ mod text_opt {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use crate::record_auth::RecordReject;
+    use crate::query_workers::QueryWorkerRecord;
+    use crate::record_auth::{DRAINED_STAMP_NS, RecordReject};
+    use crate::worker_info::{ProcessInfo, ReportedInfo};
     use crate::worker_set::unit_key;
 
     use super::*;
@@ -607,7 +789,11 @@ mod tests {
                     started_unix_ns: Some(i64::MAX),
                     heartbeat_unix_ns: Some(-1),
                     last_modified_unix_ns: None,
-                    age_ns: 7,
+                    age_ns: Some(7),
+                    version: Some("0.40.0".into()),
+                    mode: Some("all".into()),
+                    advertised_address: Some("10.0.0.1:4320".into()),
+                    info_rejected: false,
                 },
                 MaintainWorker {
                     id: B,
@@ -616,7 +802,11 @@ mod tests {
                     started_unix_ns: None,
                     heartbeat_unix_ns: None,
                     last_modified_unix_ns: Some(900),
-                    age_ns: 100,
+                    age_ns: Some(100),
+                    version: None,
+                    mode: None,
+                    advertised_address: None,
+                    info_rejected: true,
                 },
             ],
             rejects: vec![RejectedRecord {
@@ -635,6 +825,7 @@ mod tests {
                 query_worker_id: Some(B),
                 mode: "all".into(),
                 version: "0.40.0".into(),
+                advertised_address: Some("10.0.0.1:4320".into()),
                 started_unix_ns: 1,
                 uptime_ns: 2,
             }),
@@ -648,9 +839,13 @@ mod tests {
                         verified: true,
                         fragment_endpoint: Some("10.0.0.1:9443".into()),
                         protocol_version: Some(3),
+                        started_unix_ns: Some(400),
                         heartbeat_unix_ns: Some(995),
                         last_modified_unix_ns: None,
                         age_ns: Some(5),
+                        version: Some("0.40.0".into()),
+                        mode: Some("query".into()),
+                        info_rejected: false,
                     },
                     QueryWorker {
                         id: C,
@@ -658,9 +853,13 @@ mod tests {
                         verified: true,
                         fragment_endpoint: Some("10.0.0.2:9443".into()),
                         protocol_version: Some(3),
+                        started_unix_ns: None,
                         heartbeat_unix_ns: None,
                         last_modified_unix_ns: None,
                         age_ns: None,
+                        version: None,
+                        mode: None,
+                        info_rejected: true,
                     },
                 ],
                 rejects: vec![],
@@ -772,6 +971,7 @@ mod tests {
                 query_worker_id: None,
                 mode: "gateway".into(),
                 version: "0.40.0".into(),
+                advertised_address: None,
                 started_unix_ns: 1,
                 uptime_ns: 999,
             }),
@@ -813,7 +1013,7 @@ mod tests {
             json,
             format!(
                 concat!(
-                    r#"{{"schema":1,"#,
+                    r#"{{"schema":2,"#,
                     r#""responder":{{"status":"ok","read_unix_ns":1000,"age_ns":5,"id":"{a}","#,
                     r#""mode":"gateway","version":"0.40.0","started_unix_ns":1,"uptime_ns":999}},"#,
                     r#""maintain_workers":{{"status":"unavailable","reason":"store_error","#,
@@ -900,6 +1100,198 @@ mod tests {
         );
     }
 
+    fn reported(address: &str) -> ReportedInfo {
+        ReportedInfo {
+            process: ProcessInfo {
+                build_version: "0.42.0".into(),
+                mode: "maintain".into(),
+                advertised_address: address.into(),
+            },
+            process_started_unix_ns: 300,
+        }
+    }
+
+    fn maintain_read(id: Uuid, heartbeat_unix_ns: i64, info: InfoBlock) -> MaintainWorkerRecord {
+        MaintainWorkerRecord {
+            process_id: id,
+            started_unix_ns: 300,
+            heartbeat_unix_ns,
+            verified: !matches!(info, InfoBlock::Unverified(_)),
+            info,
+        }
+    }
+
+    fn query_read(id: Uuid, stamp: i64, info: InfoBlock) -> QueryWorkerEntry {
+        QueryWorkerEntry {
+            record: QueryWorkerRecord {
+                process_id: id.to_string(),
+                fragment_endpoint: "10.0.0.1:9443".into(),
+                protocol_version: 3,
+                started_unix_ns: stamp,
+            },
+            verified: !matches!(info, InfoBlock::Unverified(_)),
+            info,
+        }
+    }
+
+    fn row_texts<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        rows: &[T],
+    ) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let text = serde_json::to_string(row).expect("serialize");
+                let back: T = serde_json::from_str(&text).expect("deserialize");
+                assert_eq!(&back, row);
+                text
+            })
+            .collect()
+    }
+
+    fn unfetched(id: Uuid) -> UnfetchedRecord {
+        UnfetchedRecord {
+            key: "unread".into(),
+            process_id: id,
+            last_modified_unix_ms: 0,
+        }
+    }
+
+    /// The exact text of the row each kind of maintain record gives: with a
+    /// verified, an absent, a rejected and an unverified block, drained, and not
+    /// fetched.
+    #[test]
+    fn maintain_rows_have_the_pinned_json_text() {
+        let read = MaintainRegistryRead {
+            live: vec![
+                maintain_read(A, 900, InfoBlock::Verified(reported("[fd00::1]:4320"))),
+                maintain_read(A, 900, InfoBlock::Verified(reported(""))),
+                maintain_read(A, 900, InfoBlock::Absent),
+                maintain_read(A, 900, InfoBlock::Rejected),
+                maintain_read(A, 900, InfoBlock::Unverified(reported("host"))),
+            ],
+            drained: vec![maintain_read(
+                B,
+                DRAINED_STAMP_NS,
+                InfoBlock::Verified(reported("host")),
+            )],
+            stale: vec![maintain_read(C, 1, InfoBlock::Absent)],
+            unfetched: vec![unfetched(C)],
+            ..MaintainRegistryRead::default()
+        };
+        let live = r#"{"id":"00000000-0000-0000-0000-00000000000a","state":"live","verified":true,"started_unix_ns":300,"heartbeat_unix_ns":900,"age_ns":100"#;
+        assert_eq!(
+            row_texts(&maintain_rows(&read, 1_000)),
+            [
+                format!(
+                    r#"{live},"version":"0.42.0","mode":"maintain","advertised_address":"[fd00::1]:4320"}}"#
+                ),
+                format!(r#"{live},"version":"0.42.0","mode":"maintain"}}"#),
+                format!("{live}}}"),
+                format!(r#"{live},"info_rejected":true}}"#),
+                format!(
+                    r#"{},"version":"0.42.0","mode":"maintain","advertised_address":"host"}}"#,
+                    live.replace("true", "false")
+                ),
+                r#"{"id":"00000000-0000-0000-0000-00000000000b","state":"drained","verified":true,"started_unix_ns":300,"version":"0.42.0","mode":"maintain","advertised_address":"host"}"#
+                    .to_string(),
+                r#"{"id":"00000000-0000-0000-0000-00000000000c","state":"stale","verified":true,"started_unix_ns":300,"heartbeat_unix_ns":1,"age_ns":999}"#
+                    .to_string(),
+                r#"{"id":"00000000-0000-0000-0000-00000000000c","state":"stale","verified":false,"last_modified_unix_ns":0,"age_ns":1000}"#
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// As above for a query worker, whose start time comes from the block alone
+    /// and is not the record's heartbeat stamp.
+    #[test]
+    fn query_rows_have_the_pinned_json_text() {
+        let read = QueryRegistryRead {
+            live: vec![
+                query_read(A, 900, InfoBlock::Verified(reported(""))),
+                query_read(A, 900, InfoBlock::Absent),
+                query_read(A, 900, InfoBlock::Rejected),
+                query_read(A, 900, InfoBlock::Unverified(reported(""))),
+            ],
+            drained: vec![query_read(
+                B,
+                DRAINED_STAMP_NS,
+                InfoBlock::Verified(reported("")),
+            )],
+            stale: vec![query_read(C, 1, InfoBlock::Absent)],
+            unfetched: vec![unfetched(C)],
+            ..QueryRegistryRead::default()
+        };
+        let row = |id: &str, state: &str, verified: bool, rest: &str| {
+            format!(
+                r#"{{"id":"00000000-0000-0000-0000-00000000000{id}","state":"{state}","verified":{verified},{rest}}}"#
+            )
+        };
+        let record = r#""fragment_endpoint":"10.0.0.1:9443","protocol_version":3"#;
+        let known = format!(
+            r#"{record},"started_unix_ns":300,"heartbeat_unix_ns":900,"age_ns":100,"version":"0.42.0","mode":"maintain""#
+        );
+        let bare = format!(r#"{record},"heartbeat_unix_ns":900,"age_ns":100"#);
+        assert_eq!(
+            row_texts(&query_rows(&read, 1_000)),
+            [
+                row("a", "live", true, &known),
+                row("a", "live", true, &bare),
+                row(
+                    "a",
+                    "live",
+                    true,
+                    &format!(r#"{bare},"info_rejected":true"#)
+                ),
+                row("a", "live", false, &known),
+                row(
+                    "b",
+                    "drained",
+                    true,
+                    &format!(
+                        r#"{record},"started_unix_ns":300,"version":"0.42.0","mode":"maintain""#
+                    )
+                ),
+                row(
+                    "c",
+                    "stale",
+                    true,
+                    &format!(r#"{record},"heartbeat_unix_ns":1,"age_ns":999"#)
+                ),
+                row(
+                    "c",
+                    "stale",
+                    false,
+                    r#""last_modified_unix_ns":0,"age_ns":1000"#
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_responder_has_the_pinned_json_text() {
+        let mut responder = Responder {
+            id: A,
+            query_worker_id: Some(B),
+            mode: "all".into(),
+            version: "0.42.0".into(),
+            advertised_address: Some("host:4320".into()),
+            started_unix_ns: 1,
+            uptime_ns: 2,
+        };
+        let start = r#"{"id":"00000000-0000-0000-0000-00000000000a","query_worker_id":"00000000-0000-0000-0000-00000000000b","mode":"all","version":"0.42.0""#;
+        assert_eq!(
+            row_texts(std::slice::from_ref(&responder)),
+            [format!(
+                r#"{start},"advertised_address":"host:4320","started_unix_ns":1,"uptime_ns":2}}"#
+            )]
+        );
+        responder.advertised_address = None;
+        assert_eq!(
+            row_texts(&[responder]),
+            [format!(r#"{start},"started_unix_ns":1,"uptime_ns":2}}"#)]
+        );
+    }
+
     #[test]
     fn a_degraded_section_keeps_its_content_and_every_reason_has_its_name() {
         for (reason, name) in [
@@ -907,6 +1299,7 @@ mod tests {
             (Reason::NotDistributedQuery, "not_distributed_query"),
             (Reason::NotReadYet, "not_read_yet"),
             (Reason::StoreError, "store_error"),
+            (Reason::CyclePanicked, "cycle_panicked"),
             (Reason::NoServer, "no_server"),
             (Reason::NeedsTenant, "needs_tenant"),
         ] {
@@ -943,7 +1336,8 @@ mod tests {
     fn values_outside_the_shape_are_refused() {
         let json = serde_json::to_string(&full()).expect("serialize");
         for (from, to) in [
-            (r#""schema":1"#, r#""schema":2"#),
+            (r#""schema":2"#, r#""schema":1"#),
+            (r#""schema":2"#, r#""schema":3"#),
             (r#""status":"ok""#, r#""status":"fine""#),
             (r#""reason":"bad_mac""#, r#""reason":"other""#),
             (

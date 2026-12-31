@@ -1824,6 +1824,10 @@ pub struct MaintenanceTaskConfig {
     /// a maintaining `Mode::All` process generates an in-memory key in its
     /// place; a process that runs no maintenance loop ignores it.
     pub worker_record_keys: Option<MaintainRecordKeys>,
+    /// `--advertise-address`, read in every mode: this process reports it in
+    /// its maintain heartbeat (ADR-5812 decision 1) and in the cluster status
+    /// route's `responder` section. `None` reports no address.
+    pub advertised_address: Option<String>,
     /// The `sys/compat` late-write, finalization and background migrate
     /// units ([`crate::compat_maintain`]). Spawned only with `keys` set and a
     /// compat policy on [`compactor`](Self::compactor).
@@ -1852,6 +1856,7 @@ impl Default for MaintenanceTaskConfig {
             stalled_after_intervals: DEFAULT_STALLED_AFTER_INTERVALS,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             worker_record_keys: None,
+            advertised_address: None,
             compat: crate::compat_maintain::CompatMaintainConfig::default(),
             clock: SharedClock::default(),
         }
@@ -2613,6 +2618,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
             () = &mut discovery_sleep => {
                 let pass_start = tokio::time::Instant::now();
                 let scope = cadence.scope_at(pass_start);
+                let cycles_before = status.cycles_finished();
                 // The whole cycle body runs inside `catch_unwind` so a panic
                 // anywhere in the discovery or sweep call graph is caught here,
                 // counted, and turned into a supervised restart rather than a
@@ -2775,6 +2781,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         // liveness gauge is deliberately not stamped, so its age
                         // grows while the loop is down.
                         ownership.inc_loop_panics();
+                        status.publish_cycle_panic(cycles_before);
                         break LoopExit::Panicked;
                     }
                 }

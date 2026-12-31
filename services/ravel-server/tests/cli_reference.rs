@@ -650,6 +650,7 @@ fn admin_listener_is_documented_with_its_missing_credential() {
             "/api/v1/admin/cluster",
             "takes no credential",
             "process ids, fragment endpoints and tenant hashes",
+            "the release and `--advertise-address` that processes report",
             "bind it to loopback or to an address only operators reach",
         ] {
             assert!(text.contains(said), "{said:?} is missing from: {text}");
