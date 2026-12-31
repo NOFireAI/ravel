@@ -285,3 +285,31 @@ async fn self_join_filtered_on_both_sides_still_prunes() {
         "both join sides require a, so the snapshot prunes to its one segment"
     );
 }
+
+/// `samples` and `exemplars` each resolve their own metrics snapshot, and a
+/// `__name__` predicate on one prunes that one alone.
+///
+/// FLIP: returning the first key of any scan instead of the named table's
+/// prunes both snapshots to one segment.
+#[tokio::test]
+async fn a_name_filter_prunes_only_the_table_it_filters() {
+    let (fixture, tenant) = folded_fixture("exemplars-lane").await;
+    const ON_SAMPLES: &str = "SELECT ts FROM samples WHERE label(labels, '__name__') = 'a' \
+                              UNION ALL SELECT ts FROM exemplars";
+    const ON_EXEMPLARS: &str = "SELECT ts FROM samples UNION ALL \
+                                SELECT ts FROM exemplars WHERE label(labels, '__name__') = 'a'";
+    const ALONE: &str = "SELECT ts FROM exemplars WHERE label(labels, '__name__') = 'a'";
+    for (sql, expected) in [
+        (ON_SAMPLES, vec![("samples", 1), ("exemplars", 2)]),
+        (ON_EXEMPLARS, vec![("samples", 2), ("exemplars", 1)]),
+        (ALONE, vec![("exemplars", 1)]),
+    ] {
+        let outcome = run(&fixture, &tenant, sql).await;
+        let segments: Vec<_> = outcome
+            .signals
+            .iter()
+            .map(|signal| (signal.table, signal.segments))
+            .collect();
+        assert_eq!(segments, expected, "{sql}");
+    }
+}

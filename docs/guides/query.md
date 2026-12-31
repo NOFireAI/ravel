@@ -37,7 +37,7 @@ curl -s -H "Authorization: Bearer demo-token" \
 |---|---|
 | Query metrics with PromQL, and see which constructs are refused | [Endpoints](#endpoints), [PromQL support](#promql-support) |
 | Count or measure log lines with PromQL | [PromQL over logs](#promql-over-logs) |
-| Query `samples`, `logs`, `spans`, `alerts` or `audit` with SQL | [SQL queries](#sql-queries) |
+| Query `samples`, `logs`, `spans`, `alerts`, `audit` or `exemplars` with SQL | [SQL queries](#sql-queries) |
 | Query logs with ES\|QL (needs a build with the `esql` cargo feature, which the published image lacks) | [ES\|QL queries](#esql-queries) |
 | Read your own write | [`min_commit_token`](#min_commit_token) |
 | Know the limits a query runs under | [Query budgets](#query-budgets) |
@@ -476,11 +476,13 @@ On `POST /api/v1/sql` a token may carry the table it bounds as a prefix:
 its first colon; a token itself contains no colon. Each token then bounds only
 its own table's snapshot.
 
-- On a statement that reads one of `samples`, `logs`, `spans`, `alerts` and
-  `audit`, a token may be unqualified or qualified with that table's name.
+- On a statement that reads one of `samples`, `logs`, `spans`, `alerts`,
+  `audit` and `exemplars`, a token may be unqualified or qualified with that
+  table's name. The token that bounds `exemplars` is the one that the metrics
+  write returned.
 - On a statement that reads two or more of them, every token must be
   qualified. An unqualified token is an HTTP 400 that names the tables in the
-  order `samples`, `logs`, `spans`, `alerts`, `audit`:
+  order `samples`, `logs`, `spans`, `alerts`, `audit`, `exemplars`:
   `qualify min_commit_token with one of samples, logs, as <table>:<token>`.
 - The qualifier must equal one of the statement's signal table names exactly,
   in lower case. `Logs:`, `log:`, or a table the statement does not read is an
@@ -669,17 +671,20 @@ issues (100,000 by default):
 
 ## SQL queries
 
-`POST /api/v1/sql` serves five tables from one endpoint:
+`POST /api/v1/sql` serves six signal tables from one endpoint:
 
 - `samples` (metrics)
 - `logs`
 - `spans` (traces)
 - `alerts` (alert state transitions)
 - `audit` (audit records)
+- `exemplars` (the exemplars stored with metrics, one row each; the
+  [query engine reference](../query-engine.md#sql-over-exemplars-the-exemplars-table-adr-5697)
+  lists its columns)
 
 The server parses the `FROM` clause of the query before it plans, and
 registers only the tables the query names. A query can join two or more of
-the five, for example `samples` and `logs` on their timestamps:
+the six, for example `samples` and `logs` on their timestamps:
 
 ```sql
 SELECT samples.ts, samples.value, logs.body
@@ -688,10 +693,10 @@ ORDER BY samples.ts
 ```
 
 The request body, auth, window (`start`/`end`), and `min_commit_token`
-handling are the same for all five tables. ES|QL reads one of the five per
-query. Flight SQL, a gRPC service on `--listen-grpc` in the published image,
-serves the same tables to ad-hoc statements; it answers prepared statements
-with `unimplemented`.
+handling are the same for all six tables. ES|QL reads `logs` only. Flight SQL,
+a gRPC service on `--listen-grpc` in the published image, serves the same
+tables to ad-hoc statements; it answers prepared statements with
+`unimplemented`.
 
 ### Joins across tables
 
@@ -740,25 +745,29 @@ for the full conditions).
 ### Parquet tables
 
 The same endpoint also serves the Parquet tables of the tenant. A query can
-join Parquet tables with each other and with any of the five, over this
-endpoint and Flight SQL. Ravel reads the Parquet manifests first, then one
-snapshot of each of the five the query names.
+join Parquet tables with each other and with any of the six signal tables, over
+this endpoint and Flight SQL. Ravel reads the Parquet manifests first, then one
+snapshot of each signal table the query names.
+
+A Parquet table called `exemplars` can exist from before Ravel had a signal
+table of that name. A query that names `exemplars` is then refused, with an
+HTTP 400 or `INVALID_ARGUMENT` over Flight SQL, and reads neither table.
+`DROP TABLE exemplars` removes the Parquet table, and the name then reads the
+signal table.
 
 Three checks compare the query's total reads, Parquet and signal together,
 against its budgets:
 
-- the `max_s3_requests` check made as each of the five resolves, which counts the Parquet manifest reads;
+- the `max_s3_requests` check made as each signal table resolves, which counts the Parquet manifest reads;
 - the Parquet reader's `max_s3_requests` and `max_bytes_scanned` check before each Parquet read;
-- the `samples` scan's check of both as it fetches.
+- each signal table scan's check of both as it fetches.
 
-The `logs`, `spans`, `alerts` and `audit` scans check neither budget while
-they read, so a query over them is refused only by one of those three checks.
-
-A `min_commit_token` bounds the five only. Qualified with a Parquet table's
+A `min_commit_token` bounds the signal tables only. Qualified with a Parquet table's
 name it is an HTTP 400. On a query that names only Parquet tables, any token
 is a 400 over HTTP and `INVALID_ARGUMENT` over Flight SQL.
 
-A row window filters the rows of the five and leaves the Parquet rows whole.
+A row window filters the rows of the signal tables and leaves the Parquet rows
+whole.
 Beside a Parquet table, a `samples` filter on `__name__` does not prune
 segments by metric name: the `samples` scan reads every segment in the
 window.

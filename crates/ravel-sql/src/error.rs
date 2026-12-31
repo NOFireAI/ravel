@@ -70,7 +70,7 @@ pub const MSG_UNSATISFIABLE: &str = "requested commit token is not yet visible; 
 /// table can fail to plan like any other (an unregistered function, an
 /// unknown column). Naming a subset would point a client at the wrong table,
 /// which is what happened while this text said "samples or logs" and the
-/// registered set grew to five.
+/// registered set grew.
 ///
 /// This doc cited the `attrs['k']` subscript gap as the example until
 /// `crate::map_field_planner` closed it. The reason for staying
@@ -173,8 +173,8 @@ pub enum SqlError {
     /// error, and maps to HTTP 400.
     #[error(
         "this query surface reads at most one of the samples, logs, spans, \
-         alerts and audit tables per statement; send a statement that joins \
-         two of them to POST /api/v1/sql or Flight SQL"
+         alerts, audit and exemplars tables per statement; send a statement \
+         that joins two of them to POST /api/v1/sql or Flight SQL"
     )]
     CrossSignalQuery,
 
@@ -198,8 +198,8 @@ pub enum SqlError {
     /// request; the text names no server state; INVALID_ARGUMENT.
     #[error(
         "this Flight SQL ticket pins one signal table's snapshot but its \
-         statement reads more than one of the samples, logs, spans, alerts and \
-         audit tables; call GetFlightInfo again for a fresh ticket"
+         statement reads more than one of the samples, logs, spans, alerts, \
+         audit and exemplars tables; call GetFlightInfo again for a fresh ticket"
     )]
     TicketPinsOneSignal,
 
@@ -238,8 +238,8 @@ pub enum SqlError {
     /// order; the text names no server state; HTTP 400.
     #[error(
         "an unqualified min_commit_token is ambiguous on a statement that reads \
-         more than one of the samples, logs, spans, alerts and audit tables; \
-         qualify min_commit_token with one of {tables}, as <table>:<token>"
+         more than one of the samples, logs, spans, alerts, audit and \
+         exemplars tables; qualify min_commit_token with one of {tables}, as <table>:<token>"
     )]
     CommitTokenNeedsQualifier {
         /// The statement's signal table names, comma-separated.
@@ -270,21 +270,21 @@ pub enum SqlError {
     /// from the statement text, before the lake is read. The text names no
     /// server state; HTTP 400.
     #[error(
-        "min_commit_token applies to the samples, logs, spans, alerts and audit \
-         tables, and this statement reads none of them (a Parquet table has no \
+        "min_commit_token applies to the samples, logs, spans, alerts, audit and \
+         exemplars tables, and this statement reads none of them (a Parquet table has no \
          commit tokens); send it without min_commit_token"
     )]
     CommitTokenOnParquetStatement,
 
     /// The query names more than [`crate::MAX_STATEMENT_TABLE_NAMES`]
-    /// distinct base tables besides the five signal tables. Each could be a
+    /// distinct base tables besides the six signal tables. Each could be a
     /// Parquet table, which only a LIST of its manifest prefix tells, so this
     /// is rejected from the statement text before any manifest is listed. Its
     /// text carries only the two counts, so it is returned verbatim and maps
     /// to HTTP 400.
     #[error(
         "a SQL query may name at most {max} distinct tables besides samples, logs, spans, \
-         alerts and audit; this one names {count}"
+         alerts, audit and exemplars; this one names {count}"
     )]
     TooManyTables { count: usize, max: usize },
 
@@ -2098,7 +2098,7 @@ mod tests {
         // Its own text is returned verbatim and names every real table, so a
         // client that named two of them learns which set the rule covers.
         assert_eq!(err.client_message(), err.to_string());
-        for table in ["samples", "logs", "spans", "alerts", "audit"] {
+        for table in ["samples", "logs", "spans", "alerts", "audit", "exemplars"] {
             assert!(
                 err.client_message().contains(table),
                 "the cross-signal message must name {table}"
@@ -2132,7 +2132,7 @@ mod tests {
                 .contains("POST /api/v1/sql or Flight SQL"),
             "{err}"
         );
-        for table in ["samples", "logs", "spans", "alerts", "audit"] {
+        for table in ["samples", "logs", "spans", "alerts", "audit", "exemplars"] {
             assert!(!err.client_message().contains(table), "{err}");
         }
         assert_redacted(&err.client_message());

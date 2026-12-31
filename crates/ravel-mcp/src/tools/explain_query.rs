@@ -396,6 +396,7 @@ fn estimate_json(
 fn scope_names(target: TargetSignal) -> (&'static str, &'static str) {
     match target {
         TargetSignal::Metrics => ("metrics", "samples"),
+        TargetSignal::Exemplars => ("metrics", "exemplars"),
         TargetSignal::Logs => ("logs", "logs"),
         TargetSignal::Spans => ("traces", "spans"),
         TargetSignal::Alerts => ("alerts", "alerts"),

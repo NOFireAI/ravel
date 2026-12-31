@@ -459,7 +459,7 @@ async fn a_plain_commit_token_on_a_two_signal_statement_is_refused_at_get_flight
     assert_eq!(
         err.message(),
         "an unqualified min_commit_token is ambiguous on a statement that reads more than \
-         one of the samples, logs, spans, alerts and audit tables; qualify \
+         one of the samples, logs, spans, alerts, audit and exemplars tables; qualify \
          min_commit_token with one of samples, logs, as <table>:<token>"
     );
     assert_eq!(

@@ -1,9 +1,9 @@
 //! The Flight SQL catalog/metadata surface: catalogs, schemas, tables, table
 //! types, and SqlInfo.
 //!
-//! Ravel exposes the same five logical tables to every tenant (`samples`,
-//! `logs`, `spans`, `alerts`, `audit`), in one schema of one catalog, so every
-//! answer here is a constant. That makes the
+//! Ravel exposes the same six logical tables to every tenant (`samples`,
+//! `logs`, `spans`, `alerts`, `audit`, `exemplars`), in one schema of one catalog,
+//! so every answer here is a constant. That makes the
 //! interesting property a negative one: nothing in this module is
 //! tenant-derived, so no metadata response can differ between two tenants and
 //! therefore none can disclose another tenant's existence, table set, or
@@ -33,9 +33,12 @@ use tonic::Status;
 
 use crate::alerts_schema::alerts_schema;
 use crate::audit_schema::audit_schema;
+use crate::exemplars_schema::exemplars_schema;
 use crate::logs_schema::logs_schema;
 use crate::schema::public_schema;
-use crate::session::{ALERTS_TABLE, AUDIT_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE};
+use crate::session::{
+    ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE,
+};
 use crate::spans_schema::spans_schema;
 
 /// The single catalog name every tenant sees.
@@ -84,7 +87,7 @@ pub(super) fn db_schemas_schema(query: CommandGetDbSchemas) -> SchemaRef {
 /// decision 1), each carrying that table's public schema when the request
 /// asked for schemas.
 ///
-/// This is static catalog metadata built from the five schema functions,
+/// This is static catalog metadata built from the six schema functions,
 /// independent of the per-query session, which still registers exactly the one
 /// table a query targets. The `logs` row carries the base schema: a tenant with
 /// declared typed attribute columns (ADR-0090) sees a wider `logs` schema on
@@ -98,6 +101,7 @@ pub(super) fn tables(query: CommandGetTables) -> Result<RecordBatch, Status> {
         (SPANS_TABLE, spans_schema()),
         (ALERTS_TABLE, alerts_schema()),
         (AUDIT_TABLE, audit_schema()),
+        (EXEMPLARS_TABLE, exemplars_schema()),
     ] {
         builder
             .append(CATALOG_NAME, SCHEMA_NAME, name, TABLE_TYPE, &schema)
@@ -225,7 +229,7 @@ mod tests {
     /// writes, so it is compared by decoding it back through arrow-flight's own
     /// `IpcMessage` conversion rather than by re-deriving the bytes.
     #[test]
-    fn tables_lists_the_five_registered_tables() {
+    fn tables_lists_the_six_registered_tables() {
         use arrow_flight::IpcMessage;
         use datafusion::arrow::array::BinaryArray;
         use datafusion::arrow::datatypes::Schema;
@@ -233,6 +237,7 @@ mod tests {
         let expected: Vec<(&str, SchemaRef)> = vec![
             (ALERTS_TABLE, alerts_schema()),
             (AUDIT_TABLE, audit_schema()),
+            (EXEMPLARS_TABLE, exemplars_schema()),
             (LOGS_TABLE, logs_schema()),
             (SAMPLES_TABLE, public_schema()),
             (SPANS_TABLE, spans_schema()),

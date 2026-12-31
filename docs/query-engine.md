@@ -3643,7 +3643,7 @@ through: `admit(&snapshot, &origins, &config)` for the sealed-count check,
 where `budget` is a `RequestBudget` pairing the limit with that resolve's
 fold-lag verdict (a bare `RequestLimit` converts in and blames nothing).
 `QueryEngine::resolve_bounded` (`engine.rs`) is the call site for PromQL; the
-SQL executor, the five SQL table providers, and the exemplars state moved onto
+SQL executor, the six SQL signal table providers, and the exemplars state moved onto
 the same seam; no site still runs a pre-ADR-0073 per-surface check.
 
 An end-to-end test proves this seam through both real HTTP query
@@ -3841,7 +3841,7 @@ On the PromQL side, `QueryEngine::instant_with_budgets`,
 points that take `Option<&RequestBudgets>`; passing `None` is exactly the
 pre-existing method. On the SQL side, `SqlRequest::budgets` carries them.
 
-Enforcement on the SQL side is the same on all five signal tables. The
+Enforcement on the SQL side is the same on all six signal tables. The
 effective `max_store_requests` ceiling is checked once, immediately after
 `resolve_admitted`'s catalog resolve, for every target signal: a caller cannot
 finish a query above a lowered request budget merely because its snapshot
@@ -3897,8 +3897,8 @@ that carries no time predicate of its own therefore returns rows outside the
 window the caller asked for. With `row_window` set, the executor inserts
 `<ts_col> >= window.start_ns AND <ts_col> < window.end_ns` directly above
 each table scan in the unoptimized logical plan, on that table's event-time
-column: `ts` for `samples` and `logs`, `start_ts` for `spans`, `ts_ns` for
-`alerts` and `audit`. The rewrite happens before optimization, where the
+column: `ts` for `samples`, `logs` and `exemplars`, `start_ts` for `spans`,
+`ts_ns` for `alerts` and `audit`. The rewrite happens before optimization, where the
 scan carries no projection, so the column is always in scope, and `Filter`
 preserves the schema, so the result schema is unchanged. The rewrite runs
 inside the attempt, so it survives the snapshot retry. A Parquet table has no
@@ -5331,8 +5331,8 @@ public `phase_accounting`/`io_shape` types rather than reusing this crate's
 
 **`stats.signals`** (ADR-2904 decision 7) splits that cost by
 table. It is an array with one entry per signal table the statement reads,
-in the fixed order `samples`, `logs`, `spans`, `alerts`, `audit`
-(`SIGNAL_LANE_ORDER`), whatever order the statement names them in. A
+in the fixed order `samples`, `logs`, `spans`, `alerts`, `audit`,
+`exemplars` (`SIGNAL_LANE_ORDER`), whatever order the statement names them in. A
 statement that names no table resolves `samples` and reports its entry.
 Each entry has exactly four fields, rendered by `stats_json::signals_json`:
 
@@ -7722,8 +7722,8 @@ marker with its reason.
 
 ## SQL over logs (the `logs` table, ADR-0033)
 
-`POST /api/v1/sql` serves five tables from one endpoint, of which this section
-covers two: `samples` (`Signal::Metrics`) and `logs` (`Signal::Logs`). There is
+`POST /api/v1/sql` serves six signal tables from one endpoint, of which this
+section covers two: `samples` (`Signal::Metrics`) and `logs` (`Signal::Logs`). There is
 no separate logs endpoint and no protocol change. DataFusion does not choose
 which signals to read: `SqlExecutor` decides which tables a query names by
 parsing its `FROM` clause *before* planning (through the same parser the
@@ -7734,14 +7734,14 @@ signal it names, and registers exactly those tables in the per-query
 `WITH <name> AS (...)` CTE that happens to be named `logs` or `samples` is a
 query-local name, not a base-table reference, and does not change the target
 (`WITH logs AS (SELECT value FROM samples) SELECT count(*) FROM logs` is a
-metrics-only query). A query naming several of the five signal tables runs on
+metrics-only query). A query naming several of the six signal tables runs on
 the HTTP endpoint and over Flight SQL; the next subsection gives its terms.
 
 ### Statements over several signal tables (ADR-2904)
 
 `POST /api/v1/sql` and Flight SQL run a statement that names two or more of
-`samples`, `logs`, `spans`, `alerts` and `audit`, for example a join of
-`samples` and `logs` on their timestamps:
+`samples`, `logs`, `spans`, `alerts`, `audit` and `exemplars`, for example a
+join of `samples` and `logs` on their timestamps:
 
 ```sql
 SELECT samples.ts, samples.value, logs.body
@@ -7815,7 +7815,7 @@ ORDER BY samples.ts
   that reads two or more tables, signal or Parquet, is
   `SqlError::ShadowedTableName` (HTTP 400, Flight `INVALID_ARGUMENT` at
   `GetFlightInfo`) when it declares a relation alias, derived-table alias or
-  CTE name equal to one of its other tables' names or to any of the five
+  CTE name equal to one of its other tables' names or to any of the six
   signal table names (`SqlExecutor::statement_tables`, from the statement
   text, before any catalog or object-store request). The message names the
   declared name and the table. Names compare as the planner compares them:
@@ -9668,10 +9668,10 @@ above. `SqlExecutor` reads the tables from the `FROM` clause before planning,
 resolves one snapshot for each signal named and registers exactly those tables
 in the per-query `SessionContext`, as it does for every other table; a CTE
 named `alerts` or `audit` is a query-local name and does not change the target.
-A query naming two of the five runs over HTTP and Flight SQL on the terms of
+A query naming two of the six runs over HTTP and Flight SQL on the terms of
 [Statements over several signal tables](#statements-over-several-signal-tables-adr-2904).
-Flight SQL's `CommandGetTables` lists all five tables with their public
-schemas: that is static catalog metadata built from the five schema functions,
+Flight SQL's `CommandGetTables` lists all six tables with their public
+schemas: that is static catalog metadata built from the six schema functions,
 independent of the per-query session, which registers only the tables a
 statement names.
 
@@ -9801,6 +9801,86 @@ through a segment if need be, and opens no further owned segment.
 
 The operator-facing pages are [docs/guides/alerting.md](guides/alerting.md) for
 alert history and [docs/guides/audit.md](guides/audit.md) for the audit trail.
+
+## SQL over exemplars (the `exemplars` table, ADR-5697)
+
+`POST /api/v1/sql` and Flight SQL serve `exemplars` as the sixth signal table.
+Exemplars are stored in the `EXEMPLARS` section of the metrics segments
+(ADR-0047), so the table has no signal of its own: `TargetSignal::Exemplars`
+resolves a `Signal::Metrics` snapshot, with the retention, the pending
+erasures and the tenant isolation of the `samples` read. A statement naming
+both `samples` and `exemplars` resolves one metrics snapshot for each.
+
+Schema (`crates/ravel-sql/src/exemplars_schema.rs`), one row per stored
+exemplar:
+
+| Column | Type | Value |
+|---|---|---|
+| `ts` | `Timestamp(Nanosecond, None)` | the exemplar's own timestamp |
+| `value` | `Float64` | the exemplar's value |
+| `series_id` | `FixedSizeBinary(16)` | the series it is attached to |
+| `labels` | the `samples` `labels` type | that series' labels |
+| `trace_id` | `FixedSizeBinary(16)`, nullable | NULL when the stored id is all zero |
+| `span_id` | `FixedSizeBinary(8)`, nullable | NULL when the stored id is all zero |
+| `exemplar_labels` | the `samples` `labels` type | the exemplar's own attributes |
+
+`exemplar_labels` renders the attributes as `/api/v1/query_exemplars` does: a
+repeated name keeps its last value, and an attribute named `trace_id` or
+`span_id` is left out, so it cannot be taken for the stored id.
+
+The read is one function shared with `/api/v1/query_exemplars`:
+`ExemplarReader::read_segment` (`crates/ravel-query/src/exemplar_read.rs`). It
+fetches the whole object with one GET, verifies the footer's identity against
+the tenant and the commit record, and, when the object has an `EXEMPLARS`
+section, decodes the catalog and that section in one job on the read CPU gate
+(`ReadSite::SegmentSection`). The GET and its bytes are charged to the `scan`
+phase, for a segment without exemplars too. The object is not read through the
+fetcher cache.
+
+- **The window selects segments.** As for `samples`, the request window bounds
+  the segments the resolve returns, and a row outside it that sits in a
+  returned segment is still a row unless the statement filters on `ts`. The
+  endpoint always drops an exemplar outside `[start, end]`, so an equal answer
+  needs a `ts` predicate when a segment crosses the window's edge.
+- **A `ts` predicate filters rows, not segments.** An exemplar's timestamp can
+  lie outside its segment's event bounds, which come from the samples.
+- **Labels select series.** `label(labels, 'k')` comparisons, `label_match` and
+  `series_id` equality are pushed down with the extractor `samples` uses, and a
+  `__name__` equality prunes a folded snapshot through its postings. Every
+  filter is reported `Inexact`, so DataFusion applies it again above the scan.
+- **No label predicate is not an error.** The scan then reads every series in
+  the window under the statement's budgets, as a `samples` scan does. The
+  `max_series` and `max_samples` ceilings are those of `samples`, counted on
+  the exemplars' series and rows, and exceeding one refuses the statement.
+- **Copies collapse.** A row that two segments hold, as an L1 segment and its
+  inputs do during the overlap window, is returned once. The key is the full
+  stored identity, as on the endpoint. The scan has one output partition for
+  this reason and reads up to `target_partitions` segments at a time.
+- **A delta series' exemplar is returned.** Neither surface computes on the
+  value, so the refusal in
+  [Delta value kinds](#delta-value-kinds-are-refused-until-they-are-evaluated-adr-5698)
+  does not apply.
+- **A Parquet table of the name refuses the statement.** A tenant could create
+  a Parquet table called `exemplars` before the signal table existed. On an
+  executor with Parquet sources, which the server always installs, a statement
+  that names `exemplars` first looks for a live one, with or without a
+  credential profile file. The look-up is one LIST, and one GET of the newest
+  manifest when the name has versions, charged to the `resolve` phase. A live
+  table refuses the statement with an HTTP 400 or `INVALID_ARGUMENT` that says
+  `DROP TABLE exemplars` frees the name, and neither table is read. A look-up
+  that fails fails the statement with the store's error. A Flight ticket that
+  pins a Parquet table called `exemplars` is refused at `DoGet`.
+- **A vanished segment.** Segments are read while batches are emitted, so the
+  [retry rule](consistency-model.md) shows both of its halves here: a segment
+  gone before the first batch is answered by one new resolve and one retry, and
+  one gone after it by `SnapshotInvalidated`.
+
+A 32-digit hex string literal compared with `exemplars.trace_id` is rewritten to
+binary, as for `spans`; a comparison with `span_id` takes a binary literal,
+`X'..'`. A join on `trace_id` runs under the terms
+of [Statements over several signal tables](#statements-over-several-signal-tables-adr-2904)
+and moves no keys between its sides: until ADR-2983 is built, the `spans` side
+reads the whole window whatever the `exemplars` side matched.
 
 ## Parallel final aggregation for exact-typed queries (ADR-0094)
 
@@ -10211,3 +10291,7 @@ on what the statement finally returns: a SQL `series_id` filter is applied
 after the fetch, so a statement can be refused for a delta series it would
 have filtered out. No production path writes a delta series yet; ADR-5698
 decision 7 states how they will be evaluated.
+
+Exemplars are outside this check. `/api/v1/query_exemplars` and the SQL
+`exemplars` table return an exemplar of a delta series as stored, because
+neither computes on its value.

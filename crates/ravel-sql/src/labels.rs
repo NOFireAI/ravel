@@ -22,11 +22,29 @@ use crate::error::SqlError;
 /// Build a `Dictionary(Int32, Map)` labels column from the distinct label
 /// sets (in dictionary-key order) and a per-row key into them.
 pub fn build_labels_dict(distinct: &[LabelSet], keys: &[i32]) -> Result<ArrayRef, SqlError> {
+    build_map_dict(
+        distinct.iter().map(|set| {
+            set.iter()
+                .map(|label| (label.name.as_str(), label.value.as_str()))
+        }),
+        keys,
+    )
+}
+
+/// [`build_labels_dict`] over any distinct string maps, each an iterator of
+/// its `(name, value)` entries.
+pub(crate) fn build_map_dict<'a, S>(
+    distinct: impl Iterator<Item = S>,
+    keys: &[i32],
+) -> Result<ArrayRef, SqlError>
+where
+    S: Iterator<Item = (&'a str, &'a str)>,
+{
     let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
     for set in distinct {
-        for label in set.iter() {
-            builder.keys().append_value(&label.name);
-            builder.values().append_value(&label.value);
+        for (name, value) in set {
+            builder.keys().append_value(name);
+            builder.values().append_value(value);
         }
         builder
             .append(true)
