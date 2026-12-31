@@ -18,7 +18,7 @@ use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use super::read::{self, Metrics, Reads};
+use super::read::{self, BodyMetrics, Metrics, Reads};
 use super::traceql::{self, Condition, DurationOp, Filter, Status, TextField};
 use crate::exemplars::Params;
 use crate::service::{ApiError, ServiceError};
@@ -47,8 +47,7 @@ const NS_PER_MS: i64 = 1_000_000;
 #[derive(Serialize)]
 struct SearchResponse {
     traces: Vec<TraceJson>,
-    #[serde(skip)]
-    metrics: Metrics,
+    metrics: BodyMetrics,
 }
 
 #[derive(Serialize)]
@@ -108,12 +107,18 @@ struct Search {
 
 pub(super) async fn handle(State(state): State<SqlState>, req: Request<Body>) -> Response {
     match run(&state, req).await {
-        Ok(body) => axum::Json(body).into_response(),
+        Ok((traces, metrics)) => metrics.respond(SearchResponse {
+            traces,
+            metrics: metrics.body(),
+        }),
         Err(err) => err.into_response(),
     }
 }
 
-async fn run(state: &SqlState, req: Request<Body>) -> Result<SearchResponse, ServiceError> {
+async fn run(
+    state: &SqlState,
+    req: Request<Body>,
+) -> Result<(Vec<TraceJson>, Metrics), ServiceError> {
     let (service, principal) = super::service_for(state, req.headers())?;
     let params = read::params(req.uri().query(), &PARAMS)?;
     let search = Search {
@@ -140,13 +145,11 @@ async fn run(state: &SqlState, req: Request<Body>) -> Result<SearchResponse, Ser
         );
     }
     traces.sort_by_key(|(id, found, _)| (std::cmp::Reverse(found.start_ns), *id));
-    Ok(SearchResponse {
-        traces: traces
-            .into_iter()
-            .map(|(id, found, spans)| trace_json(id, found, spans))
-            .collect(),
-        metrics: reads.metrics(),
-    })
+    let traces = traces
+        .into_iter()
+        .map(|(id, found, spans)| trace_json(id, found, spans))
+        .collect();
+    Ok((traces, reads.metrics()))
 }
 
 /// The filter of `q`, or of the legacy parameters.

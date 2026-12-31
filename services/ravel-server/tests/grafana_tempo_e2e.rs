@@ -472,7 +472,6 @@ impl Run {
         let response = request.send().await.map_err(failed)?;
         let status = response.status().as_u16();
         let body = response.text().await.map_err(failed)?;
-        eprintln!("PROBE {described}\n  {status} {body}");
         Ok(Answer {
             request: described,
             status,
