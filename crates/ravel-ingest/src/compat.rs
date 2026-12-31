@@ -447,7 +447,10 @@ pub enum CompatPublishRefusal {
         cause: String,
     },
     /// The view's answer moved off the version the flush was granted while
-    /// the flush was publishing (ADR-4233 decision 3).
+    /// the flush was publishing (ADR-4233 decision 3). Also a flush of delta
+    /// rows, admitted under `rseg` 8, whose permit grant answered a version
+    /// that cannot store them (ADR-5698 decision 3): `granted` is then 8 and
+    /// `active` the version answered at grant.
     #[error(
         "refusing to publish a {family} object at version {granted}: the activation policy now \
          answers version {active} (ADR-4233 decision 3)"

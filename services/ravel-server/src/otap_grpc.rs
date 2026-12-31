@@ -348,20 +348,20 @@ fn write_reply(
         Err(IngestRequestError::Write(err)) => {
             // Same retry classification the OTLP gRPC path applies: a
             // retryable write is RESOURCE_EXHAUSTED/UNAVAILABLE-shaped
-            // backpressure, a value-kind mismatch (ADR-0716 decision 5) is
-            // the client's INVALID_ARGUMENT, anything else is an internal
-            // fault. An OTAP batch carries scalar points only, so it meets the
-            // mismatch when the shard buffer already holds a histogram for
-            // the series from another write. The
-            // buffer-budget shed (ADR-0069), including the label-projection
-            // charge (ADR-2708 D2), is specifically RESOURCE_EXHAUSTED,
-            // matching the byte-rate rejection.
+            // backpressure, a value-kind mismatch (ADR-0716 decision 5) or a
+            // refused delta point (ADR-5698 decision 3) is the client's
+            // INVALID_ARGUMENT, anything else is an internal fault. An OTAP
+            // batch carries scalar points only, so it meets the mismatch when
+            // the shard buffer already holds a histogram for the series from
+            // another write. The buffer-budget shed (ADR-0069), including the
+            // label-projection charge (ADR-2708 D2), is specifically
+            // RESOURCE_EXHAUSTED, matching the byte-rate rejection.
             let code = match err {
                 ravel_ingest::WriteError::BufferBudgetExceeded
                 | ravel_ingest::WriteError::DeferralCapReached
                 | ravel_ingest::WriteError::PendingAckLimitReached => StatusCode::ResourceExhausted,
                 _ if err.is_retryable() => StatusCode::Unavailable,
-                _ if err.is_series_value_kind_mismatch() => StatusCode::InvalidArgument,
+                _ if err.is_client_error() => StatusCode::InvalidArgument,
                 _ => StatusCode::Internal,
             };
             (nack(batch_id, code, err.to_string()), false)

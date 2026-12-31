@@ -1678,6 +1678,10 @@ pub struct IngestPipelineSnapshot {
     pub acks_ok: u64,
     pub acks_err: u64,
     pub collisions: Option<u64>,
+    /// Delta points written at a timestamp that held a different value in the
+    /// same buffer (ADR-5698 decision 5). `None` for logs and spans, which have
+    /// no temporality.
+    pub delta_timestamp_collisions: Option<u64>,
     pub shard_deaths: u64,
     /// Shards condemned and no longer accepting writes (issue #1299). Carried
     /// unconditionally, not as an `Option`: all three pipelines condemn and all
@@ -1927,6 +1931,7 @@ impl IngestPipelineSnapshot {
             acks_ok: snapshot.acks_ok,
             acks_err: snapshot.acks_err,
             collisions: Some(snapshot.series_id_collisions),
+            delta_timestamp_collisions: Some(snapshot.delta_timestamp_collisions),
             shard_deaths: snapshot.shard_deaths,
             shards_condemned: snapshot.shards_condemned,
             partial_writes: snapshot.partial_writes,
@@ -1995,6 +2000,7 @@ impl IngestPipelineSnapshot {
             acks_ok: snapshot.acks_ok,
             acks_err: snapshot.acks_err,
             collisions: Some(snapshot.stream_id_collisions),
+            delta_timestamp_collisions: None,
             shard_deaths: snapshot.shard_deaths,
             shards_condemned: snapshot.shards_condemned,
             partial_writes: snapshot.partial_writes,
@@ -2062,6 +2068,7 @@ impl IngestPipelineSnapshot {
             acks_ok: snapshot.acks_ok,
             acks_err: snapshot.acks_err,
             collisions: None,
+            delta_timestamp_collisions: None,
             shard_deaths: snapshot.shard_deaths,
             shards_condemned: snapshot.shards_condemned,
             partial_writes: snapshot.partial_writes,
@@ -2672,8 +2679,7 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
             out,
             "ravel_ingest_collisions_total",
             "Batches rejected for a series or stream identity collision, or because one series \
-             had both scalar and histogram points in one shard buffer (signal=\"metrics\"), by \
-             signal.",
+             had points of two value kinds in one shard buffer (signal=\"metrics\"), by signal.",
             "counter",
         );
         for pipeline in with_collisions {
@@ -2683,6 +2689,26 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
                 &labels(mode, pipeline.signal),
                 pipeline.collisions.unwrap_or_default(),
             );
+        }
+    }
+
+    let with_delta_collisions: Vec<_> = pipelines
+        .iter()
+        .filter_map(|pipeline| Some((pipeline.signal, pipeline.delta_timestamp_collisions?)))
+        .collect();
+    if !with_delta_collisions.is_empty() {
+        const NAME: &str = "ravel_ingest_delta_timestamp_collisions_total";
+        write_header(
+            out,
+            NAME,
+            "Delta-temporality points written at a timestamp where the same shard buffer already \
+             held a different value for the series; a query serves one of them. An identical \
+             point does not count, and a collision across two flushes is not seen \
+             (signal=\"metrics\").",
+            "counter",
+        );
+        for (signal, collisions) in with_delta_collisions {
+            write_sample(out, NAME, &labels(mode, signal), collisions);
         }
     }
 
@@ -6801,7 +6827,7 @@ pub(crate) fn render_compat_family(
     write_header(
         out,
         "ravel_compat_publish_refused_total",
-        "Publishes a writer refused under the sys/compat write policy, by format family and reason (ADR-4233 decision 3). Every writer: view_stale (a view older than the 10 minute horizon, or one that never read sys/compat, unless the latest failed read, if any, was refused as access denied, no sys/compat object was seen and the bucket has compat_epoch 0), active_version_not_writable (an active version this build does not write), compat_record_missing (a missing record after an activation), fence_failed (bucket fence not established: CAS retries exhausted, deadline, or store error), publish_lifetime_above_compat (the writer's publish lifetime is above the record's max_publish_lifetime_ns). Ingest only: active_version_moved (the active version moved off the granted one mid-flush), no_bucket_view (reserved: no ingest path raises it, since every flush keeps its bucket's cached record). Maintenance only: target_not_active, compaction_record_not_active, publish_lifetime_expired, and other for a reason this build does not name.",
+        "Publishes a writer refused under the sys/compat write policy, by format family and reason (ADR-4233 decision 3). Every writer: view_stale (a view older than the 10 minute horizon, or one that never read sys/compat, unless the latest failed read, if any, was refused as access denied, no sys/compat object was seen and the bucket has compat_epoch 0), active_version_not_writable (an active version this build does not write), compat_record_missing (a missing record after an activation), fence_failed (bucket fence not established: CAS retries exhausted, deadline, or store error), publish_lifetime_above_compat (the writer's publish lifetime is above the record's max_publish_lifetime_ns). Ingest only: active_version_moved (the active version moved off the granted one mid-flush, or a flush holding delta points was granted an rseg version below 8), no_bucket_view (reserved: no ingest path raises it, since every flush keeps its bucket's cached record). Maintenance only: target_not_active, compaction_record_not_active, publish_lifetime_expired, and other for a reason this build does not name.",
         "counter",
     );
     for (family, reason, count) in &snapshot.refusals {
@@ -15577,6 +15603,32 @@ mod tests {
             !body
                 .contains("ravel_ingest_exemplars_dropped_total{mode=\"gateway\",signal=\"spans\""),
             "spans pipeline must render no exemplar sample:\n{body}"
+        );
+    }
+
+    /// The delta collision count travels from the ingest crate's snapshot to
+    /// the rendered text, for metrics only.
+    #[test]
+    fn delta_timestamp_collisions_render_the_ingest_snapshots_count() {
+        let pipelines = [
+            IngestPipelineSnapshot::from_metrics(IngestMetricsSnapshot {
+                delta_timestamp_collisions: 3,
+                ..Default::default()
+            }),
+            IngestPipelineSnapshot::from_log_metrics(LogIngestMetricsSnapshot::default()),
+            IngestPipelineSnapshot::from_span_metrics(SpanIngestMetricsSnapshot::default()),
+        ];
+        let mut out = String::new();
+        render_ingest_family(&mut out, Mode::Gateway, &pipelines);
+        let samples: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("ravel_ingest_delta_timestamp_collisions_total"))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                "ravel_ingest_delta_timestamp_collisions_total{mode=\"gateway\",signal=\"metrics\"} 3"
+            ]
         );
     }
 

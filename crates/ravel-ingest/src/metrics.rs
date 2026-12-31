@@ -209,6 +209,9 @@ pub struct IngestMetrics {
     /// distinct canonical label sets (ADR-0005 fail-loud collision check) or
     /// with distinct value kinds (ADR-0716 decision 5).
     series_id_collisions: AtomicU64,
+    /// Delta points committed at a (series, timestamp) that already held a
+    /// different value in the same shard buffer (ADR-5698 decision 5).
+    delta_timestamp_collisions: AtomicU64,
     /// Flush-open stamps raised to this writer's monotonic floor because the
     /// injected clock read below the previous stamp (ADR-1307). A backwards
     /// wall-clock step (an NTP correction, a manual set) would otherwise mint a
@@ -858,6 +861,12 @@ pub struct IngestMetricsSnapshot {
     pub acks_ok: u64,
     pub acks_err: u64,
     pub series_id_collisions: u64,
+    /// Delta points whose (series, timestamp) already held a different value in
+    /// the same shard buffer, counted when that buffer's flush commits; both
+    /// values are stored. An identical point does not count, a cumulative point
+    /// never does, and a collision across two flushes is not seen (ADR-5698
+    /// decision 5). Exported as `ravel_ingest_delta_timestamp_collisions_total`.
+    pub delta_timestamp_collisions: u64,
     /// Flush-open stamps raised to this writer's monotonic floor after a
     /// backwards clock step (ADR-1307). Intended for export as
     /// `ravel_ingest_clock_regressions_total` (#1473).
@@ -1273,6 +1282,11 @@ impl IngestMetrics {
         self.series_id_collisions.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_delta_timestamp_collisions(&self, count: u64) {
+        self.delta_timestamp_collisions
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
     /// One flush whose flush-open stamp was raised to this writer's monotonic
     /// floor because the clock read below the previous stamp (ADR-1307).
     pub(crate) fn record_clock_regression(&self) {
@@ -1462,6 +1476,7 @@ impl IngestMetrics {
             acks_ok: self.acks_ok.load(Ordering::Relaxed),
             acks_err: self.acks_err.load(Ordering::Relaxed),
             series_id_collisions: self.series_id_collisions.load(Ordering::Relaxed),
+            delta_timestamp_collisions: self.delta_timestamp_collisions.load(Ordering::Relaxed),
             clock_regressions: self.clock_regressions.load(Ordering::Relaxed),
             clock_regressions_refused: self.clock_regressions_refused.load(Ordering::Relaxed),
             clock_lag_refused: self.clock_lag_refused.load(Ordering::Relaxed),

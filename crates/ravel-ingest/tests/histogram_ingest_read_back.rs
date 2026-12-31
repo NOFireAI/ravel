@@ -200,7 +200,9 @@ async fn histogram_and_scalar_points_ingest_and_read_back_as_v5() {
                 assert_eq!(samples[0].ts_ns, 1_000);
                 let want = match hist.value {
                     IngestValue::Histogram(ref h) => &h.value,
-                    IngestValue::Scalar(_) => unreachable!(),
+                    IngestValue::Scalar(_)
+                    | IngestValue::DeltaScalar(_)
+                    | IngestValue::DeltaHistogram(_) => unreachable!(),
                 };
                 assert_eq!(samples[0].value.scale, want.scale);
                 assert_eq!(

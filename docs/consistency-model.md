@@ -261,8 +261,13 @@ request without a mode header or an idempotency key, and per request with the
   write), `compat_record_missing` (the record is absent under a bucket or a
   view that has seen an activation), `fence_failed` (the bucket fence a
   write above the baseline needs was not established), and
-  `active_version_moved` before a PUT attempt (the active version moved off
-  the one granted). `publish_lifetime_above_compat` is not among them: the
+  `active_version_moved` (before a PUT attempt, the active version moved off
+  the one granted; or, at permit grant, a metrics flush that holds
+  delta-temporality points was granted an `rseg` version below 8, which cannot
+  store them, ADR-5698 decision 3). The second form needs a policy whose view
+  lags the one that admitted the rows, because one view does not go back to a
+  lower version, and it drops the whole flush, cumulative rows included.
+  `publish_lifetime_above_compat` is not among them: the
   record's `max_publish_lifetime_ns` (ADR-4233 decision 7) is never lowered,
   so the only way it falls below a router's `max_flush_lifetime` is
   `compat init` recording a bound below the lifetime of a fleet that is
@@ -418,15 +423,21 @@ deferral cap is not a rejection: its rows were buffered before the answer and
 the flush that opens past the cap stores them. Partial success uses the OTLP
 partial-success message with rejected point counts and reasons.
 
+A metrics write that holds a delta-temporality point is refused whole, before
+buffering and in both modes, while the `rseg` version this process writes is
+below 8 (ADR-5698 decision 3). The answer is HTTP 400 or `INVALID_ARGUMENT`
+and is not retryable. No wire protocol sends delta points yet: the OTLP and
+OTAP normalizers reject them earlier, as a partial success.
+
 A value-kind mismatch rejects one shard's whole part of a strict metrics
 write (ADR-0716 decision 5 calls it a whole-request rejection; on a write
 split across shards it covers the refusing shard's part, and what a sibling
-shard committed stays, as this section says below): the request gives one series both scalar and native
-histogram points, or gives it one kind while the shard buffer it lands in
-already holds the other. It is answered with HTTP 400 (OTLP/HTTP, Remote
-Write) or `INVALID_ARGUMENT` (OTLP/gRPC, an OTAP batch status), and the
-message starts with `series value-kind mismatch`. When several shards fail
-parts of one metrics request, the answer is the first retryable shard error in
+shard committed stays, as this section says below): the request gives one
+series points of two value kinds (scalar or native histogram, each cumulative
+or delta), or gives it one kind while the shard buffer it lands in already
+holds another. It is answered with HTTP 400 (OTLP/HTTP, Remote Write) or
+`INVALID_ARGUMENT` (OTLP/gRPC, an OTAP batch status), and the message starts
+with `series value-kind mismatch`. When several shards fail parts of one metrics request, the answer is the first retryable shard error in
 shard order, or the first shard error when none is retryable, so the mismatch
 does not hide a failure that a resend can repair. An ack deadline that passes
 answers for all shards with a retryable timeout. The shard that holds the

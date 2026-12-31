@@ -365,8 +365,8 @@ async fn export_metrics(
         }
         // Not retryable: the input itself cannot be accepted, so 400 rather
         // than the 503 that would tell a well-behaved exporter to retry
-        // forever. A series value-kind mismatch is answered here (ADR-0716
-        // decision 5).
+        // forever. A series value-kind mismatch (ADR-0716 decision 5) and a
+        // refused delta point (ADR-5698 decision 3) are answered here.
         Err(IngestRequestError::Write(write_err)) => {
             (StatusCode::BAD_REQUEST, write_err.to_string()).into_response()
         }

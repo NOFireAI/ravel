@@ -686,8 +686,8 @@ async fn the_collisions_help_names_the_value_kind_mismatch_it_counts() {
 
     let body = scrape(&running).await;
     let help = "# HELP ravel_ingest_collisions_total Batches rejected for a series or stream \
-                identity collision, or because one series had both scalar and histogram points \
-                in one shard buffer (signal=\"metrics\"), by signal.";
+                identity collision, or because one series had points of two value kinds in one \
+                shard buffer (signal=\"metrics\"), by signal.";
     let rendered: Vec<&str> = body
         .lines()
         .filter(|line| line.contains("ravel_ingest_collisions_total"))
@@ -699,6 +699,31 @@ async fn the_collisions_help_names_the_value_kind_mismatch_it_counts() {
             "# TYPE ravel_ingest_collisions_total counter",
             "ravel_ingest_collisions_total{mode=\"all\",signal=\"metrics\"} 1",
             "ravel_ingest_collisions_total{mode=\"all\",signal=\"logs\"} 0",
+        ]
+    );
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// `ravel_ingest_delta_timestamp_collisions_total` is on the scrape of a
+/// running server with its HELP line, for metrics only: logs and spans have no
+/// temporality. It reads 0, since no wire protocol sends a delta point.
+#[tokio::test]
+async fn the_delta_timestamp_collisions_family_renders_for_metrics_only() {
+    let running = start_test_server(Mode::All, u64::MAX, false).await;
+    let body = scrape(&running).await;
+    let rendered: Vec<&str> = body
+        .lines()
+        .filter(|line| line.contains("ravel_ingest_delta_timestamp_collisions_total"))
+        .collect();
+    assert_eq!(
+        rendered,
+        [
+            "# HELP ravel_ingest_delta_timestamp_collisions_total Delta-temporality points \
+             written at a timestamp where the same shard buffer already held a different value \
+             for the series; a query serves one of them. An identical point does not count, \
+             and a collision across two flushes is not seen (signal=\"metrics\").",
+            "# TYPE ravel_ingest_delta_timestamp_collisions_total counter",
+            "ravel_ingest_delta_timestamp_collisions_total{mode=\"all\",signal=\"metrics\"} 0",
         ]
     );
     running.shutdown().await.expect("graceful shutdown");

@@ -34,8 +34,8 @@ use ravel_commit::rng::RngSource;
 use ravel_object_store::ObjectStoreBackend;
 use ravel_proto::commit::v1::CommitRecord;
 use ravel_segment::{
-    ExemplarInput, HistogramSample, IngestBounds, SegmentIdentity, SegmentVersion, SegmentWriter,
-    SeriesInputV3, SeriesValues, ValueKind,
+    ExemplarInput, HistogramSample, IngestBounds, ResetHint, SegmentIdentity, SegmentVersion,
+    SegmentWriter, SeriesInputV3, SeriesValues, ValueKind,
 };
 use ravel_types::{
     CommitToken, ExemplarCap, Label, LabelSet, Sample, SeriesId, Signal, TenantHash, TenantId,
@@ -123,14 +123,16 @@ pub(crate) enum ShardMsg {
     Shutdown { done: oneshot::Sender<()> },
 }
 
-/// A series' accumulated sample payload for one shard buffer: exactly one
-/// of scalar or histogram samples, fixed for the series' whole life in
+/// A series' accumulated sample payload for one shard buffer: samples of
+/// exactly one value kind, fixed for the series' whole life in
 /// the buffer (mirrors `ravel_segment::SeriesValues`'s v3 invariant, but
 /// kept as its own type so v1/v2-only ravel-ingest callers never need to
 /// know about `ravel_segment::SeriesValues`).
 enum SeriesAccumValues {
     Scalar(Vec<Sample>),
     Histogram(Vec<HistogramSample>),
+    DeltaScalar(Vec<Sample>),
+    DeltaHistogram(Vec<HistogramSample>),
 }
 
 impl SeriesAccumValues {
@@ -138,13 +140,15 @@ impl SeriesAccumValues {
         match self {
             SeriesAccumValues::Scalar(_) => ValueKind::Scalar,
             SeriesAccumValues::Histogram(_) => ValueKind::Histogram,
+            SeriesAccumValues::DeltaScalar(_) => ValueKind::DeltaScalar,
+            SeriesAccumValues::DeltaHistogram(_) => ValueKind::DeltaHistogram,
         }
     }
 
     fn len(&self) -> usize {
         match self {
-            SeriesAccumValues::Scalar(v) => v.len(),
-            SeriesAccumValues::Histogram(v) => v.len(),
+            SeriesAccumValues::Scalar(v) | SeriesAccumValues::DeltaScalar(v) => v.len(),
+            SeriesAccumValues::Histogram(v) | SeriesAccumValues::DeltaHistogram(v) => v.len(),
         }
     }
 
@@ -152,6 +156,8 @@ impl SeriesAccumValues {
         match value {
             IngestValue::Scalar(s) => SeriesAccumValues::Scalar(vec![s]),
             IngestValue::Histogram(h) => SeriesAccumValues::Histogram(vec![h]),
+            IngestValue::DeltaScalar(s) => SeriesAccumValues::DeltaScalar(vec![s]),
+            IngestValue::DeltaHistogram(h) => SeriesAccumValues::DeltaHistogram(vec![h]),
         }
     }
 
@@ -162,22 +168,54 @@ impl SeriesAccumValues {
     /// ever returns `false` if that check is ever bypassed.
     fn try_push(&mut self, value: IngestValue) -> bool {
         match (self, value) {
-            (SeriesAccumValues::Scalar(v), IngestValue::Scalar(s)) => {
+            (SeriesAccumValues::Scalar(v), IngestValue::Scalar(s))
+            | (SeriesAccumValues::DeltaScalar(v), IngestValue::DeltaScalar(s)) => {
                 v.push(s);
                 true
             }
-            (SeriesAccumValues::Histogram(v), IngestValue::Histogram(h)) => {
+            (SeriesAccumValues::Histogram(v), IngestValue::Histogram(h))
+            | (SeriesAccumValues::DeltaHistogram(v), IngestValue::DeltaHistogram(h)) => {
                 v.push(h);
                 true
             }
-            _ => false,
+            (
+                SeriesAccumValues::Scalar(_),
+                IngestValue::Histogram(_)
+                | IngestValue::DeltaScalar(_)
+                | IngestValue::DeltaHistogram(_),
+            )
+            | (
+                SeriesAccumValues::Histogram(_),
+                IngestValue::Scalar(_)
+                | IngestValue::DeltaScalar(_)
+                | IngestValue::DeltaHistogram(_),
+            )
+            | (
+                SeriesAccumValues::DeltaScalar(_),
+                IngestValue::Scalar(_) | IngestValue::Histogram(_) | IngestValue::DeltaHistogram(_),
+            )
+            | (
+                SeriesAccumValues::DeltaHistogram(_),
+                IngestValue::Scalar(_) | IngestValue::Histogram(_) | IngestValue::DeltaScalar(_),
+            ) => false,
         }
     }
 
+    /// The writer's payload; [`Self::kind`] names the temporality it drops.
+    /// The one place a delta histogram's `reset_hint` is set: GAUGE, whatever
+    /// the point carried (ADR-5698 decision 2).
     fn into_series_values(self) -> SeriesValues {
         match self {
-            SeriesAccumValues::Scalar(v) => SeriesValues::Scalar(v),
+            SeriesAccumValues::Scalar(v) | SeriesAccumValues::DeltaScalar(v) => {
+                SeriesValues::Scalar(v)
+            }
             SeriesAccumValues::Histogram(v) => SeriesValues::Histogram(v),
+            SeriesAccumValues::DeltaHistogram(mut v) => {
+                for sample in &mut v {
+                    sample.value.reset_hint = ResetHint::Gauge;
+                }
+                SeriesValues::Histogram(v)
+            }
         }
     }
 }
@@ -194,6 +232,21 @@ struct SeriesAccum {
     /// (ADR-5479, the lost-row correction). A repeated timestamp is kept as a
     /// further value, so it counts again.
     buffered_points: u64,
+}
+
+/// Whether any series of one buffer is delta temporality.
+fn holds_delta(series: &HashMap<SeriesId, SeriesAccum>) -> bool {
+    series.values().any(|accum| accum.values.kind().is_delta())
+}
+
+/// How a refusal names a value kind.
+fn kind_name(kind: ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Scalar => "scalar",
+        ValueKind::Histogram => "histogram",
+        ValueKind::DeltaScalar => "delta scalar",
+        ValueKind::DeltaHistogram => "delta histogram",
+    }
 }
 
 /// The points of `series` acknowledged in buffered mode: what a loss of them
@@ -342,7 +395,7 @@ impl TenantBuf {
     /// gauge and what the ADR-0069 charge covers.
     ///
     /// Fails loud on a series-id collision (ADR-0005) or a value-kind
-    /// mismatch (a series is scalar or histogram within one buffer, which is
+    /// mismatch (a series is one of the four kinds within one buffer, which is
     /// one segment; it may change kind after a flush, ADR-0716 decision 5):
     /// before mutating the buffer, every incoming point's `series_id` is
     /// checked against the canonical label set and value kind that id already
@@ -399,8 +452,10 @@ impl TenantBuf {
                 }
                 Some((_, kind)) if kind != point_kind => {
                     return Err(WriteError::SeriesValueKindMismatch(format!(
-                        "series_id {:?} received both scalar and histogram points in one shard buffer",
-                        point.series_id
+                        "series_id {:?} received both {} and {} points in one shard buffer",
+                        point.series_id,
+                        kind_name(kind.min(point_kind)),
+                        kind_name(kind.max(point_kind)),
                     )));
                 }
                 Some(_) => {}
@@ -622,6 +677,8 @@ const MAX_ABANDONED_RECHECKS_PER_FLUSH: usize = 4;
 /// the byte charges the job held while it waited and ran.
 struct EncodedFlush {
     written: Result<ravel_segment::WrittenSegment, ravel_segment::WriteError>,
+    /// [`crate::delta::timestamp_collisions`] over the flush's delta series.
+    delta_collisions: u64,
     charges: Vec<Arc<IngestByteCharge>>,
     #[cfg(feature = "stage-timing")]
     encode_elapsed: std::time::Duration,
@@ -722,9 +779,8 @@ impl FlushCtx {
 
         // The version was chosen at permit grant (ADR-4233 decision 2); with
         // no activation policy it is `SegmentVersion::CURRENT`. The buffer's
-        // per-series value kind (scalar or histogram) is carried through
-        // `into_series_values` and the writer picks the VAL/HIST page per
-        // series.
+        // per-series value kind is carried in `value_kind`, and the writer
+        // checks it against the VAL/HIST page `into_series_values` picks.
         let Some(segment_version) = SegmentVersion::from_number(grant.version()) else {
             self.refuse_compat(tenant_hash, buffered_points, waiters, grant.unencodable());
             drop(charges);
@@ -744,20 +800,29 @@ impl FlushCtx {
                 // separately).
                 #[cfg(feature = "stage-timing")]
                 let encode_start = std::time::Instant::now();
+                let mut delta_collisions = 0u64;
                 let series_inputs: Vec<SeriesInputV3> = series
                     .into_iter()
-                    .map(|(series_id, accum)| SeriesInputV3 {
-                        series_id,
-                        // ADR-0098: the accumulator holds the last reference to
-                        // the run's shared label set by flush time (the points
-                        // that shared it were consumed into `values`), so this
-                        // unwraps the `Arc` by move on the common path; a
-                        // surviving clone (none today, but a future
-                        // cross-request memo could keep one) degrades to a deep
-                        // copy rather than aliasing.
-                        labels: Arc::try_unwrap(accum.labels).unwrap_or_else(|arc| (*arc).clone()),
-                        value_kind: accum.values.kind(),
-                        values: accum.values.into_series_values(),
+                    .map(|(series_id, accum)| {
+                        let value_kind = accum.values.kind();
+                        let values = accum.values.into_series_values();
+                        if value_kind.is_delta() {
+                            delta_collisions += crate::delta::timestamp_collisions(&values);
+                        }
+                        SeriesInputV3 {
+                            series_id,
+                            // ADR-0098: the accumulator holds the last reference
+                            // to the run's shared label set by flush time (the
+                            // points that shared it were consumed into
+                            // `values`), so this unwraps the `Arc` by move on the
+                            // common path; a surviving clone (none today, but a
+                            // future cross-request memo could keep one) degrades
+                            // to a deep copy rather than aliasing.
+                            labels: Arc::try_unwrap(accum.labels)
+                                .unwrap_or_else(|arc| (*arc).clone()),
+                            value_kind,
+                            values,
+                        }
                     })
                     .collect();
                 let written = SegmentWriter::write_histograms_with_exemplars_at(
@@ -769,6 +834,7 @@ impl FlushCtx {
                 );
                 EncodedFlush {
                     written,
+                    delta_collisions,
                     charges,
                     #[cfg(feature = "stage-timing")]
                     encode_elapsed: encode_start.elapsed(),
@@ -927,6 +993,8 @@ impl FlushCtx {
                 // `Copy` and untouched by the commit-record build above.
                 self.metrics.record_flush_puts(tenant_hash);
                 self.metrics.acked_rows().record_written(buffered_points);
+                self.metrics
+                    .record_delta_timestamp_collisions(encoded.delta_collisions);
                 ravel_invariant::inv_reachable!(
                     "commit: strict ack sent",
                     std::collections::BTreeMap::from([("signal", "metrics")])
@@ -2224,21 +2292,30 @@ impl ShardActor {
             }
             let into = points.entry(target).or_default();
             let labels = accum.labels;
+            let point = |value| IngestPoint {
+                series_id,
+                labels: Arc::clone(&labels),
+                value,
+            };
             match accum.values {
                 SeriesAccumValues::Scalar(samples) => {
-                    into.extend(samples.into_iter().map(|s| IngestPoint {
-                        series_id,
-                        labels: Arc::clone(&labels),
-                        value: IngestValue::Scalar(s),
-                    }))
+                    into.extend(samples.into_iter().map(|s| point(IngestValue::Scalar(s))))
                 }
-                SeriesAccumValues::Histogram(samples) => {
-                    into.extend(samples.into_iter().map(|h| IngestPoint {
-                        series_id,
-                        labels: Arc::clone(&labels),
-                        value: IngestValue::Histogram(h),
-                    }))
-                }
+                SeriesAccumValues::Histogram(samples) => into.extend(
+                    samples
+                        .into_iter()
+                        .map(|h| point(IngestValue::Histogram(h))),
+                ),
+                SeriesAccumValues::DeltaScalar(samples) => into.extend(
+                    samples
+                        .into_iter()
+                        .map(|s| point(IngestValue::DeltaScalar(s))),
+                ),
+                SeriesAccumValues::DeltaHistogram(samples) => into.extend(
+                    samples
+                        .into_iter()
+                        .map(|h| point(IngestValue::DeltaHistogram(h))),
+                ),
             }
         }
         let mut exemplars_by: HashMap<u32, Vec<IngestExemplar>> = HashMap::new();
@@ -3458,6 +3535,22 @@ impl ShardActor {
                     }
                 }
             };
+            // ADR-5698 decision 3: delta rows were admitted under a version that
+            // stores them. A grant below it (a policy whose view lags the one
+            // that admitted them) refuses the flush as moved off that version,
+            // before any store call, with the rows counted as lost. The writer
+            // would refuse the kind too, but as bad input.
+            if !crate::delta::rseg_admits_delta(grant.version()) && holds_delta(&pinned.series) {
+                ctx.abandon_compat(
+                    pinned,
+                    CompatPublishRefusal::ActiveVersionMoved {
+                        family: FormatFamily::Rseg,
+                        granted: ravel_segment::VERSION_V8,
+                        active: grant.version(),
+                    },
+                );
+                return;
+            }
             if u32::from(grant.version()) != open_version {
                 match scope.floor_check(
                     pinned.tenant_hash,
@@ -5655,6 +5748,60 @@ mod tests {
     const HAND_BACK_WARN: &str = "handing its rows to that hour's shard generation";
     const DEAD_TARGET_WARN: &str = "because a hand-back target shard is dead";
     const RETRY_SPENT_WARN: &str = "kept failing for the flush deferral cap";
+
+    /// A hand-back sends each of the four value kinds on as itself, so a delta
+    /// series does not reach its new shard as a cumulative one.
+    #[tokio::test]
+    async fn a_hand_back_keeps_all_four_value_kinds() {
+        let (target, mut received) = mpsc::channel(4);
+        let rig = HandBackRig::new(Some(target));
+        let IngestValue::Histogram(histogram) = histogram_point(&acme(), "h", 1_000).value else {
+            panic!("histogram_point builds a histogram");
+        };
+        let sample = Sample {
+            ts_ns: 1_000,
+            value: 1.0,
+        };
+        let sent: HashMap<SeriesId, ValueKind> = [
+            ("a", IngestValue::Scalar(sample)),
+            ("b", IngestValue::Histogram(histogram.clone())),
+            ("c", IngestValue::DeltaScalar(sample)),
+            ("d", IngestValue::DeltaHistogram(histogram)),
+        ]
+        .into_iter()
+        .map(|(metric, value)| {
+            let kind = value.kind();
+            let mut point = histogram_point(&acme(), metric, 1_000);
+            point.value = value;
+            rig.tx
+                .try_send(ShardMsg::Write {
+                    arrival: false,
+                    tenant: acme(),
+                    points: vec![point.clone()],
+                    exemplars: Vec::new(),
+                    ack: None,
+                    charge: None,
+                })
+                .expect("the mailbox has room");
+            (point.series_id, kind)
+        })
+        .collect();
+        assert_eq!(sent.len(), 4);
+        let (done, flushed) = oneshot::channel();
+        rig.tx
+            .send(ShardMsg::FlushNow { done })
+            .await
+            .expect("actor is live");
+        flushed.await.expect("flushed");
+        let mut handed = HashMap::new();
+        while let Ok(msg) = received.try_recv() {
+            let ShardMsg::HandBack { points, .. } = msg else {
+                panic!("a hand-back target receives hand-backs only");
+            };
+            handed.extend(points.iter().map(|p| (p.series_id, p.value.kind())));
+        }
+        assert_eq!(handed, sent);
+    }
 
     /// Three flushes in a row that each write a generation mismatch in place,
     /// for a hand-back target that is not live, log one WARN and move the
