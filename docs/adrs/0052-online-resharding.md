@@ -462,7 +462,10 @@ starts it, and waits for it until that bound. The bound counts from the start of
 the read, so of the writes that grace covers, one silent read delays only those
 that arrive in its first 250 ms. A write that grace refuses, because no view is cached or the view is
 past its horizon, keeps waiting for the read to end and then routes on what it
-installed or is refused; the bound neither routes nor refuses it.
+installed or is refused; the bound neither routes nor refuses it. Sharing the
+read has a cost there: the read can be older than the write, so once the store
+recovers the write still waits for that read's store request to be answered or
+time out, where a read of its own would have been answered at once.
 
 Why this is safe. The horizon rule reads the time of the last successful refresh
 and the current time, and an unseen generation cannot activate before

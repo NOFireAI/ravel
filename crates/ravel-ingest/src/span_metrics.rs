@@ -210,7 +210,7 @@ pub struct SpanIngestMetrics {
     /// Flushes failed closed on a stale provisioning view (ADR-0052 section 3),
     /// the span-pipeline counterpart of `IngestMetrics::stale_provisioning_flushes`.
     stale_provisioning_flushes: AtomicU64,
-    /// Flushes routed on a last-known-good provisioning view inside the
+    /// Writes routed on a last-known-good provisioning view inside the
     /// bounded grace window (ADR-0052 degraded-safe fallback), the
     /// span-pipeline counterpart of `IngestMetrics::grace_extended_stale_flushes`.
     grace_extended_stale_flushes: AtomicU64,

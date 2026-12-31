@@ -1734,7 +1734,7 @@ pub struct IngestPipelineSnapshot {
     /// for this family rather than a zero that would read as "the cap never
     /// engaged".
     pub exemplars: Option<ExemplarCounters>,
-    /// Flushes routed on a last-known-good provisioning view inside the bounded
+    /// Writes routed on a last-known-good provisioning view inside the bounded
     /// grace window rather than failed closed (ADR-0052). Carried for every
     /// signal, the same as `stale_provisioning_flushes`: the metrics, logs, and
     /// spans ingest snapshots all expose it, and the two form the
@@ -2766,12 +2766,12 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
     write_header(
         out,
         "ravel_ingest_grace_extended_stale_flushes_total",
-        "Flushes routed on a last-known-good provisioning view inside the bounded grace window \
-         because the provisioning re-read could not complete but the cached view's validity \
-         horizon had not been crossed (ADR-0052), by signal. Degraded rather than failed, and \
-         distinct from ravel_ingest_stale_provisioning_flushes_total, which counts a flush that \
-         failed closed: a sustained rise means the store is slow and this router is \
-         degraded-but-available.",
+        "Writes routed on a cached provisioning view older than the refresh interval, inside the \
+         bounded grace window (ADR-0052), because the provisioning re-read failed, was in its \
+         backoff window, or was still running 250 ms after it started, by signal. Degraded \
+         rather than failed, and distinct from ravel_ingest_stale_provisioning_flushes_total, \
+         which counts writes and flushes that failed closed: a sustained rise means the store is \
+         slow or silent and this router is degraded-but-available.",
         "counter",
     );
     for pipeline in pipelines {

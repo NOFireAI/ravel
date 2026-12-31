@@ -255,7 +255,7 @@ pub struct LogIngestMetrics {
     /// Flushes failed closed on a stale provisioning view (ADR-0052 section 3),
     /// the log-pipeline counterpart of `IngestMetrics::stale_provisioning_flushes`.
     stale_provisioning_flushes: AtomicU64,
-    /// Flushes routed on a last-known-good provisioning view past the refresh
+    /// Writes routed on a last-known-good provisioning view past the refresh
     /// interval `C`, inside the bounded grace window, because the
     /// provisioning re-read failed, was backed off, or was still running
     /// `STALE_VIEW_READ_WAIT` after it started, and the cached view's validity

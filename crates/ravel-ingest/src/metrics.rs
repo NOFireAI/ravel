@@ -352,7 +352,7 @@ pub struct IngestMetrics {
     /// being kept current and rows are being refused or held rather than
     /// routed or written on a possibly-missed activation.
     stale_provisioning_flushes: AtomicU64,
-    /// Flushes routed on a last-known-good provisioning view past the refresh
+    /// Writes routed on a last-known-good provisioning view past the refresh
     /// interval `C`, inside the bounded grace window, because the
     /// provisioning re-read failed, was backed off, or was still running
     /// `STALE_VIEW_READ_WAIT` after it started, and the cached view's validity
