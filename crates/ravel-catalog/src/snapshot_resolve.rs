@@ -1484,6 +1484,59 @@ mod tests {
         );
     }
 
+    /// A decoded part refuses a short content hash, so the window is built by
+    /// hand. The error is the one the same entry gives `extract_into`; in a
+    /// retired hour both skip it.
+    #[test]
+    fn a_malformed_content_hash_fails_the_rollup_coverage_as_it_fails_the_extraction() {
+        let entry = SnapshotEntry {
+            ingest_hour_bucket: 5,
+            writer_id: vec![1; 16],
+            content_hash: vec![7; 31],
+            min_event_ts_ns: 5 * NS_PER_HOUR + 1,
+            max_event_ts_ns: 5 * NS_PER_HOUR + 1,
+            ..SnapshotEntry::default()
+        };
+        let part = Arc::new(Charged::for_test(DecodedPart {
+            header: SnapshotPartHeader::default(),
+            entries: vec![entry],
+        }));
+        let range = TimeRange {
+            start_ns: 0,
+            end_ns: 10 * NS_PER_HOUR,
+        };
+        for retired_hours in [vec![], vec![5]] {
+            let refused = retired_hours.is_empty();
+            let window = SnapshotWindow {
+                watermark_hour: 10,
+                parts: vec![part.clone()],
+                part_blake3: vec![vec![0; 32]],
+                part_refs: vec![SnapshotPartRef {
+                    retired_hours,
+                    ..SnapshotPartRef::default()
+                }],
+                head: Arc::new(head_with_tenant(tenant().0).into()),
+                postings: None,
+            };
+            let extracted = window.extract_into(
+                &tenant(),
+                Signal::Metrics,
+                0,
+                10,
+                &range,
+                None,
+                &mut 0,
+                &mut HashMap::new(),
+                None,
+            );
+            let mut coverage = RollupCoverage::new(range);
+            let collected = window.collect_rollup_coverage(0, 10, &mut coverage);
+            assert_eq!(collected.is_err(), refused);
+            assert_eq!(format!("{collected:?}"), format!("{extracted:?}"));
+            assert_eq!(coverage.hour_digest(5).is_err(), refused);
+        }
+    }
+
     /// A HEAD with one syntactically valid but unfetched part ref: enough to
     /// pass `validate_head`'s shape checks without needing a real,
     /// resolvable part object, since the tenant_hash check runs before any

@@ -245,7 +245,7 @@ pub struct SnapshotParts {
     count_indexes: Arc<CountIndexCarriage>,
     head: Option<HeadIdentity>,
     /// `None` when the resolve was not asked for it. Shared by clones.
-    rollups: Option<Arc<RollupCoverage>>,
+    pub(crate) rollups: Option<Arc<RollupCoverage>>,
     charge: Option<Arc<ravel_memory::Reservation>>,
 }
 

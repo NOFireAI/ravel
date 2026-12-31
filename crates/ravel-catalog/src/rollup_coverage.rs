@@ -202,3 +202,39 @@ fn digest_runs(hours: &Range<u32>, sources: &[((u32, u32), [u8; 32])]) -> Option
     runs.shrink_to_fit();
     Some(runs)
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// One source that spans the whole time axis and one of an hour cost three
+    /// runs, not one for each of the 2.5 million hours.
+    #[test]
+    fn an_unbounded_range_costs_one_run_for_each_change_of_sources() {
+        let mut coverage = RollupCoverage::new(TimeRange {
+            start_ns: i64::MIN,
+            end_ns: i64::MAX,
+        });
+        let all = coverage
+            .whole_hours_of(overlapped_hours(i64::MIN, i64::MAX))
+            .expect("hours");
+        assert_eq!(all, (0, 2_562_046));
+        coverage.serve_from_parts(None, &[(all, [2; 32]), ((100, 100), [1; 32])]);
+        assert_eq!(coverage.runs.len(), 3);
+        let both = rollup_coverage_digest(&[[1; 32], [2; 32]]);
+        let one = rollup_coverage_digest(&[[2; 32]]);
+        for (hour, digest) in [(0, one), (99, one), (100, both), (101, one)] {
+            assert_eq!(coverage.hour_digest(hour).ok(), digest, "{hour}");
+        }
+        assert_eq!(coverage.hour_digest(2_562_046).ok(), one);
+        assert_eq!(
+            coverage.hour_digest(2_562_047),
+            Err(NoRollupDigest::CutByRange)
+        );
+        assert_eq!(
+            coverage.heap_bytes(),
+            std::mem::size_of::<RollupCoverage>() + 3 * 36
+        );
+    }
+}
