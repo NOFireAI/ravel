@@ -34,8 +34,9 @@
 //! `record_key = blake3::derive_key(`[`MAINTAIN_RECORD_KEY_CONTEXT`]`,
 //! file_key)`; the first key mints and any key verifies. A reader skips its own
 //! key, a key that is not a UUID, and a key whose LIST modification time is
-//! outside the liveness window, without counting them. Every other sibling it
-//! does not admit is counted once, under the first [`RecordReject`] it fails, in
+//! outside the liveness window, without counting them. It does not count a
+//! drained worker either (below). Every other sibling it does not admit is
+//! counted once, under the first [`RecordReject`] it fails, in
 //! this order: `oversize` (the GET is a range read of [`MAX_RECORD_BYTES`] plus
 //! one byte), `malformed` (undecodable, or a body `process_id` that is not the
 //! key's), `missing_mac` (no MAC, or a `format_version` other than 2),
@@ -1159,6 +1160,25 @@ mod tests {
         assert_ne!(both.memo_mac(claim), minted_by_k2);
     }
 
+    /// The information block keys are derived under their own context: over the
+    /// same claim bytes and file key, a MAC of any of the three kinds verifies
+    /// only as its own kind.
+    #[test]
+    fn info_macs_are_separated_from_record_and_memo_macs() {
+        let keys = MaintainRecordKeys::from_file_keys(&[[0x11; 32]]).expect("one key");
+        let claim = b"the same claim bytes";
+        let kinds = [&keys.keys, &keys.memo, &keys.info];
+        for (minted, minter) in kinds.iter().enumerate() {
+            for (read, verifier) in kinds.iter().enumerate() {
+                assert_eq!(
+                    verifier.verifies(claim, &minter.mac(claim)),
+                    minted == read,
+                    "minted as {minted}, read as {read}"
+                );
+            }
+        }
+    }
+
     /// The rendezvous hash is deterministic: same unit key and live set yields
     /// the same owner every call, with no hidden randomness.
     #[test]
@@ -2215,7 +2235,10 @@ mod tests {
                     )
                     .expect("no store fault");
                     proptest::prop_assert_eq!(
-                        read.live.len() + read.stale.len() + read.rejects.len(),
+                        read.live.len()
+                            + read.drained.len()
+                            + read.stale.len()
+                            + read.rejects.len(),
                         1
                     );
                     if keys.is_some() && bytes[..] != valid[..] {
