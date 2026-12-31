@@ -747,8 +747,8 @@ They take over its units in the cycles that follow.
   its last heartbeat is older than the 3 minute liveness window.
 
 A process that serves ingest and runs no maintenance loop marks its record under
-`sys/gateway/workers/` as drained too, after its listeners are closed and its
-ingest data is flushed. That write has at most a tenth of `--shutdown-timeout`,
+`sys/gateway/workers/` as drained too, after the drain has waited for its
+listeners and flushed its ingest data. That write has at most a tenth of `--shutdown-timeout`,
 runs beside the rest of the drain, and is skipped when the drain has no time
 left.
 

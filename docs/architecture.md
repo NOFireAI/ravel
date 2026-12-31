@@ -315,8 +315,8 @@ order:
    its heartbeats and overwrites its `sys/maintain/workers/` record with a
    drained stamp, so the other maintaining processes drop it on their next
    registry read. A process that serves ingest and runs no maintenance loop does
-   the same with its `sys/gateway/workers/` record, as soon as step 3 is done and
-   the listeners are closed. The final metadata flush and the query-audit drain
+   the same with its `sys/gateway/workers/` record, once step 3 and the wait for
+   the listeners are over. The final metadata flush and the query-audit drain
    do not wait for either write.
 5. With `--listen-health` set, it stops that listener.
 6. After the drain returns, `main` flushes the OTLP trace exporter and writes

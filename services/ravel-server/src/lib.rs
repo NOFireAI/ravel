@@ -2018,9 +2018,8 @@ impl Running {
             }
         };
 
-        // Beside the drain for the same reason. It waits for the listeners to
-        // close and the acknowledged data to be stored, so its PUT competes with
-        // neither.
+        // Beside the drain for the same reason. It comes after the listener join
+        // and the ingest drain, so its PUT competes with neither.
         let (ingest_drained, ingest_done) = oneshot::channel::<()>();
         let gateway_stamp = async move {
             let Some(heartbeat) = gateway_heartbeat else {
