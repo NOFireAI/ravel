@@ -4,9 +4,10 @@
 //! [`merge_series_runs`](super::merge_series_runs) and
 //! [`merge_histogram_series_runs`](super::merge_histogram_series_runs) use.
 //!
-//! Nothing here allocates a level or charges a memory budget. The caller sizes
-//! each buffer ([`merged_len`]), charges it before allocating it, and is told
-//! the heap bytes of the samples a merge dropped.
+//! Nothing here charges a memory budget. The caller sizes each buffer
+//! ([`merged_len`]) and charges it before allocating it; a push past that
+//! capacity grows the buffer uncharged. [`merge_into`] reports the heap bytes
+//! of the samples it drops.
 
 use super::runs::{Candidate, RunMergeError, histogram_sort_key, is_greater};
 use crate::histogram::{HistogramCounts, HistogramSpan, HistogramValue};
