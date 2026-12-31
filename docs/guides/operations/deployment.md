@@ -869,11 +869,15 @@ address can read the answer, and the answer names process ids, fragment
 endpoints and tenant hashes. Where you bind it is the only access control:
 
 - Bind it to loopback when the reader runs on the same host.
-- Otherwise bind it to an address that only operators reach, and restrict it
-  with a firewall rule or a network policy. In Kubernetes the pod has to bind
-  a non-loopback address for another pod to reach it, so the policy is what
-  protects it. See
+- In Kubernetes, bind it to loopback in the pod and read it through
+  `kubectl port-forward`. On a cluster that the operator manages,
+  `spec.adminListener.port` does this on the gateway, query and maintain pods.
+  See
   [the Kubernetes guide](../kubernetes.md#cluster-status-and-the-admin-listener).
+- Otherwise bind it to an address that only operators reach, and restrict it
+  with a firewall rule or a network policy. A pod whose listener other pods
+  read has to bind a non-loopback address, so there the policy is what protects
+  it. The operator has no field for that address.
 - Do not publish it through the load balancer, Service or Ingress that carries
   tenant traffic.
 
