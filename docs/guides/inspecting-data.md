@@ -1024,10 +1024,11 @@ The exit codes are:
 ### Workers
 
 A worker is `live` when its last heartbeat is inside the liveness window, and
-`stale` when it is not. A query worker that shut down cleanly is `drained` until
-its key is older than the window, and `stale` after that. A maintain worker
-whose record says that it stopped is shown as `drained` in the same way and owns
-nothing, but no server writes such a record yet.
+`stale` when it is not. A worker that shut down cleanly is `drained` until its
+key is older than the window, and `stale` after that. A `drained` maintain worker
+owns nothing. A worker that crashed, or whose store did not take its last write,
+goes from `live` to `stale`, and so does a maintain worker of a release that does
+not write the drained record.
 
 A `worker` line names every field of its row and prints `-` for a field that the
 row does not have. `--json` leaves such a field out. `version`, `mode` and

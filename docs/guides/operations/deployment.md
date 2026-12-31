@@ -724,6 +724,23 @@ joins every ingest shard actor, and exits. `--shutdown-timeout` (default
 The drain protects buffered-mode ingest data on a rolling update. If the
 process is killed before the drain finishes, the unflushed buffers are lost.
 
+A process that runs the maintenance loop hands its units over as it stops. Its
+fold, maintenance and scrub tasks finish the cycle they are in, for at most nine
+tenths of `--shutdown-timeout` from the start of the drain. It then marks its
+registry record as drained, and the other maintaining processes drop it on their
+next registry read, which each makes every 60 s<!-- pin: const:fleet.heartbeat_interval -->.
+They take over its units in the cycles that follow.
+
+- A cycle that runs longer is abandoned, and the log has the warning
+  `background tasks were still in a cycle at their shutdown deadline` with the
+  names of the tasks. The record is still marked. Until the process exits, the
+  abandoned cycle can work on a unit that another process has taken over, which
+  duplicates work and does not corrupt committed state.
+- The record is not marked when the process crashes, when the rest of the drain
+  uses up its time first, or when the store does not take the write within a
+  tenth of `--shutdown-timeout`. The other processes then drop the worker when
+  its last heartbeat is older than the 3 minute liveness window.
+
 At the shipped defaults, the worst case from SIGTERM to exit is `32.5s`:
 
 - the `25s` drain,

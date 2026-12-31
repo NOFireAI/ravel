@@ -1017,6 +1017,13 @@ heartbeat again. The keyspace, the heartbeat interval, and the staleness
 window are specified in
 [catalog-and-mvcc.md](../catalog-and-mvcc.md#key-layout-all-under-one-bucket-root).
 
+A pod that Kubernetes stops does not wait out that window. On SIGTERM it marks
+its record as drained once its maintenance tasks have stopped, and the other
+processes drop it on their next read of the prefix. A pod that is killed, or
+whose store does not take that write, is dropped after the window.
+[Graceful shutdown](operations/deployment.md#graceful-shutdown) has the time
+limits.
+
 A rolling restart can leave an old and a new pod briefly claiming overlapping
 units at once. That only duplicates work. It does not corrupt committed
 state.
