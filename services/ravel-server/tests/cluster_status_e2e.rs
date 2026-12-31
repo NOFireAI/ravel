@@ -1449,17 +1449,27 @@ async fn publish_l0(store: &dyn ObjectStoreBackend, tenant: &TenantId, hour: u32
     publish_record(store, &rec, written.bytes).await;
 }
 
+/// Two metrics segments in shard 0 of an ingest hour that ended hours before
+/// `clock`'s time. The hour, and its commit prefix.
+async fn publish_compactable(
+    store: &MemoryStore,
+    clock: &SteppedClock,
+    tenant: &TenantId,
+) -> (u32, String) {
+    let hour = (clock.now_ns() / NS_PER_HOUR) as u32 - 5;
+    publish_l0(store, tenant, hour, 1).await;
+    publish_l0(store, tenant, hour, 2).await;
+    let bucket = keys::commit_shard_hour_prefix(&tenant.hash(), Signal::Metrics, 0, hour)
+        .expect("bucket prefix");
+    (hour, bucket)
+}
+
 #[tokio::test]
 async fn a_compaction_in_flight_is_the_one_claim_listed() {
     let memory = Arc::new(MemoryStore::new());
     let clock = SteppedClock::new(&memory);
     let tenant = TenantId::new("claimed");
-    // Sealed: the ingest hour ended hours ago.
-    let hour = (clock.now_ns() / NS_PER_HOUR) as u32 - 5;
-    publish_l0(memory.as_ref(), &tenant, hour, 1).await;
-    publish_l0(memory.as_ref(), &tenant, hour, 2).await;
-    let bucket = keys::commit_shard_hour_prefix(&tenant.hash(), Signal::Metrics, 0, hour)
-        .expect("bucket prefix");
+    let (hour, bucket) = publish_compactable(&memory, &clock, &tenant).await;
     let store = Arc::new(FaultStore::new(memory.clone(), FaultPlan::empty()));
     // The compaction record's PUT, the last write the claim covers.
     let gate = store.hold(Op::Put, Some(format!("{bucket}l1.")), Occurrence::Nth(1));
@@ -1506,4 +1516,48 @@ async fn a_compaction_in_flight_is_the_one_claim_listed() {
         .expect("list the bucket");
     assert_eq!(records.len(), 1, "the compaction completed");
     stop(running).await;
+}
+
+/// The age of the compaction backlog on `/metrics` is the config's clock at
+/// the scrape minus the instant the waiting bucket became plannable.
+#[tokio::test]
+async fn the_backlog_age_is_computed_on_the_configs_clock() {
+    const AGE: &str = "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"}";
+    let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
+    let (hour, bucket) = publish_compactable(&memory, &clock, &TenantId::new("waiting")).await;
+    let store = Arc::new(FaultStore::new(memory.clone(), FaultPlan::empty()));
+    let gate = store.hold(Op::Put, Some(format!("{bucket}l1.")), Occurrence::Nth(1));
+
+    let holder = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&holder]).await;
+    clock.advance(&memory, HEARTBEAT).await;
+    wait_held(&gate, "the holder compacts the bucket under its claim").await;
+
+    // Under another key each server maintains every unit alone, so this one
+    // meets the live claim of the first and leaves the bucket waiting. Its
+    // pass comes long before the claim's 300 s lease ends.
+    let mut config = clocked(&clock, Mode::Maintain, key(2));
+    config.maintain.interval = Duration::from_secs(10);
+    let waiting = start(config, &store).await;
+    registry_current(&clock, &[&waiting]).await;
+    clock.advance(&memory, Duration::from_secs(20)).await;
+    wait_cluster(&waiting, "", "a maintenance pass", |s| is_ok(&s.ownership)).await;
+
+    // Plannable once the hour has ended and the default flush lifetime of an
+    // hour and clock skew allowance of 300 s have passed.
+    let plannable_ns = i64::from(hour + 2) * NS_PER_HOUR + 300 * NS_PER_SEC;
+    for _ in 0..2 {
+        let age = (clock.now_ns() - plannable_ns) / NS_PER_SEC;
+        assert_eq!(
+            sample_value(&scrape(&waiting).await, AGE),
+            Some(age.unsigned_abs())
+        );
+        clock.advance(&memory, Duration::from_secs(7)).await;
+    }
+
+    stop(waiting).await;
+    let held = gate.held_details();
+    assert!(gate.release(held[0].0));
+    stop(holder).await;
 }

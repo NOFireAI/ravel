@@ -4879,6 +4879,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let maintain_status = Arc::new(cluster::MaintainStatus::new(
         maintain_worker.solo_live_set(),
     ));
+
     let fold_tasks = if config.mode.runs_scheduled_fold() {
         // Background class (ADR-0070): fold is deferred maintenance traffic.
         // The fold's retention-frontier reconcile shares the same CLI-derived

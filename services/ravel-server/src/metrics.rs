@@ -12973,9 +12973,9 @@ pub(crate) mod scrape_test_support {
             catalog,
             tenant_discovery: None,
             maintenance_safety: None,
+            maintain_clock: Default::default(),
             // `Some` where `start` runs the maintenance loop, as a maintain
             // process does.
-            maintain_clock: Default::default(),
             maintenance_ownership: (mode == Mode::Maintain)
                 .then(|| Arc::new(crate::maintain::MaintenanceOwnershipMetrics::new(3))),
             merge_memory: None,

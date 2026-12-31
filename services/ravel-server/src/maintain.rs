@@ -1832,7 +1832,8 @@ pub struct MaintenanceTaskConfig {
     /// scrub and query-worker heartbeat loops, the cluster status route, and
     /// the `/metrics` ages of the maintenance loop. No flag sets it: the binary
     /// keeps the default, the wall clock. The loops' cadences run on tokio's
-    /// clock, so a test that injects its own moves both.
+    /// clock, so a test that injects its own moves both. The `sys/compat` view
+    /// and the `/metrics` ages read from it keep a wall clock of their own.
     pub clock: SharedClock,
 }
 
