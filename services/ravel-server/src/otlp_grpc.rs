@@ -165,6 +165,11 @@ impl MetricsService for GrpcMetricsService {
             IngestRequestError::Write(write_err) if write_err.is_retryable() => {
                 Status::unavailable(write_err.to_string())
             }
+            // Two value kinds for one series in one shard buffer (ADR-0716
+            // decision 5): the client's payload, not a server fault.
+            IngestRequestError::Write(write_err) if write_err.is_series_value_kind_mismatch() => {
+                Status::invalid_argument(write_err.to_string())
+            }
             IngestRequestError::Write(write_err) => Status::internal(write_err.to_string()),
         })?;
 
@@ -191,11 +196,17 @@ impl MetricsService for GrpcMetricsService {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-    use ravel_ingest::AdmissionLimits;
+    use ravel_ingest::{AdmissionLimits, IngestByteBudget, IngestByteBudgetLimit};
+    use ravel_object_store::ObjectStoreBackend;
+    use ravel_object_store::memory::MemoryStore;
     use tonic::Code;
 
     use super::*;
-    use crate::otlp_http::tests::{state_with_limits, value_kind_mismatch_request};
+    use crate::otlp_http::tests::{
+        assert_names_the_kind_mismatch, assert_names_the_partly_committed_kind_mismatch,
+        assert_only_the_five_follow_up_points, conflicting_series_gauge_request, state_with_limits,
+        state_with_store_and_budget, value_kind_mismatch_request,
+    };
     use crate::wire_byte_count::WireByteCounter;
 
     /// A mode value that is not text reaches the resolver as a value it
@@ -393,14 +404,13 @@ mod tests {
         }
     }
 
-    /// A permanent, non-retryable write rejection
-    /// (`WriteError::SeriesValueKindMismatch`) must stay outside the OTLP-spec
-    /// retryable gRPC code set (CANCELLED, DEADLINE_EXCEEDED, ABORTED,
-    /// OUT_OF_RANGE, UNAVAILABLE, DATA_LOSS): a well-behaved exporter that
-    /// retries only on those codes must not retry a request that can never
-    /// succeed. This pins the gRPC side of the same property the HTTP
-    /// handlers now enforce as 400 instead of 503, without changing gRPC's
-    /// own (already-correct) status mapping.
+    /// A non-retryable write rejection
+    /// (`WriteError::SeriesValueKindMismatch`) is `INVALID_ARGUMENT`, the
+    /// client-error counterpart of the HTTP handlers' 400 (ADR-0716 decision
+    /// 5). That code is outside the OTLP-spec retryable set (CANCELLED,
+    /// DEADLINE_EXCEEDED, ABORTED, OUT_OF_RANGE, UNAVAILABLE, DATA_LOSS), so a
+    /// well-behaved exporter does not retry a request that carries both kinds
+    /// itself and so cannot succeed.
     ///
     /// `export` calls `wire_request_bytes` before it ever reaches the
     /// Write-error match arms, and that call fails closed without a
@@ -426,11 +436,78 @@ mod tests {
         let result = service.export(request).await;
 
         let status = result.expect_err("a series value-kind mismatch must not be admitted");
-        assert!(
-            matches!(status.code(), Code::Internal | Code::InvalidArgument),
-            "a permanent write error must map to a non-retryable gRPC code, got {:?}",
-            status.code()
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "a series value-kind mismatch is a client error"
         );
+        assert_names_the_kind_mismatch(status.message());
+    }
+
+    /// One strict-arrival metrics export of `message` through the service.
+    async fn export_strict_arrival(
+        state: &Arc<GatewayState>,
+        message: ExportMetricsServiceRequest,
+    ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+        let mut request = Request::new(message);
+        request
+            .extensions_mut()
+            .insert(WireByteCounter::for_test_with_message(false, 64));
+        request.metadata_mut().insert(
+            crate::otlp_http::INGEST_MODE_HEADER,
+            MetadataValue::from_static("strict-arrival"),
+        );
+        GrpcMetricsService::new(state.clone()).export(request).await
+    }
+
+    fn state_over(store: &Arc<dyn ObjectStoreBackend>) -> Arc<GatewayState> {
+        state_with_store_and_budget(
+            store.clone(),
+            AdmissionLimits::default(),
+            IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited),
+        )
+    }
+
+    /// ADR-0716 decision 5 on gRPC: a mixed-kind export is `INVALID_ARGUMENT`
+    /// and leaves the shard buffer as it was.
+    #[tokio::test]
+    async fn ingest_rejects_mixed_kind_within_one_buffer_as_invalid_argument() {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let state = state_over(&store);
+
+        let refused = export_strict_arrival(&state, value_kind_mismatch_request())
+            .await
+            .expect_err("a mixed-kind export is refused");
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        assert_names_the_kind_mismatch(refused.message());
+
+        export_strict_arrival(&state, conflicting_series_gauge_request(5))
+            .await
+            .expect("a batch of one kind is accepted");
+        assert_only_the_five_follow_up_points(&state.ingest.router, store.as_ref()).await;
+    }
+
+    /// The mismatch keeps its status when a sibling shard of the same export
+    /// committed, and the message says that part of it was.
+    #[tokio::test]
+    async fn a_partially_committed_kind_mismatch_is_invalid_argument_and_names_the_partial_commit()
+    {
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let state = state_over(&store);
+        let mut message = value_kind_mismatch_request();
+        let metrics = &mut message.resource_metrics[0].scope_metrics[0].metrics;
+        for i in 0..32 {
+            let mut sibling = metrics[0].clone();
+            sibling.name = format!("sibling_{i}");
+            metrics.push(sibling);
+        }
+
+        let refused = export_strict_arrival(&state, message)
+            .await
+            .expect_err("one shard refuses its part");
+        assert_eq!(state.ingest.router.metrics_snapshot().partial_writes, 1);
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        assert_names_the_partly_committed_kind_mismatch(refused.message());
     }
 
     /// The counters a log export moves before its router submit: the

@@ -122,14 +122,16 @@ s = {x["Sid"]: x for x in new["Statement"]}
 s["MaintainList"]["Condition"]["StringLike"]["s3:prefix"].remove("t/*/l/cidx/*")
 for sid in ("MaintainRead", "MaintainWrite", "MaintainDelete"):
     s[sid]["Resource"].remove("arn:aws:s3:::my-ravel-bucket/t/*/l/cidx/*")
+s["MaintainList"]["Condition"]["StringLike"]["s3:prefix"].remove("sys/gateway/workers/*")
+s["MaintainDelete"]["Resource"].remove("arn:aws:s3:::my-ravel-bucket/sys/gateway/workers/*")
 for a, b in zip(old["Statement"], new["Statement"]):
-    assert a == b, "%s differs by more than its cidx grant" % a["Sid"]
-assert old == new, "the files differ outside the four cidx grants"
+    assert a == b, "%s differs by more than its known grants" % a["Sid"]
+assert old == new, "the files differ outside the four cidx and two gateway record grants"
 EOP
 then
-  ok "the_old_fixture_differs_from_head_by_the_four_cidx_grants"
+  ok "the_old_fixture_differs_from_head_by_the_known_grants"
 else
-  bad "the_old_fixture_differs_from_head_by_the_four_cidx_grants: $(tail -n 1 "$TMP/err")"
+  bad "the_old_fixture_differs_from_head_by_the_known_grants: $(tail -n 1 "$TMP/err")"
 fi
 if drill_check_pin "$OLD" "$DRILL_IAM_OLD_SHA256" > "$TMP/o"; then ok "the fixture is the pinned file"; else bad "fixture pin: $(cat "$TMP/o")"; fi
 if [[ $DRILL_MC_IMAGE =~ @sha256:[0-9a-f]{64}$ ]]; then ok "the admin client image is pinned by digest"; else bad "unpinned $DRILL_MC_IMAGE"; fi

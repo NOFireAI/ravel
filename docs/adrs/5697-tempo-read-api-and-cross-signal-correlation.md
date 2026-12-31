@@ -1,10 +1,12 @@
 # ADR-5697: Tempo-compatible trace read API and cross-signal correlation
 
-Status: Accepted (2026-12-30). Partly implemented: the probe and
-trace-by-id routes of decisions 1 and 2 (#5711) and the SQL window half of
-decision 6 (#5709). Not implemented: search and tags (decisions 3 and 4),
-the `exemplars` table (5), the block prune of decision 6, and the MCP
-tool (7).
+Status: Accepted (2026-12-30). Implemented (2026-12-31); open: the logs
+phase of decision 7 is not measured on real storage (#5792). Built: the probe
+and trace-by-id routes of decisions 1 and 2 (#5711), search and tags of
+decisions 3 and 4 (#5714), the `exemplars` table of decision 5 (#5713), both
+halves of decision 6 (the SQL window rule, #5709, and the block prune,
+#5710), and the MCP tool of decision 7 (#5712), mounted with the process's
+own alert rules (the shipped-tool amendment below).
 Date: 2026-12-30
 Issue: #5697.
 Builds on: ADR-2707 (exact-key index), ADR-3692 (key routing and key
@@ -144,7 +146,8 @@ builder's own output.
 (The recorded-fixture amendment below widens the subset and fixes the
 response fields. The merged-attributes amendment states what an attribute
 condition matches, which is not what Tempo matches. The round-two
-amendment states the window of the second read.)
+amendment states the window of the second read. The three-read amendment
+replaces the two reads.)
 
 `GET /tempo/api/search` accepts either `q` or the legacy `tags`,
 `minDuration` and `maxDuration` parameters, plus `limit`, `start`, `end`
@@ -166,6 +169,9 @@ aggregates, non-string attribute values) is a 400 whose body names the
 unsupported construct and its position. There is no partial evaluation: a
 query is answered exactly or refused.
 
+(The real-Grafana amendment below moves what the response says in `metrics`
+to a header.)
+(The three-read amendment below replaces the reads, not the limits.)
 Search is two reads through `QueryService` under the normal budgets.
 The first is one `spans` scan with the filter, which yields the matching
 spans and the newest `limit` distinct trace ids. The second reads the root
@@ -182,7 +188,8 @@ stored has no root fields, and its duration covers the spans found.
 ### 4. Tags are answered from what the scan can prove
 
 (The recorded-fixture amendment below fixes the tag names, the `q`
-parameter and the limit.)
+parameter and the limit. The real-Grafana amendment below moves the note and
+the truncation mark to a header.)
 
 Tag names: the intrinsics of decision 3 and `resource.service.name`.
 Attribute names are not enumerated. Tag values are served for
@@ -202,7 +209,9 @@ moved under the read CPU gate (#2768). Label predicates and the request
 window select series and segments the way that endpoint's selectors do.
 The table is reachable from HTTP SQL and Flight SQL, and joins under
 ADR-2904's rules. A join on its `trace_id` gets no key transfer, like
-every other join until ADR-2983 is built. No format changes.
+every other join until ADR-2983 is built. No format changes. (The
+exemplars-table amendment below adds a column, says what the window
+selects, and refuses the name while a Parquet table holds it.)
 
 ### 6. Two pruning fixes on `trace_id` statements
 
@@ -218,7 +227,8 @@ Join key transfer is not in this ADR. ADR-2983 already decides it and
 ### 7. MCP tool `ravel_correlate_signals`
 
 (The round-two amendment below fixes the alert window, the logs window
-and the eval case.)
+and the eval case. The shipped-tool amendment below keeps the first 6 hours
+of a long window and records what shipped.)
 
 One call, one of three starting points, one answer.
 
@@ -404,6 +414,8 @@ provisional. Where it differs from decisions 2, 3 and 4, it wins.
 
 ### Still not verified
 
+(The real-Grafana amendment below answers the first item.)
+
 - Whether Grafana reads `spanSets` or `spanSet`. Both are returned.
 - Whether the builder lets a user type a span tag the tag list does not
   offer. If it does not, attribute filters are reachable only from the
@@ -475,7 +487,8 @@ deliberate, stated deviation and not an error:
 The same holds for `!=` and for `q` on the tag value route. The
 deviation is visible in two places: `docs/guides/traces.md` states it
 beside the search route, and every search and tag response carries
-`"attributeScopes":"merged"` in its `metrics` object. Refusing the
+`"attributeScopes":"merged"` in its `metrics` object (the real-Grafana
+amendment below moves it to a header). Refusing the
 scoped forms was the alternative; it loses because the builder writes
 `span.<key>` for every tag filter, so refusing them refuses the builder.
 
@@ -520,6 +533,8 @@ operators, until a recorded Tempo answer fixes its meaning.
 
 ### The second search read uses the request's window
 
+(In the three-read amendment below, both later reads do.)
+
 The read that fetches root spans and time bounds for the matched trace
 ids uses the same `start` and `end` as the first. A root span outside the
 window gives no root fields, and `durationMs` covers the spans inside the
@@ -527,13 +542,17 @@ window.
 
 ### The alert window is one episode
 
+(The shipped-tool amendment below keeps the first 6 hours of a long window,
+not the last.)
+
 An `alert_id` is a hash of the rule and its labels, so it is the same
 across every firing. Step 1 does not read all transitions of the id. It
 takes one episode: the latest run of pending and firing transitions, from
 the first transition after the previous resolved one to the next resolved
 one, or to now. With `time_range`, it is the latest episode that overlaps
 the range. The window is 15 minutes before the episode's first transition
-to its end, cut to at most 6 hours ending at the episode's end, and the
+to its end, cut to at most 6 hours ending at the episode's end (replaced by
+the shipped-tool amendment below), and the
 answer states the window used and whether it was cut.
 
 ### The logs window for a `trace_id` start
@@ -574,3 +593,323 @@ refusal, with its expectation in `benchmarks/mcp-eval/expected/D3.json`.
 The MCP SQL tools still refuse a statement that names two tables, so D3
 stays as it is. The tool gets a new case in the same journey, with its
 own corpus and expected files.
+
+## Amendment (#5712): the shipped-tool amendment, a long window keeps its first 6 hours
+
+<!-- amendment-applies: sections="7. MCP tool `ravel_correlate_signals`|Amendment (review of #5706, round two): windows, the cost figure, reserved keys" pointer="shipped-tool amendment" -->
+<!-- amendment-supersedes: phrase="cut to at most 6 hours ending at the episode's end" pointer="shipped-tool amendment" -->
+
+`ravel_correlate_signals` ships in
+`crates/ravel-mcp/src/tools/correlate_signals.rs`. This records one changed
+rule and the choices the decision left open.
+
+### The cut keeps the onset
+
+A window over 6 hours is cut to its first 6 hours, not its last. A person
+who answers an alert needs what happened around the onset: the exemplars,
+traces and logs from when the condition began to hold. The last 6 hours of
+a day-long episode show a system that has been broken for 18 hours. The
+answer still states the window and that it was cut.
+
+### How transitions are read
+
+- The read is bounded by `time_range`, or by the 24 hours before the call.
+  An alert with no transition there is an answer that names the bound, not
+  a failure.
+- When that read holds no resolved transition before the episode, and did not
+  stop at its cap of 1,000 transitions, a second read takes the alert's one latest transition before the bound. An alert
+  that has fired for longer than the bound is found from it. The read runs
+  under half of the budget left, and the resolve phase states its requests.
+  The request budget is checked after the catalog resolve returns, so on an
+  alert with a long unfolded history the listing can pass that half before
+  the read is refused; the spend is charged and later phases check what is
+  left.
+- The onset counts as seen only when the episode's first transition follows
+  a resolved one, or nothing is stored before the bound. Otherwise the answer
+  says that the window may start late, and why.
+
+### Where the rule comes from
+
+Alert rules are not stored. Each process loads them from its own
+`--alert-rules-file`, and an alert record carries the `rule_id` and labels
+but not the query. So the exemplar selector depends on the process that
+answers. The tool asks its backend for the rule, and says which case holds
+when there is no selector:
+
+1. a SQL rule
+2. a scalar rule
+3. a rule id that is not among the loaded rules
+4. a query that does not parse
+5. a route that was mounted without rules
+
+`ravel_server::start` mounts the route on both listeners with
+`ravel_server::mcp::router_with_alert_rules` and `config.alerting.rules`, so
+the fifth case is one for an embedder that calls `ravel_server::mcp::router`.
+A query process started without the rules file is in the third case, even
+while another process evaluates the rule.
+
+The selector uses the metric names the rule's query states literally. The
+answer names each selector that states none, and each whose other matchers
+were left out.
+
+### The service label
+
+Decision 7 names four labels and does not say how `job` is compared. OTLP
+ingest writes `job` as `<service.namespace>/<service.name>`, and spans and
+logs carry the plain name. So a `job` that holds a slash is compared
+verbatim, and when that matches nothing, by the part after the last slash.
+The answer states the label, the forms searched and the one that matched.
+
+### Budget and audit
+
+One budget covers the call: each step runs under what the steps before it
+left, the exemplar step included. The exemplar read checks
+`max_store_requests` and `max_bytes_scanned` before each segment it fetches,
+and `max_segments`, over the sealed segments, once before the first. The
+catalog resolve before them is counted and not refused midway.
+
+The logs describe of the resolve phase takes no budget, because it resolves no
+catalog. A resolve of the tenant's whole logs catalog has no request bound, the
+tool used nothing from it, and the process's one catalog has no way to refuse
+a single request of one resolve. So the tool asks only for the indexed keys,
+which come from the tenant's configuration. One exception remains: when the
+process has no fresh copy of that configuration, the describe reads it with
+at most one store request, which no budget covers and no figure reports. The copy is
+shared by every call of the process, and `ravel_describe_data` leaves the same
+read out of its figures. `ravel_describe_data` itself resolves the catalog as
+before.
+
+- A budget the caller named, or the deadline, ends the call's later steps
+  when a read meets it, and the answer names the step.
+- A limit of the server's own on the exemplar read (a budget the caller did
+  not name, or the cap of 100,000 matched exemplars) does not. The answer
+  names the limit and its value, the read is charged what it spent, and step
+  3 searches by service. A memory or listing limit carries no value, and the
+  answer then has the refusal's own text.
+- The dotted labels of the alert cannot be part of the exemplar read's
+  selector, so exemplars of other series count toward the 100,000, and the
+  answer says so when that cap is met.
+
+A search asks for one trace more than `max_traces`. When that one comes back,
+it is dropped, and the answer says that more traces match and names a next
+step. The logs step reads the kept traces alone.
+
+Each read writes its own audit record under the call's one `query.id`, as
+ADR-1374's call-identity amendment has it for a tool with several service
+calls.
+
+### Size and cost
+
+`tools/list` went from 16,177 to 17,011 bytes with the query tools, and from
+24,066 to 24,462 bytes with the agents tools, against the 24,576-byte cap.
+The repeated descriptions of `max_response_bytes` and `evidence_ref`, and a
+few others, were shortened to pay for the new entry.
+
+The three twins of "The pre-registered figure for step 4" ran on a
+`MemoryStore` tenant of 24 small log objects, one trace each, folded with
+key-index leaves. At 1, 5 and 20 ids the logs step and the literal list each
+opened exactly 1, 5 and 20 objects, and the logs step issued no more store
+requests and moved no more than 1.1 times the wire bytes
+(`correlate_signals_logs_phase_costs_no_more_than_its_sql_twin` in
+`services/ravel-server/tests/mcp_e2e.rs`). The wire-byte band on the Stage 0
+corpus is still unmeasured, so the cost at 5 and 20 ids on real storage
+stays unknown.
+
+## Amendment (#5714): the three-read amendment, search aggregates before it lists
+
+<!-- amendment-applies: sections="3. Search is a closed TraceQL subset, not a TraceQL engine|Amendment (review of #5706, round two): windows, the cost figure, reserved keys" pointer="three-read amendment" -->
+<!-- amendment-supersedes: phrase="Search is two reads through `QueryService`" pointer="three-read amendment" -->
+
+Decision 3 finds the traces and lists their spans in one read. As first
+built, that read computed the match count and the newest start of each trace
+with window functions over every matching span. DataFusion plans those as
+`WindowAggExec`, which collects its whole input and concatenates it without a
+memory reservation and cannot spill. Grafana Explore sends `q={}` when the
+Search tab opens, so the default request did this to every span of the last
+hour.
+
+### The reads
+
+(The real-Grafana amendment below moves the phases to a header.)
+
+Search is up to three reads, named by their phase in `metrics.phases`:
+
+1. `newest` groups the matching spans by `trace_id`, takes the largest
+   `start_ts` of each trace, and returns the first `limit` ids by that start,
+   newest first, and then by id.
+2. `match` lists the first `spss` matching spans of each of those traces, by
+   start and then span id. It repeats the filter and adds
+   `trace_id IN (...)`. It numbers the spans with `ROW_NUMBER`.
+3. `roots` groups all spans of those traces by `trace_id` for the time bounds,
+   the count of matching spans and the root span. The root is the smallest
+   `(start_ts, span_id)` among the spans without a parent, taken with `MIN`
+   over a struct, so no window function is needed.
+
+When `newest` returns no id, the other two do not run. All three use the
+request's window. They share the deadline and the request and byte budgets,
+and each writes its own audit record. Each read resolves its own snapshot, so
+spans that arrive or are erased between two reads can make `matched` differ
+from what `match` listed. A trace missing from a later read is left out.
+
+`spss` is capped at 100, and more is a 400. A filter that fits the first
+statement and not the later ones is refused before the first runs, so the
+refusal does not depend on what the tenant holds.
+
+### Why the aggregation comes first
+
+It is the only read over every matching span of the window, and it needs two
+columns of each and the ones the filter names. Above the scan it keeps one
+group per trace. The listed columns are read only for the blocks that hold
+one of at most `limit` traces.
+
+### What this does not bound
+
+- The scan still holds its partition. `SpansScanExec` adds every batch that it
+  emits to its reservation and does not shrink it before it ends, so the
+  charged memory of `newest` grows with the spans in the window: 24 bytes for
+  each span with `q={}`. Over the 60,000 spans of the test below, a search
+  answered from a ceiling of 1.8 MB, and in the first form from 7.5 MB. A
+  search over the ceiling is refused.
+- The decoded blocks, or rows, that the scan builds its batches from stay in
+  memory until its partition ends, and have no charge of their own.
+- `match` and `roots` are charged for every span of each block that holds one
+  of the traces, not for the spans of those traces alone. The scan prunes
+  blocks by the key index, and the filter above it drops the other rows. When
+  the traces are spread over all blocks of the window, these two reads scan
+  the window with the wider columns.
+- `match` sorts the matching spans of the found traces. The sort is charged to
+  the query's pool, and grows with the matching spans of those traces.
+
+No statement of a search plans a `WindowAggExec`. The one window function
+left, `ROW_NUMBER` in `match`, runs as `BoundedWindowAggExec` over sorted
+input. `no_search_statement_collects_its_input_in_a_window` and
+`a_search_of_every_span_fits_a_ceiling_below_its_listed_columns` in
+`services/ravel-server/tests/tempo_api.rs` hold both.
+
+## Amendment (#5713): the exemplars-table amendment, one more column and a taken name
+
+<!-- amendment-applies: sections="5. An `exemplars` SQL table" pointer="exemplars-table amendment" -->
+
+Date: 2026-12-31. Issue: #5713.
+
+- **A seventh column.** The table also has `exemplar_labels`, of the type of
+  `labels`: the exemplar's own attributes, as `/api/v1/query_exemplars`
+  renders them beside the ids. Decision 5 lists six columns and leaves the
+  attributes out, so a reader of the table could not see them.
+- **The window selects segments, not rows.** The request window bounds the
+  segments that the resolve returns, as for `samples`. An exemplar outside
+  the window that sits in a returned segment is a row, unless the statement
+  filters on `ts`. The endpoint also drops each exemplar outside
+  `[start, end]`, so decision 5's "the way that endpoint's selectors do" holds
+  for label selection and for the segments, and not for the rows at the
+  window's edges.
+- **A taken name is refused.** `exemplars` was a legal name for a tenant's
+  Parquet table (ADR-2040 D1) until this table took it. A statement that names
+  `exemplars` while the tenant has a live Parquet table of that name is refused
+  with an HTTP 400, or `INVALID_ARGUMENT` over Flight SQL, and reads neither
+  table. To answer from the signal table would be a silent change of answer for
+  the tenant whose query meant the Parquet table, and to answer from the
+  Parquet table would be the same for one that meant the exemplars.
+  `DROP TABLE exemplars` frees the name, and the name then reads the signal
+  table. A Flight ticket that pins a Parquet table called `exemplars`, minted
+  by an older server, is refused at `DoGet`.
+- **What the refusal costs.** On an executor with Parquet sources, which the
+  server always installs, a statement that names `exemplars` looks the name up
+  first: one LIST, and one GET of the newest manifest when the name has
+  versions, charged to the `resolve` phase. A statement that does not name
+  `exemplars` makes no look-up. A look-up that fails fails the statement with
+  the store's error.
+- **A rolling upgrade.** A server of the older version still answers the name
+  from the Parquet table until it is replaced.
+
+## Amendment (#5864): the real-Grafana amendment, Ravel's own facts leave the body
+
+<!-- amendment-applies: sections="3. Search is a closed TraceQL subset, not a TraceQL engine|4. Tags are answered from what the scan can prove|Amendment (#5708): what Grafana sends, from a recorded fixture|Amendment (review of #5706): stored span attributes are one merged string map|Amendment (#5714): the three-read amendment, search aggregates before it lists" pointer="real-Grafana amendment" -->
+<!-- amendment-supersedes: phrase="in its `metrics` object" pointer="real-Grafana amendment" -->
+
+Date: 2026-12-31. Issues: #5864, #5827.
+
+The recorded fixture shows what Grafana sends, and not whether it can read
+what Ravel answers. `grafana_reads_traces_and_searches_from_ravel` in
+`services/ravel-server/tests/grafana_tempo_e2e.rs` asks that of a pinned
+Grafana.
+
+### What was observed, and where
+
+1. **A Grafana 13.4.1 container, before this change** (the run that #5864
+   reports). The health check passed. Trace by id passed for a stored and for
+   an unknown id. The first search failed inside Grafana with
+   `unknown field "attributeScopes" in tempopb.SearchMetrics`.
+2. **The plugin's own code, after this change, without Grafana.** The host that
+   made this change has no Docker. The test's requests went to a small HTTP
+   server around the Go code of `grafana-tempo-datasource` at commit
+   1b5ba775af36. Its version is 13.5.1, the one the image bundles, and its
+   changelog lists one change after that, a configuration schema. Every check of the test passed:
+   health, trace by id, the four searches and the two tag lists. With
+   `attributeScopes` put back in the body, the same run failed with the message
+   of item 1.
+
+3. **The pinned Grafana 13.4.1 container, after this change.** The whole test
+   passed: health, trace by id for a stored and an unknown id, the four
+   searches and the two tag lists. This is `interop-nightly` run 52929521450 on
+   the branch of this change, 2026-12-31, with five of five tests run.
+   `interop-nightly.yml` repeats it every night.
+
+### Bodies hold what Tempo's messages define
+
+The plugin decodes a search answer with `jsonpb.Unmarshal` into
+`tempopb.SearchResponse` (`pkg/tempo/search.go`), which refuses an unknown
+member at any depth. So the bodies of the search and tag routes hold only the
+members of Tempo's messages. The plugin passes the tag bodies on undecoded, and
+the same rule holds for them, so that a later decoder does not break them.
+
+- `metrics.inspectedBytes` is the wire bytes of all reads of the request, as a
+  string, and is absent at 0. Ravel does not fill the other members of
+  `metrics`, because it does not measure what they count.
+- `attributeScopes`, `defaultWindow`, `phases`, `truncated` and `note` move,
+  with the same names and values, to the response header
+  `x-ravel-tempo-metrics`, as compact JSON. Characters outside printable ASCII
+  are `\u` escapes. A tag name in `note` is cut to its first 128 characters,
+  which keeps the value under 2,048 bytes. An error response has no such
+  header.
+- `durationMs` is a `uint32` in Tempo's message, and the decoder refuses a
+  larger number, so one trace over 49.7 days failed a whole search. Such a trace
+  has the value 4294967295. The `durationNanos` of its spans stay exact.
+
+`tempo_json_bodies_hold_only_members_tempo_defines` in
+`services/ravel-server/tests/tempo_api.rs` checks the member names without
+Docker.
+
+### Answers to what was open
+
+Each is read in the plugin's source at the commit above, and the run of item 2
+used the traces table.
+
+- **`spanSets` or `spanSet`.** Both, by table. The traces table takes `spanSet`
+  and falls back to `spanSets`. The spans table reads `spanSets` alone. Ravel
+  keeps returning both.
+- **Trace ids of 32 digits.** Taken as they are. The id is an opaque string in
+  the traces table, and the editor treats a query of hex digits alone as a trace
+  id. The run opened a trace by its 32 digits.
+- **The frames.** A trace is one frame `Trace`, a row for each span. A search is
+  one frame `Traces` with `traceID`, `startTime`, `traceService`, `traceName`,
+  `traceDuration` and `nested`, newest first. Each value of `nested` is a list
+  of `Spans` frames, with a column for each attribute that a listed span
+  carries.
+
+### Found and not changed
+
+The plugin skips the spans of a resource that has no attributes
+(`resourceSpansToRows` in `pkg/tempo/trace_transform.go`). Ravel puts only
+`service.name` on a resource, so a trace whose spans have no service name opens
+in Grafana as an empty trace, without an error. The placement rule of the
+merged-attributes amendment stands until that is decided.
+
+### Not shown by any run
+
+- Whether the builder lets a user type a span tag. The plugin's source allows
+  a typed value in the tag field (`SearchField.tsx`); nobody has tried it in a
+  browser.
+- The exemplar link that `deploy/grafana/provisioning/datasources/ravel.yaml`
+  provisions. The test provisions its own data source.
+- Grafana with streaming enabled.

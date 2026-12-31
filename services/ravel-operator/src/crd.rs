@@ -157,6 +157,42 @@ pub struct RavelClusterSpec {
     /// (the default) renders nothing.
     #[serde(default)]
     pub no_declared_stat_aggregates: bool,
+
+    /// Turn on the cluster status listener (ADR-5647 decision 1) on the
+    /// gateway, query and maintain pods. Unset (the default) renders nothing.
+    ///
+    /// The listener binds 127.0.0.1 in each pod and takes no credential.
+    /// Reach it with `kubectl port-forward` to one pod. Setting, changing or
+    /// removing the block rolls the pods of the three tiers.
+    ///
+    /// It needs a `ravel-server` image that has `--admin-listener`, v0.41.0
+    /// or newer. An older image rejects the unknown flag and restart-loops
+    /// the pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_listener: Option<AdminListenerSpec>,
+}
+
+/// The lowest `spec.adminListener.port`. The rendered pods run as non-root with
+/// every capability dropped, so whether they can bind a port below 1024 depends
+/// on the node's container runtime, and a failed bind restart-loops them.
+pub const ADMIN_LISTENER_MIN_PORT: u16 = 1024;
+
+/// The cluster status listener of the rendered `ravel-server` pods
+/// (`--admin-listener`), which serves `GET /api/v1/admin/cluster`.
+///
+/// The operator declares no container port, Service port or NetworkPolicy rule
+/// for it. The schema shows the description of
+/// [`RavelClusterSpec::admin_listener`] and not this one, so what a user has to
+/// know is stated there.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminListenerSpec {
+    /// Port the listener binds on 127.0.0.1, 1024 to 65535. The ports the
+    /// operator assigns to `ravel-server` listeners are refused whether or
+    /// not this cluster turns that listener on: 4316 (health), 4317 (gRPC),
+    /// 4318 (HTTP) and 4319 (fragment). The cluster then gets a `Degraded`
+    /// condition with reason `AdminListenerPortInvalid`.
+    pub port: u16,
 }
 
 /// Reference to a Secret in the same namespace as the `RavelCluster`.
@@ -979,7 +1015,7 @@ impl Default for ProbesSpec {
     }
 }
 
-fn default_dedicated_health_port() -> bool {
+pub(crate) fn default_dedicated_health_port() -> bool {
     true
 }
 
@@ -1361,7 +1397,7 @@ pub struct RetentionSpec {
 /// `docs/guides/shard-overrides.md` (single-actor throughput ceiling,
 /// shard-0 concentration at one shard, coarser ADR-0065 maintenance units),
 /// not just discovered after the fact.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardOverridesSpec {
     /// Per-tenant shard-count targets: tenant name to desired shard count.
@@ -1388,8 +1424,19 @@ pub struct ShardOverridesSpec {
 /// default 60s refresh interval `C` (ADR-0052 section 3).
 pub const MIN_RESHARD_LEAD_HOURS: u32 = 2;
 
-fn default_reshard_lead_hours() -> u32 {
+pub(crate) fn default_reshard_lead_hours() -> u32 {
     MIN_RESHARD_LEAD_HOURS
+}
+
+/// Matches what an omitted `leadHours` deserializes to. A derived `Default`
+/// would give 0, which is below [`MIN_RESHARD_LEAD_HOURS`].
+impl Default for ShardOverridesSpec {
+    fn default() -> Self {
+        Self {
+            tenants: BTreeMap::new(),
+            lead_hours: default_reshard_lead_hours(),
+        }
+    }
 }
 
 /// Container resource requests and limits, mapping onto the Kubernetes
@@ -1696,15 +1743,15 @@ pub struct Condition {
     pub message: String,
 }
 
-fn default_region() -> String {
+pub(crate) fn default_region() -> String {
     "us-east-1".to_string()
 }
 
-fn default_replicas() -> i32 {
+pub(crate) fn default_replicas() -> i32 {
     1
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -1791,6 +1838,8 @@ fn inject_shards_immutability(crd: &mut CustomResourceDefinition) {
 /// `spec.gateway.maxInflightFlushesPerTenant`,
 /// `spec.gateway.maxIngestBufferBytes`, `spec.maintain.intervalSecs`,
 /// `spec.maintain.fold.intervalSecs`, and `spec.maintain.scratch.sizeGi`.
+/// `spec.adminListener.port` gets `minimum: 1024`
+/// ([`ADMIN_LISTENER_MIN_PORT`]) and `maximum: 65535`.
 ///
 /// Without this, `shards: 0` or a negative replica count passes CRD validation
 /// and only fails much later as a confusing Deployment-apply error or a
@@ -1820,6 +1869,14 @@ fn inject_minimum_bounds(crd: &mut CustomResourceDefinition) {
         };
         if let Some(shards) = spec_props.get_mut("shards") {
             shards.minimum = Some(1.0);
+        }
+        if let Some(port) = spec_props
+            .get_mut("adminListener")
+            .and_then(|a| a.properties.as_mut())
+            .and_then(|p| p.get_mut("port"))
+        {
+            port.minimum = Some(f64::from(ADMIN_LISTENER_MIN_PORT));
+            port.maximum = Some(f64::from(u16::MAX));
         }
         for tier in ["gateway", "query", "maintain"] {
             if let Some(replicas) = spec_props
@@ -3245,6 +3302,15 @@ mod tests {
     }
 
     #[test]
+    fn shard_overrides_default_matches_an_omitted_lead_hours() {
+        let built = ShardOverridesSpec::default();
+        let parsed: ShardOverridesSpec =
+            serde_json::from_value(serde_json::json!({})).expect("an empty block parses");
+        assert_eq!(built, parsed);
+        assert_eq!(built.lead_hours, MIN_RESHARD_LEAD_HOURS);
+    }
+
+    #[test]
     fn shard_overrides_is_optional_and_lead_hours_defaults_to_the_minimum() {
         // #147, ADR-0076 decision 2. Absent by default, like retention: an
         // existing RavelCluster that never heard of shardOverrides
@@ -4281,6 +4347,47 @@ mod tests {
                 .any(|r| r == "noDeclaredStatAggregates"),
             "the field is optional"
         );
+    }
+
+    /// #5810: `adminListener` is an optional block whose one field, `port`, is
+    /// required and bounded to 1024..=65535 at admission. A spec without the
+    /// block deserialises to `None` and serialises without the key.
+    #[test]
+    fn admin_listener_is_optional_with_one_required_bounded_port() {
+        let base = serde_json::json!({
+            "image": "ravel:dev",
+            "shards": 4,
+            "storage": { "s3": { "bucket": "b", "credentialsSecretRef": { "name": "creds" } } }
+        });
+        let parse =
+            |value: &serde_json::Value| serde_json::from_value::<RavelClusterSpec>(value.clone());
+        let spec = parse(&base).expect("deserialize");
+        assert_eq!(spec.admin_listener, None);
+        let back = serde_json::to_value(&spec).expect("serialize");
+        assert!(back.get("adminListener").is_none(), "{back}");
+
+        let mut with_field = base;
+        with_field["adminListener"] = serde_json::json!({ "port": 4320 });
+        assert_eq!(
+            parse(&with_field).expect("deserialize").admin_listener,
+            Some(AdminListenerSpec { port: 4320 })
+        );
+        with_field["adminListener"] = serde_json::json!({});
+        parse(&with_field).expect_err("port is required");
+
+        let crd = serde_json::to_value(ravel_cluster_crd()).expect("serialize CRD");
+        let spec_schema =
+            &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+        let required = spec_schema["required"].as_array().expect("required");
+        assert!(!required.iter().any(|field| field == "adminListener"));
+        let block = &spec_schema["properties"]["adminListener"];
+        assert_eq!(block["required"], serde_json::json!(["port"]));
+        let fields = block["properties"].as_object().expect("properties");
+        assert_eq!(fields.keys().collect::<Vec<_>>(), ["port"]);
+        let port = &fields["port"];
+        assert_eq!(port["type"], "integer");
+        assert_eq!(port["minimum"].as_f64(), Some(1024.0));
+        assert_eq!(port["maximum"].as_f64(), Some(65535.0));
     }
 
     /// Regenerates the CRD from [`ravel_cluster_crd`] with the exact

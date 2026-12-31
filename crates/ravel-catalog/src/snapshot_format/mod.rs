@@ -10,6 +10,7 @@ mod head;
 mod kidx;
 mod part;
 mod postings;
+mod rollup;
 
 pub use column_stats::{
     ColumnStatsHeaderPeek, DecodedColumnStats, column_stats_segments_concat, decode_column_stats,
@@ -21,8 +22,9 @@ pub(crate) use column_stats::{SegmentMeter, decode_column_stats_streamed};
 pub use column_stats::{encode_column_stats, encode_column_stats_v2, frame_column_stats};
 pub use error::{CatalogPartKind, NewerPartVersion, SnapshotFormatError};
 pub use head::{
-    HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2, HEAD_FORMAT_VERSIONS, decode_head, encode_head,
-    head_format_version_for, head_format_version_is_newer,
+    HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2,
+    HEAD_FORMAT_VERSION_3, HEAD_FORMAT_VERSIONS, decode_head, encode_head, head_format_version_for,
+    head_format_version_is_newer,
 };
 pub(crate) use kidx::choose_slice_cut;
 pub use kidx::{
@@ -60,6 +62,19 @@ pub use part::{encode_part_ranged, encode_part_ranged_unvalidated};
 pub use postings::{
     DecodedPostings, NamePostings, decode_postings, decode_postings_header, encode_postings,
     postings_declared_tenant_hash,
+};
+
+pub(crate) use rollup::{DaySources, PartSizeBound, select_day_sources};
+pub use rollup::{
+    DecodedRollupCatalog, DecodedRollupPartHeader, EncodedRollupManifest, EncodedRollupPart,
+    ROLLUP_HOURS_PER_DAY, ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,
+    ROLLUP_MAX_EXPANDED_LABEL_BYTES, ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC,
+    ROLLUP_RESOLUTION_SECONDS, RollupDay, RollupFloatRow, RollupFloatSample, RollupFormatError,
+    RollupHistogram, RollupHistogramRow, RollupHistogramSample, RollupHourRow, RollupHourRows,
+    RollupManifest, RollupPart, RollupPartRef, RollupRowDefect, RollupRowIndexEntry,
+    RollupSchemaFamily, RollupSeries, RollupSeriesRows, decode_rollup_manifest, decode_rollup_part,
+    decode_rollup_part_header, decode_rollup_series_rows, encode_rollup_manifest,
+    encode_rollup_part, rollup_coverage_digest, rollup_day_sources, stale_rollup_hours,
 };
 
 /// Envelope magic, first 4 bytes of every snapshot part object.
@@ -230,6 +245,7 @@ mod tests {
             folder_id: vec![0x33; 16],
             created_unix_ns: 0,
             shard_generation_count: 1,
+            rollups: None,
         }
     }
 
@@ -369,7 +385,7 @@ mod tests {
     /// retired hour and version 2 with one are accepted, and agree with
     /// `head_format_version_for`; version 1 with a retired hour and version 2
     /// with none are each rejected by both encode and decode. A version above
-    /// 2 is newer and fails closed.
+    /// 3 is newer and fails closed. Version 3 is `head.rs`'s own test.
     #[test]
     fn head_version_follows_retired_hours() {
         let v1_none = retired_head(1, Vec::new());
@@ -397,9 +413,9 @@ mod tests {
             );
         }
 
-        let newer = retired_head(3, vec![30]);
-        let err = decode_head(&newer.encode_to_vec()).expect_err("v3 rejected");
-        assert_eq!(err, SnapshotFormatError::UnsupportedHeadVersion(3));
+        let newer = retired_head(4, vec![30]);
+        let err = decode_head(&newer.encode_to_vec()).expect_err("v4 rejected");
+        assert_eq!(err, SnapshotFormatError::UnsupportedHeadVersion(4));
         assert!(err.is_newer_format_version());
         assert!(!SnapshotFormatError::UnsupportedHeadVersion(0).is_newer_format_version());
     }
@@ -517,7 +533,12 @@ mod tests {
         assert_eq!(MAGIC, *b"RCS1");
         assert_eq!(VERSION, 1);
         assert_eq!(RESERVED, [0, 0, 0]);
-        assert_eq!(HEAD_FORMAT_VERSIONS, [1, 2]);
+        assert_eq!(HEAD_FORMAT_VERSIONS, [1, 2, 3]);
+        assert_eq!(HEAD_FOLD_MAX_WRITE_VERSION, 2);
+        assert_eq!(ROLLUP_PART_MAGIC, *b"RRD1");
+        assert_eq!(ROLLUP_PART_FORMAT_VERSION, 1);
+        assert_eq!(ROLLUP_MANIFEST_MAGIC, *b"RRM1");
+        assert_eq!(ROLLUP_MANIFEST_FORMAT_VERSION, 1);
         assert_eq!(DEFAULT_MAX_SNAPSHOT_PART_BYTES, 256 << 20);
         assert_eq!(POSTINGS_MAGIC, *b"RNP1");
         assert_eq!(POSTINGS_VERSION, 1);

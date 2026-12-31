@@ -8,11 +8,11 @@ which has its own guide: [Ravel Agents](agents.md).
 > off by default. Build `ravel-server` with `--features mcp`, then run it
 > with `--mcp` (only supported under `--mode all` or `--mode query`) to
 > mount `POST /mcp` on the query router; `--mcp-allowed-origins` is required
-> once that listener is reachable from anywhere but localhost. All nine tools
+> once that listener is reachable from anywhere but localhost. All ten tools
 > are served: `ravel_capabilities`, `ravel_describe_data`,
 > `ravel_find_labels`, `ravel_explain_query`, `ravel_query_sql`,
-> `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace` and
-> `ravel_analyze_timeseries`. The [MCP reference](../reference/mcp.md)
+> `ravel_query_promql`, `ravel_search_logs`, `ravel_get_trace`,
+> `ravel_analyze_timeseries` and `ravel_correlate_signals`. The [MCP reference](../reference/mcp.md)
 > describes each one.
 
 The published image built from `main` compiles in the `mcp` feature, so with
@@ -113,7 +113,7 @@ Every MCP request authenticates separately. A cursor or an evidence
 reference from an earlier call carries no authority by itself. The server
 checks it against the credential on the current request.
 
-## The nine tools
+## The ten tools
 
 The tools are grouped by task. Every tool is read-only: the default profile
 cannot write data, delete data, or trigger maintenance. The one write the
@@ -284,13 +284,32 @@ server offers over MCP, `ravel_agent_send`, belongs to the
   `ravel_query_promql`'s, and a read that skipped part of its coverage is
   refused; read the partial series through `ravel_query_promql` instead.
 
+### Go from an alert to its traces and logs
+
+- `ravel_correlate_signals`: one call from an `alert_id`, a `trace_id`, or a
+  `service` with a `time_range`. From an alert it takes the latest episode,
+  reads the exemplars of the alert's series, looks up their traces, and reads
+  the logs of those trace ids. With no exemplar it searches the service's
+  spans, errors first. The first four rows report the four phases: what each
+  one asked, found and cost, and why it was skipped or cut. Read them before
+  you read an empty answer as "nothing happened".
+
+The exemplar step needs the alert's rule, and a process knows only the rules
+in its own `--alert-rules-file`. A query process started without that file
+answers that the rule is not loaded and uses the service search, so pass the
+file to the query processes too. They then also take part in
+[evaluating the rules](alerting.md). The logs step reads by trace id only when
+the tenant's logs index it (`index_trace_id`); without the index it reads the
+service's logs in the window. The
+[reference](../reference/mcp.md#correlating-signals) gives the exact rules.
+
 ## Ravel Agents
 
 A server built with both `--features mcp,agents` and run with both `--mcp`
 and `--agents` adds six tools for [Ravel Agents](agents.md) to `tools/list`,
-after the nine above. Without either feature or either flag, `tools/list` is
-the nine tools exactly. All six are served, and each description starts with
-"Ravel Agents:".
+after the ten above. Without either feature or either flag, `tools/list` is
+the ten tools exactly. All six are served, and each name starts with
+`ravel_agent_`.
 
 - `ravel_agent_describe`: an agent's identity, versions, state size, active
   turn and mailbox depth, without the state.
@@ -517,7 +536,7 @@ server's ceiling and the value you sent. The server's ceilings come from two
 places, both server-wide: its query engine configuration sets the ceiling
 for `deadline_ms`, `max_bytes_scanned`, `max_store_requests` and
 `max_segments`, and its MCP budget configuration sets the ceiling for
-`max_response_bytes`, 4 MiB in this build, which has no setting to change
+`max_response_bytes`, 4 MiB <!-- pin: const:mcp.max_response_bytes_ceiling --> in this build, which has no setting to change
 it. `max_rows` has a fixed ceiling of 5,000. No per-tenant
 ceiling applies in this build. You can lower `deadline_ms`, `max_rows`,
 `max_bytes_scanned`, `max_store_requests`, `max_segments` and
@@ -530,11 +549,13 @@ search, and the search only gets the time the lookup left. Its
 
 Defaults and floors:
 
-- `max_rows`: 200, with a ceiling of 5,000.
-- `max_response_bytes`: 512 KiB, with a floor of 256 KiB. If you send a value
+- `max_rows`: 200<!-- pin: const:mcp.max_rows -->, with a ceiling of 5,000.
+- `max_response_bytes`: 512 KiB<!-- pin: const:mcp.max_response_bytes -->, with a
+  floor of 256 KiB<!-- pin: const:mcp.max_response_bytes_floor -->. If you send a value
   below the floor, the server raises it to the floor and
   `presentation.floor_applied` states so.
-- `ravel_describe_data`: 100 metric families per page. An optional
+- `ravel_describe_data`: 100 <!-- pin: const:mcp.describe_data.families_per_page -->
+  metric families per page. An optional
   `cursor` input asks for the next page. The response carries
   `presentation.cursor` when more families exist or when
   `max_response_bytes` cut the page. Request the next page
@@ -543,8 +564,9 @@ Defaults and floors:
   `budget.actual` counts the catalog resolve only: the metric metadata
   and tenant configuration reads are not counted, and every page says so
   in `warnings`.
-- `ravel_find_labels`: at most 2,000 segments admitted for label
-  resolution, fewer when your `max_segments` is lower. It
+- `ravel_find_labels`: at most
+  2,000 <!-- pin: const:mcp.find_labels.resolution_segments --> segments
+  admitted for label resolution, fewer when your `max_segments` is lower. It
   takes no `max_rows`, and a page is bounded by bytes alone. A page cut
   short reports through `presentation.bytes_cap_hit` and
   `presentation.rows_omitted`. A page with `bytes_cap_hit` false is the

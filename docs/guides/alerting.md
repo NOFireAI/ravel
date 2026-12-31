@@ -348,7 +348,7 @@ On a keyed bucket (`--tenant-hash-key-file`), every process reads
 
 The alert lease (`t/<tenant_hash>/a/alert-lease`) is the fence against an
 evaluator older than the contract. It is JSON with `holder` and `expiry_ns`,
-and two fields that default to 0 when absent: `compat_expiry_ns` and
+and two fields that default to 0 <!-- pin-allow: no manifest key: the serde default of the lease fields compat_expiry_ns and compat_epoch --> when absent: `compat_expiry_ns` and
 `compat_epoch`. A *parked* lease has `expiry_ns = i64::MAX`. An older
 evaluator reads it as held by someone else and never writes, and this
 evaluator reads `compat_expiry_ns` as the real expiry instead. Three rules
@@ -419,9 +419,9 @@ never trip. Until that is wired, write rules against the other four tables.
 
 ## Cadence and SQL lookback
 
-- `--alert-eval-interval-secs` (default `60`): how often the evaluator of
+- `--alert-eval-interval-secs` (default `60`<!-- pin: server:--alert-eval-interval-secs -->): how often the evaluator of
   each tenant wakes and evaluates every rule configured for that tenant.
-- `--alert-sql-lookback` (default `5m`): the event-time window that the query
+- `--alert-sql-lookback` (default `5m`<!-- pin: server:--alert-sql-lookback -->): the event-time window that the query
   of a SQL detection rule resolves over. The window ends at the clock reading
   of the tick. It bounds only which segments the query lists. The statement's
   own `WHERE` still applies above the scan. A PromQL rule evaluates as an
@@ -457,7 +457,7 @@ The evaluator puts no timeout of its own on it.
 the start of a tick, for three evaluation intervals, and does not renew it
 during the tick. The next tick starts up to 1.1 intervals after this one ends.
 So a tick longer than about 1.9 intervals, 114 seconds at the default interval
-of 60 seconds, can let the lease expire before the evaluator renews it. Four
+of 60 seconds<!-- pin: server:--alert-eval-interval-secs -->, can let the lease expire before the evaluator renews it. Four
 writes of 30 seconds each, of this tenant or ahead of it, can be enough. Then:
 
 - Another replica with the same rules can take the lease. If the first tick is
@@ -730,10 +730,10 @@ dead-loop rule and a notifications-failing-to-every-sink rule.
 ## Querying alert history
 
 Every transition that an evaluator writes is a row in the `alerts` table.
-`POST /api/v1/sql` and Flight SQL serve the table. It is one of the five
-tables that the SQL surface exposes (`samples`, `logs`, `spans`, `alerts`,
-`audit`). `POST /api/v1/sql` and Flight SQL can join it with the other four,
-each table read from its own snapshot. On both, a `min_commit_token` on such
+`POST /api/v1/sql` and Flight SQL serve the table. It is one of the six
+signal tables that the SQL surface exposes (`samples`, `logs`, `spans`,
+`alerts`, `audit`, `exemplars`). `POST /api/v1/sql` and Flight SQL can join it
+with the other five, each table read from its own snapshot. On both, a `min_commit_token` on such
 a join is qualified with the table it bounds (`alerts:<token>`), and the
 join's memory ceiling is best-effort; see the [query guide](query.md).
 

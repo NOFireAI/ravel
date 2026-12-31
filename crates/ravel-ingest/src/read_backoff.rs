@@ -200,6 +200,24 @@ pub(crate) fn failing_then_passing_get_store(
     ))
 }
 
+/// [`failing_then_passing_get_store`] with a silent store in front: each GET of
+/// `key` gets no answer until the test releases it through the returned gate,
+/// and only then counts in `sequence_progress(0)`. The gate's `held_count` is
+/// the GETs issued and not yet released.
+#[cfg(test)]
+pub(crate) fn silent_get_store(
+    key: &str,
+    faults: usize,
+) -> (
+    std::sync::Arc<ravel_object_store::fault::FaultStore<ravel_object_store::memory::MemoryStore>>,
+    ravel_object_store::fault::GateHandle,
+) {
+    use ravel_object_store::fault::{Occurrence, Op};
+    let store = failing_then_passing_get_store(key, faults);
+    let gate = store.hold(Op::Get, Some(key.to_string()), Occurrence::Always);
+    (store, gate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

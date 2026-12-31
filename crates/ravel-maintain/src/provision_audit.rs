@@ -190,10 +190,10 @@ mod tests {
 
         let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
-        // 7: above the RLOG window with or without `format-drill`.
+        // 8: above the RLOG window with or without `format-drill`.
         write_compat(
             store.as_ref(),
-            vec![family(FAMILY_RLOG, 7)],
+            vec![family(FAMILY_RLOG, 8)],
             3_600_000_000_000,
         )
         .await;
@@ -220,7 +220,7 @@ mod tests {
                 family,
                 refusal:
                     CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable {
-                        active: 7, ..
+                        active: 8, ..
                     }),
                 ..
             } => assert_eq!(family, FAMILY_RLOG),

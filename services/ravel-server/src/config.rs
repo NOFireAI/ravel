@@ -1617,7 +1617,10 @@ pub struct ListenerArgs {
     /// `/-/healthy` and `/-/ready` only, and fails them once the main
     /// runtime's heartbeat is older than 60 s (liveness) or 30 s (readiness).
     /// Unset, nothing binds; the same routes stay on `--listen-http` either
-    /// way.
+    /// way. Startup refuses an address equal to that of another listener
+    /// except two with port 0, and one that overlaps a listener this process
+    /// binds: the same non-zero port and, within one address family, an
+    /// unspecified address (`0.0.0.0` or `::`) on either side.
     #[arg(long = "listen-health", value_name = "ADDR")]
     pub listen_health: Option<SocketAddr>,
 
@@ -1626,13 +1629,28 @@ pub struct ListenerArgs {
     /// maintenance unit, and the compaction claims it holds (ADR-5647). It
     /// serves nothing else, in every mode, and no other listener serves the
     /// route. It is plain HTTP and takes no credential, and the response names
-    /// process ids, fragment endpoints and tenant hashes: bind it to loopback
-    /// or to an address only operators reach. Startup refuses an address that
-    /// has the same non-zero port as another listener and either the same IP
-    /// address or, within one address family, an unspecified address
-    /// (`0.0.0.0` or `::`) on either side. Unset, nothing binds.
+    /// process ids, fragment endpoints and tenant hashes, and the release and
+    /// `--advertise-address` that processes report: bind it to loopback or to
+    /// an address only operators reach. Startup refuses an address that has the
+    /// same non-zero port as another listener and either the same IP address
+    /// or, within one address family, an unspecified address (`0.0.0.0` or
+    /// `::`) on either side. Unset, nothing binds.
     #[arg(long = "admin-listener", value_name = "ADDR")]
     pub admin_listener: Option<SocketAddr>,
+
+    /// Where an operator reaches this process, normally its `--admin-listener`
+    /// as seen from outside the host or pod (ADR-5812 decision 6). It is shown
+    /// and not dialed: `GET /api/v1/admin/cluster` reports it for the process
+    /// that answers, and a process that runs the maintenance loop also writes it
+    /// to its `sys/maintain/workers/` record, where the other maintaining
+    /// processes and `ravel-cli cluster status` read it. Accepted in every mode,
+    /// also without `--admin-listener`. A host without a port is reported
+    /// without one, and an IPv6 literal, written bare (`fd00::1`) or bracketed
+    /// (`[fd00::1]:4320`), is reported bracketed. Startup refuses a wildcard
+    /// address (`0.0.0.0` or `::`), port 0, and a value longer than 255 bytes.
+    /// Unset, no address is reported.
+    #[arg(long = "advertise-address", value_name = "HOST[:PORT]")]
+    pub advertise_address: Option<String>,
 }
 
 /// Static tenant credentials and the tenants this process maintains.
@@ -2998,8 +3016,10 @@ pub struct AuthArgs {
     /// (ADR-0050 section 1). Required when `--mtls-enabled` is set: the
     /// resolver is never added to the public HTTP or gRPC/Flight listener
     /// chains, so without this flag `--mtls-enabled` has nowhere to run.
-    /// Must differ from `--listen-http` and `--listen-grpc`; see
-    /// `Cli::validate`.
+    /// Startup refuses an address equal to that of another listener except two
+    /// with port 0, and one that overlaps a listener this process binds: the
+    /// same non-zero port and, within one address family, an unspecified
+    /// address (`0.0.0.0` or `::`) on either side.
     #[arg(long, value_name = "ADDR")]
     pub mtls_listener: Option<SocketAddr>,
 
@@ -5184,7 +5204,10 @@ pub struct DistribArgs {
     /// method outright. Coordinators dial both lanes' slices here over mutual
     /// TLS. Requires `--distributed-query` and all three of
     /// `--fragment-tls-cert`, `--fragment-tls-key`, and `--fragment-tls-ca`.
-    /// Must not equal any other listener address. Required with
+    /// Startup refuses an address equal to that of another listener except two
+    /// with port 0, and one that overlaps a listener this process binds: the
+    /// same non-zero port and, within one address family, an unspecified
+    /// address (`0.0.0.0` or `::`) on either side. Required with
     /// `--distributed-query` (ADR-1689 decision 4).
     #[arg(long = "fragment-listener", value_name = "ADDR")]
     pub fragment_listener: Option<SocketAddr>,
@@ -8786,8 +8809,32 @@ impl std::fmt::Debug for DistribSettings {
     }
 }
 
+/// The flag an [`AdvertisedEndpoint`] is parsed from, and what its refusals
+/// tell the operator to do instead.
+struct AdvertiseFlag {
+    name: &'static str,
+    /// Ends the refusal of a wildcard host.
+    wildcard: &'static str,
+    /// Ends the refusal of port 0.
+    port_zero: &'static str,
+}
+
+const ADVERTISE_FRAGMENT_ENDPOINT: AdvertiseFlag = AdvertiseFlag {
+    name: "--advertise-fragment-endpoint",
+    wildcard: "which is what this flag exists to replace. Advertise a host sibling \
+               coordinators can dial.",
+    port_zero: "Omit the port to advertise the port the listener actually bound.",
+};
+
+const ADVERTISE_ADDRESS: AdvertiseFlag = AdvertiseFlag {
+    name: "--advertise-address",
+    wildcard: "which names no host. Give the host an operator reaches this process at.",
+    port_zero: "Give the port an operator reaches, or omit it.",
+};
+
 /// A parsed `--advertise-fragment-endpoint` (issue #1724): the host sibling
 /// coordinators dial this process at, and an optional fragment port override.
+/// `--advertise-address` is parsed by the same rules.
 ///
 /// This is a host plus an optional port rather than a [`SocketAddr`] so that
 /// an ephemeral (`:0`) bind advertises correctly: the real port is only known
@@ -8808,21 +8855,27 @@ impl AdvertisedEndpoint {
     /// zero port, and anything else that would not round-trip into a dialable
     /// `host:port` authority.
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        Self::parse_flag(&ADVERTISE_FRAGMENT_ENDPOINT, raw)
+    }
+
+    fn parse_flag(flag: &AdvertiseFlag, raw: &str) -> anyhow::Result<Self> {
+        let name = flag.name;
         let raw = raw.trim();
         let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
             let (inside, after) = rest.split_once(']').ok_or_else(|| {
                 anyhow::anyhow!(
-                    "invalid --advertise-fragment-endpoint '{raw}': a bracketed IPv6 literal \
+                    "invalid {name} '{raw}': a bracketed IPv6 literal \
                      needs a closing ']'"
                 )
             })?;
             let port = match after {
                 "" => None,
                 other => Some(parse_advertised_port(
+                    flag,
                     raw,
                     other.strip_prefix(':').ok_or_else(|| {
                         anyhow::anyhow!(
-                            "invalid --advertise-fragment-endpoint '{raw}': expected ':<port>' \
+                            "invalid {name} '{raw}': expected ':<port>' \
                              or nothing after ']'"
                         )
                     })?,
@@ -8836,21 +8889,24 @@ impl AdvertisedEndpoint {
         } else if let Some((host, port)) = raw.rsplit_once(':') {
             if host.contains(':') {
                 anyhow::bail!(
-                    "invalid --advertise-fragment-endpoint '{raw}': an IPv6 literal with a port \
+                    "invalid {name} '{raw}': an IPv6 literal with a port \
                      must be bracketed, as in '[fd00::1]:4319'"
                 );
             }
-            (host.to_string(), Some(parse_advertised_port(raw, port)?))
+            (
+                host.to_string(),
+                Some(parse_advertised_port(flag, raw, port)?),
+            )
         } else {
             (raw.to_string(), None)
         };
 
         if host.is_empty() {
-            anyhow::bail!("invalid --advertise-fragment-endpoint '{raw}': the host is empty");
+            anyhow::bail!("invalid {name} '{raw}': the host is empty");
         }
         if host.contains(char::is_whitespace) || host.contains('/') {
             anyhow::bail!(
-                "invalid --advertise-fragment-endpoint '{raw}': expected a bare host or \
+                "invalid {name} '{raw}': expected a bare host or \
                  host:port, not a URL"
             );
         }
@@ -8859,9 +8915,8 @@ impl AdvertisedEndpoint {
             .is_ok_and(|ip| ip.is_unspecified())
         {
             anyhow::bail!(
-                "invalid --advertise-fragment-endpoint '{raw}': '{host}' is the wildcard address, \
-                 which is what this flag exists to replace. Advertise a host sibling \
-                 coordinators can dial."
+                "invalid {name} '{raw}': '{host}' is the wildcard address, {}",
+                flag.wildcard
             );
         }
         Ok(AdvertisedEndpoint { host, port })
@@ -8887,46 +8942,93 @@ impl AdvertisedEndpoint {
             self.port.unwrap_or(bound.port())
         )
     }
+
+    /// The host, with the port when the flag carried one.
+    fn address(&self) -> String {
+        let host = self.authority_host();
+        match self.port {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        }
+    }
 }
 
-/// Parse the port half of an `--advertise-fragment-endpoint` value. Port `0` is
-/// refused: it means "any port" to a bind, and nothing at all to a dial.
-fn parse_advertised_port(raw: &str, port: &str) -> anyhow::Result<u16> {
-    let parsed: u16 = port.parse().map_err(|e| {
-        anyhow::anyhow!("invalid --advertise-fragment-endpoint '{raw}': bad port '{port}': {e}")
-    })?;
+/// Parse the port half of an advertised value. Port `0` is refused: it means
+/// "any port" to a bind, and nothing at all to a dial.
+fn parse_advertised_port(flag: &AdvertiseFlag, raw: &str, port: &str) -> anyhow::Result<u16> {
+    let name = flag.name;
+    let parsed: u16 = port
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid {name} '{raw}': bad port '{port}': {e}"))?;
     if parsed == 0 {
         anyhow::bail!(
-            "invalid --advertise-fragment-endpoint '{raw}': port 0 is not dialable. Omit the \
-             port to advertise the port the listener actually bound."
+            "invalid {name} '{raw}': port 0 is not dialable. {}",
+            flag.port_zero
         );
     }
     Ok(parsed)
 }
 
-/// Refuses an `--admin-listener` address that would collide at bind with one
-/// of `others`, each the flag and address of another listener: the same
-/// non-zero port, and either the same IP address or, within one address
-/// family, an unspecified address on either side. Addresses of different
-/// families are left to the bind, because whether `[::]` also takes an IPv4
-/// address depends on the host's `IPV6_V6ONLY` setting.
+/// How two listener addresses collide, displayed as the verb a refusal uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressCollision {
+    Equal,
+    Overlap,
+}
+
+impl std::fmt::Display for AddressCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AddressCollision::Equal => "equal",
+            AddressCollision::Overlap => "overlap",
+        })
+    }
+}
+
+/// Whether two listener addresses collide: the same non-zero port, and either
+/// the same IP address or, within one address family, an unspecified address
+/// on either side. Addresses of different families are left to the bind,
+/// because whether `[::]` also takes an IPv4 address depends on the host's
+/// `IPV6_V6ONLY` setting.
+fn address_collision(a: SocketAddr, b: SocketAddr) -> Option<AddressCollision> {
+    // The kernel picks a distinct port for each port 0.
+    if a.port() == 0 || a.port() != b.port() {
+        return None;
+    }
+    if a.ip() == b.ip() {
+        return Some(AddressCollision::Equal);
+    }
+    (a.is_ipv4() == b.is_ipv4() && (a.ip().is_unspecified() || b.ip().is_unspecified()))
+        .then_some(AddressCollision::Overlap)
+}
+
+/// [`address_collision`] for `--listen-health`, `--mtls-listener` and
+/// `--fragment-listener`, less the collisions that do not stop a process from
+/// binding `addr`: an overlap with a listener it does not bind
+/// (`other_binds`), and one link-local IPv6 address on two interfaces, which
+/// differs only in its scope id. On macOS the kernel lets both binds of an
+/// overlap succeed, and the overlap is refused there too.
+fn refused_collision(
+    addr: SocketAddr,
+    other: SocketAddr,
+    other_binds: bool,
+) -> Option<AddressCollision> {
+    address_collision(addr, other).filter(|collision| match collision {
+        AddressCollision::Equal => addr == other,
+        AddressCollision::Overlap => other_binds,
+    })
+}
+
+/// Refuses an `--admin-listener` address that collides, by
+/// [`address_collision`], with one of `others`, each the flag and address of
+/// another listener.
 pub(crate) fn check_admin_listener_address(
     admin: SocketAddr,
     others: &[(&str, Option<SocketAddr>)],
 ) -> anyhow::Result<()> {
     for &(flag, other) in others {
         let Some(other) = other else { continue };
-        // The kernel picks a distinct port for each port 0.
-        if admin.port() == 0 || admin.port() != other.port() {
-            continue;
-        }
-        let relation = if admin.ip() == other.ip() {
-            "equal"
-        } else if admin.is_ipv4() == other.is_ipv4()
-            && (admin.ip().is_unspecified() || other.ip().is_unspecified())
-        {
-            "overlap"
-        } else {
+        let Some(relation) = address_collision(admin, other) else {
             continue;
         };
         anyhow::bail!(
@@ -10671,6 +10773,34 @@ impl Cli {
             .transpose()
     }
 
+    /// Parse `--advertise-address` (ADR-5812 decision 6) into the text a registry
+    /// record carries, or `Ok(None)` when the flag is unset. A value over the
+    /// record's cap is refused.
+    pub fn parse_advertise_address(&self) -> anyhow::Result<Option<String>> {
+        let Some(raw) = self.listeners.advertise_address.as_deref() else {
+            return Ok(None);
+        };
+        let address = AdvertisedEndpoint::parse_flag(&ADVERTISE_ADDRESS, raw)?.address();
+        let max = ravel_fleet::worker_info::MAX_ADVERTISED_ADDRESS_BYTES;
+        if address.len() > max {
+            anyhow::bail!(
+                "invalid --advertise-address: the address is {} bytes long, more than the {max} a \
+                 registry record carries",
+                address.len()
+            );
+        }
+        Ok(Some(address))
+    }
+
+    /// Whether [`crate::start`] binds `--listen-grpc`: it does when it has an
+    /// OTLP, Flight SQL or fragment service to serve there. `--listen-http`
+    /// needs no such method, because every mode binds it. `flight_sql` is
+    /// whether the build serves Flight SQL.
+    fn binds_listen_grpc(&self, flight_sql: bool) -> bool {
+        self.mode.holds_ingest_buffer()
+            || (self.mode == Mode::Query && (flight_sql || self.distrib.distributed_query))
+    }
+
     /// The listeners whose bound address this process would publish in its
     /// `sys/query/workers` heartbeat record under `--distributed-query`, paired
     /// with the flag that binds each: the dedicated `--fragment-listener`, the
@@ -11601,8 +11731,10 @@ impl Cli {
     }
 
     /// [`Cli::validate`] for a build that does (`flight_sql`) or does not serve
-    /// Flight SQL. Only the `--sql-ticket-key-file` requirement depends on it:
-    /// a build without Flight SQL has no SQL lane, so no SQL ticket to key.
+    /// Flight SQL. Two checks depend on it. A build without Flight SQL has no
+    /// SQL lane, so `--sql-ticket-key-file` is not required, and in query mode
+    /// without `--distributed-query` it does not bind `--listen-grpc`, so an
+    /// overlap with that address is not refused.
     fn validate_for_build(&self, flight_sql: bool) -> anyhow::Result<()> {
         // Two sources for the same static bearer map: refuse both at once
         // rather than silently picking one, mirroring the
@@ -12264,27 +12396,35 @@ impl Cli {
             // extended to name `--mtls-listener` too: the fragment listener must
             // be a genuinely separate address, or the Pinned-only isolation (and
             // the public listener's Pinned-refusal) would be defeated by an alias.
-            if fragment_listener == self.listeners.listen_http {
+            let listen_http = self.listeners.listen_http;
+            if let Some(relation) = refused_collision(fragment_listener, listen_http, true) {
                 anyhow::bail!(
-                    "--fragment-listener '{fragment_listener}' must not equal --listen-http \
-                     '{}': the dedicated Pinned fragment surface would become reachable on the \
-                     public HTTP address, defeating the ADR-0071 amendment decision 1 isolation.",
-                    self.listeners.listen_http
+                    "--fragment-listener '{fragment_listener}' must not {relation} --listen-http \
+                     '{listen_http}': the dedicated Pinned fragment surface would become \
+                     reachable on the public HTTP address, defeating the ADR-0071 amendment \
+                     decision 1 isolation."
                 );
             }
-            if fragment_listener == self.listeners.listen_grpc {
+            let listen_grpc = self.listeners.listen_grpc;
+            if let Some(relation) = refused_collision(
+                fragment_listener,
+                listen_grpc,
+                self.binds_listen_grpc(flight_sql),
+            ) {
                 anyhow::bail!(
-                    "--fragment-listener '{fragment_listener}' must not equal --listen-grpc \
-                     '{}': the dedicated Pinned fragment surface would collide with the public \
-                     gRPC listener, which serves Resolve/federation only under the amendment.",
-                    self.listeners.listen_grpc
+                    "--fragment-listener '{fragment_listener}' must not {relation} --listen-grpc \
+                     '{listen_grpc}': the dedicated Pinned fragment surface would collide with \
+                     the public gRPC listener, which serves Resolve/federation only under the \
+                     amendment."
                 );
             }
-            if self.auth.mtls_listener == Some(fragment_listener) {
+            if let Some(mtls_listener) = self.auth.mtls_listener
+                && let Some(relation) = refused_collision(fragment_listener, mtls_listener, true)
+            {
                 anyhow::bail!(
-                    "--fragment-listener '{fragment_listener}' must not equal --mtls-listener \
-                     '{fragment_listener}': each dedicated listener (mTLS, fragment) must bind its \
-                     own address so neither surface is reachable through the other."
+                    "--fragment-listener '{fragment_listener}' must not {relation} \
+                     --mtls-listener '{mtls_listener}': each dedicated listener (mTLS, fragment) \
+                     must bind its own address so neither surface is reachable through the other."
                 );
             }
         }
@@ -12385,6 +12525,8 @@ impl Cli {
             );
         }
 
+        self.parse_advertise_address()?;
+
         // The admin route takes no credential (ADR-5647 decision 1), so it must
         // not share an address with a listener that serves anyone else.
         if let Some(admin_listener) = self.listeners.admin_listener {
@@ -12404,16 +12546,21 @@ impl Cli {
         // would otherwise surface as a bare "Address already in use" at bind.
         if let Some(listen_health) = self.listeners.listen_health {
             let others = [
-                ("--listen-http", Some(self.listeners.listen_http)),
-                ("--listen-grpc", Some(self.listeners.listen_grpc)),
-                ("--mtls-listener", self.auth.mtls_listener),
-                ("--fragment-listener", self.distrib.fragment_listener),
+                ("--listen-http", Some(self.listeners.listen_http), true),
+                (
+                    "--listen-grpc",
+                    Some(self.listeners.listen_grpc),
+                    self.binds_listen_grpc(flight_sql),
+                ),
+                ("--mtls-listener", self.auth.mtls_listener, true),
+                ("--fragment-listener", self.distrib.fragment_listener, true),
             ];
-            for (flag, other) in others {
-                if other == Some(listen_health) {
+            for (flag, other, binds) in others {
+                let Some(other) = other else { continue };
+                if let Some(relation) = refused_collision(listen_health, other, binds) {
                     anyhow::bail!(
-                        "--listen-health '{listen_health}' must not equal {flag} \
-                         '{listen_health}': the dedicated health listener (ADR-1702 decision 8) \
+                        "--listen-health '{listen_health}' must not {relation} {flag} \
+                         '{other}': the dedicated health listener (ADR-1702 decision 8) \
                          binds its own address. Bind --listen-health to a different address."
                     );
                 }
@@ -12421,27 +12568,35 @@ impl Cli {
         }
 
         if let Some(mtls_listener) = self.auth.mtls_listener {
-            // More specific than the general aliasing check below: names the
+            // More specific than the general collision check below: names the
             // exact combination (dev header plus mTLS listener on the public
             // HTTP address) rather than just "listener address collides".
+            let listen_http = self.listeners.listen_http;
             if self.tenancy.dev_insecure_tenant_header
-                && mtls_listener == self.listeners.listen_http
+                && let Some(relation) = refused_collision(mtls_listener, listen_http, true)
             {
                 anyhow::bail!(
-                    "--mtls-listener '{mtls_listener}' is the same address as --listen-http, \
-                     which also has --dev-insecure-tenant-header enabled: the mTLS listener \
-                     would inherit the dev tenant-header bypass. Bind --mtls-listener to a \
-                     different address."
+                    "--mtls-listener '{mtls_listener}' must not {relation} --listen-http \
+                     '{listen_http}', which also has --dev-insecure-tenant-header enabled: the \
+                     mTLS listener would inherit the dev tenant-header bypass. Bind \
+                     --mtls-listener to a different address."
                 );
             }
-            if mtls_listener == self.listeners.listen_http
-                || mtls_listener == self.listeners.listen_grpc
-            {
-                anyhow::bail!(
-                    "--mtls-listener '{mtls_listener}' must not equal --listen-http or \
-                     --listen-grpc: the mTLS resolver would become reachable from a public \
-                     listener, defeating the dedicated-listener isolation (ADR-0050 section 1)."
-                );
+            for (flag, other, binds) in [
+                ("--listen-http", listen_http, true),
+                (
+                    "--listen-grpc",
+                    self.listeners.listen_grpc,
+                    self.binds_listen_grpc(flight_sql),
+                ),
+            ] {
+                if let Some(relation) = refused_collision(mtls_listener, other, binds) {
+                    anyhow::bail!(
+                        "--mtls-listener '{mtls_listener}' must not {relation} {flag} '{other}': \
+                         the mTLS resolver would become reachable from a public listener, \
+                         defeating the dedicated-listener isolation (ADR-0050 section 1)."
+                    );
+                }
             }
             // Issue #1703: the resolver believes a header, not a certificate.
             // A loopback bind makes the reverse proxy the only possible source
@@ -26247,9 +26402,28 @@ mod tests {
             .expect("a distinct --listen-health address must validate");
     }
 
-    /// Each pair of addresses against each of the five other listener flags,
-    /// with the refusal's relation, or `None` where both can bind or the bind
-    /// decides.
+    /// Pairs of listener addresses with the relation a refusal names, or `None`
+    /// where both can bind or the bind decides.
+    const ADDRESS_PAIRS: [(&str, &str, Option<&str>); 16] = [
+        ("127.0.0.1:9000", "127.0.0.1:9000", Some("equal")),
+        ("0.0.0.0:9000", "0.0.0.0:9000", Some("equal")),
+        ("[::1]:9000", "[::1]:9000", Some("equal")),
+        ("0.0.0.0:9000", "127.0.0.1:9000", Some("overlap")),
+        ("127.0.0.1:9000", "0.0.0.0:9000", Some("overlap")),
+        ("[::]:9000", "[::1]:9000", Some("overlap")),
+        ("[::1]:9000", "[::]:9000", Some("overlap")),
+        ("127.0.0.1:9000", "127.0.0.2:9000", None),
+        ("127.0.0.1:9000", "127.0.0.1:9001", None),
+        ("0.0.0.0:9000", "127.0.0.1:9001", None),
+        ("127.0.0.1:0", "127.0.0.1:0", None),
+        ("0.0.0.0:0", "127.0.0.1:0", None),
+        ("0.0.0.0:9000", "[::1]:9000", None),
+        ("[::1]:9000", "0.0.0.0:9000", None),
+        ("[::]:9000", "127.0.0.1:9000", None),
+        ("127.0.0.1:9000", "[::]:9000", None),
+    ];
+
+    /// Each of [`ADDRESS_PAIRS`] against each of the five other listener flags.
     #[test]
     fn admin_listener_address_table() {
         const FLAGS: [&str; 5] = [
@@ -26259,24 +26433,8 @@ mod tests {
             "--fragment-listener",
             "--listen-health",
         ];
-        let table = [
-            ("127.0.0.1:9000", "127.0.0.1:9000", Some("equal")),
-            ("0.0.0.0:9000", "0.0.0.0:9000", Some("equal")),
-            ("[::1]:9000", "[::1]:9000", Some("equal")),
-            ("0.0.0.0:9000", "127.0.0.1:9000", Some("overlap")),
-            ("127.0.0.1:9000", "0.0.0.0:9000", Some("overlap")),
-            ("[::]:9000", "[::1]:9000", Some("overlap")),
-            ("[::1]:9000", "[::]:9000", Some("overlap")),
-            ("127.0.0.1:9000", "127.0.0.2:9000", None),
-            ("127.0.0.1:9000", "127.0.0.1:9001", None),
-            ("0.0.0.0:9000", "127.0.0.1:9001", None),
-            ("127.0.0.1:0", "127.0.0.1:0", None),
-            ("0.0.0.0:0", "127.0.0.1:0", None),
-            ("0.0.0.0:9000", "[::1]:9000", None),
-            ("[::]:9000", "127.0.0.1:9000", None),
-        ];
         let mut wrong = Vec::new();
-        for (admin, other, relation) in table {
+        for (admin, other, relation) in ADDRESS_PAIRS {
             for colliding in FLAGS {
                 // The flags beside the one under test hold addresses of their
                 // own, so only that flag can be the one named.
@@ -26364,6 +26522,238 @@ mod tests {
         assert_eq!(cli(&[]).listeners.admin_listener, None, "off by default");
     }
 
+    /// The files that `--fragment-listener` and `--mode maintain` need to
+    /// validate.
+    struct ListenerFiles {
+        key: tempfile::NamedTempFile,
+        material: FragmentTlsMaterial,
+    }
+
+    impl ListenerFiles {
+        fn new() -> Self {
+            Self {
+                key: fragment_key_tmp(),
+                material: fragment_tls_material(crate::fragment_cert::test_certs::BOTH_USAGES_PEM),
+            }
+        }
+
+        /// A process in `mode` with each of `listeners` on its address, and
+        /// the other flags that mode and those listeners need, so a listener
+        /// collision is all `validate` can refuse.
+        fn cli(&self, mode: &str, listeners: &[(&str, &str)]) -> Cli {
+            let key = self.key.path().to_str().expect("utf8");
+            let mut args = vec!["--mode", mode];
+            if mode == "maintain" {
+                args.extend(["--maintain-key-file", key]);
+            }
+            for &(flag, addr) in listeners {
+                match flag {
+                    "--fragment-listener" => {
+                        args.extend(
+                            fragment_tls_args(key, &self.material)
+                                .into_iter()
+                                .map(|arg| if arg == "127.0.0.1:4319" { addr } else { arg }),
+                        );
+                        args.extend(["--advertise-fragment-endpoint", "worker.ravel.svc"]);
+                    }
+                    "--mtls-listener" => args.extend([
+                        "--mtls-enabled",
+                        "--mtls-trust-forwarded-header",
+                        flag,
+                        addr,
+                    ]),
+                    _ => args.extend([flag, addr]),
+                }
+            }
+            cli(&args)
+        }
+
+        /// The startup refusal of [`Self::cli`], if there is one.
+        fn refusal(&self, mode: &str, listeners: &[(&str, &str)]) -> Option<String> {
+            self.cli(mode, listeners)
+                .validate()
+                .err()
+                .map(|err| err.to_string())
+        }
+    }
+
+    /// Validates `flag` beside each of `others`, a flag and the reason its
+    /// refusal gives, over [`ADDRESS_PAIRS`] in `--mode all`, which binds
+    /// every listener.
+    fn assert_listener_address_table(flag: &str, others: &[(&str, &str)]) {
+        let files = ListenerFiles::new();
+        let mut wrong = Vec::new();
+        for (addr, other, relation) in ADDRESS_PAIRS {
+            for (other_flag, reason) in others {
+                let got = files.refusal("all", &[(flag, addr), (other_flag, other)]);
+                let want = relation.map(|relation| {
+                    format!("{flag} '{addr}' must not {relation} {other_flag} '{other}': {reason}")
+                });
+                if got != want {
+                    wrong.push(format!(
+                        "{flag} {addr} beside {other_flag} {other}: {got:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn listen_health_address_table() {
+        const REASON: &str = "the dedicated health listener (ADR-1702 decision 8) binds its own \
+                              address. Bind --listen-health to a different address.";
+        assert_listener_address_table(
+            "--listen-health",
+            &[
+                ("--listen-http", REASON),
+                ("--listen-grpc", REASON),
+                ("--mtls-listener", REASON),
+                ("--fragment-listener", REASON),
+            ],
+        );
+    }
+
+    #[test]
+    fn mtls_listener_address_table() {
+        const REASON: &str = "the mTLS resolver would become reachable from a public listener, \
+                              defeating the dedicated-listener isolation (ADR-0050 section 1).";
+        assert_listener_address_table(
+            "--mtls-listener",
+            &[("--listen-http", REASON), ("--listen-grpc", REASON)],
+        );
+    }
+
+    #[test]
+    fn fragment_listener_address_table() {
+        assert_listener_address_table(
+            "--fragment-listener",
+            &[
+                (
+                    "--listen-http",
+                    "the dedicated Pinned fragment surface would become reachable on the public \
+                     HTTP address, defeating the ADR-0071 amendment decision 1 isolation.",
+                ),
+                (
+                    "--listen-grpc",
+                    "the dedicated Pinned fragment surface would collide with the public gRPC \
+                     listener, which serves Resolve/federation only under the amendment.",
+                ),
+                (
+                    "--mtls-listener",
+                    "each dedicated listener (mTLS, fragment) must bind its own address so \
+                     neither surface is reachable through the other.",
+                ),
+            ],
+        );
+    }
+
+    /// Every mode, without and with `--distributed-query` where the mode takes
+    /// it, and whether the process binds `--listen-grpc`.
+    /// `tests/grpc_listener_overlap_startup.rs` compares the refusal with what
+    /// a started server binds.
+    const GRPC_BINDS: [(&str, bool, bool); 6] = [
+        ("all", false, true),
+        ("all", true, true),
+        ("gateway", false, true),
+        ("query", false, cfg!(feature = "flight-sql")),
+        ("query", true, true),
+        ("maintain", false, false),
+    ];
+
+    /// An overlap with `--listen-grpc` is refused only where the process binds
+    /// it. An equal address is refused in every mode, and so is an overlap
+    /// with `--listen-http`, which every mode binds.
+    #[test]
+    fn an_overlap_with_an_unbound_grpc_listener_validates() {
+        let files = ListenerFiles::new();
+        let mut wrong = Vec::new();
+        for (mode, distributed, grpc_binds) in GRPC_BINDS {
+            for flag in ["--listen-health", "--mtls-listener", "--fragment-listener"] {
+                if flag == "--fragment-listener" && !distributed {
+                    continue;
+                }
+                for (addr, other_flag, relation) in [
+                    (
+                        "0.0.0.0:9000",
+                        "--listen-grpc",
+                        grpc_binds.then_some("overlap"),
+                    ),
+                    ("127.0.0.1:9000", "--listen-grpc", Some("equal")),
+                    ("0.0.0.0:9000", "--listen-http", Some("overlap")),
+                    ("127.0.0.1:9000", "--listen-http", Some("equal")),
+                ] {
+                    let mut listeners = vec![(flag, addr), (other_flag, "127.0.0.1:9000")];
+                    if distributed && flag != "--fragment-listener" {
+                        listeners.push(("--fragment-listener", "127.0.0.1:9100"));
+                    }
+                    let got = files.refusal(mode, &listeners);
+                    let as_wanted = match (relation, &got) {
+                        (None, None) => true,
+                        (Some(relation), Some(msg)) => msg.starts_with(&format!(
+                            "{flag} '{addr}' must not {relation} {other_flag} '127.0.0.1:9000': "
+                        )),
+                        _ => false,
+                    };
+                    if !as_wanted {
+                        wrong.push(format!(
+                            "--mode {mode}, distributed {distributed}: {flag} {addr} beside \
+                             {other_flag}: {got:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Query mode without `--distributed-query` binds `--listen-grpc` only in a
+    /// build that serves Flight SQL. Each of the two builds is checked whatever
+    /// features this test is compiled with.
+    #[test]
+    fn the_overlap_check_follows_the_build_it_is_asked_about() {
+        let files = ListenerFiles::new();
+        for flag in ["--listen-health", "--mtls-listener"] {
+            let cli = files.cli(
+                "query",
+                &[(flag, "0.0.0.0:9000"), ("--listen-grpc", "127.0.0.1:9000")],
+            );
+            cli.validate_for_build(false)
+                .expect("a build without Flight SQL leaves --listen-grpc unbound");
+            let err = cli
+                .validate_for_build(true)
+                .expect_err("a build with Flight SQL binds --listen-grpc")
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "{flag} '0.0.0.0:9000' must not overlap --listen-grpc '127.0.0.1:9000': "
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    /// One link-local address on two interfaces is two addresses to the
+    /// kernel, so the scope id alone keeps these listeners apart.
+    #[test]
+    fn a_link_local_address_on_two_interfaces_validates() {
+        let files = ListenerFiles::new();
+        for flag in ["--listen-health", "--mtls-listener", "--fragment-listener"] {
+            let beside = |other| {
+                files.refusal(
+                    "all",
+                    &[(flag, "[fe80::1%1]:9000"), ("--listen-http", other)],
+                )
+            };
+            assert_eq!(beside("[fe80::1%2]:9000"), None, "{flag}");
+            let refusal = beside("[fe80::1%1]:9000").expect("one scope is one address");
+            assert!(
+                refusal.contains("must not equal --listen-http"),
+                "{refusal}"
+            );
+        }
+    }
+
     #[test]
     fn mtls_listener_equal_to_listen_http_fails_validate() {
         let err = cli(&[
@@ -26413,6 +26803,31 @@ mod tests {
         assert!(
             err.to_string().contains("--dev-insecure-tenant-header"),
             "error names the specific dev-header case, not just the generic alias: {err}"
+        );
+    }
+
+    /// An overlapping `--mtls-listener` gets the dev-header refusal too, ahead
+    /// of the general one.
+    #[test]
+    fn mtls_listener_with_dev_header_on_an_overlapping_address_fails_validate() {
+        let msg = cli(&[
+            "--mtls-enabled",
+            "--mtls-listener",
+            "0.0.0.0:4318",
+            "--mtls-trust-forwarded-header",
+            "--listen-http",
+            "127.0.0.1:4318",
+            "--dev-insecure-tenant-header",
+        ])
+        .validate()
+        .expect_err("dev header plus an overlapping mTLS listener must refuse startup")
+        .to_string();
+        assert!(
+            msg.starts_with(
+                "--mtls-listener '0.0.0.0:4318' must not overlap --listen-http '127.0.0.1:4318', \
+                 which also has --dev-insecure-tenant-header enabled: "
+            ),
+            "{msg}"
         );
     }
 
@@ -27410,6 +27825,69 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("'{bad}' must be refused"));
         }
+    }
+
+    /// `--advertise-address` takes the spellings of
+    /// `--advertise-fragment-endpoint`, in every mode, and renders no port the
+    /// operator did not give. A refusal names this flag and not the other.
+    #[test]
+    fn advertise_address_is_parsed_in_every_mode_and_refusals_name_it() {
+        let parse = |mode: &str, value: &str| {
+            let mut args = vec!["--mode", mode, "--advertise-address", value];
+            if mode == "maintain" {
+                args.extend(["--maintain-key-file", "/nonexistent/key"]);
+            }
+            cli(&args).parse_advertise_address()
+        };
+        for mode in ["all", "gateway", "query", "maintain"] {
+            for (value, shown) in [
+                ("node-3.internal", "node-3.internal"),
+                (" 10.1.2.3:4320 ", "10.1.2.3:4320"),
+                ("fd00::1", "[fd00::1]"),
+                ("[fd00::1]", "[fd00::1]"),
+                ("[fd00::1]:4320", "[fd00::1]:4320"),
+            ] {
+                let address = parse(mode, value).expect("accepted");
+                assert_eq!(address.as_deref(), Some(shown), "{mode} {value}");
+            }
+        }
+        assert_eq!(cli(&[]).parse_advertise_address().expect("unset"), None);
+
+        for (value, why) in [
+            ("0.0.0.0", "wildcard address, which names no host"),
+            ("0.0.0.0:4320", "wildcard address, which names no host"),
+            ("::", "wildcard address, which names no host"),
+            ("[::]:4320", "wildcard address, which names no host"),
+            ("host:0", "port 0 is not dialable. Give the port"),
+            ("host:http", "bad port 'http'"),
+            ("fd00::1:x:4320", "must be bracketed"),
+            ("[fd00::1", "needs a closing ']'"),
+            ("http://host:4320", "must be bracketed"),
+            ("host/path", "not a URL"),
+            ("", "the host is empty"),
+        ] {
+            let err = cli(&["--advertise-address", value])
+                .validate()
+                .expect_err(value)
+                .to_string();
+            assert!(err.contains(why), "{value}: {err}");
+            assert!(err.contains("invalid --advertise-address"), "{err}");
+        }
+
+        // The cap is on the text the record carries, brackets and port included.
+        let longest = "a".repeat(250);
+        cli(&["--advertise-address", &format!("{longest}:4320")])
+            .validate()
+            .expect("255 bytes is the cap");
+        let err = cli(&["--advertise-address", &format!("{longest}:43200")])
+            .validate()
+            .expect_err("256 bytes is over it")
+            .to_string();
+        assert_eq!(
+            err,
+            "invalid --advertise-address: the address is 256 bytes long, more than the 255 a \
+             registry record carries"
+        );
     }
 
     #[test]

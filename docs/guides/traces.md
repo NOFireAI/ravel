@@ -3,14 +3,15 @@
 Ravel serves traces four ways:
 
 - `GET /api/traces/<trace_id>` returns every span of one trace.
-- The `/tempo` routes return one trace to a
-  [Grafana Tempo data source](#read-traces-from-grafana).
+- The `/tempo` routes return one trace, or the traces that match a search, to
+  a [Grafana Tempo data source](#read-traces-from-grafana).
 - The `spans` SQL table answers any span query on `POST /api/v1/sql` and
   Flight SQL.
 - The MCP tool `ravel_get_trace` returns one trace as a span tree (see the
   [MCP reference](../reference/mcp.md#ravel_get_trace)).
 
-Ravel has no Jaeger query API and no TraceQL. The examples use the
+Ravel has no Jaeger query API, and of TraceQL only the
+[filters of a Tempo search](#search-from-grafana). The examples use the
 quickstart's token and listener; the [query guide](query.md) covers the
 shared `POST /api/v1/sql` mechanics.
 
@@ -100,8 +101,8 @@ When you know roughly when the trace ran, pass `start` and `end`.
 
 ## Read traces from Grafana
 
-A Grafana Tempo data source can open a trace stored in Ravel. To set one up,
-do these steps.
+A Grafana Tempo data source can search the traces stored in Ravel and open
+one. To set one up, do these steps.
 
 1. Add a data source of type Tempo in Grafana.
 2. Set its URL to `http://<ravel>/tempo`, where `<ravel>` is the host and port
@@ -119,12 +120,12 @@ The routes need the `sql` cargo feature, which the published image carries.
 | `/tempo/api/echo`, `/tempo/api/status/buildinfo` | Yes |
 | `/tempo/api/v2/traces/<trace_id>`, the route Grafana 13.4.1 opens a trace with | Yes |
 | `/tempo/api/traces/<trace_id>`, Tempo's v1 trace | Yes |
-| `/tempo/api/search` and every tag route under it | No, 404 |
-| `/tempo/api/v2/search/tags` and every tag value route | No, 404 |
+| `/tempo/api/search`, [search](#search-from-grafana) | Yes |
+| `/tempo/api/v2/search/tags`, `/tempo/api/v2/search/tag/<tag>/values`, the lists of the search builder | Yes |
+| `/tempo/api/search/tags`, `/tempo/api/search/tag/<tag>/values`, Tempo's v1 tag routes | No, 404 |
 
-So a trace opens by id, and from an
-[exemplar link](correlation.md#configure-the-grafana-link). The search builder
-of Grafana and its tag lists do not work with Ravel yet.
+A trace opens by id, from a search result, and from an
+[exemplar link](correlation.md#configure-the-grafana-link).
 
 ```sh
 curl -s -H "Authorization: Bearer demo-token" \
@@ -137,6 +138,86 @@ read and do not filter rows, as on
 that range can still be returned. The
 [HTTP API reference](../reference/http-api.md#tempo-routes) has the
 parameters, the bodies and the status codes.
+
+### Search from Grafana
+
+In Explore, select the data source and the query type Search. The builder can
+filter by service name, span name, status and duration, and can take several
+values for one field. For a span attribute, write the condition in the
+TraceQL tab, for example `{span.http.method="POST"}`. The builder's list of
+span tags is empty, and whether it accepts a tag that you type has not been
+checked.
+
+```sh
+curl -sG -H "Authorization: Bearer demo-token" \
+  --data-urlencode 'q={resource.service.name="checkout" && duration>100ms}' \
+  http://127.0.0.1:4318/tempo/api/search
+```
+
+**The window.** Without `start`, search and the value lists read the last hour
+before `end`, and the response carries `"defaultWindow": "1h"` in its
+[`x-ravel-tempo-metrics` header](../reference/http-api.md#tempo-metrics-header).
+Grafana 13.4.1 sends its time range with a search and not with the value
+lists, so a service that sent nothing in the last hour is absent from the
+list. A span belongs to the window by its start time. A trace
+whose root span started before the window is listed without a root name, and
+its duration covers the spans inside the window.
+
+**Spans per trace.** A result lists three matching spans of each trace, or as
+many as the parameter `spss` asks for, up to 100. More than 100 is a 400. The
+`matched` count covers every matching span, listed or not.
+
+**What it cannot do.** Ravel accepts a closed part of TraceQL and answers a
+query exactly or refuses it with a 400 that names the construct and its
+position. The refused parts include:
+
+- the operators `!=`, `=~` and `!~`; leave the builder's operator at `=`.
+  Grafana sends the other conditions of the builder with each value list, so
+  with one of these operators in one field, the value lists of the other
+  fields fail with a 400 too
+- numbers and booleans as attribute values
+- pipelines, aggregates and structural operators from the TraceQL tab
+- a bare trace id as a query
+
+The tag lists hold `service.name` and no other attribute, and the value list
+of any other attribute is empty. The
+[HTTP API reference](../reference/http-api.md#tempo-search) has the whole
+subset.
+
+**Attributes match differently from Tempo.** Ravel stores the resource, scope
+and span attributes of a span as one map of strings, so `span.<key>`,
+`resource.<key>` and `.<key>` mean the same. Every search and tag response
+says so with `"attributeScopes": "merged"` in its `x-ravel-tempo-metrics`
+header. There are three differences:
+
+- The scope does not restrict where the attribute was set.
+  `{resource.http.method="POST"}` matches a span whose `http.method` was a
+  span attribute.
+- A span attribute that a resource or scope attribute of the same key shadowed
+  at ingest matches on the shadowing value.
+- Values compare as strings. `{span.http.status_code="200"}` matches a span
+  that was sent with the integer 200, and `{span.http.status_code=200}` is
+  refused.
+
+**What it costs.** One value of a service name or span name skips blocks by
+their bloom filter, and a status or duration condition skips blocks by their
+bounds. A filter on attributes alone reads every block in the window. So does
+`{}`, which Grafana sends when the Search tab opens.
+
+A search runs up to three SQL statements: one finds the newest matching
+traces, one lists their matching spans, and one reads their root spans and
+time bounds. The three share one deadline, one request budget and one byte
+budget. The memory ceiling `--sql-max-query-bytes` applies to each statement
+by itself:
+
+- The first statement keeps one entry per trace, but its scan is charged for
+  every span that it reads in the window until it ends: 24 bytes for each
+  span with `{}`, and more when the filter names other columns.
+- The other two read every span of each block that holds one of the found
+  traces, with the columns that they return.
+
+A search that passes a budget or the memory ceiling is a 422, not a partial
+answer. A shorter window makes it smaller, and so does a service name.
 
 ### What a trace read back loses
 
@@ -161,6 +242,9 @@ read back and the trace sent include these:
   bytes, is dropped at ingest. All events of a span are dropped when together
   they encode to more than 65,536 bytes, and so are all its links.
 - The schema URLs of resources and scopes are absent.
+- Spans without a service name come back under a resource with no attributes.
+  Grafana's Tempo plugin 13.5.1 skips such spans, so a trace that has only such
+  spans opens there as an empty trace.
 - The dropped-attribute, dropped-event and dropped-link counts of a span are
   absent, and so are the dropped-attribute counts of resources and scopes.
 

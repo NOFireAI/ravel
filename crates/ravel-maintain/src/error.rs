@@ -306,6 +306,19 @@ pub enum MaintainError {
     UnknownBucketEntry(String),
     #[error("decoded record signal {actual} does not match the queried signal {expected}")]
     SignalMismatch { expected: String, actual: String },
+    /// The catalog HEAD names a rollup manifest the catalog sweep cannot use,
+    /// so what HEAD names is not known and the pass deleted nothing
+    /// (ADR-0118 decision (d) rule 5).
+    #[error(
+        "catalog sweep: HEAD at {head_key} names rollup manifest {manifest_key}, which cannot be used (cause={}): {unusable}; deleting nothing this pass rather than treating the rollup objects as unreferenced",
+        unusable.cause()
+    )]
+    RollupManifestUnusable {
+        head_key: String,
+        manifest_key: String,
+        #[source]
+        unusable: Box<crate::rollup_reference::RollupManifestUnusable>,
+    },
     /// The run's advisory compaction claim was lost at a cancellation
     /// checkpoint (ADR-1029 decision 3). Internal plumbing, not an operator
     /// failure: it unwinds the merge pipeline to

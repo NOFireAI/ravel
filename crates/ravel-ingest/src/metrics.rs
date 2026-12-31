@@ -206,7 +206,8 @@ pub struct IngestMetrics {
     /// buffered-mode and for flushes with no strict waiter.
     acks_err: AtomicU64,
     /// Batches rejected because two points shared a `series_id` under
-    /// distinct canonical label sets (ADR-0005 fail-loud collision check).
+    /// distinct canonical label sets (ADR-0005 fail-loud collision check) or
+    /// with distinct value kinds (ADR-0716 decision 5).
     series_id_collisions: AtomicU64,
     /// Flush-open stamps raised to this writer's monotonic floor because the
     /// injected clock read below the previous stamp (ADR-1307). A backwards
@@ -351,10 +352,12 @@ pub struct IngestMetrics {
     /// being kept current and rows are being refused or held rather than
     /// routed or written on a possibly-missed activation.
     stale_provisioning_flushes: AtomicU64,
-    /// Flushes routed on a last-known-good provisioning view past the refresh
+    /// Writes routed on a last-known-good provisioning view past the refresh
     /// interval `C`, inside the bounded grace window, because the
-    /// provisioning re-read could not complete but the cached view's validity
+    /// provisioning re-read failed, was backed off, or was still running
+    /// `STALE_VIEW_READ_WAIT` after it started, and the cached view's validity
     /// horizon had not been crossed (`GenerationSwitch::try_grace_extend`).
+    /// Counts writes, once each.
     /// Degraded, not failed: distinct from `stale_provisioning_flushes`, which
     /// counts a flush that failed closed outright. A sustained rise here means
     /// the store is slow/throttled and this router is degraded-but-available
@@ -1370,7 +1373,7 @@ impl IngestMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One flush routed on a last-known-good provisioning view inside the
+    /// One write routed on a last-known-good provisioning view inside the
     /// bounded grace window (ADR-0052 degraded-safe fallback).
     pub(crate) fn record_grace_extended_stale_flush(&self) {
         self.grace_extended_stale_flushes

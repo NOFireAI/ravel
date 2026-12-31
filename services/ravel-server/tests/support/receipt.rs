@@ -110,6 +110,122 @@ pub async fn publish_segment(
     data_key
 }
 
+/// Publishes one metrics segment with one exemplar of the value 0.5, and one
+/// span object with the span `checkout` of the exemplar's trace. Returns their
+/// data-object keys.
+pub async fn publish_exemplar_and_span(store: &dyn ObjectStoreBackend) -> (String, String) {
+    const TRACE: [u8; 16] = [0xAB; 16];
+    const TS_NS: i64 = 100;
+    let labels = LabelSet::new(vec![Label {
+        name: "__name__".to_string(),
+        value: "m".to_string(),
+    }])
+    .expect("labels");
+    let series_id = SeriesId::compute(&TenantId::new(TENANT), "m", &labels).expect("series id");
+    let metrics_writer = Uuid::from_u128(29_000);
+    let segment = SegmentWriter::write_histograms_with_exemplars(
+        vec![ravel_segment::SeriesInputV3 {
+            series_id,
+            labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
+            values: ravel_segment::SeriesValues::Scalar(vec![Sample {
+                ts_ns: TS_NS,
+                value: 1.0,
+            }]),
+        }],
+        SegmentIdentity {
+            tenant_hash: tenant().0,
+            shard: 0,
+            writer_id: metrics_writer.to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: 0,
+            max_ingest_ts_ns: 0,
+        },
+        vec![ravel_segment::ExemplarInput {
+            series_id,
+            ts_ns: TS_NS,
+            value: 0.5,
+            trace_id: TRACE,
+            span_id: [1; 8],
+            attrs: Vec::new(),
+        }],
+    )
+    .expect("write segment");
+    let spans_writer = Uuid::from_u128(39_000);
+    let mut spans = ravel_rspan::RspanWriter::new(
+        ravel_rspan::RspanConfig::default(),
+        ravel_rspan::ObjectIdentity {
+            tenant_hash: tenant().0,
+            shard: 0,
+            writer_id: spans_writer.into_bytes(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+    );
+    spans.push(ravel_rspan::SpanRecord {
+        trace_id: TRACE,
+        span_id: [1; 8],
+        parent_span_id: None,
+        name: "checkout".to_string(),
+        start_ts_ns: TS_NS,
+        end_ts_ns: TS_NS,
+        status_code: ravel_rspan::StatusCode::Ok,
+        status_message: None,
+        attrs: Vec::new(),
+    });
+    let spans = spans.finish().expect("finish rspan object");
+    let mut published = Vec::new();
+    for (signal, writer_id, bytes, segment_format_version) in [
+        (
+            Signal::Metrics,
+            metrics_writer,
+            segment.bytes,
+            u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
+        ),
+        (
+            Signal::Spans,
+            spans_writer,
+            bytes::Bytes::from(spans),
+            u32::from(ravel_ingest::SPAN_SEGMENT_FORMAT_VERSION),
+        ),
+    ] {
+        let rec = record::build(NewCommitRecord {
+            tenant_hash: tenant(),
+            signal,
+            shard: 0,
+            writer_id,
+            writer_epoch: 1,
+            writer_seq: 1,
+            object_size: bytes.len() as u64,
+            content_hash: *blake3::hash(&bytes).as_bytes(),
+            sample_count: 1,
+            series_count: 1,
+            min_event_ts_ns: TS_NS,
+            max_event_ts_ns: TS_NS,
+            min_ingest_ts_ns: TS_NS,
+            max_ingest_ts_ns: TS_NS,
+            segment_format_version,
+            created_unix_ns: 10,
+            ingest_hour_bucket: 0,
+        })
+        .expect("commit record");
+        let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+        store
+            .put(&data_key, bytes, PutOptions::default())
+            .await
+            .expect("put data");
+        publish::publish(store, &rec, &RetryPolicy::default())
+            .await
+            .expect("publish");
+        published.push(data_key);
+    }
+    let spans = published.pop().expect("the span object");
+    (published.pop().expect("the segment"), spans)
+}
+
 /// Publishes one log object holding one record per entry of `lines`, as writer
 /// sequence `seq`, and returns its data-object key.
 pub async fn publish_logs(

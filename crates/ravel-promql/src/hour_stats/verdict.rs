@@ -1,6 +1,6 @@
 //! The rows of the exact acceleration matrix and their verdicts.
 
-use promql_parser::parser::{Call, Expr};
+use promql_parser::parser::{Call, Expr, MatrixSelector};
 
 use crate::functions::{MatrixArg, matrix_arg};
 
@@ -258,7 +258,7 @@ pub const HISTOGRAM_FORMS: &[(HistogramForm, RollupVerdict)] = &[
 ];
 
 /// The quantile the matrix proves.
-pub(super) const SERVED_QUANTILE: f64 = 0.9;
+pub(crate) const SERVED_QUANTILE: f64 = 0.9;
 
 impl HistogramForm {
     /// The form as the matrix's table writes it: the whole expression for a
@@ -330,6 +330,50 @@ impl HistogramForm {
                     .then_some(*form)
             }
         }
+    }
+}
+
+/// A call the evaluator asks an hour source for: a range function with a
+/// served float row over a matrix selector, or a nested histogram form around
+/// one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServedCall<'e> {
+    /// The range function, which is the inner call of a nested form.
+    pub(crate) function: &'static str,
+    pub(crate) selector: &'e MatrixSelector,
+    pub(crate) float_row: FloatRow,
+    pub(crate) histogram_form: Option<HistogramForm>,
+}
+
+impl<'e> ServedCall<'e> {
+    /// `None` when the call reads raw samples or takes no matrix selector. The
+    /// rows are those `plan_selectors_with_rows` gives the selector.
+    pub(crate) fn of(call: &'e Call) -> Option<ServedCall<'e>> {
+        let histogram_form =
+            HistogramForm::of_call(call).filter(|form| form.verdict() != RollupVerdict::RawOnly);
+        let range_call = match histogram_form {
+            Some(
+                HistogramForm::CountOfIncrease
+                | HistogramForm::SumOfRate
+                | HistogramForm::Quantile90OfRate,
+            ) => match strip_parens(call.args.args.last()?) {
+                Expr::Call(inner) => inner,
+                _ => return None,
+            },
+            _ => call,
+        };
+        let float_row = FloatRow::of_function(range_call.func.name)
+            .filter(|row| row.verdict() != RollupVerdict::RawOnly)?;
+        // Every function with a served float row takes the range vector alone.
+        let Ok(MatrixArg::Selector(selector)) = matrix_arg(range_call.args.args.first()?) else {
+            return None;
+        };
+        Some(ServedCall {
+            function: float_row.function(),
+            selector,
+            float_row,
+            histogram_form,
+        })
     }
 }
 

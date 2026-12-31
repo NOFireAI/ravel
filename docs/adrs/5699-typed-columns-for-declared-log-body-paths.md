@@ -1,6 +1,8 @@
 # ADR-5699: A declared log body path gets a typed column; the body text stays whole
 
-Status: Accepted (2026-12-30); not built. Epic #5699. The number is the epic issue number. It bumps
+Status: Accepted (2026-12-30); partly built (the tenant declaration of
+decision 9, the function of decision 3 and the RLOG 6 object of decision 5; no
+production writer is given a path yet). Epic #5699. The number is the epic issue number. It bumps
 the RLOG trailer to version 6 (class A, family `rlog`) and adds a
 version-stamped member to the tenant configuration record.
 
@@ -99,7 +101,8 @@ flowchart LR
    declaration, because JSON has no bytes token. A tenant may declare at
    most 64 body paths, a limit this epic adds with its own typed
    validation error; attribute declarations have no count limit today
-   and get none here. Automatic selection of the most
+   and get none here (the path limits and the same-path rule are in the
+   declaration amendment below). Automatic selection of the most
    frequent keys is rejected below. To make declaring cheap,
    `ravel-cli logs body-paths suggest` reads a bounded sample of a
    tenant's objects and prints the most frequent paths with the types
@@ -180,7 +183,8 @@ flowchart LR
    compaction, `maintain migrate`, the force-2 re-encode, erasure, and the
    audit, alert and legal-hold writers); only logs objects ever carry a
    BODY_PATHS entry, and the others write it empty. The `format-drill`
-   test version moves from 6 to 7.
+   test version moves from 6 to 7. What the reader checks and what the
+   writer refuses is in the RLOG 6 amendment below.
 
 6. **The answer does not depend on when the path was declared.** A
    declared body column is exposed as a named SQL and ES|QL column
@@ -197,18 +201,22 @@ flowchart LR
    `EXPLAIN` names the objects that took it, so a slow query over old
    data is attributable and is not mistaken for a slow column read. An
    object on the fallback route cannot be pruned by the predicate.
-   The fallback must not cost more than the workaround it replaces. A
-   full JSON parse plus one path read measured 998 ns per row, five times
-   the regular expression. So `body_path_value` is a single-pass scanner
-   that skips every value not on the path and builds no tree, and it is
-   the one implementation all three callers use. Its band, predicted, is
-   at most the regex route's 194 ns per row on the stage-0 corpus; the
-   task that builds it adds the figure to `body_path_stage0` and fails
-   outside the band. For a declared string column, block pruning through
+   The fallback must not cost more than the workaround it replaces
+   (corrected by the fallback-band amendment below). A full JSON
+   parse plus one path read measured 998 ns per row, five times the
+   regular expression. So `body_path_value` is a single-pass scanner that
+   skips every value not on the path and builds no tree, and it is the one
+   implementation all three callers use. Its band, predicted, is
+   at most the regex route's 194 ns per row on the stage-0 corpus
+   (corrected by the fallback-band amendment below); the task
+   that builds it adds the figure to `body_path_stage0` and fails outside
+   the band. For a declared string column, block pruning through
    SQL needs POSTINGS, which stay opt-in per field (ADR-0049); without
    them the column route still reads every block, at column cost.
 
-7. **Compaction backfills.** Compaction still reads no tenant
+7. **Compaction backfills** (not built yet: until #5762 every rewrite
+   drops body-path columns, see the RLOG 6 amendment below). Compaction still
+   reads no tenant
    configuration. Its output lists a body path when any input lists it,
    with that input's type. Rows from inputs that do not
    list the path are extracted from their body text by the same function
@@ -254,7 +262,8 @@ flowchart LR
    data makes a second copy of it.
 
 9. **Tenant configuration.** `TypedAttrColumn` gains a source (attribute
-   or body path) and the path. An older reader that ignored the source would read
+   or body path) and the path (replaced by a message of its own in the
+   declaration amendment below). An older reader that ignored the source would read
    a body declaration as an attribute declaration and return wrong rows,
    so the record stamps a higher format version exactly when it carries a
    body path, and an older build refuses it. Readers ship
@@ -336,3 +345,155 @@ Performance bands for the SQL path on a real store are pre-registered on
   says no query calls the KEY_IDX probe, while
   `crates/ravel-sql/src/logs_pushdown.rs` and ADR-2707's amendment say it
   is wired.
+
+## Amendment (2026-12-30): the fallback's band counts the body decode (issue #5758)
+
+<!-- amendment-applies: sections="Decision" pointer="fallback-band amendment" -->
+<!-- amendment-supersedes: phrase="at most the regex route's 194 ns per row" pointer="fallback-band amendment" -->
+<!-- amendment-supersedes: phrase="The fallback must not cost more than the workaround it replaces" pointer="fallback-band amendment" -->
+
+Decision 6 held the scanner to the cost of the regex route. That band was
+wrong, because the regex route is almost all body decode: decoding the
+bodies alone costs 181.8 ns per row and the regex route costs 195.7, so the
+match adds about 14. Most of that 14 is a literal pre-check the reader runs
+first; the regular expression runs only on rows that pass it. The fallback
+decodes the same bodies and then has to validate and walk the whole text.
+To meet the band it would have had about 14 ns per row for that; the
+scanner alone takes 183.9.
+Whole-text validation (decision 3) stays, and so does the scanner.
+
+Three bands replace the first one. `body_path_stage0` prints each figure
+once, and no run passes with any of the three outside its band:
+
+| Figure | Band | Value | Source |
+|---|---|---|---|
+| Scanner alone over bodies in memory, `scan_text_ns_per_row` | at most 250 ns per row | 183.860 | report.txt, measured 2026-12-30 |
+| Fallback route over regex route, both with the decode, `scan_over_regex` | at most 2.5 | 2.021 | report.txt, measured 2026-12-30 |
+| Full JSON parse over scanner, both without the decode, `parse_over_scan` | at least 3 | 5.529 | report.txt, measured 2026-12-30 |
+
+The figures they are built from, with no band here:
+
+| Figure, ns per row | Value | Source |
+|---|---|---|
+| Body decode alone, `decode_ns_per_row` | 181.751 | report.txt, measured 2026-12-30 |
+| Regex route, `s1_b_ns_per_row` | 195.660 | report.txt, statement 1, measured 2026-12-30 |
+| Fallback route, `scan_ns_per_row` | 395.502 | report.txt, measured 2026-12-30 |
+| Full JSON parse plus one path read, without the decode, `parse_ns_per_row` | 1016.517 | report.txt, measured 2026-12-30 |
+
+`report.txt` is `benchmarks/investigations/body-path-stage0/report.txt`. It
+holds the run these tables cite. The Context table and decision 6 quote the
+first run on the same corpus, whose output is that file as of commit
+`a61e1c7cd` (#5748), so their figures differ slightly from it.
+
+The three bands were set after the scanner was measured, so they are
+regression limits and not predictions. The bench times constant paths; a
+path that comes from tenant configuration is the same code and is not
+separately timed.
+
+Two things the function fixes that decision 3 did not state. A body nested
+more than 128 containers deep is null, the limit `MAX_BODY_JSON_DEPTH`; a
+structured body cannot be that deep, because OTLP normalization stops at
+100, but a string body is stored as received and can be. And the function
+answers one path per call and returns null alike for malformed text, a
+missing key and a wrong type. Decision 4's "one parse per record" and its
+parse-failure counter therefore need more than this function gives: the
+writer task (#5760) adds a form that extracts all declared paths in one
+pass and reports whether the text was a valid object, with the same rules
+and tested against this one.
+
+The consequence, in plain words: a query that reads a declared body column
+from an object without the column costs about twice what the
+regular-expression workaround costs on that object, per row (2.02 for the
+selective string match measured; 1.97 and 1.65 against the `status` and
+`ok` statements of the same report), until
+compaction or the backfill job rewrites it (decision 7 says which objects
+each one reaches). It costs about a third of what a full parse would: the
+decode and the full parse together are 1198 ns per row, the sum of two rows
+above. These are reader-level figures over an object in memory, like the
+ones in the Context.
+
+## Amendment (2026-12-30): the declaration's proto shape, name and limits (issue #5759)
+
+<!-- amendment-applies: sections="Decision" pointer="declaration amendment" -->
+<!-- amendment-supersedes: phrase="`TypedAttrColumn` gains a source (attribute or body path) and the path" pointer="declaration amendment" -->
+
+Decision 9's wording is replaced in one point, and four points it left open are
+settled.
+
+1. **A message of its own, in a field of its own.** A declared body path is a
+   `BodyPathColumn` (path, type, SQL name) in `TenantConfigRecord` field 16, not
+   a `TypedAttrColumn` with a source. Both shapes rely on the version stamp to
+   make an older build refuse the record. They differ in a build that reads the
+   record: with a source on `TypedAttrColumn`, every consumer of
+   `typed_attr_columns` has to filter, and one that forgets reads a body
+   declaration as an attribute. With a separate field a consumer that forgets
+   sees no body path at all. The record stamps version 5 exactly when it carries
+   a body path.
+2. **One path has one type.** Declaring a path a second time is refused, with
+   the same type or with another. Decision 7 lets an object hold a path under
+   two types, which still happens when a tenant removes a path and declares it
+   again with another type. Two live declarations would need two KEY_IDX fields
+   under one name, and a section's field names are unique without their type.
+3. **Path limits.** A path has at most 32 keys (the scanner's limit is 128 open
+   containers), and its reserved name is at most 128 bytes, the longest KEY_IDX
+   field name. A longer path is refused at declaration. Raising either limit
+   later needs no format change: a stored list is read, and entries are removed
+   from it, without the limits. Adding a path checks the whole list against
+   them.
+4. **The reserved name.** It is `__ravel_body:` followed, for each key, by the
+   key's length in bytes in decimal, a colon and the key: `["user", "id"]` is
+   `__ravel_body:4:user2:id`. It carries no type.
+5. **Writers of other fields.** A config write whose body paths no setter
+   changed keeps the list of the record it replaces. A stored attribute key
+   under the sub-prefix (decision 5) is taken out of the attribute declarations
+   when the record is decoded, so no consumer has to filter it, and a write of
+   another field puts it back.
+
+A SQL name is compared with the attribute columns of the tenant's record. The
+attribute columns a server declares by flag are not in the record, so the SQL
+task (#5763) decides what a name used by both resolves to.
+
+## Amendment (2026-12-31): RLOG 6 as built (issue #5760)
+
+<!-- amendment-applies: sections="Decision" pointer="RLOG 6 amendment" -->
+
+Decision 5 is built. Nothing gives a production writer a path yet: extraction at
+flush is #5761, and the backfill of decision 7 is #5762. Eight points the
+decision left open are settled.
+
+1. **BODY_PATHS is `LogFooter` field 19**, a repeated message of the path's keys
+   and a type. The type is an enum of its own (`str`, `i64`, `bool`), so a type
+   no JSON token has cannot be listed. A reader refuses an object whose list and
+   origin 1 FIELD_DIR entries are not the same set, so no reader has to decide
+   what a column without an entry, or an entry without a column, means.
+2. **A rewrite drops body paths until #5762.** Compaction, `maintain migrate`,
+   its part re-encode and the erasure rewrite write an object with no body-path
+   column and an empty BODY_PATHS, even when every input lists the same path,
+   and none of an input's body-path fields is named in the output's KEY_IDX.
+   Carrying the entry over for one input would answer null for the rows of the
+   others. The values are still in the body text, and the fallback of decision 6
+   covers the object.
+3. **KEY_IDX and the reserved prefix.** A KEY_IDX field is a name with no
+   origin, so an attribute stored under a key that starts with `__ravel_body:`
+   could take a body path's field name. A version 6 writer leaves such an
+   attribute out of KEY_IDX; the attribute's column stays. In a version 5 object
+   the field may be there and is the attribute's, so a probe for a body path has
+   to find the path in BODY_PATHS first.
+4. **One path cannot be key-indexed under two types in one object.** The two
+   fields would have one name, and the writer refuses them. BODY_PATHS and
+   FIELD_DIR do hold a path under two types, as decision 7 needs, so #5762 must
+   index at most one of the two.
+5. **BLOOM follows the declared-attribute rule.** A string body-path column is
+   covered under `BloomScope::All` only, so under the reduced scope a predicate
+   on it prunes through POSTINGS or KEY_IDX, or not at all.
+6. **A compaction at 5 accepts a version 6 input.** RSEG refuses an input above
+   the version a run writes. RLOG does not: what the rewrite down loses is the
+   body-path columns, which every rewrite drops today anyway. The re-encode of
+   compacted parts keeps its own rule for both formats and holds a bucket with a
+   part above its target.
+7. **At version 5 a declared path costs nothing.** The writer ignores the paths
+   it is given, reads no body, and writes the bytes it writes without them.
+8. **Two counts, no metric.** The writer reports the bodies that start with `{`
+   and do not parse (`WriteStats::bodies_unparsed`) and the paths the column cap
+   left out (`WriteStats::body_paths_over_cap`). The metric decision 4 names is
+   exported by #5761.

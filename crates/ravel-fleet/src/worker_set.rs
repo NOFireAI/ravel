@@ -34,8 +34,9 @@
 //! `record_key = blake3::derive_key(`[`MAINTAIN_RECORD_KEY_CONTEXT`]`,
 //! file_key)`; the first key mints and any key verifies. A reader skips its own
 //! key, a key that is not a UUID, and a key whose LIST modification time is
-//! outside the liveness window, without counting them. Every other sibling it
-//! does not admit is counted once, under the first [`RecordReject`] it fails, in
+//! outside the liveness window, without counting them. It does not count a
+//! drained worker either (below). Every other sibling it does not admit is
+//! counted once, under the first [`RecordReject`] it fails, in
 //! this order: `oversize` (the GET is a range read of [`MAX_RECORD_BYTES`] plus
 //! one byte), `malformed` (undecodable, or a body `process_id` that is not the
 //! key's), `missing_mac` (no MAC, or a `format_version` other than 2),
@@ -43,6 +44,17 @@
 //! write grant but not the key file can no longer add a member; it can still
 //! overwrite or delete a real member's record and so evict it from the other
 //! members' live sets.
+//!
+//! # Information block and drained stamp (ADR-5812)
+//!
+//! A record can carry an information block (release, mode, address) with its own
+//! MAC under [`MAINTAIN_INFO_KEY_CONTEXT`]. The reader decides on the record
+//! from fields 1 to 5 alone and looks at the block afterwards, so a bad block
+//! is reported as [`InfoBlock::Rejected`] on a record that is admitted or not
+//! exactly as it would be without one, and counts no reject. A record stamped
+//! [`DRAINED_STAMP_NS`] that passes the checks up to `bad_mac` belongs to a
+//! worker that stopped on purpose ([`WorkerSet::mark_drained`]): it is outside
+//! the live set and counts no reject either. No process writes the stamp yet.
 //!
 //! # Work partitioning via rendezvous hash (decision 2)
 //!
@@ -101,15 +113,19 @@ use prost::Message;
 use ravel_object_store::{
     ObjectMeta, ObjectStoreBackend, PutMode, PutOptions, StoreError, list_all,
 };
-use ravel_proto::sys::v1::WorkerHeartbeat;
+use ravel_proto::sys::v1::{WorkerHeartbeat, WorkerInfo};
 use ravel_types::{Signal, TenantHash};
 use uuid::Uuid;
 
 use futures::stream::{self, StreamExt};
 
-use crate::record_auth::{DerivedKeys, read_bounded};
 pub use crate::record_auth::{
-    MAX_RECORD_BYTES, RecordReject, RecordRejectMetrics, RejectedRecord, UnfetchedRecord,
+    DRAINED_STAMP_NS, MAX_RECORD_BYTES, RecordReject, RecordRejectMetrics, RejectedRecord,
+    UnfetchedRecord,
+};
+use crate::record_auth::{DerivedKeys, read_bounded};
+use crate::worker_info::{
+    InfoBlock, ProcessInfo, ProcessInfoTooLong, ReportedInfo, push_info, push_sized,
 };
 
 /// Default heartbeat interval `H` (ADR-0065 decision 1): 60 seconds.
@@ -144,16 +160,24 @@ pub const MAINTAIN_RECORD_KEY_CONTEXT: &str = "ravel maintain worker record v1";
 /// record MAC, or the reverse, under the same `--maintain-key-file` key.
 pub const MAINTAIN_MEMO_KEY_CONTEXT: &str = "ravel maintain memo snapshot v1";
 
+/// The `blake3::derive_key` context maintain information block keys are derived
+/// under (ADR-5812 decision 1). Distinct from the two above, so a block MAC
+/// never verifies as a record or memo MAC under the same `--maintain-key-file`
+/// key, or the reverse.
+pub const MAINTAIN_INFO_KEY_CONTEXT: &str = "ravel maintain worker info v1";
+
 /// The maintain-worker record keys of one process (ADR-3130 decision 1): one
 /// per `--maintain-key-file` key, each
 /// `blake3::derive_key(MAINTAIN_RECORD_KEY_CONTEXT, file_key)`. The first
 /// mints; a record verifies under any of them. Never empty.
 ///
 /// It also holds the memo snapshot keys derived from the same file keys under
-/// [`MAINTAIN_MEMO_KEY_CONTEXT`] ([`Self::memo_mac`], [`Self::memo_verifies`]).
+/// [`MAINTAIN_MEMO_KEY_CONTEXT`] ([`Self::memo_mac`], [`Self::memo_verifies`]),
+/// and the information block keys derived under [`MAINTAIN_INFO_KEY_CONTEXT`].
 #[derive(Clone)]
 pub struct MaintainRecordKeys {
     keys: DerivedKeys,
+    info: DerivedKeys,
     memo: DerivedKeys,
 }
 
@@ -176,7 +200,9 @@ impl MaintainRecordKeys {
             .ok_or(NoMaintainRecordKeys)?;
         let memo = DerivedKeys::derive(MAINTAIN_MEMO_KEY_CONTEXT, file_keys)
             .ok_or(NoMaintainRecordKeys)?;
-        Ok(MaintainRecordKeys { keys, memo })
+        let info = DerivedKeys::derive(MAINTAIN_INFO_KEY_CONTEXT, file_keys)
+            .ok_or(NoMaintainRecordKeys)?;
+        Ok(MaintainRecordKeys { keys, info, memo })
     }
 
     /// The memo snapshot MAC of `claim` under the first file key's memo key.
@@ -253,15 +279,45 @@ impl MaintainMembership {
 /// values because protobuf encoding is not canonical: `format_version` (u32
 /// BE), `process_id` (u64 BE length, then the bytes), `started_unix_ns` (i64
 /// BE), `heartbeat_unix_ns` (i64 BE).
-fn heartbeat_claim(heartbeat: &WorkerHeartbeat) -> Vec<u8> {
-    let mut claim = Vec::with_capacity(4 + 8 + heartbeat.process_id.len() + 8 + 8);
-    claim.extend_from_slice(&heartbeat.format_version.to_be_bytes());
-    let len = u64::try_from(heartbeat.process_id.len()).unwrap_or(u64::MAX);
-    claim.extend_from_slice(&len.to_be_bytes());
-    claim.extend_from_slice(&heartbeat.process_id);
-    claim.extend_from_slice(&heartbeat.started_unix_ns.to_be_bytes());
-    claim.extend_from_slice(&heartbeat.heartbeat_unix_ns.to_be_bytes());
+fn heartbeat_claim(fields: &MembershipFields) -> Vec<u8> {
+    let mut claim = Vec::with_capacity(4 + 8 + fields.process_id.len() + 8 + 8);
+    claim.extend_from_slice(&fields.format_version.to_be_bytes());
+    push_sized(&mut claim, &fields.process_id);
+    claim.extend_from_slice(&fields.started_unix_ns.to_be_bytes());
+    claim.extend_from_slice(&fields.heartbeat_unix_ns.to_be_bytes());
     claim
+}
+
+/// The bytes an information block MAC covers (ADR-5812 decision 1), built from
+/// field values: the record's `process_id` (u64 BE length, then the bytes),
+/// `started_unix_ns` and `heartbeat_unix_ns` (i64 BE each), then the block's
+/// `info_version` (u32 BE), `build_version`, `mode` and `advertised_address`
+/// (each a u64 BE length, then the bytes) and `process_started_unix_ns` (i64
+/// BE). The id and both stamps tie a block to the one record it was written in.
+fn info_claim(fields: &MembershipFields, info: &WorkerInfo) -> Vec<u8> {
+    let mut claim = Vec::new();
+    push_sized(&mut claim, &fields.process_id);
+    claim.extend_from_slice(&fields.started_unix_ns.to_be_bytes());
+    claim.extend_from_slice(&fields.heartbeat_unix_ns.to_be_bytes());
+    push_info(&mut claim, info);
+    claim
+}
+
+/// Fields 1 to 5 of a [`WorkerHeartbeat`], the ones membership is decided from.
+/// Decoding them on their own makes the information block an unknown field, so a
+/// block that does not decode cannot fail the record.
+#[derive(Clone, PartialEq, prost::Message)]
+struct MembershipFields {
+    #[prost(uint32, tag = "1")]
+    format_version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    process_id: Vec<u8>,
+    #[prost(sfixed64, tag = "3")]
+    started_unix_ns: i64,
+    #[prost(sfixed64, tag = "4")]
+    heartbeat_unix_ns: i64,
+    #[prost(bytes = "vec", tag = "5")]
+    mac: Vec<u8>,
 }
 
 /// The prefix every maintain process's heartbeat key lives under (ADR-0065
@@ -417,6 +473,7 @@ pub struct WorkerSet {
     heartbeat_interval: Duration,
     liveness_factor: u32,
     unit_concurrency: usize,
+    info: Option<ProcessInfo>,
 }
 
 /// What one listing of `sys/maintain/workers/` yields: the live set, and the
@@ -432,7 +489,7 @@ pub struct LiveSetRead {
 }
 
 /// One maintain worker's heartbeat record, as a detail read returns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintainWorkerRecord {
     pub process_id: Uuid,
     pub started_unix_ns: i64,
@@ -440,6 +497,9 @@ pub struct MaintainWorkerRecord {
     /// Whether the record's MAC verified. `false` only when the reader was
     /// given no keys and so checked none.
     pub verified: bool,
+    /// The record's information block, which has no part in which list of a
+    /// [`MaintainRegistryRead`] the record is in.
+    pub info: InfoBlock,
 }
 
 /// What one listing of `sys/maintain/workers/` and the GETs it calls for show.
@@ -449,12 +509,15 @@ pub struct MaintainRegistryRead {
     /// Records stamped inside the liveness window, sorted by process id and
     /// deduplicated.
     pub live: Vec<MaintainWorkerRecord>,
-    /// Records that decoded, and verified when the reader has keys, but are
-    /// stamped outside the window, in LIST order. A member read counts each as
-    /// [`RecordReject::StaleStamp`].
+    /// Records that decoded, and verified when the reader has keys, stamped
+    /// [`DRAINED_STAMP_NS`], in LIST order. Not rejects.
+    pub drained: Vec<MaintainWorkerRecord>,
+    /// Records that decoded, and verified when the reader has keys, but carry
+    /// any other stamp outside the window, in LIST order. A member read counts
+    /// each as [`RecordReject::StaleStamp`].
     pub stale: Vec<MaintainWorkerRecord>,
     /// Keys the LIST already shows past the window, in LIST order: stale and
-    /// unverified.
+    /// unverified, whether the worker drained or died.
     pub unfetched: Vec<UnfetchedRecord>,
     /// Every other record that was not admitted, in LIST order.
     pub rejects: Vec<RejectedRecord>,
@@ -519,6 +582,10 @@ async fn scan_registry(
             continue;
         }
         let reason = match read_sibling(store, &meta, process_id, keys).await? {
+            Ok(record) if record.heartbeat_unix_ns == DRAINED_STAMP_NS => {
+                read.drained.push(record);
+                continue;
+            }
             Ok(record) if is_stale(now_ns, record.heartbeat_unix_ns, window_ns) => {
                 read.stale.push(record);
                 RecordReject::StaleStamp
@@ -569,24 +636,25 @@ async fn read_sibling(
     })
 }
 
+/// Decide on the record from fields 1 to 5, then read its information block.
 fn decode_record(
     bytes: &[u8],
     process_id: Uuid,
     keys: Option<&MaintainRecordKeys>,
 ) -> Result<MaintainWorkerRecord, RecordReject> {
-    let heartbeat = WorkerHeartbeat::decode(bytes).map_err(|_| RecordReject::Malformed)?;
+    let fields = MembershipFields::decode(bytes).map_err(|_| RecordReject::Malformed)?;
     // The body must name the process id its key does.
-    if heartbeat.process_id.as_slice() != process_id.as_bytes() {
+    if fields.process_id.as_slice() != process_id.as_bytes() {
         return Err(RecordReject::Malformed);
     }
     if let Some(keys) = keys {
-        if heartbeat.format_version != HEARTBEAT_FORMAT_VERSION || heartbeat.mac.is_empty() {
+        if fields.format_version != HEARTBEAT_FORMAT_VERSION || fields.mac.is_empty() {
             return Err(RecordReject::MissingMac);
         }
         let presented =
-            <[u8; 32]>::try_from(heartbeat.mac.as_slice()).map_err(|_| RecordReject::BadMac)?;
+            <[u8; 32]>::try_from(fields.mac.as_slice()).map_err(|_| RecordReject::BadMac)?;
         if !keys.keys.verifies(
-            &heartbeat_claim(&heartbeat),
+            &heartbeat_claim(&fields),
             &blake3::Hash::from_bytes(presented),
         ) {
             return Err(RecordReject::BadMac);
@@ -594,10 +662,42 @@ fn decode_record(
     }
     Ok(MaintainWorkerRecord {
         process_id,
-        started_unix_ns: heartbeat.started_unix_ns,
-        heartbeat_unix_ns: heartbeat.heartbeat_unix_ns,
+        started_unix_ns: fields.started_unix_ns,
+        heartbeat_unix_ns: fields.heartbeat_unix_ns,
         verified: keys.is_some(),
+        info: read_info(bytes, &fields, keys),
     })
+}
+
+/// The information block of the record at `bytes`, which already decoded to
+/// `fields`.
+fn read_info(
+    bytes: &[u8],
+    fields: &MembershipFields,
+    keys: Option<&MaintainRecordKeys>,
+) -> InfoBlock {
+    // Fields 1 to 5 decoded, so only field 6 or 7 can fail here.
+    let Ok(heartbeat) = WorkerHeartbeat::decode(bytes) else {
+        return InfoBlock::Rejected;
+    };
+    let Some(info) = heartbeat.info else {
+        return InfoBlock::Absent;
+    };
+    let Some(reported) = ReportedInfo::from_block(&info) else {
+        return InfoBlock::Rejected;
+    };
+    let Some(keys) = keys else {
+        return InfoBlock::Unverified(reported);
+    };
+    let verified = <[u8; 32]>::try_from(heartbeat.info_mac.as_slice()).is_ok_and(|mac| {
+        keys.info
+            .verifies(&info_claim(fields, &info), &blake3::Hash::from_bytes(mac))
+    });
+    if verified {
+        InfoBlock::Verified(reported)
+    } else {
+        InfoBlock::Rejected
+    }
 }
 
 impl WorkerSet {
@@ -615,7 +715,17 @@ impl WorkerSet {
             heartbeat_interval,
             liveness_factor: liveness_factor.max(1),
             unit_concurrency: unit_concurrency.max(1),
+            info: None,
         }
+    }
+
+    /// The same worker with `info` in an information block of every record it
+    /// writes (ADR-5812 decision 1). Without this the records carry no block.
+    /// Refuses a value over its cap.
+    pub fn with_info(mut self, info: ProcessInfo) -> Result<Self, ProcessInfoTooLong> {
+        info.check_caps()?;
+        self.info = Some(info);
+        Ok(self)
     }
 
     /// The same worker under a caller-supplied `process_id` instead of the
@@ -686,19 +796,62 @@ impl WorkerSet {
         membership: &MaintainMembership,
         now_ns: i64,
     ) -> Result<(), StoreError> {
-        let mut heartbeat = WorkerHeartbeat {
+        self.put_heartbeat(store, membership, now_ns).await
+    }
+
+    /// Overwrite this process's record with [`DRAINED_STAMP_NS`] as its stamp,
+    /// signed like any heartbeat (ADR-5812 decision 2). A reader of this build
+    /// lists it as drained and counts no reject; one built before the stamp
+    /// drops it as `stale_stamp`. The caller must have stopped writing
+    /// heartbeats first, since a later one makes the worker live again.
+    pub async fn mark_drained(
+        &self,
+        store: &dyn ObjectStoreBackend,
+        membership: &MaintainMembership,
+    ) -> Result<(), StoreError> {
+        self.put_heartbeat(store, membership, DRAINED_STAMP_NS)
+            .await
+    }
+
+    /// The information this worker puts in its records.
+    fn reported_info(&self) -> Option<ReportedInfo> {
+        self.info.as_ref().map(|process| ReportedInfo {
+            process: process.clone(),
+            process_started_unix_ns: self.started_unix_ns,
+        })
+    }
+
+    async fn put_heartbeat(
+        &self,
+        store: &dyn ObjectStoreBackend,
+        membership: &MaintainMembership,
+        stamp_ns: i64,
+    ) -> Result<(), StoreError> {
+        let keys = &membership.keys;
+        let mut fields = MembershipFields {
             format_version: HEARTBEAT_FORMAT_VERSION,
             process_id: self.process_id.as_bytes().to_vec(),
             started_unix_ns: self.started_unix_ns,
-            heartbeat_unix_ns: now_ns,
+            heartbeat_unix_ns: stamp_ns,
             mac: Vec::new(),
         };
-        heartbeat.mac = membership
-            .keys
-            .keys
-            .mac(&heartbeat_claim(&heartbeat))
-            .as_bytes()
-            .to_vec();
+        fields.mac = keys.keys.mac(&heartbeat_claim(&fields)).as_bytes().to_vec();
+        let info = self.reported_info().map(|info| info.to_block());
+        let info_mac = info.as_ref().map_or_else(Vec::new, |info| {
+            keys.info
+                .mac(&info_claim(&fields, info))
+                .as_bytes()
+                .to_vec()
+        });
+        let heartbeat = WorkerHeartbeat {
+            format_version: fields.format_version,
+            process_id: fields.process_id,
+            started_unix_ns: fields.started_unix_ns,
+            heartbeat_unix_ns: fields.heartbeat_unix_ns,
+            mac: fields.mac,
+            info,
+            info_mac,
+        };
         let key = heartbeat_key(&self.process_id);
         let put = store
             .put(
@@ -743,6 +896,7 @@ impl WorkerSet {
     ///
     /// A sibling that fails a check is skipped and counted by [`RecordReject`]
     /// reason in `membership`'s counters (see the module docs for the order).
+    /// One that drained ([`Self::mark_drained`]) is skipped and not counted.
     /// Only a failed LIST or GET is an `Err`, which the caller treats fail-open
     /// (keep the last-known live set or fall back to `{self}`), never freezing
     /// maintenance on a transient read fault.
@@ -779,8 +933,8 @@ impl WorkerSet {
     /// shows, at the same request cost and with the same reject counting.
     ///
     /// `live` includes this process. Its own key is not read, so that entry
-    /// carries this process's start time and `now_ns` as its heartbeat, not
-    /// what the store holds.
+    /// carries this process's start time, `now_ns` as its heartbeat and the
+    /// information it writes, not what the store holds.
     pub async fn registry_read(
         &self,
         store: &dyn ObjectStoreBackend,
@@ -801,6 +955,9 @@ impl WorkerSet {
             started_unix_ns: self.started_unix_ns,
             heartbeat_unix_ns: now_ns,
             verified: true,
+            info: self
+                .reported_info()
+                .map_or(InfoBlock::Absent, InfoBlock::Verified),
         });
         sort_live(&mut read.live);
         Ok(read)
@@ -992,6 +1149,25 @@ mod tests {
         assert!(!keys.memo_verifies(claim, &minted_by_k2));
         assert_eq!(both.memo_mac(claim), memo_mac, "the first key mints");
         assert_ne!(both.memo_mac(claim), minted_by_k2);
+    }
+
+    /// The information block keys are derived under their own context: over the
+    /// same claim bytes and file key, a MAC of any of the three kinds verifies
+    /// only as its own kind.
+    #[test]
+    fn info_macs_are_separated_from_record_and_memo_macs() {
+        let keys = MaintainRecordKeys::from_file_keys(&[[0x11; 32]]).expect("one key");
+        let claim = b"the same claim bytes";
+        let kinds = [&keys.keys, &keys.memo, &keys.info];
+        for (minted, minter) in kinds.iter().enumerate() {
+            for (read, verifier) in kinds.iter().enumerate() {
+                assert_eq!(
+                    verifier.verifies(claim, &minter.mac(claim)),
+                    minted == read,
+                    "minted as {minted}, read as {read}"
+                );
+            }
+        }
     }
 
     /// The rendezvous hash is deterministic: same unit key and live set yields
@@ -1762,6 +1938,8 @@ mod tests {
             started_unix_ns: start(MISSING_MAC),
             heartbeat_unix_ns: FIX_NOW_NS,
             mac: Vec::new(),
+            info: None,
+            info_mac: Vec::new(),
         };
         put_raw(memory, MISSING_MAC, unsigned.encode_to_vec()).await;
         for (id, age) in [(MTIME_STALE, 4), (REAPABLE, 10)] {
@@ -1783,6 +1961,7 @@ mod tests {
             started_unix_ns: i64::try_from(id.as_u128()).expect("small id") * 100,
             heartbeat_unix_ns,
             verified,
+            info: InfoBlock::Absent,
         }
     }
 
@@ -1810,6 +1989,7 @@ mod tests {
                 record(LIVE_A, FIX_NOW_NS - 1, true),
                 record(LIVE_B, FIX_NOW_NS - 3 * H_NS, true),
             ],
+            drained: Vec::new(),
             stale: vec![
                 record(STALE_STAMP, FIX_NOW_NS + 4 * H_NS, true),
                 record(OLD_STAMP, FIX_NOW_NS - 5 * H_NS, true),
@@ -1870,6 +2050,7 @@ mod tests {
                     started_unix_ns: 777,
                     heartbeat_unix_ns: FIX_NOW_NS,
                     verified: true,
+                    info: InfoBlock::Absent,
                 })
             );
 
@@ -2045,7 +2226,10 @@ mod tests {
                     )
                     .expect("no store fault");
                     proptest::prop_assert_eq!(
-                        read.live.len() + read.stale.len() + read.rejects.len(),
+                        read.live.len()
+                            + read.drained.len()
+                            + read.stale.len()
+                            + read.rejects.len(),
                         1
                     );
                     if keys.is_some() && bytes[..] != valid[..] {

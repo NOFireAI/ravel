@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 727e6f0d6889003b6b989d8bc41bf1289e40bbc4ea0875e7f759356677d1f580 # shrinks to filter = Filter { conditions: [Text { field: ServiceName, values: ["\\"] }] }
+cc b694e27d2291c2b292f915be89e75a0250c5960cde4c58f58664927804e103e0 # shrinks to filter = Filter { conditions: [Status([Unset, Error]), Text { field: Name, values: [""] }, Duration { op: Greater, ns: 1000000000000000000 }, Text { field: ServiceName, values: ["\\\r"] }] }, from = Index(9394175222722456842), len = 1, put = None

@@ -149,6 +149,7 @@ async fn rseg_fixture() -> (Arc<MemoryStore>, SegmentRef) {
     let series = SeriesInputV3 {
         series_id,
         labels,
+        value_kind: ravel_segment::ValueKind::Scalar,
         values: SeriesValues::Scalar(
             (0..4)
                 .map(|i| ravel_types::Sample {
@@ -183,7 +184,7 @@ async fn rseg_fixture() -> (Arc<MemoryStore>, SegmentRef) {
             RSEG_KEY,
             written.bytes.len() as u64,
             written.summary.blake3,
-            u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         )
     };
     let store = Arc::new(MemoryStore::new());

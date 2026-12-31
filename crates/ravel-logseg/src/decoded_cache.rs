@@ -86,17 +86,28 @@ const ESTIMATE_MEMO_SET_ELEMENT_BYTES: usize = 16;
 
 /// The bytes the estimate memo charges for holding `columns` as a key:
 /// [`ESTIMATE_MEMO_SELECTION_NODE_BYTES`] plus the selection's own size, 4
-/// bytes plus [`ESTIMATE_MEMO_SET_ELEMENT_BYTES`] per fixed id, and per
-/// attribute name its length plus a `String` plus
-/// [`ESTIMATE_MEMO_SET_ELEMENT_BYTES`].
+/// bytes plus [`ESTIMATE_MEMO_SET_ELEMENT_BYTES`] per fixed id, per attribute
+/// name its length plus a `String` plus [`ESTIMATE_MEMO_SET_ELEMENT_BYTES`], and
+/// per body path its set element plus each key's length and `String`.
 fn estimate_memo_selection_bytes(columns: &ColumnSelection) -> usize {
     let fixed = columns
         .fixed_ids()
         .len()
         .saturating_mul(std::mem::size_of::<u32>() + ESTIMATE_MEMO_SET_ELEMENT_BYTES);
+    let keys = |path: &Vec<String>| {
+        path.iter().fold(0usize, |sum, key| {
+            sum.saturating_add(key.len())
+                .saturating_add(std::mem::size_of::<String>())
+        })
+    };
+    let body_paths = columns.body_paths().iter().fold(0usize, |sum, element| {
+        sum.saturating_add(std::mem::size_of_val(element) + ESTIMATE_MEMO_SET_ELEMENT_BYTES)
+            .saturating_add(keys(&element.0))
+    });
     columns.attr_names().iter().fold(
         (std::mem::size_of::<ColumnSelection>() + ESTIMATE_MEMO_SELECTION_NODE_BYTES)
-            .saturating_add(fixed),
+            .saturating_add(fixed)
+            .saturating_add(body_paths),
         |sum, name| {
             sum.saturating_add(name.len())
                 .saturating_add(std::mem::size_of::<String>() + ESTIMATE_MEMO_SET_ELEMENT_BYTES)
@@ -1378,6 +1389,7 @@ impl DecodedCacheAttach {
 mod tests {
     use super::*;
     use crate::block::I64Column;
+    use crate::body_path::BodyPathType;
     use ravel_cache::DEFAULT_SWEEP_INTERVAL_NS;
     use std::sync::Weak;
 
@@ -2287,6 +2299,18 @@ mod tests {
         assert_eq!(
             estimate_memo_selection_bytes(&selection),
             std::mem::size_of::<ColumnSelection>() + 64 + (4 + 16) + (3 + 24 + 16)
+        );
+        let with_path =
+            selection.with_body_path(vec!["user".into(), "id".into()], BodyPathType::I64);
+        assert_eq!(
+            estimate_memo_selection_bytes(&with_path),
+            std::mem::size_of::<ColumnSelection>()
+                + 64
+                + (4 + 16)
+                + (3 + 24 + 16)
+                + (32 + 16)
+                + (4 + 24)
+                + (2 + 24)
         );
     }
 

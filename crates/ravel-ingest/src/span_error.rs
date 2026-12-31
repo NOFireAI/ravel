@@ -53,10 +53,12 @@ pub enum SpanWriteError {
     /// retrying identical input will fail again.
     #[error("segment build failed: {0}")]
     SegmentBuild(String),
-    /// The router's cached provisioning-record view for this tenant is older
-    /// than the refresh interval `C`, so it fails the flush closed rather than
-    /// route on a view that could have missed a shard-generation activation
-    /// (ADR-0052 section 3). Retryable once the background refresher re-reads.
+    /// The router's cached provisioning-record view for this tenant is missing,
+    /// or older than the refresh interval `C` and past its grace window, and no
+    /// re-read installed one it can route on, so the
+    /// write is refused rather than routed on a view that could have missed a
+    /// shard-generation activation (ADR-0052 section 3). Retryable: a later
+    /// write starts a new re-read once the read backoff allows one.
     #[error("provisioning view stale: refusing to route on a view older than the refresh interval")]
     StaleProvisioningView,
     /// The process-wide ingest buffer byte budget is at its ceiling

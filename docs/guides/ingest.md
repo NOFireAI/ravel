@@ -185,7 +185,10 @@ export: `buffered`, or `strict` (with the `strict-arrival` and `strict-aged`
 variants below). A request that sends no header gets the server's
 `--default-ingest-mode` (`RAVEL_DEFAULT_INGEST_MODE`), which is `buffered`
 unless the operator sets it. Under buffered mode a crash can lose
-acknowledged rows, at the default flush settings about 2 s plus the flush for
+acknowledged rows, at the default flush settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
+`--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->,
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->)
+about 2 s plus the flush for
 a buffer with at least 256 KiB of estimated object bytes, and about 40 s plus
 the flush for a smaller one. With `--idle-flush-byte-floor` set, a buffer
 below that floor can wait up to 1 h before its flush opens. For no acknowledged
@@ -253,7 +256,7 @@ reads no header and always uses the flag.
 enqueues it to its shard actor, before any flush. Latency is lower, but the
 write is not durable, and Ravel issues no commit token. A small buffered
 write is not queryable until its flush, at the default flush settings up to
-about 40 s later; a guide
+about 40 s <!-- pin: server:--max-flush-delay-idle --> later; a guide
 that sends a record and reads it straight back sends `strict`.
 
 Acked buffered rows can be lost in these cases:
@@ -269,7 +272,7 @@ Acked buffered rows can be lost in these cases:
 - **Store calls that cannot complete in time.** Acked rows are dropped, with
   no crash, when the store calls of the flush cannot complete in time:
   `max_flush_lifetime`, the budget for those store calls, defaults to
-  3600 s. It runs from the
+  3600 s<!-- pin: const:max_flush_lifetime -->. It runs from the
   moment the permit is granted, not from flush open, and it is not tunable
   from the server. A PUT that fails with a retryable error is tried again until
   then, unless `--flush-put-retry-max-attempts` sets a limit on the retries;
@@ -306,7 +309,7 @@ write acknowledged on a connection still open at the very end of a shutdown.
 window in rows.
 
 One stalled tenant holds at most `--max-inflight-flushes-per-tenant` of its
-shard's permits (default 7 of 8), so a co-resident tenant's flush normally
+shard's permits (default 7 <!-- pin-allow: derived: max(1, --max-inflight-flushes - 1) --> of 8), so a co-resident tenant's flush normally
 takes the free permit. A flush that does queue behind a stalled co-resident
 prefix reaches the store once the stall clears, unless the wait outlasts its
 hour's bound above. A co-resident stall by itself is therefore not a
@@ -567,17 +570,17 @@ Defaults. No `ravel-server` flag configures them:
 
 | Limit | Default |
 |---|---|
-| `max_data_points_per_request` | 100,000 |
-| `max_attributes_per_point` | 64 |
-| `max_histogram_buckets` | 160 |
-| `max_summary_quantiles` | 64 |
-| `max_resolved_label_bytes_per_request` | 256 MiB |
-| `max_label_name_len` | 256 bytes |
-| `max_label_value_len` | 4,096 bytes |
-| `max_metric_name_len` | 512 bytes |
-| `max_resource_attributes` | 128 |
-| `max_future_skew_ns` | 10 minutes |
-| `max_ingest_lag_ns` | 2 hours |
+| `max_data_points_per_request` | 100,000 <!-- pin: const:otlp_metrics.max_data_points_per_request --> |
+| `max_attributes_per_point` | 64 <!-- pin: const:otlp_metrics.max_attributes_per_point --> |
+| `max_histogram_buckets` | 160 <!-- pin: const:otlp_metrics.max_histogram_buckets --> |
+| `max_summary_quantiles` | 64 <!-- pin: const:otlp_metrics.max_summary_quantiles --> |
+| `max_resolved_label_bytes_per_request` | 256 MiB <!-- pin: const:otlp.max_resolved_label_bytes_per_request --> |
+| `max_label_name_len` | 256 bytes <!-- pin: const:otlp_metrics.max_label_name_len --> |
+| `max_label_value_len` | 4,096 bytes <!-- pin: const:otlp_metrics.max_label_value_len --> |
+| `max_metric_name_len` | 512 bytes <!-- pin: const:otlp_metrics.max_metric_name_len --> |
+| `max_resource_attributes` | 128 <!-- pin: const:otlp_metrics.max_resource_attributes --> |
+| `max_future_skew_ns` | 10 minutes <!-- pin: const:otlp_metrics.max_future_skew --> |
+| `max_ingest_lag_ns` | 2 hours <!-- pin: server:--max-ingest-lag --> |
 
 `max_data_points_per_request` is checked twice: against the data points that
 the request carries on the wire, and against the normalized points that
@@ -666,7 +669,7 @@ curl -X POST http://127.0.0.1:4318/v1/logs \
 A strict-mode log export returns `200` with a binary
 `ExportLogsServiceResponse` body and one `x-ravel-commit-token` for each
 shard that flushed, like a metrics export. Without the header the server's
-`--default-ingest-mode` decides, `buffered` by default, which returns `200`
+`--default-ingest-mode` decides, `buffered` by default, which returns `200` <!-- pin-allow: not a default of this system: the number is an HTTP status -->
 with no token. The error responses:
 
 - An unresolvable tenant returns `401`.
@@ -692,16 +695,16 @@ Defaults. No `ravel-server` flag configures them:
 
 | Limit | Default |
 |---|---|
-| `max_records_per_request` | 100,000 |
-| `max_attributes_per_record` | 128 |
-| `max_attribute_key_len` | 256 bytes |
-| `max_attribute_value_len` | 8,192 bytes |
-| `max_body_len` | 65,536 bytes |
-| `max_resource_attributes` | 128 |
-| `max_scope_attributes` | 64 |
-| `max_resolved_label_bytes_per_request` | 256 MiB; each record counts its own copy of its resource and scope attributes |
-| Attribute nesting | 15 kvlists around a value; an array level costs half a kvlist level, so 31 arrays fit |
-| Entries in one array or kvlist | 1,048,576 |
+| `max_records_per_request` | 100,000 <!-- pin: const:otlp_logs.max_records_per_request --> |
+| `max_attributes_per_record` | 128 <!-- pin: const:otlp_logs.max_attributes_per_record --> |
+| `max_attribute_key_len` | 256 bytes <!-- pin: const:otlp_logs.max_attribute_key_len --> |
+| `max_attribute_value_len` | 8,192 bytes <!-- pin: const:otlp_logs.max_attribute_value_len --> |
+| `max_body_len` | 65,536 bytes <!-- pin: const:otlp_logs.max_body_len --> |
+| `max_resource_attributes` | 128 <!-- pin: const:otlp_logs.max_resource_attributes --> |
+| `max_scope_attributes` | 64 <!-- pin: const:otlp_logs.max_scope_attributes --> |
+| `max_resolved_label_bytes_per_request` | 256 MiB<!-- pin: const:otlp.max_resolved_label_bytes_per_request -->; each record counts its own copy of its resource and scope attributes |
+| Attribute nesting | 32 levels<!-- pin: const:logseg.max_attribute_depth -->, the attribute's own value being the first; a kvlist takes two levels and an array one, so 15 kvlists or 31 arrays fit around a value |
+| Entries in one array or kvlist | 1,048,576 <!-- pin: const:logseg.max_attribute_entries --> |
 
 The last two rows are not configurable limits. They are what log storage can
 hold, and they apply to every resource, scope and record attribute.
@@ -1348,11 +1351,12 @@ unsorted input costs every later query the fetch of the bulk objects.
   window of the query reaches that bucket. A query with a normal
   `start`/`end` window does reach it: that window is compared against
   event-range overlap, and the listing upper bound is
-  `now + max_future_skew`, which reaches the bucket of today. See
+  `now + clock_skew_allowance` (default 5 minutes<!-- pin: const:clock_skew_allowance -->),
+  which reaches the bucket of today. See
   [late and skewed data](../consistency-model.md#late-and-skewed-data) for
   the paired admission and discoverability bound. **Query bulk-loaded data
   with a window that reaches now, not just the event times of the records.**
-- **Per-record attribute cap: relaxed** to a loader-specific 1024, from the
+- **Per-record attribute cap: relaxed** to a loader-specific 1024<!-- pin: const:load.max_attributes_per_record -->, from the
   OTLP cap of the signal it stands in for: 128 attributes per log record, 64
   per metric data point, 128 per span. Bulk import is an offline action that
   an operator starts over a file that the operator controls, which is a
@@ -1424,7 +1428,7 @@ ravel-cli --tenant-hash-key-file deploy.key ipcrypt encrypt \
   --tenant acme --variant deterministic --epoch 2 198.51.100.7 '[2001:db8::1]:443'
 ```
 
-- `--variant` is `deterministic` or `prefix`, and `--epoch` defaults to 1. It
+- `--variant` is `deterministic` or `prefix`, and `--epoch` defaults to 1 <!-- pin: cli:ipcrypt encrypt:--epoch --><!-- pin: cli:ipcrypt decrypt:--epoch -->. It
   must match the rule the value was stored under: the same address
   encrypts differently under each tenant, variant and epoch.
 - Each value prints on its own line, in input order. Bare addresses and their
@@ -1455,7 +1459,7 @@ Erasing data stored under a policy is covered in
 
 `load` writes each batch as one Strict write, and each shard merges the
 slices of several batches into one object. With `--target-bytes` unset,
-the loader derives the flush target from the first decoded batch: 250,000
+the loader derives the flush target from the first decoded batch: 250,000 <!-- pin: const:load.object_rows -->
 rows times that batch's estimated bytes per row. While one shard's slice
 of a batch (`--batch-rows` / `--shards` rows) is at most 250,000 rows and
 the memory bound (below) does not lower the pipeline depth below the rows
@@ -1464,7 +1468,7 @@ and spans alike. The size trigger is checked once per batch, so an object holds
 250,000 rows plus up to one slice: about 250,000 rows while the slice is
 small against the target (below 252,500 at the defaults on four
 shards), and up to two slices, just under 500,000 rows, when a slice is
-just under 250,000. `--batch-rows` (default 10000) then sets the
+just under 250,000. `--batch-rows` (default 10000<!-- pin: cli:load:--batch-rows -->) then sets the
 batch size, the memory held per batch and the derived pipeline depth,
 not the object size. A load of
 510,000 rows on one shard writes three objects: two of 250,000 rows closed
@@ -1496,7 +1500,7 @@ narrower than the first batch's need more than 250,000 rows to reach it.
 When the rows bound decided the depth and the rows spread evenly across
 the shards, one window of the derived depth holds depth x `--batch-rows`
 / `--shards` rows per shard: 312,500 at the defaults on four shards
-(depth 125) and 320,000 on one (depth 32). Rows that still reach the
+(depth 125<!-- pin-allow: derived: ceil(250,000 x --shards / --batch-rows) plus a quarter -->) and 320,000 on one (depth 32). Rows that still reach the
 target inside that window close on size, between 250,000 and 312,500
 rows on four shards at the defaults; that is rows whose estimate per row
 is at least about 80% of the first batch's. Narrower rows close on depth,
@@ -1505,7 +1509,7 @@ uneven spread, the shards that received fewer rows close below that, and
 with a memory-bound or capped depth objects hold at most about depth x
 `--batch-rows` / `--shards` rows. Rows wider than the first batch's reach
 the target sooner and close on size with fewer rows. A derived target is
-clamped to 360,000,000,000 bytes, the bound above which an explicit
+clamped to 360,000,000,000 bytes<!-- pin: const:load.max_target_bytes -->, the bound above which an explicit
 `--target-bytes` is refused.
 
 Object count is a first-order query-cost variable. Every later query over
@@ -1537,7 +1541,7 @@ writes smaller objects at the window instead of waiting out
 `--max-flush-delay`.
 
 A logs object's row group is `--group-target-blocks` consecutive blocks
-(default 32, up to about 262,000 records at 8,192 records per block). An
+(default 32<!-- pin: cli:load:--group-target-blocks -->, up to about 262,000 records at 8,192 records per block). An
 object of more than 32 blocks is several row groups at the default, and a
 narrow projection reads one chunk per row group for each column it
 projects, so its candidate chunk reads multiply by the group count. A
@@ -1580,7 +1584,7 @@ is decoded, on every signal, as the lowest of three bounds:
 - the rows bound, ceil(250,000 x `--shards` / `--batch-rows`) batches,
   enough for every shard to fill one 250,000-row object, plus a quarter
   of it, rounded up, while the depth flush runs (with any target above
-  `1`, derived or given). 32 at the defaults on one shard, 125 on four;
+  `1`, derived or given). 32 at the defaults on one shard, 125 <!-- pin-allow: derived: ceil(250,000 x --shards / --batch-rows) plus a quarter --> on four;
   a rows bound of 1 gives 2 and a rows bound of 2 gives 3, which is why
   a slice just short of the target waits for the next one. The rows of
   one window of exactly the rows bound add up to one target per shard, so
@@ -1593,7 +1597,7 @@ is decoded, on every signal, as the lowest of three bounds:
   host memory when the flag is unset) divided by the estimated object
   bytes of one batch (`--batch-rows` times the first batch's estimated
   bytes per row), and at least 1;
-- the cap, 1,024: a very small
+- the cap, 1,024<!-- pin: const:load.max_derived_pipeline_depth -->: a very small
   `--batch-rows` would otherwise put more than a thousand writes in
   flight.
 
@@ -1624,7 +1628,7 @@ trigger has just emptied writes nothing and counts nothing.
 To read those counts, the loader waits after each submit until the
 shards have merged that batch before it submits the next. That wait is
 bounded by one batch's merge, not by a flush, since a flush runs in a
-task of its own. If the shards have not merged a batch within 30 s on the
+task of its own. If the shards have not merged a batch within 30 s <!-- pin: const:load.settle_timeout --> on the
 loader's clock, the loader stops reading the counts for the rest of the
 load: size flushes then restart no window, so a depth flush can come
 early but never late, and the summary's `depth realign` line and the
@@ -1646,11 +1650,11 @@ acks. `--target-bytes 1` without `--pipeline-depth` gets the derived
 depth, the plain rows bound without the quarter; add `--pipeline-depth 4`
 for a depth of 4.
 
-`--max-flush-delay` defaults to 60s on every signal of a load, not the
+`--max-flush-delay` defaults to 60s <!-- pin: cli:load:--max-flush-delay --> on every signal of a load, not the
 router's 2 s, so at the defaults the size trigger and the depth flush, not
 the age trigger, close objects.
 A buffer that reaches neither the target nor a depth flush flushes on the
-age trigger, or at the end of the input. When two checks 250 ms apart both
+age trigger, or at the end of the input. When two checks 250 ms <!-- pin: const:load.stall_flush_period --> apart both
 find a logs load's decoder waiting for room in `--load-memory-bytes` and
 the bytes charged not lower than at the first, the loader flushes every
 shard buffer early, so a target the budget cannot hold yields smaller
@@ -1658,11 +1662,11 @@ objects rather than a stalled load.
 
 A Strict write whose ack does not arrive within the ack deadline fails
 the load with `timed out waiting for shard ack`. The deadline is the
-larger of 60 s and `--max-flush-delay` plus a margin. The margin is 60 s
-plus the target divided by 100,000,000 bytes per second, the time a
+larger of 60 s <!-- pin: const:load.ack_deadline_floor --> and `--max-flush-delay` plus a margin. The margin is 60 s <!-- pin: const:load.ack_margin_base -->
+plus the target divided by 100,000,000 bytes per second<!-- pin: const:load.encode_bytes_per_second -->, the time a
 flush the age trigger released may spend encoding a target-sized object
 before its PUT starts. At the 60 s default delay the stock
-1,850,000,000 target adds 18.5 s, a 138.5 s deadline; a 7,400,000,000
+1,850,000,000 <!-- pin-allow: derived: 250,000 rows x the first batch's bytes per row --> target adds 18.5 s, a 138.5 s deadline; a 7,400,000,000
 target at `--max-flush-delay 90s` gets 224 s. Only `--target-bytes 1`
 adds nothing, so its deadline stays the delay plus 60 s. A
 `--target-bytes` above 360,000,000,000 is refused whether or not
@@ -1798,10 +1802,10 @@ have resolved, and the failure reports what they made durable.
 
 Unset, the budget is the host's memory (`MemTotal`, or a lower cgroup
 memory limit) less an estimated floor for what batches do not account for:
-128 MiB of process baseline, 32 MiB per read cursor and 72 MiB per
+128 MiB <!-- pin: const:load.memory_baseline --> of process baseline, 32 MiB <!-- pin: const:load.memory_per_read_cursor --> per read cursor and 72 MiB <!-- pin: const:load.memory_per_flush --> per
 concurrent flush (`--shards` x `--max-inflight-flushes`). These are
 estimates from profiling one corpus, not calibrated figures. Where host
-memory cannot be read, the budget falls back to 4 GiB and a warning says
+memory cannot be read, the budget falls back to 4 GiB <!-- pin: const:load.memory_fallback --> and a warning says
 so. A derived budget smaller than one batch, on a small host or under a
 large floor, does not refuse the load: the loader admits one batch at a
 time and prints a warning naming the batch, the budget, its source and the
@@ -1842,7 +1846,7 @@ taken at one read cursor) only bounds the derived `--pipeline-depth`, as
 ### The dynamic-column budget and its warnings
 
 Each RLOG object gives a typed column to the first `max_dynamic_columns`
-(default 1000) distinct `(attribute name, type)` pairs that it holds,
+(default 1000<!-- pin: const:load.max_dynamic_columns -->) distinct `(attribute name, type)` pairs that it holds,
 ordered lexicographically by name. Anything past that budget folds into the
 `attrs_raw` overflow column of the object. An overflowed attribute is
 **still queryable through `attrs['<key>']`**. It gets **no typed column**,
@@ -1855,7 +1859,7 @@ and prints one of two warnings to stderr when they apply:
 - An **overflow** warning when any object crossed the budget. It names the
   count of overflowed `(name, type)` pairs.
 - A distinct **near-cap** warning when nothing overflowed but the widest
-  object reached **90% or more** of `max_dynamic_columns`.
+  object reached **90% <!-- pin: const:load.near_cap_ratio --> or more** of `max_dynamic_columns`.
 
 Both name the same fix. Reduce the number of distinct attribute columns per
 stream (map fewer columns, or split the load so that each object stays under
@@ -1869,7 +1873,7 @@ declare, then query.
 
 ### RLOG compression with `--zstd-level`
 
-`--zstd-level <LEVEL>` (default `3`) sets the zstd level of every page and
+`--zstd-level <LEVEL>` (default `3`<!-- pin: cli:load:--zstd-level -->) sets the zstd level of every page and
 section that the RLOG objects of a logs load compress with zstd.
 
 - It accepts the range of zstd, -131072 to 22. A level outside it is refused
@@ -2127,7 +2131,7 @@ alike. The log ingest flush of a server has three exceptions:
   up to its staleness horizon (60 s) after a change, it can still write the
   earlier key and scope.
 - **An unresolved layout.** A flush that cannot resolve a layout writes the
-  unkeyed default: no sort descriptor, generation 0 and a BLOOM section over
+  unkeyed default: no sort descriptor, generation 0 <!-- pin-allow: no manifest key: the layout generation of an unresolved layout --> and a BLOOM section over
   every string column. Three things make a layout unresolved:
   - a key column that the typed columns of the record do not declare
   - a key that the RLOG writer refuses to record
@@ -2188,7 +2192,7 @@ row, prints a per-row error, and exits non-zero. Batches durable before that
 row stay durable.
 
 A failed flush (an object-store PUT failure) exits non-zero. The loader
-makes five attempts at a data object PUT or a commit record PUT that fails
+makes 5 <!-- pin: const:load.put_attempts --> attempts at a data object PUT or a commit record PUT that fails
 with a retryable error, and then gives up on that flush. It does not retry
 until the flush deadline, as `ravel-server` does by default: the waits
 between the five attempts add up to at most 1.5 s. A failure
@@ -2354,7 +2358,7 @@ The lane's contract:
   whose largest event time is not before that bound fails the load
   (exit 1), naming the batch, the event time and the bound: readers would
   miss its rows (see the readers caveat below). The load command has no
-  `max_ingest_lag` flag, so the lane uses the catalog default of 2 hours;
+  `max_ingest_lag` flag, so the lane uses the catalog default of 2 hours<!-- pin: const:catalog.max_ingest_lag -->;
   a server configured with a
   smaller lag is not visible to the loader.
 - Logs and spans only; `--signal metrics` is refused. Not combinable with
@@ -2366,7 +2370,7 @@ The lane's contract:
 
 Before any object is written, the lane refuses, exiting with code 2, when:
 
-- `--ingest-hour-start` is below unix hour 438288 (2020-01-01T00:00:00Z),
+- `--ingest-hour-start` is below unix hour 438288 <!-- pin: const:load.min_ingest_hour --> (2020-01-01T00:00:00Z),
   the earliest ingest clock the write path accepts;
 - `--ingest-hour-start` is not strictly before the current hour;
 - `start + batches * stride` is not below the current hour, with
@@ -2399,7 +2403,7 @@ is missed by windows that start after it.
 
 `catalog fold --snapshot-part-max-entries <n>` overrides the most entries
 one snapshot part may hold, for that invocation only. The default stays
-250,000 and `0` is
+250,000 <!-- pin: cli:catalog fold:--snapshot-part-max-entries --> and `0` is
 refused. Parts still split at hour boundaries, so with one flush per hour
 on one shard, `--snapshot-part-max-entries 2` folds 24 strided hours into
 12 parts of two hours each. The fold's JSON and human reports name the
@@ -2522,7 +2526,7 @@ raised `--max-ingest-lag`, pass the same value to `export`.
 Nothing on the bucket records what the server was configured with.
 
 The catalog lists ingest-hour buckets from `--start` minus `max_ingest_lag`
-forward, and `export` defaults that lag to the same 2 hours as the server.
+forward, and `export` defaults that lag to the same 2 hours <!-- pin: cli:export:--max-ingest-lag --> as the server.
 The reach-back finds the bucket of a record whose event time falls in a
 later ingest hour than the bucket that it was written into.
 

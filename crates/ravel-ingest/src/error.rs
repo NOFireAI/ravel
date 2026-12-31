@@ -63,16 +63,24 @@ pub enum WriteError {
     SeriesIdCollision(String),
     /// Two points in one shard buffer carried the same `series_id` but one
     /// was scalar and the other was a histogram: a series is one value kind
-    /// for its whole life in a segment (`value_kind`). The batch is rejected fail-loud rather than silently
-    /// picking one kind and dropping the other's points. Not retryable:
-    /// identical input reproduces the same mismatch.
+    /// within a segment (`value_kind`), and one buffer flushes to one segment.
+    /// The shard's batch is rejected fail-loud rather than silently picking
+    /// one kind and dropping the other's points. The rejection is
+    /// deterministic within one buffer window, not across time: a batch of
+    /// one kind that met the other kind in the buffer can succeed when it is
+    /// replayed after the buffer flushes, while a batch that carries both
+    /// kinds itself is rejected in any window. Not retryable, because a
+    /// client must not hot-retry it: until the buffer flushes, the same input
+    /// gets the same answer. The gateway maps it to HTTP 400 / gRPC
+    /// `INVALID_ARGUMENT` ([`Self::is_series_value_kind_mismatch`]).
     #[error("series value-kind mismatch: {0}")]
     SeriesValueKindMismatch(String),
-    /// The router's cached provisioning-record view for this tenant is older
-    /// than the refresh interval `C`, so it fails the flush closed rather than
-    /// route on a view that could have missed a shard-generation activation
-    /// (ADR-0052 section 3). Retryable: once the background refresher re-reads
-    /// the record, the tenant's next write routes on a current view.
+    /// The router's cached provisioning-record view for this tenant is missing,
+    /// or older than the refresh interval `C` and past its grace window, and no
+    /// re-read installed one it can route on, so the
+    /// write is refused rather than routed on a view that could have missed a
+    /// shard-generation activation (ADR-0052 section 3). Retryable: a later
+    /// write starts a new re-read once the read backoff allows one.
     #[error("provisioning view stale: refusing to route on a view older than the refresh interval")]
     StaleProvisioningView,
     /// The process-wide ingest buffer byte budget is at its ceiling
@@ -135,7 +143,12 @@ pub enum WriteError {
     /// single-shard classification the write would otherwise have surfaced;
     /// `durable` carries the commit tokens the successful siblings actually
     /// acked, in shard order, so that durable data is reportable instead of
-    /// being silently discarded by the error return.
+    /// being silently discarded by the error return. The message is `inner`'s
+    /// own, followed by a fixed sentence that part of the request was
+    /// committed.
+    ///
+    /// When several shards fail, `inner` is the first retryable shard error in
+    /// shard order, or the first shard error when none is retryable.
     ///
     /// The router constructs this only when `durable` is non-empty: a failure
     /// that touched no durably-committed sibling still surfaces as the bare
@@ -148,7 +161,7 @@ pub enum WriteError {
     /// exactly as retryable as its `inner` cause ([`Self::is_retryable`]), and
     /// a caller that ignores [`Self::durable_tokens`] behaves exactly as it did
     /// before (the write is still reported as a failure).
-    #[error("{inner}")]
+    #[error("{inner}. Part of this request was committed and is not rolled back.")]
     PartialWrite {
         inner: Box<WriteError>,
         durable: Vec<CommitToken>,
@@ -176,6 +189,19 @@ impl WriteError {
             | WriteError::SeriesIdCollision(_)
             | WriteError::SeriesValueKindMismatch(_) => false,
             WriteError::PartialWrite { inner, .. } => inner.is_retryable(),
+        }
+    }
+
+    /// Whether the cause is [`Self::SeriesValueKindMismatch`], bare or as the
+    /// `inner` of a [`Self::PartialWrite`]. The transports answer it as a
+    /// client error (HTTP 400, gRPC `INVALID_ARGUMENT`; ADR-0716 decision 5).
+    /// The wrapper counts too: a sibling shard's commit does not make the
+    /// refused part acceptable.
+    pub fn is_series_value_kind_mismatch(&self) -> bool {
+        match self {
+            WriteError::SeriesValueKindMismatch(_) => true,
+            WriteError::PartialWrite { inner, .. } => inner.is_series_value_kind_mismatch(),
+            _ => false,
         }
     }
 
@@ -251,15 +277,30 @@ mod tests {
             seq: 5,
             ingest_hour_bucket: 0,
         };
-        // A retryable cause: the wrapper is retryable and surfaces the cause's
-        // own Display, not a new string.
+        // A retryable cause: the wrapper is retryable, and its message starts
+        // with the cause's own and then names the partial commit.
         let retryable = WriteError::PartialWrite {
             inner: Box::new(WriteError::ShardUnavailable),
             durable: vec![token.clone()],
         };
         assert!(retryable.is_retryable());
         assert_eq!(retryable.durable_tokens(), std::slice::from_ref(&token));
-        assert_eq!(retryable.to_string(), "shard actor unavailable");
+        assert_eq!(
+            retryable.to_string(),
+            "shard actor unavailable. Part of this request was committed and is not rolled back."
+        );
+
+        assert!(!retryable.is_series_value_kind_mismatch());
+        let mismatch = WriteError::PartialWrite {
+            inner: Box::new(WriteError::SeriesValueKindMismatch("mixed".into())),
+            durable: vec![token.clone()],
+        };
+        assert!(mismatch.is_series_value_kind_mismatch());
+        assert_eq!(
+            mismatch.to_string(),
+            "series value-kind mismatch: mixed. Part of this request was committed and is not \
+             rolled back."
+        );
 
         // A non-retryable cause makes the wrapper non-retryable too.
         let not_retryable = WriteError::PartialWrite {
@@ -267,6 +308,7 @@ mod tests {
             durable: vec![token],
         };
         assert!(!not_retryable.is_retryable());
+        assert!(!not_retryable.is_series_value_kind_mismatch());
     }
 
     /// Test debt (formal/tla/TRACEABILITY.md, ingest row 2, `AdmitFailClosed`
@@ -307,7 +349,10 @@ mod tests {
             }
 
             fn sleep(&self, _dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-                Box::pin(async {})
+                // Never resolves: a sleep that completes at once makes the shard
+                // actors spin without yielding, which starves the provisioning
+                // read this write waits for.
+                Box::pin(std::future::pending())
             }
         }
 

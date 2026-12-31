@@ -43,6 +43,7 @@ FULL_TOOLS = [
     "ravel_capabilities", "ravel_describe_data", "ravel_find_labels",
     "ravel_explain_query", "ravel_query_sql", "ravel_query_promql",
     "ravel_search_logs", "ravel_get_trace", "ravel_analyze_timeseries",
+    "ravel_correlate_signals",
 ]
 BASELINE_TOOLS = ["ravel_query_sql", "ravel_query_promql", "ravel_capabilities"]
 PROFILES = {"baseline": BASELINE_TOOLS, "full": FULL_TOOLS}
@@ -607,7 +608,8 @@ def retries(calls, envs):
     return out
 
 
-SCAN_BUDGET_TOOLS = {"ravel_query_sql", "ravel_query_promql", "ravel_search_logs", "ravel_get_trace"}
+SCAN_BUDGET_TOOLS = {"ravel_query_sql", "ravel_query_promql", "ravel_search_logs", "ravel_get_trace",
+                     "ravel_correlate_signals"}
 BUDGET_TOOLS = {
     "max_bytes_scanned": SCAN_BUDGET_TOOLS,
     "max_store_requests": SCAN_BUDGET_TOOLS,

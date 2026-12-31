@@ -97,11 +97,13 @@ flowchart LR
    which stays 7: delta needs a keyed deployment. An unkeyed server rejects
    delta with its own text that says so, and does not point the operator
    at an activation command that would refuse. An RSEG 8 object with no delta series is byte-identical
-   to its RSEG 7 form apart from the version field. Retiring the RSEG 7
+   to its RSEG 7 form apart from the version field (and the footer crc32c
+   that covers it; see the RSEG 8 as-built amendment below). Retiring the RSEG 7
    reader is a later release, on a certificate. The producers are the ones
    docs/compatibility.md lists for `rseg` (ingest flush, compaction,
    `maintain migrate`, the erasure rewrite). All of them already read the
-   version from the policy. All of them need one more change: the segment
+   version from the policy (the server-side ones do; `ravel-cli` does not,
+   see the RSEG 8 as-built amendment below). All of them need one more change: the segment
    writer derives `value_kind` from the page variant today (histogram
    page, or not), and its series and run inputs carry no kind, so a
    rewriter that passed a delta series through unchanged would stamp it
@@ -131,7 +133,9 @@ flowchart LR
    `sample_fold.rs` and `dedup_order.rs`) was not verified to key on kind,
    and a cumulative scalar and a delta scalar are both an f64, so the
    query task must make the kind part of the key and pin it with a test
-   that puts both kinds at one timestamp. A retried request carries the same points at the same timestamps,
+   that puts both kinds at one timestamp. (The key as built is series,
+   timestamp and temporality, see the PromQL read path amendment below.)
+   A retried request carries the same points at the same timestamps,
    so a retry changes no query answer; this is the property delta ingest
    needs and the existing dedup already gives it. Two different delta
    values at one `(series, ts)` come from two writers sharing one identity,
@@ -156,7 +160,8 @@ flowchart LR
      samples are delta return a typed Unsupported error. A subquery reduces its
      inner expression to floats on a step grid, which loses the kind and
      can repeat one delta point at several steps; native histograms in a
-     subquery are refused today for the same kind of reason.
+     subquery are refused today for the same kind of reason. (Which delta
+     samples count is in the PromQL evaluation amendment below.)
    - `increase(m[r])`: the sum of the samples in the window, in timestamp
      order. No extrapolation.
    - `rate(m[r])`: that sum divided by the range in seconds.
@@ -173,7 +178,9 @@ flowchart LR
      to a window that mixes floats and histograms. It closes #676 for the
      temporality case only.
    A selector that matches some cumulative and some delta series evaluates
-   each series by its own kind.
+   each series by its own kind. (The answers for `absent_over_time`, for a
+   staleness marker, for two kinds at one timestamp and for a subquery are in
+   the PromQL evaluation amendment below.)
 
 8. **The kind travels with the run, not the series.** One series can hold
    both temporalities inside one window (decision 7), so a single field
@@ -188,6 +195,8 @@ flowchart LR
    so during the rollout slice exchange between a coordinator and a worker
    on different versions is off for every query, with or without delta
    series, and those slices run coordinator-local. Answers stay correct.
+   (The shape of `SeriesData`, the frames a worker sends and the effect on
+   federation are in the PromQL read path amendment below.)
 
 9. **SQL.** The `samples` table gains a `temporality` column (`cumulative`
    or `delta`). Without it a SQL sum over a mixed tenant is silently wrong.
@@ -265,7 +274,8 @@ flowchart LR
   weigh.
 - docs/segment-format.md, docs/compatibility.md (inventory row for 8),
   docs/query-engine.md and the ravel-cli inspectors change with the format
-  task. The format bump carries a changelog fragment naming metrics.
+  task. The format bump carries a changelog fragment naming metrics. What
+  the format task found is in the RSEG 8 as-built amendment below.
 - Migration class A. No rewrite is needed: an RSEG 7 object is valid
   forever under the two-version window and converges by retention and
   rewrite on touch.
@@ -295,3 +305,137 @@ decisions 2 and 3 say, and a later value-encoding ADR takes the next free
 version.
 
 Refs: #5701
+
+## Amendment (2026-12-30, #5716): RSEG 8 as built
+
+<!-- amendment-applies: sections="Decision|Consequences" pointer="RSEG 8 as-built amendment" -->
+
+This is the RSEG 8 as-built amendment. The format task (#5716) built
+decisions 2 and 3 and found four things the text above states wrongly or
+leaves out.
+
+The bytes. Decision 3 says an RSEG 8 object with no delta series is
+byte-identical to its RSEG 7 form apart from the version field. Two byte
+ranges differ: the version byte in the trailer and the footer crc32c, which
+covers it. Nothing else does, in the dense or the sparse form; the test
+`v8_object_without_delta_series_differs_from_v7_only_in_version_field`
+asserts the exact ranges.
+
+The producers. Decision 3 says every `rseg` producer already reads its
+version from the policy. The server-side producers do. `ravel-cli` load,
+compact and migrate install no `sys/compat` policy for metrics and write 7
+after activation, which is the documented rule for a process with no
+policy. A bucket holding both versions reads correctly. `ravel-cli`
+compaction refuses a bucket with an RSEG 8 input rather than write it down.
+
+Parts already compacted. A metrics part compacted at 7 has no production
+path to 8: the background walk never re-encodes parts, and the command
+that does writes 7. Such parts leave by retention. So certifying `rseg` 8,
+the step that lets a later release retire the RSEG 7 reader, waits for
+retention to remove them. Delta ingest does not wait for it: activation is
+enough.
+
+Reads before the query tasks. Until #5718 and #5719 land, a delta series
+is refused and not read as a cumulative one. One refusal point in the
+segment fetcher covers PromQL, alert evaluation, SQL `samples`,
+distributed workers and `ravel-cli export`; the answer is a 422 that names
+the kind. The refusal covers every series the pushed-down matchers select
+in a segment, so a statement can be refused for a delta series it would
+not have returned. Label and series listings, cache warming and exemplar
+reads still list a delta series, because they read no samples. (Since #5718
+the fetcher no longer refuses for PromQL, alert evaluation and distributed
+metric slices, see the PromQL read path amendment below.)
+
+Two gaps are left open as their own issues: an explicit
+`migrate --target-version 8` on a signal with no live data can raise the
+format floor above what a policy-less writer writes, and the erasure
+rewrite does not refuse an input above the version it writes.
+
+## Amendment (2026-12-31, #5718): the PromQL read path as built
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-30, #5716): RSEG 8 as built" pointer="PromQL read path amendment" -->
+
+This is the PromQL read path amendment. The task that carries temporality
+through the metrics read path (#5718) settled three points.
+
+Where a delta series is refused. The RSEG 8 as-built amendment above says one
+refusal point in the segment fetcher covers every reader. That now holds only
+for SQL `samples`, `ravel-cli export` and the other callers of the public
+sample fetches. PromQL queries, alert evaluation and distributed metric slices
+fetch delta samples tagged as such, and the PromQL evaluator refuses each
+window that holds one, with the same 422. A query over a delta series whose
+windows hold no delta sample is answered. #5719 replaces that refusal with
+decision 7. (It has, see the PromQL evaluation amendment below.)
+
+The dedup key (decision 5). It is series, timestamp and temporality, within
+each channel: scalar samples and native histograms are still merged apart
+(ADR-0716), so the key names temporality and not the four-valued kind. The
+rule is in `crates/ravel-segment/src/merge/`, the one merge implementation, for
+the k-way merge and for the streaming fold. The order that picks a winner
+inside one key does not change. `ravel_promql::series_merge::merge_series`,
+which a rollup builder calls, still refuses a delta run.
+
+The shape (decision 8). A series holds one vector of samples in timestamp
+order, the cumulative sample first where both share a timestamp, plus
+temporality runs that name each index where the temporality changes. The runs
+are empty when every sample is cumulative. A worker sends one frame per series
+and fetched run, each of one temporality, and not one frame per `(series,
+kind)`; the coordinator folds them into one series.
+
+The protocol version is 6. Decision 8 says that slices between versions run
+coordinator-local and answers stay correct. That is true inside one cluster. A
+query federated to a cluster on another protocol version has no local
+fallback: it fails with a retryable 503, or returns a partial result with a
+warning under `skip-unavailable`, until both clusters run the same version.
+
+Refs: #5718
+
+## Amendment (2026-12-31, #5719): PromQL evaluation as built
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-31, #5718): the PromQL read path as built" pointer="PromQL evaluation amendment" -->
+
+This is the PromQL evaluation amendment. #5719 replaced the evaluator's refusal
+with decision 7. PromQL queries and alert evaluation answer over a delta series;
+SQL `samples` and `ravel-cli export` still refuse it. Decision 7 left four points
+open, settled here.
+
+`absent_over_time` over a window that holds both kinds. The rule "no result for
+that series" is for functions that reduce a series. `absent_over_time` asks
+whether the window holds any sample, and it does, so it does not report 1 and
+raises no warning.
+
+Staleness markers. They are dropped before the kind of a window is decided, so a
+marker written under the other kind does not make a window mixed. For an instant
+selector, a marker beside a live sample of the other kind at one timestamp is
+dropped too. A timestamp that holds only markers and is the most recent one
+makes the series absent, whatever kind they were written under, as for a
+cumulative series.
+
+Instant selectors. The answer is the stored value of the most recent sample in
+the lookback, whatever its kind. Older samples of the other kind do not matter,
+so the warning of a mixed window is not raised for them. When the most recent
+timestamp holds a live sample of each kind, the series has no result and the
+mixed-window warning names it. The rule that picks the largest value bits among
+samples at one timestamp applies within one kind. Native histograms follow the
+same rule.
+
+Subqueries. "Whose inner samples are delta" means that evaluating the inner
+expression found a live delta sample inside a window it used: the lookback of an
+instant selector, also when the sample served from it is cumulative, or the range
+of a range selector. The check is made when a window is used and not when
+samples are fetched, because a range query fetches once for many steps. It
+covers the whole inner expression, so `rate(max_over_time(m[5m])[1h:1m])` is
+refused over a delta series as `rate(m[1h:1m])` is. The rule refuses no other
+function. A subquery over native histograms stays refused for its own reason.
+
+Warnings. One query names at most 10 series, the first in label order, and one
+more warning counts the others, so that a fleet that switches temporality does
+not put a warning per series in every response.
+
+The rule applies within floats and within native histograms. A window in which
+one series has floats and native histograms is evaluated as before (#676),
+whatever their temporality.
+
+No ingest path writes a delta series yet: #5717 and #5720 wire that.
+
+Refs: #5719

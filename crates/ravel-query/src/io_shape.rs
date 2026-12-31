@@ -212,7 +212,7 @@ pub enum PlanClass {
     /// narrowed the set (or none was possible for this query shape).
     ExhaustiveScan,
     /// The lane's own resolve carries no signal this crate can use to tell
-    /// a pruned fetch from a full scan (the log lane's `resolve_bounded`
+    /// a pruned fetch from a full scan (the log lane's `resolve_unadmitted`
     /// call always passes `name_filter: None`, so `Snapshot::segments_pruned`
     /// is structurally always 0 for it, regardless of whether the resolved
     /// window is actually narrow). Reporting `ExhaustiveScan` here would be

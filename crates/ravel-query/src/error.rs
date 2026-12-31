@@ -191,3 +191,20 @@ pub enum QueryError {
     )]
     AllocationRefused { requested: u64 },
 }
+
+impl From<ravel_segment::merge::RunMergeError> for QueryError {
+    fn from(e: ravel_segment::merge::RunMergeError) -> Self {
+        use ravel_segment::merge::RunMergeError as E;
+        match e {
+            E::NonMonotonicSamples { prev, next } => QueryError::NonMonotonicSamples { prev, next },
+            E::PrioritySampleCountMismatch {
+                priorities,
+                samples,
+            } => QueryError::PrioritySampleCountMismatch {
+                priorities,
+                samples,
+            },
+            E::TooManySamples { count, max } => QueryError::TooManySamples { count, max },
+        }
+    }
+}

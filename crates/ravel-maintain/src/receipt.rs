@@ -16,7 +16,7 @@
 //! # Attributes
 //!
 //! Every value is a string. `<table>` is one of `samples`, `logs`, `spans`,
-//! `alerts` and `audit`, and `<phase>` one of `resolve`, `plan`, `probe`,
+//! `alerts`, `audit` and `exemplars`, and `<phase>` one of `resolve`, `plan`, `probe`,
 //! `scan`, `keyIndex` and `fetch`, so the set of key names is closed.
 //!
 //! A receipt may add:
@@ -333,15 +333,17 @@ pub enum ReceiptTable {
     Spans,
     Alerts,
     Audit,
+    Exemplars,
 }
 
 impl ReceiptTable {
-    pub const ALL: [ReceiptTable; 5] = [
+    pub const ALL: [ReceiptTable; 6] = [
         ReceiptTable::Samples,
         ReceiptTable::Logs,
         ReceiptTable::Spans,
         ReceiptTable::Alerts,
         ReceiptTable::Audit,
+        ReceiptTable::Exemplars,
     ];
 
     pub fn name(self) -> &'static str {
@@ -351,6 +353,7 @@ impl ReceiptTable {
             ReceiptTable::Spans => "spans",
             ReceiptTable::Alerts => "alerts",
             ReceiptTable::Audit => "audit",
+            ReceiptTable::Exemplars => "exemplars",
         }
     }
 

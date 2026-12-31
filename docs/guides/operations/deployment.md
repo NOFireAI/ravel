@@ -90,7 +90,7 @@ A transient store error on this read is not a refusal. A transient store
 error is a timeout, a throttle (a 429 or 503 answer) or another error the
 store marks retryable, such as a dropped connection. The server retries it,
 like every other store read that startup refuses on, and logs one warning
-per retry. `--startup-store-deadline` (default `15s`, measured from process
+per retry. `--startup-store-deadline` (default `15s`<!-- pin: server:--startup-store-deadline -->, measured from process
 start) bounds the retries, not a read's first attempt. The first attempt runs
 until it answers or the store's own request timeout (20 s by default) and
 retries give up, so a slow but healthy store still starts. Each retry runs
@@ -680,7 +680,7 @@ shard-actor death on either pipeline condemns the shard immediately. See
 
 **Store reachability.** This condition recovers without operator action. Each
 process runs one background probe that reads the fixed `sys/tenancy` object
-every `--store-probe-interval`. The default is `30s`, with jitter so that
+every `--store-probe-interval`. The default is `30s`<!-- pin: server:--store-probe-interval -->, with jitter so that
 replicas do not probe in lockstep.
 
 - After **four consecutive** failed probes, `/readyz` and its Prometheus
@@ -719,7 +719,7 @@ nothing consumes `/readyz`:
 
 On SIGTERM the server first flips readiness to draining. Then it flushes and
 joins every ingest shard actor, and exits. `--shutdown-timeout` (default
-`25s`) bounds the drain.
+`25s`<!-- pin: server:--shutdown-timeout -->) bounds the drain.
 
 The drain protects buffered-mode ingest data on a rolling update. If the
 process is killed before the drain finishes, the unflushed buffers are lost.
@@ -865,15 +865,21 @@ records it rejects, which worker owns which maintenance unit, and the
 compaction claims this process holds. No other listener serves that route.
 
 The listener is plain HTTP and takes no credential. Anyone who can reach the
-address can read the answer, and the answer names process ids, fragment
-endpoints and tenant hashes. Where you bind it is the only access control:
+address can read the answer. The answer names process ids, fragment endpoints
+and tenant hashes. It also shows, per process, the release that the process
+runs and the address set with `--advertise-address`. Where you bind the
+listener is the only access control:
 
 - Bind it to loopback when the reader runs on the same host.
-- Otherwise bind it to an address that only operators reach, and restrict it
-  with a firewall rule or a network policy. In Kubernetes the pod has to bind
-  a non-loopback address for another pod to reach it, so the policy is what
-  protects it. See
+- In Kubernetes, bind it to loopback in the pod and read it through
+  `kubectl port-forward`. On a cluster that the operator manages,
+  `spec.adminListener.port` does this on the gateway, query and maintain pods.
+  See
   [the Kubernetes guide](../kubernetes.md#cluster-status-and-the-admin-listener).
+- Otherwise bind it to an address that only operators reach, and restrict it
+  with a firewall rule or a network policy. A pod whose listener other pods
+  read has to bind a non-loopback address, so there the policy is what protects
+  it. The operator has no field for that address.
 - Do not publish it through the load balancer, Service or Ingress that carries
   tenant traffic.
 
@@ -884,11 +890,49 @@ same family and either is unspecified, such as `0.0.0.0:9000` and
 `127.0.0.1:9000`. An IPv4 address and an IPv6 address on one port, such as
 `127.0.0.1:9000` and `[::]:9000`, pass this check and are left to the bind.
 
+The check compares the addresses as configured, so it also refuses an overlap
+with a listener that the process's mode does not bind. `--listen-grpc`
+defaults to `127.0.0.1:4317`, so `--admin-listener 0.0.0.0:4317` is refused
+even in a mode that opens no gRPC listener. Pick another port, or move the
+unused flag off it.
+
 The handler answers from memory and issues no object-store request, so a
 reader that polls it adds no storage cost.
 
 What a process can answer depends on its mode. See
 [limits of the cluster view](maintenance.md#limits-of-the-cluster-view).
+
+### The address a process reports
+
+Each answer is one process's view, so you often want to ask a second process
+next. `--advertise-address <HOST[:PORT]>` tells readers where that process is.
+Set it on each process to the host and port at which an operator reaches that
+process's admin listener, for example the pod's own DNS name or the host's
+internal name. Here `10.20.0.7` is an address that only operators reach:
+
+```sh
+ravel-server --mode maintain ... \
+  --admin-listener 10.20.0.7:4320 --advertise-address maintain-0.internal:4320
+```
+
+- The flag is unset by default, every mode accepts it, and there is no
+  fallback. Without it no address is reported: the bind address is not used,
+  because `0.0.0.0` or `127.0.0.1` tells another host nothing.
+- The value is shown and not dialed. It opens no listener and changes no
+  routing or ownership.
+- A host without a port is reported without one. The process does not add the
+  port of its admin listener.
+- Startup refuses a wildcard address, port 0, and a value longer than 255
+  bytes.
+- When the listener binds loopback and you read it through
+  `kubectl port-forward`, no host and port reaches it from outside. Leave the
+  flag unset, or set the pod's name so that a row says which pod to forward to.
+
+A process that runs the maintenance loop writes the address into its record
+under `sys/maintain/workers/`, so the other maintaining processes and
+`ravel-cli cluster status` show it. Any principal that can read that prefix can
+read it. A process that does not run the loop reports the address in the
+`responder` section of its own answer only.
 
 <a id="the-dedicated-fragment-listener"></a>
 
@@ -1023,8 +1067,29 @@ The public gRPC listener keeps the client Flight SQL surface:
 A coordinator dials each worker's advertised `fragment_endpoint` over TLS, on
 both lanes. A worker advertises its dedicated listener there.
 
-Startup refuses a `--fragment-listener` address equal to `--listen-http`,
-`--listen-grpc` or `--mtls-listener`, so the surfaces always stay separate.
+Startup refuses a `--fragment-listener`, `--mtls-listener` or
+`--listen-health` address that collides with another listener. Each is
+compared with `--listen-http` and `--listen-grpc`, and the three are compared
+with each other. Two addresses on the same non-zero port collide in these
+cases:
+
+- **They are equal.** Startup refuses this in every mode, including beside a
+  `--listen-grpc` address that the process does not bind.
+- **They overlap.** Both are of one family and either is unspecified, such as
+  `0.0.0.0:9000` and `127.0.0.1:9000`. Startup refuses this only when the
+  process binds both listeners.
+
+Every mode binds `--listen-http`. The process binds `--listen-grpc` in these
+modes:
+
+| Mode | Binds `--listen-grpc` |
+| --- | --- |
+| `all`, `gateway` | Yes |
+| `query` | With `--distributed-query`, or in a build that serves Flight SQL, as the published image does |
+| `maintain` | No |
+
+An IPv4 address and an IPv6 address on one port pass this check and are left
+to the bind.
 
 ### TLS on the fragment listener
 
@@ -1217,6 +1282,12 @@ therefore send each other no slices on either lane. Those slices run
 coordinator-local. The fleet loses parallelism for that deploy, and results do
 not change. After every node runs the new release, fan-out resumes.
 
+A later release moves the version from 5 to 6, when a frame starts to carry the
+temporality of its samples. The rolling deploy onto that release behaves the
+same way between nodes on version 5 and nodes on version 6: no slices between
+them on either lane, coordinator-local slices, the same results, and fan-out
+again once every node runs the new release.
+
 ## Federating to a remote cluster
 
 `--remote-cluster` points this coordinator at another Ravel cluster's fragment
@@ -1239,10 +1310,11 @@ its bound is treated as unavailable. That fails the query unless the remote
 has `skip-unavailable`.
 
 Federation requests carry the `queryfrag` protocol version, and a remote
-refuses a request on another version. The release that moved the version from
-4 to 5 therefore splits federation until both clusters run the same release.
-A cluster on that release and a remote on an earlier one fail every federated
-query with a `Federation` error that names the remote. For a remote with
+refuses a request on another version. A release that moves the version, from 4
+to 5 or from 5 to 6, therefore splits federation until both clusters run the
+same version. Until then a cluster and a remote on different versions fail
+every federated query with a retryable 503, whose message does not name the
+remote. For a remote with
 `skip-unavailable`, the query skips the remote with a partial-coverage
 warning.
 
@@ -1364,9 +1436,9 @@ the GitHub Container Registry on every `vX.Y.Z` release tag, for
 an SBOM and build provenance.
 
 ```sh
-docker pull ghcr.io/nofireai/ravel-server:0.40.0
-docker pull ghcr.io/nofireai/ravel-operator:0.40.0
-docker pull ghcr.io/nofireai/ravel-ingest-router:0.40.0
+docker pull ghcr.io/nofireai/ravel-server:0.41.0
+docker pull ghcr.io/nofireai/ravel-operator:0.41.0
+docker pull ghcr.io/nofireai/ravel-ingest-router:0.41.0
 ```
 
 | Tag | Moves? |
@@ -1375,7 +1447,7 @@ docker pull ghcr.io/nofireai/ravel-ingest-router:0.40.0
 | `X.Y`, `X`, `latest` | Yes, to the newest matching release. |
 | `@sha256:...` digest | Never. Pin by digest when you need an immutable reference. |
 
-The quickstart pins `ghcr.io/nofireai/ravel-server:0.40.0`; set `RAVEL_IMAGE`
+The quickstart pins `ghcr.io/nofireai/ravel-server:0.41.0`; set `RAVEL_IMAGE`
 to override it.
 
 ### Verifying signatures
@@ -1387,12 +1459,12 @@ no pre-shared key:
 
 ```sh
 cosign verify \
-  --certificate-identity 'https://github.com/NOFireAI/ravel/.github/workflows/publish-images.yml@refs/tags/v0.40.0' \
+  --certificate-identity 'https://github.com/NOFireAI/ravel/.github/workflows/publish-images.yml@refs/tags/v0.41.0' \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/nofireai/ravel-server:0.40.0
+  ghcr.io/nofireai/ravel-server:0.41.0
 ```
 
-Replace `v0.40.0` and `0.40.0` with the release you verify. The tag in
+Replace `v0.41.0` and `0.41.0` with the release you verify. The tag in
 `--certificate-identity` must be the exact tag that produced the image.
 
 ## Background

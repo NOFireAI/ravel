@@ -1589,7 +1589,7 @@ impl Catalog {
     /// constant-memory form: the raw delivery sequence never decreases, a
     /// repeat re-delivers the last key delivered, and anything below it is a
     /// typed order violation.
-    async fn guarded_list_all(
+    pub(crate) async fn guarded_list_all(
         &self,
         tenant: &TenantHash,
         prefix: &str,
@@ -1784,6 +1784,15 @@ impl Catalog {
         match &self.fold_store {
             Some(fold) if IN_FOLD.try_with(|()| ()).is_ok() => fold.as_ref(),
             _ => self.store.as_ref(),
+        }
+    }
+
+    /// [`Catalog::store`] as an owned handle, for work a fold moves to another
+    /// thread: the task-local that picks the handle is not set there.
+    pub(crate) fn store_handle(&self) -> Arc<dyn ObjectStoreBackend> {
+        match &self.fold_store {
+            Some(fold) if IN_FOLD.try_with(|()| ()).is_ok() => Arc::clone(fold),
+            _ => Arc::clone(&self.store),
         }
     }
 
@@ -8262,6 +8271,7 @@ mod tests {
             folder_id: Uuid::new_v4().into_bytes().to_vec(),
             created_unix_ns: 0,
             shard_generation_count: 1,
+            rollups: None,
         }
         .into()
     }
@@ -10224,6 +10234,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -10324,6 +10335,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 2,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         inner
@@ -13267,6 +13279,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -13438,6 +13451,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -13694,6 +13708,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -15631,6 +15646,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         // Fields 11 and 13 are `reserved` (ADR-1413 decision 6, #1600) and have
         // no struct field to set; wire-inject them raw so this HEAD is exactly
@@ -15840,6 +15856,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -15987,6 +16004,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         // Field 13 no longer exists on the generated struct, so a stale
         // whole-tenant ref (as an old, pre-#1600 HEAD would carry) is
@@ -16155,6 +16173,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = crate::snapshot_format::encode_head(&head).expect("encode head");
         store
@@ -16353,6 +16372,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let stale_field_13 = ravel_proto::catalog::v1::SnapshotColumnStatsPartRef {
             key: v2_key.clone(),
@@ -16546,6 +16566,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let stale_field_11 = ravel_proto::catalog::v1::SnapshotColumnStatsPartRef {
             key: v1_key.clone(),

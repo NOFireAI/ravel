@@ -1641,6 +1641,7 @@ impl ravel_query::distrib::proto::series_fetch_server::SeriesFetch for MockWorke
 fn series_frame(series_id: [u8; 16]) -> pb::FetchResponse {
     pb::FetchResponse {
         frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: series_id.to_vec(),
             labels: vec![pb::Label {
                 name: "__name__".to_string(),
@@ -3990,26 +3991,42 @@ mod sql_slices {
             "the only slice location is the worker's dedicated listener, over https"
         );
 
-        // The heartbeat record names the dedicated listener and nothing else:
-        // its fields are exactly these four plus the record MAC (ADR-1918),
-        // and the public gRPC address appears in no record.
+        // The heartbeat record names the dedicated listener and no other
+        // address: its fields are exactly these four plus the record MAC
+        // (ADR-1918) and the information block with its own MAC (ADR-5812),
+        // which holds no address, and the public gRPC address appears in no
+        // record.
+        fn keys(object: &serde_json::Value) -> HashSet<&str> {
+            object
+                .as_object()
+                .expect("a JSON object")
+                .keys()
+                .map(String::as_str)
+                .collect()
+        }
         let records = heartbeat_objects(&shared).await;
         assert_eq!(records.len(), 2, "one record per process: {records:?}");
         for record in &records {
-            let fields: HashSet<&str> = record
-                .as_object()
-                .expect("a record is a JSON object")
-                .keys()
-                .map(String::as_str)
-                .collect();
             assert_eq!(
-                fields,
+                keys(record),
                 HashSet::from([
                     "process_id",
                     "fragment_endpoint",
                     "protocol_version",
                     "started_unix_ns",
-                    "mac"
+                    "mac",
+                    "info",
+                    "info_mac"
+                ]),
+                "{record}"
+            );
+            assert_eq!(
+                keys(&record["info"]),
+                HashSet::from([
+                    "info_version",
+                    "build_version",
+                    "mode",
+                    "process_started_unix_ns"
                 ]),
                 "{record}"
             );

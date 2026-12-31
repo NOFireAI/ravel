@@ -22,7 +22,7 @@
 //!    `Signal::Audit` for `audit`, in that order, and `Signal::Metrics` alone
 //!    for a statement naming none. The HTTP statement path
 //!    ([`SqlExecutor::execute_accounted`], [`SqlExecutor::explain_accounted`])
-//!    runs a statement naming several of the five tables, one lane each
+//!    runs a statement naming several of the six signal tables, one lane each
 //!    (ADR-2904 decision 1). Its `min_commit_token`s are admitted before any
 //!    catalog request ([`admit_http_tokens`], ADR-2904 decision 3): each one
 //!    is assigned to exactly one lane, by its table qualifier or, on a
@@ -173,6 +173,7 @@ use crate::config::SqlConfig;
 use crate::cost::{estimate_logs_cost, estimate_metrics_cost, estimate_spans_cost};
 use crate::declared::{DeclaredColumn, DeclaredColumnSource, default_declared_source};
 use crate::error::SqlError;
+use crate::exemplars_provider::ExemplarsTableProvider;
 use crate::ipcrypt_udf::{IpcryptDeployment, SessionPrincipal, SqlCapabilities};
 use crate::logs_provider::LogsTableProvider;
 use crate::logs_pushdown::{extract_logs, prune_is_rewrite_neutral};
@@ -192,8 +193,8 @@ use crate::pushdown::extract;
 use crate::result_digest::PlanStability;
 use crate::scan_budget::EnforcedBudgets;
 use crate::session::{
-    LOGS_TABLE, REWRITE_ONLY_AGGREGATES, SAMPLES_TABLE, SessionTable, SpillDecision,
-    build_bucket_retry_session, build_session_with_tables,
+    EXEMPLARS_TABLE, LOGS_TABLE, REWRITE_ONLY_AGGREGATES, SAMPLES_TABLE, SessionTable,
+    SpillDecision, build_bucket_retry_session, build_session_with_tables,
 };
 use crate::spans_fetcher::SpanSegmentFetcher;
 use crate::spans_provider::SpansTableProvider;
@@ -211,7 +212,7 @@ use crate::validate::{
     validate_query,
 };
 
-/// Which of the five v1 tables (and thus which `Signal`) a query targets, or
+/// Which of the six signal tables (and thus which `Signal`) a query targets, or
 /// whether it reads Parquet tables instead (ADR-2040).
 /// A closed enum rather than `Signal` directly: `Signal` carries a `Profiles`
 /// variant the SQL surface has no table for, and the executor must never
@@ -230,6 +231,9 @@ pub enum TargetSignal {
     /// The `audit` table, resolved against `Signal::Audit` (ADR-1101
     /// decision 1).
     Audit,
+    /// The `exemplars` table, resolved against `Signal::Metrics` (ADR-5697
+    /// decision 5) as a lane of its own beside `samples`.
+    Exemplars,
     /// Only Parquet tables of the caller's tenant (ADR-2040), resolved from
     /// their manifests rather than from a signal's catalog.
     Parquet,
@@ -240,7 +244,7 @@ impl TargetSignal {
     /// tables, which have no catalog.
     fn signal(self) -> Option<Signal> {
         match self {
-            TargetSignal::Metrics => Some(Signal::Metrics),
+            TargetSignal::Metrics | TargetSignal::Exemplars => Some(Signal::Metrics),
             TargetSignal::Logs => Some(Signal::Logs),
             TargetSignal::Spans => Some(Signal::Spans),
             TargetSignal::Alerts => Some(Signal::Alerts),
@@ -261,12 +265,13 @@ pub(crate) struct StatementTables {
 
 /// The order a statement's signal tables are resolved, planned and reported
 /// in (ADR-2904 decision 2).
-pub(crate) const SIGNAL_LANE_ORDER: [TargetSignal; 5] = [
+pub(crate) const SIGNAL_LANE_ORDER: [TargetSignal; 6] = [
     TargetSignal::Metrics,
     TargetSignal::Logs,
     TargetSignal::Spans,
     TargetSignal::Alerts,
     TargetSignal::Audit,
+    TargetSignal::Exemplars,
 ];
 
 impl StatementTables {
@@ -498,7 +503,7 @@ fn quoted_qualifier(qualifier: &str) -> String {
 /// Refuse a statement that reads two or more tables and declares a relation
 /// alias, derived-table alias or CTE name equal to a table name (ADR-2904,
 /// LIKE-scope amendment). The reserved names are the statement's other tables
-/// plus all five signal table names: [`referenced_base_tables`] drops a CTE's
+/// plus all six signal table names: [`referenced_base_tables`] drops a CTE's
 /// name from the tables it reports, so a CTE named `logs` reads as a statement
 /// that does not name `logs` and is only caught by reserving the name itself.
 /// The LIKE rewrite in a multi-table session trusts a `logs` qualifier to name
@@ -894,8 +899,8 @@ pub struct SqlRequest {
     /// server's configured ceilings (ADR-1374 decision 3, prerequisite 1).
     /// `None` runs under the server config unchanged.
     ///
-    /// Every signal table's scan (`samples`, `logs`, `spans`, `alerts` and
-    /// `audit`) checks the effective `max_bytes_scanned` and
+    /// Every signal table's scan (`samples`, `logs`, `spans`, `alerts`,
+    /// `audit` and `exemplars`) checks the effective `max_bytes_scanned` and
     /// `max_store_requests` against the statement total, summed over every
     /// table the statement reads, each time one of its segment reads
     /// completes, and refuses with the same typed errors as the server
@@ -1062,6 +1067,12 @@ pub struct SqlStats {
     /// scan in the plan. Counted with or without a TopK; zero for a
     /// statement on the whole-segment fast path, which publishes no unit.
     pub unplanned_segments_opened: u64,
+    /// Segments in the first wave each logs scan chose (ADR-5480, first wave
+    /// amendment): each scan's `first_wave_segments` counter, summed over
+    /// every logs scan in the plan. It is the width of the wave, not a count
+    /// of segments opened: a limit can fill before every partition has opened
+    /// its wave segment. A scan with no wave adds 0.
+    pub first_wave_segments: u64,
     /// What the wanted-bytes rule decided and measured over the successful
     /// attempt's logs scans (ADR-2677, wanted-bytes amendment). The GETs it
     /// issued are in [`ScanWireSplit::wanted`].
@@ -1525,6 +1536,7 @@ struct BlockCounts {
     threshold_units_fetched: u64,
     threshold_units_decoded: u64,
     unplanned_segments_opened: u64,
+    first_wave_segments: u64,
     wanted_bytes: crate::WantedBytesStats,
     plan_route: LogsPlanRoute,
     scan_wire: ScanWireSplit,
@@ -1560,21 +1572,24 @@ struct BlockCounts {
 /// `segments_pruned_by_stats` / `blocks_skipped_by_threshold` /
 /// `segments_skipped_by_threshold` / `blocks_skipped_before_fetch` /
 /// `threshold_units_fetched` / `threshold_units_decoded` /
-/// `segments_unplanned` / the eight [`LogsPlanRoute`] names /
-/// `threshold_unit_wire_bytes` /
+/// `segments_unplanned` / `first_wave_segments` / the twelve
+/// [`LogsPlanRoute`] names / `threshold_unit_wire_bytes` /
 /// `threshold_unit_get_requests` / `unplanned_wire_bytes` /
-/// `unplanned_get_requests` / `int_values_buffers` /
+/// `unplanned_get_requests` / the five [`WantedReads`] names / the nine
+/// [`crate::WantedBytesStats`] names / `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
 /// `contains_cells_tested` / `str_cells_validated` /
 /// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
-/// scan's `histogram_series_skipped`. Only `LogsScanExec` publishes the first
-/// thirty names (crate::logs_scan) and only `RsegScanExec` the last
-/// (crate::scan), so each sum is that scan's total however the optimizer
-/// nested it, and a plan carrying neither scan contributes nothing. The
-/// `segments_pruned_by_key_index` and `blocks_pruned_by_key_index` sums come
-/// from both `SpansScanExec` (crate::spans_scan) and `LogsScanExec` the same
-/// way, and the `segments_answered_from_stamp` and
+/// scan's `histogram_series_skipped`. `LogsScanExec` (crate::logs_scan)
+/// publishes the first forty-nine names, alone but for `rowpath_batches` and
+/// `columnar_batches`, and only `RsegScanExec` the last (crate::scan), so each
+/// sum is its scans' total however the optimizer nested them, and a plan
+/// carrying none of them contributes nothing. The `rowpath_batches`,
+/// `columnar_batches`, `segments_pruned_by_key_index` and
+/// `blocks_pruned_by_key_index` sums come from both `SpansScanExec`
+/// (crate::spans_scan) and `LogsScanExec` the same way, and the
+/// `segments_answered_from_stamp` and
 /// `segments_answered_from_cstat` sums from `MetadataOnlyExec`
 /// (crate::metadata_agg) alone. Reads the counters the nodes already
 /// maintain rather than counting a second time.
@@ -1606,6 +1621,7 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.threshold_units_fetched += sum("threshold_units_fetched");
         counts.threshold_units_decoded += sum("threshold_units_decoded");
         counts.unplanned_segments_opened += sum("segments_unplanned");
+        counts.first_wave_segments += sum("first_wave_segments");
         counts.plan_route = LogsPlanRoute {
             sub_bound_segments: counts.plan_route.sub_bound_segments
                 + sum(crate::logs_scan::METRIC_SUB_BOUND_SEGMENTS),
@@ -1679,13 +1695,13 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
 
 /// The event-time column [`SqlRequest::row_window`] filters each table on.
 ///
-/// One column per table, not a guess: `samples` and `logs` both carry `ts`,
-/// a span's event time is its `start_ts` (`end_ts` is when it finished), and
-/// the two RLOG-backed tables carry `ts_ns`. All five are
+/// One column per table, not a guess: `samples`, `logs` and `exemplars` carry
+/// `ts`, a span's event time is its `start_ts` (`end_ts` is when it finished), and
+/// the two RLOG-backed tables carry `ts_ns`. All six are
 /// `Timestamp(Nanosecond, None)`, so one literal type serves them all.
 fn window_ts_column(target: TargetSignal) -> Option<&'static str> {
     match target {
-        TargetSignal::Metrics | TargetSignal::Logs => Some("ts"),
+        TargetSignal::Metrics | TargetSignal::Logs | TargetSignal::Exemplars => Some("ts"),
         TargetSignal::Spans => Some("start_ts"),
         TargetSignal::Alerts | TargetSignal::Audit => Some("ts_ns"),
         TargetSignal::Parquet => None,
@@ -1856,7 +1872,7 @@ pub struct ExplainReport {
     /// The signal the validated statement targets, chosen from its `FROM`
     /// clause the same way execution chooses it: for a statement naming
     /// several signal tables, the first it names in the order `samples`,
-    /// `logs`, `spans`, `alerts`, `audit`.
+    /// `logs`, `spans`, `alerts`, `audit`, `exemplars`.
     pub target: TargetSignal,
     /// The effective result schema, declared typed columns (ADR-0090)
     /// included.
@@ -2025,7 +2041,8 @@ impl From<PhaseAccountingSnapshot> for PhaseCosts {
 /// (the memory pool's peak report, which no rendered field carries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignalStats {
-    /// The table name: `samples`, `logs`, `spans`, `alerts` or `audit`.
+    /// The table name: `samples`, `logs`, `spans`, `alerts`, `audit` or
+    /// `exemplars`.
     pub table: &'static str,
     /// Segments this table's resolve returned, of every origin. The entries
     /// sum to [`SqlStats::segments`].
@@ -2123,7 +2140,11 @@ fn signal_stats(
 fn unbounded_estimate_components(target: TargetSignal) -> Vec<&'static str> {
     match target {
         TargetSignal::Metrics => Vec::new(),
-        TargetSignal::Logs | TargetSignal::Spans | TargetSignal::Alerts | TargetSignal::Audit => {
+        TargetSignal::Logs
+        | TargetSignal::Spans
+        | TargetSignal::Alerts
+        | TargetSignal::Audit
+        | TargetSignal::Exemplars => {
             vec!["estimated_decompressed_bytes"]
         }
         // `parquet::estimate_cost` fills `estimated_requests` and
@@ -3493,6 +3514,7 @@ impl SqlExecutor {
                     stats.threshold_units_fetched = blocks.threshold_units_fetched;
                     stats.threshold_units_decoded = blocks.threshold_units_decoded;
                     stats.unplanned_segments_opened = blocks.unplanned_segments_opened;
+                    stats.first_wave_segments = blocks.first_wave_segments;
                     stats.wanted_bytes = blocks.wanted_bytes;
                     stats.plan_route = blocks.plan_route;
                     stats.int_values_buffers = blocks.int_values_buffers;
@@ -4469,6 +4491,16 @@ impl SqlExecutor {
                         }
                         SessionTable::Metrics(Arc::new(provider))
                     }
+                    TargetSignal::Exemplars => SessionTable::Exemplars(Arc::new(
+                        ExemplarsTableProvider::new(
+                            snapshot,
+                            tenant_hash,
+                            self.fetcher.clone(),
+                            &config.engine,
+                            phase_accounting.lane(signal).clone(),
+                        )
+                        .with_scan_budget(phase_accounting.scan_budget(signal, &config.engine)),
+                    )),
                     // The declared typed attribute columns (ADR-0090) resolved once per
                     // plan are installed on the logs provider here; they widen the
                     // table's schema and are consumed only by this provider. Every
@@ -5276,19 +5308,34 @@ impl SqlExecutor {
         // prune, exactly as before, and pruning itself already degrades
         // safely when postings are absent or unusable.
         // A statement with no SQL text derives no filter and is not pruned.
-        // Only the metrics snapshot has a `__name__` postings index, so only
-        // the `samples` lane is resolved with the filter, and the filter is
-        // derived from the `samples` scans alone. A statement that also names
+        // Only a metrics snapshot has a `__name__` postings index, so only the
+        // `samples` and `exemplars` lanes are resolved with a filter, each
+        // derived from the scans of its own table. A statement that also names
         // a Parquet table derives none: a table's schema is known only once
         // its footers are read at plan time, so the throwaway session cannot
-        // plan it here, and the `samples` lane resolves unpruned.
-        let name_filter = match statement.sql() {
-            Some(sql) if lanes.contains(&TargetSignal::Metrics) => {
-                self.pushed_down_name_filter(tenant_hash, capabilities, sql, &lanes)
-                    .await
+        // plan it here, and both lanes resolve unpruned.
+        let mut samples_name_filter = None;
+        let mut exemplars_name_filter = None;
+        if let Some(sql) = statement.sql() {
+            for (lane, table, filter) in [
+                (
+                    TargetSignal::Metrics,
+                    SAMPLES_TABLE,
+                    &mut samples_name_filter,
+                ),
+                (
+                    TargetSignal::Exemplars,
+                    EXEMPLARS_TABLE,
+                    &mut exemplars_name_filter,
+                ),
+            ] {
+                if lanes.contains(&lane) {
+                    *filter = self
+                        .pushed_down_name_filter(tenant_hash, capabilities, sql, &lanes, table)
+                        .await;
+                }
             }
-            _ => None,
-        };
+        }
         // Every lane is admitted against the statement's one `max_segments`,
         // so each is checked here unbounded and the running sum against the
         // ceiling below.
@@ -5307,7 +5354,8 @@ impl SqlExecutor {
                 SqlError::Internal("a signal-table resolve reached the Parquet target".to_string())
             })?;
             let lane_name_filter = match lane {
-                TargetSignal::Metrics => name_filter.as_deref(),
+                TargetSignal::Metrics => samples_name_filter.as_deref(),
+                TargetSignal::Exemplars => exemplars_name_filter.as_deref(),
                 TargetSignal::Logs
                 | TargetSignal::Spans
                 | TargetSignal::Alerts
@@ -5389,10 +5437,12 @@ impl SqlExecutor {
                 TargetSignal::Metrics => estimate_metrics_cost(&snapshot, catalog_requests),
                 // The `alerts` and `audit` scans fetch through the same RLOG funnel
                 // the `logs` scan does, one GET per segment, so they share its
-                // estimate rather than a renamed copy of it (ADR-1101 decision 1).
-                TargetSignal::Logs | TargetSignal::Alerts | TargetSignal::Audit => {
-                    estimate_logs_cost(&snapshot, catalog_requests)
-                }
+                // estimate rather than a renamed copy of it (ADR-1101 decision 1). The
+                // `exemplars` scan also reads each segment in one whole-object GET.
+                TargetSignal::Logs
+                | TargetSignal::Alerts
+                | TargetSignal::Audit
+                | TargetSignal::Exemplars => estimate_logs_cost(&snapshot, catalog_requests),
                 TargetSignal::Spans => estimate_spans_cost(&snapshot, catalog_requests),
                 TargetSignal::Parquet => CostEstimate::new(0, 0, 0, 0, 0),
             });
@@ -5486,8 +5536,16 @@ impl SqlExecutor {
     ///   planning error it would meet anyway, before anything is read. This
     ///   runs before the `others.is_empty()` short-circuit below so that a URL
     ///   table is refused whether or not a Parquet name is present.
-    /// - Without [`ParquetSources`], or when the statement names nothing but
-    ///   signal tables, this is `None` and reads nothing.
+    /// - Without [`ParquetSources`] this is `None` and reads nothing.
+    /// - A statement naming `exemplars` first looks for a live Parquet table of
+    ///   that name, which a tenant could create before the signal table
+    ///   existed: one LIST, and one GET of the newest manifest when the name
+    ///   has versions. A live one is [`ParquetQueryError::SignalNameTaken`],
+    ///   with or without credential profiles, and a failed look-up fails the
+    ///   statement. The other signal names were reserved before any tenant
+    ///   could create a table.
+    /// - When the statement names nothing but signal tables, this is then
+    ///   `None`.
     /// - With Parquet sources, a statement that names only non-signal tables
     ///   and carries a row window is [`ParquetQueryError::RowWindowUnsupported`],
     ///   before anything is read: such a statement can only succeed as a
@@ -5521,13 +5579,21 @@ impl SqlExecutor {
         let Some(sources) = &self.parquet else {
             return Ok(None);
         };
+        let accounting = phase_accounting.resolve();
+        if tables.signals.contains(&TargetSignal::Exemplars) {
+            let name = BTreeSet::from([EXEMPLARS_TABLE.to_string()]);
+            if let Some(table) =
+                parquet::first_live_table(sources, &tenant_hash, &name, accounting).await?
+            {
+                return Err(ParquetQueryError::SignalNameTaken { table }.into());
+            }
+        }
         if tables.others.is_empty() {
             return Ok(None);
         }
         if row_window && tables.signals.is_empty() {
             return Err(ParquetQueryError::RowWindowUnsupported.into());
         }
-        let accounting = phase_accounting.resolve();
         if !sources.is_configured() {
             // The first live table decides the outcome, so the resolve stops
             // there rather than listing every name.
@@ -5550,7 +5616,9 @@ impl SqlExecutor {
     /// [`parquet::resolve_pinned_tables`] redeems the pins, as the `flight`
     /// module doc, "The two-RPC problem, and the pin", states. No pins is
     /// `None`: the statement named no live Parquet table when it was planned,
-    /// and no newest manifest stands in for one.
+    /// and no newest manifest stands in for one. A pin whose table has a signal
+    /// table's name was minted by a server that had no such signal table, and
+    /// is [`ParquetQueryError::SignalNameTaken`] before anything is read.
     ///
     /// Every read here is charged to the Resolve phase.
     async fn resolve_pinned_parquet(
@@ -5567,6 +5635,15 @@ impl SqlExecutor {
         }
         if pins.is_empty() {
             return Ok(None);
+        }
+        if let Some(pin) = pins
+            .iter()
+            .find(|pin| crate::statement::signal_table(&pin.table).is_some())
+        {
+            return Err(ParquetQueryError::SignalNameTaken {
+                table: pin.table.clone(),
+            }
+            .into());
         }
         let Some(sources) = &self.parquet else {
             return Err(ParquetQueryError::NotConfigured {
@@ -5662,7 +5739,7 @@ impl SqlExecutor {
         let resolve_snapshot = phase_accounting.resolve_snapshot();
         let resolve_list_requests = resolve_snapshot.s3_requests(AccountedOp::List);
         counts.record_list_pages(resolve_list_requests.min(u64::from(u32::MAX)) as u32);
-        // A metrics query's resolve carries a real pruning signal
+        // A `samples` or `exemplars` query's resolve carries a real pruning signal
         // (`pushed_down_name_filter` above), so its `Snapshot::segments_pruned`
         // genuinely distinguishes a pruned fetch from a full scan. The
         // RLOG/RSPAN/alerts/audit lanes, and a statement over several lanes,
@@ -5678,7 +5755,7 @@ impl SqlExecutor {
         // optimizer removed the scan node entirely" and adding one is out of
         // scope for this change.
         let plan_class = match lanes {
-            [(TargetSignal::Metrics, snapshot)] => {
+            [(TargetSignal::Metrics | TargetSignal::Exemplars, snapshot)] => {
                 if snapshot.segments_pruned > 0 {
                     PlanClass::SelectiveIndexed
                 } else {
@@ -5766,6 +5843,8 @@ impl SqlExecutor {
             // should never carry a zero object size, so that case does not
             // arise here in practice.
             TargetSignal::Spans => (u64::MAX, 0, self.span_fetcher.get_limiter_permits() as u64),
+            // One whole-object GET per segment, whatever its size.
+            TargetSignal::Exemplars => (u64::MAX, 0, self.fetcher.get_limiter_permits() as u64),
             // A Parquet statement resolves no segments, so neither figure is
             // read; the scan's own reads go through the same process limiter.
             TargetSignal::Parquet => (u64::MAX, 0, self.fetcher.get_limiter_permits() as u64),
@@ -5775,8 +5854,8 @@ impl SqlExecutor {
     /// The equality `__name__` value a metrics query's pushed-down predicates
     /// pin, or `None` if none can be soundly used for postings pruning.
     ///
-    /// This plans `sql` to a logical plan over a schema-only, empty-snapshot
-    /// `samples` table (no storage I/O, no execution) purely to recover its
+    /// This plans `sql` to a logical plan over schema-only, empty-snapshot
+    /// tables (no storage I/O, no execution) purely to recover its
     /// WHERE predicates, then runs them through the same widen-only
     /// [`crate::pushdown`] extractor the scan uses and keeps a lone equality
     /// `__name__` matcher. The extractor already contributes nothing for an
@@ -5786,7 +5865,7 @@ impl SqlExecutor {
     /// rows the residual filter would drop anyway. The key is derived per
     /// scan from the filters that bind that scan alone
     /// ([`per_scan_name_keys`]), and one is returned only when every
-    /// `samples` scan yields the same key; scans of the other tables in
+    /// scan of `table` yields the same key; scans of the other tables in
     /// `lanes` read other snapshots and do not count. Any planning error yields
     /// `None` (no prune); the real plan surfaces such errors later through
     /// [`Self::plan_pinned`].
@@ -5796,6 +5875,7 @@ impl SqlExecutor {
         capabilities: SqlCapabilities,
         sql: &str,
         lanes: &[TargetSignal],
+        table: &str,
     ) -> Option<String> {
         // Route through `build_session_with_tables`, the same construction
         // `analyzed_classification_plan` uses, rather than a bare
@@ -5827,24 +5907,22 @@ impl SqlExecutor {
         )
         .ok()?;
         let plan = ctx.state().create_logical_plan(sql).await.ok()?;
-        // Every `samples` scan reads the one pruned metrics snapshot, so a key
-        // is usable only when every `samples` scan requires it (issue #2907).
+        // Every scan of `table` reads the one pruned metrics snapshot, so a key
+        // is usable only when every one of them requires it (issue #2907).
         // A key count that differs from the scan count means the walk missed
-        // a scan, which could be a `samples` scan, so decline rather than let
+        // a scan, which could be a scan of `table`, so decline rather than let
         // the rest prune.
         let mut keys = Vec::new();
         per_scan_name_keys(&plan, &mut keys);
         if keys.len() != count_table_scans(&plan) {
             return None;
         }
-        let mut samples = keys
+        let mut own = keys
             .into_iter()
-            .filter(|(table, _)| table == SAMPLES_TABLE)
+            .filter(|(scanned, _)| scanned == table)
             .map(|(_, key)| key);
-        let first = samples.next()??;
-        samples
-            .all(|key| key.as_ref() == Some(&first))
-            .then_some(first)
+        let first = own.next()??;
+        own.all(|key| key.as_ref() == Some(&first)).then_some(first)
     }
 
     /// The intent a resolved statement's reads carry: [`classify_access_intent`],
@@ -6476,6 +6554,15 @@ impl SqlExecutor {
                 self.log_fetcher.clone(),
                 QueryAccounting::new(),
             ))),
+            TargetSignal::Exemplars => {
+                SessionTable::Exemplars(Arc::new(ExemplarsTableProvider::new(
+                    empty_snapshot(),
+                    tenant_hash,
+                    self.fetcher.clone(),
+                    &self.config.engine,
+                    PhaseAccounting::new(),
+                )))
+            }
             TargetSignal::Audit => SessionTable::Audit(Arc::new(AuditTableProvider::new(
                 empty_snapshot(),
                 tenant_hash,
@@ -6505,10 +6592,11 @@ impl SqlExecutor {
     /// - references `spans` only -> [`TargetSignal::Spans`].
     /// - references `alerts` only -> [`TargetSignal::Alerts`].
     /// - references `audit` only -> [`TargetSignal::Audit`].
+    /// - references `exemplars` only -> [`TargetSignal::Exemplars`].
     /// - references `samples` only, or references no real table ->
     ///   [`TargetSignal::Metrics`].
     /// - references two or more of {`samples`, `logs`, `spans`, `alerts`,
-    ///   `audit`} -> [`SqlError::CrossSignalQuery`], the one-table rule
+    ///   `audit`, `exemplars`} -> [`SqlError::CrossSignalQuery`], the one-table rule
     ///   ([`refuse_cross_signal`]) the single-snapshot entry points and ES|QL
     ///   apply.
     ///
@@ -8689,6 +8777,7 @@ fn clone_session_table(table: &SessionTable) -> SessionTable {
         SessionTable::Spans(provider) => SessionTable::Spans(Arc::clone(provider)),
         SessionTable::Alerts(provider) => SessionTable::Alerts(Arc::clone(provider)),
         SessionTable::Audit(provider) => SessionTable::Audit(Arc::clone(provider)),
+        SessionTable::Exemplars(provider) => SessionTable::Exemplars(Arc::clone(provider)),
         SessionTable::Parquet(session) => SessionTable::Parquet(ParquetSession {
             tables: session.tables.clone(),
             store: Arc::clone(&session.store),
@@ -12074,7 +12163,7 @@ pub(crate) mod tests {
             "SELECT * FROM alerts JOIN logs ON alerts.ts_ns = logs.ts",
         ] {
             let err = SqlExecutor::target_signal(sql)
-                .expect_err("a query naming two of the five tables is rejected");
+                .expect_err("a query naming two of the signal tables is rejected");
             assert!(
                 matches!(err, SqlError::CrossSignalQuery),
                 "expected CrossSignalQuery for {sql:?}, got {err:?}"
@@ -16536,6 +16625,7 @@ pub(crate) mod tests {
             ("SELECT * FROM spans", &["spans"][..]),
             ("SELECT * FROM alerts", &["alerts"][..]),
             ("SELECT * FROM audit", &["audit"][..]),
+            ("SELECT * FROM exemplars", &["exemplars"][..]),
             (
                 "SELECT s.ts FROM samples s JOIN logs l ON s.ts = l.ts",
                 &["samples", "logs"][..],
@@ -16861,6 +16951,7 @@ pub(crate) mod tests {
             ("SELECT name FROM spans", vec![decompressed]),
             ("SELECT * FROM alerts", vec![decompressed]),
             ("SELECT * FROM audit", vec![decompressed]),
+            ("SELECT * FROM exemplars", vec![decompressed]),
             (
                 "SELECT id FROM hits",
                 vec![requests, store_bytes, decompressed],

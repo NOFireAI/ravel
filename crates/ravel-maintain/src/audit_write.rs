@@ -1075,8 +1075,8 @@ mod tests {
     async fn an_audit_batch_refuses_an_unwritable_rlog_version_before_any_put() {
         let _serial = crate::test_serial::COUNTER_SERIAL.lock().await;
         let store = Arc::new(MemoryStore::new());
-        // 7: above the window with or without `format-drill`.
-        write_compat(store.as_ref(), vec![family(FAMILY_RLOG, 7)], NS_PER_HOUR).await;
+        // 8: above the window with or without `format-drill`.
+        write_compat(store.as_ref(), vec![family(FAMILY_RLOG, 8)], NS_PER_HOUR).await;
         let policy = policy(store.clone(), ManualClock::at(T0)).await;
         let before = list_all(store.as_ref(), "").await.expect("list");
         let refused =
@@ -1097,7 +1097,7 @@ mod tests {
         assert!(
             matches!(
                 compat_refusal(&err, FAMILY_RLOG),
-                CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable { active: 7, .. })
+                CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable { active: 8, .. })
             ),
             "{err:?}"
         );
@@ -1106,6 +1106,48 @@ mod tests {
             crate::compat_publish_refused_total(FAMILY_RLOG, "active_version_not_writable"),
             refused + 1
         );
+    }
+
+    /// An audit batch is written at the active `rlog` version: 5 while 5 is
+    /// active, though this build also writes 6, and 6 once 6 is active.
+    #[tokio::test]
+    async fn an_audit_batch_writes_the_active_rlog_version() {
+        for active in [5u16, 6] {
+            let store = Arc::new(MemoryStore::new());
+            let version = u32::from(active);
+            write_compat(
+                store.as_ref(),
+                vec![family(FAMILY_RLOG, version)],
+                NS_PER_HOUR,
+            )
+            .await;
+            let policy = policy(store.clone(), ManualClock::at(T0)).await;
+            write_audit_batch_with_compat(
+                store.as_ref(),
+                AUDIT_SHARD,
+                Uuid::from_u128(1),
+                vec![test_record(TenantHash([71; 16]), 9 * NS_PER_HOUR, 1)],
+                None,
+                &FixedRng(0),
+                Some((&policy, "audit")),
+            )
+            .await
+            .expect("written");
+            let (mut trailers, mut recorded) = (Vec::new(), Vec::new());
+            for key in audit_keys(store.as_ref()).await {
+                let bytes = store.get(&key, GetRange::Full).await.expect("get").data;
+                if key.contains("/c/") {
+                    recorded.push(
+                        record::decode(&bytes)
+                            .expect("record")
+                            .segment_format_version,
+                    );
+                } else {
+                    trailers.push(ravel_logseg::footer::trailer_version(&bytes).expect("trailer"));
+                }
+            }
+            assert_eq!((trailers, recorded), (vec![active], vec![version]));
+        }
     }
 
     /// The staleness check runs on every PUT attempt, retries included. The

@@ -76,9 +76,11 @@
 //! # Merge semantics and the cross-cluster tie-break limitation
 //!
 //! Federated runs join the same k-way merge the local fetch feeds, keyed by
-//! `(series_id, ts)`. Within one cluster, two samples at the same
+//! `(series_id, ts, temporality)`. A cumulative and a delta sample at one
+//! timestamp are both kept, so below `(series_id, ts)` stands for samples of
+//! one temporality. Within one cluster, two samples at the same
 //! `(series_id, ts)` resolve under the deterministic total order in
-//! `is_greater` (`created_unix_ns`, `writer_epoch`, `writer_seq`, in-page
+//! `serves_over` (`created_unix_ns`, `writer_epoch`, `writer_seq`, in-page
 //! index) -- a globally meaningful order because those provenance fields are
 //! assigned by one cluster's writers.
 //!
@@ -893,6 +895,7 @@ mod tests {
         async fn fetch(&self, _r: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
             let frame = pb::FetchResponse {
                 frame: Some(pb::fetch_response::Frame::Hist(pb::HistogramFrame {
+                    temporality: pb::Temporality::Cumulative as i32,
                     series_id: vec![0u8; 16],
                     labels: Vec::new(),
                     // One ts delta but zero records: the same shape T3a's
@@ -1490,6 +1493,7 @@ mod tests {
         async fn fetch(&self, _r: pb::FetchRequest) -> Result<SliceResponse, DistribError> {
             let scalar = if self.0 == pb::status::Code::Ok {
                 vec![FetchedSeriesSoa {
+                    value_kind: ravel_segment::ValueKind::Scalar,
                     series_id: HEALTHY_SERIES,
                     labels: ravel_types::LabelSet::default(),
                     timestamps: vec![500],

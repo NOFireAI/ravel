@@ -1898,13 +1898,15 @@ curl http://127.0.0.1:9001/report
 | `--upstream` | base URL every request is forwarded to, `http` or `https` |
 | `--rules` | the rule file; a file holding `[]` gives a proxy that only forwards |
 | `--seed` | seed of the held positions; required when a rule has a `share` |
-| `--log` | a new file for the log; stdout when omitted |
+| `--log` | a new file for the log; stdout when omitted, which a drill should not do (see "The log") |
 
 It prints the two bound addresses on stderr. On SIGTERM it prints the report as
 the last line of stdout and exits 0
 (`the_binary_ends_on_sigterm_with_the_report_last`). If a log line could not be
-written it exits 1 after the report
-(`a_log_that_cannot_be_written_is_an_error_at_the_stop`).
+written (`a_log_that_cannot_be_written_is_an_error_at_the_stop`), or the log did
+not drain at the stop
+(`a_log_that_never_drains_is_an_error_at_the_stop_with_the_report`), it prints
+the report and then exits 1. "The log" has the one exception, a stalled stdout.
 
 `POST /arm` sets time zero and answers `{"time_zero_unix_ms": ...}`; a second
 one is refused with 409, and any other admin request but `GET /report` is a 404
@@ -1925,13 +1927,22 @@ come back, unchanged but for these
 - a chunked request body goes up with a `Content-Length`, and trailers are
   dropped.
 
+So the GCS adapter's conditional writes and ranged reads work through the proxy.
+`x-goog-if-generation-match` and `Range` reach the upstream with their values, a
+second create-if-absent returns `AlreadyExists`, a compare-and-swap with a stale
+version returns `PreconditionFailed`, and a ranged get returns its range
+(`a_second_create_if_absent_through_the_proxy_already_exists`,
+`a_compare_and_swap_through_the_proxy_needs_the_current_version`,
+`a_ranged_get_through_the_proxy_returns_its_range`).
+
 A request with no answer from the upstream gets a 502 with an empty body, and a
 warning on stderr names its method, its path and the error
 (`an_upstream_error_is_a_502_and_is_logged_as_one`). The same holds for a
 request whose target the URL client would rewrite, such as one with a `..`
 segment; it is not sent
-(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). The proxy
-sets no time limit of its own on a request and does not send one again.
+(`a_target_the_url_client_would_rewrite_is_refused_and_not_sent`). Both are
+counted in `upstream_errors` of the report. The proxy sets no time limit of its
+own on a request and does not send one again.
 
 A request body is read whole into memory before it is forwarded; a response body
 is streamed. So each open request holds at most its own request body. The
@@ -2021,8 +2032,9 @@ to 23.
 
 ### The log
 
-One JSON line per request a rule acted on, written when its outcome is known and
-before the client gets the answer:
+One JSON line per request a rule acted on. The line is queued when the request's
+outcome is known, before the client gets the answer, and written shortly after,
+so a reader can see the answer before the line:
 
 | Field | What it is |
 |---|---|
@@ -2046,7 +2058,28 @@ before the client gets the answer:
 A client that leaves after the hold does not stop the forward: the request goes
 upstream to its end and the line has the upstream's status
 (`a_client_that_leaves_after_the_hold_does_not_stop_the_forward`). A request
-that no rule acted on has no line, also when the upstream gave no answer.
+that no rule acted on has no line, also when the upstream gave no answer; the
+report counts it in `upstream_errors`
+(`every_502_the_proxy_made_is_counted_and_none_of_the_upstreams`).
+
+One thread, which does nothing else, writes the log. It writes and flushes one
+line at a time, in the order the requests ended, and no request waits for it: a
+log that stalls delays no answer
+(`a_stalled_log_stalls_no_request_and_loses_no_line`). The queue in front of the
+thread has no cap. What bounds it is that it gets one line for each request a
+rule acted on, and none for any other.
+
+At the stop the proxy waits up to 5 s for the queued lines to be written. When
+that is not enough the report is still made, with an error that says the log did
+not drain, and lines not written by then can be lost when the process exits
+(`a_log_that_never_drains_is_an_error_at_the_stop_with_the_report`).
+
+A drill should pass `--log`. Without it the log and the report share stdout, and
+when stdout is stalled the report at the end cannot be printed either: the
+process blocks on it and does not exit while the stall lasts.
+
+The warnings on stderr do not go through that thread. A stalled stderr can still
+delay requests, once an upstream failure has a warning to write.
 
 ### The report
 
@@ -2060,6 +2093,8 @@ One JSON object, the same from `GET /report` and at the end:
 | `classes` | one entry per rule, below |
 | `puts_in_no_class` | whole-object PUTs that met no rule, those before the arming included |
 | `other_requests` | every other request passed through |
+| `upstream_errors` | requests the upstream gave no answer to, so that the proxy made the 502 itself |
+| `upstream_bodies_cut` | answers whose head came from the upstream and whose body failed before its end while the proxy passed it on |
 
 | Field of a class | What it is |
 |---|---|
@@ -2075,6 +2110,25 @@ has no log line yet
 (`a_held_request_is_counted_at_once_and_logged_when_its_client_leaves`). A
 request held at SIGTERM is in the last report and gets no line, so the lines can
 be fewer than the sum of the held counts by the requests open at the end.
+
+`upstream_errors` and `upstream_bodies_cut` are faults that no rule asked for. A
+drill's checker must treat a run where either is not 0 as void. Both are always
+in the report, 0 included.
+
+- `upstream_errors` covers every request, those a rule held or did not hold,
+  those in no class and those before the arming. A 502 that the upstream itself
+  sent is not in it
+  (`every_502_the_proxy_made_is_counted_and_none_of_the_upstreams`). A request
+  whose client has left is counted too
+  (`an_upstream_that_fails_after_the_client_left_is_counted`), and so is one
+  whose target the URL client would rewrite.
+- `upstream_bodies_cut` is apart from it: such a request got the upstream's
+  status, and is not in `upstream_errors`
+  (`an_answer_whose_body_is_cut_is_counted_apart_from_a_missing_answer`). A body
+  that nobody reads to its failure, because the client left first, is not
+  counted.
+
+A request whose forward is still open when the report is made is in neither.
 
 ### Refusals
 

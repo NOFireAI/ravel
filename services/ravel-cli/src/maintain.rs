@@ -53,6 +53,10 @@ impl SignalArg {
     }
 }
 
+/// The first ingest hour `compact-tenant` considers when `--from-hour` is
+/// omitted.
+pub const COMPACT_TENANT_DEFAULT_FROM_HOUR: u32 = 0;
+
 /// The `--late-commit-fence` values (ADR-4561 R7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum LateCommitFenceArg {
@@ -1576,7 +1580,7 @@ pub async fn compact_tenant_to(
     let shard_count =
         resolve_shard_count(store.as_ref(), &tenant_hash, tenant, sig, shards, now_hour).await?;
     let last_hour = to_hour.unwrap_or(now_hour);
-    let first_hour = from_hour.unwrap_or(0);
+    let first_hour = from_hour.unwrap_or(COMPACT_TENANT_DEFAULT_FROM_HOUR);
     let mut report = CompactTenantReport {
         store: selection,
         shards: shard_count,
@@ -2618,12 +2622,10 @@ async fn generation_scan_shards(
 }
 
 /// `maintain audit-versions`: a safety audit of the on-object format versions
-/// live for a tenant, across all three signals. For RSEG (metrics) it confirms
-/// the ADR-0027
-/// single-version policy holds: any live object at a version other than the
-/// one supported version is an anomaly (there is no migration path, only this
-/// report). For RLOG (logs) and RSPAN (spans) it reports the live population
-/// by trailer version, since neither format has a dual-reader path today: a
+/// live for a tenant, across all three signals. Any live object at a version
+/// outside its reader's window is an anomaly. For RSEG (metrics) the window is
+/// {7, 8} and for RLOG (logs) {5, 6}, so an object at either is in the
+/// histogram and not an anomaly. RSPAN (spans) has a window of one version. A
 /// live object at an unsupported version is unreadable, so this is a safety
 /// audit, not a migration tool.
 ///
@@ -2705,9 +2707,8 @@ pub async fn audit_versions(
     let mut failures = Vec::new();
     if anomalies > 0 {
         failures.push(format!(
-            "audit-versions found {anomalies} live object(s) at an unsupported version; there is \
-             no dual-reader or migration path (ADR-0027 for RSEG, ADR-0032 and ADR-0095 for RLOG, \
-             ADR-0041 for RSPAN)"
+            "audit-versions found {anomalies} live object(s) at an unsupported version; this \
+             build can neither read nor migrate them (docs/compatibility.md)"
         ));
     }
     if contradicted > 0 {
@@ -2897,10 +2898,9 @@ impl SupportedWindow {
 
 /// The single source in the CLI for a signal's reader-supported version window,
 /// wired to each format crate's own `SUPPORTED_VERSIONS` constant (ADR-0066
-/// decision 1). Both `audit-versions`' anomaly predicate and `migrate`'s
-/// default target version derive from this one function, so the CLI can never
-/// hand-mirror a version the readers do not actually accept: a bump to any
-/// crate's `SUPPORTED_VERSIONS` moves both consumers together.
+/// decision 1). `audit-versions`' anomaly predicate derives from this function,
+/// so the CLI can never hand-mirror a version the readers do not actually
+/// accept.
 fn signal_supported_versions(signal: Signal) -> anyhow::Result<SupportedWindow> {
     let (newest, oldest) = match signal {
         Signal::Metrics => {
@@ -2927,11 +2927,15 @@ fn signal_supported_versions(signal: Signal) -> anyhow::Result<SupportedWindow> 
     })
 }
 
-/// The default `migrate` target for a signal: its current supported version,
-/// derived from the same single source [`signal_supported_versions`] the audit
-/// anomaly predicate uses, so the two never drift.
+/// The default `migrate` target for a signal: the version this command's
+/// writers produce, which installs no `sys/compat` policy for its L0
+/// migrations. It is not the newest version the reader accepts: that one can
+/// be a version no `compat activate` has turned on, and a floor raised to it
+/// refuses every writer still on the active version.
 fn signal_current_version(signal: Signal) -> anyhow::Result<u32> {
-    Ok(signal_supported_versions(signal)?.newest)
+    ravel_ingest::FormatFamily::for_signal(signal)
+        .map(ravel_ingest::FormatFamily::writable_version)
+        .ok_or_else(|| anyhow::anyhow!("written version unknown for signal {signal:?}"))
 }
 
 /// One line per blocked bucket, followed by the sentences that say what an
@@ -3323,7 +3327,7 @@ fn migrate_report_text(
 /// started. A bucket this run skipped at or before that cursor is reached
 /// again only by the first run after the walk drains.
 ///
-/// `target_version` defaults to the signal's current supported version
+/// `target_version` defaults to the version this command writes
 /// ([`signal_current_version`]); `family` defaults to the signal's canonical
 /// family ([`signal_family`]).
 ///
@@ -5110,14 +5114,10 @@ mod tests {
         );
     }
 
-    /// Both CLI consumers of the supported-version window derive from the one
-    /// crate source (ADR-0066 decision 1): `audit-versions`' anomaly predicate
-    /// and `migrate`'s default target both read [`signal_supported_versions`],
-    /// itself wired to each format crate's `SUPPORTED_VERSIONS`. This pins that
-    /// wiring so the two can never drift back into independent hand-mirrored
-    /// literals: the CLI window equals the crate source for every signal, and
-    /// the migrate target equals the window's newest. A bump to any crate's
-    /// `SUPPORTED_VERSIONS` therefore moves both consumers together.
+    /// `audit-versions`' anomaly predicate reads [`signal_supported_versions`],
+    /// wired to each format crate's `SUPPORTED_VERSIONS` (ADR-0066 decision 1),
+    /// and `migrate`'s default target is each writer's own version. The two
+    /// differ while a version is readable and not yet activated.
     #[test]
     fn cli_supported_versions_derive_from_the_crate_single_source() {
         // Metrics -> RSEG.
@@ -5127,7 +5127,7 @@ mod tests {
         assert_eq!(w.oldest, u32::from(seg.oldest()));
         assert_eq!(
             signal_current_version(Signal::Metrics).expect("metrics target"),
-            w.newest
+            u32::from(ravel_segment::SegmentVersion::CURRENT.number())
         );
 
         // Logs -> RLOG.
@@ -5137,7 +5137,7 @@ mod tests {
         assert_eq!(w.oldest, u32::from(log.oldest()));
         assert_eq!(
             signal_current_version(Signal::Logs).expect("logs target"),
-            w.newest
+            u32::from(ravel_logseg::footer::WriteVersion::CURRENT.number())
         );
 
         // Spans -> RSPAN.
@@ -5147,12 +5147,11 @@ mod tests {
         assert_eq!(w.oldest, u32::from(span.oldest()));
         assert_eq!(
             signal_current_version(Signal::Spans).expect("spans target"),
-            w.newest
+            u32::from(ravel_rspan::footer::WriteVersion::CURRENT.number())
         );
 
-        // The audit anomaly predicate is the window's `contains`: today's
-        // single-wide window flags anything but the current version, exactly
-        // like the reader gate.
+        // The audit anomaly predicate is the window's `contains`, exactly like
+        // the reader gate.
         let w = signal_supported_versions(Signal::Metrics).expect("metrics window");
         assert!(w.contains(u32::from(seg.newest())));
         assert!(!w.contains(u32::from(seg.newest()) + 1));

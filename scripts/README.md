@@ -80,7 +80,80 @@ connection, a pushed-but-broken main).
   between the negation and the verb, and a contraction ("isn't") is not read.
   A "not" or "never" directly before "by" denies the verb too ("amended but
   not by"); before a second participle it does not ("amended but not
-  superseded by" states the amendment).
+  superseded by" states the amendment). A later object the sentence denies
+  is not named, and the denial holds for the rest of its list: "amended by
+  ADR-0051, not by ADR-0052 or ADR-0053" names ADR-0051 only.
+  Its rule `PIN` holds each default a document states to the generated
+  manifests, `docs/reference/ravel-server-defaults.tsv`,
+  `docs/reference/ravel-cli-defaults.tsv`,
+  `docs/reference/ravel-operator-defaults.tsv`,
+  `docs/reference/ravel-mcp-defaults.tsv` and
+  `docs/reference/ravel-sql-defaults.tsv`. It reads `docs/guides/`,
+  `docs/consistency-model.md`, `docs/ingest.md`, `docs/catalog-and-mvcc.md`,
+  `docs/deletion-and-gc.md`, `docs/query-engine.md`,
+  `docs/object-store-contract.md` and `docs/reference/mcp.md`.
+  - **Markers.** `<!-- pin: KEY -->` goes directly after the figure, on its
+    line, and names a manifest key (`server:--shards`,
+    `cli:cluster status:--claim-hours`, `const:clock_skew_allowance`,
+    `crd:spec.gateway.replicas`).
+    `<!-- pin-allow: REASON -->` says why a default has no pin. A marker that
+    is wrapped, malformed, in a heading or inside a code span is a finding,
+    and so is an unknown key or an empty reason. Leave no blank between the
+    figure and the marker when punctuation follows, or the page shows it.
+  - **What needs one.** Every data row of a table with a column headed
+    `Default`, `Default (...)` or one word and `default` (`Shipped default`):
+    a pin in that cell, or an allow anywhere in
+    the row. In prose, every "default" or "defaults" followed in its sentence
+    by a number, where the number is one of the next six words. The paragraph
+    is joined first, so a wrapped sentence is one sentence. Each match needs
+    its own marker, after its number and before the next match; a pin beside
+    another number does not cover it. A word joined to a hyphen, a dot or a
+    colon (`--default-ingest-mode`) is not the word "default". Issue
+    references, ADR numbers and dotted versions are not numbers. Fenced code,
+    headings and generated blocks are not read.
+  - **Reasons.** Start with one of: `no manifest key: <const or flag>`,
+    `derived: <rule>`, `not a default of this system: <whose>`,
+    `no default: <what an unset field does, or that it is required or retired>`, `example value`,
+    `historical: <what>`, `disputed: <both figures>`. A reason that starts with none of these
+    classes is a finding, and so is a class with nothing after its colon
+    (`example value` may stand alone). The script cannot tell that a reason
+    is true or that a key exists for an allowed figure; the reviewer checks
+    both.
+  - **How a figure is read.** The value is compared exactly, in the unit of
+    the key. Time: `ns`, `us`, `ms`, `s`, `sec`, `secs`, `m`, `min`, `h`, `d`
+    and the words second, minute, hour and day, also joined from larger to
+    smaller (`25 h 5 min`, `25h5m`). Size: `byte`, `bytes`, `kB`, `MB` and
+    `GB` in powers of 1000, `KiB`, `MiB` and `GiB` in powers of 1024; a
+    figure that would agree in the other family is reported with that hint.
+    Share: `%`, `percent`, `ppm`, and a bare number is a fraction (`0.375`)
+    unless the key ends in `-ppm`. Count: the number, with at most one word
+    after it; a count beside a percentage or a size unit is a finding. A
+    count whose key ends in `hours` or `days` may carry a time unit, and the
+    figure must then come to that many hours or days (`26 hours`, `3 days`
+    for 72); beside any other count a time unit is a finding. A number may
+    have a leading minus after a blank, a backtick or an opening parenthesis
+    (`-1`) and no digit before its point (`.5`). A bare number beside
+    a time or size key needs a unit, 0 included, unless the flag name ends in
+    `-secs`, `-ms`, `-bytes`, `-mb` or `-mib`, which gives it. After a
+    `_per_second` key's figure, `/s` or `per second` is ignored. For a text
+    key the nearest code span before the marker is the value.
+  - **Count line and floor.** It prints
+    `PIN: N pins checked, A allowed, over F files` once, where F counts the
+    files that hold a marker, and fails at zero pins, below `PIN_FLOOR`, and
+    when a manifest is missing or unreadable. Raise `PIN_FLOOR` when you add
+    pins; lower it only with the pins you remove. It also fails when the
+    count of allows differs from `PIN_ALLOW_CEILING`: an allow skips the
+    check, so a new one needs that number raised in the same change, where
+    the reviewer sees it and asks why the figure is not pinned. A count below
+    the number fails too and says what to lower it to, so the number cannot
+    sit above the tree and let a later allow in unseen.
+  - **Limits.** It finds a default only where the word default precedes a
+    number within six words, or in a Default column. "4 shards by default",
+    "defaults to four" and a default stated without the word pass unseen, and
+    so does a second number after the first of a match. A table cell outside
+    a Default column is read as prose, so "the default is 7" there needs a
+    marker; a column headed `Default value` or `Defaults` is not a Default
+    column, and a bare figure in it passes.
 - `scripts/disk-reap.sh [-y]`: reclaims disk from merged clean worktrees
   and orphaned cargo target dirs (dry run by default; `-y` applies). Run
   it when free space drops below ~20 GB, and after a land worktree's PR
@@ -449,7 +522,7 @@ connection, a pushed-but-broken main).
   or another path of its filter, and uploads the rows and the store's log when
   the job fails or is cancelled. `scripts/compat/drill-iam.test.sh` runs the cases in
   CI on canned results and against a fake store. Its case
-  `the_old_fixture_differs_from_head_by_the_four_cidx_grants` fails on any
+  `the_old_fixture_differs_from_head_by_the_known_grants` fails on any
   other change to `deploy/iam/maintain.json` too; update the expected
   difference in the case then, not the pinned copy.
 - `scripts/compat/retention-upgrade-drill.sh <phase> --leg walk|corrected|walk-fold|walk-index|corrected-index|late-write|erasure`:

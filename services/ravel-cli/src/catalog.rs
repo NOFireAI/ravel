@@ -1,8 +1,8 @@
 //! `ravel-cli catalog` subcommands beyond `list` (ADR-0020): `fold`
-//! (one-shot), `inspect` (decode HEAD and every
-//! referenced snapshot part), and `verify` (re-list sealed commit records
-//! and diff against the snapshot). Built strictly against `ravel-catalog`'s
-//! public API.
+//! (one-shot), `inspect` (decode HEAD, every referenced snapshot part, and
+//! the rollup manifest with its parts' headers), and `verify` (re-list sealed
+//! commit records and diff against the snapshot). Built strictly against
+//! `ravel-catalog`'s public API.
 //!
 //! Every one of the three is per (tenant, signal), exactly as
 //! `ravel_catalog::Catalog::fold` and the ADR-0020 resolve are: a tenant's
@@ -15,10 +15,14 @@ use std::time::Duration;
 
 use ravel_catalog::{
     COMPAT_KEY, CatalogConfig, FoldReport, KeyIndexRebuildError, KeyIndexRebuildOptions,
-    KeyIndexRebuildReport, PartLimits, RefoldRequest, SeriesIndexOverCapPart,
+    KeyIndexRebuildReport, PartLimits, RefoldRequest, RollupFormatError, RollupManifest,
+    RollupPartRef, SeriesIndexOverCapPart,
 };
+use ravel_maintain::RollupManifestUnusable;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
-use ravel_proto::catalog::v1::{SnapshotColumnStatsPartRef, SnapshotKeyIndexLeafRef};
+use ravel_proto::catalog::v1::{
+    RollupPartHeader, SnapshotColumnStatsPartRef, SnapshotKeyIndexLeafRef, SnapshotRollupRef,
+};
 use ravel_types::{Signal, TenantHash, TenantId};
 use uuid::Uuid;
 
@@ -1239,6 +1243,22 @@ fn render_fold_report(
         "commit_record_gets: {}\n",
         report.commit_record_gets
     ));
+    out.push_str(&format!(
+        "rollup_manifest_gets: {}\n",
+        report.rollup_manifest_gets
+    ));
+    out.push_str(&format!(
+        "rollup_verify_gets: {}\n",
+        report.rollup_verify_gets
+    ));
+    out.push_str(&format!(
+        "rollup_list_requests: {}\n",
+        report.rollup_list_requests
+    ));
+    out.push_str(&format!(
+        "rollup_manifest_puts: {}\n",
+        report.rollup_manifest_puts
+    ));
     out.push_str(&format!("head_digest: {}\n", report.head_digest));
     // The same array `--json` carries.
     let retired_hours = serde_json::to_string(&report.retired_hours)
@@ -2017,6 +2037,10 @@ pub async fn inspect(
 /// before its entries are decoded (ADR-0050 §2). Nothing counts it: the
 /// isolation-breach counter lives on a server's `Catalog`, and this command
 /// holds none.
+///
+/// A HEAD that names a rollup manifest (field 14, ADR-0118) gets the manifest
+/// and each rollup part's header after the snapshot parts. A snapshot part
+/// that fails the command ends it before the manifest is read.
 pub async fn render_inspect(
     store: Arc<dyn ObjectStoreBackend>,
     selection: StoreSelection,
@@ -2079,6 +2103,10 @@ pub async fn render_inspect_with_entries(
         format_uuid_bytes(&head.folder_id)
     ));
     out.push_str(&format!("created_unix_ns: {}\n", head.created_unix_ns));
+    out.push_str(&format!(
+        "rollups (field 14): {}\n",
+        format_rollup_ref(head.rollups.as_ref())
+    ));
     out.push_str(&format!("parts: {}\n", head.parts.len()));
 
     let limits = PartLimits::default();
@@ -2152,7 +2180,327 @@ pub async fn render_inspect_with_entries(
             }
         }
     }
+    if let Some(reference) = &head.rollups {
+        render_rollups(store.as_ref(), &tenant_hash, reference, out).await?;
+    }
     Ok(())
+}
+
+/// One GET of the rollup manifest `reference` names, checked against the
+/// reference's size and blake3 and against `tenant_hash`, and decoded.
+///
+/// The causes are the ones the catalog sweep reports. Its own reader is
+/// private to ravel-maintain and takes that crate's read gate.
+pub(crate) async fn read_rollup_manifest(
+    store: &dyn ObjectStoreBackend,
+    tenant_hash: &TenantHash,
+    reference: &SnapshotRollupRef,
+) -> Result<RollupManifest, RollupManifestUnusable> {
+    let data = match store.get(&reference.key, GetRange::Full).await {
+        Ok(got) => got.data,
+        Err(StoreError::NotFound) => return Err(RollupManifestUnusable::NotFound),
+        Err(err) => return Err(RollupManifestUnusable::GetFailed(err)),
+    };
+    let actual = data.len() as u64;
+    if actual != reference.size {
+        return Err(RollupManifestUnusable::SizeMismatch {
+            expected: reference.size,
+            actual,
+        });
+    }
+    if blake3::hash(&data).as_bytes().as_slice() != reference.blake3.as_slice() {
+        return Err(RollupManifestUnusable::HashMismatch);
+    }
+    let manifest = ravel_catalog::decode_rollup_manifest(&data).map_err(|err| {
+        if err.is_newer_format_version() {
+            return RollupManifestUnusable::NewerVersion(err);
+        }
+        match err {
+            RollupFormatError::ChecksumMismatch { .. } => {
+                RollupManifestUnusable::ChecksumMismatch(err)
+            }
+            _ => RollupManifestUnusable::Undecodable(err),
+        }
+    })?;
+    if manifest.tenant_hash != tenant_hash.0 {
+        return Err(RollupManifestUnusable::ForeignTenant {
+            actual: hex::encode(manifest.tenant_hash),
+        });
+    }
+    Ok(manifest)
+}
+
+/// Appends the rollup manifest `reference` names, and the header of each part
+/// it lists, to `out`.
+///
+/// Prints no row, no sample value and no label value: a rollup row holds raw
+/// sample values and this output is pasted into tickets. The dictionary and
+/// the rows are not fetched, only each part's header
+/// ([`read_rollup_part_header`]).
+///
+/// A manifest that cannot be used is one line with its cause, then the error.
+/// A part that cannot be used is one line under its reference; the parts and
+/// days after it are still printed, and the error comes at the end.
+async fn render_rollups(
+    store: &dyn ObjectStoreBackend,
+    tenant_hash: &TenantHash,
+    reference: &SnapshotRollupRef,
+    out: &mut String,
+) -> anyhow::Result<()> {
+    let manifest = match read_rollup_manifest(store, tenant_hash, reference).await {
+        Ok(manifest) => manifest,
+        Err(unusable) => {
+            out.push_str(&format!(
+                "rollup manifest: UNUSABLE cause={}: {unusable}\n",
+                unusable.cause()
+            ));
+            return Err(match unusable {
+                RollupManifestUnusable::ForeignTenant { actual } => anyhow::anyhow!(
+                    "rollup manifest {} names tenant {actual}, expected {}: refusing to print a \
+                     foreign manifest",
+                    reference.key,
+                    tenant_hash.to_hex()
+                ),
+                other => anyhow::anyhow!(
+                    "rollup manifest {} cannot be used ({}): {other}",
+                    reference.key,
+                    other.cause()
+                ),
+            });
+        }
+    };
+    out.push_str(&format!("rollup manifest: days={}\n", manifest.days.len()));
+    let no_source = ravel_catalog::rollup_coverage_digest(&[]);
+    let mut parts = 0usize;
+    let mut unusable_parts = 0usize;
+    for (day_index, day) in manifest.days.iter().enumerate() {
+        let digests: Vec<Option<&[u8; 32]>> = day
+            .coverage_digests
+            .iter()
+            .map(|digest| (Some(*digest) != no_source).then_some(digest))
+            .collect();
+        out.push_str(&format!(
+            "  rollup_day[{day_index}] day={} ({}) ingest_hours={}..={} hours_with_sources={}/{} \
+             parts={}\n",
+            utc_date(day.day),
+            day.day,
+            day.min_ingest_hour,
+            day.max_ingest_hour,
+            digests.iter().flatten().count(),
+            digests.len(),
+            day.parts.len()
+        ));
+        let digests: Vec<String> = digests
+            .iter()
+            .enumerate()
+            .map(|(hour, digest)| match digest {
+                Some(digest) => format!("{hour:02}={}", hex::encode(&digest[..8])),
+                None => format!("{hour:02}=EMPTY"),
+            })
+            .collect();
+        out.push_str(&format!("    coverage_digests: {}\n", digests.join(" ")));
+        for (part_index, part_ref) in day.parts.iter().enumerate() {
+            parts += 1;
+            out.push_str(&format!(
+                "    rollup_part[{part_index}] key={} blake3={} size={} series_ids={}..={} \
+                 dictionary_offset={} dictionary_len={} row_index_offset={} row_index_len={}\n",
+                part_ref.key,
+                hex::encode(part_ref.blake3),
+                part_ref.size,
+                hex::encode(part_ref.first_series_id.0),
+                hex::encode(part_ref.last_series_id.0),
+                part_ref.dictionary_offset,
+                part_ref.dictionary_len,
+                part_ref.row_index_offset,
+                part_ref.row_index_len
+            ));
+            match read_rollup_part_header(store, tenant_hash, part_ref).await {
+                Ok(header) => out.push_str(&format!(
+                    "      header: {}\n",
+                    format_rollup_part_header(&header)
+                )),
+                Err(reason) => {
+                    unusable_parts += 1;
+                    out.push_str(&format!("      header: UNUSABLE: {reason:#}\n"));
+                }
+            }
+        }
+    }
+    if unusable_parts > 0 {
+        anyhow::bail!(
+            "{unusable_parts} of the {parts} parts that rollup manifest {} lists cannot be used; \
+             each has an UNUSABLE line in the report",
+            reference.key
+        );
+    }
+    Ok(())
+}
+
+/// One ranged GET of a rollup part's envelope and header: the bytes before the
+/// dictionary, whose offset the manifest gives. Checks the object's size
+/// against the manifest, the header's checksum and the header's tenant. The
+/// part's blake3 covers bytes this does not read, so it is not checked.
+async fn read_rollup_part_header(
+    store: &dyn ObjectStoreBackend,
+    tenant_hash: &TenantHash,
+    part_ref: &RollupPartRef,
+) -> anyhow::Result<RollupPartHeader> {
+    let got = match store
+        .get(
+            &part_ref.key,
+            GetRange::Range(0, part_ref.dictionary_offset),
+        )
+        .await
+    {
+        Ok(got) => got,
+        Err(StoreError::NotFound) => anyhow::bail!("not found: the store does not hold it"),
+        Err(err) => anyhow::bail!("its GET failed: {err}"),
+    };
+    if got.total_size != part_ref.size {
+        anyhow::bail!(
+            "it is {} bytes long and the manifest names {}",
+            got.total_size,
+            part_ref.size
+        );
+    }
+    let header = decode_rollup_part_header(&got.data).map_err(|err| {
+        if err.is_newer_format_version() {
+            anyhow::anyhow!("a newer build wrote it: {err}")
+        } else {
+            anyhow::anyhow!("its header does not decode: {err}")
+        }
+    })?;
+    if header.tenant_hash != tenant_hash.0 {
+        anyhow::bail!(
+            "its header names tenant {}, expected {}: refusing to print a foreign part",
+            hex::encode(&header.tenant_hash),
+            tenant_hash.to_hex()
+        );
+    }
+    Ok(header)
+}
+
+/// Decodes the envelope and header of a rollup part from exactly the bytes
+/// before its dictionary (docs/catalog-and-mvcc.md, "Rollup objects"). The
+/// content hashes of `hour_sources` are not checked, since only their count is
+/// printed. ravel-catalog exports a decoder of the whole part only.
+fn decode_rollup_part_header(bytes: &[u8]) -> Result<RollupPartHeader, RollupFormatError> {
+    use prost::Message;
+
+    let (prefix, rest) = bytes
+        .split_first_chunk::<12>()
+        .ok_or(RollupFormatError::Truncated)?;
+    let [m0, m1, m2, m3, version, r0, r1, r2, l0, l1, l2, l3] = *prefix;
+    if [m0, m1, m2, m3] != ravel_catalog::ROLLUP_PART_MAGIC {
+        return Err(RollupFormatError::BadMagic);
+    }
+    if version != ravel_catalog::ROLLUP_PART_FORMAT_VERSION {
+        return Err(RollupFormatError::UnsupportedVersion {
+            object: "rollup part",
+            version: u32::from(version),
+        });
+    }
+    if [r0, r1, r2] != [0; 3] {
+        return Err(RollupFormatError::ReservedNonZero);
+    }
+    let (header, _) = rest
+        .split_last_chunk::<4>()
+        .ok_or(RollupFormatError::Truncated)?;
+    if header.len() as u64 != u64::from(u32::from_le_bytes([l0, l1, l2, l3])) {
+        return Err(RollupFormatError::SectionBounds { section: "header" });
+    }
+    let (checked, crc) = bytes
+        .split_last_chunk::<4>()
+        .ok_or(RollupFormatError::Truncated)?;
+    if crc32c::crc32c(checked) != u32::from_le_bytes(*crc) {
+        return Err(RollupFormatError::ChecksumMismatch { section: "header" });
+    }
+    let header =
+        RollupPartHeader::decode(header).map_err(|err| RollupFormatError::ProtoDecode {
+            section: "header",
+            detail: err.to_string(),
+        })?;
+    if header.format_version != u32::from(version) {
+        return Err(RollupFormatError::HeaderVersionMismatch {
+            header: header.format_version,
+            envelope: version,
+        });
+    }
+    if header.signal != ravel_commit::signal::to_proto(Signal::Metrics) as u32 {
+        return Err(RollupFormatError::NotMetrics(header.signal));
+    }
+    if header.resolution_seconds != ravel_catalog::ROLLUP_RESOLUTION_SECONDS {
+        return Err(RollupFormatError::UnsupportedResolution(
+            header.resolution_seconds,
+        ));
+    }
+    if header.day > ravel_catalog::ROLLUP_MAX_DAY {
+        return Err(RollupFormatError::DayOutOfRange(header.day));
+    }
+    if header.min_ingest_hour > header.max_ingest_hour {
+        return Err(RollupFormatError::IngestHoursInverted {
+            min: header.min_ingest_hour,
+            max: header.max_ingest_hour,
+        });
+    }
+    let lengths = [
+        ("tenant_hash", 16, header.tenant_hash.len()),
+        ("first_series_id", 16, header.first_series_id.len()),
+        ("last_series_id", 16, header.last_series_id.len()),
+        (
+            "hour_sources",
+            ravel_catalog::ROLLUP_HOURS_PER_DAY,
+            header.hour_sources.len(),
+        ),
+    ];
+    for (field, expected, actual) in lengths {
+        if actual != expected {
+            return Err(RollupFormatError::BadLen {
+                field,
+                expected,
+                actual,
+            });
+        }
+    }
+    Ok(header)
+}
+
+/// A rollup part's header fields on one line. Each event hour's sources, a
+/// list of content hashes, print as their count.
+fn format_rollup_part_header(header: &RollupPartHeader) -> String {
+    let sources: Vec<String> = header
+        .hour_sources
+        .iter()
+        .map(|hour| hour.content_hash.len().to_string())
+        .collect();
+    format!(
+        "format_version={} signal={} day={} ({}) resolution_seconds={} series_count={} \
+         series_ids={}..={} dictionary_len={} row_index_len={} rows_len={} ingest_hours={}..={} \
+         sources_per_hour={}",
+        header.format_version,
+        head_signal_word(header.signal),
+        utc_date(header.day),
+        header.day,
+        header.resolution_seconds,
+        header.series_count,
+        hex::encode(&header.first_series_id),
+        hex::encode(&header.last_series_id),
+        header.dictionary_len,
+        header.row_index_len,
+        header.rows_len,
+        header.min_ingest_hour,
+        header.max_ingest_hour,
+        sources.join(",")
+    )
+}
+
+/// `day` (unix days) as `YYYY-MM-DD`.
+fn utc_date(day: u32) -> String {
+    let hour = ravel_commit::keys::ingest_hour_string(day.saturating_mul(24));
+    match (hour.get(..4), hour.get(4..6), hour.get(6..8)) {
+        (Some(year), Some(month), Some(day)) => format!("{year}-{month}-{day}"),
+        _ => hour,
+    }
 }
 
 /// The JSON form of `catalog inspect --json`: the HEAD fields and every part
@@ -2199,6 +2547,13 @@ pub async fn render_inspect_json(
             })
         })
         .collect();
+    let rollups = head.rollups.as_ref().map(|reference| {
+        serde_json::json!({
+            "key": reference.key,
+            "blake3": hex::encode(&reference.blake3),
+            "size": reference.size,
+        })
+    });
     Ok(serde_json::json!({
         "head_key": key,
         "head": {
@@ -2209,6 +2564,7 @@ pub async fn render_inspect_json(
             "watermark_hour": head.watermark_hour,
             "folder_id": format_uuid_bytes(&head.folder_id),
             "created_unix_ns": head.created_unix_ns,
+            "rollups": rollups,
             "parts": parts,
         },
     }))
@@ -2234,6 +2590,21 @@ fn format_retired_hours(hours: &[u32]) -> String {
 fn format_column_stats_part_ref(r: Option<&SnapshotColumnStatsPartRef>) -> String {
     match r {
         Some(r) => format!("key={} size={}", r.key, r.size),
+        None => "ABSENT".to_string(),
+    }
+}
+
+/// Formats HEAD field 14 (`SnapshotRollupRef`, ADR-0118) as a `key=...
+/// blake3=... size=...` line, or `ABSENT` when the field is unset, for the
+/// reason [`format_column_stats_part_ref`] gives.
+fn format_rollup_ref(r: Option<&SnapshotRollupRef>) -> String {
+    match r {
+        Some(r) => format!(
+            "key={} blake3={} size={}",
+            r.key,
+            hex::encode(&r.blake3),
+            r.size
+        ),
         None => "ABSENT".to_string(),
     }
 }
@@ -2830,6 +3201,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         let head_bytes = ravel_catalog::encode_head(&head).expect("encode head");
         store
@@ -2940,6 +3312,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -3065,6 +3438,10 @@ mod tests {
         report.key_index_unchanged_section_gets = 11;
         report.newer_part_peek_gets = 13;
         report.commit_record_gets = 23;
+        report.rollup_manifest_gets = 29;
+        report.rollup_verify_gets = 31;
+        report.rollup_list_requests = 37;
+        report.rollup_manifest_puts = 41;
         report.head_digest = "ab".repeat(32);
         report.retired_hours = vec![17, 19];
         let render = |json| {
@@ -3089,6 +3466,10 @@ mod tests {
             ("key_index_unchanged_section_gets", serde_json::json!(11)),
             ("newer_part_peek_gets", serde_json::json!(13)),
             ("commit_record_gets", serde_json::json!(23)),
+            ("rollup_manifest_gets", serde_json::json!(29)),
+            ("rollup_verify_gets", serde_json::json!(31)),
+            ("rollup_list_requests", serde_json::json!(37)),
+            ("rollup_manifest_puts", serde_json::json!(41)),
             ("head_digest", serde_json::json!("ab".repeat(32))),
             ("retired_hours", serde_json::json!([17, 19])),
         ] {
@@ -3103,6 +3484,10 @@ mod tests {
             "key_index_unchanged_section_gets: 11".to_string(),
             "newer_part_peek_gets: 13".to_string(),
             "commit_record_gets: 23".to_string(),
+            "rollup_manifest_gets: 29".to_string(),
+            "rollup_verify_gets: 31".to_string(),
+            "rollup_list_requests: 37".to_string(),
+            "rollup_manifest_puts: 41".to_string(),
             format!("head_digest: {}", "ab".repeat(32)),
             "retired_hours: [17,19]".to_string(),
         ] {
@@ -3706,6 +4091,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(

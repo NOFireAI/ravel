@@ -783,13 +783,16 @@ pub fn hold_notice_line(held: u64) -> String {
 ///
 /// Reads, in order: the hold refresh (LISTs and GETs under the tenant's audit
 /// shard); then, only when an active hold prefix overlaps one of the two
-/// catalog prefixes, every LIST page of `snap/`, every LIST page of `idx/`, and
-/// one GET of HEAD, the order the catalog sweep reads them in. Writes nothing.
+/// catalog prefixes, every LIST page of `snap/`, every LIST page of `idx/`, one
+/// GET of HEAD, and one GET of the rollup manifest when HEAD names one (field
+/// 14, ADR-0118). The parts that manifest lists count as named, as they do for
+/// the catalog sweep. Writes nothing.
 ///
 /// An absent HEAD gives 0: the sweep keeps every object while HEAD is absent,
 /// so no hold is what keeps them. A failed refresh, a failed LIST, a HEAD GET
-/// failing other than not-found, and a HEAD that does not decode (a newer
-/// version included) are errors.
+/// failing other than not-found, a HEAD that does not decode (a newer version
+/// included), and a named manifest that cannot be used, not-found included, are
+/// errors.
 pub async fn held_unnamed_catalog_objects(
     store: &dyn ObjectStoreBackend,
     tenant_hash: &TenantHash,
@@ -833,7 +836,21 @@ pub async fn held_unnamed_catalog_objects(
         Ok(got) => {
             let head = ravel_catalog::decode_head(got.data.as_ref())
                 .map_err(|err| anyhow::anyhow!("HEAD at {head_key} does not decode: {err}"))?;
-            head_named_keys(&head)
+            let mut named = head_named_keys(&head);
+            if let Some(rollups) = &head.rollups {
+                let manifest = crate::catalog::read_rollup_manifest(store, tenant_hash, rollups)
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "the rollup manifest {} that HEAD names cannot be used ({}): {err}",
+                            rollups.key,
+                            err.cause()
+                        )
+                    })?;
+                let parts = manifest.days.into_iter().flat_map(|day| day.parts);
+                named.extend(parts.map(|part| part.key));
+            }
+            named
         }
         Err(StoreError::NotFound) => return Ok(0),
         Err(err) => return Err(anyhow::anyhow!("failed to read {head_key}: {err}")),
@@ -846,9 +863,10 @@ pub async fn held_unnamed_catalog_objects(
     Ok(u64::try_from(held)?)
 }
 
-/// The keys a catalog HEAD names, the set the catalog sweep spares: every
-/// part key, each part's column-statistics key and key-index leaf keys, and
-/// the postings key.
+/// The keys a catalog HEAD itself names: every part key, each part's
+/// column-statistics key and key-index leaf keys, the postings key and the
+/// rollup manifest key. The `.rday` parts are named by the manifest, which
+/// [`held_unnamed_catalog_objects`] reads.
 fn head_named_keys(head: &SnapshotHead) -> HashSet<String> {
     let mut named = HashSet::new();
     for part in &head.parts {
@@ -860,6 +878,9 @@ fn head_named_keys(head: &SnapshotHead) -> HashSet<String> {
     }
     if let Some(postings) = &head.postings {
         named.insert(postings.key.clone());
+    }
+    if let Some(rollups) = &head.rollups {
+        named.insert(rollups.key.clone());
     }
     named
 }
@@ -4555,6 +4576,7 @@ mod verify_tests {
             created_unix_ns: NOW_NS,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         head.format_version = ravel_catalog::head_format_version_for(&head);
         let bytes = ravel_catalog::encode_head(&head).expect("encode head");

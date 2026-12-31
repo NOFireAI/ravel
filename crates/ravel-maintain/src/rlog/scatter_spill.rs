@@ -175,8 +175,8 @@ use crate::rlog_scratch_extent::{
 use crate::unit_cpu::UnitCpu;
 use crate::unit_impact::UnitScratch;
 
-/// [`SpillParams::group_memory_bytes`] by default.
-pub(super) const DEFAULT_GROUP_MEMORY_BYTES: u64 = 512 << 20;
+/// `SpillParams::group_memory_bytes` by default.
+pub const DEFAULT_GROUP_MEMORY_BYTES: u64 = 512 << 20;
 
 /// [`SpillParams::column_pair_cap`] by default.
 pub(super) const DEFAULT_COLUMN_PAIR_CAP: usize = 4096;

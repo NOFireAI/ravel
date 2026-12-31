@@ -3,6 +3,8 @@
 //! HEAD fields against the same rules decode enforces, so an object this
 //! crate writes can never fail its own decode validation.
 
+use super::RollupFormatError;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SnapshotFormatError {
     #[error("part object is smaller than the minimum envelope prefix: {size} bytes")]
@@ -127,6 +129,10 @@ pub enum SnapshotFormatError {
         "head format_version {format_version} does not match its content, which requires {required}"
     )]
     HeadVersionContentMismatch { format_version: u32, required: u32 },
+    #[error("head rollups ref blake3 must be 32 bytes, got {0}")]
+    BadRollupRefBlake3Len(usize),
+    #[error("head rollups ref has an empty key")]
+    EmptyRollupRefKey,
     #[error("head part[{index}] min_hour {min_hour} exceeds its watermark_hour {watermark}")]
     PartRefRangeInverted {
         index: usize,
@@ -347,6 +353,9 @@ pub enum SnapshotFormatError {
         field: &'static str,
         version: u32,
     },
+    /// A rollup part or manifest codec refused its input (ADR-0118).
+    #[error("rollup object: {0}")]
+    Rollup(#[from] RollupFormatError),
 }
 
 /// The highest `SnapshotEntry.level` `part.rs`'s entry validation accepts
@@ -394,6 +403,7 @@ impl SnapshotFormatError {
             SnapshotFormatError::ColumnStatsUnknownDeclaredType { declared_type, .. } => {
                 *declared_type > MAX_DECLARED_TYPE
             }
+            SnapshotFormatError::Rollup(err) => err.is_newer_format_version(),
             SnapshotFormatError::NewerPart { .. } => true,
 
             SnapshotFormatError::TooSmall { .. }
@@ -434,6 +444,8 @@ impl SnapshotFormatError {
             | SnapshotFormatError::RetiredHoursNotAscending { .. }
             | SnapshotFormatError::RetiredHourOutsidePart { .. }
             | SnapshotFormatError::HeadVersionContentMismatch { .. }
+            | SnapshotFormatError::BadRollupRefBlake3Len(_)
+            | SnapshotFormatError::EmptyRollupRefKey
             | SnapshotFormatError::PartRefRangeInverted { .. }
             | SnapshotFormatError::PartsNotSortedByMinHour { .. }
             | SnapshotFormatError::PartRangesOverlap { .. }
@@ -522,6 +534,9 @@ impl SnapshotFormatError {
                 "declared_type",
                 *declared_type,
             ),
+            SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
+                version, ..
+            }) => (CatalogPartKind::RollupManifest, "format_version", *version),
             SnapshotFormatError::NewerPart {
                 kind,
                 field,
@@ -549,6 +564,9 @@ pub enum CatalogPartKind {
     ColumnStats,
     /// A key-index leaf (`.kidx`).
     KeyIndexLeaf,
+    /// A rollup manifest (`.rroot`), also when the newer version is the one it
+    /// lists for a rollup part: the fold opens no `.rday`.
+    RollupManifest,
 }
 
 impl std::fmt::Display for CatalogPartKind {
@@ -558,6 +576,7 @@ impl std::fmt::Display for CatalogPartKind {
             CatalogPartKind::Postings => ".npost",
             CatalogPartKind::ColumnStats => ".cstat",
             CatalogPartKind::KeyIndexLeaf => ".kidx",
+            CatalogPartKind::RollupManifest => ".rroot",
         })
     }
 }
@@ -602,13 +621,17 @@ mod tests {
         let newer = [
             SnapshotFormatError::UnsupportedVersion(VERSION + 1),
             SnapshotFormatError::UnsupportedLevel(MAX_ENTRY_LEVEL + 1),
-            SnapshotFormatError::UnsupportedHeadVersion(3),
+            SnapshotFormatError::UnsupportedHeadVersion(4),
             SnapshotFormatError::PostingsUnsupportedVersion(POSTINGS_VERSION + 1),
             SnapshotFormatError::ColumnStatsUnsupportedVersion(column_stats_max + 1),
             SnapshotFormatError::ColumnStatsUnknownDeclaredType {
                 name: "c".to_string(),
                 declared_type: MAX_DECLARED_TYPE + 1,
             },
+            SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
+                object: "rollup manifest",
+                version: 2,
+            }),
         ];
         for err in &newer {
             assert!(err.is_newer_format_version(), "{err:?}");
@@ -631,6 +654,11 @@ mod tests {
                 envelope: VERSION,
             },
             SnapshotFormatError::BadMagic,
+            SnapshotFormatError::Rollup(RollupFormatError::UnsupportedVersion {
+                object: "rollup manifest",
+                version: 0,
+            }),
+            SnapshotFormatError::Rollup(RollupFormatError::BadMagic),
             SnapshotFormatError::DecodeJob(ravel_cpu_gate::CpuGateError::Cancelled),
         ];
         for err in &not_newer {
@@ -655,6 +683,7 @@ mod tests {
                     u32::from(column_stats_max) + 1
                 )),
                 Some((CatalogPartKind::ColumnStats, MAX_DECLARED_TYPE + 1)),
+                Some((CatalogPartKind::RollupManifest, 2)),
             ]
         );
     }

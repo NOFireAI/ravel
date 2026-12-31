@@ -56,7 +56,7 @@ fn two_signal_tables_are_cross_signal_query() {
 
 /// A second table that is not a signal table is `OneTablePerStatement`: a
 /// Parquet table beside a signal table, and two non-signal tables. Its text
-/// names no table, unlike `CrossSignalQuery`'s, which names the five signal
+/// names no table, unlike `CrossSignalQuery`'s, which names the six signal
 /// tables and would misdescribe these.
 ///
 /// FLIP (signal tables only): a check that counts signal tables alone and

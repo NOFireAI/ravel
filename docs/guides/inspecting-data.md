@@ -60,7 +60,7 @@ t/3f2a.../m/l0/0000/6a9c....rseg shard=0 samples=120 series=3 min_event_ts_ns=17
 ```
 
 The command resolves the same catalog snapshot that a query resolves, over
-the last `--hours` hours (default 1) and `--shards` shards (default 4).
+the last `--hours` hours (default 1<!-- pin: cli:catalog list:--hours -->) and `--shards` shards (default 4<!-- pin: cli:catalog list:--shards -->).
 `--shards` must match the shard count that the writer used, which is `4` for
 `make demo`.
 
@@ -75,7 +75,9 @@ The command shows what one segment contains.
 
 ![RSEG layout](../diagrams/rseg-layout.svg)
 
-Every segment is RSEG v7. Ravel supports one segment version at a time.
+A segment is RSEG version 7 or 8, and `version:` in the output says which. Ravel
+writes 7 until an operator activates 8
+([Rolling a format bump](operations/maintenance.md#rolling-a-format-bump)).
 
 ```sh
 ravel-cli segment inspect \
@@ -168,7 +170,8 @@ Field by field:
   schema, resolved through `LABEL_DICT`. `ravel-cli` derives this from the
   decoded per-series label sets.
 - `series`: one line per series: id, resolved labels, sample count,
-  event-timestamp bounds, `value_kind` (`VAL_SCALAR` or `HIST_SPANS`), and
+  event-timestamp bounds, `value_kind` (`VAL_SCALAR`, `HIST_SPANS`, and in a
+  version 8 segment also `DELTA_SCALAR` or `DELTA_HISTOGRAM`), and
   `run_count`. Each series then prints one `run[N]` line per run:
   - Each `run[N]` line gives its provenance (`created_unix_ns`,
     `writer_epoch`, `writer_seq`), its sample count, and the **absolute** byte
@@ -178,7 +181,7 @@ Field by field:
     does before it fetches the bytes.
   - An L0 flush produces one run per series. A compacted object can carry
     several.
-- Every `HIST_SPANS` run is followed by one `hist[N]:` line per decoded
+- Every run of a histogram kind (`HIST_SPANS`, `DELTA_HISTOGRAM`) is followed by one `hist[N]:` line per decoded
   histogram sample. Each line gives `scale`, `zero_threshold`, `sum` (`none`
   if absent), and `reset_hint`, then `count_kind` (`INT`/`FLOAT`) with
   `zero_count`/`count`, then the spans (`(offset, length)` pairs) and bucket
@@ -192,7 +195,7 @@ Field by field:
 The command shows what one log segment contains.
 
 Log data lives in RLOG objects (`.rlog`), the columnar log segment format
-([docs/log-segment-format.md](../log-segment-format.md), trailer version 5).
+([docs/log-segment-format.md](../log-segment-format.md), trailer version 5 or 6).
 RLOG shares the 16-byte trailer, the protobuf footer, and the crc32c
 discipline with RSEG, and it has its own sections. The ingest path writes RLOG
 objects. The `logs` SQL table on `POST /api/v1/sql` reads them back.
@@ -258,8 +261,8 @@ Field by field:
 
 - `total_size`, `version`, `signal`: the byte length of the object, the
   trailer format version, and the signal byte (`2` = logs). The version is
-  `5`. The reader accepts only this one version, and any other version gets a
-  typed error. Like RSEG, the object is footer-first-readable: the 16-byte
+  `5`, or `6` in an object written after `rlog` was activated at 6. The reader
+  accepts those two versions, and any other version gets a typed error. Like RSEG, the object is footer-first-readable: the 16-byte
   trailer at the end gives the length and crc of the footer, and a reader
   validates the footer in one suffix GET before it fetches anything else.
 - `tenant_hash`, `shard`, `writer_id`, `writer_epoch`, `writer_seq`: the
@@ -348,7 +351,22 @@ Field by field:
   columns start at 10; fixed columns 0..=9 are implicit and never listed),
   `name`, `type`, `present_blocks` (blocks with at least one value), and the
   object-wide `null_count`. A key seen with two value types appears as two
-  entries (per-type splitting).
+  entries (per-type splitting). In a version 6 object each line also gives
+  `origin=attribute`, or `origin=body_path` for a column copied out of the JSON
+  body, which prints `path=` with the path's keys as a JSON array in place of
+  `name`.
+- `body_paths`: printed for a version 6 object only. One line per body path the
+  object extracted, with `path` and `type`. A path that is not listed was not
+  extracted for this object, which says nothing about what its bodies hold. No
+  release writes such a path yet, so the list of a stored object is empty:
+
+  ```
+  field_dir (2 entry(ies)):
+    column_id=11 origin=attribute name=code type=i64 present_blocks=2 null_count=0
+    column_id=10 origin=body_path path=["user","id"] type=str present_blocks=2 null_count=0
+  body_paths (1 path(s)):
+    path=["user","id"] type=str
+  ```
 - `bloom_coverage`: the columns that the filters of BLOOM cover, named through
   FIELD_DIR (`kind=fixed` for the fixed columns, otherwise the type of the
   attribute column). The default scope covers `body`, `severity_text`, and
@@ -424,8 +442,9 @@ section, a column, and an encoding.
 - `--json` prints the same report as one JSON document, with the per-object
   figures under `objects` and the sums under `total`.
 
-The figures below come from one small example object, and yours differ. Under
-version 5 the BLOOM figure includes the covered-column list and its crc32c.
+The figures below come from one small example object, and yours differ. The
+BLOOM figure includes the covered-column list and its crc32c. A body path's
+column is listed by its path, with type `body_str`, `body_i64` or `body_bool`.
 
 ```sh
 ravel-cli rlog footprint a.rlog
@@ -627,6 +646,40 @@ hash of the wrong length, a shard or part index past the key's width,
 another level), the line prints `key=UNDERIVABLE(<reason>)` and the listing goes
 on. `--entries` cannot be combined with `--json`, which reads HEAD alone
 and fetches no part.
+
+The line `rollups (field 14):` names the metrics rollup manifest of this
+HEAD: its key, blake3 and size. It reads `ABSENT` when HEAD names none. No
+server process builds a rollup yet, so expect `ABSENT`.
+
+When HEAD names a manifest, the report lists it after the snapshot parts:
+
+```
+rollup manifest: days=2
+  rollup_day[0] day=2024-10-04 (20000) ingest_hours=480000..=480025 hours_with_sources=2/24 parts=2
+    coverage_digests: 00=8d67bc7836d128b1 01=EMPTY ... 23=EMPTY
+    rollup_part[0] key=t/<tenant-hash>/catalog/m/idx/20241004.<hash16>.rday blake3=... size=593 series_ids=...
+      header: format_version=1 signal=metrics day=2024-10-04 (20000) resolution_seconds=3600 series_count=2 ...
+```
+
+- `day` is the UTC event day, then the same day as a number of days since
+  1970-01-01. `ingest_hours` is in hours since 1970-01-01.
+- `coverage_digests` holds the first 16 hex digits of each event hour's
+  digest. `EMPTY` marks an hour with no source.
+- `header` is read from the part itself, with one ranged GET that ends
+  before the part's labels and rows. `sources_per_hour` is the number of
+  source segments of each event hour.
+- The command prints no label value and no sample value of a rollup.
+- The part's blake3 is the one the manifest names. The command does not
+  read the whole part, so it does not check it: a part whose rows are
+  damaged still prints a normal header.
+
+A manifest that cannot be used prints `rollup manifest: UNUSABLE cause=...`
+and the command exits non-zero. A part that cannot be used prints
+`header: UNUSABLE: <reason>`; the parts after it are still printed, and the
+command exits non-zero at the end.
+
+`--json` has a `rollups` object under `head` with `key`, `blake3` and
+`size`, or `null`. It does not read the manifest.
 
 ## `inspect cstat`
 
@@ -890,12 +943,12 @@ responder: unavailable reason=no_server
 
 maintain_workers: ok
   key_source=file
-  worker 0000...0001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z
+  worker 0000...0001 state=live verified=true age=5s heartbeat=2027-01-15T08:29:55.000Z started=2027-01-15T06:30:00.000Z last_modified=- version=0.42.0 mode=maintain advertised_address=maintain-0.internal:4320 info_rejected=-
   reject sys/maintain/workers/0000...0004 reason=bad_mac
   hint: a record is signed under a key this file does not hold. ...
 
 query_workers: ok
-  worker 5c1e... state=live verified=true age=1s heartbeat=2027-01-15T08:29:59.000Z fragment_endpoint=10.0.0.1:9443 protocol_version=3
+  worker 5c1e... state=live verified=true age=1s heartbeat=2027-01-15T08:29:59.000Z started=2027-01-15T06:31:00.000Z last_modified=- fragment_endpoint=10.0.0.1:9443 protocol_version=3 version=0.42.0 mode=query info_rejected=-
 
 ownership: ok
   scope=(tenant, signal, shard) units of the discovery loop
@@ -949,6 +1002,11 @@ several reads, and is `unavailable` in each of these cases:
   count is known.
 - No provisioning record exists, and the listing of the tenant failed.
 
+When the maintain workers cannot be read and a read of the tenant (a
+provisioning record or the listing) failed as well, the error of `ownership`
+names both, the maintain workers first. Do not split the text on `; `: it also
+separates several failed provisioning records.
+
 When a provisioning record cannot be read and another signal's shard count is
 known, `ownership` stays `ok` and shows the owners it can compute. The failed
 signal is a `not_enumerated` row with the error beside it, `complete` is `false`,
@@ -967,7 +1025,19 @@ The exit codes are:
 
 A worker is `live` when its last heartbeat is inside the liveness window, and
 `stale` when it is not. A query worker that shut down cleanly is `drained` until
-its key is older than the window, and `stale` after that.
+its key is older than the window, and `stale` after that. A maintain worker
+whose record says that it stopped is shown as `drained` in the same way and owns
+nothing, but no server writes such a record yet.
+
+A `worker` line names every field of its row and prints `-` for a field that the
+row does not have. `--json` leaves such a field out. `version`, `mode` and
+`advertised_address`, and `started` of a query worker, come from an information
+block in the record. They are `-` when the server that wrote the record runs a
+release that writes no block, when the key was not read, and when the block was
+rejected, which `info_rejected=true` says. A rejected block does not reject the
+record: the worker keeps its state and its units. `advertised_address` is also
+`-` when that server runs without `--advertise-address`. The
+[route reference](../reference/http-api.md#worker-records) describes each field.
 
 Liveness is judged against the clock of the host the command runs on. The first
 line prints that time. If that clock is wrong by more than the window, in either
@@ -981,7 +1051,7 @@ direction, a running worker is shown as `stale`.
 - Without a key file, the command checks no signature. Each record that decodes
   is shown with `verified=false`, and `key_source=none` says why for the
   maintain workers. Any process that can write to the prefix can write such a
-  record.
+  record. The version, mode and address on such a line are unchecked too.
 - A key whose modification time is outside the liveness window is not read. It is
   shown as `stale`, with `last_modified` in place of a heartbeat, and stays
   `verified=false` even with the right key file.
@@ -1049,8 +1119,8 @@ its hash:
 `lease_expired=true` marks a claim whose lease has run out. Completed claims are
 listed too, with `state=completed`.
 
-Two limits bound the cost: `--max-claim-pages` (100 by default) and
-`--max-claim-gets` (1000 by default). The report says when it is not the whole
+Two limits bound the cost: `--max-claim-pages` (default 100<!-- pin: cli:cluster status:--max-claim-pages -->) and
+`--max-claim-gets` (default 1000<!-- pin: cli:cluster status:--max-claim-gets -->). The report says when it is not the whole
 answer:
 
 - `truncated` and `not_fetched`: that many recent claims were listed and not
@@ -1819,7 +1889,7 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   `--start` equal to `--end` is accepted and `--start` after `--end` is
   refused.
 - `--shards` and `--max-ingest-lag` resolve the catalog as they do for
-  `export`. `--deadline` (default `30s`) bounds the resolve, the plan and,
+  `export`. `--deadline` (default `30s`<!-- pin-allow: no manifest key: cli:sql explain:--deadline, a flag of the sql-explain feature build only -->) bounds the resolve, the plan and,
   with `--analyze`, the run. The steps before them, the read of the bucket's
   tenancy scheme, the tenant-presence check and the read of the tenant's
   config record, are not bounded by it.
@@ -1828,8 +1898,18 @@ differ from the HTTP endpoint's plan for data at the edges of the window.
   rather than the extra row read to detect the cut. The plan's metrics then
   cover only the work done before the cut, so they understate what the
   whole statement costs.
-- The engine runs with its default configuration, including its default
-  per-query memory ceiling, so the plan can differ from the server's. Pass
+- Without `--sql-max-query-bytes`, the per-query memory ceiling is computed
+  with the server's rule from the memory the CLI detects where it runs: on
+  Linux the host's memory or the container's limit, whichever is smaller.
+  The memory free when the command starts counts too. That is not the ceiling
+  of any running server, which also depends on that server's flags and on the
+  memory free when it started. A computed ceiling below 256 MiB is raised to
+  256 MiB, also in a container with less memory than that, where a statement
+  that uses it all can be killed. Outside Linux
+  the memory is unknown and the ceiling is 256 MiB. To match a server, pass
+  its effective limit in bytes, for example `--sql-max-query-bytes 1073741824`
+  for 1 GiB. An explicit value is used as given.
+- The engine's default partition count can differ from the server's. Pass
   `--sql-partitions` with the server's `--sql-partition-count` to get the same
   partitioning. `--sql-partitions 0` is refused before any store request, as
   the server refuses a zero `--sql-partition-count`. A server can plan an

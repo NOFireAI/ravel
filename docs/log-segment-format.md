@@ -1,36 +1,37 @@
 # RLOG: Ravel Log Segment Format
 
-Persistent contract (ADR-0029). Any change bumps the trailer version. The
-current trailer version is 5 (ADR-2135 added the footer's sort descriptor and
+Persistent contract (ADR-0029). Any change bumps the trailer version. This
+build reads versions 5 and 6 and writes version 5 until an operator activates
+version 6 (ADR-5699 decision 5, ADR-4233). Version 6 is version 5 with an
+`origin` byte in every FIELD_DIR entry and a BODY_PATHS list in the footer; see
+[Versions 5 and 6](#versions-5-and-6). Version 5 (ADR-2135) added the footer's
+sort descriptor and
 clustering generation, put the covered-column list, under its own crc32c, at
 the head of BLOOM, sized bloom filters to a multiple of 512 bits, and
-registered encoding tags 10 to 13). It is the only version any reader
-accepts: the version-4 reader was deleted in the same change, as ADR-0892
-deleted the version-3 reader, and
-version 2 (which added the footer's compaction-identity fields) and version 1
-(the format-only initial release) were retired the same way before it.
+registered encoding tags 10 to 13. Versions 1 to 4 have no reader: each was
+deleted when a later version landed, version 4's with version 5 and version 3's
+by ADR-0892. Version 2 added the footer's compaction-identity fields and version
+1 was the format-only initial release.
 
-<!-- reader-supported-versions: ravel_logseg = 5 -->
+<!-- reader-supported-versions: ravel_logseg = 6, 5 -->
 <!-- Checked against ravel_logseg::footer::SUPPORTED_VERSIONS by
-     scripts/check_format_version_docs.py; keep it in step with the current
-     trailer version above when the reader window changes. -->
+     scripts/check_format_version_docs.py; keep it in step with the reader
+     window above when it changes. -->
 
-**Upgrade and rollback posture at HEAD.** A trailer-version bump is a
-non-rollbackable, forward-only data-migration event: the reader admits exactly
-one version, so once any object at the new version exists, a build that predates
-the bump cannot read it: it fails closed with a typed `UnsupportedVersion`, and
-retention's version hold declines to delete it but cannot make it readable
-(ADR-0531, 2026-09-27 amendment). A tombstoned bucket holding such an object is
-kept past its retention window rather than swept, and is retired by the first
-pass of a build that reads the version. The irreversible step is the first write
-at the new version; before it, a rollback to the earlier build is safe. The
-N/N-1 window described below is staged for the v1.0 release: ADR-0531 fixes the
-format-lifecycle activation milestone at v1.0, which is distinct from the
-software's first public release at 0.9.0 and has not shipped. Before v1.0 a
-trailer-version bump may break backward compatibility outright.
+**Upgrade and rollback posture at HEAD.** Installing this build changes no
+object: it keeps writing version 5, which the build before it reads, so a
+rollback is safe. The step that ends that is `ravel-cli compat activate
+--family rlog --version 6`, which only a keyed deployment can run. Once an
+RLOG 6 object exists, a build whose window stops at 5 fails closed on it with a
+typed `UnsupportedVersion`, and retention's version hold declines to delete it
+but cannot make it readable (ADR-0531, 2026-09-27 amendment). A tombstoned
+bucket holding such an object is kept past its retention window rather than
+swept, and is retired by the first pass of a build that reads the version. See
+[Rollback versus downgrade](compatibility.md#rollback-versus-downgrade) and the
+operator procedure in
+[Rolling a format bump](guides/operations/maintenance.md#rolling-a-format-bump).
 
-RLOG is the one format with a released two-version reader behind it, so read
-the paragraph above as the posture at HEAD and not as a description of every
+The paragraph above is the posture at HEAD and not a description of every
 bump this format has had. 0.11.0 shipped a reader accepting v3 and v4 while
 writers emitted v4, and a v3 store upgrading to 0.11.0 kept its objects
 readable. ADR-0892 closed that window in 0.12.0 and characterises it as an
@@ -49,9 +50,9 @@ by stored size (by estimate under the `Estimated` page choice; see
 dictionary (tags 12 and 13) when that is strictly smaller (see "Encodings
 (tag registry)" and "Row-group string dictionaries"). A version-4 object is
 refused with `UnsupportedVersion` from the
-trailer alone, before the footer or any section is requested. Under the
-pre-v1.0 posture below, a development store holding version-4 objects is wiped
-or re-ingested.
+trailer alone, before the footer or any section is requested. A store holding
+version-4 objects is older than the releases
+[compatibility.md](compatibility.md#supported-starting-releases) covers.
 
 Version 4 changed the BLOCKS layout, deleted the per-block header, and
 redefined the SKIP_IDX level-0 block crc, so it was a versioned change rather
@@ -65,51 +66,81 @@ one, which is exactly why the trailer version moved rather than a section-local
 one. v2 read and write support was deleted in the same change that introduced
 v3.
 
-**Version lifecycle and migration (ADR-0066, normative).** RLOG is a Class A
-bulk data-object format. The supported-version window is single-sourced as
-`ravel_logseg::footer::SUPPORTED_VERSIONS`; the writer, reader gate,
-`audit-versions`, `migrate`, and the compactor's output-version constant all
-read it. Until the v1.0 release (ADR-0531) the window holds exactly one
-version (ADR-0027 decision 7,
-ADR-0892): a bump deletes
-the previous version's reader, and a pre-1.0.0 development store holding older
-objects is wiped or re-ingested.
-The N/N-1 window ADR-0066 describes, rolled out readers-before-writers
--- a release writing N+1 requires a fleet already reading N+1 -- opens at, and
-only at, v1.0.
+### Versions 5 and 6
 
-RLOG compaction already decodes every input's records and re-encodes them from
-scratch, so once the window is two versions wide an old-version object is
+Version 6 (ADR-5699) differs from version 5 in two places and nowhere else:
+
+- every FIELD_DIR entry starts with an `origin` byte, and an entry with origin 1
+  is the column of a declared body path (see [FIELD_DIR](#field_dir-uncompressed-form));
+- `LogFooter` field 19, `body_paths`, may list entries (see
+  [BODY_PATHS](#body_paths)).
+
+An object with no body-path column written at 6 differs from the same records
+written at 5 in one zero byte per FIELD_DIR entry, what the footer's section
+list says of that section and of where the ones after it start, and the trailer
+version (`versions_5_and_6_differ_only_in_field_dir_and_trailer`, module
+`writer::tests`). The stored body column is the same bytes at both versions
+whatever paths are declared
+(`body_bytes_equal_those_of_the_same_records_written_as_rlog5`,
+`tests/rlog6_body_paths.rs`).
+
+A writer given declared body paths (`RlogWriter::with_body_paths`) at version 5
+ignores them, reads no body and writes the bytes it writes without them
+(`a_version_5_write_is_the_same_with_and_without_declared_paths`). **No
+production caller declares a path to a writer yet**, so an RLOG 6 object a
+deployment writes today holds attribute columns only and lists no body path.
+
+**Version lifecycle and migration (ADR-0066 and ADR-4233, normative).** RLOG is
+a Class A bulk data-object format. The window is at most N/N-1 in a release
+build, readers first: the release that introduces N reads both versions and
+keeps writing N-1 until `compat activate` names N for the `rlog` family in
+`sys/compat`. Every production writer takes its version from that record: the
+ingest log flush, compaction, `migrate` and its part re-encode, the erasure
+rewrite, the audit writer (which legal holds, provisioning and query audits go
+through) and the alert evaluator. A process with no `sys/compat` policy (an
+unkeyed deployment) writes `WriteVersion::CURRENT`, which is 5. The window is
+single-sourced as `ravel_logseg::footer::SUPPORTED_VERSIONS`; the reader gate
+and `audit-versions` read it.
+
+RLOG compaction decodes every input's records and re-encodes them from
+scratch, so an old-version object is
 migrated forward by the normal compaction and `maintain migrate` paths with no
 special page-copy carve-out; retention also ages old objects out. The migrate
-job verifies and raises the per-(tenant, signal) format floor, and N-1 read
-support is deleted only once every bucket's floor is >= N, citing those floors.
-`audit-versions` reports the mix.
+job verifies and raises the per-(tenant, signal) format floor, and support for
+reading N-1 is deleted only by a later release, on an uncontradicted certificate
+for N (ADR-4233 decision 7). `audit-versions` reports the mix. For the same
+reason a compaction accepts an input above the version it writes: a run with no
+`sys/compat` policy compacts RLOG 6 inputs into RLOG 5, which loses their
+body-path columns, a copy of what the body text holds, and no record or
+attribute (`a_run_writing_5_carries_an_rlog_6_input_over_as_5`,
+`crates/ravel-maintain/tests/rlog6_activation.rs`). A re-encode of compacted
+parts does not: it holds a bucket whose compaction record names a part above its
+target version (`newer_than_writable`).
 
 **Writer version and the test-only drill window (ADR-4233 decisions 2 and 9).**
-The window can be two versions wide, and a writer emits the version its caller
-chooses inside it: `RlogWriter::with_write_version` takes a
+A writer emits the version its caller
+chooses inside the window: `RlogWriter::with_write_version` takes a
 `ravel_logseg::WriteVersion`, whose constructor refuses any version outside
 the window with `UnsupportedVersion`, and a writer not given one emits
 `WriteVersion::CURRENT` (5) on the row-major, columnar and compacted paths
 alike; for a fixed input, row-major `finish` writes the same bytes it wrote
 before the version parameter existed. The `format-drill` cargo feature, off by default,
-adds the drill version 6, which is version 5's bytes with only the trailer
+adds the drill version 7, which is version 6's bytes with only the trailer
 version raised and the footer crc recomputed over it; it widens the window to
-{6, 5} and the reader admits both and decodes them identically. The feature
+{7, 6, 5} and the reader decodes 7 as it does 6. The feature
 exists only for compatibility tests: no default feature set includes it, and
 `scripts/guards/check-release-profile.sh` refuses it in the published-image
 build (the root `Dockerfile` and `publish-images.yml`) and in any default or
-non-dev feature set. Without it the window is version 5 alone and an object stamped 6 fails
-with `UnsupportedVersion(6)`. Tests, in sentence order (module
-`writer::tests`): `write_version_refuses_versions_outside_the_window` and
+non-dev feature set. Without it the window is {6, 5} and an object stamped 7 fails
+with `UnsupportedVersion(7)`. Tests, in sentence order (module
+`writer::tests` unless named): `write_version_refuses_versions_outside_the_window` and
 `default_writer_output_matches_the_digest_pinned_before_the_version_parameter`
 in `tests/golden_bytes_v5.rs`;
-`writer_emits_each_window_version_and_reader_admits_both_under_format_drill`
-and `window_versions_proptest::random_batches_round_trip_at_both_window_versions`;
+`writer_emits_the_drill_version_and_reader_admits_it_under_format_drill`
+and `window_versions_proptest::random_batches_round_trip_at_version_6_and_the_drill_version`;
 the guard's `format-drill` cases in
 `scripts/guards/check-release-profile.test.sh`;
-`default_build_window_is_one_version_and_refuses_the_drill_version`.
+`the_window_is_versions_5_and_6` in `footer::tests`.
 
 Parsers treat every offset, length, count, and tag read from stored bytes
 as untrusted input: bounds-check everything, overflow-check every
@@ -141,7 +172,7 @@ encodings.
 | trailer (16 bytes):                               |
 |   footer_len:   u32                               |
 |   footer_crc32c:u32                               |
-|   version:      u16   (= 5)                       |
+|   version:      u16   (5 or 6)                    |
 |   signal:       u8    (2 = logs)                  |
 |   reserved:     u8    (= 0)                       |
 |   magic:        [u8;4] = "RLG1"                   |
@@ -232,6 +263,8 @@ are permitted.
   caller passes to `RlogWriter::with_sort_descriptor`, and no descriptor and
   generation 0 when the caller passes none; see "BLOCKS" for the order it
   writes and the descriptors it refuses.
+- `body_paths` (ADR-5699 decision 5, field number 19, version 6 only): the
+  BODY_PATHS list, below.
 - unknown section kinds MUST be skipped by readers (forward
   compatibility).
 
@@ -267,12 +300,45 @@ Validation (all violations `Corrupted`, never panics):
   with an unspecified or unknown type, a key column with an empty name, or
   two key columns with the same name (whatever their types).
 
+### BODY_PATHS
+
+```
+repeated BodyPath body_paths = 19;
+BodyPath { repeated string path = 1;       object keys, outermost first
+           BodyPathValueType type = 2; }   1=str 2=i64 3=bool
+```
+
+One entry per `(path, type)` the writer extracted from the body of every record
+of the object and gave a column, whether or not any record had a value there
+(`a_path_no_record_has_is_listed_and_reads_null`). The list and the origin 1
+entries of FIELD_DIR are the same set. A path the writer was given and that got
+no column, because the object's column cap was reached, is not listed
+(`a_path_over_the_column_cap_is_left_out_of_body_paths`).
+
+The list is what a reader decides from. For a listed `(path, type)` an absent
+value in the column means the body has no value of that type there. For any other
+pair the object says nothing: the reader has to read the body text, and must not
+take the missing column for null. Every version 5 object, and a version 6 object
+with an empty list, is that second case for every path. Order in the list
+carries no meaning.
+
+A reader refuses as `Corrupted`: an entry in a version 5 object; an entry with
+no key, an empty key, or an unspecified or unknown type; a `(path, type)` given
+twice; more entries than the 1000-column cap; an entry with no origin 1 column of
+its type; and an origin 1 column with no entry. The first four are checked when
+the footer is decoded and the last two when FIELD_DIR is
+(`FieldDir::decode_for`), so an object that opened has the two in step.
+
+A value is what `ravel_logseg::body_path_value` returns for the stored body text,
+the path and the type (ADR-5699 decision 3): the token at the path when the text
+is one JSON object and the token has the declared type, and null otherwise.
+
 ### Section kinds
 
 | kind | name | content | comp |
 |---|---|---|---|
 | 1 | STREAM_DIR | stream_id -> canonical resource+scope blob, block range | zstd |
-| 2 | FIELD_DIR | field name+type -> column id, stats | zstd |
+| 2 | FIELD_DIR | origin+field name+type -> column id, stats | zstd |
 | 3 | BLOCKS | row blocks, per-column pages | none (per-page) |
 | 4 | SKIP_IDX | skip index levels 0 and 1 | zstd |
 | 5 | BLOOM | per-block token bloom filters | none (per-entry) |
@@ -421,7 +487,8 @@ every value in it satisfies the admission rule.
 
 ```
 count: u32
-count entries, sorted ascending by (name bytes, type):
+count entries, sorted ascending by (origin, name bytes, type):
+  origin:         u8   (0=attribute 1=body path), version 6 only
   name_len:       varint
   name:           name_len UTF-8 bytes
   type:           u8   (1=str 2=i64 3=f64 4=bool 5=bytes)
@@ -443,6 +510,40 @@ column (canonical bytes, column id 9), which is scan-queryable but not
 columnar and never pruned by field predicates. Readers reject a
 non-ascending sequence, an entry count over the cap, an unknown type
 byte, and truncation.
+
+**Origin (version 6).** A version 5 entry has no origin byte and is an
+attribute. A version 6 entry with origin 0 is an attribute and its name is the
+attribute's. One with origin 1 is the column of a body path, and its name is the
+path encoded as, for each key, the key's length in bytes in decimal, a colon and
+the key: `["user", "id"]` is `4:user2:id` (`ravel_logseg::encode_body_path`). The
+encoding is injective, and an attribute that happens to be called `4:user2:id`
+differs from it in origin. Readers reject an origin byte other than 0 or 1, an
+origin 1 name that is not the encoding of a path of at least one key with every
+key non-empty, and an origin 1 entry of type f64 or bytes, which no JSON token
+has.
+
+The FIELD_DIR name carries no prefix. Where a column is known by its name alone,
+with no origin beside it, the same encoding is put behind `__ravel_body:`:
+`ravel_catalog::body_column_name(["user", "id"])` is `__ravel_body:4:user2:id`,
+that prefix followed by the FIELD_DIR name. KEY_IDX fields use the prefixed name
+(below). The declared-column stamps of commit records and `.cstat` entries are to
+use it too (ADR-5699 decision 5); nothing writes either for a body path yet.
+
+A body path's column is not an attribute (ADR-5699 decision 8). A lookup by
+attribute name, the merged `attrs` view, an `Equals` or word predicate on an
+attribute, a rebuilt record and a rewrite see origin 0 entries only
+(`attribute_user_dot_id_and_body_path_user_id_are_two_columns`); a body-path
+column is reached through `FieldDir::body_path_column`,
+`ColumnSelection::with_body_path` and `ColumnarBlockView::resolve_body_path`, by
+path and type.
+
+The writer gives body-path columns the first dynamic ids, in the order the paths
+were declared, before any attribute, so they meet the 1000-column cap first. A
+body-path column takes its null count, `present_blocks`, SKIP_IDX numeric stat
+(i64 and bool) and pages by the rules of an attribute column of its type. BLOOM
+covers a string one under the `all` scope only, as it does a declared attribute.
+It has POSTINGS terms or a KEY_IDX field when the caller asks for one
+(`body_path_columns_are_indexed_as_declared`).
 
 A FIELD_DIR column normally exists because at least one record carries the
 key as a per-record attribute. Two kinds of key that appear only at stream
@@ -1443,7 +1544,15 @@ writer receives that set (`RlogWriter::with_key_index_fields`) and **writes
 it into the section header; a reader never infers it from live config.** A
 declared field with no matching rows in the object is still named, with
 `entry_count = 0`, an all-zero directory and `buckets_len = 0`, so an absent
-key is proved absent by the probe rather than left to a scan. The one
+key is proved absent by the probe rather than left to a scan. A field of a
+version 6 object named `__ravel_body:` followed by an encoded path is that body
+path's column. The header has names and no origin, so the writer indexes no
+attribute whose name starts with that prefix into a version 6 object
+(`an_attribute_under_the_reserved_prefix_gets_no_key_index_in_version_6`); in a
+version 5 object such a field is an attribute's. A probe for a body path
+therefore needs BODY_PATHS to list the path first. One path cannot be indexed
+under two types in one object, because field names are unique without their type,
+and the writer refuses it. The one
 declared field left out is one with a bucket that would hold more than
 `KEY_IDX_BUCKET_MAX_ENTRIES` entries, which the codec refuses: the writer
 drops that field from this object's header with a warning and writes the
@@ -1742,6 +1851,7 @@ The merge is defined entirely in terms of this format:
   the writer's own default, and pick page encodings with `Estimated`. The
   level changes
   stored bytes only; a reader decodes any level the same way.
+- **Body paths are not carried over.** See [Rewrites](#rewrites).
 
 Because these are exactly the steps `RlogWriter` already performs for an
 L0 write, the compactor performs them by decoding each input back to
@@ -1774,6 +1884,23 @@ depend on it. The one term that scales with the data is the in-progress
 output segment's own buffer, bounded by the segment size cap, because a
 segment's content-addressed key is known only once the whole output segment
 is encoded.
+
+### Rewrites
+
+Every rewrite of an RLOG object, compaction, `maintain migrate` with its part
+re-encode, and the erasure rewrite, writes the version its run holds for the
+`rlog` family and declares no body path to its writer. The output of a version 6
+input that has body-path columns therefore has none of them and an empty
+BODY_PATHS: both are dropped, together, for every input. Its records and
+attribute columns are the inputs', and the values are still in the body text.
+
+An output cannot list a path on the strength of one input. Rows from an input
+that did not extract the path would read null in a column the list says is
+complete, which is a wrong answer; with nothing listed, a reader falls back to
+the body text for every row, which is right and slower
+(`compaction_of_rlog6_inputs_never_lists_a_path_some_rows_were_not_extracted_for`).
+ADR-5699 decision 7 is the design for extracting the path for those rows while
+rewriting; it is not built.
 
 ## Tokenizer
 
@@ -1829,9 +1956,9 @@ framing, which is checked structurally (see below):
 
 | bytes | checksum | where it lives | when verified |
 |---|---|---|---|
-| footer proto + trailer (minus crc field) | `footer_crc32c` | trailer | before decoding the footer |
+| footer proto, BODY_PATHS included, + trailer (minus crc field) | `footer_crc32c` | trailer | before decoding the footer |
 | STREAM_DIR stored bytes | `Section.crc32c` | footer section entry | before decoding the section |
-| FIELD_DIR stored bytes | `Section.crc32c` | footer section entry | before decoding the section |
+| FIELD_DIR stored bytes, each entry's origin byte and encoded path included | `Section.crc32c` | footer section entry | before decoding the section |
 | SKIP_IDX stored bytes | `Section.crc32c` | footer section entry | before decoding the section |
 | PAGE_DIR stored bytes | `Section.crc32c` | footer section entry | before decoding the section |
 | one page's stored bytes | that page's `crc32c` | PAGE_DIR | before decompressing the page |
@@ -1961,7 +2088,12 @@ All other violations are `Corrupted`:
   mismatch.
 - overlong or truncated varint; trailing bytes past a declared structure;
   unsorted STREAM_DIR or FIELD_DIR; entry count over the configured cap;
-  unknown field type byte; unknown encoding or compression tag; a STREAM_DIR
+  unknown field type byte; unknown encoding or compression tag; an unknown
+  FIELD_DIR origin byte, or an origin 1 entry whose name does not decode as a
+  path or whose type is f64 or bytes; a BODY_PATHS entry in a version 5 footer,
+  one with no key, an empty key or an unknown type, one given twice, more
+  entries than the column cap, or a list that is not exactly the origin 1
+  entries; a STREAM_DIR
   attribute set nested past the attribute depth rule, or an `attrs_raw` value
   nested past the `attrs_raw` reader's bounds, or an attribute set, map or
   list in either holding more than 2^20 entries ("Attribute nesting depth"

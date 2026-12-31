@@ -31,6 +31,11 @@
 //! `R` would return no series at all; every consumer drops an empty series,
 //! so the output is the same.
 //!
+//! An entry keeps the temporality of every sample it holds, and each
+//! [`SeriesSlice`] of it names the temporality of its own samples only, so a
+//! step gets the same answer, warning or refusal whether a cached read or its
+//! own read serves it.
+//!
 //! Every entry is charged, before it is stored, against two bounds: a
 //! per-query byte cap on the cache's running total, and the query's
 //! [`MemoryBudget`], one [`Reservation`] per entry, released when the entry
@@ -46,12 +51,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use ravel_memory::{MemoryBudget, MemoryExhausted, Reservation};
+use ravel_segment::merge::{Temporality, TemporalityRuns};
 use ravel_types::{Label, LabelSet, Sample, TimeRange};
 
+use crate::eval::STALE_NAN_BITS;
 use crate::histogram::{FloatHistogram, Span};
 use crate::source::{HistogramSample, HistogramSeriesData, LabelMatcher, MatchOp, SeriesData};
 
@@ -132,10 +140,14 @@ pub(crate) trait CachedSeries: Sized {
     const CHANNEL: SelectorChannel;
     fn labels(&self) -> &LabelSet;
     fn points(&self) -> &[Self::Point];
-    /// The heap bytes this series holds outside its own struct: its labels
-    /// and its points, by allocated capacity.
+    fn temporality(&self) -> &TemporalityRuns;
+    /// The heap bytes this series holds outside its own struct: its labels,
+    /// its points and its temporality runs, by allocated capacity.
     fn heap_bytes(&self) -> u64;
     fn ts_ns(point: &Self::Point) -> i64;
+    /// Whether the point is a staleness marker rather than a live sample. A
+    /// native histogram never is one: the marker is a float NaN payload.
+    fn is_marker(point: &Self::Point) -> bool;
     fn into_entry(cached: Rc<CachedSelector<Self>>) -> CacheEntry;
     fn from_entry(entry: &CacheEntry) -> Option<&Rc<CachedSelector<Self>>>;
 }
@@ -149,11 +161,19 @@ impl CachedSeries for SeriesData {
     fn points(&self) -> &[Sample] {
         &self.samples
     }
+    fn temporality(&self) -> &TemporalityRuns {
+        self.temporality()
+    }
     fn heap_bytes(&self) -> u64 {
-        label_bytes(&self.labels).saturating_add(vec_bytes(&self.samples))
+        label_bytes(&self.labels)
+            .saturating_add(vec_bytes(&self.samples))
+            .saturating_add(self.temporality().heap_bytes())
     }
     fn ts_ns(point: &Sample) -> i64 {
         point.ts_ns
+    }
+    fn is_marker(point: &Sample) -> bool {
+        point.value.to_bits() == STALE_NAN_BITS
     }
     fn into_entry(cached: Rc<CachedSelector<Self>>) -> CacheEntry {
         CacheEntry::Float(cached)
@@ -175,6 +195,9 @@ impl CachedSeries for HistogramSeriesData {
     fn points(&self) -> &[HistogramSample] {
         &self.samples
     }
+    fn temporality(&self) -> &TemporalityRuns {
+        self.temporality()
+    }
     fn heap_bytes(&self) -> u64 {
         self.samples
             .iter()
@@ -182,9 +205,13 @@ impl CachedSeries for HistogramSeriesData {
                 sum.saturating_add(histogram_heap_bytes(&point.value))
             })
             .saturating_add(vec_bytes(&self.samples))
+            .saturating_add(self.temporality().heap_bytes())
     }
     fn ts_ns(point: &HistogramSample) -> i64 {
         point.ts_ns
+    }
+    fn is_marker(_point: &HistogramSample) -> bool {
+        false
     }
     fn into_entry(cached: Rc<CachedSelector<Self>>) -> CacheEntry {
         CacheEntry::Histogram(cached)
@@ -194,6 +221,92 @@ impl CachedSeries for HistogramSeriesData {
             CacheEntry::Histogram(cached) => Some(cached),
             CacheEntry::Float(_) => None,
         }
+    }
+}
+
+/// Consecutive points of one series, with the temporality of each.
+pub(crate) struct SeriesSlice<'a, S: CachedSeries> {
+    pub(crate) labels: &'a LabelSet,
+    pub(crate) points: &'a [S::Point],
+    /// The whole series' runs, indexed by its own points: `points[i]` is the
+    /// series' point `first + i`.
+    temporality: &'a TemporalityRuns,
+    first: usize,
+}
+
+impl<'a, S: CachedSeries> SeriesSlice<'a, S> {
+    /// Every point of `series`.
+    pub(crate) fn whole(series: &'a S) -> Self {
+        Self::of(series, 0..series.points().len())
+    }
+
+    fn of(series: &'a S, range: Range<usize>) -> Self {
+        SeriesSlice {
+            labels: series.labels(),
+            temporality: series.temporality(),
+            first: range.start,
+            points: &series.points()[range],
+        }
+    }
+
+    /// The points inside the left-open window `(start_ns, end_ns]`.
+    pub(crate) fn in_window(&self, start_ns: i64, end_ns: i64) -> Self {
+        let lo = self.points.partition_point(|p| S::ts_ns(p) <= start_ns);
+        let hi = self.points.partition_point(|p| S::ts_ns(p) <= end_ns);
+        SeriesSlice {
+            labels: self.labels,
+            points: &self.points[lo..hi.max(lo)],
+            temporality: self.temporality,
+            first: self.first + lo,
+        }
+    }
+
+    /// The temporality of `points[index]`.
+    pub(crate) fn temporality_at(&self, index: usize) -> Temporality {
+        self.temporality.at(self.first + index)
+    }
+
+    /// [`TemporalityRuns::classify`] over the points whose index is in `range`.
+    pub(crate) fn classify(&self, range: Range<usize>) -> Option<Temporality> {
+        self.temporality
+            .classify(self.first + range.start..self.first + range.end)
+    }
+
+    /// The points that are not staleness markers, and which of those are
+    /// delta, by index into the returned points.
+    pub(crate) fn live(&self) -> (Vec<S::Point>, TemporalityRuns)
+    where
+        S::Point: Copy,
+    {
+        let mut live = Vec::with_capacity(self.points.len());
+        let mut runs = TemporalityRuns::cumulative();
+        let has_delta = self.has_delta();
+        for (index, point) in self.points.iter().enumerate() {
+            if S::is_marker(point) {
+                continue;
+            }
+            if has_delta {
+                runs.push(live.len(), self.temporality_at(index));
+            }
+            live.push(*point);
+        }
+        (live, runs)
+    }
+
+    /// Whether the series these points are from holds any delta sample, inside
+    /// the slice or outside it. One field read.
+    pub(crate) fn has_delta(&self) -> bool {
+        self.temporality.has_delta()
+    }
+
+    /// Whether any point is a live delta sample.
+    pub(crate) fn holds_live_delta(&self) -> bool {
+        self.classify(0..self.points.len()) != Some(Temporality::Cumulative)
+            && self
+                .points
+                .iter()
+                .enumerate()
+                .any(|(i, p)| !S::is_marker(p) && self.temporality_at(i) == Temporality::Delta)
     }
 }
 
@@ -318,22 +431,22 @@ impl<S: CachedSeries> CachedSelector<S> {
     pub(crate) fn slices(
         &self,
         request: TimeRange,
-    ) -> impl Iterator<Item = (&LabelSet, &[S::Point])> + '_ {
+    ) -> impl Iterator<Item = SeriesSlice<'_, S>> + '_ {
         let whole = request == self.window;
         self.series
             .iter()
             .zip(&self.cursors)
             .map(move |(s, cursor)| {
-                let points = s.points();
                 if whole {
-                    return (s.labels(), points);
+                    return SeriesSlice::whole(s);
                 }
+                let points = s.points();
                 let (lo_hint, hi_hint) = cursor.get();
                 let (lo, lo_searched) = seek(points, lo_hint, |p| S::ts_ns(p) < request.start_ns);
                 let (hi, hi_searched) = seek(points, hi_hint, |p| S::ts_ns(p) <= request.end_ns);
                 cursor.set((lo, hi));
                 self.note_reseat(lo_searched || hi_searched);
-                (s.labels(), &points[lo..hi.max(lo)])
+                SeriesSlice::of(s, lo..hi.max(lo))
             })
     }
 
@@ -631,10 +744,7 @@ mod tests {
                 start_ns: 0,
                 end_ns: points as i64,
             },
-            vec![SeriesData {
-                labels: LabelSet::default(),
-                samples: samples(&ts),
-            }],
+            vec![SeriesData::cumulative(LabelSet::default(), samples(&ts))],
         )
     }
 
@@ -655,9 +765,9 @@ mod tests {
                     start_ns: 0,
                     end_ns: points as i64,
                 },
-                vec![HistogramSeriesData {
-                    labels: LabelSet::default(),
-                    samples: (0..points as i64)
+                vec![HistogramSeriesData::cumulative(
+                    LabelSet::default(),
+                    (0..points as i64)
                         .map(|ts_ns| HistogramSample {
                             ts_ns,
                             value: FloatHistogram {
@@ -678,7 +788,7 @@ mod tests {
                             },
                         })
                         .collect(),
-                }],
+                )],
             )
         };
         let per_histogram_point = std::mem::size_of::<HistogramSample>() as u64
@@ -697,17 +807,17 @@ mod tests {
                 start_ns: 0,
                 end_ns: 100,
             },
-            vec![SeriesData {
-                labels: LabelSet::default(),
-                samples: samples(&[5, 10, 10, 20, 30, 30, 40]),
-            }],
+            vec![SeriesData::cumulative(
+                LabelSet::default(),
+                samples(&[5, 10, 10, 20, 30, 30, 40]),
+            )],
         );
         let got: Vec<Vec<i64>> = cached
             .slices(TimeRange {
                 start_ns: 10,
                 end_ns: 30,
             })
-            .map(|(_, points)| points.iter().map(|p| p.ts_ns).collect())
+            .map(|slice| slice.points.iter().map(|p| p.ts_ns).collect())
             .collect();
         assert_eq!(got, vec![vec![10, 10, 20, 30, 30]]);
     }
@@ -811,10 +921,10 @@ mod tests {
     fn one_series_read(window: TimeRange) -> Rc<CachedSelector<SeriesData>> {
         Rc::new(CachedSelector::new(
             window,
-            vec![SeriesData {
-                labels: LabelSet::default(),
-                samples: samples(&[window.start_ns, window.end_ns]),
-            }],
+            vec![SeriesData::cumulative(
+                LabelSet::default(),
+                samples(&[window.start_ns, window.end_ns]),
+            )],
         ))
     }
 
@@ -874,6 +984,60 @@ mod tests {
         assert_eq!(stats.fallback_keys, 0);
     }
 
+    /// A slice names the temporality of its own samples, whatever the entry
+    /// holds outside it and in whatever order the requests come.
+    #[test]
+    fn a_slice_of_a_cached_entry_keeps_each_samples_temporality() {
+        use ravel_segment::merge::Temporality::{Cumulative, Delta};
+        let ts = [10, 20, 30, 30, 40, 50];
+        let kinds = [Cumulative, Cumulative, Cumulative, Delta, Delta, Cumulative];
+        let mut runs = TemporalityRuns::cumulative();
+        for (i, kind) in kinds.into_iter().enumerate() {
+            runs.push(i, kind);
+        }
+        let cached = CachedSelector::new(
+            TimeRange {
+                start_ns: 0,
+                end_ns: 60,
+            },
+            vec![SeriesData::with_temporality(
+                LabelSet::default(),
+                samples(&ts),
+                runs,
+            )],
+        );
+        for (start_ns, end_ns, points, want) in [
+            (0, 60, 0..6, None),
+            (0, 29, 0..2, Some(Cumulative)),
+            (0, 30, 0..4, None),
+            (31, 49, 4..5, Some(Delta)),
+            (41, 60, 5..6, Some(Cumulative)),
+            (31, 39, 4..4, Some(Cumulative)),
+            (30, 40, 2..5, None),
+        ] {
+            let request = TimeRange { start_ns, end_ns };
+            let slice = cached.slices(request).next().expect("one series");
+            assert_eq!(slice.points.len(), points.len(), "{request:?}");
+            for (i, kind) in kinds[points.clone()].iter().enumerate() {
+                assert_eq!(slice.temporality_at(i), *kind, "{request:?} at {i}");
+            }
+            assert_eq!(slice.classify(0..points.len()), want, "{request:?}");
+            let holds_delta = kinds[points].contains(&Delta);
+            assert_eq!(slice.holds_live_delta(), holds_delta, "{request:?}");
+        }
+        // The left-open window inside a request drops what sits at its start.
+        let slice = cached
+            .slices(TimeRange {
+                start_ns: 30,
+                end_ns: 40,
+            })
+            .next()
+            .expect("one series")
+            .in_window(30, 40);
+        assert_eq!(slice.points.len(), 1);
+        assert_eq!(slice.classify(0..1), Some(Delta));
+    }
+
     /// `cached.slices(request)` as `(ts_ns, value bits)` per series, so NaN
     /// payloads and -0.0 compare exactly.
     fn sliced_bits(
@@ -884,8 +1048,9 @@ mod tests {
         cached
             .slices(request)
             .take(take)
-            .map(|(_, points)| {
-                points
+            .map(|slice| {
+                slice
+                    .points
                     .iter()
                     .map(|p| (p.ts_ns, p.value.to_bits()))
                     .collect()
@@ -926,9 +1091,9 @@ mod tests {
         )
             .prop_map(|(first, points)| {
                 let mut ts = first;
-                SeriesData {
-                    labels: LabelSet::default(),
-                    samples: points
+                SeriesData::cumulative(
+                    LabelSet::default(),
+                    points
                         .into_iter()
                         .map(|(gap, bits)| {
                             ts += gap;
@@ -938,7 +1103,7 @@ mod tests {
                             }
                         })
                         .collect(),
-                }
+                )
             })
     }
 
@@ -990,10 +1155,7 @@ mod tests {
         // One series sampled every 15 s, a 5 m window stepped by 60 s.
         let second = 1_000_000_000i64;
         let ts: Vec<i64> = (0..2_000).map(|i| i * 15 * second).collect();
-        let series = vec![SeriesData {
-            labels: LabelSet::default(),
-            samples: samples(&ts),
-        }];
+        let series = vec![SeriesData::cumulative(LabelSet::default(), samples(&ts))];
         let cached = CachedSelector::new(
             TimeRange {
                 start_ns: 0,

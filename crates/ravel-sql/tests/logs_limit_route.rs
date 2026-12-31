@@ -542,6 +542,7 @@ async fn limited_scan_reads_no_whole_object_in_plan() {
                 run.pruning("unplannedSegmentsOpened"),
                 "{case}: every object read is an unplanned open"
             );
+            assert_eq!(run.pruning("firstWaveSegments"), 0, "{case}: no fast path");
             assert_subset(&run, &full, 100);
         }
     }
@@ -1231,6 +1232,8 @@ async fn two_limited_scans_joined_in_one_statement_finish() {
         let held = Held::start(&fixture, &sql, &setup, FaultPlan::empty());
         let run = held.finish().await;
         assert_eq!(run.carried(), [2, 0, 0, 2], "two limited fast-path scans");
+        let waves = run.pruning("firstWaveSegments");
+        assert_eq!(waves, 8, "a wave of 4 in each scan");
         // 200 rows of 20 distinct `n` a side, 12 of each `n` at most.
         assert!(run.rows.len() >= 200 * 200 / 20, "{}", run.rows.len());
         let distinct: BTreeSet<_> = run.rows.iter().collect();
@@ -1500,14 +1503,16 @@ async fn a_plan_executed_again_starts_a_new_budget() {
         }
         let mut scans = vec![plan];
         let mut lifts = 0;
+        let mut waves = 0;
         while let Some(node) = scans.pop() {
             let metrics = node.metrics().unwrap_or_default();
-            lifts += metrics
-                .sum_by_name("speculative_budget_lifted")
-                .map_or(0, |v| v.as_usize());
+            let sum = |name: &str| metrics.sum_by_name(name).map_or(0, |v| v.as_usize());
+            lifts += sum("speculative_budget_lifted");
+            waves += sum("first_wave_segments");
             scans.extend(node.children().into_iter().cloned());
         }
         assert_eq!(lifts, 3 * lifted, "{sql}: once an execution");
+        assert_eq!(waves, 3 * 32, "{sql}: the wave's width once an execution");
     }
 }
 
@@ -1768,9 +1773,11 @@ async fn a_limited_scan_opens_one_wave_of_its_smallest_objects() {
             assert_eq!(run.carried(), carried, "{case}");
             assert_eq!(run.objects_read_whole_once(), 12, "{case}");
             assert!(run.rows.is_empty(), "{case}");
+            assert_eq!(run.pruning("firstWaveSegments"), 4, "{case}");
 
             let run = small.run_with(&sql, &setup(1)).await;
             assert_eq!(run.opened(), alone, "{case}: one partition");
+            assert_eq!(run.pruning("firstWaveSegments"), 1, "{case}");
 
             let held = Held::start(&large, &sql, &setup(32), FaultPlan::empty());
             let first = held.in_flight().await;
@@ -1795,6 +1802,29 @@ async fn a_limited_scan_opens_one_wave_of_its_smallest_objects() {
             assert_eq!(run.carried(), carried, "{case}");
             assert_eq!(run.objects_read_whole_once(), 40, "{case}");
             assert!(run.rows.is_empty(), "{case}");
+            assert_eq!(run.pruning("firstWaveSegments"), 32, "{case}");
+        }
+    }
+}
+
+/// Four objects, one of them over 4 MiB. At 4 partitions it is one of the 4
+/// smallest, so the scan has no wave and `firstWaveSegments` is 0. At 3 it is
+/// not among the 3 smallest, and the wave is those 3.
+///
+/// Fails against a count of the `k` smallest objects whatever their sizes.
+#[tokio::test]
+async fn an_object_over_the_cap_among_the_smallest_leaves_a_wave_of_none() {
+    let fixture = Fixture::new(&[(ROWS, 64), (8, 1 << 20), (ROWS, 64), (ROWS, 64)]).await;
+    let mut sizes: Vec<u64> = fixture.objects.values().copied().collect();
+    sizes.sort_unstable();
+    assert!(sizes[2] <= BOUND && sizes[3] > 4 << 20, "{sizes:?}");
+    for (sql, carried) in LOW_YIELD {
+        let sql = format!("{sql} LIMIT {LOW_LIMIT}");
+        for (partitions, wave) in [(4, 0), (3, 3)] {
+            let run = fixture.run(&sql, partitions).await;
+            let case = format!("{sql} at {partitions}");
+            assert_eq!(run.carried(), carried, "{case}");
+            assert_eq!(run.pruning("firstWaveSegments"), wave, "{case}");
         }
     }
 }
@@ -1834,12 +1864,15 @@ async fn the_wave_is_no_wider_than_the_get_permits() {
         assert!(run.rows.is_empty(), "{sql}");
         let next = &run.opened()[4..6];
         assert_eq!(set(next), set(&fixture.keys_at(&[4, 6])), "{sql}");
+        assert_eq!(run.pruning("firstWaveSegments"), 4, "{sql}: the permits");
 
         let held = Held::start(&fixture, &sql, &setup(8), FaultPlan::empty());
         let first = held.in_flight().await;
         let smallest = fixture.keys_at(&[2, 7, 0, 5, 10, 3, 8, 1]);
         assert_eq!(set(&first), set(&smallest), "{sql}");
-        assert_eq!(held.finish().await.objects_read_whole_once(), 12, "{sql}");
+        let run = held.finish().await;
+        assert_eq!(run.objects_read_whole_once(), 12, "{sql}");
+        assert_eq!(run.pruning("firstWaveSegments"), 8, "{sql}");
 
         let limiter = Arc::new(GetLimiter::new(8).expect("8 permits"));
         let mut elsewhere = Vec::new();
@@ -1861,7 +1894,9 @@ async fn the_wave_is_no_wider_than_the_get_permits() {
             set(&smallest),
             "{sql}: the wave has the configured width, not the free one"
         );
-        assert_eq!(held.finish().await.objects_read_whole_once(), 12, "{sql}");
+        let run = held.finish().await;
+        assert_eq!(run.objects_read_whole_once(), 12, "{sql}");
+        assert_eq!(run.pruning("firstWaveSegments"), 8, "{sql}");
     }
 }
 
@@ -1966,6 +2001,8 @@ async fn a_wave_object_that_leaves_the_fetch_unfilled_lifts_the_budget() {
             assert!(held.task.is_finished(), "{case}: one object fills it");
             let run = held.finish().await;
             assert_eq!(run.objects_read_whole_once(), 8, "{case}");
+            let chosen = run.pruning("firstWaveSegments");
+            assert_eq!(chosen, N as u64, "{case}: chosen, not opened");
             assert_eq!(run.pruning("speculativeBudgetLifted"), 0, "{case}");
             assert_eq!(run.rows.len(), LIMIT, "{case}");
             continue;
@@ -2053,12 +2090,15 @@ async fn a_scan_no_limit_can_end_early_keeps_its_order() {
             let run = fixture.run_with(&sql, &alone).await;
             assert_eq!(run.carried(), carried, "{case}");
             assert_eq!(run.opened(), *order, "{case}");
+            let width = |n: u64| if *order == waved { n } else { 0 };
+            assert_eq!(run.pruning("firstWaveSegments"), width(1), "{case}");
 
             let four = Setup::at(4).budget(requests, 64 << 20);
             let held = Held::start(&fixture, &sql, &four, FaultPlan::empty());
             let first = held.in_flight().await;
             assert_eq!(set(&first), set(&first_of_four[..4]), "{case}");
-            held.finish().await;
+            let run = held.finish().await;
+            assert_eq!(run.pruning("firstWaveSegments"), width(4), "{case}");
         }
     }
 }

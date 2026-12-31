@@ -115,8 +115,11 @@ pub enum PolicyError {
     },
 }
 
+/// The epoch of a rule that does not set `epoch`.
+pub const DEFAULT_POLICY_EPOCH: u32 = 1;
+
 fn default_epoch() -> u32 {
-    1
+    DEFAULT_POLICY_EPOCH
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]

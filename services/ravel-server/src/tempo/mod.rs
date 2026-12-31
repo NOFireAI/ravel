@@ -1,5 +1,5 @@
 //! The Tempo-compatible routes a Grafana Tempo data source reads, under the
-//! `/tempo` prefix (ADR-5697 decisions 1 and 2, as amended).
+//! `/tempo` prefix (ADR-5697 decisions 1 to 4, as amended).
 //!
 //! | Route | Answer |
 //! |---|---|
@@ -7,6 +7,9 @@
 //! | `GET /tempo/api/status/buildinfo` | Ravel's version in Tempo's field names |
 //! | `GET /tempo/api/v2/traces/{trace_id}` | the trace and a metrics message; 200 with an empty trace for an unknown id |
 //! | `GET /tempo/api/traces/{trace_id}` | the bare trace; 404 with no body for an unknown id |
+//! | `GET /tempo/api/search` | the traces that hold a matching span ([`traceql`] states the filter) |
+//! | `GET /tempo/api/v2/search/tags` | the names a filter can be built from |
+//! | `GET /tempo/api/v2/search/tag/{tag}/values` | the values of one of those names |
 //!
 //! Every route authenticates through the listener's own tenant resolver, and
 //! the tenant comes from the credential alone: `X-Scope-OrgID` is not read.
@@ -18,15 +21,19 @@
 //! route's. [`encode::encode_trace`] turns the rows into the OTLP trace
 //! message and [`json::trace_json`] spells it as Tempo's JSON.
 //!
-//! `start` and `end` are Unix seconds and choose which objects are listed.
-//! Any other query parameter is a 400 that names it, and so is an `Accept`
-//! that names `application/vnd.grafana.llm`.
+//! On the trace routes `start` and `end` are Unix seconds and choose which
+//! objects are listed. Any other query parameter is a 400 that names it, and so
+//! is an `Accept` that names `application/vnd.grafana.llm`.
 //!
 //! [`QueryService::trace_request`]: crate::service::QueryService::trace_request
 //! [`QueryService::sql_execute_timed`]: crate::service::QueryService::sql_execute_timed
 
 pub mod encode;
 pub mod json;
+mod read;
+mod search;
+mod tags;
+pub mod traceql;
 
 use axum::Router;
 use axum::body::Body;
@@ -37,10 +44,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use opentelemetry_proto::tonic::trace::v1::TracesData;
 use prost::Message;
+use ravel_tenant_resolve::Principal;
 use serde::Serialize;
 
 use self::encode::EncodeError;
-use crate::service::{ApiError, ServiceError, ServiceErrorKind};
+use crate::exemplars::Params;
+use crate::service::{ApiError, QueryService, ServiceError, ServiceErrorKind};
 use crate::sql::SqlState;
 use crate::traces::TraceLookup;
 
@@ -48,6 +57,9 @@ pub const ECHO_ROUTE: &str = "/tempo/api/echo";
 pub const BUILDINFO_ROUTE: &str = "/tempo/api/status/buildinfo";
 pub const TRACE_V1_ROUTE: &str = "/tempo/api/traces/{trace_id}";
 pub const TRACE_V2_ROUTE: &str = "/tempo/api/v2/traces/{trace_id}";
+pub const SEARCH_ROUTE: &str = "/tempo/api/search";
+pub const TAGS_ROUTE: &str = "/tempo/api/v2/search/tags";
+pub const TAG_VALUES_ROUTE: &str = "/tempo/api/v2/search/tag/{tag}/values";
 
 const PROTOBUF_MEDIA_TYPE: &str = "application/protobuf";
 /// Tempo's reduced trace for language models, which ADR-5697 decision 2
@@ -64,6 +76,9 @@ pub fn router(state: SqlState) -> Router {
         .route(BUILDINFO_ROUTE, get(buildinfo))
         .route(TRACE_V1_ROUTE, get(trace_v1))
         .route(TRACE_V2_ROUTE, get(trace_v2))
+        .route(SEARCH_ROUTE, get(search::handle))
+        .route(TAGS_ROUTE, get(tags::names))
+        .route(TAG_VALUES_ROUTE, get(tags::values))
         .with_state(state)
 }
 
@@ -102,6 +117,32 @@ struct BuildInfo {
 
 fn authenticate(state: &SqlState, headers: &HeaderMap) -> Result<(), ServiceError> {
     crate::service::authenticate_principal(state.tenant_resolver.as_ref(), headers).map(|_| ())
+}
+
+/// Authenticate, and give the query service that audits as the caller.
+fn service_for(
+    state: &SqlState,
+    headers: &HeaderMap,
+) -> Result<(QueryService, Principal), ServiceError> {
+    let principal =
+        crate::service::authenticate_principal(state.tenant_resolver.as_ref(), headers)?;
+    let service = state
+        .service()
+        .with_audit_subject(ravel_query::http::audit_subject(&principal));
+    Ok((service, principal))
+}
+
+/// A parameter in Unix seconds, as nanoseconds.
+fn seconds_param(params: &Params, name: &str) -> Result<Option<i64>, ApiError> {
+    params
+        .first(name)
+        .map(|raw| {
+            let secs = raw
+                .parse::<f64>()
+                .map_err(|_| ApiError::invalid_param(name, raw))?;
+            crate::sql::seconds_to_ns(name, secs)
+        })
+        .transpose()
 }
 
 async fn echo(State(state): State<SqlState>, headers: HeaderMap) -> Response {
@@ -170,8 +211,7 @@ async fn lookup(
     path: Result<Path<String>, PathRejection>,
     req: Request<Body>,
 ) -> Result<(TraceFormat, TracesData), ServiceError> {
-    let principal =
-        crate::service::authenticate_principal(state.tenant_resolver.as_ref(), req.headers())?;
+    let (service, principal) = service_for(state, req.headers())?;
     let tenant_hash = principal.tenant.hash();
     let format = trace_format(req.headers())?;
     let Path(raw_trace_id) = path.map_err(|err| {
@@ -182,9 +222,6 @@ async fn lookup(
     })?;
     let lookup = parse_lookup(&raw_trace_id, req.uri().query(), state.max_deadline)?;
 
-    let service = state
-        .service()
-        .with_audit_subject(ravel_query::http::audit_subject(&principal));
     let request = service.trace_request(&lookup)?;
     let execution = service.sql_execute_timed(tenant_hash, &request).await?;
     crate::sql::record_postings(&execution.outcome);
@@ -223,27 +260,16 @@ fn parse_lookup(
     max_deadline: std::time::Duration,
 ) -> Result<TraceLookup, ApiError> {
     let trace_id = parse_short_trace_id(raw_trace_id)?;
-    let params = crate::exemplars::Params::parse(query, None);
+    let params = Params::parse(query, None);
     if let Some(name) = params.first_unlisted(&TRACE_PARAMS) {
         return Err(ApiError::bad_request(format!(
             "unsupported parameter {name:?}: this route takes \"start\" and \"end\""
         )));
     }
-    let bound = |name: &'static str| -> Result<Option<i64>, ApiError> {
-        params
-            .first(name)
-            .map(|raw| {
-                let secs = raw
-                    .parse::<f64>()
-                    .map_err(|_| ApiError::invalid_param(name, raw))?;
-                crate::sql::seconds_to_ns(name, secs)
-            })
-            .transpose()
-    };
     Ok(TraceLookup {
         trace_id,
-        start_ns: bound("start")?,
-        end_ns: bound("end")?,
+        start_ns: seconds_param(&params, "start")?,
+        end_ns: seconds_param(&params, "end")?,
         min_tokens: Vec::new(),
         deadline: crate::sql::clamp_timeout(None, max_deadline)?,
         row_window: false,

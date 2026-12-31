@@ -921,7 +921,8 @@ one segment" has no meaning.
 Per `(content_hash, name, declared_type)` the reader resolves exactly one
 value, by cases. Only the stamp side joins by content hash: the shipped
 `.cstat` side joins by the fold's own entry identity, as the .cstat
-carrier amendment below states. Only entries that passed the statistics validity
+carrier amendment below states (no longer so: see the keying correction
+below). Only entries that passed the statistics validity
 predicate participate at all: an invalid entry is absent from the union
 (no coverage), never one side of a conflict.
 
@@ -1296,7 +1297,8 @@ text stands as written except where this section supersedes it.
 
 The `.cstat` side of the union joins by the entry identity the fold already
 writes into the object: ingest hour bucket, shard, writer id, writer epoch,
-and writer sequence. The stamp side joins by content hash in the only sense a
+and writer sequence (the version 1 keying; see the keying correction
+below). The stamp side joins by content hash in the only sense a
 stamp can, since it rides the resolved segment reference itself and that
 reference's content hash is the record's. Both lookups start from one
 resolved segment reference and read fields of that reference, so the two
@@ -1311,7 +1313,8 @@ object gains a second way to be addressed. What ADR-0942 forbade was a join
 key that covered many segments at once and so merged their statistics. The
 entry identity has the opposite property, naming exactly one flush of one
 shard in one ingest hour, and a compacted segment carries the nil writer id,
-matches no `.cstat` entry, and falls back to a scan.
+matches no `.cstat` entry, and falls back to a scan (no longer so: see the
+keying correction below).
 
 A `.cstat` `STR` extremum is never consulted. The read side declines a
 declared `STR` column before either carrier is examined, because the column
@@ -1506,3 +1509,34 @@ form decision 2 requires still binds every read of either carrier.
    not treat the hazard as structural.
 
 Refs: #873
+
+## Correction (2026-12-30, #5776): a `.cstat` record is looked up by content hash first
+
+<!-- amendment-applies: sections="Amendment: the .cstat carrier joins by entry identity and STR extrema stay .cstat-only|4. Read side: union of carriers, behind the existing gate" pointer="keying correction" -->
+
+This is the keying correction. The amendment of 2026-09-03 says the `.cstat`
+side joins by the fold's entry identity (ingest hour bucket, shard, writer
+id, writer epoch, writer sequence). That was the keying of the version 1
+object. The per-part version 3 object keys its records by content hash
+(ADR-0942), and the reader follows it:
+`LoadedColumnStats::stat_for` in
+`crates/ravel-catalog/src/column_stats_resolve.rs` looks a segment up by
+`SegmentRef::content_hash` first and falls back to the identity-keyed map
+only when no part holds a content-hash record. A fetched part's identity map
+is empty, so on objects written today the lookup is by content hash alone.
+
+One more sentence of that amendment went with the old keying: that a
+compacted segment "carries the nil writer id, matches no `.cstat` entry, and
+falls back to a scan". A content hash names L0 and L1 entries alike
+(ADR-0942), so a compacted segment can match a record.
+
+Decision 4 repeats the amendment's claim ("Only the stamp side joins by
+content hash") and is corrected with it. Its paragraph above that sentence,
+that both carriers for one segment resolve through the same content hash,
+describes the reader again.
+
+The amendment's statement that both lookups start from one resolved segment
+reference still holds. The union of carriers it describes was retired by the
+amendment of 2026-10-07.
+
+Refs: #5776

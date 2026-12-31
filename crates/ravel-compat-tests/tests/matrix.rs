@@ -9,16 +9,16 @@
 //! Status words: `pinned` means the cited tests assert the row's outcome;
 //! `partial` means they assert part of it and the rest has no test; `deferred`
 //! means no test in the tree asserts the row. The reader window is fixed at
-//! compile time (`SUPPORTED_VERSIONS`), and this crate builds the segment crates
-//! with `format-drill`, so an N-only reader cannot run here: its refusal is
-//! cited from the default-feature `ravel-segment` tests.
+//! compile time (`SUPPORTED_VERSIONS`), and RSEG's holds both N and N+1, so an
+//! N-only reader cannot run here: a version outside the window is refused by
+//! the cited `ravel-segment` tests.
 //!
 //! Row-to-test map:
 //!
 //! - mixed nodes N-only and N+1, before activation; rollback "B+1 installed, F
 //!   not activated, roll back to B" [pinned]
 //!   - crates/ravel-compat-tests/tests/matrix.rs::mixed_nodes_before_activation_both_write_n
-//!   - crates/ravel-segment/src/format.rs::todays_window_accepts_only_the_current_version
+//!   - crates/ravel-segment/src/format.rs::production_window_is_v8_and_v7
 //!   - crates/ravel-segment/tests/reader_version_window.rs::a_version_inside_the_window_reads_normally
 //! - mixed nodes, after activation; rollback "F activated and N+1 objects exist,
 //!   roll back to B" [pinned]
@@ -31,7 +31,7 @@
 //!   - crates/ravel-segment/tests/reader_version_window.rs::a_version_inside_the_window_reads_normally
 //!   - crates/ravel-segment/tests/reader_version_window.rs::a_version_outside_the_window_fails_with_unsupported_version
 //!   - crates/ravel-segment/tests/reader_version_window.rs::the_trailer_gate_and_the_validator_admit_the_same_versions
-//!   - crates/ravel-segment/src/format.rs::drill_window_is_the_drill_version_and_v7
+//!   - crates/ravel-segment/src/format.rs::drill_window_is_the_drill_version_over_v8_and_v7
 //!   - crates/ravel-logseg/src/footer.rs::rejects_newer_trailer_as_unsupported_version
 //!   - crates/ravel-rspan/src/footer.rs::rejects_newer_trailer_as_unsupported_version
 //! - stale `sys/compat` view: the stale writer stops past H [pinned]
@@ -97,8 +97,10 @@
 //!   - crates/ravel-compat-tests/tests/certify_flags_teardown_pair.rs::a_teardown_pair_after_the_certificate_sets_contradicted
 //! - corpus at N, activation, migrate, certify, verify [pinned]
 //!   - crates/ravel-compat-tests/tests/e2e.rs::compat_init_activate_migrate_certify_verify
-//!   - crates/ravel-maintain/tests/format_drill.rs::a_run_writing_8_compacts_an_input_recorded_at_8
-//!   - crates/ravel-maintain/tests/format_drill.rs::a_run_writing_7_refuses_an_input_recorded_at_8
+//!   - crates/ravel-maintain/tests/format_drill.rs::a_run_writing_9_compacts_an_input_recorded_at_9
+//!   - crates/ravel-maintain/tests/format_drill.rs::a_run_writing_7_refuses_an_input_recorded_at_9
+//!   - crates/ravel-maintain/tests/rseg8_activation.rs::a_bucket_holding_both_versions_compacts_at_8
+//!   - crates/ravel-maintain/tests/rseg8_activation.rs::a_run_writing_7_refuses_an_rseg_8_input
 //!   - crates/ravel-maintain/tests/format_drill.rs::force2_lifts_parts_to_the_runs_version
 //! - written by release R, read by HEAD [pinned]
 //!   - crates/ravel-compat-tests/tests/corpus.rs::reads_every_frozen_corpus
@@ -226,7 +228,7 @@ const SECOND_NS: i64 = 1_000_000_000;
 const HOUR_NS: i64 = 3_600 * SECOND_NS;
 /// A fixed base instant well inside the representable range.
 const T0: i64 = 1_800_000_000 * SECOND_NS;
-/// RSEG's baseline version; the drill version is one above it.
+/// RSEG's baseline version; version 8 is the one above it.
 const N: u32 = 7;
 const N_PLUS_1: u32 = 8;
 /// The ingest hour of the seeded L0 inputs; sealed under [`sealed_now_ns`].
@@ -1229,7 +1231,7 @@ fn timings() -> CertifyTimings {
 
 /// Citation lines in this file's header map. A changed count fails until the
 /// constant is updated, so a parse that silently finds fewer lines fails too.
-const CITED_TESTS: usize = 116;
+const CITED_TESTS: usize = 118;
 
 /// The `path::name` citations in this file's header map.
 fn header_citations(source: &str) -> Vec<(String, String)> {

@@ -363,6 +363,7 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "thresholdUnitsFetched": stats.threshold_units_fetched,
         "thresholdUnitsDecoded": stats.threshold_units_decoded,
         "unplannedSegmentsOpened": stats.unplanned_segments_opened,
+        "firstWaveSegments": stats.first_wave_segments,
         "wantedBytesSegments": {
             "ranged": wanted.segments_ranged,
             "whole": wanted.segments_whole,
@@ -1274,6 +1275,7 @@ mod tests {
             threshold_units_fetched: 61,
             threshold_units_decoded: 67,
             unplanned_segments_opened: 89,
+            first_wave_segments: 173,
             // A quarter wanted; 250 us to first byte; 3,000 bytes in 1 ms.
             wanted_bytes: crate::WantedBytesStats {
                 segments_ranged: 137,
@@ -1425,7 +1427,7 @@ mod tests {
         }
     }
 
-    /// `pruning_json`'s key set is exactly the thirty-four keys below, each
+    /// `pruning_json`'s key set is exactly the thirty-nine keys below, each
     /// carrying its own `SqlStats` field.
     #[test]
     fn pruning_json_names_every_field_exactly_once() {
@@ -1446,6 +1448,7 @@ mod tests {
             "thresholdUnitsFetched",
             "thresholdUnitsDecoded",
             "unplannedSegmentsOpened",
+            "firstWaveSegments",
             "wantedBytesSegments",
             "probesDeclined",
             "wantedFraction",
@@ -1489,6 +1492,7 @@ mod tests {
             ("thresholdUnitsFetched", 61),
             ("thresholdUnitsDecoded", 67),
             ("unplannedSegmentsOpened", 89),
+            ("firstWaveSegments", 173),
             ("probesDeclined", 149),
             ("measuredFirstByteMicros", 250),
             ("measuredThroughputBytesPerSecond", 3_000_000),

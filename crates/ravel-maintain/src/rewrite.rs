@@ -904,11 +904,10 @@ pub enum MigrateOutcome {
 /// producing current-format L1 parts and a superseding record. The old objects
 /// become sweepable exactly like any superseded compaction input.
 ///
-/// `target_version` is the format version the migration is raising toward
-/// (`ravel_segment::VERSION_V7 as u32` in production). Passing a version above
-/// the current writer's output makes every current-version object eligible,
-/// which is how the tests exercise the migration path before an actual N-1
-/// version exists to read.
+/// `target_version` is the format version the migration is raising toward: under
+/// a compat policy it must be the family's active version. Passing a version
+/// above the one the run writes makes every object at that version eligible,
+/// which is how the tests without a policy exercise the migration path.
 ///
 /// The `maintain migrate` driver (resumable cursor, budget, verify-and-
 /// raise-floor) and rewrite-on-touch build on this entry point; the
@@ -2001,7 +2000,7 @@ fn reencode_rseg_part(
         loc.version,
     )?;
     let footer = &loc.footer;
-    let entries = decode_catalog_v5(footer, object, limits)?;
+    let entries = decode_catalog_v5(footer, loc.version, object, limits)?;
     let refs: Vec<&SeriesEntryV4> = entries.iter().collect();
     let mut planned = plan_ranges_v4(footer, &refs)?.into_iter();
 
@@ -2017,7 +2016,7 @@ fn reencode_rseg_part(
             })?;
             let ts_page = object_range(object, range.ts_range)?;
             let values = match entry.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     let mut timestamps = Vec::new();
                     let mut values = Vec::new();
                     decode_run_pages_soa(
@@ -2038,13 +2037,15 @@ fn reencode_rseg_part(
                             .collect(),
                     )
                 }
-                ValueKind::Histogram => SeriesValues::Histogram(decode_run_histogram_pages(
-                    &series_id,
-                    run,
-                    ts_page,
-                    object_range(object, range.hist_range)?,
-                    limits,
-                )?),
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
+                    SeriesValues::Histogram(decode_run_histogram_pages(
+                        &series_id,
+                        run,
+                        ts_page,
+                        object_range(object, range.hist_range)?,
+                        limits,
+                    )?)
+                }
             };
             runs.push(RunInputV7 {
                 run: encode_run_v4(
@@ -2061,6 +2062,7 @@ fn reencode_rseg_part(
         series.push(SeriesInputV7 {
             series_id,
             labels: entry.entry.labels.clone(),
+            value_kind: entry.entry.value_kind,
             runs,
         });
     }
@@ -2245,6 +2247,7 @@ mod tests {
         SeriesInputV3 {
             series_id: series_id(metric),
             labels: labels(metric),
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 samples
                     .iter()
@@ -2363,7 +2366,8 @@ mod tests {
     fn series_ids_of(obj: &[u8]) -> Vec<[u8; 16]> {
         let limits = ReaderLimits::default();
         let loc = ravel_segment::open_from_full(obj, limits).expect("open object");
-        let entries = ravel_segment::decode_catalog_v5(&loc.footer, obj, limits).expect("catalog");
+        let entries = ravel_segment::decode_catalog_v5(&loc.footer, loc.version, obj, limits)
+            .expect("catalog");
         entries.iter().map(|e| e.entry.series_id.0).collect()
     }
 
@@ -2376,7 +2380,8 @@ mod tests {
         use ravel_segment::{ValueKind, decode_run_pages_soa, plan_ranges_v4};
         let limits = ReaderLimits::default();
         let loc = ravel_segment::open_from_full(obj, limits).expect("open object");
-        let entries = ravel_segment::decode_catalog_v5(&loc.footer, obj, limits).expect("catalog");
+        let entries = ravel_segment::decode_catalog_v5(&loc.footer, loc.version, obj, limits)
+            .expect("catalog");
         let refs: Vec<&ravel_segment::SeriesEntryV4> = entries.iter().collect();
         let planned = plan_ranges_v4(&loc.footer, &refs).expect("plan ranges");
         let mut planned = planned.into_iter();

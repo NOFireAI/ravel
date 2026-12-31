@@ -212,7 +212,12 @@ fn page_dir_of(bytes: &[u8]) -> PageDir {
 }
 
 fn field_dir_of(bytes: &[u8]) -> FieldDir {
-    FieldDir::decode(&section_raw(bytes, kind::FIELD_DIR), 1 << 20).expect("FIELD_DIR")
+    FieldDir::decode(
+        &section_raw(bytes, kind::FIELD_DIR),
+        1 << 20,
+        footer_of(bytes).version,
+    )
+    .expect("FIELD_DIR")
 }
 
 fn blocks_extent(bytes: &[u8]) -> (u64, u64) {

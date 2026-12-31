@@ -55,7 +55,7 @@ use crate::error::{ErrorClass, MSG_CORRUPT, MSG_PLAN, MSG_UNAVAILABLE};
 /// not choose a bound.
 pub const DEFAULT_PARQUET_METADATA_CACHE_BYTES: u64 = 64 << 20;
 
-/// The most distinct base tables other than the five signal tables one
+/// The most distinct base tables other than the six signal tables one
 /// statement may name ([`crate::SqlError::TooManyTables`] past it).
 ///
 /// Whether such a name is a Parquet table is a fact about the store, so each
@@ -640,6 +640,15 @@ pub enum ParquetQueryError {
          filter on the table's own columns instead"
     )]
     RowWindowUnsupported,
+    /// The statement names a signal table whose name a live Parquet table of
+    /// this tenant also has, or a Flight ticket pins such a Parquet table.
+    /// Neither table is read: either answer would be silently the wrong one
+    /// for a caller who meant the other.
+    #[error(
+        "{table} names both a signal table and a Parquet table of this tenant, so the statement \
+         reads neither; DROP TABLE {table} removes the Parquet table and frees the name"
+    )]
+    SignalNameTaken { table: String },
     /// A Flight ticket pins a manifest version of the table that is no longer
     /// there, or is a drop. Reported to the client as
     /// [`crate::SqlError::SnapshotInvalidated`]: the pinned state is gone and
@@ -657,7 +666,9 @@ impl ParquetQueryError {
     /// answered `MSG_CORRUPT` there is `Internal` here.
     pub(crate) fn class(&self) -> ErrorClass {
         match self {
-            ParquetQueryError::RowWindowUnsupported => ErrorClass::BadRequest,
+            ParquetQueryError::RowWindowUnsupported | ParquetQueryError::SignalNameTaken { .. } => {
+                ErrorClass::BadRequest
+            }
             ParquetQueryError::Read(read)
             | ParquetQueryError::Table(ParquetTableError::Read { source: read, .. }) => {
                 match read {
@@ -740,7 +751,8 @@ impl ParquetQueryError {
         match self {
             ParquetQueryError::NotConfigured { .. }
             | ParquetQueryError::LocationNotGranted { .. }
-            | ParquetQueryError::RowWindowUnsupported => self.to_string(),
+            | ParquetQueryError::RowWindowUnsupported
+            | ParquetQueryError::SignalNameTaken { .. } => self.to_string(),
             ParquetQueryError::Read(read)
             | ParquetQueryError::Table(ParquetTableError::Read { source: read, .. }) => {
                 match read {

@@ -232,8 +232,8 @@ impl Pipe for IngestRouter {
     fn rows(data: &[u8]) -> Vec<i64> {
         let limits = ReaderLimits::default();
         let loc = ravel_segment::open_from_full(data, limits).expect("opens segment");
-        let entries =
-            ravel_segment::decode_catalog_v5(&loc.footer, data, limits).expect("decodes catalog");
+        let entries = ravel_segment::decode_catalog_v5(&loc.footer, loc.version, data, limits)
+            .expect("decodes catalog");
         let selected: Vec<&SeriesEntryV4> = entries.iter().collect();
         let ranges = ravel_segment::plan_ranges_v4(&loc.footer, &selected).expect("plans ranges");
         let mut out = Vec::new();

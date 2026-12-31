@@ -1,6 +1,9 @@
 # ADR-0110: Columnar decode-to-Arrow for the SQL spans scan
 
-Status: Proposed
+Status: Accepted (2026-12-30). The scan is built: ADR-0099 records that
+this ADR delivered the spans scan, and `crates/ravel-bench/src/spans_scan.rs`
+measures the shipped columnar path against decisions 2, 5 and 7. The status
+was left at Proposed after the work landed (owner ruling, #5776).
 
 Amends: none
 

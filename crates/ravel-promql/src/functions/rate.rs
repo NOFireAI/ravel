@@ -43,6 +43,7 @@ use ravel_types::Sample;
 
 use crate::histogram::{self, FloatHistogram, ResetHint, TimedHistogram};
 
+use super::over_time::{self, HistOverTime};
 use super::{FunctionDef, FunctionKind, RangeWindow};
 
 pub(crate) const FUNCTIONS: &[FunctionDef] = &[
@@ -92,6 +93,84 @@ pub(crate) const FUNCTIONS: &[FunctionDef] = &[
         kind: FunctionKind::RangeVectorScalar(predict_linear),
     },
 ];
+
+/// The functions that read a window as a counter. A delta sample is already
+/// the change over its own interval, so they have a rule of their own for a
+/// window of delta samples (ADR-5698 decision 7): no reset detection and no
+/// extrapolation. Every other range function reads the stored values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CounterFunction {
+    Rate,
+    Increase,
+    Irate,
+    Resets,
+}
+
+impl CounterFunction {
+    pub(crate) fn of(name: &str) -> Option<Self> {
+        match name {
+            "rate" => Some(CounterFunction::Rate),
+            "increase" => Some(CounterFunction::Increase),
+            "irate" => Some(CounterFunction::Irate),
+            "resets" => Some(CounterFunction::Resets),
+            _ => None,
+        }
+    }
+
+    /// The function over a non-empty window of delta floats.
+    pub(crate) fn over_delta(self, samples: &[Sample], w: RangeWindow) -> Option<f64> {
+        match self {
+            CounterFunction::Increase => over_time::sum_over_time(samples, w),
+            CounterFunction::Rate => {
+                Some(over_time::sum_over_time(samples, w)? / range_seconds(w.range_ns))
+            }
+            CounterFunction::Irate => {
+                let [.., previous, last] = samples else {
+                    return None;
+                };
+                Some(last.value / seconds_between(previous.ts_ns, last.ts_ns)?)
+            }
+            CounterFunction::Resets => Some(0.0),
+        }
+    }
+
+    /// The function over a non-empty window of delta native histograms. A
+    /// window whose schemas or custom bounds do not add up has no sum, as
+    /// under `sum_over_time`.
+    pub(crate) fn over_delta_hist(self, hists: &[TimedHistogram], w: RangeWindow) -> HistOverTime {
+        let sum = || histogram::sum_histograms(hists.iter().map(|(_, h)| h));
+        let reduced = match self {
+            CounterFunction::Increase => sum(),
+            CounterFunction::Rate => sum().map(|mut h| {
+                h.div(range_seconds(w.range_ns));
+                h
+            }),
+            CounterFunction::Irate => irate_delta_hist(hists),
+            CounterFunction::Resets => return HistOverTime::Float(0.0),
+        };
+        reduced.map_or(HistOverTime::Drop, HistOverTime::Histogram)
+    }
+}
+
+/// The last histogram over the seconds between the last two. The two are not
+/// combined, so their schemas and bounds need not match.
+fn irate_delta_hist(hists: &[TimedHistogram]) -> Option<FloatHistogram> {
+    let [.., (previous_ts_ns, _), (last_ts_ns, last)] = hists else {
+        return None;
+    };
+    let seconds = seconds_between(*previous_ts_ns, *last_ts_ns)?;
+    let mut last = last.clone();
+    last.div(seconds);
+    last.counter_reset_hint = ResetHint::Gauge;
+    Some(last)
+}
+
+/// The interval between two samples, or `None` for two at one timestamp, which
+/// have no per-second value ([`instant_value`]).
+fn seconds_between(previous_ts_ns: i64, last_ts_ns: i64) -> Option<f64> {
+    let interval_ns = last_ts_ns - previous_ts_ns;
+    (interval_ns != 0).then(|| ns_to_seconds(interval_ns))
+}
 
 fn rate(samples: &[Sample], w: RangeWindow) -> Option<f64> {
     extrapolated_rate(samples, w, true, true)
@@ -517,11 +596,19 @@ pub(crate) fn instant_value_hist_type_warning(
     samples: &[TimedHistogram],
     is_rate: bool,
 ) -> Option<InstantHistTypeWarning> {
-    if samples.len() < 2 {
+    let [.., (prev_ts, previous), (last_ts, last)] = samples else {
         return None;
-    }
-    let (last_ts, last) = &samples[samples.len() - 1];
-    let (prev_ts, previous) = &samples[samples.len() - 2];
+    };
+    hist_pair_type_warning((*prev_ts, previous), (*last_ts, last), is_rate)
+}
+
+/// [`instant_value_hist_type_warning`] for a window's last two histograms, the
+/// only ones it depends on.
+pub(crate) fn hist_pair_type_warning(
+    (prev_ts, previous): (i64, &FloatHistogram),
+    (last_ts, last): (i64, &FloatHistogram),
+    is_rate: bool,
+) -> Option<InstantHistTypeWarning> {
     if last_ts - prev_ts == 0 {
         return None;
     }

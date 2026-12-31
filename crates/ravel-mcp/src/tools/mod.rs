@@ -16,6 +16,7 @@
 pub mod agents;
 pub mod analyze_timeseries;
 pub mod capabilities;
+pub mod correlate_signals;
 pub mod describe_data;
 pub mod explain_query;
 pub mod find_labels;
@@ -79,7 +80,7 @@ pub enum ToolError {
 
 /// The catalog names [`dispatch`] routes to a body in this build.
 ///
-/// This build serves all nine catalog names. A catalog name missing from this
+/// This build serves all ten catalog names. A catalog name missing from this
 /// list would answer [`ToolError::NotShipped`], and `ravel_capabilities`
 /// reports such names under `catalogued`, apart from `enabled`: a caller that
 /// reads one list of names could not tell which of them it can actually call. `dispatch_routes_every_catalog_name_and_refuses_unknown_names` pins
@@ -95,6 +96,7 @@ pub const SERVED_TOOLS: &[&str] = &[
     "ravel_search_logs",
     "ravel_get_trace",
     "ravel_analyze_timeseries",
+    "ravel_correlate_signals",
 ];
 
 /// Route one tool call to its body.
@@ -120,6 +122,7 @@ pub async fn dispatch<B: QueryBackend>(
         "ravel_search_logs" => Ok(search_logs::run(args, ctx, backend).await),
         "ravel_get_trace" => Ok(get_trace::run(args, ctx, backend).await),
         "ravel_analyze_timeseries" => Ok(analyze_timeseries::run(args, ctx, backend).await),
+        "ravel_correlate_signals" => Ok(correlate_signals::run(args, ctx, backend).await),
         other => Err(ToolError::UnknownTool(other.to_string())),
     }
 }
@@ -173,9 +176,9 @@ mod tests {
     use crate::catalog::tool_catalog;
     use crate::cursor::CURSOR_KEY_LEN;
     use crate::envelope::{AnyJson, Failure};
-    use crate::service::QueryBackend;
-    use ravel_query::EngineConfig;
+    use crate::service::{AlertRule, ExemplarsFailure, LogsIndexedKeys, QueryBackend, ReadSpend};
     use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
+    use ravel_query::{EffectiveBudgets, EngineConfig};
     use ravel_types::TenantId;
 
     /// A backend that answers nothing. `dispatch` must not reach it for any
@@ -247,8 +250,12 @@ mod tests {
             &self,
             _tenant_hash: TenantHash,
             _request: &AnyJson,
-        ) -> Result<Envelope, Failure> {
-            Err(unreached("exemplars"))
+            _budgets: &EffectiveBudgets,
+        ) -> Result<Envelope, ExemplarsFailure> {
+            Err(ExemplarsFailure {
+                failure: unreached("exemplars"),
+                server_limit: None,
+            })
         }
 
         async fn sql_execute(
@@ -283,6 +290,14 @@ mod tests {
             _request: &crate::service::DescribeRequest,
         ) -> Result<crate::service::DescribeOutcome, Failure> {
             Err(unreached("describe_data"))
+        }
+
+        async fn logs_indexed_keys(
+            &self,
+            _tenant_hash: TenantHash,
+            _caller_now_ns: i64,
+        ) -> Result<LogsIndexedKeys, Failure> {
+            Err(unreached("logs_indexed_keys"))
         }
     }
 
@@ -330,6 +345,19 @@ mod tests {
         /// When set, the next `sql_execute` records its request and answers
         /// this failure instead of popping `sql`.
         pub(crate) sql_failure: std::cell::RefCell<Option<Failure>>,
+        pub(crate) exemplars:
+            std::cell::RefCell<std::collections::VecDeque<Result<Envelope, ExemplarsFailure>>>,
+        pub(crate) exemplified: std::cell::RefCell<Vec<(AnyJson, EffectiveBudgets)>>,
+        /// When set, `describe_data` records its request and answers this
+        /// failure instead of popping `describe`.
+        pub(crate) describe_failure: std::cell::RefCell<Option<Failure>>,
+        /// What `logs_indexed_keys` answers, one entry per call.
+        pub(crate) indexed_keys:
+            std::cell::RefCell<std::collections::VecDeque<Result<LogsIndexedKeys, Failure>>>,
+        /// What `last_read_spend` answers.
+        pub(crate) failed_spend: Option<ReadSpend>,
+        /// What `alert_rule` answers, by rule id; any other id is not loaded.
+        pub(crate) rules: std::collections::HashMap<String, AlertRule>,
         /// What `time_left` answers.
         pub(crate) time_left: Option<std::time::Duration>,
     }
@@ -416,9 +444,27 @@ mod tests {
         async fn exemplars(
             &self,
             _tenant_hash: TenantHash,
-            _request: &AnyJson,
-        ) -> Result<Envelope, Failure> {
-            panic!("exemplars must not be reached")
+            request: &AnyJson,
+            budgets: &EffectiveBudgets,
+        ) -> Result<Envelope, ExemplarsFailure> {
+            let Some(answer) = self.exemplars.borrow_mut().pop_front() else {
+                panic!("exemplars must not be reached");
+            };
+            self.exemplified
+                .borrow_mut()
+                .push((request.clone(), *budgets));
+            answer
+        }
+
+        fn last_read_spend(&self) -> Option<ReadSpend> {
+            self.failed_spend
+        }
+
+        fn alert_rule(&self, _tenant_hash: TenantHash, rule_id: &str) -> AlertRule {
+            self.rules
+                .get(rule_id)
+                .cloned()
+                .unwrap_or(AlertRule::NotLoaded)
         }
 
         async fn sql_execute(
@@ -477,11 +523,26 @@ mod tests {
             _tenant_hash: TenantHash,
             request: &crate::service::DescribeRequest,
         ) -> Result<crate::service::DescribeOutcome, Failure> {
+            if let Some(failure) = self.describe_failure.borrow_mut().take() {
+                self.described.borrow_mut().push(request.clone());
+                return Err(failure);
+            }
             let Some(outcome) = self.describe.borrow_mut().pop_front() else {
                 panic!("describe_data must not be reached");
             };
             self.described.borrow_mut().push(request.clone());
             Ok(outcome)
+        }
+
+        async fn logs_indexed_keys(
+            &self,
+            _tenant_hash: TenantHash,
+            _caller_now_ns: i64,
+        ) -> Result<LogsIndexedKeys, Failure> {
+            let Some(answer) = self.indexed_keys.borrow_mut().pop_front() else {
+                panic!("logs_indexed_keys must not be reached");
+            };
+            answer
         }
     }
 
@@ -511,7 +572,7 @@ mod tests {
     /// Drive a future that is ready on its first poll, so this crate needs no
     /// async runtime to test dispatch. Every path `dispatch` takes in this
     /// build on an empty argument object is immediate: `ravel_capabilities`
-    /// reads no store, and the eight query bodies refuse an empty argument
+    /// reads no store, and the nine query bodies refuse an empty argument
     /// object before reaching their backend. The stub backends in this
     /// crate's tests answer without awaiting too.
     pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
@@ -580,6 +641,7 @@ mod tests {
                 ("ravel_search_logs", FailureClass::Unsupported),
                 ("ravel_get_trace", FailureClass::Unsupported),
                 ("ravel_analyze_timeseries", FailureClass::Unsupported),
+                ("ravel_correlate_signals", FailureClass::InvalidArgument),
             ]
             .map(|(name, class)| (name.to_string(), class))
         );
@@ -591,7 +653,7 @@ mod tests {
     }
 
     /// Every name in the catalog reaches `dispatch`, and `dispatch` refuses
-    /// anything else. The counts are exact on purpose: all nine bodies this
+    /// anything else. The counts are exact on purpose: all ten bodies this
     /// build carries must answer an envelope, and none may answer
     /// `NotShipped`.
     #[test]
@@ -600,16 +662,20 @@ mod tests {
         let ctx = test_context(&key);
 
         let catalog = tool_catalog();
-        assert_eq!(catalog.len(), 9);
+        assert_eq!(catalog.len(), 10);
 
         let mut served = Vec::new();
         let mut not_shipped = Vec::new();
         for tool in &catalog {
             let name = tool.name.to_string();
             match block_on(dispatch(&name, serde_json::json!({}), &ctx, &NoBackend)) {
-                Ok(envelope) if name == "ravel_get_trace" || name == "ravel_describe_data" => {
+                Ok(envelope)
+                    if name == "ravel_get_trace"
+                        || name == "ravel_describe_data"
+                        || name == "ravel_correlate_signals" =>
+                {
                     // Served, and an empty argument object names no trace
-                    // (no signal, for describe): a deserialization refusal.
+                    // (no signal, for describe; no start, for correlate).
                     assert_eq!(envelope.status, crate::envelope::Status::Error);
                     assert_eq!(
                         envelope.failure.map(|failure| failure.class),
@@ -660,7 +726,8 @@ mod tests {
                 "ravel_query_promql".to_string(),
                 "ravel_search_logs".to_string(),
                 "ravel_get_trace".to_string(),
-                "ravel_analyze_timeseries".to_string()
+                "ravel_analyze_timeseries".to_string(),
+                "ravel_correlate_signals".to_string()
             ]
         );
         assert_eq!(not_shipped, Vec::<String>::new());

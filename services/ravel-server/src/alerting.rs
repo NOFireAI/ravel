@@ -10300,14 +10300,16 @@ mod tick_tests {
         assert!(!read_lease(store.as_ref()).await.expect("lease").is_parked());
 
         // `rlog` is activated at a version this build does not write.
-        update_compat_to(store.as_ref(), compat_record(6, 1, 1)).await;
+        let unwritable = u32::from(ravel_logseg::footer::SUPPORTED_VERSIONS.newest()) + 1;
+        update_compat_to(store.as_ref(), compat_record(unwritable, 1, 1)).await;
         view.refresh().await.expect("refresh");
         let refused_before = rlog_refusals("active_version_not_writable");
         let step = ev.lease_step(NOW_NS).await.expect("lease step");
         assert!(
             matches!(
                 step,
-                LeaseStep::Refused(CompatRefusal::ActiveVersionNotWritable { active: 6, .. })
+                LeaseStep::Refused(CompatRefusal::ActiveVersionNotWritable { active, .. })
+                    if active == unwritable
             ),
             "{step:?}"
         );
@@ -10335,15 +10337,55 @@ mod tick_tests {
         );
     }
 
-    /// Rule 3 with no lease present: an incapable evaluator creates none.
+    /// An evaluator writes alert history at the active `rlog` version: 5 while
+    /// 5 is active, though this build also writes 6, and 6 once 6 is active.
+    /// Its history then holds both, and a fresh evaluator folds both.
     #[tokio::test]
-    async fn an_incapable_evaluator_takes_no_lease() {
+    async fn a_tick_writes_the_active_rlog_version_and_reads_a_mixed_history() {
         let store = seeded_store().await;
         let clock = TestClock::at(NOW_NS);
         ravel_catalog::compat::create_compat(
             store.as_ref(),
             &compat_keys(),
-            compat_record(6, 1, 1),
+            compat_record(5, 1, 1),
+        )
+        .await
+        .expect("create sys/compat");
+        let view = refreshed_view(&store, &clock).await;
+        let mut ev =
+            evaluator(Arc::clone(&store), Arc::clone(&clock)).with_compat(Some(view.clone()));
+        let report = ev.run_tick().await;
+        assert_eq!(report.records_written, 1, "{report:?}");
+        assert_eq!(alert_object_versions(store.as_ref()).await, vec![(5, 5)]);
+
+        // The seeded sample is past the query lookback, so the alert resolves.
+        clock.set(NOW_NS + 10 * 60 * NS_PER_SEC);
+        update_compat_to(store.as_ref(), compat_record(6, 2, 2)).await;
+        view.refresh().await.expect("refresh");
+        let report = ev.run_tick().await;
+        assert_eq!(report.records_written, 1, "{report:?}");
+        let mut versions = alert_object_versions(store.as_ref()).await;
+        versions.sort_unstable();
+        assert_eq!(versions, vec![(5, 5), (6, 6)]);
+        assert_eq!(
+            read_alert_records(store.as_ref(), TenantId::new(TENANT).hash())
+                .await
+                .len(),
+            2,
+            "both versions read back"
+        );
+    }
+
+    /// Rule 3 with no lease present: an incapable evaluator creates none.
+    #[tokio::test]
+    async fn an_incapable_evaluator_takes_no_lease() {
+        let store = seeded_store().await;
+        let clock = TestClock::at(NOW_NS);
+        let unwritable = u32::from(ravel_logseg::footer::SUPPORTED_VERSIONS.newest()) + 1;
+        ravel_catalog::compat::create_compat(
+            store.as_ref(),
+            &compat_keys(),
+            compat_record(unwritable, 1, 1),
         )
         .await
         .expect("create sys/compat");
@@ -10667,11 +10709,9 @@ mod tick_tests {
     /// A tick under a policy naming `rlog` at the version this build writes
     /// takes an unparked lease and writes its transition with that version in
     /// the RLOG trailer and the commit record's `segment_format_version`.
-    /// This build's window is one version wide, so the policy's version and
-    /// the built-in one coincide and this pins the wiring, not the choice;
-    /// `write_alert_record_at_emits_the_given_version_in_the_trailer` in
-    /// ravel-alerting pins that the version given reaches the trailer, and the
-    /// two-version drill case lands with #4249.
+    /// The policy's version is the built-in one here, so this pins the wiring;
+    /// `a_tick_writes_the_active_rlog_version_and_reads_a_mixed_history` pins
+    /// the choice between two.
     #[tokio::test]
     async fn a_tick_writes_alert_history_at_the_policy_version() {
         let store = seeded_store().await;

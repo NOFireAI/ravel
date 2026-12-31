@@ -7,21 +7,23 @@
 //! `ExemplarsOutcome`) defined in that same crate. `ravel-mcp` cannot import
 //! any of the four: #1381 makes `ravel-server` depend on `ravel-mcp`, so the
 //! reverse import would cycle. [`QueryBackend`] is the port side of that
-//! adapter pair instead: one trait of eleven methods, each mirroring the
-//! `QueryService` operation its doc names, that #1381 implements for the
-//! real `QueryService`. Seven of the eleven take the exact request type
-//! `QueryService` takes, from `ravel_query` (`InstantRequest`,
+//! adapter pair instead: one trait of fifteen methods that #1381 implements
+//! for the real `QueryService`. Twelve of them mirror the `QueryService`
+//! operation their doc names. Seven of those twelve take the exact request
+//! type `QueryService` takes, from `ravel_query` (`InstantRequest`,
 //! `RangeRequest`, `MetadataRequest`) or `ravel_sql` (`SqlRequest`), both
 //! existing dependencies of this crate. `analytics` and `exemplars` take
 //! [`crate::envelope::AnyJson`] instead, since their concrete request shape
 //! is the one unreachable pair; #1381's adapter is where that JSON becomes a
 //! real `AnalyticsRequest`/`ExemplarsRequest`. `trace_lookup` and
 //! `describe_data` take this crate's own [`TraceLookupRequest`] and
-//! [`DescribeRequest`].
+//! [`DescribeRequest`], and `logs_indexed_keys` takes only the tenant and the
+//! call's clock. The other three mirror no operation: `alert_rule` answers
+//! from the rules the process loaded, `last_read_spend` says what the last
+//! read spent, and `time_left` what is left of the call's deadline.
 //!
-//! Every method but three returns the D4 envelope directly (`Result<Envelope,
-//! Failure>`) rather than each operation's native outcome type. Turning a
-//! native outcome into an envelope is exactly what every tool body (#1380,
+//! Of the twelve, all but four return the D4 envelope directly rather than
+//! each operation's native outcome type. Turning a native outcome into an envelope is exactly what every tool body (#1380,
 //! #1382) needs regardless of which operation answered it, so returning each
 //! operation's own outcome type here would only move that same conversion to a
 //! later, harder-to-name place; the port trait states the shape the tool
@@ -33,11 +35,13 @@
 //! renders against its D6 comparison. The third is `describe_data`, which
 //! returns a [`DescribeOutcome`]: `ravel_describe_data` pages with a cursor
 //! too, and what a page holds depends on whether it is the first one, which
-//! only the tool knows.
+//! only the tool knows. The fourth is `logs_indexed_keys`, whose answer is a
+//! [`LogsIndexedKeys`] a tool acts on and does not return as rows.
 //!
-//! No method has a body: this module only names the shape #1381's adapter
-//! must implement and #1380/#1382's tool bodies must call.
+//! None of the twelve has a body: this module only names the shape #1381's
+//! adapter must implement and #1380/#1382's tool bodies must call.
 
+use ravel_query::EffectiveBudgets;
 use ravel_query::erasure::ErasurePredicate;
 use ravel_query::http::{InstantRequest, MetadataRequest, RangeRequest};
 use ravel_types::accounting::QueryAccountingSnapshot;
@@ -82,6 +86,15 @@ pub struct DescribedFamily {
     pub kind: String,
     pub unit: String,
     pub help: String,
+}
+
+/// What [`QueryBackend::logs_indexed_keys`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogsIndexedKeys {
+    pub keys: Vec<String>,
+    /// The keys come from an earlier copy of the tenant's configuration whose
+    /// refresh failed.
+    pub stale: bool,
 }
 
 /// What one describe call observed: one signal's shape, one page of its
@@ -135,17 +148,87 @@ pub struct DescribedCoverage {
     pub max_event_ts_ns: i64,
 }
 
-/// One `ravel_get_trace` lookup, validated.
+/// One trace lookup, validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceLookupRequest {
     pub trace_id: [u8; 16],
     /// The caller's window, kept exactly. `None` is the no-window lookup,
     /// which reads every span the tenant retains.
     pub window: Option<ravel_types::TimeRange>,
+    /// The scan budgets this one lookup runs under, for a tool that makes
+    /// several. `None` is the call's own.
+    pub budgets: Option<EffectiveBudgets>,
 }
 
-/// The eleven operations the tool layer calls, each mirroring the
-/// `QueryService` operation its doc names.
+/// What the serving process knows of the rule an alert names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertRule {
+    /// This server gives its MCP route no alert rules, so nothing is known.
+    NotServed,
+    /// The process loaded no rule of this id for the tenant.
+    NotLoaded,
+    Sql,
+    /// A PromQL rule whose expression is a scalar: its alert names no series.
+    Scalar,
+    /// A PromQL rule whose query does not parse.
+    Unparsed,
+    Promql {
+        /// The metric names the query's selectors name literally, distinct,
+        /// in byte order.
+        metric_names: Vec<String>,
+        /// The query's selectors that name no metric literally, such as
+        /// `{__name__=~"http_.*"}`, in PromQL, distinct, in byte order.
+        unnamed_selectors: Vec<String>,
+        /// The query's selectors that name a metric literally and match other
+        /// labels too, in PromQL, distinct, in byte order.
+        matched_selectors: Vec<String>,
+        /// The names of the labels the rule itself puts on its alerts.
+        label_names: Vec<String>,
+    },
+}
+
+/// What one read spent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadSpend {
+    pub store_requests: u64,
+    pub bytes_scanned: u64,
+    pub segments_read: u64,
+}
+
+/// A limit of the server's own, not of the call's budgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerLimit {
+    pub name: &'static str,
+    /// `None` for a limit whose value only the failure's message states.
+    pub value: Option<u64>,
+}
+
+impl ServerLimit {
+    /// The cap on the exemplars one read may match.
+    pub const MAX_EXEMPLARS: &'static str = "max_exemplars";
+}
+
+/// A failed exemplar read.
+#[derive(Debug, Clone)]
+pub struct ExemplarsFailure {
+    pub failure: Failure,
+    /// Set when the server's own limit refused the read, `None` when a budget
+    /// the caller named did or the read failed for another reason.
+    pub server_limit: Option<ServerLimit>,
+}
+
+impl From<Failure> for ExemplarsFailure {
+    fn from(failure: Failure) -> Self {
+        ExemplarsFailure {
+            failure,
+            server_limit: None,
+        }
+    }
+}
+
+/// The operations the tool layer calls. Each but `alert_rule`,
+/// `last_read_spend` and `time_left` mirrors the `QueryService` operation its
+/// doc names.
 ///
 /// The lint allow is intentional: this trait is a crate-internal seam with
 /// exactly one production implementer (#1381's adapter over the real
@@ -205,12 +288,17 @@ pub trait QueryBackend {
     ) -> Result<Envelope, Failure>;
 
     /// Mirrors `QueryService::exemplars`. Same reachability note as
-    /// `analytics`.
+    /// `analytics`. It stops before the caps: one row per matched series,
+    /// every exemplar of it in the window, whose trace ids the tool collects.
+    /// The read is refused once it passes one of `budgets`: requests and bytes
+    /// are checked before each segment it fetches, the segment count once,
+    /// before the first.
     async fn exemplars(
         &self,
         tenant_hash: TenantHash,
         request: &AnyJson,
-    ) -> Result<Envelope, Failure>;
+        budgets: &EffectiveBudgets,
+    ) -> Result<Envelope, ExemplarsFailure>;
 
     /// Mirrors `QueryService::sql_execute_at`, stopping before the result is
     /// capped: the tool finishes the [`Draft`] with [`Draft::finish_page`].
@@ -261,6 +349,32 @@ pub trait QueryBackend {
         tenant_hash: TenantHash,
         request: &DescribeRequest,
     ) -> Result<DescribeOutcome, Failure>;
+
+    /// Mirrors `QueryService::logs_indexed_keys`: the `indexed_keys` that
+    /// [`QueryBackend::describe_data`] answers for logs, without its catalog
+    /// resolve. They come from the tenant's configuration, read through a
+    /// process-wide cache whose fills no call is charged for, so this takes no
+    /// budgets and reports no spend. A configuration that could not be read, with
+    /// no earlier copy to answer from, is a [`FailureClass::Unavailable`].
+    ///
+    /// [`FailureClass::Unavailable`]: crate::envelope::FailureClass::Unavailable
+    async fn logs_indexed_keys(
+        &self,
+        tenant_hash: TenantHash,
+        caller_now_ns: i64,
+    ) -> Result<LogsIndexedKeys, Failure>;
+
+    /// The alert rule `rule_id` of the tenant, as this process loaded it.
+    /// Reads no store.
+    fn alert_rule(&self, _tenant_hash: TenantHash, _rule_id: &str) -> AlertRule {
+        AlertRule::NotServed
+    }
+
+    /// What the last read spent, for a tool to charge when that read failed.
+    /// `None` when it reported nothing, as for a read refused before it ran.
+    fn last_read_spend(&self) -> Option<ReadSpend> {
+        None
+    }
 
     /// What remains of the one deadline that bounds every call this backend
     /// makes for a tool call, or `None` when each call gets the whole

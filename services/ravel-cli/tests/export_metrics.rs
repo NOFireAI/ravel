@@ -28,6 +28,8 @@ use ravel_cli::export::{self, MetricsExportReport};
 use ravel_cli::load::{self, MetricsMapping};
 use ravel_cli::maintain::SignalArg;
 use ravel_cli::store::{StoreKind, StoreSelection};
+use ravel_commit::record::NewCommitRecord;
+use ravel_commit::{keys, publish, record};
 use ravel_ingest::{
     Clock, IngestConfig, IngestPoint, IngestRouter, IngestValue, PendingAckBudget, SystemClock,
     WriteMode,
@@ -38,7 +40,10 @@ use ravel_object_store::memory::MemoryStore;
 use ravel_query::SegmentFetcher;
 use ravel_query::http::{AppState, StaticBearerTokenResolver, router};
 use ravel_query::{EngineConfig, QueryEngine};
-use ravel_segment::{HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, ResetHint};
+use ravel_segment::{
+    HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds, ResetHint,
+    SegmentIdentity, SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues, ValueKind,
+};
 use ravel_types::{LabelSet, METRIC_NAME_LABEL, SeriesId, Signal, TenantId, TimeRange};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -1334,6 +1339,98 @@ async fn a_native_histogram_series_in_the_window_is_refused() {
              the window. Export a window that holds none, or name one metric with a name \
              literal."
         )
+    );
+    assert!(!out.exists(), "a refused export writes no file");
+}
+
+/// A delta series in the window refuses the whole export with the kind's name
+/// rather than writing its samples as cumulative rows. No ingest path writes a
+/// delta kind, so the object is built with the segment writer.
+#[tokio::test]
+async fn a_delta_series_in_the_window_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let memory = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStoreBackend> = memory.clone();
+    let tenant = TenantId::new("alpha");
+    let tenant_hash = tenant.hash();
+    ravel_catalog::validate_or_adopt(
+        memory.as_ref(),
+        &tenant_hash,
+        Signal::Metrics,
+        1,
+        LOAD_NS,
+        ravel_catalog::AbsentPolicy::CreateFromConfig,
+    )
+    .await
+    .expect("provision");
+    let labels = LabelSet::new(vec![ravel_types::Label {
+        name: METRIC_NAME_LABEL.to_string(),
+        value: "requests".to_string(),
+    }])
+    .expect("label set");
+    let writer_id = Uuid::from_u128(7);
+    let written = SegmentWriter::write_histograms_with_exemplars_at(
+        SegmentVersion::V8,
+        vec![SeriesInputV3 {
+            series_id: SeriesId::compute(&tenant, "requests", &labels).expect("series id"),
+            labels,
+            value_kind: ValueKind::DeltaScalar,
+            values: SeriesValues::Scalar(vec![ravel_types::Sample {
+                ts_ns: T1,
+                value: 4.0,
+            }]),
+        }],
+        SegmentIdentity {
+            tenant_hash: tenant_hash.0,
+            shard: 0,
+            writer_id: writer_id.to_string(),
+            writer_epoch: 1,
+            writer_seq: 1,
+        },
+        IngestBounds {
+            min_ingest_ts_ns: LOAD_NS,
+            max_ingest_ts_ns: LOAD_NS,
+        },
+        Vec::new(),
+    )
+    .expect("write segment");
+    let rec = record::build(NewCommitRecord {
+        tenant_hash,
+        signal: Signal::Metrics,
+        shard: 0,
+        writer_id,
+        writer_epoch: 1,
+        writer_seq: 1,
+        object_size: written.bytes.len() as u64,
+        content_hash: written.summary.blake3,
+        sample_count: written.summary.sample_count,
+        series_count: written.summary.series_count,
+        min_event_ts_ns: written.summary.min_event_ts_ns,
+        max_event_ts_ns: written.summary.max_event_ts_ns,
+        min_ingest_ts_ns: LOAD_NS,
+        max_ingest_ts_ns: LOAD_NS,
+        segment_format_version: u32::from(SegmentVersion::V8.number()),
+        created_unix_ns: LOAD_NS,
+        ingest_hour_bucket: u32::try_from(LOAD_NS / 3_600_000_000_000).expect("hour"),
+    })
+    .expect("commit record");
+    let data_key = keys::reconstruct_data_key(&rec).expect("data key");
+    publish::put_data_object(memory.as_ref(), &data_key, written.bytes)
+        .await
+        .expect("put data object");
+    publish::publish(memory.as_ref(), &rec, &publish::RetryPolicy::default())
+        .await
+        .expect("publish");
+
+    let out = dir.path().join("out.parquet");
+    let mapping = metrics_mapping(GAUGE_MAPPING);
+    let err = export_window(&store, "alpha", T0, T2, &mapping, &out, LOAD_NS)
+        .await
+        .expect_err("a delta series is refused");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("has value kind DELTA_SCALAR, which queries do not support"),
+        "{message}"
     );
     assert!(!out.exists(), "a refused export writes no file");
 }

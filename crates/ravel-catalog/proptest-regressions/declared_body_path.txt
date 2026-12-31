@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1309a9dffe169a5c097fdc44300505566f2c4e8c7b8fc08f4d343be844f04601 # shrinks to (a, b) = (["__ravel_body:", " ", "a", "a:"], ["__ravel_body:. .a.a:"]), at = 0

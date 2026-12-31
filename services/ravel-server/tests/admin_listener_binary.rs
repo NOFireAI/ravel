@@ -1,6 +1,6 @@
 //! `--admin-listener` through the shipped binary (ADR-5647 decision 1): the
 //! equal-address refusals, the startup line, and that `main` hands the address
-//! to the server.
+//! and `--advertise-address` to the server.
 
 #![allow(clippy::expect_used)]
 
@@ -126,6 +126,7 @@ fn the_binary_serves_the_route_and_says_it_takes_no_credential() {
         .args(["--listen-http", "127.0.0.1:0"])
         .args(["--listen-grpc", "127.0.0.1:0"])
         .args(["--mode", "gateway", "--tenant-hash-unkeyed"])
+        .args(["--advertise-address", "gateway-0.internal:4320"])
         .env("RUST_LOG", "info")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
@@ -171,4 +172,8 @@ fn the_binary_serves_the_route_and_says_it_takes_no_credential() {
     let answer = answer.expect("the line names the bound address");
     assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
     assert!(answer.contains("\"mode\":\"gateway\""), "{answer}");
+    assert!(
+        answer.contains("\"advertised_address\":\"gateway-0.internal:4320\""),
+        "{answer}"
+    );
 }

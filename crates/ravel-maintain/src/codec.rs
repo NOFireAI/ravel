@@ -320,7 +320,7 @@ mod tests {
     /// writes, named explicitly, in either build. Comparing against
     /// `SegmentVersion::CURRENT` (7) refuses the input at 8 that a run
     /// writing 8 carries forward; comparing against the reader window's
-    /// newest admits it into a run writing 7 under `format-drill`.
+    /// newest admits it into a run writing 7.
     #[test]
     fn rseg_inputs_are_checked_against_the_runs_version() {
         let inputs = [input_at(7), input_at(8)];

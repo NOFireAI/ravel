@@ -139,6 +139,9 @@ string, and on POST, the body. `/api/v1/sql`, `/api/v1/esql` and
 | GET | `/tempo/api/status/buildinfo` | none | JSON: `version` (Ravel's own), and `revision`, `branch`, `buildUser`, `buildDate`, `goVersion`, all empty | 200, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/v2/traces/{trace_id}` | path `trace_id` (1 to 32 hex characters), plus optional `start`, `end` | The OTLP trace under `trace` and an empty `metrics`: protobuf or JSON, per [`Accept`](#tempo-routes) | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | GET | `/tempo/api/traces/{trace_id}` | as for the v2 route | The bare OTLP trace: protobuf, or JSON with top-level `batches`, per [`Accept`](#tempo-routes) | 200, 400, 401, 404, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/search` | Optional `q`, or `tags`, `minDuration`, `maxDuration`; `limit`, `spss`, `start`, `end` | JSON: [`traces`, `metrics`](#tempo-search); [`x-ravel-tempo-metrics`](#tempo-metrics-header) on a 200 | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/search/tags` | Optional `limit`, `start`, `end` | JSON: [`scopes`, `metrics`](#tempo-tags); [`x-ravel-tempo-metrics`](#tempo-metrics-header) on a 200 | 200, 400, 401 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
+| GET | `/tempo/api/v2/search/tag/{tag}/values` | path `tag`, plus optional `limit`, `tag`, `q`, `start`, `end` | JSON: [`tagValues`, `metrics`](#tempo-tags); [`x-ravel-tempo-metrics`](#tempo-metrics-header) on a 200 | 200, 400, 401, 422, 500, 503, 504 | Yes | `all`, `query`; also on the mTLS listener | `sql` |
 | POST | `/mcp` | One MCP JSON-RPC message (revision `2026-07-28` or `2025-11-25`) | JSON or `text/event-stream`, per revision; a tool result carries the result envelope | 200, 400, 401, 403, 405, 413, 500 | Yes | `all`, `query` | `mcp` |
 | GET | `/api/v1/agents/health` | none | JSON: `feature`, `mode`, `activation_concurrency`, `poll_concurrency`, `memory_budget_bytes` and the five `quotas` as `--agents-*` set them | 200 | No | `all`, `query`, and only with `--agents`; also on the mTLS listener | `agents` |
 | POST | `/api/v1/agents/create` | JSON: `agent` (`kind`, `key`) | JSON: `agent_id`, `incarnation`, `created` | 200, 401, 403, 404, 413, 422, 500, 503 | Yes, `agents` | `all`, `query`, only with `--agents`; also on the mTLS listener | `agents` |
@@ -194,17 +197,18 @@ ceiling refuses gets the same 503 body that those routes return.
 `/api/v1/sql` is behind the `sql` cargo feature. The published server image
 builds that feature, so the route is available there.
 
-The SQL surface registers five tables, one per signal: `samples` (metrics),
-`logs`, `spans` (traces), `alerts` (alert state transitions), and `audit`
-(audit records, including the query-audit trail).
+The SQL surface registers six tables: `samples` (metrics), `logs`, `spans`
+(traces), `alerts` (alert state transitions), `audit` (audit records,
+including the query-audit trail), and `exemplars` (the exemplars stored with
+the metrics, which `/api/v1/query_exemplars` also serves).
 
-A statement may name several of those five and the tenant's Parquet tables,
+A statement may name several of those six and the tenant's Parquet tables,
 for example a join of `samples` and `logs`. Each signal table is read from
 its own snapshot, with no order between them, and the join runs on the
 receiving server under a memory ceiling that is best-effort for join
 operators. In a statement reading two or more tables, a relation alias,
 derived-table alias or CTE name equal to one of its other tables' names or
-to any of the five signal table names is 400 before any catalog listing. An
+to any of the six signal table names is 400 before any catalog listing. An
 alias equal to its own table's name (`FROM logs AS logs`) is admitted, and a
 one-table statement is not checked. See
 [the query guide](../guides/query.md#sql-queries) for the terms.
@@ -231,8 +235,8 @@ colon). Each qualified token bounds only that table's snapshot. Each of these
 is 400 `bad_data` before any catalog or object-store request:
 
 - An unqualified token on a statement that reads two or more of `samples`,
-  `logs`, `spans`, `alerts` and `audit`. The message names those tables in
-  that order: `qualify min_commit_token with one of samples, logs, ...`.
+  `logs`, `spans`, `alerts`, `audit` and `exemplars`. The message names those
+  tables in that order: `qualify min_commit_token with one of samples, logs, ...`.
 - A qualifier that is not, exactly and in lower case, the name of a signal
   table the statement reads. The message quotes the qualifier, cut to 64
   bytes.
@@ -255,7 +259,7 @@ The JSON response envelope has one array per row under `data.rows`:
 [per-statement cache counters](../guides/caching.md#per-statement-cache-counters)).
 `signals` has one entry per signal table the
 statement reads, in the order `samples`, `logs`, `spans`, `alerts`,
-`audit`, each with exactly `table`, `segments`, `segmentsPruned` and
+`audit`, `exemplars`, each with exactly `table`, `segments`, `segmentsPruned` and
 `phases` (the table's own cost, in the shape of `stats.phases`). Summed
 over the entries, each figure of `phases` equals the statement's
 `stats.phases` figure, less what Parquet tables cost; a Parquet table has no
@@ -449,9 +453,185 @@ limits, deadline and query audit record.
 | v2, an `Accept` that gives JSON | 200 | `{"trace":{},"metrics":{}}` |
 | v1 | 404 | none |
 
-Tempo's search and tag routes are not served and return 404. See
-[reading traces from Grafana](../guides/traces.md#read-traces-from-grafana)
+See [reading traces from Grafana](../guides/traces.md#read-traces-from-grafana)
 for what a trace read back loses.
+
+#### Tempo search
+
+`GET /tempo/api/search` finds the traces that hold at least one span matching
+a filter.
+
+| Parameter | Value | Default |
+| --- | --- | --- |
+| `q` | A TraceQL filter, as the table below has it | every span matches |
+| `tags` | Legacy: `key=value` pairs separated by spaces, a value in double quotes when it holds a space. All of them must hold | none |
+| `minDuration`, `maxDuration` | Legacy: a duration each, compared with the span's own duration, both ends included | none |
+| `limit` | Traces to return, 1 to 1,000 | 20 <!-- pin-allow: a request parameter, no server flag --> |
+| `spss` | Matching spans to list per trace, 1 to 100 | 3 <!-- pin-allow: a request parameter, no server flag --> |
+| `start`, `end` | Unix seconds. A span is in the window when it starts at or after `start` and before `end` | `end` is now, `start` is one hour before `end` |
+
+In `tags`, the keys `service.name`, `name` and `status` are the fields
+`resource.service.name`, `name` and `status` of `q`. Every other key is an
+attribute.
+
+`q` is one pair of braces that is empty, or that holds conditions joined with
+`&&`. Spaces around operators are optional.
+
+| Condition | Matches a span when |
+| --- | --- |
+| `resource.service.name = "v"` | its service name is `v` |
+| `name = "v"` | its name is `v` |
+| `status = error`, `status = ok`, `status = unset` | it has that status |
+| `duration > 100ms`, also `>=`, `<`, `<=` | its duration compares so. The units are `ns`, `us`, `ms`, `s`, `m` and `h`, and they add up: `1m30s` |
+| `span.<key> = "v"`, `resource.<key> = "v"`, `.<key> = "v"` | its stored attribute `<key>` is the string `v`. The three spellings [mean the same](../guides/traces.md#search-from-grafana) |
+| `(c \|\| c \|\| ...)` | one of the equalities `c` holds. Every `c` names the same field, spelled the same way |
+
+A string takes the escapes `\"`, `\\`, `\n`, `\r` and `\t`.
+
+Everything else is 400 `bad_data`, before any object-store read. The message
+names the construct and its position in bytes from the start of the decoded
+value, counted from 0:
+`parameter "q": unsupported at byte 5: the operator "!="`.
+
+| Refused | Examples |
+| --- | --- |
+| Other operators | `!=`, `=~`, `!~`, `duration = 1s`, `status > error`, `!(...)` |
+| Other values | `span.http.status_code = 200`, `span.cached = true`, `nil`, a string in backquotes, a duration without a unit |
+| Other fields | `kind`, `rootName`, `trace:id`, `event:name`, `span."quoted key"` |
+| `\|\|` across different fields, or outside parentheses | `{(name="a" \|\| status=ok)}`, `{name="a" \|\| name="b"}` |
+| Other groups | a group inside a group, `&&` in a group, a duration in a group |
+| Anything after the closing brace | `{} \| rate()`, `{} \| count() > 2`, `{} >> {}`, `{} && {}` |
+| Text that is not a filter | a bare trace id, an empty `q` |
+
+These are 400 `bad_data` too:
+
+- `q` together with a legacy parameter
+- a parameter that the table does not list, or one given twice
+- a `limit` or `spss` outside its range
+- a `start` after `end`
+- a query with more conditions than one SQL statement may hold
+
+```json
+{
+  "traces": [
+    {
+      "traceID": "00112233445566778899aabbccddeeff",
+      "rootServiceName": "checkout",
+      "rootTraceName": "POST /checkout",
+      "startTimeUnixNano": "1798596770163155968",
+      "durationMs": 800,
+      "spanSet": {"spans": ["..."], "matched": 1},
+      "spanSets": [
+        {
+          "spans": [
+            {
+              "spanID": "1111111111111111",
+              "name": "POST /checkout",
+              "startTimeUnixNano": "1798596770163155968",
+              "durationNanos": "800000000",
+              "attributes": [
+                {"key": "service.name", "value": {"stringValue": "checkout"}}
+              ]
+            }
+          ],
+          "matched": 1
+        }
+      ]
+    }
+  ],
+  "metrics": {"inspectedBytes": "6210"}
+}
+```
+
+- When more traces match than `limit`, those with the newest matching spans
+  are returned, and the lower trace id on a tie. The response lists them by
+  start time, newest first.
+- `traceID` has all 32 digits. Tempo strips leading zeros.
+- `matched` counts every matching span of the trace in the window. `spans`
+  lists the earliest `spss` of them. `spanSet` and the one entry of `spanSets`
+  are the same.
+- `attributes` holds the status, the service name and the attributes that the
+  filter names, and is absent when it names none.
+- The root fields, `startTimeUnixNano` and `durationMs` come from the spans of
+  the trace inside the window. A trace whose root span is outside it has no
+  `rootServiceName` and no `rootTraceName`. Of several root spans, the one
+  that starts first gives the root fields, and the lower span id on a tie.
+- `durationMs` is at most 4294967295, about 49.7 days, because Tempo's field
+  has 32 bits. A longer trace has that value.
+- `serviceStats` is not returned.
+- `metrics.inspectedBytes` is the bytes that the reads transferred from the
+  object store, as a string. It is absent when they transferred none. Tempo's
+  other `metrics` members are not returned.
+- The rest of what Ravel says of a search is in the
+  [`x-ravel-tempo-metrics` header](#tempo-metrics-header).
+
+The three reads share the server's query deadline and its request and byte
+budgets. Each writes its own query audit record. A read over a budget or over
+the per-query SQL memory ceiling is a 422.
+
+#### Tempo tags
+
+`GET /tempo/api/v2/search/tags` returns a fixed list: `duration`, `name` and
+`status` under the scope `intrinsic`, `service.name` under `resource`, and
+nothing under `span`. The names of stored attributes are not listed. `limit`,
+`start` and `end` are checked and do not change the list.
+
+`GET /tempo/api/v2/search/tag/{tag}/values` returns
+`{"type": ..., "value": ...}` objects under `tagValues`:
+
+| `tag` | Values |
+| --- | --- |
+| `resource.service.name`, `name` | The distinct values in the window, sorted, with type `string` |
+| `status` | `error`, `ok` and `unset`, with type `keyword`. No object is read |
+| anything else | None. `note` in the [header](#tempo-metrics-header) says that the tag's values are not enumerated. No object is read |
+
+- `q` is a filter as [search](#tempo-search) takes it. For
+  `resource.service.name` and `name`, only spans that match it give values. It
+  does not filter the values of `status`. A `q` outside the subset is a 400 on
+  every tag.
+- `limit` is 1 to 5,000 on both tag routes, and 1,000 when absent. When more
+  values exist, `truncated` in the header is `true`.
+- `start` and `end` are as for search, and are checked on every tag. For
+  `resource.service.name` and `name`, `defaultWindow` in the header is present
+  when the request gave no `start`. For any other tag no window is read, and it
+  is absent.
+- `metrics.inspectedBytes` is as for search. The list of names and the values
+  of `status` read no object, so their `metrics` is empty.
+- A `tag` parameter must repeat the tag of the path.
+- A parameter that is not listed here, or one given twice, is a 400.
+
+Tempo's v1 tag routes, `/tempo/api/search/tags` and
+`/tempo/api/search/tag/{tag}/values`, are not served and return 404.
+
+#### Tempo metrics header
+
+The bodies of the search and tag routes hold only members that Tempo's own
+messages define, because Grafana refuses a search answer with any other. What
+only Ravel says is in the response header `x-ravel-tempo-metrics`, as compact
+JSON. For the search above it is this value, on one line:
+
+```json
+{
+  "attributeScopes": "merged",
+  "defaultWindow": "1h",
+  "phases": [
+    {"phase": "newest", "requests": 7, "wireBytes": 2262},
+    {"phase": "match", "requests": 5, "wireBytes": 1974},
+    {"phase": "roots", "requests": 5, "wireBytes": 1974}
+  ]
+}
+```
+
+| Member | Present | Meaning |
+| --- | --- | --- |
+| `attributeScopes` | On every 200 | `merged`: a scope prefix [does not restrict](../guides/traces.md#search-from-grafana) what a condition matches |
+| `defaultWindow` | When a window was read and the request gave no `start` | `1h` |
+| `truncated` | When more tag values exist than are listed | `true` |
+| `note` | On a value list whose tag is not enumerated | A sentence that names the tag. A tag name over 128 characters is cut to its first 128 |
+| `phases` | When a read ran | The object-store requests of each read and the bytes they transferred. In a search, `newest` finds the traces, `match` lists their matching spans, and `roots` reads the root spans, the time bounds and the `matched` counts. `match` and `roots` are absent when nothing matched. A value list has one read, `values` |
+
+A character outside printable ASCII is a `\u` escape. The value is at most 2,048
+bytes. An error response has no such header.
 
 ### `/mcp`
 
@@ -928,8 +1108,9 @@ holds. It is read-only, and it answers from memory: a request to it issues no
 object-store request.
 
 The listener is plain HTTP and reads no credential. The answer names process
-ids, fragment endpoints and tenant hashes. Bind the listener to loopback or to
-an address that only operators reach. Startup refuses an `--admin-listener`
+ids, fragment endpoints and tenant hashes, and the release and
+`--advertise-address` that processes report. Bind the listener to loopback or
+to an address that only operators reach. Startup refuses an `--admin-listener`
 that has the same non-zero port as `--listen-http`, `--listen-grpc`,
 `--mtls-listener`, `--fragment-listener` or `--listen-health` when the two IP
 addresses are equal, or when they are of the same family and either is
@@ -969,16 +1150,18 @@ Every section carries `status`:
 - `ok`: the content comes from the latest read, and that read succeeded.
 - `degraded`: the latest read failed and an earlier one succeeded. The content
   and `read_unix_ns` are those of the last good read, `reason` is
-  `store_error`, and `error` is the text of the latest error.
+  `store_error` or, for `ownership`, `cycle_panicked`, and `error` is the text
+  of the latest error.
 - `unavailable`: there is no content. `reason` says why, and `error` is present
-  when a read failed.
+  when a read failed or a discovery cycle panicked.
 
 | `reason` | Meaning |
 | --- | --- |
 | `not_maintaining` | This process runs no maintenance loop. |
 | `not_distributed_query` | This process runs without `--distributed-query`. |
 | `not_read_yet` | No registry read, or no discovery cycle, has finished since the process started. |
-| `store_error` | The object store failed or refused the read, and no earlier read succeeded. `error` holds the text. |
+| `store_error` | The object store failed or refused the latest read. `error` holds the text. |
+| `cycle_panicked` | `ownership` only. The latest discovery cycle of the maintenance loop panicked. `error` is a fixed sentence that points to the process's stderr. |
 
 An `ok` or `degraded` section also carries `read_unix_ns`, the time of the read
 its content comes from, and `age_ns`, the age of that read when the answer was
@@ -986,9 +1169,14 @@ made. For `responder` and `claims`, which come from this process's own state,
 the read is the request itself. Times and durations are integer nanoseconds. An
 optional field that has no value is left out.
 
+`schema` is 2. Schema 1 had no `version`, `mode`, `advertised_address` or
+`info_rejected` in a worker row, no `started_unix_ns` in a query worker's row,
+no `advertised_address` in `responder`, no `drained` maintain worker and no
+reason `cycle_panicked`.
+
 | Section | Answered by | Content |
 | --- | --- | --- |
-| `responder` | every process | `id` (the maintain worker id, which every process has), `query_worker_id` with `--distributed-query`, `mode`, `version`, `started_unix_ns`, `uptime_ns` |
+| `responder` | every process | `id` (the maintain worker id, which every process has), `query_worker_id` with `--distributed-query`, `mode`, `version`, `advertised_address` with `--advertise-address`, `started_unix_ns`, `uptime_ns` |
 | `maintain_workers` | a process that runs the maintenance loop | `key_source`, `hint`, `liveness_window_ns`, `workers`, `rejects` |
 | `query_workers` | a process with `--distributed-query` | `liveness_window_ns`, `workers`, `rejects` |
 | `ownership` | a process that runs the maintenance loop | `scope`, `members`, `cycle`, `complete`, `tenants_left_out`, `pairs_left_out`, `workers`, `largest_over_mean`, `tenant` |
@@ -1008,14 +1196,40 @@ Each row of `workers` in the two registry sections has an `id`, a `state` and
 - `stale` with `verified: false`: the key's modification time is already
   outside the window, so the record was not fetched. The row has the id from
   the key and `last_modified_unix_ns`, and no heartbeat.
-- `drained` (query workers only): the worker stopped on purpose. Its record
-  carries no time. Once the key's modification time is outside the window, a
-  drained worker is `stale` and unverified like any other.
+- `drained`: the worker stopped on purpose. It is not in the live set and owns
+  no unit. Its record carries no heartbeat time, so the row has no
+  `heartbeat_unix_ns` and no `age_ns`. Once the key's modification time is
+  outside the window, a drained worker is `stale` and unverified like any
+  other. A query worker writes this record when it shuts down cleanly. No
+  process writes it for a maintain worker yet, so a maintain worker that stops
+  turns `stale`.
 
-A maintain worker's row has `started_unix_ns` and `heartbeat_unix_ns`. A query
-worker's row has `fragment_endpoint`, `protocol_version` and
-`heartbeat_unix_ns`. It has no start time, because the record does not hold
-one. `age_ns` is the age of the heartbeat, or of the modification time.
+| Field | Maintain worker | Query worker |
+| --- | --- | --- |
+| `started_unix_ns` | The process start. | The process start, from the information block. |
+| `heartbeat_unix_ns` | The time of the last heartbeat. | The same. |
+| `last_modified_unix_ns` | The key's modification time, for a record that was not fetched. | The same. |
+| `age_ns` | The age of the heartbeat, or of the modification time. | The same. |
+| `fragment_endpoint`, `protocol_version` | Not present. | What the worker advertises to coordinators. |
+| `version` | The release the process runs, from the information block. | The same. |
+| `mode` | `maintain` or `all`, from the information block. | `query` or `all`, from the information block. |
+| `advertised_address` | The process's `--advertise-address`, from the information block. | Not present. The `responder` section of that process has it. |
+| `info_rejected` | `true` when the record has an information block that this process rejected. | The same. |
+
+The information block is a part of the record with its own MAC. It is checked
+after the record itself and decides nothing: a rejected block leaves the
+worker's `state` and the ownership as they are. The fields that come from the
+block are left out in these cases:
+
+- The record has no block, because an earlier release wrote it. `info_rejected`
+  is left out too.
+- The record was not fetched.
+- The block was rejected: it does not decode, it has another `info_version`, a
+  value is over its size limit, or its MAC verifies under none of the keys.
+  Then `info_rejected` is `true`. It is left out in every other case, not
+  `false`.
+- The value is empty. `advertised_address` is, when the process runs without
+  `--advertise-address`.
 
 `rejects` lists each other record whose key names a process id, by `key` and
 `reason`: `bad_mac`, `missing_mac`, `malformed` or `oversize`. A rejected
@@ -1045,8 +1259,12 @@ the unit counts cover the other units only. A cycle whose tenant listing failed
 leaves the section `degraded` on the previous enumeration, or `unavailable`
 with `store_error` when there is none.
 
-A discovery cycle that panics publishes nothing, so the section keeps the
-status it had and only its `age_ns` grows.
+A discovery cycle that panics leaves the section `degraded` on the previous
+enumeration, or `unavailable` when there is none, with the reason
+`cycle_panicked`. If the cycle had finished its own enumeration before it
+panicked, the section shows that one. The loop restarts after the panic, and
+the next cycle that lists the tenants makes the section `ok` again. The panic
+message is on the process's stderr and not in the answer, and
 `ravel_maintain_loop_panics_total` on `/metrics` counts those cycles.
 
 With `tenant_hash`, `tenant` holds the hash, `unknown_tenant` and `units`. Each
@@ -1075,18 +1293,20 @@ does not make.
 ### Example
 
 `GET /api/v1/admin/cluster?tenant_hash=10025476981032547698103254769810` to one
-of two maintaining servers, for a tenant with one shard per signal:
+of two maintaining servers, for a tenant with one shard per signal. The other
+server still runs an earlier release, whose record has no information block:
 
 ```json
 {
-  "schema": 1,
+  "schema": 2,
   "responder": {
     "status": "ok",
     "read_unix_ns": 1798502460000000000,
     "age_ns": 0,
     "id": "0b8e7c52-6a1f-4f0e-9d53-2c7a4e91b6d8",
     "mode": "maintain",
-    "version": "0.40.0",
+    "version": "0.42.0",
+    "advertised_address": "maintain-0.internal:4320",
     "started_unix_ns": 1798498860000000000,
     "uptime_ns": 3600000000000
   },
@@ -1103,7 +1323,10 @@ of two maintaining servers, for a tenant with one shard per signal:
         "verified": true,
         "started_unix_ns": 1798498860000000000,
         "heartbeat_unix_ns": 1798502430000000000,
-        "age_ns": 30000000000
+        "age_ns": 30000000000,
+        "version": "0.42.0",
+        "mode": "maintain",
+        "advertised_address": "maintain-0.internal:4320"
       },
       {
         "id": "c41d9f36-85b2-4b7a-a0e4-7f2d1c3b5e90",

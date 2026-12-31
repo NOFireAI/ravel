@@ -4,8 +4,10 @@ Status: Accepted (2026-12-27); implemented (2026-12-29), as the correction
 sections below amend it, with two things open. The weekly S3 bench does not
 assert that `unattributed` is zero, which decision 1 asks of every bench and
 gate run, and its runs are not zero (#5689); the cost ledger run and the
-`MemoryStore` tests do assert it. No ledger run has been reconciled with its
-bill yet, so the guide lists savings without a rank, as decision 8 requires.
+`MemoryStore` tests do assert it. One ledger run has been joined with its bill
+(2026-12-30, both tiers inside their bands). What is left of the residuals, 3
+and 19 requests, has no named sender, so the guide still lists savings without
+a rank, as decision 8 requires.
 Epic #5559. The number is the
 epic issue number. It changes no stored object and no wire schema: decision 4
 needs no LIST or HEAD count in `PhaseReport` (see the worker-reads correction
@@ -436,7 +438,8 @@ says, or are not said by it:
   out for the maintenance paths because it does not cross a spawn. One catalog
   serves queries and folds, and both use its guarded reads, so
   `Catalog::with_fold_store` picks the handle by a task-local that is set while
-  the fold is polled. That holds only while the fold path spawns nothing. The
+  the fold is polled. That holds only while the fold path spawns nothing (one
+  exception: the owned-handle correction below). The
   test `the_catalog_spawns_no_task` in
   `services/ravel-server/tests/metrics_endpoint.rs` fails if a spawn appears in
   the non-test code of `ravel-catalog`, the only crate that can call
@@ -658,3 +661,14 @@ decision 7 are not as it says, or are not said by it:
 
 The rest of decision 7 stands. Without `--bill` the report still ends in the line
 "no bill joined".
+
+## Correction (2026-12-31, #5790): one spawn takes the fold's handle along
+
+<!-- amendment-applies: sections="Correction (2026-12-27): where the server's task boundaries differ from decision 1" pointer="owned-handle correction" -->
+
+The metrics rollup builder of `ravel-catalog` runs as a fold and builds a day on
+a blocking thread, where the task-local is not set. It takes the handle with
+`Catalog::store_handle` before the spawn and moves it in, so the build's
+requests count under the fold
+(`every_request_of_a_pass_goes_through_the_fold_handle`). The test
+`the_catalog_spawns_no_task` allows that one spawn and fails on any other.

@@ -45,19 +45,25 @@ use crate::error::CatalogError;
 use crate::head_identity::canonical_head_digest;
 use crate::provisioning::{DEFAULT_SCAN_SLACK_HOURS, ShardGeneration, scan_count};
 use crate::snapshot_format::{
-    self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSIONS,
-    KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3, KeyIndexLeafEncodeError,
-    KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits, KeyIndexLeafSummary, KeyIndexSlice,
-    NamePostings, NewerPartVersion, PartLimits, SnapshotFormatError, choose_slice_cut,
-    column_stats_segments_concat, encode_key_index_leaf, encoded_entry_len,
-    key_index_leaf_format_version, key_index_leaf_prefix_range, key_index_leaf_version_accepted,
-    key_index_leaf_version_is_newer, select_key_index_slice, split_key_index_entries,
-    verify_key_index_leaf_frames,
+    self, CatalogPartKind, EncodedKeyIndexLeaf, HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_1,
+    HEAD_FORMAT_VERSIONS, KEY_INDEX_LEAF_FORMAT_VERSION, KEY_INDEX_LEAF_FORMAT_VERSION_3,
+    KeyIndexLeafEncodeError, KeyIndexLeafEntry, KeyIndexLeafInput, KeyIndexLeafLimits,
+    KeyIndexLeafSummary, KeyIndexSlice, NamePostings, NewerPartVersion, PartLimits,
+    SnapshotFormatError, choose_slice_cut, column_stats_segments_concat, encode_key_index_leaf,
+    encoded_entry_len, key_index_leaf_format_version, key_index_leaf_prefix_range,
+    key_index_leaf_version_accepted, key_index_leaf_version_is_newer, select_key_index_slice,
+    split_key_index_entries, verify_key_index_leaf_frames,
 };
 use crate::tenant_config::DeclaredTypedColumn;
 
 mod count_index_refs;
 use count_index_refs::CountIndexRefs;
+mod rollup_builder;
+pub use rollup_builder::{
+    RequestTally, RollupDaySkip, RollupPassCost, RollupPassError, RollupPassFailure,
+    RollupPassReport, RollupPassRequest,
+};
+mod rollup_carry;
 mod series_index;
 pub use series_index::SeriesIndexOverCapPart;
 pub(crate) use series_index::{
@@ -529,6 +535,21 @@ pub struct FoldReport {
     /// bucket. A bucket's L0 record reads run concurrently under
     /// `fold_bucket_concurrency`. Also counted in `get_requests`.
     pub commit_record_gets: u64,
+    /// GETs of the rollup manifest the replaced HEAD names (ADR-0118 decision
+    /// (d) rules 6 and 7), summed over CAS attempts: one per attempt that
+    /// writes a HEAD over one that names a manifest, two when the first read
+    /// is unusable. Zero for a fold over a HEAD that names none. Also counted
+    /// in `get_requests`.
+    pub rollup_manifest_gets: u64,
+    /// GETs that check the bytes a create-if-absent PUT of a rollup object
+    /// found already stored (rule 8). Also counted in `get_requests`.
+    pub rollup_verify_gets: u64,
+    /// LIST pages of the `idx/` walk that finds a day whose part is gone
+    /// (rule 6). Also counted in `list_requests`.
+    pub rollup_list_requests: u64,
+    /// PUTs of a rollup manifest with the dropped days left out. Also counted
+    /// in `put_requests`.
+    pub rollup_manifest_puts: u64,
     /// Lowercase hex blake3 of the HEAD in effect when the fold returned (the
     /// one it published, or on a no-op the one it read and left in place),
     /// re-encoded with `folder_id` set to sixteen zero bytes and
@@ -553,6 +574,9 @@ const NEWER_PART_PEEK_PREFIX_LEN: u64 = 4096;
 pub(crate) struct RequestCounters {
     list_requests: u64,
     get_requests: u64,
+    /// Object bytes the GETs of HEAD, of a snapshot part and of a rollup
+    /// manifest returned. The other GETs in `get_requests` are not in it.
+    catalog_get_bytes: u64,
     pub(crate) put_requests: u64,
     pub(crate) key_index_ranged_gets: u64,
     pub(crate) key_index_bytes_read: u64,
@@ -586,6 +610,12 @@ pub(crate) struct RequestCounters {
     /// Commit, compaction and rewrite record reads the bucket classifier
     /// issued. Also summed into `get_requests`.
     commit_record_gets: u64,
+    /// The rollup requests by kind, each also summed into its total. See the
+    /// [`FoldReport`] fields of the same names.
+    rollup_manifest_gets: u64,
+    rollup_verify_gets: u64,
+    rollup_list_requests: u64,
+    rollup_manifest_puts: u64,
 }
 
 /// HEAD as read at the top of one fold attempt.
@@ -711,6 +741,39 @@ fn column_stats_object_key(
         signal.key_prefix(),
         keys::ingest_hour_string(watermark_hour),
         hash16
+    )
+}
+
+/// The key of a rollup part (`.rday`) of UTC event day `day` (unix days):
+/// `idx/<day>.<hash16>.rday` with the day as `YYYYMMDD` and `hash16` the first
+/// 16 hex digits of `blake3`, the hash of the object's bytes (ADR-0118
+/// decision (a)). Always under the metrics catalog. The part codec and the
+/// manifest codec call it, the latter to check each part key a manifest lists.
+pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) -> String {
+    let start = keys::ingest_hour_string(day.saturating_mul(24));
+    let date = start.split('T').next().unwrap_or_default();
+    format!(
+        "t/{}/catalog/{}/idx/{date}.{}.rday",
+        tenant.to_hex(),
+        Signal::Metrics.key_prefix(),
+        hex_encode(&blake3[..8])
+    )
+}
+
+/// The key of a rollup manifest (`.rroot`) of a HEAD whose watermark hour is
+/// `watermark_hour`: `idx/<watermark>.<hash16>.rroot`, `hash16` as in
+/// [`rollup_part_object_key`]. Always under the metrics catalog.
+pub fn rollup_manifest_object_key(
+    tenant: &TenantHash,
+    watermark_hour: u32,
+    blake3: &[u8; 32],
+) -> String {
+    format!(
+        "t/{}/catalog/{}/idx/{}.{}.rroot",
+        tenant.to_hex(),
+        Signal::Metrics.key_prefix(),
+        keys::ingest_hour_string(watermark_hour),
+        hex_encode(&blake3[..8])
     )
 }
 
@@ -1035,8 +1098,12 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 
 /// The highest version of `family` a fold of `signal` can emit. HEAD carries
 /// a version that follows its content (2 only when a part ref carries a
-/// retired hour), so the highest one is what an active version has to be at
-/// or above. Every other catalog family has one write version per signal:
+/// retired hour), so the highest one a fold can choose by itself,
+/// [`HEAD_FOLD_MAX_WRITE_VERSION`], is what an active version has to be at or
+/// above. It is not the highest version this build reads: a fold writes a
+/// version 3 HEAD only to carry forward a rollup manifest the HEAD it replaces
+/// names, and checks the policy for 3 when it meets one. Every other catalog
+/// family has one write version per signal:
 /// the fold stamps a key-index leaf [`KEY_INDEX_LEAF_FORMAT_VERSION`], except
 /// that a metrics fold with [`CatalogConfig::metrics_label_index`] and
 /// [`CatalogConfig::metrics_series_index`] both on also writes the
@@ -1046,9 +1113,7 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 /// fold. `None` for a family the fold does not write.
 pub fn fold_write_version(family: &str, _signal: Signal) -> Option<u16> {
     let version = match family {
-        compat::FAMILY_CATALOG_HEAD => {
-            HEAD_FORMAT_VERSIONS.iter().copied().max().unwrap_or(0) as u64
-        }
+        compat::FAMILY_CATALOG_HEAD => u64::from(HEAD_FOLD_MAX_WRITE_VERSION),
         compat::FAMILY_CSNAP => u64::from(snapshot_format::VERSION),
         compat::FAMILY_NPOST => u64::from(snapshot_format::POSTINGS_VERSION),
         compat::FAMILY_CSTAT => snapshot_format::COLUMN_STATS_ACCEPTED_READ_VERSIONS
@@ -4731,7 +4796,8 @@ impl Catalog {
     ///
     /// `now_ns` and `folder_id` are always caller-supplied: this crate never
     /// reads a clock or generates randomness. `folder_id` should be a fresh
-    /// UUIDv4 per folder process start (proto/ravel/catalog.proto,
+    /// UUIDv4 per folder process start, and `now_ns` a new reading for each
+    /// fold: together they make HEAD's bytes new (proto/ravel/catalog.proto,
     /// `SnapshotHead.folder_id`).
     ///
     /// Compaction and retention are folded in from the same per-bucket
@@ -5748,6 +5814,20 @@ impl Catalog {
                     &head_state,
                 )?);
             }
+            // Past the last return that writes no HEAD and before this
+            // attempt's first PUT. Read again on every attempt: a retry's HEAD
+            // can name another manifest, and a listing judges only the
+            // manifest read before it began.
+            let named_manifest = match &head_state {
+                HeadState::Valid { head, .. } => match &head.rollups {
+                    Some(reference) => {
+                        self.read_named_manifest(tenant, reference, now_ns, &mut counters)
+                            .await?
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
             entries.sort_by(|a, b| {
                 (
                     a.ingest_hour_bucket,
@@ -6671,6 +6751,19 @@ impl Catalog {
                 None => None,
             };
 
+            // `part_refs` holds one ref per span, in span order.
+            let new_parts: Vec<(&SnapshotPartRef, &[SnapshotEntry])> = part_refs
+                .iter()
+                .zip(spans.iter().map(|span| &entries[span.start..span.end]))
+                .collect();
+            let rollups = match &named_manifest {
+                Some(named) => {
+                    self.carry_manifest(tenant, named, &new_parts, watermark_hour, &mut counters)
+                        .await?
+                }
+                None => None,
+            };
+
             let mut new_head = SnapshotHead {
                 format_version: HEAD_FORMAT_VERSION_1,
                 tenant_hash: tenant.0.to_vec(),
@@ -6687,6 +6780,7 @@ impl Catalog {
                 folder_id: folder_id.into_bytes().to_vec(),
                 created_unix_ns: now_ns,
                 shard_generation_count,
+                rollups,
             };
             new_head.format_version = snapshot_format::head_format_version_for(&new_head);
             let head_bytes = snapshot_format::encode_head(&new_head)?;
@@ -6887,6 +6981,10 @@ impl Catalog {
                         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
                         newer_part_peek_gets: counters.newer_part_peek_gets,
                         commit_record_gets: counters.commit_record_gets,
+                        rollup_manifest_gets: counters.rollup_manifest_gets,
+                        rollup_verify_gets: counters.rollup_verify_gets,
+                        rollup_list_requests: counters.rollup_list_requests,
+                        rollup_manifest_puts: counters.rollup_manifest_puts,
                         head_digest,
                         retired_hours: parts_retired_hours(&part_refs),
                     });
@@ -6904,6 +7002,7 @@ impl Catalog {
         match self.store().get(head_key, GetRange::Full).await {
             Ok(got) => {
                 counters.get_requests += 1;
+                counters.catalog_get_bytes += got.data.len() as u64;
                 match snapshot_format::decode_head(&got.data) {
                     Ok(head) => Ok(HeadState::Valid {
                         head: Box::new(head),
@@ -7025,6 +7124,7 @@ impl Catalog {
     ) -> Result<ChargedEntries, CatalogError> {
         let got = self.store().get(&part_ref.key, GetRange::Full).await?;
         counters.get_requests += 1;
+        counters.catalog_get_bytes += got.data.len() as u64;
         self.decode_part_bytes(tenant, part_ref, &got.data)
     }
 
@@ -8341,20 +8441,46 @@ pub async fn fetch_segment_names(
 
 /// One entry's segment, fetched whole with one GET, its footer opened and
 /// its identity checked, with the data object key it was read from: the
-/// fetch half of [`fetch_segment_names`].
-async fn fetch_segment_object(
+/// fetch half of [`fetch_segment_names`]. The bytes are not compared with the
+/// entry's content hash.
+pub(crate) async fn fetch_segment_object(
     store: &dyn ObjectStoreBackend,
     tenant: &TenantHash,
     signal: Signal,
     entry: &SnapshotEntry,
 ) -> Result<(String, Bytes, ravel_segment::FooterLocation), PostingsBuildError> {
+    let (data_key, expected) = segment_object_identity(tenant, signal, entry)?;
+    let (data, location) = fetch_segment_at(store, &data_key, &expected).await?;
+    Ok((data_key, data, location))
+}
+
+/// The second half of [`fetch_segment_object`]: one GET of the object at
+/// `data_key`, its footer opened and its identity checked.
+pub(crate) async fn fetch_segment_at(
+    store: &dyn ObjectStoreBackend,
+    data_key: &str,
+    expected: &ExpectedIdentity,
+) -> Result<(Bytes, ravel_segment::FooterLocation), PostingsBuildError> {
+    let got = store.get(data_key, GetRange::Full).await?;
+    let location = ravel_segment::open_from_full(&got.data, ReaderLimits::default())?;
+    ravel_segment::check_identity(&location.footer, expected)?;
+    Ok((got.data, location))
+}
+
+/// The key of the data object `entry` names, and the identity its footer has
+/// to carry.
+pub(crate) fn segment_object_identity(
+    tenant: &TenantHash,
+    signal: Signal,
+    entry: &SnapshotEntry,
+) -> Result<(String, ExpectedIdentity), PostingsBuildError> {
     let content_hash: [u8; 32] = entry
         .content_hash
         .as_slice()
         .try_into()
         .map_err(|_| PostingsBuildError::BadContentHashLen(entry.content_hash.len()))?;
 
-    let (data_key, expected) = if entry.level == 0 {
+    if entry.level == 0 {
         let writer_id_bytes: [u8; 16] = entry
             .writer_id
             .as_slice()
@@ -8377,7 +8503,7 @@ async fn fetch_segment_object(
             writer_epoch: entry.writer_epoch,
             writer_seq: entry.writer_seq,
         };
-        (data_key, expected)
+        Ok((data_key, expected))
     } else {
         let input_set_hash: [u8; 32] = entry
             .writer_id
@@ -8402,13 +8528,8 @@ async fn fetch_segment_object(
             writer_epoch: 0,
             writer_seq: 0,
         };
-        (data_key, expected)
-    };
-    let got = store.get(&data_key, GetRange::Full).await?;
-
-    let location = ravel_segment::open_from_full(&got.data, ReaderLimits::default())?;
-    ravel_segment::check_identity(&location.footer, &expected)?;
-    Ok((data_key, got.data, location))
+        Ok((data_key, expected))
+    }
 }
 
 /// The distinct `__name__` values of a segment held whole: the decode half
@@ -8429,8 +8550,8 @@ fn segment_series_from_object(
     charge: &mut dyn ravel_segment::CatalogCharge,
 ) -> Result<Vec<ravel_segment::SeriesEntry>, PostingsBuildError> {
     let limits = ReaderLimits::default();
-    // ADR-0027: v7 is the only supported version (`open_from_full` has
-    // already rejected anything else, including the retired v6). The chunked
+    // `open_from_full` has already rejected a version outside the reader
+    // window, and every version in it shares one catalog layout. The chunked
     // v5-shaped catalog (unchanged by the v6 EXEMPLARS addition and the v7
     // per-sample provenance extension, which the postings build ignores) spans
     // sections, so it is decoded over the whole object -- already in hand here
@@ -8440,16 +8561,21 @@ fn segment_series_from_object(
     // charged against the process memory budget before it allocates (issue
     // #4194); the postings build drops the provenance in the `.map(|e| e.entry)`
     // below.
-    let series: Vec<ravel_segment::SeriesEntry> = match location.version {
-        ravel_segment::VERSION_V7 => {
-            ravel_segment::decode_catalog_v5_charged(&location.footer, data, limits, charge)?
-                .into_iter()
-                .map(|e| e.entry)
-                .collect()
-        }
-        other => return Err(PostingsBuildError::UnsupportedSegmentVersion(other)),
-    };
-    Ok(series)
+    if ravel_segment::SegmentVersion::from_number(location.version).is_none() {
+        return Err(PostingsBuildError::UnsupportedSegmentVersion(
+            location.version,
+        ));
+    }
+    Ok(ravel_segment::decode_catalog_v5_charged(
+        &location.footer,
+        location.version,
+        data,
+        limits,
+        charge,
+    )?
+    .into_iter()
+    .map(|e| e.entry)
+    .collect())
 }
 
 /// The distinct `__name__` values of a segment's decoded series.
@@ -8545,6 +8671,10 @@ fn no_op_report(
         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
         newer_part_peek_gets: counters.newer_part_peek_gets,
         commit_record_gets: counters.commit_record_gets,
+        rollup_manifest_gets: counters.rollup_manifest_gets,
+        rollup_verify_gets: counters.rollup_verify_gets,
+        rollup_list_requests: counters.rollup_list_requests,
+        rollup_manifest_puts: counters.rollup_manifest_puts,
         head_digest,
         retired_hours,
     })
@@ -12491,6 +12621,86 @@ pub(crate) mod tests {
         assert!(!keys.iter().any(|key| key.ends_with(".kidx")), "{keys:?}");
     }
 
+    /// This build reads HEAD 3 and folds none, so a policy with `catalog-head`
+    /// at 2 allows every HEAD the fold writes: version 1, and version 2 once
+    /// an hour retires.
+    #[tokio::test]
+    async fn a_build_that_reads_head_three_still_folds_below_catalog_head_three() {
+        assert!(HEAD_FORMAT_VERSIONS.contains(&3));
+        for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
+            assert_eq!(
+                fold_write_version(compat::FAMILY_CATALOG_HEAD, signal),
+                Some(2)
+            );
+        }
+
+        let store = OpLogStore::empty();
+        declare_user_id_key_index(store.as_ref()).await;
+        publish_retire_fixture(store.as_ref()).await;
+        let now = now_at_seal(DAY_D + 25);
+        for active in [2, 3] {
+            let mut versions = BASELINE_CATALOG_VERSIONS;
+            versions[0] = (compat::FAMILY_CATALOG_HEAD, active);
+            let view =
+                refreshed_compat_view(Arc::new(MemoryStore::new()), now, Some(&versions)).await;
+            let catalog = Catalog::new(store.clone(), kidx_config())
+                .expect("catalog")
+                .with_compat_policy(Some(view));
+            let allowed = catalog
+                .fold_compat_versions(Signal::Logs, now)
+                .unwrap_or_else(|refusal| panic!("catalog-head {active}: {refusal}"));
+            // The active version is a ceiling; the fold still writes at most 2.
+            assert_eq!(allowed[0], (compat::FAMILY_CATALOG_HEAD, 2), "{active}");
+        }
+
+        // The clock is fixed at `now`, within the view's horizon of every fold.
+        for active in [2, 3] {
+            let store = OpLogStore::empty();
+            declare_user_id_key_index(store.as_ref()).await;
+            publish_retire_fixture(store.as_ref()).await;
+            let mut versions = BASELINE_CATALOG_VERSIONS;
+            versions[0] = (compat::FAMILY_CATALOG_HEAD, active);
+            let policed = async |hour: u32| {
+                let now = now_at_seal(hour);
+                let view =
+                    refreshed_compat_view(Arc::new(MemoryStore::new()), now, Some(&versions)).await;
+                let catalog = Catalog::new(store.clone(), kidx_config())
+                    .expect("catalog")
+                    .with_compat_policy(Some(view));
+                let report = catalog
+                    .fold(&tenant(), Signal::Logs, Uuid::new_v4(), now, &[], None)
+                    .await
+                    .unwrap_or_else(|err| panic!("hour {hour}: {err}"));
+                assert!(!report.no_op, "hour {hour}");
+                read_signal_head(store.as_ref(), Signal::Logs).await
+            };
+            let first = policed(DAY_D + 25).await;
+            assert_eq!(first.format_version, HEAD_FORMAT_VERSION_1, "{active}");
+
+            publish_logs_tombstone(store.as_ref(), DAY_D + 20).await;
+            publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
+            let second = policed(DAY_D + 26).await;
+            assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2, "{active}");
+        }
+    }
+
+    #[test]
+    fn rollup_keys_name_their_day_or_hour_and_the_hash_prefix() {
+        let mut blake3 = [0xab; 32];
+        blake3[7] = 0x01;
+        blake3[8] = 0xff;
+        // Literal, so a change of the frozen key layout fails here. 2024-02-29
+        // is day 19782.
+        assert_eq!(
+            rollup_part_object_key(&tenant(), 19_782, &blake3),
+            "t/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd/catalog/m/idx/20240229.ababababababab01.rday"
+        );
+        assert_eq!(
+            rollup_manifest_object_key(&tenant(), 19_782 * 24 + 13, &blake3),
+            "t/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd/catalog/m/idx/20240229T13.ababababababab01.rroot"
+        );
+    }
+
     struct FixedCompatClock(i64);
 
     impl compat::CompatClock for FixedCompatClock {
@@ -12710,7 +12920,7 @@ pub(crate) mod tests {
         // first and returns `UnsupportedHeadVersion`.
         let head_key = head_object_key(&tenant(), Signal::Metrics);
         let newer_head = SnapshotHead {
-            format_version: 3,
+            format_version: 4,
             ..Default::default()
         };
         let newer_bytes = newer_head.encode_to_vec();
@@ -12733,7 +12943,7 @@ pub(crate) mod tests {
             matches!(
                 err,
                 CatalogError::UnsupportedHeadVersion { format_version }
-                    if format_version == 3
+                    if format_version == 4
             ),
             "expected UnsupportedHeadVersion, got {err:?}"
         );
@@ -12870,7 +13080,7 @@ pub(crate) mod tests {
 
         let head_key = head_object_key(&tenant(), Signal::Metrics);
         let newer_bytes = SnapshotHead {
-            format_version: 3,
+            format_version: 4,
             watermark_hour: 10,
             ..Default::default()
         }
@@ -12894,7 +13104,7 @@ pub(crate) mod tests {
             matches!(
                 err,
                 CatalogError::UnsupportedHeadVersion { format_version }
-                    if format_version == 3
+                    if format_version == 4
             ),
             "expected UnsupportedHeadVersion, got {err:?}"
         );
@@ -25304,6 +25514,7 @@ pub(crate) mod tests {
         let series = vec![ravel_segment::SeriesInputV7 {
             series_id,
             labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![ravel_segment::RunInputV7 { run, provenance }],
         }];
         let written = ravel_segment::SegmentWriter::write_v7_with_provenance(
@@ -25689,5 +25900,7 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod refold_without_advance;
+    mod rollup_builder;
+    mod rollup_carry;
     mod series_index;
 }

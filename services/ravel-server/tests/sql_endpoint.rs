@@ -200,6 +200,7 @@ async fn publish_mixed_segment(
             series_id: SeriesId::compute(tenant, scalar_metric, &scalar_labels)
                 .expect("scalar series id"),
             labels: scalar_labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 scalar_samples
                     .iter()
@@ -214,6 +215,7 @@ async fn publish_mixed_segment(
             series_id: SeriesId::compute(tenant, histogram_metric, &histogram_labels)
                 .expect("histogram series id"),
             labels: histogram_labels,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(
                 histogram_ts
                     .iter()
@@ -1505,6 +1507,7 @@ fn ddl_metrics_router(
         tenant_discovery: None,
         maintenance_safety: None,
         maintenance_ownership: None,
+        maintain_clock: Default::default(),
         merge_memory: None,
         scrub: None,
         cache_metrics: None,
@@ -2746,6 +2749,7 @@ const PRUNING_KEYS: &[&str] = &[
     "thresholdUnitsFetched",
     "thresholdUnitsDecoded",
     "unplannedSegmentsOpened",
+    "firstWaveSegments",
     "wantedBytesSegments",
     "probesDeclined",
     "wantedFraction",
@@ -2884,6 +2888,45 @@ async fn sql_response_carries_the_speculative_budget_of_a_limited_logs_scan() {
         "{value}"
     );
     assert!(figure("speculativeWaits") < 40, "{value}");
+}
+
+/// ADR-5480, first wave amendment, on the real response: a `LIMIT` below the
+/// rows of 24 one-row objects at 20 partitions and the 16 GET permits of the
+/// test's fetcher chooses a wave of 16, and `stats.pruning.firstWaveSegments`
+/// is that width, not the partitions or the objects. The same statement
+/// without the `LIMIT` has no wave and reports 0. Both take the whole-segment
+/// fast path and open no segment unplanned.
+#[tokio::test]
+async fn sql_response_carries_the_width_of_the_first_wave() {
+    const OBJECTS: usize = 24;
+    const PARTITIONS: usize = 20;
+    const WAVE: usize = 16;
+    assert_eq!(ravel_query::DEFAULT_LOG_MAX_CONCURRENT_GETS, WAVE);
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    for index in 0..OBJECTS {
+        let records = [log_record("api", 100 + index as i64, "hello world")];
+        publish_log_segment(store.as_ref(), &tenant, index, &records).await;
+    }
+    let mut config = SqlConfig::default();
+    config.engine.sql_partition_count = Some(PARTITIONS);
+    let (app, _) = build_router_with_config(store, tokens(&[("acme-token", "acme")]), config);
+
+    let all = "SELECT ts, body FROM logs";
+    let limited = format!("{all} LIMIT {}", OBJECTS - 1);
+    for (query, rows, wave) in [(limited.as_str(), OBJECTS - 1, WAVE), (all, OBJECTS, 0)] {
+        let (status, raw) = post(&app, Some("acme-token"), None, body(query)).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        let value: Value = serde_json::from_slice(&raw).expect("JSON body");
+        let returned = value["data"]["rows"].as_array().expect("rows").len();
+        assert_eq!(returned, rows, "{query}: {value}");
+        assert_eq!(value["stats"]["partitions"]["planned"], PARTITIONS);
+        let pruning = stats_object(&raw, &value, "pruning", PRUNING_KEYS);
+        assert_eq!(pruning["firstWaveSegments"], wave, "{query}: {value}");
+        assert_eq!(pruning["segments"], OBJECTS, "{query}: {value}");
+        assert_eq!(pruning["fastPathScans"], 1, "{query}: {value}");
+        assert_eq!(pruning["unplannedSegmentsOpened"], 0, "{query}: {value}");
+    }
 }
 
 /// The `samples` table has no column that can hold a native histogram, so a
@@ -3378,7 +3421,7 @@ async fn a_corrupt_segment_answers_500_not_503() {
 async fn an_out_of_window_rlog_answers_422_not_500() {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("acme".to_string());
-    let version = ravel_logseg::footer::VERSION + 1;
+    let version = ravel_logseg::footer::SUPPORTED_VERSIONS.newest() + 1;
     assert!(!ravel_logseg::footer::SUPPORTED_VERSIONS.contains(version));
     publish_log_segment_rewritten(
         store.as_ref(),
@@ -4367,7 +4410,7 @@ async fn a_logs_plan_error_names_no_table() {
     // so it may name none of them. Asserting over the whole set is what makes
     // this survive the next table: the two-name version passed while three
     // names were missing.
-    for table in ["samples", "logs", "spans", "alerts", "audit"] {
+    for table in ["samples", "logs", "spans", "alerts", "audit", "exemplars"] {
         assert!(
             !error.contains(table),
             "the planning message must name no table, found {table}: {error}"
@@ -5626,5 +5669,329 @@ async fn io_shape_reports_a_budget_crossed_by_one_and_leaves_rows_unchanged() {
     assert_eq!(
         crossed_io, within_io,
         "the figures do not depend on budgets"
+    );
+}
+
+/// A clock frozen past the receiver clock floor OTLP ingest enforces, which
+/// [`FixedClock`] is below.
+#[derive(Clone, Copy)]
+struct OtlpClock(i64);
+
+impl Clock for OtlpClock {
+    fn now_ns(&self) -> i64 {
+        self.0
+    }
+}
+
+const OTLP_NOW_NS: i64 = 1_700_000_000_000_000_000;
+const NS_PER_SEC: i64 = 1_000_000_000;
+
+/// Exports one cumulative histogram point per `(metric, exemplar trace id)` of
+/// `points` through the OTLP metrics handler at `now_ns`. Each point carries
+/// one exemplar of value 0.25, 30 seconds before `now_ns`; an empty trace id
+/// is an exemplar taken outside any trace.
+async fn ingest_histogram_exemplars(
+    store: &Arc<dyn ObjectStoreBackend>,
+    tenant: &TenantId,
+    now_ns: i64,
+    points: &[(&str, &[u8])],
+) {
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::metrics::v1::exemplar::Value as ExemplarValue;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        AggregationTemporality, Exemplar, Histogram, HistogramDataPoint, Metric, ResourceMetrics,
+        ScopeMetrics, metric::Data,
+    };
+
+    let clock = OtlpClock(now_ns);
+    let router = Arc::new(ravel_ingest::IngestRouter::new(
+        ravel_ingest::IngestConfig {
+            shard_count: 1,
+            target_bytes: 8,
+            flush_tick: Duration::from_millis(20),
+            ..ravel_ingest::IngestConfig::default()
+        },
+        Arc::clone(store),
+        Signal::Metrics,
+        Arc::new(clock),
+        Arc::new(ravel_ingest::PendingAckBudget::new(0)),
+    ));
+    let state = ravel_server::ingest::IngestState {
+        router: Arc::clone(&router),
+        limits: ravel_otlp::IngestLimits::default(),
+        ack_deadline: Duration::from_secs(5),
+        admission: Arc::new(ravel_ingest::AdmissionController::new(
+            Arc::new(clock),
+            ravel_ingest::AdmissionLimits::default(),
+        )),
+        recovery: None,
+        provisioning: None,
+        metadata_sink: None,
+        normalize_metrics: Arc::new(
+            ravel_server::normalize_reject_metrics::NormalizeRejectMetrics::new(),
+        ),
+        ipcrypt: ravel_server::ipcrypt::IpcryptPolicy::disabled(),
+        budget: ravel_ingest::IngestByteBudget::shared(
+            ravel_ingest::IngestByteBudgetLimit::Unlimited,
+        ),
+    };
+    let metrics = points
+        .iter()
+        .map(|(name, trace_id)| Metric {
+            name: (*name).to_string(),
+            data: Some(Data::Histogram(Histogram {
+                data_points: vec![HistogramDataPoint {
+                    time_unix_nano: (now_ns - 60 * NS_PER_SEC) as u64,
+                    count: 1,
+                    sum: Some(0.25),
+                    bucket_counts: vec![1, 0],
+                    explicit_bounds: vec![0.5],
+                    exemplars: vec![Exemplar {
+                        time_unix_nano: (now_ns - 30 * NS_PER_SEC) as u64,
+                        value: Some(ExemplarValue::AsDouble(0.25)),
+                        trace_id: trace_id.to_vec(),
+                        span_id: if trace_id.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![1; 8]
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+            })),
+            ..Default::default()
+        })
+        .collect();
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    ravel_server::ingest::handle_export(
+        &state,
+        tenant.clone(),
+        ravel_ingest::WriteMode::Strict,
+        request,
+        now_ns,
+    )
+    .await
+    .expect("metrics export");
+    drop(state);
+    let Ok(router) = Arc::try_unwrap(router) else {
+        panic!("the metrics router is still shared");
+    };
+    router.shutdown().await;
+}
+
+/// Exports `spans`, each `(trace id, span id byte, name)`, through the OTLP
+/// traces handler at `now_ns`.
+async fn ingest_spans(
+    store: &Arc<dyn ObjectStoreBackend>,
+    tenant: &TenantId,
+    now_ns: i64,
+    spans: &[([u8; 16], u8, &str)],
+) {
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+
+    let clock = OtlpClock(now_ns);
+    let router = Arc::new(ravel_ingest::SpanIngestRouter::new(
+        ravel_ingest::IngestConfig {
+            shard_count: 1,
+            target_bytes: 8,
+            flush_tick: Duration::from_millis(20),
+            ..ravel_ingest::IngestConfig::default()
+        },
+        Arc::clone(store),
+        Arc::new(clock),
+        Arc::new(ravel_ingest::PendingAckBudget::new(0)),
+    ));
+    let state = ravel_server::traces_ingest::SpanIngestState {
+        router: Arc::clone(&router),
+        limits: ravel_otlp::SpanIngestLimits::default(),
+        ack_deadline: Duration::from_secs(5),
+        admission: Arc::new(ravel_ingest::AdmissionController::new(
+            Arc::new(clock),
+            ravel_ingest::AdmissionLimits::default(),
+        )),
+        store: Arc::clone(store),
+        recovery: None,
+        provisioning: None,
+        normalize_metrics: Arc::new(
+            ravel_server::normalize_reject_metrics::NormalizeRejectMetrics::new(),
+        ),
+        budget: ravel_ingest::IngestByteBudget::shared(
+            ravel_ingest::IngestByteBudgetLimit::Unlimited,
+        ),
+        ipcrypt: ravel_server::ipcrypt::IpcryptPolicy::disabled(),
+    };
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: spans
+                    .iter()
+                    .map(|(trace_id, span_id, name)| Span {
+                        trace_id: trace_id.to_vec(),
+                        span_id: vec![*span_id; 8],
+                        name: (*name).to_string(),
+                        start_time_unix_nano: (now_ns - 31 * NS_PER_SEC) as u64,
+                        end_time_unix_nano: (now_ns - 30 * NS_PER_SEC) as u64,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    ravel_server::traces_ingest::handle_export_traces(
+        &state,
+        tenant.clone(),
+        ravel_ingest::WriteMode::Strict,
+        request,
+        now_ns,
+        None,
+    )
+    .await
+    .expect("traces export");
+    drop(state);
+    let Ok(router) = Arc::try_unwrap(router) else {
+        panic!("the spans router is still shared");
+    };
+    router.shutdown().await;
+}
+
+/// ADR-5697 decision 5: a metric's exemplars lead to their traces in one
+/// statement. Both signals are written by the OTLP handlers and read through
+/// `POST /api/v1/sql`.
+///
+/// `checkout` has an exemplar in the window that names `TRACE`, and one three
+/// hours earlier that names it too, which only the request window excludes.
+/// `payment` names another trace, which only the selector excludes. `idle` was
+/// observed outside any trace.
+///
+/// FLIP (all-zero id): an `append_id` that stores the zero bytes gives the
+/// `idle` row a trace id in the second statement.
+/// FLIP (window): resolving the exemplars lane over a window that starts at
+/// time zero returns the two `TRACE` spans twice in the first.
+#[tokio::test]
+async fn exemplars_join_spans_on_trace_id_returns_the_trace() {
+    const TRACE: [u8; 16] = [0xAB; 16];
+    const OTHER_TRACE: [u8; 16] = [0xCD; 16];
+
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    ingest_histogram_exemplars(
+        &store,
+        &tenant,
+        OTLP_NOW_NS - 3 * NS_PER_HOUR,
+        &[("checkout", &TRACE)],
+    )
+    .await;
+    ingest_histogram_exemplars(
+        &store,
+        &tenant,
+        OTLP_NOW_NS,
+        &[
+            ("checkout", &TRACE),
+            ("payment", &OTHER_TRACE),
+            ("idle", &[]),
+        ],
+    )
+    .await;
+    ingest_spans(
+        &store,
+        &tenant,
+        OTLP_NOW_NS,
+        &[
+            (TRACE, 1, "POST /checkout"),
+            (TRACE, 2, "SELECT cart"),
+            (OTHER_TRACE, 3, "POST /payment"),
+        ],
+    )
+    .await;
+
+    let app = {
+        let catalog =
+            Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
+        router(SqlState {
+            executor: Arc::new(SqlExecutor::new(
+                catalog,
+                SegmentFetcher::new(Arc::clone(&store)),
+                LogSegmentFetcher::new(Arc::clone(&store)),
+                ravel_sql::SpanSegmentFetcher::new(Arc::clone(&store)),
+                SqlConfig::default(),
+                1 << 30,
+            )),
+            tenant_resolver: Arc::new(StaticBearerTokenResolver::new(tokens(&[(
+                "acme-token",
+                "acme",
+            )]))),
+            store,
+            clock: Arc::new(OtlpClock(OTLP_NOW_NS)),
+            max_deadline: Duration::from_secs(30),
+            query_accounting: Arc::new(ravel_server::metrics::QueryAccountingMetrics::new(
+                std::collections::HashSet::new(),
+            )),
+            query_admission: ravel_query::QueryAdmissionController::shared(
+                ravel_query::QueryConcurrencyLimit::Unlimited,
+            ),
+            audit_sink: Arc::new(ravel_maintain::NoopQueryAuditSink),
+        })
+    };
+    let run = |query: &'static str| {
+        let app = app.clone();
+        async move {
+            let payload = serde_json::json!({
+                "query": query,
+                "start": (OTLP_NOW_NS - NS_PER_HOUR) / NS_PER_SEC,
+                "end": OTLP_NOW_NS / NS_PER_SEC,
+            })
+            .to_string();
+            let (status, bytes) = post(&app, Some("acme-token"), None, payload).await;
+            let value: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(status, StatusCode::OK, "{value}");
+            value["data"]["rows"].clone()
+        }
+    };
+
+    let ts = OTLP_NOW_NS - 30 * NS_PER_SEC;
+    let trace = "ab".repeat(16);
+    let rows = run(
+        "SELECT exemplars.ts, exemplars.value, exemplars.trace_id, spans.name \
+         FROM exemplars JOIN spans ON exemplars.trace_id = spans.trace_id \
+         WHERE label(exemplars.labels, '__name__') = 'checkout_bucket' \
+         ORDER BY spans.name",
+    )
+    .await;
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            [ts, 0.25, trace, "POST /checkout"],
+            [ts, 0.25, trace, "SELECT cart"],
+        ])
+    );
+
+    let rows = run(
+        "SELECT label(exemplars.labels, '__name__') AS metric, exemplars.trace_id, \
+         exemplars.span_id, spans.name \
+         FROM exemplars LEFT JOIN spans \
+         ON exemplars.trace_id = spans.trace_id AND exemplars.span_id = spans.span_id \
+         ORDER BY metric",
+    )
+    .await;
+    assert_eq!(
+        rows,
+        serde_json::json!([
+            ["checkout_bucket", trace, "01".repeat(8), "POST /checkout"],
+            ["idle_bucket", null, null, null],
+            ["payment_bucket", "cd".repeat(16), "01".repeat(8), null],
+        ])
     );
 }

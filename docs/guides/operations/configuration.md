@@ -464,7 +464,7 @@ a development or single-operator deployment.
 | Gateway | `--mode gateway`, and the ingest half of `--mode all` | Writes L0 segments and their commit records, idempotency markers, a tenant's provisioning record on adopt, and on a keyed bucket each tenant's recovery manifest under `sys/t/`. Runs no catalog fold: the scheduled fold runs in `--mode maintain` and `--mode all`, though `gateway.json` still carries the fold's catalog grants. On a keyed bucket, reads the durable token map `sys/auth`. Reads each tenant's config record `t/<hash>/config` for its admission-limit overrides, and reads and writes its metric metadata record `t/<hash>/m/meta`. Deletes the admission snapshots of dead ingest processes under `t/<hash>/<signal>/admission/`, its one delete grant; it deletes no durable object. |
 | Query | `--mode query`, and the query half of `--mode all` | Lists and reads commit records, catalog objects and segment data. Reads the logs count indexes under `t/<hash>/l/cidx/`. Runs the catalog fold only through the on-demand fold route, writing catalog snapshot parts, `HEAD` and index objects when it does, and appends query-audit records. On a keyed bucket, reads the durable token map `sys/auth`. Reads each tenant's config record `t/<hash>/config` for its declared typed-column overrides, and its metric metadata record `t/<hash>/m/meta`. Runs the alert evaluator, so it writes alert transitions under `t/<hash>/a/l0/` and `t/<hash>/a/c/` and reads and writes each tenant's alert lease `t/<hash>/a/alert-lease` and state memo `t/<hash>/a/state/latest`. For Parquet table queries, lists and reads the table manifests under `t/<hash>/pq/t/` and reads the location grants record `t/<hash>/pq/grants`. Runs `CREATE EXTERNAL TABLE` and `DROP TABLE` over `POST /api/v1/sql`, so it creates new table manifest versions under `t/<hash>/pq/t/` (create only: it cannot overwrite an existing version) and writes and deletes its own bucket-probe scratch objects under `sys/pq-probe/`. Deletes no data, catalog or control-plane object. |
 | Maintain | `--mode maintain`, and the maintenance loop of `--mode all` unless `--disable-maintenance` is set | Compaction, retention and the sweeper. Writes the logs count indexes under `t/<hash>/l/cidx/`, and lists and deletes them in its sweeps. Runs the scheduled catalog fold, so it also writes catalog snapshot parts, `HEAD`, and index objects (name postings and column stats). The only role that deletes durable data: L0 and L1 segments, commit records, idempotency markers, the query-audit shard, erasure requests (`del/*.dreq`) and superseded Parquet table manifests under `t/<hash>/pq/t/`. It also deletes superseded catalog snapshot parts and index objects, quarantined copies and dead worker records. `ravel-cli parquet sweep`, `ravel-cli parquet repair --delete` and `--delete-version`, `ravel-cli maintain compact-bucket` and `ravel-cli maintain compact-tenant` run under this credential. Reads each tenant's config record `t/<hash>/config` to resolve the retention window, and the alert state memo `t/<hash>/a/state/latest` for alert retention. |
-| Admin | `ravel-cli` | One-off bootstrap and mutation commands. Invoked by an operator or a CI job, never by a long-running server. The broadest of the four. Writes each tenant's config record `t/<hash>/config` (`typed-attr-column`, `clustering-key` and `bloom-scope` set commands) and Parquet location grants record `t/<hash>/pq/grants` (`tenant parquet-grant add` and `remove`; `add` also writes and deletes a probe object under `sys/pq-probe/`). See [the Admin credential](deployment.md#the-admin-credential). |
+| Admin | `ravel-cli` | One-off bootstrap and mutation commands. Invoked by an operator or a CI job, never by a long-running server. The broadest of the four. Writes each tenant's config record `t/<hash>/config` (`typed-attr-column`, `clustering-key` and `bloom-scope` set commands, `body-path declare` and `remove`) and Parquet location grants record `t/<hash>/pq/grants` (`tenant parquet-grant add` and `remove`; `add` also writes and deletes a probe object under `sys/pq-probe/`). See [the Admin credential](deployment.md#the-admin-credential). |
 
 A `--mode all` process therefore needs the Gateway, Query and Maintain grants
 together. Started with `--disable-maintenance`, it runs no maintenance loop
@@ -853,7 +853,10 @@ in both directions, unless a mode is [required](#requiring-strict). An acknowled
 
 - `buffered`, the default, answers once a write is admitted to memory and
   returns no commit token. A crash can lose acknowledged rows, at the
-  default flush settings about 2 s plus the flush for a buffer with at least
+  default flush settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
+  `--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->,
+  `--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->)
+  about 2 s plus the flush for a buffer with at least
   256 KiB of estimated object bytes, and about 40 s plus the flush for a
   smaller one. With `--idle-flush-byte-floor` set, a buffer below that floor
   can wait up to 1 h before its flush opens, so decide on `strict` before
@@ -908,7 +911,7 @@ Set it when you need no acknowledged loss in a crash or a storage outage and do
 not control what every sender puts in its header. A sender that hard-codes
 `buffered` keeps working and waits for the flush on each request.
 
-Those requests now count against `--max-pending-strict-acks` (default 8,192)
+Those requests now count against `--max-pending-strict-acks` (default 8,192<!-- pin: server:--max-pending-strict-acks -->)
 until their flush commits, where a buffered request does not. With many
 concurrent senders, check that ceiling before you set the requirement: a
 request over it is refused with HTTP 429 or gRPC `RESOURCE_EXHAUSTED`, and
@@ -989,7 +992,7 @@ while the request holds an ingest concurrency permit:
 max_inflight_ingest_requests x 64 MiB
 ```
 
-At the default 1024 permits that is a 64 GiB worst case, far more than a
+At the default 1024 <!-- pin: server:--max-inflight-ingest-requests --> permits that is a 64 GiB worst case, far more than a
 small host has. Lower `--max-inflight-ingest-requests` until this product
 fits your headroom, beside the ingest buffer budget and the active-identity
 memory above. The three are additive and none bounds the others.
@@ -1001,7 +1004,7 @@ The permit is returned once the request's points are enqueued, before a strict
 write waits for its durability acknowledgement, and the decompression buffer
 is gone by then. So the ack wait is not bounded by
 `--max-inflight-ingest-requests`. A separate process-wide ceiling,
-`--max-pending-strict-acks` (default 8,192, 0 = unlimited), bounds how many
+`--max-pending-strict-acks` (default 8,192<!-- pin: server:--max-pending-strict-acks -->, 0 = unlimited), bounds how many
 strict requests may be between admission and their ack at once, and refuses
 one over it with HTTP 429 or gRPC `RESOURCE_EXHAUSTED` before anything is
 buffered. On OTLP HTTP, OTLP gRPC and Remote Write a strict request takes its
@@ -1212,7 +1215,7 @@ more than half of what the read cache leaves free. Under the
 `read_cache_bytes` is 0. The `sql_spill_max_bytes` line carries the two
 figures that it was derived from, as `free_bytes` and `read_cache_bytes`.
 
-For example, take a volume with 200 GiB free and the defaults of a 30 GiB
+For example, take a volume with 200 GiB free and the defaults of a 30 GiB <!-- pin-allow: example value: the size of the example host -->
 host (a 30,064,771,072-byte budget, a 9,019,431,321-byte read cache). The
 ceiling is 102,864,466,739 bytes. That is half of what the read cache leaves,
 and it is below the 120,259,084,288-byte cap.
@@ -1249,7 +1252,7 @@ same `setting=... value=... source=...` layout as `sql_max_query_bytes`:
 Under `derived`, `cache-dir-insufficient-space`, `cwd-default` and
 `cwd-insufficient-space`, the `sql_spill_max_bytes` line also carries
 `free_bytes` and `read_cache_bytes`. Under the working-directory default,
-`read_cache_bytes` is always 0. With spill on, the
+`read_cache_bytes` is always 0<!-- pin-allow: derived: no read-cache share is reserved under the working-directory default -->. With spill on, the
 `sql_spill_retry_descriptor_budget` line also carries `nofile_soft`, the soft
 open-file limit after startup's raise, and `slots`, the spill share count, and
 the `sql_spill_retry_modes` line carries `partitions`, that `P`, and
@@ -1386,12 +1389,12 @@ worker counts and the runs' block size:
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory | The directory the scatter route's extents and the level-1 runs are written under. Without it, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under `TMPDIR`, or `/tmp`, when it can create it owner-only (`0700`) at a path where nothing existed, and otherwise logs one warning and runs without a scratch directory. Compaction does not create that directory again: a unit that finds it removed or replaced is refused under `reason="scratch_root_changed"`, and the process tries to create a fresh one before its next pass; see [The default scratch directory](maintenance.md#the-default-scratch-directory). A configured directory that cannot be created stops startup. |
-| `--no-maintain-scratch-dir` | off | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: a unit that needs scratch is refused under `reason="geometry"`. With `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It conflicts with `--maintain-scratch-dir`. |
-| `--maintain-scratch-max-bytes` | unset | A cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. A running unit whose next run write would take the directory past the cap stops before that write and is refused under `reason="scratch_headroom"`. Without it, a configured directory has no cap and the volume's free bytes alone decide; the default directory is capped at half the bytes available on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`, divided by 2, rounded down), logged with the directory. |
-| `--maintain-level1-workers` | derived | How many level-1 groups of one bucket merge at once, each under its share of the unit's memory ceiling. Without it, the count is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. |
-| `--maintain-level2-workers` | derived | How many level-2 range workers one bucket's level 2 runs on. Level 2 cuts the merged stream order into ranges, each closed at the first stream end at which it holds 2,500,000 records (the last may hold fewer), and each worker merges its own contiguous share of them into its own parts. Without it, the count is derived jointly with the level-1 count from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. The count does not change where parts are cut. |
-| `--maintain-run-block-records` | `1024` | Records per block of a level-1 run. It changes the runs' blocks, and so what level 2 reads and holds per run. Leave it unset outside a measurement of level 2's read cost. |
+| `--maintain-scratch-dir` | `ravel-maintain-scratch-<pid>-<suffix>` under the system temporary directory <!-- pin-allow: derived: ravel-maintain-scratch-<pid>-<suffix> under the system temporary directory --> | The directory the scatter route's extents and the level-1 runs are written under. Without it, the process uses `ravel-maintain-scratch-<pid>-<suffix>`, the suffix 16 random hex digits, under `TMPDIR`, or `/tmp`, when it can create it owner-only (`0700`) at a path where nothing existed, and otherwise logs one warning and runs without a scratch directory. Compaction does not create that directory again: a unit that finds it removed or replaced is refused under `reason="scratch_root_changed"`, and the process tries to create a fresh one before its next pass; see [The default scratch directory](maintenance.md#the-default-scratch-directory). A configured directory that cannot be created stops startup. |
+| `--no-maintain-scratch-dir` | off <!-- pin-allow: no manifest key: server:--no-maintain-scratch-dir is a switch, which has no manifest row --> | Runs with no scratch directory, as earlier releases did without `--maintain-scratch-dir`: a unit that needs scratch is refused under `reason="geometry"`. With `--no-maintain-rlog-scatter` it restores the earlier releases' maintenance behaviour in full. It conflicts with `--maintain-scratch-dir`. |
+| `--maintain-scratch-max-bytes` | unset <!-- pin-allow: derived: half the available bytes with the default scratch directory, no cap with --maintain-scratch-dir --> | A cap on the bytes the directory may hold. A unit is admitted against the smaller of the volume's free bytes and this cap less the bytes already under the directory. A running unit whose next run write would take the directory past the cap stops before that write and is refused under `reason="scratch_headroom"`. Without it, a configured directory has no cap and the volume's free bytes alone decide; the default directory is capped at half the bytes available on its filesystem at startup (`statvfs` `f_bavail` times `f_frsize`, divided by 2, rounded down), logged with the directory. |
+| `--maintain-level1-workers` | derived <!-- pin-allow: derived: from the unit core share, merge concurrency and memory ceiling, per bucket --> | How many level-1 groups of one bucket merge at once, each under its share of the unit's memory ceiling. Without it, the count is derived per bucket from the unit's share of the usable cores, the usable cores divided by `--maintain-unit-concurrency` and at least 1, and the largest count whose groups still fit. |
+| `--maintain-level2-workers` | derived <!-- pin-allow: derived: from the unit core share, merge concurrency and memory ceiling, per bucket --> | How many level-2 range workers one bucket's level 2 runs on. Level 2 cuts the merged stream order into ranges, each closed at the first stream end at which it holds 2,500,000 records (the last may hold fewer), and each worker merges its own contiguous share of them into its own parts. Without it, the count is derived jointly with the level-1 count from the same core share. No more workers run than the bucket has ranges, and a count whose level-2 read side does not fit the unit's memory ceiling is refused. The count does not change where parts are cut. |
+| `--maintain-run-block-records` | `1024` <!-- pin: server:--maintain-run-block-records --> | Records per block of a level-1 run. It changes the runs' blocks, and so what level 2 reads and holds per run. Leave it unset outside a measurement of level 2's read cost. |
 
 The scratch directory is a cache, not storage:
 
@@ -1514,8 +1517,8 @@ switch of its own for the parts it re-encodes, off by default
 
 | Flag | Env | Default | What it does |
 |---|---|---|---|
-| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | on | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output, in a store where an index can be published (below). It does not act on `ravel-cli`. |
-| `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | on | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
+| `--count-index-build` | `RAVEL_COUNT_INDEX_BUILD` | `true` <!-- pin: server:--count-index-build --> (on) | The maintenance loop builds a count index while it compacts a logs bucket and publishes it with the output, in a store where an index can be published (below). It does not act on `ravel-cli`. |
+| `--count-index-reads` | `RAVEL_COUNT_INDEX_READS` | `true` <!-- pin: server:--count-index-reads --> (on) | `SELECT count(*) FROM logs WHERE has_word(body, '<word>')` is answered from the index for the outputs it covers ([query engine](../../query-engine.md#the-sql-shortcut---count-index-reads)). |
 
 To turn one off, pass `--count-index-build=false` or
 `--count-index-reads=false`, or set its variable to `false`. A flag with no
@@ -1560,7 +1563,7 @@ can run fewer range workers, or fall back to the two-level merge as
 
 The build takes memory from the part size. While it is on, 160 MiB
 per concurrent merge (times `--maintain-unit-concurrency`, 640 MiB at the
-default 4) is deducted from the merge memory budget before the log part
+default 4<!-- pin: server:--maintain-unit-concurrency -->) is deducted from the merge memory budget before the log part
 memory target is derived. Where the memory share binds (budget / 8 /
 merges), the target drops by 20 MiB at any concurrency. An explicit
 `--maintain-l1-part-memory-target-bytes` is not changed, and a derived
@@ -1577,7 +1580,7 @@ does not cover the new one. `ravel-cli maintain migrate
 
 | Flag | Env | Default | What it does |
 |---|---|---|---|
-| `--count-index-build` on `ravel-cli maintain migrate` | none | off | Builds the count index of each logs output the run re-encodes, and publishes it with the output. |
+| `--count-index-build` on `ravel-cli maintain migrate` | none | `false` <!-- pin: cli:maintain migrate:--count-index-build --> (off) | Builds the count index of each logs output the run re-encodes, and publishes it with the output. |
 
 It takes `--count-index-build`, `--count-index-build=true` or
 `--count-index-build=false`. It is refused without
@@ -1619,7 +1622,7 @@ drift apart unchecked.
 - At write time it comes from the `--clock-skew-allowance` of
   `gc-config set`.
 - At maintain startup it comes from the allowance of the running sweeper
-  (default 5m).
+  (default 5m<!-- pin: cli:gc-config set:--clock-skew-allowance -->).
 
 So a horizon that does not cover the sweeper's clock skew can neither be
 written nor run against. [Deletion and garbage collection](../../deletion-and-gc.md)
@@ -1659,7 +1662,7 @@ it waits.
   or equal to the stored `max_query_duration`. The HEAD cache TTL that the
   catalog runs on must be less than or equal to the stored `head_cache_ttl`.
   - A format version 1 `sys/gc` records no `head_cache_ttl`, and the compiled
-    default (30 s) applies.
+    default (30 s<!-- pin: const:catalog.head_cache_ttl -->) applies.
   - `gc-config set --head-cache-ttl` writes format version 2, which records
     one. The
     [maintenance guide](maintenance.md#upgrading-sysgc-to-format-version-2)
@@ -1679,7 +1682,7 @@ and defaults to its shipped value.
   `gc-config set` wrote.
 - `--gc-max-query-duration` sets the enforced deadline for every query engine
   that the process builds. It must stay at or below the durable
-  `max_query_duration` (default 1h). A value above it is rejected at startup,
+  `max_query_duration` (default 1h<!-- pin: const:gc.max_query_duration -->). A value above it is rejected at startup,
   never clamped down.
 - `--gc-max-flush-lifetime` sets the flush lifetime of the compactor, which is
   the seal margin, the orphan age gate, and the retention floor. It is not in
@@ -1763,7 +1766,7 @@ nothing is age-deleted.
 Query-audit records have their own window, independent of tenant data
 retention. `--audit-retention <duration>` sets the age past which the
 maintenance loop deletes a query-audit record. The age is measured from the
-newest event that the record logs. The default is `90d`. Set it to your audit
+newest event that the record logs. The default is `90d`<!-- pin: server:--audit-retention -->. Set it to your audit
 retention obligation.
 
 - `0` keeps every query-audit record forever.
@@ -1937,12 +1940,13 @@ because a trusted hop set it, and anyone can forge it if that hop is absent.
   So `--mtls-enabled` requires `--mtls-listener <addr>` and refuses to start
   without it.
 - The public HTTP and gRPC listeners never consult the header.
-- The mTLS address must differ from every other listener address. Startup
-  checks this.
+- The mTLS address must not equal or overlap another listener address:
+  `0.0.0.0:8443` overlaps `127.0.0.1:8443`. Startup checks this. An overlap
+  with a `--listen-grpc` address that the process does not bind is accepted.
 - Put the verifying proxy in front of the mTLS listener only. Configure the
   proxy to strip or overwrite any client-supplied value of the header before
   it forwards.
-- Startup also refuses a `--mtls-listener` bound to the same address as a
+- Startup also refuses a `--mtls-listener` that equals or overlaps a
   `--listen-http` that has `--dev-insecure-tenant-header` set. So the mTLS
   surface cannot inherit the development bypass.
 - With mTLS enabled, startup logs a warning that names the trusted header.
@@ -2327,8 +2331,8 @@ all the waiting partitions start at once.
 
 | Flag | Variable | Default | Meaning |
 |---|---|---|---|
-| `--logs-speculative-open-requests` | `RAVEL_LOGS_SPECULATIVE_OPEN_REQUESTS` | 8 | The objects a scan holds open at first. 0 turns the budget off, and every partition opens an object at the start. |
-| `--logs-speculative-open-bytes` | `RAVEL_LOGS_SPECULATIVE_OPEN_BYTES` | 67108864 (64 MiB) | The summed catalog sizes of those objects. A larger object is opened when the scan holds no other. |
+| `--logs-speculative-open-requests` | `RAVEL_LOGS_SPECULATIVE_OPEN_REQUESTS` | 8 <!-- pin: server:--logs-speculative-open-requests --> | The objects a scan holds open at first. 0 turns the budget off, and every partition opens an object at the start. |
+| `--logs-speculative-open-bytes` | `RAVEL_LOGS_SPECULATIVE_OPEN_BYTES` | 67108864 <!-- pin: server:--logs-speculative-open-bytes --> (64 MiB) | The summed catalog sizes of those objects. A larger object is opened when the scan holds no other. |
 
 - The budget applies to each scan on its own, and does not follow
   `--sql-partition-count`.
@@ -2356,14 +2360,16 @@ all the waiting partitions start at once.
 - Both flags are read at startup. `ravel-cli` has neither and uses the defaults.
 
 `stats.pruning` in the SQL response reports `speculativeOpens`,
-`speculativeOpenBytes`, `speculativeWaits` and `speculativeBudgetLifted`. The
-[query engine spec](../../query-engine.md) defines them.
+`speculativeOpenBytes`, `speculativeWaits` and `speculativeBudgetLifted`. It
+also reports `firstWaveSegments`, the number of objects in the wave the scan
+chose, or 0 when it used no wave. The [query engine spec](../../query-engine.md)
+defines them.
 
 ### Covering-read bound and precedence
 
 `--logs-max-fetch-run-bytes` caps the length of one covering request.
 
-- Its default is 64 MiB, and it applies under every policy.
+- Its default is 64 MiB<!-- pin: server:--logs-max-fetch-run-bytes -->, and it applies under every policy.
 - Zero is refused with an error.
 - An object at or under the bound is read in one covering request.
 - An object above the bound is read as sequential block-aligned covering
@@ -2470,7 +2476,12 @@ synthetic column names. The comparison is case-sensitive, so `__Ravel_x` is
 accepted. A tenant record stored before that rule keeps any `__ravel_` key
 it already declares: it still loads and is still served, and a command that
 changes another field of that record carries the key through and is
-accepted. A declaration `set` passes is new input, so `set` refuses a
+accepted. The exception is a stored key that starts with `__ravel_body:`, the
+prefix of body path columns: the record still loads, but that one declaration
+resolves to no column and each read of the record logs a warning. `show` names
+it and the next `set` drops it. If the tenant's clustering key names that
+column, new log objects are written unclustered and `set` is refused until you
+clear the key. A declaration `set` passes is new input, so `set` refuses a
 `__ravel_` key even when the stored record already has it, and the flags
 refuse one at startup. It then
 swaps the record with a compare-and-set, so a concurrent write is a reported
@@ -2553,6 +2564,48 @@ that the flush writes after the ingest process reads the new record. An
 object written before keeps its own field list, and
 [`rlog inspect`](../inspecting-data.md#rlog-inspect) prints it.
 
+### Declared log body paths
+
+A tenant can declare a field inside a JSON log body, with a type and a SQL
+column name. **This release only stores the declaration.** No log object gets
+the column and no query sees it yet.
+
+```sh
+ravel-cli body-path declare --tenant <tenant> --key user --key id \
+  --type i64 --name user_id --readers-rolled-out
+ravel-cli body-path declare --tenant <tenant> --path-json '["http.route"]' \
+  --type str --name route --readers-rolled-out
+ravel-cli body-path list --tenant <tenant>
+ravel-cli body-path remove --tenant <tenant> --name user_id
+```
+
+- Give the path as one `--key` per object key, outermost first, or as one JSON
+  array. A dotted string is not split, because a key may contain a dot:
+  `--key user.id` is a single key. A path has no array index.
+- `--type` is `str`, `i64` or `bool`. `bytes` is refused, because JSON has no
+  bytes token.
+- `--name` is the SQL column name. It is refused when it is empty, a fixed logs
+  column, the name of another body path or of a typed attribute column in the
+  tenant's record, or starts with `__ravel_`. The command cannot see attribute
+  columns declared with server flags, so check those yourself.
+- One path has one type. To change it, remove the path and declare it again.
+- A tenant declares at most 64 paths. A path has at most 32 keys, and its keys
+  are limited in total: each key counts its bytes, plus a colon and the digits
+  of its length, and the sum is at most 115 bytes. One key alone can be 111.
+- **`declare` needs `--readers-rolled-out`.** It writes tenant config record
+  version 5. A process on a release that does not read version 5 refuses the
+  record, and that tenant's ingest and lifecycle fail closed. Upgrade every
+  process that reads the bucket first. `remove` needs no opt-in, and without its
+  last body path the record returns to the version its other fields need.
+- **Declaring a path over personal data makes a second copy of it.** Once a
+  release writes the column, it holds the value again beside the whole body
+  text. By design, attribute pseudonymization and attribute erasure predicates
+  do not cover it, and erasing a record removes both copies.
+
+`declare` and `remove` swap the record with a compare-and-set against the
+version they read. A refused declaration, or a record another command changed in
+between, writes nothing.
+
 ### Key-index leaf build budget
 
 By default the fold builds per-part key-index leaves from the KEY_IDX
@@ -2576,7 +2629,7 @@ leaf for, each part's pairs released once its leaf is built. Every field the
 build indexes gets a fixed share, `max(1, N / fields)`. Each flag is
 refused beside its leaf build opt-out (`--no-fold-key-index-leaves`,
 `--no-key-index-leaves`) and at 0; the CLI flag also sets the budget a
-`--rebuild-key-index` repair builds under. The default is 8,000,000. A part over the
+`--rebuild-key-index` repair builds under. The default is 8,000,000<!-- pin: server:--fold-key-index-build-max-pairs -->. A part over the
 budget is built in passes over disjoint key8 ranges, each pass reading the
 sections it needs again and closing its leaf slices before the next, so a
 smaller budget trades memory for section reads and leaves. One key8's
@@ -2605,7 +2658,7 @@ in `key_index_sections_read`, `key_index_entries_carried`,
 `--metrics-series-index-max-ratio-ppm PPM` (`ravel-cli catalog fold`,
 also for `--rebuild-key-index`) set the byte cap on the three metrics
 series fields of one part together, in parts per million of the part's
-data bytes. The default is 10,000 (1%); values from 1 to 1,000,000 are
+data bytes. The default is 10,000 <!-- pin: server:--fold-metrics-series-index-max-ratio-ppm --> (1%); values from 1 to 1,000,000 are
 accepted. A part whose three fields would pass the cap gets none of them
 and is counted in `metrics_series_index_parts_over_cap` by a fold and in
 `series_index_parts_over_cap` by `--rebuild-key-index`. Each flag is
@@ -2714,14 +2767,14 @@ cent; in-region bytes are not billed.
 **Budget to run it at.** Run repairs at `--key-index-build-max-pairs
 16000000`, on a host with about 1.7 GB of memory headroom for the repair
 process. It halves the logs day's passes and section reads against the
-default (25 to 13 passes, 28.8 GB to 15.0 GB of section reads) and cuts its
+default (25 <!-- pin-allow: historical: measured passes of one repair --> to 13 passes, 28.8 GB to 15.0 GB of section reads) and cuts its
 wall time from 589 s to 426 s. The 1.7 GB is the highest peak measured at
 16,000,000 (the spans day above), not the logs day's 1.24 GB. At that
 budget both days hold about the same number of pairs at
 once (two fields at 8,000,000 each for logs, one field at 16,000,000 for
 spans), so the split of the budget does not explain the higher spans
 peak, and the measurements do not show what does. Keep the default
-8,000,000 on a host without that headroom.
+8,000,000 <!-- pin: cli:catalog fold:--key-index-build-max-pairs --> on a host without that headroom.
 
 **Section hold.** The figures and the advice above were measured before
 the repair held sections across passes, which it now does by default:
@@ -2732,7 +2785,7 @@ is charged to the catalog's memory budget, which `ravel-cli` leaves
 unlimited, so for the CLI the cap alone bounds what is held. An entry past
 the cap and every later entry of the part are read in every pass as
 before; a part's sections are released when its build ends.
-The default cap is 2,000,000,000 bytes less 88 bytes for each pair of
+The default cap is 2,000,000,000 bytes <!-- pin-allow: derived: 2,000,000,000 bytes less 88 bytes per pair of --key-index-build-max-pairs --> less 88 bytes for each pair of
 `--key-index-build-max-pairs`: 1,296,000,000 at 8,000,000 and 592,000,000
 at 16,000,000. One read of every section of the measured logs day is
 1,152,815,088 bytes, under the 8,000,000 cap, so at the default budget
@@ -2749,7 +2802,7 @@ entries held (`section_hold_entries`) and the most bytes held at once
 
 **Thirty retained days.** Derived from the one measured logs day above, not
 separately measured, and only for days whose entries hold the field: 30
-sealed logs days at the default budget cost about 30 x 589 s, about 4.9
+sealed logs days at the default budget cost about 30 <!-- pin-allow: derived: 30 days x the measured day --> x 589 s, about 4.9
 hours; at 16,000,000, about 30 x 426 s, about 3.5 hours.
 
 **Days that predate the field.** A KEY_IDX section whose header does not
@@ -2819,21 +2872,21 @@ Set, the flag value is used verbatim, with one reconciliation. The per-query
 SQL pool is clamped to an explicit per-tenant ceiling set below it, and the
 startup log says so.
 
-The reference-host column is a 16-core, 30 GB host, the shape that the
+The reference-host column is a 16-core, 30 GiB host, the shape that the
 published ClickBench run used.
 
 | Flag | Default (unset) | Reference host | Choose against |
 |---|---|---|---|
-| `--fetch-concurrency` | derived: `max(8, 2 x cores)` | 32 | Legacy combined knob: sets `--store-get-concurrency`, `--sql-partition-count`, and `--promql-fetch-fanout` together (source `legacy-flag`). Combining it with any of the three is a startup error naming both flags. |
-| `--store-get-concurrency` | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint (source `derived-loopback-cap` when the cap lowers it) | 32 | Permit count for the one process-wide `GetLimiter` every fetcher (RSEG, RLOG, RSPAN) shares. Host cores and the store's request budget. |
-| `--sql-partition-count` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint (source `derived-loopback-cap` when the cap lowers it) | 32 | DataFusion `target_partitions` for every SQL session the server builds. While it is derived, the hash exchange under a final grouped aggregate has at least 16 partitions (see below). Host cores and query parallelism vs. per-partition overhead. |
-| `--sql-aggregate-partition-count` | derived: 64 on exactly 16 cores (source `derived-16-cores`), capped at 32 on a loopback store endpoint; the SQL partition count on any other core count | 32 (that run reads a loopback store; 64 with a real object store) | Partition count of an exact-typed aggregate statement over `logs` on `/api/v1/sql` (see below). An explicit `--sql-partition-count` or `--fetch-concurrency` sets it to the same value (source `sql-partition-count`). |
-| `--promql-fetch-fanout` | derived: `max(8, 2 x cores)` | 32 | PromQL/analytics per-query segment fetch fan-out. Host cores and the store's request budget. |
-| `--max-segments` | fixed: 1,000,000 (host-independent) | 1,000,000 | How many sealed objects a wide scan touches. Only the recent set, roughly the last two hours, is exempt, so a tenant with a lot of sealed history hits this before you expect. Lower it to bound plan width on a host you share with something else. |
-| `--max-series` | fixed: 10,000 (host-independent) | 10,000 | Distinct series one PromQL query may materialize. A count that bounds plan width; the bytes behind it are bounded by the memory budget. Process-wide, with no limits-file key. |
-| `--max-samples` | fixed: 10,000,000 (host-independent) | 10,000,000 | Total samples one PromQL query may materialize. Also sizes the range-query selector-cache cap (`2 x max_samples x 16` bytes). Process-wide, with no limits-file key. A distributed query's per-slice response caps do not follow it (see the Budgets section of [the query engine reference](../../query-engine.md)). |
-| `--sql-max-query-bytes` | derived: 50% of MemTotal, 256 MiB if memory is unknown | 16,106,127,360 | Per-query SQL memory pool ceiling. Process-wide, not per-tenant. The derived value equals the tenant's whole SQL share, so a lone statement may use all of it; concurrent statements still share the per-tenant ceiling. To keep the earlier split, set this flag to half of `--sql-tenant-max-bytes`, 25% of MemTotal. Held at or below `--sql-tenant-max-bytes`: an explicit value here raises a non-explicit (derived or fallback) tenant ceiling to fit, but an explicit tenant ceiling clamps this down and warns. |
-| `--sql-tenant-max-bytes` | derived: 50% of MemTotal, 1 GiB if memory is unknown | 16,106,127,360 | The multi-tenant isolation bound: SQL memory one tenant may hold across its concurrent queries. Columns a scan is served from the decoded column-block cache (`--decoded-cache-max-bytes`) count against the process memory budget only, not against this ceiling or `--sql-max-query-bytes`. Process-wide, and not itself per-tenant-overridable. |
+| `--fetch-concurrency` | derived: `max(8, 2 x cores)` <!-- pin-allow: derived: max(8, 2 x cores) --> | 32 | Legacy combined knob: sets `--store-get-concurrency`, `--sql-partition-count`, and `--promql-fetch-fanout` together (source `legacy-flag`). Combining it with any of the three is a startup error naming both flags. |
+| `--store-get-concurrency` | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint (source `derived-loopback-cap` when the cap lowers it) <!-- pin-allow: derived: max(8, 2 x cores), capped at 64 on a loopback store endpoint --> | 32 | Permit count for the one process-wide `GetLimiter` every fetcher (RSEG, RLOG, RSPAN) shares. Host cores and the store's request budget. |
+| `--sql-partition-count` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint (source `derived-loopback-cap` when the cap lowers it) <!-- pin-allow: derived: max(8, 2 x cores), capped at 32 on a loopback store endpoint --> | 32 | DataFusion `target_partitions` for every SQL session the server builds. While it is derived, the hash exchange under a final grouped aggregate has at least 16 partitions (see below). Host cores and query parallelism vs. per-partition overhead. |
+| `--sql-aggregate-partition-count` | derived: 64 on exactly 16 cores (source `derived-16-cores`), capped at 32 on a loopback store endpoint; the SQL partition count on any other core count <!-- pin-allow: derived: 64 on exactly 16 cores --> | 32 (that run reads a loopback store; 64 with a real object store) | Partition count of an exact-typed aggregate statement over `logs` on `/api/v1/sql` (see below). An explicit `--sql-partition-count` or `--fetch-concurrency` sets it to the same value (source `sql-partition-count`). |
+| `--promql-fetch-fanout` | derived: `max(8, 2 x cores)` <!-- pin-allow: derived: max(8, 2 x cores) --> | 32 | PromQL/analytics per-query segment fetch fan-out. Host cores and the store's request budget. |
+| `--max-segments` | fixed: 1,000,000 <!-- pin: server:--max-segments --> (host-independent) | 1,000,000 | How many sealed objects a wide scan touches. Only the recent set, roughly the last two hours, is exempt, so a tenant with a lot of sealed history hits this before you expect. Lower it to bound plan width on a host you share with something else. |
+| `--max-series` | fixed: 10,000 <!-- pin: server:--max-series --> (host-independent) | 10,000 | Distinct series one PromQL query may materialize. A count that bounds plan width; the bytes behind it are bounded by the memory budget. Process-wide, with no limits-file key. |
+| `--max-samples` | fixed: 10,000,000 <!-- pin: server:--max-samples --> (host-independent) | 10,000,000 | Total samples one PromQL query may materialize. Also sizes the range-query selector-cache cap (`2 x max_samples x 16` bytes). Process-wide, with no limits-file key. A distributed query's per-slice response caps do not follow it (see the Budgets section of [the query engine reference](../../query-engine.md)). |
+| `--sql-max-query-bytes` | derived: 50% of MemTotal, 256 MiB if memory is unknown <!-- pin-allow: derived: 50% of MemTotal, 256 MiB if memory is unknown --> | 16,106,127,360 | Per-query SQL memory pool ceiling. Process-wide, not per-tenant. The derived value equals the tenant's whole SQL share, so a lone statement may use all of it; concurrent statements still share the per-tenant ceiling. To keep the earlier split, set this flag to half of `--sql-tenant-max-bytes`, 25% of MemTotal. Held at or below `--sql-tenant-max-bytes`: an explicit value here raises a non-explicit (derived or fallback) tenant ceiling to fit, but an explicit tenant ceiling clamps this down and warns. |
+| `--sql-tenant-max-bytes` | derived: 50% of MemTotal, 1 GiB if memory is unknown <!-- pin-allow: derived: 50% of MemTotal, 1 GiB if memory is unknown --> | 16,106,127,360 | The multi-tenant isolation bound: SQL memory one tenant may hold across its concurrent queries. Columns a scan is served from the decoded column-block cache (`--decoded-cache-max-bytes`) count against the process memory budget only, not against this ceiling or `--sql-max-query-bytes`. Process-wide, and not itself per-tenant-overridable. |
 
 `--sql-max-query-bytes` and `--sql-tenant-max-bytes` are meaningful only in a
 build with the `sql` feature. See
@@ -2999,7 +3052,7 @@ Terms in the first row:
   256 MiB at every size: at `--max-ingest-buffer-bytes 3221225472` it is
   3.25 GiB, so an 8 GiB host derives a budget of at most 4,864 MiB.
 - Below 8 GiB, a t3a.small (`MemTotal` 1,912 MiB) reserves 768 MiB in
-  `--mode all` at the default 512 MiB ingest ceiling, for a budget of at most
+  `--mode all` at the default 512 MiB <!-- pin: server:--max-ingest-buffer-bytes --> ingest ceiling, for a budget of at most
   1,144 MiB. In `--mode query` and `--mode maintain` it reserves 478 MiB, a
   quarter, for a budget of at most 1,434 MiB.
 - `FLOOR` is a 1 GiB floor under the `MemAvailable + own RSS - RESERVE` term

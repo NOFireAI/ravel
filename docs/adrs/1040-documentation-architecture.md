@@ -232,6 +232,9 @@ standard library, matching the checkers already in `scripts/`. It checks:
     both ends and named in the index, except that ADR-2023's index row need
     not name its `Amended-by` ADRs (rule `ADRLINK`; see the ADR link
     amendment below).
+13. Every default a guide or a listed specification states agrees with the
+    generated defaults manifests, or carries a reason why it has no key
+    there (rule `PIN`; see the default pin amendment below).
 
 ADR-1658 adds a claims rule, run by `scripts/check-doc-claims.py` beside
 this gate.
@@ -420,3 +423,49 @@ amendment).
 local merge gate sees every rule of the list.
 
 Refs: #5701
+
+## Amendment (2026-12-30, ADR-5696): the PIN rule
+
+<!-- amendment-applies: sections="D3. A docs gate that fails the build" pointer="default pin amendment" -->
+
+D3's list gains rule 13, `PIN`, decided by ADR-5696 decision 3. It reads
+`docs/guides/`, `docs/consistency-model.md`, `docs/ingest.md`,
+`docs/catalog-and-mvcc.md`, `docs/deletion-and-gc.md`,
+`docs/query-engine.md`, `docs/object-store-contract.md` and
+`docs/reference/mcp.md`, and compares each pinned figure with the value in
+`docs/reference/ravel-server-defaults.tsv` or
+`docs/reference/ravel-cli-defaults.tsv`, unit included. It fails on: a figure
+that differs from its key's value, or that states it in a unit of another
+kind; a key in neither manifest; a pin with no readable figure beside it; a
+row of a table with a Default column that carries neither a pin nor an allow;
+a sentence in which "default" or "defaults" is followed within six words by a
+number with no marker of its own; an allow without a reason; a missing or
+unreadable manifest; and a count of pins that is zero or below the floor
+written in the script. `scripts/README.md` states the marker syntax, the
+reasons and how a figure is parsed.
+
+The rule finds a default only where the word default precedes a number within
+six words, or in a Default column. "4 shards by default" passes unseen. A
+default stated in a table cell outside a Default column is not read, whatever
+its wording. A count key accepts a duration unit after its number, since some
+counts are hours or seconds; it refuses a size unit and a percentage. An
+allow is a statement by its author: the script requires a reason and does not
+judge it.
+
+2026-12-30 (#5776): two of the limits above are lifted. A table cell outside
+a Default column is now read as prose, so a default stated there needs a
+marker. A count key accepts a time unit only when its name ends in `hours`
+or `days`, and the figure must come to that length. And an allow is held
+tighter, because it skips the check: its reason must start with one of the
+classes `scripts/README.md` lists, and the count of allows must equal a
+number written in the script, so an allow added or removed shows in the diff. The script
+still does not judge whether a reason is true.
+
+2026-12-30 (#5705): the rule reads a third manifest,
+`docs/reference/ravel-operator-defaults.tsv`, with the `crd:` keys.
+
+2026-12-31 (#5829): the rule reads two more manifests,
+`docs/reference/ravel-mcp-defaults.tsv` with the `const:mcp.` keys and
+`docs/reference/ravel-sql-defaults.tsv` with the `const:sql.` keys.
+
+Refs: #5704

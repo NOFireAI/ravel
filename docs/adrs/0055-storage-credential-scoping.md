@@ -3,7 +3,7 @@
 Status: Accepted
 
 Amends: none
-Amended-by: ADR-0051, ADR-0057, ADR-0058, ADR-0061, ADR-0062, ADR-0064, ADR-0065, ADR-0066, ADR-0085, ADR-1693, ADR-2040, ADR-3130, ADR-5255
+Amended-by: ADR-0051, ADR-0057, ADR-0058, ADR-0061, ADR-0062, ADR-0064, ADR-0065, ADR-0066, ADR-0085, ADR-1693, ADR-2040, ADR-3130, ADR-5255, ADR-5812 (when implemented)
 
 This is one of the highest-leverage structural fixes in the isolation
 posture, with a wide blast radius: the control-plane objects ADR-0050
@@ -1117,7 +1117,8 @@ below are the narrowest that cover each call:
   admission overrides never apply. `MaintainRead`, `QueryRead` and `GatewayRead`
   gain `t/*/config`; Admin already reads it through its blanket `t/*`. The only
   production writers are `ravel-cli typed-attr-column set`, `clustering-key set`
-  and `clear`, and `bloom-scope set` under Admin, which GET the record and PUT
+  and `clear`, and `bloom-scope set` under Admin (and `body-path declare` and
+  `remove`, see the body-path writer amendment below), which GET the record and PUT
   it back with `CreateIfAbsent` or `CasVersion`, so `AdminWrite` gains
   `t/*/config` (issue #2340). No server role writes it, so no server template
   gains a write grant.
@@ -2014,3 +2015,12 @@ named `cidx`. `deploy/iam/maintain.json` and `deploy/iam/query.json` carry
 these grants, and `crates/ravel-commit/tests/iam_templates.rs` pins them
 against the real key constructor.
 
+## Amendment (2026-12-31): the body-path writer amendment (issue #5759)
+
+<!-- amendment-applies: sections="Amendment (2026-10-01): the control-plane keys each role reads and writes" pointer="body-path writer amendment" -->
+
+`ravel-cli body-path declare` and `body-path remove` also write the tenant
+config record `t/<hash>/config`, under the Admin credential and through the
+same `write_config` as the commands the 2026-10-01 amendment names: one GET,
+then a PUT with `CreateIfAbsent` or `CasVersion`. `AdminWrite` already grants
+`t/*/config`, so no template changes, and no server role writes the record.

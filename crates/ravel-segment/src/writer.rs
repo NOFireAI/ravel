@@ -16,8 +16,8 @@ use crate::crc::{footer_crc, page_crc};
 use crate::error::WriteError;
 use crate::exemplars::{ExemplarInput, ResolvedExemplar, encode_exemplars_section};
 use crate::format::{
-    MAGIC, RESERVED, SIGNAL_METRICS, SegmentVersion, V5_SPARSE_THRESHOLD, VERSION_V4, ZSTD_LEVEL,
-    compression, page_comp, page_enc, section_kind,
+    MAGIC, RESERVED, SIGNAL_METRICS, SegmentVersion, V5_SPARSE_THRESHOLD, VERSION_V4, ValueKind,
+    ZSTD_LEVEL, compression, page_comp, page_enc, section_kind,
 };
 use crate::gorilla::encode_gorilla_into;
 use crate::histogram::{HistogramValue, encode_histogram_record_into};
@@ -77,8 +77,8 @@ pub struct HistogramSample {
 }
 
 /// A series' sample payload for RSEG v3: exactly one of scalar or
-/// histogram samples, fixed for the series' whole life in one segment
-/// (`value_kind`).
+/// histogram samples, fixed for the series' whole life in one segment. It is
+/// the storage shape only; temporality is the series input's `value_kind`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SeriesValues {
     Scalar(Vec<ravel_types::Sample>),
@@ -131,14 +131,17 @@ impl SeriesValues {
     }
 }
 
-/// One series' identity, labels, and RSEG v3 sample payload. Deliberately
-/// a separate type from [`SeriesInput`] (not a shared/extended struct): v1
+/// One series' identity, labels, value kind, and RSEG v3 sample payload.
+/// `value_kind` must have the storage shape of `values`
+/// ([`ValueKind::is_histogram`]), or the write fails with
+/// [`WriteError::ValueKindContradictsPages`]. Deliberately a separate type from [`SeriesInput`] (not a shared/extended struct): v1
 /// and v2 callers, including `ravel-ingest`, must never need to know
 /// `SeriesValues` exists.
 #[derive(Debug)]
 pub struct SeriesInputV3 {
     pub series_id: SeriesId,
     pub labels: LabelSet,
+    pub value_kind: ValueKind,
     pub values: SeriesValues,
 }
 
@@ -160,17 +163,19 @@ pub struct RunInputV4 {
     pub value_page: RunValuePageV4,
 }
 
-/// A run's VAL or HIST page, fully framed. The variant fixes the owning
-/// series' `value_kind` for its whole life (generalized to run granularity
-/// in v4); mixing variants within one
-/// series is rejected (`WriteError::MixedValueKindInSeries`).
+/// A run's VAL or HIST page, fully framed. The variant is the page's storage
+/// shape and says nothing about temporality, so it does not determine the
+/// owning series' `value_kind`: the series input names that. Mixing variants
+/// within one series is rejected (`WriteError::MixedValueKindInSeries`), and so
+/// is a variant that contradicts the named kind
+/// (`WriteError::ValueKindContradictsPages`).
 #[derive(Debug, Clone)]
 pub enum RunValuePageV4 {
     Scalar(Vec<u8>),
     Histogram(Vec<u8>),
 }
 
-/// One series' identity, labels, and ordered run list for RSEG v4.
+/// One series' identity, labels, value kind, and ordered run list for RSEG v4.
 /// Deliberately a separate type from [`SeriesInputV3`]: a v4 caller
 /// (`ravel-maintain`) supplies pre-encoded run pages copied verbatim from
 /// input objects, never raw samples.
@@ -178,6 +183,7 @@ pub enum RunValuePageV4 {
 pub struct SeriesInputV4 {
     pub series_id: SeriesId,
     pub labels: LabelSet,
+    pub value_kind: ValueKind,
     pub runs: Vec<RunInputV4>,
 }
 
@@ -195,7 +201,7 @@ pub struct RunInputV7 {
     pub provenance: Option<Vec<SampleProvenance>>,
 }
 
-/// One series' identity, labels, and ordered runs-with-provenance for a write
+/// One series' identity, labels, value kind, and ordered runs-with-provenance for a write
 /// through [`SegmentWriter::write_v7_with_provenance`]. Deliberately a separate
 /// type from [`SeriesInputV4`] so the ordinary compaction and L0 paths (and
 /// every existing caller that constructs [`SeriesInputV4`]) are untouched: the
@@ -205,6 +211,7 @@ pub struct RunInputV7 {
 pub struct SeriesInputV7 {
     pub series_id: SeriesId,
     pub labels: LabelSet,
+    pub value_kind: ValueKind,
     pub runs: Vec<RunInputV7>,
 }
 
@@ -229,7 +236,9 @@ pub struct CompactionMetaV4 {
 pub struct SegmentWriter;
 
 impl SegmentWriter {
-    /// Encodes a batch of scalar series into one RSEG v5 segment object.
+    /// Encodes a batch of [`ValueKind::Scalar`] series into one RSEG v5
+    /// segment object. A caller with any other kind uses
+    /// [`SegmentWriter::write_histograms`], whose input names the kind.
     ///
     /// Raw-sample adapter over [`SegmentWriter::write_histograms`] (and thus
     /// [`SegmentWriter::write_v5`]): each series becomes a single run.
@@ -245,6 +254,7 @@ impl SegmentWriter {
             .map(|s| SeriesInputV3 {
                 series_id: s.series_id,
                 labels: s.labels,
+                value_kind: ValueKind::Scalar,
                 values: SeriesValues::Scalar(s.samples),
             })
             .collect();
@@ -313,6 +323,7 @@ impl SegmentWriter {
         ingest_bounds: IngestBounds,
         exemplars: Vec<ExemplarInput>,
     ) -> Result<WrittenSegment, WriteError> {
+        check_version_admits(version, series.iter().map(|s| (&s.series_id, s.value_kind)))?;
         for s in &mut series {
             s.values.sort_by_ts();
         }
@@ -340,6 +351,7 @@ impl SegmentWriter {
             v4_series.push(SeriesInputV4 {
                 series_id: s.series_id,
                 labels: s.labels,
+                value_kind: s.value_kind,
                 runs: vec![run],
             });
         }
@@ -390,6 +402,25 @@ impl SegmentWriter {
         let body = assemble_v4_body(series, identity, ingest_bounds, meta, exemplars)?;
         Ok(finalize_v4_trailer(body, VERSION_V4))
     }
+}
+
+/// Refuses a series whose kind `version` cannot record
+/// ([`SegmentVersion::admits`]). Every `_at` entry point calls this first, so a
+/// refused write encodes nothing.
+fn check_version_admits<'a>(
+    version: SegmentVersion,
+    series: impl Iterator<Item = (&'a SeriesId, ValueKind)>,
+) -> Result<(), WriteError> {
+    for (series_id, kind) in series {
+        if !version.admits(kind) {
+            return Err(WriteError::ValueKindNotInVersion {
+                series_id: series_id.to_hex(),
+                kind,
+                version: version.number(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The v4-grammar object body -- every section byte plus the encoded Footer
@@ -535,6 +566,13 @@ fn assemble_v4_body_impl(
         }
         if has_scalar && has_histogram {
             return Err(WriteError::MixedValueKindInSeries);
+        }
+        // No series here is empty, so exactly one of the two flags is set.
+        if has_histogram != s.value_kind.is_histogram() {
+            return Err(WriteError::ValueKindContradictsPages {
+                series_id: s.series_id.to_hex(),
+                kind: s.value_kind,
+            });
         }
     }
     // Per-sample provenance is carried by both SERIES_META forms: the
@@ -882,6 +920,7 @@ impl SegmentWriter {
         meta: CompactionMetaV4,
         exemplars: Vec<ExemplarInput>,
     ) -> Result<WrittenSegment, WriteError> {
+        check_version_admits(version, series.iter().map(|s| (&s.series_id, s.value_kind)))?;
         let body = assemble_v4_body(series, identity, ingest_bounds, meta, exemplars)?;
         if body.series_count < V5_SPARSE_THRESHOLD {
             return Ok(finalize_v4_trailer(body, version.number()));
@@ -932,6 +971,7 @@ impl SegmentWriter {
         meta: CompactionMetaV4,
         exemplars: Vec<ExemplarInput>,
     ) -> Result<WrittenSegment, WriteError> {
+        check_version_admits(version, series.iter().map(|s| (&s.series_id, s.value_kind)))?;
         // Split each SeriesInputV7 into the ordinary SeriesInputV4 shape plus a
         // parallel per-run provenance column, so the whole assembly path stays
         // the one shared with the L0 and verbatim-compaction writers.
@@ -955,6 +995,7 @@ impl SegmentWriter {
             plain.push(SeriesInputV4 {
                 series_id: s.series_id,
                 labels: s.labels,
+                value_kind: s.value_kind,
                 runs,
             });
             provenance.push(prov);
@@ -1615,13 +1656,10 @@ fn build_series_meta_v4(
             write_uvarint(&mut col_value_ord, u64::from(*value_ord));
         }
 
-        // Uniform across the series' runs by construction: `write_v4`'s
-        // preamble rejects a mixed-kind series before this function runs.
-        let value_kind: u8 = match s.runs.first().map(|r| &r.value_page) {
-            Some(RunValuePageV4::Histogram(_)) => 1,
-            _ => 0,
-        };
-        col_value_kind.push(value_kind);
+        // The kind the caller named, never one derived from the page variant:
+        // the variant cannot tell a delta series from a cumulative one. The
+        // assembly preamble has checked that the two agree on the shape.
+        col_value_kind.push(s.value_kind.to_byte());
 
         let run_count = u32::try_from(s.runs.len()).map_err(|_| WriteError::TooManyRuns)?;
         write_uvarint(&mut col_run_count, u64::from(run_count));
@@ -2110,6 +2148,7 @@ mod v4_tests {
             SeriesInputV4 {
                 series_id,
                 labels: labels_kv(metric, k, v),
+                value_kind: ValueKind::Scalar,
                 runs: vec![scalar_run(100, 1, 1, &series_id, &[10], &[1.0], false)],
             }
         };
@@ -2194,6 +2233,7 @@ mod v4_tests {
             SeriesInputV3 {
                 series_id: high,
                 labels: labels("high"),
+                value_kind: ValueKind::Scalar,
                 values: SeriesValues::Scalar(vec![
                     Sample {
                         ts_ns: 1_000,
@@ -2208,6 +2248,7 @@ mod v4_tests {
             SeriesInputV3 {
                 series_id: low,
                 labels: labels("low"),
+                value_kind: ValueKind::Scalar,
                 values: SeriesValues::Scalar(vec![Sample {
                     ts_ns: 1_500,
                     value: 3.0,
@@ -2283,6 +2324,7 @@ mod v4_tests {
         let series = vec![SeriesInputV3 {
             series_id: SeriesId([0x07; 16]),
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             values: SeriesValues::Scalar(vec![Sample {
                 ts_ns: 10,
                 value: 1.0,
@@ -2309,6 +2351,7 @@ mod v4_tests {
             SeriesInputV3 {
                 series_id: present,
                 labels: labels("present"),
+                value_kind: ValueKind::Scalar,
                 values: SeriesValues::Scalar(vec![Sample {
                     ts_ns: 10,
                     value: 1.0,
@@ -2318,6 +2361,7 @@ mod v4_tests {
             SeriesInputV3 {
                 series_id: absent,
                 labels: labels("absent"),
+                value_kind: ValueKind::Scalar,
                 values: SeriesValues::Scalar(Vec::new()),
             },
         ];
@@ -2358,16 +2402,19 @@ mod v4_tests {
                 SeriesInputV4 {
                     series_id: low,
                     labels: labels("low"),
+                    value_kind: ValueKind::Scalar,
                     runs: vec![scalar_run(0, 0, 0, &low, &[10], &[1.0], false)],
                 },
                 SeriesInputV4 {
                     series_id: mid,
                     labels: labels("mid"),
+                    value_kind: ValueKind::Scalar,
                     runs: vec![scalar_run(0, 0, 0, &mid, &[20], &[2.0], false)],
                 },
                 SeriesInputV4 {
                     series_id: high,
                     labels: labels("high"),
+                    value_kind: ValueKind::Scalar,
                     runs: vec![scalar_run(0, 0, 0, &high, &[30], &[3.0], false)],
                 },
             ]
@@ -2409,6 +2456,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![zero_run, live_run],
         }];
         let written = SegmentWriter::write_v4(
@@ -2441,6 +2489,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![zero_run],
         }];
         let written = SegmentWriter::write_v4(
@@ -2472,6 +2521,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![run],
         }];
         let written = SegmentWriter::write_v4(
@@ -2519,6 +2569,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             // Input order deliberately reversed vs. expected output order.
             runs: vec![run_b, run_a],
         }];
@@ -2570,6 +2621,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![run],
         }];
         let written = SegmentWriter::write_v4(
@@ -2631,11 +2683,13 @@ mod v4_tests {
             SeriesInputV4 {
                 series_id: id_a,
                 labels: labels("m"),
+                value_kind: ValueKind::Scalar,
                 runs: vec![run_a],
             },
             SeriesInputV4 {
                 series_id: id_b,
                 labels: labels("m"),
+                value_kind: ValueKind::Scalar,
                 runs: vec![run_b],
             },
         ];
@@ -2696,6 +2750,7 @@ mod v4_tests {
         let v3_series = vec![SeriesInputV3 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Histogram,
             values: SeriesValues::Histogram(
                 ts_values
                     .iter()
@@ -2727,6 +2782,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Histogram,
             runs: vec![run],
         }];
         let written = SegmentWriter::write_v4(
@@ -2775,11 +2831,13 @@ mod v4_tests {
             SeriesInputV4 {
                 series_id: id_a,
                 labels: labels_a,
+                value_kind: ValueKind::Scalar,
                 runs: vec![scalar_run(1_000, 1, 1, &id_a, &[10], &[1.0], false)],
             },
             SeriesInputV4 {
                 series_id: id_b,
                 labels: labels_b,
+                value_kind: ValueKind::Scalar,
                 runs: vec![scalar_run(1_000, 1, 1, &id_b, &[10], &[2.0], false)],
             },
         ];
@@ -2825,6 +2883,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![scalar, histogram],
         }];
         let result = SegmentWriter::write_v4(
@@ -2846,6 +2905,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![run],
         }];
         let result = SegmentWriter::write_v4(
@@ -2865,11 +2925,13 @@ mod v4_tests {
             SeriesInputV4 {
                 series_id: id,
                 labels: labels("m"),
+                value_kind: ValueKind::Scalar,
                 runs: vec![scalar_run(1_000, 1, 1, &id, &[10], &[1.0], false)],
             },
             SeriesInputV4 {
                 series_id: id,
                 labels: labels("m"),
+                value_kind: ValueKind::Scalar,
                 runs: vec![scalar_run(2_000, 1, 1, &id, &[20], &[2.0], false)],
             },
         ];
@@ -2891,6 +2953,7 @@ mod v4_tests {
         let series = vec![SeriesInputV4 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ValueKind::Scalar,
             runs: vec![
                 scalar_run(5_000, 1, 1, &id, &[10], &[1.0], false),
                 scalar_run(3_000, 1, 1, &id, &[20], &[2.0], false),
@@ -2971,6 +3034,7 @@ mod v4_tests {
             let series = vec![SeriesInputV4 {
                 series_id: id,
                 labels: labels("m"),
+                value_kind: ValueKind::Scalar,
                 runs: std::mem::take(&mut runs),
             }];
             let written = SegmentWriter::write_v4(
@@ -3067,6 +3131,7 @@ mod v4_tests {
             SeriesInputV4 {
                 series_id,
                 labels: labels_kv(metric, k, v),
+                value_kind: ValueKind::Scalar,
                 runs: vec![scalar_run(
                     100,
                     1,
@@ -3102,7 +3167,8 @@ mod v4_tests {
 
         crate::reader::decode_counter::reset();
         let entries =
-            crate::decode_catalog_v5(&loc.footer, object, ReaderLimits::default()).expect("decode");
+            crate::decode_catalog_v5(&loc.footer, loc.version, object, ReaderLimits::default())
+                .expect("decode");
         assert_eq!(entries.len(), 3);
         assert_eq!(
             crate::reader::decode_counter::label_dict_decodes(),
@@ -3810,6 +3876,7 @@ mod direct_v7_emit_bit_parity {
             v4_series.push(SeriesInputV4 {
                 series_id: s.series_id,
                 labels: s.labels,
+                value_kind: s.value_kind,
                 runs: vec![RunInputV4 {
                     created_unix_ns,
                     writer_epoch: identity.writer_epoch,
@@ -3880,6 +3947,10 @@ mod direct_v7_emit_bit_parity {
                 SeriesInputV3 {
                     series_id: series_id_for(spec.idx),
                     labels: labels(&format!("m{}", spec.idx)),
+                    value_kind: match &values {
+                        SeriesValues::Scalar(_) => ValueKind::Scalar,
+                        SeriesValues::Histogram(_) => ValueKind::Histogram,
+                    },
                     values,
                 }
             })
@@ -4151,6 +4222,7 @@ mod direct_v7_emit_bit_parity {
         let footer = &loc.footer;
         let catalog = crate::decode_catalog_v4(
             footer,
+            loc.version,
             section_bytes(obj, footer, section_kind::LABEL_DICT),
             section_bytes(obj, footer, section_kind::SERIES_IDS),
             section_bytes(obj, footer, section_kind::SERIES_META),
@@ -4657,9 +4729,9 @@ mod page_codec_selection_v7 {
 
 /// The caller-chosen write version (ADR-4233 decisions 2 and 9, issue #4242):
 /// each `_at` entry point emits the [`SegmentVersion`] it is given, the default
-/// entry points emit [`SegmentVersion::CURRENT`], and under `format-drill` the
-/// drill version's object is v7's bytes with only the trailer version raised
-/// and the footer crc recomputed over it.
+/// entry points emit [`SegmentVersion::CURRENT`], and an object with no delta
+/// series is the same bytes at every window version but for the trailer version
+/// and the footer crc computed over it.
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -4669,15 +4741,14 @@ mod tests {
     use super::*;
     #[cfg(not(feature = "format-drill"))]
     use crate::error::SegmentError;
+    use crate::exemplars::decode_exemplars_section;
+    #[cfg(not(feature = "format-drill"))]
+    use crate::format::VERSION_V8;
     use crate::format::{ReaderLimits, SUPPORTED_VERSIONS, VERSION_V7};
-    use crate::reader::open_from_full;
-    #[cfg(feature = "format-drill")]
-    use crate::{
-        exemplars::decode_exemplars_section,
-        format::VERSION_DRILL,
-        reader::{SeriesEntryV4, ValueKind, decode_run_histogram_pages, decode_run_pages_soa},
-        sparse::decode_catalog_v5,
+    use crate::reader::{
+        SeriesEntryV4, decode_run_histogram_pages, decode_run_pages_soa, open_from_full,
     };
+    use crate::sparse::decode_catalog_v5;
 
     fn labels(metric: &str) -> LabelSet {
         LabelSet::new(vec![Label {
@@ -4765,6 +4836,10 @@ mod tests {
                 SeriesInputV3 {
                     series_id: series_id_for(idx),
                     labels: labels(&format!("m{idx}")),
+                    value_kind: match &values {
+                        SeriesValues::Scalar(_) => ValueKind::Scalar,
+                        SeriesValues::Histogram(_) => ValueKind::Histogram,
+                    },
                     values,
                 }
             })
@@ -4824,32 +4899,33 @@ mod tests {
         out
     }
 
-    /// Default build: the window is one version, v7; the drill version has no
-    /// [`SegmentVersion`] (so no writer can be asked to emit it), and an
-    /// object that is v7's bytes under trailer version 8, exactly what the
-    /// drill writer emits, is refused by the version gate.
+    /// Default build: the window is v8 and v7, and the drill version has no
+    /// [`SegmentVersion`], so no writer can be asked to emit it and an object
+    /// stamped with its number is refused by the version gate.
     #[cfg(not(feature = "format-drill"))]
     #[test]
-    fn default_build_window_is_v7_alone_and_refuses_the_drill_version() {
-        assert_eq!(SegmentVersion::WINDOW, &[SegmentVersion::V7]);
-        assert_eq!(SUPPORTED_VERSIONS.len(), 1);
-        assert_eq!(SegmentVersion::from_number(VERSION_V7 + 1), None);
+    fn default_build_window_is_v8_and_v7_and_refuses_the_drill_version() {
+        assert_eq!(
+            SegmentVersion::WINDOW,
+            &[SegmentVersion::V8, SegmentVersion::V7]
+        );
+        assert_eq!(SegmentVersion::from_number(VERSION_V8 + 1), None);
         assert_eq!(SegmentVersion::CURRENT, SegmentVersion::V7);
 
         let current = write_small(SegmentVersion::CURRENT);
         let loc = open_from_full(&current, ReaderLimits::default()).expect("v7 opens");
         assert_eq!(loc.version, VERSION_V7);
 
-        let drill_shaped = restamp(&current, VERSION_V7 + 1);
+        let drill_shaped = restamp(&current, VERSION_V8 + 1);
         match open_from_full(&drill_shaped, ReaderLimits::default()) {
-            Err(SegmentError::UnsupportedVersion(v)) => assert_eq!(v, VERSION_V7 + 1),
-            other => panic!("default build admitted version 8: {other:?}"),
+            Err(SegmentError::UnsupportedVersion(v)) => assert_eq!(v, VERSION_V8 + 1),
+            other => panic!("default build admitted version 9: {other:?}"),
         }
     }
 
     /// Both builds: the default entry point is the `_at` entry point at
     /// [`SegmentVersion::CURRENT`], which is v7, so a default writer emits v7
-    /// even when the window also holds the drill version (ADR-4233 decision 2:
+    /// although the window also holds newer versions (ADR-4233 decision 2:
     /// writers emit the older version until the newer is activated).
     #[test]
     fn default_entry_points_emit_the_current_version() {
@@ -4871,7 +4947,6 @@ mod tests {
     /// Everything a reader recovers from an object, in comparable form.
     /// Scalar values and histogram/exemplar content compare by bit pattern
     /// (via `to_bits` and `Debug`), so NaN payloads and -0.0 count.
-    #[cfg(feature = "format-drill")]
     #[derive(Debug, PartialEq)]
     struct Decoded {
         footer: Footer,
@@ -4881,7 +4956,6 @@ mod tests {
         exemplars: String,
     }
 
-    #[cfg(feature = "format-drill")]
     fn section<'a>(bytes: &'a [u8], footer: &Footer, kind: u32) -> &'a [u8] {
         footer
             .sections
@@ -4892,19 +4966,18 @@ mod tests {
             })
     }
 
-    #[cfg(feature = "format-drill")]
     fn page(section: &[u8], (offset, len): (u64, u64)) -> &[u8] {
         &section[offset as usize..(offset + len) as usize]
     }
 
     /// Opens `bytes` and decodes every catalog entry, every run's pages and
     /// every exemplar. Returns the trailer version beside the content.
-    #[cfg(feature = "format-drill")]
     fn decode(bytes: &[u8]) -> (u16, Decoded) {
         let limits = ReaderLimits::default();
         let loc = open_from_full(bytes, limits).expect("object opens");
         let footer = loc.footer;
-        let catalog = decode_catalog_v5(&footer, bytes, limits).expect("catalog decodes");
+        let catalog =
+            decode_catalog_v5(&footer, loc.version, bytes, limits).expect("catalog decodes");
         let ts = section(bytes, &footer, section_kind::TS_PAGES);
         let val = section(bytes, &footer, section_kind::VAL_PAGES);
         let hist = section(bytes, &footer, section_kind::HIST_PAGES);
@@ -4914,7 +4987,7 @@ mod tests {
             let id = series.entry.series_id;
             for run in &series.runs {
                 match series.entry.value_kind {
-                    ValueKind::Scalar => {
+                    ValueKind::Scalar | ValueKind::DeltaScalar => {
                         let (mut scratch, mut t, mut v) = (Vec::new(), Vec::new(), Vec::new());
                         decode_run_pages_soa(
                             &id,
@@ -4929,7 +5002,7 @@ mod tests {
                         .expect("scalar run decodes");
                         scalar_runs.push((id, t, v.iter().map(|x| x.to_bits()).collect()));
                     }
-                    ValueKind::Histogram => {
+                    ValueKind::Histogram | ValueKind::DeltaHistogram => {
                         let samples = decode_run_histogram_pages(
                             &id,
                             run,
@@ -4962,49 +5035,81 @@ mod tests {
         )
     }
 
-    /// `drill` must be `current` with only the trailer version field raised
-    /// to the drill version and the trailer crc recomputed over it: every
-    /// other byte, page and section included, is identical.
-    #[cfg(feature = "format-drill")]
-    fn assert_only_trailer_version_and_crc_differ(current: &[u8], drill: &[u8]) {
-        assert_eq!(current.len(), drill.len(), "object lengths differ");
-        let n = current.len();
+    /// The bytes an object with no delta series changes between two window
+    /// versions, counted back from its end: the footer crc32c (bytes 12 to 9
+    /// from the end, computed over the version) and the trailer version (bytes
+    /// 8 and 7 from the end). Both ranges are asserted exactly: everything
+    /// outside them is identical, the version field holds each version's
+    /// number, and the crc is the footer crc over that number.
+    fn assert_only_trailer_version_and_crc_differ(
+        (older, older_bytes): (SegmentVersion, &[u8]),
+        (newer, newer_bytes): (SegmentVersion, &[u8]),
+    ) {
+        assert_eq!(
+            older_bytes.len(),
+            newer_bytes.len(),
+            "object lengths differ"
+        );
+        let n = older_bytes.len();
+        let differing: Vec<usize> = (0..n)
+            .filter(|&i| older_bytes[i] != newer_bytes[i])
+            .collect();
         assert!(
-            current[..n - 12] == drill[..n - 12],
-            "bytes before the trailer crc differ"
+            differing.iter().all(|i| (n - 12..n - 6).contains(i)),
+            "bytes outside the trailer crc and version differ: {differing:?} of {n}"
         );
+        // Both versions fit the field's low byte, so its high byte is equal.
+        assert!(differing.contains(&(n - 8)) && !differing.contains(&(n - 7)));
+        assert_eq!(older_bytes[n - 8..n - 6], older.number().to_le_bytes());
+        assert_eq!(newer_bytes[n - 8..n - 6], newer.number().to_le_bytes());
         assert_eq!(
-            current[n - 6..],
-            drill[n - 6..],
-            "trailer signal, reserved or magic differ"
-        );
-        assert_eq!(current[n - 8..n - 6], VERSION_V7.to_le_bytes());
-        assert_eq!(drill[n - 8..n - 6], VERSION_DRILL.to_le_bytes());
-        assert_eq!(
-            drill,
-            restamp(current, VERSION_DRILL).as_slice(),
-            "drill trailer crc is not the footer crc over the drill version"
+            newer_bytes,
+            restamp(older_bytes, newer.number()).as_slice(),
+            "trailer crc is not the footer crc over the newer version"
         );
         assert_ne!(
-            current[n - 12..n - 8],
-            drill[n - 12..n - 8],
+            older_bytes[n - 12..n - 8],
+            newer_bytes[n - 12..n - 8],
             "crc not recomputed"
         );
     }
 
-    /// Both objects open, report their own version, and decode to identical
-    /// content; their bytes differ only in trailer version and crc.
-    #[cfg(feature = "format-drill")]
-    fn assert_window_pair(current: &[u8], drill: &[u8]) {
-        assert_only_trailer_version_and_crc_differ(current, drill);
-        let (current_version, current_content) = decode(current);
-        let (drill_version, drill_content) = decode(drill);
-        assert_eq!(current_version, VERSION_V7);
-        assert_eq!(drill_version, VERSION_DRILL);
-        assert_eq!(current_content, drill_content);
+    /// What `write` emits at `older` and at `newer` opens, reports its own
+    /// version, and decodes to identical content; the bytes differ only in
+    /// trailer version and crc.
+    fn assert_window_pair(
+        write: impl Fn(SegmentVersion) -> Vec<u8>,
+        older: SegmentVersion,
+        newer: SegmentVersion,
+    ) {
+        let (older_bytes, newer_bytes) = (write(older), write(newer));
+        assert_only_trailer_version_and_crc_differ((older, &older_bytes), (newer, &newer_bytes));
+        let (older_version, older_content) = decode(&older_bytes);
+        let (newer_version, newer_content) = decode(&newer_bytes);
+        assert_eq!(older_version, older.number());
+        assert_eq!(newer_version, newer.number());
+        assert_eq!(older_content, newer_content);
     }
 
-    #[cfg(feature = "format-drill")]
+    /// [`assert_window_pair`] over the three writer entry points: below the
+    /// sparse threshold with histograms and an exemplar, at the threshold
+    /// (where the sparse rebuild writes the trailer, not the v4 body
+    /// finalizer), and with per-sample provenance.
+    fn assert_every_entry_point_pairs(older: SegmentVersion, newer: SegmentVersion) {
+        assert_window_pair(write_small, older, newer);
+        let sparse = write_sparse(older);
+        let loc = open_from_full(&sparse, ReaderLimits::default()).expect("opens");
+        assert!(
+            loc.footer
+                .sections
+                .iter()
+                .any(|s| s.kind == section_kind::SERIES_IDX),
+            "sparse fixture did not take the sparse path"
+        );
+        assert_window_pair(write_sparse, older, newer);
+        assert_window_pair(write_provenance, older, newer);
+    }
+
     fn write_provenance(version: SegmentVersion) -> Vec<u8> {
         let merged_id = series_id_for(1);
         let plain_id = series_id_for(2);
@@ -5038,6 +5143,7 @@ mod tests {
             SeriesInputV7 {
                 series_id: merged_id,
                 labels: labels("merged"),
+                value_kind: ValueKind::Scalar,
                 runs: vec![RunInputV7 {
                     run: encode_run_v4(&merged_id, 1_000, 7, 100, &merged_samples)
                         .expect("frame merged run"),
@@ -5047,6 +5153,7 @@ mod tests {
             SeriesInputV7 {
                 series_id: plain_id,
                 labels: labels("plain"),
+                value_kind: ValueKind::Scalar,
                 runs: vec![RunInputV7 {
                     run: encode_run_v4(&plain_id, 2_000, 3, 200, &plain_samples)
                         .expect("frame plain run"),
@@ -5072,7 +5179,6 @@ mod tests {
         .to_vec()
     }
 
-    #[cfg(feature = "format-drill")]
     fn write_sparse(version: SegmentVersion) -> Vec<u8> {
         let specs: Vec<Values> = (0..V5_SPARSE_THRESHOLD)
             .map(|i| {
@@ -5092,44 +5198,31 @@ mod tests {
         .to_vec()
     }
 
+    /// ADR-5698 decision 2: version 8 changes the `value_kind` domain and
+    /// nothing else, so an object holding only kinds 0 and 1 differs from its
+    /// version 7 form in the trailer version and the crc over it alone.
+    #[test]
+    fn v8_object_without_delta_series_differs_from_v7_only_in_version_field() {
+        assert_every_entry_point_pairs(SegmentVersion::V7, SegmentVersion::V8);
+    }
+
     #[cfg(feature = "format-drill")]
     #[test]
     fn writer_emits_each_window_version_and_reader_admits_both_under_format_drill() {
         assert_eq!(
             SegmentVersion::WINDOW,
-            &[SegmentVersion::Drill, SegmentVersion::V7]
+            &[
+                SegmentVersion::Drill,
+                SegmentVersion::V8,
+                SegmentVersion::V7
+            ]
         );
-        assert_eq!(SUPPORTED_VERSIONS.newest(), VERSION_DRILL);
-        assert_eq!(SUPPORTED_VERSIONS.oldest(), VERSION_V7);
         assert_eq!(
-            SegmentVersion::from_number(VERSION_DRILL),
+            SegmentVersion::from_number(crate::format::VERSION_DRILL),
             Some(SegmentVersion::Drill)
         );
-
-        // Below the sparse threshold, with histograms and an exemplar.
-        assert_window_pair(
-            &write_small(SegmentVersion::V7),
-            &write_small(SegmentVersion::Drill),
-        );
-
-        // At the sparse threshold: the trailer is written by the sparse
-        // rebuild, not by the v4 body finalizer.
-        let sparse_current = write_sparse(SegmentVersion::V7);
-        let loc = open_from_full(&sparse_current, ReaderLimits::default()).expect("opens");
-        assert!(
-            loc.footer
-                .sections
-                .iter()
-                .any(|s| s.kind == section_kind::SERIES_IDX),
-            "sparse fixture did not take the sparse path"
-        );
-        assert_window_pair(&sparse_current, &write_sparse(SegmentVersion::Drill));
-
-        // The per-sample provenance entry point.
-        assert_window_pair(
-            &write_provenance(SegmentVersion::V7),
-            &write_provenance(SegmentVersion::Drill),
-        );
+        assert_every_entry_point_pairs(SegmentVersion::V8, SegmentVersion::Drill);
+        assert_every_entry_point_pairs(SegmentVersion::V7, SegmentVersion::Drill);
     }
 
     fn values_strategy() -> impl Strategy<Value = Values> {
@@ -5144,10 +5237,9 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        /// Random scalar/histogram batches written at v7 and at the drill
-        /// version: both open, decode to identical content, and differ only in
+        /// Random scalar/histogram batches written at every pair of window
+        /// versions: both open, decode to identical content, and differ only in
         /// trailer version and crc.
-        #[cfg(feature = "format-drill")]
         #[test]
         fn random_batches_round_trip_at_both_window_versions(
             specs in prop::collection::vec(values_strategy(), 1..24),
@@ -5164,11 +5256,13 @@ mod tests {
                 .bytes
                 .to_vec()
             };
-            assert_window_pair(&write(SegmentVersion::V7), &write(SegmentVersion::Drill));
+            for pair in SegmentVersion::WINDOW.windows(2) {
+                assert_window_pair(write, pair[1], pair[0]);
+            }
         }
 
         /// Default build: whatever the batch, the drill-shaped object (v7 bytes
-        /// under trailer version 8) is refused.
+        /// under trailer version 9) is refused.
         #[cfg(not(feature = "format-drill"))]
         #[test]
         fn random_batches_under_the_drill_version_are_refused_without_format_drill(
@@ -5184,8 +5278,8 @@ mod tests {
             .bytes
             .to_vec();
             let refused = matches!(
-                open_from_full(&restamp(&current, VERSION_V7 + 1), ReaderLimits::default()),
-                Err(SegmentError::UnsupportedVersion(v)) if v == VERSION_V7 + 1
+                open_from_full(&restamp(&current, VERSION_V8 + 1), ReaderLimits::default()),
+                Err(SegmentError::UnsupportedVersion(v)) if v == VERSION_V8 + 1
             );
             prop_assert!(refused);
         }

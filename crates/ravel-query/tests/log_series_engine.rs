@@ -581,7 +581,7 @@ async fn binop_between_aggregated_log_series_and_a_metrics_series() {
 /// so the metrics lane resolves with real pruning (`segments_pruned > 0`,
 /// `PlanClass::SelectiveIndexed`). Issue #1214 finding 1's bug was that the
 /// log lane unconditionally reported `PlanClass::ExhaustiveScan` regardless
-/// of what it itself resolved -- the log lane's `resolve_bounded` call
+/// of what it itself resolved -- the log lane's `resolve_unadmitted` call
 /// always passes `name_filter: None`, so its own `segments_pruned` is
 /// structurally always 0 and it has no basis to claim any class at all, let
 /// alone the most severe one -- which would have dragged this query's
@@ -1478,7 +1478,7 @@ async fn phase_accounting_reports_exact_get_counts_for_a_log_query() {
 // Issue #1228: `stats.segments_pruned` for the logs lane must be
 // `fetch_log_series`'s own per-segment pruning count, not the catalog
 // resolve's `log_snapshot.segments_pruned`, which is structurally always 0
-// for this lane (`resolve_bounded` always passes `name_filter: None`).
+// for this lane (`resolve_unadmitted` always passes `name_filter: None`).
 // ---------------------------------------------------------------------------
 
 /// Publishes one single-record log segment on stream `job="x"` at `ts`, as

@@ -284,22 +284,23 @@ mod tests {
         );
     }
 
-    /// ADR-1689 decision 3: a version 5 coordinator routes no slice to a
-    /// version 4 worker. A version 4 worker serves slices only on its public
-    /// listener, which a version 5 coordinator does not dial, so its slices run
-    /// coordinator-local.
+    /// ADR-1689 decision 3: a coordinator routes no slice to a worker of
+    /// another protocol version. A version 4 worker, for one, serves slices
+    /// only on its public listener, which this coordinator does not dial. The
+    /// skewed workers' slices run coordinator-local.
     #[test]
-    fn a_version_five_coordinator_routes_no_slice_to_a_version_four_worker() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+    fn a_version_six_coordinator_routes_no_slice_to_an_older_worker() {
+        assert_eq!(PROTOCOL_VERSION, 6);
         let live: LiveWorkers = Arc::new(RwLock::new(Arc::new(vec![
             record("v4", "10.0.0.4:4319", 4),
             record("v5", "10.0.0.5:4319", 5),
+            record("v6", "10.0.0.6:4319", 6),
         ])));
         let endpoints = FleetWorkerEndpoints::new(live, no_self());
         assert_eq!(
             endpoints.endpoints(),
-            vec!["https://10.0.0.5:4319".to_string()],
-            "only the version 5 worker is a slice target"
+            vec!["https://10.0.0.6:4319".to_string()],
+            "only the version 6 worker is a slice target"
         );
     }
 

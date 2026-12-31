@@ -1,6 +1,6 @@
 //! RLOG trailer version 5 (ADR-2135, docs/log-segment-format.md): the footer
 //! sort descriptor and clustering generation, the BLOOM covered-column list, and
-//! the single-version window that refuses version 4, and the physical section
+//! the window that refuses version 4, and the physical section
 //! order that puts every directory inside one tail probe (the ADR-0699
 //! 2026-10-24 amendment). The reader's handling of an uncovered column is
 //! tested in the crate (`src/bloom_coverage_tests.rs`), where the writer's
@@ -77,7 +77,7 @@ fn field_dir_of(object: &[u8]) -> FieldDir {
         &cfg,
     )
     .expect("read FIELD_DIR");
-    FieldDir::decode(&raw, u64::MAX).expect("decode FIELD_DIR")
+    FieldDir::decode(&raw, u64::MAX, ftr.version).expect("decode FIELD_DIR")
 }
 
 fn bloom_raw_of(object: &[u8]) -> Vec<u8> {

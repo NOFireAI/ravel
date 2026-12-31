@@ -9,6 +9,14 @@ KMS key placeholder before use. `crates/ravel-commit/tests/iam_templates.rs`
 pins the resource and action set of every statement in the six files; a hand
 edit that drifts from the pinned shape fails that suite.
 
+AWS counts the characters of a policy without its white space. A customer
+managed policy holds 6,144 of them, and all inline policies of one role together
+hold 10,240. `maintain.json` names the bucket 70 times and has 5,867 characters
+with the name `my-ravel-bucket`, so as a managed policy it fits a bucket name of
+at most 18 characters. For a longer name, put it on the role as an inline policy
+(`aws iam put-role-policy`) or split its statements over two managed policies.
+The other three fit a managed policy with a name of up to 46 characters.
+
 ## Commit records (`t/*/*/c/*`) are deletable by design
 
 `DenyDeleteProtected` in `maintain.json` denies delete on `sys/tenancy`,
@@ -115,7 +123,7 @@ grants below are what remains deletable after that deny applies.
   indexes, see "Count indexes" below), `t/*/*/idem/*`, `t/*/*/maint/*`,
   `t/*/u/*/0001/*`, `t/*/*/del/*.dreq`, `t/*/catalog/*/snap/*`,
   `t/*/catalog/*/idx/*`, `sys/maintain/workers/*`, `sys/query/workers/*`,
-  `quarantine/t/*/*/l0/*`, and `t/*/pq/t/*`. These are the objects the
+  `sys/gateway/workers/*`, `quarantine/t/*/*/l0/*`, and `t/*/pq/t/*`. These are the objects the
   compaction, supersession, retention, erasure-request, unreferenced-catalog,
   dead-worker reap, quarantine-reaper and Parquet manifest sweeps physically
   remove, plus the unnamed-since markers (ADR-1133) under `maint/unn/` that
@@ -126,7 +134,9 @@ grants below are what remains deletable after that deny applies.
   runs on the maintain process that owns a fixed rendezvous unit (one per view
   of the maintain membership) and judges each key by its LIST
   metadata, so `MaintainList` also carries `sys/query/workers/*` and
-  `MaintainRead` does not.
+  `MaintainRead` does not. The grants on `sys/gateway/workers/*` have the same
+  shape for the same kind of reap, which no process runs yet (see "Gateway
+  process records" below).
   The catalog half of that list also needs reads, which are easy to miss
   because two of the three fail silently rather than refusing the pass:
   `MaintainRead` carries `t/*/catalog/*/HEAD` (the sweep resolves what is
@@ -554,10 +564,10 @@ in `crates/ravel-commit/tests/iam_templates.rs`: a wake delete widened to
 
 ## Control-plane keys outside the data path
 
-Twenty-one control-plane keys and prefixes are read or written by a server role or
-by Admin on its normal path. Admin reads all of them through its blanket `t/*`
-and `sys/*` reads, so its column below lists writes and deletes only. Every
-grant names the one key or prefix the calls use:
+A server role or Admin reads or writes the control-plane keys and prefixes below
+on its normal path. Admin reads the `t/*` and `sys/*` ones through its blanket
+reads, so its column lists writes and deletes only. Every grant names the one
+key or prefix the calls use:
 
 | Key | Gateway | Query | Maintain | Admin |
 |---|---|---|---|---|
@@ -575,6 +585,7 @@ grant names the one key or prefix the calls use:
 | `sys/maintain/claims/compaction/*` | | | get, put | |
 | `sys/maintain/certify/*` | | | get, delete | put, delete |
 | `sys/query/workers/*` | | list, get, put | list, delete | |
+| `sys/gateway/workers/*` | put | | list, delete | |
 | `admission/query/*` | | list, get, put | | |
 | `t/*/config` | get | get | get | put |
 | `t/*/enc` | get, put | get, put | get, put | |
@@ -600,7 +611,7 @@ the call groups below:
 | `RecoveryManifestWriter::ensure` writes `sys/t/<tenant_hash>` (`CreateIfAbsent`) on a keyed tenant's first ingest request | `gateway`, `all` | `s3:PutObject` | `GatewayWrite` `sys/t/*` |
 | `read_all_memo_snapshots` lists `sys/maintain/memo/` on a maintain warm start | `maintain`, `all` without `--disable-maintenance` | `s3:ListBucket` with `prefix=sys/maintain/memo/` | `MaintainList` `s3:prefix` `sys/maintain/memo/*` (the GETs and the snapshot PUT fall under `MaintainRead` and `MaintainWrite` `sys/maintain/*`) |
 | `read_config` reads `t/<tenant_hash>/config` (the tenant config record, ADR-0066) | `maintain`, `query`, `gateway` | `s3:GetObject` | `MaintainRead`, `QueryRead` and `GatewayRead` `t/*/config` |
-| `ravel-cli typed-attr-column set`, `clustering-key set` and `clear`, and `bloom-scope set` write `t/<tenant_hash>/config` (`CreateIfAbsent`, then `CasVersion`) | Admin | `s3:PutObject` | `AdminWrite` `t/*/config` (the read is `AdminRead` `t/*`) |
+| `ravel-cli typed-attr-column set`, `body-path declare` and `remove`, `clustering-key set` and `clear`, and `bloom-scope set` write `t/<tenant_hash>/config` (`CreateIfAbsent`, then `CasVersion`) | Admin | `s3:PutObject` | `AdminWrite` `t/*/config` (the read is `AdminRead` `t/*`) |
 | `bootstrap_tenant_epoch` reads `t/<tenant_hash>/enc`, then `record_key_epoch` writes it (`CreateIfAbsent` for epoch 0, `CasVersion` for each appended epoch), for each tenant in `--tenant-kms-config` at startup; the `ravel-cli` commands that take the flag under the Maintain credential append only epoch 1 of an unfinished bootstrap (`CasVersion`) | every mode | `s3:GetObject`, `s3:PutObject` | `GatewayRead`, `QueryRead` and `MaintainRead` `t/*/enc`; the create-if-absent PUT under `GatewayEncCreate`, `QueryEncCreate` and `MaintainEncCreate` and the compare-and-swap PUT under `GatewayEncCas`, `QueryEncCas` and `MaintainEncCas`, each on `t/????????????????????????????????/enc` and conditioned the way the provisioning record's are (see "Provisioning records: conditioned writes" below); no unconditioned PUT reaches the record (Admin reads it for `verify-custody` through `AdminRead` `t/*`) |
 | The ingest metadata sink reads and writes `t/<tenant_hash>/m/meta` (`CreateIfAbsent`, then `CasVersion`); the query metadata cache reads it for `/api/v1/metadata` | `gateway`, `all` (write); `query`, `all` (read) | `s3:GetObject`, `s3:PutObject` | `GatewayRead`, `GatewayWrite` and `QueryRead` `t/*/m/meta` |
 | The alert evaluator: `acquire_lease` writes `t/<tenant_hash>/a/alert-lease` (`CreateIfAbsent`, or a GET then `CasVersion`), `read_alert_state_memo` reads and `write_alert_state_memo` overwrites `t/<tenant_hash>/a/state/latest`, and each transition is published as an L0 data object and a commit record (`CreateIfAbsent`) | `query`, `all` | `s3:GetObject`, `s3:PutObject` | `QueryRead` `t/*/a/alert-lease` and `t/*/a/state/latest`; `QueryWrite` `t/*/a/alert-lease`, `t/*/a/state/latest`, `t/*/a/l0/*` and `t/*/a/c/*` |
@@ -699,6 +710,35 @@ with `ravel-cli gc-config set` under Admin (see
 `docs/guides/operations/deployment.md`, "The first deployment against a fresh
 bucket"). On AWS S3 each role also needs to see an absent `sys/gc` as absent
 rather than refused; see "Bootstrap keys" below.
+
+### Gateway process records: `sys/gateway/workers/*`
+
+A process that serves ingest and runs no maintenance loop will write one small
+record of its own at `sys/gateway/workers/<process_id>` (ADR-5812 decision 4).
+The templates carry its grants already. No process writes, reads or reaps the
+record yet. An operator with hand-written policies adds these three grants
+before the gateways are upgraded to the release that writes it:
+
+| Role | Action | On | Statement in the template | Without it |
+|---|---|---|---|---|
+| Gateway | `s3:PutObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `GatewayWrite` | the store refuses every write of the record, so no gateway has one |
+| Maintain | `s3:ListBucket` | the bucket, with `s3:prefix` matching `sys/gateway/workers/*` | `MaintainList` | the reap is refused at its LIST and deletes nothing, so the prefix keeps one key for every gateway process that ever ran |
+| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `MaintainDelete` | the LIST succeeds, and the first refused DELETE ends the pass, so the prefix grows the same way |
+
+`MaintainDelete` grants `s3:DeleteObjectVersion` with it, as on every other
+prefix it names; the reap itself names no version. The gateway role gets no
+list, get or delete on the prefix, and the maintain role no get or put: the
+reap judges a key by its LIST metadata. Admin needs no new grant, because
+`AdminList` and `AdminRead` cover `sys/*`. The record takes no part in
+maintenance ownership or in query routing, so a missing grant changes neither.
+
+The gateway's PUT covers the key of every gateway process, because a policy
+cannot name an id made at process start. A holder of the role can therefore
+overwrite another process's record. Where the bucket has a deployment key
+(`--tenant-hash-key-file`), a reader with that key shows a record whose MAC it
+could check as verified, and refuses a wrong MAC. On an unkeyed bucket the
+records have no MAC, and a holder of the role can forge any row. Read an
+unverified row as a claim and not as a fact. No process acts on these records.
 
 ### Which credential each `ravel-cli` command takes
 

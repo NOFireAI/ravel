@@ -194,7 +194,7 @@ fn url_page_encs(obj: &[u8]) -> Vec<Enc> {
     let footer = open_footer(obj).expect("open footer");
     let desc = *footer.section(kind::FIELD_DIR).expect("a FIELD_DIR");
     let bytes = read_section(obj, &desc, &cfg).expect("read FIELD_DIR");
-    let dir = FieldDir::decode(&bytes, u64::MAX).expect("decode FIELD_DIR");
+    let dir = FieldDir::decode(&bytes, u64::MAX, footer.version).expect("decode FIELD_DIR");
     let column_id = dir
         .column(KEY, FieldType::Str)
         .expect("a Str column for URL")

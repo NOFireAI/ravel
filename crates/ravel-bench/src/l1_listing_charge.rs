@@ -552,6 +552,10 @@ pub fn build_bucket_of(
                 SeriesInputV3 {
                     series_id: spec.id,
                     labels: spec.labels.clone(),
+                    value_kind: match &values {
+                        SeriesValues::Scalar(_) => ravel_segment::ValueKind::Scalar,
+                        SeriesValues::Histogram(_) => ravel_segment::ValueKind::Histogram,
+                    },
                     values,
                 }
             })

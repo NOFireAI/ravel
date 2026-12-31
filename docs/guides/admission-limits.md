@@ -60,18 +60,18 @@ bucket: a sustained `per_sec` plus an instantaneous `burst`.
 
 | Knob | Shipped default | Config key |
 |---|---|---|
-| Request body size | 16 MiB | not configurable (fixed transport cap) |
-| Ingest byte rate / burst | 32 MiB/s / 64 MiB | `ingest_bytes_per_sec` / `ingest_byte_burst` |
-| Active-series cap (metrics) | 200,000 | `max_active_series` |
-| Active-stream cap (logs) | 200,000 | `max_active_streams` |
-| Series-creation rate / burst | 10,000/s / 100,000 | `series_creation_rate_per_sec` / `series_creation_burst` |
-| Query bytes-scanned budget | unlimited | `max_bytes_scanned` |
-| Fleet-wide concurrent-query ceiling | unlimited | `--max-concurrent-queries` (CLI flag, not a `--limits-file` key) |
-| Event-time future skew | 10 m | not configurable (compiled-in default) |
-| Event-time ingest lag | 2 h | `--max-ingest-lag` (CLI flag; sets both the admission bound and the catalog listing window, see [Replaying old telemetry](#replaying-old-telemetry)) |
-| Fast-tier flush delay | 2 s | `--max-flush-delay` (CLI flag) |
-| Idle-tier flush delay | 40 s | `--max-flush-delay-idle` (CLI flag) |
-| Min flush bytes | 256 KiB | `--min-flush-bytes` (CLI flag) |
+| Request body size | 16 MiB <!-- pin: const:ingest.max_request_body_bytes --> | not configurable (fixed transport cap) |
+| Ingest byte rate / burst | 32 MiB/s <!-- pin: const:admission.ingest_bytes_per_second --> / 64 MiB <!-- pin: const:admission.ingest_byte_burst --> | `ingest_bytes_per_sec` / `ingest_byte_burst` |
+| Active-series cap (metrics) | 200,000 <!-- pin: const:admission.max_active_series --> | `max_active_series` |
+| Active-stream cap (logs) | 200,000 <!-- pin: const:admission.max_active_streams --> | `max_active_streams` |
+| Series-creation rate / burst | 10,000<!-- pin: const:admission.series_creation_per_second -->/s / 100,000 <!-- pin: const:admission.series_creation_burst --> | `series_creation_rate_per_sec` / `series_creation_burst` |
+| Query bytes-scanned budget | unlimited <!-- pin-allow: no manifest key: max_bytes_scanned is a limits-file key, unset unless given --> | `max_bytes_scanned` |
+| Fleet-wide concurrent-query ceiling | unlimited <!-- pin-allow: no manifest key: server:--max-concurrent-queries has no default, the flag page says none --> | `--max-concurrent-queries` (CLI flag, not a `--limits-file` key) |
+| Event-time future skew | 10 m <!-- pin: const:otlp_metrics.max_future_skew --> | not configurable (compiled-in default) |
+| Event-time ingest lag | 2 h <!-- pin: server:--max-ingest-lag --> | `--max-ingest-lag` (CLI flag; sets both the admission bound and the catalog listing window, see [Replaying old telemetry](#replaying-old-telemetry)) |
+| Fast-tier flush delay | 2 s <!-- pin: server:--max-flush-delay --> | `--max-flush-delay` (CLI flag) |
+| Idle-tier flush delay | 40 s <!-- pin: server:--max-flush-delay-idle --> | `--max-flush-delay-idle` (CLI flag) |
+| Min flush bytes | 256 KiB <!-- pin: server:--min-flush-bytes --> | `--min-flush-bytes` (CLI flag) |
 
 The three flush-cadence flags move as a set. See
 [Flush cadence](#flush-cadence), and [cost-model.md](cost-model.md) for what
@@ -105,7 +105,7 @@ concurrency of one tenant.
 
 ### Active-series and active-stream default
 
-The active-series and active-stream default is 200,000. The exact two-epoch
+The active-series and active-stream default is 200,000<!-- pin: const:admission.max_active_series --><!-- pin: const:admission.max_active_streams -->. The exact two-epoch
 tracker costs 35-56 bytes per live entry. That measurement counts
 hashbrown's power-of-two table sizing at 7/8 load and allocator headroom.
 
@@ -153,7 +153,8 @@ Ravel rejects an oversized body at the transport, before it buffers the body:
 
 - `/v1/metrics`, `/v1/logs` and `/v1/traces` carry an explicit 16 MiB
   `DefaultBodyLimit`.
-- Every tonic service caps `max_decoding_message_size` at 16 MiB.
+- Every OTLP and OTAP gRPC ingest service caps `max_decoding_message_size` at
+  16 MiB.
 - `/api/v1/write` caps the compressed body at 16 MiB ahead of its 64 MiB
   decompressed cap.
 
@@ -297,7 +298,7 @@ archive, set `--max-ingest-lag`:
 ravel-server --max-ingest-lag 720h ...
 ```
 
-- The default is `2h`.
+- The default is `2h`<!-- pin: server:--max-ingest-lag -->.
 - The value is a humantime duration (for example `2h`, `720h`, `30d`). A
   zero duration is rejected.
 - The change takes effect at startup. It reaches every network ingest
@@ -341,7 +342,7 @@ caps off the hot path on a fixed interval. It reads the usage of every
 sibling from object storage and adjusts the number that its local check
 compares against.
 
-- `--admission-reconcile-interval` sets the interval (default 10s).
+- `--admission-reconcile-interval` sets the interval (default 10s<!-- pin: server:--admission-reconcile-interval -->).
 - A zero or unparseable duration fails startup.
 - Reconciliation runs only in the ingest-serving modes (`all`, `gateway`).
 
@@ -368,8 +369,8 @@ and costs more reconciliation requests. A longer interval does the reverse.
 ## Flush cadence
 
 The flush cadence tunes PUT cost and rejects nothing. The shipped defaults
-are `--max-flush-delay` 2 s, `--max-flush-delay-idle` 40 s, and
-`--min-flush-bytes` 256 KiB. All three apply to all three ingest pipelines
+are `--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->, `--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->, and
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->. All three apply to all three ingest pipelines
 (metrics, logs, spans).
 
 The fast 2 s age trigger fires only in two cases: the flush window holds a
@@ -432,4 +433,4 @@ and their traffic.
   [ADR-0057](../adrs/0057-fleet-global-admission-reconciliation.md).
 - The query bytes-scanned budget and the concurrent-query ceiling are
   ADR-0061.
-- The flush-cadence defaults are ADR-0076 decision 4.
+- The flush-cadence defaults are ADR-0076 decision 4<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->.

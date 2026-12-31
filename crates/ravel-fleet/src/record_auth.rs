@@ -1,12 +1,15 @@
 //! Registry-record authentication shared by the query-worker registry
-//! (ADR-1918) and the maintain-worker registry (ADR-3130).
+//! (ADR-1918), the maintain-worker registry (ADR-3130) and the gateway records
+//! (ADR-5812 decision 4).
 //!
-//! Both registries sign each heartbeat record with a keyed BLAKE3 MAC under a
-//! record key derived from an operator key file, read each sibling record with
-//! a bounded range read, and count every rejected record by the same closed
-//! set of reasons. Each registry keeps its own `blake3::derive_key` context,
-//! so a record MAC minted for one registry never verifies in the other, even
-//! when both are keyed from the same file.
+//! The first two sign each heartbeat record with a keyed BLAKE3 MAC under a
+//! record key derived from an operator key file and count every rejected record
+//! by the same closed set of reasons. A gateway record is signed under a key
+//! derived from the deployment key, or not at all on an unkeyed bucket, and its
+//! reader returns each reject with its reason and counts none. All three read a
+//! record with a bounded range read. Each keeps its own `blake3::derive_key`
+//! context, so a record MAC minted for one never verifies in another, even when
+//! they are keyed from the same bytes.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,13 +22,19 @@ use uuid::Uuid;
 /// object is recognised as oversize without being decoded.
 pub const MAX_RECORD_BYTES: u64 = 4096;
 
+/// The heartbeat stamp a stopping worker writes over its own record, in any of
+/// the three registries. `worker_set::is_stale` saturates, so for a reader
+/// clock at or after the Unix epoch and a window short of `i64::MAX`
+/// nanoseconds this stamp is outside the liveness window.
+pub const DRAINED_STAMP_NS: i64 = i64::MIN;
+
 /// Why a live-set read skipped a sibling's registry record (ADR-1918 decision
 /// 4, ADR-3130 decision 4). Rendered as the closed `reason` label of
 /// `ravel_query_worker_record_rejects_total` and
-/// `ravel_maintain_worker_record_rejects_total`. A key that is not a UUID and
-/// a record skipped before the GET because its LIST modification time is
-/// outside the liveness window are not rejects. Serializes as
-/// [`reason`](Self::reason).
+/// `ravel_maintain_worker_record_rejects_total`. A key that is not a UUID, a
+/// record skipped before the GET because its LIST modification time is outside
+/// the liveness window, and a verified record stamped [`DRAINED_STAMP_NS`] are
+/// not rejects. Serializes as [`reason`](Self::reason).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordReject {
@@ -37,7 +46,8 @@ pub enum RecordReject {
     /// The object is longer than [`MAX_RECORD_BYTES`]; it was not decoded.
     Oversize,
     /// The object is empty or does not decode, or its `process_id` disagrees
-    /// with its key.
+    /// with its key (for a gateway record, also any `format_version` but the
+    /// current one).
     Malformed,
     /// The record verified, but its stamp is outside the liveness window
     /// although its modification time is inside it: a replayed older heartbeat
@@ -189,6 +199,13 @@ impl DerivedKeys {
             .map(|file_key| blake3::derive_key(context, file_key))
             .collect();
         Some(DerivedKeys { keys })
+    }
+
+    /// The registry key of a single `source` key.
+    pub(crate) fn from_one(context: &str, source: &[u8; 32]) -> Self {
+        DerivedKeys {
+            keys: vec![blake3::derive_key(context, source)],
+        }
     }
 
     pub(crate) fn len(&self) -> usize {

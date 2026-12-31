@@ -3,9 +3,8 @@
 //! what a version outside the window produces, and that the trailer gate and
 //! the structural validator admit exactly the same set.
 //!
-//! The window holds only v7 today (v7 and the drill version 8 under the
-//! test-only `format-drill` feature), so an "outside the window" fixture is a real
-//! v7 object with its trailer version field overwritten. That is not a
+//! The window holds v8 and v7 (and the drill version 9 under the test-only
+//! `format-drill` feature). An "outside the window" fixture is a real v7 object with its trailer version field overwritten. That is not a
 //! reconstructed old object and does not pretend to be one: the version field
 //! is read before anything that depends on the layout (docs/segment-format.md
 //! reader protocol step 2), so those bytes are exactly what a reader meets when
@@ -106,7 +105,7 @@ fn a_version_inside_the_window_reads_normally() {
 /// `UnsupportedVersion`, not `FooterCrcMismatch`.
 #[test]
 fn a_version_outside_the_window_fails_with_unsupported_version() {
-    // One past the newest: 8 by default, 9 under `format-drill`.
+    // One past the newest: 9 by default, 10 under `format-drill`.
     let next = SUPPORTED_VERSIONS.newest() + 1;
     for version in [0u16, 1, 6, next, 100, u16::MAX] {
         assert!(
@@ -156,8 +155,7 @@ fn the_trailer_gate_and_the_validator_admit_the_same_versions() {
 
 /// Every admitted version has a rule set: the validator, handed a token's own
 /// number and a real footer for that version, never answers
-/// `UnsupportedVersion`. With one variant this is one case; at a bump it is the
-/// check that the newly admitted version was given a validator rather than
+/// `UnsupportedVersion`. At a bump it is the check that the newly admitted version was given a validator rather than
 /// only an entry in the window.
 #[test]
 fn every_admitted_version_reaches_a_rule_set() {

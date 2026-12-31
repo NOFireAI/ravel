@@ -17,6 +17,15 @@
 //! output is the same whatever order objects complete in, and the same as
 //! the two merges produce over the whole pool.
 //!
+//! The order, the sample it keeps at a duplicate timestamp and the merge of
+//! two levels are [`ravel_segment::merge`]'s. This module holds what is the
+//! engine's: the per-series accumulator, its caps and its memory charge.
+//!
+//! A slot is one `(series, ts, temporality)` (ADR-5698 decision 5): a
+//! cumulative and a delta sample at one timestamp are both kept, cumulative
+//! first. A sample's temporality is the top bit of its provenance index
+//! ([`DELTA_TAG`]), so it takes no space of its own.
+//!
 //! The fold charges its containers by capacity (issue #4530, ADR-4523
 //! decision 6): each level's and each spine's buffer, the `by_series` and
 //! `prefix_ids` tables, the prefix Vec and each label set's strings. It
@@ -29,104 +38,23 @@ use std::collections::{HashMap, TryReserveError};
 use std::hash::Hash;
 use std::sync::Arc;
 
-use ravel_promql::{HistogramSeriesData, SeriesData};
-use ravel_segment::{HistogramCounts, HistogramValue};
+use ravel_promql::{HistogramSeriesData, SeriesData, TemporalityRuns};
+use ravel_segment::HistogramValue;
+use ravel_segment::merge::{
+    DELTA_TAG, FoldValue, FoldedSample, ProvenancePrefix, RunPriorities, merge_into, merged_len,
+    push_sample,
+};
 use ravel_types::{Label, LabelSet, Sample, SeriesId};
 
-use super::{RunPriorities, histogram_sort_key, histogram_value_to_float, is_greater};
+use super::histogram_value_to_float;
 use crate::error::QueryError;
 use crate::fetcher::{FetchError, FetchedHistogramSeries, FetchedSeriesSoa};
 
-/// `(created_unix_ns, writer_epoch, writer_seq)`: the part of a sample's
-/// dedup key its object shares. The fold stores it once per distinct value.
-type ProvenancePrefix = (i64, u64, u64);
-
-/// A sample value the fold can rank and charge.
-pub(super) trait FoldValue: Clone {
-    /// Whether `(a_priority, a)` is served over `(b_priority, b)` at one
-    /// `(series, ts)` slot.
-    fn serves_over(
-        a_priority: (i64, u64, u64, u32),
-        a: &Self,
-        b_priority: (i64, u64, u64, u32),
-        b: &Self,
-    ) -> bool;
-
-    /// Heap bytes the value holds beyond its inline size.
-    fn heap_len(&self) -> u64;
-}
-
-impl FoldValue for f64 {
-    fn serves_over(
-        a_priority: (i64, u64, u64, u32),
-        a: &Self,
-        b_priority: (i64, u64, u64, u32),
-        b: &Self,
-    ) -> bool {
-        is_greater(
-            &super::Candidate {
-                value: *a,
-                priority: a_priority,
-            },
-            &super::Candidate {
-                value: *b,
-                priority: b_priority,
-            },
-        )
-    }
-
-    fn heap_len(&self) -> u64 {
-        0
-    }
-}
-
-impl FoldValue for HistogramValue {
-    /// [`histogram_is_greater`](super::histogram_is_greater)'s order, which
-    /// compares the priority first and the structural key only on a priority
-    /// tie, so the key is built only then.
-    fn serves_over(
-        a_priority: (i64, u64, u64, u32),
-        a: &Self,
-        b_priority: (i64, u64, u64, u32),
-        b: &Self,
-    ) -> bool {
-        match a_priority.cmp(&b_priority) {
-            std::cmp::Ordering::Equal => histogram_sort_key(a) > histogram_sort_key(b),
-            ordering => ordering == std::cmp::Ordering::Greater,
-        }
-    }
-
-    fn heap_len(&self) -> u64 {
-        let spans = self.positive_spans.len() + self.negative_spans.len();
-        let buckets = match &self.counts {
-            HistogramCounts::Int {
-                positive, negative, ..
-            } => positive.len() + negative.len(),
-            HistogramCounts::Float {
-                positive, negative, ..
-            } => positive.len() + negative.len(),
-        };
-        let custom = self.custom_values.as_ref().map_or(0, Vec::len);
-        (spans * std::mem::size_of::<ravel_segment::HistogramSpan>()
-            + (buckets + custom) * std::mem::size_of::<u64>()) as u64
-    }
-}
-
-/// One held sample: its timestamp, value, and dedup priority, the priority's
-/// shared prefix stored as an index into the fold's prefix table.
-#[derive(Debug, Clone)]
-struct FoldedSample<V> {
-    ts: i64,
-    prefix: u32,
-    in_page_index: u32,
-    value: V,
-}
-
 /// One series' held samples, as a few sorted runs, each holding at most one
-/// sample per timestamp. Each run holds more than twice as many samples as the
-/// run after it, so a series holds at most about `log2(samples)` runs and each
-/// sample is re-merged a logarithmic number of times, whatever order its
-/// objects complete in.
+/// sample per `(timestamp, temporality)`. Each run holds more than twice as
+/// many samples as the run after it, so a series holds at most about
+/// `log2(samples)` runs and each sample is re-merged a logarithmic number of
+/// times, whatever order its objects complete in.
 struct FoldedSeries<V> {
     labels: LabelSet,
     levels: Vec<Vec<FoldedSample<V>>>,
@@ -139,6 +67,7 @@ pub(super) struct FoldRun<V> {
     timestamps: Vec<i64>,
     values: Vec<V>,
     priorities: RunPriorities,
+    delta: bool,
 }
 
 fn run_priorities(
@@ -196,6 +125,7 @@ macro_rules! fetched_fold_input {
                         self.per_sample_priorities,
                         (self.created_unix_ns, self.writer_epoch, self.writer_seq),
                     ),
+                    delta: self.value_kind.is_delta(),
                 }
             }
         }
@@ -217,6 +147,9 @@ pub(super) struct RunFold<V> {
     /// fold holds: the level capacity of the largest series held as more
     /// than one level, at any point so far.
     finish_headroom: u64,
+    /// Whether any delta run was folded in, so [`RunFold::finish`] looks for
+    /// delta samples only then.
+    has_delta: bool,
 }
 
 /// The scalar fold.
@@ -381,6 +314,7 @@ impl<V: FoldValue> RunFold<V> {
                 held: 0,
             },
             finish_headroom: 0,
+            has_delta: false,
         }
     }
 
@@ -561,6 +495,7 @@ impl<V: FoldValue> RunFold<V> {
             timestamps,
             values,
             priorities,
+            delta,
         } = run;
         if !self.by_series.contains_key(&series_id) && self.by_series.len() >= self.max_series {
             return Err(QueryError::TooManySeries {
@@ -569,13 +504,14 @@ impl<V: FoldValue> RunFold<V> {
             });
         }
         priorities.check_len(timestamps.len())?;
+        self.has_delta |= delta;
         let inline = inline_len::<V>();
         let n = timestamps.len();
         let mut level: Vec<FoldedSample<V>> = Vec::new();
         self.ledger.grow(0, (n as u64).saturating_mul(inline), || {
             level.try_reserve_exact(n)
         })?;
-        let filled = self.fill_level(&mut level, &timestamps, values, &priorities);
+        let filled = self.fill_level(&mut level, &timestamps, values, &priorities, delta);
         let capacity = (level.capacity() as u64).saturating_mul(inline);
         let heap = heap_len(&level);
         if let Err(e) = filled.and_then(|()| self.ledger.take(heap)) {
@@ -601,7 +537,7 @@ impl<V: FoldValue> RunFold<V> {
     }
 
     /// Fills `level` with `values` in timestamp order, one sample per
-    /// timestamp.
+    /// timestamp: a run holds one temporality, `delta` or not.
     #[inline(always)]
     fn fill_level(
         &mut self,
@@ -609,7 +545,9 @@ impl<V: FoldValue> RunFold<V> {
         timestamps: &[i64],
         values: Vec<V>,
         priorities: &RunPriorities,
+        delta: bool,
     ) -> Result<(), QueryError> {
+        let tag = if delta { DELTA_TAG } else { 0 };
         let mut last_prefix: Option<(ProvenancePrefix, u32)> = None;
         for (pos, (&ts, value)) in timestamps.iter().zip(values).enumerate() {
             let Some((created, epoch, seq, in_page_index)) = priorities.at(pos) else {
@@ -622,7 +560,7 @@ impl<V: FoldValue> RunFold<V> {
             let prefix = match last_prefix {
                 Some((last, id)) if last == key => id,
                 _ => {
-                    let id = self.intern(key)?;
+                    let id = self.intern(key)? | tag;
                     last_prefix = Some((key, id));
                     id
                 }
@@ -633,20 +571,7 @@ impl<V: FoldValue> RunFold<V> {
                 in_page_index,
                 value,
             };
-            match level.last_mut() {
-                Some(last) if ts < last.ts => {
-                    return Err(QueryError::NonMonotonicSamples {
-                        prev: last.ts,
-                        next: ts,
-                    });
-                }
-                Some(last) if ts == last.ts => {
-                    if self.sample_serves_over(&sample, last) {
-                        *last = sample;
-                    }
-                }
-                _ => level.push(sample),
-            }
+            push_sample(&self.prefixes, level, sample)?;
         }
         Ok(())
     }
@@ -753,19 +678,23 @@ impl<V: FoldValue> RunFold<V> {
         Ok(())
     }
 
-    /// The prefix table index of `prefix`, adding it if new. Each distinct
-    /// prefix came from at least one sample, so a table past `u32::MAX`
-    /// entries is a read past `u32::MAX` samples, refused as one.
+    /// The prefix table index of `prefix`, adding it if new. An index stays
+    /// below [`DELTA_TAG`]. Each distinct prefix came from at least one sample, so
+    /// a table past that many entries is a read past that many samples,
+    /// refused as one.
     #[inline(never)]
     fn intern(&mut self, prefix: ProvenancePrefix) -> Result<u32, QueryError> {
         if let Some(&id) = self.prefix_ids.get(&prefix) {
             return Ok(id);
         }
         let len = self.prefixes.len();
-        let id = u32::try_from(len).map_err(|_| QueryError::TooManySamples {
-            count: len.saturating_add(1),
-            max: u32::MAX as usize,
-        })?;
+        let id = u32::try_from(len)
+            .ok()
+            .filter(|id| id & DELTA_TAG == 0)
+            .ok_or(QueryError::TooManySamples {
+                count: len.saturating_add(1),
+                max: DELTA_TAG as usize,
+            })?;
         let capacity = self.prefixes.capacity();
         if len == capacity {
             let entry = std::mem::size_of::<ProvenancePrefix>() as u64;
@@ -782,10 +711,6 @@ impl<V: FoldValue> RunFold<V> {
         self.prefixes.push(prefix);
         self.prefix_ids.insert(prefix, id);
         Ok(id)
-    }
-
-    fn sample_serves_over(&self, a: &FoldedSample<V>, b: &FoldedSample<V>) -> bool {
-        serves_over(&self.prefixes, a, b)
     }
 
     /// The bytes this fold holds reserved. Until
@@ -815,13 +740,15 @@ impl<V: FoldValue> RunFold<V> {
 
     /// Collapses each series' runs into one, converts each held sample with
     /// `convert` and each series with `wrap`, and checks `max_samples` over
-    /// the whole result, counting one sample per `(series, ts)` slot as the
-    /// merge does. Reservations not taken with
+    /// the whole result, counting one sample per `(series, ts, temporality)`
+    /// slot as the merge does. A series holding delta samples gets its
+    /// [`TemporalityRuns`], reserved per series before they are built and
+    /// pushed to `held` with the result. Reservations not taken with
     /// [`take_reservations`](RunFold::take_reservations) are released when
     /// this returns.
     ///
     /// Before it allocates the result Vec it reserves that Vec's bytes,
-    /// [`result_len`] (48 bytes per series for both result types), as a
+    /// [`result_len`] (72 bytes per series for both result types), as a
     /// reservation of its own, and pushes it to `held` once the result is
     /// built, so the caller holds it with the result. A budget that refuses
     /// it is [`FetchError::FetchMemoryExhausted`], so a query whose fold fit
@@ -853,13 +780,14 @@ impl<V: FoldValue> RunFold<V> {
         self,
         max_samples: usize,
         convert: impl Fn(FoldedSample<V>) -> T,
-        wrap: impl Fn(LabelSet, Vec<T>) -> S,
+        wrap: impl Fn(LabelSet, Vec<T>, TemporalityRuns) -> S,
         held: &mut Vec<ravel_memory::Reservation>,
     ) -> Result<Vec<S>, QueryError> {
         let Self {
             by_series,
             prefixes,
             ledger,
+            has_delta,
             ..
         } = self;
         let inline = inline_len::<V>();
@@ -870,6 +798,7 @@ impl<V: FoldValue> RunFold<V> {
             .reserve(result_len::<S>(count))
             .map_err(budget_refused)?;
         let mut probe = FinishProbe::new(ledger.held, ledger.charged.saturating_add(result.size()));
+        let mut run_reservations = Vec::new();
         let mut total = 0usize;
         let mut out = Vec::new();
         if !allocate(ledger.charged, || out.try_reserve_exact(count)) {
@@ -901,6 +830,14 @@ impl<V: FoldValue> RunFold<V> {
                     max: max_samples,
                 });
             }
+            let temporality = if has_delta {
+                let (temporality, reservation) = temporality_runs(&ledger, &merged)?;
+                probe.alloc_charged(reservation.as_ref().map_or(0, |r| r.size()));
+                run_reservations.extend(reservation);
+                temporality
+            } else {
+                TemporalityRuns::cumulative()
+            };
             let source = (
                 merged.as_ptr() as usize,
                 (merged.capacity() as u64).saturating_mul(inline),
@@ -911,11 +848,12 @@ impl<V: FoldValue> RunFold<V> {
                 samples.as_ptr() as usize,
                 result_len::<T>(samples.capacity()),
             );
-            out.push(wrap(series.labels, samples));
+            out.push(wrap(series.labels, samples, temporality));
         }
         probe.finish();
         drop(ledger);
         held.push(result);
+        held.extend(run_reservations);
         Ok(out)
     }
 }
@@ -935,7 +873,7 @@ impl RunFold<f64> {
                 ts_ns: s.ts,
                 value: s.value,
             },
-            |labels, samples| SeriesData { labels, samples },
+            SeriesData::with_temporality,
             held,
         )
     }
@@ -957,7 +895,7 @@ impl RunFold<HistogramValue> {
                 ts_ns: s.ts,
                 value: histogram_value_to_float(&s.value),
             },
-            |labels, samples| HistogramSeriesData { labels, samples },
+            HistogramSeriesData::with_temporality,
             held,
         )
     }
@@ -989,6 +927,12 @@ impl FinishProbe {
     fn alloc(&mut self, bytes: u64) {
         self.live = self.live.saturating_add(bytes);
         self.peak = self.peak.max(self.live);
+    }
+
+    /// An allocation of `bytes` covered by a reservation of its own.
+    fn alloc_charged(&mut self, bytes: u64) {
+        self.charged = self.charged.saturating_add(bytes);
+        self.alloc(bytes);
     }
 
     fn free(&mut self, bytes: u64) {
@@ -1027,6 +971,9 @@ impl FinishProbe {
     fn alloc(&mut self, _bytes: u64) {}
 
     #[inline(always)]
+    fn alloc_charged(&mut self, _bytes: u64) {}
+
+    #[inline(always)]
     fn free(&mut self, _bytes: u64) {}
 
     #[inline(always)]
@@ -1034,6 +981,27 @@ impl FinishProbe {
 
     #[inline(always)]
     fn finish(self) {}
+}
+
+/// The temporality runs of one series' merged samples and the reservation that
+/// covers them, taken before they are built; `None` when no sample is delta.
+fn temporality_runs<V>(
+    ledger: &Ledger,
+    merged: &[FoldedSample<V>],
+) -> Result<(TemporalityRuns, Option<ravel_memory::Reservation>), QueryError> {
+    if !merged.iter().any(FoldedSample::is_delta) {
+        return Ok((TemporalityRuns::cumulative(), None));
+    }
+    let count = merged.chunk_by(|a, b| a.is_delta() == b.is_delta()).count();
+    let reservation = ledger
+        .budget
+        .reserve(result_len::<ravel_promql::TemporalityRun>(count))
+        .map_err(budget_refused)?;
+    let mut runs = TemporalityRuns::with_capacity(count);
+    for (index, sample) in merged.iter().enumerate() {
+        runs.push(index, sample.temporality());
+    }
+    Ok((runs, Some(reservation)))
 }
 
 /// The bytes one held sample takes in a level's buffer.
@@ -1188,150 +1156,6 @@ fn grow_table<K: Eq + Hash, T>(
     Ok(())
 }
 
-fn priority<V>(prefixes: &[ProvenancePrefix], s: &FoldedSample<V>) -> (i64, u64, u64, u32) {
-    let (created, epoch, seq) =
-        prefixes
-            .get(s.prefix as usize)
-            .copied()
-            .unwrap_or((i64::MIN, 0, 0));
-    (created, epoch, seq, s.in_page_index)
-}
-
-fn serves_over<V: FoldValue>(
-    prefixes: &[ProvenancePrefix],
-    a: &FoldedSample<V>,
-    b: &FoldedSample<V>,
-) -> bool {
-    V::serves_over(
-        priority(prefixes, a),
-        &a.value,
-        priority(prefixes, b),
-        &b.value,
-    )
-}
-
-/// The samples [`merge_into`] keeps from `a` and `b`, two sorted runs of
-/// one sample per timestamp: both lengths less the timestamps they share,
-/// which can only lie where their spans overlap.
-fn merged_len<V>(a: &[FoldedSample<V>], b: &[FoldedSample<V>]) -> usize {
-    let total = a.len() + b.len();
-    let (Some(a_first), Some(a_last), Some(b_first), Some(b_last)) =
-        (a.first(), a.last(), b.first(), b.last())
-    else {
-        return total;
-    };
-    let lo = a_first.ts.max(b_first.ts);
-    let hi = a_last.ts.min(b_last.ts);
-    if lo > hi {
-        return total;
-    }
-    let window = |run: &[FoldedSample<V>]| -> (usize, usize) {
-        (first_at_least(run, lo), first_after(run, hi))
-    };
-    let ((mut i, a_end), (mut j, b_end)) = (window(a), window(b));
-    let mut shared = 0usize;
-    while i < a_end && j < b_end {
-        let (Some(x), Some(y)) = (a.get(i), b.get(j)) else {
-            break;
-        };
-        match x.ts.cmp(&y.ts) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                shared += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    total - shared
-}
-
-/// The first index of sorted `run` whose timestamp is at least `lo`. A
-/// level's overlap with the next lies at its end, so the search gallops back
-/// from there rather than bisecting the whole level, which touches cold
-/// cache lines across it.
-fn first_at_least<V>(run: &[FoldedSample<V>], lo: i64) -> usize {
-    if run.first().is_none_or(|s| s.ts >= lo) {
-        return 0;
-    }
-    // Every sample in `run[found..]` is at or after `lo`.
-    let mut found = run.len();
-    let mut step = 1usize;
-    loop {
-        let probe = found.saturating_sub(step);
-        match run.get(probe) {
-            Some(s) if s.ts >= lo => {
-                found = probe;
-                step = step.saturating_mul(2);
-            }
-            _ => {
-                let span = run.get(probe..found).unwrap_or_default();
-                return probe + span.partition_point(|s| s.ts < lo);
-            }
-        }
-    }
-}
-
-/// The first index of sorted `run` whose timestamp is after `hi`, galloping
-/// forward from its start, where a level's overlap with the one before lies.
-fn first_after<V>(run: &[FoldedSample<V>], hi: i64) -> usize {
-    if run.last().is_none_or(|s| s.ts <= hi) {
-        return run.len();
-    }
-    // Every sample in `run[..found]` is at or before `hi`.
-    let mut found = 0usize;
-    let mut step = 1usize;
-    loop {
-        let bound = found.saturating_add(step).min(run.len());
-        match run.get(bound - 1) {
-            Some(s) if s.ts <= hi => {
-                found = bound;
-                step = step.saturating_mul(2);
-            }
-            _ => {
-                let span = run.get(found..bound).unwrap_or_default();
-                return found + span.partition_point(|s| s.ts <= hi);
-            }
-        }
-    }
-}
-
-/// Merges two sorted runs of one sample per timestamp into `out`, sized by
-/// the caller for [`merged_len`] samples, keeping the sample served over
-/// the other where both hold a timestamp, and adds the heap bytes of every
-/// sample it drops to `dropped`.
-fn merge_into<V: FoldValue>(
-    prefixes: &[ProvenancePrefix],
-    a: Vec<FoldedSample<V>>,
-    b: Vec<FoldedSample<V>>,
-    out: &mut Vec<FoldedSample<V>>,
-    dropped: &mut u64,
-) {
-    let mut a = a.into_iter().peekable();
-    let mut b = b.into_iter().peekable();
-    loop {
-        let take_a = match (a.peek(), b.peek()) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(x), Some(y)) if x.ts != y.ts => x.ts < y.ts,
-            (Some(x), Some(y)) => {
-                let a_wins = serves_over(prefixes, x, y);
-                let loser = if a_wins { b.next() } else { a.next() };
-                if let Some(loser) = loser {
-                    *dropped = dropped.saturating_add(loser.value.heap_len());
-                }
-                a_wins
-            }
-        };
-        let next = if take_a { a.next() } else { b.next() };
-        if let Some(sample) = next {
-            out.push(sample);
-        }
-    }
-}
-
 /// Test and bench support only (issue #4530, ADR-4523 decision 6, R5): the
 /// scalar fold driven from outside the crate, the pre-registered fold shapes,
 /// the hash-table size formula and an observer of the fold's charge after
@@ -1421,6 +1245,7 @@ pub mod support {
             },
         ])?;
         Ok(FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId(id),
             labels,
             timestamps: slots.clone().map(|k| BASE_NS + k * STEP_NS).collect(),
@@ -1675,10 +1500,11 @@ pub mod support {
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use proptest::prelude::*;
     use ravel_promql::FloatHistogram;
-    use ravel_segment::{HistogramSpan, ResetHint};
+    use ravel_segment::merge::{first_after, first_at_least};
+    use ravel_segment::{HistogramCounts, HistogramSpan, ResetHint, ValueKind};
     use ravel_types::Label;
 
     use super::super::{merge_histogram_soa_runs, merge_soa_runs};
@@ -1706,6 +1532,7 @@ mod tests {
         per_sample: Option<Vec<SamplePriority>>,
     ) -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([series; 16]),
             labels: labels(series),
             timestamps: samples.iter().map(|&(ts, _)| ts).collect(),
@@ -1772,6 +1599,22 @@ mod tests {
         out
     }
 
+    /// `(labels, temporality runs)` per series, sorted as the projections are.
+    fn temporalities<S>(
+        series: &[S],
+        parts: impl Fn(&S) -> (&LabelSet, &TemporalityRuns),
+    ) -> Vec<(LabelSet, TemporalityRuns)> {
+        let mut out: Vec<_> = series
+            .iter()
+            .map(|s| {
+                let (labels, runs) = parts(s);
+                (labels.clone(), runs.clone())
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.iter().cmp(b.0.iter()));
+        out
+    }
+
     /// Values with frequent ties and every bit pattern the dedup order treats
     /// as distinct: NaN payloads, -0.0, infinities.
     fn value_strategy() -> impl Strategy<Value = f64> {
@@ -1794,8 +1637,9 @@ mod tests {
             (0i64..3, 0u64..2, 0u64..2),
             prop::collection::vec((0i64..6, value_strategy(), 0i64..3, 0u32..3), 0..7),
             any::<bool>(),
+            any::<bool>(),
         )
-            .prop_map(|(series, prefix, mut samples, per_sample)| {
+            .prop_map(|(series, prefix, mut samples, per_sample, delta)| {
                 samples.sort_by_key(|s| s.0);
                 let pairs: Vec<(i64, f64)> = samples.iter().map(|s| (s.0, s.1)).collect();
                 let column = per_sample.then(|| {
@@ -1809,7 +1653,14 @@ mod tests {
                         })
                         .collect()
                 });
-                scalar_run(series, &pairs, prefix, column)
+                FetchedSeriesSoa {
+                    value_kind: if delta {
+                        ValueKind::DeltaScalar
+                    } else {
+                        ValueKind::Scalar
+                    },
+                    ..scalar_run(series, &pairs, prefix, column)
+                }
             });
         prop::collection::vec(run, 0..4)
     }
@@ -1840,10 +1691,16 @@ mod tests {
             0u8..3,
             (0i64..3, 0u64..2, 0u64..2),
             prop::collection::vec((0i64..5, value_strategy(), 0u64..3), 0..5),
+            any::<bool>(),
         )
-            .prop_map(|(series, prefix, mut samples)| {
+            .prop_map(|(series, prefix, mut samples, delta)| {
                 samples.sort_by_key(|s| s.0);
                 FetchedHistogramSeries {
+                    value_kind: if delta {
+                        ValueKind::DeltaHistogram
+                    } else {
+                        ValueKind::Histogram
+                    },
                     series_id: SeriesId([series; 16]),
                     labels: labels(series),
                     timestamps: samples.iter().map(|s| s.0).collect(),
@@ -1870,16 +1727,16 @@ mod tests {
         order
     }
 
-    /// A sorted level of one sample per timestamp at `timestamps`, deduped.
+    /// A sorted level of one sample per `(timestamp, delta)` slot, deduped.
     fn level_at(
-        timestamps: &std::collections::BTreeSet<i64>,
+        slots: &std::collections::BTreeSet<(i64, bool)>,
         prefix: u32,
     ) -> Vec<FoldedSample<f64>> {
-        timestamps
+        slots
             .iter()
-            .map(|&ts| FoldedSample {
+            .map(|&(ts, delta)| FoldedSample {
                 ts,
-                prefix,
+                prefix: if delta { prefix | DELTA_TAG } else { prefix },
                 in_page_index: 0,
                 value: ts as f64,
             })
@@ -1894,8 +1751,8 @@ mod tests {
         /// window searches agree with a bisection of the whole level.
         #[test]
         fn merged_len_is_the_merge_output_length(
-            a in prop::collection::btree_set(-40i64..40, 0..40),
-            b in prop::collection::btree_set(-40i64..40, 0..40),
+            a in prop::collection::btree_set((-40i64..40, any::<bool>()), 0..40),
+            b in prop::collection::btree_set((-40i64..40, any::<bool>()), 0..40),
             bound in -45i64..45,
         ) {
             let (a, b) = (level_at(&a, 0), level_at(&b, 1));
@@ -1921,15 +1778,25 @@ mod tests {
             objects in prop::collection::vec(object_strategy(), 0..8),
             seed in any::<u64>(),
         ) {
-            let want = project_scalar(
-                merge_soa_runs(objects.clone(), usize::MAX, usize::MAX).expect("merge"),
-            );
-            let mut fold = ScalarFold::new(unlimited(), usize::MAX);
+            let want = merge_soa_runs(objects.clone(), usize::MAX, usize::MAX).expect("merge");
+            let budget = unlimited();
+            let mut fold = ScalarFold::new(Arc::clone(&budget), usize::MAX);
             for idx in completion_order(objects.len(), seed) {
                 fold.absorb(objects[idx].clone()).expect("absorb");
             }
-            let got = project_scalar(fold.into_series(usize::MAX, &mut Vec::new()).expect("finish"));
-            prop_assert_eq!(got, want);
+            let mut held = Vec::new();
+            let got = fold.into_series(usize::MAX, &mut held).expect("finish");
+            let runs: u64 = got.iter().map(|s| s.temporality().heap_bytes()).sum();
+            prop_assert_eq!(
+                budget.reserved(),
+                result_len::<SeriesData>(got.len()) + runs,
+                "the result Vec and exactly the temporality runs it holds"
+            );
+            prop_assert_eq!(
+                temporalities(&got, |s| (&s.labels, s.temporality())),
+                temporalities(&want, |s| (&s.labels, s.temporality()))
+            );
+            prop_assert_eq!(project_scalar(got), project_scalar(want));
         }
 
         /// The histogram fold against `merge_histogram_soa_runs`, the same way.
@@ -1938,16 +1805,18 @@ mod tests {
             objects in prop::collection::vec(histogram_object_strategy(), 0..6),
             seed in any::<u64>(),
         ) {
-            let want = project_histograms(
-                merge_histogram_soa_runs(objects.clone(), usize::MAX, usize::MAX)
-                    .expect("merge"),
-            );
+            let want = merge_histogram_soa_runs(objects.clone(), usize::MAX, usize::MAX)
+                .expect("merge");
             let mut fold = HistogramFold::new(unlimited(), usize::MAX);
             for idx in completion_order(objects.len(), seed) {
                 fold.absorb(objects[idx].clone()).expect("absorb");
             }
-            let got = project_histograms(fold.into_series(usize::MAX, &mut Vec::new()).expect("finish"));
-            prop_assert_eq!(got, want);
+            let got = fold.into_series(usize::MAX, &mut Vec::new()).expect("finish");
+            prop_assert_eq!(
+                temporalities(&got, |s| (&s.labels, s.temporality())),
+                temporalities(&want, |s| (&s.labels, s.temporality()))
+            );
+            prop_assert_eq!(project_histograms(got), project_histograms(want));
         }
     }
 
@@ -2102,6 +1971,67 @@ mod tests {
         // merge's level, which the trim after the call released.
         assert!(bound > charged, "bound {bound} B, charged {charged} B");
         assert_eq!(budget.reserved(), charged);
+    }
+
+    /// The bytes the fold reserves for one fixture, recorded before the merge
+    /// step moved to ravel-segment (issue #5789): what each absorb call has
+    /// reserved when it converts its runs, what the fold is charged after the
+    /// call, and the result reservation of `into_series`. Each figure of the
+    /// fold counts two hash tables, whose trailing control group is
+    /// [`GROUP_WIDTH`] bytes. The result reservation is the size of one
+    /// `SeriesData`, its temporality runs' 24 bytes included.
+    #[test]
+    fn the_charge_for_one_fixture_is_unchanged_by_the_move() {
+        let budget = unlimited();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+        let calls: [(&[(i64, f64)], ProvenancePrefix); 4] = [
+            (&[(10, 1.0), (20, 2.0), (20, nan), (30, -0.0)], (100, 1, 1)),
+            (&[(20, 7.0), (40, 5.0), (40, 6.0)], (100, 1, 2)),
+            (&[(10, -1.0)], (100, 1, 1)),
+            (&[(50, 1.0), (60, 2.0), (70, 3.0)], (300, 5, 5)),
+        ];
+        let mut fold = ScalarFold::new(Arc::clone(&budget), usize::MAX);
+        let mut charged = Vec::new();
+        for (samples, prefix) in calls {
+            fold.absorb(vec![Observed {
+                run: scalar_run(7, samples, prefix, None),
+                budget: Arc::clone(&budget),
+                seen: Arc::clone(&seen),
+            }])
+            .expect("absorb");
+            charged.push(fold.charged() - 2 * GROUP_WIDTH);
+        }
+        let reserved: Vec<u64> = seen
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|b| b - 2 * GROUP_WIDTH)
+            .collect();
+        let mut held = fold.take_reservations();
+        let series = fold.into_series(usize::MAX, &mut held).expect("finish");
+        assert_eq!(series[0].samples.len(), 7);
+        let result = held.last().expect("the result reservation").size();
+        assert_eq!(reserved, [789, 981, 813, 1077]);
+        assert_eq!(charged, [765, 789, 933, 981]);
+        assert_eq!(result, 72, "one `SeriesData`");
+
+        let budget = unlimited();
+        let mut fold = HistogramFold::new(Arc::clone(&budget), usize::MAX);
+        let mut charged = Vec::new();
+        for call in histogram_shape() {
+            let series_0 = call.into_iter().take(1).collect();
+            fold.absorb::<FetchedHistogramSeries>(series_0)
+                .expect("absorb");
+            assert_eq!(budget.reserved(), fold.charged());
+            charged.push(fold.charged() - 2 * GROUP_WIDTH);
+        }
+        assert_eq!(
+            charged,
+            [
+                1941, 2565, 3189, 3813, 9093, 9093, 11625, 12825, 12921, 15321, 16521, 17721
+            ]
+        );
     }
 
     /// Reservations taken from the fold stay held after its result is built,
@@ -2361,13 +2291,14 @@ mod tests {
     /// calls whose values differ: calls `2j` and `2j + 1` carry the same
     /// priority, so the structural key breaks their tie, and calls `2j + 1`
     /// and `2j + 2` do not.
-    fn histogram_shape() -> Vec<Vec<FetchedHistogramSeries>> {
+    pub(in super::super) fn histogram_shape() -> Vec<Vec<FetchedHistogramSeries>> {
         (0..12i64)
             .map(|k| {
                 (0..50u8)
                     .map(|s| {
                         let slots = 3 * k..3 * k + 6;
                         FetchedHistogramSeries {
+                            value_kind: ravel_segment::ValueKind::Histogram,
                             series_id: SeriesId([s; 16]),
                             labels: labels(s),
                             timestamps: slots.clone().collect(),
@@ -2722,6 +2653,7 @@ mod tests {
     /// `run` with each value `v` as a histogram of sum `v` and one bucket.
     fn as_histogram(run: FetchedSeriesSoa) -> FetchedHistogramSeries {
         FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: run.series_id,
             labels: run.labels,
             timestamps: run.timestamps,
@@ -2833,7 +2765,7 @@ mod tests {
     /// never holds more than the fold charged plus the result reservation.
     /// Shape A's 20,000 one-level series hold nothing past their level but
     /// the result Vec, so without that reservation its peak exceeds the
-    /// charge by exactly the result Vec, 20,000 x 48 bytes.
+    /// charge by exactly the result Vec, 20,000 x 72 bytes.
     #[test]
     fn the_fold_holds_no_more_than_it_charged_across_finish() {
         for (shape, calls) in [
@@ -2843,7 +2775,7 @@ mod tests {
         ] {
             check_finish_peak(shape, calls);
         }
-        assert_eq!(result_len::<SeriesData>(20_000), 960_000);
+        assert_eq!(result_len::<SeriesData>(20_000), 1_440_000);
     }
 
     /// Issue #4530: `into_series` reserves its result Vec before allocating
@@ -2858,8 +2790,8 @@ mod tests {
         fold.absorb(three_series()).expect("absorb");
         let charged = fold.charged();
         let result = result_len::<SeriesData>(3);
-        assert_eq!(result, 3 * 48);
-        assert_eq!(result_len::<HistogramSeriesData>(3), 3 * 48);
+        assert_eq!(result, 3 * 72);
+        assert_eq!(result_len::<HistogramSeriesData>(3), 3 * 72);
         let mut held = fold.take_reservations();
         let series = fold.into_series(usize::MAX, &mut held).expect("finish");
         assert_eq!(series.len(), 3);

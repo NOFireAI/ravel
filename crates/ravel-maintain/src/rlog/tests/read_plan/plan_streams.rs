@@ -367,7 +367,8 @@ impl InputShape {
             last_blk: 0,
         });
         let stream_dir = StreamDir::new(entries.collect()).encode();
-        let mut pricing = input_cursor_pricing(&field_dir, &skip, &page_dir).expect("pricing");
+        let mut pricing =
+            input_cursor_pricing(ftr.version, &field_dir, &skip, &page_dir).expect("pricing");
         match self.damage {
             Damage::None => {}
             Damage::RowsCut(n) => {

@@ -210,7 +210,7 @@ pub struct SpanIngestMetrics {
     /// Flushes failed closed on a stale provisioning view (ADR-0052 section 3),
     /// the span-pipeline counterpart of `IngestMetrics::stale_provisioning_flushes`.
     stale_provisioning_flushes: AtomicU64,
-    /// Flushes routed on a last-known-good provisioning view inside the
+    /// Writes routed on a last-known-good provisioning view inside the
     /// bounded grace window (ADR-0052 degraded-safe fallback), the
     /// span-pipeline counterpart of `IngestMetrics::grace_extended_stale_flushes`.
     grace_extended_stale_flushes: AtomicU64,
@@ -783,7 +783,7 @@ impl SpanIngestMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// One flush routed on a last-known-good provisioning view inside the
+    /// One write routed on a last-known-good provisioning view inside the
     /// bounded grace window (ADR-0052 degraded-safe fallback).
     pub(crate) fn record_grace_extended_stale_flush(&self) {
         self.grace_extended_stale_flushes

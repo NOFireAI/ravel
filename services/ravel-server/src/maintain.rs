@@ -162,12 +162,33 @@ pub(crate) fn unit_fan_out(compactor: &CompactorConfig, configured: usize) -> us
         })
 }
 
-/// The loop context's injected `Arc<dyn Clock>` as the cloneable concrete
-/// clock [`run_tick_with_clock`] takes. Clones share the one underlying clock.
+/// One clock shared by its clones: what [`MaintenanceTaskConfig::clock`]
+/// carries, and the cloneable concrete clock [`run_tick_with_clock`] takes.
+/// The default is the wall clock.
 #[derive(Clone)]
-struct SharedClock(Arc<dyn Clock>);
+pub struct SharedClock(pub Arc<dyn Clock>);
+
+impl Default for SharedClock {
+    fn default() -> Self {
+        SharedClock(Arc::new(WallClock))
+    }
+}
+
+impl std::fmt::Debug for SharedClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedClock")
+    }
+}
 
 impl Clock for SharedClock {
+    fn now_ns(&self) -> i64 {
+        self.0.now_ns()
+    }
+}
+
+/// For the query-worker heartbeat, whose stamps the cluster status route ages
+/// on this clock.
+impl ravel_ingest::Clock for SharedClock {
     fn now_ns(&self) -> i64 {
         self.0.now_ns()
     }
@@ -1520,7 +1541,7 @@ impl UnitStallTracker {
 /// units warm-started from a durable memo snapshot, and how many units are
 /// stalled (consecutive failing ticks). Exported on `/metrics` with closed
 /// label sets only (ADR-0044 section 4): no `tenant_hash`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MaintenanceOwnershipMetrics {
     workers_live: AtomicU64,
     units_owned: AtomicU64,
@@ -1555,7 +1576,18 @@ pub struct MaintenanceOwnershipMetrics {
     /// Heartbeat ticks whose `registry_read` call returned an error. Scrub's
     /// own live-set read is not a heartbeat tick and does not count here.
     registry_read_failures_total: AtomicU64,
+    /// Injected-clock nanoseconds at which the heartbeat task last started,
+    /// [`HEARTBEAT_TIME_UNSET`] until it has.
+    heartbeat_task_started_unix_ns: AtomicI64,
+    /// The injected-clock nanoseconds stamped into the last heartbeat record
+    /// this process wrote successfully, the stamp other processes judge its
+    /// liveness by; [`HEARTBEAT_TIME_UNSET`] until one write has succeeded.
+    heartbeat_last_success_unix_ns: AtomicI64,
 }
+
+/// "No time stored yet" for the two heartbeat times. Not `0`: a test clock may
+/// read `0`.
+const HEARTBEAT_TIME_UNSET: i64 = i64::MIN;
 
 impl MaintenanceOwnershipMetrics {
     pub fn new(stalled_after_intervals: u32) -> Self {
@@ -1572,6 +1604,8 @@ impl MaintenanceOwnershipMetrics {
             worker_record_rejects: Arc::new(RecordRejectMetrics::new()),
             heartbeat_write_failures_total: AtomicU64::new(0),
             registry_read_failures_total: AtomicU64::new(0),
+            heartbeat_task_started_unix_ns: AtomicI64::new(HEARTBEAT_TIME_UNSET),
+            heartbeat_last_success_unix_ns: AtomicI64::new(HEARTBEAT_TIME_UNSET),
         }
     }
 
@@ -1650,6 +1684,39 @@ impl MaintenanceOwnershipMetrics {
     fn inc_registry_read_failures(&self) {
         self.registry_read_failures_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stamps `now_ns` (from the injected clock) as the start of the heartbeat
+    /// task. Called once per task start, before its first tick.
+    pub(crate) fn set_heartbeat_task_started(&self, now_ns: i64) {
+        self.heartbeat_task_started_unix_ns
+            .store(now_ns, Ordering::Relaxed);
+    }
+
+    /// Stamps `now_ns` as the time of the last successful heartbeat write:
+    /// the value the heartbeat task read from the injected clock for the tick
+    /// and wrote into the record.
+    pub(crate) fn set_heartbeat_last_success(&self, now_ns: i64) {
+        self.heartbeat_last_success_unix_ns
+            .store(now_ns, Ordering::Relaxed);
+    }
+
+    /// Whole seconds from the last successful heartbeat write to `now_ns`, or
+    /// from the start of the heartbeat task while no write has succeeded.
+    /// `now_ns` must come from the clock the heartbeat task reads. `0` when
+    /// that clock reads earlier than the stored time, and `0` before the
+    /// heartbeat task has started.
+    pub fn heartbeat_write_age_seconds(&self, now_ns: i64) -> u64 {
+        let last_success = self.heartbeat_last_success_unix_ns.load(Ordering::Relaxed);
+        let since = if last_success == HEARTBEAT_TIME_UNSET {
+            self.heartbeat_task_started_unix_ns.load(Ordering::Relaxed)
+        } else {
+            last_success
+        };
+        if since == HEARTBEAT_TIME_UNSET {
+            return 0;
+        }
+        u64::try_from(now_ns.saturating_sub(since) / 1_000_000_000).unwrap_or(0)
     }
 
     pub fn heartbeat_write_failures_total(&self) -> u64 {
@@ -1757,10 +1824,23 @@ pub struct MaintenanceTaskConfig {
     /// a maintaining `Mode::All` process generates an in-memory key in its
     /// place; a process that runs no maintenance loop ignores it.
     pub worker_record_keys: Option<MaintainRecordKeys>,
+    /// `--advertise-address`, read in every mode: this process reports it in
+    /// its maintain heartbeat (ADR-5812 decision 1) and in the cluster status
+    /// route's `responder` section. `None` reports no address.
+    pub advertised_address: Option<String>,
     /// The `sys/compat` late-write, finalization and background migrate
     /// units ([`crate::compat_maintain`]). Spawned only with `keys` set and a
     /// compat policy on [`compactor`](Self::compactor).
     pub compat: crate::compat_maintain::CompatMaintainConfig,
+    /// The clock `ravel_server::start` hands the maintenance, `sys/compat`
+    /// maintenance, scheduled fold, scrub and query-worker heartbeat loops, the
+    /// cluster status route, and the `/metrics` ages of the maintenance loop.
+    /// No flag sets it: the binary keeps the default, the wall clock. The
+    /// loops' cadences run on tokio's clock, so a test that injects its own
+    /// moves both. These keep a wall clock of their own: the `sys/compat` view
+    /// and the `/metrics` ages read from it, and the unit pacing and ingest
+    /// activity that the CLI builds for the compaction CPU share.
+    pub clock: SharedClock,
 }
 
 impl Default for MaintenanceTaskConfig {
@@ -1776,7 +1856,9 @@ impl Default for MaintenanceTaskConfig {
             stalled_after_intervals: DEFAULT_STALLED_AFTER_INTERVALS,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             worker_record_keys: None,
+            advertised_address: None,
             compat: crate::compat_maintain::CompatMaintainConfig::default(),
+            clock: SharedClock::default(),
         }
     }
 }
@@ -1981,9 +2063,8 @@ pub fn spawn(
         worker,
         membership,
         rng,
-        // The one blessed wall clock in this process, injected by the caller so
-        // the scheduled fold reads the same instance (ADR-1693 decision 6);
-        // tests inject a `FixedClock` here instead.
+        // `config.clock`, passed by the caller so the scheduled fold reads the
+        // same instance (ADR-1693 decision 6); tests inject their own.
         clock,
         status,
         refold,
@@ -2441,6 +2522,9 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
         // `tokio::time::interval`, which a paused runtime already controls.
         let clock = Arc::clone(&clock);
         let status = Arc::clone(&status);
+        // Stamped before the spawn, so a scrape that lands before the task is
+        // first polled already counts from here.
+        ownership.set_heartbeat_task_started(clock.now_ns());
         tokio::spawn(async move {
             let mut heartbeat = tokio::time::interval(worker.heartbeat_interval());
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2448,12 +2532,15 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                 tokio::select! {
                     _ = heartbeat.tick() => {
                         let now = clock.now_ns();
-                        if let Err(err) = worker.write_heartbeat(store.as_ref(), &membership, now).await {
-                            ownership.inc_heartbeat_write_failures();
-                            tracing::warn!(
-                                error = %err,
-                                "maintenance: worker heartbeat write failed; self-corrects next interval"
-                            );
+                        match worker.write_heartbeat(store.as_ref(), &membership, now).await {
+                            Ok(_) => ownership.set_heartbeat_last_success(now),
+                            Err(err) => {
+                                ownership.inc_heartbeat_write_failures();
+                                tracing::warn!(
+                                    error = %err,
+                                    "maintenance: worker heartbeat write failed; self-corrects next interval"
+                                );
+                            }
                         }
                         match worker.registry_read(store.as_ref(), &membership, now).await {
                             Ok(mut read) => {
@@ -2531,6 +2618,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
             () = &mut discovery_sleep => {
                 let pass_start = tokio::time::Instant::now();
                 let scope = cadence.scope_at(pass_start);
+                let cycles_before = status.cycles_finished();
                 // The whole cycle body runs inside `catch_unwind` so a panic
                 // anywhere in the discovery or sweep call graph is caught here,
                 // counted, and turned into a supervised restart rather than a
@@ -2693,6 +2781,7 @@ async fn run_loop(ctx: LoopContext, mut shutdown: oneshot::Receiver<()>) -> Loop
                         // liveness gauge is deliberately not stamped, so its age
                         // grows while the loop is down.
                         ownership.inc_loop_panics();
+                        status.publish_cycle_panic(cycles_before);
                         break LoopExit::Panicked;
                     }
                 }
@@ -5309,12 +5398,13 @@ fn canonical_erasure_request_id(id: &str) -> String {
 /// snapshot resolve and the fold run -- and then judges every gathered bucket
 /// through [`ravel_maintain::erasure_rewrite::judge_erasure_completion`] and
 /// one cache: at most one HEAD GET a pass, read after the last gather, and
-/// none when no gathered bucket has a gated chain. A request is
+/// none when no gathered bucket has a gated chain and, for metrics, no judged
+/// bucket leaves a pending request open. A request is
 /// recorded in `pass.catalog_blocked` if any in-scope bucket blocks it: it
 /// still serves it (a live L0 record, a live compaction part, or a live
 /// sibling rewrite that does not name it, overlapping its window), HEAD still
-/// names an object one of its rewrites superseded or cannot be read, or the
-/// first-sight condition holds it.
+/// names an object one of its rewrites superseded or cannot be read, the
+/// rollup manifest HEAD names holds it, or the first-sight condition does.
 ///
 /// **The first-sight condition (ADR-4747, the fold race amendment).** A fold
 /// that listed a bucket before its rewrite record existed can publish a HEAD
@@ -5327,7 +5417,8 @@ fn canonical_erasure_request_id(id: &str) -> String {
 /// a record first listed on a pass cannot complete on it, and an absent HEAD
 /// never completes such a request, so it waits for a fold of the pair to
 /// publish a new HEAD; with no fold of the pair it stays pending until an
-/// operator's fold writes one. A request with no gated chain is not held. The
+/// operator's fold writes one. A request with no gated chain is not held by
+/// this first-sight condition; the rollup condition can still hold it. The
 /// state is per `(tenant, signal)`, in memory only, and dropped by
 /// [`run_tick_with_refold`] on a tick where this process does not own shard 0
 /// of the pair, and here when nothing is pending. A failed listing or gather
@@ -7979,6 +8070,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -8087,6 +8179,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -8192,6 +8285,7 @@ mod tests {
             created_unix_ns: 0,
             postings: None,
             shard_generation_count: 1,
+            rollups: None,
         };
         store
             .put(
@@ -8297,6 +8391,7 @@ mod tests {
                 created_unix_ns: 0,
                 postings: None,
                 shard_generation_count: 1,
+                rollups: None,
             };
             store
                 .put(
@@ -12128,7 +12223,9 @@ mod tests {
             let got = store.get(&key, GetRange::Full).await.expect("get part");
             let object = got.data;
             let loc = open_from_full(&object, limits).expect("open part");
-            for entry in decode_catalog_v5(&loc.footer, &object, limits).expect("decode catalog") {
+            for entry in decode_catalog_v5(&loc.footer, loc.version, &object, limits)
+                .expect("decode catalog")
+            {
                 out.push(entry.entry.labels);
             }
         }

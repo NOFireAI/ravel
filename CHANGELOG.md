@@ -6,6 +6,795 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-31
+
+**Upgrade: `ravel-server` runs compaction on low-priority threads by default
+(#5417, ADR-3853).** In a process that runs the maintenance loop,
+`--maintain-unit-cpu-low-priority` is now on unless
+`--maintain-unit-cpu-budget` is given.
+
+- **What it does.** The CPU work of a large logs or audit compaction runs on
+  threads that yield to ingest. Such a unit also stops punching holes in the
+  scratch it releases, the cause of the known issue of 0.40.0 on network
+  disks. More of its scratch can stay on disk until its build ends, inside
+  what admission already reserved.
+- **What was measured.** On 8 vCPU nodes with buffered acknowledgement, one
+  node held 150,000 log lines per second for 24 scored hours on pd-balanced
+  and for four on local SSD, with no line dropped (issue #5329). Nodes with
+  fewer than 8 vCPUs are not measured.
+- **To restore the earlier behaviour,** set
+  `--maintain-unit-cpu-low-priority=false` or
+  `RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY=false`, and leave
+  `--maintain-scratch-punch` at `auto`. A deployment that passes
+  `--maintain-unit-cpu-budget` starts as before.
+
+**Upgrade: a flush retries a failing object store until its deadline, at most
+1 hour (#5664).** It used to give up after five attempts, which reset
+connections could use up in under two seconds, and rows already acknowledged
+in buffered mode were lost.
+
+- **During a long fault** the waiting flushes hold their share of the ingest
+  buffer, and the server refuses new writes with a retryable error until the
+  store answers again.
+- **What was measured.** Two cuts of 60 s to the object store, at about
+  150,000 log lines per second on default settings, lost no acknowledged line
+  (measured 2026-12-30 on `main` before this release, issue #5691).
+- **A shutdown during a fault** can now run until `--shutdown-timeout`.
+- **Buffered acknowledgement can still lose rows** in a crash, or in an outage
+  that outlasts the deadline. Strict is the setting for no acknowledged loss
+  in either.
+- **To restore a count limit,** set `--flush-put-retry-max-attempts 4`,
+  which is five attempts, as before.
+
+**Upgrade: five `/metrics` families of the object store gain a `task` label
+(#5575, #5594).** They are `ravel_store_calls_total`,
+`ravel_store_attempts_total`, `ravel_store_ok_total`,
+`ravel_store_errors_total` and `ravel_store_bytes_total`;
+`ravel_store_attempts_total` also gains `kind`. A query, panel or rule that
+does not aggregate over them needs `sum by`, for example
+`sum by (mode, op) (ravel_store_calls_total)`. One process renders 1,603
+`ravel_store_` series with an `op` label over S3, GCS or Azure, where it
+rendered 174.
+
+**Upgrade: load the new alert rules after the servers are upgraded (#5486).**
+`RavelIngestAcknowledgedRowsDropped` now reads
+`ravel_ingest_acknowledged_rows_lost_total`, which an older server does not
+render, so with the new rules it cannot fire for an older server.
+
+**Upgrade: a server under a cgroup memory limit it did not see before can
+derive another memory budget (#5624, #5625).** The server and `ravel-cli` now
+honour the limit of their own cgroup and its visible ancestors, such as a
+systemd `MemoryMax=`. The budget can be lower or higher than before. A
+`--memory-gate-min-available-bytes` at or above such a limit is refused at
+startup.
+
+**Upgrade: a `LIMIT` on `logs` without an `ORDER BY` can return different,
+equally valid rows (#5490, #5491).** Such a scan now opens its smallest objects
+first and at most 8 objects until one is read to its end.
+`--logs-speculative-open-requests 0` turns the limit of 8 off. No setting
+turns off the order.
+
+**Upgrade: log lines of the server can be dropped when its stdout stalls
+(#5383).** Lines wait in a bounded queue in memory, so a slow reader of stdout
+no longer blocks ingest. `ravel_log_lines_dropped_total` counts the lines that
+did not fit.
+
+**Known issue: writes can hang while the object store gives no answer
+(#5817).** In one 60 s cut in which connections got no answer, the server
+stopped accepting writes after 2 s and did not refuse them, although its
+buffer was at 35 percent. The client's requests timed out. No acknowledged
+line was lost, and writes resumed when the store answered. In a second cut of
+the same kind the server refused writes as it should. A client needs a
+request timeout and a retry.
+
+**Known issue: encoding slowed down for minutes on two servers with local SSD,
+cause open (#5674).** In a four-hour run at 160,000 log lines per second on
+local SSD, 123,328 lines were dropped. The same rate on pd-balanced dropped
+none.
+
+See the entries for #5417, #5664, #5575, #5594, #5486, #5624, #5625, #5490,
+#5491 and #5383.
+
+### Fixed
+
+- **Compaction and selective erasure complete over a metric series that changed
+  value kind (#716, #789).** When a producer moved a series from scalar samples
+  to native histograms, or back, within one ingest hour, compaction of that hour
+  failed on every pass, and an erasure rewrite of it failed too, so its request
+  stayed pending. Both now merge each kind on its own and write the second kind
+  of every such series to a further part, so an hour in which many series change
+  kind costs one forced part boundary and not one for each series. An hour in
+  which no series changed kind compacts to the same parts as before. A scalar and
+  a histogram sample at the same timestamp are both kept, and an erasure that
+  matches the series drops both kinds. An exemplar stays with the kind it was
+  ingested with; when an erasure removes every sample of that kind but not the
+  exemplar, the exemplar moves to the series' other kind if that one survives.
+  Hours and requests that were blocked complete on a later maintenance pass, with
+  no operator action.
+- `ravel-cli sql explain` derives its per-query memory limit from the host
+  like the server does. Use `--sql-max-query-bytes` to override it when
+  profiling queries that need more memory (#5212).
+- **`maintain verify-custody` says which sweep leaves a key under `cidx/` that
+  is not a count-index key.** The report said the sweep never deletes such a
+  key. Only the unreferenced sweep leaves it: retention removes one, whatever
+  its name, when it retires the ingest hour the key is under. The `NOT A COUNT
+  INDEX KEY (cidx)` line and the summary line now say both. What is deleted is
+  unchanged (issue #5410).
+- **A `ravel_describe_data` page refused for its cursor is no longer audited as
+  `ok` (#5511).** The server wrote the audit record before the tool checked the
+  cursor, so a later page refused with `cursor_expired` had a record that said
+  `query.status` `ok`. The record now waits for the check and says `error`, with
+  `query.outcome` `refused`, `query.refusal` `cursor_pin`, `query.result.state`
+  `truncated` and 0 rows, as it does for `ravel_query_sql` and
+  `ravel_search_logs`. A search of older records for refused pages misses the
+  ones from this tool. The record of a page that is answered is unchanged.
+- **`ravel-cli load` and `ravel-cli maintain` find the process's own cgroup
+  memory limit (#5624).** On Linux they now size from the smallest memory limit
+  on the process's own cgroup or any ancestor they can see, so a systemd
+  `MemoryMax=` without a private cgroup namespace is honoured. Previously they
+  read only the fixed paths `/sys/fs/cgroup/memory.max` and
+  `/sys/fs/cgroup/memory/memory.limit_in_bytes`, which hold no limit in that
+  setup. A host under such a limit, when the limit is below its `MemTotal`,
+  now derives a smaller budget. `ravel-server` reads its memory total through
+  the same detector, so under such a limit its derived SQL ceilings and memory
+  gate floors shrink to the limit too, and a flagged
+  `--memory-gate-min-available-bytes` at or above the limit is refused at
+  startup. The server's budget and the gate's cgroup reading use the same
+  resolution (#5625).
+- **`ravel-server` sizes and gates on the process's own cgroup memory limit
+  (#5625).** The derived memory budget now starts from the smallest memory
+  limit on the server's own cgroup or any ancestor it can see, and the memory
+  gate reads the smallest headroom under those limits. Both read only the fixed
+  paths at the root of `/sys/fs/cgroup` before. A systemd `MemoryMax=` on the
+  server's unit with no private cgroup namespace is therefore honoured: the
+  budget source becomes `derived-cgroup` and the budget becomes the limit
+  (capped by `MemTotal`) minus the overhead reserve, without consulting
+  `MemAvailable`. That can be lower or higher than the budget the same host
+  derived before from `MemAvailable`. A limit on a parent
+  cgroup, with none on the topmost cgroup the server can see, gives the new
+  source `derived-cgroup-shared`. A parent's limit also feeds the memory gate,
+  so a co-tenant that uses up a shared limit closes the gate. The `host profile
+  detected` startup line gains `cgroup_memory_limit_path`, the directory the
+  limit came from. A limit above the root of a private cgroup namespace is
+  still not visible to the server.
+- **A flush that meets a retryable object-store error keeps retrying until its
+  deadline (#5664).** The data object PUT and the commit record PUT each gave up
+  after five attempts, which reset connections can use up in under two seconds,
+  and the rows acknowledged in buffered mode were dropped. The count limit is
+  gone from the defaults: the retries now end at the flush's deadline, at most
+  1 hour after its permit grant. While a fault lasts, the flushes in flight keep
+  their share of the ingest buffer, so a long fault fills it and new writes are
+  refused with a retryable error. A graceful shutdown during a fault can now run
+  until `--shutdown-timeout`; the rows it leaves are counted under the cause
+  `shutdown_overrun`. The shutdown now sends the flushes of metrics, logs and
+  spans at the same time, so a fault on one signal's prefix no longer keeps the
+  rows the others had buffered from being stored. `ravel-cli load` keeps five attempts per PUT, so a load
+  still gives up on a flush after them and not at the flush deadline.
+  `ravel-server --flush-put-retry-max-attempts` sets a count limit again, and
+  with it the loss of acknowledged buffered rows when a flush's retries run out
+  before the fault ends.
+- **An `--admin-listener` that would collide with another listener at bind is
+  refused at startup (#5673).** The check used to compare addresses for
+  equality, so `0.0.0.0:9000` beside `127.0.0.1:9000` passed it and failed
+  later as a bare bind error. Startup now also refuses the same non-zero port
+  when both addresses are of one family and either is unspecified, and accepts
+  two port 0 addresses. `start_with_admin_listener` makes the same check on
+  the listener addresses in its config before it binds anything.
+- **`ravel-cli cluster status` names a tenant's failed reads beside a failed
+  registry read (#5673).** When the maintain worker registry and a provisioning
+  record, or the listing of the tenant, could not be read in the same run, the
+  error named only the registry. It now names both, the registry first,
+  separated by `; `. The exit code is still 3.
+- **A trace lookup over `POST /api/v1/sql` with no window returns the whole
+  trace.** A statement that reads only `spans`, pins `trace_id` by an equality
+  and gives neither `start` nor `end` now resolves from time zero, as
+  `GET /api/traces/{trace_id}` does. It read the last hour before, so it
+  silently missed older spans. Its cost grows with retention, so on a large
+  tenant it can now be refused by a request budget or time out where it
+  returned partial rows before: pass `start` and `end` to bound it, or give the
+  statement its own lower bound on `start_ts`, which it then resolves from. A
+  request that gives a bound, a `trace_id IN` list of two or more distinct ids, and a
+  statement over a second table are unchanged (issue #5709).
+- **A write that mixes value kinds for one series is a client error.** A
+  metrics write that gives one series both scalar and native histogram points
+  within one shard buffer is now answered with HTTP 400 by Prometheus Remote
+  Write and with `INVALID_ARGUMENT` by OTLP/gRPC and OTAP, where they answered
+  500 and `INTERNAL`. OTLP/HTTP already answered 400. Remote Write senders
+  retry a 5xx, so a batch that itself carries both kinds could block a sender's
+  queue; on a 400 the sender drops the batch. What it loses is the refused
+  shard's whole part of the batch, including points of unrelated series that
+  route to that shard. That includes a batch of one kind that met the other kind
+  in the buffer, which would have been accepted after the next flush. A series
+  that changes kind between two flushes is accepted, as before, and this is now
+  documented (ADR-0716 decision 5, issue #5715).
+- **A retryable shard failure is no longer hidden by a permanent one.** When
+  several shards fail parts of one strict metrics write, the answer is now the
+  first retryable failure in shard order, or the first failure when none is
+  retryable. It was the first failure of either kind, so a client could drop a
+  batch whose points on another shard a resend could have stored. When every
+  shard answered and part of a failed metrics write was committed, the error
+  message now says so; an acknowledgement timeout and a shard that was
+  unavailable at send time still give no such sentence (#5715).
+- **`ShardOverridesSpec::default()` in the operator now gives `leadHours` 2,
+  the value an omitted field parses to, where the derived default gave 0,
+  below the minimum. A cluster's YAML was never affected (#5799).**
+
+### Added
+
+- **PromQL, labels and series audit records carry an investigation receipt.**
+  With the query audit on, the record of a PromQL instant or range query now
+  names the data objects its resolve returned, before the key-index routes
+  drop any, the pending erasures, the budgets, the cost by phase and a digest of
+  its result that does not depend on the order of the series. A labels, label
+  values or series call records the same without a result digest. A query that
+  was also sent to remote clusters names `objects.remote` in
+  `query.receipt.unknown`, because the object set covers the local cluster only.
+  Two existing values change. A query refused for partial coverage now records
+  `query.status` `error`, where it recorded `ok`, which fixes issue #5471.
+  `query.window_start_ns` and `query.window_end_ns` of a PromQL record now hold
+  the window the query read, with its lookback, range and offset, where they
+  held the times on the request. `query.window.basis` is `read` on such a
+  record. See the audit guide, "Receipt attributes" (ADR-5060 decision 8, issue
+  #5070).
+- **Flight SQL audit records carry an investigation receipt.** With the query
+  audit on, the record of a Flight SQL statement now names the data objects its
+  ticket pins (a digest and a count, in total and per table), the pending
+  erasures, the budgets, how the statement ended, and a keyed digest of the
+  first 1,000,000 rows it streamed. It takes the objects, the erasures and the
+  budgets from the ticket, so a statement that fails, or that the client
+  cancels, records them too. A stream that ends early records
+  `query.result.state` `incomplete` with the rows handed to the encoder so far, and
+  `query.outcome` `canceled` when the client dropped it. One existing value
+  changes: a Flight SQL record no longer carries `query.window_start_ns` and
+  `query.window_end_ns`, which were both `0`, and says `query.window.basis`
+  `pinned` instead. The cost, the scan strategy, the report-only budgets and
+  `result.unstable` are named in `query.receipt.unknown`. This replaces what the
+  ES|QL receipt entry says about Flight SQL records. See the audit guide,
+  "Receipt attributes" (ADR-5060 decision 8, issue #5070).
+- **SQL, PromQL, labels and series audit records name the catalog HEAD each
+  table was resolved from.** `query.objects.<table>.head` is
+  `v<format version>:<32 hex>`, each table's own value, where every record
+  named it in `query.receipt.unknown`. ES|QL, the trace lookup and the SQL an
+  MCP tool call runs record it too. It adds no store request and no memory
+  charge to a query. It is `none` when the resolve had no HEAD to use: the
+  table has none (`alerts` and `audit` are never folded, another table has none
+  before its first fold); the HEAD could not be read or decoded, or names
+  another signal; the catalog still has the HEAD cached as not found, for
+  `head_cache_ttl` (30 seconds by default) after a first fold; or the window
+  holds no ingest hour. The catalog does not tell these apart. A Flight SQL
+  record still names the field unknown, because its ticket does not carry it.
+  The records of `ravel_query_promql` and `ravel_find_labels` also carry the
+  budgets the caller named in `query.budgets.requested`, which they named
+  unknown. See the audit guide, "Receipt attributes" (ADR-5060 decision 8,
+  issue #5070).
+- **Each evaluation of an alert rule writes a query-audit record.** With the
+  query audit on, every rule query that the alert evaluator runs submits one
+  `kind = query` record with an investigation receipt, where it left no trace
+  in the trail. `query.language` is `alert:promql` or `alert:sql`, `query.id`
+  is the rule id, and the record names no subject. Under `--audit-mode
+  required` a rule whose record cannot be written is refused for that tick: it
+  writes no transition, counts on `ravel_alert_rules_failed_total` and runs
+  again on the next tick. Under `best-effort` the failure is counted and the
+  rule is evaluated. This adds at most one record per rule per tick, 1,440 per
+  rule per day at the default interval of 60 seconds, kept for
+  `--audit-retention`. In both modes the evaluator submits each record when
+  the query of its rule ends, and waits once for all the records of a tick
+  before it writes any transition (#5534). Records queued together share a
+  write of two PUT requests, up to `--audit-max-batch` of them, so a tick gets
+  longer by one or two writes for 100 rules and four or five for 1,000, not by
+  a write for each rule. On a slow store each write can take 30 seconds, which
+  can still outlast the alert lease. Because rules share a write, one failed
+  write under `required` refuses each rule whose record it held. The first
+  transition of a tick comes after the queries of all rules, so a tick that
+  runs past the publish lifetime (one hour by default) writes no transition.
+  `--audit-mode off` avoids both the records and the wait. See the audit
+  guide, "Alert rule evaluations", and the alerting guide, "Time that the
+  query audit adds" (ADR-5060 decision 8, issues #5070 and #5534).
+- **Bench only: `range_get_probe` times ranged GETs of several sizes.** The
+  tool is in `ravel-bench`, which no image ships. It reads random ranges of the
+  objects under a given key prefix through the server's S3 adapter, at a fixed
+  number of GETs in flight, and reports per range size the wall time per GET
+  and per GB, the latency of a single GET, and the HTTP attempts. It writes
+  nothing to the store (issue #5355, ADR-5480 decision 6).
+- **Bench only: `token_census --s1c` splits the index-on CPU by what
+  probe-closed parts cost (#5389).** Built with ravel-bench's `stage-timing`
+  feature, it prints per index-on run the CPU of reading probe-closed parts
+  back, the CPU of tokenizing them and staging their counts, the rest, and the
+  number of such parts. A build without the feature prints
+  `split=not_measured`.
+- **Bench only: `token_census --s1c` can set the scatter route's range workers
+  and reports every run's count-index builders (#5440).** `--range-workers
+  N|max` runs each unit as a server with ingest idle and that unit alone does,
+  on the core share of all of `--server-host-cores`, so its encode tasks are
+  that server's too. `max` is the range worker count the route derives at that
+  share, lowered by memory and by the unit's ranges; the route's spill worker
+  cap, physical cores plus one, is a different limit. A count above the share
+  is refused. One `s1c_builder_run` line per index-on run prints the workers,
+  the encode tasks, the core share, each worker's builder share in bytes, the
+  builders refused as `share_too_small` and whether the index was abandoned,
+  and one `s1c_builders` line sums them.
+- **A server can require strict acknowledgement (#5485, ADR-5479 decision
+  3).** `ravel-server --required-ingest-mode none|strict` (environment
+  `RAVEL_REQUIRED_INGEST_MODE`, default `none`). With `strict`, every OTLP and
+  OTAP request is acknowledged as strict, whatever its `x-ravel-ingest-mode`
+  header or `--default-ingest-mode` says. A request that names `buffered` is
+  accepted, not refused: it waits for object storage, returns a commit token,
+  answers `x-ravel-effective-ingest-mode: strict`, and with an idempotency key
+  on logs or traces writes the key's marker. Any other value, an empty one
+  included, refuses startup. `ravel_ingest_acknowledgements_total` gains
+  `source="required"`, which counts the requests the requirement made strict,
+  so the family renders ten series per signal instead of eight. Prometheus
+  Remote Write is unchanged, and with the default `none` so is every other
+  request.
+- **A `RavelCluster` can require strict acknowledgement, and says when nobody
+  chose a mode (#5485, ADR-5479 decisions 3 and 4).**
+  `spec.gateway.requiredIngestMode: none|strict` renders
+  `--required-ingest-mode` on the gateway Deployment. Unset, the operator
+  renders no flag and an operator upgrade changes no pod template. Set it only
+  with a `ravel-server` image that has the flag: an older one refuses to start
+  with it. The new status condition `IngestModeChosen` is on every cluster:
+  `False` with reason `BufferedByDefault` while
+  `spec.gateway.defaultIngestMode` and `spec.gateway.requiredIngestMode` are
+  both unset, `True` with reason `SetInSpec` once either is set. It does not
+  change `Available` or `Degraded`.
+- **Lost acknowledged rows are counted, in rows and by cause.** Two new
+  families render on `/metrics` for metrics, logs and traces.
+  `ravel_ingest_acknowledged_rows_lost_total{signal,cause}` counts rows that
+  were acknowledged in buffered mode and then dropped before their commit was
+  confirmed, under one of eleven causes: `retry_exhausted`, `queue_deadline`,
+  `hour_bound`, `stale_provisioning`, `input_rejected`, `gate_fault`,
+  `shutdown_residue`, `format_floor`, `compat_refused`, `shutdown_overrun` and
+  `merge_refused`. Every cause renders from zero, and each loss also writes an
+  ERROR line with the cause and the number of rows. Rows of a strict write are
+  not counted, a crash is not in it, and it is an upper bound in the cases the
+  observability guide lists. `ravel_ingest_acknowledged_rows_unwritten{signal}`
+  is a gauge of the buffered rows not yet written, the size of the crash window
+  in rows. A graceful shutdown that overruns `--shutdown-timeout` now counts the
+  rows it leaves behind, with one ERROR line per signal.
+  **The `RavelIngestAcknowledgedRowsDropped` alert changes.** It now reads the
+  new counter, by signal and cause, so it also fires for `gate_fault`,
+  `format_floor`, `compat_refused` and `merge_refused`, losses it missed
+  before, and no longer fires for a dropped flush that held only strict rows.
+  Load the new `deploy/prometheus/ravel.rules.yaml` after the servers are
+  upgraded: an older server does not render the counter. The five
+  `ravel_ingest_abandoned_*_total` counters are unchanged (ADR-5479 decision 5,
+  issue #5486).
+- **`/metrics` reports what a compaction unit did to its node (#5488).**
+  `ravel_maintain_hour_publish_lag_seconds` is a histogram, by signal, of the
+  time from the instant an ingest hour became eligible for compaction to the
+  publication of its compaction record, and the INFO line `ingest hour
+  compaction published` gives each hour's exact lag.
+  `ravel_maintain_scratch_allocated_bytes` is the scratch the scatter route's
+  units hold on disk now, `ravel_maintain_scratch_punch_calls_total` counts
+  their hole punches, `ravel_maintain_scratch_peak_bytes` and
+  `ravel_maintain_scratch_reserved_bytes` describe the last unit the route
+  built, and `ravel_maintain_unit_cpu_permit_wait_seconds` is a histogram of
+  the waits for a CPU permit. The `scatter route built the unit` line gains
+  `scratch_allocated_byte_seconds`.
+- **A logs query with a `LIMIT` opens a few objects first (#5490, #5491,
+  ADR-5480 decisions 4 and 5).** A SQL `logs` scan that a `LIMIT` can end early
+  used to open one object in every partition at once. It now holds at most 8
+  objects, of at most 64 MiB together, until one has been read to its end. An
+  object larger than that is opened alone. Every waiting partition then starts
+  at once, unless the scan applies the limit itself and has filled it.
+  `ravel-server --logs-speculative-open-requests` and
+  `--logs-speculative-open-bytes` (`RAVEL_LOGS_SPECULATIVE_OPEN_REQUESTS`,
+  `RAVEL_LOGS_SPECULATIVE_OPEN_BYTES`) set the two figures, and 0 requests
+  turns the limit off. `stats.pruning` and `EXPLAIN ANALYZE` gain
+  the opens made under the budget, their catalog bytes, the waits, and whether
+  the budget was lifted.
+- **A refused count-index listing raises an alert.** The new rule
+  `RavelMaintainCountIndexListRefused` (severity warning) in
+  `deploy/prometheus/ravel.rules.yaml` fires, by `signal` and `site`, when
+  `ravel_maintain_count_index_list_refused_total` increased in the last 30
+  minutes. The usual cause is a maintain role copied before the
+  `t/*/l/cidx/*` grants were added to `deploy/iam/maintain.json`: expired data
+  is still deleted, but retention tombstones and any count index objects stay
+  until the role is corrected. The new panel "Refused count-index listings" in
+  the Maintenance row of `deploy/grafana/dashboards-standalone/ravel.json`
+  plots the same increase. Load the rule file and import the dashboard again
+  to get them (ADR-5558 decision 5, issue #5569).
+- **`/metrics` counts ingest data PUTs and their bytes by flush trigger
+  (#5576).** Twelve families are new, by `mode` and `signal`:
+  `ravel_ingest_data_puts_by_size_total`, `_by_age_total`,
+  `_by_age_adaptive_total`, `_by_age_floor_total`, `_by_arrival_total` and
+  `ravel_ingest_data_puts_manual_total`, and the same six under
+  `ravel_ingest_data_put_bytes_`. A data object counts once, when the store
+  accepts its PUT, so a flush abandoned before that PUT, or whose PUT failed,
+  is in the `ravel_ingest_flushes_` families and not in these. The bytes are
+  the size of the object, once per object: retries, request headers and commit
+  records are not in them. An ingest process renders 36 more series, from zero
+  (ADR-5559 decision 3).
+- **`ravel-cli store inventory` reports what a bucket holds.** It lists the
+  bucket and prints objects and bytes by state, key class, age and storage
+  class, as tables or as JSON. On S3 it includes noncurrent versions and
+  incomplete multipart uploads. A figure that the listings cannot give prints as
+  not available, not as zero: held and delayed objects have no figure on any
+  backend. The total says whether it leaves out noncurrent versions or
+  incomplete uploads, in both forms. It reads, writes and deletes no object.
+  The store cost profile takes optional storage prices per GiB-month,
+  `storage_nanodollars_per_gib_month`, and the inventory prices the classes that
+  the profile names. `ravel-server` reads the same file, and one from before this
+  field refuses to start with a profile that sets it. (#5579)
+- **`ravel-cli cost ledger` prices the store requests between two scrapes of
+  `/metrics`.** It takes the two saved scrapes, a store cost profile and,
+  optionally, the JSON of `store inventory`, and prints a cost ledger as Markdown
+  or as JSON: calls, billed attempts, retries, failed calls, bytes and dollars by
+  task and operation, ingest data PUTs by flush trigger, and dollars per billion
+  rows, per 1,000 queries and per retained GiB-month. It reads files only. A
+  missing family, a repeated series or a counter that fell ends the command with
+  an error that names it, and a count that the store does not make prints as not
+  counted, not as zero. The request cost is an upper bound: attempts that the
+  provider did not bill, such as those answered with a 5xx, are priced. (#5580)
+- **`ravel-cli cost ledger --bill` joins a billing export of the bucket.** It takes
+  an AWS Data Export (CUR 2.0, hourly, with resource ids) as CSV, plain or gzip,
+  and a window of whole hours, and prints for each request tier, and for each
+  operation in it, the billed requests, the counted attempts and the difference,
+  with the dollars beside them. Billed operations that the server does not count
+  are listed by name, and `--bill-contributor` names other known requests. When
+  what is left is outside the band given for the tier, the command prints the
+  report and exits non-zero. Storage, transfer and requests on objects of a
+  storage class other than STANDARD are listed and not joined. Rows of a product
+  other than Amazon S3 are counted and not used. A window that starts before the
+  first or ends after the last Amazon S3 request row of tier 1 or 2 in the files,
+  of any bucket, a bucket with no Amazon S3 row and a currency other than USD are
+  refused. The JSON form then has `report_version` 2. Without `--bill` the output
+  is unchanged. (#5581)
+- **`ravel-cli store inventory --with-deletion-state` reports held and delayed
+  objects.** With the flag the command also reads, with GET, the records that
+  hold an object or name it for deletion. The `held` and `delayed` rows get a
+  figure, `delayed` is split at the protection horizon, and `current` leaves both
+  out. The report counts the GETs and their bytes. Objects whose record cannot be
+  read are reported as not known, with the key of the record, and the command
+  exits non-zero. The JSON form then has `report_version` 2, which
+  `ravel-cli cost ledger` accepts. Without the flag the command sends listing
+  calls only, as before. `deploy/iam/inventory.json` is a new role for the command
+  that grants listings only. `deploy/iam/inventory-deletion-state.json` adds the
+  reads that the flag needs, and with them the telemetry of every tenant. On S3 the plain object listing now carries the storage class, so a
+  role that may not list versions gets a priced report, and a storage class that
+  holds 0 bytes no longer makes the cost read as zero dollars. (#5633)
+- **Ask a server which processes maintain the deployment and who owns which
+  shard (#5651, ADR-5647).** `--admin-listener <addr>` binds a listener that
+  serves `GET /api/v1/admin/cluster` and nothing else. The answer lists the
+  maintain and query workers this process sees, live and stale, the registry
+  records it rejects and why, the maintenance units each worker owns, one
+  tenant's units with `?tenant_hash=`, and the compaction claims it holds. It
+  comes from memory and issues no object-store request. The listener is off by
+  default, is plain HTTP and takes no credential, and the answer names process
+  ids, fragment endpoints and tenant hashes: bind it to loopback or to an
+  address only operators reach. Startup refuses an address equal to another
+  listener's.
+- **See which servers form a deployment from the bucket alone (#5652,
+  ADR-5647).** `ravel-cli cluster status` lists the maintain and query workers,
+  live and stale, the registry records it rejects and why, and the compaction
+  claims, with no server running. `--tenant` adds which worker owns each shard
+  of that tenant and names its claims from the last `--claim-hours` hours.
+  `--maintain-key-file` and `--fragment-key-file` verify the records; without
+  them each record is shown as unverified. `--json` has the shape of
+  `GET /api/v1/admin/cluster`. The command writes nothing, refuses to run
+  without `--store`, and exits 3 when it could not read a section.
+- **Failed maintain heartbeats and registry reads are counted and raise
+  alerts (#5671).** `ravel_maintain_heartbeat_write_failures_total` and
+  `ravel_maintain_registry_read_failures_total` count the heartbeat ticks of a
+  maintaining process whose heartbeat write or worker registry read failed.
+  Both render from zero beside `ravel_maintain_workers_live`. Three new rules
+  in `deploy/prometheus/ravel.rules.yaml` use them and the gauge:
+  `RavelMaintainHeartbeatWritesFailing` (critical) and
+  `RavelMaintainRegistryReadsFailing` (warning) fire on three failed ticks in
+  5 minutes, and `RavelMaintainWorkersDisagree` (warning) fires when processes
+  report different live worker counts for 10 minutes.
+  `RavelMaintainWorkersNotLive` is now a warning and waits 5 minutes; it was
+  critical with no duration. The "Workers and units" panel of
+  `deploy/grafana/dashboards-standalone/ravel.json` plots both failure rates.
+  Load the rule file and import the dashboard again to get them.
+- **`/metrics` times each HTTP request sent to the object store.** The new
+  histogram `ravel_store_attempt_seconds`, by `mode`, `op` and `sent`, has one
+  observation for each request of the S3, GCS and Azure adapters, where
+  `ravel_store_latency_seconds` times a whole store call with its resends. `sent`
+  is `first`, `retry` (a resend inside the call, the requests that
+  `ravel_store_retries_total` counts) or `unknown`. Every request is timed
+  until its response headers, and a request dropped while open is observed with
+  the time it was open. A request of a put call that was open 1 s or more also
+  writes a DEBUG event, `store request slow`. (#5692)
+- **A `RavelCluster` can set the gateway's ingest buffer ceiling (#5693).**
+  `spec.gateway.maxIngestBufferBytes`, a byte count, renders
+  `--max-ingest-buffer-bytes` with its value on the gateway Deployment. The
+  schema refuses `0`, which would remove the ceiling. The default is
+  unchanged: with the field unset the operator renders no flag and the server
+  keeps its 512 MiB. A gateway reserves no memory for the ceiling, so the
+  pod's memory limit has to cover it.
+- **Bench only: `store_fault_proxy` holds, fails or drops chosen object PUTs.**
+  The tool is in `ravel-bench`, which no image ships. It is a reverse proxy
+  between a ravel-server and its GCS endpoint for the store-fault drill. Rules
+  choose PUTs by key prefix, time window, first or later send of a key, and an
+  exact seeded share. It logs each request a rule acted on and reports per rule
+  the size of its class, the held count with its bounds, and the requests
+  answered 2xx in the window (issue #5694, issue #5567).
+- **The `ravel-server` flag reference states a default for every flag (#5702).**
+  A Default cell that was blank now reads `off` for a switch, the value the
+  server resolves an omitted flag to, `derived` for one computed at run time,
+  or `none`. A new generated file, `docs/reference/ravel-server-defaults.tsv`,
+  lists the same defaults and a set of named constants, in
+  nanoseconds, bytes, counts and parts per million. The help of every flag
+  marked `derived` now says what omitting it does, `--s3-endpoint` and
+  `--azure-endpoint` included.
+- **The `ravel-cli` flag reference states a default for every argument (#5703).**
+  A Default cell that was blank now reads `off` for a switch, `required`, the
+  value the command resolves an omitted argument to, `derived` for one computed
+  at run time, or `none`. A new generated file,
+  `docs/reference/ravel-cli-defaults.tsv`, lists the same defaults and a set of named
+  loader and maintenance constants, in nanoseconds, bytes, counts and parts per
+  million. The help of every argument marked `derived` now says what omitting it
+  does, `--s3-endpoint` and `--azure-endpoint` included.
+- **The `RavelCluster` field defaults the guides state are listed in a new
+  generated file, `docs/reference/ravel-operator-defaults.tsv`, and
+  `scripts/check_docs.py` compares the guides with it (#5705).**
+- **A logs statement with `trace_id IS NOT NULL` skips the blocks that hold no
+  trace id.** A top-level `trace_id IS NOT NULL` conjunct, on either side of a
+  self-join too, prunes every block PAGE_DIR lists no `trace_id` page for, with
+  `index_trace_id` on or off. `blocks_pruned_without_trace_id` in
+  `ravel-cli sql explain --analyze` counts them. A full scan that finds its
+  first objects are read whole anyway reads the rest whole too, one request
+  each, and skips those blocks at decode. The rows returned are unchanged
+  (issue #5710).
+- **A Grafana Tempo data source can open a trace stored in Ravel (#5711).** Set
+  its URL to `http://<ravel>/tempo`. Ravel serves Tempo's echo and build-info
+  probes and its v1 and v2 trace-by-id routes there, as protobuf or JSON, on
+  both listeners, in a build with the `sql` feature. A trace request whose
+  `Accept` names `application/vnd.grafana.llm` is a 400. Search and tag routes
+  return 404. `GET /api/traces/{trace_id}` is unchanged. `docs/guides/traces.md`
+  lists what a trace read back loses against the trace sent.
+- **MCP: `ravel_correlate_signals` goes from an alert, a trace id or a service
+  to its traces and logs in one call (#5712).** It takes one episode of the
+  alert, reads the exemplars of the alert's series, looks up their traces, and
+  reads the logs that carry those trace ids. Without an exemplar it searches
+  the service's spans, errors first. The answer reports what each phase asked,
+  found and cost, why a phase was skipped, and when `max_traces` cut the traces
+  of a search. The exemplar step uses the alert rules in the answering process's
+  own `--alert-rules-file`, on the primary and the mTLS listener; a query
+  process started without that file says that the rule is not loaded and uses
+  the search. When the tenant's configuration cannot be read and the process
+  holds no earlier copy, the answer says so, reports whether logs index
+  `trace_id` as unknown and is marked incomplete. The `tools/list` descriptions
+  of `max_response_bytes`, `evidence_ref` and a few other arguments are shorter;
+  no argument changed.
+- **The catalog reads the metrics rollup formats (ADR-0118); nothing writes them
+  yet.** A catalog HEAD that names a rollup manifest is `format_version` 3, and
+  this release accepts it. The rollup part (`.rday`) and manifest (`.rroot`)
+  have codecs, and `sys/compat` knows a new family, `rollup`, which starts at 0
+  ("write nothing") and needs `catalog-head` active at 3. No query reads a
+  rollup, folds still write HEAD at version 1 or 2, and `ravel-cli compat
+  activate` refuses `catalog-head` 3 and `rollup` 1 in this release. Under a
+  HEAD that names a manifest, which this release does not produce, a fold
+  refuses to replace the HEAD. See
+  "Rolling back from HEAD version 3" in the compatibility page (issue #5729).
+- The defaults manifests under `docs/reference/` now list the catalog, ingest,
+  OTLP, maintenance, query, log segment, object store and cache defaults that
+  the guides and specs state, so the documentation gate checks those figures
+  against their constants (ADR-5696, issue #5785).
+- **`ravel-cli catalog inspect` prints the metrics rollup manifest a HEAD names
+  (ADR-0118).** The text report has a `rollups (field 14)` line, `ABSENT` when
+  HEAD names no manifest. When it names one, the report lists each day's
+  ingest-hour range and coverage digests, and each rollup part's key, hash,
+  size, series-id range, section offsets and header fields. It prints no sample
+  value and no label value. A manifest or a part that cannot be used is
+  reported with its cause and the command exits non-zero; a bad part does not
+  stop the parts after it. `--json` adds a `rollups` object or `null` and still
+  reads HEAD alone. Under a legal hold, the notice of `ravel-cli erase status`
+  now counts the rollup parts that manifest lists as named, and the command
+  fails instead of printing a count when the manifest cannot be used. No fold
+  writes a rollup manifest yet, so the line reads `ABSENT` until a release that
+  builds rollups (issue #5733).
+- **RSEG 8, the next version of the metrics segment format.** This release reads
+  RSEG 7 and 8 and keeps writing 7, so installing it changes no metrics object.
+  Version 8 adds two per-series value kinds, `DELTA_SCALAR` and
+  `DELTA_HISTOGRAM`, for delta-temporality metrics. Ingest still rejects delta
+  points, so nothing writes the new kinds yet. `ravel-cli compat activate --family
+  rseg --version 8` moves the ingest, compaction, migration and erasure writers of
+  a keyed deployment to version 8. A build before this one cannot read metrics
+  written after that, so activate only once no rollback to one is planned.
+  A query that matches a delta series is refused as unsupported, and `ravel-cli
+  segment inspect` prints the version and the kind (ADR-5698 decisions 2 and 3,
+  issue #5716).
+
+### Changed
+
+- **A stalled reader of stdout no longer blocks `ravel-server` (#5383).** The
+  server used to write each diagnostic log line on the thread that logged it,
+  so a full stdout pipe could block a thread that held ingest state. It now
+  puts lines in a bounded in-memory queue (16,384 lines, 8 MiB) that one
+  thread writes out. A line that does not fit is dropped, whatever its level,
+  and the new counter `ravel_log_lines_dropped_total` counts it. At exit the
+  server writes out the queue. The ingest drain keeps all of
+  `--shutdown-timeout`. When the shutdown used all of it and stdout is slow,
+  the process can exit up to the smaller of 1 second and a twenty-fifth of the
+  timeout after it, 1 second at the default. A SIGKILL loses the lines still queued.
+  `ravel-operator` and the query audit are unchanged (ADR-3853 F2).
+- **`ravel-server` runs compaction on low-priority threads by default
+  (#5417).** In a process that runs the maintenance loop,
+  `--maintain-unit-cpu-low-priority` is now on unless
+  `--maintain-unit-cpu-budget` is given. A logs or audit unit that the scatter
+  route builds beside ingest, held on its CPU share, runs its CPU-bound steps
+  on the `ravel-maint-cpu-N` threads under the idle scheduling policy, or at
+  nice 19 where the kernel refuses it. Under `--maintain-scratch-punch auto`,
+  still the default, such a unit no longer punches holes in the scratch it
+  releases, so up to its spill peak can stay on disk until its build ends,
+  inside the scratch need admission already reserved. Units off that pool
+  punch, or not, as before. What you see: a startup line `performance default
+  resolved` with `setting="rlog_unit_cpu_low_priority"` and why it was chosen,
+  and
+  `cpu_low_priority=true` with `scratch_punch="off"` on the `scatter route
+  built the unit` line of such a unit. **To restore the earlier behaviour, set
+  `--maintain-unit-cpu-low-priority=false`** (or
+  `RAVEL_MAINTAIN_UNIT_CPU_LOW_PRIORITY=false`) and leave the punch at `auto`.
+  A deployment that passes `--maintain-unit-cpu-budget` keeps the budget and
+  starts as before. In the runs behind the change (issue #5329), all on
+  n2d-standard-8 nodes with buffered acknowledgement, a node held 150,000 log
+  lines per second for 24 scored hours on pd-balanced and for four on local
+  SSD with no line dropped. At 160,000 it held on pd-balanced and dropped
+  123,328 lines on local SSD (cause not known, issue #5674). Nodes with fewer
+  than 8 vCPUs are not measured (ADR-3853, selected default amendment).
+- **A `LIMIT` statement on `logs` no longer reads small objects whole just to
+  plan them.** A scan with a pushed fetch or a limit hint below the catalog row
+  count of its objects at or under the plan bound now opens them without
+  planning them, however many partitions it has. Before, it did so only with at least
+  one such object per partition, so on a 16-core host, at the default 32
+  partitions, a `LIMIT 100` over 28 such objects read 260.5 MB to plan them.
+  `stats.pruning.subBoundNeeded` reports 1 for such a scan. The cost: each
+  object opened this way is decoded by one partition, so a small `LIMIT` with a
+  rare predicate over fewer such objects than partitions still reads them all
+  and no longer spreads their row groups over the partitions. Full scans,
+  aggregates and larger limits are unchanged (ADR-2677, limited-scan amendment,
+  issue #5467).
+- **A logs query with a `LIMIT` and no `ORDER BY` opens one wave of small
+  objects first (#5490, #5491, ADR-5480 first wave amendment).** This applies
+  to a SQL `logs` scan that skips the plan pass (`stats.pruning.fastPathScans`
+  counts them) and whose `LIMIT` is below the rows of the objects in the
+  query's window. Such a scan used to start with one object in each partition
+  in snapshot order. It now starts with its smallest objects, at most one in
+  each partition, and then goes on in snapshot order. The wave is as wide as
+  the smaller of `--sql-partition-count` and `--store-get-concurrency`, and the
+  scan uses it only when each of those objects is at most 4 MiB. A statement
+  such as `WHERE regexp_like(body, ...) LIMIT 100` whose match is common can
+  fill its limit from the small objects and move fewer bytes. The statement
+  may return different rows than before; a `LIMIT` without an `ORDER BY` may
+  return any rows that match. A statement that the small objects do not fill
+  reads one of them in each partition that has one, and waits for it, before
+  the objects it started with before. With
+  `--logs-speculative-open-requests 0`, `--store-get-concurrency` not below
+  the partition count, and no other scan holding those GET permits, that wait
+  is the reads of one object of at most 4 MiB. That is one GET when the object
+  is read whole. A ranged read takes a footer probe and then its ranges, and an
+  object with an `attrs_raw` page can be read again. With the default, the
+  start with at most 8 objects, in the entry for #5490, ends at the first small
+  object that is read to its end: every waiting partition starts, where a first
+  object that filled the limit would have ended the statement after at most 8
+  opens. Such a statement then reads an object in every partition at once, and
+  can take as long, and move as many bytes, as it does with
+  `--logs-speculative-open-requests 0`, or more. A tenant with a larger object
+  among those smallest sees no change. No setting turns the wave off directly,
+  and it holds with `--logs-speculative-open-requests 0` too.
+  `--sql-partition-count` and `--store-get-concurrency` set its width, and with
+  it whether that many of the smallest objects are all at most 4 MiB. Full
+  scans, `ORDER BY ts LIMIT`, statements whose `LIMIT` is at or above those
+  rows, and scans with a plan pass keep their order.
+- **`/metrics` splits the object-store counts by the task that issued them
+  (#5575).** Five `ravel_store_` families gain a `task` label, with one series
+  per operation and task, zeros included: `ravel_store_calls_total`,
+  `ravel_store_attempts_total`, `ravel_store_ok_total`,
+  `ravel_store_errors_total` and `ravel_store_bytes_total`.
+  `ravel_store_latency_seconds` keeps its labels and its series.
+  `ravel_store_attempts_total` also gains a `kind` label: `whole` and `range`
+  for `get`; `whole` and four `multipart_` kinds for `put`; `whole` for the
+  other operations. Any query, panel or rule that does not aggregate over
+  `task` now needs `sum by`, for example
+  `sum by (mode, op) (ravel_store_calls_total)`: the sums equal the series
+  rendered before, and `op` keeps its six values with unchanged meaning. Four
+  families are new, by `mode`, `op` and `task`: `ravel_store_retries_total`,
+  `ravel_store_cancelled_total`, `ravel_store_wire_bytes_sent_total` and
+  `ravel_store_wire_bytes_received_total`. In these four, a count the store
+  does not record has no series rather than a zero.
+  `ravel_store_attempts_total` is the exception: over a store that sends no
+  HTTP request, such as the memory store, it renders zeros. The `ravel_store_`
+  series with an `op` label that one process renders go from 174 to 1,405 over
+  the memory store, and to 1,603 over S3, GCS or Azure, the new
+  `ravel_store_attempt_seconds` histogram of #5692 included. The
+  shipped dashboard has a new panel, "Store attempts by task" (ADR-5559
+  decisions 1 and 2).
+- **`bench_report` splits its object-store requests by the task that issued
+  them, and the weekly real-S3 comparison fails on its counts.** The report
+  gains `requests_by_task` (calls and attempts per task and operation),
+  `verification` (the requests of a per-token and a per-receipt visibility
+  check, both charged to `harness`) and `ingest.time_to_last_ack_secs`. An
+  acknowledged token that either check cannot see now fails the run.
+  `accepted_points_per_sec` changes in all three benches (`bench_report`,
+  `ingest_bench`, `s3_e2e_bench`): it divides by the time from the start of
+  dispatch to the last acknowledgement instead of a time that included the
+  checks, and in `ingest_bench` left out the dispatch, so its figures from
+  before and after do not compare. `ingest_bench` and `s3_e2e_bench` report
+  `time_to_last_ack_secs` and `after_last_ack_secs`, and exit 1 without a
+  report when a visibility check cannot resolve an acknowledged token, where
+  they printed the failure and went on. `scripts/bench-s3-compare.py`
+  exits 1 when an exact, count or byte figure is outside its band, missing or
+  present twice, gives count bands a lower bound, and no longer takes
+  `--enforce`; latency figures stay advisory. The report's `s3_requests` and
+  modeled cost now include the requests of the second visibility check, so
+  a report from before this change and one from after differ by the harness's
+  share, not by the product's. The weekly job is expected to fail
+  against the committed envelope until it is recorded again from five runs
+  after this change (#5559).
+- **A distributed query's `stats.phases` shows each worker GET under the phase
+  the worker issued it in (#5578, ADR-5559 decision 4).** On `/api/v1/query`
+  and `/api/v1/query_range` the workers' GETs and their wire bytes used to be
+  charged to `scan` as a whole, so `scan` falls and `plan` and `probe` rise for
+  the same query. `stats.accounting` is unchanged. GETs that no known phase
+  claims, such as those of a worker built before the slice report, are in a new
+  `unattributed` entry, present only when it is not zero. A new
+  `stats.timings.fanout.ledger` gives what the phases leave out: the GETs and
+  bytes of the workers' record reads, and the number of slices that were
+  unreported, retried, lost or cancelled. Log and span slices now send a slice
+  report too. The audit receipt and the MCP `budget.actual.phases` read the
+  same split, so their plan, probe and scan figures move too; they have no
+  `unattributed` entry, and such GETs stay in their `scan`. The query
+  diagnostic record carries both, and its guaranteed
+  minimum of listed slices within 16 KiB is 4, from 5.
+- **`ravel_store_attempts_total` counts two kinds of request it missed
+  (#5584).** On Azure, the account check the store makes at each start now
+  counts as `get` attempts that belong to no `get` call: one, or two when the
+  first answer does not carry the `x-ms-is-hns-enabled` header, and one more
+  for each retry. On every store, the
+  requests of an upload driven part by part through the store's multipart
+  interface now count as `put` attempts; no server path uses that interface
+  today, so only tools built on the store see this one. No other count on
+  `/metrics` changes (ADR-5559 decision 2).
+- **The server's store series on `/metrics` carry the task that issued each
+  call (#5594).** `ravel-server` tags the store handle of every subsystem, so
+  the `task` label of the `ravel_store_` families reads `ingest`, `compaction`,
+  `maintenance`, `fold`, `resolve`, `plan`, `probe`, `scan` or `control`, and
+  `unattributed` is expected to be zero, where until now nearly every call
+  counted under it. The catalog's LISTs and GETs for a query count under
+  `resolve`. The sums over `task` do not change (ADR-5559 decision 1).
+- **`ravel-cli` counts its object-store calls by task (#5607).** Each command
+  tags its store handle with the task that issues the calls, as `ravel-server`
+  does (ADR-5559 decision 1). The reports of `catalog fold`, `maintain backlog`
+  and `maintain copy-census` gain `store_calls_by_task`: the calls of each
+  task, split by operation, as a key of the `--json` report and as lines of the
+  text report. No existing field changes. The `maintain` commands that only
+  read count under `harness`, those that write under `maintenance`, with their
+  bucket compactions under `compaction`.
+- **A query's S3 request count includes the catalog requests that never
+  answered (#3976).** The catalog used to add a request to the query's
+  accounting when the request returned, so one that a deadline or a
+  cancellation dropped in flight was missing. It now adds the request when it
+  issues it. A request that returned, with an answer or an error, counts once, as
+  before. A tenant sees the change in its usage records: the record of a query
+  that failed, timed out or was cancelled takes the counts as they stood when
+  the query ended, so it can now include the catalog requests that were in
+  flight. The record of a completed query is unchanged.
+- **The strict-mode advice names storage outages, not only crashes (#5664).**
+  Buffered acknowledgement, the default, can lose acknowledged rows when object
+  storage fails for long enough that a flush gives up, with no crash. The
+  guides, the `--default-ingest-mode` help, the `RavelCluster` field description
+  and the startup log line now say that strict is the setting for no
+  acknowledged loss in a crash or a storage outage. No behavior changes.
+- **The catalog sweep and the erasure completion check read the rollup
+  manifest a catalog HEAD names.** The sweep keeps the manifest and every
+  `.rday` part it lists, and deletes `.rday` and `.rroot` objects nothing
+  names once they are older than the protection horizon. Under a manifest it
+  cannot use it deletes nothing for that tenant and signal, and its WARN line
+  names the cause. A selective erasure's `.done` waits while the manifest
+  lists a day that is stale over a bucket the request rewrote, or cannot be
+  read, also after the sweep has deleted the inputs the rewrite superseded. A
+  request with a rewrite and none of those inputs left now also waits while the
+  catalog HEAD cannot be read. Such a request counts on
+  `ravel_maintain_erasure_requests_blocked_by_head`, and a WARN line gives the
+  cause, `stale_rollup_day`, `rollup_manifest_unreadable` or
+  `catalog_head_unreadable`. No fold writes a
+  HEAD that names a manifest yet, so in a running deployment only the wait on an
+  unreadable HEAD, and one HEAD read per pass for such a request, are new
+  (ADR-0118 decision (d) rule 5, ADR-4747 metrics rollup amendment, issue
+  #5730).
+
 ## [0.40.0] - 2026-12-25
 
 **Upgrade: `ravel-server` builds and reads the logs count index by default

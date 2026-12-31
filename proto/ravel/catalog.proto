@@ -131,13 +131,22 @@ message DeclaredColumnMinMax {
 }
 
 message SnapshotHead {
-  uint32 format_version = 1;  // 1
+  // A function of the content (head_format_version_for): 3 exactly when
+  // rollups (field 14) is present, else 2 when a part ref carries a retired
+  // hour, else 1.
+  uint32 format_version = 1;
   bytes tenant_hash = 2;      // 16
   uint32 signal = 3;
   uint32 shard_count = 4;
   uint32 watermark_hour = 5;  // max over parts
   repeated SnapshotPartRef parts = 6;
-  bytes folder_id = 7;      // 16; UUIDv4 per folder process start
+  // 16 bytes. A fold writes one UUIDv4 per folder process start and a new
+  // created_unix_ns; a write that only names rollups (field 14) keeps
+  // created_unix_ns and writes a fresh UUIDv4 for each CAS attempt. Every
+  // writer has to make HEAD's bytes new: on a store that derives versions
+  // from content, equal bytes bring an earlier version back, and a stale fold
+  // then wins its CAS (ADR-4747). No reader decides on the value.
+  bytes folder_id = 7;
   sint64 created_unix_ns = 8;  // informational
   // Additive, phase P5a. Absent when no
   // postings index has been built yet, or when the last fold's postings
@@ -165,6 +174,19 @@ message SnapshotHead {
   // longer publishes this object at any size; per-part statistics live at
   // SnapshotPartRef.column_stats (field 7) instead. Never reused.
   reserved 13;
+  // The rollup manifest of this HEAD edition (ADR-0118 decision (a)).
+  // Absent means no rollup is named. A HEAD that carries it is
+  // format_version 3, one that does not is 1 or 2, and validate_head refuses
+  // any other pairing.
+  SnapshotRollupRef rollups = 14;
+}
+
+// Reference to a rollup manifest (RRM1 envelope, `.rroot`), at
+// SnapshotHead.rollups (field 14).
+message SnapshotRollupRef {
+  string key = 1;    // full object key of the manifest
+  bytes blake3 = 2;  // 32, of the manifest's full bytes
+  uint64 size = 3;
 }
 
 message SnapshotPartRef {
@@ -198,8 +220,8 @@ message SnapshotPartRef {
   // ingest_hour_bucket is listed here. Strictly ascending, each inside
   // [min_hour, watermark_hour]. Written only on a sealed part that carries
   // key_index leaves; a HEAD with any part carrying a non-empty list is
-  // format_version 2, one with none is 1 (docs/catalog-and-mvcc.md
-  // "Retired hours").
+  // format_version 2, or 3 when the HEAD also names a rollup manifest
+  // (docs/catalog-and-mvcc.md "Retired hours", "Rollup objects").
   repeated uint32 retired_hours = 9;
 }
 
@@ -388,4 +410,71 @@ message DerivedIndexHeader {
   uint32 tokenizer_rules = 9;   // ravel_codec::tokenizer::TOKENIZER_ID.rules
   bytes tokenizer_tables = 10;  // 16, TOKENIZER_ID.tables
   bytes objects_digest = 11;    // 32, blake3 of the OBJECTS section's bytes
+}
+
+// Header of a rollup manifest (RRM1 envelope, `.rroot`), under the
+// envelope's header_crc32c (ADR-0118 decision (a)). Layout and validation:
+// docs/catalog-and-mvcc.md, "Rollup objects".
+message RollupManifestHeader {
+  uint32 format_version = 1;      // 1; must match envelope version
+  bytes tenant_hash = 2;          // 16
+  uint32 signal = 3;              // metrics
+  uint32 resolution_seconds = 4;  // 3600 in version 1
+  uint32 day_count = 5;           // length of RollupManifestBody.days
+}
+
+// Body of a rollup manifest, under the envelope's body_crc32c.
+message RollupManifestBody {
+  repeated RollupDayEntry days = 1;  // strictly ascending by day
+}
+
+// One UTC event day a rollup manifest names.
+message RollupDayEntry {
+  uint32 day = 1;  // unix days
+  // 24 entries of 32 bytes, one per event hour of the day in order: the
+  // blake3 of that hour's sorted source list (RollupHourSources).
+  repeated bytes coverage_digests = 2;
+  uint32 min_ingest_hour = 3;  // unix hours, both inclusive
+  uint32 max_ingest_hour = 4;
+  repeated RollupPartEntry parts = 5;  // ascending, disjoint series-id ranges
+}
+
+// One `.rday` part of a day, with the ranges a reader GETs.
+message RollupPartEntry {
+  string key = 1;     // full object key of the part
+  bytes blake3 = 2;   // 32, of the part's full bytes
+  uint64 size = 3;
+  uint32 format_version = 4;  // the part's envelope version
+  bytes first_series_id = 5;  // 16, inclusive
+  bytes last_series_id = 6;   // 16, inclusive
+  uint64 dictionary_offset = 7;  // from the object start
+  uint64 dictionary_len = 8;     // section checksum included
+  uint64 row_index_offset = 9;   // where the dictionary section ends
+  uint64 row_index_len = 10;     // section checksum included
+}
+
+// Header of a rollup part (RRD1 envelope, `.rday`), under the envelope's
+// header_crc32c. Layout and validation: docs/catalog-and-mvcc.md, "Rollup
+// objects".
+message RollupPartHeader {
+  uint32 format_version = 1;      // 1; must match envelope version
+  bytes tenant_hash = 2;          // 16
+  uint32 signal = 3;              // metrics
+  uint32 day = 4;                 // unix days
+  uint32 resolution_seconds = 5;  // 3600 in version 1
+  uint32 series_count = 6;
+  bytes first_series_id = 7;      // 16
+  bytes last_series_id = 8;       // 16
+  uint64 dictionary_len = 9;      // the three sections follow header_crc32c
+  uint64 row_index_len = 10;      // in this order with no gap
+  uint64 rows_len = 11;
+  uint32 min_ingest_hour = 12;    // unix hours, both inclusive
+  uint32 max_ingest_hour = 13;
+  repeated RollupHourSources hour_sources = 14;  // 24, one per event hour
+}
+
+// The snapshot entries one event hour of a rollup was computed from.
+message RollupHourSources {
+  // SnapshotEntry.content_hash of each, 32 bytes, strictly ascending.
+  repeated bytes content_hash = 1;
 }

@@ -9,12 +9,20 @@
 //! engine can still implement this trait; only the materialization strategy
 //! changes, not the contract.
 
+use ravel_segment::merge::TemporalityRuns;
 use ravel_types::{LabelSet, Sample};
 use regex::Regex;
 
 use crate::histogram::FloatHistogram;
+use crate::hour_stats::{HourFault, HourSource};
 
-/// One matched series: its label set and samples.
+/// One matched series: its label set and samples, with the temporality of each
+/// sample ([`Self::temporality`]).
+///
+/// One series can hold cumulative and delta samples in one window (ADR-5698
+/// decision 8). It is still one entry with one label set: its samples stay in
+/// one vector sorted by timestamp, and at a timestamp holding both, the
+/// cumulative sample comes before the delta one.
 ///
 /// `samples` MUST be sorted ascending by [`Sample::ts_ns`]. Implementors are
 /// responsible for the sort; the evaluator relies on it (binary search) and
@@ -52,7 +60,8 @@ use crate::histogram::FloatHistogram;
 /// the window held any.
 /// Instant selection still applies the tie rule above: `pick_sample` picks
 /// one sample per series at the selected timestamp regardless of why the
-/// samples it is choosing among share that timestamp.
+/// samples it is choosing among share that timestamp, except that it does not
+/// choose between a cumulative and a delta sample.
 ///
 /// Regardless of which case applies, `samples` MUST be sorted ascending by
 /// `ts_ns` by the time it reaches the evaluator (the sort MUST be stable
@@ -63,6 +72,42 @@ use crate::histogram::FloatHistogram;
 pub struct SeriesData {
     pub labels: LabelSet,
     pub samples: Vec<Sample>,
+    temporality: TemporalityRuns,
+}
+
+impl SeriesData {
+    /// A series none of whose samples is delta.
+    pub fn cumulative(labels: LabelSet, samples: Vec<Sample>) -> Self {
+        Self::with_temporality(labels, samples, TemporalityRuns::cumulative())
+    }
+
+    /// A series whose sample at index `i` has temporality `temporality.at(i)`.
+    pub fn with_temporality(
+        labels: LabelSet,
+        samples: Vec<Sample>,
+        temporality: TemporalityRuns,
+    ) -> Self {
+        SeriesData {
+            labels,
+            samples,
+            temporality,
+        }
+    }
+
+    /// Which samples are delta, by index into `samples`.
+    pub fn temporality(&self) -> &TemporalityRuns {
+        &self.temporality
+    }
+
+    /// This series with only the samples in `range`, each keeping its
+    /// temporality. `range` must lie inside `samples`.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            labels: self.labels.clone(),
+            temporality: self.temporality.slice(range.clone()),
+            samples: self.samples[range].to_vec(),
+        }
+    }
 }
 
 /// One native-histogram sample: an event timestamp paired with a native
@@ -80,17 +125,52 @@ pub struct HistogramSample {
 /// One matched native-histogram series: its label set and histogram samples,
 /// the histogram counterpart of [`SeriesData`]. Kept a separate type,
 /// and surfaced through a separate [`SeriesSource::query_histograms`] method,
-/// rather than widening [`SeriesData`]: `SeriesData`'s two-field shape is a
-/// struct literal in `ravel-query`'s merge path, so adding a field there would
-/// be a cross-crate breaking change, whereas a new type and a defaulted trait
-/// method are additive.
+/// rather than widening [`SeriesData`], so a scalar-only source implements
+/// nothing for it.
 ///
-/// `samples` MUST be sorted ascending by `ts_ns`, the same contract
+/// `samples` MUST be sorted ascending by `ts_ns`, and a cumulative and a delta
+/// histogram at one timestamp are ordered cumulative first, the same contract
 /// [`SeriesData`] carries.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistogramSeriesData {
     pub labels: LabelSet,
     pub samples: Vec<HistogramSample>,
+    temporality: TemporalityRuns,
+}
+
+impl HistogramSeriesData {
+    /// A series none of whose samples is delta.
+    pub fn cumulative(labels: LabelSet, samples: Vec<HistogramSample>) -> Self {
+        Self::with_temporality(labels, samples, TemporalityRuns::cumulative())
+    }
+
+    /// A series whose sample at index `i` has temporality `temporality.at(i)`.
+    pub fn with_temporality(
+        labels: LabelSet,
+        samples: Vec<HistogramSample>,
+        temporality: TemporalityRuns,
+    ) -> Self {
+        HistogramSeriesData {
+            labels,
+            samples,
+            temporality,
+        }
+    }
+
+    /// Which samples are delta, by index into `samples`.
+    pub fn temporality(&self) -> &TemporalityRuns {
+        &self.temporality
+    }
+
+    /// This series with only the samples in `range`, each keeping its
+    /// temporality. `range` must lie inside `samples`.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            labels: self.labels.clone(),
+            temporality: self.temporality.slice(range.clone()),
+            samples: self.samples[range].to_vec(),
+        }
+    }
 }
 
 /// Prometheus label-matcher operator. `Re`/`Nre` carry the compiled,
@@ -226,6 +306,11 @@ pub enum SourceError {
     /// message names no label value.
     #[error("series source error: a selector fetched as a pushed aggregation has no raw samples")]
     PushedSelectorHasNoRawSource,
+    /// An [`HourSource`] said yes and gave an answer that breaks its contract
+    /// (ADR-0118). The evaluator does not read raw samples in its place, since
+    /// they may not have been fetched.
+    #[error("series source error: hour segments cannot answer the window: {0}")]
+    Hours(#[from] HourFault),
 }
 
 /// Storage abstraction queried by [`crate::eval::Evaluator`]. See the module
@@ -284,6 +369,10 @@ pub trait SeriesSource: Send + Sync {
     /// further aggregate (e.g. `count(count_over_time(...))`) never sees a
     /// phantom zero-valued series.
     ///
+    /// A count has no temporality, so an implementor holding a delta sample of
+    /// any matched series returns `None`: evaluation then reads the samples,
+    /// and gives a window that holds both temporalities no value.
+    ///
     /// `Ok(None)` means "no precomputed answer available for this call, fetch
     /// and reduce normally" and is the ONLY way to request the fallback; it
     /// is never used to mean "I tried and failed." `Err` is reserved for an
@@ -304,5 +393,17 @@ pub trait SeriesSource: Send + Sync {
         _end_ns: i64,
     ) -> Result<Option<Vec<(LabelSet, u64)>>, SourceError> {
         Ok(None)
+    }
+
+    /// This source as one that answers range functions from hour segments
+    /// (ADR-0118), or `None`, the default, when it only holds raw samples.
+    ///
+    /// The evaluator calls this at most once each time it evaluates a function
+    /// call, and not inside a subquery. It does so before it looks at the call, so it should cost no
+    /// more than a field read. With `None` nothing else changes. With `Some`,
+    /// [`HourSource::hours`] is asked for the calls the exact acceleration
+    /// matrix serves, and may still say no to each.
+    fn hour_source(&self) -> Option<&dyn HourSource> {
+        None
     }
 }

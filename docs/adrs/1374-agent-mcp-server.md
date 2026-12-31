@@ -178,7 +178,8 @@ amendment below.
 | `ravel_analyze_timeseries` | `change_point` or `summary` over a PromQL range result. The output says "heuristic", the minimum point count, and if it was downsampled | `analytics.rs::run` through the service layer, which adds admission |
 
 Phase 2 tools: `ravel_compare_windows` and `ravel_correlate_signals`
-(exemplar to trace to logs, exact ids only).
+(exemplar to trace to logs, exact ids only). The correlate-signals amendment
+below records that the second has shipped.
 
 Rejected tool candidates: `ravel_find_metrics` and `ravel_find_label_values`
 (merged into `ravel_find_labels`), `ravel_read_result` (a cursor lives on the
@@ -975,7 +976,8 @@ ADR-3331 decision 10 adds a second catalog, `agents_tool_catalog()` in
 They join `tools/list` after the nine tools of D2 only when the server is
 built with both the `mcp` and `agents` features and run with both `--mcp`
 and `--agents`. In every other build or run, `tools/list` is the D2 catalog
-byte for byte.
+byte for byte. (The correlate-signals amendment below adds a tenth query
+tool, after which the six come.)
 
 D2 changes in two places:
 
@@ -1075,8 +1077,10 @@ was 15,972 bytes with the nine tools and 23,861 bytes with all fifteen.
 Since the analyze-timeseries amendment below it was 16,297 bytes with the
 nine tools and 24,186 bytes with all fifteen. Since the search-logs
 amendment below it was 16,058 bytes with the nine tools and 23,947 bytes
-with all fifteen, and since the span-tree amendment below it is 16,177
-bytes with the nine tools and 24,066 bytes with all fifteen, against the
+with all fifteen, since the span-tree amendment below it was 16,177
+bytes with the nine tools and 24,066 bytes with all fifteen, and since the
+correlate-signals amendment below it is 17,011 bytes with the ten query tools
+and 24,462 bytes with all sixteen, against the
 24,576-byte budget; both
 figures are pinned in
 `crates/ravel-mcp/src/catalog.rs` and
@@ -2294,3 +2298,32 @@ crates, so a change to one has to change the other with it, and that test
 fails when they differ. The cursor's encoding and `CURSOR_VERSION` do not
 change, and the audit record grants nothing: it holds neither a cursor nor
 the object list.
+
+## Amendment (2026-12-30, #5712): the correlate-signals amendment, one Phase 2 tool ships under ADR-5697
+
+<!-- amendment-applies: sections="D2. Nine tools, three resources, two prompts|Amendment (2026-10-29): Ravel Agents write tools (ADR-3331 decision 10)|Amendment (2026-11-02): a Parquet explain names its unbounded figures and does not refuse" pointer="correlate-signals amendment" -->
+
+`ravel_correlate_signals`, which D2 lists as Phase 2, ships as the tenth query
+tool, after `ravel_analyze_timeseries` in `tools/list`. ADR-5697 decision 7
+and its amendments define it. `ravel_compare_windows` stays in Phase 2. The
+six Ravel Agents tools now follow ten query tools, and without them
+`tools/list` is those ten.
+
+1. It is wider than D2's line for it. It starts from an alert, a trace id or
+   a service. Without an exemplar trace id it searches the service's spans,
+   and the answer says that it searched.
+2. It makes several service calls under one deadline and one budget, and
+   writes one audit record per call under one `query.id`. It holds one
+   admission permit at a time. The caller's budgets are binding on each call,
+   as D6 has it: the exemplar read refuses at what the reads before it left
+   of `max_store_requests`, `max_bytes_scanned` and `max_segments`. Bytes are
+   checked before each segment, so the last segment fetched can pass that
+   limit, and the read then fails. The logs describe is no such read: it
+   resolves no catalog, and the ADR-5697 amendment states its one uncounted
+   request.
+3. It mints no cursor. Its result is a summary of four bounded reads, and
+   its next steps name the tool that pages each of them.
+4. `tools/list` moves from 16,177 to 17,011 bytes with the query tools and
+   from 24,066 to 24,462 bytes with the agents tools, under the unchanged
+   24,576-byte budget. Repeated argument descriptions were shortened to make
+   room; every parameter and stated limit is still listed.

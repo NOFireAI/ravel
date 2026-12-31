@@ -72,9 +72,9 @@ that happened, whether or not the shard still trips now.
 A trip means that both of these conditions held on that pass:
 
 - The pass found at least `orphan_breaker_min_count` orphan candidates
-  (default 50).
+  (default 50<!-- pin: const:gc.orphan_breaker_min_count -->).
 - The candidates were more than `orphan_breaker_max_ratio` of the shard's
-  listed L0 objects (default 10%).
+  listed L0 objects (default 10%<!-- pin: const:gc.orphan_breaker_max_ratio -->).
 
 The pass deleted nothing and halted. The other two sweep rules,
 superseded-input and unreferenced-L1, still ran. They are anchored on durable
@@ -93,7 +93,7 @@ missing:
   objects.
 - **Partial restoration.** You restore some of the missing records and the
   remaining count falls below the floor. 55 orphans trips. If you restore 6,
-  49 remain, under the default floor of 50. The next pass does not trip and
+  49 remain, under the default floor of 50<!-- pin: const:gc.orphan_breaker_min_count -->. The next pass does not trip and
   deletes the other 49 before you restore them.
 
 Relying on the breaker to hold a shard open until every record is back is
@@ -144,8 +144,8 @@ breaker tripped.
 "Most recent pass" means the most recent pass that ran the orphan rule:
 
 - Orphan candidate selection runs on the full-sweep cadence
-  (`interior_reverify_ns`, default 6 h), not on every maintain tick (default
-  300 s).
+  (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->), not on every maintain tick (default
+  300 s<!-- pin: server:--maintain-interval-secs -->).
 - The ticks in between skip the rule and report nothing about orphans. They
   leave the gauge unchanged and do not reset it to zero.
 - The gauge is refreshed once per full-sweep interval, so a value can be up
@@ -174,12 +174,12 @@ reports the L0 record count of that bucket against what is present.
 nothing.
 
 **Action.** Investigate before `grace + max_flush_lifetime` elapses (25 h on
-the defaults: 24 h plus 1 h). If records are missing, follow
+the defaults: 24 h <!-- pin: const:gc.grace --> plus 1 h<!-- pin: server:--gc-max-flush-lifetime -->). If records are missing, follow
 [commit records were deleted out of band](#commit-records-were-deleted-out-of-band).
 
 Twelve hours is approximately half the grace window. One normal
 abandoned-flush cleanup between passes does not page, and real loss alarms
-with hours to spare. Twelve hours is also longer than the default 6 h
+with hours to spare. Twelve hours is also longer than the default 6 h <!-- pin: server:--maintain-interior-reverify -->
 full-sweep interval that refreshes the gauge, so a sustained alert window
 always spans at least one orphan pass. If you raise `interior_reverify_ns`,
 keep the alert window longer than it, or the window can close on a single
@@ -212,7 +212,7 @@ against the repair:
 - After the orphan grace horizon, the sweeper moves the objects out of the
   live keyspace to a `quarantine/` prefix. `commit reconstruct` does not look
   there.
-- After `quarantine_horizon_ns` (default 7 days), a second reaper deletes the
+- After `quarantine_horizon_ns` (default 7 days<!-- pin: const:gc.quarantine_horizon -->), a second reaper deletes the
   quarantine copy. The object is then gone permanently.
 
 `ravel-cli commit reconstruct` does the recovery. It rebuilds the commit
@@ -310,7 +310,7 @@ tell this case apart from data that was never written.
 
 **Symptom.** An OTLP or OTAP export returns 2xx with no
 `x-ravel-commit-token` header, and a query right after it does not see the
-data. The data appears later, at the default flush settings up to about 40 s
+data. The data appears later, at the default flush settings up to about 40 s <!-- pin: server:--max-flush-delay-idle -->
 after the write (up to 1 h with `--idle-flush-byte-floor` set).
 
 **Cause.** The request named no acknowledgement mode, so it got the server's
@@ -666,10 +666,13 @@ flag. An exported `RAVEL_S3_ACCESS_KEY` counts.
 ### mTLS listener address
 
 **Symptom.** Startup error that `--mtls-enabled` requires `--mtls-listener`,
-or that two listener addresses are equal.
+or that one listener address must not equal or overlap another.
 
 **Cause.** The mTLS resolver is installed only on its own listener, and each
-dedicated listener must bind a distinct address.
+dedicated listener must bind an address of its own. `0.0.0.0:9000` overlaps
+`127.0.0.1:9000`, because the first takes the port on every IPv4 address. See
+[the dedicated fragment listener](deployment.md#the-dedicated-fragment-listener)
+for the rule.
 
 **Confirm.** The error names the flags and the colliding address.
 
@@ -1106,7 +1109,9 @@ units, so two processes can work on one unit.
   different maintaining process, or run
   `ravel-cli cluster status --maintain-key-file <path>`. The failing process
   shows as `stale`, or is absent once its key was deleted. Do not ask the
-  failing process: it lists itself as live.
+  failing process: it lists itself as live. When the registry reads of the
+  other process fail as well, its `maintain_workers` section is `degraded` and
+  can still list the failing process as `live`.
 
 **Action.** Check the write grant of the maintain role on
 `sys/maintain/workers/`, then the reachability of the store. The next
@@ -1120,15 +1125,76 @@ ticks keep their pace and the alert fires. A store that hangs, or answers
 slowly, can hold one call for up to about 200 s. A process can then finish
 fewer than three failed ticks in five minutes, and neither this alert nor
 `RavelMaintainRegistryReadsFailing` fires for as long as the store behaves that
-way. Check `ravel_store_reachable` as well. Its probe reads `sys/tenancy`, so it
+way. `RavelMaintainHeartbeatStale` covers that case: it reads the age of the
+last successful write, which grows while a call is in flight; see
+[heartbeat is stale](#heartbeat-is-stale). It does not cover a process whose
+`/metrics` is not scraped at all, because it then has no sample to compare.
+`RavelMaintainWorkersDisagree` does not cover it when the whole store hangs:
+every process then keeps its last live set, and the counts stay equal.
+Check `ravel_store_reachable` as well. Its probe reads `sys/tenancy`, so it
 does not see a fault limited to `sys/maintain/workers/`.
-[Live worker counts differ](#live-worker-counts-differ) helps when one process
-is affected; when the whole store hangs, every process keeps its last live set
-and the counts stay equal.
 
 The alert counts any three failed ticks in five minutes, not three in a row.
 Failures that alternate with successful writes raise it although no other
 process dropped this one.
+
+### Heartbeat is stale
+
+**Symptom.** `ravel_maintain_heartbeat_write_age_seconds > 180` for `1m`, the
+shipped alert `RavelMaintainHeartbeatStale` (critical).
+
+**Cause.** No heartbeat write of this process has succeeded for longer than
+the 3 minute liveness window, which is three heartbeat intervals of 60 s; no
+flag changes the interval. The gauge is the whole seconds from the heartbeat
+tick of the last successful write to the scrape. While no write has succeeded,
+it counts from the start of the heartbeat task. A failed write does not reset
+it. A maintaining process that can still read the registry drops a process
+whose record is older than the window from its live set and takes over its
+units, while this process still counts itself as live and as the owner of
+those units. When the store hangs for every process, each keeps its last live
+set and none takes over.
+
+The gauge is computed at each scrape, not by the heartbeat tick. It therefore
+also grows while a write is in flight against a store that hangs or answers
+slowly, and while the registry read of the same tick is in flight, because the
+next write waits for it. A call that hangs returns an error after up to about
+200 s, and the tick is counted as failed only then. A hanging store therefore
+gives fewer than three failed ticks in five minutes, and
+[heartbeat writes fail](#heartbeat-writes-fail) stays silent.
+
+A write that succeeds counts from the tick that started it, not from the
+moment it returned. That is the time in the record, which the other processes
+compare with their own clock.
+
+**Confirm.**
+
+- Read `increase(ravel_maintain_heartbeat_write_failures_total[5m])` for the
+  process the alert names. At 3 or more, the store answers with errors: follow
+  [heartbeat writes fail](#heartbeat-writes-fail). Below 3, a call hangs or is
+  slow, or the heartbeat task does not run. The call can be the write or the
+  registry read of the same tick.
+- Request `GET /api/v1/admin/cluster` on the `--admin-listener` address of a
+  different maintaining process, or run
+  `ravel-cli cluster status --maintain-key-file <path>`. When the fault affects
+  this process only, it shows as `stale`, or is absent once its key was
+  deleted. Do not ask the process itself: it lists itself as live.
+- A `live` row does not clear the alert when the whole store hangs. The other
+  process then answers from its last good read and still lists this one as
+  `live`. Look at the `maintain_workers` section of its answer: an `age_ns`
+  above the 60 s heartbeat interval that keeps growing, or the status
+  `degraded`, shows that the view is old. The command reads the same store, so
+  it can hang or report `store_error`.
+- Check `ravel_store_reachable`. Its probe reads `sys/tenancy`, so it does not
+  see a fault limited to `sys/maintain/workers/`.
+
+**Action.** Check the reachability and the latency of the store, then the
+write grant of the maintain role on `sys/maintain/workers/`. The next write
+that succeeds promptly brings the gauge back below the heartbeat interval and
+puts the process back in the live sets, without a restart.
+
+The alert needs a scraped gauge. A process whose `/metrics` is not scraped at
+all raises nothing here; watch the scrape itself, for example with the `up`
+series Prometheus keeps for each target.
 
 ### Registry reads fail
 
@@ -1466,7 +1532,7 @@ the key. `ravel_scrub_marker_held_ticks` climbing toward 6 precedes a
 stays nonzero.
 
 **Cause.** Buckets seal faster than they cross `min_compaction_inputs`
-(default 2), so more L0 segments pile up uncompacted than the compactor
+(default 2<!-- pin: const:compact.min_inputs -->), so more L0 segments pile up uncompacted than the compactor
 clears. A small, transient count is normal: a bucket with fewer than
 `min_compaction_inputs` records waits for its next writer flush before it can
 compact.
@@ -1475,11 +1541,11 @@ compact.
 
 - The gauge is a per-process total, summed over every tenant and shard that
   the process maintains.
-- It is republished once per maintenance cycle (default 300 s), after the
+- It is republished once per maintenance cycle (default 300 s<!-- pin: server:--maintain-interval-secs -->), after the
   cycle covers all of them. A mid-cycle scrape reads the complete total of
   the previous cycle, not a partial sum.
 - Buckets that the interior memo skipped (`interior_reverify_ns`, default
-  6 h) still contribute their last-known count. So the figure is the whole
+  6 h<!-- pin: server:--maintain-interior-reverify -->) still contribute their last-known count. So the figure is the whole
   pending population on every cycle, not only what that cycle re-read.
 - With several maintain replicas, sum the gauge across them. Each replica
   owns a disjoint share of the units.
@@ -1565,7 +1631,7 @@ another symptom in this section is present:
 **Symptom.**
 `min_over_time(ravel_maintain_retention_lag_seconds{signal=~"metrics|logs|spans"}[6h]) > 90300`
 (with a `for: 6h` in the alert). 90300 s is one `protection_horizon` on the
-defaults (25 h 5 min). Substitute your own.
+defaults (25 h 5 min<!-- pin: const:gc.default_protection_horizon -->). Substitute your own.
 
 **Cause.** The physical sweep of retention falls behind. The oldest
 expired-but-still-present bucket for the signal sat past its retention
@@ -1745,7 +1811,7 @@ What the deadline guards is physical erasure from storage.
 | Catalog resolver still serves the subject | Check for a late commit record in the bucket: see [late commit records](#late-commit-records). Otherwise inspect the bucket with `ravel-cli maintain status`. |
 | Unsealed bucket, unwritable object, or failed rewrite | The bucket open at the acknowledgement seals within 4 h 5 min on the defaults, well inside the deadline, so a request past it is held by something else. For an unwritable object see [maintenance](maintenance.md#a-log-object-an-erasure-rewrite-cannot-rewrite). For a failed rewrite, fix the error the log names. |
 | Failed `.done` write | Check the maintain role's write grant on the tenant's `del/` prefix. The pass retries every tick. |
-| HEAD blocks with no hour to refold (`refold_hours={}`) | No fold ends this wait, and it does not clear on its own. For a HEAD or snapshot part that cannot be read or is missing, [rebuild the snapshot](#rebuild-the-snapshot). For a refused chain walk, the `WARN` line names the record and the reason; the bucket stays blocked until that chain can be walked. |
+| HEAD blocks with no hour to refold (`refold_hours={}`) | Read the `cause` of the `WARN` line that names a rollup hold, if there is one: `stale_rollup_day` ends at the next fold of the pair that publishes a HEAD, and so does `rollup_manifest_unreadable` when the manifest is missing, damaged or does not decode; one from a newer build needs a build that reads it. No fold ends any other wait of this row, and it does not clear on its own. For a HEAD or snapshot part that cannot be read or is missing, [rebuild the snapshot](#rebuild-the-snapshot). For a refused chain walk, the `WARN` line names the record and the reason; the bucket stays blocked until that chain can be walked. |
 | HEAD names a superseded input (`refold_hours` not empty), or held for a newer HEAD | A fold of the pair ends both. Where a process runs the scheduled fold for the pair, check that its fold is advancing: see [catalog fold](#catalog-fold-stalled). Where none does (`--disable-fold`), run the fold yourself: `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` covering the hours of the `WARN` line containing `erasure completion blocked by catalog HEAD entries`; for a request held only for a newer HEAD, any `ravel-cli catalog fold` of the pair that publishes a new HEAD (a fold with nothing to publish leaves HEAD as it is, and the request keeps waiting). |
 | Tenant left out by the restriction | Name the tenant with `--maintain-tenant`, or give it a config record. An operator fold does not end the wait, because no pass judges the request. |
 

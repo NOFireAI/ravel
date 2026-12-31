@@ -145,7 +145,7 @@ async fn histogram_and_scalar_points_ingest_and_read_back_as_v5() {
     let loc = ravel_segment::open_from_full(&data_bytes, limits).expect("opens segment");
     assert_eq!(loc.version, SEGMENT_FORMAT_VERSION);
 
-    let entries = ravel_segment::decode_catalog_v5(&loc.footer, &data_bytes, limits)
+    let entries = ravel_segment::decode_catalog_v5(&loc.footer, loc.version, &data_bytes, limits)
         .expect("decodes catalog");
     assert_eq!(entries.len(), 2);
 
@@ -163,7 +163,7 @@ async fn histogram_and_scalar_points_ingest_and_read_back_as_v5() {
         let ts_start = range.ts_range.0 as usize;
         let ts_bytes = &data_bytes[ts_start..ts_start + range.ts_range.1 as usize];
         match entry.entry.value_kind {
-            ValueKind::Scalar => {
+            ValueKind::Scalar | ValueKind::DeltaScalar => {
                 let val_start = range.val_range.0 as usize;
                 let val_bytes = &data_bytes[val_start..val_start + range.val_range.1 as usize];
                 let mut scratch = Vec::new();
@@ -185,7 +185,7 @@ async fn histogram_and_scalar_points_ingest_and_read_back_as_v5() {
                 assert_eq!(values[0].to_bits(), 3.5_f64.to_bits());
                 saw_scalar = true;
             }
-            ValueKind::Histogram => {
+            ValueKind::Histogram | ValueKind::DeltaHistogram => {
                 let hist_start = range.hist_range.0 as usize;
                 let hist_bytes = &data_bytes[hist_start..hist_start + range.hist_range.1 as usize];
                 let samples = ravel_segment::decode_run_histogram_pages(

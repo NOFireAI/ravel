@@ -32,7 +32,10 @@ the operator renders no
 default, `buffered`: an OTLP or OTAP request without an `x-ravel-ingest-mode`
 header is answered once admitted to memory. That default costs durability. A
 gateway crash or eviction can lose acknowledged rows, at the default flush
-settings about 2 s plus the flush for a buffer with at least 256 KiB of
+settings (`--max-flush-delay` 2 s<!-- pin: server:--max-flush-delay -->,
+`--max-flush-delay-idle` 40 s<!-- pin: server:--max-flush-delay-idle -->,
+`--min-flush-bytes` 256 KiB<!-- pin: server:--min-flush-bytes -->)
+about 2 s plus the flush for a buffer with at least 256 KiB of
 estimated object bytes and about 40 s plus the flush for a smaller one. With
 `--idle-flush-byte-floor` set, a buffer below that floor can wait up to 1 h
 before its flush opens. Acknowledged rows can also be lost without a
@@ -161,14 +164,14 @@ leaves the cluster running so you can look at it.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RAVEL_KIND_CLUSTER` | `ravel-dev` | kind cluster name. All three scripts read it. |
-| `RAVEL_KIND_NODE_IMAGE` | pinned `kindest/node` | Control-plane version to test against. |
-| `RAVEL_SERVER_IMAGE` | `ravel-server:kind-dev` | Server image tag. |
-| `RAVEL_OPERATOR_IMAGE` | `ravel-operator:kind-dev` | Operator image tag. |
-| `RAVEL_SKIP_IMAGE_BUILD` | `0` | `1` skips `docker build` and uses the two tags as-is; they must already exist in the local docker daemon. This is how CI reuses the binaries `scripts/build-prebuilt-binaries.sh` builds. |
-| `RAVEL_FAKE_S3_BACKEND` | `rustfs` | `rustfs` is the only accepted value; any other value is refused before the cluster is touched. |
-| `RAVEL_TENANT_NAME` | `demo-tenant` | Tenant to provision. |
-| `RAVEL_TENANT_TOKEN` | `demo-token` | Its bearer token. |
+| `RAVEL_KIND_CLUSTER` | `ravel-dev` <!-- pin-allow: not a default of this system: the kind test scripts --> | kind cluster name. All three scripts read it. |
+| `RAVEL_KIND_NODE_IMAGE` | pinned `kindest/node` <!-- pin-allow: not a default of this system: the kind test scripts --> | Control-plane version to test against. |
+| `RAVEL_SERVER_IMAGE` | `ravel-server:kind-dev` <!-- pin-allow: not a default of this system: the kind test scripts --> | Server image tag. |
+| `RAVEL_OPERATOR_IMAGE` | `ravel-operator:kind-dev` <!-- pin-allow: not a default of this system: the kind test scripts --> | Operator image tag. |
+| `RAVEL_SKIP_IMAGE_BUILD` | `0` <!-- pin-allow: not a default of this system: the kind test scripts --> | `1` skips `docker build` and uses the two tags as-is; they must already exist in the local docker daemon. This is how CI reuses the binaries `scripts/build-prebuilt-binaries.sh` builds. |
+| `RAVEL_FAKE_S3_BACKEND` | `rustfs` <!-- pin-allow: not a default of this system: the kind test scripts --> | `rustfs` is the only accepted value; any other value is refused before the cluster is touched. |
+| `RAVEL_TENANT_NAME` | `demo-tenant` <!-- pin-allow: not a default of this system: the kind test scripts --> | Tenant to provision. |
+| `RAVEL_TENANT_TOKEN` | `demo-token` <!-- pin-allow: not a default of this system: the kind test scripts --> | Its bearer token. |
 
 ### The fake S3 backend
 
@@ -384,7 +387,7 @@ On a cluster below the floor, the operator raises a
 The floor also covers native sidecars, which a cluster under
 `storage.s3.auth: podIdentity` needs (see [Pod Identity](#pod-identity)).
 The credentials sidecar is an initContainer with `restartPolicy: Always`.
-Kubernetes' `SidecarContainers` feature is on by default since 1.29 and
+Kubernetes' `SidecarContainers` feature is on by default since 1.29 <!-- pin-allow: not a default of this system: Kubernetes, and the number is its version --> and
 stable since 1.33, so every version at or above the 1.30 floor runs it. The
 kubelet skew caveat above applies to it the same way.
 
@@ -399,75 +402,76 @@ and an Azure one in
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `spec.image` | string | required | Server image for all three Deployments. |
-| `spec.imagePullPolicy` | string | none | Standard Kubernetes values. |
-| `spec.shards` | integer | required | Feeds `--shards` to the gateway, query, and maintain from one field, so nothing can break the must-match invariant. **Immutable after creation** through a CEL rule; use `spec.shardOverrides` for per-tenant resharding. |
-| `spec.shardOverrides.leadHours` | integer | `2` | Minimum hours of lead time an override needs before its shard count takes effect, matching the resharding mechanism's activation-hour semantics. Rejected below the mechanism's own floor. |
-| `spec.shardOverrides.tenants` | map | none | Per-tenant target shard count, tenant name to integer. A target that differs from the tenant's current active shard count drives a durable `append_generation` reshard; a target equal to the current count is a no-op. Lowering a tenant's shard count is the primary operator-facing cost control, and it has costs of its own (a single-actor throughput ceiling, shard-0 concentration, coarser maintenance units) documented in [shard-overrides.md](shard-overrides.md). |
-| `spec.storage.s3.bucket` | string | required under `storage.s3` | |
-| `spec.storage.s3.region` | string | `us-east-1` | |
-| `spec.storage.s3.endpoint` | string | none | Omit for real AWS S3. Path-style addressing is always used. |
-| `spec.storage.s3.allowHttp` | boolean | `false` | Renders `--s3-allow-http` on every server container, and `RAVEL_S3_ALLOW_HTTP=true` on the store-qualification Job that runs `ravel-cli store qualify` before any server pod exists. Required when `endpoint` is a plaintext `http://` URL whose host is not loopback: no pod reaches its object store over loopback, so without it the operator refuses the cluster at render time (`Degraded`, reason `PlaintextS3Endpoint`, message naming this field) and creates no Deployment, Service, or qualify Job, rather than moving telemetry and S3 credentials across the cluster network in the clear. The same rule governs the operator's own S3 client, the one that reconciles `sys/auth` and applies `shardOverrides`. Editing this field re-runs store qualification, since it changes whether that check can reach the store. Leave unset for an `https://` endpoint and for real AWS S3. |
-| `spec.storage.s3.uploadIntegrity` | string | `crc64nvme` | `crc64nvme`, `sha256`, or `off`: the server-verified checksum every PUT carries. Renders `--s3-upload-integrity` on every server container only when it is not `crc64nvme`, which is the server's own default, and sets the same on the operator's own S3 client. Set `off` only for an endpoint that rejects the checksum header; see [Upload and read checksums](operations/configuration.md#upload-and-read-checksums). The store-qualification Job always carries the value as `RAVEL_S3_UPLOAD_INTEGRITY` and PUTs with it, so an endpoint that rejects the header fails qualification, and editing this field re-runs it. |
-| `spec.storage.s3.requestStoredChecksum` | boolean | `true` | Whether requests ask the endpoint for the checksum it stored, so full-object reads are verified. `false` renders `--s3-request-stored-checksum=false` on every server container and applies to the operator's own S3 client; every full-object read is then counted in `ravel_store_get_unverified_total`. The store-qualification Job always carries the value as `RAVEL_S3_REQUEST_STORED_CHECKSUM`, and editing this field re-runs it. |
-| `spec.storage.s3.auth` | string | `static` | Where the pods and the operator get their storage credentials. `static`: the key pair in `credentialsSecretRef`. `podIdentity`: EKS Pod Identity roles, with no key in any Secret; see [Pod Identity](#pod-identity). IRSA (web identity) is not supported. Switching modes re-runs store qualification. |
-| `spec.storage.s3.credentialsSecretRef.name` | string | required under `auth: static` | Secret with keys `accessKeyId` and `secretAccessKey`. A CEL rule refuses a `static` cluster without it. Not read under `auth: podIdentity`. |
-| `spec.storage.azure.account` | string | required under `storage.azure` | Storage account, 3 to 24 lowercase letters and digits (the CRD refuses any other shape at admission), rendered as `--azure-account` on every server container and `RAVEL_AZURE_ACCOUNT` on the store-qualification Job. The account must have hierarchical namespace disabled. See [Azure Blob Storage with workload identity](#azure-blob-storage-with-workload-identity). |
-| `spec.storage.azure.container` | string | required under `storage.azure` | Container, 3 to 63 lowercase letters, digits and single hyphens, starting and ending with a letter or digit (checked at admission), rendered as `--azure-container` and `RAVEL_AZURE_CONTAINER`. |
-| `spec.storage.azure.clientId` | string | required under `storage.azure` | Client ID (a UUID, checked at admission) of the user-assigned managed identity the pods run as, written as the `azure.workload.identity/client-id` annotation on each of the four operator-owned ServiceAccounts whose role `roleClientIds` leaves unset. Changing it rolls the pods of every tier `roleClientIds` leaves unset. |
-| `spec.storage.azure.roleClientIds.gateway`, `.query`, `.maintain`, `.qualify` | string | `clientId` | Per-role client ID (a UUID), so each role can run as its own managed identity with its own data access. Editing a tier's entry rolls that tier's pods. Editing the `qualify` entry, or `clientId` while `qualify` is unset, re-runs store qualification. |
-| `spec.tenantTokensSecretRef.name` | string | none | Secret whose keys are tenant names and whose values are bearer tokens. |
-| `spec.deploymentKeySecretRef.name` | string | none | Secret with one key, `key` (64 hex characters or 32 raw bytes): the deployment key. Enables the keyed tenant hash and `sys/auth` bearer-token reconciliation, see "`sys/auth` ownership" below. Omit to leave both off. |
-| `spec.auditTokenKeySecretRef.name` | string | none | Secret with one key, `key` (64 hex characters): the query-audit token key. Omit on a cluster with `deploymentKeySecretRef` set. See "Query-audit token key" below. |
-| `spec.gateway.replicas` | integer | `1` | |
-| `spec.gateway.resources` | object | `requests: {cpu: 100m, memory: 256Mi}`, no limits | `requests` / `limits` maps, as in a Pod spec. An explicit block replaces the default entirely rather than merging with it. |
-| `spec.gateway.fold` | object | none | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
-| `spec.gateway.maxInflightFlushes` | integer | `8` | `--max-inflight-flushes`. Per-shard cap on concurrent flushes. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`; `0` is rejected at admission. |
-| `spec.gateway.maxInflightFlushesPerTenant` | integer | none | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
-| `spec.gateway.maxIngestBufferBytes` | integer | none | `--max-ingest-buffer-bytes`, in bytes. Ceiling on what one gateway pod buffers for ingest across all tenants and signals. At the ceiling the pod refuses new writes with a retryable status (HTTP 429, gRPC `RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's estimated bytes, on the acknowledged rows a crash of that pod can lose in buffered mode. Omit to render no flag and keep the server default of 512 MiB (`536870912`). `0`, which removes the ceiling on the server, is rejected at admission. The pod's memory limit (`spec.gateway.resources.limits.memory`) has to cover the ceiling, with room for what the estimate leaves out: a gateway reserves nothing for it, and the operator does not compare the two. See [Worst-case resident memory](../ingest.md#worst-case-resident-memory). Gateway-only. `ravel-server` has had the flag since v0.9.0. The gauge `ravel_ingest_buffer_bytes_limit` on a gateway pod's `/metrics` shows the ceiling that pod runs with. |
-| `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash or a storage outage loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash or a storage outage can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
-| `spec.gateway.requiredIngestMode` | `none` or `strict` | none | `--required-ingest-mode`. With `strict`, every OTLP and OTAP request is strict, whatever its `x-ravel-ingest-mode` header or `defaultIngestMode` says: one that names `buffered` is accepted, waits for object storage, and counts against `--max-pending-strict-acks`. `none` requires nothing. Omit to render no flag; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one refuses to start and restart-loops. |
-| `spec.gateway.ingestAffinity` | object | none | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
-| `spec.gateway.ingestAffinity.enabled` | boolean | `true` | `false` deletes the rendered objects and returns to the affinity-absent render. |
-| `spec.gateway.ingestAffinity.backend` | string | `ingressNginx` | `ingressNginx` (deprecated, renders Ingress objects) or `ravelNative` (renders the `ravel-ingest-router` service). Omitting it keeps an existing CR's backend. |
-| `spec.gateway.ingestAffinity.routerImage` | string | none | The `ravel-ingest-router` image. Required under `backend: ravelNative` (a different binary from `spec.image`); unset there degrades the router with reason `RouterImageMissing`. No effect under `ingressNginx`. |
-| `spec.gateway.ingestAffinity.subsetSize` | integer | `2` | Replicas a tenant is pinned to. Two, not one, so a single replica loss does not concentrate a tenant on one process. A subset is a throughput ceiling; raise it for a high-volume tenant. |
-| `spec.gateway.ingestAffinity.key.source` | string | `authorizationHeader` | `authorizationHeader`, `header` (with `key.headerName`), `mtlsSubject`, or `canonicalTenant` (requires `backend: ravelNative`). The key must come from authentication material: Ravel resolves tenancy server-side from the credential, so a URL path carries nothing routable. |
-| `spec.gateway.ingestAffinity.ingressClassName` | string | none | Legacy `ingressNginx` only. |
-| `spec.gateway.ingestAffinity.hosts` | list | `[]` | Legacy `ingressNginx` only. Empty renders one host-less rule. |
-| `spec.gateway.ingestAffinity.tlsSecretName` | string | none | Legacy `ingressNginx` only. Renders `spec.tls`. Effectively required for OTLP/gRPC, which needs HTTP/2. |
-| `spec.gateway.ingestAffinity.grpc` | boolean | `true` | Legacy `ingressNginx` only. Also render the OTLP/gRPC Ingress. |
-| `spec.gateway.ingestAffinity.annotations` | map | `{}` | Legacy `ingressNginx` only. Extra Ingress annotations, merged before the affinity annotations. `nginx.ingress.kubernetes.io/proxy-body-size` belongs here: the ingress-nginx default of `1m` rejects larger OTLP/HTTP exports. |
-| `spec.gateway.exposure.gatewayApi` | object | none | Gateway API exposure, independent of `ingestAffinity`. Renders `HTTPRoute`/`GRPCRoute` onto an existing `Gateway` instead of Ingress objects. Fields `gatewayRef.name`/`gatewayRef.namespace`, `hostnames`, `grpc` (default true). See [ingest-affinity.md](ingest-affinity.md). |
-| `spec.query.replicas` | integer | `1` | |
-| `spec.query.resources` | object | `requests: {cpu: 200m, memory: 512Mi}`, no limits | An explicit block replaces the default entirely rather than merging with it. |
-| `spec.query.distributedQuery` | object | none | Distributed PromQL fan-out across the query replicas, on the dedicated TLS fragment listener. Omit and nothing is rendered. See "Distributed query" below. |
-| `spec.query.distributedQuery.enabled` | boolean | `false` | `true` renders the distributed-query flags, the fragment port, the four Secret mounts, and the fragment NetworkPolicy. `false` renders none of them and deletes the NetworkPolicy once the query Deployment without them has finished rolling out. |
-| `spec.query.distributedQuery.fragmentTlsSecretRef.name` | string | none | Secret with keys `tls.crt` and `tls.key`: the fragment listener's certificate and private key. Required when `enabled`. |
-| `spec.query.distributedQuery.fragmentCaSecretRef.name` | string | none | Secret with key `ca.crt`: the CA that signed every query pod's fragment certificate. May name the same Secret as `fragmentTlsSecretRef`. Required when `enabled`. |
-| `spec.query.distributedQuery.fragmentKeySecretRef.name` | string | none | Secret with key `keys`: the fragment key file. Required when `enabled`. |
-| `spec.query.distributedQuery.sqlTicketKeySecretRef.name` | string | none | Secret with key `keys`: the SQL ticket key file. Required when `enabled`. |
-| `spec.query.memoryBudgetBytes` | integer | none | Pins the memory budget of the query pods: renders `--memory-budget-bytes` with this value on the query pods only. Needs `spec.query.resources.limits.memory` of at least the budget plus 256 MiB; otherwise the operator leaves the query Deployment unchanged and reports `Degraded`. Unset, the budget derives from the memory limit. Minimum `1`. See "Pinning the query memory budget" below. |
-| `spec.query.memoryHeadroomBytes` | integer | provisional default from the budget | Memory to leave in the limit above the budget plus 256 MiB. A smaller gap reports `Degraded` with reason `QueryMemoryHeadroomLow` and still rolls the query pods. Setting it without `memoryBudgetBytes` is refused. See "Pinning the query memory budget" below. |
-| `spec.query.mcp` | object | none | Serves the MCP server at `POST /mcp` on the query pods. Omit and nothing is rendered. See "Serving MCP from the query pods" below. |
-| `spec.query.mcp.enabled` | boolean | `false` | `true` renders `--mcp` and `--mcp-allowed-origins` on the query pods only. `false` renders no MCP flag, whatever the other fields hold. |
-| `spec.query.mcp.allowedOrigins` | list of strings | `[]` | `Origin` header values `POST /mcp` accepts, each compared whole and ignoring ASCII case, rendered comma-joined into `--mcp-allowed-origins`. At least one entry is required when `enabled` is `true`. An empty entry or one containing a comma is refused. At most 64 entries of at most 1024 characters. |
-| `spec.query.mcp.maxBodyBytes` | integer | none | Renders `--mcp-max-body-bytes` when `enabled`. Unset, the server default of 1 MiB applies. Minimum `1`. |
-| `spec.maintain.enabled` | boolean | `true` | `false` deletes the maintain Deployment. `true` renders it only with `keySecretRef` set. |
-| `spec.maintain.keySecretRef.name` | string | none | Secret with key `keys`: the maintain key file, mounted and passed as `--maintain-key-file`. Required when `enabled`. See "Maintain key file" below. |
-| `spec.maintain.replicas` | integer | `1` | |
-| `spec.maintain.intervalSecs` | integer | none | `--maintain-interval-secs`. Minimum `1`: `0` is refused at admission, since the server refuses a zero interval at startup. |
-| `spec.maintain.fold.disabled` | boolean | `false` | `--disable-fold` on the maintain pods, the only Deployment the operator renders that runs the scheduled fold. Disabling it changes no query result, only its cost. It does stop the maintain pods from completing an erasure request that has a rewrite outside a bucket holding a retention tombstone: the request stays pending, its `.dreq` kept, until the catalog HEAD both names no input its rewrites superseded and is a version other than the one the maintain pods first read after they listed the rewrite. While HEAD still names such an input, a WARN line containing `no refold route` in the maintain pod logs names the hours, and the route is `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` over them. While HEAD names none but is still that first-read version, any operator fold that writes a HEAD ends the wait. Or set `disabled` back to `false`: the maintain pods' own fold then takes the hours the erasure pass queues and writes later HEADs. |
-| `spec.maintain.fold.intervalSecs` | integer | none | `--fold-interval-secs` on the maintain pods. While the maintain Deployment renders (`spec.maintain.enabled` true) and its fold runs (`spec.maintain.fold.disabled` false), the operator also passes it to the query pods as `--fold-lag-interval-secs`, so their request-budget refusals classify fold lag against the interval the maintain pods really fold on rather than the 300 s default; otherwise the query pods get no such flag. That flag requires a server image that has `--fold-lag-interval-secs`, and while that fold runs, editing this field rolls the query pods too. See "The fold-lag interval on the query pods" below. Minimum `1`: `0` is refused at admission, since the server refuses a zero interval at startup. |
-| `spec.maintain.resources` | object | `requests: {cpu: 100m, memory: 256Mi}`, no limits | An explicit block replaces the default entirely rather than merging with it. |
-| `spec.maintain.scratch.sizeGi` | integer | none | Size in GiB of the maintain pods' `scratch` `emptyDir` and of their `ephemeral-storage` request. Setting `spec.maintain.scratch` also mounts the volume and passes `--maintain-scratch-dir` and `--maintain-scratch-max-bytes` (`sizeGi` GiB in bytes). Those flags require a `ravel-server` image from a release that includes the two-level merge flags; an older image refuses the unknown flag at startup. Minimum `1`. An `ephemeral-storage` limit in `spec.maintain.resources.limits` below `sizeGi` is refused. About 3 times the largest merge unit's stored input bytes for the scatter route, which is on by default; the two-level merge it falls back to needs 1.3 times. See "Maintain scratch volume" below. |
-| `spec.maintain.scratch.mountPath` | string | `/var/lib/ravel/scratch` | Where the volume is mounted, and the value of `--maintain-scratch-dir`. |
-| `spec.gc.protectionHorizon` | string | none | `--gc-protection-horizon` on the maintain pods, a duration such as `25h5m`. It must equal the protection horizon stored in the bucket's `sys/gc`, read with `ravel-cli gc-config show`, or the maintain pods refuse to start. Unset renders no flag and the server's default applies. |
-| `spec.gc.grace` | string | none | `--gc-grace` on the maintain pods, a duration such as `24h`. It must equal the grace stored in the bucket's `sys/gc`, read with `ravel-cli gc-config show`, or the maintain pods refuse to start. Unset renders no flag and the server's default applies. |
-| `spec.retention.default` | string | none | Duration string, e.g. `30d`. |
-| `spec.retention.tenants` | map | none | Per-tenant overrides, tenant name to duration. |
-| `spec.probes.dedicatedHealthPort` | boolean | `true` | Probe the dedicated health listener on 4316 instead of the main HTTP port. Requires a server image of v0.19.0 or newer, which has `--listen-health`. Set `false` to keep probes on the main HTTP port. An existing cluster keeps its stored value; see "The dedicated health port" below. |
-| `spec.noDeclaredStatAggregates` | boolean | `false` | `true` renders `--no-declared-stat-aggregates` on the gateway and maintain pods, never on the query pods. Apply `crd.yaml` and upgrade the operator first, and set it in the same change as a server image that has the flag. See "Withholding stamp sums" below. |
+| `spec.image` | string | required <!-- pin-allow: no default: the field is required --> | Server image for all three Deployments. |
+| `spec.imagePullPolicy` | string | none <!-- pin-allow: no default: unset, Kubernetes applies its own rule --> | Standard Kubernetes values. |
+| `spec.shards` | integer | required <!-- pin-allow: no default: the field is required --> | Feeds `--shards` to the gateway, query, and maintain from one field, so nothing can break the must-match invariant. **Immutable after creation** through a CEL rule; use `spec.shardOverrides` for per-tenant resharding. |
+| `spec.shardOverrides.leadHours` | integer | `2` <!-- pin: crd:spec.shardOverrides.leadHours --> | Minimum hours of lead time an override needs before its shard count takes effect, matching the resharding mechanism's activation-hour semantics. Rejected below the mechanism's own floor. |
+| `spec.shardOverrides.tenants` | map | `{}` <!-- pin: crd:spec.shardOverrides.tenants --> | Per-tenant target shard count, tenant name to integer. A target that differs from the tenant's current active shard count drives a durable `append_generation` reshard; a target equal to the current count is a no-op. Lowering a tenant's shard count is the primary operator-facing cost control, and it has costs of its own (a single-actor throughput ceiling, shard-0 concentration, coarser maintenance units) documented in [shard-overrides.md](shard-overrides.md). |
+| `spec.storage.s3.bucket` | string | required under `storage.s3` <!-- pin-allow: no default: the field is required --> | |
+| `spec.storage.s3.region` | string | `us-east-1` <!-- pin: crd:spec.storage.s3.region --> | |
+| `spec.storage.s3.endpoint` | string | none <!-- pin-allow: no default: unset, the AWS endpoint of the region is used --> | Omit for real AWS S3. Path-style addressing is always used. |
+| `spec.storage.s3.allowHttp` | boolean | `false` <!-- pin: crd:spec.storage.s3.allowHttp --> | Renders `--s3-allow-http` on every server container, and `RAVEL_S3_ALLOW_HTTP=true` on the store-qualification Job that runs `ravel-cli store qualify` before any server pod exists. Required when `endpoint` is a plaintext `http://` URL whose host is not loopback: no pod reaches its object store over loopback, so without it the operator refuses the cluster at render time (`Degraded`, reason `PlaintextS3Endpoint`, message naming this field) and creates no Deployment, Service, or qualify Job, rather than moving telemetry and S3 credentials across the cluster network in the clear. The same rule governs the operator's own S3 client, the one that reconciles `sys/auth` and applies `shardOverrides`. Editing this field re-runs store qualification, since it changes whether that check can reach the store. Leave unset for an `https://` endpoint and for real AWS S3. |
+| `spec.storage.s3.uploadIntegrity` | string | `crc64nvme` <!-- pin: crd:spec.storage.s3.uploadIntegrity --> | `crc64nvme`, `sha256`, or `off`: the server-verified checksum every PUT carries. Renders `--s3-upload-integrity` on every server container only when it is not `crc64nvme`, which is the server's own default, and sets the same on the operator's own S3 client. Set `off` only for an endpoint that rejects the checksum header; see [Upload and read checksums](operations/configuration.md#upload-and-read-checksums). The store-qualification Job always carries the value as `RAVEL_S3_UPLOAD_INTEGRITY` and PUTs with it, so an endpoint that rejects the header fails qualification, and editing this field re-runs it. |
+| `spec.storage.s3.requestStoredChecksum` | boolean | `true` <!-- pin: crd:spec.storage.s3.requestStoredChecksum --> | Whether requests ask the endpoint for the checksum it stored, so full-object reads are verified. `false` renders `--s3-request-stored-checksum=false` on every server container and applies to the operator's own S3 client; every full-object read is then counted in `ravel_store_get_unverified_total`. The store-qualification Job always carries the value as `RAVEL_S3_REQUEST_STORED_CHECKSUM`, and editing this field re-runs it. |
+| `spec.storage.s3.auth` | string | `static` <!-- pin: crd:spec.storage.s3.auth --> | Where the pods and the operator get their storage credentials. `static`: the key pair in `credentialsSecretRef`. `podIdentity`: EKS Pod Identity roles, with no key in any Secret; see [Pod Identity](#pod-identity). IRSA (web identity) is not supported. Switching modes re-runs store qualification. |
+| `spec.storage.s3.credentialsSecretRef.name` | string | required under `auth: static` <!-- pin-allow: no default: the field is required under auth static --> | Secret with keys `accessKeyId` and `secretAccessKey`. A CEL rule refuses a `static` cluster without it. Not read under `auth: podIdentity`. |
+| `spec.storage.azure.account` | string | required under `storage.azure` <!-- pin-allow: no default: the field is required --> | Storage account, 3 to 24 lowercase letters and digits (the CRD refuses any other shape at admission), rendered as `--azure-account` on every server container and `RAVEL_AZURE_ACCOUNT` on the store-qualification Job. The account must have hierarchical namespace disabled. See [Azure Blob Storage with workload identity](#azure-blob-storage-with-workload-identity). |
+| `spec.storage.azure.container` | string | required under `storage.azure` <!-- pin-allow: no default: the field is required --> | Container, 3 to 63 lowercase letters, digits and single hyphens, starting and ending with a letter or digit (checked at admission), rendered as `--azure-container` and `RAVEL_AZURE_CONTAINER`. |
+| `spec.storage.azure.clientId` | string | required under `storage.azure` <!-- pin-allow: no default: the field is required --> | Client ID (a UUID, checked at admission) of the user-assigned managed identity the pods run as, written as the `azure.workload.identity/client-id` annotation on each of the four operator-owned ServiceAccounts whose role `roleClientIds` leaves unset. Changing it rolls the pods of every tier `roleClientIds` leaves unset. |
+| `spec.storage.azure.roleClientIds.gateway`, `.query`, `.maintain`, `.qualify` | string | `clientId` <!-- pin-allow: derived: a role left unset uses clientId --> | Per-role client ID (a UUID), so each role can run as its own managed identity with its own data access. Editing a tier's entry rolls that tier's pods. Editing the `qualify` entry, or `clientId` while `qualify` is unset, re-runs store qualification. |
+| `spec.tenantTokensSecretRef.name` | string | none <!-- pin-allow: no default: unset, nothing is rendered --> | Secret whose keys are tenant names and whose values are bearer tokens. |
+| `spec.deploymentKeySecretRef.name` | string | none <!-- pin-allow: no default: unset, the operator renders --tenant-hash-unkeyed on every tier --> | Secret with one key, `key` (64 hex characters or 32 raw bytes): the deployment key. Enables the keyed tenant hash and `sys/auth` bearer-token reconciliation, see "`sys/auth` ownership" below. Omit to leave both off. |
+| `spec.auditTokenKeySecretRef.name` | string | none <!-- pin-allow: no default: unset, the server derives the key from deploymentKeySecretRef, and with neither set the query Deployment is withheld (AuditTokenKeyMissing) --> | Secret with one key, `key` (64 hex characters): the query-audit token key. Omit on a cluster with `deploymentKeySecretRef` set. See "Query-audit token key" below. |
+| `spec.gateway.replicas` | integer | `1` <!-- pin: crd:spec.gateway.replicas --> | |
+| `spec.gateway.resources` | object | `requests: {cpu: 100m, memory: 256Mi}`<!-- pin: crd:spec.gateway.resources -->, no limits | `requests` / `limits` maps, as in a Pod spec. An explicit block replaces the default entirely rather than merging with it. |
+| `spec.gateway.fold` | object | none <!-- pin-allow: no default: a retired block, refused when set --> | Retired, and refused rather than ignored: the scheduled fold runs on the maintain Deployment, and a `ravel-server` in `--mode gateway` refuses both fold flags at startup. Setting this block degrades the cluster with reason `GatewayFoldUnsupported` and renders nothing; move it to `spec.maintain.fold`. |
+| `spec.gateway.maxInflightFlushes` | integer | `8` <!-- pin: server:--max-inflight-flushes --> | `--max-inflight-flushes`. Per-shard cap on concurrent flushes. This is the cross-tenant flush isolation control, not only a throughput knob: one tenant holds at most its per-tenant share of these permits, so a co-resident tenant's flush takes a free one while that tenant's prefix is stalled. At `1` there is no free permit and one stalled flush blocks every co-resident tenant on that shard; the server logs a warning. Gateway-only (ingest runs in no other tier). Omit to keep the server default of `8`<!-- pin: server:--max-inflight-flushes -->; `0` is rejected at admission. |
+| `spec.gateway.maxInflightFlushesPerTenant` | integer | none <!-- pin-allow: derived: the server uses max(1, maxInflightFlushes - 1) --> | `--max-inflight-flushes-per-tenant`. How many of a shard's flush permits one tenant may hold; a trigger past it is deferred, not shed. Omit to keep the server default of `max(1, maxInflightFlushes - 1)`<!-- pin-allow: derived: the server uses max(1, maxInflightFlushes - 1) -->. `0` is rejected at admission, and so is a value above `maxInflightFlushes` (or above 8, the server default, when `maxInflightFlushes` is unset). Gateway-only. |
+| `spec.gateway.maxIngestBufferBytes` | integer | none (server default: 512 MiB<!-- pin: server:--max-ingest-buffer-bytes -->) | `--max-ingest-buffer-bytes`, in bytes. Ceiling on what one gateway pod buffers for ingest across all tenants and signals. At the ceiling the pod refuses new writes with a retryable status (HTTP 429, gRPC `RESOURCE_EXHAUSTED`), so it is also the upper limit, in the server's estimated bytes, on the acknowledged rows a crash of that pod can lose in buffered mode. Omit to render no flag and keep the server default of 512 MiB <!-- pin: server:--max-ingest-buffer-bytes --> (`536870912`). `0`, which removes the ceiling on the server, is rejected at admission. The pod's memory limit (`spec.gateway.resources.limits.memory`) has to cover the ceiling, with room for what the estimate leaves out: a gateway reserves nothing for it, and the operator does not compare the two. See [Worst-case resident memory](../ingest.md#worst-case-resident-memory). Gateway-only. `ravel-server` has had the flag since v0.9.0. The gauge `ravel_ingest_buffer_bytes_limit` on a gateway pod's `/metrics` shows the ceiling that pod runs with. |
+| `spec.gateway.defaultIngestMode` | `buffered` or `strict` | none (server default: `buffered`<!-- pin: server:--default-ingest-mode -->) | `--default-ingest-mode`. The acknowledgement an OTLP or OTAP request without an `x-ravel-ingest-mode` header gets. `strict` answers once the data is in object storage, so a crash or a storage outage loses no acknowledged rows; `buffered` answers once rows are in memory, so a crash or a storage outage can lose acknowledged rows. Omit to render no flag and keep the server default, `buffered`; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one restart-loops. |
+| `spec.gateway.requiredIngestMode` | `none` or `strict` | none (server default: `none`<!-- pin: server:--required-ingest-mode -->) | `--required-ingest-mode`. With `strict`, every OTLP and OTAP request is strict, whatever its `x-ravel-ingest-mode` header or `defaultIngestMode` says: one that names `buffered` is accepted, waits for object storage, and counts against `--max-pending-strict-acks`. `none` requires nothing. Omit to render no flag; any other value is rejected at admission. Gateway-only. Needs a `ravel-server` image that has the flag; an older one refuses to start and restart-loops. |
+| `spec.gateway.ingestAffinity` | object | none <!-- pin-allow: no default: unset, nothing is rendered --> | Layer-7 ingest affinity. Omit and nothing is rendered. Present, it pins tenant identity to a stable subset of gateway replicas, cutting flush PUTs by `replicas / subsetSize`, via one of two backends. Full reference, backend comparison, and sizing guidance in [ingest-affinity.md](ingest-affinity.md). |
+| `spec.gateway.ingestAffinity.enabled` | boolean | `true` <!-- pin: crd:spec.gateway.ingestAffinity.enabled --> | `false` deletes the rendered objects and returns to the affinity-absent render. |
+| `spec.gateway.ingestAffinity.backend` | string | `ingressNginx` <!-- pin: crd:spec.gateway.ingestAffinity.backend --> | `ingressNginx` (deprecated, renders Ingress objects) or `ravelNative` (renders the `ravel-ingest-router` service). Omitting it keeps an existing CR's backend. |
+| `spec.gateway.ingestAffinity.routerImage` | string | none <!-- pin-allow: no default: unset under ravelNative, the router is degraded --> | The `ravel-ingest-router` image. Required under `backend: ravelNative` (a different binary from `spec.image`); unset there degrades the router with reason `RouterImageMissing`. No effect under `ingressNginx`. |
+| `spec.gateway.ingestAffinity.subsetSize` | integer | `2` <!-- pin: crd:spec.gateway.ingestAffinity.subsetSize --> | Replicas a tenant is pinned to. Two, not one, so a single replica loss does not concentrate a tenant on one process. A subset is a throughput ceiling; raise it for a high-volume tenant. |
+| `spec.gateway.ingestAffinity.key.source` | string | `authorizationHeader` <!-- pin: crd:spec.gateway.ingestAffinity.key.source --> | `authorizationHeader`, `header` (with `key.headerName`), `mtlsSubject`, or `canonicalTenant` (requires `backend: ravelNative`). The key must come from authentication material: Ravel resolves tenancy server-side from the credential, so a URL path carries nothing routable. |
+| `spec.gateway.ingestAffinity.ingressClassName` | string | none <!-- pin-allow: no default: unset, the cluster's default IngressClass applies --> | Legacy `ingressNginx` only. |
+| `spec.gateway.ingestAffinity.hosts` | list | `[]` <!-- pin: crd:spec.gateway.ingestAffinity.hosts --> | Legacy `ingressNginx` only. Empty renders one host-less rule. |
+| `spec.gateway.ingestAffinity.tlsSecretName` | string | none <!-- pin-allow: no default: unset, nothing is rendered --> | Legacy `ingressNginx` only. Renders `spec.tls`. Effectively required for OTLP/gRPC, which needs HTTP/2. |
+| `spec.gateway.ingestAffinity.grpc` | boolean | `true` <!-- pin: crd:spec.gateway.ingestAffinity.grpc --> | Legacy `ingressNginx` only. Also render the OTLP/gRPC Ingress. |
+| `spec.gateway.ingestAffinity.annotations` | map | `{}` <!-- pin: crd:spec.gateway.ingestAffinity.annotations --> | Legacy `ingressNginx` only. Extra Ingress annotations, merged before the affinity annotations. `nginx.ingress.kubernetes.io/proxy-body-size` belongs here: the ingress-nginx default of `1m` <!-- pin-allow: not a default of this system: ingress-nginx --> rejects larger OTLP/HTTP exports. |
+| `spec.gateway.exposure.gatewayApi` | object | none <!-- pin-allow: no default: unset, nothing is rendered --> | Gateway API exposure, independent of `ingestAffinity`. Renders `HTTPRoute`/`GRPCRoute` onto an existing `Gateway` instead of Ingress objects. Fields `gatewayRef.name`/`gatewayRef.namespace`, `hostnames`, `grpc` (default `true`<!-- pin: crd:spec.gateway.exposure.gatewayApi.grpc -->). See [ingest-affinity.md](ingest-affinity.md). |
+| `spec.query.replicas` | integer | `1` <!-- pin: crd:spec.query.replicas --> | |
+| `spec.query.resources` | object | `requests: {cpu: 200m, memory: 512Mi}`<!-- pin: crd:spec.query.resources -->, no limits | An explicit block replaces the default entirely rather than merging with it. |
+| `spec.query.distributedQuery` | object | none <!-- pin-allow: no default: unset, nothing is rendered --> | Distributed PromQL fan-out across the query replicas, on the dedicated TLS fragment listener. Omit and nothing is rendered. See "Distributed query" below. |
+| `spec.query.distributedQuery.enabled` | boolean | `false` <!-- pin: crd:spec.query.distributedQuery.enabled --> | `true` renders the distributed-query flags, the fragment port, the four Secret mounts, and the fragment NetworkPolicy. `false` renders none of them and deletes the NetworkPolicy once the query Deployment without them has finished rolling out. |
+| `spec.query.distributedQuery.fragmentTlsSecretRef.name` | string | none <!-- pin-allow: no default: the field is required when enabled --> | Secret with keys `tls.crt` and `tls.key`: the fragment listener's certificate and private key. Required when `enabled`. |
+| `spec.query.distributedQuery.fragmentCaSecretRef.name` | string | none <!-- pin-allow: no default: the field is required when enabled --> | Secret with key `ca.crt`: the CA that signed every query pod's fragment certificate. May name the same Secret as `fragmentTlsSecretRef`. Required when `enabled`. |
+| `spec.query.distributedQuery.fragmentKeySecretRef.name` | string | none <!-- pin-allow: no default: the field is required when enabled --> | Secret with key `keys`: the fragment key file. Required when `enabled`. |
+| `spec.query.distributedQuery.sqlTicketKeySecretRef.name` | string | none <!-- pin-allow: no default: the field is required when enabled --> | Secret with key `keys`: the SQL ticket key file. Required when `enabled`. |
+| `spec.query.memoryBudgetBytes` | integer | none <!-- pin-allow: derived: the server computes it from the memory limit --> | Pins the memory budget of the query pods: renders `--memory-budget-bytes` with this value on the query pods only. Needs `spec.query.resources.limits.memory` of at least the budget plus 256 MiB; otherwise the operator leaves the query Deployment unchanged and reports `Degraded`. Unset, the budget derives from the memory limit. Minimum `1`. See "Pinning the query memory budget" below. |
+| `spec.query.memoryHeadroomBytes` | integer | provisional default from the budget <!-- pin-allow: derived: from memoryBudgetBytes, by the formula in Pinning the query memory budget --> | Memory to leave in the limit above the budget plus 256 MiB. A smaller gap reports `Degraded` with reason `QueryMemoryHeadroomLow` and still rolls the query pods. Setting it without `memoryBudgetBytes` is refused. See "Pinning the query memory budget" below. |
+| `spec.query.mcp` | object | none <!-- pin-allow: no default: unset, nothing is rendered --> | Serves the MCP server at `POST /mcp` on the query pods. Omit and nothing is rendered. See "Serving MCP from the query pods" below. |
+| `spec.query.mcp.enabled` | boolean | `false` <!-- pin: crd:spec.query.mcp.enabled --> | `true` renders `--mcp` and `--mcp-allowed-origins` on the query pods only. `false` renders no MCP flag, whatever the other fields hold. |
+| `spec.query.mcp.allowedOrigins` | list of strings | `[]` <!-- pin: crd:spec.query.mcp.allowedOrigins --> | `Origin` header values `POST /mcp` accepts, each compared whole and ignoring ASCII case, rendered comma-joined into `--mcp-allowed-origins`. At least one entry is required when `enabled` is `true`. An empty entry or one containing a comma is refused. At most 64 entries of at most 1024 characters. |
+| `spec.query.mcp.maxBodyBytes` | integer | none (server default: 1 MiB<!-- pin: server:--mcp-max-body-bytes -->) | Renders `--mcp-max-body-bytes` when `enabled`. Unset, the server default of 1 MiB <!-- pin: server:--mcp-max-body-bytes --> applies. Minimum `1`. |
+| `spec.maintain.enabled` | boolean | `true` <!-- pin: crd:spec.maintain.enabled --> | `false` deletes the maintain Deployment. `true` renders it only with `keySecretRef` set. |
+| `spec.maintain.keySecretRef.name` | string | none <!-- pin-allow: no default: the field is required when enabled --> | Secret with key `keys`: the maintain key file, mounted and passed as `--maintain-key-file`. Required when `enabled`. See "Maintain key file" below. |
+| `spec.maintain.replicas` | integer | `1` <!-- pin: crd:spec.maintain.replicas --> | |
+| `spec.maintain.intervalSecs` | integer | none (server default: 300 s<!-- pin: server:--maintain-interval-secs -->) | `--maintain-interval-secs`. Minimum `1`: `0` is refused at admission, since the server refuses a zero interval at startup. |
+| `spec.maintain.fold.disabled` | boolean | `false` <!-- pin: crd:spec.maintain.fold.disabled --> | `--disable-fold` on the maintain pods, the only Deployment the operator renders that runs the scheduled fold. Disabling it changes no query result, only its cost. It does stop the maintain pods from completing an erasure request that has a rewrite outside a bucket holding a retention tombstone: the request stays pending, its `.dreq` kept, until the catalog HEAD both names no input its rewrites superseded and is a version other than the one the maintain pods first read after they listed the rewrite. While HEAD still names such an input, a WARN line containing `no refold route` in the maintain pod logs names the hours, and the route is `ravel-cli catalog fold` with `--refold-from-hour` and `--refold-to-hour` over them. While HEAD names none but is still that first-read version, any operator fold that writes a HEAD ends the wait. Or set `disabled` back to `false`: the maintain pods' own fold then takes the hours the erasure pass queues and writes later HEADs. |
+| `spec.maintain.fold.intervalSecs` | integer | none (server default: 300 s<!-- pin: server:--fold-interval-secs -->) | `--fold-interval-secs` on the maintain pods. While the maintain Deployment renders (`spec.maintain.enabled` true) and its fold runs (`spec.maintain.fold.disabled` false), the operator also passes it to the query pods as `--fold-lag-interval-secs`, so their request-budget refusals classify fold lag against the interval the maintain pods really fold on rather than the 300 s default; otherwise the query pods get no such flag. That flag requires a server image that has `--fold-lag-interval-secs`, and while that fold runs, editing this field rolls the query pods too. See "The fold-lag interval on the query pods" below. Minimum `1`: `0` is refused at admission, since the server refuses a zero interval at startup. |
+| `spec.maintain.resources` | object | `requests: {cpu: 100m, memory: 256Mi}`<!-- pin: crd:spec.maintain.resources -->, no limits | An explicit block replaces the default entirely rather than merging with it. |
+| `spec.maintain.scratch.sizeGi` | integer | required under `maintain.scratch` <!-- pin-allow: no default: the field is required under maintain.scratch --> | Size in GiB of the maintain pods' `scratch` `emptyDir` and of their `ephemeral-storage` request. Setting `spec.maintain.scratch` also mounts the volume and passes `--maintain-scratch-dir` and `--maintain-scratch-max-bytes` (`sizeGi` GiB in bytes). Those flags require a `ravel-server` image from a release that includes the two-level merge flags; an older image refuses the unknown flag at startup. Minimum `1`. An `ephemeral-storage` limit in `spec.maintain.resources.limits` below `sizeGi` is refused. About 3 times the largest merge unit's stored input bytes for the scatter route, which is on by default; the two-level merge it falls back to needs 1.3 times. See "Maintain scratch volume" below. |
+| `spec.maintain.scratch.mountPath` | string | `/var/lib/ravel/scratch` <!-- pin: crd:spec.maintain.scratch.mountPath --> | Where the volume is mounted, and the value of `--maintain-scratch-dir`. |
+| `spec.gc.protectionHorizon` | string | none (server default: 25h5m<!-- pin: server:--gc-protection-horizon -->) | `--gc-protection-horizon` on the maintain pods, a duration such as `25h5m`. It must equal the protection horizon stored in the bucket's `sys/gc`, read with `ravel-cli gc-config show`, or the maintain pods refuse to start. Unset renders no flag and the server's default applies. |
+| `spec.gc.grace` | string | none (server default: 24h<!-- pin: server:--gc-grace -->) | `--gc-grace` on the maintain pods, a duration such as `24h`. It must equal the grace stored in the bucket's `sys/gc`, read with `ravel-cli gc-config show`, or the maintain pods refuse to start. Unset renders no flag and the server's default applies. |
+| `spec.retention.default` | string | none <!-- pin-allow: no default: unset, there is no default retention --> | Duration string, e.g. `30d`. |
+| `spec.retention.tenants` | map | `{}` <!-- pin: crd:spec.retention.tenants --> | Per-tenant overrides, tenant name to duration. |
+| `spec.probes.dedicatedHealthPort` | boolean | `true` <!-- pin: crd:spec.probes.dedicatedHealthPort --> | Probe the dedicated health listener on 4316 instead of the main HTTP port. Requires a server image of v0.19.0 or newer, which has `--listen-health`. Set `false` to keep probes on the main HTTP port. An existing cluster keeps its stored value; see "The dedicated health port" below. |
+| `spec.noDeclaredStatAggregates` | boolean | `false` <!-- pin: crd:spec.noDeclaredStatAggregates --> | `true` renders `--no-declared-stat-aggregates` on the gateway and maintain pods, never on the query pods. Apply `crd.yaml` and upgrade the operator first, and set it in the same change as a server image that has the flag. See "Withholding stamp sums" below. |
+| `spec.adminListener.port` | integer | required under `adminListener` <!-- pin-allow: no default: the field is required under adminListener --> | Renders `--admin-listener 127.0.0.1:<port>` on the gateway, query and maintain pods. Without `spec.adminListener` no pod gets the flag. The listener takes no credential and is reached with `kubectl port-forward`. From `1024` to `65535`; 4316, 4317, 4318 and 4319 are refused. Requires a server image of v0.41.0 or newer. Setting or changing it rolls the pods of all three tiers. See [Cluster status and the admin listener](#cluster-status-and-the-admin-listener). |
 
 `spec.storage` sets exactly one of `s3` and `azure`: a CEL rule on
 `storage` refuses a spec with neither or both at admission, and the
@@ -694,7 +698,7 @@ it:
 - The scatter route needs 300 percent of the unit's stored input bytes.
   Real logs shard-hours spilled 1.985 to 2.015 times their stored bytes
   with lz4 pieces at 256 MiB group memory, the default then (measured
-  2026-12-14,
+  2026<!-- pin-allow: historical: the date of a measurement at a past default -->-12-14,
   `benchmarks/rlog-compaction/scatter-scratch-def6-2026-12-14.md`). A
   unit the route refuses, at admission or by writing past that need, falls
   back to the two-level merge.
@@ -982,7 +986,7 @@ For a `RavelCluster` named `dev`:
 | `dev-query` | Deployment | `--mode query`, RollingUpdate. |
 | `dev-query` | Service | Port 4318. The fragment port is not on the Service: coordinators dial each query pod's own IP. |
 | `dev-query-fragment` | NetworkPolicy | Admits port 4319 on the query pods only from the query pods. Only under `query.distributedQuery` enabled with every Secret reference set. |
-| `dev-maintain` | Deployment | `--mode maintain`, `spec.maintain.replicas` replicas (default 1), `RollingUpdate` strategy, mounting `maintain.keySecretRef` for `--maintain-key-file`. Absent when `maintain.enabled` is `false`. Without `maintain.keySecretRef`, or while its Secret does not exist, not created, and an existing one is left unchanged; see "Maintain key file" above. |
+| `dev-maintain` | Deployment | `--mode maintain`, `spec.maintain.replicas` replicas (default 1<!-- pin: crd:spec.maintain.replicas -->), `RollingUpdate` strategy, mounting `maintain.keySecretRef` for `--maintain-key-file`. Absent when `maintain.enabled` is `false`. Without `maintain.keySecretRef`, or while its Secret does not exist, not created, and an existing one is left unchanged; see "Maintain key file" above. |
 | `dev-gateway`, `dev-query`, `dev-maintain` | HorizontalPodAutoscaler | Only under the tier's `autoscaling` mode `Managed`. Removed when the block is removed, withheld, or switched to `External`, or when maintain is disabled. The operator treats an HPA as its own only when it carries both the `app.kubernetes.io/managed-by=ravel-operator` and `app.kubernetes.io/instance` labels for this cluster and an ownerReference to this RavelCluster's uid, and deletes only an HPA it finds to be its own. If it finds an HPA you created at the same name (for example with `kubectl autoscale deployment dev-gateway`), `Managed` mode is withheld for that tier rather than taking the HPA over. See [Autoscaling](#autoscaling). |
 | `dev-gateway-ingest` | Ingress | OTLP/HTTP ingest under the tenant-affinity hash. Only under `ingestAffinity` enabled on `backend: ingressNginx`. |
 | `dev-gateway-ingest-grpc` | Ingress | The same for OTLP/gRPC. Additionally absent when `ingestAffinity.grpc` is `false`. |
@@ -1276,8 +1280,8 @@ spec:
 - The floor is 1,879,048,192 bytes (1.75 GiB). The limit, 3,758,096,384
   bytes, clears it, so the query pods roll with
   `--memory-budget-bytes 1610612736`.
-- The default headroom at a 1.5 GiB budget is 2,182,380,259 bytes, about
-  2.03 GiB. The floor plus the headroom is 4,061,428,451 bytes, above the
+- The default headroom at a 1.5 GiB budget is 2,182,380,259 bytes, about 2.03 GiB. <!-- pin-allow: derived: from memoryBudgetBytes, by the formula above -->
+  The floor plus the headroom is 4,061,428,451 bytes, above the
   limit, so the cluster reports `QueryMemoryHeadroomLow`. The pods have
   1.75 GiB above the floor.
 - To clear the condition, raise the limit to `3874Mi` or more. Or measure the
@@ -1787,15 +1791,71 @@ in the observability guide for the full metric and site list.
 who owns which maintenance unit. See
 [the admin listener](operations/deployment.md#the-admin-listener).
 
-**The operator does not set the flag yet.** `RavelCluster` has no field for it
-and no field for extra server arguments. On a cluster that the operator
-manages, run `ravel-cli cluster status` instead: it reads the same records
-from the bucket and needs no server. It runs under the Admin storage role,
-which the operator does not provision. See
+`spec.adminListener` turns it on for a cluster that the operator manages:
+
+```yaml
+spec:
+  adminListener:
+    port: 4320
+```
+
+The operator then renders `--admin-listener 127.0.0.1:4320` on the gateway,
+query and maintain pods, and nothing on the ingest-router. The listener takes
+no credential, so it binds loopback in each pod, and the operator declares no
+container port, Service port or NetworkPolicy rule for it. Reach it with
+`kubectl port-forward`, which connects from inside the pod's network
+namespace. Anyone whom Kubernetes RBAC allows to forward ports to the pod can
+read the answer.
+
+List the maintain pods, then forward the port of one of them:
+
+```sh
+kubectl get pods \
+  -l app.kubernetes.io/instance=<name>,app.kubernetes.io/component=maintain
+kubectl port-forward pod/<pod> 4320:4320
+```
+
+In a second shell:
+
+```sh
+curl http://127.0.0.1:4320/api/v1/admin/cluster
+```
+
+One answer is the view of one pod, and `responder.id` says which process that
+was. Ask a maintain pod for maintain workers, ownership and claims, and a query
+pod of a cluster with `spec.query.distributedQuery` enabled for query workers.
+A gateway pod answers the `responder` section only.
+
+Turn it on in this order:
+
+1. Apply the new `deploy/k8s/operator/crd.yaml`. An API server that still holds
+   the old schema drops the unknown field.
+2. Upgrade the operator. An operator without the field ignores it and renders
+   no flag.
+3. Set the field on a cluster whose `spec.image` has the flag, v0.41.0 or
+   newer, or in the same change that moves `spec.image` to such a release. An
+   older server rejects the unknown flag at startup and the pod restart-loops.
+
+Setting, changing or removing the field changes the arguments of the gateway,
+query and maintain Deployments, so it rolls the pods of all three.
+
+The API server refuses a port outside 1024 to 65535: the pods drop the
+capability that a lower port can need. The operator refuses the
+ports it assigns to other server listeners, whether or not the cluster turns
+that listener on: 4316 (health), 4317 (gRPC), 4318 (HTTP) and 4319 (fragment).
+The cluster then reports `Degraded=True` with reason
+`AdminListenerPortInvalid` and a message that names the port and what uses it.
+Until you change the port the operator applies nothing for that cluster, and
+its running Deployments stay as they are.
+
+`ravel-cli cluster status` needs no listener: it reads the worker records and
+claims from the bucket. It runs under the Admin storage role, which the operator
+does not provision. See
 [who maintains a bucket](operations/maintenance.md#who-maintains-a-bucket).
 
-If you write the server Deployment yourself, expose the listener inside the
-cluster only:
+If you write the server Deployment yourself, you can bind loopback and use
+`kubectl port-forward` in the same way. To let other pods read the route, expose
+the listener inside the cluster only:
 
 - Bind a non-loopback address, such as `--admin-listener 0.0.0.0:4320`, on a
   port that no other listener of the pod uses. Another pod cannot reach a

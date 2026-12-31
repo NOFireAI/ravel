@@ -109,7 +109,7 @@ use crate::engine::{bytes_scanned_exceeded, merge_soa_runs};
 use crate::erasure::is_erased_span;
 use crate::error::QueryError;
 use crate::fetcher::{
-    FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa, SegmentFetcher,
+    DeltaSeries, FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa, SegmentFetcher,
 };
 use crate::log_fetcher::{LogFetchError, LogQuery, LogSegmentFetcher};
 use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, QueryPhase};
@@ -1298,6 +1298,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     tenant_hash,
                     seg,
                     &matchers,
+                    DeltaSeries::Return,
                     &phase_accounting,
                 )
                 .await
@@ -1384,6 +1385,24 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     0,
                     pb::status::Code::Unsupported,
                     "aggregation pushdown is not defined for native-histogram series".to_string(),
+                    &stats,
+                    Some(report(None)),
+                )]);
+            }
+            // A partial has no temporality, and one count over both kinds would
+            // answer for a window the evaluator gives no value. Declining sends
+            // the coordinator to the raw runs, which are tagged.
+            if scalar
+                .iter()
+                .flatten()
+                .any(|series| series.value_kind.is_delta())
+            {
+                return Ok(vec![summary_frame(
+                    &accounting.snapshot(),
+                    0,
+                    0,
+                    pb::status::Code::Unsupported,
+                    "aggregation pushdown is not defined for delta series".to_string(),
                     &stats,
                     Some(report(None)),
                 )]);
@@ -2012,7 +2031,7 @@ fn summary_frame(
 ///   every merged sample.
 ///
 /// Both filters run after [`merge_soa_runs`] on purpose. The merge's own dedup
-/// tie-break (`is_greater`, a bit-pattern tuple comparison, unrelated to
+/// tie-break (`serves_over`, a bit-pattern tuple comparison, unrelated to
 /// `total_cmp`) decides which candidate at a shared timestamp survives, exactly
 /// as it does on the raw path. Filtering staleness (or the window) before the
 /// merge could let a losing real sample win a slot the raw path resolves to the
@@ -2165,6 +2184,9 @@ fn map_fetch_error(err: FetchError) -> (pb::status::Code, String) {
         // refusal when the builds match, a successful read when the
         // coordinator's build covers the version.
         FetchError::UnsupportedVersion { .. } => (pb::status::Code::Unsupported, err.to_string()),
+        // The local execution this falls back to gives the same typed refusal,
+        // or evaluates the series when the coordinator's build can.
+        FetchError::UnsupportedValueKind { .. } => (pb::status::Code::Unsupported, err.to_string()),
         // A memory-budget refusal is terminal for this slice, never
         // `Unavailable`. On this codebase `Unavailable` is the re-dispatch class:
         // the coordinator's `try_remote` quarantines the refusing worker and
@@ -3370,7 +3392,7 @@ mod unsupported_version_tests {
             writer_seq: 1,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         store
@@ -3378,6 +3400,25 @@ mod unsupported_version_tests {
             .await
             .expect("put segment");
         (seg, version)
+    }
+
+    /// A worker reports a delta series the way it reports an out-of-window
+    /// object, so the coordinator reads the slice itself and answers with the
+    /// typed refusal, not a corruption or an outage.
+    #[test]
+    fn unsupported_value_kind_maps_to_unsupported() {
+        for kind in [
+            ravel_segment::ValueKind::DeltaScalar,
+            ravel_segment::ValueKind::DeltaHistogram,
+        ] {
+            let (code, message) = super::map_fetch_error(FetchError::UnsupportedValueKind {
+                key: "k".to_string(),
+                series_id: SeriesId([7; 16]),
+                kind,
+            });
+            assert_eq!(code, pb::status::Code::Unsupported);
+            assert!(message.contains(kind.wire_name()), "{message}");
+        }
     }
 
     /// ADR-2708 D5a over a fragment: the worker reports an out-of-window

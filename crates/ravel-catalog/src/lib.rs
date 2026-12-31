@@ -14,6 +14,7 @@ pub mod compat;
 mod config;
 mod count_index_groups;
 mod covering_postings;
+mod declared_body_path;
 mod declared_stats;
 mod error;
 mod fold;
@@ -25,6 +26,8 @@ mod metrics_meta;
 mod provisioning;
 mod read_gate;
 mod resolve_timings;
+mod rollup_build;
+mod rollup_manifest_read;
 mod seal_divergence;
 mod snapshot;
 mod snapshot_format;
@@ -83,6 +86,11 @@ pub use config::{
 };
 pub use count_index_groups::{CountIndexClaim, CountIndexGroup};
 pub use covering_postings::{LoadPostingsError, LoadedCoveringPostings, load_covering_postings};
+pub use declared_body_path::{
+    BODY_COLUMN_PREFIX, BodyPathError, DeclaredBodyPath, MAX_BODY_COLUMN_NAME_LEN,
+    MAX_BODY_PATH_KEYS, MAX_BODY_PATHS, StoredBodyPaths, body_column_name, is_body_column_name,
+    validate_body_paths,
+};
 pub use declared_stats::{
     DeclaredColumnStats, fold_stamped_entries_total, fold_stamped_records_total,
     read_snapshot_entry,
@@ -90,9 +98,10 @@ pub use declared_stats::{
 pub use error::CatalogError;
 pub use fold::{
     FOLD_CATALOG_FAMILIES, FoldCompatRefusal, FoldKeyIndexTotals, FoldReport,
-    METRICS_LABEL_VALUE_FIELD, PostingsBuildError, RefoldRequest, SeriesIndexOverCapPart,
-    Transaction, fetch_segment_names, fold_key_index_totals, fold_read_versions,
-    fold_write_version,
+    METRICS_LABEL_VALUE_FIELD, PostingsBuildError, RefoldRequest, RequestTally, RollupDaySkip,
+    RollupPassCost, RollupPassError, RollupPassFailure, RollupPassReport, RollupPassRequest,
+    SeriesIndexOverCapPart, Transaction, fetch_segment_names, fold_key_index_totals,
+    fold_read_versions, fold_write_version, rollup_manifest_object_key, rollup_part_object_key,
 };
 pub use get_tally::tallied_get;
 pub use head_identity::HeadIdentity;
@@ -126,6 +135,13 @@ pub use provisioning::{
     validate_or_adopt, validate_or_adopt_fenced,
 };
 pub use resolve_timings::ResolveTimings;
+pub use rollup_build::{
+    BuiltRollupDay, RollupBuildCost, RollupBuildError, RollupBuildFailure, RollupBuildLimits,
+    RollupDayBuild, RollupNotBuilt, build_rollup_day,
+};
+pub use rollup_manifest_read::{
+    RollupManifestUnusable, check_rollup_manifest, read_rollup_manifest,
+};
 pub use seal_divergence::{
     EntryIdentity, SealDivergenceError, SealDivergenceReport, SnapshotCoverage, snapshot_coverage,
     verify_seal_divergence,
@@ -138,12 +154,13 @@ pub use snapshot_format::{
     CatalogPartKind, ColumnStatsHeaderPeek, ColumnStatsLimits,
     DEFAULT_MAX_COLUMN_DICTIONARY_ENTRIES, DEFAULT_MAX_COLUMN_STATS_BYTES,
     DEFAULT_MAX_POSTINGS_BYTES, DEFAULT_MAX_SNAPSHOT_PART_BYTES, DecodedColumnStats, DecodedPart,
-    DecodedPostings, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2, HEAD_FORMAT_VERSIONS, MAGIC,
-    NamePostings, NewerPartVersion, PartLimits, PostingsLimits, SnapshotFormatError, VERSION,
-    column_stats_segments_concat, decode_column_stats, decode_column_stats_filtered,
-    decode_column_stats_header, decode_head, decode_part, decode_postings, encode_column_stats_v3,
-    encode_head, encode_part, encode_part_with_count_indexes, encode_postings,
-    head_format_version_for, head_format_version_is_newer, validate_min_max_presence,
+    DecodedPostings, HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_1, HEAD_FORMAT_VERSION_2,
+    HEAD_FORMAT_VERSION_3, HEAD_FORMAT_VERSIONS, MAGIC, NamePostings, NewerPartVersion, PartLimits,
+    PostingsLimits, SnapshotFormatError, VERSION, column_stats_segments_concat,
+    decode_column_stats, decode_column_stats_filtered, decode_column_stats_header, decode_head,
+    decode_part, decode_postings, encode_column_stats_v3, encode_head, encode_part,
+    encode_part_with_count_indexes, encode_postings, head_format_version_for,
+    head_format_version_is_newer, validate_min_max_presence,
 };
 pub use snapshot_format::{
     DEFAULT_MAX_KEY_INDEX_LEAF_BODY_BYTES, EncodedKeyIndexLeaf, KEY_INDEX_LEAF_FORMAT_VERSION,
@@ -171,16 +188,28 @@ pub use snapshot_format::{
     split_key_index_entries, split_key_index_postings, verify_key_index_leaf,
     verify_key_index_posting_leaf_frames,
 };
+pub use snapshot_format::{
+    DecodedRollupCatalog, DecodedRollupPartHeader, EncodedRollupManifest, EncodedRollupPart,
+    ROLLUP_HOURS_PER_DAY, ROLLUP_MANIFEST_FORMAT_VERSION, ROLLUP_MANIFEST_MAGIC, ROLLUP_MAX_DAY,
+    ROLLUP_MAX_EXPANDED_LABEL_BYTES, ROLLUP_PART_FORMAT_VERSION, ROLLUP_PART_MAGIC,
+    ROLLUP_RESOLUTION_SECONDS, RollupDay, RollupFloatRow, RollupFloatSample, RollupFormatError,
+    RollupHistogram, RollupHistogramRow, RollupHistogramSample, RollupHourRow, RollupHourRows,
+    RollupManifest, RollupPart, RollupPartRef, RollupRowDefect, RollupRowIndexEntry,
+    RollupSchemaFamily, RollupSeries, RollupSeriesRows, decode_rollup_manifest, decode_rollup_part,
+    decode_rollup_part_header, decode_rollup_series_rows, encode_rollup_manifest,
+    encode_rollup_part, rollup_coverage_digest, rollup_day_sources, stale_rollup_hours,
+};
 pub use tenant_config::{
     BloomScope, ClusteringBucketWidth, ClusteringKey, ClusteringKeyState, DeclaredColumnType,
-    DeclaredTypedColumn, FIXED_LOGS_SQL_COLUMNS, MAX_CLUSTERING_KEY_COLUMNS,
+    DeclaredTypedColumn, FIXED_LOGS_SQL_COLUMNS, IgnoredAttrColumns, MAX_CLUSTERING_KEY_COLUMNS,
     MAX_KEY_INDEX_COLUMN_KEY_LEN, MAX_KEY_INDEX_COLUMNS, RESERVED_COLUMN_PREFIX,
     SetOutcome as TenantConfigSetOutcome, StorageLayoutConfigError, StorageLayoutWrite,
-    StoredBloomScope, StoredClusteringKey, StoredKeyIndex, TENANT_CONFIG_FORMAT_VERSION,
-    TENANT_CONFIG_KEY_INDEX_WRITER_VERSION, TENANT_CONFIG_MAX_READ_VERSION,
-    TENANT_CONFIG_MIN_READ_VERSION, TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION, TenantConfig,
-    TenantConfigError, TenantLifecycleState, TypedAttrColumnError, config_key, read_config,
-    read_config_values, resolve_declared_columns, resolve_retention_window, set_tenant_config,
+    StoredBloomScope, StoredClusteringKey, StoredKeyIndex, TENANT_CONFIG_BODY_PATH_WRITER_VERSION,
+    TENANT_CONFIG_FORMAT_VERSION, TENANT_CONFIG_KEY_INDEX_WRITER_VERSION,
+    TENANT_CONFIG_MAX_READ_VERSION, TENANT_CONFIG_MIN_READ_VERSION,
+    TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION, TenantConfig, TenantConfigError,
+    TenantLifecycleState, TypedAttrColumnError, config_key, read_config, read_config_values,
+    resolve_declared_columns, resolve_retention_window, set_tenant_config,
     validate_stored_typed_attr_columns, validate_typed_attr_columns,
 };
 pub use tenant_part::{

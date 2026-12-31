@@ -172,7 +172,7 @@ async fn write_fixture_many_small_segments(
             writer_seq: seq as u64 + 1,
             created_unix_ns: seq as i64 + 1,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         });
     }

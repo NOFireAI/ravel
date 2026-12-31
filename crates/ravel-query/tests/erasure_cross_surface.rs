@@ -194,6 +194,7 @@ async fn publish_histogram_segment(
             SeriesInputV3 {
                 series_id: SeriesId::compute(tenant_id, METRIC, &labels).expect("series id"),
                 labels,
+                value_kind: ravel_segment::ValueKind::Histogram,
                 values: SeriesValues::Histogram(vec![HistogramSample {
                     ts_ns: TS_A,
                     value: one_bucket_histogram(),
@@ -872,6 +873,7 @@ fn worker_runs(tenant_id: &TenantId) -> Vec<FetchedSeriesSoa> {
         .map(|uid| {
             let labels = label_set(uid);
             FetchedSeriesSoa {
+                value_kind: ravel_segment::ValueKind::Scalar,
                 series_id: SeriesId::compute(tenant_id, METRIC, &labels).expect("series id"),
                 labels,
                 timestamps: vec![TS_A],

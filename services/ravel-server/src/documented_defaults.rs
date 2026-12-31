@@ -88,6 +88,7 @@ const DERIVED_FLAGS: &[&str] = &[
 /// Optional flags with no default.
 const UNSET_FLAGS: &[&str] = &[
     "admin-listener",
+    "advertise-address",
     "agents-projection-endpoint",
     "agents-projection-payload-tenant",
     "alert-rules-file",
@@ -320,7 +321,356 @@ fn resolved_flags() -> Vec<DocumentedDefault> {
     ]
 }
 
+/// The `const:` rows, in one group per crate family.
 fn named_constants() -> Vec<DocumentedDefault> {
+    [
+        shared_constants(),
+        catalog_constants(),
+        ingest_constants(),
+        otlp_constants(),
+        maintain_constants(),
+        query_constants(),
+        store_constants(),
+    ]
+    .concat()
+}
+
+fn catalog_constants() -> Vec<DocumentedDefault> {
+    vec![
+        constant!(
+            "catalog.flush_bound_slack_hours",
+            count,
+            ravel_catalog::FLUSH_BOUND_SLACK_HOURS
+        ),
+        constant!(
+            "catalog.head_cache_capacity",
+            count,
+            ravel_catalog::DEFAULT_HEAD_CACHE_CAPACITY
+        ),
+        constant!(
+            "catalog.head_cache_ttl",
+            duration_ns,
+            ravel_catalog::DEFAULT_HEAD_CACHE_TTL_NS
+        ),
+        constant!(
+            "catalog.max_list_requests",
+            count,
+            ravel_catalog::DEFAULT_MAX_CATALOG_LIST_REQUESTS
+        ),
+        constant!(
+            "catalog.prefix_list_crossover_requests",
+            count,
+            ravel_catalog::DEFAULT_PREFIX_LIST_CROSSOVER_REQUESTS
+        ),
+        constant!(
+            "catalog.resolve_prefix_concurrency",
+            count,
+            ravel_catalog::DEFAULT_RESOLVE_PREFIX_CONCURRENCY
+        ),
+        constant!(
+            "compat.refresh_interval",
+            duration,
+            ravel_catalog::DEFAULT_COMPAT_REFRESH_INTERVAL
+        ),
+        constant!(
+            "fold.bucket_concurrency",
+            count,
+            ravel_catalog::CatalogConfig::default().fold_bucket_concurrency
+        ),
+        constant!(
+            "fold.frontier_reconcile_max_hours",
+            count,
+            ravel_catalog::DEFAULT_FRONTIER_RECONCILE_MAX_HOURS
+        ),
+        constant!(
+            "fold.metrics_label_index_max_ratio",
+            RatioPpm,
+            i128::from(ravel_catalog::DEFAULT_METRICS_LABEL_INDEX_MAX_RATIO_PPM),
+            from ravel_catalog::DEFAULT_METRICS_LABEL_INDEX_MAX_RATIO_PPM
+        ),
+    ]
+}
+
+fn ingest_constants() -> Vec<DocumentedDefault> {
+    vec![
+        constant!(
+            "admission.ingest_byte_burst",
+            bytes,
+            ravel_ingest::AdmissionLimits::DEFAULT_INGEST_BYTE_BURST
+        ),
+        constant!(
+            "admission.ingest_bytes_per_second",
+            bytes,
+            ravel_ingest::AdmissionLimits::DEFAULT_INGEST_BYTES_PER_SEC
+        ),
+        constant!(
+            "admission.max_active_series",
+            count,
+            ravel_ingest::AdmissionLimits::DEFAULT_MAX_ACTIVE_SERIES
+        ),
+        constant!(
+            "admission.max_active_streams",
+            count,
+            ravel_ingest::AdmissionLimits::DEFAULT_MAX_ACTIVE_STREAMS
+        ),
+        constant!(
+            "admission.series_creation_burst",
+            count,
+            ravel_ingest::AdmissionLimits::DEFAULT_SERIES_CREATION_BURST
+        ),
+        constant!(
+            "admission.series_creation_per_second",
+            count,
+            ravel_ingest::AdmissionLimits::DEFAULT_SERIES_CREATION_RATE_PER_SEC
+        ),
+        constant!(
+            "ingest.channel_depth",
+            count,
+            ravel_ingest::IngestConfig::default().channel_depth
+        ),
+        constant!(
+            "ingest.flush_tick",
+            duration,
+            ravel_ingest::IngestConfig::default().flush_tick
+        ),
+        constant!(
+            "ingest.max_request_body_bytes",
+            bytes,
+            crate::ingest_decode::MAX_REQUEST_BODY_BYTES
+        ),
+        constant!(
+            "ingest.provisioning_refresh_interval",
+            duration_ns,
+            ravel_ingest::DEFAULT_REFRESH_INTERVAL_NS
+        ),
+        constant!(
+            "ingest.put_retry_max_attempts",
+            count,
+            ravel_ingest::IngestConfig::default().put_retry_max_attempts
+        ),
+        constant!(
+            "ingest.strict_visibility_reserve",
+            duration_ns,
+            ravel_ingest::STRICT_VISIBILITY_RESERVE_NS
+        ),
+        constant!(
+            "ingest.target_bytes",
+            bytes,
+            ravel_ingest::IngestConfig::default().target_bytes
+        ),
+        constant!(
+            "ipcrypt.policy_epoch",
+            count,
+            ravel_ipcrypt::policy::DEFAULT_POLICY_EPOCH
+        ),
+        constant!(
+            "otap.max_decoded_batch_bytes",
+            bytes,
+            crate::config::DEFAULT_OTAP_MAX_DECODED_BATCH_BYTES
+        ),
+    ]
+}
+
+fn otlp_constants() -> Vec<DocumentedDefault> {
+    vec![
+        constant!(
+            "otlp.max_resolved_label_bytes_per_request",
+            bytes,
+            ravel_otlp::limits::DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST
+        ),
+        constant!(
+            "otlp_logs.max_attribute_key_len",
+            bytes,
+            ravel_otlp::LogIngestLimits::default().max_attribute_key_len
+        ),
+        constant!(
+            "otlp_logs.max_attribute_value_len",
+            bytes,
+            ravel_otlp::LogIngestLimits::default().max_attribute_value_len
+        ),
+        constant!(
+            "otlp_logs.max_attributes_per_record",
+            count,
+            ravel_otlp::LogIngestLimits::default().max_attributes_per_record
+        ),
+        constant!(
+            "otlp_logs.max_body_len",
+            bytes,
+            ravel_otlp::LogIngestLimits::default().max_body_len
+        ),
+        constant!(
+            "otlp_logs.max_records_per_request",
+            count,
+            ravel_otlp::LogIngestLimits::default().max_records_per_request
+        ),
+        constant!(
+            "otlp_logs.max_resource_attributes",
+            count,
+            ravel_otlp::LogIngestLimits::default().max_resource_attributes
+        ),
+        constant!(
+            "otlp_logs.max_scope_attributes",
+            count,
+            ravel_otlp::LogIngestLimits::default().max_scope_attributes
+        ),
+        constant!(
+            "otlp_metrics.max_attributes_per_point",
+            count,
+            ravel_otlp::IngestLimits::default().max_attributes_per_point
+        ),
+        constant!(
+            "otlp_metrics.max_data_points_per_request",
+            count,
+            ravel_otlp::IngestLimits::default().max_data_points_per_request
+        ),
+        constant!(
+            "otlp_metrics.max_future_skew",
+            duration_ns,
+            ravel_otlp::IngestLimits::default().max_future_skew_ns
+        ),
+        constant!(
+            "otlp_metrics.max_histogram_buckets",
+            count,
+            ravel_otlp::IngestLimits::default().max_histogram_buckets
+        ),
+        constant!(
+            "otlp_metrics.max_label_name_len",
+            bytes,
+            ravel_otlp::IngestLimits::default().max_label_name_len
+        ),
+        constant!(
+            "otlp_metrics.max_label_value_len",
+            bytes,
+            ravel_otlp::IngestLimits::default().max_label_value_len
+        ),
+        constant!(
+            "otlp_metrics.max_metric_name_len",
+            bytes,
+            ravel_otlp::IngestLimits::default().max_metric_name_len
+        ),
+        constant!(
+            "otlp_metrics.max_resource_attributes",
+            count,
+            ravel_otlp::IngestLimits::default().max_resource_attributes
+        ),
+        constant!(
+            "otlp_metrics.max_summary_quantiles",
+            count,
+            ravel_otlp::IngestLimits::default().max_summary_quantiles
+        ),
+    ]
+}
+
+fn maintain_constants() -> Vec<DocumentedDefault> {
+    vec![
+        constant!(
+            "compact.min_inputs",
+            count,
+            ravel_maintain::config::DEFAULT_MIN_COMPACTION_INPUTS
+        ),
+        constant!(
+            "compact.scatter_group_memory",
+            bytes,
+            ravel_maintain::rlog::DEFAULT_GROUP_MEMORY_BYTES
+        ),
+        constant!("compact.scatter_scratch_need_ratio", RatioPpm, i128::from(ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT) * 10_000, from ravel_maintain::config::DEFAULT_RLOG_SCATTER_SCRATCH_NEED_PERCENT),
+        constant!(
+            "compat.publish_lifetime",
+            duration_ns,
+            ravel_maintain::compat_policy::DEFAULT_PUBLISH_LIFETIME_NS
+        ),
+        constant!(
+            "fleet.heartbeat_interval",
+            duration,
+            ravel_fleet::worker_set::DEFAULT_HEARTBEAT_INTERVAL
+        ),
+        constant!("idempotency.dedup_window", duration_ns, i128::from(ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS) * 3_600_000_000_000, from ravel_maintain::config::DEFAULT_IDEM_DEDUP_WINDOW_HOURS),
+        constant!(
+            "maintain.memo_reverify_interval",
+            duration_ns,
+            ravel_maintain::scan::DEFAULT_MEMO_REVERIFY_INTERVAL_NS
+        ),
+    ]
+}
+
+fn query_constants() -> Vec<DocumentedDefault> {
+    let [.., top_stage_bucket_ms] = crate::query_diagnostics::QUERY_STAGE_BUCKET_BOUNDS_MS;
+    vec![
+        constant!(
+            "logseg.block_target_records",
+            count,
+            ravel_logseg::RlogConfig::default().block_target_records
+        ),
+        constant!(
+            "logseg.max_attribute_depth",
+            count,
+            ravel_logseg::MAX_ATTR_DEPTH
+        ),
+        constant!(
+            "logseg.max_attribute_entries",
+            count,
+            ravel_logseg::MAX_ATTR_ENTRIES
+        ),
+        constant!(
+            "promql.max_total_eval_points",
+            count,
+            ravel_promql::DEFAULT_MAX_TOTAL_EVAL_POINTS
+        ),
+        constant!(
+            "query.evaluation_interval",
+            duration,
+            ravel_query::EngineConfig::default().default_evaluation_interval
+        ),
+        constant!(
+            "query.stage_seconds_top_bucket",
+            duration_ns,
+            i128::from(top_stage_bucket_ms) * 1_000_000,
+            from crate::query_diagnostics::QUERY_STAGE_BUCKET_BOUNDS_MS
+        ),
+        constant!(
+            "query.trace_probe_bytes",
+            bytes,
+            ravel_query::span_fetcher::DEFAULT_TRACE_PROBE_BYTES
+        ),
+    ]
+}
+
+fn store_constants() -> Vec<DocumentedDefault> {
+    vec![
+        constant!(
+            "cache.max_entry_age",
+            duration_ns,
+            ravel_cache::DEFAULT_MAX_ENTRY_AGE_NS
+        ),
+        constant!(
+            "cache.sweep_interval",
+            duration_ns,
+            ravel_cache::DEFAULT_SWEEP_INTERVAL_NS
+        ),
+        constant!(
+            "exemplar.window",
+            duration_ns,
+            ravel_types::ExemplarCap::DEFAULT_WINDOW_NS
+        ),
+        constant!(
+            "store.list_page_size",
+            count,
+            ravel_object_store::s3::LIST_PAGE_SIZE
+        ),
+        constant!(
+            "store.request_timeout",
+            duration,
+            ravel_object_store::s3::S3HttpConfig::default().request_timeout
+        ),
+        constant!(
+            "store.whole_read_bytes_per_second",
+            bytes,
+            ravel_object_store::s3::WHOLE_READ_TRANSFER_BYTES_PER_SEC
+        ),
+    ]
+}
+
+fn shared_constants() -> Vec<DocumentedDefault> {
     vec![
         constant!(
             "clock_skew_allowance",
@@ -364,4 +714,35 @@ fn named_constants() -> Vec<DocumentedDefault> {
             crate::config::DERIVED_QUERY_DEADLINE
         ),
     ]
+}
+
+/// `docs/guides/admission-limits.md` states one figure, with one pin, for a
+/// limit several constants hold. Each test is named for its table row.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn admission_limits_request_body_size_is_equal_on_every_ingest_transport() {
+        let otlp_http = crate::ingest_decode::MAX_REQUEST_BODY_BYTES;
+        assert_eq!(crate::MAX_DECODED_MESSAGE_BYTES, otlp_http, "OTLP gRPC");
+        assert_eq!(
+            crate::remote_write::MAX_COMPRESSED_REQUEST_BODY_BYTES,
+            otlp_http,
+            "Remote Write"
+        );
+    }
+
+    #[test]
+    fn admission_limits_event_time_future_skew_is_equal_for_every_signal() {
+        let metrics = ravel_otlp::IngestLimits::default().max_future_skew_ns;
+        assert_eq!(
+            ravel_otlp::LogIngestLimits::default().max_future_skew_ns,
+            metrics,
+            "logs"
+        );
+        assert_eq!(
+            ravel_otlp::SpanIngestLimits::default().max_future_skew_ns,
+            metrics,
+            "spans"
+        );
+    }
 }

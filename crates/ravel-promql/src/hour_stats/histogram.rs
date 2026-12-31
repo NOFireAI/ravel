@@ -238,6 +238,22 @@ fn count_pairs(
     (inside + across) as f64
 }
 
+/// The last two histograms of a window's segments, the earlier one first.
+pub(crate) fn last_two<'a>(
+    segments: &[HistogramSegment<'a>],
+) -> Option<(&'a HistogramSample, &'a HistogramSample)> {
+    let mut newest_first = segments.iter().rev().flat_map(|segment| match *segment {
+        HistogramSegment::Row(row) => [Some(&row.last), row.second_last.as_ref()],
+        HistogramSegment::Raw(samples) => {
+            let mut newest = samples.iter().rev();
+            [newest.next(), newest.next()]
+        }
+    });
+    let last = newest_first.by_ref().flatten().next()?;
+    let previous = newest_first.flatten().next()?;
+    Some((previous, last))
+}
+
 /// `functions::rate::instant_value_hist` over the window's last two samples.
 fn instant_value(parts: &[Part<'_>], is_rate: bool) -> Option<FloatHistogram> {
     let (tail, before) = parts.split_last()?;

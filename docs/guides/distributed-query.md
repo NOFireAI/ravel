@@ -71,11 +71,11 @@ threshold:
 
 | Axis | Flag | Default |
 |---|---|---|
-| Estimated store bytes | `--distribute-bytes-threshold` | 256 MiB (268435456) |
-| Segment count | `--distribute-segments-threshold` | 256 |
+| Estimated store bytes | `--distribute-bytes-threshold` | 256 MiB <!-- pin: server:--distribute-bytes-threshold --> (268435456) |
+| Segment count | `--distribute-segments-threshold` | 256 <!-- pin: server:--distribute-segments-threshold --> |
 
 A query below both thresholds runs the fully local path, byte-identical to a
-build without the flag. A third flag, `--max-parallel-slices` (default 8),
+build without the flag. A third flag, `--max-parallel-slices` (default 8<!-- pin: server:--max-parallel-slices -->),
 caps how many slices one query fans out into. It therefore caps how many
 concurrent remote fetches the query can start.
 
@@ -185,8 +185,8 @@ dedicated fragment listener.
 
 | Flag | Default | Caps the concurrent inbound fetches of |
 |---|---|---|
-| `--max-inflight-fragments` | 32 | `Pinned` (intra-cluster) slices, served for other coordinators in the same cluster |
-| `--max-inflight-federated-resolves` | 8 | `Resolve` (cross-cluster federation) slices, served for peer-cluster coordinators |
+| `--max-inflight-fragments` | 32 <!-- pin: server:--max-inflight-fragments --> | `Pinned` (intra-cluster) slices, served for other coordinators in the same cluster |
+| `--max-inflight-federated-resolves` | 8 <!-- pin: server:--max-inflight-federated-resolves --> | `Resolve` (cross-cluster federation) slices, served for peer-cluster coordinators |
 
 Over either cap a request queues. It is not rejected.
 
@@ -278,7 +278,9 @@ federation and the client Flight SQL surface stay on the public gRPC listener.
 Required flags and certificate:
 
 - `--fragment-tls-cert`, `--fragment-tls-key`, and `--fragment-tls-ca` are all
-  required. The address must differ from every other listener.
+  required. The address must not equal or
+  [overlap](operations/deployment.md#the-dedicated-fragment-listener) that of
+  another listener.
 - The certificate must carry a `ravel-fragment` dNSName subject alternative
   name. Every coordinator verifies against that one fixed name.
 - Ravel mints no certificates. The operator provisions them, and rotation is a
@@ -547,7 +549,10 @@ consequences:
   version from 4 to 5. For the one rolling deploy onto it, version 4 and
   version 5 nodes send each other no PromQL or SQL slices, and those slices
   run coordinator-local. That deploy costs parallelism, and results do not
-  change.
+  change. The release that adds the temporality of a frame's samples moves the
+  version from 5 to 6, and a rolling deploy onto it behaves the same way
+  between version 5 and version 6 nodes. A remote cluster has no local
+  fallback: see [A degraded remote](#a-degraded-remote).
 
 ## Cross-cluster federation
 
@@ -597,7 +602,7 @@ and every result stream in cleartext, and startup logs a security warning that
 names the remote.
 
 `--remote-cluster-soft-timeout` sets the default bound for every remote
-(default 10 s) as a humantime duration (`10s`, `500ms`). A remote that does
+(default 10 s<!-- pin: server:--remote-cluster-soft-timeout -->) as a humantime duration (`10s`, `500ms`). A remote that does
 not answer within its bound is treated as unavailable.
 
 Ravel validates every one of these at startup, not at the first federated
@@ -772,13 +777,20 @@ Two failures are never skippable:
   `PROTOCOL_VERSION` answers `Unsupported` before it encodes a frame, and that
   is skippable.
 
+A remote on another protocol version is a degraded remote for every federated
+query, whatever the query reads, because this coordinator cannot run the
+remote's part locally. The query fails with a retryable 503, or continues
+without that cluster under `skip-unavailable=true`, until both clusters run the
+same version. The version moved from 4 to 5 and from 5 to 6 in two releases, so
+plan the upgrade of federated clusters close together.
+
 Federation assumes that each cluster owns a **disjoint** slice of series
 identity. The intended deployment is region- or tenant-sharded, so one series
 lives in one cluster only.
 
 If the same series and timestamp arrive from two clusters with different
-values, the merge still emits one sample per timestamp. Which cluster wins is
-unspecified, because the provenance fields that the total order tie-breaks on
+values, the merge still emits one sample per timestamp and temporality. Which
+cluster wins is unspecified, because the provenance fields that the total order tie-breaks on
 are only comparable within one cluster. The discovery endpoints have no such
 ambiguity: a series id is a canonical function of its labels, so the
 cross-cluster union is a plain set union. See
@@ -804,13 +816,16 @@ decoder that holds the full cap. What multiplies that cap differs by path.
 Size a coordinator from the path that it runs:
 
 - A **local fan-out** runs two nested bounded stages. The engine fetches up to
-  `promql_fetch_fanout` selectors at once (default 8, from
-  `DEFAULT_FETCH_CONCURRENCY`). Each of those dispatches up to
-  `max_parallel_slices` slices at once (default 8). The in-flight decoder
-  count is the product: 64 at the defaults, not 8. One such query therefore
-  holds up to 64 times the per-slice byte cap in wire bytes, 14741225472 bytes
-  (about 13.7 GiB). It holds more after those bytes are decoded into the
-  in-memory series shapes. A lower value for either setting bounds this path.
+  `promql_fetch_fanout` selectors at once. On `ravel-server` that is
+  `max(8, 2 x cores)` unless set: 8 on a host of up to 4 cores, 32 on a
+  16-core host. Each of those dispatches up to
+  `max_parallel_slices` slices at once (default 8<!-- pin: server:--max-parallel-slices -->). The in-flight decoder
+  count is the product. On a host of up to 4 cores that is 64, and one such
+  query holds up to 64 times the per-slice byte cap in wire bytes,
+  14741225472 bytes (about 13.7 GiB). On a 16-core host it is 256, and
+  58964901888 bytes (about 54.9 GiB). It holds more after those bytes are
+  decoded into the in-memory series shapes. A lower value for either setting
+  bounds this path.
 - A **federated query** is not bounded by `max_parallel_slices`.
   `Federation::fetch` spawns one task per configured remote cluster. All tasks
   are in flight together, each with its own decoder at the full ceiling. One
@@ -932,7 +947,9 @@ beside `mode`.
 | `ravel_distrib_fragment_requests_total` | counter | Inbound slice fetches this process served for other coordinators. |
 | `ravel_distrib_fragment_auth_failures_total` | counter | Inbound `Resolve`-scope federation requests whose presented credential did not resolve to a tenant. It does not count `Pinned` capability rejections: those are `ravel_distrib_fragment_capability_rejects_total`, and reach the coordinator as re-dispatch and fallback. |
 | `ravel_distrib_fragment_capability_rejects_total{reason}` | counter | Inbound `Pinned` fragment requests this worker refused at fragment capability verification, one series per reason, each rendered from zero: `missing`, `bad_mac`, `expired`, `tenant_mismatch`, `query_mismatch`. What each reason counts is defined in [the observability guide](observability.md#distributed-read-fan-out-ravel_distrib_). A rising `bad_mac` during a key rotation means some coordinator is minting under a key this worker does not hold. A `Pinned` fetch refused on the public listener is refused before verification and counted under no reason. |
-| `ravel_query_worker_record_rejects_total{reason}` | counter | Sibling `sys/query/workers/` records this node's live-set reads rejected, one series per reason, each rendered from zero: `missing_mac`, `bad_mac`, `oversize`, `malformed`, `stale_stamp`. On a store that reports modification times, a forged record is counted on each read until its object ages past the liveness window, about three reads per node at the default `3 * H`, and is then skipped before the GET; a writer that keeps rewriting it keeps it counted. A key whose modification time is outside the liveness window and a verified drained record are skipped uncounted; a fetched, verified record with any other stamp outside the window is `stale_stamp`. See [the live set](#the-live-set). |
+| `ravel_query_worker_record_rejects_total{reason}` | counter | Sibling `sys/query/workers/` records this node's live-set reads rejected, one series per reason, each rendered from zero: `missing_mac`, `bad_mac`, `oversize`, `malformed`, `stale_stamp`. On a store that reports modification times, a forged record is counted on each read until its object ages past the liveness window, about three reads per node at the default `3 * H`<!-- pin-allow: no manifest key: ravel_fleet::worker_set::DEFAULT_LIVENESS_FACTOR -->, and is then skipped before the GET; a writer that keeps rewriting it keeps it counted. A key whose modification time is outside the liveness window and a verified drained record are skipped uncounted; a fetched, verified record with any other stamp outside the window is `stale_stamp`. See [the live set](#the-live-set). |
+| `ravel_query_worker_heartbeat_write_failures_total` | counter | Heartbeat loop iterations of this node whose write of its own record failed. While it climbs, siblings drop this node from their live sets once its last stamp leaves the liveness window, and stop routing to it. |
+| `ravel_query_worker_registry_read_failures_total` | counter | Heartbeat loop iterations of this node whose registry read failed. While it climbs, this node routes from its last known live set, and runs every slice locally if no read has succeeded since it started. |
 | `ravel_sql_slice_tls_dials_total` | counter | Outbound SQL slice `DoGet` fetches this coordinator dialed over TLS to the dedicated fragment listener of a worker, one per slice fetch sent, a re-dispatch included. Defined in [the observability guide](observability.md#sql-slice-tls-dials-ravel_sql_slice_tls_dials_total). Absent on a process that serves no Flight SQL. |
 | `ravel_sql_slice_rejects_total{reason}` | counter | Inbound SQL slice `DoGet` requests refused at slice capability verification, one series per reason, each rendered from zero: `missing`, `bad_mac`, `expired`, `wrong_surface`. What each reason counts, and which refusals are counted under none, is defined in [the observability guide](observability.md#sql-slice-capability-rejects-ravel_sql_slice_rejects_total). Absent on a process that serves no Flight SQL. |
 | `ravel_distrib_fragment_inflight{class}` | gauge | Fragments in flight now, split by admission class. `class="pinned"` riding at `--max-inflight-fragments` or `class="resolve"` riding at `--max-inflight-federated-resolves` means that class's inbound slices are queueing; the two never contend for the same permits. |
@@ -948,8 +965,9 @@ beside `mode`.
 
 On a multi-node cluster, `slices_local_total` that stays high while
 `slices_remote_total` stays at zero indicates a membership problem: a clock
-skew wider than `3 * H`, or a protocol-version mismatch during a partial
-upgrade. See [observability.md](observability.md) for how to
+skew wider than `3 * H`, a protocol-version mismatch during a partial
+upgrade, registry reads that fail on this node, or heartbeat writes that fail
+on its siblings. The two failure counters above tell the last two apart. See [observability.md](observability.md) for how to
 read the other query cost families alongside these.
 
 ## Failure behavior
@@ -997,7 +1015,7 @@ What an operator observes, case by case:
 | Protocol version skew during a rolling deploy | Skewed workers are dropped at routing time, so a mismatch costs no round trip; if none are eligible, the query runs fully local | `slices_local_total` rising, `slices_remote_total` flat |
 | A non-metrics signal | The worker answers `Unsupported` and the coordinator silently re-runs the whole query locally | Nothing to the client; the already-paid remote fetch is still folded into the reported cost, so such a query reports both fetches |
 | A remote cluster is slow or down | Fails typed by default; with `skip-unavailable=true`, continues with `partial: true` and one warning | `warnings[]` in the response envelope |
-| A remote cluster refuses a data object outside its reader window (bytes matching their recorded content hash) | Handled as an unavailable remote, not as the local 422: fails typed by default; with `skip-unavailable=true`, continues with `partial: true` | HTTP 503 by default; with `skip-unavailable=true`, HTTP 200 and the warning `remote cluster X unavailable; results are partial` |
+| A remote cluster refuses a data object outside its reader window (bytes matching their recorded content hash) | Handled as an unavailable remote, not as the local 422: fails typed by default; with `skip-unavailable=true`, continues with `partial: true` | HTTP 503 by default; with `skip-unavailable=true`, HTTP 200 <!-- pin-allow: not a default of this system: the number is an HTTP status --> and the warning `remote cluster X unavailable; results are partial` |
 
 ### Dial and connection bounds
 

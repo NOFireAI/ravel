@@ -92,13 +92,14 @@ impl StatementAccounting {
     pub(crate) fn lane(&self, signal: TargetSignal) -> &PhaseAccounting {
         match self {
             StatementAccounting::Split { lanes, parquet, .. } => {
-                let [metrics, logs, spans, alerts, audit] = &**lanes;
+                let [metrics, logs, spans, alerts, audit, exemplars] = &**lanes;
                 match signal {
                     TargetSignal::Metrics => metrics,
                     TargetSignal::Logs => logs,
                     TargetSignal::Spans => spans,
                     TargetSignal::Alerts => alerts,
                     TargetSignal::Audit => audit,
+                    TargetSignal::Exemplars => exemplars,
                     TargetSignal::Parquet => parquet,
                 }
             }
@@ -295,7 +296,7 @@ mod tests {
             );
         }
         assert_eq!(view.parquet().pooled_snapshot().total_s3_requests(), 0);
-        assert_eq!(view.pooled_snapshot().total_s3_bytes(), 0b11111);
+        assert_eq!(view.pooled_snapshot().total_s3_bytes(), 0b111111);
     }
 
     #[test]

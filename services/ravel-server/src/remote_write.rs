@@ -34,7 +34,7 @@ use ravel_types::{SeriesId, Signal, TenantId};
 
 /// Layer 1 (ADR-0051 section 2): the compressed-wire-body cap, ahead of
 /// [`crate::ingest_decode::MAX_DECOMPRESSED_PAYLOAD_BYTES`]'s existing post-Snappy cap.
-const MAX_COMPRESSED_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_COMPRESSED_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 const SAMPLES_WRITTEN_HEADER: &str = "x-prometheus-remote-write-samples-written";
 const HISTOGRAMS_WRITTEN_HEADER: &str = "x-prometheus-remote-write-histograms-written";
@@ -336,6 +336,14 @@ fn write_error_response(err: WriteError) -> Response {
             response.headers_mut().insert(RETRY_AFTER_HEADER, value);
         }
         return response;
+    }
+    // Two value kinds for one series in one shard buffer (ADR-0716 decision
+    // 5): 400, because a Remote Write sender retries a 5xx, and a batch that
+    // itself carries both kinds is refused on every resend. A batch of one
+    // kind that met the other in the buffer would be accepted after the next
+    // flush; its sender drops it on the 400, the loss that decision accepts.
+    if err.is_series_value_kind_mismatch() {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
     if err.is_retryable() {
         let mut response = (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response();
@@ -764,7 +772,20 @@ pub(crate) mod tests {
         clock: Arc<dyn Clock>,
         ceiling: IngestConcurrencyLimit,
     ) -> Arc<RemoteWriteState> {
-        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        Arc::new(state_over(
+            Arc::new(MemoryStore::new()),
+            tenant_resolver,
+            clock,
+            ceiling,
+        ))
+    }
+
+    fn state_over(
+        store: Arc<dyn ObjectStoreBackend>,
+        tenant_resolver: Arc<dyn TenantResolver>,
+        clock: Arc<dyn Clock>,
+        ceiling: IngestConcurrencyLimit,
+    ) -> RemoteWriteState {
         let router = Arc::new(IngestRouter::new(
             IngestConfig::default(),
             store,
@@ -772,7 +793,7 @@ pub(crate) mod tests {
             Arc::new(SystemClock),
             Arc::new(PendingAckBudget::new(0)),
         ));
-        Arc::new(RemoteWriteState {
+        RemoteWriteState {
             tenant_resolver,
             router,
             limits: IngestLimits::default(),
@@ -794,7 +815,303 @@ pub(crate) mod tests {
             budget: IngestByteBudget::shared(IngestByteBudgetLimit::Unlimited),
             write_gate: None,
             strict_flush_policy: crate::config::StrictFlushPolicy::Aged,
-        })
+        }
+    }
+
+    /// A Remote Write 1.0 series with no label but its name, `samples` scalar
+    /// samples and, when `histogram`, one native histogram after them.
+    fn v1_series(
+        name: &str,
+        samples: i64,
+        histogram: bool,
+    ) -> ravel_remote_write::proto::prometheus::TimeSeries {
+        use ravel_remote_write::proto::prometheus as v1;
+
+        let ts_ms = FIXTURE_NOW_NS / 1_000_000;
+        v1::TimeSeries {
+            labels: vec![v1::Label {
+                name: "__name__".to_string(),
+                value: name.to_string(),
+            }],
+            samples: (0..samples)
+                .map(|i| v1::Sample {
+                    value: 1.0,
+                    timestamp: ts_ms - i,
+                })
+                .collect(),
+            exemplars: vec![],
+            histograms: vec![
+                v1::Histogram {
+                    count: Some(v1::histogram::Count::CountInt(1)),
+                    zero_count: Some(v1::histogram::ZeroCount::ZeroCountInt(1)),
+                    timestamp: ts_ms,
+                    ..Default::default()
+                };
+                usize::from(histogram)
+            ],
+        }
+    }
+
+    /// The compressed Remote Write 1.0 body holding `timeseries`.
+    fn v1_body(timeseries: Vec<ravel_remote_write::proto::prometheus::TimeSeries>) -> Vec<u8> {
+        use prost::Message;
+
+        let request = ravel_remote_write::proto::prometheus::WriteRequest {
+            timeseries,
+            metadata: vec![],
+        };
+        snap::raw::Encoder::new()
+            .compress_vec(&request.encode_to_vec())
+            .expect("compress")
+    }
+
+    /// A Remote Write body for one series, `samples` scalar samples and, when
+    /// `histogram`, one native histogram after them.
+    fn one_series_body(version: RemoteWriteVersion, samples: i64, histogram: bool) -> Vec<u8> {
+        use prost::Message;
+        use ravel_remote_write::proto::write_v2 as v2;
+
+        let ts_ms = FIXTURE_NOW_NS / 1_000_000;
+        let histograms = usize::from(histogram);
+        let body = match version {
+            RemoteWriteVersion::V1 => {
+                return v1_body(vec![v1_series("conflicting_series", samples, histogram)]);
+            }
+            RemoteWriteVersion::V2 => v2::Request {
+                symbols: ["", "__name__", "conflicting_series"]
+                    .map(str::to_string)
+                    .to_vec(),
+                timeseries: vec![v2::TimeSeries {
+                    labels_refs: vec![1, 2],
+                    samples: (0..samples)
+                        .map(|i| v2::Sample {
+                            value: 1.0,
+                            timestamp: ts_ms - i,
+                            start_timestamp: 0,
+                        })
+                        .collect(),
+                    histograms: vec![
+                        v2::Histogram {
+                            count: Some(v2::histogram::Count::CountInt(1)),
+                            zero_count: Some(v2::histogram::ZeroCount::ZeroCountInt(1)),
+                            timestamp: ts_ms,
+                            ..Default::default()
+                        };
+                        histograms
+                    ],
+                    exemplars: vec![],
+                    metadata: None,
+                }],
+            }
+            .encode_to_vec(),
+        };
+        snap::raw::Encoder::new()
+            .compress_vec(&body)
+            .expect("compress")
+    }
+
+    /// ADR-0716 decision 5 through the real [`router`], for both protocol
+    /// versions: a scalar and a native histogram for one series in one request
+    /// is 400 with no `Retry-After`, counted as one rejected request, and
+    /// leaves the shard buffer as it was.
+    #[tokio::test]
+    async fn ingest_rejects_mixed_kind_within_one_buffer_as_invalid_argument() {
+        use crate::otlp_http::tests::{
+            assert_names_the_kind_mismatch, assert_only_the_five_follow_up_points,
+        };
+        use tower::ServiceExt;
+
+        for (version, header) in [
+            (RemoteWriteVersion::V1, "0.1.0"),
+            (RemoteWriteVersion::V2, "2.0.0"),
+        ] {
+            let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+            let mut state = state_over(
+                store.clone(),
+                Arc::new(FixedTenantResolver(TenantId::new("acme"))),
+                Arc::new(FixedClock(FIXTURE_NOW_NS)),
+                IngestConcurrencyLimit::Unlimited,
+            );
+            state.strict_flush_policy = crate::config::StrictFlushPolicy::Arrival;
+            let state = Arc::new(state);
+            let write = async |body: Vec<u8>| {
+                let request = axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/api/v1/write")
+                    .header("x-prometheus-remote-write-version", header)
+                    .body(axum::body::Body::from(body))
+                    .expect("request builds");
+                router(state.clone())
+                    .oneshot(request)
+                    .await
+                    .expect("infallible router")
+            };
+
+            let refused = write(one_series_body(version, 1, true)).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{version:?}");
+            assert!(!refused.headers().contains_key(RETRY_AFTER_HEADER));
+            let body = axum::body::to_bytes(refused.into_body(), 1 << 20)
+                .await
+                .expect("read body");
+            assert_names_the_kind_mismatch(std::str::from_utf8(&body).expect("utf-8 body"));
+            assert_eq!(state.metrics.snapshot().requests_rejected, 1);
+
+            let accepted = write(one_series_body(version, 5, false)).await;
+            assert_eq!(accepted.status(), StatusCode::NO_CONTENT, "{version:?}");
+            assert_only_the_five_follow_up_points(&state.router, store.as_ref()).await;
+        }
+    }
+
+    /// The non-retryable causes other than the mismatch keep their 500.
+    #[test]
+    fn other_permanent_write_errors_are_500() {
+        for err in [
+            WriteError::SegmentBuild("x".into()),
+            WriteError::SeriesIdCollision("x".into()),
+        ] {
+            assert_eq!(
+                write_error_response(err).status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+
+    /// The name of a series that tenant `acme` has on `shard` of two.
+    fn series_on_shard(shard: u32) -> String {
+        use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, SeriesId, shard_for};
+
+        let tenant = TenantId::new("acme");
+        (0..1_000)
+            .map(|i| format!("series_{i}"))
+            .find(|name| {
+                let labels = LabelSet::new(vec![Label {
+                    name: METRIC_NAME_LABEL.to_string(),
+                    value: name.clone(),
+                }])
+                .expect("valid labels");
+                let id = SeriesId::compute(&tenant, name, &labels).expect("series id");
+                shard_for(&id, 2) == shard
+            })
+            .expect("a series for each of two shards")
+    }
+
+    /// Posts one Remote Write 1.0 request twice through the real [`router`],
+    /// over two shards that flush every accepted write: a mixed-kind series on
+    /// `mismatch_shard`, 3 samples of another series on the other shard.
+    /// Returns each answer's status, `Retry-After`
+    /// and body, and the samples committed after it.
+    async fn post_a_two_shard_mixed_kind_write_twice(
+        mismatch_shard: u32,
+        store: Arc<dyn ObjectStoreBackend>,
+    ) -> [(StatusCode, Option<String>, String, u64); 2] {
+        use crate::otlp_http::tests::committed_samples;
+        use tower::ServiceExt;
+
+        let mut state = state_over(
+            store.clone(),
+            Arc::new(FixedTenantResolver(TenantId::new("acme"))),
+            Arc::new(FixedClock(FIXTURE_NOW_NS)),
+            IngestConcurrencyLimit::Unlimited,
+        );
+        state.router = Arc::new(IngestRouter::new(
+            IngestConfig {
+                shard_count: 2,
+                target_bytes: 1,
+                put_retry_max_attempts: 0,
+                ..IngestConfig::default()
+            },
+            store.clone(),
+            Signal::Metrics,
+            Arc::new(SystemClock),
+            Arc::new(PendingAckBudget::new(0)),
+        ));
+        let state = Arc::new(state);
+        let body = v1_body(vec![
+            v1_series(&series_on_shard(mismatch_shard), 1, true),
+            v1_series(&series_on_shard(1 - mismatch_shard), 3, false),
+        ]);
+        let post = async || {
+            let request = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/api/v1/write")
+                .header("x-prometheus-remote-write-version", "0.1.0")
+                .body(axum::body::Body::from(body.clone()))
+                .expect("request builds");
+            let response = router(state.clone())
+                .oneshot(request)
+                .await
+                .expect("infallible router");
+            let code = response.status();
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER_HEADER)
+                .map(|value| value.to_str().expect("ascii").to_string());
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("read body");
+            let body = String::from_utf8(body.to_vec()).expect("utf-8 body");
+            (code, retry_after, body, committed_samples(&*store).await)
+        };
+        [post().await, post().await]
+    }
+
+    /// One shard refuses its part for good, the other loses its flush to one
+    /// transient store fault: the answer is the retryable 503, and the resend
+    /// commits the other shard's 3 samples and is answered 400.
+    async fn assert_the_retryable_status_answers_first(mismatch_shard: u32) {
+        use crate::otlp_http::tests::assert_names_the_partly_committed_kind_mismatch;
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
+        };
+
+        let store = Arc::new(FaultStore::new(
+            MemoryStore::new(),
+            FaultPlan::empty().with_rule(
+                Rule::new(Op::Put, ScriptedFault::Transient("outage".into()))
+                    .with_key_contains(format!("/l0/{:04}/", 1 - mismatch_shard))
+                    .with_occurrence(Occurrence::Nth(1)),
+            ),
+        ));
+        let [first, resend] =
+            post_a_two_shard_mixed_kind_write_twice(mismatch_shard, store.clone()).await;
+        assert_eq!(store.fault_count(Op::Put, FaultKind::Transient), 1);
+
+        let (code, retry_after, body, committed) = first;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(retry_after, Some(RETRY_AFTER_SECONDS.to_string()));
+        assert!(body.starts_with("flush abandoned: "), "{body}");
+        assert_eq!(committed, 0);
+
+        let (code, retry_after, body, committed) = resend;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(retry_after, None);
+        assert_names_the_partly_committed_kind_mismatch(&body);
+        assert_eq!(committed, 3);
+    }
+
+    #[tokio::test]
+    async fn a_retryable_shard_failure_outranks_a_kind_mismatch_on_a_lower_shard() {
+        assert_the_retryable_status_answers_first(0).await;
+    }
+
+    #[tokio::test]
+    async fn a_retryable_shard_failure_outranks_a_kind_mismatch_on_a_higher_shard() {
+        assert_the_retryable_status_answers_first(1).await;
+    }
+
+    /// The mismatch keeps its 400 when the sibling shard committed its 3
+    /// samples, and the body says that part of the request was committed.
+    #[tokio::test]
+    async fn a_partially_committed_kind_mismatch_is_400_and_names_the_partial_commit() {
+        use crate::otlp_http::tests::assert_names_the_partly_committed_kind_mismatch;
+
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let [(code, retry_after, body, committed), _] =
+            post_a_two_shard_mixed_kind_write_twice(0, store).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(retry_after, None);
+        assert_names_the_partly_committed_kind_mismatch(&body);
+        assert_eq!(committed, 3);
     }
 
     /// An unauthorized Remote Write is refused 401 by the admission middleware

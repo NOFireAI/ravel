@@ -1,11 +1,19 @@
 //! `GET /api/v1/admin/cluster` on the admin listener (ADR-5647), through real
 //! server starts and HTTP. Every expected owner, count and reason is computed
 //! from the bucket or written out, not read back from the route.
+//!
+//! A test that needs a tick, an age or a maintenance pass moves one
+//! [`SteppedClock`], which the server, its store and tokio's timers share, and
+//! waits for the answer to carry the new time. The two tests of a refused start
+//! and the one of the public listener keep the wall clock: none of them waits
+//! for a tick or reads an age.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 #[path = "support/fragment_tls.rs"]
 mod fragment_tls;
+#[path = "support/stepped_clock.rs"]
+mod stepped_clock;
 #[path = "support/maintain_mode_all.rs"]
 mod support;
 
@@ -27,6 +35,7 @@ use ravel_fleet::cluster_status::{
     TenantUnits, UnitRow, WorkerUnits,
 };
 use ravel_fleet::record_auth::{RecordReject, RejectedRecord};
+use ravel_fleet::worker_info::ProcessInfo;
 use ravel_logseg::writer::ObjectIdentity;
 use ravel_logseg::{AttrValue, LogRecord, RlogConfig, RlogWriter, stream_attrs_bytes};
 use ravel_maintain::worker_set::{
@@ -41,7 +50,7 @@ use ravel_object_store::{
     ObjectStoreBackend, PageToken, PutOptions, PutOutcome, StoreError, StoreMetrics, list_all,
 };
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
-use ravel_server::cluster::{EPHEMERAL_KEY_HINT, FILE_KEY_HINT};
+use ravel_server::cluster::{CYCLE_PANICKED_ERROR, EPHEMERAL_KEY_HINT, FILE_KEY_HINT};
 use ravel_server::config::DistribSettings;
 use ravel_server::health_listener::{HealthListener, Heartbeat};
 use ravel_server::{Mode, MtlsListenerConfig, Running, ServerConfig};
@@ -51,9 +60,12 @@ use ravel_types::{
 };
 use uuid::Uuid;
 
-use support::{WORKERS_PREFIX, now_ns, registered, sample_value, scrape};
+use stepped_clock::{
+    HEARTBEAT, HEARTBEAT_NS, PASS_INTERVAL, ROUTE, SteppedClock, T0_NS, cluster, get, read_now,
+    registry_current, start, step, stop, wait_cluster, wait_held, wait_until,
+};
+use support::{WORKERS_PREFIX, registered, sample_value, scrape};
 
-const ROUTE: &str = "/api/v1/admin/cluster";
 const NS_PER_SEC: i64 = 1_000_000_000;
 const NS_PER_MIN: i64 = 60 * NS_PER_SEC;
 const NS_PER_HOUR: i64 = 60 * NS_PER_MIN;
@@ -64,22 +76,32 @@ const SIGNALS: [Signal; 3] = [Signal::Metrics, Signal::Logs, Signal::Spans];
 const UNITS_PER_TENANT: u64 = 24;
 const SCOPE: &str = "(tenant, signal, shard) units of the discovery loop";
 const UNITS_OWNED: &str = "ravel_maintain_units_owned{mode=\"maintain\"}";
-/// Three times the 1 s heartbeat of [`config`].
-const WINDOW_NS: i64 = 3 * NS_PER_SEC;
+/// Three times the heartbeat interval of [`config`].
+const WINDOW_NS: i64 = 3 * HEARTBEAT_NS;
 
 fn key(byte: u8) -> Option<MaintainRecordKeys> {
     Some(MaintainRecordKeys::from_file_keys(&[[byte; 32]]).expect("one key"))
 }
 
-/// Eight shards, a 1 s heartbeat and maintenance interval, every tenant in the
-/// bucket maintained, and no loop besides the maintenance loop that lists the
-/// registry or the tenants during a test.
+/// Eight shards, a heartbeat and a maintenance pass per [`HEARTBEAT`], every
+/// tenant in the bucket maintained, and no loop besides the maintenance loop
+/// that lists the registry or the tenants while a test moves the clock by less
+/// than the hour of a scrub tick.
 fn config(mode: Mode, keys: Option<MaintainRecordKeys>) -> ServerConfig {
     let mut config = support::config(mode, &TenantId::new("unused"), true, keys);
     config.shard_count = SHARDS;
     config.maintain.shard_count = SHARDS;
     config.fold_tenants = Vec::new();
+    config.maintain.interval = PASS_INTERVAL;
+    config.maintain.heartbeat_interval = HEARTBEAT;
     config.scrub_period = Duration::from_secs(7 * 86_400);
+    config
+}
+
+/// [`config`] on `clock`.
+fn clocked(clock: &SteppedClock, mode: Mode, keys: Option<MaintainRecordKeys>) -> ServerConfig {
+    let mut config = config(mode, keys);
+    config.maintain.clock = clock.shared();
     config
 }
 
@@ -95,59 +117,9 @@ fn distrib_settings() -> DistribSettings {
     }
 }
 
-async fn start<S: ObjectStoreBackend + 'static>(config: ServerConfig, store: &Arc<S>) -> Running {
-    let backend: Arc<dyn ObjectStoreBackend> = store.clone();
-    ravel_server::start_with_admin_listener(
-        config,
-        backend.clone(),
-        backend,
-        Arc::new(StoreMetrics::default()),
-        None,
-        "127.0.0.1:0".parse().expect("loopback"),
-    )
-    .await
-    .expect("server starts")
-}
-
-async fn stop(running: Running) {
-    running.shutdown().await.expect("clean shutdown");
-}
-
-async fn get(addr: SocketAddr, path_and_query: &str) -> reqwest::Response {
-    reqwest::get(format!("http://{addr}{path_and_query}"))
-        .await
-        .expect("request")
-}
-
-/// The answer to `ROUTE` plus `query`, decoded with the type the CLI reads it
-/// with.
-async fn cluster(running: &Running, query: &str) -> ClusterStatus {
-    let addr = running.admin_addr.expect("an admin listener is bound");
-    let response = get(addr, &format!("{ROUTE}{query}")).await;
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["content-type"], "application/json");
-    response.json().await.expect("the answer decodes")
-}
-
-/// Poll the route until `ready`, for up to 30 s.
-async fn wait_cluster(
-    running: &Running,
-    query: &str,
-    what: &str,
-    mut ready: impl FnMut(&ClusterStatus) -> bool,
-) -> ClusterStatus {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let status = cluster(running, query).await;
-        if ready(&status) {
-            return status;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "waiting for {what}; last answer: {status:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+/// The version every server of this test runs and reports.
+fn this_version() -> Option<String> {
+    Some(env!("CARGO_PKG_VERSION").to_string())
 }
 
 /// The content of a section that must be `ok`.
@@ -318,25 +290,13 @@ async fn publish_two_signals(store: &MemoryStore, tenant: &TenantId) {
     publish_log_object(store, tenant).await;
 }
 
-/// Keep `store`'s clock on wall time, so its keys carry real modification
-/// times.
-fn tick_store_clock(store: &Arc<MemoryStore>) {
-    let ticking = Arc::clone(store);
-    ticking.set_clock_ms((now_ns() / 1_000_000) as u64);
-    tokio::spawn(async move {
-        loop {
-            ticking.set_clock_ms((now_ns() / 1_000_000) as u64);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-}
-
-/// Records every request before passing it on, and fails the tenant listing
-/// while told to.
+/// Records every request before passing it on, and fails the tenant listing, or
+/// panics in it, while told to.
 struct Probe {
     inner: Arc<dyn ObjectStoreBackend>,
     log: Mutex<Vec<(Op, String)>>,
     fail_tenant_listing: AtomicBool,
+    panic_tenant_listing: AtomicBool,
     tenant_listings_failed: AtomicU64,
 }
 
@@ -346,6 +306,7 @@ impl Probe {
             inner,
             log: Mutex::default(),
             fail_tenant_listing: AtomicBool::new(false),
+            panic_tenant_listing: AtomicBool::new(false),
             tenant_listings_failed: AtomicU64::new(0),
         })
     }
@@ -358,7 +319,17 @@ impl Probe {
         self.log.lock().expect("log").clone()
     }
 
+    /// How often the maintain registry was listed.
+    fn registry_lists(&self) -> usize {
+        let log = self.log.lock().expect("log");
+        let is_list = |(op, key): &&(Op, String)| *op == Op::List && key == WORKERS_PREFIX;
+        log.iter().filter(is_list).count()
+    }
+
     fn list_fault(&self, prefix: &str) -> Result<(), StoreError> {
+        if prefix == "t/" && self.panic_tenant_listing.load(Ordering::SeqCst) {
+            panic!("injected discovery cycle panic (test)");
+        }
         if prefix == "t/" && self.fail_tenant_listing.load(Ordering::SeqCst) {
             self.tenant_listings_failed.fetch_add(1, Ordering::SeqCst);
             return Err(StoreError::Transient("tenant listing down".to_string()));
@@ -418,20 +389,20 @@ impl ObjectStoreBackend for Probe {
 }
 
 /// Five records of processes that are not running, over a store clock left at
-/// `now`: id 1 beats now under key 1, id 2 now under key 2, id 3's stamp is an
-/// hour old in an object written now, id 4 last beat 4 minutes ago and id 5
-/// ten minutes ago. Against a 60 s heartbeat the liveness window is 3 minutes
+/// `now`: id 1 beats now under key 1, id 2 now under key 2, id 3's stamp is 60
+/// heartbeat intervals old in an object written now, id 4 last beat 4
+/// intervals ago and id 5 ten intervals ago. The liveness window is 3 intervals
 /// and the reap horizon 6.
 async fn seed_registry(store: &MemoryStore, now: i64) {
     for (id, key_byte, stamp_age, object_age) in [
         (1_u128, 1_u8, 0, 0),
         (2, 2, 0, 0),
-        (3, 1, 60 * NS_PER_MIN, 0),
-        (4, 1, 4 * NS_PER_MIN, 4 * NS_PER_MIN),
-        (5, 1, 10 * NS_PER_MIN, 10 * NS_PER_MIN),
+        (3, 1, 60 * HEARTBEAT_NS, 0),
+        (4, 1, 4 * HEARTBEAT_NS, 4 * HEARTBEAT_NS),
+        (5, 1, 10 * HEARTBEAT_NS, 10 * HEARTBEAT_NS),
     ] {
         store.set_clock_ms(((now - object_age) / 1_000_000) as u64);
-        WorkerSet::with_defaults(now - 2 * NS_PER_HOUR)
+        WorkerSet::with_defaults(now - 100 * HEARTBEAT_NS)
             .with_process_id(Uuid::from_u128(id))
             .write_heartbeat(
                 store,
@@ -537,19 +508,24 @@ async fn the_binarys_start_checks_every_listener_in_its_config() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn two_maintaining_servers_report_the_same_members_and_owners() {
     let store = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("two-signals");
     let hash = tenant.hash();
     publish_two_signals(&store, &tenant).await;
-    let a = start(config(Mode::Maintain, key(1)), &store).await;
-    let b = start(config(Mode::Maintain, key(1)), &store).await;
+    let clock = SteppedClock::new(&store);
+    let a = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    let b = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&a, &b]).await;
+    // Both records are written, so both servers see both members at the next
+    // tick, and the pass after that runs over both.
+    step(&clock, &store, &[&a, &b]).await;
+    step(&clock, &store, &[&a, &b]).await;
 
-    let converged = |status: &ClusterStatus| live_count(status) == 2 && is_ok(&status.ownership);
     let query = by_tenant(&hash);
-    let from_a = wait_cluster(&a, &query, "a to see both and enumerate", converged).await;
-    let from_b = wait_cluster(&b, &query, "b to see both and enumerate", converged).await;
+    let from_a = cluster(&a, &query).await;
+    let from_b = cluster(&b, &query).await;
 
     let ids: Vec<Uuid> = registered(&store).await.into_iter().collect();
     assert_eq!(ids.len(), 2, "two processes write two records");
@@ -602,19 +578,15 @@ async fn two_maintaining_servers_report_the_same_members_and_owners() {
             })
         );
 
-        // The gauge is set at the end of a cycle, which may still be the one
-        // that ran before the other process joined.
+        // A pass sets the gauge before it publishes its enumeration, and no
+        // pass has run since the answer above.
         let id = ok(&status.responder).id;
         let owned = expected_split.iter().find(|w| w.id == id).unwrap().units;
-        let mut gauge = None;
-        for _ in 0..100 {
-            gauge = sample_value(&scrape(server).await, UNITS_OWNED);
-            if gauge == Some(owned) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert_eq!(gauge, Some(owned), "units_owned of {id}");
+        assert_eq!(
+            sample_value(&scrape(server).await, UNITS_OWNED),
+            Some(owned),
+            "units_owned of {id}"
+        );
     }
     assert_ne!(ok(&from_a.responder).id, ok(&from_b.responder).id);
 
@@ -629,18 +601,20 @@ async fn two_maintaining_servers_report_the_same_members_and_owners() {
 /// Both servers list only themselves and reject the other's record as
 /// `bad_mac`, with the key source and hint given.
 async fn assert_each_rejects_the_other(
+    clock: &SteppedClock,
     store: &MemoryStore,
     servers: [&Running; 2],
     key_source: KeySource,
     hint: &str,
 ) {
+    // Both records are written once both have read the registry, so the next
+    // tick of each reads the other's.
+    registry_current(clock, &servers).await;
+    clock.advance(store, HEARTBEAT).await;
+    registry_current(clock, &servers).await;
     let mut answers = Vec::new();
     for server in servers {
-        let status = wait_cluster(server, "", "the other's record to be rejected", |status| {
-            matches!(&status.maintain_workers,
-                Section::Ok { content, .. } if !content.rejects.is_empty())
-        })
-        .await;
+        let status = cluster(server, "").await;
         answers.push((ok(&status.responder).id, status));
     }
     let ids = [answers[0].0, answers[1].0];
@@ -662,51 +636,61 @@ async fn assert_each_rejects_the_other(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn different_key_files_name_the_other_record_as_bad_mac() {
     let store = Arc::new(MemoryStore::new());
-    let a = start(config(Mode::Maintain, key(1)), &store).await;
-    let b = start(config(Mode::Maintain, key(2)), &store).await;
+    let clock = SteppedClock::new(&store);
+    let a = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    let b = start(clocked(&clock, Mode::Maintain, key(2)), &store).await;
     let hint = "a record is signed under a key this process does not hold: the process that wrote \
                 it has a different --maintain-key-file or none. Each side leaves the other out of \
                 its live set, so both sides maintain the same units";
     assert_eq!(FILE_KEY_HINT, hint);
-    assert_each_rejects_the_other(&store, [&a, &b], KeySource::File, hint).await;
+    assert_each_rejects_the_other(&clock, &store, [&a, &b], KeySource::File, hint).await;
     stop(a).await;
     stop(b).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn two_keyless_all_servers_name_the_other_record_as_bad_mac() {
     let store = Arc::new(MemoryStore::new());
-    let a = start(config(Mode::All, None), &store).await;
-    let b = start(config(Mode::All, None), &store).await;
+    let clock = SteppedClock::new(&store);
+    let a = start(clocked(&clock, Mode::All, None), &store).await;
+    let b = start(clocked(&clock, Mode::All, None), &store).await;
     let hint = "this process was started without --maintain-key-file: it signs with a key made at \
                 start, admits no other process, and compacts every unit itself";
     assert_eq!(EPHEMERAL_KEY_HINT, hint);
     assert_ne!(EPHEMERAL_KEY_HINT, FILE_KEY_HINT);
-    assert_each_rejects_the_other(&store, [&a, &b], KeySource::Ephemeral, hint).await;
+    assert_each_rejects_the_other(&clock, &store, [&a, &b], KeySource::Ephemeral, hint).await;
     stop(a).await;
     stop(b).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_stopped_server_turns_stale_after_the_liveness_window() {
     let store = Arc::new(MemoryStore::new());
-    tick_store_clock(&store);
+    let clock = SteppedClock::new(&store);
     support::publish_segment(&store, &TenantId::new("stale")).await;
-    let a = start(config(Mode::Maintain, key(1)), &store).await;
-    let b = start(config(Mode::Maintain, key(1)), &store).await;
-    let both = wait_cluster(&b, "", "b to see both", |status| {
-        live_count(status) == 2 && is_ok(&status.ownership)
-    })
-    .await;
+    let a = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    let b = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&a, &b]).await;
+    step(&clock, &store, &[&a, &b]).await;
+    let both = cluster(&b, "").await;
+    assert_eq!(live_count(&both), 2);
     let b_id = ok(&both.responder).id;
     let a_id = ok(&cluster(&a, "").await.responder).id;
     assert_eq!(ok(&both.ownership).share.workers.len(), 2);
 
     stop(a).await;
-    let stopped_ns = now_ns();
+    let modified_ns = clock.now_ns();
+    let key_meta = list_all(store.as_ref(), &heartbeat_key(&a_id))
+        .await
+        .expect("list a's key");
+    assert_eq!(
+        key_meta[0].last_modified_unix_ms * 1_000_000,
+        modified_ns,
+        "a's last beat was at the instant it stopped"
+    );
     let record_of = |status: &ClusterStatus| {
         ok(&status.maintain_workers)
             .workers
@@ -714,23 +698,21 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
             .find(|w| w.id == a_id)
             .cloned()
     };
+    // Up to the window, the last read at exactly its end, a stays live.
+    for age in 1..=3 {
+        step(&clock, &store, &[&b]).await;
+        let status = cluster(&b, "").await;
+        let record = record_of(&status).expect("a is listed");
+        assert_eq!(
+            (record.state, record.age_ns),
+            (MaintainWorkerState::Live, Some(age * HEARTBEAT_NS))
+        );
+    }
     // Past the window by its modification time, so its record is not fetched.
-    let status = wait_cluster(&b, "", "a's key to be stale and unread", |status| {
-        record_of(status).is_some_and(|w| {
-            w.state == MaintainWorkerState::Stale && w.last_modified_unix_ns.is_some()
-        })
-    })
-    .await;
-    let key_meta = list_all(store.as_ref(), &heartbeat_key(&a_id))
-        .await
-        .expect("list a's key");
-    let modified_ns = key_meta[0].last_modified_unix_ms * 1_000_000;
+    step(&clock, &store, &[&b]).await;
+    let status = cluster(&b, "").await;
     let (read_ns, workers) = read_at(&status.maintain_workers);
-    assert!(
-        read_ns - modified_ns > WINDOW_NS,
-        "stale past the window only"
-    );
-    assert!(modified_ns <= stopped_ns, "the last beat precedes the stop");
+    assert_eq!(read_ns - modified_ns, WINDOW_NS + HEARTBEAT_NS);
     let stale = record_of(&status).unwrap();
     assert_eq!(
         stale,
@@ -741,10 +723,13 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
             started_unix_ns: None,
             heartbeat_unix_ns: None,
             last_modified_unix_ns: Some(modified_ns),
-            age_ns: stale.age_ns,
+            age_ns: Some(WINDOW_NS + HEARTBEAT_NS),
+            version: None,
+            mode: None,
+            advertised_address: None,
+            info_rejected: false,
         }
     );
-    assert!(stale.age_ns > WINDOW_NS);
     assert_eq!(live_ids(workers), [b_id]);
     assert_eq!(
         ok(&status.ownership).share.workers,
@@ -755,33 +740,37 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
         "a stale worker owns nothing"
     );
 
-    let status = wait_cluster(&b, "", "a's key to be reaped", |status| {
-        record_of(status).is_none()
-    })
-    .await;
+    // Kept up to the reap horizon of two windows, and gone past it.
+    for age in 5..=6 {
+        step(&clock, &store, &[&b]).await;
+        let record = record_of(&cluster(&b, "").await).expect("a is listed");
+        assert_eq!(
+            (record.state, record.age_ns),
+            (MaintainWorkerState::Stale, Some(age * HEARTBEAT_NS))
+        );
+    }
+    step(&clock, &store, &[&b]).await;
+    let status = cluster(&b, "").await;
     let (read_ns, _) = read_at(&status.maintain_workers);
-    assert!(
-        read_ns - modified_ns > 2 * WINDOW_NS,
-        "gone past the horizon"
-    );
+    assert_eq!(read_ns - modified_ns, 2 * WINDOW_NS + HEARTBEAT_NS);
+    assert_eq!(record_of(&status), None, "gone past the horizon");
     assert_eq!(registered(&store).await, [b_id].into_iter().collect());
     stop(b).await;
 
     // A verified record stamped outside the window in an object written inside
     // it is stale too, and keeps its stamps.
     let store = Arc::new(MemoryStore::new());
-    let now = now_ns();
+    let clock = SteppedClock::new(&store);
+    let now = clock.now_ns();
     seed_registry(&store, now).await;
-    let mut slow = config(Mode::Maintain, key(1));
-    slow.maintain.heartbeat_interval = Duration::from_secs(60);
-    let c = start(slow, &store).await;
+    let c = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
     let status = wait_cluster(&c, "", "the first registry read", |status| {
         is_ok(&status.maintain_workers)
     })
     .await;
     let c_id = ok(&status.responder).id;
     let workers = ok(&status.maintain_workers);
-    assert_eq!(workers.liveness_window_ns, 3 * NS_PER_MIN);
+    assert_eq!(workers.liveness_window_ns, WINDOW_NS);
     let mut live = [Uuid::from_u128(1), c_id];
     live.sort_unstable();
     assert_eq!(live_ids(workers), live);
@@ -799,15 +788,14 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
             )
         })
         .collect();
-    let four_minutes_ago = (now - 4 * NS_PER_MIN) / 1_000_000 * 1_000_000;
     assert_eq!(
         rows,
         [
             (
                 Uuid::from_u128(3),
                 true,
-                Some(now - 2 * NS_PER_HOUR),
-                Some(now - 60 * NS_PER_MIN),
+                Some(now - 100 * HEARTBEAT_NS),
+                Some(now - 60 * HEARTBEAT_NS),
                 None
             ),
             (
@@ -815,7 +803,7 @@ async fn a_stopped_server_turns_stale_after_the_liveness_window() {
                 false,
                 None,
                 None,
-                Some(four_minutes_ago)
+                Some(now - 4 * HEARTBEAT_NS)
             ),
         ],
         "id 5 is past the horizon and reaped by the same tick"
@@ -902,23 +890,27 @@ async fn the_route_is_absent_from_the_public_listener() {
     stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn the_route_issues_no_store_request() {
     let memory = Arc::new(MemoryStore::new());
-    let now = now_ns();
-    seed_registry(&memory, now).await;
+    let clock = SteppedClock::new(&memory);
+    seed_registry(&memory, clock.now_ns()).await;
     let tenant = TenantId::new("counted");
     support::publish_segment(&memory, &tenant).await;
     let faults = Arc::new(FaultStore::new(memory.clone(), FaultPlan::empty()));
     let probe = Probe::new(faults.clone());
 
-    // The heartbeat ticks once at start and next a minute later, and every
+    // The heartbeat ticks once at start. A pass is due in each step below,
+    // which together are far shorter than the heartbeat interval, and every
     // other timed loop is slower still.
-    let mut config = config(Mode::Maintain, key(1));
-    config.maintain.heartbeat_interval = Duration::from_secs(60);
+    const PASS_STEP: Duration = Duration::from_secs(20);
+    let mut config = clocked(&clock, Mode::Maintain, key(1));
+    config.maintain.interval = Duration::from_secs(10);
     config.store_probe_interval = Duration::from_secs(3_600);
     let running = start(config, &probe).await;
     let query = by_tenant(&tenant.hash());
+    registry_current(&clock, &[&running]).await;
+    clock.advance(&memory, PASS_STEP).await;
     wait_cluster(&running, &query, "a read and an enumeration", |status| {
         is_ok(&status.maintain_workers) && is_ok(&status.ownership)
     })
@@ -927,9 +919,8 @@ async fn the_route_issues_no_store_request() {
     // Park the maintenance loop on its next tenant listing, so that nothing in
     // the process issues a request while the calls run.
     let parked = faults.hold(Op::List, Some("t/".to_string()), Occurrence::Always);
-    tokio::time::timeout(Duration::from_secs(20), parked.wait_until_held(1))
-        .await
-        .expect("the next pass lists the tenants");
+    clock.advance(&memory, PASS_STEP).await;
+    wait_held(&parked, "the next pass lists the tenants").await;
     let mut before = probe.requests();
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -977,14 +968,14 @@ async fn the_route_issues_no_store_request() {
     drop(running);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable() {
     let store = Arc::new(MemoryStore::new());
-    let before = now_ns();
-    let gateway = start(config(Mode::Gateway, None), &store).await;
+    let clock = SteppedClock::new(&store);
+    let gateway = start(clocked(&clock, Mode::Gateway, None), &store).await;
+    clock.advance(&store, Duration::from_secs(5)).await;
     let addr = gateway.admin_addr.expect("bound");
     let body: serde_json::Value = get(addr, ROUTE).await.json().await.expect("json");
-    let after = now_ns();
 
     let responder = &body["responder"];
     assert_eq!(responder["status"], "ok");
@@ -992,11 +983,12 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
     assert_eq!(responder["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(responder["age_ns"], 0);
     assert!(responder.get("query_worker_id").is_none());
+    assert!(responder.get("advertised_address").is_none());
     Uuid::parse_str(responder["id"].as_str().expect("id")).expect("a UUID");
     let read = responder["read_unix_ns"].as_i64().expect("read time");
     let started = responder["started_unix_ns"].as_i64().expect("start time");
-    assert!(before <= started && started <= read && read <= after);
-    assert_eq!(responder["uptime_ns"], read - started);
+    assert_eq!((started, read), (T0_NS, T0_NS + 5 * NS_PER_SEC));
+    assert_eq!(responder["uptime_ns"], 5 * NS_PER_SEC);
     assert_eq!(
         serde_json::json!({
             "schema": body["schema"],
@@ -1006,7 +998,7 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
             "claims": body["claims"],
         }),
         serde_json::json!({
-            "schema": 1,
+            "schema": 2,
             "maintain_workers": {"status": "unavailable", "reason": "not_maintaining"},
             "query_workers": {"status": "unavailable", "reason": "not_distributed_query"},
             "ownership": {"status": "unavailable", "reason": "not_maintaining"},
@@ -1016,7 +1008,7 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
     assert_eq!(body.as_object().expect("object").len(), 6);
     stop(gateway).await;
 
-    let mut config = config(Mode::Query, None);
+    let mut config = clocked(&clock, Mode::Query, None);
     config.distrib = Some(distrib_settings());
     let query = start(config, &store).await;
     let status = wait_cluster(&query, "", "the first query registry read", |status| {
@@ -1030,8 +1022,6 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
     let (_, workers) = read_at(&status.query_workers);
     assert_eq!(workers.liveness_window_ns, 3 * NS_PER_MIN);
     assert_eq!(workers.rejects, Vec::new());
-    let heartbeat = workers.workers[0].heartbeat_unix_ns;
-    assert!(heartbeat.is_some());
     assert_eq!(
         workers.workers,
         [QueryWorker {
@@ -1040,9 +1030,13 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
             verified: true,
             fragment_endpoint: Some(query.fragment_addr.expect("bound").to_string()),
             protocol_version: Some(ravel_query::distrib::codec::PROTOCOL_VERSION),
-            heartbeat_unix_ns: heartbeat,
+            started_unix_ns: Some(clock.now_ns()),
+            heartbeat_unix_ns: Some(clock.now_ns()),
             last_modified_unix_ns: None,
-            age_ns: workers.workers[0].age_ns,
+            age_ns: Some(0),
+            version: this_version(),
+            mode: Some("query".to_string()),
+            info_rejected: false,
         }]
     );
     assert_eq!(status.maintain_workers, unavailable(Reason::NotMaintaining));
@@ -1051,19 +1045,17 @@ async fn a_gateway_answers_the_responder_section_and_marks_the_rest_unavailable(
     stop(query).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_failed_registry_read_keeps_the_last_good_one_as_degraded() {
     let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
     support::publish_segment(&memory, &TenantId::new("degraded")).await;
-    let other = start(config(Mode::Maintain, key(1)), &memory).await;
-    wait_cluster(&other, "", "its first beat", |status| {
-        live_count(status) == 1
-    })
-    .await;
+    let other = start(clocked(&clock, Mode::Maintain, key(1)), &memory).await;
+    registry_current(&clock, &[&other]).await;
     let other_id = ok(&cluster(&other, "").await.responder).id;
 
-    // One registry LIST per 1 s heartbeat tick: two fail, three pass, three
-    // fail, and the rest pass.
+    // One registry LIST per heartbeat tick: two fail, three pass, three fail,
+    // and the rest pass.
     let down = || ScriptedFault::Transient("registry down".to_string());
     let faults = Arc::new(FaultStore::new(
         memory.clone(),
@@ -1080,8 +1072,15 @@ async fn a_failed_registry_read_keeps_the_last_good_one_as_degraded() {
                 .then_fault(down()),
         ),
     ));
-    let running = start(config(Mode::Maintain, key(1)), &faults).await;
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &faults).await;
 
+    let assert_unavailable = |status: &ClusterStatus| match &status.maintain_workers {
+        Section::Unavailable { reason, error } => {
+            assert_eq!(*reason, Reason::StoreError);
+            assert!(error.as_ref().unwrap().contains("registry down"));
+        }
+        other => panic!("unavailable before any good read: {other:#?}"),
+    };
     let status = wait_cluster(&running, "", "the first read to fail", |status| {
         matches!(
             &status.maintain_workers,
@@ -1089,84 +1088,75 @@ async fn a_failed_registry_read_keeps_the_last_good_one_as_degraded() {
         )
     })
     .await;
-    match &status.maintain_workers {
-        Section::Unavailable { reason, error } => {
-            assert_eq!(*reason, Reason::StoreError);
-            assert!(error.as_ref().unwrap().contains("registry down"));
-        }
-        other => panic!("unavailable before any good read: {other:#?}"),
+    assert_unavailable(&status);
+    // The other server makes its tick at the new time before each step ends, so
+    // its record is never older than one interval at `running`'s next read.
+    clock.advance(&memory, HEARTBEAT).await;
+    registry_current(&clock, &[&other]).await;
+    wait_until("the second read", || faults.sequence_progress(0) == 2).await;
+    assert_unavailable(&cluster(&running, "").await);
+
+    let mut both = [ok(&status.responder).id, other_id];
+    both.sort_unstable();
+    for _ in 0..3 {
+        step(&clock, &memory, &[&other, &running]).await;
+        let good = cluster(&running, "").await;
+        assert_eq!(live_ids(ok(&good.maintain_workers)), both);
     }
 
-    let good = wait_cluster(&running, "", "a good read", |status| {
-        is_ok(&status.maintain_workers)
-    })
-    .await;
-    let mut both = [ok(&good.responder).id, other_id];
-    both.sort_unstable();
-    assert_eq!(live_ids(ok(&good.maintain_workers)), both);
-
-    let mut last_good = read_at(&good.maintain_workers).0;
-    let degraded = wait_cluster(&running, "", "a later read to fail", |status| match &status
-        .maintain_workers
-    {
-        Section::Ok {
+    let last_good = clock.now_ns();
+    for (progress, failed) in (6..).zip(1..=3) {
+        clock.advance(&memory, HEARTBEAT).await;
+        registry_current(&clock, &[&other]).await;
+        wait_until("the next read", || faults.sequence_progress(0) == progress).await;
+        let degraded = wait_cluster(&running, "", "a failed read and a pass", |status| {
+            is_degraded(&status.maintain_workers) && read_now(&status.ownership, clock.now_ns())
+        })
+        .await;
+        let Section::Degraded {
             read_unix_ns,
+            age_ns,
+            reason,
+            error,
             content,
-            ..
-        } => {
-            assert_eq!(live_ids(content), both, "an ok answer is a good read");
-            last_good = *read_unix_ns;
-            false
-        }
-        Section::Degraded { .. } => true,
-        other => panic!("a good read is never dropped: {other:#?}"),
-    })
-    .await;
-    let Section::Degraded {
-        read_unix_ns,
-        age_ns,
-        reason,
-        error,
-        content,
-    } = &degraded.maintain_workers
-    else {
-        panic!("the wait above ends on a degraded answer");
-    };
-    assert_eq!(*read_unix_ns, last_good, "the time of the last good read");
-    assert!(*age_ns >= 0);
-    assert_eq!(*reason, Reason::StoreError);
-    assert!(error.contains("registry down"), "{error}");
-    assert_eq!(live_ids(content), both, "both records are kept");
-    let ownership = wait_cluster(&running, "", "an enumeration", |s| is_ok(&s.ownership)).await;
-    let members: Vec<Uuid> = ok(&ownership.ownership)
-        .share
-        .workers
-        .iter()
-        .map(|w| w.id)
-        .collect();
-    assert_eq!(members, both, "ownership keeps the membership too");
+        } = &degraded.maintain_workers
+        else {
+            panic!("the wait above ends on a degraded answer");
+        };
+        assert_eq!(*read_unix_ns, last_good, "the time of the last good read");
+        assert_eq!(*age_ns, failed * HEARTBEAT_NS);
+        assert_eq!(*reason, Reason::StoreError);
+        assert!(error.contains("registry down"), "{error}");
+        assert_eq!(live_ids(content), both, "both records are kept");
+        let members: Vec<Uuid> = ok(&degraded.ownership)
+            .share
+            .workers
+            .iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(members, both, "ownership keeps the membership too");
+    }
 
-    let recovered = wait_cluster(&running, "", "the next good read", |status| {
-        is_ok(&status.maintain_workers)
-    })
-    .await;
+    step(&clock, &memory, &[&other, &running]).await;
+    let recovered = cluster(&running, "").await;
     let (recovered_ns, workers) = read_at(&recovered.maintain_workers);
-    assert!(recovered_ns > last_good);
+    assert_eq!(recovered_ns, last_good + 4 * HEARTBEAT_NS);
     assert_eq!(live_ids(workers), both);
     assert_eq!(faults.fault_count(Op::List, FaultKind::Transient), 5);
     stop(running).await;
     stop(other).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_pair_whose_shard_count_cannot_be_read_is_reported_as_left_out() {
     let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
     let (partial, whole) = (TenantId::new("partial"), TenantId::new("whole"));
     publish_two_signals(&memory, &partial).await;
     publish_two_signals(&memory, &whole).await;
     let provisioning = ravel_catalog::provisioning_key(&partial.hash(), Signal::Logs);
     let faults = Arc::new(FaultStore::new(
-        memory,
+        memory.clone(),
         FaultPlan::empty().with_rule(
             Rule::new(
                 Op::Get,
@@ -1175,11 +1165,10 @@ async fn a_pair_whose_shard_count_cannot_be_read_is_reported_as_left_out() {
             .with_key_contains(provisioning),
         ),
     ));
-    let running = start(config(Mode::Maintain, key(1)), &faults).await;
-    let status = wait_cluster(&running, &by_tenant(&partial.hash()), "a cycle", |status| {
-        is_ok(&status.ownership)
-    })
-    .await;
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &faults).await;
+    registry_current(&clock, &[&running]).await;
+    step(&clock, &memory, &[&running]).await;
+    let status = cluster(&running, &by_tenant(&partial.hash())).await;
     assert!(faults.fault_count(Op::Get, FaultKind::Transient) >= 1);
 
     let own = ok(&status.responder).id;
@@ -1221,14 +1210,17 @@ async fn a_pair_whose_shard_count_cannot_be_read_is_reported_as_left_out() {
     stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_failed_tenant_listing_keeps_the_last_enumeration() {
     let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
     support::publish_segment(&memory, &TenantId::new("listed")).await;
-    let probe = Probe::new(memory);
+    let probe = Probe::new(memory.clone());
     probe.fail_tenant_listing.store(true, Ordering::SeqCst);
-    let running = start(config(Mode::Maintain, key(1)), &probe).await;
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &probe).await;
+    registry_current(&clock, &[&running]).await;
 
+    clock.advance(&memory, HEARTBEAT).await;
     let status = wait_cluster(&running, "", "the first cycle to fail", |status| {
         status.ownership != unavailable(Reason::NotReadYet)
     })
@@ -1242,68 +1234,402 @@ async fn a_failed_tenant_listing_keeps_the_last_enumeration() {
     }
 
     probe.fail_tenant_listing.store(false, Ordering::SeqCst);
-    let good = wait_cluster(&running, "", "a good cycle", |s| is_ok(&s.ownership)).await;
+    registry_current(&clock, &[&running]).await;
+    step(&clock, &memory, &[&running]).await;
+    let good = cluster(&running, "").await;
     assert_eq!(total(ok(&good.ownership)), UNITS_PER_TENANT);
-    let good_cycle = ok(&good.ownership).cycle.expect("a cycle number");
     let failed = probe.tenant_listings_failed.load(Ordering::SeqCst);
-    assert_eq!(good_cycle, failed + 1, "failed cycles are counted");
+    assert_eq!(failed, 1, "one pass, one listing");
+    assert_eq!(
+        ok(&good.ownership).cycle,
+        Some(failed + 1),
+        "failed cycles are counted"
+    );
 
     probe.fail_tenant_listing.store(true, Ordering::SeqCst);
-    let mut last_good = read_at(&good.ownership).0;
-    let mut last_ownership = ok(&good.ownership).clone();
-    let degraded = wait_cluster(
-        &running,
-        "",
-        "a later listing to fail",
-        |status| match &status.ownership {
-            Section::Ok {
-                read_unix_ns,
-                content,
-                ..
-            } => {
-                last_good = *read_unix_ns;
-                last_ownership = content.clone();
-                false
-            }
-            Section::Degraded { .. } => true,
-            other => panic!("an enumeration is never dropped: {other:#?}"),
-        },
-    )
+    let (last_good, last_ownership) = read_at(&good.ownership);
+    assert_eq!(last_good, clock.now_ns());
+    clock.advance(&memory, HEARTBEAT).await;
+    let degraded = wait_cluster(&running, "", "a later listing to fail", |status| {
+        is_degraded(&status.ownership) && read_now(&status.maintain_workers, clock.now_ns())
+    })
     .await;
     let Section::Degraded {
         read_unix_ns,
+        age_ns,
         reason,
         error,
         content,
-        ..
     } = &degraded.ownership
     else {
         panic!("the wait above ends on a degraded answer");
     };
     assert_eq!(*reason, Reason::StoreError);
     assert!(error.contains("tenant listing down"), "{error}");
-    assert_eq!(*read_unix_ns, last_good);
-    assert_eq!(content, &last_ownership);
+    assert_eq!((*read_unix_ns, *age_ns), (last_good, HEARTBEAT_NS));
+    assert_eq!(content, last_ownership);
     assert!(is_ok(&degraded.maintain_workers), "sections fail alone");
     assert!(!is_degraded(&degraded.claims));
 
     probe.fail_tenant_listing.store(false, Ordering::SeqCst);
-    let recovered =
-        wait_cluster(&running, "", "the next good cycle", |s| is_ok(&s.ownership)).await;
-    assert!(ok(&recovered.ownership).cycle > last_ownership.cycle);
+    step(&clock, &memory, &[&running]).await;
+    let recovered = cluster(&running, "").await;
+    assert_eq!(ok(&recovered.ownership).cycle, Some(4));
     stop(running).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// Run the next pass, which panics, and wait until the supervisor has started
+/// the loop again. The step is longer than a jittered pass interval and shorter
+/// than a heartbeat, so the one registry LIST it makes due is that of the
+/// restarted loop, which arms its pass timer before it.
+async fn panicking_pass(
+    clock: &SteppedClock,
+    store: &MemoryStore,
+    probe: &Probe,
+    running: &Running,
+) -> ClusterStatus {
+    probe.panic_tenant_listing.store(true, Ordering::SeqCst);
+    let lists = probe.registry_lists();
+    clock.advance(store, Duration::from_secs(270)).await;
+    let status = wait_cluster(running, "", "the cycle to panic", |status| {
+        !is_ok(&status.ownership) && status.ownership != unavailable(Reason::NotReadYet)
+    })
+    .await;
+    probe.panic_tenant_listing.store(false, Ordering::SeqCst);
+    wait_until("the loop to restart", || {
+        probe.registry_lists() == lists + 1
+    })
+    .await;
+    registry_current(clock, &[running]).await;
+    status
+}
+
+#[tokio::test]
+async fn a_panicked_cycle_is_its_own_reason_until_the_next_good_cycle() {
+    const PANICS: &str = "ravel_maintain_loop_panics_total{mode=\"maintain\"}";
+    let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
+    support::publish_segment(&memory, &TenantId::new("panicked")).await;
+    let probe = Probe::new(memory.clone());
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &probe).await;
+    registry_current(&clock, &[&running]).await;
+
+    // The first cycle of the process.
+    let first = panicking_pass(&clock, &memory, &probe, &running).await;
+    assert_eq!(
+        first.ownership,
+        Section::Unavailable {
+            reason: Reason::CyclePanicked,
+            error: Some(CYCLE_PANICKED_ERROR.to_string()),
+        }
+    );
+    assert!(is_ok(&first.maintain_workers), "sections fail alone");
+    assert!(is_ok(&first.claims));
+
+    step(&clock, &memory, &[&running]).await;
+    let good = cluster(&running, "").await;
+    let (last_good, last_ownership) = read_at(&good.ownership);
+    assert_eq!(last_good, clock.now_ns());
+    assert_eq!(total(last_ownership), UNITS_PER_TENANT);
+    assert_eq!(last_ownership.cycle, Some(2), "the panicked one is counted");
+
+    // A cycle after a good one.
+    let degraded = panicking_pass(&clock, &memory, &probe, &running).await;
+    let Section::Degraded {
+        read_unix_ns,
+        age_ns,
+        reason,
+        error,
+        content,
+    } = &degraded.ownership
+    else {
+        panic!("not degraded: {degraded:#?}");
+    };
+    assert_eq!(*reason, Reason::CyclePanicked);
+    assert_eq!(error, CYCLE_PANICKED_ERROR);
+    assert_eq!((*read_unix_ns, *age_ns), (last_good, 270 * NS_PER_SEC));
+    assert_eq!(content, last_ownership);
+    assert!(is_ok(&degraded.maintain_workers));
+
+    step(&clock, &memory, &[&running]).await;
+    let recovered = cluster(&running, "").await;
+    assert_eq!(ok(&recovered.ownership).cycle, Some(4));
+    assert_eq!(sample_value(&scrape(&running).await, PANICS), Some(2));
+    stop(running).await;
+}
+
+fn info(address: &str) -> ProcessInfo {
+    ProcessInfo {
+        build_version: "0.9.1".to_string(),
+        mode: "maintain".to_string(),
+        advertised_address: address.to_string(),
+    }
+}
+
+/// A maintaining process and a query worker started a minute before the server
+/// that is asked, which reads both from the bucket.
+#[tokio::test]
+async fn the_route_shows_the_release_mode_address_and_start_of_other_processes() {
+    let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
+    let mut config = clocked(&clock, Mode::Maintain, key(1));
+    config.maintain.advertised_address = Some("node-a.internal:4320".to_string());
+    let maintaining = start(config, &store).await;
+    registry_current(&clock, &[&maintaining]).await;
+    let mut config = clocked(&clock, Mode::Query, None);
+    config.distrib = Some(distrib_settings());
+    config.maintain.advertised_address = Some("node-q.internal:4320".to_string());
+    let querying = start(config, &store).await;
+    let query_current = async |server: &Running| {
+        wait_cluster(server, "", "a query registry read at this instant", |s| {
+            read_now(&s.query_workers, clock.now_ns())
+        })
+        .await
+    };
+    query_current(&querying).await;
+
+    // The query worker beats once more here, and the maintaining process, whose
+    // interval is 300 s, does not.
+    const MINUTE: Duration = Duration::from_secs(60);
+    clock.advance(&store, MINUTE).await;
+    let from_query = query_current(&querying).await;
+
+    let mut config = clocked(&clock, Mode::All, key(1));
+    config.distrib = Some(distrib_settings());
+    config.maintain.advertised_address = Some("[fd00::1]:4320".to_string());
+    let asked = start(config, &store).await;
+    registry_current(&clock, &[&asked]).await;
+    let status = query_current(&asked).await;
+
+    let maintain_row = |id, started, mode: &str, address: &str| MaintainWorker {
+        id,
+        state: MaintainWorkerState::Live,
+        verified: true,
+        started_unix_ns: Some(started),
+        heartbeat_unix_ns: Some(started),
+        last_modified_unix_ns: None,
+        age_ns: Some(clock.now_ns() - started),
+        version: this_version(),
+        mode: Some(mode.to_string()),
+        advertised_address: Some(address.to_string()),
+        info_rejected: false,
+    };
+    let own = ok(&status.responder);
+    let from_maintaining = cluster(&maintaining, "").await;
+    let other = ok(&from_maintaining.responder);
+    let mut expected = [
+        maintain_row(other.id, T0_NS, "maintain", "node-a.internal:4320"),
+        maintain_row(own.id, clock.now_ns(), "all", "[fd00::1]:4320"),
+    ];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(ok(&status.maintain_workers).workers, expected);
+
+    let query_row = |id, endpoint: &Running, started, mode: &str| QueryWorker {
+        id,
+        state: QueryWorkerState::Live,
+        verified: true,
+        fragment_endpoint: Some(endpoint.fragment_addr.expect("bound").to_string()),
+        protocol_version: Some(ravel_query::distrib::codec::PROTOCOL_VERSION),
+        started_unix_ns: Some(started),
+        heartbeat_unix_ns: Some(clock.now_ns()),
+        last_modified_unix_ns: None,
+        age_ns: Some(0),
+        version: this_version(),
+        mode: Some(mode.to_string()),
+        info_rejected: false,
+    };
+    let query_id = ok(&from_query.responder).query_worker_id.expect("an id");
+    let own_query_id = own.query_worker_id.expect("an id");
+    let mut expected = [
+        query_row(query_id, &querying, T0_NS, "query"),
+        query_row(own_query_id, &asked, clock.now_ns(), "all"),
+    ];
+    expected.sort_by_key(|row| row.id);
+    assert_eq!(ok(&status.query_workers).workers, expected);
+
+    // Each process says of itself what the others read.
+    for (responder, address) in [
+        (own, "[fd00::1]:4320"),
+        (other, "node-a.internal:4320"),
+        (ok(&from_query.responder), "node-q.internal:4320"),
+    ] {
+        assert_eq!(responder.advertised_address.as_deref(), Some(address));
+        assert_eq!(Some(&responder.version), this_version().as_ref());
+    }
+    assert_eq!(own.started_unix_ns, T0_NS + NS_PER_MIN);
+    assert_eq!(other.started_unix_ns, T0_NS);
+
+    // A query worker that stops leaves its block on the drained record.
+    stop(querying).await;
+    clock.advance(&store, MINUTE).await;
+    let status = query_current(&asked).await;
+    let drained = ok(&status.query_workers)
+        .workers
+        .iter()
+        .find(|row| row.id == query_id)
+        .expect("the drained worker is listed");
+    assert_eq!(
+        (
+            drained.state,
+            drained.started_unix_ns,
+            drained.heartbeat_unix_ns,
+            drained.age_ns,
+            drained.version.clone(),
+            drained.mode.as_deref(),
+        ),
+        (
+            QueryWorkerState::Drained,
+            Some(T0_NS),
+            None,
+            None,
+            this_version(),
+            Some("query")
+        )
+    );
+    stop(asked).await;
+    stop(maintaining).await;
+}
+
+/// Four records of processes that are not running: one with no information
+/// block, as the release before it writes them; one drained; one whose block
+/// was changed after it was signed; and one the drained worker's row must not be
+/// taken for, live with a block.
+#[tokio::test]
+async fn records_without_a_block_drained_and_with_a_bad_block_have_their_own_rows() {
+    use prost::Message as _;
+    use ravel_proto::sys::v1::WorkerHeartbeat;
+
+    let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
+    support::publish_segment(&store, &TenantId::new("rows")).await;
+    let membership = MaintainMembership::new(key(1).expect("a key"));
+    let worker = |n| clock.worker().with_process_id(Uuid::from_u128(n));
+    let described = |n| worker(n).with_info(info("old:1")).expect("inside the caps");
+    for worker in [worker(1), described(3), described(4)] {
+        worker
+            .write_heartbeat(store.as_ref(), &membership, T0_NS)
+            .await
+            .expect("seed a record");
+    }
+    described(2)
+        .mark_drained(store.as_ref(), &membership)
+        .await
+        .expect("seed a drained record");
+    let bad = heartbeat_key(&Uuid::from_u128(3));
+    let signed = store.get(&bad, GetRange::Full).await.expect("read it back");
+    let mut record = WorkerHeartbeat::decode(signed.data).expect("a heartbeat");
+    record.info.as_mut().expect("a block").build_version = "6.6.6".to_string();
+    store
+        .put(&bad, record.encode_to_vec().into(), PutOptions::default())
+        .await
+        .expect("spoil the block");
+
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&running]).await;
+    step(&clock, &store, &[&running]).await;
+    let own = ok(&cluster(&running, "").await.responder).id;
+    let addr = running.admin_addr.expect("bound");
+    let body: serde_json::Value = get(addr, ROUTE).await.json().await.expect("json");
+    let rows = body["maintain_workers"]["workers"]
+        .as_array()
+        .expect("rows");
+    let row = |id: Uuid| {
+        rows.iter()
+            .find(|row| row["id"] == id.to_string())
+            .unwrap_or_else(|| panic!("{id} has a row: {body:#}"))
+    };
+    let seeded = |n: u128| row(Uuid::from_u128(n)).clone();
+    let live = |n: u128| {
+        serde_json::json!({
+            "id": Uuid::from_u128(n).to_string(),
+            "state": "live",
+            "verified": true,
+            "started_unix_ns": T0_NS,
+            "heartbeat_unix_ns": T0_NS,
+            "age_ns": HEARTBEAT_NS,
+        })
+    };
+    assert_eq!(seeded(1), live(1), "no new field at all");
+    let mut rejected = live(3);
+    rejected["info_rejected"] = true.into();
+    assert_eq!(seeded(3), rejected, "the mark and none of the values");
+    let mut shown = live(4);
+    shown["version"] = "0.9.1".into();
+    shown["mode"] = "maintain".into();
+    shown["advertised_address"] = "old:1".into();
+    assert_eq!(seeded(4), shown);
+    assert_eq!(
+        seeded(2),
+        serde_json::json!({
+            "id": Uuid::from_u128(2).to_string(),
+            "state": "drained",
+            "verified": true,
+            "started_unix_ns": T0_NS,
+            "version": "0.9.1",
+            "mode": "maintain",
+            "advertised_address": "old:1",
+        })
+    );
+    assert_eq!(row(own)["version"], env!("CARGO_PKG_VERSION"));
+    assert!(row(own).get("advertised_address").is_none(), "flag unset");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(body["maintain_workers"]["rejects"], serde_json::json!([]));
+
+    // A bad block costs no membership, and a drained worker has none.
+    let mut members: Vec<Uuid> = [1, 3, 4].map(Uuid::from_u128).to_vec();
+    members.push(own);
+    members.sort_unstable();
+    let status = cluster(&running, "").await;
+    assert_eq!(live_ids(ok(&status.maintain_workers)), members);
+    let owners: Vec<Uuid> = ok(&status.ownership)
+        .share
+        .workers
+        .iter()
+        .map(|worker| worker.id)
+        .collect();
+    assert_eq!(owners, members);
+    stop(running).await;
+}
+
+/// `start` refuses a value a record could not carry, in a mode that writes one
+/// and in one that does not.
+#[tokio::test]
+async fn a_start_with_an_address_over_the_cap_is_refused() {
+    for mode in [Mode::Maintain, Mode::Gateway] {
+        let mut config = config(mode, key(1).filter(|_| mode == Mode::Maintain));
+        config.maintain.advertised_address = Some("a".repeat(256));
+        let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+        let refusal = ravel_server::start(
+            config,
+            store.clone(),
+            store,
+            Arc::new(StoreMetrics::default()),
+            None,
+        )
+        .await
+        .err()
+        .expect("refused")
+        .to_string();
+        assert_eq!(
+            refusal,
+            "this process cannot describe itself in a registry record: advertised_address is 256 \
+             bytes long, more than the 255 a registry record carries"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unmaintained_tenant_is_marked_unknown_and_a_malformed_hash_is_refused() {
     let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
     let (kept, excluded) = (TenantId::new("kept"), TenantId::new("excluded"));
     publish_two_signals(&store, &kept).await;
     publish_two_signals(&store, &excluded).await;
-    let mut config = config(Mode::Maintain, key(1));
+    let mut config = clocked(&clock, Mode::Maintain, key(1));
     config.fold_tenants = vec![kept.hash()];
     let running = start(config, &store).await;
-    wait_cluster(&running, "", "a cycle", |s| is_ok(&s.ownership)).await;
+    registry_current(&clock, &[&running]).await;
+    step(&clock, &store, &[&running]).await;
 
     for hash in [TenantId::new("never-seen").hash(), excluded.hash()] {
         let status = cluster(&running, &by_tenant(&hash)).await;
@@ -1406,25 +1732,37 @@ async fn publish_l0(store: &dyn ObjectStoreBackend, tenant: &TenantId, hour: u32
     publish_record(store, &rec, written.bytes).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_compaction_in_flight_is_the_one_claim_listed() {
-    let memory = Arc::new(MemoryStore::new());
-    tick_store_clock(&memory);
-    let tenant = TenantId::new("claimed");
-    // Sealed: the ingest hour ended hours ago.
-    let hour = (now_ns() / NS_PER_HOUR) as u32 - 5;
-    publish_l0(memory.as_ref(), &tenant, hour, 1).await;
-    publish_l0(memory.as_ref(), &tenant, hour, 2).await;
+/// Two metrics segments in shard 0 of an ingest hour that ended hours before
+/// `clock`'s time. The hour, and its commit prefix.
+async fn publish_compactable(
+    store: &MemoryStore,
+    clock: &SteppedClock,
+    tenant: &TenantId,
+) -> (u32, String) {
+    let hour = (clock.now_ns() / NS_PER_HOUR) as u32 - 5;
+    publish_l0(store, tenant, hour, 1).await;
+    publish_l0(store, tenant, hour, 2).await;
     let bucket = keys::commit_shard_hour_prefix(&tenant.hash(), Signal::Metrics, 0, hour)
         .expect("bucket prefix");
-    let store = Arc::new(FaultStore::new(memory, FaultPlan::empty()));
+    (hour, bucket)
+}
+
+#[tokio::test]
+async fn a_compaction_in_flight_is_the_one_claim_listed() {
+    let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
+    let tenant = TenantId::new("claimed");
+    let (hour, bucket) = publish_compactable(&memory, &clock, &tenant).await;
+    let store = Arc::new(FaultStore::new(memory.clone(), FaultPlan::empty()));
     // The compaction record's PUT, the last write the claim covers.
     let gate = store.hold(Op::Put, Some(format!("{bucket}l1.")), Occurrence::Nth(1));
 
-    let running = start(config(Mode::Maintain, key(1)), &store).await;
-    tokio::time::timeout(Duration::from_secs(30), gate.wait_until_held(1))
-        .await
-        .expect("the maintenance tick compacts the bucket");
+    let running = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&running]).await;
+    clock.advance(&memory, HEARTBEAT).await;
+    wait_held(&gate, "the maintenance pass compacts the bucket").await;
+    // The claim was taken at this instant; 4 s on it is 4 s old.
+    clock.advance(&memory, Duration::from_secs(4)).await;
     let status = cluster(&running, "").await;
     let claims = ok(&status.claims);
     assert_eq!(claims.claims.len(), 1, "{claims:#?}");
@@ -1444,11 +1782,7 @@ async fn a_compaction_in_flight_is_the_one_claim_listed() {
     assert!(!claim.unidentified);
     assert!(claim.attempt_id.is_some());
     assert_eq!(claim.owner_process_id, None);
-    assert!(
-        claim
-            .age_ns
-            .is_some_and(|age| (0..60 * NS_PER_SEC).contains(&age))
-    );
+    assert_eq!(claim.age_ns, Some(4 * NS_PER_SEC));
     assert_eq!(
         (claims.truncated, claims.not_fetched, claims.list_incomplete),
         (false, 0, false)
@@ -1465,4 +1799,48 @@ async fn a_compaction_in_flight_is_the_one_claim_listed() {
         .expect("list the bucket");
     assert_eq!(records.len(), 1, "the compaction completed");
     stop(running).await;
+}
+
+/// The age of the compaction backlog on `/metrics` is the config's clock at
+/// the scrape minus the instant the waiting bucket became plannable.
+#[tokio::test]
+async fn the_backlog_age_is_computed_on_the_configs_clock() {
+    const AGE: &str = "ravel_maintain_compaction_backlog_oldest_age_seconds{mode=\"maintain\",signal=\"metrics\"}";
+    let memory = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&memory);
+    let (hour, bucket) = publish_compactable(&memory, &clock, &TenantId::new("waiting")).await;
+    let store = Arc::new(FaultStore::new(memory.clone(), FaultPlan::empty()));
+    let gate = store.hold(Op::Put, Some(format!("{bucket}l1.")), Occurrence::Nth(1));
+
+    let holder = start(clocked(&clock, Mode::Maintain, key(1)), &store).await;
+    registry_current(&clock, &[&holder]).await;
+    clock.advance(&memory, HEARTBEAT).await;
+    wait_held(&gate, "the holder compacts the bucket under its claim").await;
+
+    // Under another key each server maintains every unit alone, so this one
+    // meets the live claim of the first and leaves the bucket waiting. Its
+    // pass comes long before the claim's 300 s lease ends.
+    let mut config = clocked(&clock, Mode::Maintain, key(2));
+    config.maintain.interval = Duration::from_secs(10);
+    let waiting = start(config, &store).await;
+    registry_current(&clock, &[&waiting]).await;
+    clock.advance(&memory, Duration::from_secs(20)).await;
+    wait_cluster(&waiting, "", "a maintenance pass", |s| is_ok(&s.ownership)).await;
+
+    // Plannable once the hour has ended and the default flush lifetime of an
+    // hour and clock skew allowance of 300 s have passed.
+    let plannable_ns = i64::from(hour + 2) * NS_PER_HOUR + 300 * NS_PER_SEC;
+    for _ in 0..2 {
+        let age = (clock.now_ns() - plannable_ns) / NS_PER_SEC;
+        assert_eq!(
+            sample_value(&scrape(&waiting).await, AGE),
+            Some(age.unsigned_abs())
+        );
+        clock.advance(&memory, Duration::from_secs(7)).await;
+    }
+
+    stop(waiting).await;
+    let held = gate.held_details();
+    assert!(gate.release(held[0].0));
+    stop(holder).await;
 }

@@ -13,7 +13,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use prost::Message;
-use ravel_segment::{Footer, ReaderLimits, decode_catalog_v5};
+use ravel_segment::{Footer, ReaderLimits, SUPPORTED_VERSIONS, decode_catalog_v5};
 
 #[derive(Arbitrary, Debug)]
 struct Input {
@@ -25,5 +25,14 @@ fuzz_target!(|input: Input| {
     let Ok(footer) = Footer::decode(input.footer.as_slice()) else {
         return;
     };
-    let _ = decode_catalog_v5(&footer, &input.object, ReaderLimits::default());
+    // The version decides which SERIES_META value_kind bytes are legal, so the
+    // same bytes go through every version this build reads.
+    for version in SUPPORTED_VERSIONS.versions() {
+        let _ = decode_catalog_v5(
+            &footer,
+            version.number(),
+            &input.object,
+            ReaderLimits::default(),
+        );
+    }
 });

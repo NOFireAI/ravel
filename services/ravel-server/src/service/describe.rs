@@ -28,6 +28,8 @@ use super::{
     ApiError, LiveCost, QueryService, ServiceError, ServiceErrorKind, core, finish_usage,
     query_span, record_span_cost,
 };
+#[cfg(feature = "mcp")]
+use crate::declared_columns::{KeyIndexBacking, key_index_with_backing};
 
 /// The most metric families one page carries, and the page size of a request
 /// that names none.
@@ -44,6 +46,12 @@ pub const FAMILIES_NO_RECORD: &str = "the tenant has no metric metadata record";
 /// metadata read failed, rather than an empty family page.
 pub const FAMILIES_READ_FAILED: &str =
     "the metric metadata read failed, so the metric families are unknown, not empty; retry";
+
+/// The message of the failure [`QueryService::logs_indexed_keys`] returns when
+/// no successful read of the tenant's configuration backs the answer.
+#[cfg(feature = "mcp")]
+const TENANT_CONFIG_UNREAD: &str = "the tenant configuration could not be read or did not \
+     validate, and this process holds no earlier copy of it; retry";
 
 /// The `audit` language of a describe call.
 const AUDIT_LANGUAGE: &str = "describe_data";
@@ -203,6 +211,10 @@ pub struct DescribeData {
     /// for the other signals and for a tenant that declares none.
     pub declared_columns: Vec<DescribeColumn>,
     pub indexed_keys: IndexedKeys,
+    /// `indexed_keys` comes from an earlier copy of the tenant configuration
+    /// whose refresh failed. Set for [`Reads::NoCatalog`] only.
+    #[cfg(feature = "mcp")]
+    pub(crate) key_index_stale: bool,
     /// The declared column set as the tenant configuration states it, the
     /// form a D5 cursor pins and compares on redemption. `declared_columns`
     /// above is the same set rendered as schema columns.
@@ -277,9 +289,45 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
     ) -> Result<DescribeData, ServiceError> {
-        let (result, audit) = self.describe_run(tenant_hash, request).await?;
+        let (result, audit) = self
+            .describe_run(tenant_hash, request, Reads::Everything)
+            .await?;
         audit.submit().await?;
         result
+    }
+
+    /// The [`DescribeData::indexed_keys`] of the logs signal alone, without the
+    /// catalog resolve [`Self::describe_data`] makes, under the same admission,
+    /// deadline and audit. The tenant configuration is read through a
+    /// process-wide cache, so the call issues at most one store request when
+    /// that cache has no fresh entry and none otherwise, and is not charged for it.
+    ///
+    /// A failed read with no earlier successful copy in the cache is
+    /// [`super::ServiceErrorKind::Unavailable`], where [`Self::describe_data`]
+    /// answers no keys. An earlier copy is answered, and marked `stale`.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn logs_indexed_keys(
+        &self,
+        tenant_hash: TenantHash,
+        caller_now_ns: i64,
+        deadline: Duration,
+    ) -> Result<ravel_mcp::service::LogsIndexedKeys, ServiceError> {
+        let request = DescribeDataRequest {
+            signal: DescribeSignal::Logs.name().to_string(),
+            after_name: None,
+            limit: Some(1),
+            resolve_at_ns: caller_now_ns,
+            caller_now_ns,
+            deadline,
+        };
+        let (result, audit) = self
+            .describe_run(tenant_hash, &request, Reads::NoCatalog)
+            .await?;
+        audit.submit().await?;
+        result.map(|data| ravel_mcp::service::LogsIndexedKeys {
+            keys: data.indexed_keys.keys,
+            stale: data.key_index_stale,
+        })
     }
 
     /// [`Self::describe_data`] up to the audit submission, which the caller
@@ -293,7 +341,9 @@ impl QueryService {
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
     ) -> Result<(DescribeData, DescribeAudit), ServiceError> {
-        let (result, audit) = self.describe_run(tenant_hash, request).await?;
+        let (result, audit) = self
+            .describe_run(tenant_hash, request, Reads::Everything)
+            .await?;
         match result {
             Ok(data) => Ok((data, audit)),
             Err(err) => {
@@ -309,6 +359,7 @@ impl QueryService {
         &self,
         tenant_hash: TenantHash,
         request: &DescribeDataRequest,
+        reads: Reads,
     ) -> Result<(Result<DescribeData, ServiceError>, DescribeAudit), ServiceError> {
         let state = self
             .describe
@@ -347,6 +398,7 @@ impl QueryService {
                 resolve_at_ns: request.resolve_at_ns,
                 caller_now_ns: request.caller_now_ns,
             },
+            reads,
             &accounting,
         );
         let result =
@@ -446,6 +498,18 @@ struct Clocks {
     caller_now_ns: i64,
 }
 
+/// What a describe call reads.
+#[derive(Clone, Copy)]
+enum Reads {
+    Everything,
+    /// All but the catalog. The fields a resolve fills say what one that found
+    /// no segment says, so only a caller that drops them may ask for this. A
+    /// key index that rests on no read of the configuration is an error.
+    #[cfg(feature = "mcp")]
+    NoCatalog,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn describe(
     state: &DescribeState,
     tenant_hash: TenantHash,
@@ -453,25 +517,34 @@ async fn describe(
     after_name: Option<&str>,
     limit: usize,
     clocks: Clocks,
+    reads: Reads,
     accounting: &QueryAccounting,
 ) -> Result<DescribeData, ServiceError> {
-    let snapshot = state
-        .catalog
-        .resolve_with_accounting(
-            &tenant_hash,
-            signal.catalog_signal(),
-            TimeRange {
-                start_ns: 0,
-                end_ns: i64::MAX,
-            },
-            &[],
-            clocks.resolve_at_ns,
-            accounting,
-        )
-        .await
-        .map_err(|err| ServiceError::from_query(QueryError::from(err)))?;
+    let snapshot = match reads {
+        Reads::Everything => Some(
+            state
+                .catalog
+                .resolve_with_accounting(
+                    &tenant_hash,
+                    signal.catalog_signal(),
+                    TimeRange {
+                        start_ns: 0,
+                        end_ns: i64::MAX,
+                    },
+                    &[],
+                    clocks.resolve_at_ns,
+                    accounting,
+                )
+                .await
+                .map_err(|err| ServiceError::from_query(QueryError::from(err)))?,
+        ),
+        #[cfg(feature = "mcp")]
+        Reads::NoCatalog => None,
+    };
 
-    let segments = &snapshot.segments;
+    let segments = snapshot
+        .as_ref()
+        .map_or(&[][..], |snapshot| &snapshot.segments[..]);
     let ingest_watermark_hour = segments.iter().map(|s| s.ingest_hour_bucket).max();
     let coverage = segments
         .iter()
@@ -485,13 +558,16 @@ async fn describe(
     let committed_rows = segments
         .iter()
         .fold(0u64, |rows, s| rows.saturating_add(s.sample_count));
-    let pending_erasure = snapshot_pending_erasure_predicates(&snapshot);
+    let pending_erasure = snapshot
+        .as_ref()
+        .map(snapshot_pending_erasure_predicates)
+        .unwrap_or_default();
 
     let (families, families_total, more_families, families_absent_reason) = match signal {
         DescribeSignal::Metrics => {
             let record = state.metadata_cache.get(tenant_hash).await;
             if record.read_failed() {
-                return Err(families_read_failed());
+                return Err(read_failed(FAMILIES_READ_FAILED));
             }
             let mut entries: Vec<_> = record.iter().collect();
             entries.sort_by(|a, b| a.family_name.as_bytes().cmp(b.family_name.as_bytes()));
@@ -517,16 +593,36 @@ async fn describe(
         }
     };
 
+    #[cfg(feature = "mcp")]
+    let mut key_index_stale = false;
     let (declared_column_set, declared_columns, indexed_keys) = match signal {
         DescribeSignal::Logs => {
             let declared_set = state
                 .declared_columns
                 .declared_columns(tenant_hash, clocks.caller_now_ns)
                 .await;
-            let key_index = state
-                .declared_columns
-                .key_index(tenant_hash, clocks.caller_now_ns)
-                .await;
+            let key_index = match reads {
+                Reads::Everything => {
+                    state
+                        .declared_columns
+                        .key_index(tenant_hash, clocks.caller_now_ns)
+                        .await
+                }
+                #[cfg(feature = "mcp")]
+                Reads::NoCatalog => {
+                    let (key_index, backing) = key_index_with_backing(
+                        state.declared_columns.as_ref(),
+                        tenant_hash,
+                        clocks.caller_now_ns,
+                    )
+                    .await;
+                    if backing == KeyIndexBacking::Unread {
+                        return Err(read_failed(TENANT_CONFIG_UNREAD));
+                    }
+                    key_index_stale = backing == KeyIndexBacking::Stale;
+                    key_index
+                }
+            };
             let declared = ravel_sql::logs_schema_with_declared(&declared_set)
                 .fields()
                 .iter()
@@ -560,6 +656,8 @@ async fn describe(
         declared_columns,
         declared_column_set,
         indexed_keys,
+        #[cfg(feature = "mcp")]
+        key_index_stale,
         families,
         more_families,
         families_total,
@@ -574,17 +672,17 @@ async fn describe(
     })
 }
 
-/// A metric metadata read that failed, as the retryable class rather than an
-/// empty page the caller would read as "no families". The cache does not say
-/// why the read failed, so a decode failure on a corrupt record is reported
-/// the same way as a store fault.
-fn families_read_failed() -> ServiceError {
+/// A metric metadata or tenant configuration read that failed, as the
+/// retryable class rather than an empty answer the caller would read as "none".
+/// Neither cache says why the read failed, so a decode failure on a corrupt
+/// record is reported the same way as a store fault.
+fn read_failed(message: &str) -> ServiceError {
     ServiceError::new(
         ServiceErrorKind::Unavailable,
         ApiError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             error_type: "unavailable",
-            message: FAMILIES_READ_FAILED.to_string(),
+            message: message.to_string(),
         },
     )
 }

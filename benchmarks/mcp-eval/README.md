@@ -9,12 +9,12 @@ repository, and `run.sh` refuses an `--out` inside it.
 
 ## What is measured
 
-One agent answers the same 24 questions twice, once with each tool profile:
+One agent answers the same 25 questions twice, once with each tool profile:
 
 | Profile | Tools the agent may call |
 |---|---|
 | `baseline` | `ravel_capabilities`, `ravel_query_sql`, `ravel_query_promql` |
-| `full` | all nine tools: the baseline three plus `ravel_describe_data`, `ravel_find_labels`, `ravel_explain_query`, `ravel_search_logs`, `ravel_get_trace`, `ravel_analyze_timeseries` |
+| `full` | all ten query tools: the baseline three plus `ravel_describe_data`, `ravel_find_labels`, `ravel_explain_query`, `ravel_search_logs`, `ravel_get_trace`, `ravel_analyze_timeseries`, `ravel_correlate_signals` |
 
 Each case belongs to one of six journeys:
 
@@ -23,7 +23,7 @@ Each case belongs to one of six journeys:
 | A | Unknown environment: which signals hold data, the schema per table, the indexed keys, the metric families with unit and type, the budget ceilings. Three calls or fewer. | A1-A4 |
 | B | Incident: compare against a baseline window, find the slow or failed traces, read the logs on those trace ids. The answer names no cause. Eight calls or fewer. | B1-B4 |
 | C | Security: a timeline over logs and spans on an indexed or declared key. The answer names the keys searched, the keys scanned without an index, and the sources not covered. | C1-C4 |
-| D | Self-repair: a request that fails with a typed failure. The answer quotes the exact validation text and the estimate against the ceiling, and takes one next step. At most one retry per failure class. | D1-D4 |
+| D | Self-repair: a request that fails with a typed failure. The answer quotes the exact validation text and the estimate against the ceiling, and takes one next step. At most one retry per failure class. D5 names an alert that the fixture does not hold, so its answer goes on from the service. | D1-D5 |
 | E | Evidence: `evidence_ref` is not served yet, so these cases score what an agent can cite today: the query text, the time range, the snapshot id, the cursor. Every E case carries the tag `evidence_ref_not_served`. | E1-E3 |
 | F | Diagnosis: an empty result classified as zero matches, a window newer than the watermark, refused by budget, storage unavailable, or outside retention. | F1-F5 |
 
@@ -184,9 +184,9 @@ Conditions:          cold (MCP_EVAL_COLD_CMD before each case), warm (after one 
 Pre-registration:    <link to the issue comment stating the expected figures and bands>
 
 Per profile x condition, median and range over the 5 runs:
-  correct                     cases of 24
+  correct                     cases of 25
   evidence_completeness       ratio 0-1, mean over cases
-  completed                   cases of 24
+  completed                   cases of 25
   tool_calls                  count per completed case
   invalid_queries             count per run
   max_retries_per_class       count, D cases

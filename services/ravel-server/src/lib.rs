@@ -2237,6 +2237,11 @@ fn gateway_state(
     })
 }
 
+/// The message cap of the OTLP and OTAP gRPC ingest services. 16 MiB matches
+/// the HTTP `DefaultBodyLimit` (layer 1, ADR-0051 section 2): the cap is on the
+/// wire message, before protobuf decode.
+const MAX_DECODED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn remote_write_state(
     ingest_router: &Arc<IngestRouter>,
@@ -2851,6 +2856,12 @@ pub async fn start_with_admin_listener(
         Some(admin_listener),
     )
     .await
+}
+
+/// The startup refusal for a value too long for a registry record's information
+/// block (ADR-5812 decision 1). It names the value.
+fn refused_info(err: ravel_fleet::worker_info::ProcessInfoTooLong) -> anyhow::Error {
+    anyhow::anyhow!("this process cannot describe itself in a registry record: {err}")
 }
 
 /// The `--admin-listener` address check of `Cli::validate`, over the listener
@@ -3980,6 +3991,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         tenant_discovery: tenant_discovery_metrics.clone(),
         maintenance_safety: maintenance_safety_metrics.clone(),
         maintenance_ownership: maintenance_ownership_metrics.clone(),
+        maintain_clock: config.maintain.clock.clone(),
         merge_memory: merge_memory_tracker.clone(),
         scrub: scrub_metrics.clone(),
         cache_metrics: cache.as_ref().map(|c| c.ram_metrics()),
@@ -4052,6 +4064,14 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         use ravel_commit::rng::RngSource as _;
         ravel_commit::rng::SystemRng.new_uuid()
     };
+    // The one clock of the maintenance side: the fold reads the same instance
+    // the maintenance context injects rather than a second clock of its own
+    // (ADR-1693 decision 6).
+    let maintain_clock = config.maintain.clock.0.clone();
+    // The version, mode and address both registry records and the cluster status
+    // route report.
+    let process_info =
+        cluster::process_info(config.mode, config.maintain.advertised_address.as_deref());
     // One `WorkerSet` for the whole maintain-role process (ADR-0065 decision
     // 1): a single membership identity shared by the maintenance supervisor
     // (which writes the heartbeat on its `H` cadence), the scrub loop, and the
@@ -4062,12 +4082,16 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // would make one process look like several workers to the fleet). Built
     // before the query block because the SQL spill root is keyed by the same
     // `process_id` (ADR-0954, amended by issue #2416).
-    let maintain_worker = Arc::new(ravel_maintain::WorkerSet::new(
-        <SystemClock as ravel_ingest::Clock>::now_ns(&SystemClock),
-        config.maintain.heartbeat_interval,
-        ravel_maintain::worker_set::DEFAULT_LIVENESS_FACTOR,
-        config.maintain.unit_concurrency,
-    ));
+    let maintain_worker = Arc::new(
+        ravel_maintain::WorkerSet::new(
+            maintain_clock.now_ns(),
+            config.maintain.heartbeat_interval,
+            ravel_maintain::worker_set::DEFAULT_LIVENESS_FACTOR,
+            config.maintain.unit_concurrency,
+        )
+        .with_info(process_info.clone())
+        .map_err(refused_info)?,
+    );
     // This process's hold on its `--cache-dir` SQL spill root, assigned in the
     // query block below before any route is served and moved onto `Running`.
     #[cfg(feature = "sql")]
@@ -4707,7 +4731,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             {
                 settings.agents = agents_router.clone();
             }
-            http_router = http_router.merge(mcp::router(query_service.clone(), settings)?);
+            http_router = http_router.merge(mcp::router_with_alert_rules(
+                query_service.clone(),
+                settings,
+                config.alerting.rules.clone(),
+            )?);
         }
         #[cfg(feature = "agents")]
         if let Some(router) = agents_router {
@@ -4771,7 +4799,11 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 {
                     settings.agents = mtls_agents_router.clone();
                 }
-                mtls_router = mtls_router.merge(mcp::router(mtls_query_service.clone(), settings)?);
+                mtls_router = mtls_router.merge(mcp::router_with_alert_rules(
+                    mtls_query_service.clone(),
+                    settings,
+                    config.alerting.rules.clone(),
+                )?);
             }
             #[cfg(feature = "agents")]
             if let Some(router) = mtls_agents_router {
@@ -4879,10 +4911,6 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     let maintain_status = Arc::new(cluster::MaintainStatus::new(
         maintain_worker.solo_live_set(),
     ));
-    // The one blessed wall clock for both loops: the fold reads the same
-    // instance the maintenance context injects rather than a second clock of
-    // its own (ADR-1693 decision 6).
-    let maintain_clock: Arc<dyn ravel_maintain::Clock> = Arc::new(maintain::WallClock);
 
     let fold_tasks = if config.mode.runs_scheduled_fold() {
         // Background class (ADR-0070): fold is deferred maintenance traffic.
@@ -4993,10 +5021,6 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         )),
         _ => None,
     };
-    // 16 MiB matches the HTTP `DefaultBodyLimit` (layer 1, ADR-0051 section
-    // 2): the cap is on the wire message, before OTLP protobuf decode, on
-    // every service equally regardless of transport.
-    const MAX_DECODED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
     // Accept gzip-compressed request messages (ADR-0084 decision 2). Not
     // `send_compressed`: response bodies are tiny partial-success records, so
     // compressing them only costs CPU. `max_decoding_message_size` is left at
@@ -5033,8 +5057,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
         .as_ref()
         .filter(|_| config.otap)
         .map(|state| {
-            // Layer 1 (ADR-0051): the wire-message cap applies to every tonic
-            // service, OTAP included. OTAP's per-`ArrowPayload.record`
+            // Layer 1 (ADR-0051): the wire-message cap applies to every gRPC
+            // ingest service, OTAP included. OTAP's per-`ArrowPayload.record`
             // decompression cap (16 MiB) does not bound the whole
             // `BatchArrowRecords` message, which carries a vector of payloads;
             // tonic's own 4 MiB default happens to be stricter today, but the
@@ -5373,6 +5397,8 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                     ravel_query::distrib::codec::PROTOCOL_VERSION,
                     record_keys,
                 )
+                .with_info(process_info.clone(), maintain_worker.started_unix_ns())
+                .map_err(refused_info)?
                 .with_record_rejects(metrics.query_worker_record_rejects().clone()),
             );
             // Ignore a set() race: `start` sets this exactly once, so the
@@ -5389,9 +5415,12 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             let handle = distrib::spawn_heartbeat(
                 workers,
                 stores.control.clone(),
-                Arc::new(SystemClock),
+                // The cluster status route ages this loop's stamps on the
+                // maintenance clock.
+                Arc::new(config.maintain.clock.clone()),
                 distrib_live_workers.clone(),
                 registry_tx,
+                metrics.clone(),
                 hb_rx,
             )
             .map_err(|e| anyhow::anyhow!("query-worker heartbeat refused to start: {e}"))?;
@@ -5429,7 +5458,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
     // cluster status route alone, and no other router here mounts that route.
     let (admin_addr, admin_shutdown, admin_task) = if let Some(addr) = admin_listener {
         let router = cluster::router(cluster::ClusterState {
-            mode: config.mode,
+            process: process_info,
             worker: maintain_worker.clone(),
             clock: maintain_clock.clone(),
             maintain: cluster_key_source.map(|key_source| cluster::MaintainSource {
@@ -5562,7 +5591,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
             // amendment): the tenant's retention window caps the rotation
             // length below --scrub-period when it is shorter.
             Arc::new(config.maintain.retention.clone()),
-            // The same wall clock the maintenance and fold loops read.
+            // The same clock the maintenance and fold loops read.
             maintain_clock.clone(),
             // Each verified object's full-object hash runs on the read gate.
             ravel_maintain::read_gate::MaintainReadGate::new(cpu_gates.read.clone()),

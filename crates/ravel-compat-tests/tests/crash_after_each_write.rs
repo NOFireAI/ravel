@@ -38,14 +38,14 @@ use ravel_maintain::{
 use ravel_object_store::fault::{FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend};
-use ravel_segment::{ReaderLimits, VERSION_DRILL, open_from_full};
+use ravel_segment::{ReaderLimits, VERSION_V8, open_from_full};
 use ravel_types::METRIC_NAME_LABEL;
 
 use common::DecodedSeries;
 use common::pipeline::{
     Flush, HOUR_NS, METRIC, ManualClock, SECOND_NS, activate_request, certify_at, compactor_config,
-    compat_keys, drill, hour_start_ns, init, migrate, provision, query_hour, sealed_now_ns,
-    series_id, sweep, sweep_times, writable, write_flush,
+    compat_keys, hour_start_ns, init, migrate, provision, query_hour, sealed_now_ns, series_id,
+    sweep, sweep_times, v8, writable, write_flush,
 };
 use common::tap::{TapStore, Write};
 
@@ -148,7 +148,7 @@ async fn run_once(
                 }
                 // The family is active at N+1 and its fence walk finished:
                 // the crash came after the last write of the step.
-                Err(ActivateError::NotAboveActive { active, .. }) if active == drill() => Ok(()),
+                Err(ActivateError::NotAboveActive { active, .. }) if active == v8() => Ok(()),
                 Err(err) => Err(err.to_string()),
             }
         }
@@ -156,7 +156,7 @@ async fn run_once(
             Ok(report)
                 if matches!(
                     report.verification,
-                    Some(Verification::FloorRaised { floor_version }) if floor_version == drill()
+                    Some(Verification::FloorRaised { floor_version }) if floor_version == v8()
                 ) =>
             {
                 Ok(())
@@ -185,7 +185,7 @@ async fn run_once(
             }
             // The crash came after the last write of the step.
             Ok(CertifyReport::Refused(CertifyRefusal::AlreadyCertified { version }))
-                if version == drill() =>
+                if version == v8() =>
             {
                 Ok(())
             }
@@ -260,7 +260,7 @@ async fn assert_reads_the_seed(store: &Arc<MemoryStore>, context: &str) {
         open_from_full(&bytes, ReaderLimits::default())
             .expect("open")
             .version,
-        VERSION_DRILL,
+        VERSION_V8,
         "{context}: the live object {key} is at N+1"
     );
     assert_eq!(

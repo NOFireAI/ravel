@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 249686e1def6124cd4f1af0ef4b69f2ad7d0d63979b944ec3b372e851a4eb693 # shrinks to specs = [(DeltaScalar, [(0, 0)])]
+cc 0f3539edc0ca9bcb363cd6d5d89244dc22187fe4b4bb01c796d4f556a0272453 # shrinks to specs = [(Scalar, [(0, 0)]), (DeltaScalar, [(0, 0)]), (Scalar, [(0, 0)])], pick = Index(12297829382473034411), byte = 0
+cc a9ae82ad86b3e8f1aae32a93b758e97081348287b27538d4e3b9246a78570d5b # shrinks to specs = [(Scalar, [(0, 0)])], pick = Index(0), byte = 2

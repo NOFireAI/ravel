@@ -3007,8 +3007,8 @@ mod tests {
     const NS_PER_HOUR: i64 = 3_600_000_000_000;
     const EPOCH: u64 = 10;
     /// A version above the current writer's output, so every real v7 object
-    /// counts as "below target" and the rewrite path runs. Stands in for the
-    /// N-1 version an actual reader window would supply.
+    /// counts as "below target" and the rewrite path runs. No policy is
+    /// installed, so the rewrite's own output stays at v7.
     const FUTURE_VERSION: u32 = VERSION_V7 as u32 + 1;
 
     fn tenant_hash() -> TenantHash {
@@ -3031,6 +3031,7 @@ mod tests {
         SeriesInputV3 {
             series_id: series_id(metric),
             labels: labels(metric),
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 samples
                     .iter()
@@ -8021,8 +8022,8 @@ mod tests {
         use ravel_catalog::compat::{CompatRefusal, FAMILY_RSEG};
 
         let store = Arc::new(MemoryStore::new());
-        // 9: above the window with or without `format-drill`.
-        write_compat(store.as_ref(), vec![family(FAMILY_RSEG, 9)], NS_PER_HOUR).await;
+        // 10: above the window with or without `format-drill`.
+        write_compat(store.as_ref(), vec![family(FAMILY_RSEG, 10)], NS_PER_HOUR).await;
         provision(store.as_ref(), 1).await;
         seed_at(store.as_ref(), 0, 100, 1, "alpha", 6).await;
         let config = CompactorConfig {
@@ -8051,7 +8052,7 @@ mod tests {
                 outcome,
                 BackgroundMigrateOutcome::Refused {
                     refusal: CompatRunRefusal::Compat(CompatRefusal::ActiveVersionNotWritable {
-                        active: 9,
+                        active: 10,
                         ..
                     })
                 }

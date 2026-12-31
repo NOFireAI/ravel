@@ -27,7 +27,7 @@ use ravel_types::{Label, LabelSet, SeriesId, Signal};
 
 use ravel_logseg::LogRecord;
 use ravel_rspan::{SpanRecord, StatusCode};
-use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint};
+use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint, ValueKind};
 use ravel_types::logstream::{AttrValue, LogStreamId};
 
 use crate::config::{DEFAULT_MAX_SAMPLES, EngineConfig};
@@ -73,7 +73,17 @@ use crate::span_fetcher::SpanRow;
 /// exists so the routing-time version filter keeps both lanes from dialing a
 /// worker that serves slices on the other listener. A skewed worker's slices
 /// run coordinator-local, exactly as for the bumps above.
-pub const PROTOCOL_VERSION: u32 = 5;
+///
+/// Bumped 5 -> 6 for ADR-5698 decision 8: `SeriesFrame` and `HistogramFrame`
+/// carry the temporality of their samples, and a worker now returns delta
+/// series, one temporality per frame, instead of refusing them. A version-5
+/// coordinator would drop the field and read delta samples as cumulative, so
+/// the bump is what keeps it from receiving one: the worker answers its
+/// request `Unsupported` before fetching anything. An absent field on a
+/// version-6 frame reads as cumulative, which the same exact match makes safe:
+/// a frame arrives only from a worker that accepted a version-6 request, and
+/// such a worker sets the field on every delta frame.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The ceiling on how many response frames a coordinator accepts for ONE slice
 /// before refusing it (issue #1687 part B). Paired with the per-slice byte cap
@@ -349,6 +359,8 @@ pub enum CodecError {
     },
     #[error("unknown signal discriminant {0}")]
     UnknownSignal(u32),
+    #[error("unknown temporality discriminant {0}")]
+    UnknownTemporality(i32),
     #[error("unknown status code discriminant {0}")]
     UnknownStatusCode(i32),
     #[error("frame carried no `frame` oneof variant")]
@@ -509,6 +521,28 @@ pub fn encode_series_frame(series: &FetchedSeriesSoa) -> pb::SeriesFrame {
             prov_seq_delta,
             prov_in_page_index,
         }],
+        temporality: encode_temporality(series.value_kind),
+    }
+}
+
+/// The frame temporality of a stored value kind. Whether the kind is scalar or
+/// histogram is the frame type's to say.
+fn encode_temporality(kind: ValueKind) -> i32 {
+    let temporality = if kind.is_delta() {
+        pb::Temporality::Delta
+    } else {
+        pb::Temporality::Cumulative
+    };
+    temporality as i32
+}
+
+/// Whether a frame's samples are delta. A value this build does not know is
+/// [`CodecError::UnknownTemporality`], never read as cumulative.
+fn decode_is_delta(temporality: i32) -> Result<bool, CodecError> {
+    match pb::Temporality::try_from(temporality) {
+        Ok(pb::Temporality::Cumulative) => Ok(false),
+        Ok(pb::Temporality::Delta) => Ok(true),
+        Err(_) => Err(CodecError::UnknownTemporality(temporality)),
     }
 }
 
@@ -517,6 +551,11 @@ pub fn encode_series_frame(series: &FetchedSeriesSoa) -> pb::SeriesFrame {
 /// the same per-segment shapes the local path produces. The series id and
 /// labels are shared across the frame's runs.
 pub fn decode_series_frame(frame: pb::SeriesFrame) -> Result<Vec<FetchedSeriesSoa>, CodecError> {
+    let value_kind = if decode_is_delta(frame.temporality)? {
+        ValueKind::DeltaScalar
+    } else {
+        ValueKind::Scalar
+    };
     let series_id = decode_series_id(&frame.series_id)?;
     let labels = decode_labels(frame.labels)?;
     frame
@@ -545,6 +584,7 @@ pub fn decode_series_frame(frame: pb::SeriesFrame) -> Result<Vec<FetchedSeriesSo
                 writer_epoch: run.writer_epoch,
                 writer_seq: run.writer_seq,
                 per_sample_priorities,
+                value_kind,
             })
         })
         .collect()
@@ -905,6 +945,7 @@ pub fn encode_histogram_frame(series: &FetchedHistogramSeries) -> pb::HistogramF
             prov_in_page_index,
             records: encode_histogram_records(&series.values),
         }],
+        temporality: encode_temporality(series.value_kind),
     }
 }
 
@@ -920,6 +961,11 @@ pub fn encode_histogram_frame(series: &FetchedHistogramSeries) -> pb::HistogramF
 pub fn decode_histogram_frame(
     frame: pb::HistogramFrame,
 ) -> Result<Vec<FetchedHistogramSeries>, CodecError> {
+    let value_kind = if decode_is_delta(frame.temporality)? {
+        ValueKind::DeltaHistogram
+    } else {
+        ValueKind::Histogram
+    };
     let series_id = decode_series_id(&frame.series_id)?;
     let labels = decode_labels(frame.labels)?;
     frame
@@ -952,6 +998,7 @@ pub fn decode_histogram_frame(
                 writer_epoch: run.writer_epoch,
                 writer_seq: run.writer_seq,
                 per_sample_priorities,
+                value_kind,
             })
         })
         .collect()
@@ -1517,15 +1564,9 @@ pub fn encode_segment_identity(seg: &SegmentRef) -> pb::SegmentIdentity {
         part_index,
         content_hash: seg.content_hash.to_vec(),
         object_size: seg.object_size,
-        // The version every current segment is written at, read from the
-        // reader's supported-version window rather than from a version
-        // constant: `SegmentRef` carries no per-segment format version, so the
-        // identity names the version this build writes, and that value must
-        // follow a version bump instead of being restamped by hand (ADR-0092
-        // decision 7). Shipping the real version rather than a meaningless
-        // hardcoded 0 gives the reconstruct-and-verify path the version to
-        // check the fetched footer against.
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        // The segment's own version, from the ref: a snapshot can hold both
+        // versions of the reader's window.
+        segment_format_version: seg.segment_format_version,
     }
 }
 
@@ -1802,6 +1843,7 @@ mod tests {
                 let timestamps = cols.iter().map(|(t, _)| *t).collect();
                 let values = cols.iter().map(|(_, v)| f64::from_bits(*v)).collect();
                 FetchedSeriesSoa {
+                    value_kind: ravel_segment::ValueKind::Scalar,
                     series_id: SeriesId(id),
                     labels: label_set(&[("__name__", "m"), ("k", "v")]),
                     timestamps,
@@ -1957,6 +1999,7 @@ mod tests {
             f64::from_bits(0x7ff0_0000_0000_0002), // staleness-marker-like
         ];
         let soa = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([9u8; 16]),
             labels: label_set(&[("__name__", "special")]),
             timestamps: (0..specials.len() as i64).map(|i| i * 1_000).collect(),
@@ -1977,12 +2020,11 @@ mod tests {
         }
     }
 
-    /// ADR-1689 decision 3: the protocol version is 5 now that SQL slice
-    /// `DoGet` rides the dedicated fragment listener -- see the doc comment on
-    /// `PROTOCOL_VERSION`.
+    /// ADR-5698 decision 8: the protocol version is 6 now that a frame carries
+    /// its samples' temporality -- see the doc comment on `PROTOCOL_VERSION`.
     #[test]
-    fn protocol_version_is_five() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+    fn protocol_version_is_six() {
+        assert_eq!(PROTOCOL_VERSION, 6);
     }
 
     #[test]
@@ -2112,11 +2154,82 @@ mod tests {
         assert_eq!(err, CodecError::BadSeriesId { got: 8 });
     }
 
+    /// Every kind crosses the wire as its own kind, and a frame whose
+    /// temporality this build does not know is the typed error, never read as
+    /// cumulative. An absent field reads as cumulative.
+    #[test]
+    fn a_frame_with_an_unknown_temporality_is_a_typed_error() {
+        use prost::Message;
+
+        let histogram = |value_kind| FetchedHistogramSeries {
+            series_id: SeriesId([1; 16]),
+            labels: LabelSet::default(),
+            timestamps: vec![1_000],
+            values: vec![sample_histogram_int()],
+            value_kind,
+            created_unix_ns: 1,
+            writer_epoch: 1,
+            writer_seq: 1,
+            per_sample_priorities: None,
+        };
+        let scalar = |value_kind| FetchedSeriesSoa {
+            series_id: SeriesId([1; 16]),
+            labels: LabelSet::default(),
+            timestamps: vec![1_000],
+            values: vec![1.0],
+            value_kind,
+            created_unix_ns: 1,
+            writer_epoch: 1,
+            writer_seq: 1,
+            per_sample_priorities: None,
+        };
+        for kind in [ValueKind::Scalar, ValueKind::DeltaScalar] {
+            let bytes = encode_series_frame(&scalar(kind)).encode_to_vec();
+            let frame = pb::SeriesFrame::decode(bytes.as_slice()).expect("decode");
+            let runs = decode_series_frame(frame).expect("a known temporality");
+            assert_eq!(runs[0].value_kind, kind);
+        }
+        for kind in [ValueKind::Histogram, ValueKind::DeltaHistogram] {
+            let bytes = encode_histogram_frame(&histogram(kind)).encode_to_vec();
+            let frame = pb::HistogramFrame::decode(bytes.as_slice()).expect("decode");
+            let runs = decode_histogram_frame(frame).expect("a known temporality");
+            assert_eq!(runs[0].value_kind, kind);
+        }
+        for unknown in [2, -1, i32::MAX] {
+            let frame = pb::SeriesFrame {
+                temporality: unknown,
+                ..encode_series_frame(&scalar(ValueKind::Scalar))
+            };
+            assert_eq!(
+                decode_series_frame(frame).expect_err("unknown temporality"),
+                CodecError::UnknownTemporality(unknown)
+            );
+            let frame = pb::HistogramFrame {
+                temporality: unknown,
+                ..encode_histogram_frame(&histogram(ValueKind::Histogram))
+            };
+            assert_eq!(
+                decode_histogram_frame(frame).expect_err("unknown temporality"),
+                CodecError::UnknownTemporality(unknown)
+            );
+        }
+        let absent = pb::SeriesFrame {
+            series_id: vec![1; 16],
+            runs: vec![pb::Run::default()],
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_series_frame(absent).expect("decode")[0].value_kind,
+            ValueKind::Scalar
+        );
+    }
+
     #[test]
     fn run_length_mismatch_is_typed_error() {
         // A hand-built frame whose ts_delta and value_bits columns disagree
         // must decode to a typed error, never a panic or a truncated series.
         let frame = pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: vec![0u8; 16],
             labels: vec![pb::Label {
                 name: "__name__".to_string(),
@@ -2173,6 +2286,7 @@ mod tests {
             },
         ];
         let soa = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([1u8; 16]),
             labels: label_set(&[("__name__", "m")]),
             timestamps: vec![10, 20, 30],
@@ -2532,6 +2646,7 @@ mod tests {
         ) {
             use prost::Message;
             let series = FetchedHistogramSeries {
+                value_kind: ravel_segment::ValueKind::Histogram,
                 series_id: SeriesId([2u8; 16]),
                 labels: label_set(&[("__name__", "h")]),
                 timestamps: (0..values.len() as i64).map(|i| i * 1_000).collect(),
@@ -2791,6 +2906,7 @@ mod tests {
             },
         ];
         let series = FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([8u8; 16]),
             labels: label_set(&[("__name__", "h"), ("k", "v")]),
             timestamps: vec![100, 200, 300, 400],
@@ -2829,6 +2945,7 @@ mod tests {
     /// produces a structurally invalid record.
     fn hist_frame(run: pb::HistogramRun) -> pb::HistogramFrame {
         pb::HistogramFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: vec![0u8; 16],
             labels: vec![pb::Label {
                 name: "__name__".to_string(),
@@ -3101,6 +3218,7 @@ mod tests {
             prov_in_page_index: vec![0, 0, 0],
         };
         let frame = pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: vec![0u8; 16],
             labels: vec![pb::Label {
                 name: "__name__".to_string(),
@@ -3132,6 +3250,7 @@ mod tests {
             prov_in_page_index: vec![0, 0],
         };
         let frame = pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: vec![0u8; 16],
             labels: vec![pb::Label {
                 name: "__name__".to_string(),
@@ -3158,6 +3277,7 @@ mod tests {
         use prost::Message;
 
         let soa = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([4u8; 16]),
             labels: label_set(&[("__name__", "m"), ("k", "v")]),
             timestamps: vec![10, 20, 30],
@@ -3171,6 +3291,7 @@ mod tests {
         let got = encode_series_frame(&soa).encode_to_vec();
 
         let expected = pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: soa.series_id.0.to_vec(),
             labels: encode_labels(&soa.labels),
             runs: vec![pb::Run {
@@ -3207,6 +3328,7 @@ mod tests {
     #[test]
     fn bad_series_id_length_is_typed_error() {
         let frame = pb::SeriesFrame {
+            temporality: pb::Temporality::Cumulative as i32,
             series_id: vec![0u8; 15],
             labels: vec![pb::Label {
                 name: "__name__".to_string(),
@@ -3720,7 +3842,7 @@ mod tests {
                 input_set_hash: [6u8; 32],
                 part_index: 4,
             },
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let identity = encode_segment_identity(&seg);
@@ -3729,7 +3851,7 @@ mod tests {
         assert_eq!(identity.part_index, 4);
         assert_eq!(
             identity.segment_format_version,
-            u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             "the shipped identity names the real RSEG version, not a hardcoded 0"
         );
         assert_eq!(identity_content_hash(&identity).expect("hash"), [5u8; 32]);
@@ -3742,47 +3864,36 @@ mod tests {
         );
     }
 
-    /// The stamped `segment_format_version` must be the version this build
-    /// writes, derived from the reader's supported-version window, not a
-    /// hand-maintained copy of a version constant (ADR-0092 decision 7).
-    ///
-    /// The assertion names no version literal, so it keeps holding when the
-    /// RSEG version moves: at a bump, a site that stamped the old constant
-    /// would ship a fragment identity naming a version no object carries,
-    /// silently, since the field is a plain `uint32` on the wire.
+    /// The identity names each segment's own version, for every version in the
+    /// reader's window, not one version for all of them.
     #[test]
-    fn segment_identity_version_follows_supported_versions() {
+    fn segment_identity_names_each_segments_own_version() {
         use ravel_catalog::SegmentLevel;
         use uuid::Uuid;
-        let seg = SegmentRef {
-            data_object_key: "k".to_string(),
-            object_size: 1,
-            min_event_ts_ns: 0,
-            max_event_ts_ns: 0,
-            ingest_hour_bucket: 1,
-            sample_count: 0,
-            series_count: 0,
-            shard: 0,
-            content_hash: [1u8; 32],
-            writer_id: Uuid::from_u128(1),
-            writer_epoch: 1,
-            writer_seq: 1,
-            created_unix_ns: 0,
-            level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
-            declared_column_stats: Default::default(),
-        };
-        let stamped = encode_segment_identity(&seg).segment_format_version;
-        assert_eq!(
-            stamped,
-            u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
-            "the fragment identity must stamp the version this build writes"
-        );
-        let as_u16 = u16::try_from(stamped).expect("a trailer version fits in u16");
-        assert!(
-            ravel_segment::SUPPORTED_VERSIONS.contains(as_u16),
-            "the stamped version must be one this build's reader accepts"
-        );
+        for version in ravel_segment::SegmentVersion::WINDOW {
+            let seg = SegmentRef {
+                data_object_key: "k".to_string(),
+                object_size: 1,
+                min_event_ts_ns: 0,
+                max_event_ts_ns: 0,
+                ingest_hour_bucket: 1,
+                sample_count: 0,
+                series_count: 0,
+                shard: 0,
+                content_hash: [1u8; 32],
+                writer_id: Uuid::from_u128(1),
+                writer_epoch: 1,
+                writer_seq: 1,
+                created_unix_ns: 0,
+                level: SegmentLevel::L0,
+                segment_format_version: u32::from(version.number()),
+                declared_column_stats: Default::default(),
+            };
+            assert_eq!(
+                encode_segment_identity(&seg).segment_format_version,
+                u32::from(version.number())
+            );
+        }
     }
 
     fn sample_claims() -> FragmentClaims {
@@ -4216,6 +4327,7 @@ mod slice_cap_tests {
     fn series_frame_with_delta(id: u8, samples: usize, delta: i64) -> pb::FetchResponse {
         pb::FetchResponse {
             frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+                temporality: pb::Temporality::Cumulative as i32,
                 series_id: vec![id; 16],
                 labels: vec![pb::Label {
                     name: "__name__".to_string(),

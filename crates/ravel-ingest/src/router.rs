@@ -21,7 +21,7 @@ use crate::error::WriteError;
 use crate::format_floor::{FormatFamily, FormatFloorPolicy};
 use crate::generation::{
     BucketCompatCache, DEFAULT_REFRESH_INTERVAL_NS, FlushScope, GenerationSwitch, LiveSender,
-    Routed, SwitchScope, ViewRead,
+    SwitchScope, WriteRoute,
 };
 use crate::metrics::{IngestMetrics, IngestMetricsSnapshot};
 use crate::pending_ack::{PendingAckBudget, PendingAckPermit};
@@ -91,16 +91,26 @@ enum SubmittedState {
     },
 }
 
+/// One shard's failed part of a strict write, as [`Submitted::acks`] weighs it.
+struct ShardFailure {
+    error: WriteError,
+    /// The (shard, incarnation) whose ack was dropped unanswered; `None` for
+    /// an error the shard itself returned.
+    death: Option<(u32, u64)>,
+}
+
 impl Submitted<'_> {
     /// Awaits every involved shard's strict ack within the `ack_deadline`
     /// duration captured at submit; the clock starts at the first poll of
     /// this future, so [`IngestRouter::write`], which polls it at once,
     /// keeps the deadline it always had.
     /// Returns a receipt with one token per shard that acked durable, maps a
-    /// deadline elapse to [`WriteError::AckTimeout`], and otherwise applies
-    /// the same partial-write classification `write` always has (issue
-    /// #1130/#296). A buffered submit's `acks()` returns the empty receipt
-    /// immediately: there was never anything to await.
+    /// deadline elapse to [`WriteError::AckTimeout`], and otherwise answers a
+    /// write that failed on any shard with its first retryable shard error in
+    /// shard order, or with its first shard error when none is retryable,
+    /// wrapped in [`WriteError::PartialWrite`] when a sibling shard committed
+    /// (issue #1130/#296). A buffered submit's `acks()` returns the empty
+    /// receipt immediately: there was never anything to await.
     pub async fn acks(self) -> Result<WriteReceipt, WriteError> {
         let router = self.router;
         let (ack_shards, ack_rxs, ack_deadline, set, tenant_hash, _permit) = match self.state {
@@ -125,30 +135,38 @@ impl Submitted<'_> {
             .map_err(|_| WriteError::AckTimeout)?;
 
         // Every ack resolved. Scan them all: collect every shard that acked a
-        // durable commit (issue #1130), and record the first failure in shard
-        // order so the returned classification and the death side effect match
-        // the pre-split behavior. A shard whose ack failed to resolve
-        // (`RecvError`: the actor panicked mid-flush) is NOT a durable write
-        // and contributes no token; its (shard, incarnation) is remembered so
-        // the death is observed against the exact incarnation this write sent
-        // on.
+        // durable commit (issue #1130), and choose the error that answers for
+        // the request: the first retryable shard error in shard order, or the
+        // first shard error when none is retryable. A client drops the whole
+        // batch on a non-retryable answer, and with it the rows of the shard
+        // whose failure a resend would have repaired. `AckTimeout` above
+        // replaces every shard result and is itself retryable, so it agrees
+        // with this rule.
+        //
+        // A shard whose ack failed to resolve (`RecvError`: the actor panicked
+        // mid-flush) is NOT a durable write and contributes no token; its
+        // (shard, incarnation) travels with the error so the death is observed
+        // against the exact incarnation this write sent on.
         let mut durable = Vec::with_capacity(joined.len());
-        let mut first_error: Option<WriteError> = None;
-        let mut dead_shard: Option<(u32, u64)> = None;
+        let mut failure: Option<ShardFailure> = None;
         for ((shard, incarnation), result) in ack_shards.into_iter().zip(joined) {
-            match result {
-                Ok(Ok(token)) => durable.push(token),
-                Ok(Err(shard_error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(shard_error);
-                    }
+            let candidate = match result {
+                Ok(Ok(token)) => {
+                    durable.push(token);
+                    continue;
                 }
-                Err(_) => {
-                    if first_error.is_none() {
-                        first_error = Some(WriteError::ShardUnavailable);
-                        dead_shard = Some((shard, incarnation));
-                    }
-                }
+                Ok(Err(error)) => ShardFailure { error, death: None },
+                Err(_) => ShardFailure {
+                    error: WriteError::ShardUnavailable,
+                    death: Some((shard, incarnation)),
+                },
+            };
+            let answers = match &failure {
+                None => true,
+                Some(held) => !held.error.is_retryable() && candidate.error.is_retryable(),
+            };
+            if answers {
+                failure = Some(candidate);
             }
         }
 
@@ -192,12 +210,16 @@ impl Submitted<'_> {
             ])
         );
 
-        if let Some(inner) = first_error {
-            // Observe the death only when the first failure in shard order is
-            // a dropped ack (a resolved shard-level error is not a death).
-            // This counts the death once for this incarnation and respawns
-            // the shard within its budget, or condemns it past the budget.
-            if let Some((shard, incarnation)) = dead_shard {
+        if let Some(ShardFailure {
+            error: inner,
+            death,
+        }) = failure
+        {
+            // Observe the death only when the answering failure is a dropped
+            // ack (a resolved shard-level error is not a death). This counts
+            // the death once for this incarnation and respawns the shard
+            // within its budget, or condemns it past the budget.
+            if let Some((shard, incarnation)) = death {
                 router.observe_shard_death(shard, &set[shard as usize], incarnation);
             }
             // Carry the durably-acked sibling tokens only when there are any;
@@ -734,43 +756,25 @@ impl IngestRouter {
         }
     }
 
-    /// Resolve the tenant's active shard-actor set for a write at `now_ns`,
-    /// re-reading the provisioning record when the cached view is older than the
-    /// refresh interval `C` (ADR-0052 section 3). When the re-read cannot
-    /// complete, falls back to [`GenerationSwitch::try_grace_extend`]'s bounded
-    /// grace window before failing closed: continuing on the
-    /// last-known-good view is only safe while that method's horizon predicate
-    /// holds, so a genuinely unknowable generation change still fails the flush
-    /// exactly as before.
+    /// Resolve the tenant's active shard-actor set for a write at `now_ns`
+    /// through [`GenerationSwitch::route_write`], which says when the write
+    /// waits for a re-read of the provisioning record, when it routes on the
+    /// cached view, and when it is refused (ADR-0052 section 3). This counts
+    /// the write once: as grace-extended, or as refused.
     async fn active_set(
         &self,
         tenant: ravel_types::TenantHash,
         now_ns: i64,
     ) -> Result<Arc<Vec<ShardHandle>>, WriteError> {
-        match self.switch.route_cached(tenant, now_ns) {
-            Routed::Fresh(set) => Ok(set),
-            Routed::Stale => {
-                // Inside a read backoff window no GET is issued; the grace
-                // window still applies before the write is refused.
-                match self
-                    .switch
-                    .read_view(self.store.as_ref(), self.signal, tenant, now_ns)
-                    .await
-                {
-                    ViewRead::Loaded(view) => Ok(self.switch.refresh_view(tenant, view, now_ns)),
-                    ViewRead::Failed | ViewRead::BackedOff => {
-                        match self.switch.try_grace_extend(tenant, now_ns) {
-                            Some(set) => {
-                                self.metrics.record_grace_extended_stale_flush();
-                                Ok(set)
-                            }
-                            None => {
-                                self.metrics.record_stale_provisioning_flush();
-                                Err(WriteError::StaleProvisioningView)
-                            }
-                        }
-                    }
-                }
+        match self.switch.route_write(tenant, now_ns).await {
+            WriteRoute::View(set) => Ok(set),
+            WriteRoute::Grace(set) => {
+                self.metrics.record_grace_extended_stale_flush();
+                Ok(set)
+            }
+            WriteRoute::Refused => {
+                self.metrics.record_stale_provisioning_flush();
+                Err(WriteError::StaleProvisioningView)
             }
         }
     }
@@ -1015,9 +1019,9 @@ impl IngestRouter {
         self.stage_timings
             .record(MetricStage::Admit, admit_start.elapsed());
 
-        // Route this write against the tenant's current generation view,
-        // re-reading the provisioning record when the cache is older than `C`
-        // and failing closed if that read cannot complete (ADR-0052 section 3).
+        // Route this write against the tenant's current generation view. On a
+        // cached view older than `C` this can wait for a provisioning read
+        // (`GenerationSwitch::route_write`), holding the charge taken above.
         #[cfg(feature = "stage-timing")]
         let route_start = std::time::Instant::now();
         let tenant_hash = tenant.hash();
@@ -1798,6 +1802,47 @@ mod tests {
         let snapshot = router.metrics_snapshot();
         assert_eq!(snapshot.stale_provisioning_flushes, 1);
         assert_eq!(snapshot.grace_extended_stale_flushes, 1);
+    }
+
+    /// Issue #5817, the metrics side of
+    /// `log_router::tests::a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_provisioning_read_does_not_hold_a_write_inside_the_grace_window() {
+        use crate::generation::STALE_VIEW_READ_WAIT;
+
+        let tenant = TenantId::new("acme");
+        let key = ravel_catalog::provisioning_key(&tenant.hash(), Signal::Metrics);
+        let (store, gate) = crate::read_backoff::silent_get_store(&key, 0);
+        let base_hour = crate::config::MIN_PLAUSIBLE_INGEST_CLOCK_NS / NS_PER_HOUR + 10;
+        let t0 = base_hour * NS_PER_HOUR;
+        let stale = t0 + DEFAULT_REFRESH_INTERVAL_NS + 1;
+        let router = IngestRouter::new(
+            IngestConfig {
+                shard_count: 4,
+                ..IngestConfig::default()
+            },
+            store.clone(),
+            Signal::Metrics,
+            Arc::new(FrozenClock(AtomicI64::new(stale))),
+            Arc::new(PendingAckBudget::new(0)),
+        );
+        router.refresh_generations(tenant.hash(), vec![], t0);
+
+        for (writes, waits) in [(1, STALE_VIEW_READ_WAIT), (2, Duration::ZERO)] {
+            let start = tokio::time::Instant::now();
+            let write = buffered_write(&router, &tenant, stale);
+            tokio::time::timeout(100 * STALE_VIEW_READ_WAIT, write)
+                .await
+                .expect("the unanswered GET held the write")
+                .expect("inside the grace window the write is acknowledged");
+            // hygiene-allow: wall-clock -- `start` is tokio's paused clock.
+            assert_eq!(start.elapsed(), waits, "write {writes}");
+            assert_eq!(gate.held_count(), 1, "one GET, still unanswered");
+            let snapshot = router.metrics_snapshot();
+            assert_eq!(snapshot.grace_extended_stale_flushes, writes);
+            assert_eq!(snapshot.stale_provisioning_flushes, 0);
+        }
+        assert_eq!(store.sequence_progress(0), 0, "no GET was ever answered");
     }
 
     /// A one-shard router whose shard's mailbox holds one message and never

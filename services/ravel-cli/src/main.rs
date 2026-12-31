@@ -9,7 +9,7 @@ use ravel_cli::{
     rlog_footprint, store, tenancy, tenant_token,
 };
 use ravel_logseg::block::NumStat;
-use ravel_logseg::field_dir::FieldDir;
+use ravel_logseg::field_dir::{FieldDir, FieldOrigin};
 use ravel_logseg::footer::{self, COMP_NONE, COMP_ZSTD, SortBucketWidth, SortKeyType, kind};
 use ravel_logseg::key_index;
 use ravel_logseg::page_dir::PageDir;
@@ -141,6 +141,7 @@ fn command_hashes_tenant(command: &Command) -> bool {
         | Command::TypedAttrColumn { .. }
         | Command::ClusteringKey { .. }
         | Command::BloomScope { .. }
+        | Command::BodyPath { .. }
         | Command::Load { .. }
         // `encrypt`/`decrypt` derive the tenant's key from its hash, and
         // `set-policy`'s fingerprint keys each `[tenants.<id>]` table by it.
@@ -264,6 +265,10 @@ fn command_is_write(command: &Command) -> bool {
             ClusteringKeyCommand::Set { .. } | ClusteringKeyCommand::Clear { .. }
         ),
         Command::BloomScope { command } => matches!(command, BloomScopeCommand::Set { .. }),
+        Command::BodyPath { command } => matches!(
+            command,
+            BodyPathCommand::Declare { .. } | BodyPathCommand::Remove { .. }
+        ),
         Command::Hold { command } => {
             matches!(command, HoldCommand::Set { .. } | HoldCommand::Clear { .. })
         }
@@ -542,6 +547,15 @@ enum Command {
         #[command(subcommand)]
         command: BloomScopeCommand,
     },
+    /// Declare, list or remove a tenant's log body paths (ADR-5699): fields
+    /// inside a JSON log body, each with a type and a SQL column name, in field
+    /// 16 of the tenant's config record at `t/<tenant_hash>/config`. This
+    /// release only stores the declaration: no log object gets the column and
+    /// no query sees it yet.
+    BodyPath {
+        #[command(subcommand)]
+        command: BodyPathCommand,
+    },
     /// Per-tenant operator records: the deployment-wide bearer-token map
     /// `sys/auth` (ADR-0072 decision 4) and the Parquet location grants
     /// record (ADR-2040 decision D1).
@@ -675,8 +689,8 @@ enum Command {
         /// cursors each read a disjoint, near-even, far-apart partition of the
         /// file's row groups, and each batch is assembled from a contiguous
         /// run out of every live cursor, so one batch's rows span K different
-        /// regions of the file instead of one. Omit for automatic sizing
-        /// (`min(--shards, row-group count)`, floored at 1); an explicit value
+        /// regions of the file instead of one. Omitted, K is
+        /// `min(--shards, row-group count)`, at least 1; an explicit value
         /// is clamped to `[1, row-group count]`. `1` is exactly today's
         /// sequential read. `0` is rejected. Each cursor decodes Arrow
         /// batches of `ceil(--batch-rows / K)` rows, so the decoded Arrow
@@ -804,7 +818,7 @@ enum Command {
         /// can write different objects; and a budget derived from host memory
         /// shrinks as workers raise the memory floor, which can change the
         /// memory-derived pipeline depth. `1` builds on the decode thread
-        /// itself, the pipeline before this flag. Defaults to one worker per
+        /// itself, the pipeline before this flag. Unset, it is one worker per
         /// four available cores (`available_parallelism / 4`), at least 1,
         /// a starting point derived from the measured CPU share of a load
         /// (batch build 17.7%, flush encode 70.5%); with the budget derived
@@ -1038,28 +1052,28 @@ enum Command {
         #[arg(long = "no-declared-stat-aggregates", action = clap::ArgAction::SetFalse)]
         emit_declared_stat_aggregates: bool,
         /// The bytes of built batches a logs load may hold at once (issue
-        /// #2626). Every batch is charged before it is built, at an estimate
-        /// from the previous batch's bytes per row (zero for the first batch),
-        /// and corrected to its measured in-memory size once built, so the
-        /// first batch and any batch wider than its estimate are built partly
-        /// uncharged. A batch stays charged through the decode queue, the
-        /// write window, the shard buffers and its flush; when the budget is
-        /// full the decoder waits for room. With this flag set, a batch larger
-        /// than the whole budget fails the load: the first one is refused at
-        /// start, before anything is written, naming the budget and the batch;
-        /// a later one once the writes in flight have resolved.
+        /// #2626). Unset, it is derived from host (or cgroup) memory less an
+        /// estimated memory floor. Every batch is charged before it is built,
+        /// at an estimate from the previous batch's bytes per row (zero for the
+        /// first batch), and corrected to its measured in-memory size once
+        /// built, so the first batch and any batch wider than its estimate are
+        /// built partly uncharged. A batch stays charged through the decode
+        /// queue, the write window, the shard buffers and its flush; when the
+        /// budget is full the decoder waits for room. With this flag set, a
+        /// batch larger than the whole budget fails the load: the first one is
+        /// refused at start, before anything is written, naming the budget and
+        /// the batch; a later one once the writes in flight have resolved.
         ///
-        /// Unset, it is derived from host (or cgroup) memory less an
-        /// estimated floor for what batches do not account for: 128 MiB of
-        /// process baseline, 32 MiB per read cursor and 72 MiB per concurrent
-        /// flush (`--shards` x `--max-inflight-flushes`), from the issue #2613
-        /// profiles. When host memory cannot be read, a 4 GiB fallback is used
-        /// and a warning says so. A derived budget smaller than one batch does
-        /// not fail the load: it admits one batch at a time and a warning
-        /// names the budget, its source and the floor. The summary prints the
-        /// budget, its source, the floor, the peak bytes charged (above the
-        /// budget only when one batch alone is larger) and how often the
-        /// decoder waited.
+        /// The floor under a derived value covers what batches do not account
+        /// for: 128 MiB of process baseline, 32 MiB per read cursor and 72 MiB
+        /// per concurrent flush (`--shards` x `--max-inflight-flushes`), from
+        /// the issue #2613 profiles. When host memory cannot be read, a 4 GiB
+        /// fallback is used and a warning says so. A derived budget smaller
+        /// than one batch does not fail the load: it admits one batch at a time
+        /// and a warning names the budget, its source and the floor. The
+        /// summary prints the budget, its source, the floor, the peak bytes
+        /// charged (above the budget only when one batch alone is larger) and
+        /// how often the decoder waited.
         ///
         /// On every signal the budget also bounds the derived
         /// `--pipeline-depth` (issue #2753): the depth is at most the budget
@@ -1233,13 +1247,12 @@ enum Command {
         #[arg(long, value_name = "DURATION", value_parser = ravel_cli::parse_max_ingest_lag_ns)]
         max_ingest_lag: Option<i64>,
         /// Comma-separated output columns to write a Parquet bloom filter
-        /// on (1% false-positive target), replacing the default list. The
-        /// default is, for spans, the mapping's trace id, span id and (when
-        /// set) parent span id columns; for logs, its trace id and span id
-        /// columns when the mapping sets them; for metrics, none. The single
-        /// value `none` writes no filter. A name that is not an output
-        /// column of this export is refused before the export reads
-        /// anything.
+        /// on (1% false-positive target), replacing the default list.
+        /// Omitted, the list is, for spans, the mapping's trace id, span id and
+        /// (when set) parent span id columns; for logs, its trace id and span
+        /// id columns when the mapping sets them; for metrics, none. The single
+        /// value `none` writes no filter. A name that is not an output column
+        /// of this export is refused before the export reads anything.
         #[arg(long, value_name = "COLUMNS", value_delimiter = ',')]
         parquet_bloom_columns: Option<Vec<String>>,
     },
@@ -1277,11 +1290,11 @@ enum SqlCommand {
         /// who ran it.
         #[arg(long)]
         unaudited: bool,
-        /// Inclusive start of the event-time window, RFC 3339. Defaults to
+        /// Inclusive start of the event-time window, RFC 3339. Unset, it is
         /// one hour before `--end`.
         #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
         start: Option<i64>,
-        /// End of the event-time window, RFC 3339. Defaults to now.
+        /// End of the event-time window, RFC 3339. Unset, it is now.
         #[arg(long, value_name = "RFC3339", value_parser = ravel_cli::parse_rfc3339_ns)]
         end: Option<i64>,
         /// Configured shard count, used to resolve the catalog, as for
@@ -1308,10 +1321,14 @@ enum SqlCommand {
         /// `logs`, as the server's `--sql-aggregate-partition-count` sets it
         /// for its HTTP SQL endpoint. Pass the server's resolved value, which
         /// its `sql_aggregate_partition_count` startup line gives, to plan such
-        /// a statement at the same count. Unset plans every statement at the
+        /// a statement at the same count. Unset, every statement plans at the
         /// `--sql-partitions` count. Zero is refused.
         #[arg(long)]
         sql_aggregate_partitions: Option<usize>,
+        /// Per-query SQL memory limit in bytes. Unset, the server's
+        /// calculation on this host, and at least 256 MiB.
+        #[arg(long, value_name = "BYTES")]
+        sql_max_query_bytes: Option<usize>,
     },
 }
 
@@ -1636,6 +1653,52 @@ enum BloomScopeCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum BodyPathCommand {
+    /// Add one body path to the tenant's declaration, writing a version-5 config
+    /// record. A declaration the rules refuse writes nothing. A tenant declares
+    /// at most 64 paths, each of at most 32 keys and with one type.
+    Declare {
+        /// The tenant to declare the body path for.
+        #[arg(long)]
+        tenant: String,
+        #[command(flatten)]
+        path: ravel_cli::body_path::PathArg,
+        /// The declared type: str, i64 or bool.
+        #[arg(long = "type", value_name = "TYPE")]
+        ty: String,
+        /// The SQL column name. It may not be a fixed logs column, a typed
+        /// attribute column the tenant's record declares, or start with
+        /// `__ravel_`.
+        #[arg(long)]
+        name: String,
+        /// Assert that every process reading this bucket's tenant config runs
+        /// a release that reads record version 5. Without it the command
+        /// refuses and writes nothing; a process that does not read version 5
+        /// refuses the record, and that tenant's ingest and lifecycle fail
+        /// closed.
+        #[arg(long)]
+        readers_rolled_out: bool,
+    },
+    /// Print the tenant's declared body paths: SQL name, type and path.
+    List {
+        /// The tenant whose body paths to print.
+        #[arg(long)]
+        tenant: String,
+    },
+    /// Remove one body path by its SQL column name. Needs no opt-in: without
+    /// its last body path the record returns to the version its other fields
+    /// need.
+    Remove {
+        /// The tenant to remove the body path from.
+        #[arg(long)]
+        tenant: String,
+        /// The SQL column name of the body path.
+        #[arg(long)]
+        name: String,
+    },
+}
+
 /// The key-index column list `typed-attr-column set` writes: `None` keeps the
 /// stored list, `Some(vec![])` turns it off.
 fn key_index_columns(key_index: Vec<String>, no_key_index: bool) -> Option<Vec<String>> {
@@ -1893,10 +1956,10 @@ enum EraseCommand {
         /// Optional free-text operator reason.
         #[arg(long, default_value = "")]
         reason: String,
-        /// Reuse an explicit request id (UUID) instead of generating one, to
-        /// retry a prior submit idempotently under CreateIfAbsent. When the
-        /// IPCrypt policy fans the submit out to several requests, this is
-        /// the base id each request's id is derived from.
+        /// Reuse an explicit request id (UUID), to retry a prior submit
+        /// idempotently under CreateIfAbsent. Omitted, a random one is
+        /// generated. When the IPCrypt policy fans the submit out to several
+        /// requests, this is the base id each request's id is derived from.
         #[arg(long)]
         request_id: Option<String>,
         /// IPCrypt policy TOML (ADR-2993), the file ingest ran with. A
@@ -1985,7 +2048,7 @@ enum EraseCommand {
         signal: SignalArg,
         #[arg(long)]
         request_id: String,
-        /// The tenant's shard count for the served-set resolve. Defaults to
+        /// The tenant's shard count for the served-set resolve. Omitted, it is
         /// the provisioning record's current ceiling; when both are present
         /// they must agree. A count below a shard HEAD or the completion
         /// names makes the served-set check unknown.
@@ -2614,7 +2677,9 @@ enum CompatCommand {
     /// and to buckets it first touches after the activation.
     Activate {
         /// The family to activate: rseg, rlog, rspan, a catalog family, a
-        /// record family, or didx.
+        /// record family, didx, or rollup. Do not activate catalog-head at 3
+        /// or rollup at 1 on this build: nothing in it uses them, and neither
+        /// can be undone.
         #[arg(long)]
         family: String,
         /// The version to activate, exactly one above the current active one.
@@ -2681,7 +2746,7 @@ enum CompatCommand {
     /// certificate, contradicted flag and watermark.
     Verify {
         /// Limit the late-write pass to one class-A family; any other family
-        /// is refused. Unset runs it for every class-A family that carries a
+        /// is refused. Unset, it runs for every class-A family that carries a
         /// certificate.
         #[arg(long)]
         family: Option<String>,
@@ -2812,7 +2877,7 @@ enum MaintainCommand {
         /// The decoded record-heap size at which a merge closes an in-progress
         /// L1 segment (a split target, not a peak-memory bound: a span merge
         /// can overshoot it by a whole trace). Applies to log and span merges.
-        /// Refused at 0. Default for log merges: derived from the host's
+        /// Refused at 0. Unset, the log target is derived from the host's
         /// memory (MemTotal capped by a cgroup memory limit) less an overhead
         /// reserve (2 GiB from 8 GiB of memory up, below it a quarter of that memory
         /// but at least 256 MiB) and the 20 GiB merge cursor budget, divided by 8,
@@ -2820,7 +2885,7 @@ enum MaintainCommand {
         /// default 300 s lease) and at 8 GiB, with a 256 MiB floor applied
         /// last; 256 MiB when the host memory cannot be read. A derived value
         /// also becomes the log stored-size cap unless --max-l1-part-bytes is
-        /// given, so log parts close on this target. Default for span merges:
+        /// given, so log parts close on this target. The span target, unset, is
         /// 256 MiB. Part boundaries depend on it, so two runs over one bucket
         /// cut the same parts only at the same value.
         #[arg(long, value_name = "BYTES")]
@@ -2878,17 +2943,17 @@ enum MaintainCommand {
         tenant: String,
         #[arg(long, value_enum)]
         signal: SignalArg,
-        /// Shard count to walk (shards `0..N`). Omit to resolve it from the
+        /// Shard count to walk (shards `0..N`). Omitted, it is read from the
         /// tenant's durable shard-count provisioning record; given together
         /// with a record, the two must agree. With neither flag nor record the
         /// command errors, naming the tenant.
         #[arg(long)]
         shards: Option<u32>,
-        /// First ingest-hour bucket to consider, inclusive. Omit to start at
-        /// each shard's oldest present hour.
+        /// First ingest-hour bucket to consider, inclusive. Omitted, it is 0,
+        /// so each shard's walk starts at its oldest present hour.
         #[arg(long)]
         from_hour: Option<u32>,
-        /// Last ingest-hour bucket to consider, inclusive. Omit to stop at the
+        /// Last ingest-hour bucket to consider, inclusive. Omitted, it is the
         /// current hour.
         #[arg(long)]
         to_hour: Option<u32>,
@@ -2935,7 +3000,7 @@ enum MaintainCommand {
         /// overshoot it, e.g. by a whole trace on the RSPAN path, so size the
         /// host for path-specific overshoot). Lower it for smaller segments on a
         /// small host; raise it for fewer, larger segments. Applies to log and
-        /// span merges. Refused at 0. Default for log merges: derived from the
+        /// span merges. Refused at 0. Unset, the log target is derived from the
         /// host's memory (MemTotal capped by a cgroup memory limit) less an
         /// overhead reserve (2 GiB from 8 GiB of memory up, below it a quarter
         /// of that memory but at least 256 MiB) and the 20 GiB merge cursor budget (shared
@@ -2944,7 +3009,7 @@ enum MaintainCommand {
         /// default 300 s lease) and at 8 GiB, with a 256 MiB floor applied
         /// last; 256 MiB when the host memory cannot be read. A derived value
         /// also becomes the log stored-size cap unless --max-l1-part-bytes is
-        /// given. Default for span merges: 256 MiB. The report prints each
+        /// given. The span target, unset, is 256 MiB. The report prints each
         /// value, where it came from and which term bound it.
         #[arg(long, value_name = "BYTES")]
         l1_part_memory_target_bytes: Option<u64>,
@@ -3091,8 +3156,8 @@ enum MaintainCommand {
         /// Last ingest hour to report, inclusive.
         #[arg(long)]
         to_hour: Option<u32>,
-        /// The clock the report is evaluated at, in unix nanoseconds.
-        /// Defaults to the wall clock.
+        /// The clock the report is evaluated at, in unix nanoseconds. Unset,
+        /// it is the host's wall clock.
         #[arg(long)]
         now_ns: Option<i64>,
         /// A local JSON file mapping each record key to the counts read from
@@ -3132,8 +3197,8 @@ enum MaintainCommand {
         /// tables and `stream_order`; without it both are null.
         #[arg(long)]
         what_if: bool,
-        /// The clock the seal check uses, in unix nanoseconds. Defaults to
-        /// the wall clock.
+        /// The clock the seal check uses, in unix nanoseconds. Unset, it is
+        /// the host's wall clock.
         #[arg(long)]
         now_ns: Option<i64>,
         /// Emit the report as JSON.
@@ -3166,12 +3231,12 @@ enum MaintainCommand {
         signal: SignalArg,
         #[arg(long, default_value_t = 4)]
         shards: u32,
-        /// Target format version to raise the floor to. Defaults to the
-        /// signal's current supported on-object version.
+        /// Target format version to raise the floor to. Unset, it is the
+        /// version this command writes for the signal.
         #[arg(long)]
         target_version: Option<u32>,
-        /// Lowercase format-family identifier the floor is keyed by. Defaults
-        /// to the signal's canonical family (metrics=rseg, logs=rlog,
+        /// Lowercase format-family identifier the floor is keyed by. Unset, it
+        /// is the signal's canonical family (metrics=rseg, logs=rlog,
         /// spans=rspan).
         #[arg(long)]
         family: Option<String>,
@@ -3580,6 +3645,7 @@ enum CatalogCommand {
         /// With `--rebuild-key-index`, rebuild only this field. Refused unless
         /// the tenant declares it (`trace_id` for spans; a logs tenant's
         /// key-index columns, and `trace_id` when trace-id indexing is on).
+        /// Unset, every declared field is rebuilt.
         #[arg(long, value_name = "NAME", requires = "rebuild_key_index")]
         field: Option<String>,
         /// With `--rebuild-key-index`, the entry total one HEAD publish
@@ -3598,7 +3664,7 @@ enum CatalogCommand {
         /// also charged to the catalog's memory budget, which this command
         /// leaves unlimited, so the cap alone bounds what is kept.) A part's
         /// sections are released when
-        /// its build ends. 0 keeps none. Default: 2,000,000,000 less 88 B for
+        /// its build ends. 0 keeps none. Unset, it is 2,000,000,000 less 88 B for
         /// each pair of `--key-index-build-max-pairs` (1,296,000,000 at the
         /// default 8,000,000; 0 from 22,727,273), so the kept sections and
         /// the pairs at the 88 B upper-bound estimate fit 2 GB together.
@@ -4569,7 +4635,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             };
             let opts = ravel_cli::backlog::BacklogOptions {
                 tenant,
-                signal: signal.unwrap_or(SignalArg::Logs),
+                signal: signal.unwrap_or(ravel_cli::backlog::DEFAULT_SIGNAL),
                 signal_defaulted: signal.is_none(),
                 from_hour,
                 to_hour,
@@ -5197,6 +5263,45 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
             )
             .await
         }
+        Command::BodyPath { command } => {
+            let store = store::build_store(&cli.store)?.control();
+            let out = &mut std::io::stdout();
+            match command {
+                BodyPathCommand::Declare {
+                    tenant,
+                    path,
+                    ty,
+                    name,
+                    readers_rolled_out,
+                } => {
+                    let declared = ravel_catalog::DeclaredBodyPath {
+                        path: path.keys()?,
+                        ty: ravel_cli::body_path::parse_type(&ty)?,
+                        name,
+                    };
+                    let write = if readers_rolled_out {
+                        ravel_catalog::StorageLayoutWrite::ReadersRolledOut
+                    } else {
+                        ravel_catalog::StorageLayoutWrite::Disabled
+                    };
+                    ravel_cli::body_path::declare_to(
+                        store,
+                        &tenant,
+                        declared,
+                        write,
+                        now_ns()?,
+                        out,
+                    )
+                    .await
+                }
+                BodyPathCommand::List { tenant } => {
+                    ravel_cli::body_path::list_to(store, &tenant, out).await
+                }
+                BodyPathCommand::Remove { tenant, name } => {
+                    ravel_cli::body_path::remove_to(store, &tenant, &name, now_ns()?, out).await
+                }
+            }
+        }
         Command::TypedAttrColumn {
             command:
                 TypedAttrColumnCommand::Set {
@@ -5544,6 +5649,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     max_rows,
                     sql_partitions,
                     sql_aggregate_partitions,
+                    sql_max_query_bytes,
                 },
         } => {
             let opts = ravel_cli::sql_explain::ExplainOptions {
@@ -5559,6 +5665,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                 max_rows,
                 sql_partitions,
                 sql_aggregate_partitions,
+                sql_max_query_bytes,
             };
             ravel_cli::sql_explain::run(
                 store::build_store(&cli.store)?.query(),
@@ -5588,16 +5695,6 @@ fn section_kind_name(kind: u32) -> &'static str {
         SECTION_KIND_SERIES_META_CHUNKS => "SERIES_META_CHUNKS",
         SECTION_KIND_EXEMPLARS => "EXEMPLARS",
         _ => "UNKNOWN",
-    }
-}
-
-/// Human-readable name for a `ravel_segment::ValueKind`, matching the wire
-/// names from SERIES_META column 10 (`0 = VAL_SCALAR, 1 = HIST_SPANS`), not
-/// `ValueKind`'s Rust variant names.
-fn value_kind_name(kind: ravel_segment::ValueKind) -> &'static str {
-    match kind {
-        ravel_segment::ValueKind::Scalar => "VAL_SCALAR",
-        ravel_segment::ValueKind::Histogram => "HIST_SPANS",
     }
 }
 
@@ -5751,11 +5848,11 @@ fn segment_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         );
     }
 
-    segment_inspect_v6(bytes, footer, limits)
+    segment_inspect_catalog(bytes, &location, limits)
 }
 
-/// v6 catalog decode and print (docs/segment-format.md). ADR-0047 leaves v6
-/// the only version; the run-major catalog is decoded over the whole object
+/// Catalog decode and print (docs/segment-format.md), for every version in the
+/// reader window. The run-major catalog is decoded over the whole object
 /// (folding the chunked SERIES_META, or the whole SERIES_META below the
 /// sparse threshold), and each series prints its per-run provenance and page
 /// ranges. `schema_count` is derived from the decoded label sets (distinct
@@ -5763,12 +5860,13 @@ fn segment_inspect(bytes: &[u8]) -> anyhow::Result<()> {
 /// pre-v5 inspector carried. Histogram runs decode their HIST/TS pages and
 /// print every record's full field detail. EXEMPLARS (ADR-0047) is optional
 /// and printed last, since it is object-wide rather than per series.
-fn segment_inspect_v6(
+fn segment_inspect_catalog(
     bytes: &[u8],
-    footer: &Footer,
+    location: &ravel_segment::FooterLocation,
     limits: ravel_segment::ReaderLimits,
 ) -> anyhow::Result<()> {
-    let entries = ravel_segment::decode_catalog_v5(footer, bytes, limits)
+    let footer = &location.footer;
+    let entries = ravel_segment::decode_catalog_v5(footer, location.version, bytes, limits)
         .map_err(|err| anyhow::anyhow!("failed to decode series catalog: {err}"))?;
 
     let mut schemas: Vec<Vec<String>> = Vec::new();
@@ -5806,7 +5904,7 @@ fn segment_inspect_v6(
             entry.entry.sample_count,
             entry.entry.min_ts_ns,
             entry.entry.max_ts_ns,
-            value_kind_name(entry.entry.value_kind),
+            entry.entry.value_kind.wire_name(),
             entry.runs.len(),
         );
         for (run_index, run) in entry.runs.iter().enumerate() {
@@ -5815,7 +5913,7 @@ fn segment_inspect_v6(
                 .find(|p| p.series_id == entry.entry.series_id && p.run_index == run_index)
                 .ok_or_else(|| anyhow::anyhow!("no planned range for run {run_index}"))?;
             match entry.entry.value_kind {
-                ravel_segment::ValueKind::Scalar => {
+                ravel_segment::ValueKind::Scalar | ravel_segment::ValueKind::DeltaScalar => {
                     println!(
                         "    run[{run_index}] created_unix_ns={} writer_epoch={} \
                          writer_seq={} sample_count={} ts_range=[{}, {}) val_range=[{}, {})",
@@ -5829,7 +5927,7 @@ fn segment_inspect_v6(
                         range.val_range.0.saturating_add(range.val_range.1),
                     );
                 }
-                ravel_segment::ValueKind::Histogram => {
+                ravel_segment::ValueKind::Histogram | ravel_segment::ValueKind::DeltaHistogram => {
                     println!(
                         "    run[{run_index}] created_unix_ns={} writer_epoch={} \
                          writer_seq={} sample_count={} ts_range=[{}, {}) hist_range=[{}, {})",
@@ -5999,8 +6097,8 @@ fn rlog_stat_value(ty: FieldType, bits: u64) -> String {
 /// Inspects a whole RLOG object (docs/log-segment-format.md): footer identity
 /// and summary, the sort descriptor and clustering generation (ADR-2135), the
 /// section table, the level-0 skip index (one line per block plus its numeric
-/// column stats), the stream directory, the field directory, the columns
-/// BLOOM covers, the PAGE_DIR row groups and per-group extents (#3275), and,
+/// column stats), the stream directory, the field directory, the body paths a
+/// version 6 object lists, the columns BLOOM covers, the PAGE_DIR row groups and per-group extents (#3275), and,
 /// when the object carries one, the crc-verified KEY_IDX
 /// summary. Every decode is the reader's own path, so a corrupt SKIP_IDX or a
 /// section crc mismatch surfaces as a typed error with a non-zero exit, never a
@@ -6119,21 +6217,44 @@ fn rlog_inspect(bytes: &[u8]) -> anyhow::Result<()> {
         );
     }
 
-    // Field directory: dynamic attribute columns.
+    // Field directory: dynamic columns, attributes then body paths. Version 5
+    // has attributes only and no origin to print.
     let field_raw = read_section(bytes, section(kind::FIELD_DIR)?, &cfg)
         .map_err(|err| anyhow::anyhow!("failed to read field directory section: {err}"))?;
-    let field_dir = FieldDir::decode(&field_raw, RLOG_MAX_FIELDS)
+    let field_dir = FieldDir::decode_for(&footer, &field_raw, RLOG_MAX_FIELDS)
         .map_err(|err| anyhow::anyhow!("failed to decode field directory: {err}"))?;
     println!("field_dir ({} entry(ies)):", field_dir.len());
-    for entry in field_dir.entries() {
+    let has_origins = footer.version >= footer::VERSION_6;
+    for entry in field_dir.all_entries() {
+        let named = match entry.origin {
+            FieldOrigin::Attribute if has_origins => {
+                format!("origin=attribute name={}", entry.name)
+            }
+            FieldOrigin::Attribute => format!("name={}", entry.name),
+            FieldOrigin::BodyPath => format!(
+                "origin=body_path path={}",
+                rlog_footprint::body_path_text(&entry.name)
+            ),
+        };
         println!(
-            "  column_id={} name={} type={} present_blocks={} null_count={}",
+            "  column_id={} {named} type={} present_blocks={} null_count={}",
             entry.column_id,
-            entry.name,
             rlog_field_type_name(entry.ty),
             entry.present_blocks,
             entry.null_count,
         );
+    }
+
+    // BODY_PATHS: what the object extracted from every record's body.
+    if has_origins {
+        println!("body_paths ({} path(s)):", footer.body_paths.len());
+        for b in &footer.body_paths {
+            println!(
+                "  path={} type={}",
+                serde_json::to_string(&b.path)?,
+                rlog_field_type_name(b.ty.field_type())
+            );
+        }
     }
 
     // BLOOM coverage: the columns the filters cover, named through FIELD_DIR.
@@ -6710,7 +6831,7 @@ mod tests {
 
     use super::rspan_status_mask_names;
     use super::{
-        BloomScopeCommand, CatalogCommand, Cli, ClusteringKeyCommand, Command,
+        BloomScopeCommand, BodyPathCommand, CatalogCommand, Cli, ClusteringKeyCommand, Command,
         TypedAttrColumnCommand, commit_decode_lines, key_index_columns, tenancy,
     };
     use ravel_rspan::skip_index::{STATUS_BIT_ERROR, STATUS_BIT_OK, STATUS_BIT_UNSET};
@@ -6796,6 +6917,53 @@ mod tests {
         }
     }
 
+    /// `body-path declare` takes the path as repeated `--key` flags or as a JSON
+    /// array, never both and never neither, and a dot splits nothing.
+    #[test]
+    fn body_path_declare_takes_separate_keys_or_a_json_array() {
+        let parse = |path: &[&str]| {
+            let args = ["ravel", "body-path", "declare", "--tenant", "t"]
+                .iter()
+                .chain(&["--type", "i64", "--name", "n"])
+                .chain(path);
+            Cli::try_parse_from(args).map(|cli| match cli.command {
+                Command::BodyPath {
+                    command:
+                        BodyPathCommand::Declare {
+                            path,
+                            readers_rolled_out: false,
+                            ..
+                        },
+                } => path.keys(),
+                other => panic!("expected body-path declare, got {other:?}"),
+            })
+        };
+        for (args, keys) in [
+            (&["--key", "user", "--key", "id"][..], &["user", "id"][..]),
+            (&["--key", "user.id"], &["user.id"]),
+            (&["--key", "-x", "--key", "a,b"], &["-x", "a,b"]),
+            (
+                &["--path-json", r#"["user.id","\"q\""]"#],
+                &["user.id", "\"q\""],
+            ),
+        ] {
+            assert_eq!(
+                parse(args).expect("parses").expect("a path"),
+                keys,
+                "{args:?}"
+            );
+        }
+        for json in ["user.id", r#""user""#, r#"["a",1]"#, r#"{"a":"b"}"#] {
+            assert!(
+                parse(&["--path-json", json]).expect("parses").is_err(),
+                "{json}"
+            );
+        }
+        for bad in [&[][..], &["--key", "a", "--path-json", r#"["a"]"#]] {
+            assert!(parse(bad).is_err(), "{bad:?} must not parse");
+        }
+    }
+
     /// This unit test binary is built from this binary root, so it links the
     /// `#[global_allocator]` above; an integration test in `tests/` links the
     /// library instead and would not. Read jemalloc's own allocated-bytes stat
@@ -6852,7 +7020,8 @@ mod tests {
     /// that write tenant data under the Maintain credential, and by nothing
     /// else. Every Admin command that writes a control record (`hold set`,
     /// `erase submit`, `commit reconstruct`, `provision`, `tenant
-    /// parquet-grant`, `typed-attr-column set`, `clustering-key`, `bloom-scope`)
+    /// parquet-grant`, `typed-attr-column set`, `clustering-key`, `bloom-scope`,
+    /// `body-path`)
     /// has no way to receive it, so its writes stay under the bucket's default
     /// encryption, as ADR-0055's Decrypt-only Admin role requires.
     ///
@@ -8241,7 +8410,8 @@ mod tests {
     }
 
     /// Issue #1184's classification: `load`, `typed-attr-column set`,
-    /// `clustering-key set`/`clear`, `bloom-scope set`, `hold set`/`clear`,
+    /// `clustering-key set`/`clear`, `bloom-scope set`, `body-path
+    /// declare`/`remove`, `hold set`/`clear`,
     /// `erase submit`, `provision adopt`/`reshard`, `gc-config
     /// set`, `commit reconstruct`, `catalog fold`, and the mutating `maintain`
     /// subcommands write; their `show`/`list`/`status`/`decode`/`inspect`
@@ -8312,6 +8482,35 @@ mod tests {
                 true,
             ),
             (&["ravel", "bloom-scope", "show", "--tenant", "t"], false),
+            (
+                &[
+                    "ravel",
+                    "body-path",
+                    "declare",
+                    "--tenant",
+                    "t",
+                    "--key",
+                    "k",
+                    "--type",
+                    "str",
+                    "--name",
+                    "k",
+                ],
+                true,
+            ),
+            (
+                &[
+                    "ravel",
+                    "body-path",
+                    "remove",
+                    "--tenant",
+                    "t",
+                    "--name",
+                    "k",
+                ],
+                true,
+            ),
+            (&["ravel", "body-path", "list", "--tenant", "t"], false),
             (
                 &["ravel", "hold", "set", "--tenant", "t", "--scope", "t/x/"],
                 true,
@@ -10362,135 +10561,12 @@ mod compat_cli_tests {
 }
 
 #[cfg(test)]
+mod cli_reference;
+#[cfg(test)]
 #[allow(clippy::expect_used)]
-mod cli_reference_tests {
-    //! Drift check for `docs/reference/ravel-cli-flags.md` (ADR-1040 decision
-    //! 4). The tables are rendered from `Cli`'s clap definition by the shared
-    //! renderer in `ravel-server` and compared to the committed file;
-    //! `RAVEL_UPDATE_CLI_REFERENCE=1` rewrites the file instead of asserting.
-    //!
-    //! The renderer lives in `ravel-server` (already a dev-dependency of this
-    //! crate) so the two binaries share one table format rather than
-    //! duplicating it.
-
-    // `cli_reference_is_current` and the items only it uses are compiled out
-    // of a `sql-explain` build; see that test.
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    use std::env;
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    use std::path::{Path, PathBuf};
-
-    use clap::CommandFactory;
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    use ravel_server::cli_reference::{BEGIN_MARKER, END_MARKER, splice};
-    use ravel_server::cli_reference::{count_data_rows, render_command_tree_block, user_args};
-
-    use super::Cli;
-
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    const UPDATE_ENV: &str = "RAVEL_UPDATE_CLI_REFERENCE";
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    const REGEN: &str = "RAVEL_UPDATE_CLI_REFERENCE=1 cargo test -p ravel-cli";
-
-    /// `docs/reference/ravel-cli-flags.md`, resolved from this crate's manifest
-    /// directory so the path is stable regardless of the test's working
-    /// directory.
-    #[cfg(all(test, not(feature = "sql-explain")))]
-    fn reference_doc() -> PathBuf {
-        let manifest = env!("CARGO_MANIFEST_DIR");
-        Path::new(manifest)
-            .join("..")
-            .join("..")
-            .join("docs")
-            .join("reference")
-            .join("ravel-cli-flags.md")
-    }
-
-    /// Total user-defined arguments across the whole command tree: the global
-    /// flags plus every subcommand's own arguments, counted from the command
-    /// definition rather than from rendered text.
-    fn total_args(cmd: &clap::Command) -> usize {
-        let mut count = user_args(cmd).count();
-        for sub in cmd.get_subcommands() {
-            if sub.get_name() == "help" {
-                continue;
-            }
-            count += total_args(sub);
-        }
-        count
-    }
-
-    /// Every argument clap reports across the tree becomes exactly one rendered
-    /// row, so a generator that walked only the top level (or emitted one row)
-    /// would fail here.
-    #[test]
-    fn tree_has_one_row_per_argument() {
-        let cmd = Cli::command();
-        let expected = total_args(&cmd);
-        let block = render_command_tree_block(&cmd);
-        let rows = count_data_rows(&block);
-        assert!(
-            expected > 50,
-            "only {expected} arguments found across the ravel-cli tree, so the \
-             definition did not load"
-        );
-        assert_eq!(
-            rows, expected,
-            "the generated ravel-cli tables have {rows} rows but the command \
-             tree defines {expected} arguments"
-        );
-    }
-
-    /// The block carries a table for the global flags and a heading per
-    /// subcommand, walked rather than hard-coded.
-    #[test]
-    fn every_subcommand_has_a_heading() {
-        let cmd = Cli::command();
-        let block = render_command_tree_block(&cmd);
-        for sub in cmd.get_subcommands() {
-            if sub.get_name() == "help" {
-                continue;
-            }
-            let heading = format!("## {}\n", sub.get_name());
-            assert!(
-                block.contains(&heading),
-                "no heading for subcommand `{}` in the generated block",
-                sub.get_name()
-            );
-        }
-    }
-
-    /// The committed reference matches what the current command tree renders.
-    /// The page documents the default build, which has no `sql` subcommand, so
-    /// a `sql-explain` build skips this; the default-feature run checks it.
-    #[cfg(not(feature = "sql-explain"))]
-    #[test]
-    fn cli_reference_is_current() {
-        let cmd = Cli::command();
-        let block = render_command_tree_block(&cmd);
-
-        let path = reference_doc();
-        let doc = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-        let updated = splice(&doc, &block)
-            .unwrap_or_else(|| panic!("{} is missing the generated markers", path.display()));
-
-        if env::var(UPDATE_ENV).as_deref() == Ok("1") {
-            if updated != doc {
-                std::fs::write(&path, &updated)
-                    .unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
-                eprintln!("rewrote {}", path.display());
-            }
-            return;
-        }
-
-        assert_eq!(
-            updated, doc,
-            "docs/reference/ravel-cli-flags.md is stale. Regenerate it with:\n  \
-             {REGEN}\nMarkers: {BEGIN_MARKER} .. {END_MARKER}"
-        );
-    }
-}
+mod cli_reference_tests;
+#[cfg(test)]
+mod documented_defaults;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, dead_code)]

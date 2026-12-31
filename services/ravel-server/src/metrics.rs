@@ -1734,7 +1734,7 @@ pub struct IngestPipelineSnapshot {
     /// for this family rather than a zero that would read as "the cap never
     /// engaged".
     pub exemplars: Option<ExemplarCounters>,
-    /// Flushes routed on a last-known-good provisioning view inside the bounded
+    /// Writes routed on a last-known-good provisioning view inside the bounded
     /// grace window rather than failed closed (ADR-0052). Carried for every
     /// signal, the same as `stale_provisioning_flushes`: the metrics, logs, and
     /// spans ingest snapshots all expose it, and the two form the
@@ -2635,7 +2635,9 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
         write_header(
             out,
             "ravel_ingest_collisions_total",
-            "Batches rejected for a series or stream identity collision, by signal.",
+            "Batches rejected for a series or stream identity collision, or because one series \
+             had both scalar and histogram points in one shard buffer (signal=\"metrics\"), by \
+             signal.",
             "counter",
         );
         for pipeline in with_collisions {
@@ -2764,12 +2766,12 @@ fn render_ingest_family(out: &mut String, mode: Mode, pipelines: &[IngestPipelin
     write_header(
         out,
         "ravel_ingest_grace_extended_stale_flushes_total",
-        "Flushes routed on a last-known-good provisioning view inside the bounded grace window \
-         because the provisioning re-read could not complete but the cached view's validity \
-         horizon had not been crossed (ADR-0052), by signal. Degraded rather than failed, and \
-         distinct from ravel_ingest_stale_provisioning_flushes_total, which counts a flush that \
-         failed closed: a sustained rise means the store is slow and this router is \
-         degraded-but-available.",
+        "Writes routed on a cached provisioning view older than the refresh interval, inside the \
+         bounded grace window (ADR-0052), because the provisioning re-read failed, was in its \
+         backoff window, or was still running 250 ms after it started, by signal. Degraded \
+         rather than failed, and distinct from ravel_ingest_stale_provisioning_flushes_total, \
+         which counts writes and flushes that failed closed: a sustained rise means the store is \
+         slow or silent and this router is degraded-but-available.",
         "counter",
     );
     for pipeline in pipelines {
@@ -8472,7 +8474,8 @@ fn render_maintain_safety_family(
         "Pending selective-erasure requests whose .done the catalog HEAD check withheld in \
          this process's most recent completed maintenance cycle, by signal: the HEAD the check \
          read still names an object the request's rewrites superseded, or HEAD or a part it \
-         names could not be read, in at least one bucket the pass judged. The pass queues the \
+         names could not be read, or, for metrics, the rollup manifest HEAD names lists a stale \
+         day or cannot be used, in at least one bucket the pass judged. The pass queues the \
          hours whose HEAD entries name such an object for the scheduled fold of the pair, or, \
          in a process with no scheduled fold, logs them in a WARN line containing \
          \"no refold route\". A gauge, summed over the \
@@ -8784,12 +8787,21 @@ pub struct MaintenanceOwnershipSnapshot {
     pub heartbeat_write_failures_total: u64,
     /// Heartbeat ticks whose registry read returned an error.
     pub registry_read_failures_total: u64,
+    /// Whole seconds from the last successful heartbeat write, or from the
+    /// start of the heartbeat task while none has succeeded, to the scrape.
+    pub heartbeat_write_age_seconds: u64,
 }
 
 impl MaintenanceOwnershipSnapshot {
     /// Read a scrape from the live [`crate::maintain::MaintenanceOwnershipMetrics`],
     /// the mapping the `/metrics` handler uses, shared with the tests.
-    pub fn from_metrics(metrics: &crate::maintain::MaintenanceOwnershipMetrics) -> Self {
+    /// `now_ns` is the scrape time on the clock the heartbeat task reads; the
+    /// heartbeat age is computed against it here, not by the heartbeat task,
+    /// which is blocked inside the write while the store hangs.
+    pub fn from_metrics(
+        metrics: &crate::maintain::MaintenanceOwnershipMetrics,
+        now_ns: i64,
+    ) -> Self {
         MaintenanceOwnershipSnapshot {
             workers_live: metrics.workers_live(),
             units_owned: metrics.units_owned(),
@@ -8805,6 +8817,7 @@ impl MaintenanceOwnershipSnapshot {
                 .map(|(_, count)| count),
             heartbeat_write_failures_total: metrics.heartbeat_write_failures_total(),
             registry_read_failures_total: metrics.registry_read_failures_total(),
+            heartbeat_write_age_seconds: metrics.heartbeat_write_age_seconds(now_ns),
         }
     }
 }
@@ -8844,6 +8857,22 @@ fn render_maintain_ownership_family(
         "ravel_maintain_heartbeat_write_failures_total",
         &[Label::Mode(mode)],
         snapshot.heartbeat_write_failures_total,
+    );
+
+    write_header(
+        out,
+        "ravel_maintain_heartbeat_write_age_seconds",
+        "Whole seconds from the heartbeat tick of this process's last successful write \
+         of its sys/maintain/workers/ record to this scrape. Before the first successful \
+         write it counts from the start of the heartbeat task. A failed write does not \
+         reset it.",
+        "gauge",
+    );
+    write_sample(
+        out,
+        "ravel_maintain_heartbeat_write_age_seconds",
+        &[Label::Mode(mode)],
+        snapshot.heartbeat_write_age_seconds,
     );
 
     write_header(
@@ -11473,6 +11502,11 @@ pub struct DistribSnapshot {
     /// per reason, every reason present (ADR-1918 decision 4).
     pub query_worker_record_rejects_by_reason: [(ravel_fleet::query_workers::RecordReject, u64);
         ravel_fleet::query_workers::RecordReject::ALL.len()],
+    /// Query-worker heartbeat iterations whose heartbeat write returned an
+    /// error. The failed drain write at shutdown is not counted.
+    pub query_worker_heartbeat_write_failures_total: u64,
+    /// Query-worker heartbeat iterations whose registry read returned an error.
+    pub query_worker_registry_read_failures_total: u64,
 }
 
 impl DistribSnapshot {
@@ -11502,6 +11536,10 @@ impl DistribSnapshot {
             query_worker_record_rejects_by_reason: metrics
                 .query_worker_record_rejects()
                 .by_reason(),
+            query_worker_heartbeat_write_failures_total: metrics
+                .query_worker_heartbeat_write_failures_total(),
+            query_worker_registry_read_failures_total: metrics
+                .query_worker_registry_read_failures_total(),
         }
     }
 }
@@ -11573,6 +11611,36 @@ fn render_distrib_family(out: &mut String, mode: Mode, snapshot: &DistribSnapsho
             count,
         );
     }
+
+    write_header(
+        out,
+        "ravel_query_worker_heartbeat_write_failures_total",
+        "Query-worker heartbeat iterations whose write of this process's sys/query/workers/ \
+         record returned an error. One increment is one failed iteration, not one object-store \
+         request.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_query_worker_heartbeat_write_failures_total",
+        &[Label::Mode(mode)],
+        snapshot.query_worker_heartbeat_write_failures_total,
+    );
+
+    write_header(
+        out,
+        "ravel_query_worker_registry_read_failures_total",
+        "Query-worker heartbeat iterations whose read of the sys/query/workers/ registry \
+         returned an error, after which the process keeps its last known membership. One \
+         increment is one failed iteration, not one object-store request.",
+        "counter",
+    );
+    write_sample(
+        out,
+        "ravel_query_worker_registry_read_failures_total",
+        &[Label::Mode(mode)],
+        snapshot.query_worker_registry_read_failures_total,
+    );
 
     write_header(
         out,
@@ -12162,6 +12230,10 @@ pub struct MetricsState {
     /// `Some` exactly where `maintenance_safety` above is: ADR-0065's
     /// stuck-owner mitigation counters.
     pub maintenance_ownership: Option<Arc<crate::maintain::MaintenanceOwnershipMetrics>>,
+    /// The clock the maintenance loop and its heartbeat task stamp with
+    /// ([`crate::MaintenanceTaskConfig::clock`]): the ages rendered from
+    /// `maintenance_safety` and `maintenance_ownership` are computed on it.
+    pub maintain_clock: crate::maintain::SharedClock,
     /// `Some` exactly where `maintenance_safety` above is: the ADR-0065
     /// decision 4 RLOG k-way
     /// merge peak-bytes tracker, the same handle `ravel_maintain::rlog`'s real
@@ -12405,17 +12477,20 @@ async fn metrics_handler(State(state): State<MetricsState>) -> impl IntoResponse
             });
 
     let maintain_safety_snapshot = state.maintenance_safety.as_ref().map(|metrics| {
-        // The wall clock the running service's maintenance loop reads.
+        // The clock the maintenance loop reads.
         MaintenanceSafetySnapshot::from_metrics(
             metrics,
-            ravel_maintain::Clock::now_ns(&crate::maintain::WallClock),
+            ravel_maintain::Clock::now_ns(&state.maintain_clock),
         )
     });
 
-    let maintain_ownership_snapshot = state
-        .maintenance_ownership
-        .as_ref()
-        .map(|metrics| MaintenanceOwnershipSnapshot::from_metrics(metrics));
+    let maintain_ownership_snapshot = state.maintenance_ownership.as_ref().map(|metrics| {
+        // The clock the heartbeat task stamps with.
+        MaintenanceOwnershipSnapshot::from_metrics(
+            metrics,
+            ravel_maintain::Clock::now_ns(&state.maintain_clock),
+        )
+    });
 
     let scrub_snapshot = state.scrub.as_ref().map(|metrics| ScrubSnapshot {
         signals: crate::maintain::MAINTAINED_SIGNALS
@@ -12898,6 +12973,7 @@ pub(crate) mod scrape_test_support {
             catalog,
             tenant_discovery: None,
             maintenance_safety: None,
+            maintain_clock: Default::default(),
             // `Some` where `start` runs the maintenance loop, as a maintain
             // process does.
             maintenance_ownership: (mode == Mode::Maintain)
@@ -16827,6 +16903,7 @@ mod tests {
             worker_record_rejects: [0; 5],
             heartbeat_write_failures_total: 0,
             registry_read_failures_total: 0,
+            heartbeat_write_age_seconds: 0,
         };
         let mut out = String::new();
         render_maintain_ownership_family(&mut out, Mode::All, &snapshot);
@@ -16852,6 +16929,112 @@ mod tests {
                 "expected exactly one `{expected}` sample line:\n{out}"
             );
         }
+    }
+
+    /// The one `ravel_maintain_heartbeat_write_age_seconds{mode="maintain"}`
+    /// sample a scrape at `now_ns` renders. Panics unless the family renders
+    /// exactly once, as a gauge.
+    fn rendered_heartbeat_write_age(
+        ownership: &crate::maintain::MaintenanceOwnershipMetrics,
+        now_ns: i64,
+    ) -> u64 {
+        let mut out = String::new();
+        render_maintain_ownership_family(
+            &mut out,
+            Mode::Maintain,
+            &MaintenanceOwnershipSnapshot::from_metrics(ownership, now_ns),
+        );
+        assert_eq!(
+            out.matches("# TYPE ravel_maintain_heartbeat_write_age_seconds gauge\n")
+                .count(),
+            1,
+            "exactly one gauge TYPE header:\n{out}"
+        );
+        let values: Vec<&str> = out
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("ravel_maintain_heartbeat_write_age_seconds{mode=\"maintain\"} ")
+            })
+            .collect();
+        assert_eq!(values.len(), 1, "exactly one sample line:\n{out}");
+        values[0].parse().expect("an integer sample")
+    }
+
+    const NS_PER_S: i64 = 1_000_000_000;
+
+    /// Issue #5809: the age is the scrape time minus the stored time, so it
+    /// grows between two renders although no heartbeat tick ran in between,
+    /// and it is whole seconds.
+    #[test]
+    fn heartbeat_write_age_is_computed_at_render_from_the_scrape_time() {
+        let ownership = crate::maintain::MaintenanceOwnershipMetrics::new(3);
+        ownership.set_heartbeat_task_started(1_000 * NS_PER_S);
+        ownership.set_heartbeat_last_success(1_060 * NS_PER_S);
+
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 1_060 * NS_PER_S),
+            0
+        );
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 1_067 * NS_PER_S + 999_999_999),
+            7,
+            "a fraction of a second is dropped"
+        );
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 1_260 * NS_PER_S),
+            200,
+            "no tick ran between the renders; only the scrape time moved"
+        );
+    }
+
+    /// A stored time later than the clock renders 0, not a wrapped number,
+    /// for the last success and for the task start alike.
+    #[test]
+    fn heartbeat_write_age_is_zero_when_the_clock_reads_earlier_than_the_stored_time() {
+        let ownership = crate::maintain::MaintenanceOwnershipMetrics::new(3);
+        ownership.set_heartbeat_task_started(2_000 * NS_PER_S);
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 1_000 * NS_PER_S),
+            0
+        );
+        ownership.set_heartbeat_last_success(5_000 * NS_PER_S);
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 1_000 * NS_PER_S),
+            0
+        );
+        assert_eq!(rendered_heartbeat_write_age(&ownership, i64::MIN), 0);
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, i64::MAX),
+            ((i64::MAX - 5_000 * NS_PER_S) / NS_PER_S) as u64,
+            "the far end of the clock range does not wrap either"
+        );
+    }
+
+    /// The family renders before the heartbeat task has started (0), counts
+    /// from the task start until a write succeeds, then from the last
+    /// success. A later task start does not move it off the last success.
+    #[test]
+    fn heartbeat_write_age_counts_from_the_task_start_until_the_first_success() {
+        let ownership = crate::maintain::MaintenanceOwnershipMetrics::new(3);
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 9_000 * NS_PER_S),
+            0,
+            "no heartbeat task has started"
+        );
+
+        // A clock that reads 0 at the task start is a stored time, not "unset".
+        ownership.set_heartbeat_task_started(0);
+        assert_eq!(rendered_heartbeat_write_age(&ownership, 45 * NS_PER_S), 45);
+
+        ownership.set_heartbeat_last_success(60 * NS_PER_S);
+        assert_eq!(rendered_heartbeat_write_age(&ownership, 90 * NS_PER_S), 30);
+
+        ownership.set_heartbeat_task_started(80 * NS_PER_S);
+        assert_eq!(
+            rendered_heartbeat_write_age(&ownership, 90 * NS_PER_S),
+            30,
+            "a restarted task keeps the last success"
+        );
     }
 
     /// ADR-3130 decision 4: the maintain-worker record reject counter renders
@@ -16882,7 +17065,7 @@ mod tests {
         render_maintain_ownership_family(
             &mut zero,
             Mode::Maintain,
-            &MaintenanceOwnershipSnapshot::from_metrics(&ownership),
+            &MaintenanceOwnershipSnapshot::from_metrics(&ownership, 0),
         );
         assert_eq!(
             samples_of(&zero),
@@ -16906,6 +17089,8 @@ mod tests {
             started_unix_ns: now_ns,
             heartbeat_unix_ns: now_ns,
             mac: Vec::new(),
+            info: None,
+            info_mac: Vec::new(),
         };
         let opts = || PutOptions {
             mode: PutMode::Overwrite,
@@ -16947,7 +17132,7 @@ mod tests {
         render_maintain_ownership_family(
             &mut body,
             Mode::Maintain,
-            &MaintenanceOwnershipSnapshot::from_metrics(&ownership),
+            &MaintenanceOwnershipSnapshot::from_metrics(&ownership, 0),
         );
         assert_eq!(
             body.matches(&format!("# TYPE {family} counter\n")).count(),
@@ -19731,6 +19916,8 @@ mod tests {
             query_worker_record_rejects_by_reason: crate::distrib::FragmentMetrics::new()
                 .query_worker_record_rejects()
                 .by_reason(),
+            query_worker_heartbeat_write_failures_total: 0,
+            query_worker_registry_read_failures_total: 0,
             fragment_inflight_by_class: [
                 (crate::distrib::AdmissionClass::Pinned, 1),
                 (crate::distrib::AdmissionClass::Resolve, 4),
@@ -22630,6 +22817,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             tenant_discovery: None,
             maintenance_safety: None,
             maintenance_ownership: None,
+            maintain_clock: Default::default(),
             merge_memory: None,
             scrub: None,
             cache_metrics: None,
@@ -22794,6 +22982,7 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             tenant_discovery: None,
             maintenance_safety: None,
             maintenance_ownership: None,
+            maintain_clock: Default::default(),
             merge_memory: None,
             scrub: None,
             cache_metrics: None,
@@ -23821,6 +24010,8 @@ ravel_cache_disk_entries_expired_max_age_total{mode=\"gateway\",cache=\"catalog\
             query_worker_record_rejects_by_reason: crate::distrib::FragmentMetrics::new()
                 .query_worker_record_rejects()
                 .by_reason(),
+            query_worker_heartbeat_write_failures_total: 0,
+            query_worker_registry_read_failures_total: 0,
             fragment_inflight_by_class: [
                 (crate::distrib::AdmissionClass::Pinned, 0),
                 (crate::distrib::AdmissionClass::Resolve, 0),

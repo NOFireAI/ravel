@@ -86,6 +86,7 @@
 //! replacement is structurally total.
 
 use crate::complexity_guard;
+use crate::session::EXEMPLARS_TABLE;
 use datafusion::sql::parser::{CreateExternalTable, Statement as DFStatement};
 use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
@@ -743,6 +744,15 @@ pub(crate) fn create_external_intent(
 
     let name = name.to_string();
     names::validate_table(&name)?;
+    // `ravel_pqtable`'s reserved list does not hold this signal table. A DROP
+    // stays allowed, so a tenant can remove a table created under the name.
+    if name == EXEMPLARS_TABLE {
+        return Err(names::NameError::InvalidTable {
+            table: name,
+            defect: names::TableDefect::Reserved(EXEMPLARS_TABLE),
+        }
+        .into());
+    }
 
     Ok(DdlIntent::CreateExternal {
         name,
@@ -2564,6 +2574,20 @@ mod tests {
             ),
             DdlValidationError::InvalidTableName(_)
         ));
+    }
+
+    /// `exemplars` cannot be created, and a table that already has the name
+    /// can still be dropped.
+    #[test]
+    fn exemplars_is_refused_by_create_and_admitted_by_drop() {
+        assert!(matches!(
+            reject_ddl(
+                "CREATE EXTERNAL TABLE exemplars STORED AS PARQUET LOCATION 's3://bucket/prefix/'"
+            ),
+            DdlValidationError::InvalidTableName(_)
+        ));
+        let intent = validate_ddl("DROP TABLE exemplars").expect("must be accepted");
+        assert!(matches!(intent, DdlIntent::Drop { .. }), "{intent:?}");
     }
 
     #[test]

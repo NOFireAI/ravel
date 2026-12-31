@@ -30,6 +30,8 @@ t/<tenant_hash>/catalog/<signal>/HEAD                                    head po
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.npost         name postings (immutable)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.cstat         column statistics (immutable; ADR-0850, ADR-0942, ADR-1413)
 t/<tenant_hash>/catalog/<signal>/idx/<watermark>.<hash16>.kidx          per-part key-index leaf (immutable; ADR-2707)
+t/<tenant_hash>/catalog/m/idx/<day>.<hash16>.rday                        rollup part of one UTC event day, `<day>` as YYYYMMDD (immutable; ADR-0118; PUT by `Catalog::build_rollups`, which no server path calls yet, see "Rollup objects")
+t/<tenant_hash>/catalog/m/idx/<watermark>.<hash16>.rroot                 rollup manifest (immutable; ADR-0118; PUT by `Catalog::build_rollups`, which no server path calls yet, and by a fold that drops a day, see "Rollup objects")
 t/<tenant_hash>/pq/grants                                               Parquet table location grants record (CAS whole-record replace, format_version 1; ADR-2040 D1)
 t/<tenant_hash>/pq/t/<table>/v/<version:020>.pqm                        Parquet table manifest version (CreateIfAbsent, immutable, newest version is the table; ADR-2040 D1)
 t/<tenant_hash>/ag/<agent_id>/head                                      Ravel Agents HEAD (CreateIfAbsent once, then CAS whole-record replace, format_version 1, never deleted; the ADR-0066 R1 CAS-mutable exception per ADR-3331 decision 3; ADR-3331 decision 2)
@@ -46,6 +48,8 @@ sys/compat                                                              store-wi
 sys/t/<tenant_hash>                                                     per-tenant recovery manifest (keyed buckets only, write-once; ADR-0050 §3)
 admission/query/<process_id>.snapshot                                   fleet-global query concurrency snapshot (root-level, per-process, Overwrite; ADR-0061 §2)
 sys/maintain/workers/<process_id>                                       maintain-worker liveness heartbeat (root-level, per-process, Overwrite, MACed; ADR-0065 §1, ADR-3130)
+sys/query/workers/<process_id>                                          query-worker liveness heartbeat, JSON (root-level, per-process, Overwrite, MACed; ADR-0071, ADR-1918)
+sys/gateway/workers/<process_id>                                        gateway process record (root-level, per-process, Overwrite, MACed on a keyed bucket; not membership; ADR-5812)
 sys/maintain/memo/<process_id>                                          maintain-worker durable memo snapshot for warm start/handoff (root-level, per-process, Overwrite; ADR-0065 §3)
 sys/maintain/claims/compaction/<work_id_hex>                            advisory compaction claim (root-level, per-work-unit, CreateIfAbsent then CAS, additive; ADR-1029 §1)
 sys/maintain/certify/<family>/cursor                                    compat certify census cursor: target version, activated epoch, start time S, pre-census certificate state, per-bucket progress by key, and a finalizing marker set to the certificate's time just before the CAS (root-level, per-family, CreateIfAbsent then CAS; deleted after the floor raises finish, so it outlives a crash between the CAS and the last raise carrying the finalizing marker, and a later run finishes those raises once a late-write pass has advanced the watermark past the certificate time; ADR-4233 decision 7)
@@ -93,12 +97,13 @@ so no role holds a delete grant for the prefix.
 
 `sys/maintain/workers/<process_id>` (ADR-0065 §1) is the maintain role's
 worker-membership keyspace. Every maintain-role process writes, on a heartbeat
-interval `H` (default 60s), a small versioned-tag protobuf `WorkerHeartbeat`
+interval `H` (default 60s<!-- pin: const:fleet.heartbeat_interval -->), a small versioned-tag protobuf `WorkerHeartbeat`
 (`format_version` 2, `process_id`, `started_unix_ns`, `heartbeat_unix_ns`,
-`mac`) to the key named by its own stable process id, with a plain `Overwrite`
-(no CAS). The maintain role's IAM grant lets any holder write any key under
-the prefix, so the key name proves nothing; the record is authenticated
-instead (ADR-3130). `mac` is `blake3::keyed_hash(record_key, claim)` with
+`mac`, and the optional `info` and `info_mac` described below) to the key named
+by its own stable process id, with a plain `Overwrite` (no CAS). The maintain
+role's IAM grant lets any holder write any key under the prefix, so the key
+name proves nothing; the record is authenticated instead (ADR-3130).
+`mac` is `blake3::keyed_hash(record_key, claim)` with
 `record_key = blake3::derive_key("ravel maintain worker record v1", file_key)`
 and `claim` built from field values, not protobuf bytes: `format_version` (u32
 BE), `process_id` (u64 BE length, then the bytes), `started_unix_ns` (i64 BE),
@@ -132,6 +137,94 @@ and counts it as `stale_stamp`. A backend that reports no usable modification
 time (`<= 0`) gets neither the GET skip nor the reap, so a dead process's key
 is never deleted and every read GETs it and counts it as `stale_stamp`.
 
+The heartbeat has two additions from ADR-5812. Every process that runs the
+maintenance loop writes the first, the information block, on each heartbeat. No
+process writes the second, the drained stamp, yet.
+`info` (field 6, message `WorkerInfo`) is an information block:
+`info_version` 1, `build_version` (at most 64 bytes), `mode` (at most 16
+bytes), `advertised_address` (at most 255 bytes, empty when not set) and
+`process_started_unix_ns`, which equals the record's `started_unix_ns`.
+`info_mac` (field 7) is `blake3::keyed_hash(info_key, info_claim)` with
+`info_key = blake3::derive_key("ravel maintain worker info v1", file_key)`; the
+first key mints and any key verifies. `info_claim` is built from field values:
+the record's `process_id` (u64 BE length, then the bytes), `started_unix_ns`
+and `heartbeat_unix_ns` (i64 BE each), then `info_version` (u32 BE),
+`build_version`, `mode` and `advertised_address` (each a u64 BE length, then
+the bytes) and `process_started_unix_ns` (i64 BE). `format_version` stays 2 and
+`mac` does not cover the block. A reader decides on the record from fields 1 to
+5 and looks at the block afterwards. The block is then absent, verified, shown
+as unverified by a reader that holds no key, or rejected: it does not decode,
+its `info_version` is not 1, a string is over its cap, or `info_mac` verifies
+under none of the reader's keys. A rejected block rejects no record and counts
+in no reject counter, so the live set is the same with and without it.
+
+The second addition is the drained stamp: a `heartbeat_unix_ns` of `i64::MIN`,
+under the same `mac`, marks a worker that stopped on purpose. A reader that
+verifies such a record lists it as drained, leaves it out of the live set and
+counts no reject. A reader built before the stamp also leaves it out, because
+the stamp is outside the liveness window, and counts it as `stale_stamp`. Once
+the key's LIST modification time is past the window the key is skipped and
+later reaped like any other.
+
+`sys/query/workers/<process_id>` (ADR-0071, ADR-1918) is the matching registry
+of the processes that serve distributed queries. Every 60s<!-- pin: const:fleet.heartbeat_interval -->
+each writes a JSON object, not protobuf, with a plain `Overwrite`: `mac`,
+`process_id`, `fragment_endpoint`, `protocol_version` and `started_unix_ns`, which is the heartbeat stamp in spite of its name. The object
+has no format version. `mac` is 64 hex characters,
+`blake3::keyed_hash(record_key, claim)` with
+`record_key = blake3::derive_key("ravel query worker record v1", file_key)` over
+the `--fragment-key-file` keys and `claim` built from `process_id` and
+`fragment_endpoint` (each a u64 BE length, then the bytes), `protocol_version`
+(u32 BE) and `started_unix_ns` (i64 BE). The first key mints and any key
+verifies. A reader ignores members it does not know. It admits a record under
+the size bound, the check of the id against the key, and the liveness window of
+the maintain record, and counts a record that fails a check in
+`ravel_query_worker_record_rejects_total{reason}`. A worker that shuts down
+writes its record once more with a `started_unix_ns` of `i64::MIN`, the drained
+stamp, under the same `mac`: a reader lists it as drained, leaves it out of the
+live set and counts no reject. Query routing is decided from this registry, and
+maintenance ownership is not.
+
+ADR-5812 adds two members, which a query worker writes on each heartbeat and in
+its drained record. `info` is an
+object with `info_version` 1, `build_version`, `mode` and
+`process_started_unix_ns`, the process start, which is not re-stamped; the caps
+are those of the maintain block. `info_mac` is 64 hex characters,
+`blake3::keyed_hash(info_key, info_claim)` with
+`info_key = blake3::derive_key("ravel query worker info v1", file_key)`.
+`info_claim` is the record's `process_id` (u64 BE length, then the bytes) and
+`started_unix_ns` (i64 BE, once: this record has one stamp where the maintain
+heartbeat has two), then `info_version` (u32 BE), `build_version`, `mode` and an
+empty address (each a u64 BE length, then the bytes) and
+`process_started_unix_ns` (i64 BE). `mac` does not cover the two members. A
+reader decides on the record as if it did not know them and reads the block
+afterwards, with the same four outcomes as above, so a rejected block rejects no
+record. A drained record can carry the block too.
+
+`sys/gateway/workers/<process_id>` (ADR-5812 decision 4) is the record of a
+process that serves ingest and runs no maintenance loop. No process writes,
+reads or reaps it yet. It is a protobuf `GatewayHeartbeat`, written with a plain
+`Overwrite`: `format_version` 1, `process_id`, `heartbeat_unix_ns`, `info` (the
+`WorkerInfo` block of the maintain heartbeat, with the same caps) and `mac`. On
+a bucket with a deployment key, `mac` is `blake3::keyed_hash(record_key, claim)`
+with
+`record_key = blake3::derive_key("ravel gateway worker record v1", deployment_key)`.
+`claim` is built from field values: `format_version` (u32 BE), `process_id` (u64
+BE length, then the bytes), `heartbeat_unix_ns` (i64 BE), then `info_version`
+(u32 BE), `build_version`, `mode` and `advertised_address` (each a u64 BE
+length, then the bytes) and `process_started_unix_ns` (i64 BE). On an unkeyed
+bucket `mac` is empty. A reader with the key rejects an empty MAC as
+`missing_mac` and a wrong one as `bad_mac`; a reader without it shows the record
+as unverified. A record with another `format_version`, or with a `process_id`
+that is not the key's, is `malformed` to both. A block that does not decode, or
+one of another `info_version` whose MAC does not verify over the values above,
+leaves no claim to check, so the record keeps its live, drained or stale state
+and is unverified. A `heartbeat_unix_ns` of `i64::MIN` is the drained stamp. A
+key whose LIST modification time is past the liveness window is not fetched, and
+one past twice the window is for the maintain role to delete, with no GET. The
+record is not membership: neither maintenance ownership nor query routing reads
+the prefix.
+
 `sys/maintain/memo/<process_id>` (ADR-0065 §3) is the maintain role's durable
 per-worker memo snapshot: the same self-owned, root-level, `Overwrite` pattern
 beside the heartbeat prefix. On its discovery cadence each maintain process
@@ -149,7 +242,7 @@ size, live-set writers first and then newest modification time first; a listed
 snapshot the budget leaves unread is counted as an `over_budget` reject. It seeds its in-memory memo from the freshest non-stale entries for
 the units it now owns, so a restart or ownership handoff warm-starts instead of
 rescanning the retention window cold. A snapshot is trusted only while it is
-within one memo re-verify interval (default 1h) of the reader's clock: past that
+within one memo re-verify interval (default 1h<!-- pin: const:maintain.memo_reverify_interval -->) of the reader's clock: past that
 every entry it carries would already be individually stale, so an older snapshot
 holds nothing that could suppress a read and is ignored. Like the heartbeat, the
 payload is a versioned-tag advisory record -- membership/warm-start state,
@@ -201,7 +294,7 @@ forensics that no decision reads.
 Unlike its two siblings this key is **contended**, so it is never written with a
 plain `Overwrite`: it is acquired with `CreateIfAbsent` and every later write --
 renew, steal, mark-completed -- is a `CasVersion` update against the version the
-writer last saw. Expiry is `last_modified + lease_duration` (default 300 s)
+writer last saw. Expiry is `last_modified + lease_duration` (default 300 s<!-- pin: const:compact.claim_lease -->)
 against the store's own server-assigned `last_modified` (milliseconds; the
 payload's nanosecond lease is converted to milliseconds for the sum), never
 against a node clock or the payload's `owner_clock_ns`. Every observed lease,
@@ -321,7 +414,7 @@ than `AccessDenied`; the next refresh to finish replaces that outcome.
 `CompatView::check_fresh(now, bucket_compat_epoch)`, which
 `CompatView::write_policy` applies first, refuses a write with `ViewStale`
 once the last successful read is 10 minutes old or there has been none
-(`COMPAT_VIEW_HORIZON`; the default refresh interval is 60 s), except for a
+(`COMPAT_VIEW_HORIZON`; the default refresh interval is 60 s<!-- pin: const:compat.refresh_interval -->), except for a
 blind view writing to a bucket whose `compat_epoch` is 0. A view is blind
 while no read has succeeded, no record was seen, and the refresh that
 finished last, if any, was refused as `AccessDenied`; a blind view answers
@@ -469,7 +562,8 @@ retention overrides, an optional indexed-field set, an optional declared
 typed-attribute-column set (ADR-0090; `str`/`i64`/`bool`/`bytes` only in v1),
 an optional clustering key (ADR-2135; its columns, bucket width and
 generation, where a cleared key keeps the field with an empty column list),
-a bloom scope (ADR-2135; an absent one reads as `ALL`), and
+a bloom scope (ADR-2135; an absent one reads as `ALL`), an exact-key index
+declaration (ADR-2707), the declared log body paths (ADR-5699), and
 `created`/`updated` timestamps (proto/ravel/sys.proto `TenantConfigRecord`).
 Defaults still come from flags/limits-file at startup; a field present here
 overrides the default for this tenant, an absent one leaves the default in
@@ -484,6 +578,15 @@ The record's `format_version` history:
 - format version 3: written on demand by the storage-layout setters behind an
   operator opt-in; every reader must run a release with the version-3 reader
   first.
+- format version 4: adds `TypedAttrColumn.key_index` and `index_trace_id`
+  (field 15, ADR-2707), stamped on a record that carries either, behind the
+  same opt-in.
+- format version 5: adds the declared log body paths (field 16, ADR-5699),
+  stamped on a record that carries at least one, behind the same opt-in.
+
+The version is a function of content: a record is stamped with the highest
+version any of its fields needs, so removing the last such field lowers it
+again on the next write.
 
 Version 3 adds the clustering key (field 13) and bloom scope (field 14). They
 are written only through `TenantConfig::set_clustering_key`,
@@ -499,8 +602,9 @@ ceiling of 2 and refuses a version-3 record outright, so its reads of that
 tenant's config fail and it will not rewrite the record. The token is not
 checked against the readers actually deployed. A config that carries
 neither field, or only a bloom scope of `ALL` (the zero value, which is not
-written), is still stamped 2 byte for byte. `set_tenant_config` refuses to
-rewrite a record above version 3, and refuses a config carrying either field
+written), and nothing a later version adds, is still stamped 2 byte for byte.
+`set_tenant_config` refuses to
+rewrite a record above version 5, the highest this build writes, and refuses a config carrying either field
 that did not come from an opted-in setter or a decoded version-3 record, so a
 version-1 or version-2 record that carries field 13 or 14 cannot be written
 back. That opt-in check runs before any object-store request.
@@ -554,6 +658,54 @@ column and saying to clear the key first), since one generation names exactly
 one descriptor, column types included. Declaring new columns or retyping a
 column outside the key is allowed.
 
+A **declared log body path** (field 16, `BodyPathColumn`) is a path of object
+keys into a JSON log body, a type (`str`, `i64` or `bool`) and a SQL column
+name. It is a message of its own and not a kind of `TypedAttrColumn`, so code
+that reads `typed_attr_columns` cannot take one for an attribute key. This
+release stores the declaration only: no flush, fold or query reads it.
+
+- `TenantConfig::set_body_paths` replaces the list and refuses a non-empty one
+  with `BodyPathError::WriterCannotEmit` unless given `ReadersRolledOut`;
+  `TenantConfig::remove_body_path` needs no opt-in; `TenantConfig::body_paths`
+  is the accessor. `TenantConfig::unvalidated_body_paths` only shows an operator
+  a list that accessor refuses.
+- A new declaration has at most 64 paths, each with 1 to 32 non-empty keys.
+  One path has one type. Its SQL name is used once, is not empty, and is not a
+  fixed logs column, not a key in the record's own `typed_attr_columns`, and
+  does not start with `__ravel_`. The write gate applies the name rule in both
+  directions, so declaring an attribute column named like a stored body path is
+  refused too. Attribute columns a server declares by flag are not in the
+  record and are not checked.
+- A stored list with an unknown type, or one that breaks a rule other than the
+  size limits, fails only `body_paths`. The rest of the record reads, and a
+  write that adds neither a body path nor an attribute key is not checked
+  against the list, so unusable entries can be removed one at a time. Adding an
+  attribute key is refused until the list is usable. The size limits apply only
+  to a write that adds a body path.
+- A write whose config had no body-path setter called on it keeps the list of
+  the record it replaces, even if that config was read before the list changed.
+  So a lifecycle or limit write racing a declaration cannot drop it.
+
+Where a column is known by name and type only (declared-column stamps in commit
+records, `.cstat` entries, KEY_IDX fields), a body path's name is
+`ravel_catalog::body_column_name`: `__ravel_body:`, then for each key its length
+in bytes, a colon and the key. `["user","id"]` is `__ravel_body:4:user2:id` and
+`["user.id"]` is `__ravel_body:7:user.id`. The name is at most 128 bytes, the
+KEY_IDX field-name limit; a path that needs more is refused at declaration,
+never shortened. No object carries such a name yet.
+
+A new attribute declaration cannot use that prefix, which is inside `__ravel_`.
+A record stored before `__ravel_` was reserved can hold such a key. It still
+loads: decode moves that one declaration out of `typed_attr_columns`, so it
+resolves to no column, and logs a warning naming the key. A write of another
+field keeps the declaration in the record without its `key_index` flag, and
+`ravel-cli typed-attr-column set` drops it. Two effects follow from ignoring it.
+A clustering key that names the ignored column no longer resolves, so new log
+objects are written unclustered and `typed-attr-column set` is refused until the
+key is cleared. Under the `undeclared` bloom scope the column's strings enter the
+bloom filter without a new clustering generation; this changes coverage, not
+answers.
+
 Unlike the append-only `prov`/`enc` histories, the config record is mutated by
 **whole-record CAS-replace** (`ravel_catalog::set_tenant_config`, the `sys/gc` `set_gc_config`
 pattern): a config override is mutable current state whose latest value is the
@@ -568,8 +720,8 @@ that landed in between. `TenantConfig::write_if_unchanged` closes that window
 for a read-modify-write caller: it takes the version the caller read (or
 `None` for a record the caller found absent) and refuses with `CasConflict`,
 writing nothing, when the record now carries another version, was deleted,
-or was created since. The `ravel-cli clustering-key` and `bloom-scope`
-commands write through it. A tenant with no `config` record runs entirely on the
+or was created since. The `ravel-cli clustering-key`, `bloom-scope` and
+`body-path` commands write through it. A tenant with no `config` record runs entirely on the
 deployment defaults (`read_config` returns `Ok(None)`). This record is durable
 control state only; the bounded-staleness refresh loop that reads it on a
 horizon and re-invokes the admission controller's `set_tenant_limits` is a
@@ -579,6 +731,9 @@ separate concern.
 --tenant <t>` print fields 13 and 14 of a tenant's record, including one of
 version 3; `clustering-key set`/`clear` and `bloom-scope set` write them (see
 the [ingest guide](guides/ingest.md#setting-a-tenants-clustering-key-and-bloom-scope)).
+`ravel-cli body-path list --tenant <t>` prints field 16, and `body-path declare`
+and `remove` write it (see the
+[operations guide](guides/operations/configuration.md#declared-log-body-paths)).
 
 `t/<tenant_hash>/m/meta` (ADR-0085 §1) is the durable per-tenant metric
 metadata record: one entry per metric **family name** (never per series)
@@ -636,12 +791,12 @@ and the CAS read/write helpers.
   read, resolve, or sweep path lists it (commit resolution lists `c/…`, the
   orphan sweep lists `l0/…`; the fail-loud unknown-key rule below applies
   only to the `c/` prefix), and markers older than the dedup window
-  (default 24h, from the `ingest_hour` in the file name) are deleted by
+  (default 24h<!-- pin: const:idempotency.dedup_window -->, from the `ingest_hour` in the file name) are deleted by
   `ravel_maintain::sweep::sweep_idempotency_markers` (ADR-0051 §5), not by
   this crate: it LISTs the coarser
   `t/<tenant_hash>/<signal>/idem/` prefix (no `keyhash32`, since the sweep
   has no client key to scope by), deletes every marker whose `ingest_hour`
-  is more than `CompactorConfig::idem_dedup_window_hours` (default 24h)
+  is more than `CompactorConfig::idem_dedup_window_hours` (default 24h<!-- pin: const:idempotency.dedup_window -->)
   behind the sweep's current ingest-hour bucket, and skips (rather than
   errors on) any key under the prefix that fails to parse as
   `<keyhash32>.<ingest_hour>.idm`. Under `CompactorConfig::dry_run` it counts
@@ -917,7 +1072,8 @@ and the CAS read/write helpers.
   per-part column-statistics key `parts[].column_stats.key` (field 7), and
   each part's key-index leaf keys `parts[].key_index[].key` (field 8,
   ADR-2707, in the same change as the fold's leaf writer, since a leaf HEAD
-  does not name is swept) as
+  does not name is swept), and the rollup manifest's key `rollups.key` (field
+  14, ADR-0118) with every `.rday` part key that manifest lists, as
   referenced, and deletes any
   object under the two prefixes that HEAD does not name once its
   `last_modified` age exceeds `CompactorConfig::protection_horizon_ns`. A fresh
@@ -946,10 +1102,12 @@ and the CAS read/write helpers.
   `last_modified`, so an object's age does not bound the fold that may adopt it;
   what bounds the writer race is the no-anchor rule plus the pre-delete HEAD
   re-verify. A HEAD present but undecodable fails the pass without deleting, so
-  a corrupt HEAD can never make the live snapshot look unreferenced. The
-  outcome splits its deletes by kind (`deleted_csnap`, `deleted_npost`,
-  `deleted_cstat`, `deleted_kidx`, and `deleted_other` for any other key under
-  the two prefixes), and the server renders them as
+  a corrupt HEAD can never make the live snapshot look unreferenced. A HEAD
+  that names a rollup manifest the pass cannot use fails it the same way (see
+  "Rollup objects"). The outcome splits its deletes by kind (`deleted_csnap`,
+  `deleted_npost`, `deleted_cstat`, `deleted_kidx`, and `deleted_other` for any
+  other key under the two prefixes, `.rday` and `.rroot` included), and the
+  server renders them as
   `ravel_maintain_catalog_objects_deleted_total{kind=...}`.
 
 ### Per-part column statistics (ADR-1413)
@@ -1651,7 +1809,7 @@ KEY_IDX section; their tier-1 source is LABEL_DICT
 `CatalogConfig::metrics_label_index` both on (the default of `ravel-cli
 catalog fold` and of `ravel-server`, unless `--no-key-index-leaves` or
 `--no-fold-key-index-leaves` turns the first off; the second
-switch is on by default, ADR-3694's Stage 1 acceptance amendment, and
+switch is on by default, ADR-3694's Stage 1 <!-- pin-allow: not a default of this system: the number is a stage of an ADR --> acceptance amendment, and
 `--no-metrics-label-index` or `--no-fold-metrics-label-index` turns it
 off), the metrics fold builds one
 field, `label_value` (`ravel_catalog::METRICS_LABEL_VALUE_FIELD`, key type
@@ -1690,7 +1848,7 @@ same, as for the other signals.
 
 Two limits apply to metrics only. The byte cap: a part whose `label_value`
 leaves would total more than `metrics_label_index_max_ratio_ppm` parts per
-million of its entries' object bytes (default 1%, ten thousand parts per
+million of its entries' object bytes (default 1%<!-- pin: const:fold.metrics_label_index_max_ratio -->, ten thousand parts per
 million; rounded down) gets no ref for the field, every entry is counted
 uncovered, and the fold report's `metrics_label_index_parts_over_cap` counts
 the part. The cap is checked at the end of each pass against the slices
@@ -1858,7 +2016,7 @@ from `label_value`'s build:
 - **Cap.** The three fields together are capped at
   `metrics_series_index_max_ratio_ppm` of the part's summed object sizes,
   rounded down, by default `DEFAULT_METRICS_SERIES_INDEX_MAX_RATIO_PPM`, a
-  ratio of 1 %, and a cap apart from `label_value`'s. ravel-server's
+  ratio of 1 %<!-- pin: server:--fold-metrics-series-index-max-ratio-ppm -->, and a cap apart from `label_value`'s. ravel-server's
   `--fold-metrics-series-index-max-ratio-ppm` and `ravel-cli catalog fold
   --metrics-series-index-max-ratio-ppm` set it, from 1 to 1,000,000 ppm;
   it is a write-time limit, no object records it, and no reader applies it.
@@ -2006,7 +2164,7 @@ GET at all (`sealed_tail_carries_its_leaf_refs_without_a_build`,
 `a_part_carried_forward_keeps_its_key_index_refs`).
 
 **Pair budget (ADR-3692 decision 5).** `key_index_build_max_pairs`
-(default 8,000,000; `DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS`,
+(default 8,000,000<!-- pin: server:--fold-key-index-build-max-pairs -->; `DEFAULT_KEY_INDEX_BUILD_MAX_PAIRS`,
 `crates/ravel-catalog/src/config.rs`) bounds the (entry, key8) pairs the
 build holds for one part, the pairs read from sections and the pairs
 carried from previous parts together. Every field the build indexes gets
@@ -2178,7 +2336,7 @@ The `--rebuild-key-index` repair (`Catalog::rebuild_key_index`, under
 "Rollout") builds each part it visits with the same build under the same
 budget, `key_index_build_max_pairs` from its catalog config, which
 `ravel-cli catalog fold --rebuild-key-index` sets from
-`--key-index-build-max-pairs`, default 8,000,000 (test
+`--key-index-build-max-pairs`, default 8,000,000 <!-- pin: cli:catalog fold:--key-index-build-max-pairs --> (test
 `the_pair_budget_reaches_the_rebuild`: three trace ids build in one pass at
 the default and in three at a budget of 1). A part it visits has no previous leaf to carry and holds no
 LABEL_DICT pairs from a postings build, so the per-field bound above is
@@ -2224,10 +2382,10 @@ The leaves are the same with or without the hold. The cap is
 `key_index_repair_hold_bytes` (`ravel-cli catalog fold --rebuild-key-index
 --key-index-repair-hold-bytes`, refused without `--rebuild-key-index`); 0
 holds nothing and reads as above. Its default is derived from the budget,
-`max(0, 2,000,000,000 - 88 x key_index_build_max_pairs)` bytes, the fold's
+`max(0, 2,000,000,000 - 88 x key_index_build_max_pairs)` <!-- pin-allow: derived: max(0, 2,000,000,000 - 88 x key_index_build_max_pairs) bytes --> bytes, the fold's
 2 GB RSS band less the 88 B upper-bound estimate above for each pair a
 pass may hold, so the held sections and the pairs at that estimate fit the
-band together: 1,296,000,000 B at the default 8,000,000 pairs,
+band together: 1,296,000,000 B at the default 8,000,000 <!-- pin: cli:catalog fold:--key-index-build-max-pairs --> pairs,
 592,000,000 B at 16,000,000, and 0 from 22,727,273 pairs up
 (`CatalogConfig::key_index_repair_hold_cap`; test
 `the_repair_hold_cap_derives_from_the_pair_budget`). What the budget does
@@ -2241,7 +2399,7 @@ memory budget with room for only those 2 reads the same 12 and 12 (test
 `a_refused_hold_reservation_falls_back_to_rereading`). For the measured
 logs day (ADR-3939, the measured repair amendment) one read of every
 section is 1,152,815,088 B, under the default cap, so the repair is
-predicted to read each section once at the default budget: 1,096 ranged
+predicted to read each section once at the default budget: 1,096 <!-- pin-allow: derived: predicted from the measured logs day at the default pair budget --> ranged
 GETs and about 1.15 GB of section bytes, where it read 27,400 and 28.8 GB.
 Predicted, not measured.
 
@@ -2449,7 +2607,7 @@ remaining unindexed parts whose entry total stays at or below
 every footer fits the suffix (`3 x P x` otherwise), `P` the most passes
 any part of the batch takes: 1 when every field's pairs fit its share. The
 batch bounds requests, not memory: the parts of a batch are built one at a
-time, each under the pair budget. The default is 250,000, the
+time, each under the pair budget. The default is 250,000<!-- pin: cli:catalog fold:--batch-entries -->, the
 fold's `DEFAULT_SNAPSHOT_PART_MAX_ENTRIES`, which is a seal threshold
 rather than a cap (`partition_parts` splits only at hour boundaries, so
 one ingest hour larger than it yields one part above it), so the ceiling
@@ -2591,7 +2749,7 @@ between the old one and the rebuild, are not tested yet.
 **Rollout of the day seal (ADR-3939 decision 4).** The first fold with the
 switch on under the day seal re-partitions the whole retained entry set:
 every part that spans more than one UTC day is re-encoded into day parts,
-which at the default `snapshot_part_max_entries` of 250,000 is every part
+which at the default `snapshot_part_max_entries` of 250,000 <!-- pin: cli:catalog fold:--snapshot-part-max-entries --> is every part
 (a logs day held 552 entries at ADR-3939's box D rate), and every day part's leaves are
 built once, under the pair budget per part. For a 30-day logs tenant that
 one fold writes about 39.2 GB of leaves over about 750 passes, the cost
@@ -2629,13 +2787,20 @@ ascending (`RetiredHoursNotAscending`, so a repeated hour fails too) and an
 hour outside the part's range (`RetiredHourOutsidePart`), both bounds
 inclusive (`retired_hours_outside_the_part_range_fail_head_validation`).
 
-**HEAD version.** A HEAD is written with `format_version` 2 exactly when
-some part ref carries a retired hour, and with 1 otherwise
-(`head_format_version_for`, stamped by every HEAD writer).
-`HEAD_FORMAT_VERSIONS` is `[1, 2]`: the reader accepts both, refuses a 1
-carrying a retired hour and a 2 carrying none
+**HEAD version.** `head_format_version_for`, which every HEAD writer
+stamps, returns 3 exactly when the HEAD names a rollup manifest
+(`SnapshotHead` field 14, "Rollup objects" below), whether or not a part
+ref carries a retired hour; otherwise 2 when some part ref carries a
+retired hour, and 1 when none does
+(`head_version_is_three_exactly_when_rollups_are_named`). The first HEAD at 3
+is a build pass's ("Rollup objects" below). A fold writes 3
+only over a HEAD that already names a manifest, and asks the `sys/compat`
+policy for it separately (`HEAD_FOLD_MAX_WRITE_VERSION` is 2;
+`carrying_a_manifest_needs_catalog_head_three_and_other_folds_do_not`).
+`HEAD_FORMAT_VERSIONS` is `[1, 2, 3]`: the reader accepts all three,
+refuses a HEAD whose version is not the one its content requires
 (`HeadVersionContentMismatch`), and refuses any other version as
-`UnsupportedHeadVersion`, which counts as a newer format only above 2.
+`UnsupportedHeadVersion`, which counts as a newer format only above 3.
 The version is a function of the content, so a HEAD whose retired hours
 empty, or whose retired part re-encodes, is written at 1 again, and two
 folds of the same input write the same bytes. `ravel-cli catalog inspect`
@@ -2847,6 +3012,563 @@ and the physical delete waits for that. The bound differs by part:
   `retired_hours`: such a part could never be carried by reference to keep
   them, and the tombstoned hours' entries are no longer visible anyway.
 
+### Rollup objects
+
+ADR-0118 decision (a). A rollup holds, for one tenant and one UTC event day
+of metrics, the hourly statistics of every series, computed over all shards.
+It is two kinds of immutable catalog object, plus one HEAD field:
+
+- a **rollup part** (`.rday`) holds a series-id range of one day;
+- a **rollup manifest** (`.rroot`) lists the days and their parts;
+- `SnapshotHead` field 14, `rollups`, a `SnapshotRollupRef` (`key`, `blake3`
+  of 32 bytes, `size`), names the manifest. Absent means no rollup.
+  `validate_head` refuses a hash of another length and an empty key.
+
+**What exists.** This build has the HEAD field, both codecs, the key helpers
+(`rollup_part_object_key`, `rollup_manifest_object_key`), the `rollup`
+activation family and its gate (`ravel_catalog::compat::rollup_gate`), a
+function that computes the parts of a day, `ravel_catalog::build_rollup_day`,
+and the build pass that chooses days, stores their parts and names them,
+`Catalog::build_rollups` (both below). The pass is a library call: no server
+path, schedule or command makes it, so on a running deployment the one rollup
+object a path PUTs is a manifest with fewer days than the one HEAD already
+names, by a fold (below), and no query reads a rollup.
+The catalog sweep and the erasure completion check, both in ravel-maintain,
+GET the manifest that a HEAD names, and no `.rday` part. `ravel-cli catalog
+inspect` GETs the manifest and the header of each part it lists, and
+`ravel-cli erase status` GETs the manifest when a legal hold reaches the
+catalog. Three paths publish a HEAD that names a manifest: a build pass, and,
+over a HEAD that already named one, the next two. The fold
+carries the manifest forward as described below. The key-index rebuild
+(`Catalog::rebuild_key_index`) writes back the HEAD it read, so field 14 and
+version 3 stay when that HEAD had them
+(`rebuild_key_index_keeps_the_rollup_reference_and_head_version_three`). A
+resolve accepts a HEAD that names a manifest and ignores the field
+(`a_version_three_head_serves_sealed_hours_without_listing`).
+
+**What this build does under a HEAD that names a manifest.** The fold, the
+catalog sweep and the erasure completion check read the manifest. They take the
+branches below only under a HEAD that names one:
+
+- A fold that writes a HEAD carries the manifest forward and leaves out the
+  days it can no longer vouch for (ADR-0118 decision (d) rules 4, 6 and 7,
+  decision (f) rule 1), whether it seals a new hour, runs a refold request,
+  finds a commit in a held-open hour or rebuilds over an unreadable part
+  (`every_fold_that_replaces_head_carries_its_manifest`). A fold that writes no
+  HEAD reads no manifest (`a_fold_with_nothing_to_do_reads_no_manifest`), and
+  one that finds no HEAD, or one that does not decode, names none. Per CAS
+  attempt, before the attempt's first PUT, the fold GETs the manifest and
+  checks its size and blake3 against HEAD's reference:
+
+  | What the fold finds | What it does | Test |
+  |---|---|---|
+  | the store does not hold the manifest | the new HEAD names none | `the_fold_drops_a_manifest_the_store_lost` |
+  | bytes that are not the ones HEAD names, that fail a checksum or that do not decode | reads the manifest once more; if that read is unusable too, the new HEAD names none | `an_unusable_manifest_is_unnamed_after_a_second_read`, `a_manifest_damaged_in_one_read_is_carried` |
+  | a manifest a newer build wrote, or one that lists a part of a newer version | fails the cycle with `SnapshotFormatError::NewerPart` and writes nothing | `a_manifest_of_a_newer_build_fails_the_fold` |
+  | any other GET failure | fails the cycle with `CatalogError::Store` and writes nothing | `a_manifest_get_failure_fails_the_fold` |
+  | a header that names another tenant | counts an isolation breach, fails the cycle and writes nothing | `a_manifest_of_another_tenant_fails_the_fold` |
+  | a usable manifest, and a `sys/compat` policy with `catalog-head` active below 3 | fails the cycle and writes nothing | `carrying_a_manifest_needs_catalog_head_three_and_other_folds_do_not` |
+
+  With a usable manifest in hand it lists `idx/`, then builds the new snapshot,
+  and drops a day from the manifest when any of these holds:
+
+  - the listing does not hold one of the day's `.rday` parts
+    (`the_fold_drops_a_day_with_a_missing_part`). A listing judges only the
+    manifest read before it began: an attempt that loses its CAS reads HEAD and
+    the manifest and lists again (`a_lost_cas_does_not_reuse_the_listing`). A
+    listing that fails drops nothing and fails nothing
+    (`a_failed_list_drops_nothing`);
+  - the new HEAD lists in `retired_hours` an hour inside the day's source
+    ingest-hour range
+    (`a_retired_hour_in_the_source_range_drops_a_day_whose_digests_match`);
+  - one of the day's 24 coverage digests is not the one the new HEAD's own
+    entries give (`a_changed_hour_drops_its_day_in_the_same_cas`,
+    `a_retired_source_bucket_drops_the_day`).
+
+  With no day dropped the new HEAD carries the old reference and the fold PUTs
+  no rollup object (`a_fold_carries_an_unchanged_manifest_forward`). With some
+  dropped it PUTs a manifest of the others, create-if-absent, before the HEAD
+  CAS, and names that one. With the last one dropped the new HEAD names none and
+  is version 1 or 2 again
+  (`dropping_the_last_day_leaves_head_naming_no_manifest`). The dropped days'
+  parts and the old manifest are left in the store, unnamed, for the catalog
+  sweep. An attempt that started from a HEAD with no manifest and lost its CAS
+  to one that names one applies all of this on the retry
+  (`a_fold_that_loses_its_cas_to_a_head_that_names_a_manifest_carries_it`).
+
+  When the PUT returns `AlreadyExists` the fold GETs the object and compares its
+  blake3 (rule 8). A match is named. Other bytes are not named and not
+  overwritten, and the new HEAD then names no manifest
+  (`a_damaged_manifest_under_the_key_is_not_adopted`). A GET that finds nothing
+  leads to another PUT, at most four in all, after which the cycle fails
+  (`a_verify_read_that_finds_nothing_puts_again`). Any other store error on the
+  PUT or on that GET fails the cycle and leaves the HEAD as it was
+  (`a_failed_manifest_put_or_verify_fails_the_fold`).
+
+  The cost is one manifest GET and one LIST walk of `idx/` per CAS attempt of a
+  fold that writes a HEAD over one that names a manifest. `FoldReport` counts
+  each kind in a field of its own, and in its request totals
+  (`the_rollup_requests_of_a_fold_are_pinned_by_case`; one attempt, `P` pages
+  under `idx/`):
+
+  | Case | `rollup_manifest_gets` | `rollup_list_requests` | `rollup_manifest_puts` | `rollup_verify_gets` |
+  |---|---|---|---|---|
+  | no manifest named | 0 | 0 | 0 | 0 |
+  | carried unchanged | 1 | P | 0 | 0 |
+  | some days dropped | 1 | P | 1 | 0, or 1 when the key is taken |
+  | manifest not found | 1 | 0 | 0 | 0 |
+- The catalog sweep GETs the manifest once at each of its HEAD reads, the
+  first one and the pre-delete re-verify, and keeps the manifest and every
+  `.rday` part it lists (ADR-0118 decision (d) rule 5;
+  `the_sweep_reads_a_named_manifest_once_per_head_read`,
+  `the_sweep_protects_every_object_a_named_manifest_lists`,
+  `the_reverify_read_protects_a_part_named_since_the_first_read`). An `.rday`
+  or `.rroot` that neither read names is deleted past `protection_horizon`,
+  like any other object under `idx/`.
+- When the sweep cannot use the manifest, the pass for that tenant and signal
+  deletes nothing under `snap/` and `idx/`, makes no second attempt, and ends
+  in `MaintainError::RollupManifestUnusable`, whose text names one of these
+  causes:
+
+  | `cause` | What the pass found | Test |
+  |---|---|---|
+  | `not_found` | the store does not hold the manifest | `the_sweep_deletes_nothing_when_a_named_manifest_is_not_found` |
+  | `get_failed` | any other GET failure | `the_sweep_deletes_nothing_when_a_named_manifest_cannot_be_fetched` |
+  | `size_mismatch`, `hash_mismatch` | the bytes are not of the size or the blake3 HEAD names | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_match_its_reference` |
+  | `checksum_mismatch` | a section fails its crc32c | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+  | `undecodable` | the decoder refuses it for a reason other than a checksum or a newer version | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+  | `newer_version` | a newer build wrote it | `the_sweep_deletes_nothing_when_a_named_manifest_is_of_a_newer_version` |
+  | `foreign_tenant` | its header names another tenant | `the_sweep_deletes_nothing_when_a_named_manifest_does_not_decode` |
+
+- The erasure completion check GETs the manifest once per HEAD read
+  (`completion_reads_the_rollup_manifest_once_per_head_read`). It withholds a
+  metrics request's `.done` while the manifest lists a day that the request's
+  window covers (any day without a window), whose ingest-hour range holds a
+  bucket the check judges, and one of whose coverage digests is not the one that
+  HEAD's own snapshot entries give, and while it cannot use the manifest, for
+  any cause in the table above
+  (`completion_is_withheld_while_a_named_day_is_stale_over_a_rewritten_bucket`,
+  `completion_is_withheld_when_the_manifest_cannot_be_read`). It does so for
+  every pending metrics request, whether or not a rewrite record names it
+  (`a_request_with_no_rewrite_is_judged_by_the_manifest`), also after the
+  superseded-input sweep deleted a rewrite's inputs
+  (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A bucket holding
+  a retention tombstone is not judged. See
+  [deletion-and-gc.md](deletion-and-gc.md).
+
+**How a day's parts are computed.** `ravel_catalog::build_rollup_day` takes one
+day and the snapshot parts one HEAD names, reads the day's source segments and
+returns the encoded parts, the `RollupDay` a manifest would list, and what the
+build cost. It PUTs nothing; `Catalog::build_rollups` below calls it.
+
+- **Sources.** The entries the rule below gives for the day's 24 hours, each
+  object read with one GET. The digests of the returned day come from the same
+  call that chose them
+  (`the_day_s_digests_are_those_of_the_sources_it_read`), and
+  `min_ingest_hour` and `max_ingest_hour` are the range of their
+  `ingest_hour_bucket`. An object whose blake3, footer identity, size or sample
+  time range is not what its entry says is an error
+  (`a_source_that_does_not_match_its_entry_is_an_error`).
+- **Rows.** The runs of a series from every source are merged as a query merges
+  them, with the priorities the query engine reads for each run
+  (`two_l0_objects_whose_clocks_disagree_pick_the_query_s_winner`,
+  `a_compacted_run_with_a_provenance_column_keeps_its_own_priorities`). Samples
+  of other days are dropped after the merge and staleness markers after that
+  (`a_marker_that_wins_its_timestamp_removes_the_sample_from_the_row`). An hour
+  with no sample left has no row, and a series with no row is in no part.
+  `crates/ravel-sim/tests/rollup_build_e2e.rs` compares every served row of the
+  exact acceleration matrix with the query engine's answer over the same
+  objects, by bit pattern.
+- **Parts.** Series are in id order. A part closes when the next series could
+  take it past the caller's byte ceiling, a series is in one part only, and one
+  larger than the ceiling has a part of its own
+  (`parts_are_cut_at_the_byte_ceiling_and_never_inside_a_series`). The same
+  sources give the same bytes and keys (`building_twice_gives_the_same_bytes`).
+  Each part is decoded again and compared with what was encoded before it is
+  returned.
+- **A day that is not built.** The result names one of these reasons, and the
+  day is read raw:
+
+  | Reason | When | Test |
+  |---|---|---|
+  | `DeltaSeries` | a source holds a series of a delta value kind, on whatever day its samples lie | `a_day_with_a_delta_series_is_not_built` |
+  | `FetchCeiling` | the sources' `object_size` sum passes the caller's ceiling; decided before the first GET | `a_day_above_the_fetch_ceiling_is_not_built_and_reads_nothing` |
+  | `CountOutOfRange` | a count of a row does not fit its 4 bytes | `a_count_above_four_bytes_is_a_reason_not_to_build` |
+  | `NoSource`, `NoRows` | no entry overlaps the day, or no sample of it is left | `a_day_with_no_source_or_no_row_is_not_built` |
+  | `RetiredHour` | an ingest hour in the range the day's sources sit in, both ends included, is retired; the fold drops such a day by the same test | `a_day_with_a_retired_hour_in_its_source_range_is_not_built` |
+
+- **What the caller checks.** The function cannot see a pending erasure
+  request, whether the day is settled, or whether `sys/compat`
+  lets this build write rollup objects. `Catalog::build_rollups` decides all
+  three. Exemplars are not part of a rollup, and
+  the function does not read them.
+- **Memory.** It holds the source objects' bytes and catalogs, the samples of
+  one series, and the open part, charged to the caller's memory budget, and
+  never the decoded samples of the day (`a_day_is_never_materialised`).
+
+**The build pass.** `Catalog::build_rollups` is one pass over one tenant's
+metrics: it chooses days, builds each with `build_rollup_day` on a blocking
+thread, PUTs the parts, and names the days with a HEAD write of its own. Its
+report lists the days considered, built, named and dropped, why each other day
+was skipped, and the requests and bytes of each kind.
+
+- **Gate.** `rollup_gate` answers first: `rollup` active at 1 and
+  `catalog-head` at 3. Closed, for whatever reason, the pass issues no request
+  (`a_closed_gate_issues_no_request`).
+- **Which days.** A day is considered when an entry of HEAD is a source of it
+  and the manifest does not list it, or lists it with other sources. Of those
+  it builds the days that are settled, within the limits below
+  (`a_day_is_not_built_before_it_is_settled` has the cases of rules 1, 3 and 4):
+
+  1. *Sealed.* The hour that holds the day's end plus `max_ingest_lag`, and the
+     last ingest hour that holds a source, are at or below both HEAD's watermark
+     and the hour the seal margin alone reaches at the pass's clock, so an hour
+     an operator sealed early and a fold still holds open counts as not sealed.
+     The override `skip_ingest_lag_wait` leaves out the first of the two hours
+     and changes no other rule.
+  2. *Not retired.* No ingest hour between the lowest and the highest that hold
+     a source is in `retired_hours`
+     (`a_day_whose_ingest_range_holds_a_retired_hour_is_not_built`), and the
+     first instant of the event day plus the tenant's retention is not past at
+     the pass's clock. The second half is there because a metrics fold removes a
+     retired bucket's entries and HEAD then does not say that there were any
+     (`a_retired_source_bucket_drops_the_day_and_never_rebuilds`). Retention
+     takes a bucket once its newest event is past, and a source in the last
+     ingest hour of the day before can have one minutes into the day
+     (`a_day_past_the_retention_of_its_first_instant_is_not_named_again`). The
+     rule also leaves out a day of backfilled samples older than the retention.
+  3. *No erasure request.* No listed request can erase a sample of the day. A
+     request counts while its record is listed, also when its `.done` exists
+     (`a_listed_request_with_a_done_still_blocks_its_day`). Its window holds its
+     start and not its end, and an unset side is open; the day is left-open and
+     right-closed (`a_request_overlaps_the_days_its_window_reaches`).
+  4. *Compacted, or too small to be.* No bucket that holds a source lists a
+     retention tombstone, and each lists a compaction or rewrite record or fewer
+     commit records that the compactor would take as inputs than
+     `min_compaction_inputs` (`a_bucket_too_small_to_compact_is_settled`). The
+     count is of the bucket's LIST, not of HEAD's entries, and leaves out the
+     records the store stamped at or after the bucket's late-commit cutoff, as
+     the compactor's plan does with its fence on
+     (`the_builder_and_the_compactor_agree_on_a_bucket_too_small_to_compact`).
+     The minimum is a field of the request. Pass the compactor's value; another
+     value costs a rebuild, never an answer, since the digests decide what is
+     named. A bucket of late records alone has no input and is settled. A bucket
+     that compaction refuses for a reason its listing does not show, such as
+     inputs it cannot write, looks like one compaction has not reached, and keeps
+     its days raw. So does a bucket that lists no record
+     (`a_bucket_that_lists_no_record_is_not_settled`).
+
+- **Limits.** The days that pass rules 1 to 3 are taken in order from the
+  request's `start_day` to the newest and then on from the oldest. Rule 4 is
+  judged bucket by bucket, one LIST walk after the other, and a day's listing
+  ends at its first unsettled bucket
+  (`one_unsettled_bucket_of_several_keeps_the_day_raw`). A day it refuses does
+  not count towards `max_days`
+  (`a_refused_day_does_not_count_and_a_shared_bucket_is_listed_once`); a day
+  whose build fails does. After `max_bucket_lists` LIST requests no further
+  bucket is listed, except for the first day the pass judges, so a day with more
+  buckets than the limit can complete. The first day a limit cuts off, and
+  every day after it in that order, is skipped as `OverLimit` or `ListLimit`,
+  and the report returns that first day as `next_start_day`
+  (`the_day_limit_takes_the_oldest_first`,
+  `the_list_limit_cuts_a_day_off_and_the_next_pass_starts_there`). The caller
+  passes it to the next pass. Without it, days whose builds fail in every pass
+  could use up `max_days` each time
+  (`a_day_that_always_fails_does_not_keep_the_others_from_being_named`). It is
+  kept in memory only: a caller that loses it starts at the oldest day.
+
+- **Storing.** Each part is PUT create-if-absent. A part that is already there
+  is read and compared: the same bytes are used
+  (`an_existing_part_with_the_right_bytes_is_adopted`), other bytes are neither
+  named nor overwritten and the day is skipped
+  (`a_damaged_object_under_the_key_is_not_adopted`). A store error while one
+  day's buckets are listed, or a failure while it is built or stored, skips that
+  day (`a_failure_of_one_day_does_not_stop_the_others`). A bucket listing that
+  returns a key outside the bucket ends the pass. A failed build carries a
+  typed cause beside its text: a memory refusal, a store error, a corrupt or
+  unreadable source, a source of another tenant, or none of these, with the
+  object's key where one object is at fault
+  (`a_build_failure_names_its_cause`). A failure on HEAD, a
+  snapshot part, the manifest, the tenant config or the erasure listing ends the
+  pass with an error (`a_failure_of_head_the_manifest_or_the_erasure_listing_ends_the_pass`).
+- **Naming.** One HEAD write a pass, for all its days. An attempt GETs HEAD,
+  reads the manifest it names as a fold does, lists the stored parts whether or
+  not HEAD names a manifest
+  (`a_first_manifest_does_not_name_a_part_the_sweep_deleted`), lists the erasure
+  requests after that, and judges every day, the built ones and the listed ones, against that
+  HEAD's own entries by the fold's test
+  (`naming_recomputes_every_day_against_the_head_it_writes`). A built day that a
+  request now overlaps is left out
+  (`a_request_acknowledged_between_the_build_and_the_naming_drops_the_day`).
+  Then it PUTs the manifest and CASes a copy of that HEAD in which only
+  `rollups`, `folder_id` and `format_version` differ
+  (`naming_changes_only_the_reference_the_writer_id_and_the_version`). A lost
+  CAS repeats all of it but the builds, at most eight times
+  (`a_pass_that_loses_every_cas_gives_up`). When the days stay the same nothing
+  is written (`a_settled_day_is_built_and_named`).
+- **A HEAD version must not come back.** The erasure completion check takes a
+  changed HEAD version to mean that a fold which listed before the change loses
+  its CAS (ADR-4747). On a store whose versions derive from content that needs
+  bytes no earlier HEAD had. A naming write keeps `created_unix_ns`, which the
+  server's fold scheduler reads as the time of the last fold, so it takes a
+  fresh `folder_id` for each attempt (`no_naming_write_restores_an_earlier_head`,
+  `a_fold_in_flight_across_two_naming_writes_cannot_publish_a_stale_entry`). The
+  caller passes the source of ids; one it hands out twice in a call fails the
+  pass (`an_id_handed_out_twice_is_refused`).
+- **Cost.** `the_requests_of_a_built_day_are_exact` pins it for a pass over a
+  HEAD that names a manifest, `the_requests_of_a_first_naming_are_exact` for one
+  over a HEAD that names none, each with one built day and one CAS attempt.
+  `B` is the number of source buckets, `S` of source objects, `R` of listed
+  erasure requests, `C` of `.csnap` parts, `D` of the day's rollup parts. A LIST
+  is a walk, one request for each page.
+
+  | Request | HEAD names a manifest | HEAD names none |
+  |---|---|---|
+  | GET of HEAD | 2 | 2 |
+  | GET of a `.csnap` part | C | C |
+  | GET of the manifest | 2 | 0 |
+  | LIST of `idx/` | 2 | 1 |
+  | GET of the tenant config | 1 | 1 |
+  | LIST of `del/` | 2 | 2 |
+  | GET of an erasure request | 2 R | 2 R |
+  | LIST of a source bucket | B | B |
+  | GET of a source object | S | S |
+  | PUT of a rollup part | D | D |
+  | PUT of the manifest | 1 | 1 |
+  | PUT of HEAD | 1 | 1 |
+
+  Each further CAS attempt reads HEAD, its changed `.csnap` parts, the manifest
+  it names, `idx/` and `del/` again, and repeats the two last PUTs. When the
+  manifest it writes has the bytes of one already stored, a GET of that object
+  follows the PUT.
+
+  Buckets are listed for the days that pass rules 1 to 3 and are reached within
+  the limits, each bucket once a pass. A day that is not settled costs at least
+  one LIST in every pass that judges it, unless the pass has already found one
+  of its buckets unsettled for an earlier day. `max_bucket_lists` bounds the sum,
+  but for the first day judged and the pages of the last walk. For a tenant with
+  365 days (`the_lists_of_a_pass_over_a_year_are_exact`):
+
+  | The 365 days | LISTs of buckets | Other LISTs |
+  |---|---|---|
+  | all listed in the manifest and current | 0 | one walk of `idx/` |
+  | none settled, HEAD names no manifest, no limit reached | 365, one a day | one walk of `del/` |
+  | none settled, HEAD names no manifest, `max_bucket_lists` at 100 | 100 | one walk of `del/` |
+
+  In the last two rows the first bucket of each day is the unsettled one. A day
+  whose first unsettled bucket is its `n`th costs `n`. A pass that considers no
+  day costs the GETs of HEAD, its parts and the manifest and one walk of `idx/`.
+
+**Which entries an event hour is computed from.** One function answers this for
+the fold and for the erasure completion check, `ravel_catalog::rollup_day_sources`
+(`the_completion_check_uses_the_catalog_coverage_helper`), and
+`build_rollup_day` uses the same rule. It takes every entry of every part HEAD
+names, whatever its shard, whose event-time bounds overlap the hour, less the
+entries of an ingest hour the part's reference lists in `retired_hours`, and
+counts equal content hashes once
+(`sources_are_an_ascending_set_over_every_part_and_shard`,
+`an_entry_of_a_retired_hour_is_no_source`). An event hour `k` is left-open and
+right-closed, `(kH, (k+1)H]`: an entry whose maximum event time is exactly `kH`
+is no source of it, and one whose minimum event time is exactly `(k+1)H` is
+(`the_hour_boundary_is_left_open`). That is the resolver's own closed overlap
+test applied to `[kH + 1 ns, (k+1)H]`. A builder that picks sources another way
+gives a digest both readers take as stale.
+
+**Keys.** Both objects are content addressed: `hash16` is the first 16 hex
+digits of the blake3 of the object's bytes
+(`rollup_keys_name_their_day_or_hour_and_the_hash_prefix`). `<day>` is the
+UTC event day as `YYYYMMDD`. `<watermark>` is the watermark hour of the HEAD
+the manifest is written for, as in the other `idx/` keys.
+
+**Encoding.** All integers and floats are little-endian. A float is its IEEE
+754 bits: NaN payloads and negative zero are stored and compared as they are.
+Neither object is compressed. Equal content gives equal bytes, whatever order
+the encoder was handed the series in (`rollup_encoding_is_deterministic`,
+which also pins the blake3 of one object of each kind).
+
+**Envelope.** Both objects start with the same prefix:
+
+```
+  magic          4    "RRD1" (.rday) or "RRM1" (.rroot)
+  u8             1    envelope version, 1
+  reserved       3    zero
+  u32            4    header_len
+  header              protobuf (ravel.catalog.v1), header_len bytes
+  u32            4    header_crc32c (over everything before it)
+```
+
+A version other than 1 is refused as `UnsupportedVersion` before any other
+byte is interpreted (`unknown_rollup_envelope_version_is_refused`). The
+header repeats the version, and names the tenant hash, the signal (metrics)
+and the resolution (3,600 s); a decoder refuses any other signal or
+resolution.
+
+**Manifest (`.rroot`).** The header is `RollupManifestHeader`. After it:
+
+```
+  body                RollupManifestBody protobuf, to the last 4 bytes
+  u32            4    body_crc32c (over body)
+```
+
+Each `RollupDayEntry` holds the day (unix days), 24 coverage digests, the
+range of ingest hours its sources sit in (unix hours, both inclusive), and
+its parts. A coverage digest is the blake3 of the concatenated 32-byte
+content hashes of the snapshot entries the event hour was computed from, in
+strictly ascending order (`rollup_coverage_digest`). Each `RollupPartEntry`
+holds the part's key, blake3 and size, its envelope version, its first and
+last series id (both inclusive), and the offset and length of its dictionary
+and of its row index, checksums included. The part's version is there because
+a ranged reader does not read the part's own envelope.
+
+The decoder and the encoder refuse a manifest with no day, days not strictly
+ascending, a day with no part, parts not ascending or overlapping by series
+id, a part key that is not the key of its day and hash, a dictionary that does
+not end where the row index starts, and a row index that ends at or past the
+end of the part (`a_manifest_out_of_order_is_refused`). The decoder also
+refuses a part version other than 1
+(`a_manifest_naming_a_part_of_unknown_version_is_refused`).
+
+**Part (`.rday`).** The header is `RollupPartHeader`; its `hour_sources` are
+the 24 sorted lists of content hashes the coverage digests are taken over.
+After it, with no gap, come the dictionary, the row index and the rows:
+
+```
+dictionary:
+  u32            string count
+    uvarint      byte length, then that many bytes of UTF-8
+                 (strings strictly ascending by bytes)
+  u32            series count, at least 1
+    16           series id (strictly ascending)
+    uvarint      label count
+      uvarint    index of the label name in the strings
+      uvarint    index of the label value
+                 (names strictly ascending)
+  u32            crc32c of the section
+
+row index:
+  u32            series count
+    16           series id, the same ids in the same order
+    u64          offset of the series' rows block from the object start
+    u32          length of the block
+    u32          crc32c of the block
+  u32            crc32c of the section
+
+rows block, one per series, in series-id order:
+  u32            presence bitmap: bit h set when event hour h has a slot;
+                 bits 24 to 31 are zero, and at least one bit is set
+    u8           slot kind: 1 float row, 2 histogram row, 3 mixed marker
+    ...          the row, for kinds 1 and 2
+```
+
+The blocks follow the row index without a gap and end where the object ends,
+so every byte of a part is under a checksum
+(`every_single_byte_change_is_refused`). A uvarint is LEB128 in its shortest
+form. The labels include `__name__`. A series with no row in the day is not
+stored.
+
+The dictionary stores a string once however many labels name it, so a small
+part can expand to far more memory than its own size. A part's labels may
+expand to at most 256 MiB (`ROLLUP_MAX_EXPANDED_LABEL_BYTES`), each label
+charged its name and value bytes plus 48. The decoder checks the sum before
+it allocates a series' labels, and the encoder refuses the same parts
+(`LabelsTooLarge`, `labels_that_expand_past_the_ceiling_are_refused`,
+`the_label_ceiling_is_exact_on_both_sides`).
+
+A **float row** is 84 bytes (`a_float_row_is_84_bytes`):
+
+```
+  u32 x 3        sample count, reset count, changes count
+  f64 x 2        minimum, maximum
+  i64, f64       first sample: timestamp (ns), value
+  i64, f64       last sample
+  i64, f64       second-last sample; 16 zero bytes when absent
+  f64            reset correction
+```
+
+A **histogram row**:
+
+```
+  u32 x 3        sample count, reset count, changes count
+  u8             schema family: 1 exponential, 2 custom, 3 mixed-family
+  u8             flags: 1 second-last present, 2 reset correction present
+  i32            minimum scale of the hour's histograms
+  bounds         family 2 only: u32 count, then that many f64
+  i64, histogram first sample
+  i64, histogram last sample
+  i64, histogram second-last sample, when flagged
+  histogram      reset correction, when flagged
+
+histogram:
+  u8             counter reset hint: 0 unknown, 1 yes, 2 no, 3 gauge
+  i32            scale; -53 means custom bounds
+  f64 x 4        zero threshold, zero count, count, sum
+  bounds         only when scale is -53 and the row's family is not 2
+  side x 2       positive, then negative: u32 span count, then per span
+                 i32 offset and u32 length, then one f64 per bucket
+```
+
+This histogram encoding is new. RSEG's HIST_SPANS record does not fit: it
+refuses a count below the sum of its buckets, which the rounding of a summed
+reset correction can produce.
+
+**Two things named "mixed".** A slot of kind 3, the mixed marker
+(`RollupHourRow::MixedKinds`), is an hour in which the series holds both float
+and histogram samples; it carries no statistic. A histogram row of family 3
+(`RollupSchemaFamily::MixedFamily`) is an hour of histograms only, of more
+than one schema family or more than one set of custom bounds. It carries its
+counts and its first, last and second-last histograms, and no reset
+correction, because histograms of different families do not add up. Decision
+(a)'s field list names two families; the third state is an addition to it.
+
+**Counts.** The sample, reset and changes counts are 4 bytes. The encoder
+takes 64-bit counts and refuses one that does not fit (`CountTooLarge`,
+`a_count_above_four_bytes_is_refused_by_the_encoder`). Decision
+(a) gives the width and not this rule.
+
+**Row validation.** The encoder and the decoder run the same checks on every
+row, and a violation is a typed `RollupRowDefect` naming the hour. Decision
+(a) does not list them:
+
+- the sample count is at least 1, and the reset count and the changes count
+  are each at most the sample count minus 1;
+- a float row's reset count is at most its changes count, because a value
+  below the one before it differs from it
+  (`more_float_resets_than_changes_is_refused`). A histogram row has no such
+  rule: a reset hint can mark a reset between equal histograms;
+- every timestamp lies in the event hour, left-open and right-closed:
+  `(start, start + 1 h]`;
+- the second-last sample is present exactly when the sample count is at least
+  2. With one sample, first and last are the same sample. With two, the
+  second-last is the first. With more, its timestamp lies strictly between
+  the two;
+- without a reset, a float row's reset correction has the bits of positive
+  zero. The evaluator's hour statistics (`ravel_promql::hour_stats`) start at
+  0.0 and first assign the correction at a reset, so this is the value they
+  give; with a reset it may be negative zero
+  (`a_reset_correction_without_a_reset_is_refused`);
+- a histogram row holds a reset correction exactly when its reset count is
+  above 0 and its family is not mixed-family;
+- custom bounds are present and strictly increasing, and every stored
+  histogram is of the row's family, custom bounds compared by bits;
+- a mixed-family row of three samples or fewer stores every histogram of the
+  hour, so it is refused when they are all of one family. With more samples
+  the row does not show it and is accepted
+  (`a_mixed_family_row_whose_histograms_are_of_one_family_is_refused`);
+- the minimum scale is at most every stored histogram's scale, equals the
+  lowest of them when the hour holds three samples or fewer, and is -53
+  exactly for the custom and mixed-family rows;
+- no scale is below -53 and no span has length 0.
+
+**Reading one series.** The manifest entry gives
+`[dictionary_offset, row_index_offset + row_index_len)`, one ranged GET that
+covers the dictionary and the row index, which are adjacent
+(`RollupPartRef::catalog_range`, `decode_catalog`). The row index gives the
+range and the checksum of the series' block, a second ranged GET
+(`decode_rollup_series_rows`). `decode_catalog` checks that both sections name
+the same series, that they span exactly the id range the manifest gives, and
+that the blocks tile the rest of the object.
+`a_ranged_read_of_one_series_needs_only_manifest_offsets` pins the two GETs.
+
 ### Idempotency marker body layout
 
 The object at an `idem/<keyhash32>.<ingest_hour>.idm` key (ADR-0051 §5,
@@ -2888,7 +3610,7 @@ At flush open the writer fixes, immutably, for the lifetime of the flush:
 Every retry of any step below reuses these verbatim. A retry MUST NOT
 re-serialize, MUST NOT accrete newly arrived samples, and MUST NOT re-read
 the clock. New samples always go to the next flush. A flush that cannot
-complete within `max_flush_lifetime` (default 1 h) is abandoned: the writer
+complete within `max_flush_lifetime` (default 1 h<!-- pin: const:max_flush_lifetime -->) is abandoned: the writer
 MUST NOT publish its commit record afterward (GC interlock, ADR-0010 §11);
 its buffered points are reported as failed to any strict-mode waiters.
 
@@ -2901,9 +3623,9 @@ Definition. For an ingest-hour bucket H (unix hours), let
 T >= end(H) + max_flush_lifetime + clock_skew_allowance + fold_safety_margin
 ```
 
-with `max_flush_lifetime` (default 1 h) and `clock_skew_allowance`
-(default 5 m) as configured for the tenant's writers and catalog, and
-`fold_safety_margin` a catalog config (default 15 m).
+with `max_flush_lifetime` (default 1 h<!-- pin: const:max_flush_lifetime -->) and `clock_skew_allowance`
+(default 5 m<!-- pin: const:clock_skew_allowance -->) as configured for the tenant's writers and catalog, and
+`fold_safety_margin` a catalog config (default 15 m<!-- pin: const:fold.safety_margin -->).
 
 Seal lemma: the commit-record set of a sealed bucket is immutable. Proof
 sketch from the rules above: `ingest_hour_bucket` is pinned at flush open
@@ -3154,7 +3876,7 @@ bounded by a transition window. Give every maintaining process one
 ## Fold bucket reads (ADR-0063 section 3)
 
 The fold lists the `(shard, hour)` buckets it folds with up to
-`fold_bucket_concurrency` LISTs in flight (default 8), then classifies them
+`fold_bucket_concurrency` LISTs in flight (default 8<!-- pin: const:fold.bucket_concurrency -->), then classifies them
 one at a time in bucket order (`Catalog::classify_bucket`). Within a bucket,
 compaction and rewrite records are read one after another. The bucket's L0
 commit records are read with up to `fold_bucket_concurrency` GETs in flight
@@ -3214,7 +3936,7 @@ already-sealed hours:
   watermark_hour_old]`, inclusive at both ends. `watermark_hour_old` is the
   boundary the incremental range excludes, so the reconcile window and the
   incremental range are adjacent, never overlapping. `fold_reconcile_window_hours`
-  defaults to 26 hours: longer than `protection_horizon` (the age gate before
+  defaults to 26 hours<!-- pin: const:fold.reconcile_window_hours -->: longer than `protection_horizon` (the age gate before
   the sweeper may physically delete a superseded compaction input, 25 h 5 min
   on the defaults) by a slack margin.
   Because the sweeper only deletes an input after that horizon, any record
@@ -3333,7 +4055,7 @@ of snapshot-named hours at or approaching the tenant's retirement frontier:
 - **Bounded per fold.** In steady state the frontier advances one hour per hour
   and folds run far more often than hourly, so this is a handful of buckets. On
   a jump (a shortened retention window, or a folder stopped for a long time),
-  the candidate set is capped at `frontier_reconcile_max_hours` (default 168,
+  the candidate set is capped at `frontier_reconcile_max_hours` (default 168<!-- pin: const:fold.frontier_reconcile_max_hours -->,
   seven days), reconciled oldest-first (an object is physically deletable
   `protection_horizon` after its tombstone, so the oldest still-named hours are
   closest to deletion). The remainder is NOT silently skipped: the snapshot
@@ -3399,7 +4121,7 @@ advances the watermark, and on its own on one that does not:
   reachability, so listing it would be pure cost.
 - **Bounded per fold.** What survives those filters is capped oldest-first at
   `frontier_reconcile_max_hours`, the same runtime value the frontier band
-  reads (default 168), so lowering that bound lowers both. The remainder needs
+  reads (default 168<!-- pin: const:fold.frontier_reconcile_max_hours -->), so lowering that bound lowers both. The remainder needs
   no deferral bookkeeping in the snapshot: the requester re-derives its
   blocked set on each pass, so a still-blocked hour is requested again. The
   requester below passes a fold no more than that many hours and keeps the
@@ -3618,8 +4340,8 @@ buffered ack returns none.
 
 1. Discover the commit keys for every shard 0..shard_count and every
    ingest_hour bucket overlapping `[range.start_ns - max_ingest_lag, now_ns +
-   clock_skew_allowance]` (max_ingest_lag default 2 h, clock_skew_allowance
-   default 5 m, config). Two traversals produce the identical key set
+   clock_skew_allowance]` (max_ingest_lag default 2 h<!-- pin: server:--max-ingest-lag -->, clock_skew_allowance
+   default 5 m<!-- pin: const:clock_skew_allowance -->, config). Two traversals produce the identical key set
    (ADR-0056); resolve picks between them on the width of the listing suffix.
    Both issue one bounded LIST per shard over `t/<th>/m/c/<shard>/`, resuming
    strictly after the watermark hour via the store's `start_after`
@@ -3636,7 +4358,7 @@ buffered ack returns none.
      for a dense tail), independent of how many hours or empty buckets the
      window spans.
    - **Prefix scan** (wide windows, at or above
-     `prefix_list_crossover_requests` suffix buckets, default 720): the
+     `prefix_list_crossover_requests` suffix buckets, default 720<!-- pin: const:catalog.prefix_list_crossover_requests -->): the
      per-shard LISTs run concurrently, up to `resolve_get_concurrency` shards
      at once, and pages within a shard stay sequential. Every page first
      reserves a slot in one resolve-wide request cap
@@ -3702,10 +4424,8 @@ buffered ack returns none.
    repeating either step. A failed derivation is never stored, so it fails
    every resolve that reaches the record, and eviction or a tombstone's
    invalidation drops the derivation with its record. At the shipped
-   defaults the capacity derivation returns the 25,000-entry cap, so the
-   budget is 22.5 MB per
-   actively-queried tenant; at the 10,000-entry floor (which is also what
-   `--disable-cache` holds) it is 9 MB. `0` disables the cache. Those two
+   defaults the capacity derivation returns the 25,000-entry cap, so the budget is 22.5 MB per actively-queried tenant; at the 10,000-entry floor (which is also what `--disable-cache` holds) it is 9 MB. <!-- pin-allow: derived: the capacity from shards, signals and flush delay, capped at ravel_catalog::MAX_CACHE_CAPACITY_PER_TENANT -->
+   `0` disables the cache. Those two
    bounds are the per-tenant bound. With a process-wide budget
    (`CatalogConfig::record_cache_budget`, ADR-3513's process-wide budget
    amendment; on by default in `ravel-server` wherever its memory budget is
@@ -3728,7 +4448,7 @@ buffered ack returns none.
    cache budget, since they were resident when it started), and each
    in-flight bucket holds its
    own fetched records until that bucket's include pass ends, with
-   `resolve_get_concurrency` (default 128) buckets in flight at once. So
+   `resolve_get_concurrency` (default 128<!-- pin-allow: no manifest key: ravel_catalog::CatalogConfig::default().resolve_get_concurrency, which ravel-server replaces with a derived ceiling -->) buckets in flight at once. So
    one resolve peaks at about the cache budget plus `resolve_get_concurrency`
    times the largest bucket's decoded records, and that figure is per
    concurrent resolve, which is the number to hold next to the host-memory
@@ -4016,7 +4736,7 @@ writer_id/epoch/seq, since a part has no writer identity of its own.
 
 The listing window is sound because admission bounds event-time skew
 (ADR-0010 §8): points with `event_ts > ingest_ts + max_future_skew`
-(default 10 m) or `event_ts < ingest_ts - max_ingest_lag` are rejected at
+(default 10 m<!-- pin: const:otlp_metrics.max_future_skew -->) or `event_ts < ingest_ts - max_ingest_lag` are rejected at
 ingest. Late arrivals within bounds land in the current ingest hour and
 stay discoverable via the `now`-anchored upper bound.
 
@@ -4039,7 +4759,7 @@ threaded into the cost accounting. It is no longer the admission gate for wide
 windows. Instead:
 
 - A window whose per-bucket worst case would exceed
-  `CatalogConfig::max_catalog_list_requests` (default 100,000) is routed to
+  `CatalogConfig::max_catalog_list_requests` (default 100,000<!-- pin: const:catalog.max_list_requests -->) is routed to
   the prefix scan rather than refused, because neither bounded path amplifies
   one-object-worth-of-data into thousands of empty LISTs.
 - The prefix scan carries a runtime LIST cap at the same ceiling: every page
@@ -4084,7 +4804,7 @@ algorithm above is replaced by a snapshot-backed lookup that degrades to
 full listing on any index failure; min-token resolution and snapshot
 pinning are unchanged:
 
-1. Attempt snapshot read: GET HEAD (cached with a short TTL, default 30 s,
+1. Attempt snapshot read: GET HEAD (cached with a short TTL, default 30 s<!-- pin: const:catalog.head_cache_ttl -->,
    config `head_cache_ttl`). A HEAD GET that returns NotFound is cached for
    the same TTL, so a tenant that has never folded lists without a HEAD GET
    until the entry expires; any other GET failure is not cached. The fold
@@ -4518,7 +5238,7 @@ evict least-recently-used: each tenant to its entry cap
 (`snapshot_cache_parts`, `postings_cache_entries`) and, when
 `decoded_cache_max_bytes` is set, both caches together to that byte bound.
 `HeadCache` additionally carries a
-process-wide capacity bound (`head_cache_capacity`, default 10,000 (tenant,
+process-wide capacity bound (`head_cache_capacity`, default 10,000 <!-- pin: const:catalog.head_cache_capacity --> (tenant,
 signal) entries, FIFO eviction). An entry recording a
 missing HEAD counts against the same bound, but when the cache is full a new
 one is not cached rather than evicting a present HEAD. A present insert at
@@ -4798,7 +5518,7 @@ until retention ages their hours out.
 Activation lead time. Activation is denominated in ingest-hour buckets and is
 placed `L` hours ahead: `activation_hour = now_hour + L`, with
 `L >= ceil(C / 1 h) + 1` hours, where `C` is the router's provisioning-record
-refresh interval (default 60 s, so the floor is 2 hours). `ravel-cli provision reshard`
+refresh interval (default 60 s<!-- pin: const:ingest.provisioning_refresh_interval -->, so the floor is 2 hours). `ravel-cli provision reshard`
 refuses a shorter lead. Every live writer re-reads the record at least once per
 `C`, so that floor guarantees each writer either observes the new generation
 before it activates or has already stopped on record staleness. Nothing routes
@@ -4872,7 +5592,10 @@ carries the decrease-specific straggler slack window.
 
 ## Cross-segment duplicate samples
 
-Queries dedup by (series_id, ts) under the provenance order
+PromQL queries dedup by (series_id, ts, temporality), so a cumulative and a
+delta sample at one timestamp are not duplicates of each other (ADR-5698
+decision 5). SQL refuses a delta series and dedups cumulative samples by
+(series_id, ts). Both use the provenance order
 (commit created_unix_ns, writer_epoch, writer_seq, in-page index); the
 greatest wins. Values compare by f64 bit pattern (ADR-0010 §5). The primary
 key `created_unix_ns` is the flush-open clock reading; each ingest shard actor

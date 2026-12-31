@@ -22,10 +22,10 @@ use ravel_object_store::{
 };
 use ravel_proto::catalog::v1::{
     SnapshotColumnStatsPartRef, SnapshotHead, SnapshotKeyIndexLeafRef, SnapshotPartRef,
-    SnapshotPostingsRef,
+    SnapshotPostingsRef, SnapshotRollupRef,
 };
 use ravel_proto::commit::v1::{ErasureBucketDrop, ErasureCompletion};
-use ravel_types::{Signal, TenantHash, TenantId};
+use ravel_types::{SeriesId, Signal, TenantHash, TenantId};
 use uuid::Uuid;
 
 const TENANT: &str = "acme";
@@ -867,4 +867,174 @@ async fn the_notice_costs_one_head_read() {
         log[first_catalog..].iter().all(|(_, k)| under_catalog(k)),
         "{log:?}"
     );
+}
+
+/// A rollup manifest of two days over three parts (two on the first day), and
+/// the keys of those parts.
+fn rollup_manifest() -> (Bytes, Vec<String>) {
+    let mut keys = Vec::new();
+    let mut part = |day: u32, id: u8| {
+        let key = ravel_catalog::rollup_part_object_key(&tenant_hash(), day, &[id; 32]);
+        keys.push(key.clone());
+        ravel_catalog::RollupPartRef {
+            key,
+            blake3: [id; 32],
+            size: 500,
+            first_series_id: SeriesId([id; 16]),
+            last_series_id: SeriesId([id; 16]),
+            dictionary_offset: 100,
+            dictionary_len: 50,
+            row_index_offset: 150,
+            row_index_len: 40,
+        }
+    };
+    let empty = ravel_catalog::rollup_coverage_digest(&[]).expect("ascending");
+    let days = [
+        (20_000, vec![part(20_000, 1), part(20_000, 2)]),
+        (20_001, vec![part(20_001, 3)]),
+    ]
+    .into_iter()
+    .map(|(day, parts)| ravel_catalog::RollupDay {
+        day,
+        coverage_digests: [empty; ravel_catalog::ROLLUP_HOURS_PER_DAY],
+        min_ingest_hour: day * 24,
+        max_ingest_hour: day * 24 + 23,
+        parts,
+    })
+    .collect();
+    let encoded = ravel_catalog::encode_rollup_manifest(&ravel_catalog::RollupManifest {
+        tenant_hash: tenant_hash().0,
+        days,
+    })
+    .expect("a valid manifest");
+    (Bytes::from(encoded.bytes), keys)
+}
+
+fn rollup_manifest_key(bytes: &Bytes) -> String {
+    ravel_catalog::rollup_manifest_object_key(&tenant_hash(), 10, blake3::hash(bytes).as_bytes())
+}
+
+/// The two seeded requests, [`head`] naming the manifest `named`, the four keys
+/// HEAD names, the five planted ones, and a hold on the catalog prefix. The
+/// manifest itself is not stored.
+async fn store_naming_manifest(named: &Bytes) -> Arc<MemoryStore> {
+    let memory = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStoreBackend> = memory.clone();
+    seed_requests(store.clone()).await;
+    let mut head = head();
+    head.rollups = Some(SnapshotRollupRef {
+        key: rollup_manifest_key(named),
+        blake3: blake3::hash(named).as_bytes().to_vec(),
+        size: named.len() as u64,
+    });
+    head.format_version = ravel_catalog::head_format_version_for(&head);
+    let bytes = ravel_catalog::encode_head(&head).expect("encode HEAD");
+    put(store.as_ref(), &head_key(), Bytes::from(bytes)).await;
+    plant(store.as_ref(), &named_and_planted()).await;
+    hold(store.as_ref(), &catalog_prefix()).await;
+    memory
+}
+
+fn named_and_planted() -> Vec<String> {
+    named().into_iter().chain(planted()).collect()
+}
+
+/// Under a hold on the catalog prefix, the manifest HEAD names and the three
+/// parts it lists are named, so N stays 5; a `.rday` it does not list makes it
+/// 6. The dry-run sweep would delete the same number without the hold. The
+/// notice costs one GET of HEAD, then one of the manifest, and no GET of a
+/// part.
+///
+/// FLIP: drop the manifest's parts from the named set and N is 9.
+#[tokio::test]
+async fn erase_status_counts_manifest_listed_parts_as_named() {
+    let (manifest, parts) = rollup_manifest();
+    let memory = store_naming_manifest(&manifest).await;
+    let manifest_key = rollup_manifest_key(&manifest);
+    put(memory.as_ref(), &manifest_key, manifest).await;
+    plant(memory.as_ref(), &parts).await;
+    let unlisted = ravel_catalog::rollup_part_object_key(&tenant_hash(), 20_000, &[9; 32]);
+    plant(memory.as_ref(), &[unlisted]).await;
+
+    let counting = Counting::new(memory.clone());
+    let out = status_output(&counting, None).await.expect("status");
+    assert_eq!(
+        out,
+        format!("{PENDING_LINES}{COMPLETED_LINES}{}\n", hold_notice_line(6))
+    );
+    let gets: Vec<(Req, String)> = counting
+        .take()
+        .into_iter()
+        .filter(|(req, key)| *req != Req::List && under_catalog(key))
+        .collect();
+    assert_eq!(gets, vec![(Req::Get, head_key()), (Req::Get, manifest_key)]);
+
+    let config = CompactorConfig {
+        dry_run: true,
+        ..CompactorConfig::default()
+    };
+    let swept = sweep_unreferenced_catalog_objects(
+        memory.as_ref(),
+        &FixedClock::new(config.protection_horizon_ns.saturating_mul(4)),
+        &config,
+        &NoLeases,
+        &tenant_hash(),
+        Signal::Metrics,
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(swept.deleted, 6);
+}
+
+/// A named manifest that is not stored, is not the one HEAD names, does not
+/// decode, or fails its GET gives the request lines, then the error, and no
+/// notice.
+#[tokio::test]
+async fn erase_status_reports_an_unreadable_manifest_as_not_computable() {
+    let (good, _) = rollup_manifest();
+    let garbage = Bytes::from_static(b"not a rollup manifest");
+    let mut newer = good.to_vec();
+    newer[4] = 2;
+    let newer = Bytes::from(newer);
+    let mut other = good.to_vec();
+    other[20] ^= 1;
+    let cases = [
+        (&good, None, "cannot be used (not_found)"),
+        (
+            &good,
+            Some(Bytes::from(other)),
+            "cannot be used (hash_mismatch)",
+        ),
+        (
+            &garbage,
+            Some(garbage.clone()),
+            "cannot be used (undecodable)",
+        ),
+        (
+            &newer,
+            Some(newer.clone()),
+            "cannot be used (newer_version)",
+        ),
+    ];
+    for (named, stored, cause) in cases {
+        let memory = store_naming_manifest(named).await;
+        if let Some(stored) = stored {
+            put(memory.as_ref(), &rollup_manifest_key(named), stored).await;
+        }
+        let (out, result) = run_status(memory.as_ref(), None).await;
+        assert_could_not_compute(&out, result, cause);
+    }
+
+    let memory = store_naming_manifest(&good).await;
+    put(memory.as_ref(), &rollup_manifest_key(&good), good.clone()).await;
+    let faulty = FaultStore::new(
+        memory.clone(),
+        FaultPlan::empty().with_rule(
+            Rule::new(Op::Get, ScriptedFault::Permanent("injected".into()))
+                .with_key_contains(".rroot"),
+        ),
+    );
+    let (out, result) = run_status(&faulty, None).await;
+    assert_could_not_compute(&out, result, "cannot be used (get_failed)");
+    assert_eq!(faulty.fault_count(Op::Get, FaultKind::Permanent), 1);
 }

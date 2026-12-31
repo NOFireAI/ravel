@@ -1742,7 +1742,7 @@ impl SettingsReader {
             Some(desc) => {
                 let raw =
                     read_section(bytes, desc, &cfg).map_err(|e| refuse("field_dir", key, e))?;
-                FieldDir::decode(&raw, MAX_FIELD_DIR_ENTRIES)
+                FieldDir::decode_for(&ftr, &raw, MAX_FIELD_DIR_ENTRIES)
                     .map_err(|e| refuse("field_dir", key, e))?
             }
             None => FieldDir::new(Vec::new()),

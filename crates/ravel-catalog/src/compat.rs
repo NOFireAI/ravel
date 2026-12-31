@@ -58,6 +58,10 @@ use prost::Message;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutMode, PutOptions, StoreError, Version};
 use ravel_proto::sys::v1 as sysproto;
 
+use crate::snapshot_format::{
+    HEAD_FOLD_MAX_WRITE_VERSION, HEAD_FORMAT_VERSION_3, HEAD_FORMAT_VERSIONS,
+};
+
 /// The object key of the store-wide activation record.
 pub const COMPAT_KEY: &str = "sys/compat";
 
@@ -102,17 +106,24 @@ pub const FAMILY_REWRITE_RECORD: &str = "rewrite-record";
 pub const FAMILY_RETENTION_TOMBSTONE: &str = "retention-tombstone";
 /// The derived-index container (ADR-5255 decision 6).
 pub const FAMILY_DIDX: &str = "didx";
+/// The metrics rollup part and manifest, `.rday` and `.rroot` (ADR-0118).
+pub const FAMILY_ROLLUP: &str = "rollup";
 
 /// The `didx` container versions this build writes (ADR-5255 decision 6).
 /// Version 0 is not among them: it is the family's baseline, "write no
 /// index", and is never stored in a `sys/compat` entry.
 pub const DIDX_CONTAINER_VERSIONS: [u16; 1] = [1];
 
+/// The active `rollup` versions [`rollup_gate`] opens for: version 1 means
+/// envelope version 1 of both rollup objects. Version 0 is the family's
+/// baseline, "write nothing", and is never stored in a `sys/compat` entry.
+pub const ROLLUP_FAMILY_VERSIONS: [u16; 1] = [1];
+
 /// The families whose baseline is version 0, "write nothing" (ADR-4233,
-/// ADR-5255 amendment). `compat init` writes no entry for one, a missing
+/// ADR-5255 amendment, ADR-0118). `compat init` writes no entry for one, a missing
 /// entry reads as active at 0, and `compat activate` inserts the entry at
 /// version 1.
-pub const BASELINE_ZERO_FAMILIES: [&str; 1] = [FAMILY_DIDX];
+pub const BASELINE_ZERO_FAMILIES: [&str; 2] = [FAMILY_DIDX, FAMILY_ROLLUP];
 
 /// Whether `family` is a family this build knows whose baseline is 0.
 pub fn is_baseline_zero_family(family: &str) -> bool {
@@ -126,12 +137,16 @@ pub fn is_baseline_zero_family(family: &str) -> bool {
 /// record versions can name an index. `rewrite-record` at 2 or more needs
 /// `compaction-record` at 3, so the binary-rollback limit starts at
 /// `compaction-record` 3: a build older than release R writes only
-/// `rewrite-record` 1 and would refuse every erasure rewrite.
+/// `rewrite-record` 1 and would refuse every erasure rewrite. `rollup` at any
+/// version needs `catalog-head` at 3, the only HEAD version that names a
+/// rollup manifest (ADR-0118).
 pub fn activation_prerequisites(family: &str, version: u32) -> &'static [(&'static str, u32)] {
     const DIDX: [(&str, u32); 2] = [(FAMILY_COMPACTION_RECORD, 3), (FAMILY_REWRITE_RECORD, 2)];
     const REWRITE_RECORD_2: [(&str, u32); 1] = [(FAMILY_COMPACTION_RECORD, 3)];
+    const ROLLUP: [(&str, u32); 1] = [(FAMILY_CATALOG_HEAD, HEAD_FORMAT_VERSION_3)];
     match family {
         FAMILY_DIDX if version >= 1 => &DIDX,
+        FAMILY_ROLLUP if version >= 1 => &ROLLUP,
         FAMILY_REWRITE_RECORD if version >= 2 => &REWRITE_RECORD_2,
         _ => &[],
     }
@@ -158,7 +173,7 @@ pub fn missing_activation_prerequisite(
 }
 
 /// Every family name this build knows, in a fixed order.
-pub const KNOWN_FAMILIES: [&str; 13] = [
+pub const KNOWN_FAMILIES: [&str; 14] = [
     FAMILY_RSEG,
     FAMILY_RLOG,
     FAMILY_RSPAN,
@@ -172,6 +187,7 @@ pub const KNOWN_FAMILIES: [&str; 13] = [
     FAMILY_REWRITE_RECORD,
     FAMILY_RETENTION_TOMBSTONE,
     FAMILY_DIDX,
+    FAMILY_ROLLUP,
 ];
 
 /// Whether `family` is a well-formed family name: non-empty, lowercase ASCII
@@ -1146,6 +1162,61 @@ impl CompatView {
     pub fn last_read_unix_ns(&self) -> Option<i64> {
         self.inner.state.read().last_read_unix_ns
     }
+}
+
+/// Why [`rollup_gate`] is closed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RollupGateClosed {
+    #[error("no sys/compat write policy is installed")]
+    NoPolicy,
+    #[error(transparent)]
+    Refused(#[from] CompatRefusal),
+    #[error("the rollup family is active at 0, write nothing")]
+    RollupInactive,
+    #[error("catalog-head is active at {active}; naming a rollup needs {needed}", needed = HEAD_FORMAT_VERSION_3)]
+    CatalogHeadBelow { active: u16 },
+}
+
+/// Whether a rollup may be built and named in a HEAD at `now_unix_ns`:
+/// `rollup` active at a version in [`ROLLUP_FAMILY_VERSIONS`] and
+/// `catalog-head` active at 3 or above. `Ok` is yes; no policy, a stale view
+/// and a missing record are all no. [`crate::Catalog::build_rollups`] asks it
+/// before any request; a fold that carries a named manifest forward asks
+/// [`rollup_head_gate`] alone.
+pub fn rollup_gate(
+    view: Option<&CompatView>,
+    now_unix_ns: i64,
+    bucket: Option<&sysproto::ProvisioningRecord>,
+) -> Result<(), RollupGateClosed> {
+    let view = view.ok_or(RollupGateClosed::NoPolicy)?;
+    let [rollup] = ROLLUP_FAMILY_VERSIONS;
+    if view.write_policy(now_unix_ns, FAMILY_ROLLUP, &[0, rollup], 0, bucket)? == 0 {
+        return Err(RollupGateClosed::RollupInactive);
+    }
+    rollup_head_gate(view, now_unix_ns, bucket)
+}
+
+/// Whether a HEAD that names a rollup manifest may be published at
+/// `now_unix_ns`: `catalog-head` active at 3 or above, the half of
+/// [`rollup_gate`] a fold asks when it carries a manifest forward. The
+/// `rollup` family is not asked: it governs building one.
+pub(crate) fn rollup_head_gate(
+    view: &CompatView,
+    now_unix_ns: i64,
+    bucket: Option<&sysproto::ProvisioningRecord>,
+) -> Result<(), RollupGateClosed> {
+    let head_versions = HEAD_FORMAT_VERSIONS.map(|v| v as u16);
+    let active = view.write_policy(
+        now_unix_ns,
+        FAMILY_CATALOG_HEAD,
+        &head_versions,
+        HEAD_FOLD_MAX_WRITE_VERSION as u16,
+        bucket,
+    )?;
+    if u32::from(active) < HEAD_FORMAT_VERSION_3 {
+        return Err(RollupGateClosed::CatalogHeadBelow { active });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2733,6 +2804,101 @@ mod tests {
         .expect_err("removal");
         assert!(matches!(err, CompatError::WouldLower { .. }), "got: {err}");
         assert_eq!(stored_bytes(&store).await, before);
+    }
+
+    fn record_with_catalog_head(version: u32) -> sysproto::CompatRecord {
+        let mut record = baseline_record();
+        record.families.push(family(FAMILY_CATALOG_HEAD, version));
+        record
+    }
+
+    #[tokio::test]
+    async fn rollup_family_starts_at_zero_and_needs_catalog_head_three() {
+        assert!(KNOWN_FAMILIES.contains(&FAMILY_ROLLUP));
+        assert!(is_baseline_zero_family(FAMILY_ROLLUP));
+        assert_eq!(rollup_gate(None, T0, None), Err(RollupGateClosed::NoPolicy));
+
+        let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+        let view = view(store.clone(), ManualClock::at(T0));
+        create_compat(store.as_ref(), &keys(), record_with_catalog_head(2))
+            .await
+            .expect("create");
+        view.refresh().await.expect("refresh");
+        // No entry reads as 0, "write nothing".
+        assert_eq!(
+            view.write_policy(T0, FAMILY_ROLLUP, &[0, 1], 0, None),
+            Ok(0)
+        );
+        assert_eq!(
+            rollup_gate(Some(&view), T0, None),
+            Err(RollupGateClosed::RollupInactive)
+        );
+
+        let (refusal, text) = refused_prerequisite(&store, FAMILY_ROLLUP, 1).await;
+        assert_eq!(refusal, (FAMILY_CATALOG_HEAD.to_string(), 3, 2, 3));
+        assert!(
+            text.contains("run compat activate --family catalog-head --version 3 first"),
+            "{text}"
+        );
+
+        activate_family(store.as_ref(), &keys(), FAMILY_CATALOG_HEAD, 3, "op", T0)
+            .await
+            .expect("catalog-head 3");
+        view.refresh().await.expect("refresh");
+        assert_eq!(
+            rollup_gate(Some(&view), T0, None),
+            Err(RollupGateClosed::RollupInactive),
+            "catalog-head 3 alone builds nothing"
+        );
+        let (record, _) = activate_family(store.as_ref(), &keys(), FAMILY_ROLLUP, 1, "op", T0)
+            .await
+            .expect("rollup 1 once catalog-head is at 3");
+        assert_eq!(active_of(&record, FAMILY_ROLLUP), 1);
+        view.refresh().await.expect("refresh");
+        assert_eq!(rollup_gate(Some(&view), T0, None), Ok(()));
+        assert!(matches!(
+            rollup_gate(Some(&view), T0 + COMPAT_VIEW_HORIZON_NS, None),
+            Err(RollupGateClosed::Refused(CompatRefusal::ViewStale { .. }))
+        ));
+    }
+
+    /// The gate checks `catalog-head` itself, so a record that reached
+    /// `rollup` 1 past the activation order still builds nothing.
+    #[tokio::test]
+    async fn rollup_gate_is_closed_below_catalog_head_three() {
+        for active in [1u16, 2] {
+            let store = Arc::new(MemoryStore::new());
+            let mut record = record_with_catalog_head(active.into());
+            record.families.push(family(FAMILY_ROLLUP, 1));
+            put_raw(store.as_ref(), record).await;
+            let view = view(store, ManualClock::at(T0));
+            view.refresh().await.expect("refresh");
+            assert_eq!(
+                rollup_gate(Some(&view), T0, None),
+                Err(RollupGateClosed::CatalogHeadBelow { active })
+            );
+        }
+    }
+
+    /// What a build that does not know `rollup` does with the entry, shown
+    /// with a name this build does not know: it reads the record, answers for
+    /// its own families, and carries the entry through its own activation.
+    #[tokio::test]
+    async fn a_family_this_build_does_not_know_is_tolerated() {
+        let unknown = "a-later-family";
+        assert!(!KNOWN_FAMILIES.contains(&unknown));
+        let store = Arc::new(MemoryStore::new());
+        let mut record = baseline_record();
+        record.families.push(family(unknown, 1));
+        put_raw(store.as_ref(), record).await;
+        let view = view(store.clone(), ManualClock::at(T0));
+        view.refresh().await.expect("the record is accepted");
+        assert_eq!(view.write_policy(T0, FAMILY_RSEG, &[7], 7, None), Ok(7));
+
+        let (after, _) = activate_family(store.as_ref(), &keys(), FAMILY_RSEG, 8, "op", T0)
+            .await
+            .expect("activate a known family");
+        assert_eq!(active_of(&after, unknown), 1);
     }
 
     proptest! {

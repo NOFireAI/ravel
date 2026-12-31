@@ -37,7 +37,7 @@ curl -s -H "Authorization: Bearer demo-token" \
 |---|---|
 | Query metrics with PromQL, and see which constructs are refused | [Endpoints](#endpoints), [PromQL support](#promql-support) |
 | Count or measure log lines with PromQL | [PromQL over logs](#promql-over-logs) |
-| Query `samples`, `logs`, `spans`, `alerts` or `audit` with SQL | [SQL queries](#sql-queries) |
+| Query `samples`, `logs`, `spans`, `alerts`, `audit` or `exemplars` with SQL | [SQL queries](#sql-queries) |
 | Query logs with ES\|QL (needs a build with the `esql` cargo feature, which the published image lacks) | [ES\|QL queries](#esql-queries) |
 | Read your own write | [`min_commit_token`](#min_commit_token) |
 | Know the limits a query runs under | [Query budgets](#query-budgets) |
@@ -194,7 +194,7 @@ Two routes Grafana's built-in Prometheus datasource probes on every datasource
 save. They take no parameters.
 
 ```json
-{"status": "success", "data": {"version": "0.40.0", "revision": "", "branch": "", "buildUser": "", "buildDate": "", "goVersion": ""}}
+{"status": "success", "data": {"version": "0.41.0", "revision": "", "branch": "", "buildUser": "", "buildDate": "", "goVersion": ""}}
 ```
 
 `version` is the version of Ravel, not of Prometheus. `revision` is the git
@@ -257,14 +257,16 @@ that names the construct, never a panic and never silently wrong data:
 | `x{job="a" or job="b"}`, an or-grouped matcher | `label matcher or-group` |
 | `a + fill(0) b`, vector-matching fill values | `fill-in values` |
 | `avg_over_time(x[5m:1m])` over native histograms, a subquery over native histograms | `subquery over native histograms` |
+| `rate(x[5m:1m])` over a [delta series](#delta-series), also `increase`, `irate` and `resets` | `rate over a subquery that reads delta samples` |
 
 The experimental aggregation operators `limitk` and `limit_ratio` parse but are
 also rejected with a typed error naming the operator: they are outside the
 stable language and out of the scored surface, and not implemented (see
 [the query engine spec](../query-engine.md)).
 
-Subqueries are supported. Ravel refuses only a subquery whose inner expression
-matches native-histogram data.
+Subqueries are supported. Ravel refuses only the two subqueries in the table: one
+whose inner expression matches native-histogram data, and a counter function
+over one that reads delta samples.
 
 A bare vector selector has these properties:
 
@@ -285,6 +287,40 @@ A bare vector selector has these properties:
   timestamp in `(T - 5m, T]`. The start of the window is exclusive: a sample
   at the start, 5 minutes old, is not used. A series with no sample in that
   window is omitted from the result. It is not reported as absent or zero.
+
+### Delta series
+
+A delta-temporality sample is the change over its own interval, where a
+cumulative sample is a running total. No ingest path writes delta series yet:
+[ingest rejects them](ingest.md#delta-temporality-metrics). PromQL already
+evaluates a stored one:
+
+- `increase(m[5m])` is the sum of the points in the window, and `rate(m[5m])`
+  is that sum divided by 300. Neither extrapolates, and one point is enough.
+  `irate` needs two points. `resets` is 0.
+- **A sparse series gives gaps.** A step whose window holds no point has no
+  value. Use a range at least as long as the interval between points.
+- **An instant selector shows one interval's change.** `m` returns the most
+  recent point, not a running total, and `sum(m)` adds one change per series.
+  For the change over a period, use `increase`.
+- Every other range function works on the points as stored: `max_over_time` is
+  the largest single change.
+
+When a sender switches a series between cumulative and delta, a window that
+holds both has no value for that series, and the response carries a warning
+that names it (up to 10 series; one more warning counts the rest). The gap is
+at most one range long. An alert rule evaluated in
+that gap sees no value for the series, and does not report the warning.
+`absent(rate(m[5m]))` returns 1 in the gap if no other series has a value;
+`absent_over_time(m[5m])` does not.
+
+`rate`, `increase`, `irate` and `resets` over a subquery that reads delta points
+are rejected with a 422. Put the function inside the subquery instead:
+`max_over_time(rate(m[5m])[1h:1m])` is answered for a float series.
+
+SQL over `samples` and `ravel-cli export` refuse a delta series.
+[The query engine spec](../query-engine.md#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)
+has the full rules.
 
 ## PromQL over logs
 
@@ -476,11 +512,13 @@ On `POST /api/v1/sql` a token may carry the table it bounds as a prefix:
 its first colon; a token itself contains no colon. Each token then bounds only
 its own table's snapshot.
 
-- On a statement that reads one of `samples`, `logs`, `spans`, `alerts` and
-  `audit`, a token may be unqualified or qualified with that table's name.
+- On a statement that reads one of `samples`, `logs`, `spans`, `alerts`,
+  `audit` and `exemplars`, a token may be unqualified or qualified with that
+  table's name. The token that bounds `exemplars` is the one that the metrics
+  write returned.
 - On a statement that reads two or more of them, every token must be
   qualified. An unqualified token is an HTTP 400 that names the tables in the
-  order `samples`, `logs`, `spans`, `alerts`, `audit`:
+  order `samples`, `logs`, `spans`, `alerts`, `audit`, `exemplars`:
   `qualify min_commit_token with one of samples, logs, as <table>:<token>`.
 - The qualifier must equal one of the statement's signal table names exactly,
   in lower case. `Logs:`, `log:`, or a table the statement does not read is an
@@ -529,22 +567,22 @@ a silent truncation:
 
 | Budget | Default | Error when exceeded |
 |---|---|---|
-| Segments touched | fixed: 1,000,000 (`--max-segments`) | `query matched {count} segments, exceeding the limit of {max}` |
-| Distinct series | fixed: 10,000 (`--max-series`) | `query matched {count} series, exceeding the limit of {max}` |
-| Samples materialized | fixed: 10,000,000 (`--max-samples`) | `query matched {count} samples, exceeding the limit of {max}` |
-| Concurrent segment fetches | derived: `max(8, 2 x cores)` (`--promql-fetch-fanout`, or `--store-get-concurrency` for the shared object-store GET ceiling) | (not user-visible; throughput knob only) |
-| Wall-clock deadline | fixed: 11m (`--gc-max-query-duration`) | `query exceeded its deadline of {deadline}` |
-| Catalog list requests | 100,000 | `query window too wide: it would issue an estimated {estimate} catalog list requests, over the limit of {limit}; narrow the query time range and retry` |
-| Bytes scanned | unlimited (opt in via `query_defaults.max_bytes_scanned`) | `query scanned {scanned} bytes, exceeding the budget of {max}` |
-| Object-store requests | derived from the deployment's shard count and flush cadence | `query issued {requests} S3 requests, exceeding the budget of {max}`, followed by `; the catalog's unsealed tail is {tail} s, longer than the {threshold} s a catalog whose fold is keeping up can show, so the fold is behind and the tail is what the budget was spent on: check ravel_catalog_fold_last_success_timestamp_seconds before raising the budget` when the refusal was caused by a lagging fold (see "Segment admission" in [the query engine reference](../query-engine.md)) |
+| Segments touched | fixed: 1,000,000 <!-- pin: server:--max-segments --> (`--max-segments`) | `query matched {count} segments, exceeding the limit of {max}` |
+| Distinct series | fixed: 10,000 <!-- pin: server:--max-series --> (`--max-series`) | `query matched {count} series, exceeding the limit of {max}` |
+| Samples materialized | fixed: 10,000,000 <!-- pin: server:--max-samples --> (`--max-samples`) | `query matched {count} samples, exceeding the limit of {max}` |
+| Concurrent segment fetches | derived: `max(8, 2 x cores)` (`--promql-fetch-fanout`, or `--store-get-concurrency` for the shared object-store GET ceiling) <!-- pin-allow: derived: max(8, 2 x cores) --> | (not user-visible; throughput knob only) |
+| Wall-clock deadline | fixed: 11m <!-- pin: server:--gc-max-query-duration --> (`--gc-max-query-duration`) | `query exceeded its deadline of {deadline}` |
+| Catalog list requests | 100,000 <!-- pin: const:catalog.max_list_requests --> | `query window too wide: it would issue an estimated {estimate} catalog list requests, over the limit of {limit}; narrow the query time range and retry` |
+| Bytes scanned | unlimited (opt in via `query_defaults.max_bytes_scanned`) <!-- pin-allow: no manifest key: query_defaults.max_bytes_scanned is unlimited unless set --> | `query scanned {scanned} bytes, exceeding the budget of {max}` |
+| Object-store requests | derived from the deployment's shard count and flush cadence <!-- pin-allow: derived: ravel_query::derive_max_s3_requests_for from shards, flush cadence and seal margin --> | `query issued {requests} S3 requests, exceeding the budget of {max}`, followed by `; the catalog's unsealed tail is {tail} s, longer than the {threshold} s a catalog whose fold is keeping up can show, so the fold is behind and the tail is what the budget was spent on: check ravel_catalog_fold_last_success_timestamp_seconds before raising the budget` when the refusal was caused by a lagging fold (see "Segment admission" in [the query engine reference](../query-engine.md)) |
 
 `timeout` lowers the deadline per request. It takes Prometheus duration syntax
 like `30s`/`5m`, or bare float seconds. It cannot raise the deadline above the
 configured default of the server.
 
 SQL queries have one more bound: a per-query byte ceiling on the DataFusion
-memory pool. The default is 50% of the memory of the host, which is the whole
-SQL share of the tenant (~15 GiB on a 30 GB host). See
+memory pool. The default is 50% <!-- pin-allow: derived: 50% of the host memory --> of the memory of the host, which is the whole
+SQL share of the tenant (~15 GiB on a 30 GiB host). See
 [Operator-configurable budgets](#operator-configurable-budgets-server-flags).
 A query that exceeds it gets an HTTP 422 `execution` error that names the
 pool, never a truncated result.
@@ -565,21 +603,21 @@ the two SQL ceilings follow memory (shares of `MemTotal`, capped by the
 cgroup memory limit in a container), and the segment, series and sample caps
 are fixed on every host. Ravel uses a nonzero flag value verbatim, with one
 exception: it clamps the per-query SQL pool to an explicit per-tenant ceiling
-that is set below it. The "Reference host" column is what a 16-core, 30 GB
+that is set below it. The "Reference host" column is what a 16-core, 30 GiB
 host resolves to.
 
 | Flag | Sets | Default (unset) | Reference host |
 |---|---|---|---|
-| `--fetch-concurrency <N>` | legacy: sets the three rows below together (source `legacy-flag`) | derived: `max(8, 2 x cores)` | 32 |
-| `--store-get-concurrency <N>` | the process-wide object-store GET ceiling, one `GetLimiter` that every fetcher and engine in the process shares | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint | 32 |
-| `--sql-partition-count <N>` | the SQL scan partition count, DataFusion `target_partitions` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint | 32 |
-| `--sql-aggregate-partition-count <N>` | the partition count of an exact-typed aggregate statement over `logs` sent to `/api/v1/sql` | derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the `--sql-partition-count` value on any other core count, or when that flag or `--fetch-concurrency` is set | 64 (32 on a loopback store) |
-| `--promql-fetch-fanout <N>` | the PromQL/analytics per-query segment fetch fan-out, per selector | derived: `max(8, 2 x cores)` | 32 |
-| `--max-segments <N>` | segments one query fans out over | fixed: 1,000,000 (host-independent) | 1,000,000 |
-| `--max-series <N>` | distinct series per query | fixed: 10,000 (host-independent) | 10,000 |
-| `--max-samples <N>` | samples per query, and the selector-cache cap derived from it | fixed: 10,000,000 (host-independent) | 10,000,000 |
-| `--sql-max-query-bytes <BYTES>` | the per-query SQL memory pool | derived: 50% of MemTotal, the tenant's share (256 MiB if unknown) | 16,106,127,360 |
-| `--sql-tenant-max-bytes <BYTES>` | the per-tenant SQL memory ceiling | derived: 50% of MemTotal (1 GiB if unknown) | 16,106,127,360 |
+| `--fetch-concurrency <N>` | legacy: sets the three rows below together (source `legacy-flag`) | derived: `max(8, 2 x cores)` <!-- pin-allow: derived: max(8, 2 x cores) --> | 32 |
+| `--store-get-concurrency <N>` | the process-wide object-store GET ceiling, one `GetLimiter` that every fetcher and engine in the process shares | derived: `max(8, 2 x cores)`, capped at 64 on a loopback store endpoint <!-- pin-allow: derived: max(8, 2 x cores), capped at 64 on a loopback store endpoint --> | 32 |
+| `--sql-partition-count <N>` | the SQL scan partition count, DataFusion `target_partitions` | derived: `max(8, 2 x cores)`, capped at 32 on a loopback store endpoint <!-- pin-allow: derived: max(8, 2 x cores), capped at 32 on a loopback store endpoint --> | 32 |
+| `--sql-aggregate-partition-count <N>` | the partition count of an exact-typed aggregate statement over `logs` sent to `/api/v1/sql` | derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the `--sql-partition-count` value on any other core count, or when that flag or `--fetch-concurrency` is set <!-- pin-allow: derived: 64 on exactly 16 cores, capped at 32 on a loopback store endpoint; the --sql-partition-count value on any other core count, or when that flag or --fetch-concurrency is set --> | 64 (32 on a loopback store) |
+| `--promql-fetch-fanout <N>` | the PromQL/analytics per-query segment fetch fan-out, per selector | derived: `max(8, 2 x cores)` <!-- pin-allow: derived: max(8, 2 x cores) --> | 32 |
+| `--max-segments <N>` | segments one query fans out over | fixed: 1,000,000 <!-- pin: server:--max-segments --> (host-independent) | 1,000,000 |
+| `--max-series <N>` | distinct series per query | fixed: 10,000 <!-- pin: server:--max-series --> (host-independent) | 10,000 |
+| `--max-samples <N>` | samples per query, and the selector-cache cap derived from it | fixed: 10,000,000 <!-- pin: server:--max-samples --> (host-independent) | 10,000,000 |
+| `--sql-max-query-bytes <BYTES>` | the per-query SQL memory pool | derived: 50% of MemTotal, the tenant's share (256 MiB if unknown) <!-- pin-allow: derived: 50% of MemTotal, the tenant's share --> | 16,106,127,360 |
+| `--sql-tenant-max-bytes <BYTES>` | the per-tenant SQL memory ceiling | derived: 50% of MemTotal (1 GiB if unknown) <!-- pin-allow: derived: 50% of MemTotal --> | 16,106,127,360 |
 
 Two combinations fail startup:
 
@@ -646,7 +684,7 @@ When you omit it, Ravel derives it from `--shards` and the flush cadence.
 
 `--gc-max-query-duration` sets the wall-clock deadline that the engine
 enforces. Unset, it is a fixed **11 minutes** on every host. It must be **`<=`** the
-durable `sys/gc.max_query_duration` of the tenant (default 1h), which the
+durable `sys/gc.max_query_duration` of the tenant (default 1h<!-- pin: const:gc.max_query_duration -->), which the
 derived value satisfies. Ravel **rejects a higher value at startup** with a
 hard error and does not clamp it. If you need a longer engine deadline, raise
 `sys/gc.max_query_duration` first (`ravel-cli gc-config set`).
@@ -669,17 +707,20 @@ issues (100,000 by default):
 
 ## SQL queries
 
-`POST /api/v1/sql` serves five tables from one endpoint:
+`POST /api/v1/sql` serves six signal tables from one endpoint:
 
 - `samples` (metrics)
 - `logs`
 - `spans` (traces)
 - `alerts` (alert state transitions)
 - `audit` (audit records)
+- `exemplars` (the exemplars stored with metrics, one row each; the
+  [query engine reference](../query-engine.md#sql-over-exemplars-the-exemplars-table-adr-5697)
+  lists its columns)
 
 The server parses the `FROM` clause of the query before it plans, and
 registers only the tables the query names. A query can join two or more of
-the five, for example `samples` and `logs` on their timestamps:
+the six, for example `samples` and `logs` on their timestamps:
 
 ```sql
 SELECT samples.ts, samples.value, logs.body
@@ -688,10 +729,10 @@ ORDER BY samples.ts
 ```
 
 The request body, auth, window (`start`/`end`), and `min_commit_token`
-handling are the same for all five tables. ES|QL reads one of the five per
-query. Flight SQL, a gRPC service on `--listen-grpc` in the published image,
-serves the same tables to ad-hoc statements; it answers prepared statements
-with `unimplemented`.
+handling are the same for all six tables. ES|QL reads `logs` only. Flight SQL,
+a gRPC service on `--listen-grpc` in the published image, serves the same
+tables to ad-hoc statements; it answers prepared statements with
+`unimplemented`.
 
 ### Joins across tables
 
@@ -740,25 +781,29 @@ for the full conditions).
 ### Parquet tables
 
 The same endpoint also serves the Parquet tables of the tenant. A query can
-join Parquet tables with each other and with any of the five, over this
-endpoint and Flight SQL. Ravel reads the Parquet manifests first, then one
-snapshot of each of the five the query names.
+join Parquet tables with each other and with any of the six signal tables, over
+this endpoint and Flight SQL. Ravel reads the Parquet manifests first, then one
+snapshot of each signal table the query names.
+
+A Parquet table called `exemplars` can exist from before Ravel had a signal
+table of that name. A query that names `exemplars` is then refused, with an
+HTTP 400 or `INVALID_ARGUMENT` over Flight SQL, and reads neither table.
+`DROP TABLE exemplars` removes the Parquet table, and the name then reads the
+signal table.
 
 Three checks compare the query's total reads, Parquet and signal together,
 against its budgets:
 
-- the `max_s3_requests` check made as each of the five resolves, which counts the Parquet manifest reads;
+- the `max_s3_requests` check made as each signal table resolves, which counts the Parquet manifest reads;
 - the Parquet reader's `max_s3_requests` and `max_bytes_scanned` check before each Parquet read;
-- the `samples` scan's check of both as it fetches.
+- each signal table scan's check of both as it fetches.
 
-The `logs`, `spans`, `alerts` and `audit` scans check neither budget while
-they read, so a query over them is refused only by one of those three checks.
-
-A `min_commit_token` bounds the five only. Qualified with a Parquet table's
+A `min_commit_token` bounds the signal tables only. Qualified with a Parquet table's
 name it is an HTTP 400. On a query that names only Parquet tables, any token
 is a 400 over HTTP and `INVALID_ARGUMENT` over Flight SQL.
 
-A row window filters the rows of the five and leaves the Parquet rows whole.
+A row window filters the rows of the signal tables and leaves the Parquet rows
+whole.
 Beside a Parquet table, a `samples` filter on `__name__` does not prune
 segments by metric name: the `samples` scan reads every segment in the
 window.
@@ -1098,7 +1143,8 @@ entry into a typed attribute column of the same-named type (`str`/`i64`/`bool`/
 - A key that starts with `__ravel_` (case-sensitive) is rejected, and
   nothing is written. That prefix is reserved for Ravel's own synthetic
   columns. A stored tenant record that already declares `__ravel_` keys
-  keeps them.
+  keeps them, except a key that starts with `__ravel_body:`, which resolves
+  to no column.
 
 **Queries do not see a new declaration instantly.** A `set` is durable at
 once, but a query-serving process resolves it behind a **staleness horizon**

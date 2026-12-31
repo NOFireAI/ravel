@@ -3,7 +3,7 @@
 //! store with an injected clock:
 //!
 //!   - `init` adopts the one RSEG 7 object at the baseline;
-//!   - `activate` moves RSEG to the drill version N+1 with the attestation and a
+//!   - `activate` moves RSEG to version N+1 (RSEG 8) with the attestation and a
 //!     completed fence walk;
 //!   - `migrate` re-encodes the object at N+1. The query snapshot over the hour
 //!     (`Catalog::resolve`) then names only the N+1 part, which decodes to the
@@ -49,8 +49,8 @@ use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_proto::sys::v1::{self as sysproto, CompatFamily};
 use ravel_segment::{
-    IngestBounds, ReaderLimits, SegmentIdentity, SegmentWriter, SeriesInput, VERSION_DRILL,
-    VERSION_V7, open_from_full,
+    IngestBounds, ReaderLimits, SegmentIdentity, SegmentWriter, SeriesInput, VERSION_V7,
+    VERSION_V8, open_from_full,
 };
 use ravel_types::{
     Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash, TenantId, TimeRange,
@@ -99,8 +99,8 @@ fn hash() -> TenantHash {
     tenant().hash()
 }
 
-fn drill() -> u32 {
-    u32::from(VERSION_DRILL)
+fn v8() -> u32 {
+    u32::from(VERSION_V8)
 }
 
 /// The instant the seed object's single sample carries, inside [`HOUR`].
@@ -243,7 +243,7 @@ async fn certify_at(store: &dyn ObjectStoreBackend, now_ns: i64) -> CertifyRepor
         &compat_keys(),
         now_ns,
         FAMILY_RSEG,
-        drill(),
+        v8(),
         timings(),
         None,
     )
@@ -332,16 +332,16 @@ async fn compat_init_activate_migrate_certify_verify() {
         init.census
     );
 
-    // Stage 2: activate RSEG to the drill version N+1 with the operator
+    // Stage 2: activate RSEG to version N+1 (RSEG 8) with the operator
     // attestation. The fence walk completes and raises the bucket's fence.
     let report = activate(
         store.as_ref(),
         Some(&compat_keys()),
         clock.as_ref(),
-        &WritableVersions::current().with_family(FAMILY_RSEG, vec![u32::from(VERSION_V7), drill()]),
+        &WritableVersions::current().with_family(FAMILY_RSEG, vec![u32::from(VERSION_V7), v8()]),
         &ActivateRequest {
             family: FAMILY_RSEG.to_string(),
-            version: drill(),
+            version: v8(),
             activated_by: "e2e".to_string(),
             writer_roles_can_read_compat: true,
             alert_rule_tenants: Vec::new(),
@@ -351,7 +351,7 @@ async fn compat_init_activate_migrate_certify_verify() {
     )
     .await
     .expect("activate");
-    assert_eq!(report.active_write_version, drill());
+    assert_eq!(report.active_write_version, v8());
     assert!(report.walk.complete, "{:?}", report.walk);
 
     // Stage 3: migrate the v7 object to the active version N+1. Exact
@@ -368,7 +368,7 @@ async fn compat_init_activate_migrate_certify_verify() {
         hash(),
         Signal::Metrics,
         FAMILY_RSEG,
-        drill(),
+        v8(),
         SHARD + 1,
         MigrateBudget::unlimited(),
         "e2e migrate",
@@ -395,11 +395,7 @@ async fn compat_init_activate_migrate_certify_verify() {
             .data;
         let rec = record::decode_compaction(&bytes).expect("decode");
         for part in &rec.parts {
-            assert_eq!(
-                part.segment_format_version,
-                drill(),
-                "part at N+1: {part:?}"
-            );
+            assert_eq!(part.segment_format_version, v8(), "part at N+1: {part:?}");
             migrated_sample_count += part.sample_count;
             migrated_series_count += part.series_count;
             found = true;
@@ -430,7 +426,7 @@ async fn compat_init_activate_migrate_certify_verify() {
         open_from_full(&part, ReaderLimits::default())
             .expect("open part")
             .version,
-        VERSION_DRILL,
+        VERSION_V8,
         "the live part's trailer is N+1"
     );
     assert_eq!(
@@ -541,13 +537,13 @@ async fn compat_init_activate_migrate_certify_verify() {
     assert!(
         matches!(
             report,
-            CertifyReport::Certified { version, member_count: 1, .. } if version == drill()
+            CertifyReport::Certified { version, member_count: 1, .. } if version == v8()
         ),
         "certify writes the certificate at N+1 over the one part: {report:?}"
     );
     let entry = rseg_entry(store.as_ref()).await;
     let certificate = entry.certificate.as_ref().expect("certificate recorded");
-    assert_eq!(certificate.version, drill());
+    assert_eq!(certificate.version, v8());
     assert_eq!(certificate.certified_unix_ns, now);
     assert!(!entry.contradicted);
 
@@ -612,10 +608,10 @@ async fn with_only_born_fenced_buckets_the_activation_term_sets_the_time_gate() 
         store.as_ref(),
         Some(&compat_keys()),
         clock.as_ref(),
-        &WritableVersions::current().with_family(FAMILY_RSEG, vec![u32::from(VERSION_V7), drill()]),
+        &WritableVersions::current().with_family(FAMILY_RSEG, vec![u32::from(VERSION_V7), v8()]),
         &ActivateRequest {
             family: FAMILY_RSEG.to_string(),
-            version: drill(),
+            version: v8(),
             activated_by: "e2e".to_string(),
             writer_roles_can_read_compat: true,
             alert_rule_tenants: Vec::new(),

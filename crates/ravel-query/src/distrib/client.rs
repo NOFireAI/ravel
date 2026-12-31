@@ -620,6 +620,7 @@ mod tests {
 
     fn series_soa() -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([1u8; 16]),
             labels: label_set(),
             timestamps: vec![10, 20, 30],
@@ -698,6 +699,7 @@ mod tests {
     fn malformed_series_frame_is_typed_codec_error() {
         let bad = pb::FetchResponse {
             frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+                temporality: pb::Temporality::Cumulative as i32,
                 series_id: vec![0u8; 15],
                 labels: vec![pb::Label {
                     name: "__name__".to_string(),
@@ -748,6 +750,7 @@ mod tests {
         use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint};
 
         FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([2u8; 16]),
             labels: label_set(),
             timestamps: vec![10, 20],
@@ -860,6 +863,7 @@ mod tests {
         let soa = series_soa();
         let bad_series = pb::FetchResponse {
             frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+                temporality: pb::Temporality::Cumulative as i32,
                 series_id: vec![0u8; 15],
                 labels: Vec::new(),
                 runs: Vec::new(),
@@ -879,6 +883,7 @@ mod tests {
         let hs = histogram_series();
         let bad_hist_id = pb::FetchResponse {
             frame: Some(pb::fetch_response::Frame::Hist(pb::HistogramFrame {
+                temporality: pb::Temporality::Cumulative as i32,
                 series_id: vec![0u8; 15],
                 ..codec::encode_histogram_frame(&hs)
             })),

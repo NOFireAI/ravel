@@ -1,0 +1,18 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 16880927c5e296852bed5a1b09e06a00e9d27089592aa5f517a3d00e6110e562 # shrinks to text = "{\"\\u0061\":{\"\\u0062\":-10000000000000000,\"\\u0061\":{\"\\u0061\":\"\"\n\t\r ,\"\\u0061\":\"\"}}}", at = Index(5137067969893799185), byte = 123, path = ["a", "b"]
+cc 270777ca737ae821ac68ae239d7d9f344af5a379968c2d37bc6bd076039e4575 # shrinks to before = "", text = "{\"\\u00e9\\u000a\":{\"\\u0069\\u0064\":\"\"}}", after = "", path = ["é\n", "id"]
+cc 2dac71dcbbccf61206f739f1f4ce4fd7a76177791a0264219dc2e2c48dcd0bb8 # shrinks to text = "{\n\t\r \n\t\r \"\\u0061\":{\"\\u0061\":\"😀\",\"\\u00e9\\u000a\":true}}", at = Index(3952873730080618204), byte = 48, path = ["é\n"]
+cc 3c1256d3a287c3c7068d6409e3580c4c865b3c8099f97115c3342f2fee23e110 # shrinks to before = "", text = "{\"\\u0061\":{\"\\u0069\\u0064\":true}}", after = "", path = ["id"]
+cc 4e9ac636bbad869c63b65e296fe10219d07520d9ae0c9046bbc345f97e4fc6b9 # shrinks to text = "{ \"\\u0061\":{\"\\u0061\":0,\"\\u0061\":9223372036854775805},\"\\u0069\\u0064\":{\"\\u0061\":\"\",\"\\u00e9\\u000a\":{\"\\u0061\":\"\", \"\\u0061\":\"\"},\"\\u0061\":{\"\\u0061\":\"\"},\"\\u0069\\u0064\":{\"\\u0061\":\"\"}},\"\\u0061\":{\"\\u0061\":\"\",\"\\u0061\":\"\\u000a\\u0022\",\"\\u0061\":{\"\\u0061\":\"\\u002f\\u000a\\/\"},\"\\u0061\":\"\"}}", at = Index(203456736107090643), byte = 32, path = ["id", "a"]
+cc 55ff3733dd1592ac4e9a3552ea78c791b045083c1de33b2f8f63986f3857237d # shrinks to text = "{\"\\u0061\":{\"\\u0062\":false,\"\\u0069d\":{\"\\u0061\":\"a\\u0061\"},\"b\":\"i\\u0064\"} }", at = Index(6822768356029560187), byte = 32, path = ["a", "b"]
+cc 897bcae7fbf410c988d723ad850194aa06d717a31460d468ac5de4a7370d35cd # shrinks to before = "", text = "{\"\\u00e9\\u000a\":{},\"\\u0061\":{\"\\u0069\\u0064\":true}}", after = "", path = ["é\n", "id"]
+cc 9bb8c98fbe7a8d16abd8a7cb486a242a7fefaae5863cf5dc8753ab121fdcd041 # shrinks to text = "{\"\":{\"\\u0069\\u0064\":true,\"\\u0061\":{\"\\u0061\":9223372036854775805}}}", at = Index(6707906935894382406), path = ["", "id"]
+cc eb056dd6aedcb9716cae88f064db80f996a29d6c98aa415e1fd4e012d422f62c # shrinks to bytes = [56, 99], path = ["a"]
+cc ed132084290baf68923f9317f4f0273179cd7b0452cedee583c2ccdff192e4c1 # shrinks to before = "", text = "{\"\\u0069\\u0064\":{\"\\u0069\\u0064\":9223372036854775808}}", after = "", path = ["id", "id"]
+cc 978336787cb9af425e8b31e0d63c4d6ad9fe571193be82f511aaa9aeaa2b2806 # shrinks to before = "", text = "{\"\\u0069\\u0064\":{\"\\u0061\":\"\",\"\\u0061\":\"\\ud800\\udc00\"}}", paths = [["id", "a"]]
+cc ee26953ec8eb2abe7548c03e0654856eda7fe1ad6265688ef93c1cdf3cb5ae8f # shrinks to keys = [("+", "", 0)]

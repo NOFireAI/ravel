@@ -4,9 +4,9 @@
 //!
 //! Three flipped lines, one per claim this file pins:
 //!
-//! - `crates/ravel-query/src/engine.rs`'s `resolve_bounded` computes
+//! - `crates/ravel-query/src/engine.rs`'s `resolve_unadmitted` computes
 //!   `fold_lag` from the origins the resolve produced and returns it in
-//!   `ResolvedBounded`. Replace that call with `FoldLag::Healthy` (the pre-fix
+//!   `UnadmittedResolve`. Replace that call with `FoldLag::Healthy` (the pre-fix
 //!   behavior: no refusal ever named the tail) and
 //!   `budget_refusal_during_fold_lag_names_the_unsealed_tail` fails with
 //!   `left: Healthy, right: Lagging { unsealed_tail: 19800s,

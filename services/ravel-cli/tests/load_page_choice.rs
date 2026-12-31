@@ -197,7 +197,12 @@ fn column_kinds(data: &[u8]) -> BTreeMap<u32, Kind> {
     .map(|c| (c, Kind::I64))
     .chain([COL_SEVERITY_TEXT, COL_BODY].map(|c| (c, Kind::Str)))
     .collect();
-    let dir = FieldDir::decode(&section(data, kind::FIELD_DIR), u64::MAX).expect("FIELD_DIR");
+    let dir = FieldDir::decode(
+        &section(data, kind::FIELD_DIR),
+        u64::MAX,
+        footer::open(data).expect("footer").version,
+    )
+    .expect("FIELD_DIR");
     for e in dir.entries() {
         let k = match e.ty {
             FieldType::I64 => Kind::I64,

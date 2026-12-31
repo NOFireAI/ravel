@@ -128,6 +128,7 @@ fn clone_hist_inputs(inputs: &[SeriesInputV3]) -> Vec<SeriesInputV3> {
         .map(|s| SeriesInputV3 {
             series_id: s.series_id,
             labels: s.labels.clone(),
+            value_kind: s.value_kind,
             values: s.values.clone(),
         })
         .collect()

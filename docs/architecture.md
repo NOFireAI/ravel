@@ -88,9 +88,11 @@ Write payloads normalise to the shape that OTLP produces and enter the same
 router call, so there is no second flush or commit path.
 
 The query surfaces are the Prometheus-compatible `/api/v1/*` routes,
-`POST /api/v1/sql`, the `GET /api/traces/<trace_id>` lookup and the two
-Tempo-compatible trace routes, `GET /tempo/api/v2/traces/<trace_id>` and
-`GET /tempo/api/traces/<trace_id>` (all behind the `sql` cargo feature),
+`POST /api/v1/sql`, the `GET /api/traces/<trace_id>` lookup and the
+Tempo-compatible routes for a trace (`GET /tempo/api/v2/traces/<trace_id>` and
+`GET /tempo/api/traces/<trace_id>`), for search (`GET /tempo/api/search`) and
+for tag values (`GET /tempo/api/v2/search/tag/<tag>/values`), all behind the
+`sql` cargo feature,
 Flight SQL (`flight-sql`), `POST /api/v1/esql` (`esql`),
 `POST /api/v1/analytics`, and the MCP server at `POST /mcp` (`mcp`, with
 `--mcp`). The Prometheus-compatible routes also serve the
@@ -614,7 +616,8 @@ the cluster status route on `--admin-listener`, which is unset by default
 routes. Those name no process id and no fragment endpoint, and `/metrics` names
 a tenant hash only under `--metrics-tenant-labels`. The cluster status answer
 names all three: process ids, the fragment endpoints of query workers, and
-tenant hashes. Its boundary is network placement: whoever can reach the
+tenant hashes. It also shows the release each process reports and the address
+set with `--advertise-address` (ADR-5812). Its boundary is network placement: whoever can reach the
 address can read it. The route is mounted on no other listener, and its handler
 holds no object-store handle, so it can neither read nor change stored data.
 The [deployment guide](guides/operations/deployment.md#the-admin-listener)

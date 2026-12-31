@@ -24,6 +24,7 @@ source constant).
 
 import argparse
 import collections
+import fractions
 import os
 import re
 import shlex
@@ -60,7 +61,7 @@ def classify(rel):
     """Return the scope of a repo-relative (posix) markdown path, or None.
 
     A file that matches no scope is not checked by the prose rules; the global
-    rules (ORPHAN, SVG, ADRINDEX, ADRLINK) reach it through their own file sets.
+    rules (ORPHAN, SVG, ADRINDEX, ADRLINK, PIN) reach it through their own file sets.
     """
     if rel == "CHANGELOG.md":
         # A changelog entry naming the decision or the issue behind a shipped
@@ -391,6 +392,7 @@ class Repo:
         self.svg_referenced = set()   # svg rel paths referenced by some markdown
         self.svg_user_referenced = set()  # the subset a user page embeds
         self.adrlink_summary = ""     # set by check_adrlink, printed by run
+        self.pin_summary = ""         # set by check_pin, printed by run
         self.link_graph = collections.defaultdict(set)  # md rel -> set(md rel reachable)
 
     def read(self, rel):
@@ -463,6 +465,10 @@ def analyze_markdown(rel, repo):
         if scope is not None:
             for is_img, target in _LINK_RE.findall(line):
                 _link_and_anchor(rel, src_dir, is_img, target, scope, repo, findings)
+
+        # A pin marker is not shown to the reader, and its reason may name an
+        # issue or a source constant.
+        line = _PIN_COMMENT_RE.sub("", line)
 
         # Scope-gated prose rules. A generated table's vocabulary is the
         # code's vocabulary, held to the same posture as its citations: the
@@ -1247,7 +1253,7 @@ def check_adrindex(repo):
 
 # The number of declared links the tree holds. Raise it when links are added;
 # a drop below it means the rule stopped reading them.
-ADRLINK_PAIR_FLOOR = 267
+ADRLINK_PAIR_FLOOR = 268
 
 # ADR-2023's status cell is frozen by owner ruling (ADR-5696, frozen row
 # amendment). Only the names of its Amended-by line are exempt.
@@ -1283,6 +1289,10 @@ _ADR_PROSE_LINK_RE = re.compile(
 _ADR_NEGATED_RE = re.compile(
     r"\b(?:not|never|no longer|nor)(?:\s+(?:yet|been|being|itself|formally))*\s+$", re.I)
 _ADR_NEGATED_GAP_RE = re.compile(r"\s(?:not|never)\s+by\s*$", re.I)
+# A later object the sentence denies: ", not by ADR-0052", "but not ADR-0052".
+_ADR_DENIED_OBJECT_RE = re.compile(r"\b(?:not|never|nor)(?:\s+by)?\s*\[?$", re.I)
+# What stands between two members of one list of records.
+_ADR_LIST_GAP_RE = re.compile(r"[\s,\]]*(?:(?:and|or)\s+)?\[?", re.I)
 _ADR_PROSE_KINDS = ("Amends", "Supersedes", "Amended-by", "Superseded-by")
 # Where the object of the verb ends inside its sentence.
 _ADR_OBJECT_END_RE = re.compile(
@@ -1348,15 +1358,29 @@ def _adr_verb_object(segment, num_re):
         segment = segment[:stop.start()]
     numbers = []
     depth = 0
+    last = 0
+    denied = False
+    outer = []  # the denial in force outside each open parenthesis
     for m in re.finditer(r"[()]|" + num_re.pattern, segment):
         if m.group(0) == "(":
             depth += 1
+            outer.append(denied)
         elif m.group(0) == ")":
             depth -= 1
             if depth < 0:
                 break
-        elif depth == 0 or not numbers:
-            numbers.append(m.group(1))
+            denied = outer.pop()
+        else:
+            # "amended by ADR-0051, not by ADR-0052 or ADR-0053" names one
+            # amender: a denial holds for the rest of its list.
+            gap = segment[last:m.start()]
+            if _ADR_DENIED_OBJECT_RE.search(gap):
+                denied = True
+            elif not _ADR_LIST_GAP_RE.fullmatch(gap):
+                denied = False
+            if not denied and (depth == 0 or not numbers):
+                numbers.append(m.group(1))
+        last = m.end()
     return numbers
 
 
@@ -1514,6 +1538,474 @@ def check_adrlink(repo):
 
 
 # --------------------------------------------------------------------------
+# PIN
+# --------------------------------------------------------------------------
+
+# The number of pin markers the tree holds. Raise it when pins are added; a
+# drop below it means the rule stopped reading them.
+PIN_FLOOR = 514
+
+# The number of allow markers the tree holds, exactly. An allow skips the
+# check, so adding one fails here until this number moves with it, where a
+# reviewer sees it; removing one fails the same way, so the number cannot
+# drift above the tree and let a later allow in unseen. None turns it off.
+PIN_ALLOW_CEILING = 188
+
+PIN_MANIFESTS = (
+    "docs/reference/ravel-server-defaults.tsv",
+    "docs/reference/ravel-cli-defaults.tsv",
+    "docs/reference/ravel-operator-defaults.tsv",
+    "docs/reference/ravel-mcp-defaults.tsv",
+    "docs/reference/ravel-sql-defaults.tsv",
+)
+_PIN_DOCS = frozenset({
+    "docs/consistency-model.md",
+    "docs/ingest.md",
+    "docs/catalog-and-mvcc.md",
+    "docs/deletion-and-gc.md",
+    "docs/query-engine.md",
+    "docs/object-store-contract.md",
+    "docs/reference/mcp.md",
+})
+_PIN_UNITS = ("ns", "bytes", "count", "ppm", "text")
+
+# Words between "default" and its number, the number included.
+_PIN_WORDS = 6
+
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_PIN_COMMENT_RE = re.compile(r"<!--\s*pin(?=[-:\s]).*?-->", re.S | re.I)
+_PIN_MARKER_RE = re.compile(r"<!--[ \t]*(pin|pin-allow):[ \t]*([^\n]*?)[ \t]*-->")
+_PIN_CODE_SPAN_RE = re.compile(r"(?<!`)`([^`]+)`(?!`)")
+_PIN_LINK_TARGET_RE = re.compile(r"(?<=\])\([^()\s]*\)")
+
+_PIN_DEFAULT_RE = re.compile(r"(?<![\w:.-])defaults?(?![\w-]|::|\()", re.I)
+_PIN_NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+# A number, also one with a leading minus after a blank, a backtick or an
+# opening parenthesis (`default -1`) or with no digit before its point
+# (`default .5`).
+_PIN_NUMBER_RE = re.compile(
+    r"(?:(?<![\w.,#^/-])(?<!ADR )|(?<=[\s`(])-)(?:%s)|(?:(?<![\w.,#^/-])|(?<=[\s`(])-)\.\d+"
+    % _PIN_NUMBER)
+_PIN_DOTTED_RE = re.compile(r"\d+(?:\.\d+){2,}")
+_PIN_SENTENCE_END_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)[.!?][\"')*_`]*(?=\s|$)")
+
+_PIN_SECOND = 10 ** 9
+_PIN_DURATIONS = {
+    unit: scale
+    for scale, units in (
+        (1, "ns"), (10 ** 3, "us"), (10 ** 6, "ms"),
+        (_PIN_SECOND, "s sec secs second seconds"),
+        (60 * _PIN_SECOND, "m min minute minutes"),
+        (3600 * _PIN_SECOND, "h hour hours"),
+        (86400 * _PIN_SECOND, "d day days"))
+    for unit in units.split()
+}
+_PIN_SIZES = {
+    "byte": 1, "bytes": 1,
+    "kB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3,
+    "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3,
+}
+_PIN_SIZE_TWIN = {"kB": "KiB", "MB": "MiB", "GB": "GiB",
+                  "KiB": "kB", "MiB": "MB", "GiB": "GB"}
+_PIN_PPM = {"%": 10000, "percent": 10000, "ppm": 1}
+_PIN_UNIT_RE = re.compile(
+    r"(?:\s?|-)(%s)(?!\w)" % "|".join(
+        sorted((*_PIN_DURATIONS, *_PIN_SIZES, *_PIN_PPM), key=len, reverse=True)))
+_PIN_COMPOUND_RE = re.compile(
+    r"\s?(%s)\s?(%s)(?![A-Za-z_])" % (
+        _PIN_NUMBER, "|".join(sorted(_PIN_DURATIONS, key=len, reverse=True))))
+
+# What an allow's reason starts with. A class is followed by a colon and what
+# it names; "example value" may stand alone.
+PIN_ALLOW_CLASSES = (
+    "no manifest key", "derived", "not a default of this system", "no default",
+    "historical", "disputed", "example value")
+_PIN_ALLOW_REASON_RE = re.compile(
+    r"(?:%s):\s*\S|example value$" % "|".join(map(re.escape, PIN_ALLOW_CLASSES)))
+
+# The length one unit of a count key stands for, when its name ends in one.
+_PIN_COUNT_SUFFIXES = (("hours", 3600 * _PIN_SECOND), ("days", 86400 * _PIN_SECOND))
+
+# What a bare number means beside a flag whose name ends in a unit.
+_PIN_FLAG_SUFFIXES = {
+    "ns": (("-secs", _PIN_SECOND), ("-ms", 10 ** 6)),
+    "bytes": (("-bytes", 1), ("-mb", 1000 ** 2), ("-mib", 1024 ** 2)),
+}
+
+# What may stand between a figure and its marker.
+_PIN_GAP = r"[\s`*_)\]\"'.,;:]*"
+_PIN_GAP_RE = re.compile(_PIN_GAP)
+_PIN_GAP_COUNT_RE = re.compile(r"(?:[\s-]?[A-Za-z]+)?" + _PIN_GAP)
+_PIN_GAP_RATE_RE = re.compile(r"(?:/s|\s+per\s+second)?" + _PIN_GAP)
+
+PinFigure = collections.namedtuple("PinFigure", ["start", "end", "kind", "value", "unit", "number"])
+
+
+def in_pin_scope(rel):
+    return (rel.startswith("docs/guides/") and rel.endswith(".md")) or rel in _PIN_DOCS
+
+
+def load_pin_manifest(rel):
+    """Return (key -> (unit, value), error); the error is None on success."""
+    try:
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return {}, f"cannot read the manifest: {type(exc).__name__}"
+    if not lines or lines[0] != "key\tvalue\tunit\tsource":
+        return {}, "the manifest header is not key, value, unit, source"
+    out = {}
+    for lineno, line in enumerate(lines[1:], start=2):
+        cells = line.split("\t")
+        if len(cells) != 4 or cells[2] not in _PIN_UNITS or cells[0] in out:
+            return {}, f"line {lineno}: unreadable manifest row"
+        key, value, unit, _ = cells
+        if unit != "text":
+            if not re.fullmatch(r"\d+", value):
+                return {}, f"line {lineno}: {unit} value is not a whole number"
+            value = int(value)
+        out[key] = (unit, value)
+    if not out:
+        return {}, "the manifest has no rows"
+    return out, None
+
+
+def pin_figures(text):
+    """Every figure in `text`, left to right, each with its unit."""
+    out = []
+    pos = 0
+    while True:
+        m = _PIN_NUMBER_RE.search(text, pos)
+        if m is None:
+            return out
+        dotted = _PIN_DOTTED_RE.match(text, m.start())
+        if dotted:
+            pos = dotted.end()
+            continue
+        number = fractions.Fraction(m.group(0).replace(",", ""))
+        end = m.end()
+        um = _PIN_UNIT_RE.match(text, end)
+        unit = um.group(1) if um else None
+        if um is None:
+            if re.match(r"\w", text[end:end + 1]):
+                # 25h5m: the compound pattern has no word boundary after a unit.
+                um = _PIN_COMPOUND_RE.match(text, m.start())
+                unit = um.group(2) if um else None
+            if um is None:
+                if not re.match(r"\w", text[end:end + 1]):
+                    out.append(PinFigure(m.start(), end, "bare", number, None, number))
+                pos = end
+                continue
+        end = um.end()
+        if unit in _PIN_DURATIONS:
+            value = number * _PIN_DURATIONS[unit]
+            scale = _PIN_DURATIONS[unit]
+            while True:
+                part = _PIN_COMPOUND_RE.match(text, end)
+                if part is None or _PIN_DURATIONS[part.group(2)] >= scale:
+                    break
+                scale = _PIN_DURATIONS[part.group(2)]
+                value += fractions.Fraction(part.group(1).replace(",", "")) * scale
+                end = part.end()
+            kind = "ns"
+        elif unit in _PIN_SIZES:
+            kind, value = "bytes", number * _PIN_SIZES[unit]
+        else:
+            kind, value = "ppm", number * _PIN_PPM[unit]
+        out.append(PinFigure(m.start(), end, kind, value, unit, number))
+        pos = end
+
+
+def _pin_compare(key, unit, value, fig):
+    """Return why `fig` does not state `value`, or None when it does."""
+    want = f"the manifest has {value} {unit}"
+    if unit == "count":
+        if fig.kind == "ppm":
+            return f"a percentage beside a count; {want}"
+        if fig.kind == "bytes":
+            return f"a figure in {fig.unit} beside a count; {want}"
+        if fig.kind == "ns":
+            # A count of hours or days may be written with its unit, in any
+            # time unit that comes to the same length.
+            scale = next((s for suffix, s in _PIN_COUNT_SUFFIXES
+                          if key.lower().endswith(suffix)), None)
+            if scale is None:
+                return f"a figure in {fig.unit} beside a count; {want}"
+            return None if fig.value == value * scale else (
+                f"{fig.number} {fig.unit} is not the default; {want}")
+        return None if fig.number == value else f"{fig.number} is not the default; {want}"
+    got = fig.value
+    if fig.kind == "bare":
+        if unit == "ppm":
+            got = fig.value if key.endswith("-ppm") else fig.value * 10 ** 6
+        else:
+            scale = next((s for suffix, s in _PIN_FLAG_SUFFIXES[unit]
+                          if "--" in key and key.endswith(suffix)), None)
+            if scale is None:
+                return f"{fig.number} needs a unit; {want}"
+            got = fig.value * scale
+    elif fig.kind != unit:
+        return f"a figure in {fig.unit} beside a key in {unit}; {want}"
+    if got == value:
+        return None
+    twin = _PIN_SIZE_TWIN.get(fig.unit)
+    hint = ""
+    if twin and fig.number * _PIN_SIZES[twin] == value:
+        hint = f"; {twin} was probably meant"
+    return f"{got} {unit} is not the default; {want}{hint}"
+
+
+class _PinBlock:
+    """One paragraph or one table cell, with its markers blanked out of `text`."""
+
+    def __init__(self, raw, line):
+        self.line = line
+        self.raw = raw
+        self.markers = []  # (match, kind or None, body)
+        for m in _PIN_COMMENT_RE.finditer(raw):
+            parsed = _PIN_MARKER_RE.fullmatch(m.group(0))
+            self.markers.append((m, *(parsed.groups() if parsed else (None, ""))))
+        self.text = _COMMENT_RE.sub(self._blank, raw)
+
+    @staticmethod
+    def _blank(m):
+        return re.sub(r"[^\n]", " ", m.group(0))
+
+    def line_at(self, offset):
+        return self.line + self.raw.count("\n", 0, offset)
+
+
+def _check_pin_markers(block, manifest, add):
+    """Check every marker of a block. Returns marker start -> its figure or None."""
+    beside = {}
+    figures = pin_figures(block.text)
+    spans = [m for m in _PIN_CODE_SPAN_RE.finditer(block.raw)]
+    for m, kind, body in block.markers:
+        line = block.line_at(m.start())
+        beside[m.start()] = None
+        if any(s.start() < m.start() < s.end() for s in spans):
+            add(line, "a marker inside a code span is shown to the reader")
+            continue
+        if kind is None:
+            add(line, "unreadable marker, want 'pin: KEY' or 'pin-allow: REASON' on one line")
+            continue
+        if not body:
+            add(line, f"{kind} without a {'key' if kind == 'pin' else 'reason'}")
+            continue
+        if kind == "pin-allow" and not _PIN_ALLOW_REASON_RE.match(body):
+            add(line, "pin-allow reason starts with no known class, want one of: "
+                + ", ".join(PIN_ALLOW_CLASSES))
+            continue
+        if kind == "pin-allow":
+            continue
+        if body not in manifest:
+            add(line, f"unknown key {body}")
+            continue
+        unit, value = manifest[body]
+        if unit == "text":
+            before = [s for s in spans if s.end() <= m.start()]
+            if not before:
+                add(line, f"no code span before the pin of {body}")
+            elif before[-1].group(1) != value:
+                add(line, f"{body}: `{before[-1].group(1)}` is not the default; "
+                          f"the manifest has `{value}`")
+            continue
+        gap = _PIN_GAP_RE
+        if unit == "count":
+            gap = _PIN_GAP_COUNT_RE
+        elif unit == "bytes" and body.endswith("_per_second"):
+            gap = _PIN_GAP_RATE_RE
+        before = [f for f in figures if f.end <= m.start()]
+        fig = before[-1] if before else None
+        if fig is None or not gap.fullmatch(block.text, fig.end, m.start()):
+            add(line, f"no readable figure beside the pin of {body}")
+            continue
+        beside[m.start()] = fig
+        if block.line_at(fig.end - 1) != line:
+            add(line, f"the figure for {body} is on another line")
+            continue
+        why = _pin_compare(body, unit, value, fig)
+        if why:
+            add(line, f"{body}: {why}")
+    return beside
+
+
+def pin_prose_matches(text):
+    """Yield (default start, number start, sentence end) for each stated default.
+
+    `text` is a paragraph with its markers blanked. Two "default" words before
+    the same number are one match.
+    """
+    text = _PIN_LINK_TARGET_RE.sub(_PinBlock._blank, text)
+    out = []
+    ends = [m.end() for m in _PIN_SENTENCE_END_RE.finditer(text)] + [len(text)]
+    for m in _PIN_DEFAULT_RE.finditer(text):
+        end = next(e for e in ends if e >= m.end())
+        words = 0
+        for tok in re.finditer(r"\S+", text[m.end():end]):
+            start = m.end() + tok.start()
+            if not re.search(r"\w", tok.group(0)):
+                continue
+            words += 1
+            if words > _PIN_WORDS:
+                break
+            num = _PIN_NUMBER_RE.search(text, start, start + len(tok.group(0)))
+            if num is None or _PIN_DOTTED_RE.match(text, num.start()):
+                continue
+            if not out or out[-1][1] != num.start():
+                out.append((m.start(), num.start(), end))
+            break
+    return out
+
+
+def _check_pin_prose(block, beside, add):
+    matches = pin_prose_matches(block.text)
+    figures = pin_figures(block.text)
+    for i, (_, number, end) in enumerate(matches):
+        # A marker may stand after the full stop, with only blanks between.
+        while end < len(block.text) and block.text[end].isspace():
+            end += 1
+        if i + 1 < len(matches):
+            end = min(end, matches[i + 1][0])
+        line = block.line_at(number)
+        fig_end = next((f.end for f in figures if f.start == number), number + 1)
+        for m, kind, body in block.markers:
+            if not number < m.start() < end:
+                continue
+            if kind == "pin-allow" and block.line_at(m.start()) in (
+                    line, block.line_at(fig_end - 1)):
+                break
+            fig = beside[m.start()]
+            if kind == "pin" and fig is not None and fig.start == number:
+                break
+        else:
+            shown = block.text[number:].split(None, 1)[0].strip("`*_()[].,;:")
+            add(line, f"default {shown} has no pin or allow")
+
+
+def pin_blocks(repo, rel):
+    """Yield ("prose", block), ("row", cells, columns) or ("heading", line) for a page.
+
+    `cells` is one block per table cell and `columns` the indexes of the
+    Default columns, empty on a row that needs no marker. Fenced code and
+    generated blocks are left out.
+    """
+    lines = repo.read(rel).split("\n")
+    prose = [""] * len(lines)
+    generated = generated_block_lines(lines)
+    for lineno, line, _ in iter_prose_lines(lines):
+        if lineno not in generated:
+            prose[lineno - 1] = line
+    text = _COMMENT_RE.sub(
+        lambda m: m.group(0) if _PIN_COMMENT_RE.fullmatch(m.group(0)) else _PinBlock._blank(m),
+        "\n".join(prose))
+    lines = [re.sub(r"^\s*(?:>\s?)+", lambda m: " " * len(m.group(0)), l)
+             for l in text.split("\n")]
+
+    para, first, ordered = [], 0, None
+    i = 0
+    while i <= len(lines):
+        line = lines[i] if i < len(lines) else ""
+        stripped = line.strip()
+        item = re.match(r"(\s*)(?:([-*+])|(\d+)[.)])\s", line)
+        # Only an item numbered 1, or the sibling of an ordered item, ends a
+        # paragraph: a wrapped line may start with a number and a full stop.
+        starts_item = item is not None and (
+            item.group(2) is not None or item.group(3) == "1"
+            or (ordered is not None and len(item.group(1)) <= ordered))
+        is_table = stripped.startswith("|")
+        is_heading = _HEADING_RE.match(line) is not None
+        if para and (not stripped or starts_item or is_table or is_heading):
+            yield ("prose", _PinBlock("\n".join(para), first))
+            para = []
+        if is_heading and _PIN_COMMENT_RE.search(line):
+            yield ("heading", i + 1)
+        elif is_table:
+            end = i
+            while end < len(lines) and lines[end].strip().startswith("|"):
+                end += 1
+            rows = [_ADR_CELL_SPLIT_RE.split(r.strip().removesuffix("|"))[1:] for r in lines[i:end]]
+            has_header = len(rows) > 1 and all(re.fullmatch(r"\s*:?-+:?\s*", c) for c in rows[1])
+            columns = {n for n, c in enumerate(rows[0])
+                       if has_header and re.fullmatch(r"\W*(?:[a-z]+\s+)?default\W*(?:\(.*\))?\W*", c, re.I)}
+            for n, row in enumerate(rows):
+                cells = [_PinBlock(cell, i + 1 + n) for cell in row]
+                yield ("row", cells, columns if n > 1 else set())
+            i = end
+            continue
+        elif stripped and not is_heading:
+            if not para:
+                first = i + 1
+                ordered = len(item.group(1)) if starts_item and item.group(3) else None
+            para.append(line)
+        i += 1
+
+
+def check_pin(repo):
+    """Hold each default a document states to the generated manifests.
+
+    Sets repo.pin_summary, the line run() prints. A finding names its line: one
+    figure is one finding, so its key cannot be shared the way a tolerated
+    phrase is.
+    """
+    findings = []
+    manifest = {}
+    for rel in PIN_MANIFESTS:
+        rows, error = load_pin_manifest(rel)
+        if error:
+            findings.append(Finding(rel, "PIN", error))
+        for key in rows.keys() & manifest.keys():
+            findings.append(Finding(rel, "PIN", f"{key} is in more than one manifest"))
+        manifest.update(rows)
+    readable = not findings
+
+    pins = allows = files = 0
+    for rel in filter(in_pin_scope, repo.md_files):
+        def add(line, key, path=rel):
+            findings.append(Finding(path, "PIN", f"line {line}: {key}"))
+
+        here = pins + allows
+        for kind, item, *columns in pin_blocks(repo, rel):
+            if kind == "heading":
+                add(item, "a marker in a heading is not read")
+                continue
+            blocks = item if kind == "row" else [item]
+            kinds = [[k for _, k, _ in block.markers] for block in blocks]
+            pins += sum(k.count("pin") for k in kinds)
+            allows += sum(k.count("pin-allow") for k in kinds)
+            if not readable:
+                continue
+            for n, block in enumerate(blocks):
+                beside = _check_pin_markers(block, manifest, add)
+                # A cell outside the Default column is read as prose.
+                if kind == "prose" or n not in columns[0]:
+                    _check_pin_prose(block, beside, add)
+            # A pin counts only in the Default cell; an allow covers the row.
+            if columns and columns[0] and not any(
+                    "pin-allow" in k or ("pin" in k and n in columns[0])
+                    for n, k in enumerate(kinds)):
+                add(blocks[0].line, "the row's default has no pin or allow")
+        files += pins + allows > here
+    if pins == 0:
+        findings.append(Finding("scripts/check_docs.py", "PIN", "no pin was read"))
+    elif pins < PIN_FLOOR:
+        findings.append(Finding(
+            "scripts/check_docs.py", "PIN", f"{pins} pins, below the floor of {PIN_FLOOR}"))
+    if PIN_ALLOW_CEILING is not None and allows > PIN_ALLOW_CEILING:
+        findings.append(Finding(
+            "scripts/check_docs.py", "PIN",
+            f"{allows} allows, above the ceiling of {PIN_ALLOW_CEILING}: pin the new "
+            "figure, or raise PIN_ALLOW_CEILING in the same change"))
+    elif PIN_ALLOW_CEILING is not None and allows < PIN_ALLOW_CEILING:
+        findings.append(Finding(
+            "scripts/check_docs.py", "PIN",
+            f"{allows} allows, below the ceiling of {PIN_ALLOW_CEILING}: "
+            f"lower PIN_ALLOW_CEILING to {allows}"))
+    repo.pin_summary = f"PIN: {pins} pins checked, {allows} allowed, over {files} files"
+    return findings
+
+
+# --------------------------------------------------------------------------
 # SVG reference check
 # --------------------------------------------------------------------------
 
@@ -1569,6 +2061,7 @@ def collect_findings(repo):
     findings.extend(check_orphan(repo))
     findings.extend(check_adrindex(repo))
     findings.extend(check_adrlink(repo))
+    findings.extend(check_pin(repo))
     findings.extend(check_feature(repo))
     findings.extend(check_metrics(repo))
     return findings
@@ -1625,6 +2118,7 @@ def run(update_baseline=False, strict=False, out=sys.stdout):
     gather(repo)
     findings = collect_findings(repo)
     out.write(repo.adrlink_summary + "\n")
+    out.write(repo.pin_summary + "\n")
 
     if update_baseline:
         write_baseline(findings)

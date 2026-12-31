@@ -315,9 +315,10 @@ fn writer_role_refusal() -> String {
 /// in the family entry's `activated_by`.
 ///
 /// `writable` is this build's writable-version table; the dispatch passes
-/// [`WritableVersions::current`]. The baseline build writes one version per
-/// family, so on it every activation above the baseline refuses `NotWritable`;
-/// a two-version release's `current()` admits the activation.
+/// [`WritableVersions::current`]. A version it does not list is refused as
+/// `NotWritable`. For some families it lists versions above the baseline
+/// (`rseg` 8, `compaction-record` 2 and 3, `rewrite-record` 2, `didx` 1,
+/// `catalog-head` 3 and `rollup` 1), and those can be activated.
 pub async fn activate(
     store: Arc<dyn ObjectStoreBackend>,
     keys: Option<CompatKeys>,
@@ -373,18 +374,45 @@ pub const COMPACTION_RECORD_3_ROLLBACK_LIMIT: &str = "compaction-record is now a
      exists. Activation cannot be lowered, so rollback below this release is no longer an \
      ordinary binary rollback: roll forward only";
 
-/// The binary-rollback limit an activation reaches, if any: the run that
-/// activates `compaction-record` 3, and a rerun that resumes that
+/// What `compat activate --family catalog-head --version 3` prints
+/// (ADR-0118 residual 8).
+pub const CATALOG_HEAD_3_ROLLBACK_LIMIT: &str = "catalog-head is now active at 3: a build that \
+     reads only HEAD versions 1 and 2 refuses every fold, of every signal \
+     (ActiveVersionNotWritable). Activation cannot be lowered, so there is no supported rollback \
+     to such a build: roll back only to one that reads HEAD version 3. This build has no server \
+     path, schedule or command that names a rollup, the one use of HEAD version 3, so it gains \
+     nothing from this activation";
+
+/// What `compat activate --family rollup --version 1` prints.
+pub const ROLLUP_1_ROLLBACK_LIMIT: &str = "rollup is now active at 1, and activation cannot be \
+     lowered. This build has no server path, schedule or command that builds a rollup, so it \
+     gains nothing from this activation. Before any process runs a build that builds rollups, \
+     every process that folds must run a build that carries a rollup manifest forward (#5731), \
+     and every process that runs maintenance (the erasure completion check and the catalog \
+     sweep) must run a build with #5798: an older completion check can report an erasure done \
+     while a rollup still holds the erased value. Release 0.41.0 has neither change, so do not \
+     roll back to it from then on";
+
+/// What an activation makes impossible, if this build knows of anything: for the
+/// run that activates the version, and for a rerun that resumes that
 /// activation's pending fence walk, since the first run may have died before
 /// it printed anything.
 fn binary_rollback_limit(report: &ravel_maintain::ActivateReport) -> Option<&'static str> {
+    use ravel_catalog::compat::{FAMILY_CATALOG_HEAD, FAMILY_COMPACTION_RECORD, FAMILY_ROLLUP};
+
+    const COMPACTION_RECORD: u32 = ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION;
     let version = match report.outcome {
         ActivateOutcome::Activated { version, .. } => version,
         ActivateOutcome::ResumedPendingWalk => report.active_write_version,
     };
-    (report.family == ravel_catalog::compat::FAMILY_COMPACTION_RECORD
-        && version == ravel_commit::record::COMPACTION_COUNT_INDEX_FORMAT_VERSION)
-        .then_some(COMPACTION_RECORD_3_ROLLBACK_LIMIT)
+    match (report.family.as_str(), version) {
+        (FAMILY_COMPACTION_RECORD, COMPACTION_RECORD) => Some(COMPACTION_RECORD_3_ROLLBACK_LIMIT),
+        (FAMILY_CATALOG_HEAD, ravel_catalog::HEAD_FORMAT_VERSION_3) => {
+            Some(CATALOG_HEAD_3_ROLLBACK_LIMIT)
+        }
+        (FAMILY_ROLLUP, 1) => Some(ROLLUP_1_ROLLBACK_LIMIT),
+        _ => None,
+    }
 }
 
 fn render_activate(report: &ravel_maintain::ActivateReport) -> CompatOutcome {
@@ -983,13 +1011,6 @@ mod tests {
         }
     }
 
-    /// This build writes one rseg version, so a real `current()` refuses the
-    /// activation; a two-version release's table is simulated by widening the
-    /// rseg writable set to {7, 8}.
-    fn two_wide_rseg() -> WritableVersions {
-        WritableVersions::current().with_family(FAMILY_RSEG, vec![7, 8])
-    }
-
     #[tokio::test]
     async fn activate_refuses_without_attestation() {
         let store = store();
@@ -1000,7 +1021,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(false, true),
         )
         .await
@@ -1034,12 +1055,12 @@ mod tests {
         init(store.clone(), Some(keys()), T0, init_config())
             .await
             .expect("init");
-        // The default `current()` table does not write rseg 8.
+        // An earlier release's table, which does not write rseg 8.
         let out = activate(
             store,
             Some(keys()),
             T0,
-            WritableVersions::current(),
+            WritableVersions::current().with_family(FAMILY_RSEG, vec![7]),
             activate_args(true, true),
         )
         .await
@@ -1062,7 +1083,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(true, true),
         )
         .await
@@ -1099,9 +1120,9 @@ mod tests {
 
     /// The `didx` activation order through the CLI: refused (exit 5) with the
     /// missing step until `compaction-record` is at 3 and `rewrite-record` at
-    /// 2; `compaction-record 3` prints the binary-rollback limit, in the text
-    /// and in `--json`'s `binary_rollback_limit`, and no other fresh
-    /// activation does.
+    /// 2; of these activations `compaction-record 3` alone prints the
+    /// binary-rollback limit, in the text and in `--json`'s
+    /// `binary_rollback_limit`.
     #[tokio::test]
     async fn didx_activation_order_and_the_rollback_limit_reach_the_cli_output() {
         use ravel_catalog::compat::{FAMILY_COMPACTION_RECORD, FAMILY_DIDX, FAMILY_REWRITE_RECORD};
@@ -1224,6 +1245,56 @@ mod tests {
         }
     }
 
+    /// Each activation of the rollup order prints what cannot be undone after it,
+    /// when it activates and when a rerun resumes its fence walk.
+    #[tokio::test]
+    async fn catalog_head_3_and_rollup_1_print_what_they_make_impossible() {
+        use ravel_catalog::compat::{FAMILY_CATALOG_HEAD, FAMILY_ROLLUP, activate_family};
+
+        let head = "binary rollback limit: catalog-head is now active at 3: a build that reads \
+                    only HEAD versions 1 and 2 refuses every fold, of every signal \
+                    (ActiveVersionNotWritable). Activation cannot be lowered, so there is no \
+                    supported rollback to such a build: roll back only to one that reads HEAD \
+                    version 3. This build has no server path, schedule or command that names a \
+                    rollup, the one use of HEAD version 3, so it gains nothing from this \
+                    activation\n";
+        let rollup = "binary rollback limit: rollup is now active at 1, and activation cannot be \
+                      lowered. This build has no server path, schedule or command that builds a \
+                      rollup, so it gains nothing from this activation. Before any process runs \
+                      a build that builds rollups, every process that folds must run a build \
+                      that carries a rollup manifest forward (#5731), and every process that \
+                      runs maintenance (the erasure completion check and the catalog sweep) \
+                      must run a build with #5798: an older completion check can report an \
+                      erasure done while a rollup still holds the erased value. Release 0.41.0 \
+                      has neither change, so do not roll back to it from then on\n";
+        for resumed in [false, true] {
+            let store = store();
+            init(store.clone(), Some(keys()), T0, init_config())
+                .await
+                .expect("init");
+            for (family, version, printed) in
+                [(FAMILY_CATALOG_HEAD, 3, head), (FAMILY_ROLLUP, 1, rollup)]
+            {
+                if resumed {
+                    // The interrupted first run: its CAS landed, its walk never ran.
+                    activate_family(&*store, &keys(), family, version, "operator", T0)
+                        .await
+                        .expect("the first run's activation");
+                }
+                let (writable, args) = (WritableVersions::current(), family_args(family, version));
+                let out = activate(store.clone(), Some(keys()), T0, writable, args).await;
+                let out = out.expect("activate");
+                assert_eq!(out.exit_code, EXIT_OK, "json: {}", out.json());
+                let outcome = ["activated", "resumed-pending-walk"][usize::from(resumed)];
+                assert_eq!(out.json()["outcome"], outcome);
+                assert!(out.text.ends_with(printed), "{}", out.text);
+                let limit = out.json()["binary_rollback_limit"].clone();
+                let limit = limit.as_str().expect("a limit");
+                assert_eq!(format!("binary rollback limit: {limit}\n"), printed);
+            }
+        }
+    }
+
     async fn rseg_status(store: Arc<dyn ObjectStoreBackend>) -> Value {
         let st = status(store, Some(keys())).await.expect("status");
         st.json()["families"]
@@ -1248,7 +1319,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(true, false),
         )
         .await
@@ -1283,7 +1354,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(false, false),
         )
         .await
@@ -1319,7 +1390,7 @@ mod tests {
             store.clone(),
             Some(keys()),
             T0,
-            two_wide_rseg(),
+            WritableVersions::current(),
             activate_args(true, true),
         )
         .await

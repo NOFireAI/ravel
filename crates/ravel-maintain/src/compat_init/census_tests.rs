@@ -117,6 +117,7 @@ async fn seed_metrics(store: &dyn ObjectStoreBackend) {
         vec![SeriesInputV3 {
             series_id,
             labels,
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(vec![Sample {
                 ts_ns: created() + 1,
                 value: 1.0,

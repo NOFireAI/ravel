@@ -153,7 +153,7 @@ pub async fn run<B: QueryBackend>(args: Value, ctx: &ToolContext<'_>, backend: &
 
 /// A SQL literal a caller value becomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Literal {
+pub(super) enum Literal {
     Text(String),
     Int(i64),
     Bool(bool),
@@ -164,7 +164,7 @@ enum Literal {
 /// is single-quoted with every quote doubled, which is the whole escape
 /// grammar of a bare `'...'` literal in the dialect `ravel_sql` parses (no
 /// backslash escapes); bytes are an `X'...'` literal of hex digits only.
-fn render_literal(literal: &Literal) -> String {
+pub(super) fn render_literal(literal: &Literal) -> String {
     match literal {
         Literal::Text(text) => format!("'{}'", text.replace('\'', "''")),
         Literal::Int(n) => n.to_string(),

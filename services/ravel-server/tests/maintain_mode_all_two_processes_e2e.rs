@@ -12,14 +12,20 @@
 //!
 //! Its own binary because it counts log lines through a process-global
 //! subscriber.
+//!
+//! Both servers run on one runtime thread: a gate that holds the record PUT
+//! fixes the order of the race, not the scheduler. They share one
+//! [`SteppedClock`] with their store and tokio's timers, so the first pass of
+//! each starts when the test moves it.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/stepped_clock.rs"]
+mod stepped_clock;
 #[path = "support/maintain_mode_all.rs"]
 mod support;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ravel_commit::keys;
 use ravel_commit::publish::{self, RetryPolicy};
@@ -29,11 +35,15 @@ use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
 use ravel_proto::commit::v1::CompactionRecord;
 use ravel_segment::{IngestBounds, ReaderLimits, SegmentIdentity, SegmentWriter, SeriesInput};
-use ravel_server::Mode;
+use ravel_server::{Mode, Running};
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantId};
 use uuid::Uuid;
 
-use support::{config, now_ns, sample_value, scrape, wait_for_sample};
+use stepped_clock::{
+    HEARTBEAT, MAX_POLLS, POLL_PAUSE, SteppedClock, WINDOW_BEATS, pass_current, registry_current,
+    release, start, step, stop, wait_held, wait_until,
+};
+use support::{config, sample_value, scrape};
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
 /// Samples in each of the bucket's two L0 segments.
@@ -131,52 +141,51 @@ async fn publish_l0(store: &dyn ObjectStoreBackend, tenant: &TenantId, hour: u32
 }
 
 /// A fresh store holding one sealed two-input bucket, its record PUTs gated by
-/// `occurrence`. Returns the store, the gate and the bucket prefix.
+/// `occurrence`. Returns the store, its clock, the gate and the bucket prefix.
 async fn sealed_bucket(
     tenant: &TenantId,
     occurrence: Occurrence,
-) -> (Arc<FaultStore<Arc<MemoryStore>>>, GateHandle, String) {
-    let memory = Arc::new(MemoryStore::new());
-    // The store stamps `last_modified` from its own clock, which a claim's
-    // expiry is judged on; left at zero, every claim reads as long expired.
-    let ticking = Arc::clone(&memory);
-    tokio::spawn(async move {
-        loop {
-            ticking.set_clock_ms((now_ns() / 1_000_000) as u64);
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    });
-    let hour = (now_ns() / NS_PER_HOUR) as u32 - 5;
-    publish_l0(memory.as_ref(), tenant, hour, 1).await;
-    publish_l0(memory.as_ref(), tenant, hour, 2).await;
+) -> (
+    Arc<FaultStore<MemoryStore>>,
+    SteppedClock,
+    GateHandle,
+    String,
+) {
+    let memory = MemoryStore::new();
+    let clock = SteppedClock::new(&memory);
+    let hour = (clock.now_ns() / NS_PER_HOUR) as u32 - 5;
+    publish_l0(&memory, tenant, hour, 1).await;
+    publish_l0(&memory, tenant, hour, 2).await;
     let prefix = keys::commit_shard_hour_prefix(&tenant.hash(), Signal::Metrics, 0, hour)
         .expect("bucket prefix");
     let store = Arc::new(FaultStore::new(memory, FaultPlan::default()));
     // Only the compaction record (`l1.<hash16>.cmt`); its parts live under
     // `l1/`, not `l1.`.
     let gate = store.hold(Op::Put, Some(format!("{prefix}l1.")), occurrence);
-    (store, gate, prefix)
+    (store, clock, gate, prefix)
 }
 
-/// A `--mode all` process with the loop on and no key file, as `main` builds
-/// it, with `--maintain-claims` set by `claims`.
-async fn start_all(
+/// Two `--mode all` processes with the loop on and no key file, as `main`
+/// builds them, with `--maintain-claims` set by `claims`, moved one heartbeat
+/// on: both have read the registry with both records in it, and the first pass
+/// of each is due.
+async fn start_two(
     tenant: &TenantId,
-    store: &Arc<FaultStore<Arc<MemoryStore>>>,
+    store: &Arc<FaultStore<MemoryStore>>,
+    clock: &SteppedClock,
     claims: ravel_maintain::config::Coordination,
-) -> ravel_server::Running {
-    let mut cfg = config(Mode::All, tenant, true, None);
-    cfg.maintain.compactor.coordination = claims;
-    let backend: Arc<dyn ObjectStoreBackend> = store.clone();
-    ravel_server::start(
-        cfg,
-        backend.clone(),
-        backend,
-        Arc::new(ravel_object_store::StoreMetrics::default()),
-        None,
-    )
-    .await
-    .expect("an all process without a key file starts")
+) -> (Running, Running) {
+    let config = || {
+        let mut config = clock.drive(config(Mode::All, tenant, true, None));
+        config.maintain.compactor.coordination = claims;
+        config
+    };
+    let a = start(config(), store).await;
+    let b = start(config(), store).await;
+    registry_current(clock, &[&a, &b]).await;
+    clock.advance(store.inner(), HEARTBEAT).await;
+    registry_current(clock, &[&a, &b]).await;
+    (a, b)
 }
 
 /// The bucket's compaction record keys, read past the gate.
@@ -233,27 +242,42 @@ async fn published_samples(store: &dyn ObjectStoreBackend, prefix: &str) -> u64 
     samples
 }
 
-/// Both processes each see a live set of themselves alone: one live worker,
-/// and the other's record rejected under `bad_mac`.
-async fn assert_each_sees_itself_alone(a: &ravel_server::Running, b: &ravel_server::Running) {
-    for running in [a, b] {
-        let (rejected, body) = wait_for_sample(
-            running,
-            "ravel_maintain_worker_record_rejects_total{mode=\"all\",reason=\"bad_mac\"}",
-            1,
-        )
-        .await;
-        assert!(rejected, "each rejects the other's record: {body}");
-        assert_eq!(
-            sample_value(&body, "ravel_maintain_workers_live{mode=\"all\"}"),
-            Some(1),
-            "each counts itself alone: {body}"
-        );
+/// `(live workers, records refused as bad_mac)` on `running`'s `/metrics`.
+async fn live_and_refused(running: &Running) -> (u64, u64) {
+    let body = scrape(running).await;
+    let read = |line| sample_value(&body, line).unwrap_or_else(|| panic!("{line}: {body}"));
+    (
+        read("ravel_maintain_workers_live{mode=\"all\"}"),
+        read("ravel_maintain_worker_record_rejects_total{mode=\"all\",reason=\"bad_mac\"}"),
+    )
+}
+
+/// Over `steps` heartbeats, each process sees a live set of itself alone: one
+/// live worker, and the other's record refused once in every registry read.
+async fn assert_each_sees_itself_alone(
+    clock: &SteppedClock,
+    store: &MemoryStore,
+    procs: [&Running; 2],
+    steps: u32,
+) {
+    let mut refused = Vec::new();
+    for running in procs {
+        let (live, before) = live_and_refused(running).await;
+        assert_eq!(live, 1, "each counts itself alone");
+        assert!(before >= 1, "each refuses the other's record");
+        refused.push(before);
+    }
+    for _ in 0..steps {
+        step(clock, store, &procs).await;
+        for (running, refused) in procs.into_iter().zip(&mut refused) {
+            *refused += 1;
+            assert_eq!(live_and_refused(running).await, (1, *refused));
+        }
     }
 }
 
 /// The figures that would report a lost or doubled row on either process.
-async fn assert_no_data_loss_signal(running: &ravel_server::Running) {
+async fn assert_no_data_loss_signal(running: &Running) {
     let body = scrape(running).await;
     for line in [
         "ravel_maintain_conservation_aborts_total{mode=\"all\",signal=\"metrics\"}",
@@ -264,7 +288,7 @@ async fn assert_no_data_loss_signal(running: &ravel_server::Running) {
 }
 
 /// The sum of `ravel_maintain_claims_skipped_total` for metrics over `procs`.
-async fn claims_skipped(procs: [&ravel_server::Running; 2]) -> u64 {
+async fn claims_skipped(procs: [&Running; 2]) -> u64 {
     let mut total = 0;
     for running in procs {
         total += sample_value(
@@ -287,12 +311,14 @@ async fn claims_skipped(procs: [&ravel_server::Running; 2]) -> u64 {
 /// Claims on, the default: the first record PUT is held, so the winner holds
 /// the bucket's claim while the other process reaches the bucket and skips it
 /// (`ravel_maintain_claims_skipped_total`); after release, still one record.
+/// One process then stops, and the other refuses its record for as long as the
+/// liveness window has it read.
 ///
 /// Distinguishing: with the record PUT in `ravel_maintain::publish` issued
 /// with `PutOptions::default()` instead of `create_if_absent()`, both PUTs land,
 /// the second overwriting the first, no process converges, and the test fails
-/// waiting for the "converged on prior compaction record" line.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// for the missing "converged on prior compaction record" line.
+#[tokio::test]
 async fn two_default_mode_processes_on_ephemeral_keys_publish_one_compaction() {
     let log = CapturedLog(Arc::new(Mutex::new(Vec::new())));
     let writer = log.clone();
@@ -307,99 +333,105 @@ async fn two_default_mode_processes_on_ephemeral_keys_publish_one_compaction() {
 
     // Claims off: both build, and the record PUT decides.
     let tenant = TenantId::new("mode-all-two-processes-race");
-    let (store, gate, prefix) = sealed_bucket(&tenant, Occurrence::Always).await;
+    let (store, clock, gate, prefix) = sealed_bucket(&tenant, Occurrence::Always).await;
     let off = ravel_maintain::config::Coordination::Off;
-    let a = start_all(&tenant, &store, off).await;
-    let b = start_all(&tenant, &store, off).await;
+    let (a, b) = start_two(&tenant, &store, &clock, off).await;
 
-    tokio::time::timeout(Duration::from_secs(60), gate.wait_until_held(2))
-        .await
-        .expect("both processes build the bucket and issue its record PUT");
+    wait_until("both processes issue the bucket's record PUT", || {
+        gate.held_count() == 2
+    })
+    .await;
     let held = gate.held_details();
     assert_eq!(held.len(), 2, "{held:?}");
     assert_eq!(held[0].2, held[1].2, "both PUTs name one record key");
     assert!(compaction_records(store.as_ref(), &prefix).await.is_empty());
     for (id, ..) in held {
-        gate.release(id);
+        assert!(gate.release(id), "the held PUT is released");
     }
 
-    let mut converged = false;
-    for _ in 0..200 {
-        if log.count("converged on prior compaction record") >= 1 {
-            converged = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(converged, "the loser converges on the winner's record");
+    pass_current(&clock, &[&a, &b]).await;
+    assert_eq!(
+        log.count("converged on prior compaction record"),
+        1,
+        "the loser converges on the winner's record"
+    );
     assert_eq!(log.count("compaction record published"), 1, "one PUT lands");
     assert_eq!(
         published_samples(store.as_ref(), &prefix).await,
         2 * SAMPLES as u64,
         "the record's parts hold every input sample"
     );
-    assert_each_sees_itself_alone(&a, &b).await;
     assert_eq!(registered_ids(&store).await, 2, "two registry records");
     // Later passes find the bucket compacted; nothing alarms or panics.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_each_sees_itself_alone(&clock, store.inner(), [&a, &b], 3).await;
     assert_eq!(compaction_records(store.as_ref(), &prefix).await.len(), 1);
     assert_eq!(log.count("compaction record published"), 1);
     assert_eq!(log.count("converged on prior compaction record"), 1);
     for running in [&a, &b] {
         assert_no_data_loss_signal(running).await;
     }
-    a.shutdown().await.expect("clean shutdown");
-    b.shutdown().await.expect("clean shutdown");
+    stop(a).await;
+    stop(b).await;
 
     // Claims on: the claim keeps the second process from building.
     let tenant = TenantId::new("mode-all-two-processes-claimed");
-    let (store, gate, prefix) = sealed_bucket(&tenant, Occurrence::Nth(1)).await;
+    let (store, clock, gate, prefix) = sealed_bucket(&tenant, Occurrence::Nth(1)).await;
     let on = ravel_maintain::config::Coordination::On;
-    let a = start_all(&tenant, &store, on).await;
-    let b = start_all(&tenant, &store, on).await;
-    tokio::time::timeout(Duration::from_secs(60), gate.wait_until_held(1))
-        .await
-        .expect("one process builds the bucket and issues its record PUT");
-    let mut skipped = false;
-    for _ in 0..200 {
-        if claims_skipped([&a, &b]).await >= 1 {
-            skipped = true;
+    let (a, b) = start_two(&tenant, &store, &clock, on).await;
+    wait_held(&gate, "one process issues the bucket's record PUT").await;
+    let mut skipped = 0;
+    for _ in 0..MAX_POLLS {
+        skipped = claims_skipped([&a, &b]).await;
+        if skipped > 0 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(POLL_PAUSE).await;
     }
-    assert!(skipped, "the other process skips the claimed bucket");
+    assert_eq!(skipped, 1, "the other process skips the claimed bucket");
     assert_eq!(gate.held_count(), 1, "only the claim holder built");
     assert!(
         compaction_records(store.as_ref(), &prefix).await.is_empty(),
         "no second record PUT went past the held one"
     );
-    for (id, ..) in gate.held_details() {
-        gate.release(id);
-    }
-    let mut published = false;
-    for _ in 0..200 {
-        if !compaction_records(store.as_ref(), &prefix).await.is_empty() {
-            published = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(published, "the claim holder publishes");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    release(&gate);
+    pass_current(&clock, &[&a, &b]).await;
+    assert_eq!(
+        compaction_records(store.as_ref(), &prefix).await.len(),
+        1,
+        "the claim holder publishes"
+    );
+    assert_each_sees_itself_alone(&clock, store.inner(), [&a, &b], 3).await;
     assert_eq!(
         published_samples(store.as_ref(), &prefix).await,
         2 * SAMPLES as u64
     );
-    assert_each_sees_itself_alone(&a, &b).await;
+    assert_eq!(
+        log.count("compaction record published"),
+        2,
+        "one PUT lands in each half"
+    );
+    assert_eq!(log.count("converged on prior compaction record"), 1);
     for running in [&a, &b] {
         assert_no_data_loss_signal(running).await;
     }
-    a.shutdown().await.expect("clean shutdown");
-    b.shutdown().await.expect("clean shutdown");
+
+    stop(a).await;
+    let (_, mut refused) = live_and_refused(&b).await;
+    for age in 1..=WINDOW_BEATS + 1 {
+        step(&clock, store.inner(), &[&b]).await;
+        if age <= WINDOW_BEATS {
+            refused += 1;
+        }
+        assert_eq!(
+            live_and_refused(&b).await,
+            (1, refused),
+            "the stopped process's record is {age} heartbeats old"
+        );
+    }
+    stop(b).await;
 }
 
-async fn registered_ids(store: &Arc<FaultStore<Arc<MemoryStore>>>) -> usize {
+async fn registered_ids(store: &Arc<FaultStore<MemoryStore>>) -> usize {
     list_all(store.as_ref(), support::WORKERS_PREFIX)
         .await
         .expect("list registry")

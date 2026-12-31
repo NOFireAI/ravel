@@ -103,7 +103,7 @@ fn field_dir_of(object: &[u8]) -> FieldDir {
     .expect("read FIELD_DIR");
     // `decode` refuses entries not ascending by `(name bytes, type)`, so a
     // successful decode is the sort-order check.
-    FieldDir::decode(&raw, MAX_FIELD_DIR_ENTRIES).expect("decode FIELD_DIR")
+    FieldDir::decode(&raw, MAX_FIELD_DIR_ENTRIES, ftr.version).expect("decode FIELD_DIR")
 }
 
 fn page_dir_of(object: &[u8]) -> PageDir {

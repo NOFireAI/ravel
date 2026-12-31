@@ -3,8 +3,7 @@
 //! (docs/query-engine.md "Flow", docs/catalog-and-mvcc.md).
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,13 +13,17 @@ use ravel_catalog::{Catalog, SegmentOrigin, SegmentRef, ShardGeneration, Snapsho
 use ravel_cpu_gate::{InstantClock, JobSize, MonotonicClock, ReadGate, ReadSite};
 use ravel_maintain::receipt::CatalogHead;
 use ravel_object_store::{ObjectStoreBackend, StoreError};
+use ravel_promql::series_merge::histogram_value_to_float;
 use ravel_promql::{
     Annotations, Evaluator, FloatHistogram, HistogramSeriesData, LabelMatcher, MatchOp, PlanAnchor,
-    RangeValue, SelectorPlan, SeriesData, SeriesSource, SourceError, Span, Value,
-    from_ast_matchers, has_or_group, matches_series, ms_to_ns, plan_selectors,
+    RangeValue, SelectorPlan, SeriesData, SeriesSource, SourceError, TemporalityRuns, Value,
+    from_ast_matchers, has_or_group, matches_series, ms_to_ns, plan_selectors, temporality_of,
 };
 use ravel_proto::queryfrag::v1 as pb;
 use ravel_segment::ReaderLimits;
+use ravel_segment::merge::{HistogramSeriesRun, RunPriorities, SeriesRun, YieldBudget};
+#[cfg(test)]
+use ravel_segment::merge::{HistogramSortKey, Temporality, histogram_sort_key};
 use ravel_types::accounting::{
     AccessIntent, AccountedOp, CostEstimate, QueryAccounting, QueryAccountingSnapshot,
 };
@@ -32,9 +35,11 @@ use crate::config::{ByteLimit, EngineConfig, RequestLimit};
 use crate::distrib::WallDeadline;
 use crate::erasure::ErasurePredicate;
 use crate::error::{FoldLag, QueryError};
+#[cfg(test)]
+use crate::fetcher::SamplePriority;
 use crate::fetcher::{
-    DictionaryProbeStats, FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa,
-    ReadCache, SamplePriority, SegmentFetcher,
+    DeltaSeries, DictionaryProbeStats, FetchError, FetchStats, FetchedHistogramSeries,
+    FetchedSeriesSoa, ReadCache, SegmentFetcher,
 };
 use crate::io_shape::{IoShapeCounts, PlanClass, QueryIoShape};
 use crate::limiter::GetLimiter;
@@ -44,10 +49,13 @@ use crate::phase_accounting::{
     PhaseAccounting, PhaseAccountingSnapshot, QueryPhase, UnattributedGets,
 };
 use crate::request_budgets::RequestBudgets;
-use crate::segment_admission::{self, RequestBudget};
+use crate::segment_admission::{self, AdmittedSnapshot, RequestBudget, UnadmittedSnapshot};
 use crate::timings::{FallbackReason, QueryRoute, QueryStage, QueryTimings};
 
 mod sample_fold;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod shared_merge_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -636,8 +644,52 @@ impl LiveQueryAccounting {
     }
 }
 
-/// One admitted resolve's outputs, as `resolve_bounded` returns them.
-struct ResolvedBounded {
+/// One resolve's outputs before admission, as `resolve_unadmitted` returns
+/// them. The segments are out of reach until [`Self::admit_all`] has checked
+/// them against `max_segments`; everything else can be read first.
+struct UnadmittedResolve {
+    segments: UnadmittedSnapshot,
+    generations: Vec<ShardGeneration>,
+    unfolded_segments_resolved: u64,
+    fold_lag: FoldLag,
+    /// Whether every positive equality of the statement is a name, which
+    /// [`AdmittedResolve::postings_filtered`] depends on.
+    names_only: bool,
+    parts: Option<SnapshotParts>,
+    head: CatalogHead,
+}
+
+impl UnadmittedResolve {
+    /// Admits every resolved segment. Sealed, below-watermark segments count
+    /// against `max_segments`; recent and token-resolved ones are exempt
+    /// (ADR-0073 decision 2), and the request budget bounds their cost.
+    fn admit_all(self, config: &EngineConfig) -> Result<AdmittedResolve, QueryError> {
+        let AdmittedSnapshot { snapshot, origins } = self.segments.admit_all(config)?;
+        let postings_filtered = if self.names_only && snapshot.segments_pruned > 0 {
+            snapshot
+                .segments
+                .iter()
+                .zip(&origins.origins)
+                .filter(|(_, origin)| **origin == SegmentOrigin::SealedBelowWatermark)
+                .map(|(seg, _)| seg.data_object_key.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        Ok(AdmittedResolve {
+            snapshot,
+            generations: self.generations,
+            unfolded_segments_resolved: self.unfolded_segments_resolved,
+            fold_lag: self.fold_lag,
+            postings_filtered,
+            parts: self.parts,
+            head: self.head,
+        })
+    }
+}
+
+/// One resolve's outputs after admission.
+struct AdmittedResolve {
     snapshot: Snapshot,
     /// The shard-generation history THIS resolve computed its scan set from
     /// (ADR-0103 decision 1(b)).
@@ -922,6 +974,11 @@ impl QueryEngine {
         self.log_fetcher = self.log_fetcher.with_read_gate(Arc::clone(&gate));
         self.read_gate = Some(gate);
         self
+    }
+
+    /// The gate [`Self::with_read_gate`] installed.
+    pub fn read_gate(&self) -> Option<&Arc<ReadGate>> {
+        self.read_gate.as_ref()
     }
 
     /// The PromQL evaluator for one query: this engine's default subquery
@@ -1702,9 +1759,9 @@ impl QueryEngine {
             // function of its labels, so cross-cluster duplicate identities
             // collapse cleanly here (the first copy is kept, and every copy
             // carries the same `LabelSet`) -- the sample-level tie-break
-            // ambiguity documented at `is_greater` does not arise for
-            // discovery, which enumerates identities and carries no per-sample
-            // provenance.
+            // ambiguity documented at `is_greater` in ravel-segment's merge does
+            // not arise for discovery, which enumerates identities and carries
+            // no per-sample provenance.
             fetched.absorb(fed_series)?;
             Ok((
                 (
@@ -2004,7 +2061,7 @@ impl QueryEngine {
         // never registers a handle at all and a cancellation records zero.
         self.install_live_usage(&log_accounting);
         self.enter_stage(QueryStage::Resolve);
-        let ResolvedBounded {
+        let AdmittedResolve {
             snapshot: log_snapshot,
             unfolded_segments_resolved: log_unfolded,
             // This lane's own resolve verdict: a log selector resolves a
@@ -2014,7 +2071,7 @@ impl QueryEngine {
             head: log_head,
             ..
         } = self
-            .resolve_bounded(
+            .resolve_unadmitted(
                 tenant_hash,
                 Signal::Logs,
                 log_padded,
@@ -2025,7 +2082,8 @@ impl QueryEngine {
                 false, // with_parts: the log lane routes nothing here.
                 log_accounting.resolve(),
             )
-            .await?;
+            .await?
+            .admit_all(&self.config)?;
         self.enter_stage(QueryStage::Fetch);
 
         // Checked here, right after the log lane's own resolve returns, for
@@ -2055,14 +2113,14 @@ impl QueryEngine {
 
         // ADR-1103 decision 4 step 4: a query with both a metrics and a log
         // selector must not spend two full `max_segments` budgets. Each
-        // `resolve_bounded` call above already checked its OWN sealed-segment
-        // count individually (`segment_admission::admit`); this adds the
-        // cumulative check across both lanes, using each lane's total
-        // resolved segment count (not just the sealed subset `admit` checks)
-        // as a conservative approximation -- `resolve_bounded` does not
-        // return the sealed/exempt split to its caller. The metrics term is
-        // the count resolved before the key-index routes: `segments_fetched`
-        // has the routes' pruned segments taken out, so they are added back.
+        // lane has already admitted its OWN sealed-segment count
+        // (`UnadmittedResolve::admit_all`); this adds the cumulative check
+        // across both lanes, using each lane's total resolved segment count
+        // (not just the sealed subset admission checks) as a conservative
+        // approximation -- `AdmittedResolve` does not carry the
+        // sealed/exempt split. The metrics term is the count resolved before
+        // the key-index routes: `segments_fetched` has the routes' pruned
+        // segments taken out, so they are added back.
         let metrics_resolved = stats
             .segments_fetched
             .saturating_add(stats.segments_pruned_by_label_index)
@@ -2186,7 +2244,7 @@ impl QueryEngine {
         // Fold the log lane's own io_shape contribution into the metrics
         // lane's, mirroring the `combine_phase_accounting` fold above. The
         // two lanes run STRICTLY SERIALLY, never alongside each other (see
-        // the comment above `resolve_bounded` at the top of this function:
+        // the comment above `resolve_unadmitted` at the top of this function:
         // the log lane's resolve is only reached after the metrics lane's
         // `prefetch_metric_plans` call has already been awaited to
         // completion). Each field's combining rule follows from ONE
@@ -2261,7 +2319,7 @@ impl QueryEngine {
             .io_shape
             .list_page_depth
             .saturating_add(log_counts.list_page_depth);
-        // The log lane's `resolve_bounded` call above always passes
+        // The log lane's `resolve_unadmitted` call above always passes
         // `name_filter: None` (ADR-1103's log discovery has no name-postings
         // filter to prune against), so `Snapshot::segments_pruned` is
         // structurally always 0 for this lane regardless of how narrow the
@@ -2595,7 +2653,7 @@ impl QueryEngine {
             // Every distinct matcher set's scalar runs were folded into
             // `scalar_fold` as their objects completed; federation's runs join
             // it below, so the one fold unions across selectors, segments, AND
-            // clusters under the one deterministic `is_greater` total order,
+            // clusters under the one deterministic `serves_over` total order,
             // exactly as a single `merge_soa_runs` over the pooled runs would.
             // Two plans that select the same series decode byte-identical raw
             // runs (the decode is a pure function of segment bytes + series
@@ -2951,10 +3009,10 @@ impl QueryEngine {
         }
     }
 
-    /// Resolves a snapshot, enforces `max_segments`, runs `attempt` once,
-    /// and on a store `NotFound` (a pinned segment vanished under a
-    /// concurrent GC/compaction) re-resolves and retries the whole query
-    /// exactly once before giving up with `SnapshotInvalidated`
+    /// Resolves a snapshot, admits it against `max_segments`, runs `attempt`
+    /// once, and on a store `NotFound` (a pinned segment vanished under a
+    /// concurrent GC/compaction) re-resolves, admits and retries the whole
+    /// query exactly once before giving up with `SnapshotInvalidated`
     /// (docs/catalog-and-mvcc.md).
     #[allow(clippy::too_many_arguments)]
     async fn resolve_snapshot_with_retry<T, F, Fut>(
@@ -3023,7 +3081,7 @@ impl QueryEngine {
         let concurrency = self.config.promql_fetch_fanout().max(1) as u64;
         let whole_object_threshold = self.fetcher.whole_object_threshold();
         let shared_get_permits = self.get_limiter.permits() as u64;
-        // Fresh handle per attempt, created before `resolve_bounded` runs so
+        // Fresh handle per attempt, created before `resolve_unadmitted` runs so
         // the same handle that goes on to fetch segments also receives
         // resolve's own catalog-side counters (ADR-0044 decision 1: "created
         // once per query" -- here, per the query attempt that wins). A
@@ -3038,7 +3096,7 @@ impl QueryEngine {
         // through the live view.
         self.install_live_usage(&first_accounting);
         self.enter_stage(QueryStage::Resolve);
-        let ResolvedBounded {
+        let AdmittedResolve {
             snapshot: first,
             generations: first_generations,
             unfolded_segments_resolved: first_unfolded,
@@ -3047,7 +3105,7 @@ impl QueryEngine {
             parts: first_parts,
             head: first_head,
         } = self
-            .resolve_bounded(
+            .resolve_unadmitted(
                 tenant_hash,
                 signal,
                 window,
@@ -3058,7 +3116,8 @@ impl QueryEngine {
                 with_parts,
                 first_accounting.resolve(),
             )
-            .await?;
+            .await?
+            .admit_all(&self.config)?;
         // Checked here, right after the resolve returns, not only at the
         // segment-fetch boundaries below: a query whose snapshot resolves to
         // zero segments never reaches those checks, so a caller with a
@@ -3109,7 +3168,7 @@ impl QueryEngine {
                 let second_accounting = self.promql_accounting();
                 self.install_live_usage(&second_accounting);
                 self.enter_stage(QueryStage::Resolve);
-                let ResolvedBounded {
+                let AdmittedResolve {
                     snapshot: second,
                     generations: second_generations,
                     unfolded_segments_resolved: second_unfolded,
@@ -3118,7 +3177,7 @@ impl QueryEngine {
                     parts: second_parts,
                     head: second_head,
                 } = self
-                    .resolve_bounded(
+                    .resolve_unadmitted(
                         tenant_hash,
                         signal,
                         window,
@@ -3129,7 +3188,8 @@ impl QueryEngine {
                         with_parts,
                         second_accounting.resolve(),
                     )
-                    .await?;
+                    .await?
+                    .admit_all(&self.config)?;
                 if let Some(err) = segment_admission::request_budget_exceeded(
                     second_accounting.snapshot().pooled().total_s3_requests(),
                     RequestBudget::new(self.config.max_s3_requests, second_fold_lag),
@@ -3220,8 +3280,10 @@ impl QueryEngine {
     // `resolve_pruned_with_accounting` directly and never reaches this wrapper
     // (ADR-0044 decision 5). Instrumenting here too would span a
     // resolve reached through ravel-query twice.
+    /// One catalog resolve, admitting nothing: the caller admits the result
+    /// before it can reach a segment ([`UnadmittedResolve`]).
     #[allow(clippy::too_many_arguments)]
-    async fn resolve_bounded(
+    async fn resolve_unadmitted(
         &self,
         tenant_hash: TenantHash,
         signal: Signal,
@@ -3232,7 +3294,7 @@ impl QueryEngine {
         names_only: bool,
         with_parts: bool,
         accounting: &QueryAccounting,
-    ) -> Result<ResolvedBounded, QueryError> {
+    ) -> Result<UnadmittedResolve, QueryError> {
         // Both entry points return the shard-generation history THIS resolve
         // computed its scan set from (ADR-0103 decision 1(b)): the
         // pushdown eligibility gate reads exactly this copy, never a separately
@@ -3280,45 +3342,17 @@ impl QueryEngine {
         if let Some(timings) = &self.timings {
             timings.record_resolve_parts(resolve_parts);
         }
-        // Sealed, below-watermark segments count against `max_segments`;
-        // recent and token-resolved segments are exempt (ADR-0073 decision
-        // 2). Their cost is bounded separately by the request budget
-        // checked incrementally during fetch, below.
-        segment_admission::admit(&snapshot, &origins, &self.config)?;
-        // Exact count of segments this resolve took from the recent
-        // (unfolded) listing path rather than a folded snapshot part
-        // (`QueryIoShape::unfolded_segments_resolved`, issue #1214): gates a
-        // downstream fold-benefit decision, so this must be the real count,
-        // never an estimate.
-        let unfolded_segments_resolved = crate::io_shape::count_unfolded_segments(&origins.origins);
-        // Computed here, from the origins this resolve already produced and
-        // the `now_ns` it resolved at, because this is the last point either
-        // is in hand: a refusal downstream needs the tail to name fold lag
-        // (ADR-1306 decision 6), and re-deriving it there would cost a store
-        // request this seam already paid for.
-        let fold_lag = segment_admission::resolved_fold_lag(
-            &snapshot,
-            &origins,
-            now_ns,
-            self.config.fold_lag_threshold(),
-        );
-        let postings_filtered = if names_only && snapshot.segments_pruned > 0 {
-            snapshot
-                .segments
-                .iter()
-                .zip(&origins.origins)
-                .filter(|(_, origin)| **origin == SegmentOrigin::SealedBelowWatermark)
-                .map(|(seg, _)| seg.data_object_key.clone())
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
-        Ok(ResolvedBounded {
-            snapshot,
+        let segments = UnadmittedSnapshot::new(snapshot, origins);
+        Ok(UnadmittedResolve {
+            // The exact count, never an estimate: it gates a downstream
+            // fold-benefit decision (issue #1214).
+            unfolded_segments_resolved: segments.unfolded_segments(),
+            // Measured at the `now_ns` this resolve ran at, for the refusals
+            // downstream that name the tail (ADR-1306 decision 6).
+            fold_lag: segments.fold_lag(now_ns, self.config.fold_lag_threshold()),
+            segments,
             generations,
-            unfolded_segments_resolved,
-            fold_lag,
-            postings_filtered,
+            names_only,
             head: head.map_or(CatalogHead::None, CatalogHead::Read),
             parts,
         })
@@ -3480,6 +3514,7 @@ impl QueryEngine {
                             tenant_hash,
                             &seg_ref,
                             matchers.as_slice(),
+                            DeltaSeries::Return,
                             &accounting,
                             |mut scalar_runs, mut histogram_runs| {
                                 check_budgets()?;
@@ -4752,7 +4787,7 @@ fn positive_equality_values(matchers: &[LabelMatcher]) -> Vec<(&str, &str)> {
 
 /// The segments of `snapshot` that `keep` marks, with its erasure and
 /// postings figures.
-fn snapshot_subset(snapshot: &Snapshot, keep: &[bool]) -> Snapshot {
+pub(crate) fn snapshot_subset(snapshot: &Snapshot, keep: &[bool]) -> Snapshot {
     Snapshot {
         segments: snapshot
             .segments
@@ -5045,131 +5080,28 @@ fn describe_expr(expr: &Expr) -> String {
     }
 }
 
-/// One candidate sample for a (series, timestamp) slot, carrying the
-/// ordering tuple from ADR-0010 §5 plus the raw value, for the
-/// greatest-wins comparison in [`is_greater`]. The timestamp is the merge
-/// key and lives outside the candidate; only the fields that break a
-/// duplicate-timestamp tie are held here.
-#[derive(Debug, Clone, Copy)]
-struct Candidate {
-    value: f64,
-    priority: (i64, u64, u64, u32),
+/// The shared merge of one series' scalar runs
+/// ([`ravel_segment::merge::merge_series_runs`]), with its error as the
+/// query's. Returns which of the merged samples are delta.
+fn merge_series_runs(
+    runs: &[SeriesRun],
+    budget: &mut YieldBudget,
+    out: &mut Vec<Sample>,
+) -> Result<TemporalityRuns, QueryError> {
+    Ok(ravel_segment::merge::merge_series_runs(runs, budget, out)?)
 }
 
-/// Cross-segment (and within-segment) duplicate-sample order: the shared
-/// [`serves_over`](crate::serves_over) rule, which documents it.
-///
-/// When this merge pool is fed by cross-cluster federation
-/// (`federate_scalar`) the winner for a mirrored `(series_id, ts)` is
-/// deterministic but not meaningfully ordered (ADR-0071). The discovery union
-/// (`federate_discovery`) does not reach this site: it enumerates series
-/// identities with no per-sample tie-break.
-#[inline]
-fn is_greater(a: &Candidate, b: &Candidate) -> bool {
-    crate::serves_over(
-        &crate::DedupKey::new(a.priority, a.value),
-        &crate::DedupKey::new(b.priority, b.value),
-    )
-}
-
-/// Where one run's samples get their ADR-0010 §5 dedup priorities from. The
-/// two shapes are exclusive by construction (an enum, not a prefix plus an
-/// optional column): a run either shares one write's provenance or carries its
-/// own per-sample column, and "both" or "neither" must not be
-/// representable, since either would leave the winner at an overlapping
-/// timestamp silently ambiguous.
-///
-/// [`RunWide`](Self::RunWide) is the common path and the only one any object
-/// in existence produces: it holds three integers inline, allocates nothing,
-/// and derives the fourth element of the key from array position exactly as
-/// before. [`PerSample`](Self::PerSample) is for a run that merged several
-/// writes' samples, where positions no longer reconstruct that fourth element
-/// (ADR-0092 "Why 11.46 is not the target", decision 1).
-#[derive(Debug, Clone)]
-enum RunPriorities {
-    /// `(created_unix_ns, writer_epoch, writer_seq)` shared by every sample in
-    /// the run; the sample's position in `timestamps` is the fourth element.
-    RunWide((i64, u64, u64)),
-    /// One explicit four-element key per sample, positionally parallel to the
-    /// run's `timestamps`/`values`.
-    PerSample(Vec<SamplePriority>),
-}
-
-impl RunPriorities {
-    /// The dedup priority of the sample at `pos`, or `None` if a per-sample
-    /// column is too short to have one (impossible after
-    /// [`check_len`](Self::check_len), and an error rather than an index panic
-    /// if that ever regresses).
-    #[inline]
-    fn at(&self, pos: usize) -> Option<(i64, u64, u64, u32)> {
-        match self {
-            RunPriorities::RunWide((created, epoch, seq)) => Some((
-                *created,
-                *epoch,
-                *seq,
-                u32::try_from(pos).unwrap_or(u32::MAX),
-            )),
-            RunPriorities::PerSample(column) => column.get(pos).map(SamplePriority::as_tuple),
-        }
-    }
-
-    /// Number of entries a per-sample column holds; `None` for the run-wide
-    /// shape, which has no column to disagree with anything.
-    fn column_len(&self) -> Option<usize> {
-        match self {
-            RunPriorities::RunWide(_) => None,
-            RunPriorities::PerSample(column) => Some(column.len()),
-        }
-    }
-
-    /// Rejects a per-sample column that is not parallel to a run of `samples`
-    /// samples. A short column would leave later samples with no priority and a
-    /// long one would carry priorities for samples that do not exist; both are
-    /// a typed error, never a silent truncation of either side.
-    fn check_len(&self, samples: usize) -> Result<(), QueryError> {
-        match self.column_len() {
-            None => Ok(()),
-            Some(len) if len == samples => Ok(()),
-            Some(len) => Err(QueryError::PrioritySampleCountMismatch {
-                priorities: len,
-                samples,
-            }),
-        }
-    }
-}
-
-/// One decoded run of a single series, kept in on-disk order (ascending ts,
-/// duplicate timestamps preserved; docs/segment-format.md "Sample order within
-/// a page"). `priorities` says where each sample's ADR-0010 §5 dedup key comes
-/// from: one run-wide prefix plus array position (every run any object holds
-/// today), or an explicit per-sample column (a run-merged run, issue #315).
-struct SeriesRun {
-    timestamps: Vec<i64>,
-    values: Vec<f64>,
-    priorities: RunPriorities,
-}
-
-/// Counts samples as the k-way merge *yields* them (post-dedup), enforcing
-/// the max-samples budget on the yielded stream rather than on a fully
-/// materialized window. The budget trips at exactly `max + 1`, so peak work
-/// is bounded by the budget itself, not by the query's full result size
-/// (docs/query-engine.md "Budgets", count-yielded semantics).
-struct YieldBudget {
-    yielded: usize,
-    max: usize,
-}
-
-impl YieldBudget {
-    fn count_one(&mut self) -> Result<(), QueryError> {
-        self.yielded += 1;
-        if self.yielded > self.max {
-            return Err(QueryError::TooManySamples {
-                count: self.yielded,
-                max: self.max,
-            });
-        }
-        Ok(())
-    }
+/// The shared merge of one series' histogram runs
+/// ([`ravel_segment::merge::merge_histogram_series_runs`]), with its error as
+/// the query's. Returns which of the merged samples are delta.
+fn merge_histogram_series_runs(
+    runs: &[HistogramSeriesRun],
+    budget: &mut YieldBudget,
+    out: &mut Vec<ravel_segment::HistogramSample>,
+) -> Result<TemporalityRuns, QueryError> {
+    Ok(ravel_segment::merge::merge_histogram_series_runs(
+        runs, budget, out,
+    )?)
 }
 
 /// Groups the per-segment SoA runs by series id, then lazily k-way merges
@@ -5179,8 +5111,10 @@ impl YieldBudget {
 /// already sorted ascending by ts and the merge emits in ts order. The
 /// max-samples budget is enforced by counting yielded samples
 /// ([`YieldBudget`]); duplicate timestamps resolve under the full total
-/// order in [`is_greater`]. `max_series` is enforced incrementally, the
-/// moment a new series id would push the map past the cap
+/// order in [`ravel_segment::merge::serves_over`], within one temporality: a
+/// cumulative and a delta sample at one timestamp are both kept (ADR-5698
+/// decision 5), and the series is still one entry. `max_series` is enforced
+/// incrementally, the moment a new series id would push the map past the cap
 /// (ADR-0051 S7 / S4-07), so peak map size is bounded by the cap rather than
 /// by however many distinct series the fetch actually returned.
 // `pub(crate)` (not private) so the ADR-0071 distributed acceptance test
@@ -5216,6 +5150,7 @@ pub(crate) fn merge_soa_runs(
                 timestamps: fs.timestamps,
                 values: fs.values,
                 priorities,
+                temporality: temporality_of(fs.value_kind),
             });
         }
     }
@@ -5227,370 +5162,10 @@ pub(crate) fn merge_soa_runs(
     let mut out = Vec::with_capacity(by_series.len());
     for (labels, runs) in by_series.into_values() {
         let mut samples = Vec::new();
-        merge_series_runs(&runs, &mut budget, &mut samples)?;
-        out.push(SeriesData { labels, samples });
+        let temporality = merge_series_runs(&runs, &mut budget, &mut samples)?;
+        out.push(SeriesData::with_temporality(labels, samples, temporality));
     }
     Ok(out)
-}
-
-/// Lazily k-way merges one series' per-segment `runs` into `out`, ascending
-/// by timestamp with one sample per timestamp. Each run is individually
-/// sorted ascending by ts (RSEG page order), so a min-heap keyed by ts
-/// suffices; there is no full sort. At each distinct timestamp every
-/// candidate across all runs (including duplicate timestamps within a run)
-/// is considered and the greatest under [`is_greater`] wins, never arrival
-/// order. Every emitted sample is counted through `budget`.
-///
-/// A candidate's priority comes from its run's [`RunPriorities`], so a
-/// run-merged run's explicit per-sample column is read per sample while a
-/// run-wide run still derives the fourth element from position. The comparison
-/// itself is unchanged: the same four-element tuple, same `f64::to_bits`
-/// tie-break.
-fn merge_series_runs(
-    runs: &[SeriesRun],
-    budget: &mut YieldBudget,
-    out: &mut Vec<Sample>,
-) -> Result<(), QueryError> {
-    // Up front, before any sample is emitted: a per-sample column that is not
-    // parallel to its run fails the whole merge rather than yielding a prefix
-    // of the right answer.
-    for run in runs {
-        run.priorities.check_len(run.timestamps.len())?;
-    }
-    // Min-heap of each run's current head as (ts, run_idx); `Reverse` turns
-    // the max-heap into a min-heap so the smallest pending ts pops first.
-    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
-    let mut cursors = vec![0usize; runs.len()];
-    for (idx, run) in runs.iter().enumerate() {
-        if let Some(&ts) = run.timestamps.first() {
-            heap.push(Reverse((ts, idx)));
-        }
-    }
-
-    while let Some(&Reverse((ts, _))) = heap.peek() {
-        // Gather the winner across every run head equal to `ts`, draining
-        // each run's consecutive equal-ts streak before advancing it.
-        let mut best: Option<Candidate> = None;
-        while let Some(Reverse((head_ts, idx))) = heap.pop() {
-            if head_ts != ts {
-                heap.push(Reverse((head_ts, idx)));
-                break;
-            }
-            let run = &runs[idx];
-            let mut pos = cursors[idx];
-            while pos < run.timestamps.len() && run.timestamps[pos] == ts {
-                let Some(priority) = run.priorities.at(pos) else {
-                    return Err(QueryError::PrioritySampleCountMismatch {
-                        priorities: run.priorities.column_len().unwrap_or(0),
-                        samples: run.timestamps.len(),
-                    });
-                };
-                let candidate = Candidate {
-                    value: run.values[pos],
-                    priority,
-                };
-                best = match best {
-                    Some(current) if is_greater(&current, &candidate) => Some(current),
-                    _ => Some(candidate),
-                };
-                pos += 1;
-            }
-            cursors[idx] = pos;
-            if let Some(&next_ts) = run.timestamps.get(pos) {
-                // A run is a decoded RSEG page and must be ascending
-                // (docs/segment-format.md "Sample order within a page"). The
-                // drain above stops only once `next_ts != ts`; if it fell
-                // below `ts` the run itself is out of order, which would
-                // otherwise re-enter the heap as a fresh, already-visited
-                // minimum and double-emit or misorder output.
-                if next_ts < ts {
-                    return Err(QueryError::NonMonotonicSamples {
-                        prev: ts,
-                        next: next_ts,
-                    });
-                }
-                heap.push(Reverse((next_ts, idx)));
-            }
-        }
-        if let Some(candidate) = best {
-            budget.count_one()?;
-            out.push(Sample {
-                ts_ns: ts,
-                value: candidate.value,
-            });
-        }
-    }
-    Ok(())
-}
-
-// --- Native-histogram dedup total order ---
-//
-// Generalizes `is_greater`/`merge_series_runs` to histogram structural
-// comparison by bit pattern. Wired into the live query path:
-// `merge_histogram_soa_runs` groups the per-segment histogram runs
-// `SegmentFetcher::fetch_histograms` decodes and drains them through
-// `merge_histogram_series_runs` below, and `MergedSource::query_histograms`
-// serves the converted result to the evaluator's native-histogram path. The
-// tests below additionally prove the merge order directly, constructing
-// `HistogramValue`s by hand rather than via OTLP/RW decode, mirroring how
-// phase C7's ingest plumbing is proven.
-
-/// Bit-pattern total order over one [`HistogramValue`]'s full structure:
-/// every float field compared by its raw bit pattern (never `==`/`PartialOrd`
-/// on `f64` itself), so NaN payloads and -0.0 are significant, matching
-/// `f64::to_bits()`'s role in the scalar tiebreak ([`is_greater`]).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct HistogramSortKey {
-    scale: i32,
-    zero_threshold_bits: u64,
-    sum_bits: Option<u64>,
-    custom_values_bits: Option<Vec<u64>>,
-    positive_spans: Vec<(i32, u32)>,
-    negative_spans: Vec<(i32, u32)>,
-    counts: CountsSortKey,
-    reset_hint_rank: u8,
-}
-
-/// Bit-pattern projection of [`ravel_segment::HistogramCounts`]. Variant
-/// order (`Int` before `Float`) gives the two kinds a stable, deterministic
-/// relative rank; nothing in the format requires one kind to structurally
-/// outrank the other, so any fixed order is correct as long as it never
-/// changes (it decides duplicate-sample winners).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum CountsSortKey {
-    Int {
-        zero_count: u64,
-        count: u64,
-        positive: Vec<u64>,
-        negative: Vec<u64>,
-    },
-    Float {
-        zero_count_bits: u64,
-        count_bits: u64,
-        positive_bits: Vec<u64>,
-        negative_bits: Vec<u64>,
-    },
-}
-
-/// Stable, deterministic rank for [`ravel_segment::ResetHint`] (which has no
-/// `Ord` of its own): only used to make [`HistogramSortKey`] total, not tied
-/// to the format's wire encoding.
-fn reset_hint_rank(hint: ravel_segment::ResetHint) -> u8 {
-    use ravel_segment::ResetHint;
-    match hint {
-        ResetHint::Unknown => 0,
-        ResetHint::Yes => 1,
-        ResetHint::No => 2,
-        ResetHint::Gauge => 3,
-    }
-}
-
-fn spans_sort_key(spans: &[ravel_segment::HistogramSpan]) -> Vec<(i32, u32)> {
-    spans.iter().map(|s| (s.offset, s.length)).collect()
-}
-
-fn histogram_sort_key(v: &ravel_segment::HistogramValue) -> HistogramSortKey {
-    use ravel_segment::HistogramCounts;
-
-    let counts = match &v.counts {
-        HistogramCounts::Int {
-            zero_count,
-            count,
-            positive,
-            negative,
-        } => CountsSortKey::Int {
-            zero_count: *zero_count,
-            count: *count,
-            positive: positive.clone(),
-            negative: negative.clone(),
-        },
-        HistogramCounts::Float {
-            zero_count,
-            count,
-            positive,
-            negative,
-        } => CountsSortKey::Float {
-            zero_count_bits: zero_count.to_bits(),
-            count_bits: count.to_bits(),
-            positive_bits: positive.iter().map(|f| f.to_bits()).collect(),
-            negative_bits: negative.iter().map(|f| f.to_bits()).collect(),
-        },
-    };
-    HistogramSortKey {
-        scale: v.scale,
-        zero_threshold_bits: v.zero_threshold.to_bits(),
-        sum_bits: v.sum.map(f64::to_bits),
-        custom_values_bits: v
-            .custom_values
-            .as_ref()
-            .map(|cv| cv.iter().map(|f| f.to_bits()).collect()),
-        positive_spans: spans_sort_key(&v.positive_spans),
-        negative_spans: spans_sort_key(&v.negative_spans),
-        counts,
-        reset_hint_rank: reset_hint_rank(v.reset_hint),
-    }
-}
-
-/// Histogram counterpart to [`Candidate`]: same provenance priority, paired
-/// with a full [`HistogramValue`] instead of a plain `f64`.
-struct HistogramCandidate {
-    value: ravel_segment::HistogramValue,
-    priority: (i64, u64, u64, u32),
-}
-
-/// Histogram counterpart to [`is_greater`]: same priority-prefix-first
-/// total order, tie-broken by [`histogram_sort_key`] instead of a plain
-/// `value.to_bits()`.
-fn histogram_is_greater(a: &HistogramCandidate, b: &HistogramCandidate) -> bool {
-    (a.priority, histogram_sort_key(&a.value)) > (b.priority, histogram_sort_key(&b.value))
-}
-
-/// Histogram counterpart to [`SeriesRun`]: one decoded run of a single
-/// histogram-kind series, kept in on-disk order, carrying its dedup priorities
-/// in either [`RunPriorities`] shape.
-#[derive(Debug, Clone)]
-struct HistogramSeriesRun {
-    timestamps: Vec<i64>,
-    values: Vec<ravel_segment::HistogramValue>,
-    priorities: RunPriorities,
-}
-
-/// Histogram counterpart to [`merge_series_runs`]: identical k-way merge
-/// shape (min-heap by ts, drain same-ts heads, [`histogram_is_greater`]
-/// picks the winner), substituting [`HistogramCandidate`] for [`Candidate`]
-/// and yielding [`ravel_segment::HistogramSample`]s. Priorities are read
-/// through [`RunPriorities`] per sample, exactly as on the scalar path.
-fn merge_histogram_series_runs(
-    runs: &[HistogramSeriesRun],
-    budget: &mut YieldBudget,
-    out: &mut Vec<ravel_segment::HistogramSample>,
-) -> Result<(), QueryError> {
-    for run in runs {
-        run.priorities.check_len(run.timestamps.len())?;
-    }
-    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
-    let mut cursors = vec![0usize; runs.len()];
-    for (idx, run) in runs.iter().enumerate() {
-        if let Some(&ts) = run.timestamps.first() {
-            heap.push(Reverse((ts, idx)));
-        }
-    }
-
-    while let Some(&Reverse((ts, _))) = heap.peek() {
-        let mut best: Option<HistogramCandidate> = None;
-        while let Some(Reverse((head_ts, idx))) = heap.pop() {
-            if head_ts != ts {
-                heap.push(Reverse((head_ts, idx)));
-                break;
-            }
-            let run = &runs[idx];
-            let mut pos = cursors[idx];
-            while pos < run.timestamps.len() && run.timestamps[pos] == ts {
-                let Some(priority) = run.priorities.at(pos) else {
-                    return Err(QueryError::PrioritySampleCountMismatch {
-                        priorities: run.priorities.column_len().unwrap_or(0),
-                        samples: run.timestamps.len(),
-                    });
-                };
-                let candidate = HistogramCandidate {
-                    value: run.values[pos].clone(),
-                    priority,
-                };
-                best = match best {
-                    Some(current) if histogram_is_greater(&current, &candidate) => Some(current),
-                    _ => Some(candidate),
-                };
-                pos += 1;
-            }
-            cursors[idx] = pos;
-            if let Some(&next_ts) = run.timestamps.get(pos) {
-                if next_ts < ts {
-                    return Err(QueryError::NonMonotonicSamples {
-                        prev: ts,
-                        next: next_ts,
-                    });
-                }
-                heap.push(Reverse((next_ts, idx)));
-            }
-        }
-        if let Some(candidate) = best {
-            budget.count_one()?;
-            out.push(ravel_segment::HistogramSample {
-                ts_ns: ts,
-                value: candidate.value,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Converts one storage-model [`ravel_segment::HistogramValue`] to the
-/// evaluator's float working model [`FloatHistogram`]. Integer counts
-/// are widened to `f64` exactly as Prometheus converts an integer histogram to
-/// its `FloatHistogram` before evaluation (`ravel_promql::source::HistogramSample`
-/// doc); span layouts and float fields carry over verbatim. A sample with no
-/// stored `sum` maps to `NaN` (the honest "sum unknown" float value); every
-/// native histogram Ravel ingests today carries a sum, so this is the
-/// unreachable-in-practice edge, not the norm.
-fn histogram_value_to_float(v: &ravel_segment::HistogramValue) -> FloatHistogram {
-    use ravel_segment::HistogramCounts;
-
-    let spans = |src: &[ravel_segment::HistogramSpan]| -> Vec<Span> {
-        src.iter()
-            .map(|s| Span {
-                offset: s.offset,
-                length: s.length,
-            })
-            .collect()
-    };
-
-    let (zero_count, count, positive_buckets, negative_buckets) = match &v.counts {
-        HistogramCounts::Int {
-            zero_count,
-            count,
-            positive,
-            negative,
-        } => (
-            *zero_count as f64,
-            *count as f64,
-            positive.iter().map(|&c| c as f64).collect(),
-            negative.iter().map(|&c| c as f64).collect(),
-        ),
-        HistogramCounts::Float {
-            zero_count,
-            count,
-            positive,
-            negative,
-        } => (*zero_count, *count, positive.clone(), negative.clone()),
-    };
-
-    FloatHistogram {
-        counter_reset_hint: reset_hint_to_float(v.reset_hint),
-        scale: v.scale,
-        zero_threshold: v.zero_threshold,
-        zero_count,
-        count,
-        sum: v.sum.unwrap_or(f64::NAN),
-        positive_spans: spans(&v.positive_spans),
-        negative_spans: spans(&v.negative_spans),
-        positive_buckets,
-        negative_buckets,
-        custom_values: v.custom_values.clone().unwrap_or_default(),
-    }
-}
-
-/// Maps [`ravel_segment::ResetHint`] to the evaluator's own
-/// [`ravel_promql::ResetHint`] (identical four states, distinct types across
-/// the crate boundary).
-fn reset_hint_to_float(hint: ravel_segment::ResetHint) -> ravel_promql::ResetHint {
-    use ravel_promql::ResetHint as F;
-    use ravel_segment::ResetHint as S;
-    match hint {
-        S::Unknown => F::Unknown,
-        S::Yes => F::Yes,
-        S::No => F::No,
-        S::Gauge => F::Gauge,
-    }
 }
 
 /// Histogram counterpart to [`merge_soa_runs`]: groups the per-segment
@@ -5627,6 +5202,7 @@ fn merge_histogram_soa_runs(
                 timestamps: fs.timestamps,
                 values: fs.values,
                 priorities,
+                temporality: temporality_of(fs.value_kind),
             });
         }
     }
@@ -5638,7 +5214,7 @@ fn merge_histogram_soa_runs(
     let mut out = Vec::with_capacity(by_series.len());
     for (labels, runs) in by_series.into_values() {
         let mut merged = Vec::new();
-        merge_histogram_series_runs(&runs, &mut budget, &mut merged)?;
+        let temporality = merge_histogram_series_runs(&runs, &mut budget, &mut merged)?;
         let samples = merged
             .into_iter()
             .map(|s| ravel_promql::HistogramSample {
@@ -5646,7 +5222,11 @@ fn merge_histogram_soa_runs(
                 value: histogram_value_to_float(&s.value),
             })
             .collect();
-        out.push(HistogramSeriesData { labels, samples });
+        out.push(HistogramSeriesData::with_temporality(
+            labels,
+            samples,
+            temporality,
+        ));
     }
     Ok(out)
 }
@@ -5659,17 +5239,17 @@ fn merge_histogram_soa_runs(
 // there is no provenance left to compare (the type carries only `labels` and
 // already-merged `samples`, ravel-promql's `source.rs` doc). A same-label
 // collision across clusters is unspecified-by-design, exactly like the
-// scalar merge's per-timestamp winner (`is_greater`'s bit-pattern tiebreak);
+// scalar merge's per-timestamp winner (`serves_over`'s bit-pattern tiebreak);
 // the fix is to keep every sample from both clusters (this is a union, not a
 // pick), breaking only an exact-timestamp overlap with the same
 // deterministic-bit-pattern philosophy `histogram_is_greater` uses for the
 // storage model, adapted to the evaluator's `FloatHistogram`.
 
 /// Bit-pattern total order over one [`FloatHistogram`]'s structure, the
-/// evaluator-float-model counterpart of [`HistogramSortKey`]/
-/// [`histogram_sort_key`]: every float field compared by its raw bit
-/// pattern, never `==`/`PartialOrd` on `f64` itself, so NaN payloads and
-/// -0.0 are significant.
+/// evaluator-float-model counterpart of
+/// [`ravel_segment::merge::histogram_sort_key`]: every float field compared by
+/// its raw bit pattern, never `==`/`PartialOrd` on `f64` itself, so NaN
+/// payloads and -0.0 are significant.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct FloatHistogramSortKey {
     scale: i32,
@@ -5687,7 +5267,7 @@ struct FloatHistogramSortKey {
 
 /// Stable, deterministic rank for [`ravel_promql::ResetHint`] (which has no
 /// `Ord` of its own), the `FloatHistogram` counterpart of
-/// [`reset_hint_rank`]: only used to make [`FloatHistogramSortKey`] total.
+/// the storage key's rank: only used to make [`FloatHistogramSortKey`] total.
 fn float_reset_hint_rank(hint: ravel_promql::ResetHint) -> u8 {
     use ravel_promql::ResetHint;
     match hint {
@@ -5718,47 +5298,45 @@ fn spans_sort_key_float(spans: &[ravel_promql::Span]) -> Vec<(i32, u32)> {
     spans.iter().map(|s| (s.offset, s.length)).collect()
 }
 
-/// Unions two ascending-`ts_ns` histogram sample lists for the same label
-/// set (both already satisfy `HistogramSeriesData::samples`'s documented
-/// ascending-sort contract, so this is a plain two-pointer merge, not a
-/// k-way heap: each input is already one cluster's fully deduped result).
-/// Every sample from both inputs survives; an exact-timestamp collision is
-/// resolved by [`float_histogram_sort_key`]'s deterministic order rather
-/// than one whole side winning.
-fn union_histogram_samples(
-    a: Vec<ravel_promql::HistogramSample>,
-    b: Vec<ravel_promql::HistogramSample>,
-) -> Vec<ravel_promql::HistogramSample> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    while ai < a.len() && bi < b.len() {
-        match a[ai].ts_ns.cmp(&b[bi].ts_ns) {
-            std::cmp::Ordering::Less => {
-                out.push(a[ai].clone());
-                ai += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[bi].clone());
-                bi += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                let winner = if float_histogram_sort_key(&b[bi].value)
-                    > float_histogram_sort_key(&a[ai].value)
-                {
-                    b[bi].clone()
-                } else {
-                    a[ai].clone()
+/// Unions two histogram series of the same label set (both already satisfy
+/// `HistogramSeriesData::samples`'s documented order, so this is a plain
+/// two-pointer merge, not a k-way heap: each input is already one cluster's
+/// fully deduped result). Every sample from both inputs survives, except that
+/// two at one timestamp and temporality are resolved by
+/// [`float_histogram_sort_key`]'s deterministic order rather than one whole
+/// side winning.
+fn union_histogram_series(a: HistogramSeriesData, b: HistogramSeriesData) -> HistogramSeriesData {
+    let a_temporality = a.temporality().clone();
+    let b_temporality = b.temporality().clone();
+    let labels = a.labels;
+    let mut samples = Vec::with_capacity(a.samples.len() + b.samples.len());
+    let mut temporality = TemporalityRuns::cumulative();
+    let mut a = a.samples.into_iter().enumerate().peekable();
+    let mut b = b.samples.into_iter().enumerate().peekable();
+    loop {
+        let a_slot = a.peek().map(|(i, x)| (x.ts_ns, a_temporality.at(*i)));
+        let b_slot = b.peek().map(|(i, y)| (y.ts_ns, b_temporality.at(*i)));
+        let (slot, winner) = match (a_slot, b_slot) {
+            (None, None) => break,
+            (Some(x), None) => (x, a.next()),
+            (None, Some(y)) => (y, b.next()),
+            (Some(x), Some(y)) if x < y => (x, a.next()),
+            (Some(x), Some(y)) if y < x => (y, b.next()),
+            (Some(slot), Some(_)) => {
+                let (x, y) = (a.next(), b.next());
+                let key = |s: &Option<(usize, ravel_promql::HistogramSample)>| {
+                    s.as_ref().map(|(_, s)| float_histogram_sort_key(&s.value))
                 };
-                out.push(winner);
-                ai += 1;
-                bi += 1;
+                let winner = if key(&y) > key(&x) { y } else { x };
+                (slot, winner)
             }
+        };
+        if let Some((_, winner)) = winner {
+            temporality.push(samples.len(), slot.1);
+            samples.push(winner);
         }
     }
-    out.extend_from_slice(&a[ai..]);
-    out.extend_from_slice(&b[bi..]);
-    out
+    HistogramSeriesData::with_temporality(labels, samples, temporality)
 }
 
 /// Inserts `series` into `combined_histograms`, unioning with any series
@@ -5772,8 +5350,11 @@ fn insert_or_union_histogram_series(
     use std::collections::hash_map::Entry;
     match combined_histograms.entry(series.labels.clone()) {
         Entry::Occupied(mut e) => {
-            let merged = union_histogram_samples(e.get().samples.clone(), series.samples);
-            e.get_mut().samples = merged;
+            let held = std::mem::replace(
+                e.get_mut(),
+                HistogramSeriesData::cumulative(LabelSet::default(), Vec::new()),
+            );
+            e.insert(union_histogram_series(held, series));
         }
         Entry::Vacant(e) => {
             e.insert(series);
@@ -6044,10 +5625,7 @@ impl SeriesSource for MergedSource {
         Ok(pool
             .iter()
             .filter(|s| label_matchers.iter().all(|m| m.is_match(&s.labels)))
-            .map(|s| SeriesData {
-                labels: s.labels.clone(),
-                samples: s.samples[window_slice(&s.samples, |sm| sm.ts_ns, window)].to_vec(),
-            })
+            .map(|s| s.slice(window_slice(&s.samples, |sm| sm.ts_ns, window)))
             .collect())
     }
 
@@ -6065,10 +5643,7 @@ impl SeriesSource for MergedSource {
             .histogram_series
             .iter()
             .filter(|s| matches_series(matchers, &s.labels))
-            .map(|s| HistogramSeriesData {
-                labels: s.labels.clone(),
-                samples: s.samples[window_slice(&s.samples, |sm| sm.ts_ns, window)].to_vec(),
-            })
+            .map(|s| s.slice(window_slice(&s.samples, |sm| sm.ts_ns, window)))
             .collect())
     }
 
@@ -6125,6 +5700,7 @@ mod merge_tests {
     ) -> FetchedSeriesSoa {
         assert_eq!(ts.len(), vals.len());
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([series; 16]),
             labels: labels(series),
             timestamps: ts.to_vec(),
@@ -6362,7 +5938,7 @@ mod merge_tests {
     // below drive the *production* merge on randomized multi-segment inputs
     // and compare it against a reference oracle written fresh here. The
     // oracle is an independent implementation of the order itself — not the
-    // heap merge under test, not the standalone copies in
+    // heap merge under test, not the materialized copy in
     // benches/merge_kway_vs_materialized.rs — so agreement is evidence, not
     // a tautology.
 
@@ -6711,10 +6287,7 @@ mod merge_tests {
         .map(|(ts_ns, value)| Sample { ts_ns, value })
         .collect();
         let source = MergedSource {
-            series: vec![SeriesData {
-                labels: labels(1),
-                samples,
-            }],
+            series: vec![SeriesData::cumulative(labels(1), samples)],
             histogram_series: Vec::new(),
             log_series: Vec::new(),
             precomputed_count: None,
@@ -6749,8 +6322,8 @@ mod merge_tests {
         ) {
             let source = MergedSource {
                 series: vec![
-                    SeriesData { labels: labels(1), samples: a.clone() },
-                    SeriesData { labels: labels(2), samples: b.clone() },
+                    SeriesData::cumulative(labels(1), a.clone()),
+                    SeriesData::cumulative(labels(2), b.clone()),
                 ],
                 histogram_series: Vec::new(),
                 log_series: Vec::new(),
@@ -6785,8 +6358,8 @@ mod merge_tests {
             let source = MergedSource {
                 series: Vec::new(),
                 histogram_series: vec![
-                    HistogramSeriesData { labels: labels(1), samples: ha.clone() },
-                    HistogramSeriesData { labels: labels(2), samples: hb.clone() },
+                    HistogramSeriesData::cumulative(labels(1), ha.clone()),
+                    HistogramSeriesData::cumulative(labels(2), hb.clone()),
                 ],
                 log_series: Vec::new(),
                 precomputed_count: None,
@@ -7171,6 +6744,7 @@ mod tests {
 
     fn soa(lbls: LabelSet, ts: &[i64]) -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([0; 16]),
             labels: lbls,
             timestamps: ts.to_vec(),
@@ -7326,7 +6900,7 @@ mod tests {
 
     /// One input run of the fixture: a run-wide provenance triple plus that
     /// run's samples in on-disk (ascending-ts) order.
-    struct FixtureRun {
+    pub(super) struct FixtureRun {
         prefix: (i64, u64, u64),
         samples: Vec<(i64, f64)>,
     }
@@ -7337,7 +6911,7 @@ mod tests {
     /// element, equal priorities falling through to the value tie-break, NaN
     /// payloads and negative zero as values, and duplicate timestamps inside a
     /// single run.
-    fn overlapping_fixture() -> Vec<FixtureRun> {
+    pub(super) fn overlapping_fixture() -> Vec<FixtureRun> {
         let nan_a = f64::from_bits(NAN_A_BITS);
         let nan_b = f64::from_bits(NAN_B_BITS);
         vec![
@@ -7411,10 +6985,11 @@ mod tests {
     }
 
     /// The fixture as N run-wide runs: what every object in existence produces.
-    fn run_wide_runs(fixture: &[FixtureRun]) -> Vec<SeriesRun> {
+    pub(super) fn run_wide_runs(fixture: &[FixtureRun]) -> Vec<SeriesRun> {
         fixture
             .iter()
             .map(|r| SeriesRun {
+                temporality: Temporality::Cumulative,
                 timestamps: r.samples.iter().map(|(ts, _)| *ts).collect(),
                 values: r.samples.iter().map(|(_, v)| *v).collect(),
                 priorities: RunPriorities::RunWide(r.prefix),
@@ -7451,9 +7026,10 @@ mod tests {
     }
 
     /// The fixture as ONE run carrying an explicit per-sample priority column.
-    fn merged_run(fixture: &[FixtureRun]) -> SeriesRun {
+    pub(super) fn merged_run(fixture: &[FixtureRun]) -> SeriesRun {
         let (timestamps, values, column) = merged_columns(fixture);
         SeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps,
             values,
             priorities: RunPriorities::PerSample(column),
@@ -7496,6 +7072,7 @@ mod tests {
         let run_wide: Vec<FetchedSeriesSoa> = fixture
             .iter()
             .map(|r| FetchedSeriesSoa {
+                value_kind: ravel_segment::ValueKind::Scalar,
                 series_id,
                 labels: lbls.clone(),
                 timestamps: r.samples.iter().map(|(ts, _)| *ts).collect(),
@@ -7508,6 +7085,7 @@ mod tests {
             .collect();
         let (timestamps, values, column) = merged_columns(&fixture);
         let merged = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id,
             labels: lbls,
             timestamps,
@@ -7543,6 +7121,7 @@ mod tests {
     #[test]
     fn short_per_sample_priority_column_is_a_typed_error() {
         let runs = vec![SeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: vec![1, 2, 3],
             values: vec![1.0, 2.0, 3.0],
             priorities: RunPriorities::PerSample(vec![
@@ -7593,6 +7172,7 @@ mod tests {
             })
             .collect();
         let soa = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([3; 16]),
             labels: labels(&[("__name__", "mismatch")]),
             timestamps: vec![1, 2],
@@ -7631,7 +7211,7 @@ mod histogram_merge_tests {
     /// A fixed, simple single-bucket int-counts histogram shape, varied only
     /// by `sum`/`zero_threshold` (the two float fields exercised by the
     /// bit-pattern tests below).
-    fn histogram_value(sum: Option<f64>, zero_threshold: f64) -> HistogramValue {
+    pub(super) fn histogram_value(sum: Option<f64>, zero_threshold: f64) -> HistogramValue {
         HistogramValue {
             scale: 0,
             zero_threshold,
@@ -7652,7 +7232,7 @@ mod histogram_merge_tests {
         }
     }
 
-    fn run(
+    pub(super) fn run(
         ts: &[i64],
         values: Vec<HistogramValue>,
         created: i64,
@@ -7660,6 +7240,7 @@ mod histogram_merge_tests {
         seq: u64,
     ) -> HistogramSeriesRun {
         HistogramSeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: ts.to_vec(),
             values,
             priorities: RunPriorities::RunWide((created, epoch, seq)),
@@ -7793,6 +7374,7 @@ mod histogram_merge_tests {
                 let n = raw_ts.len();
                 proptest::collection::vec(histogram_strategy(), n).prop_map(move |values| {
                     HistogramSeriesRun {
+                        temporality: Temporality::Cumulative,
                         timestamps: raw_ts.clone(),
                         values,
                         priorities: RunPriorities::RunWide((created, epoch, seq)),
@@ -7876,7 +7458,7 @@ mod histogram_merge_tests {
     /// `sum` and `zero_threshold` are the two float fields
     /// [`histogram_sort_key`] compares by bit pattern, so they carry the NaN
     /// payload and negative-zero cases.
-    struct HistFixtureRun {
+    pub(super) struct HistFixtureRun {
         prefix: (i64, u64, u64),
         samples: Vec<(i64, Option<f64>, f64)>,
     }
@@ -7886,7 +7468,7 @@ mod histogram_merge_tests {
     /// tie broken by the fourth element, equal priorities falling through to
     /// the structural bit-pattern tie-break, NaN payloads and -0.0, duplicate
     /// timestamps inside one run).
-    fn hist_fixture() -> Vec<HistFixtureRun> {
+    pub(super) fn hist_fixture() -> Vec<HistFixtureRun> {
         let nan_a = f64::from_bits(0x7ff8_0000_0000_0001);
         let nan_b = f64::from_bits(0x7ff8_0000_dead_beef);
         vec![
@@ -7936,10 +7518,11 @@ mod histogram_merge_tests {
         ]
     }
 
-    fn hist_run_wide_runs(fixture: &[HistFixtureRun]) -> Vec<HistogramSeriesRun> {
+    pub(super) fn hist_run_wide_runs(fixture: &[HistFixtureRun]) -> Vec<HistogramSeriesRun> {
         fixture
             .iter()
             .map(|r| HistogramSeriesRun {
+                temporality: Temporality::Cumulative,
                 timestamps: r.samples.iter().map(|(ts, _, _)| *ts).collect(),
                 values: r
                     .samples
@@ -7953,7 +7536,7 @@ mod histogram_merge_tests {
 
     /// The same samples as ONE run whose per-sample priority column repeats
     /// each original run's triple plus that sample's original in-run index.
-    fn hist_merged_run(fixture: &[HistFixtureRun]) -> HistogramSeriesRun {
+    pub(super) fn hist_merged_run(fixture: &[HistFixtureRun]) -> HistogramSeriesRun {
         let mut flat: Vec<(i64, HistogramValue, SamplePriority)> = Vec::new();
         for r in fixture {
             for (index, (ts, sum, zt)) in r.samples.iter().enumerate() {
@@ -7971,6 +7554,7 @@ mod histogram_merge_tests {
         }
         flat.sort_by_key(|(ts, _, _)| *ts);
         HistogramSeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: flat.iter().map(|(ts, _, _)| *ts).collect(),
             values: flat.iter().map(|(_, v, _)| v.clone()).collect(),
             priorities: RunPriorities::PerSample(flat.iter().map(|(_, _, p)| *p).collect()),
@@ -8021,6 +7605,7 @@ mod histogram_merge_tests {
     #[test]
     fn per_sample_priority_column_length_mismatch_is_a_typed_error() {
         let runs = vec![HistogramSeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: vec![1, 2],
             values: vec![
                 histogram_value(Some(1.0), 0.0),
@@ -8105,6 +7690,7 @@ mod histogram_source_tests {
     ) -> FetchedHistogramSeries {
         assert_eq!(ts.len(), vals.len());
         FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([series; 16]),
             labels: labels(series),
             timestamps: ts.to_vec(),
@@ -8256,10 +7842,7 @@ mod histogram_cross_cluster_union_tests {
     }
 
     fn series(samples: Vec<ravel_promql::HistogramSample>) -> HistogramSeriesData {
-        HistogramSeriesData {
-            labels: labels(),
-            samples,
-        }
+        HistogramSeriesData::cumulative(labels(), samples)
     }
 
     #[test]
@@ -8365,6 +7948,8 @@ mod histogram_cross_cluster_union_tests {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod prefetch_tests {
+    mod temporality;
+
     use ravel_catalog::{Catalog, CatalogConfig};
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
@@ -8531,6 +8116,7 @@ mod prefetch_tests {
         let series = vec![SeriesInputV3 {
             series_id,
             labels: labels(metric),
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(vec![HistogramSample { ts_ns, value }]),
         }];
         let writer_id = Uuid::new_v4();
@@ -9409,10 +8995,10 @@ mod prefetch_tests {
     }
 
     /// Issue #3105: a range query's selector-cache entries are charged to the
-    /// engine's memory budget. Eight keys of about 2.5 KB each against a
+    /// engine's memory budget. Eight keys of about 2.6 KB each against a
     /// 17715-byte budget, which also holds the fetch's sample fold and its
-    /// result Vec, [`eight_offsets_fold_charge`] bytes (6505 where hashbrown's
-    /// group width is 16, 6489 where it is 8; a series with one run keeps no
+    /// result Vec, [`eight_offsets_fold_charge`] bytes (6529 where hashbrown's
+    /// group width is 16, 6513 where it is 8; a series with one run keeps no
     /// merge headroom, issue #4530), held through evaluation, since the
     /// merged series the evaluator reads are the fold's (issue #4118). While
     /// the fold absorbs, the segment
@@ -9471,23 +9057,23 @@ mod prefetch_tests {
     /// and the `prefix_ids` table of 4 32-byte slots (each plus a control byte
     /// per bucket and the group width), a prefix Vec of 4 24-byte prefixes,
     /// the label `__name__="m"` (48 bytes plus 9 of strings), and the result
-    /// Vec of one 48-byte `SeriesData`.
+    /// Vec of one 72-byte `SeriesData`.
     fn eight_offsets_fold_charge(group_width: u64) -> u64 {
         let tables = (4 * 64 + 4 + group_width) + (4 * 32 + 4 + group_width);
-        241 * 24 + 4 * 24 + tables + 4 * 24 + (48 + 9) + 48
+        241 * 24 + 4 * 24 + tables + 4 * 24 + (48 + 9) + 72
     }
 
     /// The info [`a_range_query_over_its_memory_budget_reads_per_step_and_says_so`]
     /// expects. The first refusal is the fifth key, against the fold and the
     /// four cached entries: `m` reads 141 points and each offset key 140, one
-    /// 16-byte `Sample` less, so the fold's charge plus 2505 + 3 * 2489 bytes
+    /// 16-byte `Sample` less, so the fold's charge plus 2601 + 3 * 2585 bytes
     /// are held.
     fn eight_offsets_refusal_info(group_width: u64) -> String {
-        let reserved = eight_offsets_fold_charge(group_width) + 2505 + 3 * 2489;
+        let reserved = eight_offsets_fold_charge(group_width) + 2601 + 3 * 2585;
         format!(
             "4 selector(s) read at every step instead of once per query: \
              4 refused by the query memory budget (first refusal: memory exhausted: \
-             requested 2489 bytes, {reserved} of 17715 byte limit already reserved)"
+             requested 2585 bytes, {reserved} of 17715 byte limit already reserved)"
         )
     }
 
@@ -9498,23 +9084,23 @@ mod prefetch_tests {
     /// at every step on every architecture.
     #[test]
     fn the_selector_cache_test_expects_each_group_width_s_figures() {
-        assert_eq!(eight_offsets_fold_charge(16), 6505);
-        assert_eq!(eight_offsets_fold_charge(8), 6489);
-        for (width, reserved) in [(16, 16477), (8, 16461)] {
+        assert_eq!(eight_offsets_fold_charge(16), 6529);
+        assert_eq!(eight_offsets_fold_charge(8), 6513);
+        for (width, reserved) in [(16, 16885), (8, 16869)] {
             let info = eight_offsets_refusal_info(width);
             assert!(
                 info.ends_with(&format!("{reserved} of 17715 byte limit already reserved)")),
                 "{info}"
             );
             assert!(reserved <= 17715, "the fourth key fits");
-            assert!(reserved + 2489 > 17715, "the fifth key is refused");
+            assert!(reserved + 2585 > 17715, "the fifth key is refused");
         }
     }
 
     /// Issue #3105: the engine caps a range query's selector cache at two float
     /// copies of its `max_samples` pool. With `max_samples` at the pool's own
-    /// 241 points the cap is 7712 bytes: three of the eight 2.5 KB keys fit
-    /// and five are read at every step, refused by the cap, not the budget.
+    /// 241 points the cap is 7712 bytes: two of the eight 2.6 KB keys fit
+    /// and six are read at every step, refused by the cap, not the budget.
     #[tokio::test]
     async fn a_range_query_over_its_selector_cache_cap_reads_per_step_and_says_so() {
         let config = EngineConfig {
@@ -9531,8 +9117,8 @@ mod prefetch_tests {
         assert_eq!(annotations.infos().len(), 1, "{:?}", annotations.infos());
         assert_eq!(
             annotations.infos()[0],
-            "5 selector(s) read at every step instead of once per query: \
-             5 over the per-query selector cache cap of 7712 bytes"
+            "6 selector(s) read at every step instead of once per query: \
+             6 over the per-query selector cache cap of 7712 bytes"
         );
         let (reference, _, _) = eight_offsets_range(
             EngineConfig::default(),
@@ -11194,10 +10780,7 @@ mod prefetch_tests {
             value: 7.0,
         };
         let source = MergedSource {
-            series: vec![SeriesData {
-                labels: labels("other"),
-                samples: vec![other_sample],
-            }],
+            series: vec![SeriesData::cumulative(labels("other"), vec![other_sample])],
             histogram_series: Vec::new(),
             log_series: Vec::new(),
             precomputed_count: Some(PrecomputedCount {

@@ -54,8 +54,8 @@ use uuid::Uuid;
 
 use common::pipeline::{
     Flush, HOUR, METRIC, ManualClock, SECOND_NS, activate_request, certify_at, compactor_config,
-    compat_keys, drill, hash, init, migrate, provision, query_hour, sealed_now_ns, sweep,
-    sweep_times, v7, writable, write_flush,
+    compat_keys, hash, init, migrate, provision, query_hour, sealed_now_ns, sweep, sweep_times, v7,
+    v8, writable, write_flush,
 };
 use common::sched::{Task, block_on, drive};
 use common::tap::TapStore;
@@ -296,7 +296,7 @@ async fn one_seed(seed: u64, tally: &mut Tally) {
             erased,
             ErasureRewriteOutcome::AlreadyApplied | ErasureRewriteOutcome::NoApplicableRequests
         );
-        if nothing_to_erase && floor == Some(drill()) {
+        if nothing_to_erase && floor == Some(v8()) {
             break later;
         }
         rounds += 1;
@@ -311,7 +311,7 @@ async fn one_seed(seed: u64, tally: &mut Tally) {
     for (key, stamp, trailer) in &parts {
         assert_eq!(
             (*stamp, *trailer),
-            (drill(), drill()),
+            (v8(), v8()),
             "{context}: {key} is stamped and written at the active N+1"
         );
     }
@@ -364,7 +364,7 @@ async fn one_seed(seed: u64, tally: &mut Tally) {
     }
     let report = block_on(seed, certify_at(store.as_ref(), delete, None)).expect("certify");
     assert!(
-        matches!(report, CertifyReport::Certified { version, .. } if version == drill()),
+        matches!(report, CertifyReport::Certified { version, .. } if version == v8()),
         "{context}: with the pinned inputs swept, certify certifies: {report:?}"
     );
     assert_eq!(
@@ -565,7 +565,7 @@ async fn background_seed(seed: u64, tally: &mut BackgroundTally) {
             erased,
             ErasureRewriteOutcome::AlreadyApplied | ErasureRewriteOutcome::NoApplicableRequests
         );
-        if nothing_to_erase && floor == Some(drill()) {
+        if nothing_to_erase && floor == Some(v8()) {
             break;
         }
         rounds += 1;

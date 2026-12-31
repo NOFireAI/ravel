@@ -15,7 +15,7 @@
 //! Both tests here read the rule file through [`parse_rule_file`], which
 //! builds its groups and rules as a structure and refuses any line it cannot
 //! account for, rather than matching strings in the raw text. A corruption
-//! that leaves the `- alert:` lines intact holds a string count at 43 while
+//! that leaves the `- alert:` lines intact holds a string count at 44 while
 //! Prometheus refuses the whole file and every alert in it goes dead, so the
 //! count has to come off a parse to mean anything.
 //!
@@ -93,14 +93,14 @@ const GUIDE_FILE: &str = concat!(
 /// no longer resolves) would otherwise leave every assertion below passing
 /// vacuously over an empty set. Adding a rule that names a new metric fails
 /// here until this number is updated.
-const EXPECTED_METRIC_NAMES: usize = 48;
+const EXPECTED_METRIC_NAMES: usize = 49;
 
 /// Groups and alert rules in the shipped file, counted off the parsed
 /// structure. Pinned for the same reason as the name count: a file that lost
 /// a group, or a group that lost a rule, must fail rather than shrink the
 /// scan. `deploy/README.md` states both figures.
 const EXPECTED_GROUPS: usize = 10;
-const EXPECTED_ALERTS: usize = 43;
+const EXPECTED_ALERTS: usize = 44;
 
 /// Rules transcribed from a troubleshooting-table row that states no
 /// duration, so they carry no `for:` and say so in an `as_documented`
@@ -141,8 +141,8 @@ const DASHBOARD_FILE: &str = concat!(
 /// nothing. `deploy/README.md` states the row and name figures.
 const EXPECTED_DASHBOARD_ROWS: usize = 6;
 const EXPECTED_DASHBOARD_PANELS: usize = 39;
-const EXPECTED_DASHBOARD_TARGETS: usize = 127;
-const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 130;
+const EXPECTED_DASHBOARD_TARGETS: usize = 128;
+const EXPECTED_DASHBOARD_METRIC_NAMES: usize = 131;
 
 /// Families the dashboard graphs that no shipped rule alerts on.
 ///
@@ -160,6 +160,22 @@ const EXPECTED_DASHBOARD_ONLY_NAMES: usize = 82;
 /// comparison below iterating an empty set.
 const EXPECTED_GUIDE_BLOCKS: usize = 8;
 const EXPECTED_GUIDE_ALERTS: usize = 17;
+
+/// The sentence that introduces the guide's Markdown table of the maintain
+/// worker alerts, and that table's header row. The table is found by these
+/// two, not by line number.
+const GUIDE_TABLE_INTRO: &str = "shipped rules read the worker figures";
+const GUIDE_TABLE_HEADER: &str = "| Alert | Condition | Severity | Runbook |";
+
+/// Rows of that table, each compared with the shipped rule of its name.
+/// Pinned so that a table that stops parsing, or loses a row, fails rather
+/// than leaving the comparison iterating an empty set.
+const EXPECTED_GUIDE_TABLE_ALERTS: usize = 5;
+
+/// Where the guide lives relative to the repository root, which is what a
+/// rule's `runbook` annotation is relative to. A link in the guide is
+/// relative to this directory.
+const GUIDE_DIR: &str = "docs/guides/";
 
 /// One tenant, one trivially valid PromQL rule. Enough for `alerting::spawn`
 /// to build an evaluator, which is what puts the whole `ravel_alert_*` family
@@ -633,6 +649,142 @@ fn fenced_yaml_blocks(markdown: &str) -> Vec<String> {
         }
     }
     blocks
+}
+
+/// One row of the guide's Markdown alert table.
+#[derive(Debug, PartialEq, Eq)]
+struct GuideTableRow {
+    name: String,
+    /// The first code span of the Condition cell.
+    expr: String,
+    /// The duration the Condition cell states as ``for `<duration>` `` right
+    /// after the expression, absent when it states none.
+    fires_after: Option<String>,
+    severity: String,
+    /// The target of the Runbook cell's link, as written.
+    runbook_link: String,
+}
+
+/// Splits one Markdown table row into its trimmed cells. A `|` inside a code
+/// span belongs to the cell.
+fn table_cells(line: &str) -> Result<Vec<String>, String> {
+    let inner = line
+        .trim()
+        .strip_prefix('|')
+        .and_then(|rest| rest.strip_suffix('|'))
+        .ok_or_else(|| format!("{line:?} is not a table row: it must start and end with `|`"))?;
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut in_code = false;
+    for ch in inner.chars() {
+        match ch {
+            '`' => {
+                in_code = !in_code;
+                cell.push(ch);
+            }
+            '|' if !in_code => cells.push(std::mem::take(&mut cell).trim().to_string()),
+            _ => cell.push(ch),
+        }
+    }
+    if in_code {
+        return Err(format!("{line:?} has an unclosed code span"));
+    }
+    cells.push(cell.trim().to_string());
+    Ok(cells)
+}
+
+/// `text` must open with a code span: returns the span's content and what
+/// follows the closing backtick.
+fn leading_code_span(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix('`')?.split_once('`')
+}
+
+/// Parses one row of the alert table. The Condition cell has to read
+/// `` `<expr>`: <prose> `` or `` `<expr>` for `<duration>`: <prose> ``; any
+/// other wording after the expression is refused, so a duration stated in a
+/// form this does not read cannot pass as "no duration".
+fn parse_guide_table_row(line: &str) -> Result<GuideTableRow, String> {
+    let cells = table_cells(line)?;
+    let [alert, condition, severity, runbook] = cells.as_slice() else {
+        return Err(format!("{line:?} has {} cells, expected 4", cells.len()));
+    };
+
+    let name = match leading_code_span(alert) {
+        Some((name, "")) if !name.is_empty() => name,
+        _ => return Err(format!("Alert cell {alert:?} is not one code span")),
+    };
+
+    let (expr, after_expr) = leading_code_span(condition)
+        .ok_or_else(|| format!("Condition cell {condition:?} does not open with a code span"))?;
+    let (fires_after, after_duration) = match after_expr.strip_prefix(" for ") {
+        Some(rest) => {
+            let (duration, rest) = leading_code_span(rest).ok_or_else(|| {
+                format!("Condition cell {condition:?}: `for` is not followed by a code span")
+            })?;
+            (Some(duration.to_string()), rest)
+        }
+        None => (None, after_expr),
+    };
+    if !after_duration.starts_with(':') {
+        return Err(format!(
+            "Condition cell {condition:?}: expected `:` after the expression and its optional \
+             ``for `<duration>` ``, found {after_duration:?}"
+        ));
+    }
+
+    let runbook_link = runbook
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]("))
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| format!("Runbook cell {runbook:?} is not one Markdown link"))?;
+
+    Ok(GuideTableRow {
+        name: name.to_string(),
+        expr: expr.to_string(),
+        fires_after,
+        severity: severity.clone(),
+        runbook_link: runbook_link.to_string(),
+    })
+}
+
+/// The rows of the Markdown table that follows the paragraph holding `intro`:
+/// the first `header` line after it and before the next heading, its
+/// delimiter row, then every row up to the first line that is not one.
+fn guide_table_rows(markdown: &str, intro: &str, header: &str) -> Result<Vec<String>, String> {
+    let mut lines = markdown.lines();
+    if !lines.by_ref().any(|line| line.contains(intro)) {
+        return Err(format!("no line holds {intro:?}"));
+    }
+    loop {
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("no table header {header:?} follows {intro:?}"))?;
+        if line.trim_end() == header {
+            break;
+        }
+        if line.starts_with('#') {
+            return Err(format!(
+                "heading {line:?} comes before a table header {header:?} after {intro:?}"
+            ));
+        }
+    }
+    let delimiter = lines.next().unwrap_or_default();
+    if !delimiter.starts_with("|-") {
+        return Err(format!(
+            "expected a delimiter row under the header, found {delimiter:?}"
+        ));
+    }
+    Ok(lines
+        .take_while(|line| line.starts_with('|'))
+        .map(str::to_string)
+        .collect())
+}
+
+/// An expression with every run of whitespace, and the block scalar's
+/// trailing newline, reduced to single spaces.
+fn normalise_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn shipped_rule_groups() -> Vec<RuleGroup> {
@@ -1226,6 +1378,167 @@ fn the_guide_and_the_shipped_rule_file_agree() {
             "alert {name:?} carries no severity label"
         );
     }
+}
+
+/// The guide's Markdown table of the maintain worker alerts states, for each
+/// row, the shipped rule's expression, `for:` duration, severity and runbook
+/// anchor. The fenced-block comparison above does not read a table.
+#[test]
+fn the_guide_alert_table_and_the_shipped_rule_file_agree() {
+    let groups = shipped_rule_groups();
+    let shipped: BTreeMap<&str, &AlertRule> = groups
+        .iter()
+        .flat_map(|group| group.rules.iter())
+        .map(|rule| (rule.name.as_str(), rule))
+        .collect();
+
+    let guide = std::fs::read_to_string(GUIDE_FILE)
+        .unwrap_or_else(|e| panic!("guide {GUIDE_FILE} must be readable: {e}"));
+    let lines = guide_table_rows(&guide, GUIDE_TABLE_INTRO, GUIDE_TABLE_HEADER)
+        .unwrap_or_else(|e| panic!("guide {GUIDE_FILE}: {e}"));
+    assert_eq!(
+        lines.len(),
+        EXPECTED_GUIDE_TABLE_ALERTS,
+        "the guide's alert table must hold exactly {EXPECTED_GUIDE_TABLE_ALERTS} rows, found {}",
+        lines.len()
+    );
+
+    let mut seen = BTreeSet::new();
+    for line in &lines {
+        let row = parse_guide_table_row(line)
+            .unwrap_or_else(|e| panic!("guide {GUIDE_FILE}: alert table row must parse: {e}"));
+        let name = row.name.as_str();
+        assert!(
+            seen.insert(row.name.clone()),
+            "alert {name:?} has two rows in the guide's table"
+        );
+        let Some(rule) = shipped.get(name) else {
+            panic!(
+                "the guide's table lists alert {name:?}, which the shipped rule file does not carry"
+            );
+        };
+        assert_eq!(
+            normalise_whitespace(&rule.expr),
+            normalise_whitespace(&row.expr),
+            "alert {name:?}: the table's expression is not the shipped one"
+        );
+        assert_eq!(
+            rule.fires_after, row.fires_after,
+            "alert {name:?}: the duration the table states is not the shipped `for:`"
+        );
+        assert_eq!(
+            rule.labels.get("severity"),
+            Some(&row.severity),
+            "alert {name:?}: the table's severity is not the shipped label"
+        );
+        let runbook = rule
+            .annotations
+            .get("runbook")
+            .unwrap_or_else(|| panic!("alert {name:?} carries no runbook annotation"));
+        assert!(
+            runbook.contains('#') && row.runbook_link.contains('#'),
+            "alert {name:?}: the runbook annotation {runbook:?} and the table's link {:?} must \
+             both name an anchor",
+            row.runbook_link
+        );
+        assert_eq!(
+            *runbook,
+            format!("{GUIDE_DIR}{}", row.runbook_link),
+            "alert {name:?}: the table's runbook link is not the section the rule names"
+        );
+    }
+}
+
+/// The row parser reads both Condition shapes and refuses the ones that would
+/// let a mismatch through unread.
+#[test]
+fn the_guide_table_row_parser_reads_both_shapes_and_refuses_the_rest() {
+    assert_eq!(
+        parse_guide_table_row(
+            "| `A` | `x_total == 0` for `5m`: prose, `code`. | warning | [T](a/b.md#c) |"
+        ),
+        Ok(GuideTableRow {
+            name: "A".to_string(),
+            expr: "x_total == 0".to_string(),
+            fires_after: Some("5m".to_string()),
+            severity: "warning".to_string(),
+            runbook_link: "a/b.md#c".to_string(),
+        })
+    );
+    assert_eq!(
+        parse_guide_table_row(
+            "| `B` | `max(x) or on() (y | z)`: prose. | critical | [T](b.md#d) |"
+        ),
+        Ok(GuideTableRow {
+            name: "B".to_string(),
+            expr: "max(x) or on() (y | z)".to_string(),
+            fires_after: None,
+            severity: "critical".to_string(),
+            runbook_link: "b.md#d".to_string(),
+        })
+    );
+
+    for refused in [
+        // A duration in prose must not read as "no duration".
+        "| `A` | `x == 0` for five minutes: prose. | warning | [T](b.md#d) |",
+        "| `A` | `x == 0` held for `5m`: prose. | warning | [T](b.md#d) |",
+        "| `A` | the expression `x == 0`: prose. | warning | [T](b.md#d) |",
+        "| `A` | `x == 0`: prose. | warning | b.md#d |",
+        "| `A` | `x == 0`: prose. | warning |",
+        "| A | `x == 0`: prose. | warning | [T](b.md#d) |",
+        "`A` | `x == 0`: prose. | warning | [T](b.md#d)",
+    ] {
+        assert!(
+            parse_guide_table_row(refused).is_err(),
+            "{refused:?} must be refused"
+        );
+    }
+}
+
+/// The table finder takes the first matching header after the introduction
+/// and stops at the first line that is not a row. A missing introduction, a
+/// heading before the header and a missing delimiter row are errors.
+#[test]
+fn the_guide_table_finder_reads_the_table_under_its_introduction() {
+    let header = "| Alert | Condition |";
+    let doc = "\
+| Alert | Condition |
+|---|---|
+| `Earlier` | not this table |
+
+Two rules read the figures.
+
+| Alert | Condition |
+|---|---|
+| `One` | a |
+| `Two` | b |
+
+| `Three` | not a row of it |
+";
+    assert_eq!(
+        guide_table_rows(doc, "rules read the figures", header),
+        Ok(vec![
+            "| `One` | a |".to_string(),
+            "| `Two` | b |".to_string()
+        ])
+    );
+    assert!(guide_table_rows(doc, "no such sentence", header).is_err());
+    assert!(
+        guide_table_rows(
+            "intro\n\n## Next\n\n| Alert | Condition |\n|---|---|\n",
+            "intro",
+            header
+        )
+        .is_err()
+    );
+    assert!(
+        guide_table_rows(
+            "intro\n\n| Alert | Condition |\n| `One` | a |\n",
+            "intro",
+            header
+        )
+        .is_err()
+    );
 }
 
 /// The acknowledged-loss alert reads the row counter, by signal and cause, and

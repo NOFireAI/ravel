@@ -46,9 +46,11 @@ HTTP /api/v1/query, /query_range, /labels, /label/{name}/values, /series
   -> all selectors' scalar runs (plus every remote cluster's federated
      runs) folded by series id, with the result one lazy k-way merge over
      the pooled runs gives (`merge_soa_runs`: each run already ascending by
-     ts; one sample per ts, ascending). Duplicate timestamps (across
-     segments, within one run, and across clusters) resolve under the
-     total order in docs/catalog-and-mvcc.md, not by arrival order.
+     ts; one sample per ts and temporality, ascending; the per-series merge
+     is `ravel_segment::merge::merge_series_runs`). Duplicate timestamps
+     (across segments, within one run, and across clusters) resolve under
+     the total order in docs/catalog-and-mvcc.md, not by arrival order, and
+     only within one temporality ("Delta series in a PromQL read" below).
      max_series/max_samples are enforced over this one fold -- a
      query-wide bound, not a per-selector budget: max_series as each
      series is added, max_samples once the fold is finished, so a
@@ -237,7 +239,7 @@ global sort reads it through a partition concatenation
 (`CoalescePartitionsExec`), projections and cooperative wrappers only gets a
 per-partition top-`k` sort below the global one, so the global sort reads
 `k` rows per partition instead of every batch the scan emits. It applies
-when `k` is at most `partition_topk_max_limit` (default 1024; `None` turns
+when `k` is at most `partition_topk_max_limit` (default 1024<!-- pin: const:sql.partition_topk_max_limit -->; `None` turns
 it off), since each partition holds its own `k`-row heap.
 
 Every other filter stays `Inexact`. An `attrs['k'] = 'v'` equality and
@@ -490,7 +492,7 @@ with its GETs and bytes, one fixture per outcome, the straddling and edge
 block cases, the three `.dreq` placements, the stale index after a reaped
 `.dreq`, the `NeedMore` read, a SKIP_IDX block count that differs from
 OBJECTS on both the straddling and the wholly-inside verify path (the
-straddling ones at the default threshold and at 0), an OBJECTS order that
+straddling ones at the default threshold and at 0<!-- pin-allow: example value: the second threshold the test runs at -->), an OBJECTS order that
 differs from the snapshot's, a skip entry with `min_ts > max_ts`, a
 snapshot `input_set_hash` that differs from the header's, the SKIP_IDX
 GETs and bytes of a straddling object read whole and read ranged, the
@@ -842,7 +844,9 @@ over 4 MiB there is no wave (ADR-5480, first wave amendment;
 `the_wave_is_no_wider_than_the_get_permits`,
 `a_scan_with_no_wave_is_dealt_in_snapshot_order`). A scan whose limit is at
 least those rows has no wave
-(`a_scan_no_limit_can_end_early_keeps_its_order`). A unit names its segment
+(`a_scan_no_limit_can_end_early_keeps_its_order`).
+`stats.pruning.firstWaveSegments` reports the wave's width, 0 for none
+(`sql_response_carries_the_width_of_the_first_wave`). A unit names its segment
 by the snapshot index in every case
 (`a_partition_opens_its_wave_segment_then_its_snapshot_share`). Assigning
 whole segments removes both probe classes the plan-then-stripe
@@ -1021,7 +1025,7 @@ compares whole object sizes against, and this is the same comparison with the
 projection moved into the saving: at a projected fraction of 0 the two are the
 same test. Note that `--logs-block-range-threshold` pins BOTH the funnel's
 routing threshold and that crossover, so under `byte-minimal` and
-`latency-first` at its 512 KiB default the effective break-even is 512 KiB of
+`latency-first` at its default of 512 KiB <!-- pin: server:--logs-block-range-threshold --> the effective break-even is 512 KiB of
 saving, not the request-cost-derived 9.0 MiB (five times 1,887,437 bytes). The
 server's unset `--logs-fetch-policy` is `cost-based`, except against a loopback
 S3 endpoint, where it is `latency-first` (ADR-2677 decision 7).
@@ -2621,9 +2625,11 @@ renders are not charged, and `max_series` does not bound that merged set.
 **Samples held by a PromQL read.** The local sample prefetch folds each
 object's scalar and histogram runs into one per-series accumulator as that
 object's fetch completes (`RunFold` in `engine/sample_fold.rs`), keeping on a
-duplicate `(series, timestamp)` the sample the dedup order serves, so the
-result is the one `merge_soa_runs` gives over every object at once, whatever
-order the objects complete in. Cross-selector and federation scalar runs fold
+duplicate `(series, timestamp, temporality)` the sample the dedup order
+serves, so the result is the one `merge_soa_runs` gives over every object at
+once, whatever order the objects complete in. The dedup order and the merge of
+two held levels are in `crates/ravel-segment/src/merge/`, beside the merge
+`merge_soa_runs` calls. Cross-selector and federation scalar runs fold
 into the same accumulator. The fold charges its containers, against the
 same budget, by capacity: each level's buffer (and each held histogram
 value's heap bytes), each series' spine of levels, the `by_series` and
@@ -2657,8 +2663,9 @@ under-charged, until a later shrink succeeds. `max_series` is checked as
 each series is added and `max_samples` once the fold is finished, with the
 merge's errors. The local fetch holds a batch's decoded runs under the
 batch's own reservation (above) while the fold takes them. Before it builds
-the result, finishing the fold reserves the result's series list (48 bytes
-per series) as a reservation of its own, so a query can be refused with
+the result, finishing the fold reserves the result's series list (72 bytes
+per series) as a reservation of its own, and for a series holding delta
+samples the runs that say which they are (16 bytes per run), so a query can be refused with
 `FetchMemoryExhausted` after its last batch was folded. That reservation and
 the fold's reservations move to the merged series the evaluator reads, and
 are released with them when the evaluation ends, or when the read fails; a
@@ -2732,7 +2739,7 @@ series rather than one per object that holds each.
   rewrite record, erasure request, HEAD, snapshot part or postings) whose
   stored bytes fail to decode at a format version this build covers, carry a
   format version below the lowest it supports, or leave an enum field unset
-  (proto3's default 0) where a value is required, an erasure request or
+  (proto3's default 0<!-- pin-allow: not a default of this system: proto3 -->) where a value is required, an erasure request or
   rewrite record naming a signal this build does not know, a provisioning
   record that fails to decode, is misfiled, carries a corrupt shard-generation
   or format-floor history, or carries a format version below the lowest this
@@ -2785,11 +2792,11 @@ per selector; `EngineConfig::default()` is 1024, ravel-server sets
 unset), max concurrent GETs (8, applied both across selectors and across
 one selector's own segments), max matched series and max samples
 (ravel-server's `--max-series` and `--max-samples`, default
-`DEFAULT_MAX_SERIES` 10,000 and `DEFAULT_MAX_SAMPLES` 10,000,000 when
+`DEFAULT_MAX_SERIES` 10,000 <!-- pin: server:--max-series --> and `DEFAULT_MAX_SAMPLES` 10,000,000 <!-- pin: server:--max-samples --> when
 unset, resolved in `resolve_performance_defaults`), max range-evaluation
 points per query (11,000, matching the Prometheus
-resolution limit), wall deadline (server maximum, default
-30 s). The `timeout` param can only lower the deadline: values above the
+resolution limit), wall deadline (server maximum
+`--gc-max-query-duration`, default 660 s<!-- pin: server:--gc-max-query-duration -->; `EngineConfig::default()` is 30 s). The `timeout` param can only lower the deadline: values above the
 server maximum are clamped to it. Exceeding a budget returns a
 Prometheus-style error, never a partial silent result.
 
@@ -3309,7 +3316,7 @@ request's prefix is its key's parent path, so a commit record is bounded by
 its shard-hour commit prefix, a snapshot's parts by the one `snap/`
 directory they share, its postings and column stats by their `idx/`
 directory, and a LIST by the prefix it lists (the keying is stated below and
-amended on ADR-1733). It defaults to 128, the figure measured below, and has
+amended on ADR-1733). It defaults to 128<!-- pin: const:catalog.resolve_prefix_concurrency -->, the figure measured below, and has
 no CLI flag:
 it is a property of what one S3 prefix sustains, not of the host. Its
 semaphores are created on first use for a prefix and dropped once no
@@ -3498,7 +3505,7 @@ Their cost is bounded instead by a per-query S3 request budget
 (`EngineConfig::max_s3_requests`, derived from the deployment's shard count,
 ingest flush cadence and catalog seal margin by `derive_max_s3_requests_for`
 rather than a flat constant -- ADR-0075 decisions 1-2, ADR-1306 decisions 1
-and 3; the derived default is 385,700 at the default 4 shards and the 2s
+and 3; the derived default is 385,700 <!-- pin: const:max_s3_requests --> at the default 4 <!-- pin: server:--shards --> shards and the 2s <!-- pin: server:--max-flush-delay -->
 flush cadence ADR-0076 decision 4 sets), checked
 incrementally at the same points `max_bytes_scanned` already is, and reported
 as `RequestBudgetExceeded` (HTTP 422) when tripped. A running server does not
@@ -3598,7 +3605,7 @@ configured seal margin, plus the
 `healthy_tail_max` unsealed at the instant it runs, then lets the tail grow for
 one interval, and the HEAD a resolve reads may be one TTL older again, so a
 fold that is keeping up can show up to that sum. At the defaults it is
-8,400 + 300 + 30 = 8,730 s. `EngineConfig` carries all three
+8,400 <!-- pin-allow: derived: healthy_tail_max + fold_interval + head_cache_ttl --> + 300 + 30 = 8,730 s. `EngineConfig` carries all three
 (`seal_margin`, `fold_interval`, `head_cache_ttl`). `ravel-server` fills them
 from what this process is actually running, in the one place it turns a
 `ServerConfig` into an `EngineConfig`
@@ -3639,8 +3646,11 @@ through: `admit(&snapshot, &origins, &config)` for the sealed-count check,
 `request_budget_exceeded(requests, budget)` for the incremental budget check,
 where `budget` is a `RequestBudget` pairing the limit with that resolve's
 fold-lag verdict (a bare `RequestLimit` converts in and blames nothing).
-`QueryEngine::resolve_bounded` (`engine.rs`) is the call site for PromQL; the
-SQL executor, the five SQL table providers, and the exemplars state moved onto
+On the PromQL side the resolve and the admission are two steps:
+`QueryEngine::resolve_unadmitted` (`engine.rs`) returns the segments inside an
+`UnadmittedSnapshot`, and each of its callers calls `admit_all` on the result
+at once, before the request-budget check that follows the resolve. The
+SQL executor, the six SQL signal table providers, and the exemplars state moved onto
 the same seam; no site still runs a pre-ADR-0073 per-surface check.
 
 An end-to-end test proves this seam through both real HTTP query
@@ -3655,7 +3665,7 @@ truncating the result
 (`services/ravel-server/tests/recent_hours_reachability_e2e.rs`).
 
 Per-tenant max bytes scanned (`ByteLimit`, default `Unlimited`; ADR-0061
-decision 1) bounds the total S3 bytes one query may fetch
+decision 1<!-- pin-allow: not a default of this system: the number is a decision of an ADR -->) bounds the total S3 bytes one query may fetch
 across every segment its shared snapshot resolves to, protecting against a
 selector that passes the count caps but whose covering segments are large.
 It is checked once per completed segment fetch, inside the two fetch
@@ -3701,7 +3711,7 @@ whose every individual node sits safely under 11,000 points can still
 multiply that cost across nesting levels and re-evaluations.
 `ravel_promql::Evaluator` therefore also charges a shared, cross-level
 evaluation budget (`Evaluator::with_max_total_eval_points`, default
-`DEFAULT_MAX_TOTAL_EVAL_POINTS` = 1,000,000 grid points): every subquery
+`DEFAULT_MAX_TOTAL_EVAL_POINTS` = 1,000,000 <!-- pin: const:promql.max_total_eval_points --> grid points): every subquery
 grid evaluation, at any nesting depth and however many times an enclosing
 grid step re-triggers it, debits this one query-wide counter, and
 exhausting it returns `Error::EvalBudgetExhausted` before the excess work
@@ -3721,7 +3731,7 @@ and fold whichever error surfaces first, the evaluator's own or the outer
 timeout's, into the same `QueryError::DeadlineExceeded`.
 
 A subquery that omits its own step (`expr[5m:]`) defaults to
-`EngineConfig::default_evaluation_interval` (60 s, matching Prometheus'
+`EngineConfig::default_evaluation_interval` (60 s<!-- pin: const:query.evaluation_interval -->, matching Prometheus'
 global `evaluation_interval` default). Subquery grids are epoch-aligned:
 the grid start is the smallest multiple of the step (measured from Unix
 time zero) that is strictly greater than `end - range`, left-open like
@@ -3838,7 +3848,7 @@ On the PromQL side, `QueryEngine::instant_with_budgets`,
 points that take `Option<&RequestBudgets>`; passing `None` is exactly the
 pre-existing method. On the SQL side, `SqlRequest::budgets` carries them.
 
-Enforcement on the SQL side is the same on all five signal tables. The
+Enforcement on the SQL side is the same on all six signal tables. The
 effective `max_store_requests` ceiling is checked once, immediately after
 `resolve_admitted`'s catalog resolve, for every target signal: a caller cannot
 finish a query above a lowered request budget merely because its snapshot
@@ -3894,8 +3904,8 @@ that carries no time predicate of its own therefore returns rows outside the
 window the caller asked for. With `row_window` set, the executor inserts
 `<ts_col> >= window.start_ns AND <ts_col> < window.end_ns` directly above
 each table scan in the unoptimized logical plan, on that table's event-time
-column: `ts` for `samples` and `logs`, `start_ts` for `spans`, `ts_ns` for
-`alerts` and `audit`. The rewrite happens before optimization, where the
+column: `ts` for `samples`, `logs` and `exemplars`, `start_ts` for `spans`,
+`ts_ns` for `alerts` and `audit`. The rewrite happens before optimization, where the
 scan carries no projection, so the column is always in scope, and `Filter`
 preserves the schema, so the result schema is unchanged. The rewrite runs
 inside the attempt, so it survives the snapshot retry. A Parquet table has no
@@ -4007,7 +4017,8 @@ never trusting a wire key), applies the request's erasure predicates exactly
 as the local path would, and streams the decoded series runs back unmerged,
 one frame per series and segment run (f64 values as raw bit patterns, so NaN
 payloads, -0.0, and the staleness marker survive), ending with one terminal
-summary frame. The coordinator merges the runs. A slice contributes
+summary frame. A frame's `temporality` field says whether its samples are
+cumulative or delta ("Delta series in a PromQL read" below). The coordinator merges the runs. A slice contributes
 to the merge only after its summary arrives; partial frames from a failed
 attempt are discarded whole, which is what makes re-dispatch safe with no
 dedup bookkeeping. Worker membership is a heartbeat key per process with
@@ -4108,9 +4119,10 @@ reports only the in-window samples it counted and refuses nothing, so while
 one serves a pushed slice during a rolling upgrade the pushed route can answer
 a query over the sample cap that the local route refuses. Pushdown is
 metrics-only: an aggregate request on a log or span
-slice, or on a slice holding native-histogram series (which have no scalar
-count/min/max shape), is refused with `Unsupported` (with the real accounting
-already spent, never dropped) and falls back to raw fetch.
+slice, on a slice holding native-histogram series (which have no scalar
+count/min/max shape), or on a slice holding a delta series (a partial does not
+say which temporality it counted), is refused with `Unsupported` (with the
+real accounting already spent, never dropped) and falls back to raw fetch.
 
 Reachable end to end: `QueryEngine::prefetch` runs the eligibility gate,
 computes the pushdown target, and sends the resulting request live on the
@@ -4268,7 +4280,7 @@ renders it per slice under `timings.fanout` ("Stage timings (ADR-4802)").
 Older peers, both ways. A worker built before the field sends no field 7, and
 the coordinator records the report as not reported (`None`), never as zero.
 A coordinator built before the field skips it and reads field 1 as before.
-The protocol version stays 5: the repository's proto-record rule allows a new
+The field did not raise the protocol version: the repository's proto-record rule allows a new
 field with no version change when an older reader that ignores it and an
 older writer that omits it leave query answers, durability, retention and
 fencing unchanged, and nothing in the report is charged to a series, sample
@@ -4277,7 +4289,8 @@ or memory budget or read to compute an answer.
 ### The log/span coordinator merge: order-independent, no dedup
 
 The metrics coordinator merge is the order-insensitive k-way merge keyed on
-`(series_id, ts)` with the provenance tie-break already described under Flow;
+`(series_id, ts, temporality)` with the provenance tie-break already described
+under Flow;
 duplicates there are harmless and collapse. The RLOG-family and span merges
 (`merge_log_records`, `merge_spans` in `distrib/mod.rs`) differ in one decisive
 way: **they never dedup.** `docs/consistency-model.md` ("logs and spans") and
@@ -4730,22 +4743,22 @@ alerting surface's own work.
 
 ### Cross-cluster duplicate tie-break limitation
 
-The merge resolves a duplicate `(series_id, ts)` under the total order in
-docs/catalog-and-mvcc.md (created_unix_ns, writer_epoch, writer_seq,
-in-page index). Those provenance fields are meaningful only *within* one
+The merge resolves a duplicate `(series_id, ts)` of one temporality under the
+total order in docs/catalog-and-mvcc.md (created_unix_ns, writer_epoch,
+writer_seq, in-page index). Those provenance fields are meaningful only *within* one
 cluster: two clusters can mint the same `(writer_epoch, writer_seq)` for
 unrelated writes. Federation therefore assumes disjoint series identity
 across clusters: the intended deployment is region- or tenant-sharded, so
 one series lives in exactly one cluster. When the same `(series_id, ts)`
 does arrive from two clusters with different values, the winner is
 unspecified (whichever the total order happens to order first); the merge
-still emits exactly one sample per timestamp and never duplicates or
-crashes. Making a cross-cluster tie-break deterministic on value would need
-a cluster-identity component in the order, which would need its own ADR: the
-behavior above is *defined* only for
+still emits exactly one sample per timestamp and temporality and never
+duplicates or crashes. Making a cross-cluster tie-break deterministic on value
+would need a cluster-identity component in the order, which would need its own
+ADR: the behavior above is *defined* only for
 disjoint cross-cluster series identity, and this limitation is recorded both
 here and as a code comment at the merge site (`is_greater` in
-crates/ravel-query/src/engine.rs).
+crates/ravel-segment/src/merge/runs.rs).
 
 The discovery endpoints (`/api/v1/series`, `/api/v1/labels`,
 `/api/v1/label/<name>/values`) federate too, but their
@@ -4783,7 +4796,7 @@ It is recorded at existing funnels only, never at scattered call sites:
   every catalog-side store call `Catalog::resolve` makes on the query's
   behalf: `s3_requests`/`s3_bytes` for the resolve LISTs and GETs, plus
   `cache_hits`/`cache_misses`/`cache_bytes` for the record cache.
-  `QueryEngine::resolve_bounded` calls `resolve_pruned_with_accounting`
+  `QueryEngine::resolve_unadmitted` calls the catalog's accounted resolve
   with the same handle the query attempt reports, so these counters are
   live in the snapshot today, not zero.
 
@@ -5014,7 +5027,7 @@ phase they cover: `catalog_resolve` (`Catalog::resolve_impl` in
 (`build_scalar_decodes`/`build_histogram_decodes`), `evaluate` (wrapping
 the evaluator call in `instant_inner`/`range_inner`). `catalog_resolve`
 lives on the catalog's own resolve body rather than ravel-query's
-`resolve_bounded` wrapper, so every caller of `Catalog::resolve*` gets it,
+`resolve_unadmitted` wrapper, so every caller of `Catalog::resolve*` gets it,
 including ravel-sql's executor, which calls
 `resolve_pruned_with_accounting` directly and never reaches the ravel-query
 wrapper.
@@ -5328,8 +5341,8 @@ public `phase_accounting`/`io_shape` types rather than reusing this crate's
 
 **`stats.signals`** (ADR-2904 decision 7) splits that cost by
 table. It is an array with one entry per signal table the statement reads,
-in the fixed order `samples`, `logs`, `spans`, `alerts`, `audit`
-(`SIGNAL_LANE_ORDER`), whatever order the statement names them in. A
+in the fixed order `samples`, `logs`, `spans`, `alerts`, `audit`,
+`exemplars` (`SIGNAL_LANE_ORDER`), whatever order the statement names them in. A
 statement that names no table resolves `samples` and reports its entry.
 Each entry has exactly four fields, rendered by `stats_json::signals_json`:
 
@@ -5630,7 +5643,11 @@ another scan of the same statement (a self-join, a `UNION ALL`) are two
 partitions, so re-reads between them are `otherPartition`. A re-executed
 partition of one scan is the same partition. The shared plan pass runs
 inside whichever partition polls it first, so plan reads carry that
-partition. The row fetch carries no partition.
+partition, though each segment's read and decode runs in a task of its own,
+at most `plan_concurrency` of them at a time, so that the decodes can use
+several threads (`plan_reads_run_on_several_threads`,
+`at_most_the_bound_of_plan_reads_is_in_flight`). The row fetch carries no
+partition.
 
 The bound: the tracker stores at most 8,192 intervals per object and
 131,072 per statement (`REFETCH_MAX_INTERVALS_PER_OBJECT`,
@@ -5871,6 +5888,15 @@ and block-level reported independently:
   threshold skipped was not opened and is not counted. The `scan` entry's
   `unplannedWireBytes` and `unplannedGetRequests` are the GETs of these
   opens.
+- `firstWaveSegments`: the width of the first wave of small objects each logs
+  scan chose, the scan's `first_wave_segments` counter, summed over every logs
+  scan in the plan. 0 means no scan had a wave: no limit could end one early,
+  one of a scan's `k` smallest objects was over 4 MiB, or the scan had a
+  confirmed TopK or took the plan pass. It is the width chosen and not the
+  number of objects opened, because a limit can fill before every partition
+  has opened its wave object (ADR-5480, first wave amendment;
+  `a_wave_object_that_leaves_the_fetch_unfilled_lifts_the_budget`,
+  `an_object_over_the_cap_among_the_smallest_leaves_a_wave_of_none`).
 - `wantedBytesSegments`: an object of two counts, `ranged` and `whole`: the
   segments the wanted-bytes rule decided, by how it read them. The segments
   opened before the estimate held eight are in neither. Both are zero while
@@ -6777,7 +6803,7 @@ leftover request, so the model is one round too many. The same sliding
   `exhaustive_scan` (every listed segment in the resolved window was
   opened), or `unclassified` (the lane's own resolve carries no signal this
   crate can use to tell a pruned fetch from a full scan). The log lane
-  always reports `unclassified`: `resolve_bounded` always resolves
+  always reports `unclassified`: `resolve_unadmitted` always resolves
   `Signal::Logs` with `name_filter: None` (ADR-1103's log discovery has no
   name-postings filter to prune against), so `Snapshot::segments_pruned` is
   structurally always 0 for that lane no matter how narrow the resolved
@@ -7344,7 +7370,9 @@ Surface: 132 constructs over 276 corpus entries in 10 corpus files.
 
 This matrix documents what the evaluator does today, for each range-vector
 function: whether its value over a window can be rebuilt bit for bit from
-per-hour sufficient statistics. No rollup object exists, and requests with
+per-hour sufficient statistics. `Catalog::build_rollups` can store such
+statistics as rollup objects (ADR-0118), but no server path, schedule or command
+of this build calls it and no query reads one. Requests with
 `min_commit_token` read raw whatever the matrix says (ADR-3694 decision 8).
 
 The test is `crates/ravel-promql/tests/exact_hour_statistics.rs`. It splits
@@ -7385,9 +7413,10 @@ port of the ADR-0010 order, so B wins each shared timestamp whatever the value
 bits, and gives the merged series, its markers included, both to
 `Evaluator::instant` and, as hour segments, to the library. Every EXACT and
 EXACT UNDER CONDITION float row then agrees with the evaluator on every window.
-`merge_soa_runs` is in `ravel-query` and is not called here, and the matrix
-selection keeps every sample at a shared timestamp (ADR-1103), so the evaluator
-is given the merged series. Five of the eight windows are not aligned to hours:
+`merge_soa_runs` is in `ravel-query`, the per-series merge it calls is
+`ravel_segment::merge::merge_series_runs`, and neither is called here. The
+matrix selection keeps every sample at a shared timestamp (ADR-1103), so the
+evaluator is given the merged series. Five of the eight windows are not aligned to hours:
 `(34m,167m]`, `(25m,50m]`, `(35m,95m]`, `(85m,95m]` and `(70m,130m]`. Their
 partial edge hours go to the combination as raw samples, so an accelerated read
 of such a window still reads its edge hours raw. The test also summarises them
@@ -7718,8 +7747,8 @@ marker with its reason.
 
 ## SQL over logs (the `logs` table, ADR-0033)
 
-`POST /api/v1/sql` serves five tables from one endpoint, of which this section
-covers two: `samples` (`Signal::Metrics`) and `logs` (`Signal::Logs`). There is
+`POST /api/v1/sql` serves six signal tables from one endpoint, of which this
+section covers two: `samples` (`Signal::Metrics`) and `logs` (`Signal::Logs`). There is
 no separate logs endpoint and no protocol change. DataFusion does not choose
 which signals to read: `SqlExecutor` decides which tables a query names by
 parsing its `FROM` clause *before* planning (through the same parser the
@@ -7730,14 +7759,14 @@ signal it names, and registers exactly those tables in the per-query
 `WITH <name> AS (...)` CTE that happens to be named `logs` or `samples` is a
 query-local name, not a base-table reference, and does not change the target
 (`WITH logs AS (SELECT value FROM samples) SELECT count(*) FROM logs` is a
-metrics-only query). A query naming several of the five signal tables runs on
+metrics-only query). A query naming several of the six signal tables runs on
 the HTTP endpoint and over Flight SQL; the next subsection gives its terms.
 
 ### Statements over several signal tables (ADR-2904)
 
 `POST /api/v1/sql` and Flight SQL run a statement that names two or more of
-`samples`, `logs`, `spans`, `alerts` and `audit`, for example a join of
-`samples` and `logs` on their timestamps:
+`samples`, `logs`, `spans`, `alerts`, `audit` and `exemplars`, for example a
+join of `samples` and `logs` on their timestamps:
 
 ```sql
 SELECT samples.ts, samples.value, logs.body
@@ -7811,7 +7840,7 @@ ORDER BY samples.ts
   that reads two or more tables, signal or Parquet, is
   `SqlError::ShadowedTableName` (HTTP 400, Flight `INVALID_ARGUMENT` at
   `GetFlightInfo`) when it declares a relation alias, derived-table alias or
-  CTE name equal to one of its other tables' names or to any of the five
+  CTE name equal to one of its other tables' names or to any of the six
   signal table names (`SqlExecutor::statement_tables`, from the statement
   text, before any catalog or object-store request). The message names the
   declared name and the table. Names compare as the planner compares them:
@@ -8307,8 +8336,8 @@ own tier-1 probe's cost over the statement's window, is not probed and
 counts in `partsOverTierOne`, not `partsUncovered`. Each segment is charged
 by `TierOneCost` from its `object_size`: 1 GET when tier 1 reads it whole in
 one GET without a KEY_IDX probe (at or under the logs fetcher's
-`block_range_threshold`, 512 KiB by default and capped there for the
-charge, or the spans fetcher's `trace_probe_bytes`, 8 KiB by default), 2
+`block_range_threshold`, default 512 KiB <!-- pin: server:--logs-block-range-threshold --> and capped there for the
+charge, or the spans fetcher's `trace_probe_bytes`, default 8 KiB<!-- pin: const:query.trace_probe_bytes -->), 2
 otherwise, ADR-2707 decision 5's
 conservative per-object probe cost (ADR-3692's per-segment tier-1 cost
 amendment;
@@ -8720,7 +8749,7 @@ columns nobody looks at until ten rows have been chosen.
 
 `TopKLateMaterialization` is a physical optimizer rule (installed by
 `build_session` when `SqlConfig::late_materialization_extra_columns` is `Some`,
-which it is by default at 8) that splits such a plan in two. It fires only on a
+which it is by default at 8<!-- pin: const:sql.late_materialization_extra_columns -->) that splits such a plan in two. It fires only on a
 `SortExec` that has a `fetch`, does not preserve partitioning, reaches a
 `LogsScanExec` through nothing but filters and schema-preserving plumbing, and
 projects more than the threshold's worth of columns beyond what its filter and
@@ -8902,7 +8931,7 @@ A residual `FilterExec` between the TopK and the scan (a `WHERE x <> ''`
 the scan cannot evaluate) coalesces its output up to
 `datafusion.execution.batch_size` rows before the TopK sees any of it, so
 the threshold appears only once that many rows have passed the filter. The
-writer's default block holds 8192 records, the same as the default batch
+writer's default block holds 8192 <!-- pin: const:logseg.block_target_records --> records, the same as the default batch
 size, so with the defaults a filtered TopK sees rows about once per block.
 
 `TopKLateMaterialization` runs after DataFusion's filter pushdown, so it
@@ -9109,7 +9138,7 @@ oversights.
 
 `FirstGroupsLimit` is a physical optimizer rule (installed by `build_session`
 right after `BoundedTopKAggregate` when `SqlConfig::bounded_groups_max_limit`
-is above 0; the default is 1024 and ravel-server has no flag for it) that
+is above 0; the default is 1024 <!-- pin: const:sql.bounded_groups_max_limit --> and ravel-server has no flag for it) that
 stops a `GROUP BY ... LIMIT n` with no `ORDER BY` from building every group
 in its final aggregate to return `n` rows. It places a `FirstGroupsExec`,
 shown by `EXPLAIN` as `FirstGroupsExec: n=<bound>`, as the direct child of a
@@ -9159,7 +9188,7 @@ ADR-0954 refusal-retry.
 
 `TopKeysAggregateLimit` is a physical optimizer rule (installed by
 `build_session` right after `FirstGroupsLimit` when
-`SqlConfig::bounded_top_keys_max_limit` is above 0; the default is 1024 and
+`SqlConfig::bounded_top_keys_max_limit` is above 0; the default is 1024 <!-- pin: const:sql.bounded_top_keys_max_limit --> and
 ravel-server has no flag for it) that stops a `GROUP BY ... ORDER BY <group
 key> LIMIT n` from building every group in its final aggregate to return `n`
 rows. It replaces a final-stage `AggregateExec` (`FinalPartitioned`, `Final`,
@@ -9263,7 +9292,7 @@ vary with scheduling, and above 32 MiB without it. The memory envelope
 measured 4.7 to 6.2 MB with the rule and 107 to 134 MB without it, asserted
 below 16 MiB and above 32 MiB. Each `TopKeys[`
 consumer's own peak measured 0.9 to 1.0 MB, and the test asserts it below
-`(2n + batch size) × 256` bytes, 2,102,272 at the default batch of 8192:
+`(2n + batch size) × 256` bytes, 2,102,272 at the default batch of 8192<!-- pin-allow: not a default of this system: DataFusion, its batch_size -->:
 the exec holds at most `2n` groups plus one batch's keys. The partial stage
 and the exchange still carry every group.
 
@@ -9319,7 +9348,7 @@ above leaves that transient out.
 
 #### The decoded column-block cache (ADR-3326)
 
-`--decoded-cache-max-bytes` (default `0`, off) sizes a process-wide cache of
+`--decoded-cache-max-bytes` (default 0 bytes<!-- pin: server:--decoded-cache-max-bytes -->, off) sizes a process-wide cache of
 decoded RLOG columns, `ravel_logseg::decoded_cache::DecodedColumnCache`. At
 `0` no cache is built and every response and counter is what it is without
 the flag.
@@ -9369,10 +9398,16 @@ the flag.
   (`a_like_limit_scan_skips_the_verdict_and_a_topk_keeps_it`,
   `the_hint_does_not_truncate_a_scan_whose_filter_drops_most_rows`,
   `a_topk_or_an_aggregate_above_the_scan_keeps_the_verdict`).
-  Each segment's estimate is memoised on the decoded cache per tenant,
-  object and projection, so a hot verdict does no directory read
+  The fast path memoises each segment's estimate on the decoded cache per
+  tenant, object and projection, so its hot verdict does no directory read
   (`the_fast_path_verdict_reads_directories_once_per_segment_cold_and_nothing_hot`,
-  `the_fast_path_estimate_memo_is_keyed_by_projection`).
+  `the_fast_path_estimate_memo_is_keyed_by_projection`). The plan pass uses the
+  same memo for a segment it keeps every block of
+  (`a_second_plan_pass_takes_whole_object_estimates_from_the_memo`) and reads
+  that segment's directories all the same, since the scan needs them. The
+  estimate of a segment it keeps only some blocks of is computed on each run
+  and not memoised (`a_skip_index_subset_is_estimated_without_the_memo`,
+  `a_key_idx_subset_is_estimated_without_the_memo`).
   In a scan
   that fits, a hit serves the deferred column, and a miss the cache will
   admit is decoded validated and offered before the survivor narrowing, so
@@ -9664,10 +9699,10 @@ above. `SqlExecutor` reads the tables from the `FROM` clause before planning,
 resolves one snapshot for each signal named and registers exactly those tables
 in the per-query `SessionContext`, as it does for every other table; a CTE
 named `alerts` or `audit` is a query-local name and does not change the target.
-A query naming two of the five runs over HTTP and Flight SQL on the terms of
+A query naming two of the six runs over HTTP and Flight SQL on the terms of
 [Statements over several signal tables](#statements-over-several-signal-tables-adr-2904).
-Flight SQL's `CommandGetTables` lists all five tables with their public
-schemas: that is static catalog metadata built from the five schema functions,
+Flight SQL's `CommandGetTables` lists all six tables with their public
+schemas: that is static catalog metadata built from the six schema functions,
 independent of the per-query session, which registers only the tables a
 statement names.
 
@@ -9797,6 +9832,86 @@ through a segment if need be, and opens no further owned segment.
 
 The operator-facing pages are [docs/guides/alerting.md](guides/alerting.md) for
 alert history and [docs/guides/audit.md](guides/audit.md) for the audit trail.
+
+## SQL over exemplars (the `exemplars` table, ADR-5697)
+
+`POST /api/v1/sql` and Flight SQL serve `exemplars` as the sixth signal table.
+Exemplars are stored in the `EXEMPLARS` section of the metrics segments
+(ADR-0047), so the table has no signal of its own: `TargetSignal::Exemplars`
+resolves a `Signal::Metrics` snapshot, with the retention, the pending
+erasures and the tenant isolation of the `samples` read. A statement naming
+both `samples` and `exemplars` resolves one metrics snapshot for each.
+
+Schema (`crates/ravel-sql/src/exemplars_schema.rs`), one row per stored
+exemplar:
+
+| Column | Type | Value |
+|---|---|---|
+| `ts` | `Timestamp(Nanosecond, None)` | the exemplar's own timestamp |
+| `value` | `Float64` | the exemplar's value |
+| `series_id` | `FixedSizeBinary(16)` | the series it is attached to |
+| `labels` | the `samples` `labels` type | that series' labels |
+| `trace_id` | `FixedSizeBinary(16)`, nullable | NULL when the stored id is all zero |
+| `span_id` | `FixedSizeBinary(8)`, nullable | NULL when the stored id is all zero |
+| `exemplar_labels` | the `samples` `labels` type | the exemplar's own attributes |
+
+`exemplar_labels` renders the attributes as `/api/v1/query_exemplars` does: a
+repeated name keeps its last value, and an attribute named `trace_id` or
+`span_id` is left out, so it cannot be taken for the stored id.
+
+The read is one function shared with `/api/v1/query_exemplars`:
+`ExemplarReader::read_segment` (`crates/ravel-query/src/exemplar_read.rs`). It
+fetches the whole object with one GET, verifies the footer's identity against
+the tenant and the commit record, and, when the object has an `EXEMPLARS`
+section, decodes the catalog and that section in one job on the read CPU gate
+(`ReadSite::SegmentSection`). The GET and its bytes are charged to the `scan`
+phase, for a segment without exemplars too. The object is not read through the
+fetcher cache.
+
+- **The window selects segments.** As for `samples`, the request window bounds
+  the segments the resolve returns, and a row outside it that sits in a
+  returned segment is still a row unless the statement filters on `ts`. The
+  endpoint always drops an exemplar outside `[start, end]`, so an equal answer
+  needs a `ts` predicate when a segment crosses the window's edge.
+- **A `ts` predicate filters rows, not segments.** An exemplar's timestamp can
+  lie outside its segment's event bounds, which come from the samples.
+- **Labels select series.** `label(labels, 'k')` comparisons, `label_match` and
+  `series_id` equality are pushed down with the extractor `samples` uses, and a
+  `__name__` equality prunes a folded snapshot through its postings. Every
+  filter is reported `Inexact`, so DataFusion applies it again above the scan.
+- **No label predicate is not an error.** The scan then reads every series in
+  the window under the statement's budgets, as a `samples` scan does. The
+  `max_series` and `max_samples` ceilings are those of `samples`, counted on
+  the exemplars' series and rows, and exceeding one refuses the statement.
+- **Copies collapse.** A row that two segments hold, as an L1 segment and its
+  inputs do during the overlap window, is returned once. The key is the full
+  stored identity, as on the endpoint. The scan has one output partition for
+  this reason and reads up to `target_partitions` segments at a time.
+- **A delta series' exemplar is returned.** Neither surface computes on the
+  value, so the refusal in
+  [Delta value kinds](#delta-value-kinds-which-surfaces-evaluate-them-adr-5698)
+  does not apply.
+- **A Parquet table of the name refuses the statement.** A tenant could create
+  a Parquet table called `exemplars` before the signal table existed. On an
+  executor with Parquet sources, which the server always installs, a statement
+  that names `exemplars` first looks for a live one, with or without a
+  credential profile file. The look-up is one LIST, and one GET of the newest
+  manifest when the name has versions, charged to the `resolve` phase. A live
+  table refuses the statement with an HTTP 400 or `INVALID_ARGUMENT` that says
+  `DROP TABLE exemplars` frees the name, and neither table is read. A look-up
+  that fails fails the statement with the store's error. A Flight ticket that
+  pins a Parquet table called `exemplars` is refused at `DoGet`.
+- **A vanished segment.** Segments are read while batches are emitted, so the
+  [retry rule](consistency-model.md) shows both of its halves here: a segment
+  gone before the first batch is answered by one new resolve and one retry, and
+  one gone after it by `SnapshotInvalidated`.
+
+A 32-digit hex string literal compared with `exemplars.trace_id` is rewritten to
+binary, as for `spans`; a comparison with `span_id` takes a binary literal,
+`X'..'`. A join on `trace_id` runs under the terms
+of [Statements over several signal tables](#statements-over-several-signal-tables-adr-2904)
+and moves no keys between its sides: until ADR-2983 is built, the `spans` side
+reads the whole window whatever the `exemplars` side matched.
 
 ## Parallel final aggregation for exact-typed queries (ADR-0094)
 
@@ -10068,7 +10183,7 @@ each stays inside its share: a metric part whose catalog sections lie
 outside its footer tail reads more than it reserved, and the pass can end
 above its ceiling (see Bounds). The whole-part warm's reads are unchanged: it still reads an
 object at or under 512 KiB in one whole-object GET keyed `(0, object_size)`,
-and at the default thresholds (`logs_block_range_threshold` 512 KiB, so
+and at the default thresholds (`logs_block_range_threshold` 512 KiB<!-- pin: server:--logs-block-range-threshold -->, so
 `plan_whole_object_bound` is at least 512 KiB) that is the key the query
 path reads for such an object, which it opens whole without a probe.
 
@@ -10192,3 +10307,159 @@ share one byte short of two parts.
 See docs/guides/caching.md for CLI flags, metrics, and known gaps, and
 docs/adrs/0046-read-cache-tier.md for the funnel/keying/eviction design
 and its rejected alternatives.
+
+## Delta value kinds: which surfaces evaluate them (ADR-5698)
+
+RSEG 8 can hold delta scalar and delta histogram series. No production path
+writes one yet. PromQL evaluates them. SQL `samples` and `ravel-cli export`
+refuse them, because neither says which samples are delta.
+
+### SQL `samples` and `ravel-cli export`
+
+These refuse at the fetch. When the pushed-down matchers of a sample fetch
+select a delta series in a segment, the fetch fails with
+`FetchError::UnsupportedValueKind`, naming the object, the series and the
+kind. Every public sample fetch of `SegmentFetcher` does this; reading delta
+samples needs `DeltaSeries::Return`, which is private to `ravel-query` and
+passed by two callers, the PromQL engine's local fetch and the distributed
+worker's. The check runs on what the matchers select, not on what the
+statement finally returns: a SQL `series_id` filter is applied after the
+fetch, so a statement can be refused for a delta series it would have
+filtered out.
+
+### PromQL
+
+A delta sample is the change over its own interval, so the functions that read
+a counter have a rule of their own for it (ADR-5698 decision 7). The rule is
+chosen per series and per window, from the live samples in the window the
+function reduces: staleness markers are dropped first. Windows are left-open,
+`(t - range, t]`. Alert rules are evaluated through the same engine and follow
+the same rules, but alert evaluation reads no annotation, so it does not report
+the warning below.
+
+A window whose live samples are all delta:
+
+| Function | Float series | Native histogram series |
+|---|---|---|
+| `increase` | the compensated sum `sum_over_time` computes over the same samples, bit for bit | the sum `sum_over_time` computes, by histogram addition |
+| `rate` | that sum divided by the range in seconds | that sum divided by the range in seconds |
+| `irate` | the last sample divided by the seconds between the last two | the last histogram divided by the seconds between the last two |
+| `resets` | 0 | 0 |
+| every other range function | the stored values, as for a cumulative series | the stored values, as for a cumulative series |
+
+- `rate` and `increase` do not extrapolate, and one sample is enough. `irate`
+  has no value with fewer than two samples.
+- Histograms whose schema families or custom bounds do not add up have no
+  `increase` or `rate`, as they have no `sum_over_time`. `irate` adds nothing
+  and answers.
+- The warning that a native histogram is not a counter is not raised for a
+  delta window under `irate`, although a delta histogram is stored with the
+  gauge hint. `histogram_quantile` takes the rate's output and is unchanged.
+- The info that a metric name has no counter suffix is raised for `rate` and
+  `increase` over floats of either temporality.
+
+**A window that holds both temporalities** has no value for that series at that
+step, under every range function that reduces a series. The query carries one
+warning for the series, which names it by its label set. At most 10 series are
+named, the first in label order, and one more warning counts the others
+(`MAX_NAMED_MIXED_SERIES`). A range query across a
+change of temporality therefore has values, then a gap of up to one range, then
+values. `absent_over_time` does not reduce a series: the window holds samples,
+so it does not report 1. A bare range selector (`m[5m]` as an instant query)
+returns the stored samples of both.
+
+**An instant selector** returns the stored value of the most recent sample in
+the lookback, whatever its temporality, and older samples of the other one do
+not matter. When the most recent timestamp holds a live cumulative and a live
+delta sample, the series has no value there and the same warning names it. A
+staleness marker there is dropped beside a live sample of the other
+temporality. When the most recent timestamp holds only markers, the series is
+absent, as it is for a cumulative series.
+
+`absent()` sees only the result of its argument. It returns 1 when a temporality
+change leaves every matched series without a value, as `absent(rate(m[5m]))`
+does in the gap, and the warning tells the two cases apart.
+
+**A subquery** keeps the values its inner expression computed and not what they
+were computed from, and one sample can answer several of its steps. `rate`,
+`increase`, `irate` and `resets` over a subquery fail with
+`ravel_promql::Error::Unsupported`, HTTP 422, when any selector evaluated for
+the inner expression had a live delta sample in its window: its lookback for an
+instant selector, its range for a range selector. A delta sample that was
+fetched and lies outside all of those windows does not matter. The rule refuses
+no other function, so `max_over_time(rate(m[5m])[1h:1m])` over a float delta
+series is answered. A subquery whose inner expression gives native histograms is
+refused for its own reason, whatever their temporality.
+
+A selector that matches cumulative and delta series evaluates each by its own
+temporality. The rule for a window is decided in one place for the instant and
+the range endpoint and for the per-step path of aggregates and binary
+expressions (`QueryWindow::one_temporality` in `crates/ravel-promql/src/eval.rs`);
+the property tests `range_equals_instant_at_every_step_*` compare the endpoints
+at every step, bit for bit and warning for warning.
+
+### SQL errors over HTTP
+
+The refusal of a delta series is a 422 with a message that names the kind and
+nothing else.
+
+### Exemplars
+
+Exemplars are outside these rules. `/api/v1/query_exemplars` and the SQL
+`exemplars` table return an exemplar of a delta series as stored, because
+neither computes on its value.
+
+## Delta series in a PromQL read (ADR-5698 decisions 5 and 8)
+
+One series can be stored under both temporalities, when its SDK was
+reconfigured between two flushes. Each decoded run carries the value kind its
+object stores the series under.
+
+**Merge and dedup.** A sample's slot is `(series, timestamp, temporality)`.
+Two samples in one slot are duplicates, and the total order in
+docs/catalog-and-mvcc.md picks one, as it does for a cumulative series; a
+retried delta flush therefore reads as its samples once. A cumulative and a
+delta sample at one timestamp are not duplicates: they are not compared and
+both are kept. The rule is in `crates/ravel-segment/src/merge/`, in the level
+steps the streaming fold (`engine/sample_fold.rs`) is built from and in the
+k-way merge that `merge_soa_runs` and `merge_histogram_soa_runs` call. The
+union of two clusters' histograms of one label set applies it too.
+`max_samples` counts slots. `max_series` counts series, so a series with both
+temporalities counts once.
+
+**What the evaluator receives.** A series with both temporalities is one entry
+with one label set. Its samples are one vector ascending by timestamp,
+the cumulative sample before the delta one at a timestamp holding both, and
+`TemporalityRuns` names each index where the temporality changes. A series
+with no delta sample holds no run.
+
+**Two samples at one timestamp.** The evaluator's rule for equal timestamps
+(`pick_sample` in `crates/ravel-promql/src/eval.rs` serves the largest value
+bits) applies within one temporality only. Between the two it would serve
+whichever of an increase and a running total is larger, so an instant selector
+there has no value and a warning (the PromQL section above).
+
+**The wire.** `SeriesFrame` and `HistogramFrame` carry a `temporality` field,
+which applies to every run in the frame. The worker sends one frame per series
+and segment run, so a series with both temporalities arrives as separate
+frames with one `series_id`, and the coordinator's fold makes them one series.
+A value the coordinator does not know is `CodecError::UnknownTemporality`. An
+absent field reads as cumulative. That is safe because `PROTOCOL_VERSION` 6 is
+matched exactly: a worker answers a request of any other version `Unsupported`
+before it fetches, so a frame comes only from a worker that sets the field on
+delta samples.
+
+**Shortcuts.** Two paths answer without handing the evaluator the samples a
+plain read would:
+
+- A worker asked for a partial aggregate answers `Unsupported` when the slice
+  holds a delta series, whether or not its samples are in the reduction
+  window. The coordinator then reads the raw runs, so a precomputed
+  `count_over_time` never counts a delta sample.
+- A selector-cache entry keeps the temporality of its samples, and each
+  request is decided by its own window, so a step gets the answer, the warning
+  or the subquery refusal that its own read would give.
+- A source of hour segments ([ADR-0118](adrs/0118-exact-rollup-tier.md)) must
+  not answer for a window that holds a delta sample, since an hour row does not
+  say which samples are delta. When it declines, the raw samples are
+  evaluated by the rules above.

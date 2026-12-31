@@ -71,6 +71,7 @@ use ravel_cpu_gate::MonotonicClock;
 
 mod extra_get_requests;
 mod read_reconciliation;
+mod temporality;
 
 const NS: i64 = 1_000_000;
 pub(super) const TENANT: TenantHash = TenantHash([7u8; 16]);
@@ -195,7 +196,7 @@ async fn write_segment_prov(
         writer_seq,
         created_unix_ns,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     }
 }
@@ -676,6 +677,17 @@ fn reshard_activation_hour_series_spans_two_slices() {
 /// the frame rather than refusing it) returns 9.0 where the local path returns
 /// 1.0 -- the silent wrong result this fix closes.
 async fn write_l1_merged_provenance(store: &MemoryStore) -> SegmentRef {
+    write_l1_merged_kind(store, ravel_segment::ValueKind::Scalar).await
+}
+
+/// [`write_l1_merged_provenance`]'s object with its series stored under `kind`,
+/// at the RSEG version that holds that kind.
+async fn write_l1_merged_kind(store: &MemoryStore, kind: ravel_segment::ValueKind) -> SegmentRef {
+    let version = if kind.is_delta() {
+        ravel_segment::SegmentVersion::V8
+    } else {
+        ravel_segment::SegmentVersion::CURRENT
+    };
     let label_set = labels("m0");
     let series_id = SeriesId::compute(&tenant_id(), "m0", &label_set).expect("series id");
     let identity = SegmentIdentity {
@@ -740,14 +752,21 @@ async fn write_l1_merged_provenance(store: &MemoryStore) -> SegmentRef {
     let series = vec![SeriesInputV7 {
         series_id,
         labels: label_set,
+        value_kind: kind,
         runs: vec![RunInputV7 { run, provenance }],
     }];
-    let written =
-        SegmentWriter::write_v7_with_provenance(series, identity, bounds, meta, Vec::new())
-            .expect("write L1 with provenance");
-    let key = "seg/l1-merged-provenance.rseg";
+    let written = SegmentWriter::write_v7_with_provenance_at(
+        version,
+        series,
+        identity,
+        bounds,
+        meta,
+        Vec::new(),
+    )
+    .expect("write L1 with provenance");
+    let key = format!("seg/l1-merged-provenance-{}.rseg", kind.to_byte());
     store
-        .put(key, written.bytes.clone(), PutOptions::default())
+        .put(&key, written.bytes.clone(), PutOptions::default())
         .await
         .expect("put L1 object");
     SegmentRef {
@@ -768,7 +787,7 @@ async fn write_l1_merged_provenance(store: &MemoryStore) -> SegmentRef {
             input_set_hash,
             part_index: 0,
         },
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(version.number()),
         declared_column_stats: Default::default(),
     }
 }
@@ -2862,6 +2881,7 @@ fn histogram_series_distributed_equals_local_bitwise() {
             vec![SeriesInputV3 {
                 series_id,
                 labels: label_set,
+                value_kind: ravel_segment::ValueKind::Histogram,
                 values: SeriesValues::Histogram(vec![
                     HistogramSample {
                         ts_ns: NS,
@@ -2900,7 +2920,7 @@ fn histogram_series_distributed_equals_local_bitwise() {
             writer_seq: 0,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let snapshot = Snapshot {
@@ -3016,6 +3036,7 @@ fn erased_histogram_series_is_dropped_before_the_wire() {
             vec![SeriesInputV3 {
                 series_id,
                 labels: label_set,
+                value_kind: ravel_segment::ValueKind::Histogram,
                 values: SeriesValues::Histogram(vec![HistogramSample {
                     ts_ns: NS,
                     value: hist,
@@ -3048,7 +3069,7 @@ fn erased_histogram_series_is_dropped_before_the_wire() {
             writer_seq: 0,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let snapshot = Snapshot {
@@ -4503,6 +4524,7 @@ async fn write_histogram_segment(store: &MemoryStore) -> SegmentRef {
         vec![SeriesInputV3 {
             series_id,
             labels: label_set,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(vec![HistogramSample {
                 ts_ns: NS,
                 value: hist,
@@ -4535,7 +4557,7 @@ async fn write_histogram_segment(store: &MemoryStore) -> SegmentRef {
         writer_seq: 0,
         created_unix_ns: 0,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     }
 }
@@ -8870,7 +8892,7 @@ fn phase_times(report: &WorkerSliceReport) -> Vec<(u64, u64)> {
 /// budget nothing else reserves on: the raw, pushdown and byte-budget legs of
 /// `a_worker_reports_its_slice_times_exactly` all reach it while the second
 /// segment is fetched.
-const RAW_SLICE_PEAK_BYTES: u64 = 635;
+const RAW_SLICE_PEAK_BYTES: u64 = 643;
 
 /// A worker reports each metrics slice's times exactly, on a step clock and a
 /// store that moves it per GET: a raw slice, a pushdown slice and a slice
@@ -9080,6 +9102,7 @@ async fn an_older_worker_summary_decodes_as_not_reported() {
 
     fn scripted(shard: u32, report: bool) -> Vec<pb::FetchResponse> {
         let soa = crate::fetcher::FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([shard as u8 + 1; 16]),
             labels: labels(&format!("m{shard}")),
             timestamps: vec![NS, 2 * NS],
@@ -9493,6 +9516,7 @@ fn a_slice_report_counts_toward_the_slice_byte_cap() {
     use prost::Message;
 
     let soa = crate::fetcher::FetchedSeriesSoa {
+        value_kind: ravel_segment::ValueKind::Scalar,
         series_id: SeriesId([1; 16]),
         labels: labels("m0"),
         timestamps: vec![NS, 2 * NS],

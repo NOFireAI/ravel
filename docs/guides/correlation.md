@@ -2,7 +2,7 @@
 
 An exemplar links a metric sample to the trace that produced it. Ravel
 stores exemplars from OTLP ingest, caps them at admission, and serves them
-over the Prometheus exemplar endpoint.
+over the Prometheus exemplar endpoint and as the SQL table `exemplars`.
 
 ## What an exemplar is
 
@@ -58,7 +58,7 @@ An object with no exemplars prints `exemplar_count: 0` and lists no
 ## The admission cap
 
 Ravel caps exemplars at admission. The cap keeps at most one exemplar per
-series per window. The default window is 10 seconds. The cap keeps the newest
+series per window. The default window is 10 seconds<!-- pin: const:exemplar.window -->. The cap keeps the newest
 exemplar within each window and drops the rest.
 
 The cap is a security control. Without the cap, a client can attach a
@@ -143,6 +143,50 @@ stored identity, which covers the series, the timestamp, the trace id, the
 span id, the value, and the attributes. An exact duplicate collapses to one
 exemplar. Two exemplars that differ in any stored field both survive.
 
+The endpoint returns the exemplars of a series whatever its temporality. An
+exemplar of a delta series is returned as stored.
+
+## From a metric to its traces in SQL
+
+The SQL table `exemplars` holds one row per stored exemplar. A join with
+`spans` on `trace_id` goes from a metric to the traces behind it in one
+statement.
+
+```sh
+curl -X POST http://127.0.0.1:4318/api/v1/sql \
+  -H "Authorization: Bearer devtoken" \
+  -H "Content-Type: application/json" \
+  -d @- <<'JSON'
+{
+  "query": "SELECT exemplars.ts, exemplars.value, spans.name, spans.duration_ns FROM exemplars JOIN spans ON exemplars.trace_id = spans.trace_id WHERE label(exemplars.labels, '__name__') = 'http_request_duration_seconds_bucket' ORDER BY exemplars.value DESC",
+  "start": <unix seconds>,
+  "end": <unix seconds>
+}
+JSON
+```
+
+The table has these columns:
+
+- `ts` and `value` are the timestamp and the value of the exemplar.
+- `series_id` and `labels` identify the metric series.
+- `trace_id` and `span_id` are binary. Each one is NULL when the exemplar
+  carries no such id. A filter on `trace_id` can use a hex string:
+  `WHERE trace_id = 'abababababababababababababababab'`.
+- `exemplar_labels` holds the other attributes of the exemplar, for example
+  `label(exemplar_labels, 'region')`.
+
+Bound the statement with a window and a selector. Ravel does not yet send
+the trace ids that the join finds to the `spans` side. The `spans` side
+therefore reads all the spans in the window, so its cost follows the length of
+the window and not the number of exemplars.
+
+The window selects the stored objects to read. An object can also hold
+exemplars outside the window. To exclude them, add a predicate on
+`exemplars.ts`.
+
+The table and the endpoint read the same data through the same code. An
+exemplar that a pending erasure hides is absent from both.
+
 ## Configure the Grafana link
 
 Grafana reads a label from the exemplar and opens a trace in a tracing data
@@ -150,7 +194,11 @@ source. The conventional label is `trace_id`. The trace id and the span id
 ride in `labels` under the `trace_id` and `span_id` keys. Both ids are
 hex-encoded. An all-zero id is absent, so Ravel omits its label.
 
-To configure the metric-to-trace link, do these steps.
+The [quickstart](getting-started.md) provisions both data sources and the link
+between them, in `deploy/grafana/provisioning/datasources/ravel.yaml`. The
+metrics data source is `Ravel` and the Tempo data source is `Ravel traces`.
+
+To configure the metric-to-trace link in another Grafana, do these steps.
 
 1. Open the Prometheus data source configuration in Grafana.
 2. Find the Exemplars section in the configuration.

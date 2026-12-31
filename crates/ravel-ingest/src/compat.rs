@@ -211,7 +211,8 @@ impl IngestCompatPolicy {
     }
 
     /// Replace one family's writable set and baseline, so a test can build a
-    /// second writable version without the `format-drill` feature.
+    /// second writable version of a family whose window has one without the
+    /// `format-drill` feature.
     #[cfg(test)]
     pub(crate) fn with_family_versions(
         mut self,

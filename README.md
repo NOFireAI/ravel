@@ -36,7 +36,7 @@ docker compose -f deploy/docker-compose/ravel.yml up -d
 ```
 
 This pulls published images and starts RustFS for object storage,
-`ravel-server` 0.40.0, an OpenTelemetry Collector that sends your host's
+`ravel-server` 0.41.0, an OpenTelemetry Collector that sends your host's
 metrics and its own logs, and Grafana. Wait for the server to report ready:
 
 ```sh
@@ -144,8 +144,9 @@ Wait if:
   downsampled rollups, so a wide query reads every raw hour it covers.
 - You depend on LogQL, TraceQL, or the Jaeger UI. Ravel serves PromQL and
   SQL, and it has no Jaeger API. A Grafana Tempo data source can open a trace
-  by its id ([how](docs/guides/traces.md#read-traces-from-grafana)), but
-  search and tags are not served.
+  and search with Grafana's builder
+  ([how](docs/guides/traces.md#read-traces-from-grafana)), but TraceQL beyond
+  the builder's equality and duration filters is refused.
 - You need write acknowledgement in single-digit milliseconds and no
   acknowledged loss in a crash or a storage outage at once. Strict
   acknowledgement, which guarantees the second, pays an object-store round trip;
@@ -180,10 +181,11 @@ surfaces also need a runtime flag.
 | Prometheus Remote Write 1.0 and 2.0 | metrics | `none` | yes | none |
 | OTAP ingest, gRPC | metrics | `otap` | yes | `--otap` |
 | PromQL HTTP API | metrics, logs | `none` | yes | none |
-| SQL, `POST /api/v1/sql` | metrics, logs, traces, alerts, audit | `sql` | yes | none |
+| SQL, `POST /api/v1/sql` | metrics, exemplars, logs, traces, alerts, audit | `sql` | yes | none |
 | Trace lookup, `GET /api/traces/<trace_id>` | traces | `sql` | yes | none |
 | Tempo-compatible trace lookup, `GET /tempo/api/v2/traces/<trace_id>` | traces | `sql` | yes | none |
-| Flight SQL, gRPC | metrics, logs, traces, alerts, audit | `flight-sql` | yes | none |
+| Tempo-compatible search and tags, `GET /tempo/api/search`, `GET /tempo/api/v2/search/...` | traces | `sql` | yes | none |
+| Flight SQL, gRPC | metrics, exemplars, logs, traces, alerts, audit | `flight-sql` | yes | none |
 | Parquet tables over SQL | Parquet files in a granted location | `sql` | yes | `--parquet-profiles` |
 | ES&vert;QL, `POST /api/v1/esql` | logs | `esql` | no | none |
 | Ravel Agents, `/api/v1/agents/` | durable agent state | `agents` | yes | `--agents` |
@@ -192,11 +194,21 @@ surfaces also need a runtime flag.
 <!-- END SUPPORT MATRIX -->
 
 "In published image" describes the image built from `main`; every such entry
-is also in the 0.40.0 image the quickstart pins. Query surfaces serve in
+is also in the 0.41.0 image the quickstart pins. Query surfaces serve in
 `--mode all` and `--mode query`.
 
 - SQL tables: `samples` (metrics, without native histograms, which PromQL
-  serves), `logs`, `spans`, `alerts`, and `audit`.
+  serves), `exemplars`, `logs`, `spans`, `alerts`, and `audit`. A join of
+  `exemplars` and `spans` goes from a metric to its traces
+  ([correlation guide](docs/guides/correlation.md#from-a-metric-to-its-traces-in-sql)):
+
+  ```sql
+  SELECT exemplars.ts, exemplars.value, spans.name, spans.duration_ns
+  FROM exemplars JOIN spans ON exemplars.trace_id = spans.trace_id
+  WHERE label(exemplars.labels, '__name__') = 'http_request_duration_seconds_bucket'
+  ORDER BY exemplars.value DESC
+  ```
+
 - `SELECT count(*) FROM logs WHERE has_word(body, '<word>')`, alone or with a
   `ts` range, is answered from a count index in place of a scan, for the
   compacted hours an index covers. The word is one token; any other filter,
@@ -249,8 +261,8 @@ The MCP server lets an AI client, such as a coding assistant, query your
 telemetry. The MCP server ships behind the `mcp` cargo feature and the
 runtime `--mcp` flag, both off by default. The published image has the
 feature, so there you pass only the flag, plus `--mcp-allowed-origins` when the
-listener is reachable from outside localhost. All nine tools are served,
-`ravel_capabilities`, `ravel_describe_data` and seven more, and every tool is
+listener is reachable from outside localhost. All ten tools are served,
+`ravel_capabilities`, `ravel_describe_data` and eight more, and every tool is
 read-only. The [MCP server guide](docs/guides/mcp-server.md) shows how to
 connect a client.
 

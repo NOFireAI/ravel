@@ -83,6 +83,7 @@ pub mod rlog;
 pub mod rlog_copy_census;
 pub mod rlog_scatter_order;
 pub mod rlog_scratch_extent;
+mod rollup_reference;
 pub mod rspan_codec;
 pub mod scan;
 pub mod scratch_root;
@@ -218,6 +219,7 @@ pub use rlog::count_index::{
 };
 #[doc(hidden)]
 pub use rlog::count_index::{ReadBackOutcome, count_index_read_back_blocks};
+pub use rollup_reference::{RollupHold, RollupManifestUnusable};
 pub use rspan_codec::SpanCodec;
 pub use scan::{
     DEFAULT_MEMO_SNAPSHOT_STALENESS_NS, MAX_MEMO_SNAPSHOT_BYTES, MAX_MEMO_SNAPSHOT_ENTRIES,

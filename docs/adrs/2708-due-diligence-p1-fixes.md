@@ -392,7 +392,8 @@ stall in exactly the tenants it does not name. It needs its own design.
   by the retention window; no migration or retirement path shortens it before
   1.0.
 - Amendment pointers: ADR-1642 (D3), ADR-0016 and ADR-0098 (D2), ADR-0011
-  (D4), ADR-0043 (D6).
+  (D4), ADR-0043 (D6). (The last two were never added and are not owed: see
+  the pointer correction below.)
 - Not in scope: the review's P2 and P3 findings; per-tenant alert liveness;
   a retirement verb; the N/N-1 window; the same label amplification in Remote
   Write beyond its existing budget.
@@ -660,3 +661,20 @@ prost keep D2 as written.
   (services/ravel-server/tests/label_charge_allocations.rs) pins both
   orders: the row path's charge before normalization, and the direct path's
   charge after the walk.
+
+## Correction (2026-12-30, #5776): ADR-0011 and ADR-0043 carry no pointer and need none
+
+<!-- amendment-applies: sections="Consequences" pointer="pointer correction" -->
+
+This is the pointer correction. The Consequences list promises amendment
+pointers in ADR-0011 for D4 and in ADR-0043 for D6. Neither was added, and
+neither ADR names this one. Two reviews of the ADR link backfill (#5701)
+read both decisions against those ADRs and found that they change nothing
+either ADR decides. D4 changes how the OTAP normalizer builds resource
+labels, and D6 says what the alert fold does with an object outside its
+window. So this ADR does not amend them, and its `Amends:` line does not
+list them. Of the five pointers that list promises, three exist (ADR-1642,
+ADR-0016, ADR-0098). ADR-0051 and ADR-1295, which the `Amends:` line also
+names, carry a pointer too.
+
+Refs: #5776

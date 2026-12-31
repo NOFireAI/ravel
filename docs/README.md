@@ -52,12 +52,13 @@ list every page by kind.
   acknowledgement, every rejection a client can see, and commit tokens.
 - [guides/query.md](guides/query.md): how to read data back. The query
   routes, PromQL support and its rejected constructs, budgets, SQL over the
-  `samples`, `logs`, `spans`, `alerts` and `audit` tables, and the HTTP
-  status codes.
+  `samples`, `logs`, `spans`, `alerts`, `audit` and `exemplars` tables, and
+  the HTTP status codes.
 - [guides/traces.md](guides/traces.md): fetching one trace with
   `GET /api/traces/<trace_id>` or, from Grafana, the two `/tempo` trace
-  routes, querying spans over the `spans` table, which predicates prune, and
-  what an incomplete trace is.
+  routes, searching traces and listing tag values from Grafana, querying
+  spans over the `spans` table, which predicates prune, and what an
+  incomplete trace is.
 - [guides/correlation.md](guides/correlation.md): how an exemplar links a
   metric sample to its trace, from storage and the admission cap to the
   exemplar query and the Grafana link.
@@ -151,10 +152,20 @@ list every page by kind.
   every `ravel-server` flag, its environment variable and its default,
   generated from the binary's own definition and checked by a test.
 - [reference/ravel-server-defaults.tsv](reference/ravel-server-defaults.tsv):
-  the same defaults and eight named constants as key, value, unit and
-  source, generated and checked by the same test.
+  the same defaults and the named constants the documents state, as key,
+  value, unit and source, generated and checked by the same test.
 - [reference/ravel-cli-flags.md](reference/ravel-cli-flags.md): every
   `ravel-cli` flag by subcommand, generated the same way.
+- [reference/ravel-cli-defaults.tsv](reference/ravel-cli-defaults.tsv): the
+  same defaults and the loader and maintenance constants the guides state, as
+  key, value, unit and source, generated and checked the same way.
+- [reference/ravel-operator-defaults.tsv](reference/ravel-operator-defaults.tsv):
+  the `RavelCluster` field defaults the guides state, in the same form,
+  generated and checked by a `ravel-operator` test.
+- [reference/ravel-mcp-defaults.tsv](reference/ravel-mcp-defaults.tsv) and
+  [reference/ravel-sql-defaults.tsv](reference/ravel-sql-defaults.tsv): the
+  constants of the MCP and SQL crates the documents state, in the same form,
+  each generated and checked by a test in its own crate.
 - [sql-conformance.md](sql-conformance.md): every SQL construct Ravel
   claims, classified as supported, intentionally rejected, or unclassified,
   generated from the conformance suite's recorded verdicts.

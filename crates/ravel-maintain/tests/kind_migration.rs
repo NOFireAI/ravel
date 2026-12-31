@@ -24,10 +24,11 @@ use ravel_commit::keys::{self, BucketEntry};
 use ravel_commit::record::{self, NewCommitRecord};
 use ravel_commit::signal;
 use ravel_maintain::read::load_catalog_from_object;
+use ravel_maintain::rewrite::{MigrateOutcome, ReencodeOutcome, reencode_compaction_parts};
 use ravel_maintain::{
     ApplicableRequest, CompactionOutcome, CompactorConfig, ErasureMatcher, ErasureRewriteOutcome,
     FixedClock, MaintainError, MaintainMemo, NoLeases, PendingErasureRequest, PublishOutcome,
-    RunProvenance, build_rewrite, compact_bucket, erasure_rewrite_bucket,
+    RunProvenance, build_rewrite, compact_bucket, erasure_rewrite_bucket, migrate_bucket_format,
 };
 use ravel_object_store::fault::{
     FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault,
@@ -39,8 +40,8 @@ use ravel_proto::commit::v1::{
 };
 use ravel_segment::{
     ExemplarInput, HistogramCounts, HistogramSample, HistogramValue, IngestBounds, ReaderLimits,
-    ResetHint, SegmentIdentity, SegmentWriter, SeriesInputV3, SeriesValues, VERSION_V7, ValueKind,
-    decode_catalog_v5, decode_run_histogram_pages, decode_run_pages_soa, open_from_full,
+    ResetHint, SegmentIdentity, SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues,
+    ValueKind, decode_catalog_v5, decode_run_histogram_pages, decode_run_pages_soa, open_from_full,
     plan_ranges_v4,
 };
 use ravel_types::{Sample, SeriesId, Signal, TenantId, TimeRange};
@@ -104,6 +105,7 @@ fn scalars(name: &str, samples: impl IntoIterator<Item = (i64, u64)>) -> SeriesI
     SeriesInputV3 {
         series_id: id_of(name),
         labels: labels(&[("__name__", name)]),
+        value_kind: ravel_segment::ValueKind::Scalar,
         values: SeriesValues::Scalar(
             samples
                 .into_iter()
@@ -120,6 +122,7 @@ fn histograms(name: &str, samples: impl IntoIterator<Item = (i64, u64)>) -> Seri
     SeriesInputV3 {
         series_id: id_of(name),
         labels: labels(&[("__name__", name)]),
+        value_kind: ravel_segment::ValueKind::Histogram,
         values: SeriesValues::Histogram(
             samples
                 .into_iter()
@@ -204,9 +207,19 @@ impl Flush {
 /// Seed one L0 object per flush, in canonical order. Returns the sample count
 /// summed over the commit records, the figure the conservation gates read.
 async fn seed_flushes(store: &dyn ObjectStoreBackend, flushes: &[Flush]) -> u64 {
+    seed_flushes_at(store, flushes, &vec![SegmentVersion::V7; flushes.len()]).await
+}
+
+/// [`seed_flushes`] with each input written and recorded at its own version.
+async fn seed_flushes_at(
+    store: &dyn ObjectStoreBackend,
+    flushes: &[Flush],
+    versions: &[SegmentVersion],
+) -> u64 {
+    assert_eq!(flushes.len(), versions.len(), "one version per input");
     let th = tenant_hash();
     let mut total = 0;
-    for (i, flush) in flushes.iter().enumerate() {
+    for (i, (flush, &version)) in flushes.iter().zip(versions).enumerate() {
         let seq = i as u64 + 1;
         let writer_id = Uuid::from_u128(u128::from(seq));
         let created = i64::from(HOUR) * NS_PER_HOUR + seq as i64 * 1_000_000;
@@ -217,10 +230,12 @@ async fn seed_flushes(store: &dyn ObjectStoreBackend, flushes: &[Flush]) -> u64 
             .map(|s| SeriesInputV3 {
                 series_id: s.series_id,
                 labels: s.labels.clone(),
+                value_kind: s.value_kind,
                 values: s.values.clone(),
             })
             .collect();
-        let written = SegmentWriter::write_histograms_with_exemplars(
+        let written = SegmentWriter::write_histograms_with_exemplars_at(
+            version,
             series,
             SegmentIdentity {
                 tenant_hash: th.0,
@@ -267,7 +282,7 @@ async fn seed_flushes(store: &dyn ObjectStoreBackend, flushes: &[Flush]) -> u64 
             max_event_ts_ns: written.summary.max_event_ts_ns,
             min_ingest_ts_ns: created,
             max_ingest_ts_ns: created,
-            segment_format_version: u32::from(VERSION_V7),
+            segment_format_version: u32::from(version.number()),
             created_unix_ns: created,
             ingest_hour_bucket: HOUR,
         })
@@ -302,7 +317,8 @@ async fn read_part(store: &dyn ObjectStoreBackend, key: &str, part: &CompactionP
     let obj: Bytes = get_full(store, key).await;
     let limits = ReaderLimits::default();
     let loc = open_from_full(&obj, limits).expect("open part");
-    let catalog = decode_catalog_v5(&loc.footer, &obj, limits).expect("decode catalog");
+    let catalog =
+        decode_catalog_v5(&loc.footer, loc.version, &obj, limits).expect("decode catalog");
     let refs: Vec<_> = catalog.iter().collect();
     let mut ranges = plan_ranges_v4(&loc.footer, &refs)
         .expect("plan ranges")
@@ -316,7 +332,7 @@ async fn read_part(store: &dyn ObjectStoreBackend, key: &str, part: &CompactionP
         for run in &e.runs {
             let range = ranges.next().expect("one range per run");
             match e.entry.value_kind {
-                ValueKind::Scalar => {
+                ValueKind::Scalar | ValueKind::DeltaScalar => {
                     assert_eq!(run.hist_page.1, 0, "a scalar run has no HIST page");
                     let (mut scratch, mut ts, mut values) = (Vec::new(), Vec::new(), Vec::new());
                     decode_run_pages_soa(
@@ -336,7 +352,7 @@ async fn read_part(store: &dyn ObjectStoreBackend, key: &str, part: &CompactionP
                             .map(|(t, v)| Point::Scalar(t, v.to_bits())),
                     );
                 }
-                ValueKind::Histogram => {
+                ValueKind::Histogram | ValueKind::DeltaHistogram => {
                     assert_eq!(run.val_page.1, 0, "a histogram run has no VAL page");
                     let decoded = decode_run_histogram_pages(
                         &id,
@@ -410,13 +426,18 @@ async fn compact(
     let records = record_keys(store, false).await;
     assert_eq!(records.len(), 1, "one compaction record");
     let rec = CompactionRecord::decode(get_full(store, &records[0]).await.as_ref()).unwrap();
+    Ok(read_compaction(store, &rec).await)
+}
+
+/// Every output part of `rec`, in record order.
+async fn read_compaction(store: &dyn ObjectStoreBackend, rec: &CompactionRecord) -> Vec<Part> {
     let mut parts = Vec::new();
     for (i, p) in rec.parts.iter().enumerate() {
         assert_eq!(p.part_index as usize, i, "part indexes are consecutive");
-        let key = keys::reconstruct_l1_part_key(&rec, p).unwrap();
+        let key = keys::reconstruct_l1_part_key(rec, p).unwrap();
         parts.push(read_part(store, &key, p).await);
     }
-    Ok(parts)
+    parts
 }
 
 /// An erasure of every series named `name` over `[start, end)`; 0 leaves a
@@ -445,12 +466,13 @@ fn erasure(name: &str, start: i64, end: i64) -> PendingErasureRequest {
 
 async fn run_erasure(
     store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
     request: &PendingErasureRequest,
 ) -> Result<ErasureRewriteOutcome, MaintainError> {
     erasure_rewrite_bucket(
         store,
         &FixedClock::new(sealed_now_ns()),
-        &CompactorConfig::default(),
+        config,
         &NoLeases,
         &bucket(),
         std::slice::from_ref(request),
@@ -477,7 +499,17 @@ async fn erase(
     store: &dyn ObjectStoreBackend,
     request: &PendingErasureRequest,
 ) -> (Vec<Part>, u64) {
-    let outcome = run_erasure(store, request).await.expect("erasure rewrite");
+    erase_with(store, &CompactorConfig::default(), request).await
+}
+
+async fn erase_with(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    request: &PendingErasureRequest,
+) -> (Vec<Part>, u64) {
+    let outcome = run_erasure(store, config, request)
+        .await
+        .expect("erasure rewrite");
     assert!(
         matches!(
             outcome,
@@ -803,7 +835,7 @@ async fn erasure_rewrite_erases_both_kinds_of_matched_series() {
 
         let request = erasure(MIGRATED, 0, 0);
         if faulted {
-            let err = run_erasure(&store, &request)
+            let err = run_erasure(&store, &CompactorConfig::default(), &request)
                 .await
                 .expect_err("the lost record PUT fails the pass");
             assert!(matches!(err, MaintainError::Store(_)), "{err:?}");
@@ -1089,10 +1121,7 @@ fn many_migrated(n: usize) -> Vec<Flush> {
 }
 
 fn kind_byte(kind: ValueKind) -> u8 {
-    match kind {
-        ValueKind::Scalar => 0,
-        ValueKind::Histogram => 1,
-    }
+    kind.to_byte()
 }
 
 /// The builds of all `parts` are in (layer, series id) order, strictly
@@ -1320,6 +1349,226 @@ fn output_exemplars_by_kind(parts: &[Part]) -> Vec<([u8; 16], i64, u8)> {
         .collect();
     out.sort_unstable();
     out
+}
+
+/// `series` as delta: the same samples under the delta kind of their shape.
+fn delta(mut series: SeriesInputV3) -> SeriesInputV3 {
+    series.value_kind = match series.value_kind {
+        ValueKind::Scalar => ValueKind::DeltaScalar,
+        ValueKind::Histogram => ValueKind::DeltaHistogram,
+        other => panic!("{other} is delta already"),
+    };
+    series
+}
+
+const DELTA: &str = "delta";
+const DELTA_HIST: &str = "delta_hist";
+
+/// Two RSEG 8 inputs holding all four kinds. [`MIGRATED`] is cumulative in the
+/// first input and delta in the second, both scalar-shaped; every other series
+/// keeps one kind.
+fn four_kind_fixture() -> Vec<Flush> {
+    let flush = |start: i64, migrated: SeriesInputV3| {
+        Flush::of(vec![
+            scalars(CONTROL, run_of(start, 5)),
+            histograms(VICTIM, hist_run_of(start, 4)),
+            delta(scalars(DELTA, run_of(start, 7))),
+            delta(histograms(DELTA_HIST, hist_run_of(start, 3))),
+            migrated,
+        ])
+    };
+    vec![
+        flush(1_000, scalars(MIGRATED, run_of(1_000, 6))),
+        flush(2_000, delta(scalars(MIGRATED, run_of(2_000, 2)))),
+    ]
+}
+
+/// Every sample as `(series, kind byte, point)`, sorted. Unlike [`Multiset`]
+/// it tells a cumulative sample from a delta one.
+type KindMultiset = Vec<([u8; 16], u8, Point)>;
+
+fn input_kinds(flushes: &[Flush]) -> KindMultiset {
+    let mut out: KindMultiset = flushes
+        .iter()
+        .flat_map(|f| &f.series)
+        .flat_map(|s| {
+            points_of(s)
+                .into_iter()
+                .map(|p| (s.series_id.0, s.value_kind.to_byte(), p))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn output_kinds(parts: &[Part]) -> KindMultiset {
+    let mut out: KindMultiset = parts
+        .iter()
+        .flat_map(|p| &p.entries)
+        .flat_map(|e| e.points.iter().map(|&p| (e.id.0, e.kind.to_byte(), p)))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The parts of [`four_kind_fixture`]: one layer of every series at its
+/// lowest kind, then the delta build of [`MIGRATED`] on its own.
+fn assert_four_kind_layers(parts: &[Part]) {
+    let kinds: Vec<BTreeMap<[u8; 16], ValueKind>> = parts
+        .iter()
+        .map(|p| p.entries.iter().map(|e| (e.id.0, e.kind)).collect())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            BTreeMap::from([
+                (id_of(CONTROL).0, ValueKind::Scalar),
+                (id_of(VICTIM).0, ValueKind::Histogram),
+                (id_of(DELTA).0, ValueKind::DeltaScalar),
+                (id_of(DELTA_HIST).0, ValueKind::DeltaHistogram),
+                (id_of(MIGRATED).0, ValueKind::Scalar),
+            ]),
+            BTreeMap::from([(id_of(MIGRATED).0, ValueKind::DeltaScalar)]),
+        ]
+    );
+    assert_eq!(assert_layered(parts), 2);
+}
+
+/// A store at RSEG 8 active with [`four_kind_fixture`] seeded, and a config
+/// writing what the store activates.
+async fn four_kind_store() -> (Arc<MemoryStore>, Vec<Flush>, CompactorConfig) {
+    let store = Arc::new(MemoryStore::new());
+    let flushes = four_kind_fixture();
+    let total = seed_flushes_at(store.as_ref(), &flushes, &[SegmentVersion::V8; 2]).await;
+    assert_eq!(total, 46);
+    activate_rseg(store.as_ref(), SegmentVersion::V8.number()).await;
+    let config = compat_config(store.clone()).await;
+    (store, flushes, config)
+}
+
+/// ADR-5698 decision 3: compaction writes each series under the kind its
+/// inputs store, and a series that is cumulative in one input and delta in
+/// the other becomes two builds in two layers, neither merged into the other.
+#[tokio::test]
+async fn compaction_keeps_each_series_value_kind_for_delta_kinds() {
+    let (store, flushes, config) = four_kind_store().await;
+    let parts = compact(store.as_ref(), &config).await.expect("compaction");
+    assert_four_kind_layers(&parts);
+    assert_eq!(sample_total(&parts), 46);
+    assert_eq!(output_kinds(&parts), input_kinds(&flushes));
+}
+
+/// The L0 migration rewrites a bucket for its one input below 8, and carries
+/// the delta kinds of the input already at 8. The re-encode of a compacted
+/// part set does the same; its predecessor's parts hold RSEG 8 bytes recorded
+/// at 7, which only a fixture can produce, so that they count as below target.
+#[tokio::test]
+async fn migrate_keeps_each_series_value_kind_for_delta_kinds() {
+    let store = Arc::new(MemoryStore::new());
+    let mut flushes = four_kind_fixture();
+    flushes.push(Flush::of(vec![scalars(CONTROL, run_of(3_000, 5))]));
+    let versions = [SegmentVersion::V8, SegmentVersion::V8, SegmentVersion::V7];
+    assert_eq!(
+        seed_flushes_at(store.as_ref(), &flushes, &versions).await,
+        51
+    );
+    activate_rseg(store.as_ref(), SegmentVersion::V8.number()).await;
+    let config = compat_config(store.clone()).await;
+    let outcome = migrate_bucket_format(
+        store.as_ref(),
+        &FixedClock::new(sealed_now_ns()),
+        &config,
+        &bucket(),
+        u32::from(SegmentVersion::V8.number()),
+    )
+    .await
+    .expect("migrate");
+    assert!(
+        matches!(
+            outcome,
+            MigrateOutcome::Rewritten {
+                publish: PublishOutcome::Published,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let records = record_keys(store.as_ref(), false).await;
+    assert_eq!(records.len(), 1);
+    let predecessor_key = records[0].clone();
+    let mut rec =
+        CompactionRecord::decode(get_full(store.as_ref(), &predecessor_key).await.as_ref())
+            .unwrap();
+    let parts = read_compaction(store.as_ref(), &rec).await;
+    assert_four_kind_layers(&parts);
+    assert_eq!(output_kinds(&parts), input_kinds(&flushes));
+
+    for part in &mut rec.parts {
+        assert_eq!(part.segment_format_version, 8);
+        part.segment_format_version = 7;
+    }
+    store
+        .put(
+            &predecessor_key,
+            record::encode_compaction(&rec),
+            PutOptions::default(),
+        )
+        .await
+        .expect("overwrite the fixture record");
+    let outcome = reencode_compaction_parts(
+        store.as_ref(),
+        &FixedClock::new(sealed_now_ns() + 1_000),
+        &config,
+        &bucket(),
+    )
+    .await
+    .expect("re-encode");
+    assert!(
+        matches!(
+            outcome,
+            ReencodeOutcome::Reencoded {
+                publish: PublishOutcome::Published,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let successor_key = record_keys(store.as_ref(), false)
+        .await
+        .into_iter()
+        .find(|k| *k != predecessor_key)
+        .expect("a superseding record");
+    let successor =
+        CompactionRecord::decode(get_full(store.as_ref(), &successor_key).await.as_ref()).unwrap();
+    assert_eq!(successor.superseded_record_key, predecessor_key);
+    let parts = read_compaction(store.as_ref(), &successor).await;
+    assert_four_kind_layers(&parts);
+    assert_eq!(output_kinds(&parts), input_kinds(&flushes));
+}
+
+/// An erasure window that cuts into a delta series drops exactly the samples
+/// inside it and keeps every other sample under its own kind.
+#[tokio::test]
+async fn erasure_rewrite_keeps_each_series_value_kind_for_delta_kinds() {
+    let (store, flushes, config) = four_kind_store().await;
+    // `run_of(1_000, 7)` starts at 1_000; the window ends before the second
+    // input's run at 2_000 and after the first input's last sample.
+    let first = &points_of(&flushes[0].series[2])[..];
+    let Point::Scalar(cut, _) = first[3] else {
+        panic!("a scalar series")
+    };
+    let (parts, dropped) = erase_with(store.as_ref(), &config, &erasure(DELTA, cut, 2_000)).await;
+    assert_eq!(dropped, 4);
+    assert_four_kind_layers(&parts);
+    let survivors: KindMultiset = input_kinds(&flushes)
+        .into_iter()
+        .filter(|(id, _, p)| {
+            let (Point::Scalar(ts, _) | Point::Histogram(ts, ..)) = *p;
+            *id != id_of(DELTA).0 || !(cut..2_000).contains(&ts)
+        })
+        .collect();
+    assert_eq!(survivors.len(), 42);
+    assert_eq!(output_kinds(&parts), survivors);
 }
 
 proptest! {

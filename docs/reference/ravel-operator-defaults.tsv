@@ -1,0 +1,32 @@
+key	value	unit	source
+crd:spec.gateway.exposure.gatewayApi.grpc	true	text	ravel_operator::crd::default_true()
+crd:spec.gateway.exposure.gatewayApi.hostnames	[]	text	Vec::<String>::default()
+crd:spec.gateway.ingestAffinity.annotations	{}	text	ravel_operator::crd::IngestAffinitySpec::default().annotations
+crd:spec.gateway.ingestAffinity.backend	ingressNginx	text	ravel_operator::crd::AffinityBackend::default()
+crd:spec.gateway.ingestAffinity.enabled	true	text	ravel_operator::crd::default_true()
+crd:spec.gateway.ingestAffinity.grpc	true	text	ravel_operator::crd::default_true()
+crd:spec.gateway.ingestAffinity.hosts	[]	text	ravel_operator::crd::IngestAffinitySpec::default().hosts
+crd:spec.gateway.ingestAffinity.key.source	authorizationHeader	text	ravel_operator::crd::AffinityKeySource::default()
+crd:spec.gateway.ingestAffinity.subsetSize	2	count	ravel_operator::crd::DEFAULT_AFFINITY_SUBSET_SIZE
+crd:spec.gateway.replicas	1	count	ravel_operator::crd::default_replicas()
+crd:spec.gateway.resources	requests: {cpu: 100m, memory: 256Mi}	text	ravel_operator::crd::GATEWAY_DEFAULT_CPU_REQUEST, ravel_operator::crd::GATEWAY_DEFAULT_MEMORY_REQUEST
+crd:spec.maintain.enabled	true	text	ravel_operator::crd::default_true()
+crd:spec.maintain.fold.disabled	false	text	bool::default()
+crd:spec.maintain.replicas	1	count	ravel_operator::crd::default_replicas()
+crd:spec.maintain.resources	requests: {cpu: 100m, memory: 256Mi}	text	ravel_operator::crd::MAINTAIN_DEFAULT_CPU_REQUEST, ravel_operator::crd::MAINTAIN_DEFAULT_MEMORY_REQUEST
+crd:spec.maintain.scratch.mountPath	/var/lib/ravel/scratch	text	ravel_operator::crd::MAINTAIN_SCRATCH_DEFAULT_MOUNT_PATH
+crd:spec.noDeclaredStatAggregates	false	text	bool::default()
+crd:spec.probes.dedicatedHealthPort	true	text	ravel_operator::crd::default_dedicated_health_port()
+crd:spec.query.distributedQuery.enabled	false	text	ravel_operator::crd::DistributedQuerySpec::default().enabled
+crd:spec.query.mcp.allowedOrigins	[]	text	ravel_operator::crd::McpSpec::default().allowed_origins
+crd:spec.query.mcp.enabled	false	text	ravel_operator::crd::McpSpec::default().enabled
+crd:spec.query.replicas	1	count	ravel_operator::crd::default_replicas()
+crd:spec.query.resources	requests: {cpu: 200m, memory: 512Mi}	text	ravel_operator::crd::QUERY_DEFAULT_CPU_REQUEST, ravel_operator::crd::QUERY_DEFAULT_MEMORY_REQUEST
+crd:spec.retention.tenants	{}	text	ravel_operator::crd::RetentionSpec::default().tenants
+crd:spec.shardOverrides.leadHours	2	count	ravel_operator::crd::default_reshard_lead_hours()
+crd:spec.shardOverrides.tenants	{}	text	ravel_operator::crd::ShardOverridesSpec::default().tenants
+crd:spec.storage.s3.allowHttp	false	text	bool::default()
+crd:spec.storage.s3.auth	static	text	ravel_operator::crd::S3AuthSpec::default()
+crd:spec.storage.s3.region	us-east-1	text	ravel_operator::crd::default_region()
+crd:spec.storage.s3.requestStoredChecksum	true	text	ravel_operator::crd::default_true()
+crd:spec.storage.s3.uploadIntegrity	crc64nvme	text	ravel_operator::crd::S3UploadIntegrity::default()

@@ -71,7 +71,7 @@ fn field_dir_of(object: &[u8]) -> FieldDir {
     let ftr = open(object).expect("open");
     let desc = ftr.section(kind::FIELD_DIR).expect("FIELD_DIR");
     let raw = read_section(object, desc, &RlogConfig::default()).expect("read FIELD_DIR");
-    FieldDir::decode(&raw, u64::MAX).expect("decode FIELD_DIR")
+    FieldDir::decode(&raw, u64::MAX, ftr.version).expect("decode FIELD_DIR")
 }
 
 fn str_column(dir: &FieldDir, name: &str) -> u32 {

@@ -422,7 +422,12 @@ impl ServiceError {
             }
             // An object outside this build's reader window is the 422 HTTP
             // answers, not a retryable outage.
-            QueryError::Fetch(ravel_query::FetchError::UnsupportedVersion { .. }) => {
+            QueryError::Fetch(
+                ravel_query::FetchError::UnsupportedVersion { .. }
+                | ravel_query::FetchError::UnsupportedValueKind { .. },
+            )
+            // The evaluator's error for a value kind it has no rule for.
+            | QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { .. }) => {
                 ServiceErrorKind::Unsupported
             }
             QueryError::DeadlineExceeded { .. } => ServiceErrorKind::Deadline,
@@ -803,6 +808,14 @@ pub(crate) mod tests {
                 ServiceErrorKind::Unsupported,
             ),
             (
+                QueryError::Fetch(FetchError::UnsupportedValueKind {
+                    key: "k".to_string(),
+                    series_id: ravel_types::SeriesId([7; 16]),
+                    kind: ravel_segment::ValueKind::DeltaHistogram,
+                }),
+                ServiceErrorKind::Unsupported,
+            ),
+            (
                 QueryError::Catalog(CatalogError::WindowTooWide {
                     estimate: 9,
                     limit: 8,
@@ -845,6 +858,12 @@ pub(crate) mod tests {
             (
                 QueryError::Eval(ravel_promql::Error::TimeOverflow),
                 ServiceErrorKind::Validation,
+            ),
+            (
+                QueryError::Eval(ravel_promql::Error::UnsupportedValueKind {
+                    value_kind: "DELTA_SCALAR",
+                }),
+                ServiceErrorKind::Unsupported,
             ),
             (
                 QueryError::CpuGate(CpuGateError::Cancelled),
@@ -1215,6 +1234,14 @@ pub(crate) mod tests {
                 SqlError::Fetch(FetchError::UnsupportedVersion {
                     key: key(),
                     version: 3,
+                }),
+                UNSUPPORTED,
+            ),
+            (
+                SqlError::Fetch(FetchError::UnsupportedValueKind {
+                    key: key(),
+                    series_id: ravel_types::SeriesId([7; 16]),
+                    kind: ravel_segment::ValueKind::DeltaScalar,
                 }),
                 UNSUPPORTED,
             ),

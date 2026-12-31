@@ -181,7 +181,7 @@ fn collect(ids: &[[u8; 16]], idxs: &[usize]) -> Vec<[u8; 16]> {
 /// with the number of targets.
 fn measure_legacy(obj: &[u8], footer: &Footer, has_sparse: bool, targets: &[[u8; 16]]) -> Meter {
     let mut m = Meter::default();
-    let footer = fetch_footer(&mut m, obj, footer);
+    let (footer, version) = fetch_footer(&mut m, obj, footer);
     let _dict = get_section(&mut m, obj, &footer, 1);
     let _ids = get_section(&mut m, obj, &footer, SERIES_IDS);
     if has_sparse {
@@ -190,8 +190,8 @@ fn measure_legacy(obj: &[u8], footer: &Footer, has_sparse: bool, targets: &[[u8;
     } else {
         let _meta = get_section(&mut m, obj, &footer, SERIES_META);
     }
-    let entries =
-        decode_catalog_v5(&footer, obj, ReaderLimits::default()).expect("decode v5 catalog");
+    let entries = decode_catalog_v5(&footer, version, obj, ReaderLimits::default())
+        .expect("decode v5 catalog");
     for t in targets {
         let entry = entries
             .iter()
@@ -210,7 +210,7 @@ fn measure_sparse(obj: &[u8], footer: &Footer, has_sparse: bool, targets: &[[u8;
         return measure_legacy(obj, footer, false, targets);
     }
     let mut m = Meter::default();
-    let footer = fetch_footer(&mut m, obj, footer);
+    let (footer, version) = fetch_footer(&mut m, obj, footer);
     let idx = parse_series_idx(get_section(&mut m, obj, &footer, SERIES_IDX)).expect("series_idx");
     let (ids_off, _) = section_range(&footer, SERIES_IDS);
     let (chunks_off, _) = section_range(&footer, SERIES_META_CHUNKS);
@@ -225,8 +225,14 @@ fn measure_sparse(obj: &[u8], footer: &Footer, has_sparse: bool, targets: &[[u8;
         let stored = m.range(obj, chunks_off + cl.frame_offset, cl.frame_stored_len);
         let frame =
             verify_and_decompress_chunk_frame(stored, &cl, ReaderLimits::default()).expect("frame");
-        let runs = decode_chunk_runs(&frame, cl.row_in_chunk, &footer, ReaderLimits::default())
-            .expect("chunk runs");
+        let runs = decode_chunk_runs(
+            &frame,
+            cl.row_in_chunk,
+            &footer,
+            version,
+            ReaderLimits::default(),
+        )
+        .expect("chunk runs");
         fetch_run_pages(&mut m, obj, &footer, &runs[0]);
     }
     m
@@ -247,14 +253,14 @@ fn fetch_run_pages(m: &mut Meter, obj: &[u8], footer: &Footer, run: &RunEntry) {
     let _ = m.range(obj, val_off + run.val_page.0, run.val_page.1);
 }
 
-fn fetch_footer(m: &mut Meter, obj: &[u8], _hint: &Footer) -> Footer {
+fn fetch_footer(m: &mut Meter, obj: &[u8], _hint: &Footer) -> (Footer, u16) {
     let suffix = m.suffix(obj, SUFFIX_PROBE);
     match parse_footer(obj.len() as u64, suffix).expect("parse footer") {
-        FooterOutcome::Ready(loc) => loc.footer,
+        FooterOutcome::Ready(loc) => (loc.footer, loc.version),
         FooterOutcome::NeedRange { offset, len } => {
             let more = m.range(obj, offset, len);
             match parse_footer(obj.len() as u64, more).expect("parse footer 2") {
-                FooterOutcome::Ready(loc) => loc.footer,
+                FooterOutcome::Ready(loc) => (loc.footer, loc.version),
                 FooterOutcome::NeedRange { .. } => panic!("footer not covered"),
             }
         }

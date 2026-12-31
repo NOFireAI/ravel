@@ -84,6 +84,9 @@ pub(crate) struct KeyIndexPlan {
     fields: Vec<(String, KeyType)>,
     /// Attribute field name to `(field index, FieldType byte)`.
     attrs: HashMap<String, (u32, u8)>,
+    /// Body path field name to field index. Kept out of `attrs`, so an
+    /// attribute of the same name never adds a key to it.
+    body: HashMap<String, u32>,
     /// Field index of [`TRACE_ID_FIELD`], when declared.
     trace: Option<u32>,
     /// Per field, every `(key8, block)` pair sealed so far.
@@ -93,22 +96,26 @@ pub(crate) struct KeyIndexPlan {
 }
 
 impl KeyIndexPlan {
-    /// Validates `fields` and returns `None` when it is empty (no section is
-    /// written). Refused with [`LogSegError::LimitExceeded`]: more than 64
+    /// Validates the attribute `fields` and the body path `body_fields` as one
+    /// set, and returns `None` when both are empty (no section is written).
+    /// Refused with [`LogSegError::LimitExceeded`]: more than 64
     /// fields, a name empty or over 128 bytes, a repeated name,
     /// [`TRACE_ID_FIELD`] under any key type but `Id16`, and `Id16` under any
     /// other name.
-    pub(crate) fn new(fields: &[(String, KeyType)]) -> Result<Option<Self>, LogSegError> {
-        if fields.is_empty() {
+    pub(crate) fn new(
+        fields: &[(String, KeyType)],
+        body_fields: &[(String, KeyType)],
+    ) -> Result<Option<Self>, LogSegError> {
+        let count = fields.len() + body_fields.len();
+        if count == 0 {
             return Ok(None);
         }
-        if fields.len() > KEY_IDX_MAX_FIELDS {
+        if count > KEY_IDX_MAX_FIELDS {
             return Err(LogSegError::LimitExceeded(format!(
-                "{} key index fields, at most {KEY_IDX_MAX_FIELDS}",
-                fields.len()
+                "{count} key index fields, at most {KEY_IDX_MAX_FIELDS}"
             )));
         }
-        let mut sorted = fields.to_vec();
+        let mut sorted = [fields, body_fields].concat();
         sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         for pair in sorted.windows(2) {
             if pair[0].0 == pair[1].0 {
@@ -119,6 +126,7 @@ impl KeyIndexPlan {
             }
         }
         let mut attrs = HashMap::new();
+        let mut body = HashMap::new();
         let mut trace = None;
         for (idx, (name, key_type)) in sorted.iter().enumerate() {
             if name.is_empty() || name.len() > KEY_IDX_MAX_NAME_LEN {
@@ -128,6 +136,10 @@ impl KeyIndexPlan {
                 )));
             }
             let idx = idx as u32;
+            if body_fields.iter().any(|(b, _)| b == name) {
+                body.insert(name.clone(), idx);
+                continue;
+            }
             match (name.as_str() == TRACE_ID_FIELD, attr_field_type(*key_type)) {
                 (true, None) => trace = Some(idx),
                 (false, Some(ty)) => {
@@ -145,6 +157,7 @@ impl KeyIndexPlan {
         Ok(Some(Self {
             fields: sorted,
             attrs,
+            body,
             trace,
             entries,
             block: Vec::new(),
@@ -154,6 +167,11 @@ impl KeyIndexPlan {
     /// `(field index, FieldType byte)` of an attribute field.
     pub(crate) fn attr_field(&self, name: &str) -> Option<(u32, u8)> {
         self.attrs.get(name).copied()
+    }
+
+    /// Field index of a body path field.
+    pub(crate) fn body_field(&self, name: &str) -> Option<u32> {
+        self.body.get(name).copied()
     }
 
     /// Adds one row's `(field index, key8)` pair to the current block.
@@ -248,7 +266,7 @@ fn overfull_bucket(entries: &[(Key8, u32)], cap: u32) -> Result<Option<(u32, u64
 /// enforces at finish, so a caller can refuse a set up front instead of failing
 /// the write.
 pub fn validate_fields(fields: &[(String, KeyType)]) -> Result<(), LogSegError> {
-    KeyIndexPlan::new(fields).map(|_| ())
+    KeyIndexPlan::new(fields, &[]).map(|_| ())
 }
 
 /// The object's KEY_IDX footer entry, `None` when it has none.

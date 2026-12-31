@@ -403,6 +403,8 @@ struct Input {
     stream_ids: Vec<LogStreamId>,
     /// STREAM_DIR `(first_blk, last_blk)` per local `stream_ref`.
     stream_blocks: Vec<(u32, u32)>,
+    /// FIELD_DIR's column count, body paths' included.
+    dynamic_columns: usize,
     fields: Vec<FieldEntry>,
     l0: Vec<Level0Entry>,
     page_dir: PageDir,
@@ -451,7 +453,7 @@ pub async fn census(
     for c in &cats {
         out.footer_records += c.record_count;
         out.blocks_section_bytes += c.blocks.len;
-        if c.fields.len() >= params.max_dynamic_columns {
+        if c.dynamic_columns >= params.max_dynamic_columns {
             out.inputs_at_column_cap += 1;
         }
     }
@@ -576,7 +578,8 @@ async fn load_input(
         &fetch_section(store, key, &probe, section(kind::STREAM_DIR)?, cost).await?,
         MAX_STREAMS,
     )?;
-    let fields = FieldDir::decode(
+    let fields = FieldDir::decode_for(
+        &ftr,
         &fetch_section(store, key, &probe, section(kind::FIELD_DIR)?, cost).await?,
         MAX_FIELDS,
     )?;
@@ -609,6 +612,9 @@ async fn load_input(
             .iter()
             .map(|e| (e.first_blk, e.last_blk))
             .collect(),
+        dynamic_columns: fields.len(),
+        // A merge drops every body path column (docs/log-segment-format.md,
+        // "Rewrites"), so none is part of the output this models.
         fields: fields.entries().to_vec(),
         l0: skip.l0,
         page_dir,

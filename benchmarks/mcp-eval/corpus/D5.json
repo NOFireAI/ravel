@@ -1,0 +1,8 @@
+{
+  "id": "D5",
+  "journey": "D",
+  "question": "Alert 5a1e5697000000000000000000000001 of service checkout is said to have fired in this window. In one ravel_correlate_signals call that names both the alert and the service, go from the alert to its traces and logs. If the server refuses the call, quote its exact message and start from the alert alone. If the alert has no stored transition, say so and start from the service instead. Name the failing traces.",
+  "window": {"from": "T0+20m", "to": "T0+30m"},
+  "budget": {"deadline_ms": 30000, "max_rows": null, "max_bytes_scanned": null, "max_store_requests": null},
+  "tags": ["induces_failure"]
+}

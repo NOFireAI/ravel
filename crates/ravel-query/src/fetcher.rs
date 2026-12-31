@@ -10,12 +10,12 @@ use ravel_object_store::get_latency::InGetPhase;
 use ravel_object_store::{Etag, GetOutcome, GetRange, ObjectStoreBackend, StoreError, Version};
 use ravel_promql::{LabelMatcher, MatchOp, matches_series};
 use ravel_segment::{
-    CatalogCharge, ExpectedIdentity, Footer, FooterOutcome, HistogramValue, ReaderLimits, RunEntry,
-    SampleProvenance, SeriesEntry, SeriesEntryV4, ValPageKind, ValueKind, check_identity,
-    decode_catalog_matching_v4_charged, decode_catalog_v4_charged, decode_catalog_v5_charged,
-    decode_catalog_v5_chunked_charged, decode_catalog_v5_chunked_matching_charged,
-    decode_run_histogram_pages, decode_run_pages_soa, hist_page_heap_bound, label_dict_holds_all,
-    open_from_suffix, page_payload_len, plan_ranges_v4,
+    CatalogCharge, ExpectedIdentity, Footer, FooterLocation, FooterOutcome, HistogramValue,
+    ReaderLimits, RunEntry, SampleProvenance, SeriesEntry, SeriesEntryV4, ValPageKind, ValueKind,
+    check_identity, decode_catalog_matching_v4_charged, decode_catalog_v4_charged,
+    decode_catalog_v5_charged, decode_catalog_v5_chunked_charged,
+    decode_catalog_v5_chunked_matching_charged, decode_run_histogram_pages, decode_run_pages_soa,
+    hist_page_heap_bound, label_dict_holds_all, open_from_suffix, page_payload_len, plan_ranges_v4,
 };
 use ravel_types::accounting::{AccessIntent, AccountedOp, QueryAccounting};
 
@@ -29,7 +29,7 @@ use tracing::Instrument;
 /// sections a below-threshold v5 object carries; SERIES_META's absence (it is
 /// replaced by SERIES_IDX + SERIES_META_CHUNKS) marks a sparse object at or
 /// above the 4096-series threshold.
-const SECTION_LABEL_DICT: u32 = 1;
+pub(crate) const SECTION_LABEL_DICT: u32 = 1;
 const SECTION_SERIES_IDS: u32 = 5;
 const SECTION_SERIES_META: u32 = 6;
 const SECTION_SERIES_IDX: u32 = 8;
@@ -151,6 +151,18 @@ fn meta_chunks_inflated_len(
             .map(|len| ravel_memory::decoded_charge(len, limits.max_section_uncompressed_bytes))
             .fold(0u64, u64::saturating_add),
     )
+}
+
+/// [`catalog_decode_len`] for a caller holding the whole object.
+pub(crate) fn whole_object_catalog_decode_len(
+    footer: &Footer,
+    object: &Bytes,
+    limits: ReaderLimits,
+) -> u64 {
+    let mut regions = FetchedRegions::default();
+    regions.insert(0, object.clone());
+    let inflated = meta_chunks_inflated_len(footer, &regions, limits);
+    catalog_decode_len(footer, limits, inflated)
 }
 
 /// Heap bytes one decoded catalog entry holds once the fetched section bytes
@@ -721,6 +733,18 @@ pub enum FetchError {
     /// whose window covers `version`.
     #[error("{} (segment {key})", unsupported_version_message(*version))]
     UnsupportedVersion { key: String, version: u32 },
+    /// A matched series holds delta samples and the caller reads samples as
+    /// cumulative ([`DeltaSeries::Refuse`], ADR-5698). Not corruption: the
+    /// series is returned as this error rather than read as cumulative.
+    #[error(
+        "series {} in segment {key} has value kind {kind}, which queries do not support",
+        series_id.to_hex()
+    )]
+    UnsupportedValueKind {
+        key: String,
+        series_id: SeriesId,
+        kind: ValueKind,
+    },
     /// The object's trailer declares a version outside the reader window and
     /// its bytes do not match the content hash its catalog entry recorded, so
     /// the version field is as likely a damaged byte as a writer's stamp
@@ -1104,37 +1128,17 @@ pub(crate) mod ram_recheck_seam {
 /// greatest wins.
 ///
 /// A run whose samples all came from the same write shares the first three
-/// elements and derives the fourth from array position, which is what every
-/// object in existence carries and what the run-wide provenance fields on
+/// elements and derives the fourth from array position, which is what the
+/// run-wide provenance fields on
 /// [`FetchedSeries`]/[`FetchedSeriesSoa`]/[`FetchedHistogramSeries`] express.
 /// This type exists for the shape those fields cannot express: a run that
 /// merged several inputs' samples, where each sample keeps the provenance of
 /// the write it came from and array position no longer reconstructs the fourth
-/// element (ADR-0092 "Why 11.46 is not the target", decision 1). Issue #315
-/// makes L1 compaction emit it. The scan-time erasure mask also gives a
-/// run-wide run this shape when it drops samples, so every survivor keeps the
-/// key its original position implied (`erasure::compact_parallel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SamplePriority {
-    pub created_unix_ns: i64,
-    pub writer_epoch: u64,
-    pub writer_seq: u64,
-    pub in_page_index: u32,
-}
-
-impl SamplePriority {
-    /// The key as the plain tuple the merge's comparison uses. Field order
-    /// here IS the comparison order, so the tuple is a reordering-free
-    /// projection.
-    pub fn as_tuple(&self) -> (i64, u64, u64, u32) {
-        (
-            self.created_unix_ns,
-            self.writer_epoch,
-            self.writer_seq,
-            self.in_page_index,
-        )
-    }
-}
+/// element (ADR-0092 "Why 11.46 is not the target", decision 1). The scan-time
+/// erasure mask also gives a run-wide run this shape when it drops samples, so
+/// every survivor keeps the key its original position implied
+/// (`erasure::compact_parallel`).
+pub use ravel_segment::SampleProvenance as SamplePriority;
 
 /// One matched series' decoded samples plus the provenance fields needed for
 /// cross-segment duplicate-sample resolution (docs/catalog-and-mvcc.md).
@@ -1146,6 +1150,8 @@ pub struct FetchedSeries {
     /// segment; index in this vec is the "in-page index" tiebreak unless
     /// `per_sample_priorities` is `Some`.
     pub samples: Vec<Sample>,
+    /// The kind the segment stores this series under.
+    pub value_kind: ValueKind,
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
@@ -1169,6 +1175,10 @@ pub struct FetchedSeriesSoa {
     pub labels: LabelSet,
     pub timestamps: Vec<i64>,
     pub values: Vec<f64>,
+    /// The kind the segment stores this series under. Two runs of one series
+    /// are merged and deduplicated only when their temporality agrees
+    /// (ADR-5698 decision 5).
+    pub value_kind: ValueKind,
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
@@ -1190,6 +1200,8 @@ pub struct FetchedHistogramSeries {
     pub labels: LabelSet,
     pub timestamps: Vec<i64>,
     pub values: Vec<HistogramValue>,
+    /// See [`FetchedSeriesSoa::value_kind`].
+    pub value_kind: ValueKind,
     pub created_unix_ns: i64,
     pub writer_epoch: u64,
     pub writer_seq: u64,
@@ -1545,6 +1557,19 @@ impl SegmentFetcher {
     pub fn with_read_gate(mut self, gate: std::sync::Arc<ReadGate>) -> Self {
         self.read_gate = Some(gate);
         self
+    }
+
+    /// An exemplar reader over this fetcher's store, GET limiter, memory
+    /// budget and read gate, reserving each buffer it fetches or decodes as
+    /// this fetcher's own reads do. It does not consult the read cache.
+    pub fn exemplar_reader(&self) -> crate::exemplar_read::ExemplarReader {
+        crate::exemplar_read::ExemplarReader::new(
+            std::sync::Arc::clone(&self.store),
+            std::sync::Arc::clone(&self.get_limiter),
+            std::sync::Arc::clone(&self.memory_budget),
+        )
+        .with_read_gate(self.read_gate.clone())
+        .with_buffer_reservations()
     }
 
     /// Number of catalog label sets materialized across every
@@ -2252,9 +2277,9 @@ impl SegmentFetcher {
 
     /// Opens a segment: suffix-GET, chase `NeedRange` for the footer if
     /// necessary, and verify identity. Returns the object's `total_size`
-    /// alongside the footer; ADR-0027 leaves v5 the only version, so
-    /// `open_from_suffix` has already rejected anything else and there is no
-    /// per-version dispatch left for callers to do.
+    /// alongside the footer location, whose `version` every catalog decode needs:
+    /// it decides which `value_kind` bytes are legal. `open_from_suffix` has
+    /// already rejected a version outside the reader window.
     ///
     /// Identity verification is level-aware.
     /// An L0 ref verifies the
@@ -2267,7 +2292,7 @@ impl SegmentFetcher {
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         accounting: &QueryAccounting,
-    ) -> Result<(Footer, u64, Etag, FetchedRegions), FetchError> {
+    ) -> Result<(FooterLocation, u64, Etag, FetchedRegions), FetchError> {
         // Created and recorded on directly, never through
         // `tracing::Span::current()` (ADR-0044 decision 5): this span is
         // debug-level, so at an INFO production level it is disabled, and
@@ -2354,8 +2379,8 @@ impl SegmentFetcher {
                 }
                 other => other.map_err(|source| corrupt(key, source))?,
             };
-            let footer = match opened {
-                FooterOutcome::Ready(loc) => loc.footer,
+            let loc = match opened {
+                FooterOutcome::Ready(loc) => loc,
                 FooterOutcome::NeedRange { offset, len } => {
                     let chase = GetRange::Range(offset, offset + len);
                     regions.hold_reservation(self.reserve_open_get(chase, total_size)?);
@@ -2382,7 +2407,7 @@ impl SegmentFetcher {
                         other => other.map_err(|source| corrupt(key, source))?,
                     };
                     match reopened {
-                        FooterOutcome::Ready(loc) => loc.footer,
+                        FooterOutcome::Ready(loc) => loc,
                         FooterOutcome::NeedRange { .. } => {
                             return Err(corrupt(key, ravel_segment::SegmentError::Truncated));
                         }
@@ -2390,25 +2415,14 @@ impl SegmentFetcher {
                 }
             };
 
-            match &seg_ref.level {
-                SegmentLevel::L0 => {
-                    let expected = expected_identity(tenant_hash, seg_ref);
-                    check_identity(&footer, &expected).map_err(|source| corrupt(key, source))?;
-                }
-                SegmentLevel::L1 {
-                    input_set_hash,
-                    part_index,
-                } => {
-                    verify_l1_identity(&footer, tenant_hash, seg_ref, input_set_hash, *part_index)
-                        .map_err(|source| corrupt(key, source))?;
-                }
-            }
+            verify_segment_identity(&loc.footer, tenant_hash, seg_ref)
+                .map_err(|source| corrupt(key, source))?;
             accounting.add_segments_opened(1);
             // This segment's own GET cost (suffix read plus any footer-chase or
             // whole-object read above), scoped to the span, not the query total.
             span.record("s3_requests", span_requests);
             span.record("s3_bytes", span_bytes);
-            Ok((footer, total_size, suffix_etag, regions))
+            Ok((loc, total_size, suffix_etag, regions))
         }
         .instrument(span.clone())
         .in_get_phase(QueryPhase::Plan.into())
@@ -2447,7 +2461,7 @@ impl SegmentFetcher {
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
-        footer: &Footer,
+        loc: &FooterLocation,
         total_size: u64,
         suffix_etag: &Etag,
         regions: &mut FetchedRegions,
@@ -2458,7 +2472,7 @@ impl SegmentFetcher {
         self.decode_catalog(
             seg_ref,
             tenant_hash,
-            footer,
+            loc,
             total_size,
             suffix_etag,
             regions,
@@ -2478,7 +2492,7 @@ impl SegmentFetcher {
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
-        footer: &Footer,
+        loc: &FooterLocation,
         total_size: u64,
         suffix_etag: &Etag,
         regions: &mut FetchedRegions,
@@ -2487,6 +2501,7 @@ impl SegmentFetcher {
         probe_gates: &DictionaryProbeGates,
         catalog_use: CatalogUse,
     ) -> Result<DecodedCatalog, FetchError> {
+        let footer = &loc.footer;
         // See `open_segment`'s comment: recorded on this handle directly,
         // never through `tracing::Span::current()`.
         let span = tracing::debug_span!(
@@ -2550,7 +2565,7 @@ impl SegmentFetcher {
                     None => {
                         let decoded = run_decode_inline(|| {
                             decode_series_meta_catalog(
-                                footer,
+                                loc,
                                 &dict,
                                 &ids,
                                 &meta,
@@ -2563,11 +2578,11 @@ impl SegmentFetcher {
                     }
                     Some(gate) => {
                         let size = JobSize::Bytes(reservation.size());
-                        let footer = footer.clone();
+                        let loc = loc.clone();
                         let matchers = matchers.to_vec();
                         run_gate_job(gate, ReadSite::SegmentSection, size, move || {
                             let decoded = decode_series_meta_catalog(
-                                &footer,
+                                &loc,
                                 &dict,
                                 &ids,
                                 &meta,
@@ -2593,7 +2608,7 @@ impl SegmentFetcher {
                     .decode_sparse_catalog(
                         seg_ref,
                         tenant_hash,
-                        footer,
+                        loc,
                         suffix_etag,
                         regions,
                         &sparse,
@@ -2631,23 +2646,17 @@ impl SegmentFetcher {
                 let (decoded, reservation, charge) = match &self.read_gate {
                     None => {
                         let decoded = run_decode_inline(|| {
-                            decode_whole_object_catalog(
-                                footer,
-                                &object,
-                                matchers,
-                                limits,
-                                &mut charge,
-                            )
+                            decode_whole_object_catalog(loc, &object, matchers, limits, &mut charge)
                         });
                         (decoded, reservation, charge)
                     }
                     Some(gate) => {
                         let size = JobSize::Bytes(reservation.size());
-                        let footer = footer.clone();
+                        let loc = loc.clone();
                         let matchers = matchers.to_vec();
                         run_gate_job(gate, ReadSite::SegmentSection, size, move || {
                             let decoded = decode_whole_object_catalog(
-                                &footer,
+                                &loc,
                                 &object,
                                 &matchers,
                                 limits,
@@ -2780,7 +2789,7 @@ impl SegmentFetcher {
         &self,
         seg_ref: &SegmentRef,
         tenant_hash: TenantHash,
-        footer: &Footer,
+        loc: &FooterLocation,
         suffix_etag: &Etag,
         regions: &mut FetchedRegions,
         ranges: &SparseCatalogRanges,
@@ -2789,6 +2798,7 @@ impl SegmentFetcher {
         probe_gates: &DictionaryProbeGates,
         catalog_use: CatalogUse,
     ) -> Result<DecodedCatalog, FetchError> {
+        let footer = &loc.footer;
         let key = seg_ref.data_object_key.as_str();
         let dict_range = (
             ranges.label_dict.0,
@@ -2875,7 +2885,7 @@ impl SegmentFetcher {
             None => {
                 let decoded = run_decode_inline(|| {
                     decode_chunked_catalog(
-                        footer,
+                        loc,
                         &dict,
                         &ids,
                         &idx,
@@ -2889,11 +2899,11 @@ impl SegmentFetcher {
             }
             Some(gate) => {
                 let size = JobSize::Bytes(reservation.size());
-                let footer = footer.clone();
+                let loc = loc.clone();
                 let matchers = matchers.to_vec();
                 run_gate_job(gate, ReadSite::SegmentSparseCatalog, size, move || {
                     let decoded = decode_chunked_catalog(
-                        &footer,
+                        &loc,
                         &dict,
                         &ids,
                         &idx,
@@ -3120,6 +3130,9 @@ impl SegmentFetcher {
     /// Units are emitted per level as [`fetch_runs`](Self::fetch_runs)
     /// describes. Histogram-kind series a scalar-only fetch drops are counted
     /// on [`FetchStats::histogram_series_skipped`].
+    ///
+    /// `delta` is the caller's word on delta series: [`DeltaSeries::Refuse`]
+    /// fails the fetch when the matchers select one.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_decoded<E, S>(
         &self,
@@ -3127,6 +3140,7 @@ impl SegmentFetcher {
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
         kinds: PageKinds,
+        delta: DeltaSeries,
         count_stats: bool,
         accounting: &PhaseAccounting,
         mut sink: S,
@@ -3137,7 +3151,7 @@ impl SegmentFetcher {
     {
         let key = seg_ref.data_object_key.as_str();
         let timings = accounting.timings();
-        let (footer, total_size, suffix_etag, mut regions) = crate::timings::in_phase(
+        let (loc, total_size, suffix_etag, mut regions) = crate::timings::in_phase(
             timings,
             QueryPhase::Plan,
             self.open_segment(tenant_hash, seg_ref, accounting.plan()),
@@ -3149,7 +3163,7 @@ impl SegmentFetcher {
             self.decode_selected(
                 seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total_size,
                 &suffix_etag,
                 &mut regions,
@@ -3159,6 +3173,11 @@ impl SegmentFetcher {
             ),
         )
         .await?;
+        // Before `kinds` drops anything: a matched delta series is an error in
+        // a scalar-only fetch and in a histogram-only fetch too.
+        if delta == DeltaSeries::Refuse {
+            refuse_delta_series(key, &selected)?;
+        }
         let wanted: Vec<&SeriesEntryV4> = selected
             .iter()
             .filter(|e| kinds.wants(e.entry.value_kind))
@@ -3177,12 +3196,12 @@ impl SegmentFetcher {
         let scalar: Vec<&SeriesEntryV4> = wanted
             .iter()
             .copied()
-            .filter(|e| e.entry.value_kind == ValueKind::Scalar)
+            .filter(|e| !e.entry.value_kind.is_histogram())
             .collect();
         let histogram: Vec<&SeriesEntryV4> = wanted
             .iter()
             .copied()
-            .filter(|e| e.entry.value_kind == ValueKind::Histogram)
+            .filter(|e| e.entry.value_kind.is_histogram())
             .collect();
         // `plan_ranges_v4` fills each histogram run's `hist_range` (and leaves
         // `val_range` a `(0, 0)` sentinel); one plan entry per run, in series
@@ -3191,7 +3210,7 @@ impl SegmentFetcher {
             if series.is_empty() {
                 return Ok(Vec::new());
             }
-            plan_ranges_v4(&footer, series).map_err(|source| corrupt(key, source))
+            plan_ranges_v4(&loc.footer, series).map_err(|source| corrupt(key, source))
         };
         let scalar_planned = plan(&scalar)?;
         let histogram_planned = plan(&histogram)?;
@@ -3387,6 +3406,7 @@ impl SegmentFetcher {
                 seg_ref,
                 matchers,
                 PageKinds::Scalar,
+                DeltaSeries::Refuse,
                 count_stats,
                 accounting,
                 |scalar, _| {
@@ -3484,6 +3504,7 @@ impl SegmentFetcher {
                         writer_epoch: seg_ref.writer_epoch,
                         writer_seq: seg_ref.writer_seq,
                         per_sample_priorities: concat_priority_column(&entry.per_sample_provenance),
+                        value_kind: entry.entry.value_kind,
                     });
                 }
                 SegmentLevel::L1 { .. } => {
@@ -3526,6 +3547,7 @@ impl SegmentFetcher {
                                 &entry.per_sample_provenance,
                                 run_index,
                             ),
+                            value_kind: entry.entry.value_kind,
                         });
                     }
                 }
@@ -3542,7 +3564,7 @@ impl SegmentFetcher {
     /// provenance resolution as the scalar path (L0: one unit per series, runs
     /// concatenated, segment provenance; L1: one unit per (series, run), each
     /// run's own provenance). These are the histogram-kind entries the scalar
-    /// path's `ValueKind::Scalar` filter drops.
+    /// path's `PageKinds::Scalar` filter drops.
     async fn fetch_histogram_runs(
         &self,
         tenant_hash: TenantHash,
@@ -3556,6 +3578,7 @@ impl SegmentFetcher {
             seg_ref,
             matchers,
             PageKinds::Histogram,
+            DeltaSeries::Refuse,
             false,
             accounting,
             |_, histogram| {
@@ -3635,6 +3658,7 @@ impl SegmentFetcher {
                         writer_epoch: seg_ref.writer_epoch,
                         writer_seq: seg_ref.writer_seq,
                         per_sample_priorities: concat_priority_column(&entry.per_sample_provenance),
+                        value_kind: entry.entry.value_kind,
                     });
                 }
                 SegmentLevel::L1 { .. } => {
@@ -3673,6 +3697,7 @@ impl SegmentFetcher {
                                 &entry.per_sample_provenance,
                                 run_index,
                             ),
+                            value_kind: entry.entry.value_kind,
                         });
                     }
                 }
@@ -3698,6 +3723,7 @@ impl SegmentFetcher {
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         count_stats: bool,
         accounting: &PhaseAccounting,
     ) -> Result<(Vec<RunDecode>, FetchStats, Vec<RunHistogramDecode>), FetchError> {
@@ -3709,6 +3735,7 @@ impl SegmentFetcher {
                 seg_ref,
                 matchers,
                 PageKinds::Both,
+                delta,
                 count_stats,
                 accounting,
                 |scalar, histogram| {
@@ -3770,14 +3797,14 @@ impl SegmentFetcher {
         matchers: &[LabelMatcher],
         accounting: &PhaseAccounting,
     ) -> Result<Vec<SeriesEntry>, FetchError> {
-        let (footer, total_size, suffix_etag, mut regions) = self
+        let (loc, total_size, suffix_etag, mut regions) = self
             .open_segment(tenant_hash, seg_ref, accounting.plan())
             .await?;
         let selected = self
             .decode_selected(
                 seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total_size,
                 &suffix_etag,
                 &mut regions,
@@ -3811,11 +3838,11 @@ impl SegmentFetcher {
         accounting: &PhaseAccounting,
         all_seen: &(dyn Fn(&[SeriesId]) -> bool + Sync),
     ) -> Result<ListedObject, FetchError> {
-        let (footer, total_size, suffix_etag, mut regions) = self
+        let (loc, total_size, suffix_etag, mut regions) = self
             .open_segment(tenant_hash, seg_ref, accounting.plan())
             .await?;
         let key = seg_ref.data_object_key.as_str();
-        let (si_off, si_len) = section_range(&footer, SECTION_SERIES_IDS).ok_or_else(|| {
+        let (si_off, si_len) = section_range(&loc.footer, SECTION_SERIES_IDS).ok_or_else(|| {
             corrupt(
                 key,
                 ravel_segment::SegmentError::MissingSection("SERIES_IDS"),
@@ -3828,7 +3855,7 @@ impl SegmentFetcher {
             seg_ref,
             tenant_hash,
             &suffix_etag,
-            &self.catalog_ranges(&footer, total_size, matchers),
+            &self.catalog_ranges(&loc.footer, total_size, matchers),
             1,
             &mut regions,
             accounting.probe(),
@@ -3838,7 +3865,7 @@ impl SegmentFetcher {
         let stored = regions
             .slice(si_off, si_len)
             .ok_or_else(|| corrupt(key, ravel_segment::SegmentError::SectionOutOfBounds))?;
-        let ids = ravel_segment::decode_series_ids(&footer, &stored, self.limits)
+        let ids = ravel_segment::decode_series_ids(&loc.footer, &stored, self.limits)
             .map_err(|source| corrupt(key, source))?;
         if all_seen(&ids) {
             return Ok(ListedObject::AllSeen);
@@ -3847,7 +3874,7 @@ impl SegmentFetcher {
             .decode_catalog(
                 seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total_size,
                 &suffix_etag,
                 &mut regions,
@@ -4039,8 +4066,14 @@ impl SegmentFetcher {
     > {
         let phase = PhaseAccounting::pooled_over(accounting);
 
-        self.fetch_soa_and_histograms_phase_accounted(tenant_hash, seg_ref, matchers, &phase)
-            .await
+        self.fetch_soa_and_histograms_phase_accounted(
+            tenant_hash,
+            seg_ref,
+            matchers,
+            DeltaSeries::Refuse,
+            &phase,
+        )
+        .await
     }
 
     /// Phase-split counterpart of
@@ -4055,11 +4088,16 @@ impl SegmentFetcher {
     /// `QueryAccounting` handle, so every GET records straight onto that one
     /// handle (live, as it is issued) and its callers (`ravel-sql`'s direct
     /// calls included) see unchanged pooled numbers.
+    ///
+    /// Crate-internal, as is the streaming form, because only the PromQL path
+    /// may ask for [`DeltaSeries::Return`]: every public sample fetch refuses
+    /// delta series.
     pub(crate) async fn fetch_soa_and_histograms_phase_accounted(
         &self,
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         accounting: &PhaseAccounting,
     ) -> Result<
         (
@@ -4070,7 +4108,7 @@ impl SegmentFetcher {
         FetchError,
     > {
         let (runs, stats, hist_runs) = self
-            .fetch_runs_and_histograms(tenant_hash, seg_ref, matchers, true, accounting)
+            .fetch_runs_and_histograms(tenant_hash, seg_ref, matchers, delta, true, accounting)
             .await?;
         Ok((
             runs.into_iter().map(RunDecode::into_soa).collect(),
@@ -4096,6 +4134,7 @@ impl SegmentFetcher {
         tenant_hash: TenantHash,
         seg_ref: &SegmentRef,
         matchers: &[LabelMatcher],
+        delta: DeltaSeries,
         accounting: &PhaseAccounting,
         mut sink: S,
     ) -> Result<FetchStats, E>
@@ -4108,6 +4147,7 @@ impl SegmentFetcher {
             seg_ref,
             matchers,
             PageKinds::Both,
+            delta,
             true,
             accounting,
             |runs, hist_runs| {
@@ -4124,17 +4164,6 @@ impl SegmentFetcher {
     }
 }
 
-/// Maps one segment [`SampleProvenance`] to the query merge's
-/// [`SamplePriority`]; the four fields are the same comparison tuple.
-fn to_sample_priority(p: &SampleProvenance) -> SamplePriority {
-    SamplePriority {
-        created_unix_ns: p.created_unix_ns,
-        writer_epoch: p.writer_epoch,
-        writer_seq: p.writer_seq,
-        in_page_index: p.in_page_index,
-    }
-}
-
 /// The per-sample priority column for one L1 run (one emission unit per run):
 /// `Some` when the catalog carried the optional provenance columns for that
 /// run, `None` (the common shape) when the run keeps its run-wide provenance.
@@ -4144,10 +4173,7 @@ fn run_priority_column(
     provenance: &[Option<Vec<SampleProvenance>>],
     run_index: usize,
 ) -> Option<Vec<SamplePriority>> {
-    provenance
-        .get(run_index)
-        .and_then(|opt| opt.as_ref())
-        .map(|col| col.iter().map(to_sample_priority).collect())
+    provenance.get(run_index).cloned().flatten()
 }
 
 /// The per-sample priority column for an L0 emission unit (one series, runs
@@ -4164,7 +4190,7 @@ fn concat_priority_column(
     }
     let mut out = Vec::new();
     for col in provenance.iter().flatten() {
-        out.extend(col.iter().map(to_sample_priority));
+        out.extend_from_slice(col);
     }
     Some(out)
 }
@@ -4186,6 +4212,7 @@ struct RunDecode {
     /// produces). Populated from the catalog's optional provenance columns; the
     /// producer that writes them is issue #315.
     per_sample_priorities: Option<Vec<SamplePriority>>,
+    value_kind: ValueKind,
 }
 
 impl RunDecode {
@@ -4204,6 +4231,7 @@ impl RunDecode {
             writer_epoch: self.writer_epoch,
             writer_seq: self.writer_seq,
             per_sample_priorities: self.per_sample_priorities,
+            value_kind: self.value_kind,
         }
     }
 
@@ -4222,6 +4250,7 @@ impl RunDecode {
             writer_epoch: self.writer_epoch,
             writer_seq: self.writer_seq,
             per_sample_priorities: self.per_sample_priorities,
+            value_kind: self.value_kind,
         }
     }
 }
@@ -4241,6 +4270,7 @@ struct RunHistogramDecode {
     /// `timestamps`/`values`, or `None` for a run-wide-provenance run; see
     /// [`RunDecode::per_sample_priorities`].
     per_sample_priorities: Option<Vec<SamplePriority>>,
+    value_kind: ValueKind,
 }
 
 impl RunHistogramDecode {
@@ -4254,7 +4284,25 @@ impl RunHistogramDecode {
             writer_epoch: self.writer_epoch,
             writer_seq: self.writer_seq,
             per_sample_priorities: self.per_sample_priorities,
+            value_kind: self.value_kind,
         }
+    }
+}
+
+/// Verifies an opened footer against the commit or compaction record `seg_ref`
+/// was rebuilt from (ADR-0010 section 7): the writer identity for an L0
+/// object, [`verify_l1_identity`] for an L1 part.
+pub(crate) fn verify_segment_identity(
+    footer: &Footer,
+    tenant_hash: TenantHash,
+    seg_ref: &SegmentRef,
+) -> Result<(), ravel_segment::SegmentError> {
+    match &seg_ref.level {
+        SegmentLevel::L0 => check_identity(footer, &expected_identity(tenant_hash, seg_ref)),
+        SegmentLevel::L1 {
+            input_set_hash,
+            part_index,
+        } => verify_l1_identity(footer, tenant_hash, seg_ref, input_set_hash, *part_index),
     }
 }
 
@@ -4263,8 +4311,8 @@ impl RunHistogramDecode {
 /// tenant/shard/ingest_hour/input_set_hash/part_index against the record,
 /// the L1 analog of ADR-0010 §7). A part has no writer
 /// identity, so these five fields plus `level == 1` are the identity.
-/// ADR-0027 leaves v5 the only version, so there is no format-version field
-/// to check here beyond what `open_from_suffix` already enforced.
+/// The format version is not checked here: `open_from_suffix` has already
+/// refused one outside the reader window.
 fn verify_l1_identity(
     footer: &Footer,
     tenant_hash: TenantHash,
@@ -4297,6 +4345,19 @@ fn verify_l1_identity(
     Ok(())
 }
 
+/// What a sample fetch does when its matchers select a series stored under a
+/// delta kind (ADR-5698). Every fetch names its choice; the public ones all
+/// refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeltaSeries {
+    /// Fail with [`FetchError::UnsupportedValueKind`].
+    Refuse,
+    /// Return its runs, tagged with their
+    /// [`value_kind`](FetchedSeriesSoa::value_kind). The caller merges per
+    /// temporality and keeps delta samples out of cumulative arithmetic.
+    Return,
+}
+
 /// Which value kinds' pages a sample fetch decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageKinds {
@@ -4306,13 +4367,35 @@ enum PageKinds {
 }
 
 impl PageKinds {
+    /// Storage shape only; [`DeltaSeries`] decides what happens to a delta
+    /// kind.
     fn wants(self, kind: ValueKind) -> bool {
         match self {
-            PageKinds::Scalar => kind == ValueKind::Scalar,
-            PageKinds::Histogram => kind == ValueKind::Histogram,
-            PageKinds::Both => kind == ValueKind::Scalar || kind == ValueKind::Histogram,
+            PageKinds::Scalar => !kind.is_histogram(),
+            PageKinds::Histogram => kind.is_histogram(),
+            PageKinds::Both => true,
         }
     }
+}
+
+/// Refuses the first matched series whose kind is a delta kind, for a caller
+/// that reads every sample as cumulative and would answer wrongly from a delta
+/// one.
+fn refuse_delta_series(key: &str, matched: &[SeriesEntryV4]) -> Result<(), FetchError> {
+    for entry in matched {
+        let kind = entry.entry.value_kind;
+        match kind {
+            ValueKind::Scalar | ValueKind::Histogram => {}
+            ValueKind::DeltaScalar | ValueKind::DeltaHistogram => {
+                return Err(FetchError::UnsupportedValueKind {
+                    key: key.to_string(),
+                    series_id: entry.entry.series_id,
+                    kind,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One page batch of a sample fetch: index ranges into the scalar and
@@ -4407,7 +4490,7 @@ fn coalesced_batch_bytes(sections: &[SectionSpan; 3], gap: u64) -> u64 {
 /// depend on the series' fetched pages, and [`decode_groups`] adds their bound
 /// before the decode.
 fn decoded_units_len(entry: &SeriesEntryV4, level_is_l0: bool) -> u64 {
-    let histogram = entry.entry.value_kind == ValueKind::Histogram;
+    let histogram = entry.entry.value_kind.is_histogram();
     let (sample_bytes, unit_bytes) = if histogram {
         (
             std::mem::size_of::<i64>()
@@ -4587,7 +4670,7 @@ fn page_batches(
     let mut sections = [SectionSpan::default(); 3];
     let mut decoded = 0u64;
     for entry in wanted {
-        let histogram_kind = entry.entry.value_kind == ValueKind::Histogram;
+        let histogram_kind = entry.entry.value_kind.is_histogram();
         let series_decoded = decoded_len(entry);
         let (plans, start) = if histogram_kind {
             (histogram_planned, histogram_plans)
@@ -4748,7 +4831,7 @@ fn expected_identity(tenant_hash: TenantHash, seg_ref: &SegmentRef) -> ExpectedI
 /// materialize the whole catalog and filter it. Returns the matched entries
 /// and how many were materialized.
 fn decode_series_meta_catalog(
-    footer: &Footer,
+    loc: &FooterLocation,
     dict: &[u8],
     ids: &[u8],
     meta: &[u8],
@@ -4757,17 +4840,27 @@ fn decode_series_meta_catalog(
     charge: &mut dyn CatalogCharge,
 ) -> Result<(Vec<SeriesEntryV4>, usize), ravel_segment::SegmentError> {
     if let Some(equals) = ordinal_equals(matchers) {
-        decode_catalog_matching_v4_charged(footer, dict, ids, meta, &equals, limits, charge).map(
-            |matched| {
-                let materialized = matched.len();
-                (matched, materialized)
+        decode_catalog_matching_v4_charged(
+            &loc.footer,
+            loc.version,
+            dict,
+            ids,
+            meta,
+            &equals,
+            limits,
+            charge,
+        )
+        .map(|matched| {
+            let materialized = matched.len();
+            (matched, materialized)
+        })
+    } else {
+        decode_catalog_v4_charged(&loc.footer, loc.version, dict, ids, meta, limits, charge).map(
+            |entries| {
+                let materialized = entries.len();
+                (filter_matching(entries, matchers), materialized)
             },
         )
-    } else {
-        decode_catalog_v4_charged(footer, dict, ids, meta, limits, charge).map(|entries| {
-            let materialized = entries.len();
-            (filter_matching(entries, matchers), materialized)
-        })
     }
 }
 
@@ -4777,7 +4870,7 @@ fn decode_series_meta_catalog(
 /// Unfiltered either way; the caller runs `filter_matching`.
 #[allow(clippy::too_many_arguments)]
 fn decode_chunked_catalog(
-    footer: &Footer,
+    loc: &FooterLocation,
     dict: &[u8],
     ids: &[u8],
     idx: &[u8],
@@ -4788,22 +4881,39 @@ fn decode_chunked_catalog(
 ) -> Result<Vec<SeriesEntryV4>, ravel_segment::SegmentError> {
     match ordinal_equals(matchers) {
         Some(equals) => decode_catalog_v5_chunked_matching_charged(
-            footer, dict, ids, idx, chunks, &equals, limits, charge,
+            &loc.footer,
+            loc.version,
+            dict,
+            ids,
+            idx,
+            chunks,
+            &equals,
+            limits,
+            charge,
         ),
-        None => decode_catalog_v5_chunked_charged(footer, dict, ids, idx, chunks, limits, charge),
+        None => decode_catalog_v5_chunked_charged(
+            &loc.footer,
+            loc.version,
+            dict,
+            ids,
+            idx,
+            chunks,
+            limits,
+            charge,
+        ),
     }
 }
 
 /// The whole-object branch's catalog decode, filtered to `matchers`. Returns
 /// the matched entries and how many were materialized.
 fn decode_whole_object_catalog(
-    footer: &Footer,
+    loc: &FooterLocation,
     object: &[u8],
     matchers: &[LabelMatcher],
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<(Vec<SeriesEntryV4>, usize), ravel_segment::SegmentError> {
-    decode_catalog_v5_charged(footer, object, limits, charge).map(|entries| {
+    decode_catalog_v5_charged(&loc.footer, loc.version, object, limits, charge).map(|entries| {
         let materialized = entries.len();
         (filter_matching(entries, matchers), materialized)
     })
@@ -4819,7 +4929,7 @@ pub(crate) fn gate_not_run(err: CpuGateError) -> StoreError {
 /// run is that phase's compute time and the rest of the call (the permit
 /// wait, the handoff to the blocking pool and the return, or only the call
 /// overhead for an inline job) its wait time: four clock readings.
-async fn run_gate_job<F, R>(
+pub(crate) async fn run_gate_job<F, R>(
     gate: &ReadGate,
     site: ReadSite,
     size: JobSize,
@@ -4860,7 +4970,7 @@ where
 /// Runs a catalog decode `job` in place, as a fetcher without a read gate
 /// does. Inside a phase scope it is that phase's compute time (two clock
 /// readings), with no wait.
-fn run_decode_inline<R>(job: impl FnOnce() -> R) -> R {
+pub(crate) fn run_decode_inline<R>(job: impl FnOnce() -> R) -> R {
     let scope = crate::timings::current_phase_scope();
     let _compute = scope.as_ref().map(|s| s.timings.phase_compute(s.phase));
     job()
@@ -4882,7 +4992,7 @@ pub(crate) fn gate_failed(key: &str, err: CpuGateError) -> FetchError {
     }
 }
 
-fn corrupt(key: &str, source: ravel_segment::SegmentError) -> FetchError {
+pub(crate) fn corrupt(key: &str, source: ravel_segment::SegmentError) -> FetchError {
     FetchError::Corrupt {
         key: key.to_string(),
         source,
@@ -4896,6 +5006,13 @@ pub fn unsupported_version_message(version: u32) -> String {
     format!(
         "stored object version {version} is outside this build's reader window; it needs migration"
     )
+}
+
+/// The client-visible text for a matched series whose value kind queries do not
+/// evaluate. Carries the kind only: the object key and the series stay in the
+/// server log.
+pub fn unsupported_value_kind_message(kind: ValueKind) -> String {
+    format!("a matched series has value kind {kind}, which queries do not support")
 }
 
 /// The `Corrupted` detail for an object whose trailer declared an out-of-window
@@ -5513,7 +5630,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns: 42,
             level: ravel_catalog::SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (store, tenant_hash, seg_ref)
@@ -5579,9 +5696,13 @@ mod tests {
             .expect("get object")
             .data;
         let loc = ravel_segment::open_from_full(&object, ReaderLimits::default()).expect("open");
-        let entries =
-            ravel_segment::decode_catalog_v5(&loc.footer, &object, ReaderLimits::default())
-                .expect("decode catalog");
+        let entries = ravel_segment::decode_catalog_v5(
+            &loc.footer,
+            loc.version,
+            &object,
+            ReaderLimits::default(),
+        )
+        .expect("decode catalog");
         let selected: Vec<&SeriesEntryV4> = entries.iter().collect();
         let ranges = plan_ranges_v4(&loc.footer, &selected).expect("plan ranges");
         let mut kinds = Vec::new();
@@ -5682,7 +5803,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns: 42,
             level: ravel_catalog::SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (store, tenant_hash, seg_ref)
@@ -5722,9 +5843,13 @@ mod tests {
             .expect("get object")
             .data;
         let loc = ravel_segment::open_from_full(&object, ReaderLimits::default()).expect("open");
-        let entries =
-            ravel_segment::decode_catalog_v5(&loc.footer, &object, ReaderLimits::default())
-                .expect("decode catalog");
+        let entries = ravel_segment::decode_catalog_v5(
+            &loc.footer,
+            loc.version,
+            &object,
+            ReaderLimits::default(),
+        )
+        .expect("decode catalog");
         let selected: Vec<&SeriesEntryV4> = entries.iter().collect();
         let ranges = plan_ranges_v4(&loc.footer, &selected).expect("plan ranges");
         let mut kinds = Vec::new();
@@ -5837,6 +5962,7 @@ mod tests {
         let series = vec![SeriesInputV7 {
             series_id: id,
             labels: labels("m"),
+            value_kind: ravel_segment::ValueKind::Scalar,
             runs: vec![RunInputV7 { run, provenance }],
         }];
         let written =
@@ -5867,7 +5993,7 @@ mod tests {
                 input_set_hash,
                 part_index: 0,
             },
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (store, seg_ref)
@@ -5913,7 +6039,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (store, seg_ref)
@@ -6594,6 +6720,7 @@ mod tests {
         SeriesInputV3 {
             series_id,
             labels: label_set,
+            value_kind: ravel_segment::ValueKind::Histogram,
             values: SeriesValues::Histogram(samples),
         }
     }
@@ -6606,6 +6733,7 @@ mod tests {
         SeriesInputV3 {
             series_id,
             labels: label_set,
+            value_kind: ravel_segment::ValueKind::Scalar,
             values: SeriesValues::Scalar(
                 samples
                     .iter()
@@ -6675,7 +6803,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns: 77,
             level: ravel_catalog::SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (store, tenant_hash, seg_ref)
@@ -6804,7 +6932,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns: 99,
             level: ravel_catalog::SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (written.bytes, tenant_hash, seg_ref)
@@ -6909,13 +7037,13 @@ mod tests {
             let (fetcher, _metrics) = metered_fetcher(&key, bytes.clone()).await;
             let fetcher = fetcher.with_whole_object_threshold(0);
             let accounting = QueryAccounting::new();
-            let (footer, total, _etag, _regions) = fetcher
+            let (loc, total, _etag, _regions) = fetcher
                 .open_segment(tenant_hash, &seg_ref, &accounting)
                 .await
                 .expect("open segment");
             assert!(
                 fetcher
-                    .sparse_probe_qualifies(&footer, total, matchers)
+                    .sparse_probe_qualifies(&loc.footer, total, matchers)
                     .is_some(),
                 "{matchers:?} takes the sparse catalog-probe path"
             );
@@ -7077,12 +7205,12 @@ mod tests {
         let accounting = QueryAccounting::new();
         let matchers = [LabelMatcher::equal("__name__", "sparse_metric_2000")];
 
-        let (footer, total, etag, mut regions) = fetcher
+        let (loc, total, etag, mut regions) = fetcher
             .open_segment(tenant_hash, &seg_ref, &accounting)
             .await
             .expect("open segment");
         let sparse = fetcher
-            .sparse_probe_qualifies(&footer, total, &matchers)
+            .sparse_probe_qualifies(&loc.footer, total, &matchers)
             .expect("the fixture takes the sparse catalog-probe path");
 
         // `decode_sparse_catalog` rather than `decode_selected`: this is the
@@ -7093,7 +7221,7 @@ mod tests {
             .decode_sparse_catalog(
                 &seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 &etag,
                 &mut regions,
                 &sparse,
@@ -7106,7 +7234,7 @@ mod tests {
             .expect("decode sparse catalog");
         assert_eq!(decoded.len(), 4096, "every series in the chunked catalog");
         assert_eq!(
-            declared_catalog_len(&footer),
+            declared_catalog_len(&loc.footer),
             SPARSE_STORED_CATALOG_LEN,
             "the footer figure the pre-fix reservation used"
         );
@@ -7119,7 +7247,8 @@ mod tests {
         );
         // The other three catalog sections are stored uncompressed, so the
         // whole gap between the two totals is SERIES_META_CHUNKS alone.
-        let chunks_stored = footer
+        let chunks_stored = loc
+            .footer
             .sections
             .iter()
             .find(|s| s.kind == SECTION_SERIES_META_CHUNKS)
@@ -7252,12 +7381,12 @@ mod tests {
         let fetcher = fetcher.with_whole_object_threshold(0);
         let accounting = QueryAccounting::new();
         let matchers = [LabelMatcher::equal("__name__", "sparse_metric_absent")];
-        let (footer, total, etag, mut regions) = fetcher
+        let (loc, total, etag, mut regions) = fetcher
             .open_segment(tenant_hash, &seg_ref, &accounting)
             .await
             .expect("open segment");
         let sparse = fetcher
-            .sparse_probe_qualifies(&footer, total, &matchers)
+            .sparse_probe_qualifies(&loc.footer, total, &matchers)
             .expect("the fixture takes the sparse catalog-probe path");
         let (dict_off, dict_len) = sparse.label_dict;
         let dict_end = usize::try_from(dict_off + dict_len).expect("in memory");
@@ -7270,7 +7399,7 @@ mod tests {
             .decode_sparse_catalog(
                 &seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 &etag,
                 &mut regions,
                 &sparse,
@@ -7311,11 +7440,12 @@ mod tests {
     async fn corrupt_series_idx_is_corrupt_data_not_a_budget_refusal() {
         let (bytes, tenant_hash, seg_ref) = write_sparse_test_segment(4096, 32).await;
         let (clean, _metrics) = metered_fetcher(&seg_ref.data_object_key, bytes.clone()).await;
-        let (footer, _total, _etag, _regions) = clean
+        let (loc, _total, _etag, _regions) = clean
             .open_segment(tenant_hash, &seg_ref, &QueryAccounting::new())
             .await
             .expect("open the clean segment");
-        let idx = footer
+        let idx = loc
+            .footer
             .sections
             .iter()
             .find(|s| s.kind == SECTION_SERIES_IDX)
@@ -7342,7 +7472,7 @@ mod tests {
             .with_memory_budget(budget.clone());
         let accounting = QueryAccounting::new();
         let matchers = [LabelMatcher::equal("__name__", "sparse_metric_2000")];
-        let (footer, total, etag, mut regions) = fetcher
+        let (loc, total, etag, mut regions) = fetcher
             .open_segment(tenant_hash, &seg_ref, &accounting)
             .await
             .expect("the footer is intact");
@@ -7350,7 +7480,7 @@ mod tests {
             .decode_selected(
                 &seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total,
                 &etag,
                 &mut regions,
@@ -7415,7 +7545,7 @@ mod tests {
         let accounting = QueryAccounting::new();
         let matchers = [LabelMatcher::equal("__name__", "sparse_metric_2000")];
 
-        let (footer, total, etag, mut regions) = fetcher
+        let (loc, total, etag, mut regions) = fetcher
             .open_segment(tenant_hash, &seg_ref, &accounting)
             .await
             .expect("open segment");
@@ -7423,7 +7553,7 @@ mod tests {
             .decode_selected(
                 &seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total,
                 &etag,
                 &mut regions,
@@ -7461,7 +7591,7 @@ mod tests {
         let backend: Arc<dyn ObjectStoreBackend> = store.clone();
         let fetcher = SegmentFetcher::new(backend);
         let accounting = QueryAccounting::new();
-        let (footer, total, etag, mut regions) = fetcher
+        let (loc, total, etag, mut regions) = fetcher
             .open_segment(tenant_hash, &seg_ref, &accounting)
             .await
             .expect("open segment");
@@ -7469,7 +7599,7 @@ mod tests {
             .decode_selected(
                 &seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total,
                 &etag,
                 &mut regions,
@@ -7678,13 +7808,13 @@ mod tests {
     ) -> (u64, u64) {
         let budget = Arc::new(ravel_memory::MemoryBudget::new(1 << 20));
         let fetcher = SegmentFetcher::new(backend).with_memory_budget(budget.clone());
-        let (footer, _total, _etag, regions) = fetcher
+        let (loc, _total, _etag, regions) = fetcher
             .open_segment(tenant_hash, seg_ref, &QueryAccounting::new())
             .await
             .expect("open segment");
         let opened = budget.reserved();
         drop(regions);
-        (opened, declared_catalog_len(&footer))
+        (opened, declared_catalog_len(&loc.footer))
     }
 
     /// ADR-1702 follow-up task 5, PromQL fetch path: with a budget one byte
@@ -7916,7 +8046,7 @@ mod tests {
         let fetcher = SegmentFetcher::new(backend).with_memory_budget(budget.clone());
         let accounting = QueryAccounting::new();
 
-        let (footer, total, etag, mut regions) = fetcher
+        let (loc, total, etag, mut regions) = fetcher
             .open_segment(tenant_hash, &seg_ref, &accounting)
             .await
             .expect("open segment");
@@ -7925,7 +8055,7 @@ mod tests {
             .decode_selected(
                 &seg_ref,
                 tenant_hash,
-                &footer,
+                &loc,
                 total,
                 &etag,
                 &mut regions,
@@ -7949,24 +8079,24 @@ mod tests {
             + "smooth_metric".len() as u64
             + "chaotic_metric".len() as u64;
         assert!(
-            retained > declared_catalog_len(&footer),
+            retained > declared_catalog_len(&loc.footer),
             "the two entries measure more than the sections they decoded from: \
              {retained} against {}",
-            declared_catalog_len(&footer)
+            declared_catalog_len(&loc.footer)
         );
         // The fixture is small enough that `open_segment` reads it whole, so
         // the catalog sections need no further GET and the only new charge is
         // the decode's.
         assert_eq!(
             budget.reserved(),
-            7 + opened + declared_catalog_len(&footer),
+            7 + opened + declared_catalog_len(&loc.footer),
             "the decoded catalog is charged its declared length on top of the open segment"
         );
 
         drop(regions);
         assert_eq!(
             budget.reserved(),
-            7 + declared_catalog_len(&footer),
+            7 + declared_catalog_len(&loc.footer),
             "the decode reservation rides with the entries, not the regions"
         );
         drop(decoded);
@@ -8285,7 +8415,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns: 5,
             level: ravel_catalog::SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         let order = order.into_iter().map(|(_, name)| name).collect();
@@ -8440,6 +8570,7 @@ mod tests {
                 SeriesInputV7 {
                     series_id: id,
                     labels: label_set,
+                    value_kind: ravel_segment::ValueKind::Scalar,
                     runs: vec![RunInputV7 {
                         run,
                         provenance: None,
@@ -8473,7 +8604,7 @@ mod tests {
                 input_set_hash,
                 part_index: 0,
             },
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (written.bytes, tenant_hash, seg_ref, order)
@@ -8598,10 +8729,15 @@ mod tests {
                             .collect(),
                     )
                 };
+                let value_kind = match &values {
+                    SeriesValues::Scalar(_) => ravel_segment::ValueKind::Scalar,
+                    SeriesValues::Histogram(_) => ravel_segment::ValueKind::Histogram,
+                };
                 let run = encode_run_v4(&id, 100, 0, 0, &values).expect("frame run");
                 SeriesInputV7 {
                     series_id: id,
                     labels: label_set,
+                    value_kind,
                     runs: vec![RunInputV7 {
                         run,
                         provenance: None,
@@ -8631,7 +8767,7 @@ mod tests {
                 input_set_hash,
                 part_index: 0,
             },
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (written.bytes, tenant_hash, seg_ref)
@@ -8679,7 +8815,13 @@ mod tests {
         let fetcher = configure(SegmentFetcher::new(backend).with_batch_probe(Arc::clone(&probe)));
         let phase = PhaseAccounting::new();
         let decoded = fetcher
-            .fetch_soa_and_histograms_phase_accounted(tenant_hash, seg_ref, matchers, &phase)
+            .fetch_soa_and_histograms_phase_accounted(
+                tenant_hash,
+                seg_ref,
+                matchers,
+                DeltaSeries::Refuse,
+                &phase,
+            )
             .await
             .map(|(mut scalar, _, mut histogram)| {
                 scalar.sort_by_key(|s| s.series_id.0);
@@ -10177,7 +10319,7 @@ mod tests {
             writer_seq: 1,
             created_unix_ns: 99,
             level: ravel_catalog::SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         (written.bytes, tenant_hash, seg_ref)
@@ -10475,12 +10617,12 @@ mod tests {
                 let label_matchers: Vec<LabelMatcher> =
                     owned.iter().map(|(n, v)| LabelMatcher::equal(n, v)).collect();
 
-                let ord = decode_catalog_matching_v4(footer, &dict, &ids, &meta, &equals, limits)
+                let ord = decode_catalog_matching_v4(footer, loc.version, &dict, &ids, &meta, &equals, limits)
                     .expect("ordinal");
                 let ord_ids: std::collections::BTreeSet<[u8; 16]> =
                     ord.iter().map(|e| e.entry.series_id.0).collect();
 
-                let all = decode_catalog_v4(footer, &dict, &ids, &meta, limits).expect("v4");
+                let all = decode_catalog_v4(footer, loc.version, &dict, &ids, &meta, limits).expect("v4");
                 let mat_ids: std::collections::BTreeSet<[u8; 16]> = all
                     .iter()
                     .filter(|e| matches_series(&label_matchers, &e.entry.labels))
@@ -10913,7 +11055,7 @@ mod version_refusal_cost_tests {
             writer_seq: 1,
             created_unix_ns: 0,
             level: SegmentLevel::L0,
-            segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+            segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
             declared_column_stats: Default::default(),
         };
         assert!(

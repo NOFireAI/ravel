@@ -315,6 +315,22 @@ pub enum RenderError {
         /// The tier whose override is set: `gateway`, `query` or `maintain`.
         tier: &'static str,
     },
+
+    /// `spec.adminListener.port` is below 1024 or one of
+    /// [`SERVER_LISTENER_PORTS`].
+    /// `ravel-server` refuses an `--admin-listener` that overlaps another
+    /// listener, so the pods would restart-loop, and it accepts port 0, which
+    /// binds a port of the kernel's choice in each process. Nothing renders.
+    #[error(
+        "spec.adminListener.port {port} cannot be used: {conflict}. Set a port from 1024 to 65535 \
+         other than {HEALTH_PORT}, {GRPC_PORT}, {HTTP_PORT} and {FRAGMENT_PORT}"
+    )]
+    AdminListenerPortInvalid {
+        /// The refused port, as the spec wrote it.
+        port: u16,
+        /// What uses the port, or why a port below 1024 is refused.
+        conflict: &'static str,
+    },
 }
 
 /// The [`RenderError::QueryMemoryBudgetExceedsLimit`] message, which differs
@@ -360,6 +376,18 @@ pub const FRAGMENT_PORT: i32 = 4319;
 
 /// Container-port name for [`FRAGMENT_PORT`].
 pub const FRAGMENT_PORT_NAME: &str = "fragment";
+
+/// Every port the operator assigns to a ravel-server listener on some tier
+/// under some spec, with what uses it. `spec.adminListener.port` may be none of
+/// them. The gRPC port is refused for every tier: one that renders no
+/// `--listen-grpc` keeps the server's default of `127.0.0.1:4317`, which the
+/// server's overlap check compares in every mode.
+const SERVER_LISTENER_PORTS: [(i32, &str); 4] = [
+    (HTTP_PORT, "ravel-server's HTTP listener uses it"),
+    (GRPC_PORT, "ravel-server's gRPC listener uses it"),
+    (HEALTH_PORT, "ravel-server's health listener uses it"),
+    (FRAGMENT_PORT, "ravel-server's fragment listener uses it"),
+];
 
 /// `preStop` sleep, in seconds, on every ravel-server pod.
 ///
@@ -861,6 +889,31 @@ pub fn validate_storage_auth(
         }
     }
     Ok(())
+}
+
+/// Refuse a `spec.adminListener.port` below
+/// [`ADMIN_LISTENER_MIN_PORT`](crate::crd::ADMIN_LISTENER_MIN_PORT) or one of
+/// [`SERVER_LISTENER_PORTS`], the latter whether or not this spec turns that
+/// listener on: a port that is free today would otherwise break the cluster on a later edit
+/// to an unrelated field. Called by [`desired_objects`] and, before the
+/// qualification gate, by the controller.
+pub fn validate_admin_listener(spec: &RavelClusterSpec) -> Result<(), RenderError> {
+    let Some(port) = spec.admin_listener.as_ref().map(|admin| admin.port) else {
+        return Ok(());
+    };
+    let conflict = if port == 0 {
+        Some("port 0 lets each process bind a port of the kernel's choice")
+    } else if port < crate::crd::ADMIN_LISTENER_MIN_PORT {
+        Some("the pods drop the capability that a port below 1024 can need")
+    } else {
+        SERVER_LISTENER_PORTS
+            .iter()
+            .find_map(|(used, by)| (*used == i32::from(port)).then_some(*by))
+    };
+    match conflict {
+        Some(conflict) => Err(RenderError::AdminListenerPortInvalid { port, conflict }),
+        None => Ok(()),
+    }
 }
 
 /// The `aws-credentials` volume: an `emptyDir` on memory (tmpfs), so the
@@ -1787,6 +1840,11 @@ fn pod_anti_affinity(instance: &str, component: &str) -> Affinity {
 /// routes, so the `--listen-health` argument, the `health` container port, and
 /// the probe port move together for all three. The ingest-router does not go
 /// through this builder and keeps its probes on [`ROUTER_HTTP_PORT`].
+///
+/// `spec.adminListener` is wired here for the same reason. It takes no
+/// credential (ADR-5647 decision 1), so it binds loopback and gets no
+/// container port, which also keeps it out of the query NetworkPolicy that
+/// [`non_fragment_ports`] derives from the declared ports.
 #[allow(clippy::too_many_arguments)]
 fn deployment(
     spec: &RavelClusterSpec,
@@ -1812,6 +1870,10 @@ fn deployment(
             container_port: HEALTH_PORT,
             ..Default::default()
         });
+    }
+    if let Some(admin) = &spec.admin_listener {
+        args.push("--admin-listener".to_string());
+        args.push(format!("127.0.0.1:{}", admin.port));
     }
     let (liveness, readiness) = probes(spec);
     let mut volume_mounts: Vec<VolumeMount> =
@@ -4892,6 +4954,8 @@ pub fn desired_objects(
     // sidecar image or with a per-tier override, static with no Secret)
     // fails here for the same reason.
     validate_storage_auth(spec, ctx.credentials_sidecar_image.as_deref())?;
+    // An admin port the server refuses would restart-loop all three tiers.
+    validate_admin_listener(spec)?;
     // Refuse a retired fold block for the same reason, before anything renders
     // (ADR-1693): the gateway tier can no longer carry these flags, so the
     // choice is a status condition naming `spec.maintain.fold` or a silently
@@ -4973,10 +5037,11 @@ pub fn desired_objects(
 mod tests {
     use super::*;
     use crate::crd::{
-        AffinityBackend, AffinityKeySpec, DEFAULT_AFFINITY_SUBSET_SIZE, DefaultIngestMode,
-        DistributedQuerySpec, FoldSpec, GatewayApiExposureSpec, GatewayExposureSpec,
-        GatewayReference, GatewaySpec, GcSpec, IngestAffinitySpec, LocalSecretRef, MaintainSpec,
-        ProbesSpec, QuerySpec, RequiredIngestMode, RetentionSpec, S3Spec, StorageSpec,
+        AdminListenerSpec, AffinityBackend, AffinityKeySpec, DEFAULT_AFFINITY_SUBSET_SIZE,
+        DefaultIngestMode, DistributedQuerySpec, FoldSpec, GatewayApiExposureSpec,
+        GatewayExposureSpec, GatewayReference, GatewaySpec, GcSpec, IngestAffinitySpec,
+        LocalSecretRef, MaintainSpec, ProbesSpec, QuerySpec, RequiredIngestMode, RetentionSpec,
+        S3Spec, StorageSpec,
     };
     use std::collections::BTreeMap;
 
@@ -5061,6 +5126,7 @@ mod tests {
             }),
             shard_overrides: None,
             no_declared_stat_aggregates: false,
+            admin_listener: None,
         }
     }
 
@@ -13321,5 +13387,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A spec that renders every object kind around the server pods: the
+    /// native router, distributed query with its NetworkPolicy, and the
+    /// health port under `dedicated_health_port`.
+    fn admin_listener_spec(port: Option<u16>, dedicated_health_port: bool) -> RavelClusterSpec {
+        let mut spec = ravel_native_spec(3, AffinityKeySource::AuthorizationHeader);
+        spec.query.distributed_query = distributed_query_spec(true).query.distributed_query;
+        spec.probes.dedicated_health_port = dedicated_health_port;
+        spec.admin_listener = port.map(|port| AdminListenerSpec { port });
+        spec
+    }
+
+    /// Issue #5810: `spec.adminListener.port` renders exactly
+    /// `--admin-listener 127.0.0.1:<port>`, once, on the gateway, query and
+    /// maintain Deployments. Taking that pair out gives back the whole object
+    /// set of the unset spec: no container port, Service port, NetworkPolicy
+    /// port or router change. The unset render carries no flag, and
+    /// `unset_default_ingest_mode_renders_no_flag_and_leaves_pod_templates_as_before`
+    /// pins it to the hashes from before the field existed.
+    ///
+    /// FLIP: binding 0.0.0.0, or rendering on one tier only, fails the
+    /// argument assertion; declaring a container port fails the comparison.
+    #[test]
+    fn admin_listener_renders_a_loopback_flag_on_the_three_server_tiers_only() {
+        for health in [false, true] {
+            let unset = render(&admin_listener_spec(None, health));
+            assert!(
+                unset.query_network_policy.is_some(),
+                "precondition: the NetworkPolicy renders"
+            );
+            assert!(
+                unset.router_deployment.is_some(),
+                "precondition: the router renders"
+            );
+            assert!(!format!("{unset:?}").contains("admin-listener"));
+
+            let mut set = render(&admin_listener_spec(Some(4320), health));
+            let router = set.router_deployment.as_ref().expect("router renders");
+            assert!(!args_of(router).iter().any(|a| a.contains("admin")));
+
+            let MaintainTier::Apply(maintain) = &mut set.maintain else {
+                panic!("maintain renders");
+            };
+            for (tier, deployment) in [
+                ("gateway", &mut set.gateway_deployment),
+                ("query", &mut set.query_deployment),
+                ("maintain", maintain.as_mut()),
+            ] {
+                let args = deployment
+                    .spec
+                    .as_mut()
+                    .and_then(|s| s.template.spec.as_mut())
+                    .and_then(|pod| pod.containers[0].args.as_mut())
+                    .expect("args");
+                let at: Vec<usize> = (0..args.len())
+                    .filter(|i| args[*i].contains("admin-listener"))
+                    .collect();
+                assert_eq!(at.len(), 1, "{tier}: one flag: {args:?}");
+                let pair: Vec<String> = args.drain(at[0]..at[0] + 2).collect();
+                assert_eq!(pair, ["--admin-listener", "127.0.0.1:4320"], "{tier}");
+            }
+            assert_eq!(
+                format!("{set:?}"),
+                format!("{unset:?}"),
+                "only the flag pair differs"
+            );
+        }
+    }
+
+    /// Issue #5810: port 0, a port below 1024 and each port a server listener
+    /// uses are refused,
+    /// with the port and its user in the message, also in a spec that turns
+    /// the health and the fragment listener off. A free port is accepted.
+    ///
+    /// FLIP: checking only the listeners this spec enables accepts 4316 and
+    /// 4319 in the first pass.
+    #[test]
+    fn admin_listener_refuses_port_zero_and_every_server_listener_port() {
+        let mut all_off = base_spec();
+        all_off.probes.dedicated_health_port = false;
+        assert!(all_off.query.distributed_query.is_none());
+        for base in [all_off, admin_listener_spec(None, true)] {
+            for (port, user) in [
+                (0, "a port of the kernel's choice"),
+                (1, "a port below 1024"),
+                (1023, "a port below 1024"),
+                (4316, "health listener"),
+                (4317, "gRPC listener"),
+                (4318, "HTTP listener"),
+                (4319, "fragment listener"),
+            ] {
+                let mut spec = base.clone();
+                spec.admin_listener = Some(AdminListenerSpec { port });
+                let Err(err) = desired_objects(&spec, "rc", "ns", &ctx()) else {
+                    panic!("port {port} must be refused");
+                };
+                assert!(
+                    matches!(err, RenderError::AdminListenerPortInvalid { port: p, .. } if p == port),
+                    "{err:?}"
+                );
+                let message = err.to_string();
+                for needle in [format!("spec.adminListener.port {port} "), user.to_string()] {
+                    assert!(message.contains(&needle), "{needle:?} not in {message}");
+                }
+            }
+            for port in [1024, 4315, 4320, 8080, u16::MAX] {
+                let mut spec = base.clone();
+                spec.admin_listener = Some(AdminListenerSpec { port });
+                assert_eq!(validate_admin_listener(&spec), Ok(()), "port {port}");
+            }
+        }
+    }
+
+    /// [`SERVER_LISTENER_PORTS`] is exactly the set of container ports the
+    /// server tiers declare with every listener of this fixture on. A listener
+    /// that declares no container port, as the admin listener does, is not
+    /// seen here.
+    #[test]
+    fn server_listener_ports_match_the_declared_container_ports() {
+        let objects = render(&admin_listener_spec(None, true));
+        let declared: std::collections::BTreeSet<i32> = [
+            &objects.gateway_deployment,
+            &objects.query_deployment,
+            objects.maintain.deployment().expect("maintain renders"),
+        ]
+        .into_iter()
+        .flat_map(|d| container_of(d).ports.iter().flatten())
+        .map(|p| p.container_port)
+        .collect();
+        let reserved: std::collections::BTreeSet<i32> = SERVER_LISTENER_PORTS
+            .iter()
+            .map(|(port, _)| *port)
+            .collect();
+        assert_eq!(reserved, declared);
     }
 }

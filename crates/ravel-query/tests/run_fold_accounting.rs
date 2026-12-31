@@ -223,11 +223,11 @@ async fn compact_l1(store: &Arc<MemoryStore>) -> Vec<SeriesEntryV4> {
             .await
             .expect("get L1 part")
             .data;
-        let footer = open_from_full(&object, ReaderLimits::default())
-            .expect("footer")
-            .footer;
-        entries
-            .extend(decode_catalog_v5(&footer, &object, ReaderLimits::default()).expect("catalog"));
+        let loc = open_from_full(&object, ReaderLimits::default()).expect("footer");
+        entries.extend(
+            decode_catalog_v5(&loc.footer, loc.version, &object, ReaderLimits::default())
+                .expect("catalog"),
+        );
     }
     entries
 }

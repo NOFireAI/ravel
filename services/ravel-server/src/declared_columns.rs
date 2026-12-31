@@ -132,6 +132,18 @@ struct CacheEntry {
     last_touched_ns: i64,
 }
 
+impl CacheEntry {
+    /// This entry served in place of a refresh.
+    fn fallback(&self) -> RefreshOutcome {
+        let resolved = self.resolved.clone();
+        if self.refreshed_at_ns == NEVER {
+            RefreshOutcome::Unread(resolved)
+        } else {
+            RefreshOutcome::Stale(resolved)
+        }
+    }
+}
+
 /// Per-tenant cache behind a `Mutex` (a lock, not `ArcSwap`: the read side
 /// already tolerates one, and a lock lets the miss path install a freshly-read
 /// value without a lost-update race).
@@ -166,23 +178,75 @@ fn key_index_of(config: &TenantConfig) -> KeyIndexDeclaration {
 /// How a resolution was reached: from a fresh durable read (or a genuine
 /// absence, itself a valid state), or from a stale/backoff/failed-read/
 /// validation-failure fallback. The stale-fallback metric counts exactly the
-/// [`RefreshOutcome::Fallback`] arm, mirroring how `run_flush` counts
+/// two fallback arms, mirroring how `run_flush` counts
 /// `IndexedFieldsOverlay`'s.
 enum RefreshOutcome {
     Fresh(Resolved),
-    Fallback(Resolved),
+    /// An earlier successful resolution, served past its horizon.
+    Stale(Resolved),
+    /// The CLI base, served because the cache holds no successful resolution.
+    Unread(Resolved),
 }
 
 impl RefreshOutcome {
     fn into_resolved(self) -> Resolved {
         match self {
-            RefreshOutcome::Fresh(resolved) | RefreshOutcome::Fallback(resolved) => resolved,
+            RefreshOutcome::Fresh(resolved)
+            | RefreshOutcome::Stale(resolved)
+            | RefreshOutcome::Unread(resolved) => resolved,
         }
     }
 
     fn is_fallback(&self) -> bool {
-        matches!(self, RefreshOutcome::Fallback(_))
+        !matches!(self, RefreshOutcome::Fresh(_))
     }
+
+    #[cfg(feature = "mcp")]
+    fn backing(&self) -> KeyIndexBacking {
+        match self {
+            RefreshOutcome::Fresh(_) => KeyIndexBacking::Current,
+            RefreshOutcome::Stale(_) => KeyIndexBacking::Stale,
+            RefreshOutcome::Unread(_) => KeyIndexBacking::Unread,
+        }
+    }
+}
+
+/// What a KEY_IDX declaration returned by [`key_index_with_backing`] rests on.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyIndexBacking {
+    /// A copy inside the horizon, or a source that reads no configuration.
+    Current,
+    /// An earlier successful read whose refresh failed.
+    Stale,
+    /// No successful read: the declaration is a default, not an answer.
+    Unread,
+}
+
+#[cfg(feature = "mcp")]
+tokio::task_local! {
+    /// Where [`TenantConfigDeclaredColumns`] reports a fallback to
+    /// [`key_index_with_backing`]. Unset for every other caller. It is a task
+    /// local because callers hold the source as `dyn DeclaredColumnSource`,
+    /// whose `key_index` returns the declaration alone.
+    static KEY_INDEX_BACKING: std::cell::Cell<KeyIndexBacking>;
+}
+
+/// `source`'s [`DeclaredColumnSource::key_index`], and whether it rests on a
+/// successful read of the tenant's configuration.
+#[cfg(feature = "mcp")]
+pub(crate) async fn key_index_with_backing(
+    source: &dyn DeclaredColumnSource,
+    tenant: TenantHash,
+    now_ns: i64,
+) -> (KeyIndexDeclaration, KeyIndexBacking) {
+    let backing = std::cell::Cell::new(KeyIndexBacking::Current);
+    KEY_INDEX_BACKING
+        .scope(backing, async {
+            let declaration = source.key_index(tenant, now_ns).await;
+            (declaration, KEY_INDEX_BACKING.with(std::cell::Cell::get))
+        })
+        .await
 }
 
 /// Map one durable/CLI declared column onto the query-side
@@ -325,7 +389,7 @@ impl TenantConfigDeclaredColumns {
                 && now_ns.saturating_sub(entry.attempted_at_ns) < self.backoff_ns
             {
                 entry.last_touched_ns = now_ns;
-                return RefreshOutcome::Fallback(entry.resolved.clone());
+                return entry.fallback();
             }
         }
 
@@ -398,7 +462,7 @@ impl TenantConfigDeclaredColumns {
         {
             entry.attempted_at_ns = now_ns;
             entry.last_touched_ns = now_ns;
-            return RefreshOutcome::Fallback(entry.resolved.clone());
+            return entry.fallback();
         }
         let base = Resolved {
             columns: self.base_columns(tenant),
@@ -413,7 +477,7 @@ impl TenantConfigDeclaredColumns {
                 last_touched_ns: now_ns,
             },
         );
-        RefreshOutcome::Fallback(base)
+        RefreshOutcome::Unread(base)
     }
 
     /// Evict every cached entry last touched before `now_ns - ttl_ns`
@@ -476,10 +540,10 @@ impl DeclaredColumnSource for TenantConfigDeclaredColumns {
         if let Some(resolved) = self.resolved_cached(&tenant, now_ns) {
             return resolved.key_index;
         }
-        self.refresh(&tenant, now_ns)
-            .await
-            .into_resolved()
-            .key_index
+        let outcome = self.refresh(&tenant, now_ns).await;
+        #[cfg(feature = "mcp")]
+        let _ = KEY_INDEX_BACKING.try_with(|backing| backing.set(outcome.backing()));
+        outcome.into_resolved().key_index
     }
 }
 
@@ -623,6 +687,59 @@ mod tests {
             0,
             "key_index leaves the fallback count to declared_columns"
         );
+    }
+
+    /// `key_index_with_backing` tells a first read that failed from an earlier
+    /// answer whose refresh failed, on the failing read and on the ones the
+    /// backoff suppresses, and returns the declaration `key_index` does.
+    ///
+    /// FLIP: `CacheEntry::fallback` answering `Stale` for every entry fails
+    /// the backoff step of the first half; `Unread` fails the second.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn key_index_backing_tells_an_unread_configuration_from_a_stale_one() {
+        let outage = || ScriptedFault::Transient("simulated config-store outage".into());
+        let tenant = TenantId::new("acme").hash();
+        let mut config = TenantConfig::new(TenantLifecycleState::Active);
+        config
+            .set_index_trace_id(true, ravel_catalog::StorageLayoutWrite::ReadersRolledOut)
+            .expect("trace_id opt-in");
+        let on = KeyIndexDeclaration {
+            columns: Vec::new(),
+            trace_id: true,
+        };
+        let plan = FaultPlan::empty().with_sequence(
+            Sequence::new(Op::Get)
+                .with_key_contains("/config")
+                .then_fault(outage())
+                .then_passthrough()
+                .then_fault(outage()),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        set_tenant_config(fault.inner(), &tenant, &config, 1)
+            .await
+            .expect("write tenant config");
+        let overlay = overlay_over(TypedAttrColumnConfig::default(), fault.clone());
+
+        let none = KeyIndexDeclaration::default();
+        for (now_ns, declaration, backing, faults) in [
+            (10_000, &none, KeyIndexBacking::Unread, 1),
+            (10_500, &none, KeyIndexBacking::Unread, 1),
+            (11_000, &on, KeyIndexBacking::Current, 1),
+            (11_500, &on, KeyIndexBacking::Current, 1),
+            (20_000, &on, KeyIndexBacking::Stale, 2),
+            (20_500, &on, KeyIndexBacking::Stale, 2),
+        ] {
+            let answer = key_index_with_backing(&overlay, tenant, now_ns).await;
+            assert_eq!(answer, (declaration.clone(), backing), "at {now_ns}");
+            assert_eq!(
+                fault.fault_count(Op::Get, FaultKind::Transient),
+                faults,
+                "at {now_ns}"
+            );
+        }
+        assert_eq!(fault.sequence_progress(0), 3);
+        assert_eq!(overlay.key_index(tenant, 20_600).await, on);
     }
 
     /// A present durable override replaces the CLI base, and the fast path then

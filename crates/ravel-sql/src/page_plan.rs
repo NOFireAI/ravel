@@ -342,10 +342,11 @@ use datafusion::sql::sqlparser::ast::{
 
 use crate::alerts_schema::alerts_schema;
 use crate::audit_schema::audit_schema;
+use crate::exemplars_schema::exemplars_schema;
 use crate::logs_schema::logs_schema;
 use crate::schema::public_schema;
 use crate::session::{
-    ADMITTED_AGGREGATES, ADMITTED_WINDOWS, ALERTS_TABLE, AUDIT_TABLE, LOGS_TABLE,
+    ADMITTED_AGGREGATES, ADMITTED_WINDOWS, ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE,
     REWRITE_ONLY_AGGREGATES, SAMPLES_TABLE, SPANS_TABLE,
 };
 use crate::spans_schema::spans_schema;
@@ -441,7 +442,7 @@ pub enum PagePlanError {
     #[error("{0}")]
     Invalid(#[from] ValidationError),
 
-    /// The statement names two or more of the five signal tables, or one
+    /// The statement names two or more of the six signal tables, or one
     /// beside any other table. A page cursor pins one signal snapshot and one
     /// commit token, and one signal row can join many rows of another table,
     /// so there is no page to plan.
@@ -1151,7 +1152,7 @@ impl Visitor for NestedShapeGuard<'_> {
 enum PageTarget {
     /// The `samples` table, the one target with a row identity.
     Samples,
-    /// One of the four tables that have none.
+    /// One of the five tables that have none.
     NoIdentity(&'static str),
     /// A statement naming no real table (`SELECT 1`, or one whose only source
     /// is a CTE over no base table).
@@ -1184,6 +1185,7 @@ fn page_target(sql: &str) -> Result<PageTarget, PagePlanError> {
         (SPANS_TABLE, PageTarget::NoIdentity(SPANS_TABLE)),
         (ALERTS_TABLE, PageTarget::NoIdentity(ALERTS_TABLE)),
         (AUDIT_TABLE, PageTarget::NoIdentity(AUDIT_TABLE)),
+        (EXEMPLARS_TABLE, PageTarget::NoIdentity(EXEMPLARS_TABLE)),
     ]
     .into_iter()
     .filter(|(name, _)| tables.contains(*name))
@@ -2143,6 +2145,7 @@ fn table_schema(table: &str) -> Option<SchemaRef> {
         SPANS_TABLE => Some(spans_schema()),
         ALERTS_TABLE => Some(alerts_schema()),
         AUDIT_TABLE => Some(audit_schema()),
+        EXEMPLARS_TABLE => Some(exemplars_schema()),
         _ => None,
     }
 }

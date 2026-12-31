@@ -134,7 +134,7 @@ fn typed_column(object: &[u8], name: &str, ty: FieldType) -> u32 {
         &cfg,
     )
     .expect("read FIELD_DIR");
-    FieldDir::decode(&raw, u64::MAX)
+    FieldDir::decode(&raw, u64::MAX, ftr.version)
         .expect("decode FIELD_DIR")
         .column(name, ty)
         .expect("column")

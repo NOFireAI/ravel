@@ -2059,7 +2059,7 @@ pub(crate) fn str_column_id(obj: &[u8], cfg: RlogConfig, key: &str) -> u32 {
         .section(kind::FIELD_DIR)
         .expect("a FIELD_DIR section");
     let bytes = read_section(obj, &desc, &cfg).expect("read FIELD_DIR");
-    let dir = FieldDir::decode(&bytes, u64::MAX).expect("decode FIELD_DIR");
+    let dir = FieldDir::decode(&bytes, u64::MAX, footer.version).expect("decode FIELD_DIR");
     dir.column(key, FieldType::Str)
         .expect("a Str column for the key")
         .column_id

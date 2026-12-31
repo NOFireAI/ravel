@@ -4755,8 +4755,12 @@ mod tests {
 
         let footer = open_footer(&obj).expect("open the writer's footer");
         let desc = *footer.section(kind::FIELD_DIR).expect("FIELD_DIR");
-        let dir = FieldDir::decode(&read_section(&obj, &desc, cfg).expect("read"), u64::MAX)
-            .expect("decode FIELD_DIR");
+        let dir = FieldDir::decode(
+            &read_section(&obj, &desc, cfg).expect("read"),
+            u64::MAX,
+            footer.version,
+        )
+        .expect("decode FIELD_DIR");
         let mut plans: Vec<(usize, ColumnPlan)> = block
             .types
             .iter()

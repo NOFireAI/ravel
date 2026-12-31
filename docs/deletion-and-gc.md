@@ -35,7 +35,7 @@ protects anything is legal hold (ADR-0042 decision 2), and the "legal hold"
 and "lease check" preconditions below are that check. The first four rules anchor on
 durable timestamps (never wall-clock at sweep time); `protection_horizon
 >= max_query_duration + grace + clock_skew_allowance` and `grace`
-(default 24 h) are shared across those four. The fifth rule (idempotency
+(default 24 h<!-- pin: const:gc.grace -->) are shared across those four. The fifth rule (idempotency
 marker) anchors on the marker's own `<ingest_hour>` instead, and its own age
 gate carries a forward-skew tolerance the other four don't need (see below the
 table).
@@ -64,7 +64,7 @@ its next batch.
 They are recorded once, deployment-wide, in the durable object `sys/gc` at the
 bucket root (ADR-0050 section 4 and its sys/gc version 2 amendment). Format
 version 1 records no `head_cache_ttl`, and readers take the compiled default
-(30 s); format version 2 records it (ADR-1133 decision 4). A build reads both
+(30 s<!-- pin: const:catalog.head_cache_ttl -->); format version 2 records it (ADR-1133 decision 4). A build reads both
 and refuses any other version. The first process to touch a fresh bucket bootstraps
 `sys/gc` from the maintain defaults via `CreateIfAbsent` (the defaults satisfy
 `protection_horizon >= max_query_duration + grace + clock_skew_allowance` by
@@ -110,7 +110,7 @@ protection_horizon >= max_query_duration + grace + clock_skew_allowance
 
 is exactly that budget. The `clock_skew_allowance` is not stored in `sys/gc`:
 it is a per-process input to the constraint, supplied from the sweeper's
-`CompactorConfig::clock_skew_allowance_ns` (default 5 min), and each process
+`CompactorConfig::clock_skew_allowance_ns` (default 5 min<!-- pin: cli:gc-config set:--clock-skew-allowance -->), and each process
 that deletes validates its own value against the stored ones (point 2 below).
 A stored copy would not bind a sweeper configured with another value. The fence is
 enforced at two choke points, and needs both to be sound against the sweeper
@@ -158,7 +158,7 @@ the running process's own `CompactorConfig::max_compaction_lifetime_ns` and
 `clock_skew_allowance_ns`, beside `validate_maintain_skew` in both
 `maintain::spawn` and `ravel-cli maintain sweep`, and a violation
 (`GcConfigError::MaintainCompactionLifetimeUncovered`) refuses before any
-delete. The defaults (a 25 h 5 min horizon against a 1 h 20 min bound) pass.
+delete. The defaults (a 25 h 5 min <!-- pin: const:gc.default_protection_horizon --> horizon against a 1 h 20 min bound) pass.
 
 Because both fences hold, a skew-uncovered horizon can neither be written nor
 run against. The horizon on its own does not keep a pinned reader safe: it is
@@ -184,8 +184,8 @@ own parameters, not gaps a correctly declared config leaves open.
 
 | rule | targets | preconditions (ALL must hold) | anchor |
 |---|---|---|---|
-| orphan (first implementation, ADR-0010 §11; batched re-verify and breaker, ADR-0048 decisions 4-5; quarantine, ADR-0058 amendment) | data object with no commit record | age > grace + max_flush_lifetime (default 1 h); record absence re-verified by one fresh LIST shared by every candidate in the pass; the mass-orphan circuit breaker not tripped (or deliberately overridden). A candidate that clears these is moved to `quarantine/`, not deleted | object last_modified |
-| quarantine reaper (ADR-0058 amendment) | a `quarantine/<original key>/q<ns>` object an orphan pass moved out of the live keyspace | age since the quarantine timestamp embedded in the key > quarantine_horizon (default 7 days); a key whose `/q<ns>` segment does not parse is skipped, never deleted | quarantine key's own `/q<ns>` timestamp |
+| orphan (first implementation, ADR-0010 §11; batched re-verify and breaker, ADR-0048 decisions 4-5; quarantine, ADR-0058 amendment) | data object with no commit record | age > grace + max_flush_lifetime (default 1 h<!-- pin: server:--gc-max-flush-lifetime -->); record absence re-verified by one fresh LIST shared by every candidate in the pass; the mass-orphan circuit breaker not tripped (or deliberately overridden). A candidate that clears these is moved to `quarantine/`, not deleted | object last_modified |
+| quarantine reaper (ADR-0058 amendment) | a `quarantine/<original key>/q<ns>` object an orphan pass moved out of the live keyspace | age since the quarantine timestamp embedded in the key > quarantine_horizon (default 7 days<!-- pin: const:gc.quarantine_horizon -->); a key whose `/q<ns>` segment does not parse is skipped, never deleted | quarantine key's own `/q<ns>` timestamp |
 | superseded input (ADR-0018, HEAD-reachability gate ADR-0020) | L0 commit records + data objects named in a compaction or rewrite record's input list; a whole superseded predecessor record together with the parts it names, whether a rewrite record or a version 2 compaction record supersedes it; an erasure-dominated version 2 compaction record with its parts, in the chain group of the rewrite that dominates it; an erasure-dominated version 1 compaction record (one a single live rewrite's effective inputs cover in full) with its parts, in the rewrite's chain group, or the group over a raw-L0 rewrite's own inputs, ahead of the chain's own records; with each record's parts, the count index its field 12 names (ADR-5255 decision 8) | now >= record.created_unix_ns + protection_horizon, for the rewrite or version 2 record the chain group is entered from, or for the newest dominated version 1 record the group holds when that is newer; the live catalog HEAD snapshot names none of the objects the delete would remove (delete blocker, see below; a count index is named by a part header's `count_indexes` reference whose hour that part's HEAD reference does not list in `retired_hours`); the unnamed-since marker keyed by that record matches it and `observed_unix_ns + max_query_duration + head_cache_ttl + 4 * clock_skew_allowance <= now` (pinned-query window, see below); no legal hold on any key of the chain group. The group's objects are deleted, then its marker; the record the group is entered from is not in the group | compaction, rewrite or version 2 record created_unix_ns; for the window, the marker's observed_unix_ns |
 | unreferenced part | `l1/` object, or `cidx/<shard>/<ingest_hour>/` count index (ADR-5255 decision 8), referenced by no compaction or rewrite record in its bucket (an index is referenced by a record's field 12) | a compaction record OR a retention tombstone exists for the bucket (a tombstone makes future compaction impossible, so a record-less part can never be re-referenced); age > grace + max_compaction_lifetime; the branch condition (non-reference, or record-absent-and-tombstoned) re-verified immediately before delete | part last_modified |
 | retention (ADR-0019, HEAD-reachability gate ADR-0020) | everything in a tombstoned bucket, every key a LIST of its `cidx/<shard>/<ingest_hour>/` prefix finds included, named by a record or not, tombstone deleted last | now >= tombstone.retired_at_ns + protection_horizon; the live catalog HEAD snapshot names no object inside the bucket, by an entry or by a part header's `count_indexes` reference whose hour that part's HEAD reference does not list in `retired_hours` (delete blocker, see below); the bucket's unnamed-since marker matches the tombstone and `observed_unix_ns + max_query_duration + head_cache_ttl + 4 * clock_skew_allowance <= now` (pinned-query window, see below); bucket LIST-verified empty (its commit prefix holds only the tombstone, and its `l1/` and `cidx/` prefixes nothing), then the marker deleted, before the tombstone itself is deleted | tombstone retired_at_ns; for the window, the marker's observed_unix_ns |
@@ -443,11 +443,11 @@ window would still call a Hit.
   every maintain tick.** That listing is the one phase of a
   pass that cannot be hour-scoped (L0 data keys carry no ingest-hour
   component), so it would otherwise re-list the whole shard's `l0/`
-  data prefix on every maintain tick (default 300 s) even though rules 2 and
+  data prefix on every maintain tick (default 300 s<!-- pin: server:--maintain-interval-secs -->) even though rules 2 and
   3 already list only the tick's zone-scoped hours. `ravel-maintain`'s
   per-tick sweep runs candidate selection only on the tick a full sweep
   is due -- the same cadence memo (`MaintainMemo::full_sweep_due`,
-  `interior_reverify_ns`, default 6 h) that already governs when rules 2 and
+  `interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->) that already governs when rules 2 and
   3 fall back to their own unscoped pass. Every other tick skips candidate
   selection entirely: no LIST of the `l0/` data prefix, and that pass's
   orphan and breaker figures (deleted, quarantined, quarantine-refused, and
@@ -462,7 +462,7 @@ window would still call a Hit.
   refreshed once per full-sweep interval rather than reset to zero by every
   tick in between. Publishing the zeros would silently disable the
   `orphans_present > 0 for 12h` alert
-  (`docs/guides/operations/troubleshooting.md`), since on the defaults 71 of
+  (`docs/guides/operations/troubleshooting.md`), since on the defaults 71 <!-- pin-allow: derived: all but one of the 72 ticks of 5 min in one 6 h full-sweep interval --> of
   every 72 ticks skip the rule. The per-pass counters
   (`orphans_quarantined`, `orphans_quarantine_refused`, `quarantine_reaped`,
   and the breaker-trip counter) are unaffected: a skipped pass adds zero,
@@ -476,7 +476,7 @@ window would still call a Hit.
   horizon later by at most one full-sweep interval and never earlier.
 - The mass-orphan circuit breaker (ADR-0048 decision 4) trips when a
   pass's surviving candidate count is at least `orphan_breaker_min_count`
-  (default 50) AND exceeds `orphan_breaker_max_ratio` (default 0.10) of
+  (default 50<!-- pin: const:gc.orphan_breaker_min_count -->) AND exceeds `orphan_breaker_max_ratio` (default 0.10<!-- pin: const:gc.orphan_breaker_max_ratio -->) of
   the shard's listed data objects; both conditions must hold, so a tiny
   shard's small orphan count never trips on ratio alone, and a genuinely
   mass orphan population trips regardless of shard size. This shape (many
@@ -496,7 +496,7 @@ window would still call a Hit.
   deleted); and partial restoration, where an operator restores some but
   not all of the missing records and the remaining candidate count crosses
   below `orphan_breaker_min_count` (55 orphans trips; restoring 6 leaves
-  49 candidates, under the default floor of 50, so the pass stops tripping
+  49 candidates, under the default floor of 50<!-- pin: const:gc.orphan_breaker_min_count -->, so the pass stops tripping
   and deletes the other 49 before they were restored). An operator relying
   on the breaker to hold a shard open until every missing record is back
   is relying on a guarantee the code does not provide: the only durable
@@ -554,11 +554,11 @@ prefix and a separate reaper deletes it only after a second horizon:
 - **The reaper is the only place orphan-GC'd data is physically deleted.**
   It lists `quarantine/t/<tenant_hash>/<signal>/l0/<shard>/`, and for each
   object whose embedded timestamp is more than `quarantine_horizon_ns`
-  (default 7 days) behind the clock, deletes it. A key whose `/q<ns>`
+  (default 7 days<!-- pin: const:gc.quarantine_horizon -->) behind the clock, deletes it. A key whose `/q<ns>`
   segment cannot be parsed is skipped, never deleted (fail-closed: an
   unreadable age is treated as not-yet-expired). It runs on the same pass as
   orphan GC's candidate selection, so on the full-sweep cadence
-  (`interior_reverify_ns`, default 6 h) rather than on every maintain tick,
+  (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->) rather than on every maintain tick,
   whole-shard like orphan GC itself (quarantine keys are not hour-bucketed),
   and is stateless and idempotent.
 - **A tripped breaker holds the reaper.** A pass whose mass-orphan breaker
@@ -726,7 +726,7 @@ Deletion bounds (ADR-5255 decision 8, amending ADR-4747 decision (e)):
 | Stale index | Deleted by | Bound |
 |---|---|---|
 | Named by a superseded compaction or rewrite record | the superseded-input rule, with that record's parts | `.done` + `protection_horizon` + up to two full sweeps (row 1's bound) |
-| Unreferenced (a crash before its record, or a builder race's loser) | the unreferenced-part rule | `max(T_write + grace + max_compaction_lifetime, T_first_record) + S_full`, where `S_full` is the full-pass interval (`DEFAULT_INTERIOR_REVERIFY_NS`, 6 h); about 31 h after the write at the defaults (24 h grace + 1 h `max_compaction_lifetime` + 6 h, derived in ADR-5255) |
+| Unreferenced (a crash before its record, or a builder race's loser) | the unreferenced-part rule | `max(T_write + grace + max_compaction_lifetime, T_first_record) + S_full`, where `S_full` is the full-pass interval (`DEFAULT_INTERIOR_REVERIFY_NS`, 6 h); about 31 h after the write at the defaults (24 h <!-- pin: const:gc.grace --> grace + 1 h `max_compaction_lifetime` + 6 h, derived in ADR-5255) |
 
 Compaction, `migrate`, the erasure rewrite and the force-2 re-encode
 (`--reencode-compaction-parts`) of a logs output write an index, and a
@@ -811,7 +811,7 @@ maintenance tick.
   commit prefix, skips a record whose ingest hour already proves it is not
   expired, and deletes an expired, past-horizon record's commit record before
   the data object it names, so no reference ever dangles. The window is
-  `alert_retention_window_ns` (`--alert-retention`, default 90 days), an age on
+  `alert_retention_window_ns` (`--alert-retention`, default 90 days<!-- pin: server:--alert-retention -->), an age on
   the transition's own timestamp.
 - **Each alert identity's current-state record is kept whatever its age.** The
   keep set is read from the tenant's alert state memo: its watermark hour and
@@ -1038,10 +1038,10 @@ marker (ADR-2993, erasure amendment):
   (ADR-0065).** The rewrite pass runs on the Maintain worker that owns each
   `(tenant_hash, signal, shard)` unit under ADR-0065's rendezvous-hash
   ownership. A dead or wedged owner's units are taken over by a live sibling
-  within `3 * H` (heartbeat interval `H`, default 60 s, so ~3 min), and even
+  within `3 * H` (heartbeat interval `H`, default 60 s<!-- pin: const:fleet.heartbeat_interval -->, so ~3 min), and even
   a terminal *interior*-zone bucket, where a subject's historical data
   most often sits, is re-verified at least every `maintain_interior_reverify`
-  (default 6 h), or immediately when erasure's rewrite orders drive it out of
+  (default 6 h<!-- pin: server:--maintain-interior-reverify -->), or immediately when erasure's rewrite orders drive it out of
   terminal state through ADR-0065's `invalidate` hook. So every in-scope
   bucket is revisited on a cadence far tighter than the 72 h
   `erasure_rewrite_deadline`; the deadline is the outer alarm, not the
@@ -1078,7 +1078,8 @@ marker (ADR-2993, erasure amendment):
   It covers a fold that listed the hour before the rewrite record existed and
   publishes its HEAD, naming the superseded inputs, after the pass read an
   older one. So, outside such a bucket, the pass that first lists a rewrite
-  record never completes its request, an absent HEAD never completes it, and
+  record never completes its request, an absent HEAD never completes a
+  request with a gated chain, and
   the request waits for a fold of its tenant and signal to write a new HEAD.
   The amendment's waits, summed from the defaults and not measured: for an
   hour above HEAD's watermark, at most about 25 min after the earliest
@@ -1105,15 +1106,82 @@ marker (ADR-2993, erasure amendment):
   a pass for each), then, as the request
   ages, `ravel_maintain_erasure_oldest_pending_request_age_seconds` and, past
   the 72 h deadline, `ravel_maintain_erasure_requests_past_deadline` with its
-  WARN line. The question whether HEAD names such an object is
+  WARN line. A third condition covers the metrics rollup, whose rows hold
+  sample values (ADR-4747, the metrics rollup amendment and the rollup scope
+  correction). It is for the metrics signal only. In each bucket the check
+  judges, it is judged on the same HEAD for every pending request that the
+  served set and the entry check left open. No rewrite record has to name the
+  request: a second rewrite can omit it, and a request for a subject already
+  erased is never named, while a rollup part built before the first rewrite is
+  still named
+  (`a_second_rewrite_that_does_not_name_the_request_keeps_the_rollup_hold`,
+  `an_emptied_bucket_rewritten_again_keeps_the_rollup_hold`,
+  `a_later_request_for_an_erased_subject_is_held_by_the_rollup`). Nor does it
+  need a superseded input to be left: the superseded-input sweep deletes those
+  without reading the manifest. An
+  absent HEAD, and one that names no rollup manifest, meet it. `.done` is
+  withheld while any of these holds:
+
+  - **A stale day.** The manifest lists a day that the request's scope covers
+    (its window, or every day without one) and whose ingest-hour range holds the
+    judged bucket, and at least one of the day's hours has a
+    coverage digest that differs from the one that HEAD's own snapshot entries
+    give. A request whose window misses every stale day is not held
+    (`a_request_whose_window_misses_every_stale_day_completes`). The hold ends at the first pass that reads a HEAD whose manifest no
+    longer lists such a day, or that names no manifest, and not when the
+    superseded inputs are deleted
+    (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A fold that
+    drops the day publishes that HEAD: a fold that writes a HEAD drops every day
+    whose digests its new snapshot does not give
+    (`a_changed_hour_drops_its_day_in_the_same_cas`). The entries of the hour are
+    already the rewritten ones, so the pass queues no hour for a refold.
+  - **An unreadable manifest.** The manifest is missing, its GET fails, its
+    bytes are not the ones HEAD names, it fails to decode or a checksum, a
+    newer build wrote it, or it names another tenant. The hold ends at the
+    first pass that can use the manifest HEAD names and finds no stale day in
+    it, or that reads a HEAD that names none. Deleting the superseded inputs
+    does not end it
+    (`the_rollup_hold_outlives_the_superseded_inputs_unreadable_manifest`). A
+    manifest from a newer build needs a build that reads it.
+  - **An unreadable HEAD.** With no superseded input to check, HEAD does
+    not decode, is of a newer version, or names another tenant or signal, or a
+    snapshot part it names cannot be read when a day has to be compared
+    (`an_undecodable_head_withholds_done_for_an_ungated_request`).
+
+  In each case the request is counted on
+  `ravel_maintain_erasure_requests_blocked_by_head`, and each pass that holds
+  it logs a WARN line, `erasure completion withheld by the rollup manifest the
+  catalog HEAD names`, whose `cause` is `stale_rollup_day` or
+  `rollup_manifest_unreadable`, or `erasure completion withheld by a catalog
+  HEAD that cannot be read`, whose `cause` is `catalog_head_unreadable`. The
+  condition costs one GET of the manifest per HEAD read
+  (`completion_reads_the_rollup_manifest_once_per_head_read`). In a pass that
+  has no superseded input to check, it also costs the one HEAD GET, and one GET
+  of each snapshot part HEAD names when the manifest lists a day in an open
+  request's scope over a judged bucket. Every request and bucket of the pass
+  shares these, and a pass with nothing pending costs none
+  (`the_rollup_condition_costs_one_head_read_a_pass_while_a_request_is_pending`).
+  A logs or spans request with no superseded input to check reads no HEAD
+  (`a_logs_request_with_no_gated_chain_reads_no_head`). A bucket
+  holding a retention tombstone is passed before HEAD is read, so it asks about
+  no day: a stale day holds a request until every bucket in its ingest-hour
+  range is retired
+  (`a_stale_day_holds_until_every_bucket_in_its_range_is_retired`). The check is
+  in the shipping maintain loop. A fold carries a named manifest forward. The
+  rollup build pass, `Catalog::build_rollups`, is the one code path that creates
+  a first one, and no server path calls it yet, so on a running deployment the
+  condition reads HEAD and holds nothing on a manifest.
+
+  The question whether HEAD names such an object is
   asked per supersession chain and per request id, as the superseded-input
   sweep's observing pass asks it, so a chain only another request's rewrite or
   a compaction superseded holds nothing. A chain the pass cannot walk to its
   end, because a generation's record is gone, names no request id, so while
   HEAD still names an object on it every pending request of the tenant and
   signal stays pending; once HEAD names none, the cut chain holds nothing.
-  When the check has to read HEAD or a HEAD-named snapshot part and cannot,
-  `.done` is withheld, and an absent HEAD names nothing. Deriving completion
+  When the check has to read HEAD, a HEAD-named snapshot part or the
+  HEAD-named rollup manifest and cannot, `.done` is withheld, and an absent
+  HEAD names nothing. Deriving completion
   from the rewrite pass's own one-hop live-record view instead would let a `.done` land
   while a snapshot still resolves an L0 input the one hop never excluded
   (ADR-0064 §4); the completion gate blocks exactly
@@ -1307,7 +1375,7 @@ marker (ADR-2993, erasure amendment):
   older than the window or is gone, at the earliest one window after a
   deleting pass first found the chain unnamed (ADR-1133). For a chain in an
   interior hour, which the superseded-input sweep reaches only on the full
-  sweep (`interior_reverify_ns`, default 6 h), that takes up to two full-sweep
+  sweep (`interior_reverify_ns`, default 6 h<!-- pin: server:--maintain-interior-reverify -->), that takes up to two full-sweep
   intervals past the chain's horizon: one to write the marker and one to
   delete once it has aged. The `.dreq` carries the subject identifier, so this
   delays the end of its retention, not only the physical delete.
@@ -1510,7 +1578,7 @@ into them. An operator with erasure obligations must budget them deliberately.
   `max(max(T_f, T_w + protection_horizon) + S + E_v, R)`, where `T_f` is
   when the fold reconciles that hour (or HEAD is rebuilt), `T_w` is the
   stale object's `last_modified`, `S` is one sweep interval (default
-  5 min), and `R` is the locked version's retain-until. For a `.done`
+  5 min<!-- pin: server:--maintain-interval-secs -->), and `R` is the locked version's retain-until. For a `.done`
   written under the HEAD conditions of the completion check in "The stages
   in detail", the HEAD that stops naming the objects the request's
   rewrites superseded is written before the `.done`, so the bound counts
@@ -1524,7 +1592,17 @@ into them. An operator with erasure obligations must budget them deliberately.
   conditions (docs/consistency-model.md, "Selective subject erasure"); for
   those the bound counted from the reconcile stands. While a legal hold
   covers catalog keys the sweep does not delete the objects it covers, and
-  they have no bound (ADR-4747 decisions (c) and (e)). The
+  they have no bound (ADR-4747 decisions (c) and (e)). While HEAD names a
+  rollup manifest the sweep cannot use (missing, a failed GET, bytes that are
+  not the ones HEAD names, a manifest that fails to decode or a checksum, one
+  a newer build wrote or one of another tenant), the sweep deletes nothing for
+  that tenant and signal, so none of these objects has a bound until the
+  manifest is readable or HEAD names another one it can read, or none. The
+  server logs each such pass as a WARN line, `maintenance: unreferenced
+  catalog object sweep pass failed`, whose `error` names the manifest and the
+  cause. Otherwise the sweep keeps the manifest and every `.rday` part it
+  lists beside what HEAD names itself, and deletes any other `.rday` or
+  `.rroot` past the same age. The
   shipped Maintain IAM policy permits that delete, with its catalog deny
   scoped to `catalog/<signal>/HEAD`; a copy of that template predating the
   narrowing denies it outright, which fails the whole `(tenant, signal)`
@@ -1613,7 +1691,9 @@ into them. An operator with erasure obligations must budget them deliberately.
   completion pass walks `c/<shard>/<hour>/` commit records and verifies the
   segment data a snapshot resolves is subject-free, and it reads HEAD and the
   `.csnap` parts HEAD names to check that the HEAD it read names no snapshot
-  entry for an object the request's rewrites superseded. The server's pass
+  entry for an object the request's rewrites superseded. When that HEAD names
+  a rollup manifest it reads the manifest too, and no `.rday` part. The
+  server's pass
   also applies the first-sight condition on the HEAD version for this check
   (ADR-4747, the fold race amendment; above, under the 72 h rewrite bound).
   It reads no `.cstat` or

@@ -20,7 +20,7 @@ use ravel_cpu_gate::CpuGateError;
 use ravel_object_store::StoreError;
 
 use crate::QueryError;
-use crate::fetcher::{FetchError, unsupported_version_message};
+use crate::fetcher::{FetchError, unsupported_value_kind_message, unsupported_version_message};
 use crate::http::json::ApiResponse;
 use crate::http::params::ParamError;
 use crate::http::tenant::AuthError;
@@ -124,6 +124,12 @@ impl From<&QueryError> for ApiError {
         if let QueryError::Fetch(FetchError::UnsupportedVersion { version, .. }) = e {
             tracing::warn!(error = %e, "query read an object outside the reader window");
             return ApiError::Unsupported(unsupported_version_message(*version));
+        }
+        // A delta series met by a sample fetch that refuses them (ADR-5698):
+        // the same 422 class, naming the kind.
+        if let QueryError::Fetch(FetchError::UnsupportedValueKind { kind, .. }) = e {
+            tracing::warn!(error = %e, "query matched a series whose value kind it does not evaluate");
+            return ApiError::Unsupported(unsupported_value_kind_message(*kind));
         }
         match e {
             QueryError::Parse(_)
@@ -263,7 +269,7 @@ fn redacted_storage_message(err: &QueryError) -> Option<&'static str> {
             // Handled in `From<QueryError>` ahead of this function: its message
             // carries the version and is not one of the fixed strings.
             // Matched only for exhaustiveness.
-            FetchError::UnsupportedVersion { .. } => None,
+            FetchError::UnsupportedVersion { .. } | FetchError::UnsupportedValueKind { .. } => None,
         },
         // An over-wide-window refusal carries only counts and is
         // safe to show; like the budget errors it is not a storage fault, so
@@ -391,6 +397,7 @@ fn from_eval_error(inner: &ravel_promql::Error, outer: &QueryError) -> ApiError 
         // refusal: the caller asks for less with a larger step. 422 "execution".
         ravel_promql::Error::TooManyPoints { .. } => ApiError::BudgetExceeded(outer.to_string()),
         ravel_promql::Error::Unsupported { .. }
+        | ravel_promql::Error::UnsupportedValueKind { .. }
         | ravel_promql::Error::AmbiguousMatch { .. }
         | ravel_promql::Error::InvalidRegex { .. }
         | ravel_promql::Error::InvalidLabelName { .. } => ApiError::Unsupported(outer.to_string()),
@@ -700,7 +707,7 @@ mod tests {
         // Newer-format-version cases, including the unsupported-version case each
         // decode fault carries in its source: retryable 503 unavailable.
         let unavailable: Vec<fn() -> QueryError> = vec![
-            || QueryError::Catalog(CatalogError::UnsupportedHeadVersion { format_version: 3 }),
+            || QueryError::Catalog(CatalogError::UnsupportedHeadVersion { format_version: 4 }),
             || {
                 QueryError::Catalog(CatalogError::SnapshotFormat(
                     SnapshotFormatError::UnsupportedVersion(2),
@@ -776,7 +783,7 @@ mod tests {
 
         let unavailable: Vec<fn() -> SnapshotFormatError> = vec![
             || SnapshotFormatError::UnsupportedVersion(2),
-            || SnapshotFormatError::UnsupportedHeadVersion(3),
+            || SnapshotFormatError::UnsupportedHeadVersion(4),
             || SnapshotFormatError::PostingsUnsupportedVersion(2),
             || SnapshotFormatError::ColumnStatsUnsupportedVersion(4),
             || SnapshotFormatError::UnsupportedLevel(2),
@@ -1458,6 +1465,13 @@ mod tests {
                 })
             },
             || {
+                QueryError::Fetch(FetchError::UnsupportedValueKind {
+                    key: LEAKY_KEY.to_string(),
+                    series_id: ravel_types::SeriesId([7; 16]),
+                    kind: ravel_segment::ValueKind::DeltaScalar,
+                })
+            },
+            || {
                 QueryError::Catalog(CatalogError::MemoryExhausted(
                     ravel_memory::MemoryExhausted {
                         requested: 4096,
@@ -1530,6 +1544,11 @@ mod tests {
                 })
             },
             || QueryError::Eval(PromErr::TooManyPoints { points: 9, max: 3 }),
+            || {
+                QueryError::Eval(PromErr::UnsupportedValueKind {
+                    value_kind: "DELTA_SCALAR",
+                })
+            },
             || {
                 QueryError::Eval(PromErr::TooComplex(
                     ravel_promql::complexity_guard::QueryTooComplex { count: 9, max: 3 },
@@ -1837,7 +1856,7 @@ mod tests {
     ///
     /// FLIP: moving `QueryError::Unsupported` into the budget arm fails its
     /// row; moving the whole `from_eval_error` 422 group with `TooManyPoints`
-    /// fails the four `Eval` rows.
+    /// fails the five `Eval` rows.
     #[test]
     fn query_shape_refusals_stay_unsupported_with_the_422_body() {
         let cases: Vec<QueryError> = vec![
@@ -1847,6 +1866,14 @@ mod tests {
             QueryError::Fetch(FetchError::UnsupportedVersion {
                 key: LEAKY_KEY.to_string(),
                 version: 9,
+            }),
+            QueryError::Fetch(FetchError::UnsupportedValueKind {
+                key: LEAKY_KEY.to_string(),
+                series_id: ravel_types::SeriesId([7; 16]),
+                kind: ravel_segment::ValueKind::DeltaScalar,
+            }),
+            QueryError::Eval(ravel_promql::Error::UnsupportedValueKind {
+                value_kind: "DELTA_SCALAR",
             }),
             QueryError::Eval(ravel_promql::Error::Unsupported {
                 construct: "x".to_string(),
@@ -1862,7 +1889,7 @@ mod tests {
                 label: "1bad".to_string(),
             }),
         ];
-        assert_eq!(cases.len(), 6);
+        assert_eq!(cases.len(), 8);
 
         let mut mismatches = Vec::new();
         for err in cases {
@@ -1878,5 +1905,32 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    /// The fetch's refusal of a delta series and the evaluator's error for a
+    /// value kind render as one response. The evaluator returns that error for
+    /// no kind today.
+    #[test]
+    fn a_delta_refusal_renders_the_same_from_fetch_and_from_evaluation() {
+        for kind in [
+            ravel_segment::ValueKind::DeltaScalar,
+            ravel_segment::ValueKind::DeltaHistogram,
+        ] {
+            let value_kind = if kind.is_histogram() {
+                "DELTA_HISTOGRAM"
+            } else {
+                "DELTA_SCALAR"
+            };
+            let fetched = QueryError::Fetch(FetchError::UnsupportedValueKind {
+                key: LEAKY_KEY.to_string(),
+                series_id: ravel_types::SeriesId([7; 16]),
+                kind,
+            });
+            let evaluated =
+                QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { value_kind });
+            let (status, body) = rendered(ApiError::from(evaluated));
+            assert_eq!(status, 422);
+            assert_eq!((status, body), rendered(ApiError::from(fetched)));
+        }
     }
 }

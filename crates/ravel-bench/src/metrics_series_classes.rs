@@ -170,7 +170,8 @@ pub struct ObjectSeries {
 pub fn object_series(bytes: &[u8]) -> Result<Vec<(u64, Vec<Key8>)>, String> {
     let limits = ReaderLimits::default();
     let location = open_from_full(bytes, limits).map_err(|e| e.to_string())?;
-    let catalog = decode_catalog_v5(&location.footer, bytes, limits).map_err(|e| e.to_string())?;
+    let catalog = decode_catalog_v5(&location.footer, location.version, bytes, limits)
+        .map_err(|e| e.to_string())?;
     catalog
         .iter()
         .map(|decoded| {

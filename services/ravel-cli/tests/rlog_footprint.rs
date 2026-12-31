@@ -184,7 +184,8 @@ fn footprint_sums_to_object_bytes() {
             &RlogConfig::default(),
         )
         .expect("FIELD_DIR");
-        let fd = ravel_logseg::field_dir::FieldDir::decode(&raw, 1 << 20).expect("decode");
+        let fd =
+            ravel_logseg::field_dir::FieldDir::decode(&raw, 1 << 20, f.version).expect("decode");
         let mut names = fixed.clone();
         for e in fd.entries() {
             let ty = match e.ty {

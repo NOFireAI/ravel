@@ -176,6 +176,7 @@ fn inputs_at(hour: u32, plans: &[Plan]) -> ([Vec<SeriesInputV3>; 2], Vec<Row>) {
                 input.push(SeriesInputV3 {
                     series_id: plan.id,
                     labels: labels(&plan.metric),
+                    value_kind: ravel_segment::ValueKind::Scalar,
                     values: SeriesValues::Scalar(half),
                 });
             }
@@ -307,7 +308,7 @@ struct DecodedPart {
 
 fn decode_part(bytes: &[u8], limits: ReaderLimits) -> DecodedPart {
     let loc = open_from_full(bytes, limits).expect("part opens under the bound's limits");
-    let series = decode_catalog_v5(&loc.footer, bytes, limits)
+    let series = decode_catalog_v5(&loc.footer, loc.version, bytes, limits)
         .expect("part decodes under the bound's limits");
     let flagged = series
         .iter()

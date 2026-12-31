@@ -14,6 +14,8 @@
 #![cfg(feature = "mcp")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/correlate.rs"]
+mod correlate_support;
 mod mcp_adversarial_common;
 
 use mcp_adversarial_common::*;
@@ -378,6 +380,21 @@ async fn every_tool(running: &ravel_server::Running, expect: &Expect) -> usize {
         "{analysis}"
     );
 
+    let (is_error, correlated) = call(
+        &client,
+        "ravel_correlate_signals",
+        json!({"trace_id": trace, "time_range": window}),
+    )
+    .await;
+    // The logs describe, the trace lookup, and the logs of the spans' service.
+    audited += 3;
+    assert_eq!(is_error, Some(false), "{correlated}");
+    assert_clean(expect, "correlate_signals", &correlated);
+    assert_eq!(
+        correlate_support::span_names(&correlated),
+        expect.span_names
+    );
+
     // One refusal per tool, each for an argument the tool checks before it
     // reads: none answers with a row or a count, and none with the other
     // tenant's data.
@@ -402,6 +419,10 @@ async fn every_tool(running: &ravel_server::Running, expect: &Expect) -> usize {
         (
             "ravel_analyze_timeseries",
             json!({"query": "m", "time_range": bad_window, "step": "10s", "op": "summary"}),
+        ),
+        (
+            "ravel_correlate_signals",
+            json!({"trace_id": trace, "time_range": bad_window}),
         ),
     ];
     for (name, arguments) in refusals {
@@ -450,6 +471,156 @@ async fn every_tool_answers_each_tenant_from_its_own_data_only() {
             );
         }
     }
+
+    running.shutdown().await.expect("server stops");
+}
+
+/// Two tenants' rules under one `rule_id`, with the same labels and different
+/// queries, so one series gives both tenants the same `alert_id`.
+const TWO_TENANT_RULES: &str = r#"{
+  "rules": [
+    {
+      "tenant": "acme",
+      "rule_id": "HighLatency",
+      "promql": "latency_seconds > 1",
+      "condition": {"type": "threshold", "op": "gt", "value": 1},
+      "labels": {"severity": "page"}
+    },
+    {
+      "tenant": "globex",
+      "rule_id": "HighLatency",
+      "promql": "latency_seconds > 1 or queue_seconds > 1",
+      "condition": {"type": "threshold", "op": "gt", "value": 1},
+      "labels": {"severity": "page"}
+    }
+  ]
+}"#;
+
+/// `ravel_correlate_signals` across two tenants whose alerts, rules and series
+/// collide. One `alert_id` in both tenants gives each its own rule's selector,
+/// exemplars, spans and logs. An `alert_id`, a trace id and a series'
+/// exemplars that only acme holds give globex nothing, and the phase that
+/// asked says what it did not find.
+///
+/// FLIP: `ServiceBackend::alert_rule` (`src/mcp/service_impl.rs`) looking the
+/// rule id up in any tenant's rules gives one of the two the other's selector.
+/// FLIP: a `tenant_hash` of `acme` for every caller, in `RavelMcp::call_tool`
+/// (`src/mcp/adapter.rs`), answers globex with acme's trace.
+#[tokio::test]
+async fn correlate_signals_answers_each_tenant_from_its_own_alerts_rules_and_exemplars() {
+    use correlate_support::{
+        HOUR_NS, LATENCY_RULE, MINUTE_NS, Seeder, hex_id, log_bodies, phase, phase_says, rules,
+        span_names, this_hour_ns,
+    };
+    use ravel_alerting::AlertState::{Firing, Resolved};
+
+    let store = memory_store();
+    let hour = this_hour_ns().await - 2 * HOUR_NS;
+    let at = hour + 30 * MINUTE_NS;
+    let episode = [
+        (hour + MINUTE_NS, Resolved),
+        (hour + 20 * MINUTE_NS, Firing),
+        (hour + 50 * MINUTE_NS, Resolved),
+    ];
+    let shared = [("service.name", "checkout"), ("route", "/pay")];
+    let quiet = [("service.name", "checkout"), ("route", "/quiet")];
+    let mut ids = Vec::new();
+    for (tenant, trace, body) in [
+        (TENANT_A, [0xaa; 16], "acme line"),
+        (TENANT_B, [0xbb; 16], "globex line"),
+    ] {
+        let seed = Seeder::new(store.as_ref(), tenant, rules(TWO_TENANT_RULES));
+        let shared_id = seed.alert(LATENCY_RULE, &shared, &episode).await;
+        let quiet_id = seed.alert(LATENCY_RULE, &quiet, &episode).await;
+        ids.push((shared_id, quiet_id));
+        seed.exemplars(&shared, &[(at, trace)]).await;
+        seed.spans(
+            "checkout",
+            &format!("{tenant}-op"),
+            &[(trace, 1, at, 1_000, false)],
+        )
+        .await;
+        seed.logs("checkout", &[(at, body, Some(trace))]).await;
+        seed.turn_on_index_trace_id().await;
+    }
+    assert_eq!(ids[0], ids[1], "both tenants hold the same alert ids");
+    let (shared_id, quiet_id) = &ids[0];
+    // Acme alone has an exemplar of the quiet series, and one more alert.
+    let acme_only = Seeder::new(store.as_ref(), TENANT_A, rules(TWO_TENANT_RULES)).starting_at(100);
+    acme_only.exemplars(&quiet, &[(at, [0xaa; 16])]).await;
+    let acme_id = acme_only
+        .alert(LATENCY_RULE, &[("route", "/acme-only")], &episode)
+        .await;
+
+    let mut config = server_config();
+    config.alerting.rules = rules(TWO_TENANT_RULES);
+    let running = start(config, store.clone()).await;
+    let tool = "ravel_correlate_signals";
+
+    for (expect, trace, foreign_trace, selector) in [
+        (
+            acme(),
+            [0xaa; 16],
+            [0xbb; 16],
+            r#"{__name__="latency_seconds",route="/pay"}"#,
+        ),
+        (
+            globex(),
+            [0xbb; 16],
+            [0xaa; 16],
+            r#"{__name__="latency_seconds",route="/pay"} or {__name__="queue_seconds",route="/pay"}"#,
+        ),
+    ] {
+        let client = connect(&running, expect.token).await;
+        let (is_error, answer) = call(&client, tool, json!({"alert_id": shared_id})).await;
+        assert_eq!(is_error, Some(false), "{answer}");
+        assert_clean(&expect, tool, &answer);
+        assert!(
+            !answer.to_string().contains(&hex_id(foreign_trace)),
+            "{answer}"
+        );
+        let exemplars = phase(&answer, "exemplars");
+        assert_eq!(exemplars["asked"]["selector"], selector);
+        assert_eq!(exemplars["found"]["trace_ids"], json!([hex_id(trace)]));
+        assert_eq!(span_names(&answer), [format!("{}-op-1", expect.marker)]);
+        assert_eq!(log_bodies(&answer), [format!("{} line", expect.marker)]);
+
+        // A trace id only the other tenant stores.
+        let (is_error, answer) =
+            call(&client, tool, json!({"trace_id": hex_id(foreign_trace)})).await;
+        assert_eq!(is_error, Some(false), "{answer}");
+        assert_clean(&expect, tool, &answer);
+        assert_eq!(phase(&answer, "traces")["status"], "empty");
+        phase_says(&answer, "traces", "no stored span has this trace id");
+        phase_says(&answer, "logs", "no span was found for the trace id");
+        assert_eq!(rows(&answer).len(), 4, "phase rows alone: {answer}");
+        client.cancel().await.expect("client stops");
+    }
+
+    let client = connect(&running, TOKEN_B).await;
+    // The same alert, whose series has an exemplar in acme alone.
+    let (is_error, answer) = call(&client, tool, json!({"alert_id": quiet_id})).await;
+    assert_eq!(is_error, Some(false), "{answer}");
+    assert_clean(&globex(), tool, &answer);
+    assert_eq!(phase(&answer, "exemplars")["status"], "empty", "{answer}");
+    phase_says(&answer, "exemplars", "no exemplar with a trace id");
+    assert!(
+        !answer.to_string().contains(&hex_id([0xaa; 16])),
+        "{answer}"
+    );
+
+    // An alert only acme has.
+    let (is_error, answer) = call(&client, tool, json!({"alert_id": acme_id})).await;
+    assert_eq!(is_error, Some(false), "{answer}");
+    assert_clean(&globex(), tool, &answer);
+    assert_eq!(phase(&answer, "resolve")["status"], "empty", "{answer}");
+    phase_says(
+        &answer,
+        "resolve",
+        "no pending, firing or resolved transition",
+    );
+    assert_eq!(rows(&answer).len(), 4, "phase rows alone: {answer}");
+    client.cancel().await.expect("client stops");
 
     running.shutdown().await.expect("server stops");
 }

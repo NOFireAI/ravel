@@ -64,6 +64,7 @@ use futures::{Stream, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use ravel_catalog::Catalog;
 use ravel_cpu_gate::MonotonicClock;
+use ravel_fleet::cluster_status::Reason;
 use ravel_fleet::query_workers::{QueryRegistryRead, QueryWorkerRecord, QueryWorkers};
 use ravel_fleet::worker_set;
 use ravel_ingest::Clock;
@@ -330,6 +331,13 @@ pub struct FragmentMetrics {
     /// `QueryWorkers`, which counts into it. Rendered under the closed
     /// `reason` label as `ravel_query_worker_record_rejects_total`.
     query_worker_record_rejects: Arc<ravel_fleet::query_workers::RecordRejectMetrics>,
+    /// [`spawn_heartbeat`] iterations whose `write_heartbeat` call returned an
+    /// error. The drain write at shutdown is not an iteration and is not
+    /// counted.
+    query_worker_heartbeat_write_failures_total: AtomicU64,
+    /// [`spawn_heartbeat`] iterations whose `registry_read` call returned an
+    /// error, which leaves the live set as it was.
+    query_worker_registry_read_failures_total: AtomicU64,
 }
 
 impl Default for FragmentMetrics {
@@ -353,6 +361,8 @@ impl Default for FragmentMetrics {
             quarantine_readmits_total: AtomicU64::new(0),
             quarantine_current: AtomicU64::new(0),
             query_worker_record_rejects: Arc::default(),
+            query_worker_heartbeat_write_failures_total: AtomicU64::new(0),
+            query_worker_registry_read_failures_total: AtomicU64::new(0),
         }
     }
 }
@@ -449,6 +459,16 @@ impl FragmentMetrics {
     /// coordinator under its map lock after every mark, readmit, and prune.
     fn set_quarantine_current(&self, current: u64) {
         self.quarantine_current.store(current, Ordering::Relaxed);
+    }
+
+    fn record_query_worker_heartbeat_write_failure(&self) {
+        self.query_worker_heartbeat_write_failures_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_query_worker_registry_read_failure(&self) {
+        self.query_worker_registry_read_failures_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one completed slice fetch's latency into the histogram.
@@ -564,6 +584,19 @@ impl FragmentMetrics {
     /// Endpoints currently quarantined (gauge; ADR-0071 amendment, decision 3).
     pub fn quarantine_current(&self) -> u64 {
         self.quarantine_current.load(Ordering::Relaxed)
+    }
+
+    /// Heartbeat loop iterations whose heartbeat write returned an error. The
+    /// failed drain write at shutdown is not counted.
+    pub fn query_worker_heartbeat_write_failures_total(&self) -> u64 {
+        self.query_worker_heartbeat_write_failures_total
+            .load(Ordering::Relaxed)
+    }
+
+    /// Heartbeat loop iterations whose registry read returned an error.
+    pub fn query_worker_registry_read_failures_total(&self) -> u64 {
+        self.query_worker_registry_read_failures_total
+            .load(Ordering::Relaxed)
     }
 
     /// The query-worker record reject counters (ADR-1918 decision 4), to hand
@@ -2496,6 +2529,9 @@ fn decode_tenant_hash(bytes: &[u8]) -> Option<TenantHash> {
 /// section 1). Dead records, drained or left behind by a panic, a kill or a
 /// node loss, are reaped by the maintain role.
 ///
+/// An iteration whose write or read returned an error adds one to the matching
+/// failure counter on `metrics`. A failed drain write is logged and not counted.
+///
 /// A zero `workers.heartbeat_interval()` is refused with
 /// [`HeartbeatSpawnError::ZeroHeartbeatInterval`] and nothing is spawned.
 pub fn spawn_heartbeat(
@@ -2504,6 +2540,7 @@ pub fn spawn_heartbeat(
     clock: Arc<dyn Clock>,
     live_workers: Arc<RwLock<Arc<Vec<QueryWorkerRecord>>>>,
     registry: tokio::sync::watch::Sender<LastRead<QueryRegistryRead>>,
+    metrics: Arc<FragmentMetrics>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<()>, HeartbeatSpawnError> {
     let interval = workers.heartbeat_interval();
@@ -2514,6 +2551,7 @@ pub fn spawn_heartbeat(
         loop {
             let now_ns = clock.now_ns();
             if let Err(err) = workers.write_heartbeat(store.as_ref(), now_ns).await {
+                metrics.record_query_worker_heartbeat_write_failure();
                 tracing::warn!(error = %err, "query worker heartbeat write failed");
             }
             match workers.registry_read(store.as_ref(), now_ns).await {
@@ -2523,8 +2561,9 @@ pub fn spawn_heartbeat(
                     registry.send_modify(|last| last.succeeded(now_ns, read));
                 }
                 Err(err) => {
+                    metrics.record_query_worker_registry_read_failure();
                     tracing::warn!(error = %err, "query worker live_set read failed; keeping prior membership");
-                    registry.send_modify(|last| last.failed(err.to_string()));
+                    registry.send_modify(|last| last.failed(Reason::StoreError, err.to_string()));
                 }
             }
             tokio::select! {
@@ -4041,6 +4080,7 @@ mod tests {
             Arc::new(FixedClock(now_ns)),
             live_workers,
             tokio::sync::watch::Sender::new(LastRead::default()),
+            Arc::new(FragmentMetrics::new()),
             stop_rx,
         )
         .expect("the default heartbeat period is non-zero");
@@ -4219,6 +4259,7 @@ mod tests {
             Arc::new(FixedClock(1_000)),
             Arc::new(RwLock::new(Arc::new(Vec::new()))),
             tokio::sync::watch::Sender::new(LastRead::default()),
+            Arc::new(FragmentMetrics::new()),
             stop_rx,
         )
         .expect_err("a zero heartbeat period must be refused");
@@ -5933,6 +5974,7 @@ iFSzkVWOOnkdu5oasgIhAJFMWNwX8xQfZBeOpm6+wokjn/GMaPeQCes2yQ3Zcyir
         series_id[..8].copy_from_slice(&(index as u64).to_be_bytes());
         pb::FetchResponse {
             frame: Some(pb::fetch_response::Frame::Series(pb::SeriesFrame {
+                temporality: pb::Temporality::Cumulative as i32,
                 series_id: series_id.to_vec(),
                 labels: vec![pb::Label {
                     name: "__name__".to_string(),

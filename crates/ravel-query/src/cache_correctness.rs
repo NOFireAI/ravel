@@ -52,7 +52,7 @@ use ravel_segment::{
 };
 use ravel_types::accounting::{AccountedOp, QueryAccounting};
 use ravel_types::logstream::log_stream_id;
-use ravel_types::{Label, LabelSet, TenantHash};
+use ravel_types::{Label, LabelSet, SeriesId, TenantHash};
 use uuid::Uuid;
 
 use crate::fetcher::FetchedHistogramSeries;
@@ -136,6 +136,7 @@ fn hist_series_v3(metric: &str, samples: Vec<HistogramSample>) -> SeriesInputV3 
     SeriesInputV3 {
         series_id,
         labels: label_set,
+        value_kind: ravel_segment::ValueKind::Histogram,
         values: SeriesValues::Histogram(samples),
     }
 }
@@ -148,6 +149,7 @@ fn scalar_series_v3(metric: &str, samples: &[(i64, f64)]) -> SeriesInputV3 {
     SeriesInputV3 {
         series_id,
         labels: label_set,
+        value_kind: ravel_segment::ValueKind::Scalar,
         values: SeriesValues::Scalar(
             samples
                 .iter()
@@ -230,7 +232,7 @@ async fn write_rseg_segment_under(tenant: TenantHash) -> (Arc<MemoryStore>, Segm
         writer_seq: 1,
         created_unix_ns: 123,
         level: SegmentLevel::L0,
-        segment_format_version: u32::from(ravel_segment::SUPPORTED_VERSIONS.newest()),
+        segment_format_version: u32::from(ravel_segment::SegmentVersion::CURRENT.number()),
         declared_column_stats: Default::default(),
     };
     (store, seg_ref)
@@ -397,6 +399,7 @@ fn hist_value_bits_eq(a: &HistogramValue, b: &HistogramValue) -> bool {
 fn soa_bits_eq(a: &FetchedSeriesSoa, b: &FetchedSeriesSoa) -> bool {
     a.series_id == b.series_id
         && a.labels == b.labels
+        && a.value_kind == b.value_kind
         && a.timestamps == b.timestamps
         && a.created_unix_ns == b.created_unix_ns
         && a.writer_epoch == b.writer_epoch
@@ -412,6 +415,7 @@ fn soa_bits_eq(a: &FetchedSeriesSoa, b: &FetchedSeriesSoa) -> bool {
 fn hist_series_bits_eq(a: &FetchedHistogramSeries, b: &FetchedHistogramSeries) -> bool {
     a.series_id == b.series_id
         && a.labels == b.labels
+        && a.value_kind == b.value_kind
         && a.timestamps == b.timestamps
         && a.created_unix_ns == b.created_unix_ns
         && a.writer_epoch == b.writer_epoch
@@ -422,6 +426,43 @@ fn hist_series_bits_eq(a: &FetchedHistogramSeries, b: &FetchedHistogramSeries) -
             .zip(b.values.iter())
             .all(|(x, y)| hist_value_bits_eq(x, y))
         && a.per_sample_priorities == b.per_sample_priorities
+}
+
+/// A cached read that lost a series' temporality is not the uncached result.
+#[test]
+fn a_run_under_the_other_temporality_is_a_different_result() {
+    let scalar = |value_kind| FetchedSeriesSoa {
+        series_id: SeriesId([1; 16]),
+        labels: LabelSet::default(),
+        timestamps: vec![1],
+        values: vec![1.0],
+        value_kind,
+        created_unix_ns: 1,
+        writer_epoch: 1,
+        writer_seq: 1,
+        per_sample_priorities: None,
+    };
+    let cumulative = scalar(ValueKind::Scalar);
+    assert!(soa_bits_eq(&cumulative, &cumulative));
+    assert!(!soa_bits_eq(&cumulative, &scalar(ValueKind::DeltaScalar)));
+
+    let histogram = |value_kind| FetchedHistogramSeries {
+        series_id: SeriesId([1; 16]),
+        labels: LabelSet::default(),
+        timestamps: Vec::new(),
+        values: Vec::new(),
+        value_kind,
+        created_unix_ns: 1,
+        writer_epoch: 1,
+        writer_seq: 1,
+        per_sample_priorities: None,
+    };
+    let cumulative = histogram(ValueKind::Histogram);
+    assert!(hist_series_bits_eq(&cumulative, &cumulative));
+    assert!(!hist_series_bits_eq(
+        &cumulative,
+        &histogram(ValueKind::DeltaHistogram)
+    ));
 }
 
 #[allow(clippy::type_complexity)]
@@ -778,9 +819,9 @@ async fn corrupted_page_hit_behind_clean_footer_fails_closed() {
         .get(&seg_ref.data_object_key, GetRange::Full)
         .await
         .expect("read whole object directly from the store");
-    let footer =
+    let (footer, version) =
         match open_from_suffix(&object.data, object.total_size, limits).expect("parse footer") {
-            FooterOutcome::Ready(loc) => loc.footer,
+            FooterOutcome::Ready(loc) => (loc.footer, loc.version),
             FooterOutcome::NeedRange { .. } => {
                 panic!("a whole-object suffix must resolve the footer directly")
             }
@@ -801,7 +842,8 @@ async fn corrupted_page_hit_behind_clean_footer_fails_closed() {
         ..(section(SECTION_SERIES_IDS).offset + section(SECTION_SERIES_IDS).len) as usize];
     let meta = &object.data[section(SECTION_SERIES_META).offset as usize
         ..(section(SECTION_SERIES_META).offset + section(SECTION_SERIES_META).len) as usize];
-    let entries = decode_catalog_v4(&footer, dict, ids, meta, limits).expect("decode catalog");
+    let entries =
+        decode_catalog_v4(&footer, version, dict, ids, meta, limits).expect("decode catalog");
     let scalar: Vec<_> = entries
         .iter()
         .filter(|e| e.entry.value_kind == ValueKind::Scalar)
