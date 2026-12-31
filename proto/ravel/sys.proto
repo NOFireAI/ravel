@@ -356,15 +356,49 @@ message WorkerHeartbeat {
   sfixed64 started_unix_ns = 3;
   // This process's clock at write time, for the 3*H staleness check on the
   // reading side (a sibling older than 3*H is treated as gone, ADR-0065
-  // decision 1).
+  // decision 1). The minimum int64 marks a worker that stopped on purpose
+  // (ADR-5812 decision 2): readers leave it out of the live set.
   sfixed64 heartbeat_unix_ns = 4;
   // blake3::keyed_hash(record_key, claim), 32 bytes (ADR-3130 decision 2).
   // record_key = blake3::derive_key("ravel maintain worker record v1",
   // file_key) for the first --maintain-key-file key. claim is built from field
   // values, not these encoded bytes: format_version (u32 BE), process_id (u64
   // BE length, then the bytes), started_unix_ns (i64 BE), heartbeat_unix_ns
-  // (i64 BE).
+  // (i64 BE). It does not cover info or info_mac.
   bytes mac = 5;
+  // What the process says about itself (ADR-5812 decision 1); unset when the
+  // writer gives none. Membership does not read it: a reader decides on the
+  // record from fields 1 to 5 and only then looks at the block, and a block it
+  // rejects leaves the record as it was.
+  WorkerInfo info = 6;
+  // blake3::keyed_hash(info_key, info_claim), 32 bytes; empty when info is
+  // unset. info_key = blake3::derive_key("ravel maintain worker info v1",
+  // file_key) for the first --maintain-key-file key; a reader accepts any of
+  // its keys. info_claim is built from field values, not these encoded bytes:
+  // this record's process_id (u64 BE length, then the bytes), started_unix_ns
+  // (i64 BE) and heartbeat_unix_ns (i64 BE), then info_version (u32 BE),
+  // build_version, mode and advertised_address (each a u64 BE length, then the
+  // bytes) and process_started_unix_ns (i64 BE). The id and both stamps tie the
+  // block to the one record it was written in.
+  bytes info_mac = 7;
+  // Field 15 stays unassigned: tests use it as the unknown field.
+}
+
+// The information block of a WorkerHeartbeat (ADR-5812 decision 1). A reader
+// rejects the block, not the record, when a string is over its cap.
+message WorkerInfo {
+  // The block's version. Readers accept exactly 1. = 1.
+  uint32 info_version = 1;
+  // The crate version of the build, at most 64 bytes.
+  string build_version = 2;
+  // "all", "gateway", "query" or "maintain", at most 16 bytes.
+  string mode = 3;
+  // Where an operator reaches the process, at most 255 bytes; empty when not
+  // set.
+  string advertised_address = 4;
+  // This process's clock when it started. Equal to started_unix_ns in a
+  // WorkerHeartbeat.
+  sfixed64 process_started_unix_ns = 5;
 }
 
 // The lifecycle state of a CompactionClaim (ADR-1029 decision 1). Two real
