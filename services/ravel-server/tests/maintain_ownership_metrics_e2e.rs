@@ -37,8 +37,7 @@ use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, 
 use uuid::Uuid;
 
 use stepped_clock::{
-    HEARTBEAT, SteppedClock, WINDOW_BEATS, pass_current, process_id, registry_current, start, step,
-    stop,
+    HEARTBEAT, SteppedClock, pass_current, process_id, registry_current, start, step, stop,
 };
 use support::{publish_segment, registered, sample_value, scrape};
 
@@ -70,8 +69,8 @@ fn maintain_config(clock: &SteppedClock, tenant: &TenantId) -> ServerConfig {
 /// `Mode::Maintain` roles, wired exactly as production spawns them, sharing
 /// one store partition, converge their `ravel_maintain_workers_live` gauge to
 /// 2 and jointly own every `(signal, shard)` unit with no double-pay, all
-/// observed through the real `/metrics` HTTP surface. One then stops, and past
-/// the liveness window the other owns every unit.
+/// observed through the real `/metrics` HTTP surface. One then stops, and from
+/// its next registry read on the other owns every unit.
 ///
 /// The first pass comes after the second heartbeat: with a pass every 400 s to
 /// 440 s, a step to 300 s makes only the heartbeats due and a step to 500 s
@@ -182,20 +181,13 @@ async fn two_maintain_workers_reach_and_report_full_ownership_on_real_metrics() 
         );
     }
 
-    // a's last heartbeat was TO_THE_PASS ago.
+    // a stops on purpose, so b's next registry read drops it (ADR-5812
+    // decision 2). The heartbeat it falls on is what is left of the interval.
     stop(a).await;
+    assert_eq!(sample_value(&scrape(&b).await, workers_live), Some(2));
     clock.advance(&store, HEARTBEAT - TO_THE_PASS).await;
-    for age in 1..=WINDOW_BEATS + 1 {
-        if age > 1 {
-            clock.advance(&store, HEARTBEAT).await;
-        }
-        registry_current(&clock, &[&b]).await;
-        assert_eq!(
-            sample_value(&scrape(&b).await, workers_live),
-            Some(if age <= WINDOW_BEATS { 2 } else { 1 }),
-            "a's record is {age} heartbeats old"
-        );
-    }
+    registry_current(&clock, &[&b]).await;
+    assert_eq!(sample_value(&scrape(&b).await, workers_live), Some(1));
     // The first pass seen here can have started earlier, over the live set with
     // a in it. The second starts after it, so over b alone.
     for _ in 0..2 {
