@@ -856,7 +856,8 @@ impl QueryWorkers {
     }
 }
 
-/// What one reap pass over `sys/query/workers/` did.
+/// What one reap pass over `sys/query/workers/`, or over
+/// [`sys/gateway/workers/`](crate::gateway_workers), did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReapPass {
     /// Keys deleted.
@@ -877,16 +878,26 @@ pub struct ReapPass {
 /// the prefix and the number of keys left undeleted, and issues no further
 /// delete.
 pub async fn reap_keys(store: &dyn ObjectStoreBackend, keys: &[String]) -> ReapPass {
+    reap_keys_under(QUERY_WORKERS_PREFIX, store, keys).await
+}
+
+/// [`reap_keys`] for the dead records of any registry prefix. `prefix` is only
+/// what the denial is logged with.
+pub(crate) async fn reap_keys_under(
+    prefix: &'static str,
+    store: &dyn ObjectStoreBackend,
+    keys: &[String],
+) -> ReapPass {
     let mut pass = ReapPass::default();
     for (index, key) in keys.iter().enumerate() {
         match store.delete(key).await {
             Ok(()) => pass.reaped += 1,
             Err(StoreError::AccessDenied(reason) | StoreError::ClockSkewed(reason)) => {
                 tracing::error!(
-                    prefix = QUERY_WORKERS_PREFIX,
+                    prefix,
                     undeleted = keys.len().saturating_sub(index),
                     error = %reason,
-                    "query_workers: the store denied deleting a dead query-worker record; \
+                    "worker registry: the store denied deleting a dead record; \
                      this reap pass issues no further delete, and the prefix grows until the \
                      reaping credential is granted s3:DeleteObject on it"
                 );
@@ -896,7 +907,7 @@ pub async fn reap_keys(store: &dyn ObjectStoreBackend, keys: &[String]) -> ReapP
             Err(err) => tracing::warn!(
                 key = %key,
                 error = %err,
-                "query_workers: reaping a dead worker record failed; retried next tick"
+                "worker registry: reaping a dead record failed; retried next tick"
             ),
         }
     }
@@ -1295,16 +1306,19 @@ mod tests {
     }
 
     /// The block keys are derived under their own context: over the same claim
-    /// bytes and file key, a MAC of a record, of this block or of a maintain
-    /// block verifies only as its own kind.
+    /// bytes and file key, a MAC of a record of any of the three registries, of
+    /// this block or of a maintain block verifies only as its own kind.
     #[test]
     fn info_macs_are_separated_from_record_and_maintain_info_macs() {
+        let maintain_info =
+            DerivedKeys::from_one(crate::worker_set::MAINTAIN_INFO_KEY_CONTEXT, &[7; 32]);
         let maintain =
-            DerivedKeys::derive(crate::worker_set::MAINTAIN_INFO_KEY_CONTEXT, &[[7; 32]])
-                .expect("one key");
+            DerivedKeys::from_one(crate::worker_set::MAINTAIN_RECORD_KEY_CONTEXT, &[7; 32]);
+        let gateway =
+            DerivedKeys::from_one(crate::gateway_workers::GATEWAY_RECORD_KEY_CONTEXT, &[7; 32]);
         let RecordKeys { keys, info } = keys();
         let claim = b"the same claim bytes";
-        let kinds = [&keys, &info, &maintain];
+        let kinds = [&keys, &info, &maintain_info, &maintain, &gateway];
         for (minted, minter) in kinds.iter().enumerate() {
             for (read, verifier) in kinds.iter().enumerate() {
                 assert_eq!(

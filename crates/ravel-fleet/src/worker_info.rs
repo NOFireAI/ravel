@@ -3,10 +3,13 @@
 //! the address an operator set for it. A query worker record (decision 3)
 //! carries no such address: it names a fragment endpoint already.
 //!
-//! The block has its own version and its own MAC, and
-//! [`worker_set`](crate::worker_set) and [`query_workers`](crate::query_workers)
-//! read it only after they have decided whether to admit the record. It
-//! describes a member and decides nothing about membership or ownership.
+//! The block has its own version. In those two records it also has its own MAC,
+//! and [`worker_set`](crate::worker_set) and
+//! [`query_workers`](crate::query_workers) read it only after they have decided
+//! whether to admit the record. It describes a member and decides nothing about
+//! membership or ownership. A gateway record (decision 4) carries the block with
+//! the address, under the record's one MAC; see
+//! [`gateway_workers`](crate::gateway_workers).
 
 use ravel_proto::sys::v1::WorkerInfo;
 
@@ -147,13 +150,13 @@ pub enum InfoBlock {
     /// The record carries no block.
     #[default]
     Absent,
-    /// The block's MAC verified under a key of the reader.
+    /// The MAC that covers the block verified under a key of the reader.
     Verified(ReportedInfo),
     /// The reader holds no key, so it checked no MAC of the record or of the
     /// block.
     Unverified(ReportedInfo),
     /// The block does not decode, has another version or a value over its cap,
-    /// or its MAC verifies under no key of the reader. The record it came in is
-    /// not rejected for it.
+    /// or its own MAC verifies under no key of the reader. The record it came in
+    /// is not rejected for it. A gateway record's block has no MAC of its own.
     Rejected,
 }

@@ -115,7 +115,7 @@ grants below are what remains deletable after that deny applies.
   indexes, see "Count indexes" below), `t/*/*/idem/*`, `t/*/*/maint/*`,
   `t/*/u/*/0001/*`, `t/*/*/del/*.dreq`, `t/*/catalog/*/snap/*`,
   `t/*/catalog/*/idx/*`, `sys/maintain/workers/*`, `sys/query/workers/*`,
-  `quarantine/t/*/*/l0/*`, and `t/*/pq/t/*`. These are the objects the
+  `sys/gateway/workers/*`, `quarantine/t/*/*/l0/*`, and `t/*/pq/t/*`. These are the objects the
   compaction, supersession, retention, erasure-request, unreferenced-catalog,
   dead-worker reap, quarantine-reaper and Parquet manifest sweeps physically
   remove, plus the unnamed-since markers (ADR-1133) under `maint/unn/` that
@@ -126,7 +126,9 @@ grants below are what remains deletable after that deny applies.
   runs on the maintain process that owns a fixed rendezvous unit (one per view
   of the maintain membership) and judges each key by its LIST
   metadata, so `MaintainList` also carries `sys/query/workers/*` and
-  `MaintainRead` does not.
+  `MaintainRead` does not. The grants on `sys/gateway/workers/*` have the same
+  shape for the same kind of reap, which no process runs yet (see "Gateway
+  process records" below).
   The catalog half of that list also needs reads, which are easy to miss
   because two of the three fail silently rather than refusing the pass:
   `MaintainRead` carries `t/*/catalog/*/HEAD` (the sweep resolves what is
@@ -554,10 +556,10 @@ in `crates/ravel-commit/tests/iam_templates.rs`: a wake delete widened to
 
 ## Control-plane keys outside the data path
 
-Twenty-one control-plane keys and prefixes are read or written by a server role or
-by Admin on its normal path. Admin reads all of them through its blanket `t/*`
-and `sys/*` reads, so its column below lists writes and deletes only. Every
-grant names the one key or prefix the calls use:
+A server role or Admin reads or writes the control-plane keys and prefixes below
+on its normal path. Admin reads the `t/*` and `sys/*` ones through its blanket
+reads, so its column lists writes and deletes only. Every grant names the one
+key or prefix the calls use:
 
 | Key | Gateway | Query | Maintain | Admin |
 |---|---|---|---|---|
@@ -575,6 +577,7 @@ grant names the one key or prefix the calls use:
 | `sys/maintain/claims/compaction/*` | | | get, put | |
 | `sys/maintain/certify/*` | | | get, delete | put, delete |
 | `sys/query/workers/*` | | list, get, put | list, delete | |
+| `sys/gateway/workers/*` | put | | list, delete | |
 | `admission/query/*` | | list, get, put | | |
 | `t/*/config` | get | get | get | put |
 | `t/*/enc` | get, put | get, put | get, put | |
@@ -699,6 +702,27 @@ with `ravel-cli gc-config set` under Admin (see
 `docs/guides/operations/deployment.md`, "The first deployment against a fresh
 bucket"). On AWS S3 each role also needs to see an absent `sys/gc` as absent
 rather than refused; see "Bootstrap keys" below.
+
+### Gateway process records: `sys/gateway/workers/*`
+
+A process that serves ingest and runs no maintenance loop will write one small
+record of its own at `sys/gateway/workers/<process_id>` (ADR-5812 decision 4).
+The templates carry its grants already. No process writes, reads or reaps the
+record yet. An operator with hand-written policies adds these three grants
+before the gateways are upgraded to the release that writes it:
+
+| Role | Action | On | Statement in the template | Without it |
+|---|---|---|---|---|
+| Gateway | `s3:PutObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `GatewayWrite` | the store refuses every write of the record, so no gateway has one |
+| Maintain | `s3:ListBucket` | the bucket, with `s3:prefix` matching `sys/gateway/workers/*` | `MaintainList` | the reap is refused at its LIST and deletes nothing, so the prefix keeps one key for every gateway process that ever ran |
+| Maintain | `s3:DeleteObject` | `arn:aws:s3:::<bucket>/sys/gateway/workers/*` | `MaintainDelete` | the LIST succeeds, and the first refused DELETE ends the pass, so the prefix grows the same way |
+
+`MaintainDelete` grants `s3:DeleteObjectVersion` with it, as on every other
+prefix it names; the reap itself names no version. The gateway role gets no
+list, get or delete on the prefix, and the maintain role no get or put: the
+reap judges a key by its LIST metadata. Admin needs no new grant, because
+`AdminList` and `AdminRead` cover `sys/*`. The record takes no part in
+maintenance ownership or in query routing, so a missing grant changes neither.
 
 ### Which credential each `ravel-cli` command takes
 
