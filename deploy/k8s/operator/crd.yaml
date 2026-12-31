@@ -30,10 +30,10 @@
                     "nullable": true,
                     "properties": {
                       "port": {
-                        "description": "Port the listener binds on 127.0.0.1, 1 to 65535. The ports the\noperator assigns to `ravel-server` listeners are refused whether or\nnot this cluster turns that listener on: 4316 (health), 4317 (gRPC),\n4318 (HTTP) and 4319 (fragment). The cluster then gets a `Degraded`\ncondition with reason `AdminListenerPortInvalid`.",
+                        "description": "Port the listener binds on 127.0.0.1, 1024 to 65535. The ports the\noperator assigns to `ravel-server` listeners are refused whether or\nnot this cluster turns that listener on: 4316 (health), 4317 (gRPC),\n4318 (HTTP) and 4319 (fragment). The cluster then gets a `Degraded`\ncondition with reason `AdminListenerPortInvalid`.",
                         "format": "uint16",
                         "maximum": 65535.0,
-                        "minimum": 1.0,
+                        "minimum": 1024.0,
                         "type": "integer"
                       }
                     },
