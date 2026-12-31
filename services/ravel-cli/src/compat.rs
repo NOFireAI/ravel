@@ -1276,8 +1276,10 @@ mod tests {
                 [(FAMILY_CATALOG_HEAD, 3, head), (FAMILY_ROLLUP, 1, rollup)]
             {
                 if resumed {
-                    let cas = activate_family(&*store, &keys(), family, version, "operator", T0);
-                    cas.await.expect("the first run's activation");
+                    // The interrupted first run: its CAS landed, its walk never ran.
+                    activate_family(&*store, &keys(), family, version, "operator", T0)
+                        .await
+                        .expect("the first run's activation");
                 }
                 let (writable, args) = (WritableVersions::current(), family_args(family, version));
                 let out = activate(store.clone(), Some(keys()), T0, writable, args).await;

@@ -2791,6 +2791,12 @@ on it when HEAD names no superseded object. That is what the rule asks for: a
 fold in flight from an older version then loses its CAS and lists again
 (`a_naming_write_makes_a_held_fold_list_again`).
 
+**The exception.** A tombstoned bucket is still not judged (residual 18). When
+retention tombstones a source bucket after a build pass listed it, a request
+acknowledged after that pass's last erasure listing can get its `.done` while
+HEAD names a rollup day built from the bucket. ADR-0118 decision (e) rule 4
+accepts the same gap.
+
 Residual 14 gains one case. A caller of `build_rollups` whose source of ids gives
 an id again in a later call can bring a version back. The function refuses a
 repeat within a call and one that equals the id HEAD carries, and detects no

@@ -1,8 +1,8 @@
 //! How a fold carries the rollup manifest of the HEAD it replaces into the
 //! HEAD it writes (ADR-0118 decision (d) rules 4, 6 and 7), and the verified
 //! create-if-absent PUT of a rollup object (rule 8). The builder
-//! (`rollup_builder`) reads the manifest, judges a day and PUTs an object with
-//! the same three functions.
+//! (`rollup_builder`) reads the manifest, lists the stored parts, judges a day
+//! and PUTs an object with the same functions.
 //!
 //! A fold only ever removes days here. It names a manifest only when the HEAD
 //! it replaces names one: the same object, or one with fewer of its days.
@@ -200,7 +200,7 @@ impl Catalog {
 
     /// Every `.rday` key under the tenant's metrics `idx/` prefix, or `None`
     /// when the store failed a page of the walk: a partial listing would report
-    /// parts it did not reach as missing. Any other error fails the fold, a
+    /// parts it did not reach as missing. Any other error ends the caller, a
     /// listed key of another tenant (ADR-0050 section 2) above all.
     pub(super) async fn list_rollup_parts(
         &self,

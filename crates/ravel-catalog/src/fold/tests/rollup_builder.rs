@@ -49,6 +49,9 @@ struct Rig {
     inner: Arc<MemoryStore>,
     faults: FaultStore<Arc<MemoryStore>>,
     by_content: bool,
+    /// The next HEAD PUT takes effect and is answered as a lost CAS, as a store
+    /// does that lost the response and retried the PUT itself.
+    lose_head_response: std::sync::atomic::AtomicBool,
     log: parking_lot::Mutex<Vec<(Op, String)>>,
     hooks: parking_lot::Mutex<Vec<(Op, &'static str, usize, Hook)>>,
 }
@@ -63,6 +66,7 @@ impl Rig {
             inner: Arc::clone(inner),
             faults: FaultStore::new(Arc::clone(inner), plan),
             by_content: false,
+            lose_head_response: Default::default(),
             log: Default::default(),
             hooks: Default::default(),
         })
@@ -77,6 +81,7 @@ impl Rig {
             inner: Arc::clone(inner),
             faults: FaultStore::new(Arc::clone(inner), FaultPlan::empty()),
             by_content: true,
+            lose_head_response: Default::default(),
             log: Default::default(),
             hooks: Default::default(),
         })
@@ -137,6 +142,10 @@ impl ObjectStoreBackend for Rig {
         opts: PutOptions,
     ) -> Result<PutOutcome, StoreError> {
         self.note(Op::Put, key).await;
+        if key.ends_with("/HEAD") && self.lose_head_response.swap(false, Ordering::SeqCst) {
+            self.inner.put(key, data, opts).await?;
+            return Err(StoreError::PreconditionFailed);
+        }
         if !self.by_content {
             return self.faults.put(key, data, opts).await;
         }
@@ -1197,6 +1206,18 @@ async fn a_pass_that_loses_every_cas_gives_up() {
     );
 }
 
+#[tokio::test]
+async fn a_naming_write_whose_response_was_lost_is_not_counted_and_not_repeated() {
+    let store = world(&[DAY_A]).await;
+    let rig = Rig::new(&store);
+    rig.lose_head_response.store(true, Ordering::SeqCst);
+    let report = pass(rig.clone(), last_hour(DAY_A), 1).await;
+    assert_eq!(report.named, [DAY_A]);
+    assert_eq!((report.head_writes, report.cost.head_puts.requests), (0, 1));
+    assert_eq!(rig.count(Op::Put, "/HEAD"), 1);
+    assert_eq!(named_days(&store).await, [DAY_A]);
+}
+
 // ---- With the fold ------------------------------------------------------------------
 
 #[tokio::test]
@@ -1327,10 +1348,10 @@ async fn a_day_past_the_retention_of_its_first_instant_is_not_named_again() {
         let report = try_pass(store, sealed, &request, &SeededRng::new(1)).await;
         report.expect("pass")
     };
-    // The day's first instant is just not past yet.
-    assert_eq!(run(store.clone(), 0).await.named, [DAY_A]);
+    assert_eq!(pass(store.clone(), sealed, 7).await.named, [DAY_A]);
 
-    // Six minutes later the skewed sample is past, and its bucket retired.
+    // Six minutes past the day's first instant the skewed sample is past the
+    // retention, and its bucket retired.
     publish_tombstone(&store, 0, early).await;
     fold_at(store.clone(), sealed, &[early]).await;
     assert_eq!(named_days(&store).await, Vec::<u32>::new());
@@ -1341,6 +1362,8 @@ async fn a_day_past_the_retention_of_its_first_instant_is_not_named_again() {
         assert_eq!(report.skipped, passed, "{past_ns}");
         assert_eq!(named_days(&store).await, Vec::<u32>::new());
     }
+    // At the first instant itself the rule does not refuse the day.
+    assert_eq!(run(store, 0).await.named, [DAY_A]);
 }
 
 /// HEAD's `retired_hours` alone, on a part that keeps its entries.
@@ -1485,10 +1508,10 @@ async fn a_first_manifest_does_not_name_a_part_the_sweep_deleted() {
         });
         let report = pass(rig.clone(), last_hour(DAY_A), 1).await;
         assert_eq!(rig.hooks_left(), 0);
-        assert_eq!(report.cost.verify_gets.requests, 1, "the part was there");
         assert_eq!(report.built, [DAY_A]);
         let missing = RollupDaySkip::PartMissing { key: key.clone() };
         assert_eq!(report.skipped, skips([(DAY_A, missing)]));
+        assert_eq!(report.cost.verify_gets.requests, 1, "the part was there");
         assert_eq!(rig.count(Op::Put, "/HEAD"), attempt as u64 - 1);
         assert_eq!(report.cost.idx_lists.requests, attempt as u64);
         assert!(head_of(&store).await.rollups.is_none());
