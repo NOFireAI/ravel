@@ -16,14 +16,14 @@ use ravel_object_store::{ObjectStoreBackend, StoreError};
 use ravel_promql::series_merge::histogram_value_to_float;
 use ravel_promql::{
     Annotations, Evaluator, FloatHistogram, HistogramSeriesData, LabelMatcher, MatchOp, PlanAnchor,
-    RangeValue, SelectorPlan, SeriesData, SeriesSource, SourceError, Value, from_ast_matchers,
-    has_or_group, matches_series, ms_to_ns, plan_selectors,
+    RangeValue, SelectorPlan, SeriesData, SeriesSource, SourceError, TemporalityRuns, Value,
+    from_ast_matchers, has_or_group, matches_series, ms_to_ns, plan_selectors, temporality_of,
 };
 use ravel_proto::queryfrag::v1 as pb;
 use ravel_segment::ReaderLimits;
 use ravel_segment::merge::{HistogramSeriesRun, RunPriorities, SeriesRun, YieldBudget};
 #[cfg(test)]
-use ravel_segment::merge::{HistogramSortKey, histogram_sort_key};
+use ravel_segment::merge::{HistogramSortKey, Temporality, histogram_sort_key};
 use ravel_types::accounting::{
     AccessIntent, AccountedOp, CostEstimate, QueryAccounting, QueryAccountingSnapshot,
 };
@@ -38,8 +38,8 @@ use crate::error::{FoldLag, QueryError};
 #[cfg(test)]
 use crate::fetcher::SamplePriority;
 use crate::fetcher::{
-    DictionaryProbeStats, FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa,
-    ReadCache, SegmentFetcher,
+    DeltaSeries, DictionaryProbeStats, FetchError, FetchStats, FetchedHistogramSeries,
+    FetchedSeriesSoa, ReadCache, SegmentFetcher,
 };
 use crate::io_shape::{IoShapeCounts, PlanClass, QueryIoShape};
 use crate::limiter::GetLimiter;
@@ -3493,6 +3493,7 @@ impl QueryEngine {
                             tenant_hash,
                             &seg_ref,
                             matchers.as_slice(),
+                            DeltaSeries::Return,
                             &accounting,
                             |mut scalar_runs, mut histogram_runs| {
                                 check_budgets()?;
@@ -5060,23 +5061,23 @@ fn describe_expr(expr: &Expr) -> String {
 
 /// The shared merge of one series' scalar runs
 /// ([`ravel_segment::merge::merge_series_runs`]), with its error as the
-/// query's.
+/// query's. Returns which of the merged samples are delta.
 fn merge_series_runs(
     runs: &[SeriesRun],
     budget: &mut YieldBudget,
     out: &mut Vec<Sample>,
-) -> Result<(), QueryError> {
+) -> Result<TemporalityRuns, QueryError> {
     Ok(ravel_segment::merge::merge_series_runs(runs, budget, out)?)
 }
 
 /// The shared merge of one series' histogram runs
 /// ([`ravel_segment::merge::merge_histogram_series_runs`]), with its error as
-/// the query's.
+/// the query's. Returns which of the merged samples are delta.
 fn merge_histogram_series_runs(
     runs: &[HistogramSeriesRun],
     budget: &mut YieldBudget,
     out: &mut Vec<ravel_segment::HistogramSample>,
-) -> Result<(), QueryError> {
+) -> Result<TemporalityRuns, QueryError> {
     Ok(ravel_segment::merge::merge_histogram_series_runs(
         runs, budget, out,
     )?)
@@ -5089,7 +5090,9 @@ fn merge_histogram_series_runs(
 /// already sorted ascending by ts and the merge emits in ts order. The
 /// max-samples budget is enforced by counting yielded samples
 /// ([`YieldBudget`]); duplicate timestamps resolve under the full total
-/// order in [`ravel_segment::merge::serves_over`]. `max_series` is enforced
+/// order in [`ravel_segment::merge::serves_over`], within one temporality: a
+/// cumulative and a delta sample at one timestamp are both kept (ADR-5698
+/// decision 5), and the series is still one entry. `max_series` is enforced
 /// incrementally, the moment a new series id would push the map past the cap
 /// (ADR-0051 S7 / S4-07), so peak map size is bounded by the cap rather than
 /// by however many distinct series the fetch actually returned.
@@ -5126,6 +5129,7 @@ pub(crate) fn merge_soa_runs(
                 timestamps: fs.timestamps,
                 values: fs.values,
                 priorities,
+                temporality: temporality_of(fs.value_kind),
             });
         }
     }
@@ -5137,8 +5141,8 @@ pub(crate) fn merge_soa_runs(
     let mut out = Vec::with_capacity(by_series.len());
     for (labels, runs) in by_series.into_values() {
         let mut samples = Vec::new();
-        merge_series_runs(&runs, &mut budget, &mut samples)?;
-        out.push(SeriesData { labels, samples });
+        let temporality = merge_series_runs(&runs, &mut budget, &mut samples)?;
+        out.push(SeriesData::with_temporality(labels, samples, temporality));
     }
     Ok(out)
 }
@@ -5177,6 +5181,7 @@ fn merge_histogram_soa_runs(
                 timestamps: fs.timestamps,
                 values: fs.values,
                 priorities,
+                temporality: temporality_of(fs.value_kind),
             });
         }
     }
@@ -5188,7 +5193,7 @@ fn merge_histogram_soa_runs(
     let mut out = Vec::with_capacity(by_series.len());
     for (labels, runs) in by_series.into_values() {
         let mut merged = Vec::new();
-        merge_histogram_series_runs(&runs, &mut budget, &mut merged)?;
+        let temporality = merge_histogram_series_runs(&runs, &mut budget, &mut merged)?;
         let samples = merged
             .into_iter()
             .map(|s| ravel_promql::HistogramSample {
@@ -5196,7 +5201,11 @@ fn merge_histogram_soa_runs(
                 value: histogram_value_to_float(&s.value),
             })
             .collect();
-        out.push(HistogramSeriesData { labels, samples });
+        out.push(HistogramSeriesData::with_temporality(
+            labels,
+            samples,
+            temporality,
+        ));
     }
     Ok(out)
 }
@@ -5268,47 +5277,45 @@ fn spans_sort_key_float(spans: &[ravel_promql::Span]) -> Vec<(i32, u32)> {
     spans.iter().map(|s| (s.offset, s.length)).collect()
 }
 
-/// Unions two ascending-`ts_ns` histogram sample lists for the same label
-/// set (both already satisfy `HistogramSeriesData::samples`'s documented
-/// ascending-sort contract, so this is a plain two-pointer merge, not a
-/// k-way heap: each input is already one cluster's fully deduped result).
-/// Every sample from both inputs survives; an exact-timestamp collision is
-/// resolved by [`float_histogram_sort_key`]'s deterministic order rather
-/// than one whole side winning.
-fn union_histogram_samples(
-    a: Vec<ravel_promql::HistogramSample>,
-    b: Vec<ravel_promql::HistogramSample>,
-) -> Vec<ravel_promql::HistogramSample> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut ai = 0usize;
-    let mut bi = 0usize;
-    while ai < a.len() && bi < b.len() {
-        match a[ai].ts_ns.cmp(&b[bi].ts_ns) {
-            std::cmp::Ordering::Less => {
-                out.push(a[ai].clone());
-                ai += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[bi].clone());
-                bi += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                let winner = if float_histogram_sort_key(&b[bi].value)
-                    > float_histogram_sort_key(&a[ai].value)
-                {
-                    b[bi].clone()
-                } else {
-                    a[ai].clone()
+/// Unions two histogram series of the same label set (both already satisfy
+/// `HistogramSeriesData::samples`'s documented order, so this is a plain
+/// two-pointer merge, not a k-way heap: each input is already one cluster's
+/// fully deduped result). Every sample from both inputs survives, except that
+/// two at one timestamp and temporality are resolved by
+/// [`float_histogram_sort_key`]'s deterministic order rather than one whole
+/// side winning.
+fn union_histogram_series(a: HistogramSeriesData, b: HistogramSeriesData) -> HistogramSeriesData {
+    let a_temporality = a.temporality().clone();
+    let b_temporality = b.temporality().clone();
+    let labels = a.labels;
+    let mut samples = Vec::with_capacity(a.samples.len() + b.samples.len());
+    let mut temporality = TemporalityRuns::cumulative();
+    let mut a = a.samples.into_iter().enumerate().peekable();
+    let mut b = b.samples.into_iter().enumerate().peekable();
+    loop {
+        let a_slot = a.peek().map(|(i, x)| (x.ts_ns, a_temporality.at(*i)));
+        let b_slot = b.peek().map(|(i, y)| (y.ts_ns, b_temporality.at(*i)));
+        let (slot, winner) = match (a_slot, b_slot) {
+            (None, None) => break,
+            (Some(x), None) => (x, a.next()),
+            (None, Some(y)) => (y, b.next()),
+            (Some(x), Some(y)) if x < y => (x, a.next()),
+            (Some(x), Some(y)) if y < x => (y, b.next()),
+            (Some(slot), Some(_)) => {
+                let (x, y) = (a.next(), b.next());
+                let key = |s: &Option<(usize, ravel_promql::HistogramSample)>| {
+                    s.as_ref().map(|(_, s)| float_histogram_sort_key(&s.value))
                 };
-                out.push(winner);
-                ai += 1;
-                bi += 1;
+                let winner = if key(&y) > key(&x) { y } else { x };
+                (slot, winner)
             }
+        };
+        if let Some((_, winner)) = winner {
+            temporality.push(samples.len(), slot.1);
+            samples.push(winner);
         }
     }
-    out.extend_from_slice(&a[ai..]);
-    out.extend_from_slice(&b[bi..]);
-    out
+    HistogramSeriesData::with_temporality(labels, samples, temporality)
 }
 
 /// Inserts `series` into `combined_histograms`, unioning with any series
@@ -5322,8 +5329,11 @@ fn insert_or_union_histogram_series(
     use std::collections::hash_map::Entry;
     match combined_histograms.entry(series.labels.clone()) {
         Entry::Occupied(mut e) => {
-            let merged = union_histogram_samples(e.get().samples.clone(), series.samples);
-            e.get_mut().samples = merged;
+            let held = std::mem::replace(
+                e.get_mut(),
+                HistogramSeriesData::cumulative(LabelSet::default(), Vec::new()),
+            );
+            e.insert(union_histogram_series(held, series));
         }
         Entry::Vacant(e) => {
             e.insert(series);
@@ -5594,10 +5604,7 @@ impl SeriesSource for MergedSource {
         Ok(pool
             .iter()
             .filter(|s| label_matchers.iter().all(|m| m.is_match(&s.labels)))
-            .map(|s| SeriesData {
-                labels: s.labels.clone(),
-                samples: s.samples[window_slice(&s.samples, |sm| sm.ts_ns, window)].to_vec(),
-            })
+            .map(|s| s.slice(window_slice(&s.samples, |sm| sm.ts_ns, window)))
             .collect())
     }
 
@@ -5615,10 +5622,7 @@ impl SeriesSource for MergedSource {
             .histogram_series
             .iter()
             .filter(|s| matches_series(matchers, &s.labels))
-            .map(|s| HistogramSeriesData {
-                labels: s.labels.clone(),
-                samples: s.samples[window_slice(&s.samples, |sm| sm.ts_ns, window)].to_vec(),
-            })
+            .map(|s| s.slice(window_slice(&s.samples, |sm| sm.ts_ns, window)))
             .collect())
     }
 
@@ -5675,6 +5679,7 @@ mod merge_tests {
     ) -> FetchedSeriesSoa {
         assert_eq!(ts.len(), vals.len());
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([series; 16]),
             labels: labels(series),
             timestamps: ts.to_vec(),
@@ -6261,10 +6266,7 @@ mod merge_tests {
         .map(|(ts_ns, value)| Sample { ts_ns, value })
         .collect();
         let source = MergedSource {
-            series: vec![SeriesData {
-                labels: labels(1),
-                samples,
-            }],
+            series: vec![SeriesData::cumulative(labels(1), samples)],
             histogram_series: Vec::new(),
             log_series: Vec::new(),
             precomputed_count: None,
@@ -6299,8 +6301,8 @@ mod merge_tests {
         ) {
             let source = MergedSource {
                 series: vec![
-                    SeriesData { labels: labels(1), samples: a.clone() },
-                    SeriesData { labels: labels(2), samples: b.clone() },
+                    SeriesData::cumulative(labels(1), a.clone()),
+                    SeriesData::cumulative(labels(2), b.clone()),
                 ],
                 histogram_series: Vec::new(),
                 log_series: Vec::new(),
@@ -6335,8 +6337,8 @@ mod merge_tests {
             let source = MergedSource {
                 series: Vec::new(),
                 histogram_series: vec![
-                    HistogramSeriesData { labels: labels(1), samples: ha.clone() },
-                    HistogramSeriesData { labels: labels(2), samples: hb.clone() },
+                    HistogramSeriesData::cumulative(labels(1), ha.clone()),
+                    HistogramSeriesData::cumulative(labels(2), hb.clone()),
                 ],
                 log_series: Vec::new(),
                 precomputed_count: None,
@@ -6721,6 +6723,7 @@ mod tests {
 
     fn soa(lbls: LabelSet, ts: &[i64]) -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([0; 16]),
             labels: lbls,
             timestamps: ts.to_vec(),
@@ -6965,6 +6968,7 @@ mod tests {
         fixture
             .iter()
             .map(|r| SeriesRun {
+                temporality: Temporality::Cumulative,
                 timestamps: r.samples.iter().map(|(ts, _)| *ts).collect(),
                 values: r.samples.iter().map(|(_, v)| *v).collect(),
                 priorities: RunPriorities::RunWide(r.prefix),
@@ -7004,6 +7008,7 @@ mod tests {
     pub(super) fn merged_run(fixture: &[FixtureRun]) -> SeriesRun {
         let (timestamps, values, column) = merged_columns(fixture);
         SeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps,
             values,
             priorities: RunPriorities::PerSample(column),
@@ -7046,6 +7051,7 @@ mod tests {
         let run_wide: Vec<FetchedSeriesSoa> = fixture
             .iter()
             .map(|r| FetchedSeriesSoa {
+                value_kind: ravel_segment::ValueKind::Scalar,
                 series_id,
                 labels: lbls.clone(),
                 timestamps: r.samples.iter().map(|(ts, _)| *ts).collect(),
@@ -7058,6 +7064,7 @@ mod tests {
             .collect();
         let (timestamps, values, column) = merged_columns(&fixture);
         let merged = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id,
             labels: lbls,
             timestamps,
@@ -7093,6 +7100,7 @@ mod tests {
     #[test]
     fn short_per_sample_priority_column_is_a_typed_error() {
         let runs = vec![SeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: vec![1, 2, 3],
             values: vec![1.0, 2.0, 3.0],
             priorities: RunPriorities::PerSample(vec![
@@ -7143,6 +7151,7 @@ mod tests {
             })
             .collect();
         let soa = FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([3; 16]),
             labels: labels(&[("__name__", "mismatch")]),
             timestamps: vec![1, 2],
@@ -7210,6 +7219,7 @@ mod histogram_merge_tests {
         seq: u64,
     ) -> HistogramSeriesRun {
         HistogramSeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: ts.to_vec(),
             values,
             priorities: RunPriorities::RunWide((created, epoch, seq)),
@@ -7343,6 +7353,7 @@ mod histogram_merge_tests {
                 let n = raw_ts.len();
                 proptest::collection::vec(histogram_strategy(), n).prop_map(move |values| {
                     HistogramSeriesRun {
+                        temporality: Temporality::Cumulative,
                         timestamps: raw_ts.clone(),
                         values,
                         priorities: RunPriorities::RunWide((created, epoch, seq)),
@@ -7490,6 +7501,7 @@ mod histogram_merge_tests {
         fixture
             .iter()
             .map(|r| HistogramSeriesRun {
+                temporality: Temporality::Cumulative,
                 timestamps: r.samples.iter().map(|(ts, _, _)| *ts).collect(),
                 values: r
                     .samples
@@ -7521,6 +7533,7 @@ mod histogram_merge_tests {
         }
         flat.sort_by_key(|(ts, _, _)| *ts);
         HistogramSeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: flat.iter().map(|(ts, _, _)| *ts).collect(),
             values: flat.iter().map(|(_, v, _)| v.clone()).collect(),
             priorities: RunPriorities::PerSample(flat.iter().map(|(_, _, p)| *p).collect()),
@@ -7571,6 +7584,7 @@ mod histogram_merge_tests {
     #[test]
     fn per_sample_priority_column_length_mismatch_is_a_typed_error() {
         let runs = vec![HistogramSeriesRun {
+            temporality: Temporality::Cumulative,
             timestamps: vec![1, 2],
             values: vec![
                 histogram_value(Some(1.0), 0.0),
@@ -7655,6 +7669,7 @@ mod histogram_source_tests {
     ) -> FetchedHistogramSeries {
         assert_eq!(ts.len(), vals.len());
         FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([series; 16]),
             labels: labels(series),
             timestamps: ts.to_vec(),
@@ -7806,10 +7821,7 @@ mod histogram_cross_cluster_union_tests {
     }
 
     fn series(samples: Vec<ravel_promql::HistogramSample>) -> HistogramSeriesData {
-        HistogramSeriesData {
-            labels: labels(),
-            samples,
-        }
+        HistogramSeriesData::cumulative(labels(), samples)
     }
 
     #[test]
@@ -7915,6 +7927,8 @@ mod histogram_cross_cluster_union_tests {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod prefetch_tests {
+    mod temporality;
+
     use ravel_catalog::{Catalog, CatalogConfig};
     use ravel_commit::publish::RetryPolicy;
     use ravel_commit::record::NewCommitRecord;
@@ -8960,10 +8974,10 @@ mod prefetch_tests {
     }
 
     /// Issue #3105: a range query's selector-cache entries are charged to the
-    /// engine's memory budget. Eight keys of about 2.5 KB each against a
+    /// engine's memory budget. Eight keys of about 2.6 KB each against a
     /// 17715-byte budget, which also holds the fetch's sample fold and its
-    /// result Vec, [`eight_offsets_fold_charge`] bytes (6505 where hashbrown's
-    /// group width is 16, 6489 where it is 8; a series with one run keeps no
+    /// result Vec, [`eight_offsets_fold_charge`] bytes (6529 where hashbrown's
+    /// group width is 16, 6513 where it is 8; a series with one run keeps no
     /// merge headroom, issue #4530), held through evaluation, since the
     /// merged series the evaluator reads are the fold's (issue #4118). While
     /// the fold absorbs, the segment
@@ -9022,23 +9036,23 @@ mod prefetch_tests {
     /// and the `prefix_ids` table of 4 32-byte slots (each plus a control byte
     /// per bucket and the group width), a prefix Vec of 4 24-byte prefixes,
     /// the label `__name__="m"` (48 bytes plus 9 of strings), and the result
-    /// Vec of one 48-byte `SeriesData`.
+    /// Vec of one 72-byte `SeriesData`.
     fn eight_offsets_fold_charge(group_width: u64) -> u64 {
         let tables = (4 * 64 + 4 + group_width) + (4 * 32 + 4 + group_width);
-        241 * 24 + 4 * 24 + tables + 4 * 24 + (48 + 9) + 48
+        241 * 24 + 4 * 24 + tables + 4 * 24 + (48 + 9) + 72
     }
 
     /// The info [`a_range_query_over_its_memory_budget_reads_per_step_and_says_so`]
     /// expects. The first refusal is the fifth key, against the fold and the
     /// four cached entries: `m` reads 141 points and each offset key 140, one
-    /// 16-byte `Sample` less, so the fold's charge plus 2505 + 3 * 2489 bytes
+    /// 16-byte `Sample` less, so the fold's charge plus 2601 + 3 * 2585 bytes
     /// are held.
     fn eight_offsets_refusal_info(group_width: u64) -> String {
-        let reserved = eight_offsets_fold_charge(group_width) + 2505 + 3 * 2489;
+        let reserved = eight_offsets_fold_charge(group_width) + 2601 + 3 * 2585;
         format!(
             "4 selector(s) read at every step instead of once per query: \
              4 refused by the query memory budget (first refusal: memory exhausted: \
-             requested 2489 bytes, {reserved} of 17715 byte limit already reserved)"
+             requested 2585 bytes, {reserved} of 17715 byte limit already reserved)"
         )
     }
 
@@ -9049,23 +9063,23 @@ mod prefetch_tests {
     /// at every step on every architecture.
     #[test]
     fn the_selector_cache_test_expects_each_group_width_s_figures() {
-        assert_eq!(eight_offsets_fold_charge(16), 6505);
-        assert_eq!(eight_offsets_fold_charge(8), 6489);
-        for (width, reserved) in [(16, 16477), (8, 16461)] {
+        assert_eq!(eight_offsets_fold_charge(16), 6529);
+        assert_eq!(eight_offsets_fold_charge(8), 6513);
+        for (width, reserved) in [(16, 16885), (8, 16869)] {
             let info = eight_offsets_refusal_info(width);
             assert!(
                 info.ends_with(&format!("{reserved} of 17715 byte limit already reserved)")),
                 "{info}"
             );
             assert!(reserved <= 17715, "the fourth key fits");
-            assert!(reserved + 2489 > 17715, "the fifth key is refused");
+            assert!(reserved + 2585 > 17715, "the fifth key is refused");
         }
     }
 
     /// Issue #3105: the engine caps a range query's selector cache at two float
     /// copies of its `max_samples` pool. With `max_samples` at the pool's own
-    /// 241 points the cap is 7712 bytes: three of the eight 2.5 KB keys fit
-    /// and five are read at every step, refused by the cap, not the budget.
+    /// 241 points the cap is 7712 bytes: two of the eight 2.6 KB keys fit
+    /// and six are read at every step, refused by the cap, not the budget.
     #[tokio::test]
     async fn a_range_query_over_its_selector_cache_cap_reads_per_step_and_says_so() {
         let config = EngineConfig {
@@ -9082,8 +9096,8 @@ mod prefetch_tests {
         assert_eq!(annotations.infos().len(), 1, "{:?}", annotations.infos());
         assert_eq!(
             annotations.infos()[0],
-            "5 selector(s) read at every step instead of once per query: \
-             5 over the per-query selector cache cap of 7712 bytes"
+            "6 selector(s) read at every step instead of once per query: \
+             6 over the per-query selector cache cap of 7712 bytes"
         );
         let (reference, _, _) = eight_offsets_range(
             EngineConfig::default(),
@@ -10745,10 +10759,7 @@ mod prefetch_tests {
             value: 7.0,
         };
         let source = MergedSource {
-            series: vec![SeriesData {
-                labels: labels("other"),
-                samples: vec![other_sample],
-            }],
+            series: vec![SeriesData::cumulative(labels("other"), vec![other_sample])],
             histogram_series: Vec::new(),
             log_series: Vec::new(),
             precomputed_count: Some(PrecomputedCount {

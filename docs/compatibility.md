@@ -104,7 +104,7 @@ public beside it; a constant marked crate-private is not public at all.
 | Maintain heartbeat, compaction claim | `sys/maintain/…` | {2}, {1} | 2, 1 | advisory | none | `ravel_fleet::worker_set::HEARTBEAT_FORMAT_VERSION`, `ravel_fleet::claim::CLAIM_FORMAT_VERSION` |
 | Alert state memo, alert lease | `t/<h>/a/…` | {1}, JSON | 1 | advisory | none | `ravel_server::alert_state_memo::ALERT_STATE_MEMO_FORMAT_VERSION` |
 | Agents HEAD and objects | `t/<h>/ag/<id>/head`, `t/<h>/ag/<id>/o/<hash>` | {1,2}, {1} | 2, 1 | C | none | `ravel_agents_core::head::FORMAT_VERSION`, `INLINE_FORMAT_VERSION`, `OBJECT_FORMAT_VERSION` |
-| Distributed-query wire protocol | network only | protocol 5, capability claims 1 | protocol 5, capability claims 1 | not persisted | none | `ravel_query::distrib::codec::PROTOCOL_VERSION`, `CAPABILITY_VERSION` |
+| Distributed-query wire protocol | network only | protocol 6, capability claims 1 | protocol 6, capability claims 1 | not persisted | none | `ravel_query::distrib::codec::PROTOCOL_VERSION`, `CAPABILITY_VERSION` |
 | Commit token | client-held | `v2:` | `v2:` | D | none | the domain string in `ravel-types` |
 | Series identity | domain `ravel-series-v1` | v1 | v1 | D | none | the domain string in `ravel-types` |
 | Local disk cache | local disk only | RVCD 3 | 3 | none, a mismatch is a miss | none | private to `ravel-cache` |
@@ -113,17 +113,26 @@ Class D encodings (commit tokens and series identity) are never activated
 through `sys/compat`; a change to one is its own ADR with per-bucket
 containment (ADR-4233 decision 8).
 
-The distributed-query wire protocol is not persisted. Within protocol 5,
-`Summary` field 7, the worker's slice report (ADR-4802), is additive: a
+The distributed-query wire protocol is not persisted. Within a protocol
+version, `Summary` field 7, the worker's slice report (ADR-4802), is additive: a
 worker built before it sends none and the coordinator reports it as not
 reported, and a coordinator built before it skips it. It rides in the
 summary frame, so its bytes count toward the coordinator's slice byte cap
 like the rest of that frame, at most 370 bytes per slice. Nothing in it is
 charged to a series, sample or memory budget or read to compute an answer.
 Peers of different protocol versions exchange no slices, since the worker
-refuses the request and the coordinator runs the slice locally (the
-`PROTOCOL_VERSION` doc in `ravel_query::distrib::codec`). The field adds no
-protocol version, so the table's row for the protocol is unchanged.
+refuses the request. Inside one cluster the coordinator then runs the slice
+locally and the answer is the same (the `PROTOCOL_VERSION` doc in
+`ravel_query::distrib::codec`). The field adds no protocol version, so the
+table's row for the protocol is unchanged.
+
+**Operator note: a protocol version change affects federated queries.** A
+coordinator cannot run a remote cluster's part of a query locally. While a
+cluster and its remote are on different protocol versions, a query federated
+between them fails with a retryable 503. For a remote with
+`skip-unavailable=true` it returns a partial result with a warning instead.
+Both end when the two clusters run the same protocol version
+(docs/guides/operations/deployment.md, "Federating to a remote cluster").
 
 ## Regimes by family
 

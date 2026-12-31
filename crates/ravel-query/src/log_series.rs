@@ -870,7 +870,7 @@ pub async fn fetch_log_series(
     Ok(LogSeriesOutput {
         series: out
             .into_iter()
-            .map(|(_, labels, samples)| SeriesData { labels, samples })
+            .map(|(_, labels, samples)| SeriesData::cumulative(labels, samples))
             .collect(),
         records_scanned,
         segments_fetched,

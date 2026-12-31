@@ -46,10 +46,11 @@ HTTP /api/v1/query, /query_range, /labels, /label/{name}/values, /series
   -> all selectors' scalar runs (plus every remote cluster's federated
      runs) folded by series id, with the result one lazy k-way merge over
      the pooled runs gives (`merge_soa_runs`: each run already ascending by
-     ts; one sample per ts, ascending; the per-series merge is
-     `ravel_segment::merge::merge_series_runs`). Duplicate timestamps (across
-     segments, within one run, and across clusters) resolve under the
-     total order in docs/catalog-and-mvcc.md, not by arrival order.
+     ts; one sample per ts and temporality, ascending; the per-series merge
+     is `ravel_segment::merge::merge_series_runs`). Duplicate timestamps
+     (across segments, within one run, and across clusters) resolve under
+     the total order in docs/catalog-and-mvcc.md, not by arrival order, and
+     only within one temporality ("Delta series in a PromQL read" below).
      max_series/max_samples are enforced over this one fold -- a
      query-wide bound, not a per-selector budget: max_series as each
      series is added, max_samples once the fold is finished, so a
@@ -2622,10 +2623,10 @@ renders are not charged, and `max_series` does not bound that merged set.
 **Samples held by a PromQL read.** The local sample prefetch folds each
 object's scalar and histogram runs into one per-series accumulator as that
 object's fetch completes (`RunFold` in `engine/sample_fold.rs`), keeping on a
-duplicate `(series, timestamp)` the sample the dedup order serves, so the
-result is the one `merge_soa_runs` gives over every object at once, whatever
-order the objects complete in. The dedup order and the merge of two held
-levels are in `crates/ravel-segment/src/merge/`, beside the merge
+duplicate `(series, timestamp, temporality)` the sample the dedup order
+serves, so the result is the one `merge_soa_runs` gives over every object at
+once, whatever order the objects complete in. The dedup order and the merge of
+two held levels are in `crates/ravel-segment/src/merge/`, beside the merge
 `merge_soa_runs` calls. Cross-selector and federation scalar runs fold
 into the same accumulator. The fold charges its containers, against the
 same budget, by capacity: each level's buffer (and each held histogram
@@ -2660,8 +2661,9 @@ under-charged, until a later shrink succeeds. `max_series` is checked as
 each series is added and `max_samples` once the fold is finished, with the
 merge's errors. The local fetch holds a batch's decoded runs under the
 batch's own reservation (above) while the fold takes them. Before it builds
-the result, finishing the fold reserves the result's series list (48 bytes
-per series) as a reservation of its own, so a query can be refused with
+the result, finishing the fold reserves the result's series list (72 bytes
+per series) as a reservation of its own, and for a series holding delta
+samples the runs that say which they are (16 bytes per run), so a query can be refused with
 `FetchMemoryExhausted` after its last batch was folded. That reservation and
 the fold's reservations move to the merged series the evaluator reads, and
 are released with them when the evaluation ends, or when the read fails; a
@@ -4010,7 +4012,8 @@ never trusting a wire key), applies the request's erasure predicates exactly
 as the local path would, and streams the decoded series runs back unmerged,
 one frame per series and segment run (f64 values as raw bit patterns, so NaN
 payloads, -0.0, and the staleness marker survive), ending with one terminal
-summary frame. The coordinator merges the runs. A slice contributes
+summary frame. A frame's `temporality` field says whether its samples are
+cumulative or delta ("Delta series in a PromQL read" below). The coordinator merges the runs. A slice contributes
 to the merge only after its summary arrives; partial frames from a failed
 attempt are discarded whole, which is what makes re-dispatch safe with no
 dedup bookkeeping. Worker membership is a heartbeat key per process with
@@ -4111,9 +4114,10 @@ reports only the in-window samples it counted and refuses nothing, so while
 one serves a pushed slice during a rolling upgrade the pushed route can answer
 a query over the sample cap that the local route refuses. Pushdown is
 metrics-only: an aggregate request on a log or span
-slice, or on a slice holding native-histogram series (which have no scalar
-count/min/max shape), is refused with `Unsupported` (with the real accounting
-already spent, never dropped) and falls back to raw fetch.
+slice, on a slice holding native-histogram series (which have no scalar
+count/min/max shape), or on a slice holding a delta series (a partial does not
+say which temporality it counted), is refused with `Unsupported` (with the
+real accounting already spent, never dropped) and falls back to raw fetch.
 
 Reachable end to end: `QueryEngine::prefetch` runs the eligibility gate,
 computes the pushdown target, and sends the resulting request live on the
@@ -4271,7 +4275,7 @@ renders it per slice under `timings.fanout` ("Stage timings (ADR-4802)").
 Older peers, both ways. A worker built before the field sends no field 7, and
 the coordinator records the report as not reported (`None`), never as zero.
 A coordinator built before the field skips it and reads field 1 as before.
-The protocol version stays 5: the repository's proto-record rule allows a new
+The field did not raise the protocol version: the repository's proto-record rule allows a new
 field with no version change when an older reader that ignores it and an
 older writer that omits it leave query answers, durability, retention and
 fencing unchanged, and nothing in the report is charged to a series, sample
@@ -4280,7 +4284,8 @@ or memory budget or read to compute an answer.
 ### The log/span coordinator merge: order-independent, no dedup
 
 The metrics coordinator merge is the order-insensitive k-way merge keyed on
-`(series_id, ts)` with the provenance tie-break already described under Flow;
+`(series_id, ts, temporality)` with the provenance tie-break already described
+under Flow;
 duplicates there are harmless and collapse. The RLOG-family and span merges
 (`merge_log_records`, `merge_spans` in `distrib/mod.rs`) differ in one decisive
 way: **they never dedup.** `docs/consistency-model.md` ("logs and spans") and
@@ -4733,19 +4738,19 @@ alerting surface's own work.
 
 ### Cross-cluster duplicate tie-break limitation
 
-The merge resolves a duplicate `(series_id, ts)` under the total order in
-docs/catalog-and-mvcc.md (created_unix_ns, writer_epoch, writer_seq,
-in-page index). Those provenance fields are meaningful only *within* one
+The merge resolves a duplicate `(series_id, ts)` of one temporality under the
+total order in docs/catalog-and-mvcc.md (created_unix_ns, writer_epoch,
+writer_seq, in-page index). Those provenance fields are meaningful only *within* one
 cluster: two clusters can mint the same `(writer_epoch, writer_seq)` for
 unrelated writes. Federation therefore assumes disjoint series identity
 across clusters: the intended deployment is region- or tenant-sharded, so
 one series lives in exactly one cluster. When the same `(series_id, ts)`
 does arrive from two clusters with different values, the winner is
 unspecified (whichever the total order happens to order first); the merge
-still emits exactly one sample per timestamp and never duplicates or
-crashes. Making a cross-cluster tie-break deterministic on value would need
-a cluster-identity component in the order, which would need its own ADR: the
-behavior above is *defined* only for
+still emits exactly one sample per timestamp and temporality and never
+duplicates or crashes. Making a cross-cluster tie-break deterministic on value
+would need a cluster-identity component in the order, which would need its own
+ADR: the behavior above is *defined* only for
 disjoint cross-cluster series identity, and this limitation is recorded both
 here and as a code comment at the merge site (`is_greater` in
 crates/ravel-segment/src/merge/runs.rs).
@@ -10283,19 +10288,95 @@ and its rejected alternatives.
 
 ## Delta value kinds are refused until they are evaluated (ADR-5698)
 
-RSEG 8 can hold delta scalar and delta histogram series. This build stores
-them and does not evaluate them. When the pushed-down matchers of a fetch
+RSEG 8 can hold delta scalar and delta histogram series. No production path
+writes one yet, and no query surface returns a delta sample or a value
+computed from one. Where the refusal happens differs by surface.
+
+### SQL `samples` and `ravel-cli export`
+
+These refuse at the fetch. When the pushed-down matchers of a sample fetch
 select a delta series in a segment, the fetch fails with
 `FetchError::UnsupportedValueKind`, naming the object, the series and the
-kind, and the HTTP layer answers 422 with a message that names the kind.
-PromQL, alert evaluation, SQL `samples`, distributed workers and
-`ravel-cli export` share this one check, so none of them returns a delta
-sample as a cumulative one. The check runs on what the matchers select, not
-on what the statement finally returns: a SQL `series_id` filter is applied
-after the fetch, so a statement can be refused for a delta series it would
-have filtered out. No production path writes a delta series yet; ADR-5698
-decision 7 states how they will be evaluated.
+kind. Every public sample fetch of `SegmentFetcher` does this; reading delta
+samples needs `DeltaSeries::Return`, which is private to `ravel-query` and
+passed by two callers, the PromQL engine's local fetch and the distributed
+worker's. The check runs on what the matchers select, not on what the
+statement finally returns: a SQL `series_id` filter is applied after the
+fetch, so a statement can be refused for a delta series it would have
+filtered out.
 
-Exemplars are outside this check. `/api/v1/query_exemplars` and the SQL
+### PromQL
+
+The PromQL engine reads delta series, tagged as such, and the evaluator
+refuses them. A selector or function fails with
+`ravel_promql::Error::UnsupportedValueKind` when a window it reads holds a
+delta sample of a matched series. The windows are the ones evaluation uses,
+left-open: the lookback window of an instant selector at each step, and
+`(t - range, t]` of a range selector. A query over a series whose delta
+samples are all outside its windows is answered. One function,
+`refuse_delta_samples` in `ravel-promql`, makes the decision for the instant
+and range selector reads, cached or not, so a query cannot reach a kernel
+with a delta sample. ADR-5698 decision 7 states how the samples will be
+evaluated.
+
+Over HTTP both refusals are the same 422, with a message that names the kind
+and nothing else.
+
+### Exemplars
+
+Exemplars are outside both checks. `/api/v1/query_exemplars` and the SQL
 `exemplars` table return an exemplar of a delta series as stored, because
 neither computes on its value.
+
+## Delta series in a PromQL read (ADR-5698 decisions 5 and 8)
+
+One series can be stored under both temporalities, when its SDK was
+reconfigured between two flushes. Each decoded run carries the value kind its
+object stores the series under.
+
+**Merge and dedup.** A sample's slot is `(series, timestamp, temporality)`.
+Two samples in one slot are duplicates, and the total order in
+docs/catalog-and-mvcc.md picks one, as it does for a cumulative series; a
+retried delta flush therefore reads as its samples once. A cumulative and a
+delta sample at one timestamp are not duplicates: they are not compared and
+both are kept. The rule is in `crates/ravel-segment/src/merge/`, in the level
+steps the streaming fold (`engine/sample_fold.rs`) is built from and in the
+k-way merge that `merge_soa_runs` and `merge_histogram_soa_runs` call. The
+union of two clusters' histograms of one label set applies it too.
+`max_samples` counts slots. `max_series` counts series, so a series with both
+temporalities counts once.
+
+**What the evaluator receives.** A series with both temporalities is one entry
+with one label set. Its samples are one vector ascending by timestamp,
+the cumulative sample before the delta one at a timestamp holding both, and
+`TemporalityRuns` names each index where the temporality changes. A series
+with no delta sample holds no run.
+
+**Two samples at one timestamp.** A window that reaches a timestamp holding a
+cumulative and a delta sample is refused today, since it holds a delta sample.
+The change that evaluates delta samples (ADR-5698 decision 7) has to define
+what an instant selector returns there. It must not leave the choice to the
+evaluator's rule for equal timestamps (`pick_sample` in
+`crates/ravel-promql/src/eval.rs` serves the largest value bits), which would
+serve whichever of an increase and a running total is larger.
+
+**The wire.** `SeriesFrame` and `HistogramFrame` carry a `temporality` field,
+which applies to every run in the frame. The worker sends one frame per series
+and segment run, so a series with both temporalities arrives as separate
+frames with one `series_id`, and the coordinator's fold makes them one series.
+A value the coordinator does not know is `CodecError::UnknownTemporality`. An
+absent field reads as cumulative. That is safe because `PROTOCOL_VERSION` 6 is
+matched exactly: a worker answers a request of any other version `Unsupported`
+before it fetches, so a frame comes only from a worker that sets the field on
+delta samples.
+
+**Shortcuts.** Two paths answer without handing the evaluator the samples a
+plain read would:
+
+- A worker asked for a partial aggregate answers `Unsupported` when the slice
+  holds a delta series, whether or not its samples are in the reduction
+  window. The coordinator then reads the raw runs, so a precomputed
+  `count_over_time` never counts a delta sample.
+- A selector-cache entry keeps the temporality of its samples, and each
+  request is checked against its own window, so a step is answered or refused
+  as its own read would be.

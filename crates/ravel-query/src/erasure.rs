@@ -685,6 +685,7 @@ mod tests {
 
     fn soa(lbls: LabelSet, samples: &[(i64, f64)]) -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([0; 16]),
             labels: lbls,
             timestamps: samples.iter().map(|(t, _)| *t).collect(),
@@ -807,6 +808,7 @@ mod tests {
     fn windowed_erasure_compacts_the_column_on_aos_and_histogram_shapes() {
         let column = priority_column(3);
         let mut aos = vec![FetchedSeries {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([0; 16]),
             labels: labels(&[("user_id", "u1")]),
             samples: vec![
@@ -839,6 +841,7 @@ mod tests {
         );
 
         let mut hist = vec![FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([0; 16]),
             labels: labels(&[("user_id", "u1")]),
             timestamps: vec![50, 120, 250],
@@ -895,6 +898,7 @@ mod tests {
         assert_eq!(scalar[0].per_sample_priorities, pinned);
 
         let mut aos = vec![FetchedSeries {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([0; 16]),
             labels: lbls.clone(),
             samples: [(50, 1.0), (150, 2.0), (300, 3.0), (300, 4.0)]
@@ -914,6 +918,7 @@ mod tests {
         assert_eq!(aos[0].per_sample_priorities, pinned);
 
         let mut hist = vec![FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([0; 16]),
             labels: lbls,
             timestamps: vec![50, 150, 300, 300],
@@ -978,6 +983,7 @@ mod tests {
     fn metrics_aos_and_histograms_follow_the_same_rule() {
         // AoS: windowed drop.
         let mut aos = vec![FetchedSeries {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([0; 16]),
             labels: labels(&[("user_id", "u1")]),
             samples: vec![
@@ -1002,6 +1008,7 @@ mod tests {
 
         // Histograms: windowless whole-series drop.
         let mut hist = vec![FetchedHistogramSeries {
+            value_kind: ravel_segment::ValueKind::Histogram,
             series_id: SeriesId([0; 16]),
             labels: labels(&[("user_id", "u1")]),
             timestamps: vec![1, 2],

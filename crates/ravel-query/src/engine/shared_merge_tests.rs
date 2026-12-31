@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use proptest::prelude::*;
 use ravel_promql::series_merge::{MergedSeries, RunValues, SourceRun, merge_series};
 use ravel_promql::{FloatHistogram, HistogramSample};
-use ravel_segment::merge::RunMergeError;
+use ravel_segment::merge::{RunMergeError, Temporality};
 use ravel_segment::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint, ValueKind};
 use ravel_types::{LabelSet, Sample, SeriesId};
 
@@ -53,6 +53,7 @@ fn run(timestamps: &[i64], values: &[f64], created: i64, epoch: u64, seq: u64) -
         timestamps: timestamps.to_vec(),
         values: values.to_vec(),
         priorities: RunPriorities::RunWide((created, epoch, seq)),
+        temporality: Temporality::Cumulative,
     }
 }
 
@@ -84,6 +85,7 @@ fn shape_c_series() -> Vec<SeriesRun> {
                     s.writer_epoch,
                     s.writer_seq,
                 ),
+                temporality: Temporality::Cumulative,
             }
         })
         .collect()
@@ -103,6 +105,7 @@ fn histogram_shape_series() -> Vec<HistogramSeriesRun> {
                     s.writer_epoch,
                     s.writer_seq,
                 ),
+                temporality: Temporality::Cumulative,
             }
         })
         .collect()
@@ -118,6 +121,7 @@ fn stale_dedup_runs(fixture: &stale_dedup::StaleDedupFixture) -> Vec<SeriesRun> 
                 timestamps: held().map(|c| c.minute * 60 * NS).collect(),
                 values: held().map(|c| f64::from_bits(c.bits)).collect(),
                 priorities: RunPriorities::RunWide((i64::from(source), 1, 1)),
+                temporality: Temporality::Cumulative,
             }
         })
         .collect()
@@ -252,6 +256,7 @@ fn fixtures() -> Vec<Fixture> {
                     fetcher_priority(100, 0),
                     fetcher_priority(200, 1),
                 ]),
+                temporality: Temporality::Cumulative,
             }],
         ),
         scalar(
@@ -423,6 +428,7 @@ fn fetched(fixture: &Fixture) -> Fetched {
         .map(|r| {
             let (prefix, per_sample_priorities) = provenance(&r.priorities);
             vec![FetchedSeriesSoa {
+                value_kind: ValueKind::Scalar,
                 series_id: SeriesId([1; 16]),
                 labels: LabelSet::default(),
                 timestamps: r.timestamps.clone(),
@@ -440,6 +446,7 @@ fn fetched(fixture: &Fixture) -> Fetched {
         .map(|r| {
             let (prefix, per_sample_priorities) = provenance(&r.priorities);
             vec![FetchedHistogramSeries {
+                value_kind: ValueKind::Histogram,
                 series_id: SeriesId([1; 16]),
                 labels: LabelSet::default(),
                 timestamps: r.timestamps.clone(),
@@ -454,19 +461,29 @@ fn fetched(fixture: &Fixture) -> Fetched {
     (scalar, histogram)
 }
 
+/// The samples of `series`, none for a kind the fixture does not hold, after
+/// checking that no temporality run was recorded for them.
+fn cumulative_samples(mut series: Vec<SeriesData>) -> Vec<Sample> {
+    let series = series.pop();
+    assert!(series.iter().all(|s| s.temporality().runs().is_empty()));
+    series.map(|s| s.samples).unwrap_or_default()
+}
+
+/// [`cumulative_samples`] for histograms.
+fn cumulative_histograms(mut series: Vec<HistogramSeriesData>) -> Vec<HistogramSample> {
+    let series = series.pop();
+    assert!(series.iter().all(|s| s.temporality().runs().is_empty()));
+    series.map(|s| s.samples).unwrap_or_default()
+}
+
 /// The engine's own merges over the fixture.
 fn engine_output(fixture: &Fixture) -> String {
     let (scalar, histogram) = fetched(fixture);
-    let samples = merge_soa_runs(scalar, usize::MAX, usize::MAX)
-        .expect("scalar merge")
-        .pop()
-        .map(|s| s.samples)
-        .unwrap_or_default();
-    let histograms = merge_histogram_soa_runs(histogram, usize::MAX, usize::MAX)
-        .expect("histogram merge")
-        .pop()
-        .map(|s| s.samples)
-        .unwrap_or_default();
+    let samples =
+        cumulative_samples(merge_soa_runs(scalar, usize::MAX, usize::MAX).expect("scalar merge"));
+    let histograms = cumulative_histograms(
+        merge_histogram_soa_runs(histogram, usize::MAX, usize::MAX).expect("histogram merge"),
+    );
     render(&fixture.name, &samples, &histograms)
 }
 
@@ -478,22 +495,18 @@ fn fold_output(fixture: &Fixture) -> String {
     for call in scalar {
         fold.absorb(call).expect("absorb");
     }
-    let samples = fold
-        .into_series(usize::MAX, &mut Vec::new())
-        .expect("finish")
-        .pop()
-        .map(|s| s.samples)
-        .unwrap_or_default();
+    let samples = cumulative_samples(
+        fold.into_series(usize::MAX, &mut Vec::new())
+            .expect("finish"),
+    );
     let mut fold = HistogramFold::new(budget, usize::MAX);
     for call in histogram {
         fold.absorb(call).expect("absorb");
     }
-    let histograms = fold
-        .into_series(usize::MAX, &mut Vec::new())
-        .expect("finish")
-        .pop()
-        .map(|s| s.samples)
-        .unwrap_or_default();
+    let histograms = cumulative_histograms(
+        fold.into_series(usize::MAX, &mut Vec::new())
+            .expect("finish"),
+    );
     render(&fixture.name, &samples, &histograms)
 }
 
@@ -649,6 +662,7 @@ proptest! {
                     timestamps,
                     values,
                     priorities,
+                    temporality: Temporality::Cumulative,
                 })
                 .collect(),
             histogram: histogram
@@ -660,6 +674,7 @@ proptest! {
                         .map(|sum| histogram_merge_tests::histogram_value(Some(sum), 0.0))
                         .collect(),
                     priorities,
+                    temporality: Temporality::Cumulative,
                 })
                 .collect(),
         };

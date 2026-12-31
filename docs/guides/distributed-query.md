@@ -547,7 +547,10 @@ consequences:
   version from 4 to 5. For the one rolling deploy onto it, version 4 and
   version 5 nodes send each other no PromQL or SQL slices, and those slices
   run coordinator-local. That deploy costs parallelism, and results do not
-  change.
+  change. The release that adds the temporality of a frame's samples moves the
+  version from 5 to 6, and a rolling deploy onto it behaves the same way
+  between version 5 and version 6 nodes. A remote cluster has no local
+  fallback: see [A degraded remote](#a-degraded-remote).
 
 ## Cross-cluster federation
 
@@ -772,13 +775,20 @@ Two failures are never skippable:
   `PROTOCOL_VERSION` answers `Unsupported` before it encodes a frame, and that
   is skippable.
 
+A remote on another protocol version is a degraded remote for every federated
+query, whatever the query reads, because this coordinator cannot run the
+remote's part locally. The query fails with a retryable 503, or continues
+without that cluster under `skip-unavailable=true`, until both clusters run the
+same version. The version moved from 4 to 5 and from 5 to 6 in two releases, so
+plan the upgrade of federated clusters close together.
+
 Federation assumes that each cluster owns a **disjoint** slice of series
 identity. The intended deployment is region- or tenant-sharded, so one series
 lives in one cluster only.
 
 If the same series and timestamp arrive from two clusters with different
-values, the merge still emits one sample per timestamp. Which cluster wins is
-unspecified, because the provenance fields that the total order tie-breaks on
+values, the merge still emits one sample per timestamp and temporality. Which
+cluster wins is unspecified, because the provenance fields that the total order tie-breaks on
 are only comparable within one cluster. The discovery endpoints have no such
 ambiguity: a series id is a canonical function of its labels, so the
 cross-cluster union is a plain set union. See

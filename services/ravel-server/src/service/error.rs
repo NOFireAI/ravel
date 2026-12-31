@@ -425,7 +425,11 @@ impl ServiceError {
             QueryError::Fetch(
                 ravel_query::FetchError::UnsupportedVersion { .. }
                 | ravel_query::FetchError::UnsupportedValueKind { .. },
-            ) => ServiceErrorKind::Unsupported,
+            )
+            // The same refusal of a delta series, met at evaluation.
+            | QueryError::Eval(ravel_promql::Error::UnsupportedValueKind { .. }) => {
+                ServiceErrorKind::Unsupported
+            }
             QueryError::DeadlineExceeded { .. } => ServiceErrorKind::Deadline,
             QueryError::SnapshotInvalidated => ServiceErrorKind::SnapshotInvalidated,
             QueryError::Eval(_) => ServiceErrorKind::Validation,
@@ -854,6 +858,12 @@ pub(crate) mod tests {
             (
                 QueryError::Eval(ravel_promql::Error::TimeOverflow),
                 ServiceErrorKind::Validation,
+            ),
+            (
+                QueryError::Eval(ravel_promql::Error::UnsupportedValueKind {
+                    value_kind: "DELTA_SCALAR",
+                }),
+                ServiceErrorKind::Unsupported,
             ),
             (
                 QueryError::CpuGate(CpuGateError::Cancelled),

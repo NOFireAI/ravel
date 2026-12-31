@@ -109,7 +109,7 @@ use crate::engine::{bytes_scanned_exceeded, merge_soa_runs};
 use crate::erasure::is_erased_span;
 use crate::error::QueryError;
 use crate::fetcher::{
-    FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa, SegmentFetcher,
+    DeltaSeries, FetchError, FetchStats, FetchedHistogramSeries, FetchedSeriesSoa, SegmentFetcher,
 };
 use crate::log_fetcher::{LogFetchError, LogQuery, LogSegmentFetcher};
 use crate::phase_accounting::{PhaseAccounting, PhaseWireByteCounter, QueryPhase};
@@ -1298,6 +1298,7 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     tenant_hash,
                     seg,
                     &matchers,
+                    DeltaSeries::Return,
                     &phase_accounting,
                 )
                 .await
@@ -1384,6 +1385,24 @@ impl<R: SegmentResolver + 'static> SeriesFetchService<R> {
                     0,
                     pb::status::Code::Unsupported,
                     "aggregation pushdown is not defined for native-histogram series".to_string(),
+                    &stats,
+                    Some(report(None)),
+                )]);
+            }
+            // A partial has no temporality, and one count over both kinds would
+            // answer for a delta sample the evaluator refuses. Declining sends
+            // the coordinator to the raw runs, which are tagged.
+            if scalar
+                .iter()
+                .flatten()
+                .any(|series| series.value_kind.is_delta())
+            {
+                return Ok(vec![summary_frame(
+                    &accounting.snapshot(),
+                    0,
+                    0,
+                    pb::status::Code::Unsupported,
+                    "aggregation pushdown is not defined for delta series".to_string(),
                     &stats,
                     Some(report(None)),
                 )]);

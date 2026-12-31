@@ -873,6 +873,7 @@ fn worker_runs(tenant_id: &TenantId) -> Vec<FetchedSeriesSoa> {
         .map(|uid| {
             let labels = label_set(uid);
             FetchedSeriesSoa {
+                value_kind: ravel_segment::ValueKind::Scalar,
                 series_id: SeriesId::compute(tenant_id, METRIC, &labels).expect("series id"),
                 labels,
                 timestamps: vec![TS_A],

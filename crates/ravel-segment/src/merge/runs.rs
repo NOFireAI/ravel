@@ -7,6 +7,7 @@ use std::collections::BinaryHeap;
 use ravel_types::Sample;
 
 use super::order::{DedupKey, serves_over};
+use super::temporality::{Temporality, TemporalityRuns};
 use crate::histogram::{HistogramCounts, HistogramSpan, HistogramValue, ResetHint};
 use crate::reader::SampleProvenance;
 use crate::writer::HistogramSample;
@@ -24,11 +25,11 @@ pub enum RunMergeError {
     TooManySamples { count: usize, max: usize },
 }
 
-/// One candidate sample for a (series, timestamp) slot, carrying the
-/// ordering tuple from ADR-0010 §5 plus the raw value, for the
-/// greatest-wins comparison in [`is_greater`]. The timestamp is the merge
-/// key and lives outside the candidate; only the fields that break a
-/// duplicate-timestamp tie are held here.
+/// One candidate sample for a (series, timestamp, temporality) slot, carrying
+/// the ordering tuple from ADR-0010 §5 plus the raw value, for the
+/// greatest-wins comparison in [`is_greater`]. The timestamp and temporality
+/// are the merge key and live outside the candidate; only the fields that
+/// break a tie within one slot are held here.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Candidate {
     pub(super) value: f64,
@@ -127,6 +128,9 @@ pub struct SeriesRun {
     /// Parallel to `timestamps`.
     pub values: Vec<f64>,
     pub priorities: RunPriorities,
+    /// Of every sample in the run: an object stores a series' run under one
+    /// value kind.
+    pub temporality: Temporality,
 }
 
 /// Counts samples as the k-way merge *yields* them (post-dedup), enforcing
@@ -153,12 +157,15 @@ impl YieldBudget {
 }
 
 /// Lazily k-way merges one series' per-segment `runs` into `out`, ascending
-/// by timestamp with one sample per timestamp. Each run is individually
-/// sorted ascending by ts (RSEG page order), so a min-heap keyed by ts
-/// suffices; there is no full sort. At each distinct timestamp every
-/// candidate across all runs (including duplicate timestamps within a run)
-/// is considered and the greatest under [`serves_over`] wins, whatever order
-/// the runs are given in. Every emitted sample is counted through `budget`.
+/// by timestamp, then cumulative before delta, with one sample per
+/// `(timestamp, temporality)`, and returns which of `out`'s samples are delta.
+/// The returned runs index into `out`, which must be empty. Each run is
+/// individually sorted ascending by ts (RSEG page order) and holds one
+/// temporality, so a min-heap keyed by both suffices; there is no full sort.
+/// At each distinct key every candidate across all runs (including duplicate
+/// timestamps within a run) is considered and the greatest under
+/// [`serves_over`] wins, whatever order the runs are given in. Every emitted
+/// sample is counted through `budget`.
 ///
 /// A candidate's priority comes from its run's [`RunPriorities`], so a
 /// run-merged run's explicit per-sample column is read per sample while a
@@ -170,30 +177,32 @@ pub fn merge_series_runs(
     runs: &[SeriesRun],
     budget: &mut YieldBudget,
     out: &mut Vec<Sample>,
-) -> Result<(), RunMergeError> {
+) -> Result<TemporalityRuns, RunMergeError> {
     // Up front, before any sample is emitted: a per-sample column that is not
     // parallel to its run fails the whole merge rather than yielding a prefix
     // of the right answer.
     for run in runs {
         run.priorities.check_len(run.timestamps.len())?;
     }
-    // Min-heap of each run's current head as (ts, run_idx); `Reverse` turns
-    // the max-heap into a min-heap so the smallest pending ts pops first.
-    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
+    // Min-heap of each run's current head as (ts, temporality, run_idx);
+    // `Reverse` turns the max-heap into a min-heap so the smallest pending key
+    // pops first.
+    let mut heap: BinaryHeap<Reverse<(i64, Temporality, usize)>> = BinaryHeap::new();
+    let mut temporality_runs = TemporalityRuns::cumulative();
     let mut cursors = vec![0usize; runs.len()];
     for (idx, run) in runs.iter().enumerate() {
         if let Some(&ts) = run.timestamps.first() {
-            heap.push(Reverse((ts, idx)));
+            heap.push(Reverse((ts, run.temporality, idx)));
         }
     }
 
-    while let Some(&Reverse((ts, _))) = heap.peek() {
-        // Gather the winner across every run head equal to `ts`, draining
+    while let Some(&Reverse((ts, temporality, _))) = heap.peek() {
+        // Gather the winner across every run head equal to this key, draining
         // each run's consecutive equal-ts streak before advancing it.
         let mut best: Option<Candidate> = None;
-        while let Some(Reverse((head_ts, idx))) = heap.pop() {
-            if head_ts != ts {
-                heap.push(Reverse((head_ts, idx)));
+        while let Some(Reverse((head_ts, head_temporality, idx))) = heap.pop() {
+            if (head_ts, head_temporality) != (ts, temporality) {
+                heap.push(Reverse((head_ts, head_temporality, idx)));
                 break;
             }
             let run = &runs[idx];
@@ -229,18 +238,19 @@ pub fn merge_series_runs(
                         next: next_ts,
                     });
                 }
-                heap.push(Reverse((next_ts, idx)));
+                heap.push(Reverse((next_ts, temporality, idx)));
             }
         }
         if let Some(candidate) = best {
             budget.count_one()?;
+            temporality_runs.push(out.len(), temporality);
             out.push(Sample {
                 ts_ns: ts,
                 value: candidate.value,
             });
         }
     }
-    Ok(())
+    Ok(temporality_runs)
 }
 
 // --- Native-histogram dedup total order ---
@@ -367,34 +377,38 @@ pub struct HistogramSeriesRun {
     /// Parallel to `timestamps`.
     pub values: Vec<HistogramValue>,
     pub priorities: RunPriorities,
+    /// Of every sample in the run, as in [`SeriesRun::temporality`].
+    pub temporality: Temporality,
 }
 
 /// Histogram counterpart to [`merge_series_runs`]: identical k-way merge
-/// shape (min-heap by ts, drain same-ts heads, pick the winner by priority and
-/// then by [`histogram_sort_key`]), yielding [`HistogramSample`]s. Priorities
-/// are read through [`RunPriorities`] per sample, exactly as on the scalar
-/// path. Like it, this panics on a run with fewer values than timestamps.
+/// shape (min-heap by ts and temporality, drain equal heads, pick the winner by
+/// priority and then by [`histogram_sort_key`]) and the same returned runs,
+/// yielding [`HistogramSample`]s. Priorities are read through
+/// [`RunPriorities`] per sample, exactly as on the scalar path. Like it, this
+/// panics on a run with fewer values than timestamps.
 pub fn merge_histogram_series_runs(
     runs: &[HistogramSeriesRun],
     budget: &mut YieldBudget,
     out: &mut Vec<HistogramSample>,
-) -> Result<(), RunMergeError> {
+) -> Result<TemporalityRuns, RunMergeError> {
     for run in runs {
         run.priorities.check_len(run.timestamps.len())?;
     }
-    let mut heap: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(i64, Temporality, usize)>> = BinaryHeap::new();
+    let mut temporality_runs = TemporalityRuns::cumulative();
     let mut cursors = vec![0usize; runs.len()];
     for (idx, run) in runs.iter().enumerate() {
         if let Some(&ts) = run.timestamps.first() {
-            heap.push(Reverse((ts, idx)));
+            heap.push(Reverse((ts, run.temporality, idx)));
         }
     }
 
-    while let Some(&Reverse((ts, _))) = heap.peek() {
+    while let Some(&Reverse((ts, temporality, _))) = heap.peek() {
         let mut best: Option<HistogramCandidate> = None;
-        while let Some(Reverse((head_ts, idx))) = heap.pop() {
-            if head_ts != ts {
-                heap.push(Reverse((head_ts, idx)));
+        while let Some(Reverse((head_ts, head_temporality, idx))) = heap.pop() {
+            if (head_ts, head_temporality) != (ts, temporality) {
+                heap.push(Reverse((head_ts, head_temporality, idx)));
                 break;
             }
             let run = &runs[idx];
@@ -424,16 +438,17 @@ pub fn merge_histogram_series_runs(
                         next: next_ts,
                     });
                 }
-                heap.push(Reverse((next_ts, idx)));
+                heap.push(Reverse((next_ts, temporality, idx)));
             }
         }
         if let Some(candidate) = best {
             budget.count_one()?;
+            temporality_runs.push(out.len(), temporality);
             out.push(HistogramSample {
                 ts_ns: ts,
                 value: candidate.value,
             });
         }
     }
-    Ok(())
+    Ok(temporality_runs)
 }

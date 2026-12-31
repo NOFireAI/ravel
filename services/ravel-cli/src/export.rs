@@ -2581,6 +2581,7 @@ mod tests {
         writer_seq: u64,
     ) -> FetchedSeriesSoa {
         FetchedSeriesSoa {
+            value_kind: ravel_segment::ValueKind::Scalar,
             series_id: SeriesId([7; 16]),
             labels: LabelSet::new(vec![ravel_types::Label {
                 name: METRIC_NAME_LABEL.to_string(),
