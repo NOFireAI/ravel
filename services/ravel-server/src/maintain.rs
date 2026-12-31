@@ -89,6 +89,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use ravel_commit::keys;
 use ravel_commit::rng::{RngSource, SystemRng};
+use ravel_fleet::gateway_workers::{GATEWAY_WORKERS_PREFIX, reap_dead_gateway_workers};
 use ravel_fleet::query_workers::{
     QUERY_WORKERS_PREFIX, ReapPass, default_liveness_window_ns, reap_dead_query_workers,
 };
@@ -2271,9 +2272,9 @@ pub enum PassScope {
     /// Everything: tenant discovery, the legal-hold refresh, retention and
     /// compaction of every owned unit, and the interval work: the shard
     /// sweeps, the idempotency-marker and catalog-object sweeps, the erasure
-    /// pass, the query-audit and alert shards, the query-worker reap, the
-    /// stalled-unit observation, the erasure and catalog-hold gauges, and the
-    /// memo snapshot write.
+    /// pass, the query-audit and alert shards, the reaps of dead query worker
+    /// and gateway records, the stalled-unit observation, the erasure and
+    /// catalog-hold gauges, and the memo snapshot write.
     Full,
     /// Tenant discovery, the legal-hold refresh, and retention and compaction
     /// of every owned unit only; none of the interval work.
@@ -2881,6 +2882,50 @@ pub async fn reap_query_worker_heartbeats(
     }
 }
 
+/// The rendezvous unit key of the one-per-deployment reap of gateway records,
+/// owned as [`QUERY_WORKER_REAP_UNIT`] is and apart from it, so the two reaps
+/// can fall to different processes.
+pub const GATEWAY_WORKER_REAP_UNIT: &[u8] = GATEWAY_WORKERS_PREFIX.as_bytes();
+
+/// Reap dead gateway process records under `sys/gateway/workers/`, if this
+/// process owns [`GATEWAY_WORKER_REAP_UNIT`] under `live_set`. Returns `None`
+/// when it does not own the unit (and then issues no store call at all), or
+/// when the listing failed.
+///
+/// The gateway role holds no list or delete grant on the prefix (ADR-5812
+/// decision 4). The horizon is twice the liveness window of a record written
+/// every `DEFAULT_HEARTBEAT_INTERVAL`, judged from LIST metadata alone, so no
+/// record is read, and a drained one is reaped by its age like any other.
+pub async fn reap_gateway_worker_records(
+    store: &dyn ObjectStoreBackend,
+    worker: &WorkerSet,
+    live_set: &[Uuid],
+    now_ns: i64,
+) -> Option<ReapPass> {
+    if !owns(GATEWAY_WORKER_REAP_UNIT, worker.process_id(), live_set) {
+        return None;
+    }
+    match reap_dead_gateway_workers(store, now_ns, default_liveness_window_ns()).await {
+        Ok(pass) => {
+            if pass.reaped > 0 {
+                tracing::info!(
+                    reaped = pass.reaped,
+                    "maintenance: reaped dead gateway process records"
+                );
+            }
+            Some(pass)
+        }
+        Err(err) => {
+            tracing::warn!(
+                prefix = GATEWAY_WORKERS_PREFIX,
+                error = %err,
+                "maintenance: gateway process record listing failed; reap retried next cycle"
+            );
+            None
+        }
+    }
+}
+
 /// One discovery cycle: re-enumerate tenants from storage, narrow by lifecycle
 /// state and the flag fallback, then run [`run_tick`] for each tenant in the
 /// result (ADR-0048 decision 3, ADR-0066 decision 6).
@@ -2892,9 +2937,9 @@ pub async fn reap_query_worker_heartbeats(
 /// falling back to an empty set. Falling back would render identically to
 /// "storage has no tenants," the exact silent failure this avoids.
 ///
-/// Before discovery the cycle runs the one-per-deployment query-worker reap
-/// ([`reap_query_worker_heartbeats`]), gated on this process owning it and
-/// judged at the caller's injected `clock`. Every tenant tick reads that same
+/// Before discovery the cycle runs the two one-per-deployment registry reaps
+/// ([`reap_query_worker_heartbeats`], [`reap_gateway_worker_records`]), each
+/// gated on this process owning it and judged at the caller's injected `clock`. Every tenant tick reads that same
 /// clock ([`run_tick_with_clock`]), so the running service passes the real
 /// [`WallClock`] and a test's clock governs every time-gated decision in the
 /// cycle.
@@ -2940,8 +2985,8 @@ pub async fn run_discovery_cycle<C: Clock + Clone + 'static>(
 
 /// [`run_discovery_cycle`] at a given [`PassScope`], publishing to `status`
 /// the units the cycle enumerated, or that its tenant listing failed. At
-/// [`PassScope::Scan`] it skips the query-worker reap, runs each tenant tick at that scope
-/// ([`run_tick_scoped`]), and leaves the gauges only the interval work feeds
+/// [`PassScope::Scan`] it skips the two registry reaps, runs each tenant tick at
+/// that scope ([`run_tick_scoped`]), and leaves the gauges only the interval work feeds
 /// at their last full pass's values
 /// ([`MaintenanceSafetyMetrics::begin_scan_cycle_scoped`]).
 #[allow(clippy::too_many_arguments)]
@@ -2963,9 +3008,11 @@ pub async fn run_discovery_cycle_scoped<C: Clock + Clone + 'static>(
     status: &MaintainStatus,
 ) -> MaintainReport {
     // Before discovery, so a failed tenant listing does not also stall the
-    // query-worker prefix.
+    // two registry prefixes. A reap that fails has only logged, so the second
+    // runs whatever the first did.
     if scope.runs_interval_work() {
         reap_query_worker_heartbeats(store, worker, live_set, clock.now_ns()).await;
+        reap_gateway_worker_records(store, worker, live_set, clock.now_ns()).await;
     }
 
     let outcome = match discover_and_restrict_by_lifecycle(store, fallback_allow).await {
@@ -20482,17 +20529,19 @@ mod alert_retention_tests {
     }
 }
 
-/// The one-per-deployment reap of dead query-worker heartbeat records under
-/// `sys/query/workers/`, which the maintain role runs because the query role
-/// holds no delete grant (ADR-0055 section 1).
+/// The one-per-deployment reaps of dead records under `sys/query/workers/` and
+/// `sys/gateway/workers/`, which the maintain role runs because the query and
+/// the gateway role hold no delete grant there (ADR-0055 section 1).
 #[cfg(test)]
 #[allow(clippy::expect_used)]
-mod query_worker_reap_tests {
+mod registry_reap_tests {
     use std::sync::atomic::AtomicU64;
 
     use bytes::Bytes;
     use parking_lot::Mutex;
+    use ravel_fleet::gateway_workers::{GatewayWorker, gateway_worker_key};
     use ravel_fleet::query_workers::{QueryWorkers, query_worker_key};
+    use ravel_fleet::worker_info::ProcessInfo;
     use ravel_maintain::owner;
     use ravel_object_store::instrument::InstrumentedStore;
     use ravel_object_store::list_all;
@@ -20763,6 +20812,144 @@ mod query_worker_reap_tests {
             "the error names the prefix and the undeleted count: {fields}"
         );
         assert_eq!(query_worker_keys(&store).await.len(), 5);
+    }
+
+    /// Write one gateway record the store reports as `age_ms` old at [`NOW_MS`].
+    async fn seed_gateway(memory: &MemoryStore, id: u128, age_ms: u64) -> String {
+        let id = Uuid::from_u128(id);
+        let writer = GatewayWorker::new(id, ProcessInfo::default(), NOW_NS, None)
+            .expect("no value over its cap");
+        memory.set_clock_ms(NOW_MS - age_ms);
+        // Its own stamp says nothing: the reap reads no record.
+        writer
+            .write_heartbeat(memory, NOW_NS)
+            .await
+            .expect("seed a gateway record");
+        memory.set_clock_ms(NOW_MS);
+        gateway_worker_key(&id)
+    }
+
+    async fn gateway_keys(store: &dyn ObjectStoreBackend) -> Vec<String> {
+        let listed = list_all(store, GATEWAY_WORKERS_PREFIX).await;
+        let listed = listed.expect("list the gateway prefix");
+        listed.into_iter().map(|meta| meta.key).collect()
+    }
+
+    /// The gateway reap runs on the owner of its own unit alone, keeps a key at
+    /// exactly 360 s and deletes one a millisecond older, with no GET.
+    #[tokio::test]
+    async fn only_the_owner_of_the_gateway_unit_reaps_past_360_s() {
+        let memory = MemoryStore::new();
+        let kept = seed_gateway(&memory, 1, 360_000).await;
+        seed_gateway(&memory, 2, 360_001).await;
+        let store = InstrumentedStore::new(memory);
+
+        let workers =
+            [1, 2].map(|id| WorkerSet::with_defaults(NOW_NS).with_process_id(Uuid::from_u128(id)));
+        let live_set = workers.each_ref().map(WorkerSet::process_id);
+        let owner_id = owner(b"sys/gateway/workers/", &live_set).expect("a non-empty live set");
+        for worker in &workers {
+            let before = store.metrics().snapshot();
+            let pass = reap_gateway_worker_records(&store, worker, &live_set, NOW_NS).await;
+            let after = store.metrics().snapshot();
+            let owns = u64::from(worker.process_id() == owner_id);
+            let want = ReapPass {
+                reaped: 1,
+                access_denied: false,
+            };
+            assert_eq!(pass, (owns == 1).then_some(want));
+            assert_eq!(after.list_calls() - before.list_calls(), owns);
+            assert_eq!(after.delete.calls - before.delete.calls, owns);
+            assert_eq!(after.get.calls, before.get.calls);
+        }
+        assert_eq!(gateway_keys(&store).await, [kept]);
+    }
+
+    /// A refused DELETE ends the gateway reap after one request, and the one
+    /// error names the gateway prefix.
+    #[tokio::test]
+    async fn a_denied_gateway_reap_issues_one_delete_and_names_its_prefix() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let memory = MemoryStore::new();
+        for id in 1..=5 {
+            seed_gateway(&memory, id, 10 * H_MS).await;
+        }
+        let store = DenyDeletes {
+            inner: memory,
+            deletes: AtomicU64::new(0),
+        };
+        let worker = WorkerSet::with_defaults(NOW_NS);
+        let captured: Arc<Mutex<Vec<(tracing::Level, String)>>> = Arc::default();
+        let subscriber = tracing_subscriber::registry().with(EventCapture(captured.clone()));
+        let pass = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            reap_gateway_worker_records(&store, &worker, &worker.solo_live_set(), NOW_NS).await
+        };
+        let want = ReapPass {
+            reaped: 0,
+            access_denied: true,
+        };
+        assert_eq!(pass, Some(want));
+        assert_eq!(store.deletes.load(Ordering::SeqCst), 1);
+        let events = captured.lock().clone();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (level, fields) = &events[0];
+        assert_eq!(*level, tracing::Level::ERROR);
+        assert!(
+            fields.contains("prefix=\"sys/gateway/workers/\"") && fields.contains("undeleted=5"),
+            "{fields}"
+        );
+        assert_eq!(gateway_keys(&store).await.len(), 5);
+    }
+
+    /// The LIST of one registry fails: the cycle still reaps the other.
+    #[tokio::test]
+    async fn a_failed_reap_of_one_registry_does_not_stop_the_other() {
+        use ravel_object_store::fault::{
+            FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault,
+        };
+
+        for failing in [QUERY_WORKERS_PREFIX, GATEWAY_WORKERS_PREFIX] {
+            let memory = MemoryStore::new();
+            memory.set_clock_ms(NOW_MS);
+            seed(&memory, NOW_MS - 10 * H_MS, NOW_MS, NOW_NS - 10 * H_NS).await;
+            seed_gateway(&memory, 1, 10 * H_MS).await;
+            let down = ScriptedFault::Transient("down".to_string());
+            let rule = Rule::new(Op::List, down).with_key_contains(failing);
+            let store = FaultStore::new(memory, FaultPlan::empty().with_rule(rule));
+
+            let worker = WorkerSet::with_defaults(0);
+            let mut memo = MaintainMemo::with_default_interval();
+            run_discovery_cycle(
+                &store,
+                None,
+                &CompactorConfig::default(),
+                &RetentionConfig::default(),
+                1,
+                &mut memo,
+                &TenantDiscoveryMetrics::default(),
+                &MaintenanceSafetyMetrics::default(),
+                &MaintenanceOwnershipMetrics::new(DEFAULT_STALLED_AFTER_INTERVALS),
+                &worker,
+                &worker.solo_live_set(),
+                &ravel_maintain::FixedClock::new(NOW_NS),
+                None,
+            )
+            .await;
+
+            assert_eq!(store.fault_count(Op::List, FaultKind::Transient), 1);
+            let left = |prefix| usize::from(prefix == failing);
+            let memory = store.inner();
+            let query = query_worker_keys(memory).await;
+            assert_eq!(query.len(), left(QUERY_WORKERS_PREFIX), "{failing} fails");
+            let gateway = gateway_keys(memory).await;
+            assert_eq!(
+                gateway.len(),
+                left(GATEWAY_WORKERS_PREFIX),
+                "{failing} fails"
+            );
+        }
     }
 }
 
