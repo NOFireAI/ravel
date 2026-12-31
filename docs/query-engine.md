@@ -3894,8 +3894,8 @@ that carries no time predicate of its own therefore returns rows outside the
 window the caller asked for. With `row_window` set, the executor inserts
 `<ts_col> >= window.start_ns AND <ts_col> < window.end_ns` directly above
 each table scan in the unoptimized logical plan, on that table's event-time
-column: `ts` for `samples` and `logs`, `start_ts` for `spans`, `ts_ns` for
-`alerts` and `audit`. The rewrite happens before optimization, where the
+column: `ts` for `samples`, `logs` and `exemplars`, `start_ts` for `spans`,
+`ts_ns` for `alerts` and `audit`. The rewrite happens before optimization, where the
 scan carries no projection, so the column is always in scope, and `Filter`
 preserves the schema, so the result schema is unchanged. The rewrite runs
 inside the attempt, so it survives the snapshot retry. A Parquet table has no
@@ -9856,6 +9856,20 @@ fetcher cache.
   value, so the refusal in
   [Delta value kinds](#delta-value-kinds-are-refused-until-they-are-evaluated-adr-5698)
   does not apply.
+- **A Parquet table of the name refuses the statement.** A tenant could create
+  a Parquet table called `exemplars` before the signal table existed. On an
+  executor with Parquet sources, which the server always installs, a statement
+  that names `exemplars` first looks for a live one, with or without a
+  credential profile file. The look-up is one LIST, and one GET of the newest
+  manifest when the name has versions, charged to the `resolve` phase. A live
+  table refuses the statement with an HTTP 400 or `INVALID_ARGUMENT` that says
+  `DROP TABLE exemplars` frees the name, and neither table is read. A look-up
+  that fails fails the statement with the store's error. A Flight ticket that
+  pins a Parquet table called `exemplars` is refused at `DoGet`.
+- **A vanished segment.** Segments are read while batches are emitted, so the
+  [retry rule](consistency-model.md) shows both of its halves here: a segment
+  gone before the first batch is answered by one new resolve and one retry, and
+  one gone after it by `SnapshotInvalidated`.
 
 A 32-digit hex string literal compared with `exemplars.trace_id` is rewritten to
 binary, as for `spans`; a comparison with `span_id` takes a binary literal,

@@ -22,6 +22,9 @@
 #![cfg(feature = "flight-sql")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/parquet_exemplars.rs"]
+mod parquet_exemplars;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -339,6 +342,29 @@ async fn publish_alert_segment(
 
 fn sql_state(store: Arc<dyn ObjectStoreBackend>, tokens: HashMap<String, TenantId>) -> SqlState {
     sql_state_with_shards(store, tokens, 1)
+}
+
+/// [`sql_state`] whose executor also reads Parquet tables through `sources`.
+fn sql_state_with_parquet(
+    store: Arc<dyn ObjectStoreBackend>,
+    tokens: HashMap<String, TenantId>,
+    sources: ravel_sql::ParquetSources,
+) -> SqlState {
+    let state = sql_state(Arc::clone(&store), tokens);
+    let catalog =
+        Arc::new(Catalog::new(Arc::clone(&store), CatalogConfig::default()).expect("catalog"));
+    let executor = SqlExecutor::new(
+        catalog,
+        SegmentFetcher::new(store.clone()),
+        LogSegmentFetcher::new(store.clone()),
+        ravel_sql::SpanSegmentFetcher::new(store),
+        SqlConfig::default(),
+        1 << 30,
+    );
+    SqlState {
+        executor: Arc::new(executor.with_parquet_sources(sources)),
+        ..state
+    }
 }
 
 /// [`sql_state`] over a catalog that resolves `shard_count` shards. The default
@@ -736,18 +762,18 @@ async fn a_flight_sql_alerts_query_returns_the_published_rows() {
     server.stop().await;
 }
 
-/// Flight SQL reads the `exemplars` table (ADR-5697 decision 5), with the hex
-/// trace id literal the HTTP surface takes. The other exemplar carries no
-/// trace id, so the filter is what leaves one row of two.
-#[tokio::test]
-async fn a_flight_sql_exemplars_query_returns_the_stored_exemplar() {
-    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
-    let tenant = TenantId::new("acme".to_string());
+/// Publish one metrics segment of `tenant`, the series `latency` with one
+/// exemplar per `(ts_ns, trace_id)`.
+async fn publish_exemplars(
+    store: &dyn ObjectStoreBackend,
+    tenant: &TenantId,
+    exemplars: &[(i64, [u8; 16])],
+) {
     let tenant_hash = tenant.hash();
     let labels = labels_for("latency");
-    let series_id = SeriesId::compute(&tenant, "latency", &labels).expect("series id");
+    let series_id = SeriesId::compute(tenant, "latency", &labels).expect("series id");
     let writer_id = Uuid::from_u128(4_000);
-    let exemplar = |ts_ns, trace_id| ravel_segment::ExemplarInput {
+    let exemplar = |&(ts_ns, trace_id)| ravel_segment::ExemplarInput {
         series_id,
         ts_ns,
         value: 0.5,
@@ -776,7 +802,7 @@ async fn a_flight_sql_exemplars_query_returns_the_stored_exemplar() {
             min_ingest_ts_ns: 0,
             max_ingest_ts_ns: 0,
         },
-        vec![exemplar(110, [0xAA; 16]), exemplar(120, [0; 16])],
+        exemplars.iter().map(exemplar).collect(),
     )
     .expect("write segment");
     let rec = record::build(NewCommitRecord {
@@ -804,9 +830,174 @@ async fn a_flight_sql_exemplars_query_returns_the_stored_exemplar() {
         .put(&data_key, written.bytes, PutOptions::default())
         .await
         .expect("put data object");
-    publish::publish(store.as_ref(), &rec, &RetryPolicy::default())
+    publish::publish(store, &rec, &RetryPolicy::default())
         .await
         .expect("publish");
+}
+
+/// The rows and column names of `query` through `GetFlightInfo` and `DoGet`.
+async fn flight_rows(
+    client: &mut FlightServiceClient<tonic::transport::Channel>,
+    query: &str,
+) -> (usize, Vec<String>) {
+    let command = CommandStatementQuery {
+        query: query.to_string(),
+        transaction_id: None,
+    };
+    let info = client
+        .get_flight_info(authed(descriptor(&command), "acme-token"))
+        .await
+        .expect("flight info")
+        .into_inner();
+    let ticket = info
+        .endpoint
+        .first()
+        .expect("one endpoint")
+        .ticket
+        .clone()
+        .expect("a ticket");
+    let stream = client
+        .do_get(authed(ticket, "acme-token"))
+        .await
+        .expect("do get")
+        .into_inner();
+    decode(stream).await.expect("decode")
+}
+
+/// Flight SQL joins the stored exemplars with the spans of their traces. Of the
+/// two exemplars one names the trace that the two spans belong to.
+#[tokio::test]
+async fn a_flight_sql_join_of_exemplars_and_spans_returns_the_traces_spans() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    // The trace `publish_span_segment` writes.
+    publish_exemplars(
+        store.as_ref(),
+        &tenant,
+        &[(110, [0xAB; 16]), (120, [0xCD; 16])],
+    )
+    .await;
+    let ok = ravel_rspan::StatusCode::Ok;
+    let spans = [("api", "GET /", 100, 10, ok), ("db", "SELECT", 102, 5, ok)];
+    publish_span_segment(store.as_ref(), &tenant, &spans).await;
+
+    let state = sql_state(store, HashMap::from([("acme-token".to_string(), tenant)]));
+    let server = FlightServer::start(&state).await;
+    let mut client = server.client().await;
+    for (predicate, expected_rows) in [("", 2), ("WHERE s.name = 'SELECT'", 1)] {
+        let query = format!(
+            "SELECT e.value, s.name FROM exemplars e JOIN spans s ON e.trace_id = s.trace_id \
+             {predicate}"
+        );
+        let (rows, columns) = flight_rows(&mut client, &query).await;
+        assert_eq!(rows, expected_rows, "{query}");
+        assert_eq!(columns, ["value", "name"]);
+    }
+    server.stop().await;
+}
+
+/// The Flight SQL half of the refusal `tests/sql_exemplars.rs` pins over HTTP:
+/// `GetFlightInfo` answers `INVALID_ARGUMENT` for one LIST and one GET, reads
+/// neither table, and serves the signal table after the drop. A look-up the
+/// store fails is the store's error.
+///
+/// FLIP: without the look-up in `resolve_parquet_target` the first
+/// `GetFlightInfo` answers a ticket over the signal table; with a look-up that
+/// ignores its own store error the last one does.
+#[tokio::test]
+async fn a_parquet_table_named_exemplars_is_refused_and_never_read() {
+    use ravel_object_store::fault::{FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault};
+
+    let counted = parquet_exemplars::counted_store();
+    let lake = parquet_exemplars::counted_store();
+    let store: Arc<dyn ObjectStoreBackend> = counted.clone();
+    let tenant = TenantId::new("acme".to_string());
+    publish_exemplars(
+        store.as_ref(),
+        &tenant,
+        &[(110, [0xAB; 16]), (120, [0xCD; 16])],
+    )
+    .await;
+    parquet_exemplars::create_table(store.as_ref(), &lake, &tenant.hash(), NOW_NS).await;
+    let state = |store: &Arc<dyn ObjectStoreBackend>| {
+        let sources = parquet_exemplars::sources(store, Some(&lake));
+        sql_state_with_parquet(
+            Arc::clone(store),
+            HashMap::from([
+                ("acme-token".to_string(), tenant.clone()),
+                ("globex-token".to_string(), TenantId::new("globex")),
+            ]),
+            sources,
+        )
+    };
+    let server = FlightServer::start(&state(&store)).await;
+    let mut client = server.client().await;
+    let command = |query: &str| {
+        descriptor(&CommandStatementQuery {
+            query: query.to_string(),
+            transaction_id: None,
+        })
+    };
+    let lake_reads = parquet_exemplars::reads(&lake);
+    for statement in parquet_exemplars::NAMING_STATEMENTS {
+        let (lists, gets, heads) = parquet_exemplars::reads(&counted);
+        let status = client
+            .get_flight_info(authed(command(statement), "acme-token"))
+            .await
+            .expect_err("refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        assert_eq!(status.message(), parquet_exemplars::NAME_TAKEN);
+        assert_eq!(
+            parquet_exemplars::reads(&counted),
+            (lists + 1, gets + 1, heads),
+            "the look-up and nothing after it: {statement}"
+        );
+    }
+    assert_eq!(parquet_exemplars::reads(&lake), lake_reads);
+    const COUNT: &str = "SELECT count(*) FROM exemplars";
+    client
+        .get_flight_info(authed(command(COUNT), "globex-token"))
+        .await
+        .expect("another tenant's name is free");
+
+    parquet_exemplars::drop_table(store.as_ref(), &tenant.hash(), NOW_NS).await;
+    let (rows, _) = flight_rows(&mut client, "SELECT ts FROM exemplars").await;
+    assert_eq!(rows, 2, "the signal table");
+    assert_eq!(parquet_exemplars::reads(&lake), lake_reads);
+    server.stop().await;
+
+    let faults = Arc::new(FaultStore::new(
+        Arc::clone(&counted),
+        FaultPlan::empty().with_rule(
+            Rule::new(Op::List, ScriptedFault::Permanent("raw text".to_string()))
+                .with_key_contains(parquet_exemplars::MANIFESTS),
+        ),
+    ));
+    let faulted: Arc<dyn ObjectStoreBackend> = faults.clone();
+    let server = FlightServer::start(&state(&faulted)).await;
+    let mut client = server.client().await;
+    let status = client
+        .get_flight_info(authed(command(COUNT), "acme-token"))
+        .await
+        .expect_err("the look-up failed");
+    assert_eq!(faults.fault_count(Op::List, FaultKind::Permanent), 1);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    server.stop().await;
+}
+
+/// Flight SQL reads the `exemplars` table (ADR-5697 decision 5), with the hex
+/// trace id literal the HTTP surface takes. The other exemplar carries no
+/// trace id, so the filter is what leaves one row of two.
+#[tokio::test]
+async fn a_flight_sql_exemplars_query_returns_the_stored_exemplar() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let tenant = TenantId::new("acme".to_string());
+    publish_exemplars(
+        store.as_ref(),
+        &tenant,
+        &[(110, [0xAA; 16]), (120, [0; 16])],
+    )
+    .await;
 
     let state = sql_state(store, HashMap::from([("acme-token".to_string(), tenant)]));
     let server = FlightServer::start(&state).await;
@@ -821,28 +1012,7 @@ async fn a_flight_sql_exemplars_query_returns_the_stored_exemplar() {
             1,
         ),
     ] {
-        let command = CommandStatementQuery {
-            query: query.clone(),
-            transaction_id: None,
-        };
-        let info = client
-            .get_flight_info(authed(descriptor(&command), "acme-token"))
-            .await
-            .expect("flight info")
-            .into_inner();
-        let ticket = info
-            .endpoint
-            .first()
-            .expect("one endpoint")
-            .ticket
-            .clone()
-            .expect("a ticket");
-        let stream = client
-            .do_get(authed(ticket, "acme-token"))
-            .await
-            .expect("do get")
-            .into_inner();
-        let (rows, columns) = decode(stream).await.expect("decode");
+        let (rows, columns) = flight_rows(&mut client, &query).await;
         assert_eq!(rows, expected_rows, "{query}");
         assert_eq!(columns, vec!["ts".to_string(), "trace_id".to_string()]);
     }
