@@ -19,6 +19,12 @@ use uuid::Uuid;
 /// object is recognised as oversize without being decoded.
 pub const MAX_RECORD_BYTES: u64 = 4096;
 
+/// The heartbeat stamp a stopping worker writes over its own record, in either
+/// registry. `worker_set::is_stale` saturates, so for a reader clock at or
+/// after the Unix epoch and a window short of `i64::MAX` nanoseconds this stamp
+/// is outside the liveness window.
+pub const DRAINED_STAMP_NS: i64 = i64::MIN;
+
 /// Why a live-set read skipped a sibling's registry record (ADR-1918 decision
 /// 4, ADR-3130 decision 4). Rendered as the closed `reason` label of
 /// `ravel_query_worker_record_rejects_total` and
