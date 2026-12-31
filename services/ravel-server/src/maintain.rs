@@ -1828,12 +1828,14 @@ pub struct MaintenanceTaskConfig {
     /// units ([`crate::compat_maintain`]). Spawned only with `keys` set and a
     /// compat policy on [`compactor`](Self::compactor).
     pub compat: crate::compat_maintain::CompatMaintainConfig,
-    /// The clock `ravel_server::start` hands the maintenance, scheduled fold,
-    /// scrub and query-worker heartbeat loops, the cluster status route, and
-    /// the `/metrics` ages of the maintenance loop. No flag sets it: the binary
-    /// keeps the default, the wall clock. The loops' cadences run on tokio's
-    /// clock, so a test that injects its own moves both. The `sys/compat` view
-    /// and the `/metrics` ages read from it keep a wall clock of their own.
+    /// The clock `ravel_server::start` hands the maintenance, `sys/compat`
+    /// maintenance, scheduled fold, scrub and query-worker heartbeat loops, the
+    /// cluster status route, and the `/metrics` ages of the maintenance loop.
+    /// No flag sets it: the binary keeps the default, the wall clock. The
+    /// loops' cadences run on tokio's clock, so a test that injects its own
+    /// moves both. These keep a wall clock of their own: the `sys/compat` view
+    /// and the `/metrics` ages read from it, and the unit pacing and ingest
+    /// activity that the CLI builds for the compaction CPU share.
     pub clock: SharedClock,
 }
 
