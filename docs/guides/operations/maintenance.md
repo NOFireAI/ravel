@@ -5400,8 +5400,9 @@ What you see:
   answered with a retryable error naming the family, the floor and the
   version (HTTP 503), and nothing of it is buffered. A floor raised while a
   writer runs takes effect once the writer reads the record again. A write
-  does that before it routes when the router's copy is more than 60 seconds
-  old. Rows buffered before that re-read are checked again when their flush
+  has it read again when the router's copy is more than 60 seconds old, and is
+  checked against the older copy if that read fails, or has not answered 250 ms
+  after it started, while the copy is inside its grace window. Rows buffered before that re-read are checked again when their flush
   opens: they are dropped and counted, the flush makes no PUT, and a strict
   write waiting on them gets the same error. A buffered write among them was
   already acknowledged, so those rows are lost.
@@ -5414,8 +5415,8 @@ What you see:
   stored checksum no longer matches its body. After a failed read the router
   does not read that tenant's record again for 1 second, then 2, 4 and so on,
   doubling on each consecutive failure up to 30 seconds; a successful read
-  resets it. Failures of reads already in flight when a window was armed do
-  not extend it, so a burst of writes that all fail once waits 1 second. A write inside that window is refused, or routed on the cached
+  resets it. A burst of writes shares one read, so one failure waits 1
+  second. A write inside that window is refused, or routed on the cached
   view inside its grace window, without a store read. Each failed read logs
   one ERROR line naming the tenant hash, the signal, the cause and the delay
   before the next read, and counts once under

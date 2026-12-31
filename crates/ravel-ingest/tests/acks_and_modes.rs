@@ -181,20 +181,20 @@ async fn strict_ack_only_after_data_and_commit_exist() {
         1.0,
     )];
 
-    // `flush_all` only flushes tenants already buffered, so it must run
-    // concurrently with (not after) the write, and after (not before) the
-    // write's own enqueue; joining the two futures interleaves them
-    // correctly without a timing-dependent sleep.
-    let (write_result, ()) = tokio::join!(
-        router.write(
+    // `flush_all` only flushes tenants already buffered, so it must run after
+    // the write's enqueue, which `submit` awaits, and concurrently with the
+    // ack wait.
+    let submitted = router
+        .submit(
             tenant.clone(),
             points,
             WriteMode::Strict,
-            Duration::from_secs(5)
-        ),
-        router.flush_all(),
-    );
-    let receipt = write_result.expect("strict write succeeds");
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("strict submit succeeds");
+    let (acked, ()) = tokio::join!(submitted.acks(), router.flush_all());
+    let receipt = acked.expect("strict write succeeds");
     assert_eq!(receipt.tokens.len(), 1);
 
     let objects = list_all(store.as_ref(), "t/").await.expect("list");
@@ -1011,16 +1011,17 @@ async fn multi_shard_write_returns_one_token_per_shard_and_is_read_your_write() 
         })
         .collect();
 
-    let (write_result, ()) = tokio::join!(
-        router.write(
+    let submitted = router
+        .submit(
             tenant.clone(),
             points,
             WriteMode::Strict,
-            Duration::from_secs(5)
-        ),
-        router.flush_all(),
-    );
-    let receipt = write_result.expect("strict write succeeds");
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("strict submit succeeds");
+    let (acked, ()) = tokio::join!(submitted.acks(), router.flush_all());
+    let receipt = acked.expect("strict write succeeds");
     assert!(
         receipt.tokens.len() > 1,
         "expected points to spread across multiple shards, got {} token(s)",
