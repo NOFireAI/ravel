@@ -5383,6 +5383,7 @@ pub async fn start_with_heartbeat_and_ipcrypt(
                 Arc::new(SystemClock),
                 distrib_live_workers.clone(),
                 registry_tx,
+                metrics.clone(),
                 hb_rx,
             )
             .map_err(|e| anyhow::anyhow!("query-worker heartbeat refused to start: {e}"))?;

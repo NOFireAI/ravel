@@ -774,12 +774,14 @@ mod tests {
 
         let (stop, stop_rx) = tokio::sync::oneshot::channel();
         let mut published = registry.clone();
+        let metrics = Arc::new(crate::distrib::FragmentMetrics::new());
         let handle = crate::distrib::spawn_heartbeat(
             Arc::new(own.clone()),
             store.clone(),
             clock.clone(),
             routing.clone(),
             registry_tx,
+            metrics.clone(),
             stop_rx,
         )
         .expect("the default heartbeat period is non-zero");
@@ -879,6 +881,8 @@ mod tests {
         }
         assert_eq!(routed(), both, "a failed read keeps the routing set");
         assert_eq!(store.fault_count(Op::List, FaultKind::Transient), 1);
+        assert_eq!(metrics.query_worker_registry_read_failures_total(), 1);
+        assert_eq!(metrics.query_worker_heartbeat_write_failures_total(), 0);
 
         clock.0.store(T0 + 2 * NS_PER_MIN, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(60)).await;
