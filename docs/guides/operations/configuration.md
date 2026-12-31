@@ -2360,8 +2360,10 @@ all the waiting partitions start at once.
 - Both flags are read at startup. `ravel-cli` has neither and uses the defaults.
 
 `stats.pruning` in the SQL response reports `speculativeOpens`,
-`speculativeOpenBytes`, `speculativeWaits` and `speculativeBudgetLifted`. The
-[query engine spec](../../query-engine.md) defines them.
+`speculativeOpenBytes`, `speculativeWaits` and `speculativeBudgetLifted`. It
+also reports `firstWaveSegments`, the number of objects in the wave the scan
+chose, or 0 when it used no wave. The [query engine spec](../../query-engine.md)
+defines them.
 
 ### Covering-read bound and precedence
 
