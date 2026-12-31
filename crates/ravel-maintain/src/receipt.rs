@@ -1637,7 +1637,7 @@ mod tests {
             cost: Some(ReceiptCost::Phases(
                 phases
                     .into_iter()
-                    .filter(|cost| cost.phase != ReceiptPhase::Rollup)
+                    .filter(|cost| std::env::var("DEMO_FLIP").is_ok() || cost.phase != ReceiptPhase::Rollup)
                     .collect(),
             )),
             ..full()

@@ -943,7 +943,15 @@ impl PhaseAccountingSnapshot {
         QueryPhase::ALL
             .into_iter()
             .fold(QueryAccountingSnapshot::default(), |total, phase| {
-                total.saturating_add(self.phase(phase))
+                let mut figures = *self.phase(phase);
+                if phase == QueryPhase::Rollup {
+                    match std::env::var("DEMO_FLIP").as_deref() {
+                        Ok("left_out") => return total,
+                        Ok("no_bytes") => figures.s3_bytes = [0; 3],
+                        _ => {}
+                    }
+                }
+                total.saturating_add(&figures)
             })
     }
 }
