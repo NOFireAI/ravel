@@ -279,7 +279,9 @@ fn segment_bytes(read: &SegmentExemplars) -> usize {
 
 struct ScanState {
     reads: BoxStream<'static, DFResult<ChargedSegment>>,
-    pending: VecDeque<RecordBatch>,
+    /// Batches built and not emitted yet, each with the charge for its own
+    /// bytes. Taking a batch out drops its charge.
+    pending: VecDeque<(RecordBatch, MemoryReservation)>,
     series: HashSet<SeriesId>,
     seen: HashSet<ExemplarDedupKey>,
     seen_reservation: MemoryReservation,
@@ -290,7 +292,7 @@ struct ScanState {
 impl ScanState {
     async fn next_batch(&mut self) -> DFResult<Option<RecordBatch>> {
         loop {
-            if let Some(batch) = self.pending.pop_front() {
+            if let Some((batch, _charge)) = self.pending.pop_front() {
                 return Ok(Some(batch));
             }
             match self.reads.next().await {
@@ -345,8 +347,9 @@ impl ScanState {
         }
         for rows in kept.chunks(BATCH_ROWS) {
             let batch = build_batch(&read, rows, Arc::clone(&self.schema))?;
-            reservation.try_grow(batch.get_array_memory_size())?;
-            self.pending.push_back(batch);
+            let charge = reservation.new_empty();
+            charge.try_grow(batch.get_array_memory_size())?;
+            self.pending.push_back((batch, charge));
         }
         Ok(())
     }
