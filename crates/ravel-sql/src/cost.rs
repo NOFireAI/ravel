@@ -107,7 +107,8 @@ pub fn estimate_metrics_cost(snapshot: &Snapshot, catalog_requests: u64) -> Cost
 /// pruning, which this snapshot-only estimate does not compute.
 ///
 /// This serves the `alerts` and `audit` tables too (ADR-1101 decision 1), not
-/// only `logs`. An alert record and an audit record ride RLOG v1 verbatim, so
+/// only `logs`, and the `exemplars` table, whose scan reads each segment in one
+/// whole-object GET. An alert record and an audit record ride RLOG v1 verbatim, so
 /// their scans fetch through the same funnel with the same shape: one
 /// `fetch_accounted_with_tenant` per relevant segment, one GET each, the same
 /// after-the-fact decompressed-byte accounting. The estimate is therefore

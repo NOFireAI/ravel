@@ -7,7 +7,7 @@
 //! scan calls [`ScanBudget::check`] once per completed fetch, before decoding
 //! what it fetched, so a statement that has passed either budget is refused
 //! with a typed error before its scans issue another fetch, rather than
-//! truncated. The samples, logs, spans, alerts and audit scans all check
+//! truncated. The samples, logs, spans, alerts, audit and exemplars scans all check
 //! through this one type.
 
 use std::sync::atomic::{AtomicU64, Ordering};

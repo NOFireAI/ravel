@@ -40,7 +40,7 @@ use crate::error::SqlError;
 use crate::executor::{SqlExecutor, StatementTables, TargetSignal};
 use crate::parquet::MAX_STATEMENT_TABLE_NAMES;
 use crate::session::{
-    ALERTS_TABLE, AUDIT_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE, SessionTable,
+    ALERTS_TABLE, AUDIT_TABLE, EXEMPLARS_TABLE, LOGS_TABLE, SAMPLES_TABLE, SPANS_TABLE, SessionTable,
 };
 
 /// The tables a [`LoweredStatement`] reads.
@@ -357,6 +357,7 @@ pub(crate) fn session_table_providers(
         SessionTable::Spans(provider) => one(SPANS_TABLE, Arc::clone(provider) as _),
         SessionTable::Alerts(provider) => one(ALERTS_TABLE, Arc::clone(provider) as _),
         SessionTable::Audit(provider) => one(AUDIT_TABLE, Arc::clone(provider) as _),
+        SessionTable::Exemplars(provider) => one(EXEMPLARS_TABLE, Arc::clone(provider) as _),
         SessionTable::Parquet(session) => session.tables.clone(),
     }
 }
@@ -399,6 +400,7 @@ pub(crate) fn signal_table(name: &str) -> Option<TargetSignal> {
         SPANS_TABLE => Some(TargetSignal::Spans),
         ALERTS_TABLE => Some(TargetSignal::Alerts),
         AUDIT_TABLE => Some(TargetSignal::Audit),
+        EXEMPLARS_TABLE => Some(TargetSignal::Exemplars),
         _ => None,
     }
 }
@@ -410,6 +412,7 @@ pub(crate) fn signal_table_name(signal: TargetSignal) -> Option<&'static str> {
         TargetSignal::Spans => Some(SPANS_TABLE),
         TargetSignal::Alerts => Some(ALERTS_TABLE),
         TargetSignal::Audit => Some(AUDIT_TABLE),
+        TargetSignal::Exemplars => Some(EXEMPLARS_TABLE),
         TargetSignal::Parquet => None,
     }
 }

@@ -90,7 +90,7 @@ pub fn cursor_signal(
         count => return Err(NoCursorSignal::SeveralSignals { count }),
     }
     match target {
-        TargetSignal::Metrics => Ok(Signal::Metrics),
+        TargetSignal::Metrics | TargetSignal::Exemplars => Ok(Signal::Metrics),
         TargetSignal::Logs => Ok(Signal::Logs),
         TargetSignal::Spans => Ok(Signal::Spans),
         TargetSignal::Alerts => Ok(Signal::Alerts),

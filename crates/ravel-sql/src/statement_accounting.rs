@@ -92,13 +92,14 @@ impl StatementAccounting {
     pub(crate) fn lane(&self, signal: TargetSignal) -> &PhaseAccounting {
         match self {
             StatementAccounting::Split { lanes, parquet, .. } => {
-                let [metrics, logs, spans, alerts, audit] = &**lanes;
+                let [metrics, logs, spans, alerts, audit, exemplars] = &**lanes;
                 match signal {
                     TargetSignal::Metrics => metrics,
                     TargetSignal::Logs => logs,
                     TargetSignal::Spans => spans,
                     TargetSignal::Alerts => alerts,
                     TargetSignal::Audit => audit,
+                    TargetSignal::Exemplars => exemplars,
                     TargetSignal::Parquet => parquet,
                 }
             }

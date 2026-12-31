@@ -86,6 +86,7 @@
 //! replacement is structurally total.
 
 use crate::complexity_guard;
+use crate::session::EXEMPLARS_TABLE;
 use datafusion::sql::parser::{CreateExternalTable, Statement as DFStatement};
 use datafusion::sql::planner::IdentNormalizer;
 use datafusion::sql::sqlparser::ast::{
@@ -743,6 +744,15 @@ pub(crate) fn create_external_intent(
 
     let name = name.to_string();
     names::validate_table(&name)?;
+    // `ravel_pqtable`'s reserved list does not hold this signal table. A DROP
+    // stays allowed, so a tenant can remove a table created under the name.
+    if name == EXEMPLARS_TABLE {
+        return Err(names::NameError::InvalidTable {
+            table: name,
+            defect: names::TableDefect::Reserved(EXEMPLARS_TABLE),
+        }
+        .into());
+    }
 
     Ok(DdlIntent::CreateExternal {
         name,

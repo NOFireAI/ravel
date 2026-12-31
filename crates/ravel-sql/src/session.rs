@@ -11,7 +11,7 @@
 //! Nothing is cached, pooled, or reused across queries or tenants.
 //!
 //! The session widens no further than the tables the query names: `samples`
-//! brings the metric scalar UDFs, `logs` brings `has_word` and the `LIKE`
+//! and `exemplars` bring the metric scalar UDFs, `logs` brings `has_word` and the `LIKE`
 //! rewrite. The aggregate allowlist below is enforced for every set, because
 //! `count(*)` and the numeric aggregates are reachable from any table.
 //!
@@ -172,6 +172,7 @@ use crate::metadata_agg::MetadataOnlyAggregate;
 use crate::minmax::{total_order_max_udaf, total_order_min_udaf};
 use crate::parquet::ParquetSession;
 use crate::provider::RavelTableProvider;
+use crate::exemplars_provider::ExemplarsTableProvider;
 use crate::regexp_like_udf::regexp_like_udf;
 use crate::regexp_replace_udf::regexp_replace_udf;
 use crate::spans_provider::SpansTableProvider;
@@ -196,9 +197,13 @@ pub const ALERTS_TABLE: &str = "alerts";
 /// The audit table name (`Signal::Audit`, ADR-1101 decision 1).
 pub const AUDIT_TABLE: &str = "audit";
 
+/// The exemplars table name (`Signal::Metrics`, ADR-5697 decision 5): the
+/// exemplars stored in the metrics segments beside the samples.
+pub const EXEMPLARS_TABLE: &str = "exemplars";
+
 /// One table a query's session registers; [`build_session_with_tables`]
 /// takes a set of them (ADR-2904 decision 4). The enum keeps the provider
-/// types (metrics vs logs vs spans vs alerts vs audit) apart without a
+/// types (metrics, logs, spans, alerts, audit, exemplars) apart without a
 /// `dyn TableProvider` erasure.
 pub enum SessionTable {
     /// The `samples` table over a resolved `Signal::Metrics` snapshot.
@@ -217,6 +222,9 @@ pub enum SessionTable {
     /// The `audit` table over a resolved `Signal::Audit` snapshot (ADR-1101
     /// decision 1).
     Audit(Arc<AuditTableProvider>),
+    /// The `exemplars` table over a resolved `Signal::Metrics` snapshot
+    /// (ADR-5697 decision 5).
+    Exemplars(Arc<ExemplarsTableProvider>),
     /// One or more Parquet tables of the caller's tenant (ADR-2040), each
     /// under its own name. The only arm whose session carries an object store
     /// registry that answers anything: a [`SingleStoreRegistry`] over the
@@ -257,7 +265,7 @@ pub const REWRITE_ONLY_AGGREGATES: [&str; 1] = ["first_value"];
 /// ADR-0022's sequential-accumulation concern does not apply and the whole
 /// registered surface stays admitted except the eight in [`EXCLUDED_SCALARS`].
 ///
-/// Ravel's own per-table scalar UDFs (`label` and `label_match` for Metrics,
+/// Ravel's own per-table scalar UDFs (`label` and `label_match` for Metrics and Exemplars,
 /// `has_word` for Logs) are part of this set: they are registered *after* the
 /// deregistration loop, per table, so they are never enumerated by it, but the
 /// drift test counts them here. No single session registers all three; each
@@ -798,6 +806,7 @@ fn signal_table_name(table: &SessionTable) -> Option<&'static str> {
         SessionTable::Spans(_) => Some(SPANS_TABLE),
         SessionTable::Alerts(_) => Some(ALERTS_TABLE),
         SessionTable::Audit(_) => Some(AUDIT_TABLE),
+        SessionTable::Exemplars(_) => Some(EXEMPLARS_TABLE),
         SessionTable::Parquet(_) => None,
     }
 }
@@ -1251,8 +1260,8 @@ fn build_session_inner(
     }
 
     // Register exactly the tables this query names, plus those tables' own
-    // scalar UDFs. A session without `samples` never sees the
-    // `label`/`label_match` UDFs and one without `logs` never sees
+    // scalar UDFs. A session without `samples` or `exemplars` never
+    // sees the `label`/`label_match` UDFs and one without `logs` never sees
     // `has_word`, matching the security invariant's stance that the session
     // exposes only what one query needs.
     let like_scope = if tables.len() == 1 {
@@ -1289,6 +1298,11 @@ fn build_session_inner(
             }
             SessionTable::Audit(provider) => {
                 ctx.register_table(AUDIT_TABLE, provider)?;
+            }
+            SessionTable::Exemplars(provider) => {
+                ctx.register_udf(label_udf());
+                ctx.register_udf(label_match_udf());
+                ctx.register_table(EXEMPLARS_TABLE, provider)?;
             }
             SessionTable::Parquet(session) => {
                 for (name, provider) in session.tables {
@@ -1851,6 +1865,16 @@ mod tests {
         )))
     }
 
+    fn exemplars_table(store: &Arc<dyn ravel_object_store::ObjectStoreBackend>) -> SessionTable {
+        SessionTable::Exemplars(Arc::new(ExemplarsTableProvider::new(
+            empty_snapshot(),
+            ravel_types::TenantHash([0u8; 16]),
+            ravel_query::SegmentFetcher::new(store.clone()),
+            &ravel_query::EngineConfig::default(),
+            PhaseAccounting::new(),
+        )))
+    }
+
     fn logs_table(store: &Arc<dyn ravel_object_store::ObjectStoreBackend>) -> SessionTable {
         SessionTable::Logs(Arc::new(crate::logs_provider::LogsTableProvider::new(
             empty_snapshot(),
@@ -2042,6 +2066,11 @@ mod tests {
             // addendum) on one of them fails here.
             ("alerts", alerts_table(&store), empty.clone()),
             ("audit", audit_table(&store), empty.clone()),
+            (
+                "exemplars",
+                exemplars_table(&store),
+                set(["label", "label_match"].iter()),
+            ),
             (
                 "parquet",
                 parquet_table(ravel_types::TenantHash([0u8; 16])),
@@ -2340,6 +2369,7 @@ mod tests {
             ("spans", spans_table(&store)),
             ("alerts", alerts_table(&store)),
             ("audit", audit_table(&store)),
+            ("exemplars", exemplars_table(&store)),
             ("parquet", parquet_table(ravel_types::TenantHash([0u8; 16]))),
         ] {
             let ctx = build_session(

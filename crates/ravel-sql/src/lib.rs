@@ -79,6 +79,9 @@ mod empty_compare;
 mod error;
 pub mod esql;
 mod exchange_floor;
+mod exemplars_provider;
+mod exemplars_scan;
+mod exemplars_schema;
 mod executor;
 mod first_groups;
 #[cfg(feature = "flight-sql")]
@@ -208,6 +211,13 @@ pub use error::{
     ErrorClass, MSG_CORRUPT, MSG_EXECUTION, MSG_INTERNAL, MSG_PLAN, MSG_SPILL_DISABLED_MARKER,
     MSG_SPILL_QUOTA_MARKER, MSG_SPILL_UNAVAILABLE, MSG_UNAVAILABLE, MSG_UNSATISFIABLE, SqlError,
 };
+pub use exemplars_provider::ExemplarsTableProvider;
+pub use exemplars_scan::ExemplarsScanExec;
+pub use exemplars_schema::{
+    EXEMPLAR_COL_EXEMPLAR_LABELS, EXEMPLAR_COL_LABELS, EXEMPLAR_COL_SERIES_ID,
+    EXEMPLAR_COL_SPAN_ID, EXEMPLAR_COL_TRACE_ID, EXEMPLAR_COL_TS, EXEMPLAR_COL_VALUE,
+    exemplars_schema,
+};
 pub use executor::{
     AnalyzedRun, DecodedCacheStats, ExplainReport, HISTOGRAM_EXCLUDED_WARNING, KeyIndexStats,
     LiveAccounting, LogsPlanRoute, ParquetPlan, PhaseCosts, PhaseWallTiming, PinnedLanes,
@@ -285,7 +295,7 @@ pub use scan_budget::EnforcedBudgets;
 pub use schema::{internal_schema, public_schema};
 pub use session::{
     ADMITTED_SCALARS, ADMITTED_TABLE_FUNCTIONS, ADMITTED_WINDOWS, ALERTS_TABLE, AUDIT_TABLE,
-    EXCLUDED_SCALARS, EXCLUDED_TABLE_FUNCTIONS, EXCLUDED_WINDOWS, EmptyObjectStoreRegistry,
+    EXCLUDED_SCALARS, EXCLUDED_TABLE_FUNCTIONS, EXCLUDED_WINDOWS, EXEMPLARS_TABLE, EmptyObjectStoreRegistry,
     LOGS_TABLE, SAMPLES_TABLE, SKIP_PARTIAL_AGGREGATION_PROBE_RATIO,
     SKIP_PARTIAL_AGGREGATION_PROBE_ROWS, SPANS_TABLE, SessionTable, SpillDecision, build_session,
     build_session_with_tables, session_config,

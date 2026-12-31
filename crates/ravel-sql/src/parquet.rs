@@ -55,7 +55,7 @@ use crate::error::{ErrorClass, MSG_CORRUPT, MSG_PLAN, MSG_UNAVAILABLE};
 /// not choose a bound.
 pub const DEFAULT_PARQUET_METADATA_CACHE_BYTES: u64 = 64 << 20;
 
-/// The most distinct base tables other than the five signal tables one
+/// The most distinct base tables other than the six signal tables one
 /// statement may name ([`crate::SqlError::TooManyTables`] past it).
 ///
 /// Whether such a name is a Parquet table is a fact about the store, so each

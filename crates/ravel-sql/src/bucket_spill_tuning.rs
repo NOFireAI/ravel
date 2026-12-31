@@ -585,6 +585,7 @@ fn registers_none(any: &dyn ExecutionPlan) -> bool {
         || any.is::<crate::alerts_scan::AlertsScanExec>()
         || any.is::<crate::audit_scan::AuditScanExec>()
         || any.is::<crate::spans_scan::SpansScanExec>()
+        || any.is::<crate::exemplars_scan::ExemplarsScanExec>()
         || any.is::<crate::dedup::RsegDedupExec>()
         || any.is::<crate::compact_slices::CompactSlicesExec>()
         || any.is::<crate::top_keys::TopKeysAggregateExec>()

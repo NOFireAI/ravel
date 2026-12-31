@@ -86,9 +86,10 @@
 //! [pins]            versions 8, 9, 11 and 12: seg_count through erasure_count
 //!                   below, once. Version 10 instead:
 //!   group_count  4   u32   (>= 2, one per signal table the statement reads)
-//!   per group, in lane order samples, logs, spans, alerts, audit:
+//!   per group, in lane order samples, logs, spans, alerts, audit,
+//!   exemplars:
 //!     signal_tag   1   1 = samples, 2 = logs, 3 = spans, 4 = alerts,
-//!                      5 = audit; no duplicates
+//!                      5 = audit, 6 = exemplars; no duplicates
 //!     seg_count through erasure_count below, for that table alone
 //! seg_count     4   u32
 //!   per segment:
@@ -493,6 +494,7 @@ const SIGNAL_TAG_LOGS: u8 = 2;
 const SIGNAL_TAG_SPANS: u8 = 3;
 const SIGNAL_TAG_ALERTS: u8 = 4;
 const SIGNAL_TAG_AUDIT: u8 = 5;
+const SIGNAL_TAG_EXEMPLARS: u8 = 6;
 
 fn signal_tag(signal: TargetSignal) -> Result<u8, FlightTicketError> {
     match signal {
@@ -501,6 +503,7 @@ fn signal_tag(signal: TargetSignal) -> Result<u8, FlightTicketError> {
         TargetSignal::Spans => Ok(SIGNAL_TAG_SPANS),
         TargetSignal::Alerts => Ok(SIGNAL_TAG_ALERTS),
         TargetSignal::Audit => Ok(SIGNAL_TAG_AUDIT),
+        TargetSignal::Exemplars => Ok(SIGNAL_TAG_EXEMPLARS),
         TargetSignal::Parquet => Err(FlightTicketError::ParquetSignalGroup),
     }
 }
@@ -512,6 +515,7 @@ fn signal_from_tag(tag: u8) -> Result<TargetSignal, FlightTicketError> {
         SIGNAL_TAG_SPANS => Ok(TargetSignal::Spans),
         SIGNAL_TAG_ALERTS => Ok(TargetSignal::Alerts),
         SIGNAL_TAG_AUDIT => Ok(TargetSignal::Audit),
+        SIGNAL_TAG_EXEMPLARS => Ok(TargetSignal::Exemplars),
         other => Err(FlightTicketError::InvalidSignalTag(other)),
     }
 }
@@ -4636,14 +4640,14 @@ mod tests {
     }
 
     /// The tags are the wire contract: samples 1, logs 2, spans 3, alerts 4,
-    /// audit 5, in that lane order.
+    /// audit 5, exemplars 6, in that lane order.
     #[test]
     fn signal_tags_are_pinned_in_lane_order() {
         let tags: Vec<u8> = SIGNAL_LANE_ORDER
             .iter()
             .map(|signal| signal_tag(*signal).expect("a signal table"))
             .collect();
-        assert_eq!(tags, vec![1, 2, 3, 4, 5]);
+        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6]);
         for (tag, signal) in tags.iter().zip(SIGNAL_LANE_ORDER) {
             assert_eq!(signal_from_tag(*tag), Ok(signal));
         }
@@ -4671,7 +4675,7 @@ mod tests {
     #[test]
     fn a_v10_ticket_with_an_unknown_signal_tag_is_refused() {
         let key = test_key();
-        for tag in [0u8, 6, 0xff] {
+        for tag in [0u8, 7, 0xff] {
             let bytes = signed_v10(&key, &[(SIGNAL_TAG_SAMPLES, Vec::new()), (tag, Vec::new())]);
             assert_eq!(
                 FlightTicket::decode(&bytes, &key),
@@ -4724,7 +4728,7 @@ mod tests {
         let other = [0x43u8; TICKET_KEY_LEN];
         for groups in [
             vec![(SIGNAL_TAG_LOGS, Vec::new())],
-            vec![(SIGNAL_TAG_SAMPLES, Vec::new()), (6, Vec::new())],
+            vec![(SIGNAL_TAG_SAMPLES, Vec::new()), (7, Vec::new())],
             vec![(SIGNAL_TAG_LOGS, Vec::new()), (SIGNAL_TAG_LOGS, Vec::new())],
             vec![
                 (SIGNAL_TAG_LOGS, Vec::new()),
@@ -4863,17 +4867,17 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
-        // decode(encode(x)) == x for 2 to 5 groups in lane order, each with
+        // decode(encode(x)) == x for 2 to 6 groups in lane order, each with
         // its own segments and erasure predicates.
         #[test]
         fn prop_v10_round_trip(
-            lanes in prop::sample::subsequence(SIGNAL_LANE_ORDER.to_vec(), 2..=5),
+            lanes in prop::sample::subsequence(SIGNAL_LANE_ORDER.to_vec(), 2..=6),
             groups in prop::collection::vec(
                 (
                     prop::collection::vec(segment_pin_strategy(), 0..64),
                     prop::collection::vec(erasure_predicate_strategy(), 0..4),
                 ),
-                5,
+                6,
             ),
             tokens in prop::collection::vec(token_strategy(), 0..8),
             statement in ".{0,512}",
