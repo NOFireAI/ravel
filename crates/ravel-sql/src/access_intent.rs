@@ -121,6 +121,7 @@ pub(crate) fn reads_whole_lane(
         TargetSignal::Spans
         | TargetSignal::Alerts
         | TargetSignal::Audit
+        | TargetSignal::Exemplars
         | TargetSignal::Parquet => false,
     };
     lane && window_covers_all_history(window, now_ns)
@@ -677,6 +678,7 @@ mod tests {
             TargetSignal::Spans,
             TargetSignal::Alerts,
             TargetSignal::Audit,
+            TargetSignal::Exemplars,
             TargetSignal::Parquet,
         ] {
             assert_eq!(
@@ -708,6 +710,7 @@ mod tests {
             TargetSignal::Spans,
             TargetSignal::Alerts,
             TargetSignal::Audit,
+            TargetSignal::Exemplars,
             TargetSignal::Parquet,
         ] {
             assert!(

@@ -10,6 +10,7 @@ pub mod distrib;
 mod engine;
 pub mod erasure;
 mod error;
+pub mod exemplar_read;
 mod fetcher;
 pub mod http;
 pub mod io_shape;

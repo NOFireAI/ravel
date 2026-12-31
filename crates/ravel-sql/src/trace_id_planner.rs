@@ -1,5 +1,5 @@
-//! Make `trace_id = '<32-hex>'` plannable against the `spans` table's
-//! `FixedSizeBinary(16)` `trace_id` column.
+//! Make `trace_id = '<32-hex>'` plannable against a `FixedSizeBinary(16)`
+//! `trace_id` column: the one `spans`, `logs` and `exemplars` each carry.
 //!
 //! DataFusion's `type_coercion` analyzer rule has no common type between
 //! `FixedSizeBinary(16)` and `Utf8`/`LargeUtf8`/`Utf8View` for a comparison,

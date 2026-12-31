@@ -128,8 +128,9 @@ The answer wraps a described schema:
 - `SELECT *` returns every column the table has. Name the columns when the
   shape matters to you.
 
-The tables are `samples` (metrics), `logs`, `spans` (traces), `alerts`, and
-`audit`. The [query guide](query.md) covers each one.
+The tables are `samples` (metrics), `logs`, `spans` (traces), `alerts`,
+`audit`, and `exemplars` (metric exemplars). The [query guide](query.md)
+covers SQL over them.
 
 ## Open Grafana
 

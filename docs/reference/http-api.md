@@ -197,17 +197,18 @@ ceiling refuses gets the same 503 body that those routes return.
 `/api/v1/sql` is behind the `sql` cargo feature. The published server image
 builds that feature, so the route is available there.
 
-The SQL surface registers five tables, one per signal: `samples` (metrics),
-`logs`, `spans` (traces), `alerts` (alert state transitions), and `audit`
-(audit records, including the query-audit trail).
+The SQL surface registers six tables: `samples` (metrics), `logs`, `spans`
+(traces), `alerts` (alert state transitions), `audit` (audit records,
+including the query-audit trail), and `exemplars` (the exemplars stored with
+the metrics, which `/api/v1/query_exemplars` also serves).
 
-A statement may name several of those five and the tenant's Parquet tables,
+A statement may name several of those six and the tenant's Parquet tables,
 for example a join of `samples` and `logs`. Each signal table is read from
 its own snapshot, with no order between them, and the join runs on the
 receiving server under a memory ceiling that is best-effort for join
 operators. In a statement reading two or more tables, a relation alias,
 derived-table alias or CTE name equal to one of its other tables' names or
-to any of the five signal table names is 400 before any catalog listing. An
+to any of the six signal table names is 400 before any catalog listing. An
 alias equal to its own table's name (`FROM logs AS logs`) is admitted, and a
 one-table statement is not checked. See
 [the query guide](../guides/query.md#sql-queries) for the terms.
@@ -234,8 +235,8 @@ colon). Each qualified token bounds only that table's snapshot. Each of these
 is 400 `bad_data` before any catalog or object-store request:
 
 - An unqualified token on a statement that reads two or more of `samples`,
-  `logs`, `spans`, `alerts` and `audit`. The message names those tables in
-  that order: `qualify min_commit_token with one of samples, logs, ...`.
+  `logs`, `spans`, `alerts`, `audit` and `exemplars`. The message names those
+  tables in that order: `qualify min_commit_token with one of samples, logs, ...`.
 - A qualifier that is not, exactly and in lower case, the name of a signal
   table the statement reads. The message quotes the qualifier, cut to 64
   bytes.
@@ -258,7 +259,7 @@ The JSON response envelope has one array per row under `data.rows`:
 [per-statement cache counters](../guides/caching.md#per-statement-cache-counters)).
 `signals` has one entry per signal table the
 statement reads, in the order `samples`, `logs`, `spans`, `alerts`,
-`audit`, each with exactly `table`, `segments`, `segmentsPruned` and
+`audit`, `exemplars`, each with exactly `table`, `segments`, `segmentsPruned` and
 `phases` (the table's own cost, in the shape of `stats.phases`). Summed
 over the entries, each figure of `phases` equals the statement's
 `stats.phases` figure, less what Parquet tables cost; a Parquet table has no

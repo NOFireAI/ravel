@@ -2,10 +2,10 @@
 
 Status: Accepted (2026-12-30). Partly implemented: the probe and
 trace-by-id routes of decisions 1 and 2 (#5711), search and tags of
-decisions 3 and 4 (#5714), both halves of decision 6
-(the SQL window rule, #5709, and the block prune, #5710), and the MCP tool
-of decision 7 (#5712), mounted with the process's own alert rules (the
-shipped-tool amendment below). Not implemented: the `exemplars` table (5).
+decisions 3 and 4 (#5714), the `exemplars` table of decision 5 (#5713), both
+halves of decision 6 (the SQL window rule, #5709, and the block prune,
+#5710), and the MCP tool of decision 7 (#5712), mounted with the process's
+own alert rules (the shipped-tool amendment below).
 Date: 2026-12-30
 Issue: #5697.
 Builds on: ADR-2707 (exact-key index), ADR-3692 (key routing and key
@@ -205,7 +205,9 @@ moved under the read CPU gate (#2768). Label predicates and the request
 window select series and segments the way that endpoint's selectors do.
 The table is reachable from HTTP SQL and Flight SQL, and joins under
 ADR-2904's rules. A join on its `trace_id` gets no key transfer, like
-every other join until ADR-2983 is built. No format changes.
+every other join until ADR-2983 is built. No format changes. (The
+exemplars-table amendment below adds a column, says what the window
+selects, and refuses the name while a Parquet table holds it.)
 
 ### 6. Two pruning fixes on `trace_id` statements
 
@@ -774,3 +776,39 @@ left, `ROW_NUMBER` in `match`, runs as `BoundedWindowAggExec` over sorted
 input. `no_search_statement_collects_its_input_in_a_window` and
 `a_search_of_every_span_fits_a_ceiling_below_its_listed_columns` in
 `services/ravel-server/tests/tempo_api.rs` hold both.
+
+## Amendment (#5713): the exemplars-table amendment, one more column and a taken name
+
+<!-- amendment-applies: sections="5. An `exemplars` SQL table" pointer="exemplars-table amendment" -->
+
+Date: 2026-12-31. Issue: #5713.
+
+- **A seventh column.** The table also has `exemplar_labels`, of the type of
+  `labels`: the exemplar's own attributes, as `/api/v1/query_exemplars`
+  renders them beside the ids. Decision 5 lists six columns and leaves the
+  attributes out, so a reader of the table could not see them.
+- **The window selects segments, not rows.** The request window bounds the
+  segments that the resolve returns, as for `samples`. An exemplar outside
+  the window that sits in a returned segment is a row, unless the statement
+  filters on `ts`. The endpoint also drops each exemplar outside
+  `[start, end]`, so decision 5's "the way that endpoint's selectors do" holds
+  for label selection and for the segments, and not for the rows at the
+  window's edges.
+- **A taken name is refused.** `exemplars` was a legal name for a tenant's
+  Parquet table (ADR-2040 D1) until this table took it. A statement that names
+  `exemplars` while the tenant has a live Parquet table of that name is refused
+  with an HTTP 400, or `INVALID_ARGUMENT` over Flight SQL, and reads neither
+  table. To answer from the signal table would be a silent change of answer for
+  the tenant whose query meant the Parquet table, and to answer from the
+  Parquet table would be the same for one that meant the exemplars.
+  `DROP TABLE exemplars` frees the name, and the name then reads the signal
+  table. A Flight ticket that pins a Parquet table called `exemplars`, minted
+  by an older server, is refused at `DoGet`.
+- **What the refusal costs.** On an executor with Parquet sources, which the
+  server always installs, a statement that names `exemplars` looks the name up
+  first: one LIST, and one GET of the newest manifest when the name has
+  versions, charged to the `resolve` phase. A statement that does not name
+  `exemplars` makes no look-up. A look-up that fails fails the statement with
+  the store's error.
+- **A rolling upgrade.** A server of the older version still answers the name
+  from the Parquet table until it is replaced.
