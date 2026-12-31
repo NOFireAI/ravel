@@ -969,7 +969,7 @@ async fn stored_samples(store: &MemoryStore, day: &RollupDay) -> u64 {
             let crate::RollupHourRow::Float(row) = row else {
                 panic!("float samples only");
             };
-            samples += row.sample_count as u64;
+            samples += row.sample_count;
         }
     }
     samples

@@ -569,7 +569,7 @@ impl Catalog {
             .collect();
         let accounting = QueryAccounting::new();
         let accounting = &accounting;
-        let listed: Vec<Result<((u32, u32), BucketState), CatalogError>> = stream::iter(unknown)
+        let listed: Vec<Result<_, CatalogError>> = stream::iter(unknown)
             .map(|(shard, hour)| async move {
                 let prefix = keys::commit_shard_hour_prefix(tenant, Signal::Metrics, shard, hour)?;
                 let listing = self.guarded_list_all(tenant, &prefix, accounting).await?;
