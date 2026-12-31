@@ -26627,6 +26627,32 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Query mode without `--distributed-query` binds `--listen-grpc` only in a
+    /// build that serves Flight SQL. Each of the two builds is checked whatever
+    /// features this test is compiled with.
+    #[test]
+    fn the_overlap_check_follows_the_build_it_is_asked_about() {
+        let files = ListenerFiles::new();
+        for flag in ["--listen-health", "--mtls-listener"] {
+            let cli = files.cli(
+                "query",
+                &[(flag, "0.0.0.0:9000"), ("--listen-grpc", "127.0.0.1:9000")],
+            );
+            cli.validate_for_build(false)
+                .expect("a build without Flight SQL leaves --listen-grpc unbound");
+            let err = cli
+                .validate_for_build(true)
+                .expect_err("a build with Flight SQL binds --listen-grpc")
+                .to_string();
+            assert!(
+                err.starts_with(&format!(
+                    "{flag} '0.0.0.0:9000' must not overlap --listen-grpc '127.0.0.1:9000': "
+                )),
+                "{err}"
+            );
+        }
+    }
+
     /// [`Cli::binds_listen_grpc`] says what [`crate::start`] does.
     #[tokio::test]
     async fn binds_listen_grpc_matches_the_started_server() {

@@ -666,10 +666,13 @@ flag. An exported `RAVEL_S3_ACCESS_KEY` counts.
 ### mTLS listener address
 
 **Symptom.** Startup error that `--mtls-enabled` requires `--mtls-listener`,
-or that two listener addresses are equal.
+or that one listener address must not equal or overlap another.
 
 **Cause.** The mTLS resolver is installed only on its own listener, and each
-dedicated listener must bind a distinct address.
+dedicated listener must bind an address of its own. `0.0.0.0:9000` overlaps
+`127.0.0.1:9000`, because the first takes the port on every IPv4 address. See
+[the dedicated fragment listener](deployment.md#the-dedicated-fragment-listener)
+for the rule.
 
 **Confirm.** The error names the flags and the colliding address.
 
