@@ -1274,7 +1274,7 @@
       "id": 20,
       "type": "timeseries",
       "title": "Workers and units",
-      "description": "Live maintenance workers, the units they own, the units that stalled, the L0 records still waiting to be folded in, and the rate of heartbeat ticks that failed to write the heartbeat or read the worker registry. Every process reports the whole live set it sees, so the max and min lines differ while processes disagree about the live set.",
+      "description": "Live maintenance workers, the units they own, the units that stalled, the L0 records still waiting to be folded in, the rate of heartbeat ticks that failed to write the heartbeat or read the worker registry, and the oldest heartbeat among the processes: the seconds since a process last wrote its heartbeat successfully. Every process reports the whole live set it sees, so the max and min lines differ while processes disagree about the live set.",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -1325,6 +1325,26 @@
               {
                 "id": "custom.axisLabel",
                 "value": "failed ticks"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "heartbeat write age (max)"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.axisLabel",
+                "value": "heartbeat write age"
               }
             ]
           }
@@ -1393,6 +1413,15 @@
           },
           "legendFormat": "registry read failures",
           "expr": "sum(rate(ravel_maintain_registry_read_failures_total[5m]))"
+        },
+        {
+          "refId": "H",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "heartbeat write age (max)",
+          "expr": "max(ravel_maintain_heartbeat_write_age_seconds)"
         }
       ]
     },
