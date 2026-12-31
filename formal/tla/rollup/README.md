@@ -198,11 +198,10 @@ instance, because both together do not fit the 300 s budget:
   HEAD names and the store does not hold is later unnamed, or held again.
 
 The amendment words the second one without "or held again", and in that form it is
-false (`unenrolled/absent-object-restored.cfg`). Two builders work on one
-coverage. The sweep deletes the `.rroot` before the first one's CAS, which then
-names the absent object. The second one's PUT of the same `.rroot` finds no object
-and creates it. HEAD now names an object the store holds, and no fold has a reason
-to unname it. The day is whole and nothing wrong is served.
+false (`unenrolled/absent-object-restored.cfg`). The sweep deletes the objects of a
+day around the CAS that names it. A builder finds no manifest behind HEAD, builds the
+day again and PUTs both objects under the same keys. HEAD now names objects the
+store holds, and no fold has a reason to unname them. The day is whole and nothing wrong is served.
 
 `FairSpec` assumes weak fairness of:
 

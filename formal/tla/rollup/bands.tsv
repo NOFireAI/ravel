@@ -5,10 +5,11 @@
 # Depth is waived with '-': TLC's reported depth depends on the workers, and CI
 # runs with RAVEL_TLA_WORKERS=auto.
 cfg	min_distinct	max_distinct	min_depth	max_depth	budget_s
-smoke.cfg	853163	853163	-	-
+smoke.cfg	851209	851209	-	-
 live.cfg	513607	513607	-	-
 exhaustive.cfg	26562507	26562507	-	-	5400
-positive/late-commit.cfg	995990	995990	-	-
-positive/held-fold.cfg	395807	395807	-	-
-positive/unfolded-erasure.cfg	622977	622977	-	-
+positive/late-commit.cfg	994244	994244	-	-
+positive/held-fold.cfg	392863	392863	-	-
+positive/unfolded-erasure.cfg	621494	621494	-	-
+positive/batch-sweep.cfg	260008	260008	-	-
 positive/absent-object-unnamed.cfg	513607	513607	-	-

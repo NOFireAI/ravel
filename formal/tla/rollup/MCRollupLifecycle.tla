@@ -50,7 +50,13 @@ BatchDelete(k) ==
 ProbeCachedHeadKeepsItsObjects ==
     \A k \in sweep.keys : \A c \in stmt.days : k \in RollupKeysOf(c) => Named(k)
 
-\* Interleaving 2: the sweep deleted an object before the CAS that names it.
+\* Interleaving 2: the sweep deleted an object before the CAS that names it, and
+\* that CAS is about to win.
+ProbeWinningCasNamesStoredObjects ==
+    \A w \in Workers : worker[w].pc = "naming" /\ worker[w].ver = Head =>
+        \A c \in worker[w].next.days : \A k \in RollupKeysOf(c) : Has(k)
+
+\* HEAD names no object the store does not hold.
 ProbeNamedObjectsExist == \A k \in RollupKeys : Named(k) => Has(k)
 
 \* Interleaving 3: a CAS named an object between its re-verify and its delete.

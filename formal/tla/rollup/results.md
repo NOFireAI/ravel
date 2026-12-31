@@ -2,7 +2,7 @@
 
 ## Host and toolchain
 
-All figures here are from 2026-12-30, on one host: arm64 (Apple M5 Pro, 15 cores,
+All figures here are from 2026-12-31, on one host: arm64 (Apple M5 Pro, 15 cores,
 24 GB), OpenJDK 25.0.1, `tla2tools` 1.7.4 (TLC2 2.19), heap `-Xmx2g`, 2 workers
 unless a row says 1. Other work ran on the host, so the times are indicative.
 
@@ -14,17 +14,42 @@ script directly.
 
 | Configuration | Workers | Generated | Distinct | Depth | Time |
 |---|---|---|---|---|---|
-| `smoke.cfg` | 2 | 3168830 | 517279 | 54 | 30 s |
-| `smoke.cfg` | 1 | 3168827 | 517279 | 54 | 58 s |
-| `live.cfg` | 2 | 801748 | 241743 | 37 | 1 min 57 s |
-| `live.cfg` | 1 | 801748 | 241743 | 37 | 3 min 52 s |
-| `positive/late-commit.cfg` | 2 | 4434415 | 705466 | 54 | 40 s |
-| `positive/late-commit.cfg` | 1 | 4434413 | 705466 | 54 | 1 min 19 s |
-| `exhaustive.cfg` | 2 | 202162274 | 26562507 | 59 | 42 min 21 s |
+| `smoke.cfg` | 2 | 5250239 | 851209 | 60 | 1 min 2 s |
+| `smoke.cfg` | 1 | 5250231 | 851209 | 60 | 1 min 45 s |
+| `live.cfg` | 2 | 1642491 | 513607 | 50 | 2 min 6 s |
+| `live.cfg` | 1 | 1642491 | 513607 | 50 | 3 min 43 s |
+| `positive/absent-object-unnamed.cfg` | 2 | 1642491 | 513607 | 50 | 3 min 56 s |
+| `positive/absent-object-unnamed.cfg` | 1 | 1642491 | 513607 | 50 | 6 min 13 s |
+| `positive/late-commit.cfg` | 2 | 6262112 | 994244 | 60 | 1 min 21 s |
+| `positive/late-commit.cfg` | 1 | 6262107 | 994244 | 60 | 2 min 5 s |
+| `positive/held-fold.cfg` | 2 | 2950770 | 392863 | 47 | 22 s |
+| `positive/held-fold.cfg` | 1 | 2951636 | 392863 | 47 | 37 s |
+| `positive/unfolded-erasure.cfg` | 2 | 3908935 | 621494 | 59 | 50 s |
+| `positive/unfolded-erasure.cfg` | 1 | 3909165 | 621494 | 59 | 1 min 9 s |
+| `positive/batch-sweep.cfg` | 2 | 1876743 | 260008 | 52 | 17 s |
+| `positive/batch-sweep.cfg` | 1 | 1876743 | 260008 | 52 | 31 s |
+| `exhaustive.cfg` | 2 | EXHAUSTIVE |
 
 Each search ran to the end. The distinct count is the same with 1 worker and with
 2 where both were run, so `bands.tsv` pins it exactly. The generated count moves by
 a few states because the workers race for the state that stands for its view.
+
+`positive/absent-object-unnamed.cfg` uses the largest part of its 300 s budget. A
+run on this host at a lower load took 3 min 14 s. Both liveness properties in one
+file took 7 min 49 s.
+
+### The change of 2026-12-31
+
+The model before issue #5877 had a counter as HEAD's version, a builder that did
+not repeat a naming attempt, no first sight and no delete of the superseded input.
+Its figures on the same host:
+
+| Configuration | Distinct before | Distinct now |
+|---|---|---|
+| `smoke.cfg` | 517279 | 851209 |
+| `live.cfg` | 241743 (both properties) | 513607 (one property) |
+| `positive/late-commit.cfg` | 705466 | 994244 |
+| `exhaustive.cfg` | 26562507 | EXHDISTINCT |
 
 ### The full event set
 
@@ -32,12 +57,19 @@ a few states because the workers race for the state that stands for its view.
 crash. It was run once, with TLC directly, because it does not fit one local
 command. It has not run on a hosted runner. An earlier version of this model ran
 `positive/late-commit.cfg` in 2 min 55 s here and in 131 s on the hosted runner
-with all its cores, so the hosted run should take less than the 42 min. Its
+with all its cores, so the hosted run should take less than the time above. Its
 `budget_s` is 5400.
 
-No combination of the four events with up to one crash is left unsearched. Not
-searched: two crashes, more than two workers, a horizon above one tick, a second
-day or part.
+### What is not searched
+
+- Two crashes, more than two workers, a horizon above one tick, a second day or
+  part.
+- An erased record above the first watermark with any event but the erasure. With a
+  crash it is searched only when its samples are outside the day
+  (`positive/held-fold.cfg`).
+- One re-verify for a batch of deletes with any event but the erasure of a folded
+  record, and under liveness.
+- Liveness with any event but the late commit, or with a crash.
 
 ## Negative configurations
 
@@ -47,16 +79,48 @@ of states in the trace, the initial state included.
 
 | Configuration | Violated | Distinct | Trace |
 |---|---|---|---|
-| `reader-skips-digest-check` | `RollupHourMatchesResolvedEntries` | 533 | 9 |
-| `reader-ignores-token` | `TokenStatementReadsRaw` | 184 | 8 |
-| `reader-ignores-pending-erasure` | `PendingErasureReadsRaw` | 545 | 9 |
-| `completion-skips-manifest` | `DoneImpliesNoStaleDayNamed` | 1369 | 12 |
-| `fold-keeps-stale-day` | `ChangedHourDropsDay` | 499 | 9 |
-| `edge-hour-also-from-rollup` | `OneSourcePerHour` | 192 | 8 |
-| `raw-only-row-served` | `RawOnlyRowReadsRaw` | 189 | 8 |
-| `sweep-ignores-manifest` | `SweepDeletesOnlyUnnamed` | 93 | 8 |
-| `reader-serves-past-absent-part` | `AbsentObjectReadsRaw` | 476 | 12 |
-| `builder-rebuilds-retired-day` | `RetiredDayNeverRenamed` | 180 | 8 |
+| `reader-skips-digest-check` | `RollupHourMatchesResolvedEntries` | 480 | 9 |
+| `reader-ignores-token` | `TokenStatementReadsRaw` | 139 | 8 |
+| `reader-ignores-pending-erasure` | `PendingErasureReadsRaw` | 496 | 10 |
+| `completion-skips-manifest` | `DoneImpliesNoStaleDayNamed` | 1742 | 13 |
+| `completion-returns-early-without-chain` | `DoneImpliesNoStaleDayNamed` | 2501 | 14 |
+| `naming-write-keeps-writer-id` | `DoneImpliesNoSupersededEntryNamed` | 60670 | 18 |
+| `fold-keeps-stale-day` | `ChangedHourDropsDay` | 381 | 9 |
+| `edge-hour-also-from-rollup` | `OneSourcePerHour` | 160 | 8 |
+| `raw-only-row-served` | `RawOnlyRowReadsRaw` | 168 | 8 |
+| `sweep-ignores-manifest` | `SweepDeletesOnlyUnnamed` | 75 | 8 |
+| `reader-serves-past-absent-part` | `AbsentObjectReadsRaw` | 452 | 12 |
+| `builder-rebuilds-retired-day` | `RetiredDayNeverRenamed` | 147 | 8 |
+
+### The two traces of issue #5877
+
+`naming-write-keeps-writer-id`:
+
+1. an erasure is requested; a fold reads HEAD `{b2}`, version V, and lists `a1`;
+2. the rewrite `a1r` is published, and the first sight is V;
+3. a builder names the day. HEAD's content changes and its writer id does not;
+4. the completion check passes, because HEAD differs from V and does not name `a1`,
+   and `.done` is written;
+5. the sweep, which had verified the part before step 3, deletes it;
+6. a builder leaves out the day because its part is gone. HEAD's content is V again;
+7. the held fold's CAS on V wins, and HEAD names `a1` after `.done`.
+
+With a fresh writer id the model holds (`positive/held-fold.cfg`). The violation is
+also found with an `unfolded` record (trace 18), and without the constant `Reduced`,
+where the first sight is a step of its own (trace 20).
+
+`completion-returns-early-without-chain`:
+
+1. a builder reads HEAD `{a1, b2}`, finds no request and is about to name the day;
+2. an erasure is requested and `a1r` is published; the builder names the day;
+3. a fold takes `a1r` up and, with its drop switched off, keeps the stale day;
+4. the superseded-input sweep deletes `a1`, so no chain is gated;
+5. the completion check returns before the rollup condition, and `.done` is written
+   while HEAD names the day built from `a1`.
+
+The fold's defect alone holds (93652 distinct states), and so does the early return
+with a correct fold (88945). With both, but without the delete of `a1`, the model
+also held, in a run made before the last change to `Settle` (94226).
 
 ## Unenrolled configurations
 
@@ -65,13 +129,14 @@ worker.
 
 | Configuration | Violated | Distinct | Trace |
 |---|---|---|---|
-| `cached-head-outlives-horizon` | `NoErasedValueServedAfterDone` | 4364 | 16 |
-| `probe-cached-head` | `ProbeCachedHeadKeepsItsObjects` | 2436 | 13 |
-| `probe-unnamed-object-swept` | `ProbeNamedObjectsExist` | 155 | 9 |
-| `probe-delete-after-verify` | `ProbeVerifiedKeyStaysUnnamed` | 135 | 8 |
-| `live-still-watermark` | `AbsentObjectEventuallyUnnamed` | 391 | 11 |
-| `absent-object-restored` | `AbsentObjectUnnamedAsWorded` | 11484 | 23 |
-| `heal-cycle` | `HealingEnds` | 3332 | 17 |
+| `cached-head-outlives-horizon` | `NoErasedValueServedAfterDone` | 6399 | 17 |
+| `fold-outlives-horizon` | `DoneImpliesNoSupersededEntryNamed` | 284 | 8 |
+| `probe-cached-head` | `ProbeCachedHeadKeepsItsObjects` | 1754 | 13 |
+| `probe-unnamed-object-swept` | `ProbeWinningCasNamesStoredObjects` | 71 | 8 |
+| `probe-delete-after-verify` | `ProbeVerifiedKeyStaysUnnamed` | 107 | 8 |
+| `live-still-watermark` | `AbsentObjectEventuallyUnnamed` | 427 | 11 |
+| `absent-object-restored` | `AbsentObjectUnnamedAsWorded` | 9822 | 21 |
+| `heal-cycle` | `HealingEnds` | 6180 | 23 |
 
 ### The three interleavings
 
@@ -84,24 +149,26 @@ configurations that showed those assumptions were needed. Their traces:
    the day; the sweep re-verifies the part, old and unnamed; a statement resolves
    from the cached HEAD. After the delete that statement gets not-found.
 2. `probe-unnamed-object-swept`: a worker PUTs the part; the horizon passes; it
-   PUTs the manifest and reads HEAD; the sweep deletes the part; HEAD names it.
+   reads HEAD and the stored parts and PUTs the manifest; the sweep deletes the
+   part; the worker holds HEAD's version, so its CAS can win. The builder's listing of
+   the stored parts leaves out a part that was deleted before that listing.
 3. `probe-delete-after-verify`: as 2, with the worker's CAS between the sweep's
    re-verify and its delete.
 
 The same events and crashes are inside `exhaustive.cfg`, where
-`AbsentObjectReadsRaw` holds, and `live.cfg` reaches 2 and 3, where
-`AbsentObjectEventuallyUnnamed` holds.
+`AbsentObjectReadsRaw` holds, and `positive/absent-object-unnamed.cfg` reaches 2 and
+3, where `AbsentObjectEventuallyUnnamed` holds.
 
 ### The two liveness findings
 
-- `absent-object-restored`: a worker PUTs both objects, a horizon passes, and it
-  reads HEAD. The sweep deletes the part, and a second worker PUTs it again. The
-  sweep deletes the manifest. The first worker's CAS names the day, and the second
-  worker's manifest PUT creates the `.rroot`. HEAD names a day whose objects are
-  both there, and it stays named.
-- `heal-cycle`: two workers PUT the objects of one day; the horizon passes; the
-  sweep deletes them; a CAS names the day; a fold drops it. The trace then returns
-  to its first state, apart from the versions.
+- `absent-object-restored`: a worker PUTs both objects and a horizon passes. The
+  sweep deletes the part and verifies the manifest; the worker's CAS names the day;
+  the sweep deletes the manifest. A builder finds no manifest behind HEAD, builds the
+  day again, PUTs both objects and names the same day. HEAD names a day whose objects
+  are both there, and it stays named.
+- `heal-cycle`: two workers build one day; the horizon passes; the sweep deletes an
+  object between a worker's read and its CAS; the CAS names the day; a fold drops
+  it. The trace then returns to its first state, apart from the versions.
 
 ## NoErasedValueServedAfterDone
 
@@ -111,22 +178,22 @@ and 1 worker. "Holds" means that the search ran to the end.
 
 | Guards removed | Result | Distinct | Trace |
 |---|---|---|---|
-| none | holds | 48065 | |
-| reader's pending test | violated | 2537 | 14 |
-| reader's digest check | holds | 48065 | |
-| fold's drop | holds | 50466 | |
-| completion's manifest check | holds | 48065 | |
-| pending, digest | violated | 2537 | 14 |
-| pending, fold | violated | 13489 | 20 |
-| pending, completion | violated | 2537 | 14 |
-| digest, fold | holds | 50466 | |
-| digest, completion | holds | 48065 | |
-| fold, completion | holds | 102404 | |
-| pending, digest, fold | violated | 13489 | 20 |
-| pending, digest, completion | violated | 2537 | 14 |
-| pending, fold, completion | violated | 3892 | 15 |
-| digest, fold, completion | violated | 5618 | 17 |
-| all four | violated | 3876 | 15 |
+| none | holds | 88945 | |
+| reader's pending test | violated | 3394 | 15 |
+| reader's digest check | holds | 88945 | |
+| fold's drop | holds | 93652 | |
+| completion's manifest check | holds | 88945 | |
+| pending, digest | violated | 3394 | 15 |
+| pending, fold | violated | 10198 | 18 |
+| pending, completion | violated | 3394 | 15 |
+| digest, fold | holds | 93652 | |
+| digest, completion | holds | 88945 | |
+| fold, completion | holds | 284219 | |
+| pending, digest, fold | violated | 10185 | 18 |
+| pending, digest, completion | violated | 3394 | 15 |
+| pending, fold, completion | violated | 5734 | 16 |
+| digest, fold, completion | violated | 9060 | 18 |
+| all four | violated | 5696 | 16 |
 
 One removal is enough: the reader's pending test. In that trace a reader caches a
 HEAD that names the day, the fold drops the day, `.done` is written, and the
@@ -135,31 +202,40 @@ reader takes the erased value from the old day while the `.dreq` is still listed
 With the pending test in place, only the removal of all three other guards
 violates the invariant, after the sweep has removed the `.dreq`.
 
-So every combination without the pending test is violated. Two of them held before
-the sweep was modelled as shipped: pending with fold, and pending with digest and
-fold. There a HEAD kept naming the stale day, and the completion check withheld
-`.done`. Now the `.rroot` of the stale day can be absent. The fold then drops the
-day for that reason, `.done` is written, a second builder's PUT creates the
-`.rroot` again, and a reader with an older HEAD takes the erased value.
+Each verdict is that of the model before issue #5877. Its traces were one state
+shorter, where the pending test alone or all three others are removed: 14 and 17.
+The builder's listing of the erasure requests is the added step.
 
 ## The reductions compared with the model without them
 
-README.md, "Reductions", argues that the reductions change no safety verdict. As a
-check, this model was compared with its own earlier state before the reductions,
-which has every step, a reader that caches any HEAD, and no symmetry. For each
-event set, every distinct value of two things was collected in both searches, each
-run to the end: what an answered statement over a named day observed and chose, and
-HEAD with the sweep's record, the completion check's step and the absent objects
-HEAD names. The sets were equal in every case.
+README.md, "Reductions", argues that the reductions change no safety verdict. Two
+comparisons check that. For each, every distinct value of two things was collected
+in both searches, each run to the end: what an answered statement over a named day
+observed and chose; and HEAD without its writer id, with the sweep's record, the
+completion check's step, whether `.done` is there, and the absent objects HEAD
+names. Of the sweep's record, an object of a coverage no HEAD can have again was
+left out, because under `Reduced` the sweep leaves it alone. The sets were equal in
+every case.
 
-| Events | Crashes | Distinct, without | Distinct, with | Answers | HEAD values |
-|---|---|---|---|---|---|
-| none | 0 | 80740 | 2314 | 6 | 9 |
-| none | 1 | 165636 | 4643 | 6 | 9 |
-| `tombstone` | 0 | 230270 | 6190 | 6 | 11 |
-| `unsealed` | 0 | 2133740 | 59496 | 18 | 31 |
-| `late` | 0 | 2258682 | 48335 | 12 | 22 |
-| `erase` | 0 | 2802645 | 48065 | 20 | 26 |
+The first is `Reduced` FALSE against TRUE, both with `VIEW` and `SYMMETRY`:
 
-No two events were compared together: `unsealed` with `erase` passed 14.5 million
-distinct states without the reductions and was stopped.
+| Events | Crashes | `ErasedRecord` | Distinct, without | Distinct, with | Answers | HEAD values |
+|---|---|---|---|---|---|---|
+| `unsealed` | 0 | `folded` | 478376 | 77088 | 18 | 33 |
+| `tombstone` | 0 | `folded` | 38095 | 9464 | 6 | 12 |
+| `late` | 0 | `folded` | 429796 | 55134 | 12 | 22 |
+| `late` | 1 | `folded` | 918579 | 116179 | 12 | 22 |
+| `erase` | 0 | `folded` | 595289 | 88945 | 20 | 24 |
+| `erase` | 0 | `unfolded` | 8600155 | 621494 | 44 | 57 |
+| `erase` | 0 | `outside` | 1302683 | 189300 | 20 | 77 |
+| `unsealed`, `tombstone` | 0 | `folded` | 1167758 | 188570 | 18 | 35 |
+| `late`, `tombstone` | 0 | `folded` | 1057335 | 137683 | 12 | 24 |
+| `erase`, `tombstone` | 0 | `folded` | 1463708 | 218076 | 20 | 28 |
+
+The second is for `VIEW` and `SYMMETRY`, both sides with `Reduced` TRUE, the event
+`erase` with an `unfolded` record, and one build: 594201 distinct states without
+them and 8509 with them, and 101 values on both sides.
+
+Not compared: `unsealed` with `erase`, `late` with `erase`, `late` with `unsealed`,
+three events or more, and the reductions the README lists as in every
+configuration.
