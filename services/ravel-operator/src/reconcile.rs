@@ -316,18 +316,19 @@ pub enum RenderError {
         tier: &'static str,
     },
 
-    /// `spec.adminListener.port` is 0 or one of [`SERVER_LISTENER_PORTS`].
+    /// `spec.adminListener.port` is below 1024 or one of
+    /// [`SERVER_LISTENER_PORTS`].
     /// `ravel-server` refuses an `--admin-listener` that overlaps another
     /// listener, so the pods would restart-loop, and it accepts port 0, which
     /// binds a port of the kernel's choice in each process. Nothing renders.
     #[error(
-        "spec.adminListener.port {port} cannot be used: {conflict}. Set a port from 1 to 65535 \
+        "spec.adminListener.port {port} cannot be used: {conflict}. Set a port from 1024 to 65535 \
          other than {HEALTH_PORT}, {GRPC_PORT}, {HTTP_PORT} and {FRAGMENT_PORT}"
     )]
     AdminListenerPortInvalid {
         /// The refused port, as the spec wrote it.
         port: u16,
-        /// What uses the port, or why 0 names none.
+        /// What uses the port, or why a port below 1024 is refused.
         conflict: &'static str,
     },
 }
@@ -890,9 +891,10 @@ pub fn validate_storage_auth(
     Ok(())
 }
 
-/// Refuse a `spec.adminListener.port` of 0 or one of
-/// [`SERVER_LISTENER_PORTS`], whether or not this spec turns that listener on:
-/// a port that is free today would otherwise break the cluster on a later edit
+/// Refuse a `spec.adminListener.port` below
+/// [`ADMIN_LISTENER_MIN_PORT`](crate::crd::ADMIN_LISTENER_MIN_PORT) or one of
+/// [`SERVER_LISTENER_PORTS`], the latter whether or not this spec turns that
+/// listener on: a port that is free today would otherwise break the cluster on a later edit
 /// to an unrelated field. Called by [`desired_objects`] and, before the
 /// qualification gate, by the controller.
 pub fn validate_admin_listener(spec: &RavelClusterSpec) -> Result<(), RenderError> {
@@ -901,6 +903,8 @@ pub fn validate_admin_listener(spec: &RavelClusterSpec) -> Result<(), RenderErro
     };
     let conflict = if port == 0 {
         Some("port 0 lets each process bind a port of the kernel's choice")
+    } else if port < crate::crd::ADMIN_LISTENER_MIN_PORT {
+        Some("the pods drop the capability that a port below 1024 can need")
     } else {
         SERVER_LISTENER_PORTS
             .iter()
@@ -13453,7 +13457,8 @@ mod tests {
         }
     }
 
-    /// Issue #5810: port 0 and each port a server listener uses are refused,
+    /// Issue #5810: port 0, a port below 1024 and each port a server listener
+    /// uses are refused,
     /// with the port and its user in the message, also in a spec that turns
     /// the health and the fragment listener off. A free port is accepted.
     ///
@@ -13467,6 +13472,8 @@ mod tests {
         for base in [all_off, admin_listener_spec(None, true)] {
             for (port, user) in [
                 (0, "a port of the kernel's choice"),
+                (1, "a port below 1024"),
+                (1023, "a port below 1024"),
                 (4316, "health listener"),
                 (4317, "gRPC listener"),
                 (4318, "HTTP listener"),
@@ -13486,7 +13493,7 @@ mod tests {
                     assert!(message.contains(&needle), "{needle:?} not in {message}");
                 }
             }
-            for port in [1, 4315, 4320, 8080, u16::MAX] {
+            for port in [1024, 4315, 4320, 8080, u16::MAX] {
                 let mut spec = base.clone();
                 spec.admin_listener = Some(AdminListenerSpec { port });
                 assert_eq!(validate_admin_listener(&spec), Ok(()), "port {port}");

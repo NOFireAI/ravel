@@ -172,6 +172,11 @@ pub struct RavelClusterSpec {
     pub admin_listener: Option<AdminListenerSpec>,
 }
 
+/// The lowest `spec.adminListener.port`. The rendered pods run as non-root with
+/// every capability dropped, so whether they can bind a port below 1024 depends
+/// on the node's container runtime, and a failed bind restart-loops them.
+pub const ADMIN_LISTENER_MIN_PORT: u16 = 1024;
+
 /// The cluster status listener of the rendered `ravel-server` pods
 /// (`--admin-listener`), which serves `GET /api/v1/admin/cluster`.
 ///
@@ -182,7 +187,7 @@ pub struct RavelClusterSpec {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminListenerSpec {
-    /// Port the listener binds on 127.0.0.1, 1 to 65535. The ports the
+    /// Port the listener binds on 127.0.0.1, 1024 to 65535. The ports the
     /// operator assigns to `ravel-server` listeners are refused whether or
     /// not this cluster turns that listener on: 4316 (health), 4317 (gRPC),
     /// 4318 (HTTP) and 4319 (fragment). The cluster then gets a `Degraded`
@@ -1833,7 +1838,8 @@ fn inject_shards_immutability(crd: &mut CustomResourceDefinition) {
 /// `spec.gateway.maxInflightFlushesPerTenant`,
 /// `spec.gateway.maxIngestBufferBytes`, `spec.maintain.intervalSecs`,
 /// `spec.maintain.fold.intervalSecs`, and `spec.maintain.scratch.sizeGi`.
-/// `spec.adminListener.port` gets `minimum: 1` and `maximum: 65535`.
+/// `spec.adminListener.port` gets `minimum: 1024`
+/// ([`ADMIN_LISTENER_MIN_PORT`]) and `maximum: 65535`.
 ///
 /// Without this, `shards: 0` or a negative replica count passes CRD validation
 /// and only fails much later as a confusing Deployment-apply error or a
@@ -1869,7 +1875,7 @@ fn inject_minimum_bounds(crd: &mut CustomResourceDefinition) {
             .and_then(|a| a.properties.as_mut())
             .and_then(|p| p.get_mut("port"))
         {
-            port.minimum = Some(1.0);
+            port.minimum = Some(f64::from(ADMIN_LISTENER_MIN_PORT));
             port.maximum = Some(f64::from(u16::MAX));
         }
         for tier in ["gateway", "query", "maintain"] {
@@ -4344,7 +4350,7 @@ mod tests {
     }
 
     /// #5810: `adminListener` is an optional block whose one field, `port`, is
-    /// required and bounded to 1..=65535 at admission. A spec without the
+    /// required and bounded to 1024..=65535 at admission. A spec without the
     /// block deserialises to `None` and serialises without the key.
     #[test]
     fn admin_listener_is_optional_with_one_required_bounded_port() {
@@ -4380,7 +4386,7 @@ mod tests {
         assert_eq!(fields.keys().collect::<Vec<_>>(), ["port"]);
         let port = &fields["port"];
         assert_eq!(port["type"], "integer");
-        assert_eq!(port["minimum"].as_f64(), Some(1.0));
+        assert_eq!(port["minimum"].as_f64(), Some(1024.0));
         assert_eq!(port["maximum"].as_f64(), Some(65535.0));
     }
 

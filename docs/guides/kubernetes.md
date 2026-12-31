@@ -471,7 +471,7 @@ and an Azure one in
 | `spec.retention.tenants` | map | `{}` <!-- pin: crd:spec.retention.tenants --> | Per-tenant overrides, tenant name to duration. |
 | `spec.probes.dedicatedHealthPort` | boolean | `true` <!-- pin: crd:spec.probes.dedicatedHealthPort --> | Probe the dedicated health listener on 4316 instead of the main HTTP port. Requires a server image of v0.19.0 or newer, which has `--listen-health`. Set `false` to keep probes on the main HTTP port. An existing cluster keeps its stored value; see "The dedicated health port" below. |
 | `spec.noDeclaredStatAggregates` | boolean | `false` <!-- pin: crd:spec.noDeclaredStatAggregates --> | `true` renders `--no-declared-stat-aggregates` on the gateway and maintain pods, never on the query pods. Apply `crd.yaml` and upgrade the operator first, and set it in the same change as a server image that has the flag. See "Withholding stamp sums" below. |
-| `spec.adminListener.port` | integer | required under `adminListener` <!-- pin-allow: no default: the field is required under adminListener --> | Renders `--admin-listener 127.0.0.1:<port>` on the gateway, query and maintain pods. Without `spec.adminListener` no pod gets the flag. The listener takes no credential and is reached with `kubectl port-forward`. From `1` to `65535`; 4316, 4317, 4318 and 4319 are refused. Requires a server image of v0.41.0 or newer. Setting or changing it rolls the pods of all three tiers. See [Cluster status and the admin listener](#cluster-status-and-the-admin-listener). |
+| `spec.adminListener.port` | integer | required under `adminListener` <!-- pin-allow: no default: the field is required under adminListener --> | Renders `--admin-listener 127.0.0.1:<port>` on the gateway, query and maintain pods. Without `spec.adminListener` no pod gets the flag. The listener takes no credential and is reached with `kubectl port-forward`. From `1024` to `65535`; 4316, 4317, 4318 and 4319 are refused. Requires a server image of v0.41.0 or newer. Setting or changing it rolls the pods of all three tiers. See [Cluster status and the admin listener](#cluster-status-and-the-admin-listener). |
 
 `spec.storage` sets exactly one of `s3` and `azure`: a CEL rule on
 `storage` refuses a spec with neither or both at admission, and the
@@ -1839,7 +1839,8 @@ Turn it on in this order:
 Setting, changing or removing the field changes the arguments of the gateway,
 query and maintain Deployments, so it rolls the pods of all three.
 
-The API server refuses a port outside 1 to 65535. The operator refuses the
+The API server refuses a port outside 1024 to 65535: the pods drop the
+capability that a lower port can need. The operator refuses the
 ports it assigns to other server listeners, whether or not the cluster turns
 that listener on: 4316 (health), 4317 (gRPC), 4318 (HTTP) and 4319 (fragment).
 The cluster then reports `Degraded=True` with reason
