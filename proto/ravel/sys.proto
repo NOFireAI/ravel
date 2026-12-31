@@ -384,7 +384,10 @@ message WorkerHeartbeat {
   // Field 15 stays unassigned: tests use it as the unknown field.
 }
 
-// The information block of a WorkerHeartbeat (ADR-5812 decision 1). A reader
+// The information block of a WorkerHeartbeat (ADR-5812 decision 1) and of a
+// GatewayHeartbeat (decision 4). The query worker record under
+// `sys/query/workers/` is JSON and does not carry this message: its `info`
+// object has the same values without advertised_address (decision 3). A reader
 // rejects the block, not the record, when a string is over its cap.
 message WorkerInfo {
   // The block's version. Readers accept exactly 1. = 1.
@@ -399,6 +402,40 @@ message WorkerInfo {
   // This process's clock when it started. Equal to started_unix_ns in a
   // WorkerHeartbeat.
   sfixed64 process_started_unix_ns = 5;
+}
+
+// The registry record of a process that serves ingest and runs no maintenance
+// loop, at `sys/gateway/workers/<process_id>` (ADR-5812 decision 4). It says
+// that the process exists and what it is; it is not membership, and nothing
+// decides on it. No process writes it yet.
+//
+// The writer replaces its own object whole with PutMode::Overwrite and no
+// process rewrites another's, so the record is never rewritten in the sense of
+// ADR-0066 decision 4.
+message GatewayHeartbeat {
+  // The record's format version. Readers accept exactly 1. = 1.
+  uint32 format_version = 1;
+  // The writing process's UUID (16 bytes). Must equal the <process_id> in the
+  // object key; a reader rejects a record whose body names another id as
+  // malformed.
+  bytes process_id = 2;
+  // This process's clock at write time. The minimum int64 marks a process that
+  // stopped on purpose.
+  sfixed64 heartbeat_unix_ns = 3;
+  // What the process says about itself. A block that does not decode, has
+  // another info_version or a string over its cap is rejected on its own: the
+  // reader still reports whether the process is live, drained or stale.
+  WorkerInfo info = 4;
+  // blake3::keyed_hash(record_key, claim), 32 bytes, when the writer has the
+  // deployment key; empty on an unkeyed bucket, where a reader shows the record
+  // as unverified. record_key = blake3::derive_key("ravel gateway worker record
+  // v1", deployment_key). claim is built from field values, not these encoded
+  // bytes: format_version (u32 BE), process_id (u64 BE length, then the bytes),
+  // heartbeat_unix_ns (i64 BE), then for info its info_version (u32 BE),
+  // build_version, mode and advertised_address (each a u64 BE length, then the
+  // bytes) and process_started_unix_ns (i64 BE). With info unset the claim ends
+  // after heartbeat_unix_ns.
+  bytes mac = 5;
 }
 
 // The lifecycle state of a CompactionClaim (ADR-1029 decision 1). Two real
