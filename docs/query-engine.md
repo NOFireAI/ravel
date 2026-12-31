@@ -9398,10 +9398,16 @@ the flag.
   (`a_like_limit_scan_skips_the_verdict_and_a_topk_keeps_it`,
   `the_hint_does_not_truncate_a_scan_whose_filter_drops_most_rows`,
   `a_topk_or_an_aggregate_above_the_scan_keeps_the_verdict`).
-  Each segment's estimate is memoised on the decoded cache per tenant,
-  object and projection, so a hot verdict does no directory read
+  The fast path memoises each segment's estimate on the decoded cache per
+  tenant, object and projection, so its hot verdict does no directory read
   (`the_fast_path_verdict_reads_directories_once_per_segment_cold_and_nothing_hot`,
-  `the_fast_path_estimate_memo_is_keyed_by_projection`).
+  `the_fast_path_estimate_memo_is_keyed_by_projection`). The plan pass uses the
+  same memo for a segment it keeps every block of
+  (`a_second_plan_pass_takes_whole_object_estimates_from_the_memo`) and reads
+  that segment's directories all the same, since the scan needs them. The
+  estimate of a segment it keeps only some blocks of is computed on each run
+  and not memoised (`a_skip_index_subset_is_estimated_without_the_memo`,
+  `a_key_idx_subset_is_estimated_without_the_memo`).
   In a scan
   that fits, a hit serves the deferred column, and a miss the cache will
   admit is decoded validated and offered before the survivor narrowing, so

@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 use super::*;
 
+mod plan_estimates;
+
 const TENANT: TenantHash = TenantHash([7u8; 16]);
 const BLOCKS: usize = 12;
 /// How long a test waits for something that is due before it fails.

@@ -522,12 +522,90 @@ async fn in_own_task<T: Send + 'static>(
         .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))
 }
 
+/// The per-segment figures behind [`DeferredVerdict::estimate_bytes`]: how
+/// both passes compute one, and the decoded cache's memo of whole-object ones
+/// ([`DecodedColumnCache::memoised_estimate`]). Owned so a read can carry it
+/// into its task ([`in_own_task`]).
+///
+/// [`DecodedColumnCache::memoised_estimate`]: ravel_logseg::decoded_cache::DecodedColumnCache::memoised_estimate
+struct SegmentEstimates {
+    cache: Option<Arc<ravel_logseg::decoded_cache::DecodedColumnCache>>,
+    tenant_hash: TenantHash,
+    columns: ColumnSelection,
+}
+
+impl SegmentEstimates {
+    fn new(ctx: &PartitionCtx) -> Self {
+        SegmentEstimates {
+            cache: ctx.fetcher.decoded_cache().map(Arc::clone),
+            tenant_hash: ctx.tenant_hash,
+            columns: ctx.columns.clone(),
+        }
+    }
+
+    /// The memo's figure for all of `seg`'s blocks.
+    fn memoised(&self, seg: &SegmentRef) -> Option<u64> {
+        self.cache
+            .as_ref()?
+            .memoised_estimate(self.tenant_hash.0, seg.content_hash, &self.columns)
+    }
+
+    /// Memoises `bytes`, the figure for all of `seg`'s blocks.
+    fn memoise(&self, seg: &SegmentRef, bytes: u64) {
+        if let Some(cache) = &self.cache {
+            cache.memoise_estimate(self.tenant_hash.0, seg.content_hash, &self.columns, bytes);
+        }
+    }
+
+    /// The figure for `blocks` of `seg`, whose directories are `dirs`.
+    fn compute(
+        &self,
+        seg: &SegmentRef,
+        dirs: &SegmentDirectories,
+        blocks: &[usize],
+    ) -> Result<u64, LogFetchError> {
+        dirs.decoded_set_estimate(&self.columns, blocks)
+            .map_err(|source| LogFetchError::Corrupt {
+                key: seg.data_object_key.clone(),
+                source,
+            })
+    }
+
+    /// The figure for the blocks some partition reads of the planned `seg`:
+    /// the KEY_IDX probe's subset of the survivors when it named one, else
+    /// the survivors. 0 when there is none. It goes through the memo only
+    /// when those are all the blocks the object's skip index frames.
+    fn of_plan(
+        &self,
+        seg: &SegmentRef,
+        keyed: &ravel_query::KeyedSegmentPlan,
+    ) -> Result<u64, LogFetchError> {
+        let Some((indices, dirs, ..)) = &keyed.plan else {
+            return Ok(0);
+        };
+        let read = keyed.key_blocks.as_deref().unwrap_or(indices);
+        if read.is_empty() {
+            return Ok(0);
+        }
+        let whole = read.iter().copied().eq(0..dirs.skip_index().l0.len());
+        if !whole {
+            return self.compute(seg, dirs, read);
+        }
+        if let Some(bytes) = self.memoised(seg) {
+            return Ok(bytes);
+        }
+        let bytes = self.compute(seg, dirs, read)?;
+        self.memoise(seg, bytes);
+        Ok(bytes)
+    }
+}
+
 /// What a read of [`compute_fast_path_verdict`] takes from its scan, owned so
 /// the read can run [`in_own_task`].
 struct VerdictReads {
     fetcher: LogSegmentFetcher,
     tenant_hash: TenantHash,
-    columns: ColumnSelection,
+    estimates: SegmentEstimates,
     phase_accounting: PhaseAccounting,
 }
 
@@ -550,20 +628,14 @@ impl VerdictReads {
         self.phase_accounting
             .add_plan_wire(&fetch.plan_wire_split(&charged));
         plan.add_decompressed_bytes(dirs.open_decompressed_bytes());
-        let corrupt = |source| {
+        let blocks = usize::try_from(footer.block_count).map_err(|_| {
             SqlError::LogFetch(LogFetchError::Corrupt {
                 key: seg.data_object_key.clone(),
-                source,
+                source: LogSegError::Corrupted("footer block_count out of range".into()),
             })
-        };
-        let blocks = usize::try_from(footer.block_count).map_err(|_| {
-            corrupt(LogSegError::Corrupted(
-                "footer block_count out of range".into(),
-            ))
         })?;
         let all: Vec<usize> = (0..blocks).collect();
-        dirs.decoded_set_estimate(&self.columns, &all)
-            .map_err(corrupt)
+        Ok(self.estimates.compute(&seg, &dirs, &all)?)
     }
 }
 
@@ -605,7 +677,7 @@ async fn compute_fast_path_verdict(
     let verdict_reads = &Arc::new(VerdictReads {
         fetcher: ctx.plan_fetcher(),
         tenant_hash: ctx.tenant_hash,
-        columns: ctx.columns.clone(),
+        estimates: SegmentEstimates::new(ctx),
         phase_accounting: ctx.phase_accounting.clone(),
     });
     let mut reads = Vec::new();
@@ -614,18 +686,12 @@ async fn compute_fast_path_verdict(
             continue;
         }
         refuse_unreadable_version(seg)?;
-        let memo = ctx.fetcher.decoded_cache();
         reads.push(async move {
-            let tenant = ctx.tenant_hash.0;
-            if let Some(bytes) =
-                memo.and_then(|m| m.memoised_estimate(tenant, seg.content_hash, &ctx.columns))
-            {
+            if let Some(bytes) = verdict_reads.estimates.memoised(seg) {
                 return Ok((idx, bytes, false));
             }
             let bytes = in_own_task(Arc::clone(verdict_reads).estimate(seg.clone())).await??;
-            if let Some(m) = memo {
-                m.memoise_estimate(tenant, seg.content_hash, &ctx.columns, bytes);
-            }
+            verdict_reads.estimates.memoise(seg, bytes);
             Ok::<(usize, u64, bool), DataFusionError>((idx, bytes, true))
         });
     }
@@ -909,7 +975,11 @@ fn may_skip_plan(ctx: &PartitionCtx, seg: &SegmentRef) -> bool {
 /// One plan-pass read: the plan of a planned segment, or the KEY_IDX probe of
 /// a keyed segment the scan opens unplanned.
 enum PlanPassRead {
-    Planned(Box<ravel_query::KeyedSegmentPlan>),
+    Planned {
+        keyed: Box<ravel_query::KeyedSegmentPlan>,
+        /// [`SegmentEstimates::of_plan`]; 0 in a scan that needs no estimate.
+        estimate: u64,
+    },
     Probed(KeyIndexPruning),
 }
 
@@ -921,11 +991,14 @@ struct PlanReads {
     /// [`plan_pass_query`] of the scan's query.
     query: LogQuery,
     phase_accounting: PhaseAccounting,
+    /// `Some` when the scan needs a decoded-set estimate ([`deferred_cap`]).
+    estimates: Option<SegmentEstimates>,
 }
 
 impl PlanReads {
     /// Probes `seg` when `probe_only`, else plans it, from the router's
-    /// `blocks` when it named some.
+    /// `blocks` when it named some, and takes its decoded-set estimate when
+    /// the scan needs one.
     async fn read(
         self: Arc<Self>,
         seg: SegmentRef,
@@ -951,18 +1024,25 @@ impl PlanReads {
             let probed = probe.snapshot();
             self.phase_accounting
                 .add_plan_wire(&BlockRangeStats::default().plan_wire_split(&probed));
-            read.map(PlanPassRead::Probed)
-        } else if let Some(blocks) = blocks {
+            return read.map(PlanPassRead::Probed);
+        }
+        let keyed = if let Some(blocks) = blocks {
             self.fetcher
                 .plan_segment_routed(seg, tenant_hash, query, &blocks, plan, key_index)
-                .await
-                .map(|plan| PlanPassRead::Planned(Box::new(plan)))
+                .await?
         } else {
             self.fetcher
                 .plan_segment_keyed(seg, tenant_hash, query, plan, key_index)
-                .await
-                .map(|plan| PlanPassRead::Planned(Box::new(plan)))
-        }
+                .await?
+        };
+        let estimate = match &self.estimates {
+            Some(estimates) => estimates.of_plan(seg, &keyed)?,
+            None => 0,
+        };
+        Ok(PlanPassRead::Planned {
+            keyed: Box::new(keyed),
+            estimate,
+        })
     }
 }
 
@@ -1003,10 +1083,14 @@ fn reserve_giving_way<R, C, E>(
 /// and decode runs in a task of its own ([`in_own_task`]), spawned when the
 /// segment enters that window, so the decodes can use several runtime threads;
 /// the loop that reserves, counts and orders their results stays in the
-/// calling task, and dropping the pass aborts the tasks in flight. Results are
-/// written into a position-indexed `Vec` so `segs` keeps snapshot order and
-/// [`PlanCounts::publish`] can still index it by segment position even though
-/// completion order does not match it. Every partition awaits this whole pass
+/// calling task, and dropping the pass aborts the tasks in flight. When the
+/// scan needs a decoded-set estimate ([`deferred_cap`]) the task computes its
+/// segment's too, or takes it from the memo ([`SegmentEstimates::of_plan`]),
+/// after the directory read, which the scan needs either way; the loop only
+/// sums them. Results are written into a position-indexed `Vec` so `segs`
+/// keeps snapshot order and [`PlanCounts::publish`] can still index it by
+/// segment position even though completion order does not match it. Every
+/// partition awaits this whole pass
 /// before it drains anything, so the plan phase sits alone on the query's
 /// critical path: run serially it costs one object-store round trip per
 /// segment in sequence (issue #691 measured about 20 minutes per statement on
@@ -1069,11 +1153,13 @@ async fn compute_plan_counts(
     // this `Send` boxed future needs.
     let routed = routes_once(ctx, routes, segments).await?;
     let (routes, figures) = (&routed.routes, routed.figures);
+    let deferred_cap = deferred_cap(ctx);
     let reads = &Arc::new(PlanReads {
         fetcher: ctx.plan_fetcher(),
         tenant_hash: ctx.tenant_hash,
         query: plan_pass_query(&ctx.query),
         phase_accounting: ctx.phase_accounting.clone(),
+        estimates: deferred_cap.map(|_| SegmentEstimates::new(ctx)),
     });
     let mut prunes = Vec::with_capacity(segments.len());
     let mut unplanned = vec![false; segments.len()];
@@ -1165,13 +1251,12 @@ async fn compute_plan_counts(
     let mut carried_peak = 0u64;
     let mut carried_seen = 0usize;
     let mut skip_idx_dropped = 0u64;
-    let deferred_cap = deferred_cap(ctx);
     let mut deferred_estimate = 0u64;
     while let Some((idx, read)) = stream.next().await {
         let entry = read?.map_err(SqlError::from)?;
         ctx.budget.check()?;
-        let keyed = match entry {
-            PlanPassRead::Planned(keyed) => *keyed,
+        let (keyed, estimate) = match entry {
+            PlanPassRead::Planned { keyed, estimate } => (*keyed, estimate),
             PlanPassRead::Probed(probe) => {
                 key_index.segments_pruned += probe.segments_pruned;
                 unplanned[idx] = probe.segments_pruned == 0;
@@ -1179,6 +1264,7 @@ async fn compute_plan_counts(
                 continue;
             }
         };
+        deferred_estimate = deferred_estimate.saturating_add(estimate);
         ctx.phase_accounting.add_plan_wire(&keyed.plan_wire);
         key_index.segments_pruned += keyed.key_index.segments_pruned;
         key_index.blocks_pruned += keyed.key_index.blocks_pruned;
@@ -1220,18 +1306,6 @@ async fn compute_plan_counts(
             // and only then are they reserved: `PlanCounts::publish` skips a
             // zero-survivor segment, so carrying them would hold decoded
             // bytes nothing reuses.
-            if deferred_cap.is_some() && survivors > 0 {
-                let published = keyed.key_blocks.as_deref().unwrap_or(&indices);
-                let estimate =
-                    dirs.decoded_set_estimate(&ctx.columns, published)
-                        .map_err(|source| {
-                            SqlError::LogFetch(LogFetchError::Corrupt {
-                                key: segments[idx].data_object_key.clone(),
-                                source,
-                            })
-                        })?;
-                deferred_estimate = deferred_estimate.saturating_add(estimate);
-            }
             let planned = if survivors > 0 {
                 // The directories first: a sections carry is an optimisation
                 // and gives way, latest first, before a refusal here can fail
