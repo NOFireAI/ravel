@@ -9857,8 +9857,9 @@ fetcher cache.
   [Delta value kinds](#delta-value-kinds-are-refused-until-they-are-evaluated-adr-5698)
   does not apply.
 
-A hex string literal compared with `exemplars.trace_id` or `span_id` is
-rewritten to binary, as for `spans`. A join on `trace_id` runs under the terms
+A 32-digit hex string literal compared with `exemplars.trace_id` is rewritten to
+binary, as for `spans`; a comparison with `span_id` takes a binary literal,
+`X'..'`. A join on `trace_id` runs under the terms
 of [Statements over several signal tables](#statements-over-several-signal-tables-adr-2904)
 and moves no keys between its sides: until ADR-2983 is built, the `spans` side
 reads the whole window whatever the `exemplars` side matched.

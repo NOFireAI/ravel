@@ -170,7 +170,7 @@ The table has these columns:
 - `ts` and `value` are the timestamp and the value of the exemplar.
 - `series_id` and `labels` identify the metric series.
 - `trace_id` and `span_id` are binary. Each one is NULL when the exemplar
-  carries no such id. A filter can use a hex string:
+  carries no such id. A filter on `trace_id` can use a hex string:
   `WHERE trace_id = 'abababababababababababababababab'`.
 - `exemplar_labels` holds the other attributes of the exemplar, for example
   `label(exemplar_labels, 'region')`.

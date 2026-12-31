@@ -717,3 +717,49 @@ async fn a_scan_past_max_samples_is_refused() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
     assert!(value.get("data").is_none(), "{value}");
 }
+
+/// The window selects segments and a `ts` predicate selects rows. The endpoint
+/// applies both, so it leaves out an exemplar older than the window that sits
+/// in a segment the window selects.
+#[tokio::test]
+async fn the_window_selects_segments_and_not_rows() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let a = series("latency", &[], ValueKind::Scalar, ago(600));
+    let exemplars = vec![
+        exemplar(&a, ago(4_000), 1.0, (TRACE_A, SPAN), &[]),
+        exemplar(&a, ago(590), 2.0, (TRACE_A, SPAN), &[]),
+    ];
+    publish_segment(store.as_ref(), 1, vec![a], exemplars).await;
+    assert_eq!(
+        rows(&store, "SELECT value FROM exemplars ORDER BY value").await,
+        json!([[1.0], [2.0]])
+    );
+    let endpoint = endpoint_rows(&endpoint(&store, None, "latency").await);
+    assert_eq!(endpoint.len(), 1, "{endpoint:?}");
+    assert_eq!(endpoint[0][1], 2.0);
+}
+
+/// `exemplar_labels` holds what the endpoint adds to the ids: the last value of
+/// a repeated name, and no attribute that takes the name of an id.
+#[tokio::test]
+async fn exemplar_labels_match_the_endpoints_labels() {
+    let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
+    let a = series("latency", &[], ValueKind::Scalar, ago(600));
+    let attrs = [("zone", "1"), ("zone", "2"), ("trace_id", "forged")];
+    let ex = exemplar(&a, ago(590), 1.0, NO_IDS, &attrs);
+    publish_segment(store.as_ref(), 1, vec![a], vec![ex]).await;
+    assert_eq!(
+        rows(
+            &store,
+            "SELECT label(exemplar_labels, 'zone'), label(exemplar_labels, 'trace_id'), trace_id \
+             FROM exemplars",
+        )
+        .await,
+        json!([["2", null, null]])
+    );
+    let body = endpoint(&store, None, "latency").await;
+    assert_eq!(
+        body["data"][0]["exemplars"][0]["labels"],
+        json!({"zone": "2"})
+    );
+}
