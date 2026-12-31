@@ -46,10 +46,13 @@
 //! A record can carry two more JSON members beside `mac`: `info`, an object with
 //! `info_version`, `build_version`, `mode` and `process_started_unix_ns`, and
 //! `info_mac`, a MAC over it as 64 hex characters. The record MAC does not cover
-//! them. A reader decides whether to admit the record without looking at either,
-//! and reads the block afterwards into [`QueryWorkerEntry::info`], so a bad
-//! block costs the record nothing but its block. A handle writes one only when
-//! built [`with_info`](QueryWorkers::with_info).
+//! them. A reader decides whether to admit the record as if they were unknown
+//! members, and reads the block afterwards into [`QueryWorkerEntry::info`]. A
+//! value `serde_json` cannot parse makes the object malformed wherever it is.
+//! Otherwise an `info` of the wrong type, version or length, and to a reader with
+//! a key a MAC that does not verify, is [`InfoBlock::Rejected`] and the record is
+//! admitted all the same. A handle writes a block only when built
+//! [`with_info`](QueryWorkers::with_info).
 //!
 //! # The heartbeat stamp
 //!

@@ -541,6 +541,24 @@ async fn a_duplicate_key_is_judged_as_v0_41_0_judges_it() {
     }
 }
 
+/// A block value `serde_json` cannot parse (an unpaired surrogate, a number out
+/// of range, nesting past its limit) makes the object `malformed` to v0.41.0
+/// and to this reader alike.
+#[tokio::test]
+async fn an_unparsable_block_value_is_malformed_as_in_v0_41_0() {
+    let id = ID.to_string();
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for value in [r#""\ud800""#, "1e999", nested.as_str()] {
+        for member in ["info", "info_mac"] {
+            let bytes = object_with(ID, NOW, &format!(r#","{member}":{value}"#));
+            assert!(released_admits(&bytes, &id, &KEY_A).is_none(), "{value}");
+            let (read, rejects) = member_read(&id, bytes).await;
+            assert_eq!(read.live, [], "{member}: {value}");
+            assert_eq!(rejects, [0, 0, 0, 1, 0], "{member}: {value}");
+        }
+    }
+}
+
 /// A drained record carries the block, signed with the drained stamp. It is in
 /// `drained` and counts no reject; v0.41.0 verifies it and finds it outside the
 /// window.
