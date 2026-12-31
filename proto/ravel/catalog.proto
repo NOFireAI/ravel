@@ -145,7 +145,7 @@ message SnapshotHead {
   // created_unix_ns and writes a fresh UUIDv4 for each CAS attempt. Every
   // writer has to make HEAD's bytes new: on a store that derives versions
   // from content, equal bytes bring an earlier version back, and a stale fold
-  // then wins its CAS (ADR-4747). Nothing decides on the value.
+  // then wins its CAS (ADR-4747). No reader decides on the value.
   bytes folder_id = 7;
   sint64 created_unix_ns = 8;  // informational
   // Additive, phase P5a. Absent when no

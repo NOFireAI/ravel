@@ -2630,8 +2630,9 @@ carries a fresh `folder_id`
 `a_fold_in_flight_across_two_naming_writes_cannot_publish_a_stale_entry`).
 `created_unix_ns` is not touched: the server's `head_is_fresh` reads it as the
 time of the last fold, and a new value would make the scheduler skip folds.
-Nothing decides on `folder_id`: `ravel-cli` prints it, and `canonical_head_digest`
-zeroes it before it hashes. The rule for all writers of HEAD is in ADR-4747's
+No reader decides on `folder_id`: `ravel-cli` prints it, and
+`canonical_head_digest` zeroes it before it hashes. The builder itself compares
+it with a new id, to refuse a repeat. The rule for all writers of HEAD is in ADR-4747's
 HEAD writer correction.
 
 The crate makes no randomness, so the caller passes the source of ids. One that
@@ -2658,7 +2659,7 @@ loses to the naming write, reads HEAD again and drops it then
 2. *Rule (d) 2 (ii), compacted.* Read as written: every bucket that holds a
    source lists a compaction or rewrite record. The compactor writes none for a
    bucket with fewer inputs than `min_compaction_inputs` (2 by default), so a
-   day with such a bucket is read raw for good. Widening the rule needs a way to
+   day with such a bucket is read raw as long as the bucket stays that way. Widening the rule needs a way to
    tell a bucket compaction will not touch from one it has not reached yet.
 3. *Rule (e) 2, the overlap.* A request overlaps a day when its own window can
    hold a sample of the left-open day. `bucket_may_overlap`, which the rule
