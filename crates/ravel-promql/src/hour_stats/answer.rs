@@ -32,7 +32,8 @@ pub trait HourSource {
     ///   exist.
     /// * `Ok(Some(answer))`: yes, and `answer` holds every matched series. An
     ///   answer without series says that nothing matched, which
-    ///   `absent_over_time` reports as 1.
+    ///   `absent_over_time` reports as 1. An answer cannot say that a sample is
+    ///   delta, so a source must not answer for a window that holds one.
     /// * `Err(_)`: the source could not tell. The query fails. The evaluator
     ///   does not read raw instead, because the raw samples may not have been
     ///   fetched.
