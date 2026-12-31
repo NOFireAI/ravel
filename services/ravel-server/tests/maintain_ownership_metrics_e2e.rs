@@ -9,39 +9,38 @@
 //! protocol, and asserts the ownership split and the new metric families all
 //! surface correctly on the real `GET /metrics` endpoint of each.
 //!
-//! Follows the structural pattern of `tests/scrub_e2e.rs` (build `ServerConfig`
-//! directly, publish a real segment via `SegmentWriter`/`record::build`, start
-//! through `ravel_server::start`, poll `/metrics` with a real `reqwest`
-//! client). The worker heartbeat cadence is injectable (issue #1852) through
-//! `MaintenanceTaskConfig::heartbeat_interval`, which `ravel_server::start`
-//! forwards to `ravel_maintain::WorkerSet::new` in place of the real
-//! production default (`ravel_maintain::worker_set::DEFAULT_HEARTBEAT_INTERVAL`,
-//! 60s). Whichever of the two servers starts first only refreshes its own
-//! `workers_live` gauge on its first heartbeat tick after the sibling's first
-//! one (`run_loop`'s heartbeat task in `ravel_server::maintain`:
-//! `tokio::time::interval`'s first tick fires immediately, before the sibling
-//! has necessarily written its own heartbeat, so the live set that tick reads
-//! can still be solo). With H the heartbeat interval and g the gap between
-//! the two loops' first heartbeat ticks, that is at most g + H after the
-//! first loop began, H after the second, so this test drives
-//! `TEST_HEARTBEAT_INTERVAL` below rather than waiting out real
-//! `DEFAULT_HEARTBEAT_INTERVAL`s: the convergence under test is the workers'
-//! own liveness protocol, not wall time this test does not control.
+//! Every test that starts a server moves one [`SteppedClock`], which the
+//! servers, their store and tokio's timers share. A heartbeat or a maintenance
+//! pass runs when a step makes it due, and the test reads `/metrics` once the
+//! cluster status route shows that it has finished, so counts are exact.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[path = "support/stepped_clock.rs"]
+mod stepped_clock;
+#[path = "support/maintain_mode_all.rs"]
+mod support;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ravel_commit::keys;
 use ravel_commit::publish::{self, RetryPolicy};
 use ravel_commit::record::{self, NewCommitRecord};
+use ravel_maintain::worker_set::{MaintainRecordKeys, owner, unit_key};
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{ObjectStoreBackend, PutOptions};
 use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
 use ravel_server::{Mode, ServerConfig};
 use ravel_types::{Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantId};
 use uuid::Uuid;
+
+use stepped_clock::{
+    HEARTBEAT, SteppedClock, WINDOW_BEATS, pass_current, process_id, registry_current, start, step,
+    stop,
+};
+use support::{publish_segment, registered, sample_value, scrape};
 
 const NS_PER_HOUR: i64 = 3_600_000_000_000;
 
@@ -50,345 +49,107 @@ const NS_PER_HOUR: i64 = 3_600_000_000_000;
 /// count the two workers must jointly own is `SHARD_COUNT * 3`.
 const SHARD_COUNT: u32 = 8;
 
-/// Heartbeat cadence the two-worker convergence test below drives its
-/// workers' shared `WorkerSet` at, via `MaintenanceTaskConfig::heartbeat_interval`
-/// (issue #1852), in place of the real `DEFAULT_HEARTBEAT_INTERVAL` (60s).
-///
-/// `WorkerSet`'s liveness window is `DEFAULT_LIVENESS_FACTOR * H` = `3 * H`
-/// (crates/ravel-fleet/src/worker_set.rs `liveness_window_ns`), and its reap
-/// horizon is `REAP_WINDOW_FACTOR * window` = `6 * H` (`reap_horizon_ns`). A
-/// worker whose heartbeat write is delayed past the liveness window drops
-/// out of the live set the sibling reads, and past the reap horizon its
-/// heartbeat key is deleted outright, so `3 * H` must stay comfortably wider
-/// than ordinary scheduler delay on a loaded box. The previous value here
-/// (100ms) produced a 300ms liveness window; 300ms of scheduler delay on a
-/// CI box under load is ordinary noise, not a fault, so that value
-/// re-created the exact flake issue #1852 exists to fix, only tighter. 1s
-/// gives a 3s liveness window and a 6s reap horizon: a 10x margin over that
-/// 300ms failure point, while `H` itself stays 60x below the real 60s
-/// `DEFAULT_HEARTBEAT_INTERVAL`, so convergence below still costs at most
-/// the inter-server start gap plus 1s of real wall time, not 60s.
-const TEST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+const PENDING_LINE: &str =
+    "ravel_maintain_l0_records_pending{mode=\"maintain\",signal=\"metrics\"}";
+const FULL_SWEEP_LINE: &str = "ravel_maintain_full_sweep_passes_total{mode=\"maintain\"}";
 
-/// Build a `Mode::Maintain` config over `store`, with a 1-second maintenance
-/// interval so discovery-cycle-driven gauges (`units_owned`,
-/// `full_sweep_passes_total`) update within a few real seconds. Two servers
-/// built from this helper against the same store constitute the two workers
-/// under test.
-fn maintain_config(tenant: &TenantId) -> ServerConfig {
-    ServerConfig {
-        emit_declared_stat_aggregates: true,
-        strict_flush_policy: ravel_server::config::StrictFlushPolicy::Aged,
-        default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
-        audit_pipeline: Default::default(),
-        audit_text: Default::default(),
-        query_budgets: Default::default(),
-        max_inflight_flushes: 1,
-        max_inflight_flushes_per_tenant: None,
-        flush_object_backstop_multiple: 4,
-        max_queued_flushes: 8,
-        adaptive_flush_delay: false,
-        max_flush_delay: std::time::Duration::from_secs(2),
-        max_flush_delay_idle: std::time::Duration::from_secs(40),
-        min_flush_bytes: 256 * 1024,
-        idle_flush_byte_floor: 0,
-        mode: Mode::Maintain,
-        listen_http: "127.0.0.1:0".parse().expect("valid loopback addr"),
-        listen_grpc: "127.0.0.1:0".parse().expect("valid loopback addr"),
-        shard_count: SHARD_COUNT,
-        tenant_resolver: ravel_server::tenant::build_resolver(Default::default(), false),
-        mtls_listener: None,
-        fold_tenants: vec![tenant.hash()],
-        fold: ravel_server::FoldTaskConfig::default(),
-        maintain: ravel_server::MaintenanceTaskConfig {
-            enabled: true,
-            interval: Duration::from_secs(1),
-            shard_count: SHARD_COUNT,
-            // One maintain key shared by every worker built here (ADR-3130):
-            // each admits the other's signed heartbeat.
-            worker_record_keys: Some(
-                ravel_maintain::worker_set::MaintainRecordKeys::from_file_keys(&[[0x3C; 32]])
-                    .expect("one maintain key"),
-            ),
-            ..ravel_server::MaintenanceTaskConfig::default()
-        },
-        alerting: ravel_server::AlertEvalConfig::default(),
-        oidc_refresh: None,
-        otap: false,
-        otap_max_decoded_batch_bytes: ravel_server::config::DEFAULT_OTAP_MAX_DECODED_BATCH_BYTES,
-        metrics_tenant_labels: false,
-        limits: ravel_server::LimitsConfig::default(),
-        max_ingest_lag: ravel_server::DEFAULT_MAX_INGEST_LAG,
-        deployment_key: None,
-        gc: ravel_maintain::GcConfigValues::maintain_defaults(),
-        query_deadline: ravel_query::EngineConfig::default().deadline,
-        store_probe_interval: ravel_server::store_probe::DEFAULT_STORE_PROBE_INTERVAL,
-        admission_reconcile_interval: ravel_ingest::DEFAULT_ADMISSION_RECONCILE_INTERVAL,
-        query_concurrency_limit: ravel_query::QueryConcurrencyLimit::Unlimited,
-        max_s3_requests: ravel_query::EngineConfig::default().max_s3_requests,
-        scrub_period: Duration::from_secs(60),
-        indexed_fields: Default::default(),
-        typed_attr_columns: Default::default(),
-        parquet_profiles: None,
-        disable_cache: false,
-        cache_max_bytes: 256 * 1024 * 1024,
-        catalog_cache_max_bytes: 256 * 1024 * 1024,
-        process_memory_budget_bytes: u64::MAX,
-        process_memory_budget_is_fallback: false,
-        cache_dir: None,
-        catalog_resolve_concurrency: None,
-        cpu_gate_permits: Default::default(),
-        ingest_hold: Default::default(),
-        max_pending_strict_acks: 8_192,
-        ingest_buffer_budget_limit: ravel_server::IngestByteBudgetLimit::Unlimited,
-        idle_tenant_state_ttl: std::time::Duration::from_secs(3600),
-        distrib: None,
-        remote_clusters: Vec::new(),
-        shutdown_timeout: ravel_server::DEFAULT_SHUTDOWN_TIMEOUT,
-        drain_settle_interval: std::time::Duration::ZERO,
-        ingest_concurrency_limit: ravel_server::ingest_concurrency::IngestConcurrencyLimit::Bounded(
-            1024,
-        ),
-    }
-}
-
-/// Publish one real RSEG segment plus its commit record into `(tenant,
-/// Metrics, shard 0)`, exactly as ingest would, so real tenant discovery
-/// (`ravel_maintain::discover_tenants`) has something to find.
-async fn publish_segment(store: &MemoryStore, tenant: &TenantId) {
-    let tenant_hash = tenant.hash();
-    let writer_id = Uuid::from_u128(7);
-    let created_unix_ns = 500_000 * NS_PER_HOUR;
-    let ingest_hour_bucket = 500_000u32;
-    let series: Vec<SeriesInput> = ["cpu", "mem"]
-        .iter()
-        .map(|metric| {
-            let labels = LabelSet::new(vec![Label {
-                name: METRIC_NAME_LABEL.to_string(),
-                value: (*metric).to_string(),
-            }])
-            .expect("valid labels");
-            let series_id = SeriesId::compute(tenant, metric, &labels).expect("series id");
-            SeriesInput {
-                series_id,
-                labels,
-                samples: vec![Sample {
-                    ts_ns: created_unix_ns,
-                    value: 1.0,
-                }],
-            }
-        })
-        .collect();
-    let identity = SegmentIdentity {
-        tenant_hash: tenant_hash.0,
-        shard: 0,
-        writer_id: writer_id.to_string(),
-        writer_epoch: 1,
-        writer_seq: 1,
-    };
-    let min_ingest_ts_ns = created_unix_ns - 1_000;
-    let max_ingest_ts_ns = created_unix_ns;
-    let bounds = IngestBounds {
-        min_ingest_ts_ns,
-        max_ingest_ts_ns,
-    };
-    let written = SegmentWriter::write(series, identity, bounds).expect("write segment");
-    let rec = record::build(NewCommitRecord {
-        tenant_hash,
-        signal: Signal::Metrics,
-        shard: 0,
-        writer_id,
-        writer_epoch: 1,
-        writer_seq: 1,
-        object_size: written.bytes.len() as u64,
-        content_hash: written.summary.blake3,
-        sample_count: written.summary.sample_count,
-        series_count: written.summary.series_count,
-        min_event_ts_ns: written.summary.min_event_ts_ns,
-        max_event_ts_ns: written.summary.max_event_ts_ns,
-        min_ingest_ts_ns,
-        max_ingest_ts_ns,
-        segment_format_version: 1,
-        created_unix_ns,
-        ingest_hour_bucket,
-    })
-    .expect("valid record");
-    let data_key = keys::reconstruct_data_key(&rec).expect("data key");
-    store
-        .put(&data_key, written.bytes, PutOptions::default())
-        .await
-        .expect("put data object");
-    publish::publish(store, &rec, &RetryPolicy::default())
-        .await
-        .expect("publish commit record");
-}
-
-/// Pull the trailing integer off the one line in `body` starting with
-/// `line_prefix` (a full `name{labels}` prefix). Every sample this test reads
-/// is rendered by `write_sample` as `name{labels} <u64>`, one line, no other
-/// line in the exposition can share the prefix once labels are included.
-fn sample_value(body: &str, line_prefix: &str) -> Option<u64> {
-    body.lines()
-        .find(|line| line.starts_with(line_prefix))
-        .and_then(|line| line.rsplit(' ').next())
-        .and_then(|v| v.parse::<u64>().ok())
+/// Build a `Mode::Maintain` config on `clock`. Two servers built from this
+/// helper against the same store constitute the two workers under test: both
+/// hold one maintain key (ADR-3130), so each admits the other's signed
+/// heartbeat.
+fn maintain_config(clock: &SteppedClock, tenant: &TenantId) -> ServerConfig {
+    let keys = MaintainRecordKeys::from_file_keys(&[[0x3C; 32]]).expect("one maintain key");
+    let mut config = clock.drive(support::config(Mode::Maintain, tenant, true, Some(keys)));
+    config.shard_count = SHARD_COUNT;
+    config.maintain.shard_count = SHARD_COUNT;
+    config.fold = ravel_server::FoldTaskConfig::default();
+    config
 }
 
 /// ADR-0065's overall acceptance criterion: two real
 /// `Mode::Maintain` roles, wired exactly as production spawns them, sharing
 /// one store partition, converge their `ravel_maintain_workers_live` gauge to
 /// 2 and jointly own every `(signal, shard)` unit with no double-pay, all
-/// observed through the real `/metrics` HTTP surface.
+/// observed through the real `/metrics` HTTP surface. One then stops, and past
+/// the liveness window the other owns every unit.
+///
+/// The first pass comes after the second heartbeat: with a pass every 400 s to
+/// 440 s, a step to 300 s makes only the heartbeats due and a step to 500 s
+/// only the passes. The first pass of each worker therefore runs over the live
+/// set its second heartbeat read.
 #[tokio::test]
 async fn two_maintain_workers_reach_and_report_full_ownership_on_real_metrics() {
+    const PASS_EVERY: Duration = Duration::from_secs(400);
+    const TO_THE_PASS: Duration = Duration::from_secs(200);
+    let workers_live = "ravel_maintain_workers_live{mode=\"maintain\"}";
+    let units_owned = "ravel_maintain_units_owned{mode=\"maintain\"}";
+
     let tenant = TenantId::new("ownership-e2e");
     let store = Arc::new(MemoryStore::new());
+    let clock = SteppedClock::new(&store);
     publish_segment(store.as_ref(), &tenant).await;
+    let config = || {
+        let mut config = maintain_config(&clock, &tenant);
+        config.maintain.interval = PASS_EVERY;
+        config
+    };
+    let a = start(config(), &store).await;
+    let b = start(config(), &store).await;
+    let workers = [&a, &b];
 
-    let store_dyn: Arc<dyn ObjectStoreBackend> = store.clone();
-    let mut config_a = maintain_config(&tenant);
-    config_a.maintain.heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
-    let mut config_b = maintain_config(&tenant);
-    config_b.maintain.heartbeat_interval = TEST_HEARTBEAT_INTERVAL;
-    let a = ravel_server::start(
-        config_a,
-        store_dyn.clone(),
-        store_dyn.clone(),
-        Arc::new(ravel_object_store::StoreMetrics::default()),
-        None,
-    )
-    .await
-    .expect("worker a starts");
-    let b = ravel_server::start(
-        config_b,
-        store_dyn.clone(),
-        store_dyn.clone(),
-        Arc::new(ravel_object_store::StoreMetrics::default()),
-        None,
-    )
-    .await
-    .expect("worker b starts");
-
-    let client = reqwest::Client::new();
-    let base_a = format!("http://{}", a.http_addr);
-    let base_b = format!("http://{}", b.http_addr);
-
-    async fn scrape(client: &reqwest::Client, base: &str) -> String {
-        client
-            .get(format!("{base}/metrics"))
-            .send()
-            .await
-            .expect("scrape /metrics")
-            .text()
-            .await
-            .expect("metrics body")
+    // Both records are written once both have read the registry, so each
+    // admits the other at the next heartbeat.
+    registry_current(&clock, &workers).await;
+    clock.advance(&store, HEARTBEAT).await;
+    registry_current(&clock, &workers).await;
+    for worker in workers {
+        let body = scrape(worker).await;
+        assert_eq!(sample_value(&body, workers_live), Some(2));
+        assert_eq!(sample_value(&body, FULL_SWEEP_LINE), Some(0), "no pass yet");
     }
 
-    // Poll until BOTH workers report the full two-member live set. Let tA and
-    // tB be the first heartbeat ticks of the earlier and the later worker
-    // (`tokio::time::interval`'s first tick fires immediately, when the
-    // spawned heartbeat task is first polled), g = tB - tA the gap between
-    // the two loop starts, and H = `TEST_HEARTBEAT_INTERVAL`. The later
-    // worker converges at tB: its first tick lists the earlier worker's
-    // heartbeat, at most H old and so inside the 3H liveness window. The
-    // earlier worker read a solo set at tA and ticks again only at
-    // tA + k*H, so it converges on its first tick after tB, at
-    // tA + (floor(g / H) + 1) * H <= tB + H = tA + g + H. The gap g is the
-    // dominant term whenever the second `ravel_server::start` runs longer
-    // than H, and the test does not bound it; but the poll below begins
-    // only after that call returns, and on this current-thread runtime the
-    // later worker's heartbeat task has run by the poll's first yield at the
-    // latest, so from the poll's start the bound is H = 1s plus scheduler
-    // delay on the heartbeat ticks. 100 iterations * 200ms sleep =
-    // 20s total window: a 20x margin over that bound (unlike the pre-#1852
-    // version of this test, which waited on the real 60s
-    // `DEFAULT_HEARTBEAT_INTERVAL` with only a 2x margin).
-    let mut converged = false;
-    for _ in 0..100 {
-        let body_a = scrape(&client, &base_a).await;
-        let body_b = scrape(&client, &base_b).await;
-        let live_a = sample_value(&body_a, "ravel_maintain_workers_live{mode=\"maintain\"}");
-        let live_b = sample_value(&body_b, "ravel_maintain_workers_live{mode=\"maintain\"}");
-        if live_a == Some(2) && live_b == Some(2) {
-            converged = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert!(
-        converged,
-        "both workers must report ravel_maintain_workers_live == 2 within the polling window \
-         (100 iterations * 200ms = 20s): convergence is bounded by tA + g + H = tB + H, the \
-         later worker's first heartbeat tick plus TEST_HEARTBEAT_INTERVAL = 1s, and tB falls \
-         by the poll's first yield, so the window is a 20x margin over H"
-    );
+    clock.advance(&store, TO_THE_PASS).await;
+    pass_current(&clock, &workers).await;
+    let bodies = [scrape(&a).await, scrape(&b).await];
+    let ids = [process_id(&a).await, process_id(&b).await];
+    assert_eq!(registered(&store).await, BTreeSet::from(ids));
 
-    // Poll until one scrape pair shows the final partition on both workers
-    // AND a cold full sweep of every unit. The partition sum alone is not
-    // that state: the earlier worker's first heartbeat tick read a solo live
-    // set, and if its first discovery cycle reads the live set before its own
-    // second tick republishes it, that cycle claims all 24 units while the
-    // later worker, whose first cycle has not run yet, still reports 0 owned.
-    // 24 + 0 matches `expected_total` with the later worker never having
-    // ticked. Requiring `owned > 0` on each side rules that state out, and a
-    // worker whose cycle is still accumulating `units_owned` reports less than
-    // its share, so the joint sum is exact only once both report a whole
-    // cycle's ownership.
-    //
     // Full sweeps are not per owned unit: the owner of a pair's shard 0 runs
     // the sweep of every shard of the pair (ADR-1693, the 2026-10-07 sweep
     // ownership amendment), so a worker that owns shard 0 of no signal runs
-    // none, and the split depends on the process ids. Every unit's sweep runs
-    // on a cold memo somewhere, so the two counters together reach at least
-    // `expected_total`.
-    //
-    // The state is reached within one discovery cycle after convergence: the
-    // later worker converged on its first heartbeat tick, before its first
-    // cycle (due `interval` = 1s to 1.1s after its loop began, jitter
-    // included), and the earlier worker's next cycle starts at most 1.1s
-    // after its previous one ended. 100 iterations * 200ms = 20s is a margin
-    // of more than 10x over that, and a scrape landing inside a cycle's
-    // `set_units_owned(0)`-then-accumulate window only costs one more
-    // iteration.
+    // none. The expected figures follow from the two process ids.
     let expected_total = u64::from(SHARD_COUNT) * 3;
-    let owned_line = "ravel_maintain_units_owned{mode=\"maintain\"}";
-    let sweeps_line = "ravel_maintain_full_sweep_passes_total{mode=\"maintain\"}";
-    let owns_some = |owned: Option<u64>| owned.is_some_and(|owned| owned > 0);
-    let mut observed = None;
-    let mut settled = None;
-    for _ in 0..100 {
-        let body_a = scrape(&client, &base_a).await;
-        let body_b = scrape(&client, &base_b).await;
-        let owned_a = sample_value(&body_a, owned_line);
-        let owned_b = sample_value(&body_b, owned_line);
-        let sweeps_a = sample_value(&body_a, sweeps_line);
-        let sweeps_b = sample_value(&body_b, sweeps_line);
-        observed = Some((owned_a, sweeps_a, owned_b, sweeps_b));
-        let joint = owned_a.zip(owned_b).map(|(a, b)| a + b);
-        let joint_sweeps = sweeps_a.zip(sweeps_b).map(|(a, b)| a + b);
-        if joint == Some(expected_total)
-            && owns_some(owned_a)
-            && owns_some(owned_b)
-            && joint_sweeps.is_some_and(|sweeps| sweeps >= expected_total)
-        {
-            settled = Some((body_a, body_b));
-            break;
+    let (mut owned_total, mut sweeps_total) = (0, 0);
+    for (body, id) in bodies.iter().zip(ids) {
+        let (mut owned, mut sweeps) = (0, 0);
+        for signal in [Signal::Metrics, Signal::Logs, Signal::Spans] {
+            for shard in 0..SHARD_COUNT {
+                if owner(&unit_key(&tenant.hash(), signal, shard), &ids) == Some(id) {
+                    owned += 1;
+                    if shard == 0 {
+                        sweeps += u64::from(SHARD_COUNT);
+                    }
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let Some((body_a, body_b)) = settled else {
-        let (owned_a, sweeps_a, owned_b, sweeps_b) = observed.unwrap_or_default();
-        panic!(
-            "within 100 iterations * 200ms = 20s of convergence, the two workers must jointly own \
-             every (signal, shard) unit exactly once, no double-pay (ADR-0065 decision 2), each \
-             must own some, and their cold ticks must together have recorded at least one full \
-             sweep pass per unit; last observed: worker a units_owned={owned_a:?} \
-             full_sweep_passes_total={sweeps_a:?}, worker b units_owned={owned_b:?} \
-             full_sweep_passes_total={sweeps_b:?}, expected units_owned total {expected_total}"
+        assert_eq!(sample_value(body, units_owned), Some(owned), "worker {id}");
+        assert!(owned > 0, "worker {id} owns some unit");
+        assert_eq!(
+            sample_value(body, FULL_SWEEP_LINE),
+            Some(sweeps),
+            "worker {id}"
         );
-    };
+        owned_total += owned;
+        sweeps_total += sweeps;
+    }
+    assert_eq!(
+        (owned_total, sweeps_total),
+        (expected_total, expected_total),
+        "the two workers own and sweep every (signal, shard) unit exactly once, no double-pay \
+         (ADR-0065 decision 2)"
+    );
 
-    for (name, body) in [("a", &body_a), ("b", &body_b)] {
+    for (name, body) in [("a", &bodies[0]), ("b", &bodies[1])] {
         assert!(
             body.contains("ravel_maintain_units_stalled{mode=\"maintain\"}"),
             "ravel_maintain_units_stalled must be reachable on worker {name}'s /metrics"
@@ -421,13 +182,37 @@ async fn two_maintain_workers_reach_and_report_full_ownership_on_real_metrics() 
         );
     }
 
-    a.shutdown().await.expect("graceful shutdown a");
-    b.shutdown().await.expect("graceful shutdown b");
+    // a's last heartbeat was TO_THE_PASS ago.
+    stop(a).await;
+    clock.advance(&store, HEARTBEAT - TO_THE_PASS).await;
+    for age in 1..=WINDOW_BEATS + 1 {
+        if age > 1 {
+            clock.advance(&store, HEARTBEAT).await;
+        }
+        registry_current(&clock, &[&b]).await;
+        assert_eq!(
+            sample_value(&scrape(&b).await, workers_live),
+            Some(if age <= WINDOW_BEATS { 2 } else { 1 }),
+            "a's record is {age} heartbeats old"
+        );
+    }
+    // The first pass seen here can have started earlier, over the live set with
+    // a in it. The second starts after it, so over b alone.
+    for _ in 0..2 {
+        clock.advance(&store, PASS_EVERY + HEARTBEAT).await;
+        pass_current(&clock, &[&b]).await;
+    }
+    assert_eq!(
+        sample_value(&scrape(&b).await, units_owned),
+        Some(expected_total),
+        "b owns every unit once a is out of the live set"
+    );
+    stop(b).await;
 }
 
 /// Seed an unnamed-since marker (ADR-1133) for every compaction record in
 /// `bucket`, as a deleting sweep would have written it at `observed_unix_ns`.
-/// A running server reads the window terms from `sys/gc` and the wall clock,
+/// A running server reads the window terms from `sys/gc` and its clock,
 /// so a test that needs the first tick to reclaim a chain starts it with an
 /// already-aged marker.
 async fn seed_aged_unnamed_markers(
@@ -478,17 +263,18 @@ async fn seed_aged_unnamed_markers(
     seeded
 }
 
-/// Build a single-worker `Mode::Maintain` config over `store`, `shard_count`
-/// shards, a 1-second maintenance interval, and `compactor` in place of
+/// Build a single-worker `Mode::Maintain` config on `clock`, with `shard_count`
+/// shards and `compactor` in place of
 /// `CompactorConfig::default()`. Used by the L0-pending/deleted-objects
 /// acceptance tests below, which need a non-default `CompactorConfig` and have
 /// no ownership-split concern that would need a second worker.
 fn single_worker_maintain_config(
+    clock: &SteppedClock,
     tenant: &TenantId,
     shard_count: u32,
     compactor: ravel_maintain::CompactorConfig,
 ) -> ServerConfig {
-    let mut config = maintain_config(tenant);
+    let mut config = maintain_config(clock, tenant);
     config.shard_count = shard_count;
     config.maintain.shard_count = shard_count;
     config.maintain.compactor = compactor;
@@ -600,20 +386,20 @@ async fn publish_l0_segment_with_samples(
 /// - Bucket B is compacted directly through `ravel_maintain::compact_bucket`
 ///   BEFORE the server starts, using a `FixedClock` set to shortly after that
 ///   bucket's own historical hour: the resulting compaction record's
-///   `created_unix_ns` is old enough, relative to the real wall clock the
-///   running server's sweep uses, that rule 2's protection horizon
+///   `created_unix_ns` is old enough, relative to the clock the running
+///   server's sweep uses, that rule 2's protection horizon
 ///   (`DEFAULT_PROTECTION_HORIZON_NS`, about 25h) has already elapsed by the
 ///   time the server's first tick runs. That tick's sweep therefore deletes
 ///   bucket B's two now-superseded L0 commit records and their two data
-///   objects immediately, without the test waiting out the horizon in real
-///   time, and `ravel_maintain_objects_deleted_total` must read exactly 2 for
-///   both the `superseded_records_deleted` and `superseded_data_deleted`
-///   kinds, and exactly 0 for the other two kinds (nothing orphaned or
-///   unreferenced in this scenario).
+///   objects immediately, without the test stepping over the horizon, and
+///   `ravel_maintain_objects_deleted_total` must read exactly 2 for both the
+///   `superseded_records_deleted` and `superseded_data_deleted` kinds, and
+///   exactly 0 for the other two kinds (nothing orphaned or unreferenced in
+///   this scenario).
 ///
 /// Bucket A's own fresh compaction (mid-test) is deliberately never swept
 /// within this test's window: its compaction record's `created_unix_ns` is
-/// the real time the tick ran at, so rule 2's horizon has not elapsed. The
+/// the time the tick ran at, so rule 2's horizon has not elapsed. The
 /// final assertion checks the deleted-objects counters are UNCHANGED after
 /// that compaction, which would catch an implementation that (wrongly)
 /// raised them on compaction rather than on an actual sweep-confirmed
@@ -622,7 +408,7 @@ async fn publish_l0_segment_with_samples(
 /// `interior_reverify_ns` is set to 0 in this test's `CompactorConfig`: the
 /// default 6-hour re-verify cadence would let the memo mark bucket A
 /// terminal after the first tick and skip re-listing it, missing the second
-/// segment for 6 real hours. Zero disables that skip entirely
+/// segment for 6 hours. Zero disables that skip entirely
 /// (`MaintainMemo::is_fresh_terminal` is never fresh at a non-positive
 /// interval) and also makes `full_sweep_due` true on every tick, so the
 /// unscoped sweep (which is what reaches bucket B, outside this tick's
@@ -632,11 +418,8 @@ async fn one_tick_drops_pending_by_compacted_count_and_raises_deleted_by_swept_c
     let tenant = TenantId::new("l0-pending-deleted-e2e");
     let store = Arc::new(MemoryStore::new());
 
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock after epoch")
-        .as_nanos() as i64;
-    let current_hour = (now_ns / NS_PER_HOUR) as u32;
+    let clock = SteppedClock::new(&store);
+    let current_hour = (clock.now_ns() / NS_PER_HOUR) as u32;
     let bucket_a_hour = current_hour - 35;
     let bucket_b_hour = current_hour - 40;
 
@@ -645,7 +428,7 @@ async fn one_tick_drops_pending_by_compacted_count_and_raises_deleted_by_swept_c
 
     // Bucket B: two L0 segments, then compacted offline with a historical
     // clock so its compaction record is already outside the protection
-    // horizon relative to the real clock the running server will use.
+    // horizon relative to the clock the running server will use.
     publish_l0_segment(store.as_ref(), &tenant, 0, bucket_b_hour, 101).await;
     publish_l0_segment(store.as_ref(), &tenant, 0, bucket_b_hour, 102).await;
 
@@ -683,32 +466,12 @@ async fn one_tick_drops_pending_by_compacted_count_and_raises_deleted_by_swept_c
         "bucket B's one compaction record gets an aged marker"
     );
 
-    let store_dyn: Arc<dyn ObjectStoreBackend> = store.clone();
-    let server = ravel_server::start(
-        single_worker_maintain_config(&tenant, 1, compactor),
-        store_dyn.clone(),
-        store_dyn.clone(),
-        Arc::new(ravel_object_store::StoreMetrics::default()),
-        None,
+    let server = start(
+        single_worker_maintain_config(&clock, &tenant, 1, compactor),
+        &store,
     )
-    .await
-    .expect("server starts");
+    .await;
 
-    let client = reqwest::Client::new();
-    let base = format!("http://{}", server.http_addr);
-    async fn scrape(client: &reqwest::Client, base: &str) -> String {
-        client
-            .get(format!("{base}/metrics"))
-            .send()
-            .await
-            .expect("scrape /metrics")
-            .text()
-            .await
-            .expect("metrics body")
-    }
-
-    const PENDING_LINE: &str =
-        "ravel_maintain_l0_records_pending{mode=\"maintain\",signal=\"metrics\"}";
     const RECORDS_DELETED_LINE: &str = "ravel_maintain_objects_deleted_total{mode=\"maintain\",kind=\"superseded_records_deleted\"}";
     const DATA_DELETED_LINE: &str =
         "ravel_maintain_objects_deleted_total{mode=\"maintain\",kind=\"superseded_data_deleted\"}";
@@ -716,24 +479,22 @@ async fn one_tick_drops_pending_by_compacted_count_and_raises_deleted_by_swept_c
         "ravel_maintain_objects_deleted_total{mode=\"maintain\",kind=\"quarantine_reaped\"}";
     const UNREFERENCED_PARTS_LINE: &str = "ravel_maintain_objects_deleted_total{mode=\"maintain\",kind=\"unreferenced_parts_deleted\"}";
 
-    // Poll for the first tick's baseline: bucket A pending at exactly 1
-    // (BelowMinInputs{count: 1}) and bucket B's two superseded L0 records and
-    // two data objects already swept, with the other two kinds untouched.
-    let mut baseline = None;
-    for _ in 0..100 {
-        let body = scrape(&client, &base).await;
-        let pending = sample_value(&body, PENDING_LINE);
-        let records_deleted = sample_value(&body, RECORDS_DELETED_LINE);
-        let data_deleted = sample_value(&body, DATA_DELETED_LINE);
-        if pending == Some(1) && records_deleted == Some(2) && data_deleted == Some(2) {
-            baseline = Some(body);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let baseline = baseline.expect(
-        "within the polling window, one tick must report l0_records_pending == 1 for bucket A \
-         and objects_deleted_total == 2 for both superseded kinds from bucket B",
+    // The first tick: bucket A pending at exactly 1 (BelowMinInputs{count: 1})
+    // and bucket B's two superseded L0 records and two data objects swept, with
+    // the other two kinds untouched.
+    registry_current(&clock, &[&server]).await;
+    step(&clock, &store, &[&server]).await;
+    let baseline = scrape(&server).await;
+    assert_eq!(sample_value(&baseline, PENDING_LINE), Some(1), "bucket A");
+    assert_eq!(
+        sample_value(&baseline, RECORDS_DELETED_LINE),
+        Some(2),
+        "bucket B's superseded records"
+    );
+    assert_eq!(
+        sample_value(&baseline, DATA_DELETED_LINE),
+        Some(2),
+        "bucket B's superseded data objects"
     );
     assert_eq!(
         sample_value(&baseline, QUARANTINE_LINE),
@@ -750,29 +511,24 @@ async fn one_tick_drops_pending_by_compacted_count_and_raises_deleted_by_swept_c
     // min_compaction_inputs (2).
     publish_l0_segment(store.as_ref(), &tenant, 0, bucket_a_hour, 2).await;
 
-    let mut compacted = None;
-    for _ in 0..100 {
-        let body = scrape(&client, &base).await;
-        if sample_value(&body, PENDING_LINE) == Some(0) {
-            compacted = Some(body);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let compacted = compacted.expect(
-        "within the polling window, a later tick must compact bucket A once it reaches \
-         min_compaction_inputs, dropping l0_records_pending from 1 to exactly 0",
+    step(&clock, &store, &[&server]).await;
+    let compacted = scrape(&server).await;
+    assert_eq!(
+        sample_value(&compacted, PENDING_LINE),
+        Some(0),
+        "the next tick compacts bucket A once it reaches min_compaction_inputs, dropping \
+         l0_records_pending from 1 to exactly 0"
     );
 
-    // Bucket A's own compaction just happened on the real wall clock, so its
-    // two now-superseded L0 records are still well inside the protection
-    // horizon: the deleted-objects counters must be exactly unchanged.
+    // Bucket A's own compaction just happened at the clock's time, so its two
+    // now-superseded L0 records are still well inside the protection horizon:
+    // the deleted-objects counters must be exactly unchanged.
     assert_eq!(sample_value(&compacted, RECORDS_DELETED_LINE), Some(2));
     assert_eq!(sample_value(&compacted, DATA_DELETED_LINE), Some(2));
     assert_eq!(sample_value(&compacted, QUARANTINE_LINE), Some(0));
     assert_eq!(sample_value(&compacted, UNREFERENCED_PARTS_LINE), Some(0));
 
-    server.shutdown().await.expect("graceful shutdown");
+    stop(server).await;
 }
 
 /// One pending bucket of the fixture below: `(tenant, shard, hours before the
@@ -837,11 +593,10 @@ const MIN_COMPACTION_INPUTS: usize = 5;
 /// which disables it. That is the point of this test: after the first tick the
 /// memo marks every one of these below-threshold interior buckets terminal, and
 /// each later tick skips it without evaluating it. The gauge must still read
-/// exactly 10 on those ticks, so the hold loop below re-reads it across several
-/// maintenance intervals (1 s each) and requires the exact total every time. A
-/// sum built only from buckets a tick actually evaluated reads 0 there, which
-/// is the sawtooth an operator would see for 71 of every 72 ticks at the
-/// production defaults.
+/// exactly 10 on those ticks, so the hold loop below re-reads it after each of
+/// five more ticks and requires the exact total every time. A sum built only
+/// from buckets a tick actually evaluated reads 0 there, which is the sawtooth
+/// an operator would see for 71 of every 72 ticks at the production defaults.
 ///
 /// `ravel_maintain_full_sweep_passes_total` is read alongside as the proof that
 /// the hold window really is on the memo cadence rather than still cold: it
@@ -867,11 +622,8 @@ async fn l0_pending_gauge_sums_every_owned_bucket_including_memo_skipped_ones() 
     assert_eq!(tenants.len(), 2, "the fixture must span two tenants");
     assert_eq!(shards.len(), 2, "the fixture must span two shards");
 
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock after epoch")
-        .as_nanos() as i64;
-    let current_hour = (now_ns / NS_PER_HOUR) as u32;
+    let clock = SteppedClock::new(&store);
+    let current_hour = (clock.now_ns() / NS_PER_HOUR) as u32;
 
     // `writer_seq` is unique across the whole fixture, not just within a
     // bucket: the L0 data key is built from (tenant, signal, shard, writer id,
@@ -903,7 +655,7 @@ async fn l0_pending_gauge_sums_every_owned_bucket_including_memo_skipped_ones() 
         min_compaction_inputs: MIN_COMPACTION_INPUTS,
         ..ravel_maintain::CompactorConfig::default()
     };
-    let mut config = single_worker_maintain_config(&tenant_a, 2, compactor);
+    let mut config = single_worker_maintain_config(&clock, &tenant_a, 2, compactor);
     // `fold_tenants` is what the server hands maintenance as the fallback
     // allow-list for tenants carrying no config record, and both of the
     // fixture's tenants are that kind. With only tenant A on the list the second
@@ -912,90 +664,47 @@ async fn l0_pending_gauge_sums_every_owned_bucket_including_memo_skipped_ones() 
         .iter()
         .map(|name| TenantId::new(*name).hash())
         .collect();
-    let store_dyn: Arc<dyn ObjectStoreBackend> = store.clone();
-    let server = ravel_server::start(
-        config,
-        store_dyn.clone(),
-        store_dyn.clone(),
-        Arc::new(ravel_object_store::StoreMetrics::default()),
-        None,
-    )
-    .await
-    .expect("server starts");
+    let server = start(config, &store).await;
 
-    let client = reqwest::Client::new();
-    let base = format!("http://{}", server.http_addr);
-    async fn scrape(client: &reqwest::Client, base: &str) -> String {
-        client
-            .get(format!("{base}/metrics"))
-            .send()
-            .await
-            .expect("scrape /metrics")
-            .text()
-            .await
-            .expect("metrics body")
-    }
+    registry_current(&clock, &[&server]).await;
+    step(&clock, &store, &[&server]).await;
+    let first = scrape(&server).await;
+    assert_eq!(
+        sample_value(&first, PENDING_LINE),
+        Some(expected_total),
+        "one maintenance cycle must publish the whole owned population, 1+2+3+4 = 10 L0 records \
+         across two shards of two tenants, as a single \
+         ravel_maintain_l0_records_pending{{signal=\"metrics\"}} sample"
+    );
+    assert_eq!(
+        sample_value(&first, FULL_SWEEP_LINE),
+        Some(12),
+        "the cold tick sweeps two shards of three signals of two tenants"
+    );
 
-    const PENDING_LINE: &str =
-        "ravel_maintain_l0_records_pending{mode=\"maintain\",signal=\"metrics\"}";
-    const FULL_SWEEP_LINE: &str = "ravel_maintain_full_sweep_passes_total{mode=\"maintain\"}";
-
-    // Tenant discovery has to find both tenants and one cycle has to cover
-    // every owned unit before the total is complete, so poll for the exact
-    // figure rather than reading the first scrape.
-    let mut first_complete = None;
-    // Kept for the failure message: a gauge that settles on a wrong figure says
-    // which wrong answer it is (one unit, one tenant, or a hardcoded 1), which a
-    // bare "never reached 10" does not.
-    let mut observed: Vec<Option<u64>> = Vec::new();
-    for _ in 0..100 {
-        let body = scrape(&client, &base).await;
-        let value = sample_value(&body, PENDING_LINE);
-        if observed.last() != Some(&value) {
-            observed.push(value);
-        }
-        if value == Some(expected_total) {
-            first_complete = Some(body);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let first_complete = first_complete.unwrap_or_else(|| {
-        panic!(
-            "within the polling window one maintenance cycle must publish the whole owned \
-             population, 1+2+3+4 = 10 L0 records across two shards of two tenants, as a single \
-             ravel_maintain_l0_records_pending{{signal=\"metrics\"}} sample; \
-             observed instead: {observed:?}"
-        )
-    });
-    let full_sweeps_cold = sample_value(&first_complete, FULL_SWEEP_LINE)
-        .expect("full_sweep_passes_total present once maintenance has ticked");
-
-    // Hold across several more 1 s maintenance intervals. Every one of these
-    // ticks skips all four buckets through the memo (`interior_reverify_ns` is
-    // the default 6 h here), and the published total must be the same 10.
-    for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let body = scrape(&client, &base).await;
+    // Hold across more ticks. Every one skips all four buckets through the
+    // memo (`interior_reverify_ns` is the default 6 h here), and the published
+    // total must be the same 10.
+    for tick in 2..=6 {
+        step(&clock, &store, &[&server]).await;
+        let body = scrape(&server).await;
         assert_eq!(
             sample_value(&body, PENDING_LINE),
             Some(expected_total),
             "a memo-skipped below-threshold bucket must keep contributing its last known L0 \
              record count, so the gauge stays at the full population of 10 instead of \
-             sawtoothing toward 0 between re-verifies"
+             sawtoothing toward 0 between re-verifies (tick {tick})"
+        );
+        assert_eq!(
+            sample_value(&body, FULL_SWEEP_LINE),
+            Some(12),
+            "tick {tick} must sit on the memo cadence: no unit may have taken another full sweep \
+             pass, which is what proves it skipped the fixture's buckets instead of re-evaluating \
+             them"
         );
     }
 
-    let settled = scrape(&client, &base).await;
-    assert_eq!(
-        sample_value(&settled, FULL_SWEEP_LINE),
-        Some(full_sweeps_cold),
-        "the hold window above must sit on the memo cadence: no unit may have taken another \
-         full sweep pass, which is what proves those ticks skipped the fixture's buckets \
-         instead of re-evaluating them"
-    );
-
-    server.shutdown().await.expect("graceful shutdown");
+    stop(server).await;
 }
 
 /// Render the real `/metrics` exposition for a `Mode::Maintain` process whose
@@ -1235,8 +944,6 @@ async fn one_clocked_tick_moves_every_backlog_and_throughput_figure_by_the_exact
     let worker = WorkerSet::with_defaults(0);
     let live_set = worker.solo_live_set();
 
-    const PENDING_LINE: &str =
-        "ravel_maintain_l0_records_pending{mode=\"maintain\",signal=\"metrics\"}";
     const LAG_LINE: &str =
         "ravel_maintain_retention_lag_seconds{mode=\"maintain\",signal=\"metrics\"}";
     const BYTES_LINE: &str =
