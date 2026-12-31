@@ -6,7 +6,7 @@
 //! or `None` to be read raw. The source finds the matched series and the hours
 //! of each. The evaluator picks each window's segments out of those hours and
 //! calls [`super::combine_float`] or [`super::combine_histogram`], so a source
-//! holds no combination of its own.
+//! needs no combination of its own.
 
 use std::ops::Range;
 
@@ -34,11 +34,12 @@ pub trait HourSource {
     ///   does not read raw instead, because the raw samples may not have been
     ///   fetched.
     ///
-    /// The evaluator asks once per call and step in an instant query, under an
-    /// aggregation or an operator, and once with every step's window for a call
-    /// at the top level of a range query. It asks for the rows
+    /// The evaluator asks once with every step's window for a call at the top
+    /// level of a range query, and once per step for a call inside another
+    /// expression. An instant query is one step. It asks for the rows
     /// [`crate::plan_selectors_with_rows`] gives the selector, and only when
-    /// that plan has a float row.
+    /// that plan has a float row: `deriv(x[w])` has a histogram row alone and
+    /// is read raw. A selector under a subquery is read raw too.
     fn hours(&self, request: &HourRequest<'_>) -> Result<Option<HourAnswer<'_>>, SourceError>;
 }
 
@@ -56,7 +57,7 @@ pub struct HourRequest<'q> {
     /// The left-open windows, one per step and at least one. Neither bound
     /// decreases from one window to the next. The selector's `offset` and `@`
     /// are already applied: `start_ns` and `end_ns` are sample times. Under
-    /// `@` the windows are equal.
+    /// `@` all windows have the same bounds.
     pub windows: &'q [RangeWindow],
 }
 
@@ -87,7 +88,8 @@ pub struct HourAnswer<'a> {
 /// One matched series and its hours.
 #[derive(Debug, Clone)]
 pub struct HourSeries<'a, R, S> {
-    /// The full label set. The evaluator drops `__name__`.
+    /// The full label set, `__name__` included. The evaluator drops the name
+    /// where the function does.
     pub labels: &'a LabelSet,
     /// In time order, each hour once. Hours no window touches may be left out,
     /// and so may hours without a sample. An hour that was not read may not:
@@ -109,9 +111,13 @@ pub struct Hour<'a, R, S> {
 /// them again to each window that cuts the hour. Staleness markers may be
 /// present: the combination drops them.
 ///
-/// A row answers the windows that hold the whole hour ([`whole_hours`]), and
-/// needs raw samples beside it when another window cuts the hour. Two kinds of
-/// hour have no usable row and are given as [`HourData::Raw`]: a
+/// A row is what [`super::hour_row`] computes from the hour's merged samples,
+/// the reset hints of its histograms included, which the warnings of `irate`
+/// and `idelta` depend on. It answers the windows that hold the whole hour
+/// ([`whole_hours`]), and needs raw samples beside it when another window cuts
+/// the hour.
+///
+/// Two kinds of hour have no usable row and are given as [`HourData::Raw`]: a
 /// [`super::HourRow::Mixed`] one, whose samples go to the list of their kind,
 /// and, for a row served under condition, one that holds two or more resets.
 #[derive(Debug, Clone)]
@@ -290,7 +296,7 @@ mod tests {
         RangeWindow {
             start_ns,
             end_ns,
-            range_ns: end_ns - start_ns,
+            range_ns: end_ns.saturating_sub(start_ns),
             eval_ts_ns: end_ns,
         }
     }

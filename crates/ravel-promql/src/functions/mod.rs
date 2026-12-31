@@ -185,7 +185,7 @@ pub(crate) fn eval_call(
         Asked::Declined => {
             ctx.without_hours(|| eval_call_raw(evaluator, source, def, call, eval_ts_ns, ctx))
         }
-        Asked::NotAsked => eval_call_raw(evaluator, source, def, call, eval_ts_ns, ctx),
+        Asked::Skipped => eval_call_raw(evaluator, source, def, call, eval_ts_ns, ctx),
     }
 }
 
@@ -393,7 +393,7 @@ pub(crate) fn eval_range_call(
     match hours::answer_grid(source, call, start_ns, end_ns, step_ns, points, ctx)? {
         Asked::Yes(matrix) => Ok(matrix),
         Asked::Declined => ctx.without_hours(raw),
-        Asked::NotAsked => raw(),
+        Asked::Skipped => raw(),
     }
 }
 

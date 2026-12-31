@@ -315,8 +315,8 @@ pub trait SeriesSource: Send + Sync {
     /// This source as one that answers range functions from hour segments
     /// (ADR-0118), or `None`, the default, when it only holds raw samples.
     ///
-    /// The evaluator calls this once for each function call it evaluates
-    /// outside a subquery, before it looks at the call, so it should cost no
+    /// The evaluator calls this at most once each time it evaluates a function
+    /// call, and not inside a subquery. It does so before it looks at the call, so it should cost no
     /// more than a field read. With `None` nothing else changes. With `Some`,
     /// [`HourSource::hours`] is asked for the calls the exact acceleration
     /// matrix serves, and may still say no to each.
