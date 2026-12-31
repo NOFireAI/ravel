@@ -165,16 +165,22 @@ later reaped like any other.
 
 `sys/query/workers/<process_id>` (ADR-0071, ADR-1918) is the matching registry
 of the processes that serve distributed queries. Every 60s<!-- pin: const:fleet.heartbeat_interval -->
-each writes a JSON object, not protobuf, with a plain `Overwrite`: `mac`, `process_id`, `fragment_endpoint`, `protocol_version` and
-`started_unix_ns`, which is the heartbeat stamp in spite of its name. The object
+each writes a JSON object, not protobuf, with a plain `Overwrite`: `mac`,
+`process_id`, `fragment_endpoint`, `protocol_version` and `started_unix_ns`, which is the heartbeat stamp in spite of its name. The object
 has no format version. `mac` is 64 hex characters,
 `blake3::keyed_hash(record_key, claim)` with
 `record_key = blake3::derive_key("ravel query worker record v1", file_key)` over
 the `--fragment-key-file` keys and `claim` built from `process_id` and
 `fragment_endpoint` (each a u64 BE length, then the bytes), `protocol_version`
-(u32 BE) and `started_unix_ns` (i64 BE). A reader ignores members it does not
-know. Query routing is decided from this registry, and maintenance ownership
-is not.
+(u32 BE) and `started_unix_ns` (i64 BE). The first key mints and any key
+verifies. A reader ignores members it does not know. It admits a record under
+the size bound, the check of the id against the key, and the liveness window of
+the maintain record, and counts a record that fails a check in
+`ravel_query_worker_record_rejects_total{reason}`. A worker that shuts down
+writes its record once more with a `started_unix_ns` of `i64::MIN`, the drained
+stamp, under the same `mac`: a reader lists it as drained, leaves it out of the
+live set and counts no reject. Query routing is decided from this registry, and
+maintenance ownership is not.
 
 ADR-5812 adds two members, and no process writes either yet. `info` is an
 object with `info_version` 1, `build_version`, `mode` and
