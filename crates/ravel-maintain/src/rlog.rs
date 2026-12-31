@@ -68,7 +68,8 @@
 //!   headers ([`input_key_index_fields`]), for the compactor and the erasure
 //!   rewrite alike. A field two inputs name under different key types, and a
 //!   field past the writer's 64-field cap, is left out of the output's KEY_IDX
-//!   and logged ([`merged_key_index_fields`]); the merge itself goes ahead.
+//!   and logged ([`merged_key_index_fields`]); the merge itself goes ahead. A
+//!   body path's field is left out too, since the output has no such column.
 //!
 //! # Reuse, not reimplementation
 //!
@@ -754,17 +755,17 @@ async fn load_catalog_noted(
     // two i64 and one u64 per block) rather than a second copy of the directories. The
     // reader's own `from_sections_with_page_dir` below re-decodes and fully
     // validates the same bytes, so a corrupt directory still fails loud there.
-    let pricing = input_cursor_pricing(&field_dir_raw, &skip_idx_raw, &page_dir_raw)?;
+    let pricing = input_cursor_pricing(ftr.version, &field_dir_raw, &skip_idx_raw, &page_dir_raw)?;
     let string_fields = FieldDir::new(
-        FieldDir::decode(&field_dir_raw, MAX_FIELD_DIR_ENTRIES)?
-            .entries()
+        FieldDir::decode_for(&ftr, &field_dir_raw, MAX_FIELD_DIR_ENTRIES)?
+            .all_entries()
             .iter()
             .filter(|e| matches!(e.ty, FieldType::Str))
             .cloned()
             .collect(),
     );
     let string_field_bytes: u64 = string_fields
-        .entries()
+        .all_entries()
         .iter()
         .map(|e| (e.name.len() + std::mem::size_of::<ravel_logseg::field_dir::FieldEntry>()) as u64)
         .sum();
@@ -955,16 +956,19 @@ const DECODED_SLOT_SPINE_CAPACITY_FACTOR: u64 = 2;
 /// load already fetched. See [`InputCursorPricing`] for why each term is read
 /// from the source it is read from.
 fn input_cursor_pricing(
+    version: u16,
     field_dir_raw: &[u8],
     skip_idx_raw: &[u8],
     page_dir_raw: &[u8],
 ) -> Result<InputCursorPricing> {
-    let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELD_DIR_ENTRIES)?;
+    let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELD_DIR_ENTRIES, version)?;
     // The reserved fixed ids 0..FIRST_DYNAMIC_COL never appear in FIELD_DIR but
     // are always part of the block's column-id space, so the width starts there.
     let mut total_cols = u64::from(FIRST_DYNAMIC_COL);
     let mut string_ids: BTreeSet<u32> = FIXED_STRING_COLS.iter().copied().collect();
-    for entry in field_dir.entries() {
+    // The merge drops body path columns from its output, but a cursor decodes
+    // them with the rest of the block, so they are priced.
+    for entry in field_dir.all_entries() {
         total_cols = total_cols.max(u64::from(entry.column_id).saturating_add(1));
         if matches!(entry.ty, FieldType::Str | FieldType::Bytes) {
             string_ids.insert(entry.column_id);
@@ -1223,7 +1227,8 @@ fn bloom_scope_range(desc: &footer::SectionDesc, strings: usize) -> (u64, u64) {
 ///   text columns): `Text`;
 /// - otherwise `Undeclared` with the uncovered string columns as `declared`.
 ///
-/// An input with no string attribute column cannot tell `Text` from `All`; it
+/// A body path column takes no part in this: the output has none. An input
+/// with no string attribute column cannot tell `Text` from `All`; it
 /// resolves to `All`, the default scope, and costs no request. Otherwise it
 /// reads the list's prefix, at most `8 + 5 x (FIRST_DYNAMIC_COL + string
 /// columns)` bytes, since the writer stores BLOOM uncompressed: no request when
@@ -1296,7 +1301,7 @@ async fn read_bloom_scope(
         .collect();
     Ok(if uncovered.is_empty() {
         BloomScope::All
-    } else if uncovered.len() == strings.len() {
+    } else if uncovered.len() == strings.entries().len() {
         BloomScope::Text
     } else {
         BloomScope::Undeclared {
@@ -9406,7 +9411,7 @@ async fn input_indexed_fields(
         read_catalog_range(gets, object_key, probe, desc.offset, desc.offset + desc.len).await?;
     let raw = decode_section(&stored, desc, cfg)?;
     let section = PostingsSection::parse(&raw)?;
-    let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELD_DIR_ENTRIES)?;
+    let field_dir = FieldDir::decode(field_dir_raw, MAX_FIELD_DIR_ENTRIES, ftr.version)?;
     let mut names: BTreeSet<String> = BTreeSet::new();
     for entry in field_dir.entries() {
         if section
@@ -9473,7 +9478,10 @@ async fn input_key_index_fields(
 /// field the writer cannot take is left out of the output's KEY_IDX, which
 /// is exact: a probe on a field the header does not name declines, and the
 /// object reads as unindexed for it. Each one left out is logged at warn
-/// level, as the POSTINGS distinct-value cap is. Three cases:
+/// level, as the POSTINGS distinct-value cap is. Three cases are below. A body
+/// path's field is left out before them and not logged: the output has no body
+/// path column to index, and a field the header names without entries reads as
+/// proven absent, which a reader of the merged bodies must not conclude.
 ///
 /// - Inputs naming the field under different key types (a column retyped
 ///   within the bucket's hour): no single type covers every input's rows.
@@ -9486,6 +9494,9 @@ fn merged_key_index_fields(catalogs: &[RlogInputCatalog]) -> Vec<(String, KeyTyp
     let mut fields: BTreeMap<&str, (Option<KeyType>, &str)> = BTreeMap::new();
     for catalog in catalogs {
         for (name, key_type) in &catalog.key_index_fields {
+            if name.starts_with(ravel_logseg::body_path::BODY_COLUMN_PREFIX) {
+                continue;
+            }
             match fields.entry(name.as_str()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert((Some(*key_type), catalog.object_key.as_str()));
@@ -10470,7 +10481,9 @@ mod tests {
         let ftr = footer::open(bytes).expect("open");
         let raw =
             read_section(bytes, ftr.section(kind::FIELD_DIR).unwrap(), &cfg).expect("section");
-        FieldDir::decode(&raw, MAX_FIELDS).expect("decode").len()
+        FieldDir::decode(&raw, MAX_FIELDS, ftr.version)
+            .expect("decode")
+            .len()
     }
 
     // --- POSTINGS rebuild helpers (ADR-0049 decision 6) ----------
@@ -10528,7 +10541,7 @@ mod tests {
         let section = PostingsSection::parse(&raw).expect("parse postings");
         let fd_raw =
             read_section(bytes, ftr.section(kind::FIELD_DIR).unwrap(), &cfg).expect("field_dir");
-        let fd = FieldDir::decode(&fd_raw, MAX_FIELDS).expect("decode field_dir");
+        let fd = FieldDir::decode(&fd_raw, MAX_FIELDS, ftr.version).expect("decode field_dir");
         let cid = fd
             .column(name, FieldType::Str)
             .expect("indexed column present in FIELD_DIR")
@@ -23542,7 +23555,7 @@ mod tests {
                 &cfg,
             )
             .expect("FIELD_DIR");
-            let fd = FieldDir::decode(&fd_raw, MAX_FIELDS).expect("decode FIELD_DIR");
+            let fd = FieldDir::decode(&fd_raw, MAX_FIELDS, ftr.version).expect("decode FIELD_DIR");
             let raw = read_section(object, ftr.section(kind::BLOOM).expect("BLOOM"), &cfg)
                 .expect("BLOOM");
             let section =

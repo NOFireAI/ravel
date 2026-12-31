@@ -273,7 +273,7 @@ async fn rlog_input_layout(store: &dyn ObjectStoreBackend, bucket: &Bucket) -> V
             &ravel_logseg::RlogConfig::default(),
         )
         .expect("FIELD_DIR");
-        let strings = FieldDir::decode(&dir_raw, u64::MAX)
+        let strings = FieldDir::decode(&dir_raw, u64::MAX, ftr.version)
             .expect("decode FIELD_DIR")
             .entries()
             .iter()

@@ -842,8 +842,8 @@ impl PageDir {
                     continue;
                 }
                 let types = types.get_or_insert_with(|| {
-                    let mut m = HashMap::with_capacity(field_dir.entries().len());
-                    for e in field_dir.entries() {
+                    let mut m = HashMap::with_capacity(field_dir.len());
+                    for e in field_dir.all_entries() {
                         m.entry(e.column_id).or_insert(e.ty);
                     }
                     m
@@ -1496,11 +1496,12 @@ mod tests {
     /// column FIELD_DIR does not name as a string column (`ts` decodes).
     #[test]
     fn dictionary_pages_only_on_string_columns() {
-        use crate::field_dir::FieldEntry;
+        use crate::field_dir::{FieldEntry, FieldOrigin};
         use crate::record::{
             COL_ATTRS_RAW, COL_BODY, COL_SEVERITY_NUM, COL_SEVERITY_TEXT, COL_TS, FieldType,
         };
         let entry = |name: &str, ty, column_id| FieldEntry {
+            origin: FieldOrigin::Attribute,
             name: name.into(),
             ty,
             column_id,

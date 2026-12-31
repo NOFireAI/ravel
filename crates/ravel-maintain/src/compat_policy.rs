@@ -182,7 +182,8 @@ impl MaintainCompatPolicy {
     }
 
     /// Replace one family's versions. For tests that need a build writing two
-    /// versions without the `format-drill` feature.
+    /// versions of a family whose window has one without the `format-drill`
+    /// feature.
     pub fn with_family(mut self, family: &str, versions: FamilyVersions) -> Self {
         Arc::make_mut(&mut self.families).insert(family.to_string(), versions);
         self
@@ -1034,6 +1035,9 @@ mod tests {
             rlog.baseline,
             ravel_logseg::footer::WriteVersion::CURRENT.number()
         );
+        assert_eq!(rlog.baseline, 5, "no RLOG producer writes 6 unasked");
+        #[cfg(not(feature = "format-drill"))]
+        assert_eq!(rlog.writable, vec![5, 6]);
         let rspan = FamilyVersions::for_family(FAMILY_RSPAN).expect("rspan");
         assert_eq!(
             rspan.baseline,

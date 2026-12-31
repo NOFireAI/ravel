@@ -13,6 +13,7 @@
 //! panicking.
 
 pub mod block;
+pub mod body_columns;
 pub mod body_match;
 pub mod body_path;
 pub mod columnar;
@@ -58,8 +59,12 @@ mod bloom_coverage_tests;
 // decoded block, so decision 4 can change how columns are stored without
 // touching a caller.
 pub use block::{PAGE_JOB_FLOOR, PageChoice, PageEncodeDone, PageEncodeExecutor, PageEncodeJob};
+pub use body_columns::BodyPathColumn;
 pub use body_match::{BodyMatch, BodyMatchError, BodyPattern};
-pub use body_path::{BodyPathType, BodyPathValue, MAX_BODY_JSON_DEPTH, body_path_value};
+pub use body_path::{
+    BodyJson, BodyPathScratch, BodyPathSet, BodyPathType, BodyPathValue, ExtractedBody,
+    MAX_BODY_JSON_DEPTH, body_path_value,
+};
 pub use columnar::{
     AttrColumn, BoolCursor, BytesCursor, ColumnarBlockView, F64BitsCursor, I64Cursor, I64Values,
     StrDictColumn,

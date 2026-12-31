@@ -3380,7 +3380,7 @@ async fn a_corrupt_segment_answers_500_not_503() {
 async fn an_out_of_window_rlog_answers_422_not_500() {
     let store: Arc<dyn ObjectStoreBackend> = Arc::new(MemoryStore::new());
     let tenant = TenantId::new("acme".to_string());
-    let version = ravel_logseg::footer::VERSION + 1;
+    let version = ravel_logseg::footer::SUPPORTED_VERSIONS.newest() + 1;
     assert!(!ravel_logseg::footer::SUPPORTED_VERSIONS.contains(version));
     publish_log_segment_rewritten(
         store.as_ref(),

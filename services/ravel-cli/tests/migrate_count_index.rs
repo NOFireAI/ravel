@@ -1039,7 +1039,8 @@ async fn a_compat_refusal_midway_prints_what_was_published() {
     let activate_newer: fn(&mut sysproto::CompatRecord) = |record| {
         for entry in &mut record.families {
             if entry.family == FAMILY_RLOG {
-                entry.active_write_version += 1;
+                entry.active_write_version =
+                    u32::from(ravel_logseg::footer::SUPPORTED_VERSIONS.newest()) + 1;
             }
         }
     };

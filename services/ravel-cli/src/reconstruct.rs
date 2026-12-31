@@ -491,6 +491,7 @@ mod tests {
 
     fn sample_rlog_footer(min_observed_ts_ns: i64, max_observed_ts_ns: i64) -> LogFooter {
         LogFooter {
+            version: ravel_logseg::footer::VERSION,
             tenant_hash: [0x11; 16],
             shard: 3,
             writer_id: [0x22; 16],
@@ -517,6 +518,7 @@ mod tests {
             part_index: 0,
             sort_descriptor: None,
             clustering_generation: 0,
+            body_paths: Vec::new(),
             unknown_section_kinds: Vec::new(),
         }
     }

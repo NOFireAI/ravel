@@ -67,14 +67,10 @@ pub struct Settings {
 
 /// Every write version the compactor can select: the build's supported window.
 pub fn write_versions() -> Vec<WriteVersion> {
-    #[cfg(not(feature = "format-drill"))]
-    let versions = vec![WriteVersion::CURRENT];
-    #[cfg(feature = "format-drill")]
-    let versions = vec![
-        WriteVersion::CURRENT,
-        WriteVersion::new(ravel_logseg::footer::VERSION_DRILL).expect("drill version in window"),
-    ];
-    versions
+    let window = ravel_logseg::footer::SUPPORTED_VERSIONS;
+    (window.oldest()..=window.newest())
+        .map(|v| WriteVersion::new(v).expect("version in window"))
+        .collect()
 }
 
 pub fn region_key() -> SortDescriptor {
@@ -163,7 +159,7 @@ pub fn writer(s: &Settings) -> RlogWriter {
 /// Every `WriteStats` field, named so a field added later fails to compile
 /// here until it is compared. The `stage-timing` fields are wall-clock and
 /// differ between any two builds, so they are named and dropped.
-pub type StatsKey = (u32, u64, u32, u64, u32, u32, u32);
+pub type StatsKey = (u32, u64, u32, u64, u32, u32, u32, u32, u64);
 
 pub fn stats_key(s: &WriteStats) -> StatsKey {
     let WriteStats {
@@ -174,6 +170,8 @@ pub fn stats_key(s: &WriteStats) -> StatsKey {
         postings_distinct_max,
         dynamic_columns_used,
         dynamic_columns_overflowed,
+        body_paths_over_cap,
+        bodies_unparsed,
         #[cfg(feature = "stage-timing")]
             bloom_total_ns: _,
         #[cfg(feature = "stage-timing")]
@@ -187,6 +185,8 @@ pub fn stats_key(s: &WriteStats) -> StatsKey {
         postings_distinct_max,
         dynamic_columns_used,
         dynamic_columns_overflowed,
+        body_paths_over_cap,
+        bodies_unparsed,
     )
 }
 

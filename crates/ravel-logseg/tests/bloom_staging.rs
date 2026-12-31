@@ -132,7 +132,12 @@ fn replay(object: &[u8], block_records: usize) -> (Vec<Vec<u8>>, Vec<BlockCounte
     let cfg = RlogConfig::default();
     let reader = RlogReader::new(object, &cfg).expect("open");
     let (rows, _) = reader.scan(&Predicate::And(Vec::new())).expect("scan");
-    let dir = FieldDir::decode(&section(object, kind::FIELD_DIR), u64::MAX).expect("FIELD_DIR");
+    let dir = FieldDir::decode(
+        &section(object, kind::FIELD_DIR),
+        u64::MAX,
+        open(object).expect("open").version,
+    )
+    .expect("FIELD_DIR");
     let raw = section(object, kind::BLOOM);
     let covered = RlogBloomSection::parse(&raw, &dir)
         .expect("BLOOM")

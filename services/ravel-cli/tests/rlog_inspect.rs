@@ -18,7 +18,8 @@ use std::process::{Command, Output};
 
 use ravel_logseg::footer::{SortBucketWidth, SortDescriptor, SortKeyColumn, SortKeyType};
 use ravel_logseg::{
-    AttrValue, BloomScope, LogRecord, LogStreamId, ObjectIdentity, RlogConfig, RlogWriter,
+    AttrValue, BloomScope, BodyPathColumn, BodyPathType, LogRecord, LogStreamId, ObjectIdentity,
+    RlogConfig, RlogWriter, WriteVersion,
 };
 
 /// Path to one of this crate's own golden `rlog inspect` stdout fixtures.
@@ -142,6 +143,53 @@ fn rlog_inspect_output_matches_golden_fixture() {
     );
 }
 
+/// A version 6 object prints each column's origin, a body path as its keys
+/// rather than as its encoded name, and the BODY_PATHS list.
+#[test]
+fn rlog_inspect_prints_origins_and_body_paths_of_a_version_6_object() {
+    let object = build_object_with(|w| {
+        let column = |path: &[&str], ty| BodyPathColumn {
+            path: path.iter().map(|k| k.to_string()).collect(),
+            ty,
+            postings: false,
+            key_index: false,
+        };
+        w.with_write_version(WriteVersion::new(6).expect("in the window"))
+            .with_body_paths(vec![
+                column(&["user", "first.name"], BodyPathType::Str),
+                column(&["took\"ms"], BodyPathType::I64),
+            ])
+    });
+    let path = temp_path("body-paths");
+    std::fs::write(&path, object).expect("writes object");
+    let output = run_inspect(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let at = stdout.find("field_dir (").expect("field_dir listing");
+    let end = stdout.find("bloom_coverage (").expect("bloom listing");
+    assert_eq!(
+        &stdout[at..end],
+        r#"field_dir (4 entry(ies)):
+  column_id=12 origin=attribute name=code type=i64 present_blocks=2 null_count=0
+  column_id=13 origin=attribute name=svc type=str present_blocks=2 null_count=0
+  column_id=10 origin=body_path path=["user","first.name"] type=str present_blocks=0 null_count=4
+  column_id=11 origin=body_path path=["took\"ms"] type=i64 present_blocks=0 null_count=4
+body_paths (2 path(s)):
+  path=["user","first.name"] type=str
+  path=["took\"ms"] type=i64
+"#
+    );
+    assert!(
+        stdout.contains(r#"  column_id=10 name=["user","first.name"] kind=body_str"#),
+        "{stdout}"
+    );
+}
+
 /// A corrupt SKIP_IDX must surface a typed `Corrupted` error and a non-zero
 /// exit, never a panic. SKIP_IDX corruption is loud by design
 /// (docs/log-segment-format.md "Pruning soundness"): its bytes carry the block
@@ -205,12 +253,10 @@ fn truncated_object_prints_typed_error_not_panic() {
 /// 16-byte trailer, little-endian, read by `footer::trailer_version`, which is
 /// what `rlog inspect` prints.
 ///
-/// The end-to-end half cannot tell the trailer from the build's format
-/// constant: the reader accepts one version (version 5 refuses version 4
-/// objects) and every object carries it. The byte-offset half below is the
-/// part that can fail: it patches the trailer's version bytes and calls the
-/// byte reader directly, without asking the reader to open a version it would
-/// refuse.
+/// The end-to-end half cannot tell the trailer from the build's default write
+/// version: the object carries it. The byte-offset half below is the part that
+/// can fail: it patches the trailer's version bytes and calls the byte reader
+/// directly, without asking the reader to open a version it would refuse.
 #[test]
 fn rlog_inspect_version_line_reads_the_trailer_bytes() {
     let bytes = build_object();
