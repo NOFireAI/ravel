@@ -4,8 +4,8 @@
 //! A rollup row holds sample values, so a request's `.done` waits while the
 //! manifest of the HEAD the check read lists a day that is stale over a bucket
 //! the request rewrote, and while that manifest cannot be read, whether or not
-//! an input its rewrites superseded is still in the store. No fold in this build
-//! writes a manifest, so each test encodes the objects and publishes the HEAD
+//! an input its rewrites superseded is still in the store. No code path creates
+//! a first manifest, so each test encodes the objects and publishes the HEAD
 //! edition that names them itself.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 

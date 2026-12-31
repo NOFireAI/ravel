@@ -4,19 +4,13 @@
 //! completion check compares the coverage digests of its days with HEAD's own
 //! snapshot entries (ADR-4747, metrics rollup amendment).
 
-use std::sync::Arc;
-
-use ravel_catalog::{
-    DecodedPart, ROLLUP_HOURS_PER_DAY, RollupDay, RollupFormatError, RollupManifest,
-    decode_rollup_manifest, rollup_coverage_digest,
-};
+use ravel_catalog::{RollupFormatError, RollupManifest, decode_rollup_manifest};
 use ravel_cpu_gate::ReadSite;
 use ravel_object_store::{GetRange, ObjectStoreBackend, StoreError};
-use ravel_proto::catalog::v1::{SnapshotPartRef, SnapshotRollupRef};
-use ravel_types::{TenantHash, TimeRange};
+use ravel_proto::catalog::v1::SnapshotRollupRef;
+use ravel_types::TenantHash;
 
-use crate::config::NS_PER_HOUR;
-use crate::error::{MaintainError, Result};
+use crate::error::Result;
 use crate::read_gate::MaintainReadGate;
 
 /// Why a rollup manifest that HEAD names cannot be used. Both passes fail
@@ -135,96 +129,27 @@ impl RollupHold {
     }
 }
 
-/// The nanoseconds of event hour `hour` of `day`. A rollup hour is left-open
-/// and right-closed, `(start, start + 1 h]`, and [`TimeRange`] is closed.
-fn event_hour(day: u32, hour: usize) -> TimeRange {
-    let start_ns = (i64::from(day) * 24 + hour as i64) * NS_PER_HOUR;
-    TimeRange {
-        start_ns: start_ns + 1,
-        end_ns: start_ns + NS_PER_HOUR,
-    }
-}
-
-/// For each of `days`, ascending, the event hours whose listed digest is not the
-/// one `parts` give, ascending; empty for a day that is current. `parts` is every
-/// snapshot part one HEAD names, with its reference.
-///
-/// The sources of an event hour are the entries whose event-time bounds
-/// overlap it ([`TimeRange::overlaps`], the test a resolve applies), less those
-/// of an ingest hour the part's reference lists in `retired_hours`. They are a
-/// set of content hashes: two entries with equal hashes count once, since a
-/// coverage digest takes a strictly ascending list.
-pub(crate) fn stale_event_hours(
-    days: &[&RollupDay],
-    parts: &[(SnapshotPartRef, Arc<DecodedPart>)],
-) -> Result<Vec<Vec<usize>>> {
-    let mut sources: Vec<[Vec<[u8; 32]>; ROLLUP_HOURS_PER_DAY]> =
-        days.iter().map(|_| Default::default()).collect();
-    for (part_ref, part) in parts {
-        for entry in &part.entries {
-            if part_ref
-                .retired_hours
-                .binary_search(&entry.ingest_hour_bucket)
-                .is_ok()
-            {
-                continue;
-            }
-            let content_hash: [u8; 32] =
-                entry.content_hash.as_slice().try_into().map_err(|_| {
-                    MaintainError::Invariant(format!(
-                        "erasure completion: an entry of snapshot part {} has a content hash of \
-                         {} bytes",
-                        part_ref.key,
-                        entry.content_hash.len()
-                    ))
-                })?;
-            let span = TimeRange {
-                start_ns: entry.min_event_ts_ns,
-                end_ns: entry.max_event_ts_ns,
-            };
-            let first = days.partition_point(|d| {
-                event_hour(d.day, ROLLUP_HOURS_PER_DAY - 1).end_ns < span.start_ns
-            });
-            for (day, hours) in days.iter().zip(&mut sources).skip(first) {
-                if event_hour(day.day, 0).start_ns > span.end_ns {
-                    break;
-                }
-                for (hour, hashes) in hours.iter_mut().enumerate() {
-                    if event_hour(day.day, hour).overlaps(&span) {
-                        hashes.push(content_hash);
-                    }
-                }
-            }
-        }
-    }
-    Ok(days
-        .iter()
-        .zip(&mut sources)
-        .map(|(day, hours)| {
-            hours
-                .iter_mut()
-                .zip(&day.coverage_digests)
-                .enumerate()
-                .filter_map(|(hour, (hashes, listed))| {
-                    hashes.sort_unstable();
-                    hashes.dedup();
-                    (rollup_coverage_digest(hashes).as_ref() != Some(listed)).then_some(hour)
-                })
-                .collect()
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use ravel_catalog::{PartLimits, decode_part, encode_part};
-    use ravel_proto::catalog::v1::SnapshotEntry;
+    use bytes::Bytes;
+    use ravel_catalog::{
+        HEAD_FORMAT_VERSION_3, PartLimits, ROLLUP_HOURS_PER_DAY, RollupDay, RollupPartRef,
+        decode_part, encode_part, encode_rollup_manifest, rollup_coverage_digest,
+        rollup_day_sources, rollup_manifest_object_key, rollup_part_object_key,
+    };
+    use ravel_object_store::PutOptions;
+    use ravel_object_store::memory::MemoryStore;
+    use ravel_proto::catalog::v1::{SnapshotEntry, SnapshotHead, SnapshotPartRef};
+    use ravel_types::{SeriesId, Signal};
 
     use super::*;
+    use crate::config::NS_PER_HOUR;
+    use crate::reachability::SnapshotReachability;
 
     const DAY: u32 = 20_000;
+    const TENANT: TenantHash = TenantHash([0x5a; 16]);
 
     /// An entry with content hash `[n; 32]` of ingest hour `ingest_hour` whose
     /// samples span `min_ns..=max_ns`, both offsets from the start of [`DAY`].
@@ -249,102 +174,121 @@ mod tests {
         }
     }
 
-    fn part(
-        entries: &[SnapshotEntry],
-        retired_hours: Vec<u32>,
-    ) -> (SnapshotPartRef, Arc<DecodedPart>) {
-        let watermark = (DAY + 1) * 24;
-        let bytes = encode_part([0; 16], 0, 1, watermark, entries).expect("part encodes");
-        let part = decode_part(&bytes, &PartLimits::default()).expect("part decodes");
-        let part_ref = SnapshotPartRef {
-            key: "part".to_string(),
+    /// The hold the completion check of `ingest_hour` finds over a HEAD that
+    /// names `parts` and a manifest of `day` alone.
+    async fn hold(
+        day: RollupDay,
+        parts: &[(SnapshotPartRef, Vec<SnapshotEntry>)],
+        ingest_hour: u32,
+    ) -> Option<(RollupHold, String)> {
+        let encoded = encode_rollup_manifest(&RollupManifest {
+            tenant_hash: TENANT.0,
+            days: vec![day],
+        })
+        .expect("a valid manifest");
+        let key = rollup_manifest_object_key(&TENANT, 1, &encoded.blake3);
+        let store = MemoryStore::new();
+        let size = encoded.bytes.len() as u64;
+        store
+            .put(&key, Bytes::from(encoded.bytes), PutOptions::default())
+            .await
+            .expect("put the manifest");
+        let head = SnapshotHead {
+            format_version: HEAD_FORMAT_VERSION_3,
+            tenant_hash: TENANT.0.to_vec(),
+            parts: parts.iter().map(|(part_ref, _)| part_ref.clone()).collect(),
+            rollups: Some(SnapshotRollupRef {
+                key,
+                blake3: encoded.blake3.to_vec(),
+                size,
+            }),
+            ..Default::default()
+        };
+        let decoded = parts
+            .iter()
+            .map(|(part_ref, entries)| {
+                let bytes = encode_part(TENANT.0, 0, 1, part_ref.watermark_hour, entries)
+                    .expect("part encodes");
+                let part = decode_part(&bytes, &PartLimits::default()).expect("part decodes");
+                (part_ref.key.clone(), part)
+            })
+            .collect();
+        SnapshotReachability::preloaded(head, decoded)
+            .rollup_hold(&store, &TENANT, Signal::Metrics, ingest_hour)
+            .await
+            .expect("the check answers")
+            .map(|report| (report.hold, report.detail))
+    }
+
+    /// Digests from the catalog's coverage helper are current for every hour,
+    /// over a retired ingest hour, a content hash held twice and entries in two
+    /// parts, and another digest in any one hour is stale in that hour.
+    #[tokio::test]
+    async fn the_completion_check_uses_the_catalog_coverage_helper() {
+        let hour = DAY * 24;
+        let part_ref = |key: &str, watermark_hour, retired_hours| SnapshotPartRef {
+            key: key.to_string(),
+            watermark_hour,
             retired_hours,
             ..Default::default()
         };
-        (part_ref, Arc::new(part))
-    }
-
-    /// A manifest of [`DAY`] whose sources are `sources`, by event hour, and
-    /// nothing in every other hour.
-    fn manifest(sources: &[(usize, &[[u8; 32]])]) -> RollupManifest {
-        let empty = rollup_coverage_digest(&[]).expect("ascending");
-        let mut coverage_digests = [empty; ROLLUP_HOURS_PER_DAY];
-        for (hour, hashes) in sources {
-            coverage_digests[*hour] = rollup_coverage_digest(hashes).expect("ascending");
-        }
-        RollupManifest {
-            tenant_hash: [0; 16],
-            days: vec![RollupDay {
-                day: DAY,
-                coverage_digests,
-                min_ingest_hour: DAY * 24,
-                max_ingest_hour: DAY * 24 + 23,
-                parts: Vec::new(),
-            }],
-        }
-    }
-
-    /// The hours of [`DAY`] that `sources` states wrongly for `parts`.
-    fn stale_hours(
-        sources: &[(usize, &[[u8; 32]])],
-        parts: &[(SnapshotPartRef, Arc<DecodedPart>)],
-    ) -> Vec<usize> {
-        let manifest = manifest(sources);
-        let days: Vec<&RollupDay> = manifest.days.iter().collect();
-        let stale = stale_event_hours(&days, parts).expect("hashes of 32 bytes");
-        stale.into_iter().flatten().collect()
-    }
-
-    /// A sample exactly on an hour's end belongs to that hour, one nanosecond
-    /// later to the next, and one at the day's start to the day before.
-    #[test]
-    fn an_event_hour_is_left_open_and_right_closed() {
-        let hour = DAY * 24;
-        let parts = [part(
-            &[
-                entry(1, 1, hour, NS_PER_HOUR, NS_PER_HOUR),
-                entry(2, 2, hour, NS_PER_HOUR + 1, NS_PER_HOUR + 1),
-                entry(3, 3, hour, 0, 0),
-                entry(4, 4, hour, 24 * NS_PER_HOUR, 24 * NS_PER_HOUR),
-                entry(5, 5, hour, 24 * NS_PER_HOUR + 1, 24 * NS_PER_HOUR + 1),
-            ],
-            Vec::new(),
-        )];
-        let sources: [(usize, &[[u8; 32]]); 3] =
-            [(0, &[[1; 32]]), (1, &[[2; 32]]), (23, &[[4; 32]])];
-        assert_eq!(stale_hours(&sources, &parts), Vec::<usize>::new());
-        assert_eq!(stale_hours(&[], &parts), vec![0, 1, 23]);
-    }
-
-    /// An entry is a source of every hour its bounds reach, and two entries of
-    /// one content hash, in one part or in two, count once.
-    #[test]
-    fn a_source_counts_once_in_every_hour_it_reaches() {
-        let hour = DAY * 24;
-        let spanning = |seq| entry(9, seq, hour, NS_PER_HOUR, 3 * NS_PER_HOUR);
         let parts = [
-            part(&[spanning(1), spanning(2)], Vec::new()),
-            part(&[spanning(3), entry(4, 4, hour, 1, 1)], Vec::new()),
+            (
+                part_ref("first", hour + 1, vec![hour]),
+                vec![
+                    entry(1, 1, hour, 1, 24 * NS_PER_HOUR),
+                    entry(2, 2, hour + 1, NS_PER_HOUR, 3 * NS_PER_HOUR),
+                    entry(2, 3, hour + 1, NS_PER_HOUR, 3 * NS_PER_HOUR),
+                ],
+            ),
+            (
+                part_ref("second", hour + 3, Vec::new()),
+                vec![
+                    entry(2, 4, hour + 2, NS_PER_HOUR, 3 * NS_PER_HOUR),
+                    entry(3, 5, hour + 3, 2 * NS_PER_HOUR + 1, 24 * NS_PER_HOUR),
+                ],
+            ),
         ];
-        let nine: &[[u8; 32]] = &[[9; 32]];
-        let sources = [(0, [[4; 32], [9; 32]].as_slice()), (1, nine), (2, nine)];
-        assert_eq!(stale_hours(&sources, &parts), Vec::<usize>::new());
-    }
+        let sources = rollup_day_sources(DAY, parts.iter().map(|(r, e)| (r, e.as_slice())))
+            .expect("hashes of 32 bytes");
+        // The bounds of hashes 1 and 2 touch (0, 1 h] at its end; 1 is of the
+        // retired hour.
+        assert_eq!(sources[0], [[2; 32]]);
+        assert_eq!(sources[1], [[2; 32]]);
+        assert_eq!(sources[2], [[2; 32], [3; 32]]);
+        assert!(sources[3..].iter().all(|hashes| *hashes == [[3; 32]]));
 
-    /// A resolve skips an entry of an ingest hour its part's reference retires,
-    /// so the entry is no source; the same hour in another part still is.
-    #[test]
-    fn an_entry_of_a_retired_hour_is_no_source() {
-        let hour = DAY * 24;
-        let live = [part(&[entry(1, 1, hour, 1, 1)], Vec::new())];
-        let retired = [
-            part(&[entry(1, 1, hour, 1, 1)], vec![hour]),
-            part(&[entry(2, 2, hour, 1, 1)], Vec::new()),
-        ];
-        assert_eq!(stale_hours(&[(0, &[[1; 32]])], &live), Vec::<usize>::new());
-        assert_eq!(
-            stale_hours(&[(0, &[[2; 32]])], &retired),
-            Vec::<usize>::new()
-        );
+        let day = RollupDay {
+            day: DAY,
+            coverage_digests: std::array::from_fn(|hour| {
+                rollup_coverage_digest(&sources[hour]).expect("ascending")
+            }),
+            min_ingest_hour: hour,
+            max_ingest_hour: hour + 3,
+            parts: vec![RollupPartRef {
+                key: rollup_part_object_key(&TENANT, DAY, &[7; 32]),
+                blake3: [7; 32],
+                size: 300,
+                first_series_id: SeriesId([1; 16]),
+                last_series_id: SeriesId([2; 16]),
+                dictionary_offset: 100,
+                dictionary_len: 10,
+                row_index_offset: 110,
+                row_index_len: 10,
+            }],
+        };
+        assert_eq!(hold(day.clone(), &parts, hour + 1).await, None);
+        for stale in 0..ROLLUP_HOURS_PER_DAY {
+            let mut other = day.clone();
+            other.coverage_digests[stale] = [0xee; 32];
+            let held = hold(other, &parts, hour + 1).await;
+            assert_eq!(
+                held,
+                Some((
+                    RollupHold::StaleDay,
+                    format!("day {DAY} is stale in event hours [{stale}]")
+                ))
+            );
+        }
     }
 }

@@ -1589,7 +1589,7 @@ impl Catalog {
     /// constant-memory form: the raw delivery sequence never decreases, a
     /// repeat re-delivers the last key delivered, and anything below it is a
     /// typed order violation.
-    async fn guarded_list_all(
+    pub(crate) async fn guarded_list_all(
         &self,
         tenant: &TenantHash,
         prefix: &str,

@@ -21,11 +21,13 @@ pub const HEAD_FORMAT_VERSION_2: u32 = 2;
 /// reference while it rewrites HEAD.
 pub const HEAD_FORMAT_VERSION_3: u32 = 3;
 
-/// The highest HEAD `format_version` a fold of this build writes. Below
-/// [`HEAD_FORMAT_VERSION_3`], which this build reads and no fold of it
-/// writes: the fold publishes no `rollups` reference. This is the version the
-/// `catalog-head` write-policy check and `compat init` use, so reading a new
-/// version does not raise what the policy must allow.
+/// The highest HEAD `format_version` a fold of this build writes over a HEAD
+/// that names no rollup manifest, which is what the `catalog-head`
+/// write-policy check of every fold and `compat init` use. A fold writes
+/// [`HEAD_FORMAT_VERSION_3`] only when it carries forward a manifest the HEAD
+/// it replaces names; it then asks the policy for 3 separately
+/// (`Catalog::read_named_manifest`), so a deployment with `catalog-head`
+/// active at 2 keeps folding.
 pub const HEAD_FOLD_MAX_WRITE_VERSION: u32 = HEAD_FORMAT_VERSION_2;
 
 /// Every HEAD `format_version` this build reads. Which one a HEAD carries is

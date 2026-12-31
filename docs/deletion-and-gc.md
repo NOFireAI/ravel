@@ -1122,8 +1122,9 @@ marker (ADR-2993, erasure amendment):
     longer lists such a day, or that names no manifest, and not when the
     superseded inputs are deleted
     (`the_rollup_hold_outlives_the_superseded_inputs_stale_day`). A fold that
-    drops the day publishes that HEAD; the fold of this build refuses to replace
-    a HEAD that names a manifest, so it drops none. The entries of the hour are
+    drops the day publishes that HEAD: a fold that writes a HEAD drops every day
+    whose digests its new snapshot does not give
+    (`a_changed_hour_drops_its_day_in_the_same_cas`). The entries of the hour are
     already the rewritten ones, so the pass queues no hour for a refold.
   - **An unreadable manifest.** The manifest is missing, its GET fails, its
     bytes are not the ones HEAD names, it fails to decode or a checksum, a
@@ -1152,8 +1153,9 @@ marker (ADR-2993, erasure amendment):
   (`a_request_with_no_gated_chain_costs_one_head_read_and_one_manifest_get`).
   A request no live rewrite names costs neither. A bucket
   holding a retention tombstone is passed before HEAD is read, so it reads no
-  manifest either. The check is in the shipping maintain loop, and no fold
-  of this build writes a HEAD that names a manifest.
+  manifest either. The check is in the shipping maintain loop. A fold carries a
+  named manifest forward, and no code path of this build creates the first
+  one.
 
   The question whether HEAD names such an object is
   asked per supersession chain and per request id, as the superseded-input

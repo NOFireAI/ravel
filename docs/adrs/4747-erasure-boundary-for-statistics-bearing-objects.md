@@ -2566,7 +2566,9 @@ exempt from the third condition. No persistent format changes.
      what the hold waits for: HEAD's entries are the rewritten ones by then,
      so the check queues no hour. Until #5731 lands nothing ends it, and
      nothing starts it either: no fold writes a HEAD that names a manifest,
-     and the fold refuses to replace one.
+     and the fold refuses to replace one. (#5731 has landed: a fold that
+     writes a HEAD now carries the manifest and drops the stale day, which
+     ends the hold. Still no code path creates a first manifest.)
    - *A manifest that cannot be read.* The hold ends when the manifest is
      readable, or when HEAD names another one that is, or none. For a manifest
      that a newer build wrote, that takes a build that reads its version.
@@ -2656,7 +2658,8 @@ exempt from the third condition. No persistent format changes.
      no surviving row reaches its window, so its `.done` is written while
      the earlier request, still held, keeps the subject out of queries.
      Each needs a stale day or an unreadable manifest to still be named,
-     which no fold can cause yet, since no fold writes a manifest. Issue
+     which no fold can cause yet, since no code path creates a first
+     manifest. Issue
      #5798 closes all three before the builder (#5790) lands.
 
 Refs: #5730, #5723

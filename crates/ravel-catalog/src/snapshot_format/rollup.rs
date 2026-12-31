@@ -4,14 +4,16 @@
 //! manifest (`.rroot`, [`encode_rollup_manifest`]) names the parts of every
 //! day. `docs/catalog-and-mvcc.md`, "Rollup objects", is the normative layout.
 //!
-//! No production code calls these codecs yet: nothing writes a rollup and no
-//! query reads one.
+//! A fold decodes the manifest its HEAD names and encodes one with fewer days
+//! when it drops some. No production code encodes a part or a first manifest,
+//! and no query reads either object.
 //!
 //! Neither object is compressed, so the bytes are a function of the input
 //! alone and every range the manifest or the row index gives is a range of the
 //! stored object. Integers and floats are little-endian; a float is stored and
 //! compared by bit pattern.
 
+mod coverage;
 mod manifest;
 mod part;
 mod row;
@@ -20,6 +22,7 @@ mod tests;
 
 use ravel_types::Signal;
 
+pub use coverage::{rollup_day_sources, stale_rollup_hours};
 pub use manifest::{
     EncodedRollupManifest, RollupDay, RollupManifest, decode_rollup_manifest,
     encode_rollup_manifest,

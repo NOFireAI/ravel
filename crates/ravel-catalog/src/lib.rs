@@ -181,6 +181,7 @@ pub use snapshot_format::{
     RollupManifest, RollupPart, RollupPartRef, RollupRowDefect, RollupRowIndexEntry,
     RollupSchemaFamily, RollupSeries, RollupSeriesRows, decode_rollup_manifest, decode_rollup_part,
     decode_rollup_series_rows, encode_rollup_manifest, encode_rollup_part, rollup_coverage_digest,
+    rollup_day_sources, stale_rollup_hours,
 };
 pub use tenant_config::{
     BloomScope, ClusteringBucketWidth, ClusteringKey, ClusteringKeyState, DeclaredColumnType,

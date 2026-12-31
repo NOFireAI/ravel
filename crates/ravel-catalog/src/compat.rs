@@ -1181,7 +1181,8 @@ pub enum RollupGateClosed {
 /// `rollup` active at a version in [`ROLLUP_FAMILY_VERSIONS`] and
 /// `catalog-head` active at 3 or above. `Ok` is yes; no policy, a stale view
 /// and a missing record are all no. No production code calls this: this build
-/// has no rollup writer.
+/// builds no rollup, and a fold that carries a named manifest forward asks
+/// [`rollup_head_gate`] alone.
 pub fn rollup_gate(
     view: Option<&CompatView>,
     now_unix_ns: i64,
@@ -1192,6 +1193,18 @@ pub fn rollup_gate(
     if view.write_policy(now_unix_ns, FAMILY_ROLLUP, &[0, rollup], 0, bucket)? == 0 {
         return Err(RollupGateClosed::RollupInactive);
     }
+    rollup_head_gate(view, now_unix_ns, bucket)
+}
+
+/// Whether a HEAD that names a rollup manifest may be published at
+/// `now_unix_ns`: `catalog-head` active at 3 or above, the half of
+/// [`rollup_gate`] a fold asks when it carries a manifest forward. The
+/// `rollup` family is not asked: it governs building one.
+pub(crate) fn rollup_head_gate(
+    view: &CompatView,
+    now_unix_ns: i64,
+    bucket: Option<&sysproto::ProvisioningRecord>,
+) -> Result<(), RollupGateClosed> {
     let head_versions = HEAD_FORMAT_VERSIONS.map(|v| v as u16);
     let active = view.write_policy(
         now_unix_ns,

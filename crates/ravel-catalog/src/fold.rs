@@ -58,6 +58,7 @@ use crate::tenant_config::DeclaredTypedColumn;
 
 mod count_index_refs;
 use count_index_refs::CountIndexRefs;
+mod rollup_carry;
 mod series_index;
 pub use series_index::SeriesIndexOverCapPart;
 pub(crate) use series_index::{
@@ -529,6 +530,21 @@ pub struct FoldReport {
     /// bucket. A bucket's L0 record reads run concurrently under
     /// `fold_bucket_concurrency`. Also counted in `get_requests`.
     pub commit_record_gets: u64,
+    /// GETs of the rollup manifest the replaced HEAD names (ADR-0118 decision
+    /// (d) rules 6 and 7), summed over CAS attempts: one per attempt that
+    /// writes a HEAD over one that names a manifest, two when the first read
+    /// is unusable. Zero for a fold over a HEAD that names none. Also counted
+    /// in `get_requests`.
+    pub rollup_manifest_gets: u64,
+    /// GETs that check the bytes a create-if-absent PUT of a rollup object
+    /// found already stored (rule 8). Also counted in `get_requests`.
+    pub rollup_verify_gets: u64,
+    /// LIST pages of the `idx/` walk that finds a day whose part is gone
+    /// (rule 6). Also counted in `list_requests`.
+    pub rollup_list_requests: u64,
+    /// PUTs of a rollup manifest with the dropped days left out. Also counted
+    /// in `put_requests`.
+    pub rollup_manifest_puts: u64,
     /// Lowercase hex blake3 of the HEAD in effect when the fold returned (the
     /// one it published, or on a no-op the one it read and left in place),
     /// re-encoded with `folder_id` set to sixteen zero bytes and
@@ -586,6 +602,12 @@ pub(crate) struct RequestCounters {
     /// Commit, compaction and rewrite record reads the bucket classifier
     /// issued. Also summed into `get_requests`.
     commit_record_gets: u64,
+    /// The rollup requests by kind, each also summed into its total. See the
+    /// [`FoldReport`] fields of the same names.
+    rollup_manifest_gets: u64,
+    rollup_verify_gets: u64,
+    rollup_list_requests: u64,
+    rollup_manifest_puts: u64,
 }
 
 /// HEAD as read at the top of one fold attempt.
@@ -732,8 +754,7 @@ pub fn rollup_part_object_key(tenant: &TenantHash, day: u32, blake3: &[u8; 32]) 
 
 /// The key of a rollup manifest (`.rroot`) of a HEAD whose watermark hour is
 /// `watermark_hour`: `idx/<watermark>.<hash16>.rroot`, `hash16` as in
-/// [`rollup_part_object_key`]. Always under the metrics catalog. No production
-/// code calls this one.
+/// [`rollup_part_object_key`]. Always under the metrics catalog.
 pub fn rollup_manifest_object_key(
     tenant: &TenantHash,
     watermark_hour: u32,
@@ -1069,10 +1090,12 @@ pub const FOLD_CATALOG_FAMILIES: [&str; 5] = [
 
 /// The highest version of `family` a fold of `signal` can emit. HEAD carries
 /// a version that follows its content (2 only when a part ref carries a
-/// retired hour), so the highest one, [`HEAD_FOLD_MAX_WRITE_VERSION`], is what
-/// an active version has to be at or above. It is not the highest version this
-/// build reads: the fold names no rollup manifest, so it writes no version 3
-/// HEAD. Every other catalog family has one write version per signal:
+/// retired hour), so the highest one a fold can choose by itself,
+/// [`HEAD_FOLD_MAX_WRITE_VERSION`], is what an active version has to be at or
+/// above. It is not the highest version this build reads: a fold writes a
+/// version 3 HEAD only to carry forward a rollup manifest the HEAD it replaces
+/// names, and checks the policy for 3 when it meets one. Every other catalog
+/// family has one write version per signal:
 /// the fold stamps a key-index leaf [`KEY_INDEX_LEAF_FORMAT_VERSION`], except
 /// that a metrics fold with [`CatalogConfig::metrics_label_index`] and
 /// [`CatalogConfig::metrics_series_index`] both on also writes the
@@ -5257,23 +5280,6 @@ impl Catalog {
                 }
             };
 
-            // Every path past this point can end in a HEAD that replaces this
-            // one, and `new_head` below names no manifest.
-            if let HeadState::Valid { head, .. } = &head_state
-                && let Some(rollups) = &head.rollups
-            {
-                tracing::error!(
-                    tenant = %tenant.to_hex(),
-                    signal = ?signal,
-                    manifest_key = %rollups.key,
-                    "HEAD names a rollup manifest this build's fold cannot carry forward; refusing to fold"
-                );
-                return Err(SnapshotFormatError::HeadNamesRollupManifest {
-                    manifest_key: rollups.key.clone(),
-                }
-                .into());
-            }
-
             // `_previous_charge` holds the previous parts' decode
             // reservations for the rest of this attempt, as long as `entries`
             // holds what they charge for. `previous_parts_attempted` counts
@@ -5799,6 +5805,20 @@ impl Catalog {
                     &head_state,
                 )?);
             }
+            // Past the last return that writes no HEAD and before this
+            // attempt's first PUT. Read again on every attempt: a retry's HEAD
+            // can name another manifest, and a listing judges only the
+            // manifest read before it began.
+            let named_manifest = match &head_state {
+                HeadState::Valid { head, .. } => match &head.rollups {
+                    Some(reference) => {
+                        self.read_named_manifest(tenant, reference, now_ns, &mut counters)
+                            .await?
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
             entries.sort_by(|a, b| {
                 (
                     a.ingest_hour_bucket,
@@ -6722,6 +6742,19 @@ impl Catalog {
                 None => None,
             };
 
+            // `part_refs` holds one ref per span, in span order.
+            let new_parts: Vec<(&SnapshotPartRef, &[SnapshotEntry])> = part_refs
+                .iter()
+                .zip(spans.iter().map(|span| &entries[span.start..span.end]))
+                .collect();
+            let rollups = match &named_manifest {
+                Some(named) => {
+                    self.carry_manifest(tenant, named, &new_parts, watermark_hour, &mut counters)
+                        .await?
+                }
+                None => None,
+            };
+
             let mut new_head = SnapshotHead {
                 format_version: HEAD_FORMAT_VERSION_1,
                 tenant_hash: tenant.0.to_vec(),
@@ -6738,9 +6771,7 @@ impl Catalog {
                 folder_id: folder_id.into_bytes().to_vec(),
                 created_unix_ns: now_ns,
                 shard_generation_count,
-                // No previous HEAD that names a manifest gets here: the fold
-                // refuses it before it loads the snapshot.
-                rollups: None,
+                rollups,
             };
             new_head.format_version = snapshot_format::head_format_version_for(&new_head);
             let head_bytes = snapshot_format::encode_head(&new_head)?;
@@ -6941,6 +6972,10 @@ impl Catalog {
                         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
                         newer_part_peek_gets: counters.newer_part_peek_gets,
                         commit_record_gets: counters.commit_record_gets,
+                        rollup_manifest_gets: counters.rollup_manifest_gets,
+                        rollup_verify_gets: counters.rollup_verify_gets,
+                        rollup_list_requests: counters.rollup_list_requests,
+                        rollup_manifest_puts: counters.rollup_manifest_puts,
                         head_digest,
                         retired_hours: parts_retired_hours(&part_refs),
                     });
@@ -8604,6 +8639,10 @@ fn no_op_report(
         key_index_unchanged_section_gets: counters.key_index_unchanged_section_gets,
         newer_part_peek_gets: counters.newer_part_peek_gets,
         commit_record_gets: counters.commit_record_gets,
+        rollup_manifest_gets: counters.rollup_manifest_gets,
+        rollup_verify_gets: counters.rollup_verify_gets,
+        rollup_list_requests: counters.rollup_list_requests,
+        rollup_manifest_puts: counters.rollup_manifest_puts,
         head_digest,
         retired_hours,
     })
@@ -12608,128 +12647,6 @@ pub(crate) mod tests {
         publish_user_id_logs(store.as_ref(), 5, DAY_D + 26, &[60], 2, 0, true).await;
         let second = policed(DAY_D + 26).await;
         assert_eq!(second.format_version, HEAD_FORMAT_VERSION_2);
-    }
-
-    /// Names a rollup manifest in the stored logs HEAD, so it is version 3,
-    /// and returns the stored bytes.
-    async fn name_a_manifest_in_head(store: &MemoryStore) -> Bytes {
-        let mut head = read_signal_head(store, Signal::Logs).await;
-        head.rollups = Some(ravel_proto::catalog::v1::SnapshotRollupRef {
-            key: "manifest".to_string(),
-            blake3: vec![7; 32],
-            size: 1,
-        });
-        head.format_version = head_format_version_for(&head);
-        assert_eq!(head.format_version, 3);
-        let bytes = Bytes::from(snapshot_format::encode_head(&head).expect("a version 3 HEAD"));
-        store
-            .put(
-                &head_object_key(&tenant(), Signal::Logs),
-                bytes.clone(),
-                PutOptions::default(),
-            )
-            .await
-            .expect("put HEAD 3");
-        bytes
-    }
-
-    /// Every way a fold can replace a HEAD that decodes: a new hour to seal,
-    /// a refold request at the same watermark, a commit found in an hour an
-    /// operator seal holds open, and a rebuild because a previous part is
-    /// gone. Each has an entry to add, so a fold without the refusal
-    /// publishes. A fold with nothing to do stays a no-op, and with HEAD
-    /// deleted the next fold rebuilds one that names no manifest.
-    #[tokio::test]
-    async fn a_fold_over_a_head_that_names_a_manifest_refuses_and_writes_nothing() {
-        #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Path {
-            Advance,
-            RefoldOnly,
-            HeldOpen,
-            Rebuild,
-        }
-        for path in [
-            Path::Advance,
-            Path::RefoldOnly,
-            Path::HeldOpen,
-            Path::Rebuild,
-        ] {
-            let store = OpLogStore::empty();
-            declare_user_id_key_index(store.as_ref()).await;
-            publish_retire_fixture(store.as_ref()).await;
-            let catalog = Catalog::new(store.clone(), kidx_config()).expect("catalog");
-            let fold = async |now: i64, refold: &[u32], seal_through: Option<u32>| {
-                catalog
-                    .fold_with_seal_through(
-                        &tenant(),
-                        Signal::Logs,
-                        Uuid::new_v4(),
-                        now,
-                        &[],
-                        None,
-                        &RefoldRequest::from_hours(refold.iter().copied()),
-                        seal_through,
-                    )
-                    .await
-            };
-            let sealed = now_at_seal(DAY_D + 25);
-            let held = (path == Path::HeldOpen).then_some(DAY_D + 26);
-            fold(sealed, &[], held).await.expect("first fold");
-
-            let stored = name_a_manifest_in_head(&store.inner).await;
-            let idle = fold(sealed, &[], None).await.expect("nothing to fold");
-            assert!(idle.no_op, "{path:?}: {idle:?}");
-
-            let late_hour = match path {
-                Path::RefoldOnly => DAY_D + 25,
-                _ => DAY_D + 26,
-            };
-            publish_user_id_logs(&store.inner, 5, late_hour, &[60], 2, 0, true).await;
-            if path == Path::Rebuild {
-                let part = read_signal_head(&store.inner, Signal::Logs).await.parts[0].clone();
-                store.inner.delete(&part.key).await.expect("delete a part");
-            }
-            let (now, refold) = match path {
-                Path::Advance | Path::Rebuild => (now_at_seal(DAY_D + 26), &[][..]),
-                Path::RefoldOnly => (sealed, &[DAY_D + 25][..]),
-                Path::HeldOpen => (sealed, &[][..]),
-            };
-            store.clear();
-            let refused = fold(now, refold, None).await;
-            assert!(
-                matches!(
-                    &refused,
-                    Err(CatalogError::SnapshotFormat(
-                        SnapshotFormatError::HeadNamesRollupManifest { manifest_key }
-                    )) if manifest_key == "manifest"
-                ),
-                "{path:?}: {refused:?}"
-            );
-            let puts = store.puts.lock().expect("lock").clone();
-            assert_eq!(puts, Vec::<String>::new(), "{path:?}: no PUT");
-            let head_key = head_object_key(&tenant(), Signal::Logs);
-            let after = store.inner.get(&head_key, GetRange::Full).await;
-            assert_eq!(
-                after.expect("HEAD").data,
-                stored,
-                "{path:?}: HEAD unchanged"
-            );
-
-            // The fold this fixture sets up does write once HEAD is out of the
-            // way, so the refusal is what kept the store as it was.
-            store.inner.delete(&head_key).await.expect("delete HEAD");
-            let rebuilt = fold(now_at_seal(DAY_D + 26), &[], None).await;
-            assert!(rebuilt.expect("a fold with no HEAD").rebuilt, "{path:?}");
-            let head = read_signal_head(&store.inner, Signal::Logs).await;
-            assert_eq!(head.rollups, None, "{path:?}");
-            assert_eq!(head.format_version, HEAD_FORMAT_VERSION_1, "{path:?}");
-            let entries = head_entries(&store.inner, &head).await;
-            assert_eq!(
-                entries.len(),
-                5,
-                "{path:?}: every commit is in the new HEAD"
-            );
-        }
     }
 
     #[test]
@@ -25948,5 +25865,6 @@ pub(crate) mod tests {
     mod kidx_head_bounds;
     mod kidx_slice_sweep;
     mod refold_without_advance;
+    mod rollup_carry;
     mod series_index;
 }

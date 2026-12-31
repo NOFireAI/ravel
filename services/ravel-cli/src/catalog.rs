@@ -1243,6 +1243,22 @@ fn render_fold_report(
         "commit_record_gets: {}\n",
         report.commit_record_gets
     ));
+    out.push_str(&format!(
+        "rollup_manifest_gets: {}\n",
+        report.rollup_manifest_gets
+    ));
+    out.push_str(&format!(
+        "rollup_verify_gets: {}\n",
+        report.rollup_verify_gets
+    ));
+    out.push_str(&format!(
+        "rollup_list_requests: {}\n",
+        report.rollup_list_requests
+    ));
+    out.push_str(&format!(
+        "rollup_manifest_puts: {}\n",
+        report.rollup_manifest_puts
+    ));
     out.push_str(&format!("head_digest: {}\n", report.head_digest));
     // The same array `--json` carries.
     let retired_hours = serde_json::to_string(&report.retired_hours)
@@ -3422,6 +3438,10 @@ mod tests {
         report.key_index_unchanged_section_gets = 11;
         report.newer_part_peek_gets = 13;
         report.commit_record_gets = 23;
+        report.rollup_manifest_gets = 29;
+        report.rollup_verify_gets = 31;
+        report.rollup_list_requests = 37;
+        report.rollup_manifest_puts = 41;
         report.head_digest = "ab".repeat(32);
         report.retired_hours = vec![17, 19];
         let render = |json| {
@@ -3446,6 +3466,10 @@ mod tests {
             ("key_index_unchanged_section_gets", serde_json::json!(11)),
             ("newer_part_peek_gets", serde_json::json!(13)),
             ("commit_record_gets", serde_json::json!(23)),
+            ("rollup_manifest_gets", serde_json::json!(29)),
+            ("rollup_verify_gets", serde_json::json!(31)),
+            ("rollup_list_requests", serde_json::json!(37)),
+            ("rollup_manifest_puts", serde_json::json!(41)),
             ("head_digest", serde_json::json!("ab".repeat(32))),
             ("retired_hours", serde_json::json!([17, 19])),
         ] {
@@ -3460,6 +3484,10 @@ mod tests {
             "key_index_unchanged_section_gets: 11".to_string(),
             "newer_part_peek_gets: 13".to_string(),
             "commit_record_gets: 23".to_string(),
+            "rollup_manifest_gets: 29".to_string(),
+            "rollup_verify_gets: 31".to_string(),
+            "rollup_list_requests: 37".to_string(),
+            "rollup_manifest_puts: 41".to_string(),
             format!("head_digest: {}", "ab".repeat(32)),
             "retired_hours: [17,19]".to_string(),
         ] {
