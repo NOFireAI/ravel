@@ -14,6 +14,7 @@ pub mod compat;
 mod config;
 mod count_index_groups;
 mod covering_postings;
+mod declared_body_path;
 mod declared_stats;
 mod error;
 mod fold;
@@ -83,6 +84,11 @@ pub use config::{
 };
 pub use count_index_groups::{CountIndexClaim, CountIndexGroup};
 pub use covering_postings::{LoadPostingsError, LoadedCoveringPostings, load_covering_postings};
+pub use declared_body_path::{
+    BODY_COLUMN_PREFIX, BodyPathError, DeclaredBodyPath, MAX_BODY_COLUMN_NAME_LEN,
+    MAX_BODY_PATH_KEYS, MAX_BODY_PATHS, StoredBodyPaths, body_column_name, is_body_column_name,
+    validate_body_paths,
+};
 pub use declared_stats::{
     DeclaredColumnStats, fold_stamped_entries_total, fold_stamped_records_total,
     read_snapshot_entry,
@@ -185,14 +191,15 @@ pub use snapshot_format::{
 };
 pub use tenant_config::{
     BloomScope, ClusteringBucketWidth, ClusteringKey, ClusteringKeyState, DeclaredColumnType,
-    DeclaredTypedColumn, FIXED_LOGS_SQL_COLUMNS, MAX_CLUSTERING_KEY_COLUMNS,
+    DeclaredTypedColumn, FIXED_LOGS_SQL_COLUMNS, IgnoredAttrColumns, MAX_CLUSTERING_KEY_COLUMNS,
     MAX_KEY_INDEX_COLUMN_KEY_LEN, MAX_KEY_INDEX_COLUMNS, RESERVED_COLUMN_PREFIX,
     SetOutcome as TenantConfigSetOutcome, StorageLayoutConfigError, StorageLayoutWrite,
-    StoredBloomScope, StoredClusteringKey, StoredKeyIndex, TENANT_CONFIG_FORMAT_VERSION,
-    TENANT_CONFIG_KEY_INDEX_WRITER_VERSION, TENANT_CONFIG_MAX_READ_VERSION,
-    TENANT_CONFIG_MIN_READ_VERSION, TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION, TenantConfig,
-    TenantConfigError, TenantLifecycleState, TypedAttrColumnError, config_key, read_config,
-    read_config_values, resolve_declared_columns, resolve_retention_window, set_tenant_config,
+    StoredBloomScope, StoredClusteringKey, StoredKeyIndex, TENANT_CONFIG_BODY_PATH_WRITER_VERSION,
+    TENANT_CONFIG_FORMAT_VERSION, TENANT_CONFIG_KEY_INDEX_WRITER_VERSION,
+    TENANT_CONFIG_MAX_READ_VERSION, TENANT_CONFIG_MIN_READ_VERSION,
+    TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION, TenantConfig, TenantConfigError,
+    TenantLifecycleState, TypedAttrColumnError, config_key, read_config, read_config_values,
+    resolve_declared_columns, resolve_retention_window, set_tenant_config,
     validate_stored_typed_attr_columns, validate_typed_attr_columns,
 };
 pub use tenant_part::{

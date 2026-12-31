@@ -471,7 +471,8 @@ retention overrides, an optional indexed-field set, an optional declared
 typed-attribute-column set (ADR-0090; `str`/`i64`/`bool`/`bytes` only in v1),
 an optional clustering key (ADR-2135; its columns, bucket width and
 generation, where a cleared key keeps the field with an empty column list),
-a bloom scope (ADR-2135; an absent one reads as `ALL`), and
+a bloom scope (ADR-2135; an absent one reads as `ALL`), an exact-key index
+declaration (ADR-2707), the declared log body paths (ADR-5699), and
 `created`/`updated` timestamps (proto/ravel/sys.proto `TenantConfigRecord`).
 Defaults still come from flags/limits-file at startup; a field present here
 overrides the default for this tenant, an absent one leaves the default in
@@ -486,6 +487,15 @@ The record's `format_version` history:
 - format version 3: written on demand by the storage-layout setters behind an
   operator opt-in; every reader must run a release with the version-3 reader
   first.
+- format version 4: adds `TypedAttrColumn.key_index` and `index_trace_id`
+  (field 15, ADR-2707), stamped on a record that carries either, behind the
+  same opt-in.
+- format version 5: adds the declared log body paths (field 16, ADR-5699),
+  stamped on a record that carries at least one, behind the same opt-in.
+
+The version is a function of content: a record is stamped with the highest
+version any of its fields needs, so removing the last such field lowers it
+again on the next write.
 
 Version 3 adds the clustering key (field 13) and bloom scope (field 14). They
 are written only through `TenantConfig::set_clustering_key`,
@@ -501,8 +511,9 @@ ceiling of 2 and refuses a version-3 record outright, so its reads of that
 tenant's config fail and it will not rewrite the record. The token is not
 checked against the readers actually deployed. A config that carries
 neither field, or only a bloom scope of `ALL` (the zero value, which is not
-written), is still stamped 2 byte for byte. `set_tenant_config` refuses to
-rewrite a record above version 3, and refuses a config carrying either field
+written), and nothing a later version adds, is still stamped 2 byte for byte.
+`set_tenant_config` refuses to
+rewrite a record above version 5, the highest this build writes, and refuses a config carrying either field
 that did not come from an opted-in setter or a decoded version-3 record, so a
 version-1 or version-2 record that carries field 13 or 14 cannot be written
 back. That opt-in check runs before any object-store request.
@@ -556,6 +567,54 @@ column and saying to clear the key first), since one generation names exactly
 one descriptor, column types included. Declaring new columns or retyping a
 column outside the key is allowed.
 
+A **declared log body path** (field 16, `BodyPathColumn`) is a path of object
+keys into a JSON log body, a type (`str`, `i64` or `bool`) and a SQL column
+name. It is a message of its own and not a kind of `TypedAttrColumn`, so code
+that reads `typed_attr_columns` cannot take one for an attribute key. This
+release stores the declaration only: no flush, fold or query reads it.
+
+- `TenantConfig::set_body_paths` replaces the list and refuses a non-empty one
+  with `BodyPathError::WriterCannotEmit` unless given `ReadersRolledOut`;
+  `TenantConfig::remove_body_path` needs no opt-in; `TenantConfig::body_paths`
+  is the accessor. `TenantConfig::unvalidated_body_paths` only shows an operator
+  a list that accessor refuses.
+- A new declaration has at most 64 paths, each with 1 to 32 non-empty keys.
+  One path has one type. Its SQL name is used once, is not empty, and is not a
+  fixed logs column, not a key in the record's own `typed_attr_columns`, and
+  does not start with `__ravel_`. The write gate applies the name rule in both
+  directions, so declaring an attribute column named like a stored body path is
+  refused too. Attribute columns a server declares by flag are not in the
+  record and are not checked.
+- A stored list with an unknown type, or one that breaks a rule other than the
+  size limits, fails only `body_paths`. The rest of the record reads, and a
+  write that adds neither a body path nor an attribute key is not checked
+  against the list, so unusable entries can be removed one at a time. Adding an
+  attribute key is refused until the list is usable. The size limits apply only
+  to a write that adds a body path.
+- A write whose config had no body-path setter called on it keeps the list of
+  the record it replaces, even if that config was read before the list changed.
+  So a lifecycle or limit write racing a declaration cannot drop it.
+
+Where a column is known by name and type only (declared-column stamps in commit
+records, `.cstat` entries, KEY_IDX fields), a body path's name is
+`ravel_catalog::body_column_name`: `__ravel_body:`, then for each key its length
+in bytes, a colon and the key. `["user","id"]` is `__ravel_body:4:user2:id` and
+`["user.id"]` is `__ravel_body:7:user.id`. The name is at most 128 bytes, the
+KEY_IDX field-name limit; a path that needs more is refused at declaration,
+never shortened. No object carries such a name yet.
+
+A new attribute declaration cannot use that prefix, which is inside `__ravel_`.
+A record stored before `__ravel_` was reserved can hold such a key. It still
+loads: decode moves that one declaration out of `typed_attr_columns`, so it
+resolves to no column, and logs a warning naming the key. A write of another
+field keeps the declaration in the record without its `key_index` flag, and
+`ravel-cli typed-attr-column set` drops it. Two effects follow from ignoring it.
+A clustering key that names the ignored column no longer resolves, so new log
+objects are written unclustered and `typed-attr-column set` is refused until the
+key is cleared. Under the `undeclared` bloom scope the column's strings enter the
+bloom filter without a new clustering generation; this changes coverage, not
+answers.
+
 Unlike the append-only `prov`/`enc` histories, the config record is mutated by
 **whole-record CAS-replace** (`ravel_catalog::set_tenant_config`, the `sys/gc` `set_gc_config`
 pattern): a config override is mutable current state whose latest value is the
@@ -570,8 +629,8 @@ that landed in between. `TenantConfig::write_if_unchanged` closes that window
 for a read-modify-write caller: it takes the version the caller read (or
 `None` for a record the caller found absent) and refuses with `CasConflict`,
 writing nothing, when the record now carries another version, was deleted,
-or was created since. The `ravel-cli clustering-key` and `bloom-scope`
-commands write through it. A tenant with no `config` record runs entirely on the
+or was created since. The `ravel-cli clustering-key`, `bloom-scope` and
+`body-path` commands write through it. A tenant with no `config` record runs entirely on the
 deployment defaults (`read_config` returns `Ok(None)`). This record is durable
 control state only; the bounded-staleness refresh loop that reads it on a
 horizon and re-invokes the admission controller's `set_tenant_limits` is a
@@ -581,6 +640,9 @@ separate concern.
 --tenant <t>` print fields 13 and 14 of a tenant's record, including one of
 version 3; `clustering-key set`/`clear` and `bloom-scope set` write them (see
 the [ingest guide](guides/ingest.md#setting-a-tenants-clustering-key-and-bloom-scope)).
+`ravel-cli body-path list --tenant <t>` prints field 16, and `body-path declare`
+and `remove` write it (see the
+[operations guide](guides/operations/configuration.md#declared-log-body-paths)).
 
 `t/<tenant_hash>/m/meta` (ADR-0085 §1) is the durable per-tenant metric
 metadata record: one entry per metric **family name** (never per series)

@@ -77,7 +77,9 @@ fn classification_table() -> BTreeMap<&'static str, Class> {
         // after ADR-2135's reader-first step (clustering_key and bloom_scope;
         // the writer stamps 2 by default and 3 behind the storage-layout
         // opt-in), and {1, 2, 3, 4} after ADR-2707's (key_index and
-        // index_trace_id, stamped 4 behind the same opt-in). MetricMetadataRecord accepts {1, 2} after ADR-0066 R1;
+        // index_trace_id, stamped 4 behind the same opt-in), and
+        // {1, 2, 3, 4, 5} after ADR-5699's (body_path_columns, stamped 5 behind
+        // it too). MetricMetadataRecord accepts {1, 2} after ADR-0066 R1;
         // AuthTokenMap accepts {1, 2} (managed_by, ADR-0072 #897) and
         // KeyEpochRecord {1}, both as a floor-and-ceiling set since ADR-0066 R2.
         // GcConfig accepts {1, 2} after ADR-1133 decision 4 (head_cache_ttl_ns;
@@ -93,7 +95,7 @@ fn classification_table() -> BTreeMap<&'static str, Class> {
         // by `catalog_read_sets_match_their_readers_constants`.
         ("ProvisioningRecord", CasMutable(&[1, 2, 3, 4])),
         ("CompatRecord", CasMutable(&[1])),
-        ("TenantConfigRecord", CasMutable(&[1, 2, 3, 4])),
+        ("TenantConfigRecord", CasMutable(&[1, 2, 3, 4, 5])),
         ("MetricMetadataRecord", CasMutable(&[1, 2])),
         ("AuthTokenMap", CasMutable(&[1, 2])),
         ("GcConfig", CasMutable(&[1, 2])),

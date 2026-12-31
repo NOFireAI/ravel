@@ -5769,9 +5769,10 @@ fn maintain_template_covers_the_alert_retention_reads() {
 }
 
 /// `ravel-cli typed-attr-column set` (`services/ravel-cli/src/typed_attr_column.rs`,
-/// `set_tenant_config`) and `ravel-cli clustering-key set|clear` and
-/// `bloom-scope set` (`services/ravel-cli/src/storage_layout.rs`,
-/// `TenantConfig::write_if_unchanged`) write `t/<hash>/config` through
+/// `set_tenant_config`), and `ravel-cli body-path declare|remove`
+/// (`services/ravel-cli/src/body_path.rs`), `clustering-key set|clear` and
+/// `bloom-scope set` (`services/ravel-cli/src/storage_layout.rs`), all three
+/// through `TenantConfig::write_if_unchanged`, write `t/<hash>/config` through
 /// `write_config` in `crates/ravel-catalog/src/tenant_config.rs`: one GET, then a
 /// PUT with `CreateIfAbsent` when the record is absent and `CasVersion` when it
 /// exists. Both are `s3:PutObject`. Nothing deletes the record, and no server

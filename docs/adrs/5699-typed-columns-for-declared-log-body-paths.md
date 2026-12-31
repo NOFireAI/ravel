@@ -1,6 +1,7 @@
 # ADR-5699: A declared log body path gets a typed column; the body text stays whole
 
-Status: Accepted (2026-12-30); not built. Epic #5699. The number is the epic issue number. It bumps
+Status: Accepted (2026-12-30); partly built (the tenant declaration of
+decision 9 and the function of decision 3). Epic #5699. The number is the epic issue number. It bumps
 the RLOG trailer to version 6 (class A, family `rlog`) and adds a
 version-stamped member to the tenant configuration record.
 
@@ -99,7 +100,8 @@ flowchart LR
    declaration, because JSON has no bytes token. A tenant may declare at
    most 64 body paths, a limit this epic adds with its own typed
    validation error; attribute declarations have no count limit today
-   and get none here. Automatic selection of the most
+   and get none here (the path limits and the same-path rule are in the
+   declaration amendment below). Automatic selection of the most
    frequent keys is rejected below. To make declaring cheap,
    `ravel-cli logs body-paths suggest` reads a bounded sample of a
    tenant's objects and prints the most frequent paths with the types
@@ -256,7 +258,8 @@ flowchart LR
    data makes a second copy of it.
 
 9. **Tenant configuration.** `TypedAttrColumn` gains a source (attribute
-   or body path) and the path. An older reader that ignored the source would read
+   or body path) and the path (replaced by a message of its own in the
+   declaration amendment below). An older reader that ignored the source would read
    a body declaration as an attribute declaration and return wrong rows,
    so the record stamps a higher format version exactly when it carries a
    body path, and an older build refuses it. Readers ship
@@ -404,3 +407,44 @@ each one reaches). It costs about a third of what a full parse would: the
 decode and the full parse together are 1198 ns per row, the sum of two rows
 above. These are reader-level figures over an object in memory, like the
 ones in the Context.
+
+## Amendment (2026-12-30): the declaration's proto shape, name and limits (issue #5759)
+
+<!-- amendment-applies: sections="Decision" pointer="declaration amendment" -->
+<!-- amendment-supersedes: phrase="`TypedAttrColumn` gains a source (attribute or body path) and the path" pointer="declaration amendment" -->
+
+Decision 9's wording is replaced in one point, and four points it left open are
+settled.
+
+1. **A message of its own, in a field of its own.** A declared body path is a
+   `BodyPathColumn` (path, type, SQL name) in `TenantConfigRecord` field 16, not
+   a `TypedAttrColumn` with a source. Both shapes rely on the version stamp to
+   make an older build refuse the record. They differ in a build that reads the
+   record: with a source on `TypedAttrColumn`, every consumer of
+   `typed_attr_columns` has to filter, and one that forgets reads a body
+   declaration as an attribute. With a separate field a consumer that forgets
+   sees no body path at all. The record stamps version 5 exactly when it carries
+   a body path.
+2. **One path has one type.** Declaring a path a second time is refused, with
+   the same type or with another. Decision 7 lets an object hold a path under
+   two types, which still happens when a tenant removes a path and declares it
+   again with another type. Two live declarations would need two KEY_IDX fields
+   under one name, and a section's field names are unique without their type.
+3. **Path limits.** A path has at most 32 keys (the scanner's limit is 128 open
+   containers), and its reserved name is at most 128 bytes, the longest KEY_IDX
+   field name. A longer path is refused at declaration. Raising either limit
+   later needs no format change: a stored list is read, and entries are removed
+   from it, without the limits. Adding a path checks the whole list against
+   them.
+4. **The reserved name.** It is `__ravel_body:` followed, for each key, by the
+   key's length in bytes in decimal, a colon and the key: `["user", "id"]` is
+   `__ravel_body:4:user2:id`. It carries no type.
+5. **Writers of other fields.** A config write whose body paths no setter
+   changed keeps the list of the record it replaces. A stored attribute key
+   under the sub-prefix (decision 5) is taken out of the attribute declarations
+   when the record is decoded, so no consumer has to filter it, and a write of
+   another field puts it back.
+
+A SQL name is compared with the attribute columns of the tenant's record. The
+attribute columns a server declares by flag are not in the record, so the SQL
+task (#5763) decides what a name used by both resolves to.

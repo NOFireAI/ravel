@@ -1098,7 +1098,8 @@ entry into a typed attribute column of the same-named type (`str`/`i64`/`bool`/
 - A key that starts with `__ravel_` (case-sensitive) is rejected, and
   nothing is written. That prefix is reserved for Ravel's own synthetic
   columns. A stored tenant record that already declares `__ravel_` keys
-  keeps them.
+  keeps them, except a key that starts with `__ravel_body:`, which resolves
+  to no column.
 
 **Queries do not see a new declaration instantly.** A `set` is durable at
 once, but a query-serving process resolves it behind a **staleness horizon**

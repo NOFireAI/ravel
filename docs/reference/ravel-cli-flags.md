@@ -943,6 +943,42 @@ Set the tenant's bloom scope, writing a version-3 config record. A change increm
 | `--scope` |  | required | Which string columns get bloom filters |
 | `--tenant` |  | required | The tenant whose bloom scope to set |
 
+## body-path
+
+Declare, list or remove a tenant's log body paths (ADR-5699): fields inside a JSON log body, each with a type and a SQL column name, in field 16 of the tenant's config record at `t/<tenant_hash>/config`. This release only stores the declaration: no log object gets the column and no query sees it yet
+
+_No flags._
+
+### body-path declare
+
+Add one body path to the tenant's declaration, writing a version-5 config record. A declaration the rules refuse writes nothing. A tenant declares at most 64 paths, each of at most 32 keys and with one type
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--key` |  | none | One object key of the path, taken as is; repeat it from the outermost key to the value. `--key user --key id` is the field `id` of the object `user`, and `--key user.id` is one key with a dot in it. The command takes exactly one of `--key` and `--path-json` |
+| `--name` |  | required | The SQL column name. It may not be a fixed logs column, a typed attribute column the tenant's record declares, or start with `__ravel_` |
+| `--path-json` |  | none | The whole path as a JSON array of strings, e.g. `["user","id"]`, in place of `--key` |
+| `--readers-rolled-out` |  | off | Assert that every process reading this bucket's tenant config runs a release that reads record version 5. Without it the command refuses and writes nothing; a process that does not read version 5 refuses the record, and that tenant's ingest and lifecycle fail closed |
+| `--tenant` |  | required | The tenant to declare the body path for |
+| `--type` |  | required | The declared type: str, i64 or bool |
+
+### body-path list
+
+Print the tenant's declared body paths: SQL name, type and path
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--tenant` |  | required | The tenant whose body paths to print |
+
+### body-path remove
+
+Remove one body path by its SQL column name. Needs no opt-in: without its last body path the record returns to the version its other fields need
+
+| Flag | Environment variable | Default | Help |
+| --- | --- | --- | --- |
+| `--name` |  | required | The SQL column name of the body path |
+| `--tenant` |  | required | The tenant to remove the body path from |
+
 ## tenant
 
 Per-tenant operator records: the deployment-wide bearer-token map `sys/auth` (ADR-0072 decision 4) and the Parquet location grants record (ADR-2040 decision D1)

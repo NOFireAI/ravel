@@ -464,7 +464,7 @@ a development or single-operator deployment.
 | Gateway | `--mode gateway`, and the ingest half of `--mode all` | Writes L0 segments and their commit records, idempotency markers, a tenant's provisioning record on adopt, and on a keyed bucket each tenant's recovery manifest under `sys/t/`. Runs no catalog fold: the scheduled fold runs in `--mode maintain` and `--mode all`, though `gateway.json` still carries the fold's catalog grants. On a keyed bucket, reads the durable token map `sys/auth`. Reads each tenant's config record `t/<hash>/config` for its admission-limit overrides, and reads and writes its metric metadata record `t/<hash>/m/meta`. Deletes the admission snapshots of dead ingest processes under `t/<hash>/<signal>/admission/`, its one delete grant; it deletes no durable object. |
 | Query | `--mode query`, and the query half of `--mode all` | Lists and reads commit records, catalog objects and segment data. Reads the logs count indexes under `t/<hash>/l/cidx/`. Runs the catalog fold only through the on-demand fold route, writing catalog snapshot parts, `HEAD` and index objects when it does, and appends query-audit records. On a keyed bucket, reads the durable token map `sys/auth`. Reads each tenant's config record `t/<hash>/config` for its declared typed-column overrides, and its metric metadata record `t/<hash>/m/meta`. Runs the alert evaluator, so it writes alert transitions under `t/<hash>/a/l0/` and `t/<hash>/a/c/` and reads and writes each tenant's alert lease `t/<hash>/a/alert-lease` and state memo `t/<hash>/a/state/latest`. For Parquet table queries, lists and reads the table manifests under `t/<hash>/pq/t/` and reads the location grants record `t/<hash>/pq/grants`. Runs `CREATE EXTERNAL TABLE` and `DROP TABLE` over `POST /api/v1/sql`, so it creates new table manifest versions under `t/<hash>/pq/t/` (create only: it cannot overwrite an existing version) and writes and deletes its own bucket-probe scratch objects under `sys/pq-probe/`. Deletes no data, catalog or control-plane object. |
 | Maintain | `--mode maintain`, and the maintenance loop of `--mode all` unless `--disable-maintenance` is set | Compaction, retention and the sweeper. Writes the logs count indexes under `t/<hash>/l/cidx/`, and lists and deletes them in its sweeps. Runs the scheduled catalog fold, so it also writes catalog snapshot parts, `HEAD`, and index objects (name postings and column stats). The only role that deletes durable data: L0 and L1 segments, commit records, idempotency markers, the query-audit shard, erasure requests (`del/*.dreq`) and superseded Parquet table manifests under `t/<hash>/pq/t/`. It also deletes superseded catalog snapshot parts and index objects, quarantined copies and dead worker records. `ravel-cli parquet sweep`, `ravel-cli parquet repair --delete` and `--delete-version`, `ravel-cli maintain compact-bucket` and `ravel-cli maintain compact-tenant` run under this credential. Reads each tenant's config record `t/<hash>/config` to resolve the retention window, and the alert state memo `t/<hash>/a/state/latest` for alert retention. |
-| Admin | `ravel-cli` | One-off bootstrap and mutation commands. Invoked by an operator or a CI job, never by a long-running server. The broadest of the four. Writes each tenant's config record `t/<hash>/config` (`typed-attr-column`, `clustering-key` and `bloom-scope` set commands) and Parquet location grants record `t/<hash>/pq/grants` (`tenant parquet-grant add` and `remove`; `add` also writes and deletes a probe object under `sys/pq-probe/`). See [the Admin credential](deployment.md#the-admin-credential). |
+| Admin | `ravel-cli` | One-off bootstrap and mutation commands. Invoked by an operator or a CI job, never by a long-running server. The broadest of the four. Writes each tenant's config record `t/<hash>/config` (`typed-attr-column`, `clustering-key` and `bloom-scope` set commands, `body-path declare` and `remove`) and Parquet location grants record `t/<hash>/pq/grants` (`tenant parquet-grant add` and `remove`; `add` also writes and deletes a probe object under `sys/pq-probe/`). See [the Admin credential](deployment.md#the-admin-credential). |
 
 A `--mode all` process therefore needs the Gateway, Query and Maintain grants
 together. Started with `--disable-maintenance`, it runs no maintenance loop
@@ -2473,7 +2473,12 @@ synthetic column names. The comparison is case-sensitive, so `__Ravel_x` is
 accepted. A tenant record stored before that rule keeps any `__ravel_` key
 it already declares: it still loads and is still served, and a command that
 changes another field of that record carries the key through and is
-accepted. A declaration `set` passes is new input, so `set` refuses a
+accepted. The exception is a stored key that starts with `__ravel_body:`, the
+prefix of body path columns: the record still loads, but that one declaration
+resolves to no column and each read of the record logs a warning. `show` names
+it and the next `set` drops it. If the tenant's clustering key names that
+column, new log objects are written unclustered and `set` is refused until you
+clear the key. A declaration `set` passes is new input, so `set` refuses a
 `__ravel_` key even when the stored record already has it, and the flags
 refuse one at startup. It then
 swaps the record with a compare-and-set, so a concurrent write is a reported
@@ -2555,6 +2560,48 @@ Every refusal writes nothing. `show` and `set` print the indexed columns
 that the flush writes after the ingest process reads the new record. An
 object written before keeps its own field list, and
 [`rlog inspect`](../inspecting-data.md#rlog-inspect) prints it.
+
+### Declared log body paths
+
+A tenant can declare a field inside a JSON log body, with a type and a SQL
+column name. **This release only stores the declaration.** No log object gets
+the column and no query sees it yet.
+
+```sh
+ravel-cli body-path declare --tenant <tenant> --key user --key id \
+  --type i64 --name user_id --readers-rolled-out
+ravel-cli body-path declare --tenant <tenant> --path-json '["http.route"]' \
+  --type str --name route --readers-rolled-out
+ravel-cli body-path list --tenant <tenant>
+ravel-cli body-path remove --tenant <tenant> --name user_id
+```
+
+- Give the path as one `--key` per object key, outermost first, or as one JSON
+  array. A dotted string is not split, because a key may contain a dot:
+  `--key user.id` is a single key. A path has no array index.
+- `--type` is `str`, `i64` or `bool`. `bytes` is refused, because JSON has no
+  bytes token.
+- `--name` is the SQL column name. It is refused when it is empty, a fixed logs
+  column, the name of another body path or of a typed attribute column in the
+  tenant's record, or starts with `__ravel_`. The command cannot see attribute
+  columns declared with server flags, so check those yourself.
+- One path has one type. To change it, remove the path and declare it again.
+- A tenant declares at most 64 paths. A path has at most 32 keys, and its keys
+  are limited in total: each key counts its bytes, plus a colon and the digits
+  of its length, and the sum is at most 115 bytes. One key alone can be 111.
+- **`declare` needs `--readers-rolled-out`.** It writes tenant config record
+  version 5. A process on a release that does not read version 5 refuses the
+  record, and that tenant's ingest and lifecycle fail closed. Upgrade every
+  process that reads the bucket first. `remove` needs no opt-in, and without its
+  last body path the record returns to the version its other fields need.
+- **Declaring a path over personal data makes a second copy of it.** Once a
+  release writes the column, it holds the value again beside the whole body
+  text. By design, attribute pseudonymization and attribute erasure predicates
+  do not cover it, and erasing a record removes both copies.
+
+`declare` and `remove` swap the record with a compare-and-set against the
+version they read. A refused declaration, or a record another command changed in
+between, writes nothing.
 
 ### Key-index leaf build budget
 

@@ -146,6 +146,7 @@ const UNSET: &[(&str, &[&str])] = &[
     ("agents inspect", &["--key", "--kind", "<AGENT>"]),
     ("agents list", &["--cursor"]),
     ("agents reconcile", &["--attach-result"]),
+    ("body-path declare", &["--key", "--path-json"]),
     (
         "catalog fold",
         &[

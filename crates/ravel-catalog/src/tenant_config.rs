@@ -38,13 +38,19 @@ use ravel_object_store::{GetRange, ObjectStoreBackend, PutMode, PutOptions, Stor
 use ravel_proto::sys::v1 as sysproto;
 use ravel_types::TenantHash;
 
+use crate::declared_body_path::{
+    BodyPathError, DeclaredBodyPath, StoredBodyPath, StoredBodyPaths, is_body_column_name,
+    validate_body_paths, validate_stored_body_paths,
+};
+
 /// Format version [`set_tenant_config`], create and CAS-replace rewrite alike,
 /// stamps on a record that carries neither `clustering_key` (field 13) nor a
 /// non-default `bloom_scope` (field 14). A record carrying either is stamped
 /// [`TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION`] instead, and only the
 /// opted-in storage-layout setters can put either field on a config. A record
 /// carrying a key-index declaration is stamped
-/// [`TENANT_CONFIG_KEY_INDEX_WRITER_VERSION`].
+/// [`TENANT_CONFIG_KEY_INDEX_WRITER_VERSION`], and one carrying a declared body
+/// path [`TENANT_CONFIG_BODY_PATH_WRITER_VERSION`].
 ///
 /// ADR-0066 R2 raised this from 1 to 2, the writer half of the
 /// readers-before-writers sequence R1 opened. Version 2 carries the same field
@@ -78,7 +84,10 @@ pub const TENANT_CONFIG_FORMAT_VERSION: u32 = 2;
 /// Version 4 (ADR-2707, `TypedAttrColumn.key_index` and `index_trace_id` field
 /// 15) repeats it once more: this ceiling is 4 while the default writer version
 /// stays 2, and a version-4 record is written only behind the same opt-in.
-pub const TENANT_CONFIG_MAX_READ_VERSION: u32 = 4;
+///
+/// Version 5 (ADR-5699, `body_path_columns` field 16) does the same: this
+/// ceiling is 5, and a version-5 record is written only behind that opt-in.
+pub const TENANT_CONFIG_MAX_READ_VERSION: u32 = 5;
 
 /// The record version that carries `clustering_key` (field 13) and
 /// `bloom_scope` (field 14). [`set_tenant_config`] stamps it on a record that
@@ -92,23 +101,31 @@ pub const TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION: u32 = 3;
 /// The record version that carries the exact-key index declaration (ADR-2707):
 /// `TypedAttrColumn.key_index` and `index_trace_id` (field 15).
 /// [`set_tenant_config`] stamps it on a record that carries a key-indexed column
-/// or `index_trace_id`, whatever else the record carries.
+/// or `index_trace_id` and no declared body path.
 /// [`TenantConfig::set_key_index_columns`] and
 /// [`TenantConfig::set_index_trace_id`] refuse to turn either on with
 /// [`StorageLayoutConfigError::WriterCannotEmit`] unless given
+/// [`StorageLayoutWrite::ReadersRolledOut`].
+pub const TENANT_CONFIG_KEY_INDEX_WRITER_VERSION: u32 = 4;
+
+/// The record version that carries declared log body paths (ADR-5699):
+/// `body_path_columns` (field 16). [`set_tenant_config`] stamps it on a record
+/// that carries at least one, whatever else the record carries.
+/// [`TenantConfig::set_body_paths`] refuses to declare one with
+/// [`BodyPathError::WriterCannotEmit`] unless given
 /// [`StorageLayoutWrite::ReadersRolledOut`].
 ///
 /// It is also the highest version a whole-record rewrite reproduces, since this
 /// build models every field of it, so [`set_tenant_config`] refuses to rewrite a
 /// record declaring a version above it rather than strip a field it does not
 /// model (ADR-0066 decision 5).
-pub const TENANT_CONFIG_KEY_INDEX_WRITER_VERSION: u32 = 4;
+pub const TENANT_CONFIG_BODY_PATH_WRITER_VERSION: u32 = 5;
 
-/// The operator's opt-in to write a version-3 or version-4 record (ADR-2135
-/// decision 7, ADR-2707, ADR-0066 R1). Neither reader has shipped in a release,
-/// so such a record written today is refused by any process still running an
-/// older release. The storage-layout and key-index setters take this token so
-/// that writing one is a named decision, never a default.
+/// The operator's opt-in to write a version-3, version-4 or version-5 record
+/// (ADR-2135 decision 7, ADR-2707, ADR-5699, ADR-0066 R1). Such a record is
+/// refused by any process still running a release whose reader predates its
+/// version. The storage-layout, key-index and body-path setters take this token
+/// so that writing one is a named decision, never a default.
 ///
 /// The token records a decision its caller makes, the operator's CLI once one
 /// sets these fields; it does not enforce one. Nothing here checks which
@@ -125,7 +142,8 @@ pub enum StorageLayoutWrite {
     Disabled,
     /// The operator states that every process reading this bucket's tenant
     /// config records runs a release whose reader accepts the version the
-    /// written field needs: 3 for the storage layout, 4 for the key index.
+    /// written field needs: 3 for the storage layout, 4 for the key index, 5 for
+    /// a declared body path.
     ReadersRolledOut,
 }
 
@@ -317,7 +335,9 @@ pub fn validate_typed_attr_columns(
 /// The rules a declaration already in a durable record is held to when it is
 /// applied: every rule of [`validate_typed_attr_columns`] except the
 /// reserved-prefix rule, which binds new declarations only, so a record stored
-/// before that rule keeps resolving to the columns it declares.
+/// before that rule keeps resolving to the columns it declares. A key under
+/// [`BODY_COLUMN_PREFIX`](crate::BODY_COLUMN_PREFIX) is the exception: decode
+/// moves it to [`TenantConfig::ignored_attr_columns`] before this check.
 pub fn validate_stored_typed_attr_columns(
     columns: &[DeclaredTypedColumn],
 ) -> Result<(), TypedAttrColumnError> {
@@ -925,6 +945,32 @@ pub struct TenantConfig {
     /// [`TenantConfig::set_key_index_columns`] and
     /// [`TenantConfig::set_index_trace_id`].
     pub stored_key_index: StoredKeyIndex,
+    /// The stored declared log body paths (ADR-5699, record field 16),
+    /// unvalidated. They are not attribute columns, so no other field of this
+    /// struct mentions them. Read them through [`TenantConfig::body_paths`];
+    /// change them only through [`TenantConfig::set_body_paths`] and
+    /// [`TenantConfig::remove_body_path`].
+    pub stored_body_paths: StoredBodyPaths,
+    /// Stored attribute declarations that resolve to no column because their
+    /// key is under [`BODY_COLUMN_PREFIX`](crate::BODY_COLUMN_PREFIX) (ADR-5699
+    /// decision 5). Decode moves them here out of `typed_attr_columns`, and a
+    /// write that keeps this field puts them back in the record. The default
+    /// value drops them.
+    pub ignored_attr_columns: IgnoredAttrColumns,
+}
+
+/// See [`TenantConfig::ignored_attr_columns`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IgnoredAttrColumns {
+    /// Each declaration with its position in the stored list, ascending.
+    columns: Vec<(usize, DeclaredTypedColumn)>,
+}
+
+impl IgnoredAttrColumns {
+    /// The ignored attribute keys, in declaration order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.columns.iter().map(|(_, column)| column.key.as_str())
+    }
 }
 
 impl TenantConfig {
@@ -944,7 +990,159 @@ impl TenantConfig {
             stored_clustering_key: None,
             stored_bloom_scope: StoredBloomScope::default(),
             stored_key_index: StoredKeyIndex::default(),
+            stored_body_paths: StoredBodyPaths::default(),
+            ignored_attr_columns: IgnoredAttrColumns::default(),
         }
+    }
+
+    /// The tenant's declared log body paths (ADR-5699), in declaration order.
+    /// They are never in `typed_attr_columns`. A stored list that is not usable
+    /// is refused with a typed error, and the rest of the record stays readable:
+    /// a type other than str, i64 or bool, or a break of any other declaration
+    /// rule but the size limits, which bind new declarations only.
+    pub fn body_paths(&self) -> Result<Vec<DeclaredBodyPath>, BodyPathError> {
+        let mut paths = Vec::with_capacity(self.stored_body_paths.entries.len());
+        for stored in &self.stored_body_paths.entries {
+            let ty = DeclaredColumnType::from_proto_i32(stored.ty).ok_or_else(|| {
+                BodyPathError::InvalidStoredType {
+                    path: stored.path.clone(),
+                    got: stored.ty,
+                }
+            })?;
+            paths.push(DeclaredBodyPath {
+                path: stored.path.clone(),
+                ty,
+                name: stored.name.clone(),
+            });
+        }
+        validate_stored_body_paths(&paths, self.own_typed_columns())?;
+        Ok(paths)
+    }
+
+    /// Every stored body path as `(SQL name, type, path)`, unvalidated, in
+    /// declaration order, with the record's own number for a type this build does
+    /// not know. For showing an operator a list [`TenantConfig::body_paths`]
+    /// refuses; any other reader uses that accessor.
+    pub fn unvalidated_body_paths(
+        &self,
+    ) -> impl Iterator<Item = (&str, Result<DeclaredColumnType, i32>, &[String])> {
+        self.stored_body_paths.entries.iter().map(|stored| {
+            let ty = DeclaredColumnType::from_proto_i32(stored.ty).ok_or(stored.ty);
+            (stored.name.as_str(), ty, stored.path.as_slice())
+        })
+    }
+
+    /// Replace the tenant's declared body paths with `paths`. An empty list
+    /// removes them all and needs no opt-in. A list that breaks a declaration
+    /// rule is refused with the matching [`BodyPathError`]; then a non-empty
+    /// list is refused with [`BodyPathError::WriterCannotEmit`] unless `write` is
+    /// [`StorageLayoutWrite::ReadersRolledOut`]. On any error the config is
+    /// unchanged.
+    ///
+    /// The list replaces the one in the record that is written over, so a caller
+    /// that derived it from a read writes with
+    /// [`TenantConfig::write_if_unchanged`].
+    pub fn set_body_paths(
+        &mut self,
+        paths: Vec<DeclaredBodyPath>,
+        write: StorageLayoutWrite,
+    ) -> Result<(), BodyPathError> {
+        validate_body_paths(&paths, self.own_typed_columns())?;
+        let entries = paths
+            .into_iter()
+            .map(|declared| StoredBodyPath {
+                path: declared.path,
+                ty: declared.ty.to_proto() as i32,
+                name: declared.name,
+            })
+            .collect();
+        let stored = StoredBodyPaths {
+            from_setter: true,
+            ..StoredBodyPaths::new(entries, write)
+        };
+        stored.check_opted_in()?;
+        self.stored_body_paths = stored;
+        Ok(())
+    }
+
+    /// Remove the declared body path whose SQL column name is `name`, and return
+    /// whether there was one. Needs no opt-in, and works on a stored list
+    /// [`TenantConfig::body_paths`] refuses.
+    pub fn remove_body_path(&mut self, name: &str) -> bool {
+        let stored = &self.stored_body_paths;
+        let mut entries = stored.entries.clone();
+        entries.retain(|entry| entry.name != name);
+        if entries.len() == stored.entries.len() {
+            return false;
+        }
+        self.stored_body_paths = StoredBodyPaths {
+            from_setter: true,
+            ..StoredBodyPaths::new(entries, stored.write)
+        };
+        true
+    }
+
+    /// This config with the body paths of `record`, the one being replaced,
+    /// when no setter changed them here and they differ. A writer of another
+    /// field that read the record before a body path was declared or removed
+    /// would otherwise undo that change.
+    fn with_record_body_paths(&self, record: &TenantConfig) -> Option<TenantConfig> {
+        if self.stored_body_paths.from_setter || self.stored_body_paths == record.stored_body_paths
+        {
+            return None;
+        }
+        Some(TenantConfig {
+            stored_body_paths: record.stored_body_paths.clone(),
+            ..self.clone()
+        })
+    }
+
+    /// The [`set_tenant_config`] gate on field 16, against `stored`, the config
+    /// decoded from the record being replaced. A write that adds neither a body
+    /// path nor an attribute key is not a new declaration and is not validated,
+    /// so a stored list a later rule refuses blocks neither a lifecycle or limit
+    /// change nor the removals that repair it one entry at a time. The size
+    /// limits are checked only when a body path is added.
+    fn check_body_paths_writable(
+        &self,
+        stored: Option<&TenantConfig>,
+    ) -> Result<(), BodyPathError> {
+        self.stored_body_paths.check_opted_in()?;
+        let stored_entries: &[StoredBodyPath] = stored
+            .map(|s| s.stored_body_paths.entries.as_slice())
+            .unwrap_or_default();
+        let stored_columns: &[DeclaredTypedColumn] = stored
+            .map(TenantConfig::own_typed_columns)
+            .unwrap_or_default();
+        let adds_path = self
+            .stored_body_paths
+            .entries
+            .iter()
+            .any(|entry| !stored_entries.contains(entry));
+        let adds_attribute = self
+            .own_typed_columns()
+            .iter()
+            .any(|column| !stored_columns.iter().any(|s| s.key == column.key));
+        if !self.stored_body_paths.is_set() || !(adds_path || adds_attribute) {
+            return Ok(());
+        }
+        let paths = self.body_paths()?;
+        if adds_path {
+            validate_body_paths(&paths, self.own_typed_columns())?;
+        }
+        Ok(())
+    }
+
+    /// Every attribute column the record declares, the ignored ones included.
+    /// The write gate checks a clustering key against these, so a key that names
+    /// an ignored column does not block a write of another field.
+    fn record_typed_columns(&self) -> Vec<DeclaredTypedColumn> {
+        let ignored = self.ignored_attr_columns.columns.iter().map(|(_, c)| c);
+        self.own_typed_columns()
+            .iter()
+            .chain(ignored)
+            .cloned()
+            .collect()
     }
 
     /// The declared typed columns the logs flush writes into the RLOG KEY_IDX
@@ -1238,12 +1436,16 @@ impl TenantConfig {
     }
 
     /// The format version [`build_record`] stamps for this config:
+    /// [`TENANT_CONFIG_BODY_PATH_WRITER_VERSION`] when it carries a declared
+    /// body path, else
     /// [`TENANT_CONFIG_KEY_INDEX_WRITER_VERSION`] when it carries a key-index
     /// column or `index_trace_id`, else
     /// [`TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION`] when it carries field 13
     /// or a nonzero field 14, else [`TENANT_CONFIG_FORMAT_VERSION`].
     fn record_format_version(&self) -> u32 {
-        if self.stored_key_index.is_set() {
+        if self.stored_body_paths.is_set() {
+            TENANT_CONFIG_BODY_PATH_WRITER_VERSION
+        } else if self.stored_key_index.is_set() {
             TENANT_CONFIG_KEY_INDEX_WRITER_VERSION
         } else if self.stored_clustering_key.is_some() || self.stored_bloom_scope.is_set() {
             TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION
@@ -1358,7 +1560,7 @@ impl TenantConfig {
             }
         }
         if let Some(key) = self.stored_clustering_key.as_ref() {
-            validate_clustering_key(key, self.own_typed_columns())?;
+            validate_clustering_key(key, &self.record_typed_columns())?;
         }
         if self.stored_bloom_scope.is_set() {
             self.bloom_scope()?;
@@ -1388,7 +1590,8 @@ pub fn resolve_retention_window(
 }
 
 /// The tenant's effective declared typed attribute columns: the record's
-/// [`TenantConfig::typed_attr_columns`] override when the record is present and
+/// [`TenantConfig::typed_attr_columns`] override, which never holds a declared
+/// body path, when the record is present and
 /// carries a `Some` list that passes [`validate_stored_typed_attr_columns`]
 /// (including `Some(vec![])`, an override to no declared columns), otherwise
 /// `base_columns`, which is the tenant's base columns as the server resolves
@@ -1452,7 +1655,7 @@ pub enum TenantConfigError {
     )]
     VersionBelowFloor { key: String, got: u32, floor: u32 },
     /// [`set_tenant_config`] read a record declaring a version this build's writer
-    /// cannot reproduce (> [`TENANT_CONFIG_KEY_INDEX_WRITER_VERSION`]). The whole-record
+    /// cannot reproduce (> [`TENANT_CONFIG_BODY_PATH_WRITER_VERSION`]). The whole-record
     /// CAS-replace rebuilds the body from this build's field set, so a field a
     /// newer writer added would be silently dropped; the write is refused and
     /// nothing is persisted (ADR-0066 decision 5). Checked before the decode
@@ -1460,7 +1663,7 @@ pub enum TenantConfigError {
     /// than the read ceiling.
     #[error(
         "config record {key:?} declares format_version {got}, newer than this build's writer \
-         version {TENANT_CONFIG_KEY_INDEX_WRITER_VERSION}: refusing to rewrite it whole and \
+         version {TENANT_CONFIG_BODY_PATH_WRITER_VERSION}: refusing to rewrite it whole and \
          strip fields this \
          build does not model (ADR-0066 decision 5)"
     )]
@@ -1519,6 +1722,16 @@ pub enum TenantConfigError {
         key: String,
         #[source]
         source: StorageLayoutConfigError,
+    },
+    /// A [`set_tenant_config`] write carried a declared body path that fails
+    /// validation or was not produced under the opt-in (ADR-5699), or declared
+    /// an attribute column whose key is a body path's SQL column name. Caught
+    /// before the durable write, so nothing persists.
+    #[error("config record {key:?} cannot be written with these declared body paths: {source}")]
+    InvalidBodyPaths {
+        key: String,
+        #[source]
+        source: BodyPathError,
     },
 }
 
@@ -1598,21 +1811,33 @@ fn decode_record(
             got: record.lifecycle_state,
         },
     )?;
+    let mut ignored_attr_columns = IgnoredAttrColumns::default();
     let typed_attr_columns = match record.typed_attr_columns.as_ref() {
         None => None,
         Some(config) => {
             let mut columns = Vec::with_capacity(config.columns.len());
-            for col in &config.columns {
+            for (position, col) in config.columns.iter().enumerate() {
                 let ty = DeclaredColumnType::from_proto_i32(col.r#type).ok_or(
                     TenantConfigError::InvalidTypedAttrColumnType {
                         key: key.to_string(),
                         got: col.r#type,
                     },
                 )?;
-                columns.push(DeclaredTypedColumn {
+                let column = DeclaredTypedColumn {
                     key: col.key.clone(),
                     ty,
-                });
+                };
+                if is_body_column_name(&column.key) {
+                    tracing::warn!(
+                        tenant = %tenant_hash.to_hex(),
+                        attribute_key = %column.key,
+                        "a stored typed attribute column has a key under the prefix reserved for \
+                         body path columns; it is ignored and resolves to no column (ADR-5699)"
+                    );
+                    ignored_attr_columns.columns.push((position, column));
+                } else {
+                    columns.push(column);
+                }
             }
             Some(columns)
         }
@@ -1639,12 +1864,31 @@ fn decode_record(
             decoded_write(record.format_version),
         ),
         stored_key_index: decode_key_index(record),
+        // Unvalidated too: an unusable list fails only its accessor.
+        stored_body_paths: StoredBodyPaths::new(
+            record
+                .body_path_columns
+                .iter()
+                .map(|column| StoredBodyPath {
+                    path: column.path.clone(),
+                    ty: column.r#type,
+                    name: column.name.clone(),
+                })
+                .collect(),
+            decoded_write_at(
+                record.format_version,
+                TENANT_CONFIG_BODY_PATH_WRITER_VERSION,
+            ),
+        ),
+        ignored_attr_columns,
     })
 }
 
 /// The key-index declaration a record carries, unvalidated, each part carrying
 /// the opt-in only when the record is version 4 or above, so a lower record
-/// that carries one is refused on rewrite.
+/// that carries one is refused on rewrite. The flag of a column in
+/// [`TenantConfig::ignored_attr_columns`] is dropped: a declaration that
+/// resolves to no column has nothing to index.
 fn decode_key_index(record: &sysproto::TenantConfigRecord) -> StoredKeyIndex {
     let write = decoded_write_at(
         record.format_version,
@@ -1654,7 +1898,7 @@ fn decode_key_index(record: &sysproto::TenantConfigRecord) -> StoredKeyIndex {
         .typed_attr_columns
         .iter()
         .flat_map(|config| config.columns.iter())
-        .filter(|column| column.key_index)
+        .filter(|column| column.key_index && !is_body_column_name(&column.key))
         .map(|column| column.key.clone())
         .collect();
     let columns_write = if columns.is_empty() {
@@ -1698,16 +1942,25 @@ fn build_record(
                 fields: fields.clone(),
             }),
         typed_attr_columns: config.typed_attr_columns.as_ref().map(|columns| {
-            sysproto::TypedAttrColumnConfig {
-                columns: columns
-                    .iter()
-                    .map(|col| sysproto::TypedAttrColumn {
+            let mut columns: Vec<sysproto::TypedAttrColumn> = columns
+                .iter()
+                .map(|col| sysproto::TypedAttrColumn {
+                    key: col.key.clone(),
+                    r#type: col.ty.to_proto() as i32,
+                    key_index: config.stored_key_index.columns.contains(&col.key),
+                })
+                .collect();
+            for (position, col) in &config.ignored_attr_columns.columns {
+                columns.insert(
+                    (*position).min(columns.len()),
+                    sysproto::TypedAttrColumn {
                         key: col.key.clone(),
                         r#type: col.ty.to_proto() as i32,
-                        key_index: config.stored_key_index.columns.contains(&col.key),
-                    })
-                    .collect(),
+                        key_index: false,
+                    },
+                );
             }
+            sysproto::TypedAttrColumnConfig { columns }
         }),
         created_unix_ns,
         updated_unix_ns,
@@ -1720,6 +1973,16 @@ fn build_record(
         }),
         bloom_scope: config.stored_bloom_scope.value,
         index_trace_id: config.stored_key_index.trace_id,
+        body_path_columns: config
+            .stored_body_paths
+            .entries
+            .iter()
+            .map(|stored| sysproto::BodyPathColumn {
+                path: stored.path.clone(),
+                r#type: stored.ty,
+                name: stored.name.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -1808,6 +2071,16 @@ pub enum SetOutcome {
 /// key-index column must be one of `config`'s own `typed_attr_columns`,
 /// declared i64, str or bytes: a bool column is refused with
 /// [`StorageLayoutConfigError::KeyIndexIneligibleType`] naming it.
+///
+/// A config carrying a declared body path stamps
+/// [`TENANT_CONFIG_BODY_PATH_WRITER_VERSION`], refused with
+/// [`TenantConfigError::InvalidBodyPaths`] unless produced under the opt-in (by
+/// [`TenantConfig::set_body_paths`] or by decoding a version-5 record). A
+/// `config` whose body paths no setter changed is written with the body paths
+/// of the record it replaces, so a writer of another field neither drops nor
+/// restores one, whatever it read. A body path's SQL column name may not be the
+/// key of one of `config`'s own `typed_attr_columns`, whichever of the two the
+/// write adds.
 ///
 /// Under [`BloomScope::Undeclared`], a write at the stored clustering generation
 /// that changes the set of declared typed column names is written at the next
@@ -1913,6 +2186,14 @@ async fn write_config(
     config
         .check_storage_layout_opted_in()
         .map_err(storage_layout_error)?;
+    let body_path_error = |source| TenantConfigError::InvalidBodyPaths {
+        key: key.clone(),
+        source,
+    };
+    config
+        .stored_body_paths
+        .check_opted_in()
+        .map_err(body_path_error)?;
 
     match store.get(&key, GetRange::Full).await {
         Ok(outcome) => {
@@ -1943,7 +2224,7 @@ async fn write_config(
             // Checked BEFORE decode_record, whose ceiling is the read ceiling: on
             // a write path the operator needs to hear that nothing was persisted
             // and why, not that the record could not be read.
-            if existing.format_version > TENANT_CONFIG_KEY_INDEX_WRITER_VERSION {
+            if existing.format_version > TENANT_CONFIG_BODY_PATH_WRITER_VERSION {
                 return Err(TenantConfigError::RefusingToRewriteNewerRecord {
                     key,
                     got: existing.format_version,
@@ -1953,10 +2234,15 @@ async fn write_config(
             // persists the record, so trusting a misfiled or below-floor read
             // would durably corrupt it.
             let existing_config = decode_record(&existing, &key, tenant_hash)?;
+            let carried = config.with_record_body_paths(&existing_config);
+            let config = carried.as_ref().unwrap_or(config);
             refuse_new_reserved_keys(config, Some(&existing_config)).map_err(invalid_columns)?;
             config
                 .check_storage_layout_writable(Some(&existing_config))
                 .map_err(storage_layout_error)?;
+            config
+                .check_body_paths_writable(Some(&existing_config))
+                .map_err(body_path_error)?;
             let bumped = config
                 .with_coverage_generation(&existing_config)
                 .map_err(storage_layout_error)?;
@@ -1987,6 +2273,9 @@ async fn write_config(
             config
                 .check_storage_layout_writable(None)
                 .map_err(storage_layout_error)?;
+            config
+                .check_body_paths_writable(None)
+                .map_err(body_path_error)?;
             let record = build_record(tenant_hash, config, now_ns, now_ns);
             match store
                 .put(
@@ -2004,6 +2293,10 @@ async fn write_config(
         Err(err) => Err(TenantConfigError::store(&key, err)),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod body_path_tests;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -2049,6 +2342,8 @@ mod tests {
             stored_clustering_key: None,
             stored_bloom_scope: StoredBloomScope::default(),
             stored_key_index: StoredKeyIndex::default(),
+            stored_body_paths: StoredBodyPaths::default(),
+            ignored_attr_columns: IgnoredAttrColumns::default(),
         }
     }
 
@@ -2308,17 +2603,17 @@ mod tests {
         assert!(matches!(err, TenantConfigError::UnsupportedVersion { .. }));
     }
 
-    /// The read-side supported set is exactly {1, 2, 3, 4}, a set with a floor
-    /// and a ceiling: version-1 to -4 records all read back through
+    /// The read-side supported set is exactly {1, 2, 3, 4, 5}, a set with a floor
+    /// and a ceiling: version-1 to -5 records all read back through
     /// `read_config`; both a version-0 record (below the floor: an unstamped
-    /// record from a writer that never set format_version) and a version-5 record
+    /// record from a writer that never set format_version) and a version-6 record
     /// (above the ceiling) are refused, with the two refusals carrying DIFFERENT
     /// typed errors: VersionBelowFloor and UnsupportedVersion. Pins ADR-0066
     /// decision 4 for the tenant-config reader gate (decode_record), and the
     /// split diagnostic an operator reads off it.
     #[tokio::test]
-    async fn reader_accepts_versions_one_to_four_and_refuses_zero_and_five() {
-        for version in [1u32, 2u32, 3u32, 4u32] {
+    async fn reader_accepts_versions_one_to_five_and_refuses_zero_and_six() {
+        for version in [1u32, 2u32, 3u32, 4u32, 5u32] {
             let store = mem();
             let mut record = build_record(
                 &tenant(),
@@ -2342,30 +2637,30 @@ mod tests {
         }
 
         let store = mem();
-        let mut v5 = build_record(
+        let mut v6 = build_record(
             &tenant(),
             &TenantConfig::new(TenantLifecycleState::Active),
             0,
             0,
         );
-        v5.format_version = 5;
+        v6.format_version = 6;
         store
             .put(
                 &config_key(&tenant()),
-                v5.encode_to_vec().into(),
+                v6.encode_to_vec().into(),
                 PutOptions::default(),
             )
             .await
-            .expect("seed v5");
+            .expect("seed v6");
         let err = read_config(store.as_ref(), &tenant())
             .await
-            .expect_err("version 5 must be refused");
+            .expect_err("version 6 must be refused");
         assert!(
             matches!(
                 err,
                 TenantConfigError::UnsupportedVersion {
-                    got: 5,
-                    ceiling: 4,
+                    got: 6,
+                    ceiling: 5,
                     ..
                 }
             ),
@@ -2409,7 +2704,7 @@ mod tests {
         );
     }
 
-    /// A record from a writer newer than this build (version 5, above the
+    /// A record from a writer newer than this build (version 6, above the
     /// highest version this build writes) put through `set_tenant_config`'s
     /// whole-record CAS-replace is REFUSED, not rebuilt: the rebuild names every
     /// field explicitly and would drop any field that newer writer added. The
@@ -2420,12 +2715,12 @@ mod tests {
         let store = mem();
         let key = config_key(&tenant());
         let mut seeded_record = build_record(&tenant(), &full_config(), 1_000, 1_000);
-        seeded_record.format_version = 5;
+        seeded_record.format_version = 6;
         let seeded = seeded_record.encode_to_vec();
         store
             .put(&key, seeded.clone().into(), PutOptions::default())
             .await
-            .expect("seed a version-5 config record");
+            .expect("seed a version-6 config record");
 
         let err = set_tenant_config(
             store.as_ref(),
@@ -2438,7 +2733,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                TenantConfigError::RefusingToRewriteNewerRecord { got: 5, .. }
+                TenantConfigError::RefusingToRewriteNewerRecord { got: 6, .. }
             ),
             "got: {err}"
         );
@@ -2447,7 +2742,7 @@ mod tests {
         assert_eq!(
             after.as_ref(),
             seeded.as_slice(),
-            "the stored version-5 record must be byte-for-byte unchanged"
+            "the stored version-6 record must be byte-for-byte unchanged"
         );
     }
 
@@ -2566,8 +2861,8 @@ mod tests {
             "version 1 records stay readable"
         );
         assert_eq!(
-            TENANT_CONFIG_MAX_READ_VERSION, 4,
-            "readers accept versions 1 to 4 (ADR-2707 reader-first step)"
+            TENANT_CONFIG_MAX_READ_VERSION, 5,
+            "readers accept versions 1 to 5 (ADR-5699 reader-first step)"
         );
         assert_eq!(
             TENANT_CONFIG_STORAGE_LAYOUT_WRITER_VERSION, 3,
@@ -2577,18 +2872,22 @@ mod tests {
             TENANT_CONFIG_KEY_INDEX_WRITER_VERSION, 4,
             "key_index and index_trace_id need a version-4 writer"
         );
+        assert_eq!(
+            TENANT_CONFIG_BODY_PATH_WRITER_VERSION, 5,
+            "a declared body path needs a version-5 writer"
+        );
     }
 
     // ---- ADR-0066 R2: the writer stamps 2 and a pre-R1 binary fails closed ----
 
-    /// Tag for field 16, varint wire type (`16 << 3` as a two-byte varint): a
-    /// field number no `TenantConfigRecord` this build models uses (1..=15 are
+    /// Tag for field 17, varint wire type (`17 << 3` as a two-byte varint): a
+    /// field number no `TenantConfigRecord` this build models uses (1..=16 are
     /// taken). Appended to
     /// an encoded record it is, on the wire, exactly an additive field a newer
     /// writer added, and prost keeps no unknown fields, so any whole-record
     /// re-encode through this build's field set drops it. That is the strip issue
     /// #1300 is about, reproduced without needing a second binary.
-    const UNMODELED_FIELD_TAG: [u8; 2] = [0x80, 0x01];
+    const UNMODELED_FIELD_TAG: [u8; 2] = [0x88, 0x01];
     const UNMODELED_FIELD_VALUE: u8 = 0x2A;
 
     fn with_unmodeled_field(mut encoded: Vec<u8>) -> Vec<u8> {
