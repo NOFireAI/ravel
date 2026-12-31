@@ -13,10 +13,10 @@
 //! Its own binary because it counts log lines through a process-global
 //! subscriber.
 //!
-//! Both servers run on one thread: a gate that holds the record PUT fixes the
-//! order of the race, not the scheduler. They share one [`SteppedClock`] with
-//! their store and tokio's timers, so a pass starts only when the test moves
-//! it.
+//! Both servers run on one runtime thread: a gate that holds the record PUT
+//! fixes the order of the race, not the scheduler. They share one
+//! [`SteppedClock`] with their store and tokio's timers, so the first pass of
+//! each starts when the test moves it.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 

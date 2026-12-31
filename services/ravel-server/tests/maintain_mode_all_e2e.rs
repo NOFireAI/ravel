@@ -166,7 +166,8 @@ async fn ingest_and_query_modes_run_no_maintenance_task() {
 }
 
 /// `--mode maintain` keeps requiring the key: `start` refuses it without one
-/// rather than generating a key as `--mode all` does.
+/// rather than generating a key as `--mode all` does. It needs no stepped
+/// clock: no loop starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mode_maintain_without_a_key_is_still_refused_at_startup() {
     let tenant = TenantId::new("mode-maintain-no-key");

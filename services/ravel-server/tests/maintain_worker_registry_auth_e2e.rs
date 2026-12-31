@@ -7,8 +7,8 @@
 //! format version 2, and one at version 1, the unsigned shape every pre-3130
 //! writer produced. Each sits at a fresh process id chosen so that, were it
 //! admitted, it would be the rendezvous owner of the one unit holding data.
-//! The test refreshes them before every heartbeat it steps to, so every
-//! registry read sees them, then lets them age out of the liveness window.
+//! The test refreshes them before each of three heartbeats, then lets them age
+//! out of the liveness window, past which a registry read skips them.
 //!
 //! The servers, their store and tokio's timers share one [`SteppedClock`],
 //! which stands still until the test moves it.

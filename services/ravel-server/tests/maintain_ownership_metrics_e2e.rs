@@ -75,8 +75,8 @@ fn maintain_config(clock: &SteppedClock, tenant: &TenantId) -> ServerConfig {
 ///
 /// The first pass comes after the second heartbeat: with a pass every 400 s to
 /// 440 s, a step to 300 s makes only the heartbeats due and a step to 500 s
-/// only the passes. Every pass therefore runs over the live set the heartbeat
-/// before it read.
+/// only the passes. The first pass of each worker therefore runs over the live
+/// set its second heartbeat read.
 #[tokio::test]
 async fn two_maintain_workers_reach_and_report_full_ownership_on_real_metrics() {
     const PASS_EVERY: Duration = Duration::from_secs(400);
