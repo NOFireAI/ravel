@@ -1543,7 +1543,7 @@ def check_adrlink(repo):
 
 # The number of pin markers the tree holds. Raise it when pins are added; a
 # drop below it means the rule stopped reading them.
-PIN_FLOOR = 511
+PIN_FLOOR = 514
 
 # The number of allow markers the tree holds, exactly. An allow skips the
 # check, so adding one fails here until this number moves with it, where a
