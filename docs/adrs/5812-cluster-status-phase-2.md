@@ -1,13 +1,14 @@
 # ADR-5812: Cluster status phase 2: version, mode, address, draining, gateways
 
-Status: Accepted (2026-12-31); not built.
+Status: Accepted (2026-12-31); partly built. Decisions 1 to 6 are built (#5838
+to #5842). The `gateways` section of decision 7 is not (#5843).
 Adds an authenticated information block to the two worker registry records
 with no `format_version` change, a drained stamp for maintain workers, a
 record for gateway processes under a new key prefix, and one new flag.
 Migration class C (ADR-0066 decision 4), additive. Two IAM templates change.
 Epic #5812.
 
-Amends: ADR-0055 (the Gateway and Maintain templates, `sys/gateway/workers/`, when implemented), ADR-0065 (decision 1, the heartbeat payload, when implemented), ADR-0066 (a `GatewayHeartbeat` row in the R1 table, when implemented), ADR-1918 (decision 1, the record object, when implemented), ADR-3130 (decisions 2 and 4, when implemented), ADR-5647 (decisions 2, 3, 5, 7 and 8, Consequences, when implemented)
+Amends: ADR-0055 (the Gateway and Maintain templates, `sys/gateway/workers/`), ADR-0065 (decision 1, the heartbeat payload and the planned stop), ADR-0066 (a `GatewayHeartbeat` row in the R1 table), ADR-1918 (decision 1, the record object), ADR-3130 (decisions 2 and 4), ADR-5647 (decisions 2, 3, 5, 7 and 8, Consequences, when implemented)
 
 ## Context
 
