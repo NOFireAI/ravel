@@ -1940,12 +1940,13 @@ because a trusted hop set it, and anyone can forge it if that hop is absent.
   So `--mtls-enabled` requires `--mtls-listener <addr>` and refuses to start
   without it.
 - The public HTTP and gRPC listeners never consult the header.
-- The mTLS address must differ from every other listener address. Startup
-  checks this.
+- The mTLS address must not equal or overlap another listener address:
+  `0.0.0.0:8443` overlaps `127.0.0.1:8443`. Startup checks this. An overlap
+  with a `--listen-grpc` address that the process does not bind is accepted.
 - Put the verifying proxy in front of the mTLS listener only. Configure the
   proxy to strip or overwrite any client-supplied value of the header before
   it forwards.
-- Startup also refuses a `--mtls-listener` bound to the same address as a
+- Startup also refuses a `--mtls-listener` that equals or overlaps a
   `--listen-http` that has `--dev-insecure-tenant-header` set. So the mTLS
   surface cannot inherit the development bypass.
 - With mTLS enabled, startup logs a warning that names the trusted header.

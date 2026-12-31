@@ -8949,7 +8949,8 @@ fn address_collision(a: SocketAddr, b: SocketAddr) -> Option<AddressCollision> {
 /// `--fragment-listener`, less the collisions that do not stop a process from
 /// binding `addr`: an overlap with a listener it does not bind
 /// (`other_binds`), and one link-local IPv6 address on two interfaces, which
-/// differs only in its scope id.
+/// differs only in its scope id. On macOS the kernel lets both binds of an
+/// overlap succeed, and the overlap is refused there too.
 fn refused_collision(
     addr: SocketAddr,
     other: SocketAddr,
@@ -10717,11 +10718,11 @@ impl Cli {
 
     /// Whether [`crate::start`] binds `--listen-grpc`: it does when it has an
     /// OTLP, Flight SQL or fragment service to serve there. `--listen-http`
-    /// needs no such method, because every mode binds it.
-    fn binds_listen_grpc(&self) -> bool {
+    /// needs no such method, because every mode binds it. `flight_sql` is
+    /// whether the build serves Flight SQL.
+    fn binds_listen_grpc(&self, flight_sql: bool) -> bool {
         self.mode.holds_ingest_buffer()
-            || (self.mode == Mode::Query
-                && (cfg!(feature = "flight-sql") || self.distrib.distributed_query))
+            || (self.mode == Mode::Query && (flight_sql || self.distrib.distributed_query))
     }
 
     /// The listeners whose bound address this process would publish in its
@@ -11654,8 +11655,10 @@ impl Cli {
     }
 
     /// [`Cli::validate`] for a build that does (`flight_sql`) or does not serve
-    /// Flight SQL. Only the `--sql-ticket-key-file` requirement depends on it:
-    /// a build without Flight SQL has no SQL lane, so no SQL ticket to key.
+    /// Flight SQL. Two checks depend on it. A build without Flight SQL has no
+    /// SQL lane, so `--sql-ticket-key-file` is not required, and in query mode
+    /// without `--distributed-query` it does not bind `--listen-grpc`, so an
+    /// overlap with that address is not refused.
     fn validate_for_build(&self, flight_sql: bool) -> anyhow::Result<()> {
         // Two sources for the same static bearer map: refuse both at once
         // rather than silently picking one, mirroring the
@@ -12327,9 +12330,11 @@ impl Cli {
                 );
             }
             let listen_grpc = self.listeners.listen_grpc;
-            if let Some(relation) =
-                refused_collision(fragment_listener, listen_grpc, self.binds_listen_grpc())
-            {
+            if let Some(relation) = refused_collision(
+                fragment_listener,
+                listen_grpc,
+                self.binds_listen_grpc(flight_sql),
+            ) {
                 anyhow::bail!(
                     "--fragment-listener '{fragment_listener}' must not {relation} --listen-grpc \
                      '{listen_grpc}': the dedicated Pinned fragment surface would collide with \
@@ -12467,7 +12472,7 @@ impl Cli {
                 (
                     "--listen-grpc",
                     Some(self.listeners.listen_grpc),
-                    self.binds_listen_grpc(),
+                    self.binds_listen_grpc(flight_sql),
                 ),
                 ("--mtls-listener", self.auth.mtls_listener, true),
                 ("--fragment-listener", self.distrib.fragment_listener, true),
@@ -12504,7 +12509,7 @@ impl Cli {
                 (
                     "--listen-grpc",
                     self.listeners.listen_grpc,
-                    self.binds_listen_grpc(),
+                    self.binds_listen_grpc(flight_sql),
                 ),
             ] {
                 if let Some(relation) = refused_collision(mtls_listener, other, binds) {
@@ -26660,7 +26665,11 @@ L1ACQVzux8AvoQAB2A9c890hWPmhRANCAAQHF0p+BdFVa6wOH4/e9vBYV2a3We8/
                 bound, grpc_binds,
                 "--mode {mode}, distributed {distributed}"
             );
-            assert_eq!(cli.binds_listen_grpc(), bound, "--mode {mode}");
+            assert_eq!(
+                cli.binds_listen_grpc(cfg!(feature = "flight-sql")),
+                bound,
+                "--mode {mode}"
+            );
         }
     }
 
