@@ -2062,8 +2062,9 @@ on that address. The answer is that one process's view, in five sections:
 
 Every section carries a `status`. `ok` means that the latest read succeeded.
 `degraded` means that the latest read failed and the content is from an earlier
-one, whose time is `read_unix_ns`. `unavailable` means that there is no
-content, and `reason` says why. Read the status before you read an empty list
+one, whose time is `read_unix_ns`. The `ownership` section is also `degraded`
+when the latest discovery cycle panicked, with the reason `cycle_panicked`.
+`unavailable` means that there is no content, and `reason` says why. Read the status before you read an empty list
 as "none".
 
 The route issues no object-store request.
