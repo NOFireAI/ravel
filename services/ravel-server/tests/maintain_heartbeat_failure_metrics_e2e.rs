@@ -1,6 +1,8 @@
 //! Issue #5671: a maintaining process counts the heartbeat ticks whose
 //! heartbeat write or registry read failed, and both counters are on the real
-//! `GET /metrics`.
+//! `GET /metrics`. Issue #5809: beside them is the age of the last successful
+//! heartbeat write, computed at the scrape, which also grows while a write is
+//! held in the store and returns nothing.
 //!
 //! Each test starts a real `Mode::Maintain` server over a [`FaultStore`] and
 //! lets the heartbeat task the maintenance loop spawns do the failing calls.
@@ -27,7 +29,7 @@ use ravel_maintain::worker_set::{
 };
 use ravel_object_store::ObjectStoreBackend;
 use ravel_object_store::fault::{
-    FaultKind, FaultPlan, FaultStore, Op, Rule, ScriptedFault, Sequence,
+    FaultKind, FaultPlan, FaultStore, Occurrence, Op, Rule, ScriptedFault, Sequence, SequenceStep,
 };
 use ravel_object_store::memory::MemoryStore;
 use ravel_server::{Mode, ServerConfig};
@@ -37,6 +39,7 @@ const WORKERS_PREFIX: &str = "sys/maintain/workers/";
 const WRITE_FAILURES: &str = "ravel_maintain_heartbeat_write_failures_total";
 const READ_FAILURES: &str = "ravel_maintain_registry_read_failures_total";
 const WORKERS_LIVE: &str = "ravel_maintain_workers_live";
+const WRITE_AGE: &str = "ravel_maintain_heartbeat_write_age_seconds";
 
 /// The interval `tests/maintain_ownership_metrics_e2e.rs` uses, for the reason
 /// its `TEST_HEARTBEAT_INTERVAL` states: a 3 s liveness window is wider than
@@ -336,6 +339,201 @@ async fn both_families_render_zero_before_any_failure() {
         store.counters_snapshot().is_empty(),
         "no fault was injected"
     );
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+// Issue #5809: `ravel_maintain_heartbeat_write_age_seconds`. The gauge is whole
+// seconds and the interval here is 1 s, so "below the heartbeat interval" is a
+// reading of 0. A scrape can land up to one interval after the stamp of the
+// last successful write, so the tests below poll for a scrape that reads 0
+// rather than assert it on one scrape. Growth is asserted as a lower bound
+// only, one second under the time the ticks took, because the gauge reads the
+// wall clock and the ticks run on tokio's monotonic one.
+
+/// Scrapes until the age gauge reads 0, and returns that body.
+async fn scrape_until_age_is_zero(running: &ravel_server::Running, what: &str) -> String {
+    for _ in 0..POLL_ATTEMPTS {
+        let body = scrape(running).await;
+        if sample(&body, WRITE_AGE) == 0 {
+            return body;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    panic!("no scrape read an age of 0 within {POLL_ATTEMPTS} polls of {POLL_INTERVAL:?}: {what}");
+}
+
+/// With no fault, the gauge is on the first scrape, and after five ticks, at
+/// least 4 s after the heartbeat task started, a scrape reads below the
+/// interval: the successful writes moved the age off the task start.
+#[tokio::test]
+async fn write_age_stays_below_the_interval_while_writes_succeed() {
+    let writes = Sequence::new(Op::Put)
+        .with_key_contains(WORKERS_PREFIX)
+        .with_steps(vec![SequenceStep::Passthrough; 5]);
+    let store = Arc::new(FaultStore::new(
+        MemoryStore::new(),
+        FaultPlan::empty().with_sequence(writes),
+    ));
+    let running = start(&store).await;
+
+    let first = scrape(&running).await;
+    // `sample` panics unless the family renders exactly once.
+    sample(&first, WRITE_AGE);
+    sample(&first, WORKERS_LIVE);
+    assert!(
+        first.contains(&format!("# TYPE {WRITE_AGE} gauge\n")),
+        "{WRITE_AGE} is declared a gauge"
+    );
+
+    wait_until("five heartbeat ticks", || store.sequence_progress(0) == 5).await;
+    let body = scrape_until_age_is_zero(&running, "writes succeed every second").await;
+    assert_eq!(
+        sample(&body, WRITE_FAILURES),
+        0,
+        "no heartbeat write failed"
+    );
+    assert!(
+        store.counters_snapshot().is_empty(),
+        "no fault was injected"
+    );
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// Every heartbeat write fails from the start: the family is on the first
+/// scrape although no write has succeeded, and after five failed ticks the
+/// gauge has grown past three intervals, because it counts from the task start
+/// and a failed write does not reset it.
+#[tokio::test]
+async fn write_age_grows_from_the_task_start_while_every_write_fails() {
+    let store = Arc::new(FaultStore::new(
+        MemoryStore::new(),
+        FaultPlan::empty()
+            .with_rule(Rule::new(Op::Put, refused()).with_key_contains(WORKERS_PREFIX)),
+    ));
+    let running = start(&store).await;
+    let failed_writes = || store.fault_count(Op::Put, FaultKind::Permanent);
+
+    let first = scrape(&running).await;
+    sample(&first, WRITE_AGE);
+    sample(&first, WORKERS_LIVE);
+
+    // The fifth tick is at least four intervals after the first, which the
+    // task start precedes.
+    wait_until("five failed heartbeat writes", || failed_writes() >= 5).await;
+    let body = scrape(&running).await;
+    let injected = failed_writes();
+    assert!(injected >= 5, "the PUT faults fired: {injected}");
+    let age = sample(&body, WRITE_AGE);
+    assert!(
+        age >= 3,
+        "five failed ticks span at least 4 s from the task start, the gauge reads {age}"
+    );
+    assert!(
+        sample(&body, WRITE_FAILURES) >= 5,
+        "the failed ticks were counted"
+    );
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// Four failed writes, then writes that succeed: the gauge has grown while the
+/// writes failed, and a successful write brings it back below the interval.
+#[tokio::test]
+async fn a_successful_write_after_failures_brings_the_write_age_back() {
+    let writes = Sequence::new(Op::Put)
+        .with_key_contains(WORKERS_PREFIX)
+        .then_fault(refused())
+        .then_fault(refused())
+        .then_fault(refused())
+        .then_fault(refused())
+        .then_passthrough()
+        .then_passthrough();
+    let store = Arc::new(FaultStore::new(
+        MemoryStore::new(),
+        FaultPlan::empty().with_sequence(writes),
+    ));
+    let running = start(&store).await;
+
+    // The fourth PUT is at least three intervals after the first.
+    wait_until("four failed heartbeat writes", || {
+        store.sequence_progress(0) >= 4
+    })
+    .await;
+    let failing = scrape(&running).await;
+    let injected = store.fault_count(Op::Put, FaultKind::Permanent);
+    assert!(injected >= 3, "the scripted PUT faults fired: {injected}");
+    let grown = sample(&failing, WRITE_AGE);
+    assert!(
+        grown >= 2,
+        "four failed ticks span at least 3 s from the task start, the gauge reads {grown}"
+    );
+
+    // The sixth PUT belongs to the sixth tick, so the fifth tick, whose write
+    // passed through, has finished by then.
+    wait_until("a write that succeeded", || store.sequence_progress(0) == 6).await;
+    let body = scrape_until_age_is_zero(&running, "the writes succeed again").await;
+    assert_eq!(
+        store.fault_count(Op::Put, FaultKind::Permanent),
+        4,
+        "every scripted PUT fault fired, and no other"
+    );
+    assert_eq!(
+        sample(&body, WRITE_FAILURES),
+        4,
+        "the failures stay counted after the age came back"
+    );
+
+    running.shutdown().await.expect("graceful shutdown");
+}
+
+/// The second heartbeat write is held inside the store and does not return:
+/// two scrapes 3 s apart show the gauge growing, while the failure counter
+/// stays 0 because no call has returned an error. The heartbeat task is
+/// blocked in the write for the whole time, so only a value computed at the
+/// scrape can move.
+#[tokio::test]
+async fn write_age_grows_while_a_heartbeat_write_hangs() {
+    let store = Arc::new(FaultStore::new(MemoryStore::new(), FaultPlan::empty()));
+    let gate = store.hold(
+        Op::Put,
+        Some(WORKERS_PREFIX.to_string()),
+        Occurrence::Nth(2),
+    );
+    let running = start(&store).await;
+
+    tokio::time::timeout(POLL_INTERVAL * POLL_ATTEMPTS, gate.wait_until_held(1))
+        .await
+        .expect("the second heartbeat write is held");
+
+    let before = scrape(&running).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = scrape(&running).await;
+
+    let held = gate.held_details();
+    assert_eq!(held.len(), 1, "one call is held across both scrapes");
+    assert_eq!(held[0].1, Op::Put);
+    assert!(
+        held[0].2.contains(WORKERS_PREFIX),
+        "the held call is the heartbeat write: {}",
+        held[0].2
+    );
+
+    let (age_before, age_after) = (sample(&before, WRITE_AGE), sample(&after, WRITE_AGE));
+    assert!(
+        age_after >= age_before + 2,
+        "3 s passed with the write in flight: the gauge read {age_before}, then {age_after}"
+    );
+    assert_eq!(
+        sample(&after, WRITE_FAILURES),
+        0,
+        "a write that has not returned is not a failed tick"
+    );
+
+    // Released, the held write lands and the ticks resume.
+    assert!(gate.release(held[0].0), "the held write is released");
+    scrape_until_age_is_zero(&running, "the ticks resumed after the release").await;
 
     running.shutdown().await.expect("graceful shutdown");
 }

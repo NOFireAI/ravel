@@ -1120,15 +1120,64 @@ ticks keep their pace and the alert fires. A store that hangs, or answers
 slowly, can hold one call for up to about 200 s. A process can then finish
 fewer than three failed ticks in five minutes, and neither this alert nor
 `RavelMaintainRegistryReadsFailing` fires for as long as the store behaves that
-way. Check `ravel_store_reachable` as well. Its probe reads `sys/tenancy`, so it
+way. `RavelMaintainHeartbeatStale` covers that case: it reads the age of the
+last successful write, which grows while a call is in flight; see
+[heartbeat is stale](#heartbeat-is-stale). It does not cover a process whose
+`/metrics` is not scraped at all, because it then has no sample to compare.
+Check `ravel_store_reachable` as well. Its probe reads `sys/tenancy`, so it
 does not see a fault limited to `sys/maintain/workers/`.
-[Live worker counts differ](#live-worker-counts-differ) helps when one process
-is affected; when the whole store hangs, every process keeps its last live set
-and the counts stay equal.
 
 The alert counts any three failed ticks in five minutes, not three in a row.
 Failures that alternate with successful writes raise it although no other
 process dropped this one.
+
+### Heartbeat is stale
+
+**Symptom.** `ravel_maintain_heartbeat_write_age_seconds > 180` for `1m`, the
+shipped alert `RavelMaintainHeartbeatStale` (critical).
+
+**Cause.** No heartbeat write of this process has succeeded for longer than
+the 3 minute liveness window, which is three heartbeat intervals of 60 s; no
+flag changes the interval. The gauge is the whole seconds from the heartbeat
+tick of the last successful write to the scrape. While no write has succeeded,
+it counts from the start of the heartbeat task. A failed write does not reset
+it. The other maintaining processes drop a process whose record is older than
+the window from their live set and take over its units, while this process
+still counts itself as live and as the owner of those units.
+
+The gauge is computed at each scrape, not by the heartbeat tick. It therefore
+also grows while a write is in flight against a store that hangs or answers
+slowly, and while the registry read of the same tick is in flight, because the
+next write waits for it. No tick fails in either case, so
+[heartbeat writes fail](#heartbeat-writes-fail) stays silent.
+
+A write that succeeds counts from the tick that started it, not from the
+moment it returned. That is the time in the record, which the other processes
+compare with their own clock.
+
+**Confirm.**
+
+- Read `increase(ravel_maintain_heartbeat_write_failures_total[5m])` for the
+  process the alert names. Above 0, the writes return errors: follow
+  [heartbeat writes fail](#heartbeat-writes-fail). At 0 with a growing age, no
+  write has returned at all: a call is in flight, or the heartbeat task does
+  not run.
+- Request `GET /api/v1/admin/cluster` on the `--admin-listener` address of a
+  different maintaining process, or run
+  `ravel-cli cluster status --maintain-key-file <path>`. The process shows as
+  `stale`, or is absent once its key was deleted. Do not ask the process
+  itself: it lists itself as live.
+- Check `ravel_store_reachable`. Its probe reads `sys/tenancy`, so it does not
+  see a fault limited to `sys/maintain/workers/`.
+
+**Action.** Check the reachability and the latency of the store, then the
+write grant of the maintain role on `sys/maintain/workers/`. The next write
+that succeeds promptly brings the gauge back below the heartbeat interval and
+puts the process back in the live sets, without a restart.
+
+The alert needs a scraped gauge. A process whose `/metrics` is not scraped at
+all raises nothing here; watch the scrape itself, for example with the `up`
+series Prometheus keeps for each target.
 
 ### Registry reads fail
 

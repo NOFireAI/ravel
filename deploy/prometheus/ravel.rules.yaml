@@ -487,7 +487,7 @@ groups:
           as_documented: >-
             The guide states this condition as a level that holds for five
             minutes, so for: is 5m.
-          runbook: docs/guides/operations/troubleshooting.md#maintenance-is-not-running-or-not-finishing
+          runbook: docs/guides/operations/troubleshooting.md#no-live-maintain-worker
       - alert: RavelMaintainHeartbeatWritesFailing
         expr: |
           increase(ravel_maintain_heartbeat_write_failures_total[5m]) >= 3
@@ -509,6 +509,33 @@ groups:
             The guide states this condition as a count over five minutes with
             no further duration, so no for: is set.
           runbook: docs/guides/operations/troubleshooting.md#heartbeat-writes-fail
+      - alert: RavelMaintainHeartbeatStale
+        expr: |
+          ravel_maintain_heartbeat_write_age_seconds > 180
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: >-
+            A Ravel maintain worker has not written its heartbeat for longer
+            than the liveness window, so other processes can take over units
+            it still works on
+          description: >-
+            More than 180 s have passed since the last successful write of
+            this process's record under sys/maintain/workers/, or since its
+            heartbeat task started if no write has succeeded. The gauge is
+            computed at each scrape, so it also grows while a write is in
+            flight against a store that hangs or answers slowly, which
+            RavelMaintainHeartbeatWritesFailing does not see. The threshold
+            assumes the default heartbeat interval of 60 s, which no flag
+            changes: 180 s is the liveness window of three intervals, after
+            which other processes drop this one from their live set and take
+            over its units. This process still counts itself as live and as
+            the owner of those units.
+          as_documented: >-
+            The guide states this condition as a level that holds for one
+            minute, so for: is 1m.
+          runbook: docs/guides/operations/troubleshooting.md#heartbeat-is-stale
       - alert: RavelMaintainRegistryReadsFailing
         expr: |
           increase(ravel_maintain_registry_read_failures_total[5m]) >= 3
