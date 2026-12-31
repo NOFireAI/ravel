@@ -2012,7 +2012,7 @@ fn summary_frame(
 ///   every merged sample.
 ///
 /// Both filters run after [`merge_soa_runs`] on purpose. The merge's own dedup
-/// tie-break (`is_greater`, a bit-pattern tuple comparison, unrelated to
+/// tie-break (`serves_over`, a bit-pattern tuple comparison, unrelated to
 /// `total_cmp`) decides which candidate at a shared timestamp survives, exactly
 /// as it does on the raw path. Filtering staleness (or the window) before the
 /// merge could let a losing real sample win a slot the raw path resolves to the

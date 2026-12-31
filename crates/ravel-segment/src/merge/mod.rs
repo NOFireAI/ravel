@@ -2,10 +2,10 @@
 //! order, the k-way merge of decoded runs, and the two-run step the query
 //! engine's streaming fold is built from.
 //!
-//! The query engine and any other reader that must see the samples a query
-//! sees call this one implementation. It covers metric samples only: samples
-//! derived from log records (ADR-1103) may repeat a timestamp, each of them
-//! counts, and none of them passes through here.
+//! The query engine calls it, and `ravel_promql::series_merge::merge_series`
+//! offers it to a reader outside the engine. It covers metric samples only:
+//! samples derived from log records (ADR-1103) may repeat a timestamp and each
+//! of them counts, so they must not be merged here.
 
 mod level;
 mod order;
