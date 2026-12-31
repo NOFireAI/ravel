@@ -1035,6 +1035,10 @@ fn reserve_giving_way<R, C, E>(
 /// bytes the rest of the pass has not yet caught up to consuming. See this
 /// module's doc, "Whole-object fallback carry, and its memory bound".
 ///
+/// Decoded directories are reserved when this loop takes a result, after the
+/// decode. Up to `plan_concurrency` finished results can wait for that at once,
+/// outside the fetch memory budget.
+///
 /// The tail bytes a tail-section plan read offers (ADR-5009 decision 1,
 /// [`ravel_query::PlanSections`]) are bounded the same way, by a count of
 /// their own: the first `plan_concurrency` segments with a surviving block to
