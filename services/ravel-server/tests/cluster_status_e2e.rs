@@ -4,7 +4,9 @@
 //!
 //! A test that needs a tick, an age or a maintenance pass moves one
 //! [`SteppedClock`], which the server, its store and tokio's timers share, and
-//! waits for the answer to carry the new time.
+//! waits for the answer to carry the new time. The two tests of a refused start
+//! and the one of the public listener keep the wall clock: none of them waits
+//! for a tick or reads an age.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -641,18 +643,15 @@ async fn two_maintaining_servers_report_the_same_members_and_owners() {
             })
         );
 
-        // The gauge is set after the pass has published its enumeration.
+        // A pass sets the gauge before it publishes its enumeration, and no
+        // pass has run since the answer above.
         let id = ok(&status.responder).id;
         let owned = expected_split.iter().find(|w| w.id == id).unwrap().units;
-        let mut gauge = None;
-        for _ in 0..MAX_POLLS {
-            gauge = sample_value(&scrape(server).await, UNITS_OWNED);
-            if gauge == Some(owned) {
-                break;
-            }
-            tokio::time::sleep(POLL_PAUSE).await;
-        }
-        assert_eq!(gauge, Some(owned), "units_owned of {id}");
+        assert_eq!(
+            sample_value(&scrape(server).await, UNITS_OWNED),
+            Some(owned),
+            "units_owned of {id}"
+        );
     }
     assert_ne!(ok(&from_a.responder).id, ok(&from_b.responder).id);
 
