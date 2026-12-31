@@ -51,7 +51,7 @@ use crate::config::CompactorConfig;
 use crate::count_index_gc::{RefusedCountIndexLists, catalog_ref_object, live_index_refs};
 use crate::error::{MaintainError, Result};
 use crate::read_gate::MaintainReadGate;
-use crate::rollup_reference::{RollupHold, read_rollup_manifest};
+use crate::rollup_reference::{RollupHold, RollupScope, read_rollup_manifest};
 use crate::unnamed_marker::{
     MarkerAnchor, MarkerReapOutcome, PinnedQueryWindow, UnnamedMarker, put_marker, reap_listed,
 };
@@ -253,7 +253,7 @@ enum RollupLoad {
     },
 }
 
-/// A rollup hold on one ingest hour, with what the log line prints.
+/// A rollup hold on one request in one bucket, with what the log line prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RollupHoldReport {
     pub(crate) hold: RollupHold,
@@ -432,26 +432,29 @@ impl SnapshotReachability {
     }
 
     /// Whether the rollup manifest of the HEAD of `(tenant, signal)` holds the
-    /// erasure completion of a rewritten bucket of `ingest_hour_bucket`
-    /// (ADR-4747, metrics rollup amendment). `None` when HEAD is absent or names
-    /// no manifest, and when no day over the hour is stale.
+    /// erasure completion of the request of `scope` in a bucket of
+    /// `ingest_hour_bucket` (ADR-4747, rollup scope correction). `None` when
+    /// HEAD is absent or names no manifest, and when no listed day is stale
+    /// that the request's scope covers and whose ingest-hour range holds the
+    /// hour.
     ///
     /// HEAD is read when this cache has not read it, and the manifest is GET at
     /// most once a cache. A day is compared with HEAD's entries once, the first
-    /// time an hour its ingest-hour range holds is asked for; that reads every
-    /// snapshot part HEAD names, through the part cache. An hour no listed day
-    /// covers reads no part.
+    /// time a request and an hour it answers for are asked about; that reads
+    /// every snapshot part HEAD names, through the part cache. With no such day
+    /// no part is read.
     pub(crate) async fn rollup_hold(
         &mut self,
         store: &dyn ObjectStoreBackend,
         tenant: &TenantHash,
         signal: Signal,
         ingest_hour_bucket: u32,
+        scope: &RollupScope,
     ) -> Result<Option<RollupHoldReport>> {
         self.ensure_head(store, tenant, signal).await?;
-        let (reference, part_refs) = match &self.head {
+        let reference = match &self.head {
             Some(HeadLoad::Present(head)) => match &head.rollups {
-                Some(reference) => (reference.clone(), head.parts.clone()),
+                Some(reference) => reference.clone(),
                 None => return Ok(None),
             },
             Some(HeadLoad::Absent) => return Ok(None),
@@ -478,7 +481,7 @@ impl SnapshotReachability {
             },
         };
         let held = self
-            .hold_of_load(store, tenant, part_refs, &mut load, ingest_hour_bucket)
+            .hold_of_load(store, tenant, &mut load, ingest_hour_bucket, scope)
             .await;
         self.rollups = Some(load);
         Ok(held?.map(|(hold, detail)| RollupHoldReport {
@@ -488,16 +491,16 @@ impl SnapshotReachability {
         }))
     }
 
-    /// The hold `load` puts on `ingest_hour_bucket`, with its detail, after
-    /// comparing each day over the hour that `load` has no answer for with the
-    /// entries of `part_refs`, every part HEAD names.
+    /// The hold `load` puts on the request of `scope` in `ingest_hour_bucket`,
+    /// with its detail, after comparing each day that answers for both and that
+    /// `load` has no answer for with the entries of every part HEAD names.
     async fn hold_of_load(
         &mut self,
         store: &dyn ObjectStoreBackend,
         tenant: &TenantHash,
-        part_refs: Vec<SnapshotPartRef>,
         load: &mut RollupLoad,
         ingest_hour_bucket: u32,
+        scope: &RollupScope,
     ) -> Result<Option<(RollupHold, String)>> {
         let (manifest, stale_hours) = match load {
             RollupLoad::Unusable { detail } => {
@@ -508,11 +511,16 @@ impl SnapshotReachability {
                 stale_hours,
             } => (manifest, stale_hours),
         };
+        let judged = |day: &RollupDay| covers(day, ingest_hour_bucket) && scope.covers_day(day.day);
         let uncompared: Vec<usize> = (0..manifest.days.len())
-            .filter(|&i| covers(&manifest.days[i], ingest_hour_bucket))
+            .filter(|&i| judged(&manifest.days[i]))
             .filter(|&i| !stale_hours.contains_key(&manifest.days[i].day))
             .collect();
         if !uncompared.is_empty() {
+            let part_refs = match &self.head {
+                Some(HeadLoad::Present(head)) => head.parts.clone(),
+                _ => Vec::new(),
+            };
             let mut parts = Vec::with_capacity(part_refs.len());
             let mut size = 0u64;
             for part_ref in part_refs {
@@ -551,7 +559,7 @@ impl SnapshotReachability {
         Ok(manifest
             .days
             .iter()
-            .filter(|day| covers(day, ingest_hour_bucket))
+            .filter(|day| judged(day))
             .find_map(|day| {
                 let hours = stale_hours.get(&day.day)?;
                 let detail = format!("day {} is stale in event hours {hours:?}", day.day);

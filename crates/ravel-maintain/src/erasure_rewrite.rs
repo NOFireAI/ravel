@@ -128,7 +128,7 @@ use crate::read::{
 };
 use crate::rewrite::relist_changed;
 use crate::rlog::count_index::{CountIndexPublication, NOT_PUBLISHED_DEADLINE, OutputCountIndex};
-use crate::rollup_reference::RollupHold;
+use crate::rollup_reference::{RollupHold, RollupScope};
 use crate::scan::MaintainMemo;
 use crate::sweep::{LeaseCheck, SweepMode, canonical_request_id, gather_superseded_groups};
 use crate::{rlog, rspan_codec};
@@ -471,17 +471,28 @@ pub fn bucket_may_overlap(
     max_event_ts_ns: i64,
     request: &ErasureRequest,
 ) -> bool {
-    let has_window = request.window_start_ns != 0 || request.window_end_ns != 0;
+    window_overlaps(
+        (request.window_start_ns, request.window_end_ns),
+        min_event_ts_ns,
+        max_event_ts_ns,
+    )
+}
+
+/// [`bucket_may_overlap`] over a request's `(window_start_ns, window_end_ns)`.
+pub(crate) fn window_overlaps(
+    (window_start_ns, window_end_ns): (i64, i64),
+    min_event_ts_ns: i64,
+    max_event_ts_ns: i64,
+) -> bool {
+    let has_window = window_start_ns != 0 || window_end_ns != 0;
     if !has_window {
         return true;
     }
     if min_event_ts_ns > max_event_ts_ns {
         return false;
     }
-    let starts_before_records_end =
-        request.window_start_ns == 0 || request.window_start_ns <= max_event_ts_ns;
-    let ends_after_records_start =
-        request.window_end_ns == 0 || request.window_end_ns > min_event_ts_ns;
+    let starts_before_records_end = window_start_ns == 0 || window_start_ns <= max_event_ts_ns;
+    let ends_after_records_start = window_end_ns == 0 || window_end_ns > min_event_ts_ns;
     starts_before_records_end && ends_after_records_start
 }
 
@@ -3387,11 +3398,12 @@ pub struct BucketErasureCompletion {
     /// function only reports the hours; it sends them to no refold queue.
     pub refold_hours: BTreeSet<u32>,
     /// The requests the rollup manifest of the HEAD read held, each with the
-    /// cause (ADR-4747, metrics rollup amendment); each is also in
-    /// [`Self::blocked_by_head`]. The entry check left the request open, a
-    /// rewrite in the bucket names it, and the manifest lists a stale day over
-    /// the bucket's ingest hour, or the manifest, HEAD or a part HEAD names
-    /// could not be read. A superseded input still in the store is not needed.
+    /// cause (ADR-4747, rollup scope correction); each is also in
+    /// [`Self::blocked_by_head`]. The entry check left the request open, and the
+    /// manifest lists a stale day that the request's scope covers and whose
+    /// ingest-hour range holds the bucket, or the manifest, HEAD or a part HEAD
+    /// names could not be read. No rewrite record has to name the request.
+    /// Empty for every signal but metrics.
     pub held_by_rollup: HashMap<String, RollupHold>,
     /// The catalog view could not be established for a reason that must block
     /// completion for every pending request, not just the overlapping ones: the
@@ -3561,23 +3573,24 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 ///    an `Err`. An absent HEAD names nothing and blocks nothing. The check
 ///    reads HEAD, the snapshot parts HEAD names and the rollup manifest HEAD
 ///    names (step 4), and no `.cstat`, `.kidx`, `.rday` or `maint/unn/`
-///    object; it writes nothing. It issues no request at all when every
-///    pending request is already blocked or the bucket holds no rewrite
+///    object; it writes nothing. This step issues no request at all when
+///    every pending request is already blocked or the bucket holds no rewrite
 ///    record. See [`BucketErasureCompletion::blocked_by_head`] and
 ///    [`BucketErasureCompletion::refold_hours`].
-/// 4. A request step 3 left open, and that a live rewrite record of this
-///    bucket or a chain step 3 gated names, is then `blocked` while the rollup
-///    manifest that same HEAD names lists a day whose ingest-hour range holds
-///    this bucket and one of whose hours has a coverage digest other than the
-///    one that HEAD's own entries give, or while that manifest cannot be read,
-///    a failed GET included (ADR-4747, metrics rollup amendment). This does
-///    not need a superseded input to be left: the sweep that deletes them does
-///    not read the manifest. A HEAD that is absent or names no manifest blocks
-///    nothing here, and one that cannot be read blocks. See
-///    [`BucketErasureCompletion::held_by_rollup`].
+/// 4. For metrics, every pending request still open is then `blocked` while the
+///    rollup manifest that same HEAD names lists a day that the request's scope
+///    covers (its window, or every day without one), whose ingest-hour range
+///    holds this bucket and one of whose hours has a coverage digest other than
+///    the one that HEAD's own entries give, or while that manifest cannot be
+///    read, a failed GET included (ADR-4747, rollup scope correction). It asks
+///    no rewrite record which requests it applied and needs no superseded input
+///    to be left. A HEAD that is absent or names no manifest blocks nothing
+///    here, and one that cannot be read blocks. This step reads HEAD when step 3
+///    did not. See [`BucketErasureCompletion::held_by_rollup`].
 ///
-/// A request whose window overlaps nothing live here, and none of whose
-/// rewrites' superseded objects HEAD still names, is not blocked. A `.done` is
+/// A request whose window overlaps nothing live here, none of whose rewrites'
+/// superseded objects HEAD still names, and that step 4 does not hold, is not
+/// blocked. A `.done` is
 /// safe for a request only when NO in-scope bucket blocks it. So a request over
 /// an hour the fold's reconcile window no longer reaches completes only after
 /// a fold re-lists that hour; with no fold of that hour it stays pending.
@@ -3603,10 +3616,11 @@ pub const ERASURE_REWRITE_DEADLINE_NS: i64 = 72 * NS_PER_HOUR;
 /// bucket keeps every request pending.
 ///
 /// This entry point builds a fresh [`SnapshotReachability`] per call. So each
-/// call that reaches the HEAD check issues one HEAD GET, up to one GET of
+/// call that reaches the HEAD check, and each for metrics that leaves a request
+/// open, issues one HEAD GET, up to one GET of
 /// every snapshot part HEAD names (every one when a chain is gated and the
-/// answer is clear) and, for a request the entry check left open under a HEAD
-/// that names a rollup manifest, one GET of it, and a pass
+/// answer is clear) and, for a metrics request the entry check left open under
+/// a HEAD that names a rollup manifest, one GET of it, and a pass
 /// over N such buckets of one tenant and signal reads HEAD N times. The chain
 /// gather adds, per call, one LIST of the bucket's commit prefix, one GET of
 /// each compaction and rewrite record listed, one of each record a chain walk
@@ -3654,17 +3668,18 @@ pub async fn bucket_erasure_completion_with_reach(
     pending: &[PendingErasureRequest],
 ) -> Result<BucketErasureCompletion> {
     let (mut out, end) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
-    if let ServedSetEnd::ListsRewrite { rewritten } = end {
+    if end == ServedSetEnd::ListsRewrite {
         let gathered = gather_head_chains(store, clock, config, bucket, pending, &mut out).await?;
         gate_head_chains(reach, store, bucket, &gathered.chains, &mut out).await?;
-        withhold_by_rollup(reach, store, bucket, &gathered.chains, &rewritten, &mut out).await?;
     }
+    let scopes = rollup_scopes(bucket, pending, end);
+    withhold_by_rollup(reach, store, bucket, &scopes, &mut out).await?;
     Ok(out)
 }
 
 /// Which return [`served_set_answer`] took, as far as the HEAD check and the
 /// first-sight condition need it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServedSetEnd {
     /// Nothing is pending, or the bucket was listed and lists no rewrite
     /// record: it has no heads, and that is known.
@@ -3673,9 +3688,8 @@ enum ServedSetEnd {
     /// tombstone, or under a legal hold. Its heads are not known.
     NotJudged,
     /// The bucket was judged and lists a rewrite record, so the HEAD check
-    /// applies and the chain gather finds the heads. `rewritten` is the
-    /// pending requests a live rewrite record names.
-    ListsRewrite { rewritten: Vec<String> },
+    /// applies and the chain gather finds the heads.
+    ListsRewrite,
 }
 
 /// The served-set half of completion: every step of
@@ -3866,18 +3880,7 @@ async fn served_set_answer(
     let end = if listing.rewrite_record_keys.is_empty() {
         ServedSetEnd::NoHeads
     } else {
-        let named: HashSet<String> = live_rewrites
-            .iter()
-            .flat_map(|record| &record.drops)
-            .map(|drop| canonical_request_id(&drop.request_id))
-            .collect();
-        let rewritten = pending
-            .iter()
-            .map(|p| &p.request.request_id)
-            .filter(|id| named.contains(&canonical_request_id(id)))
-            .cloned()
-            .collect();
-        ServedSetEnd::ListsRewrite { rewritten }
+        ServedSetEnd::ListsRewrite
     };
     Ok((out, end))
 }
@@ -3911,45 +3914,54 @@ fn block_by_head<'a>(out: &mut BucketErasureCompletion, ids: impl IntoIterator<I
     }
 }
 
-/// The rollup condition (ADR-4747, metrics rollup amendment): block each
-/// request the entry check left open, that a live rewrite of the bucket
-/// (`rewritten`) or a gated chain names, while
-/// [`SnapshotReachability::rollup_hold`] holds the bucket's hour. With no such
-/// request it reads nothing.
+/// The requests the rollup condition is judged for in `bucket`: every pending
+/// request, whatever rewrite records name, because a record that named one can
+/// be superseded and swept while a rollup part built before it is still named.
+/// None for a signal other than metrics, whose HEAD names no rollup manifest,
+/// and none in a bucket [`served_set_answer`] did not judge: a retention
+/// tombstone exempts it (ADR-4747, residual 18), and the other two answers
+/// already hold each request the bucket is in scope of.
+fn rollup_scopes(
+    bucket: &Bucket,
+    pending: &[PendingErasureRequest],
+    end: ServedSetEnd,
+) -> Vec<RollupScope> {
+    if bucket.signal != Signal::Metrics || end == ServedSetEnd::NotJudged {
+        return Vec::new();
+    }
+    pending
+        .iter()
+        .map(|p| RollupScope::from_request(&p.request))
+        .collect()
+}
+
+/// The rollup condition (ADR-4747, rollup scope correction): block each request
+/// of `scopes` still open while [`SnapshotReachability::rollup_hold`] holds it
+/// in this bucket. With none open it reads nothing.
 ///
-/// It does not depend on a gated chain, because the superseded-input sweep
-/// deletes a rewrite's inputs without reading the manifest, and a rollup part
-/// built from them can still be named after that. The first-sight rule is not
-/// applied to a request with no gated chain: with no superseded input left no
-/// entry of HEAD can name one, and the digests are compared with the entries of
-/// that same HEAD, so an older HEAD read proves nothing more.
+/// The first-sight rule is not applied to a request with no gated chain: the
+/// digests are compared with the entries of the HEAD that names the manifest,
+/// so an older HEAD read proves nothing more.
 async fn withhold_by_rollup(
     reach: &mut SnapshotReachability,
     store: &dyn ObjectStoreBackend,
     bucket: &Bucket,
-    chains: &[HeadChain],
-    rewritten: &[String],
+    scopes: &[RollupScope],
     out: &mut BucketErasureCompletion,
 ) -> Result<()> {
-    let open: BTreeSet<&String> = chains
-        .iter()
-        .filter(|chain| !chain.objects.is_empty())
-        .flat_map(|chain| &chain.targets)
-        .chain(rewritten)
-        .filter(|id| !out.blocked.contains(*id))
-        .collect();
-    if open.is_empty() {
-        return Ok(());
-    }
     let hour = bucket.ingest_hour_bucket;
-    let Some(report) = reach
-        .rollup_hold(store, &bucket.tenant_hash, bucket.signal, hour)
-        .await?
-    else {
-        return Ok(());
-    };
-    block_by_head(out, open.iter().map(|id| id.as_str()));
-    for id in open {
+    for scope in scopes {
+        let id = &scope.request_id;
+        if out.blocked.contains(id) {
+            continue;
+        }
+        let Some(report) = reach
+            .rollup_hold(store, &bucket.tenant_hash, bucket.signal, hour, scope)
+            .await?
+        else {
+            continue;
+        };
+        block_by_head(out, [id.as_str()]);
         out.held_by_rollup.insert(id.clone(), report.hold);
         if reach.logged_rollup_holds.insert((id.clone(), report.hold)) {
             log_rollup_hold(bucket, id, &report);
@@ -4246,7 +4258,8 @@ impl ErasureFirstSights {
 
 /// One bucket gathered by [`gather_erasure_completion`] for
 /// [`judge_erasure_completion`]: the served-set answer, the chains to gate
-/// with their target request ids, the requests a live rewrite names, the heads
+/// with their target request ids, the requests the rollup condition is judged
+/// for, the heads
 /// (the rewrite records the chain gather read that no other of them names as
 /// superseded), whether the gather determined those heads, and the stamp drawn
 /// after the gather's last LIST returned.
@@ -4256,9 +4269,8 @@ pub struct GatheredErasureCompletion {
     served: BucketErasureCompletion,
     commit_prefix: String,
     chains: Vec<HeadChain>,
-    /// The pending requests a live rewrite record of the bucket names, whether
-    /// or not a chain is left to gate.
-    rewritten: Vec<String>,
+    /// See [`rollup_scopes`].
+    rollup_scopes: Vec<RollupScope>,
     heads: Vec<String>,
     heads_determined: bool,
     owner: u64,
@@ -4325,19 +4337,15 @@ pub async fn gather_erasure_completion(
     pending: &[PendingErasureRequest],
 ) -> Result<GatheredErasureCompletion> {
     let (mut served, end) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
-    let (gathered, rewritten) = match end {
-        ServedSetEnd::ListsRewrite { rewritten } => (
-            gather_head_chains(store, clock, config, bucket, pending, &mut served).await?,
-            rewritten,
-        ),
-        ServedSetEnd::NoHeads => (
-            HeadChains {
-                determined: true,
-                ..HeadChains::default()
-            },
-            Vec::new(),
-        ),
-        ServedSetEnd::NotJudged => (HeadChains::default(), Vec::new()),
+    let gathered = match end {
+        ServedSetEnd::ListsRewrite => {
+            gather_head_chains(store, clock, config, bucket, pending, &mut served).await?
+        }
+        ServedSetEnd::NoHeads => HeadChains {
+            determined: true,
+            ..HeadChains::default()
+        },
+        ServedSetEnd::NotJudged => HeadChains::default(),
     };
     let HeadChains {
         chains,
@@ -4355,7 +4363,7 @@ pub async fn gather_erasure_completion(
         served,
         commit_prefix,
         chains,
-        rewritten,
+        rollup_scopes: rollup_scopes(bucket, pending, end),
         heads,
         heads_determined: determined,
         owner: sights.id,
@@ -4378,8 +4386,8 @@ pub async fn gather_erasure_completion(
 ///    read" (ADR-4747, the fold race amendment, decision point 1).
 /// 2. Each chain is gated as [`bucket_erasure_completion_with_reach`] gates
 ///    it, through `reach`, so every answer that check blocks stays blocked,
-///    and the rollup condition is judged for each request still open that a
-///    live rewrite or a gated chain names. When no chain is gated with a
+///    and for metrics the rollup condition is judged for each request still
+///    open, in a bucket the gather judged. When no chain is gated with a
 ///    non-empty object list, the answer is exactly that check's and nothing
 ///    below runs; the drop in step 1 runs all the same.
 /// 3. Each head without an entry gets one: from the cache's HEAD read when
@@ -4407,8 +4415,9 @@ pub async fn gather_erasure_completion(
 /// none, the part GETs of the gates and of the rollup condition through the
 /// cache, the one GET of the rollup manifest that HEAD names when the cache has
 /// not read it, and at most one fresh HEAD GET, which reads no manifest. It
-/// issues no LIST, PUT or DELETE. With no chain gated and no open request that
-/// a live rewrite names it issues none at all. A pass that gathers every
+/// issues no LIST, PUT or DELETE. With no chain gated it issues none at all for
+/// a signal other than metrics, when every pending request is already blocked,
+/// and in a bucket the gather did not judge. A pass that gathers every
 /// bucket and then judges every bucket through one fresh cache with one
 /// state issues at most one HEAD GET in total, however many first sights it
 /// takes.
@@ -4430,11 +4439,11 @@ pub async fn judge_erasure_completion(
             !key.starts_with(&gathered.commit_prefix) || gathered.heads.contains(key)
         });
     }
-    let rewritten_open = gathered
-        .rewritten
+    let rollup_open = gathered
+        .rollup_scopes
         .iter()
-        .any(|id| !out.blocked.contains(id));
-    if gated.is_empty() && !rewritten_open {
+        .any(|scope| !out.blocked.contains(&scope.request_id));
+    if gated.is_empty() && !rollup_open {
         return Ok(out);
     }
     if reach.head_read().is_none() {
@@ -4444,15 +4453,7 @@ pub async fn judge_erasure_completion(
             .await?;
     }
     gate_head_chains(reach, store, bucket, &gathered.chains, &mut out).await?;
-    withhold_by_rollup(
-        reach,
-        store,
-        bucket,
-        &gathered.chains,
-        &gathered.rewritten,
-        &mut out,
-    )
-    .await?;
+    withhold_by_rollup(reach, store, bucket, &gathered.rollup_scopes, &mut out).await?;
     if gated.is_empty() {
         return Ok(out);
     }
