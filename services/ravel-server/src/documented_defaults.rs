@@ -108,6 +108,7 @@ const UNSET_FLAGS: &[&str] = &[
     "fragment-tls-key",
     "gcs-bucket",
     "indexed-field-tenant",
+    "ingest-budget-refund",
     "ipcrypt-config",
     "limits-file",
     "listen-health",
