@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0878fff667354abaa744235a480cf75cb1ba16e92b957bcdb8649e20fdae98d9 # shrinks to series = [([("__name__", "m")], [(1, false)])], matchers = [LabelMatcher { name: "__name__", op: Eq, value: "" }]

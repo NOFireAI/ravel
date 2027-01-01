@@ -52,7 +52,7 @@ async fn catalog_decode_cost_smoke() {
     // 80 series split by the history shares: 24 counters, one classic
     // histogram of ten series, 8 native, 4 build-info, 34 gauges.
     let matched: Vec<u64> = report.cases.iter().map(|c| c.matched_series).collect();
-    assert_eq!(matched, [0, 1, 34, 1, 0, 1, 1]);
+    assert_eq!(matched, [0, 1, 34, 1, 0, 1, 1, 1, 1]);
     for case in &report.cases {
         // The decode allocates at least the records it charges.
         assert!(case.cost.allocated_bytes.expect("counted") > case.peak_charge_bytes);
@@ -173,6 +173,8 @@ async fn a_case_charges_the_records_of_the_series_it_matches() {
     assert_eq!(charge(CaseKind::OneSeries), 132 * 32);
     assert_eq!(charge(CaseKind::WholeMetric), 34 * 132 * 32);
     assert_eq!(charge(CaseKind::ListingOneSeries), 0);
+    assert_eq!(charge(CaseKind::Mixed), 132 * 32);
+    assert_eq!(charge(CaseKind::RegexOnly), 132 * 32);
 }
 
 /// FLIPS: a `verdict` that leaves out the quarter part returns `Holds` for the
