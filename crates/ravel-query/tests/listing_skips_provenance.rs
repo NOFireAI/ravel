@@ -25,7 +25,7 @@ use ravel_maintain::{
 use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
-use ravel_promql::LabelMatcher;
+use ravel_promql::{LabelMatcher, MatchOp};
 use ravel_proto::commit::v1::{ErasurePredicateMatcher, ErasureRequest};
 use ravel_query::erasure::{ErasurePredicate, retain_series_entries};
 use ravel_query::{EngineConfig, FetchError, QueryEngine, QueryError, SegmentFetcher};
@@ -459,9 +459,9 @@ async fn the_listing_matches_the_provenance_decode_over_l0_and_l1_with_erasure()
 /// and SERIES_META. Nothing decoded per sample is charged. What still scales
 /// with samples is stored bytes: the encoded provenance columns inside the
 /// inflated SERIES_META, and the page bytes of the whole-object fetch. Here
-/// that is under `LISTING_BYTES_PER_SAMPLE`, against the 96 B per sample
-/// (`PROVENANCE_COLUMN_BYTES_PER_SAMPLE` plus `SAMPLE_PROVENANCE_BYTES`) the
-/// provenance decode adds on top of the same figure.
+/// that is under `LISTING_BYTES_PER_SAMPLE`, against the 32 B per sample
+/// (`SAMPLE_PROVENANCE_BYTES`) the decode of every series' provenance adds on
+/// top of the same figure.
 ///
 /// FLIPS: `CatalogUse::Listing` in `list_series_phase_accounted` replaced by
 /// `CatalogUse::Samples` raises the listing's peak by the provenance charge
@@ -482,10 +482,8 @@ async fn a_listing_fits_a_budget_its_parts_provenance_does_not() {
     assert_eq!(part.flagged, samples, "every sample carries provenance");
     assert!(part.size < ravel_query::DEFAULT_WHOLE_OBJECT_THRESHOLD);
     assert_eq!((part.size, part.catalog_sections), (19_474, 304_890));
-    let provenance = samples
-        * (ravel_segment::PROVENANCE_COLUMN_BYTES_PER_SAMPLE
-            + ravel_segment::SAMPLE_PROVENANCE_BYTES);
-    assert_eq!(provenance, 27_648_000);
+    let provenance = samples * ravel_segment::SAMPLE_PROVENANCE_BYTES;
+    assert_eq!(provenance, 9_216_000);
 
     let listing_peak = minimal_budget(|limit| {
         let store = Arc::clone(&store);
@@ -563,4 +561,52 @@ async fn a_listing_fits_a_budget_its_parts_provenance_does_not() {
         Err(other) => panic!("expected FetchMemoryExhausted, got {other:?}"),
         Ok(v) => panic!("the PromQL read keeps its provenance charge and is refused: {v:?}"),
     }
+}
+
+/// A read of one series charges that series' provenance and no other's: over
+/// the part of the test above, 200 series of 1,440 samples each, its peak is
+/// the listing's plus 32 B for each of the 1,440. A read whose selector names
+/// an instance the part does not hold peaks at the listing's charge.
+///
+/// FLIPS: a decode that charges every sample whatever the selector matches
+/// peaks at 9,540,364 B in both reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_series_read_charges_that_series_provenance_only() {
+    const LISTING_PEAK: u64 = 324_364;
+    let store = tenant(DENSE, true).await;
+    let segments = snapshot(&store).await.segments;
+    let [part] = segments.as_slice() else {
+        panic!("one object, got {}", segments.len());
+    };
+    let peak = |instance: &'static str, want: usize| {
+        let store = Arc::clone(&store);
+        async move {
+            let matchers = [LabelMatcher {
+                name: "instance".to_string(),
+                op: MatchOp::Eq,
+                value: instance.to_string(),
+            }];
+            minimal_budget(|limit| {
+                let backend: Arc<dyn ObjectStoreBackend> = store.clone();
+                let matchers = &matchers;
+                async move {
+                    let read = SegmentFetcher::new(backend)
+                        .with_memory_budget(Arc::new(MemoryBudget::new(limit)))
+                        .fetch_series(TENANT, part, matchers)
+                        .await;
+                    match read {
+                        Ok(entries) => {
+                            assert_eq!(entries.len(), want, "{instance}");
+                            true
+                        }
+                        Err(FetchError::FetchMemoryExhausted { .. }) => false,
+                        Err(other) => panic!("{other:?}"),
+                    }
+                }
+            })
+            .await
+        }
+    };
+    assert_eq!(peak("instance-3", 1).await, LISTING_PEAK + 1_440 * 32);
+    assert_eq!(peak("instance-absent", 0).await, LISTING_PEAK);
 }

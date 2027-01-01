@@ -25566,7 +25566,7 @@ pub(crate) mod tests {
     /// The postings build decodes an L1 part's per-sample provenance (ADR-0092)
     /// that it never reads, so that decode is charged against the catalog's
     /// memory budget before it allocates (issue #4194). Under a budget smaller
-    /// than the provenance columns the decode is refused before allocating them,
+    /// than the provenance records the decode is refused before allocating them,
     /// the budget counts the refusal, and the build aborts (`None`); under an
     /// ample budget the build returns the part's name exactly.
     ///
@@ -25577,8 +25577,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_postings_build_charges_l1_provenance_before_it_allocates() {
         const METRIC: &str = "provenance_charged_total";
-        // 64 samples: 64 * PROVENANCE_COLUMN_BYTES_PER_SAMPLE (64 B) = 4096 B of
-        // columns, so a budget of a few bytes cannot admit them.
+        // 64 samples: 64 * SAMPLE_PROVENANCE_BYTES (32 B) = 2048 B of records,
+        // so a budget of a few bytes cannot admit them.
         const SAMPLES: usize = 64;
         let hour = 480_000u32;
         let created = i64::from(hour) * NS_PER_HOUR + 60_000_000_000;
@@ -25586,7 +25586,7 @@ pub(crate) mod tests {
         let store = Arc::new(MemoryStore::new());
         let entry = publish_l1_with_provenance(&store, 0, hour, created, METRIC, SAMPLES).await;
 
-        // A budget far below the 4096-byte provenance columns.
+        // A budget far below the 2048-byte provenance records.
         let small = Arc::new(ravel_memory::MemoryBudget::new(8));
         let catalog = Catalog::new(store.clone(), CatalogConfig::default())
             .expect("catalog")

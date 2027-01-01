@@ -54,13 +54,8 @@ async fn catalog_decode_cost_smoke() {
     let matched: Vec<u64> = report.cases.iter().map(|c| c.matched_series).collect();
     assert_eq!(matched, [0, 1, 34, 1, 0, 1, 1]);
     for case in &report.cases {
-        // The decode allocates at least the records it charges, 32 B a sample.
-        let records = if case.kind.decodes_provenance() {
-            32 * case.samples
-        } else {
-            0
-        };
-        assert!(case.cost.allocated_bytes.expect("counted") > records);
+        // The decode allocates at least the records it charges.
+        assert!(case.cost.allocated_bytes.expect("counted") > case.peak_charge_bytes);
         assert!(case.cost.min_ns > 0 && case.cost.min_ns <= case.cost.median_ns);
         assert_eq!(
             case.cost.minor_faults.is_some(),
@@ -137,6 +132,7 @@ async fn a_missing_or_doubled_figure_fails_the_check() {
             "flagged_samples",
             "series",
             "matched_series",
+            "peak_charge_bytes",
             "peak_charge_per_sample_bytes",
         ] {
             let mut edited = doc.clone();
@@ -160,23 +156,23 @@ async fn a_missing_or_doubled_figure_fails_the_check() {
     assert!(failures[0].starts_with("verdict is "), "{failures:?}");
 }
 
+/// Each case charges a 32 B record for each of the 132 samples of each series
+/// it matches, and the listing, with the one-series selector, charges none.
+///
 /// FLIPS: `CaseKind::decodes_provenance` returning `true` for the listing case
-/// charges it 96 B a sample.
+/// charges it the one-series case's 4,224 B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_control_case_builds_no_provenance() {
+async fn a_case_charges_the_records_of_the_series_it_matches() {
     let fixture = fixture().await;
     let charge = |kind| {
         measure_case(&fixture, PartSize::Full, kind, PROBE)
             .expect("case")
-            .peak_charge_per_sample()
+            .peak_charge_bytes
     };
-    let control = charge(CaseKind::ListingOneSeries);
-    let sample_read = charge(CaseKind::OneSeries);
-    assert!(control < 16.0, "case d charges {control} B a sample");
-    assert!(
-        sample_read >= 96.0,
-        "case b charges {sample_read} B a sample"
-    );
+    assert_eq!(charge(CaseKind::AbsentValue), 0);
+    assert_eq!(charge(CaseKind::OneSeries), 132 * 32);
+    assert_eq!(charge(CaseKind::WholeMetric), 34 * 132 * 32);
+    assert_eq!(charge(CaseKind::ListingOneSeries), 0);
 }
 
 /// FLIPS: a `verdict` that leaves out the quarter part returns `Holds` for the

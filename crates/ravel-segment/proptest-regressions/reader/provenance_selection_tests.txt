@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc eaf85c6d353a2fe0c3ed065a3ef4e4072794a774a13a6819d2bd2e31d0662106 # shrinks to runs = [(Run { samples: 1, flagged: true }, false), (Run { samples: 2, flagged: true }, true)], patterns = [Constant, Constant, Constant, Constant], bad = [(2, 5679021990236385770)], edits = [], base = 0
+cc 9dc0dd5262d0a8961563a8125b4b737570d687facaa22d1159030e210c90fed2 # shrinks to series = [("m", "a", [Run { samples: 1, flagged: true }]), ("n", "a", [Run { samples: 1, flagged: true }])], patterns = [Constant, Constant, Constant, Cycle], high = false, equals = [("__name__", "n")]
+cc c6febc8b655841f46840d80a278688a157e113ce4b7208ae48dae1dd339fc8d3 # shrinks to runs = [(Run { samples: 3, flagged: true }, false)], patterns = [Constant, Cycle, Cycle, Constant], bad = [(4, 2823436003238322570)], edits = [], base = 0

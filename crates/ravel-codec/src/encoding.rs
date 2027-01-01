@@ -349,6 +349,134 @@ pub fn decode_i64(enc: Enc, bytes: &[u8], count: usize) -> Result<Vec<i64>, Code
     }
 }
 
+/// Consecutive values of an i64 page, as [`stream_i64`] hands them over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum I64Chunk<'a> {
+    /// The same value `count` times; `count` is at least 1.
+    Repeat { value: i64, count: usize },
+    /// At least one value, in page order.
+    Values(&'a [i64]),
+}
+
+/// Values in the buffer [`stream_i64`] decodes into. A multiple of 8, so a
+/// bit-packed page's chunks each start on a byte boundary.
+const STREAM_VALUES: usize = 256;
+
+/// Decodes the `count` values [`decode_i64`] returns for the same arguments,
+/// handing them to `emit` in order instead of collecting them. A Constant page
+/// and each run of an RLE page come as [`I64Chunk::Repeat`], every other
+/// encoding as [`I64Chunk::Values`] slices of a buffer on the stack, so the
+/// memory used does not grow with `count`.
+///
+/// The result is the error `decode_i64` returns, if it returns one. `emit` may
+/// by then have been handed values that precede the defect, so a caller must
+/// not use what it was handed until this returns `Ok`.
+pub fn stream_i64(
+    enc: Enc,
+    bytes: &[u8],
+    count: usize,
+    mut emit: impl FnMut(I64Chunk<'_>),
+) -> Result<(), CodecError> {
+    match enc {
+        Enc::Constant => {
+            let mut pos = 0usize;
+            let value = get_ivarint(bytes, &mut pos)?;
+            expect_consumed(pos, bytes.len())?;
+            if count > 0 {
+                emit(I64Chunk::Repeat { value, count });
+            }
+            Ok(())
+        }
+        Enc::Rle => {
+            let pos = decode_rle(bytes, count, |value, count| {
+                emit(I64Chunk::Repeat { value, count });
+                Ok(())
+            })?;
+            expect_consumed(pos, bytes.len())
+        }
+        Enc::ForBitpack => {
+            let (min, bit_width, payload) = for_header(bytes, count)?;
+            let mut buf = [0i64; STREAM_VALUES];
+            let chunk_bytes = STREAM_VALUES / 8 * bit_width as usize;
+            let (mut left, mut at) = (count, 0usize);
+            while left > 0 {
+                let out = &mut buf[..left.min(STREAM_VALUES)];
+                unpack_for(&payload[at..], bit_width, min, out);
+                left -= out.len();
+                at += chunk_bytes;
+                emit(I64Chunk::Values(out));
+            }
+            Ok(())
+        }
+        Enc::Plain | Enc::DeltaZigzag | Enc::DoubleDelta => {
+            let pos = stream_varints(enc, bytes, count, emit)?;
+            expect_consumed(pos, bytes.len())
+        }
+        other => Err(not_integer(other)),
+    }
+}
+
+/// [`stream_i64`] for the three varint encodings; returns the position after
+/// the last value.
+///
+/// A count the page cannot hold needs no check of its own: every value takes
+/// at least one byte, so the read that runs off the end reports it.
+fn stream_varints(
+    enc: Enc,
+    bytes: &[u8],
+    count: usize,
+    mut emit: impl FnMut(I64Chunk<'_>),
+) -> Result<usize, CodecError> {
+    /// The most leading slots that carry state from one chunk to the next.
+    const CARRY: usize = 2;
+    let mut buf = [0i64; CARRY + STREAM_VALUES];
+    let mut pos = 0usize;
+    let mut left = count;
+    // `delta_sums` and `double_delta_sums` take a first value, and the latter
+    // a first delta, ahead of the stored deltas. Past the first chunk those
+    // are the last value before the chunk, or the last but one and the
+    // difference of the two.
+    let mut carry = 0usize;
+    while left > 0 {
+        let take = left.min(STREAM_VALUES);
+        let out = &mut buf[..carry + take];
+        let read = varints_into(bytes, &mut pos, &mut out[carry..]);
+        let done = carry
+            + match &read {
+                Ok(()) => take,
+                Err((done, _)) => *done,
+            };
+        // An overflow among the values read comes before the first unreadable
+        // varint, as in `decode_varints`.
+        match enc {
+            Enc::DeltaZigzag => delta_sums(&mut out[..done]),
+            Enc::DoubleDelta => double_delta_sums(&mut out[..done]),
+            _ => Ok(()),
+        }
+        .and(read)
+        .map_err(|(_, e)| e)?;
+        emit(I64Chunk::Values(&out[carry..]));
+        left -= take;
+        if left > 0 {
+            // A chunk with more after it is full, so both values exist.
+            let (before, last) = (out[out.len() - 2], out[out.len() - 1]);
+            match enc {
+                Enc::DeltaZigzag => {
+                    buf[0] = last;
+                    carry = 1;
+                }
+                Enc::DoubleDelta => {
+                    buf[0] = before;
+                    buf[1] = last.wrapping_sub(before);
+                    carry = 2;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(pos)
+}
+
 /// Decodes the present values of an i64 page straight into a block-length
 /// buffer.
 ///
@@ -515,8 +643,8 @@ fn decode_rle(
     let run_count = get_uvarint(bytes, &mut pos)?;
     let mut total: u64 = 0;
     for _ in 0..run_count {
-        let v = get_ivarint(bytes, &mut pos)?;
-        let run = get_uvarint(bytes, &mut pos)?;
+        let v = zigzag_decode(read_uvarint(bytes, &mut pos)?);
+        let run = read_uvarint(bytes, &mut pos)?;
         total = total
             .checked_add(run)
             .ok_or_else(|| CodecError::Corrupted("rle run overflow".into()))?;
@@ -532,6 +660,31 @@ fn decode_rle(
         return Err(CodecError::Corrupted("rle short of count".into()));
     }
     Ok(pos)
+}
+
+/// Reads one varint, decoding a canonical one of up to eight bytes from a
+/// single 8-byte load and leaving everything else, the last bytes of the page
+/// and errors included, to [`get_uvarint`].
+#[inline]
+fn read_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64, CodecError> {
+    if let Some(Ok(window)) = bytes.get(*pos..*pos + 8).map(<[u8; 8]>::try_from) {
+        let w = u64::from_le_bytes(window);
+        if w & 0x80 == 0 {
+            *pos += 1;
+            return Ok(w & 0x7f);
+        }
+        let stops = !w & STOP_BITS;
+        if stops != 0 {
+            let bits = stops.trailing_zeros() + 1;
+            let x = w & (u64::MAX >> (64 - bits));
+            // A zero last byte after the first is non-canonical.
+            if x >> (bits - 8) != 0 {
+                *pos += (bits / 8) as usize;
+                return Ok(compact_varint(x));
+            }
+        }
+    }
+    get_uvarint(bytes, pos)
 }
 
 /// Reads one zigzag varint, taking the one-byte form inline and leaving
@@ -735,6 +888,21 @@ fn unpack_for(buf: &[u8], bit_width: u32, min: i64, out: &mut [i64]) {
         (1u64 << bit_width) - 1
     };
     let mut i = 0usize;
+    if bit_width <= 8 {
+        // Eight values take `bit_width` bytes, so one 8-byte window holds them.
+        for group in out.as_chunks_mut::<8>().0 {
+            let byte = i / 8 * bit_width as usize;
+            let Some(Ok(window)) = buf.get(byte..byte + 8).map(<[u8; 8]>::try_from) else {
+                break;
+            };
+            let word = u64::from_le_bytes(window);
+            for (k, slot) in group.iter_mut().enumerate() {
+                let o = (word >> (k as u64 * w)) & mask;
+                *slot = base.wrapping_add(o) as i64;
+            }
+            i += 8;
+        }
+    }
     if bit_width <= 56 {
         // A value starts at most 7 bits into its first byte, so one
         // little-endian 8-byte window holds all of it.
@@ -1573,6 +1741,96 @@ mod bulk_decode_oracle {
         Ok(())
     }
 
+    /// What `stream_i64` hands over, in order, having checked the shape of
+    /// each chunk.
+    fn streamed(enc: Enc, bytes: &[u8], count: usize) -> Result<Vec<i64>, CodecError> {
+        let mut out = Vec::new();
+        stream_i64(enc, bytes, count, |chunk| match chunk {
+            I64Chunk::Repeat { value, count } => {
+                assert!(matches!(enc, Enc::Constant | Enc::Rle), "{enc:?}");
+                assert!(count > 0);
+                out.resize(out.len() + count, value);
+            }
+            I64Chunk::Values(values) => {
+                assert!(!matches!(enc, Enc::Constant | Enc::Rle), "{enc:?}");
+                assert!((1..=STREAM_VALUES).contains(&values.len()));
+                out.extend_from_slice(values);
+            }
+        })?;
+        Ok(out)
+    }
+
+    fn same_stream(enc: Enc, bytes: &[u8], count: usize) -> Result<(), TestCaseError> {
+        same(
+            "stream_i64",
+            streamed(enc, bytes, count),
+            decode_i64(enc, bytes, count),
+        )
+    }
+
+    /// A delta sum that overflows in a later chunk is reported ahead of the
+    /// unreadable varint after it, and the unreadable varint when nothing
+    /// before it overflows, at every position around the chunk bounds.
+    #[test]
+    fn a_later_chunks_overflow_is_reported_before_the_varint_error_after_it() {
+        for enc in [Enc::DeltaZigzag, Enc::DoubleDelta] {
+            for bad in [2, 255, 256, 257, 258, 511, 512, 513, 600] {
+                let mut page = enc_constant_i64(i64::MAX - 1);
+                for i in 1..bad {
+                    page.extend(enc_constant_i64(i64::from(i == 1 && bad % 2 == 0)));
+                }
+                let short = streamed(enc, &page, bad + 40);
+                assert_eq!(
+                    short.expect_err("the page ends early").to_string(),
+                    decode_i64(enc, &page, bad + 40)
+                        .expect_err("the page ends early")
+                        .to_string()
+                );
+                page.extend(enc_constant_i64(2));
+                page.extend([0x80; 3]);
+                let both = streamed(enc, &page, bad + 40).expect_err("two defects");
+                assert!(both.to_string().contains("overflow"), "{both}");
+                assert_eq!(
+                    both.to_string(),
+                    decode_i64(enc, &page, bad + 40)
+                        .expect_err("two defects")
+                        .to_string()
+                );
+            }
+        }
+    }
+
+    /// A count the page does not hold is refused as `decode_i64` refuses it, up
+    /// to `usize::MAX`. A Constant page holds any count, as one chunk.
+    #[test]
+    fn a_count_past_the_payload_is_refused_as_decode_i64_does() {
+        let vals: Vec<i64> = (0..700).collect();
+        for count in [701, 1 << 40, usize::MAX] {
+            for (enc, page) in pages(&vals) {
+                if matches!(enc, Enc::Constant) {
+                    continue;
+                }
+                assert_eq!(
+                    streamed(enc, &page, count)
+                        .expect_err("count too large")
+                        .to_string(),
+                    decode_i64(enc, &page, count)
+                        .expect_err("count too large")
+                        .to_string(),
+                    "{enc:?} {count}"
+                );
+            }
+        }
+        let mut seen = Vec::new();
+        let page = enc_constant_i64(-9);
+        stream_i64(Enc::Constant, &page, usize::MAX, |chunk| match chunk {
+            I64Chunk::Repeat { value, count } => seen.push((value, count)),
+            I64Chunk::Values(_) => panic!("a Constant page is a repeat"),
+        })
+        .expect("a Constant page holds any count");
+        assert_eq!(seen, [(-9, usize::MAX)]);
+    }
+
     /// `count` present rows spread over `count + absent` rows, laid out by
     /// `layout`, with junk in the bitmap's padding bits.
     fn presence(count: usize, absent: usize, layout: &[bool], pad: u8) -> (Vec<u8>, usize) {
@@ -1681,6 +1939,30 @@ mod bulk_decode_oracle {
             }
         }
 
+        /// `stream_i64` hands over the values `decode_i64` returns, or fails
+        /// with its error, on valid, mutated, truncated, extended and
+        /// relabelled pages of every encoding, at the page's own count and at
+        /// others. The values are long enough to fill its buffer several times.
+        #[test]
+        fn streamed_i64_matches_decode_i64(
+            parts in proptest::collection::vec(values(), 0..6),
+            m in proptest::option::of(mutation()),
+            relabel in proptest::option::of(1u8..=13),
+            count_shift in prop_oneof![Just(0i64), -3i64..=3, -600i64..3000],
+            junk in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let vals = parts.concat();
+            let count = vals.len().saturating_add_signed(count_shift as isize);
+            for (enc, page) in pages(&vals) {
+                same_stream(enc, &page, vals.len())?;
+                let bytes = m.as_ref().map_or_else(|| page.clone(), |m| mutate(&page, m));
+                same_stream(enc, &bytes, vals.len())?;
+                let enc = relabel.map_or(Ok(enc), Enc::from_u8).expect("tag in range");
+                same_stream(enc, &bytes, count)?;
+                same_stream(enc, &junk, count)?;
+            }
+        }
+
         #[test]
         fn bulk_matches_oracle_on_arbitrary_bytes(
             tag in 1u8..=13,
@@ -1729,6 +2011,7 @@ mod tests {
                     decode_i64(enc, bytes, 0).map(|_| ()),
                     "not an integer codec",
                 );
+                is_refusal(stream_i64(enc, bytes, 0, |_| ()), "not an integer codec");
                 is_refusal(
                     decode_strings(enc, bytes, 0).map(|_| ()),
                     "not a string codec",

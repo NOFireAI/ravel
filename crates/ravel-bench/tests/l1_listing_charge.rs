@@ -57,11 +57,11 @@ async fn small_caps_report_every_figure_once_inside_its_band() {
         assert!(figures.full_parts >= 2, "cap {cap}");
         let sample_peak = figures.sample_search.succeeds_at;
         let listing_peak = figures.listing_search.succeeds_at;
-        // 64 B of decoded provenance columns and a 32 B `SampleProvenance`
-        // for every sample: the part carries per-sample provenance.
+        // A 32 B `SampleProvenance` for every sample: the part carries
+        // per-sample provenance.
         assert!(
-            figures.sample_search.refused_at >= 96 * figures.shape.samples,
-            "cap {cap}: the largest refused sample-read budget, {} B, is below 96 B for each \
+            figures.sample_search.refused_at >= 32 * figures.shape.samples,
+            "cap {cap}: the largest refused sample-read budget, {} B, is below 32 B for each \
              of {} samples",
             figures.sample_search.refused_at,
             figures.shape.samples
@@ -103,13 +103,13 @@ async fn small_caps_report_every_figure_once_inside_its_band() {
             "cap {cap}: the sample read must be refused 1 % below the reported peak \
              {sample_peak} B"
         );
-        // The issue's formula leaves out the bytes the GETs hold, so a budget
+        // The decode's own charge leaves out the bytes the GETs hold, so a budget
         // of exactly that figure is refused, while the sample-read bound is not.
         assert!(
             !sample_read_succeeds(store, part, series, upper_bound(&shape))
                 .await
                 .expect("read"),
-            "cap {cap}: a budget of the (64 + 32) * samples + catalog formula must be refused"
+            "cap {cap}: a budget of the 32 * samples + catalog formula must be refused"
         );
         assert!(
             sample_read_succeeds(store, part, series, sample_read_bound(&shape))
@@ -205,7 +205,7 @@ async fn listing_peak_is_the_held_fetch_and_catalog_bytes_through_resolve_series
 
 /// The sample-read path's peak, to the byte, on the same one-part bucket: the
 /// bench's sample read (`sample_read_succeeds`) first succeeds at exactly
-/// [`sample_read_bound`], the listing's charge plus 96 B of provenance for
+/// [`sample_read_bound`], the listing's charge plus 32 B of provenance for
 /// every sample, and `SegmentFetcher::fetch_series` called directly succeeds
 /// there and is refused one byte below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -225,8 +225,8 @@ async fn sample_read_peak_adds_the_provenance_through_fetch_series() {
     )
     .await;
     assert_eq!(peak, sample_read_bound(&shape));
-    assert_eq!(peak, listing_charge(&shape) + 96 * 230_400);
-    assert_eq!(peak, 22_429_937);
+    assert_eq!(peak, listing_charge(&shape) + 32 * 230_400);
+    assert_eq!(peak, 7_684_337);
     for (limit, expected) in [(peak, Some(series as usize)), (peak - 1, None)] {
         assert_eq!(
             fetcher_sample_read(store, part, limit)
@@ -240,7 +240,7 @@ async fn sample_read_peak_adds_the_provenance_through_fetch_series() {
 
 /// On one part, the listing's peak is at most a twentieth of the sample
 /// read's, each found by the bench's own search. Measured: 311,537 B against
-/// 22,429,937 B, a 72x gap.
+/// 7,684,337 B, 24.7 times as much.
 ///
 /// FLIPS: reverting #4433 (`CatalogUse::Samples` in
 /// `list_series_phase_accounted`, or the cherry-picked commit as a whole)
@@ -440,7 +440,7 @@ where
 
 /// `held_fetch_bound` equals, to the byte, what the fetcher holds on a real
 /// part on each side of the whole-object threshold: the sample read's exact
-/// threshold minus the `(64 + 32) * samples + catalog` formula. At 72 h of
+/// threshold minus the `32 * samples + catalog` formula. At 72 h of
 /// history the compactor's one-series overshoot closes the first part of a
 /// 256 KiB cap above 512 KiB (853,172 B, measured 2026-11-17), where the open
 /// GET holds only the 64 KiB footer tail plus the catalog run; the last part
@@ -578,11 +578,11 @@ fn only_band_failure(failures: &[String], cap: u64, path: &str, wrong: f64, band
     );
 }
 
-/// The sample-read peak-per-sample band fails when the full 96 B of per-sample
-/// provenance is not charged, or is charged twice. The old [1, 200] B band
-/// admitted both. The wrong figures are the real run's own figure, and the
-/// default caps' measured 97.03 and 98.30 B, with the 64 B of columns dropped
-/// (the 32 B record only) or with another 96 B on top.
+/// The sample-read peak-per-sample band fails when the 32 B record of every
+/// sample is not charged, is charged twice, or is charged beside 64 B of
+/// decoded columns. The wrong figures are the real run's own figure, and the
+/// default caps' measured 33.03 and 34.30 B, with the record dropped, or with
+/// another 32 or 64 B on top.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sample_peak_per_sample_band_rejects_missing_and_doubled_provenance() {
     let caps = [CAPS[0]];
@@ -593,12 +593,12 @@ async fn sample_peak_per_sample_band_rejects_missing_and_doubled_provenance() {
     let real = report.caps[0].sample_peak_per_sample();
 
     let key = "sample_peak_per_sample_bytes";
-    for measured in [real, 97.03, 98.30] {
+    for measured in [real, 33.03, 34.30] {
         check_with(&json, &caps, key, measured.into())
             .expect("a measured figure is inside the band");
-        for wrong in [measured - 64.0, measured + 96.0] {
+        for wrong in [measured - 32.0, measured + 32.0, measured + 64.0] {
             let failures = check_with(&json, &caps, key, wrong.into()).expect_err("outside");
-            only_band_failure(&failures, caps[0], "sample-read", wrong, "[96, 130]");
+            only_band_failure(&failures, caps[0], "sample-read", wrong, "[32, 60]");
         }
     }
 }

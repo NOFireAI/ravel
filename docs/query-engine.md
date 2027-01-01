@@ -2531,17 +2531,32 @@ readable. On the 4096-series fixture the two differ by an order of magnitude:
 merged from several inputs carries the per-sample provenance extension
 (ADR-0092 decision 1): four `encode_i64` columns over every flagged sample.
 They store a run-wide constant in a few bytes, so no section figure covers what
-they decode to: up to 64 bytes of decoded columns per sample (16 per column,
-since an RLE column's buffer grows by doubling) and one 32-byte
-`SampleProvenance` per sample, for every sample in the object whatever the
-matchers select. The catalog decode admits both figures to the budget through
-`ravel_segment::CatalogCharge` before it allocates them, releases the columns
-once they are freed, and keeps admitted only the provenance of the entries it
-returns, which it moves out of the decoded columns rather than copying. A
-whole SERIES_META section holds every sample's provenance at once while it
-decodes; a chunked catalog holds one frame's beyond what its result keeps. A
-budget that cannot hold them refuses the decode with the same typed
-`FetchMemoryExhausted` before the columns are decoded
+they decode to. The catalog decode admits that to the budget through
+`ravel_segment::CatalogCharge` before it allocates it, and what stays admitted
+when it returns is the provenance of the entries it returns. How much it
+decodes depends on the form of the catalog:
+
+- **Whole SERIES_META** (a segment of fewer than 4,096 series). When every
+  matcher is a non-empty equality, the decoder finds the matching series before
+  it reads the columns. It then reads each column once, a few values at a time,
+  checks every value of every flagged run, and builds one 32-byte
+  `SampleProvenance` for each sample of a matching series' flagged runs. That
+  is all it admits: a selector that matches nothing in the segment admits
+  nothing. With any other matcher it builds the records of every series and the
+  matchers run afterwards, so it admits 32 bytes for every flagged sample of the
+  segment.
+- **Chunked SERIES_META_CHUNKS.** When an equality names a label or a value the
+  segment's dictionary does not hold, the decoder returns before it reads a
+  frame. Otherwise it builds the provenance of every flagged sample of each
+  frame, whichever series match, through arrays of the four columns. It admits
+  64 bytes of decoded columns per sample (16 per column, since an RLE column's
+  buffer grows by doubling) and one 32-byte record, releases both once the frame
+  is done, and holds one frame's beyond what its result keeps.
+
+The CPU time of the whole-section decode still grows with the samples of the
+segment, since it reads the columns to their end. A budget that cannot hold what
+a decode admits refuses it with the same typed `FetchMemoryExhausted` before the
+columns are decoded
 (`crates/ravel-query/tests/l1_read_memory.rs`).
 
 A series listing does not decode them. Its catalog decode
@@ -2559,7 +2574,8 @@ then what it fetches plus the inflated catalog sections, and what still grows
 with samples is stored bytes: the encoded columns inside the inflated
 SERIES_META, and the page bytes of an object small enough to be fetched whole.
 On a 288,000-sample L1 object of 19,474 bytes that is 324,364 bytes, about 1.13
-per sample, where the decode with provenance charges 27,972,364
+per sample, where a decode that returns all 200 series with their provenance
+charges 9,540,364 and one that returns one series of 1,440 samples 370,444
 (`crates/ravel-query/tests/listing_skips_provenance.rs`). Every other catalog
 decode, the PromQL and SQL sample paths and `fetch_series` among them, decodes
 and charges provenance as above.

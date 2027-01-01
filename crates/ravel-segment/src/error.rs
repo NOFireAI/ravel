@@ -295,6 +295,12 @@ pub enum SegmentError {
     /// the caller holds the reason.
     #[error("catalog decode refused by its memory charge")]
     CatalogChargeRefused,
+    /// A catalog entry was about to be built from a run whose per-sample
+    /// provenance the decode checked but did not keep. Not a property of the
+    /// object: a defect in the decoder, reported instead of handing out the
+    /// run's samples with the wrong dedup keys.
+    #[error("internal invariant violated: per-sample provenance was not kept for a returned run")]
+    ProvenanceNotKept,
 
     // --- RSEG v7 page codecs (ADR-0092 decision 6, issue #312): VAL_ALP,
     // VAL_GCD_DELTA_FOR, and TS_GCD_I64 decode. A corrupt or truncated page
