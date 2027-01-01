@@ -33,8 +33,10 @@ comments of 2026-12-30 on issue #5567 (8205447380, corrected by 8234207934).
 Marks in every table. **measured 2026-12-27** is a figure from run R2,
 sub-batch ssd 1 (issue #5329, comment 8118715794), recomputed from the five
 servers' logs and raw metric samples. **predicted** names a model or
-arithmetic; of these, only today's figures of the fixtures that task 2 names
-have been checked against a build (issue #5967).
+arithmetic; of these, only some fixture figures have been checked against a
+build: today's figures of the fixtures that task 2 names (issue #5967), and
+the refund-by-piece figures of T1, T1b and T4 with today's figures of T4
+(issue #5977).
 **predicted: chosen** is a threshold that was picked, with no measurement and
 no model behind it. **rebuilt** is a figure computed from the logs for a
 moment between two scrapes, which no sample shows. Where a model gives a
@@ -561,11 +563,10 @@ three routers and the flag can turn it on for them, but their default stays
 full ceiling of metric points is 154 MiB over the reserve on a 4 GiB host
 and 410 MiB over on a 2 GiB host (`docs/ingest.md:2095-2098`), and with a
 refund by piece a partial fault reaches that state where today only a full
-outage does. On their hand-back paths the charge handling was read and
-whether an allocation is shared across targets was not ("Why it is safe").
-A follow-up ADR moves them, and its gate is a fault cell and a memory cell
-on a metrics generator at a stated rate. Whether they move at all is the
-owner's (owner decision 6).
+outage does. Their hand-back paths share no allocation across targets ("Why
+it is safe"). A follow-up ADR moves them, and its gate is a fault cell and a
+memory cell on a metrics generator at a stated rate. Whether they move at all
+is the owner's (owner decision 6).
 
 Gates. Each has its expected result posted on issue #5567 before the run.
 
@@ -1161,9 +1162,11 @@ is.
   `crates/ravel-ingest/src/span_router.rs:650`). On the hand-back paths of
   metrics and spans every charge is cloned to each target
   (`crates/ravel-ingest/src/shard.rs:2256`,
-  `crates/ravel-ingest/src/span_shard.rs:1293`), as on logs. Whether an
-  allocation is shared across targets there was not read; that reading is a
-  precondition of the task that builds the split.
+  `crates/ravel-ingest/src/span_shard.rs:1293`), as on logs. No allocation
+  is shared across targets there. In `hand_back` of `shard.rs` the points of
+  one series share one label set, and a series has one target. In `hand_back`
+  of `span_shard.rs` the spans are moved, and a `NormalizedSpan` owns its
+  fields.
 - The worst case does not move. A full outage fills the ceiling with rows
   that are not stored today. After the change a partial fault can do the
   same, where today part of a full gauge is charge for rows already freed.
@@ -1528,7 +1531,8 @@ describe. Each task's issue, opened when the task starts, has its crates,
 files, dependencies and risks, and the full text of an acceptance test that
 the table only names.
 Tasks 1a, 2, 8b, 9a and 13 have landed (#5692, #5967, #5693, #5694, #5695).
-Test A2t of task 2 passed.
+Test A2t of task 2 passed. The first half of task 3 has landed (#5977): the
+refund rule without the server flag. No shipped process sets the new rule.
 
 | # | Task | Acceptance tests |
 |---|---|---|
@@ -1536,7 +1540,7 @@ Test A2t of task 2 passed.
 | 1a | A histogram for each store request, and the `store request slow` line | E1 |
 | 1b | The flush request counter, `flush upload slow` and `flush committed` | E2, E2b, E3 |
 | 2 | Test double and driver on a paused runtime, and the baselines that need the code as it is today | T0; A2t; the "today" rows of T1, T1b, C2, C2a, C3 and the PUT call counts of C5 at 8 and at 16 permits, recorded in the pull request |
-| 3 | `split`, the five charge sites, `budget_refund` (`Request` on every router), the hidden flag. Starts only when A2t has passed | A1, A2, A3, A4, T3, T1, T1b, T4 |
+| 3 | `split`, the five charge sites, `budget_refund` (`Request` on every router), the hidden flag. Starts only when A2t has passed. Lands in two pull requests: the rule, then the flag | A1, A2, A3, A4, T3, T1, T1b, T4 |
 | 4 | Permits resolved for logs and for the other signals, `--max-inflight-flushes-logs` (logs default still 8), the startup line with the hold override and bounds, the two WARN cases of decision 1 | B1 |
 | 5 | Fixtures for the pair of decisions and for what is not claimed | C2, C2a, C2a8, C3, C4, C5 |
 | 6 | Fast-failure and no-answer fixtures: no flush is abandoned at either permit count, and the PUT calls are counted. The ride-out itself is already pinned by the tests of PR #5678 | FF0, FF1, FF2 |
@@ -1645,16 +1649,13 @@ The other fixtures store the object after the hold.
 - What a query that carries the commit's own token does with a commit record
   whose data object is absent. A code read on issue #5747 covers the other
   readers, with no test behind it.
-- On the hand-back paths of metrics and spans, whether an allocation is
-  shared across targets.
 - Whether the server writes a log line for a refusal on every transport
   today. No log call was found at the refusal sites that were searched.
 
-- The fixture figures for the refund by piece and for 16 permits. Only T1 was
-  read once under a refund by piece, on a throwaway build: 0 refused, peak
-  294 MiB, as predicted. The figures for today's code are checked, except
-  those of C4 and T4; the pull request of issue #5967 has them beside the
-  predicted ones.
+- Some fixture figures. Not checked against a build are those for 16 permits,
+  other than today's C5 run; those of C4; and those of C2, C2a, C2a8, C3 and
+  C5 under the refund by piece. The pull requests of issues #5967 and #5977
+  have the checked figures beside the predicted ones.
 
 ## Reported, not changed
 
