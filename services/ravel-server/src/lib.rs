@@ -2235,7 +2235,14 @@ impl Running {
             // still complete the write.
             if let Some(pipeline) = audit_pipeline {
                 match tokio::time::timeout(audit_drain_timeout, pipeline.shutdown()).await {
-                    Ok(result) => result?,
+                    // Logged here too: an overrun of the metadata flush beside
+                    // this drain discards the returned error.
+                    Ok(result) => result.inspect_err(|error| {
+                        tracing::error!(
+                            %error,
+                            "query-audit drain failed; records still buffered may not be durable"
+                        );
+                    })?,
                     Err(_) => tracing::warn!(
                         timeout_ms = audit_drain_timeout.as_millis(),
                         "query-audit drain did not finish within its bound; shutting down without \
@@ -2246,8 +2253,8 @@ impl Running {
 
             Ok(())
         };
-        // `join!` and not `try_join!`: an error of the audit drain is returned,
-        // and does not cancel a metadata flush in progress.
+        // `join!` and not `try_join!`: an error of the audit drain does not
+        // cancel a metadata flush in progress, and is returned once that ends.
         let drain = async move { tokio::join!(drain, metadata_flush).0 };
 
         let (outcome, (), ()): (
@@ -2296,10 +2303,11 @@ impl Running {
 ///
 /// Three failures can be live at once, so they are ranked rather than raced. An
 /// overrun outranks both others: the drain was cut off, so nothing after that
-/// point ran at all. Below it, a `drain_err` (today only the query-audit
-/// pipeline's own drain) outranks a captured
-/// listener error, because a listener error is deliberately parked and surfaced
-/// only after the drain has run, never in place of it.
+/// point ran at all. `shutdown` has no `drain_err` to pass then, and logs the
+/// error of an audit drain that failed before the overrun where it occurs. Below
+/// it, a `drain_err` (today only the query-audit pipeline's own drain) outranks
+/// a captured listener error, because a listener error is deliberately parked
+/// and surfaced only after the drain has run, never in place of it.
 ///
 /// The lower-ranked error is not dropped, and the ranking has to survive into
 /// the rendering an operator actually reads. anyhow's `Display` for a context

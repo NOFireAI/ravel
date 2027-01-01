@@ -128,7 +128,8 @@ shutdown](operations/deployment.md#graceful-shutdown) says what an alert rule
 does then.
 
 - The write is one object PUT plus one commit record for each tenant in the
-  batch, one tenant after the other. Each PUT has at most three attempts.
+  batch, one tenant after the other. The server tries each PUT at most three
+  times. Retries that the object-store client makes inside a try come on top.
 - If `--audit-max-age` plus five seconds passes first, the drain is given up. A
   warning says that the buffered records are possibly not durable, and the
   shutdown goes on without them.

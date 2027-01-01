@@ -7,7 +7,7 @@
 //! servers, the bucket and tokio's timers share one [`SteppedClock`], and
 //! [`elapse`] moves tokio's timers alone, which is what the shutdown deadlines
 //! run on, so no assertion depends on how fast the host is. Each test reads the
-//! log of its own thread. The overrun counter is process-wide: the one test that
+//! log of its own thread. The overrun counter is process-wide: each test that
 //! overruns `--shutdown-timeout` holds [`OVERRUNS`] for writing, and each test
 //! that asserts the counter stands still holds it for reading.
 
@@ -735,25 +735,55 @@ impl ObjectStoreBackend for PanicsOnAudit {
     }
 }
 
-#[tokio::test]
-async fn an_error_of_the_audit_drain_is_returned_after_the_metadata_flush() {
-    let (bucket, clock, store) = bucket().await;
+/// Stop a server whose audit pipeline has failed while its metadata flush is
+/// held, and return once the log has the error, with the flush still held.
+async fn stop_with_a_failed_audit_drain(
+    (_, clock, store): &(Arc<MemoryStore>, SteppedClock, Store),
+    log: &CapturedLog,
+) -> (JoinHandle<anyhow::Result<()>>, GateHandle) {
     let panics = Arc::new(PanicsOnAudit(store.clone()));
-    let a = start(config(&clock, false), &panics).await;
-    registry_current(&clock, &[&a]).await;
+    let a = start(config(clock, false), &panics).await;
+    registry_current(clock, &[&a]).await;
     let service = a.query_service.clone().expect("a query service");
     assert!(!query(service, &tenant()).await, "its audit record is lost");
-    let gate = hold_metadata(&store);
+    let gate = hold_metadata(store);
     observe_family(a.metadata_sink.as_ref().expect("a sink"));
 
     let stopping = begin_stop(a).await;
     wait_held(&gate, "the metadata flush").await;
+    let failed = "query-audit drain failed";
+    wait_until("the audit drain to fail", || !log.lines(failed).is_empty()).await;
+    let lines = log.lines(failed);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains("audit flush task panicked"), "{lines:#?}");
     settle().await;
     assert!(!stopping.is_finished(), "the error does not end the flush");
+    (stopping, gate)
+}
 
+#[tokio::test]
+async fn an_error_of_the_audit_drain_is_returned_after_the_metadata_flush() {
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let world = bucket().await;
+    let (stopping, gate) = stop_with_a_failed_audit_drain(&world, &log).await;
     release(&gate);
     let outcome = stopping.await.expect("the shutdown does not panic");
     let err = outcome.expect_err("the audit drain failed").to_string();
     assert!(err.contains("audit flush task panicked"), "{err}");
-    assert!(family_stored(&bucket).await);
+    assert!(family_stored(&world.0).await);
+}
+
+/// The overrun is the error returned, so the log alone has the other one.
+#[tokio::test]
+async fn an_overrun_of_the_metadata_flush_leaves_the_audit_error_in_the_log() {
+    let _overrun = OVERRUNS.write().await;
+    let log = CapturedLog::default();
+    let _guard = log.install();
+    let world = bucket().await;
+    let (stopping, _gate) = stop_with_a_failed_audit_drain(&world, &log).await;
+    elapse(SHUTDOWN_TIMEOUT).await;
+    let outcome = stopping.await.expect("the shutdown does not panic");
+    let err = outcome.expect_err("an overrun").to_string();
+    assert!(err.contains("exceeded --shutdown-timeout"), "{err}");
 }
