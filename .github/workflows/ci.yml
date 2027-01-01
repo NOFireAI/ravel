@@ -985,9 +985,10 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    # Slowest leg (metricsbench) took 10.8 to 16.9 minutes as a step of the
-    # old job, over 19 runs on 2026-11-21.
-    # budget: p90 17 min on 2026-11-21
+    # Slowest leg (metricsbench-1) took 10.5 minutes in its first run, and
+    # metricsbench-2 took 8.3. The p90 is an estimate for metricsbench-1: its
+    # share of the p90 of the two as one leg, 26 minutes over 22 runs.
+    # budget: p90 15 min on 2027-01-01
     timeout-minutes: 30
     strategy:
       # fail-fast would report the other legs as cancelled.
