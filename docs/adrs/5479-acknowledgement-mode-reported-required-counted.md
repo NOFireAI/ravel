@@ -192,7 +192,9 @@ workflow, and that workflow's run is the task's evidence.
 A PromQL request refused for partial coverage is audited today with status
 `ok` (issue #5471). The audit record takes the status the caller received.
 This is the same rule as decision 2 applied to the read path: what Ravel
-reports about a request matches what the request got.
+reports about a request matches what the request got. (Built: see the
+audit status correction below. "Today" in this section is the state before
+it.)
 
 Four gates have the audit-before-gate order today, and all four change:
 
@@ -272,6 +274,7 @@ Final ids and sub-issues are set after approval. Every task that edits
 `services/ravel-server` lands alone, in the order shown, because those
 tasks share `config.rs` and `metrics.rs` with the tasks of epic #5329.
 A3 is built as four tasks: see the lost-row correction below.
+A5's tests have other names: see the audit status correction below.
 
 | ID | Title | Crates | Acceptance test | Risk |
 |---|---|---|---|---|
@@ -470,3 +473,19 @@ service with these differences:
   random audit key.
 
 The two legs and what they must show are as decision 6 states them.
+
+## Correction (2027-01-01): the audit status correction, decision 7 is built (#5471)
+
+<!-- amendment-applies: sections="7. An audit record states what the caller received|Task decomposition" pointer="audit status correction" -->
+
+This is the audit status correction. Decision 7 is built at its four gates
+(commits `310abe296` for analytics and `01894589f` for the other three). The
+partial-coverage gate is decided before the record is written, and a refused
+request is recorded with `query.status` `error`.
+
+Task A5's table row names a test that was not written. These two cover it:
+
+| Gate | Test |
+|---|---|
+| instant query, range query, labels, label values and series | `an_unconsented_partial_answer_is_recorded_refused` in `crates/ravel-query/tests/query_audit_receipts.rs` |
+| analytics | `a_partial_answer_is_recorded_as_refused_or_served` in `services/ravel-server/tests/analytics_endpoint.rs` |
