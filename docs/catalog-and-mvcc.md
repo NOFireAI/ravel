@@ -3722,7 +3722,11 @@ compaction or rewrite record's `inputs` is folded into an L1 segment and dropped
 from the snapshot, yet its commit record stays on the store until a later sweep,
 so a superseded L0 record is excluded from the ground truth rather than reported
 missing. The identity in its key decides that, so the check sends no GET for it
-and does not notice that it is unreadable or corrupt. Level-1 entries are
+and does not notice that it is unreadable or corrupt. Compaction and rewrite
+records are read only for an hour that still lists a sealed commit record, since
+the fold applies a record to its own hour alone; once a sweep has deleted an
+hour's commit records, the check no longer verifies the `input_set_hash` of that
+hour's compaction records. Level-1 entries are
 counted but not diffed, since they have no L0 commit record to match.
 
 A part header also carries `count_indexes` (`SnapshotPartHeader` field 9,
