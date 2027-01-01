@@ -1077,7 +1077,12 @@ the command without `--maintain-key-file` to see such a server, unverified.
 runs the maintenance loop is under `maintain_workers` instead. So a deployment of
 `--mode all` servers normally has no gateway record. The section is then `ok` and
 says `no gateway records`, and the exit code is not affected. A gateway owns no
-unit.
+maintenance unit.
+
+A gateway that runs and is not listed has no record in the bucket. Either it runs
+a release that writes none, or its write fails, for example because its storage
+role may not PUT under `sys/gateway/workers/`. A failed write is a warning in the
+gateway's log.
 
 The states, the liveness window and the fields mean the same as for a worker.
 `started`, `version`, `mode` and `advertised_address` come from the information
@@ -1095,8 +1100,8 @@ with a key, such a record is a `missing_mac` reject once it is read.
 An unverified gateway row is a claim and not a fact. Any holder of the gateway
 storage role can write one, on every bucket:
 
-- Without the key, or on a bucket that has none, nothing is checked. Each record
-  that decodes is a row with `verified=false`.
+- Without the key nothing is checked, and a bucket that has no key can only be
+  read this way. Each record that decodes is a row with `verified=false`.
 - With the right key, a record whose information block does not decode or has
   another version can still be a row with `verified=false` and
   `info_rejected=true`, because the command has nothing to check its MAC against.

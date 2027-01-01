@@ -3151,7 +3151,8 @@ fn the_binary_reports_a_chosen_store_on_stdout() {
         "\nmaintain_workers: ok\n  key_source=none\n",
         "\nquery_workers: ok\n",
         "\ngateways: ok\n  no gateway records: a process that runs the maintenance loop, as \
-         --mode all does by default, writes none\n\n",
+         --mode all does by default, writes none\n  a running gateway with no record is of an \
+         earlier release or cannot write it: see its log\n\n",
         "\nclaims: ok\n  no claims read\n",
         "  no worker records\n",
     ] {
@@ -3354,22 +3355,21 @@ fn the_binary_reports_the_other_sections_when_sys_tenancy_is_refused() {
 /// without `--tenant`, and costs no request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_binary_verifies_gateway_records_with_the_tenant_hash_key_file() {
-    // The binary judges liveness by the wall clock.
-    let now = ravel_cli::now_ns().expect("clock");
+    // The binary judges age by the wall clock. A drained record has no age, and
+    // a modification time in the future is always fetched, so the time the
+    // three runs take does not matter.
     let store = MemoryStore::new();
     gateway(1, Some(9), "gateway-1:4320")
-        .write_heartbeat(&store, now)
+        .mark_drained(&store)
         .await
-        .expect("write a heartbeat");
+        .expect("write the drained stamp");
     let key = gateway_worker_key(&id(1));
     let got = store.get(&key, GetRange::Full).await.expect("read it back");
     let record = got.data.to_vec();
-    let modified = humantime::format_rfc3339_millis(
-        std::time::UNIX_EPOCH + Duration::from_nanos(u64::try_from(now).expect("after 1970")),
-    );
     let listing = format!(
         "<ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>\
-         <Key>{key}</Key><LastModified>{modified}</LastModified><ETag>\"scripted\"</ETag>\
+         <Key>{key}</Key><LastModified>2200-01-01T00:00:00.000Z</LastModified>\
+         <ETag>\"scripted\"</ETag>\
          <Size>{}</Size></Contents></ListBucketResult>",
         record.len()
     );
@@ -3410,7 +3410,7 @@ async fn the_binary_verifies_gateway_records_with_the_tenant_hash_key_file() {
             Some(verified) => {
                 assert_eq!(
                     rows,
-                    [(id(1), GatewayState::Live, verified, Some("0.42.0"))]
+                    [(id(1), GatewayState::Drained, verified, Some("0.42.0"))]
                 );
                 assert_eq!(gateways.rejects, []);
             }

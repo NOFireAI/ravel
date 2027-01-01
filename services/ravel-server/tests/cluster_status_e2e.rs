@@ -1001,6 +1001,8 @@ async fn every_mode_says_that_only_the_admin_role_reads_the_gateway_records() {
         let probe = Probe::new(memory.clone());
         let mut config = clocked(&clock, mode, key(1));
         config.maintain.enabled = maintains;
+        // A maintenance pass lists the gateway prefix to reap dead records.
+        config.maintain.interval = Duration::from_secs(86_400);
         config.store_probe_interval = Duration::from_secs(3_600);
         if mode == Mode::Query {
             config.distrib = Some(distrib_settings());
