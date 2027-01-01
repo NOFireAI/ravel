@@ -347,7 +347,7 @@ pub fn partitions_json(stats: &SqlStats) -> Json {
 /// measured nothing.
 pub fn pruning_json(stats: &SqlStats) -> Json {
     let wanted = &stats.wanted_bytes;
-    json!({
+    let mut rendered = json!({
         "segments": stats.segments,
         "segmentsPrunedByStats": stats.segments_pruned_by_stats,
         "segmentsAnsweredFromStamp": stats.segments_answered_from_stamp,
@@ -390,7 +390,18 @@ pub fn pruning_json(stats: &SqlStats) -> Json {
         "strCellsValidated": stats.str_cells_validated,
         "rowpathBatches": stats.rowpath_batches,
         "columnarBatches": stats.columnar_batches,
-    })
+    });
+    // Outside the macro, which is at its recursion limit.
+    if let Json::Object(fields) = &mut rendered {
+        let fallback = &stats.body_path_fallback;
+        fields.insert("bodyPathFallbackObjects".into(), fallback.objects.into());
+        fields.insert("bodyPathFallbackRows".into(), fallback.rows.into());
+        fields.insert(
+            "bodyPathFallbackBodyBytes".into(),
+            fallback.body_bytes.into(),
+        );
+    }
+    rendered
 }
 
 /// One entry per signal table the statement read, in the order given
@@ -1307,6 +1318,11 @@ mod tests {
             blocks_predicate_dropped: 17,
             rows_predicate_evaluated: 19,
             contains_cells_tested: 31,
+            body_path_fallback: crate::BodyPathFallbackStats {
+                objects: 191,
+                rows: 179,
+                body_bytes: 181,
+            },
             str_cells_validated: 37,
             rowpath_batches: 41,
             columnar_batches: 43,
@@ -1469,6 +1485,9 @@ mod tests {
             "blocksPredicateDropped",
             "rowsPredicateEvaluated",
             "containsCellsTested",
+            "bodyPathFallbackObjects",
+            "bodyPathFallbackRows",
+            "bodyPathFallbackBodyBytes",
             "strCellsValidated",
             "rowpathBatches",
             "columnarBatches",
@@ -1511,6 +1530,9 @@ mod tests {
             ("blocksPredicateDropped", 17),
             ("rowsPredicateEvaluated", 19),
             ("containsCellsTested", 31),
+            ("bodyPathFallbackObjects", 191),
+            ("bodyPathFallbackRows", 179),
+            ("bodyPathFallbackBodyBytes", 181),
             ("strCellsValidated", 37),
             ("rowpathBatches", 41),
             ("columnarBatches", 43),

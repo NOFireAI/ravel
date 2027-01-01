@@ -39,7 +39,7 @@
 
 use std::sync::Arc;
 
-use crate::block::{BytesColRef, DecodedBlock, DictColumn, I64Column};
+use crate::block::{BytesColRef, ColumnIdSet, DecodedBlock, DictColumn, I64Column};
 use crate::body_path::BodyPathType;
 use crate::decoded_cache::{DecodedEntry, MemoSource};
 use crate::dict_values::DictValues;
@@ -61,6 +61,23 @@ use ravel_types::logstream::LogStreamId;
 pub struct AttrColumn {
     pub column_id: u32,
     pub ty: FieldType,
+}
+
+/// Where a block's values of one `(path, type)` body path are
+/// ([`ColumnarBlockView::body_path_source`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BodyPathSource {
+    /// The object extracted the path into this column. A row without a cell is
+    /// null, and so is every row of a block without a page for the column.
+    Column(AttrColumn),
+    /// The object did not extract the path, and the block's `body` column is
+    /// decoded: the value is
+    /// [`body_path_value`](crate::body_path::body_path_value) of it.
+    Body,
+    /// The scan's column selection excluded the one of the two that holds the
+    /// values, so this block cannot answer. Every cell of the excluded column
+    /// reads as absent, which is not null.
+    NotSelected,
 }
 
 /// The dictionary form of a string column, restricted to a view's surviving
@@ -411,6 +428,8 @@ pub struct ColumnarBlockView<'a> {
     /// The decoded-cache entries the block shares columns with, served or
     /// just admitted.
     pins: &'a [Arc<DecodedEntry>],
+    /// The column ids the scan selected, `None` when it selected all.
+    selected: Option<&'a ColumnIdSet>,
 }
 
 /// Shape only. Formatting a block's cells would defeat the point of a view that
@@ -441,7 +460,13 @@ impl<'a> ColumnarBlockView<'a> {
             rows,
             served: &[],
             pins: &[],
+            selected: None,
         }
+    }
+
+    pub(crate) fn with_selected(mut self, selected: Option<&'a ColumnIdSet>) -> Self {
+        self.selected = selected;
+        self
     }
 
     pub(crate) fn with_served(mut self, served: &'a [u32]) -> Self {
@@ -676,6 +701,20 @@ impl<'a> ColumnarBlockView<'a> {
                 column_id: e.column_id,
                 ty: e.ty,
             })
+    }
+
+    /// Where this block's values of type `ty` at body path `path` are. The
+    /// object decides, not the block: an object whose FIELD_DIR has the
+    /// `(path, type)` column extracted the path for every row it holds, because
+    /// a reader refuses an object whose FIELD_DIR and BODY_PATHS name different
+    /// sets. A column of the same path with another type is another column.
+    pub fn body_path_source<K: AsRef<str>>(&self, path: &[K], ty: BodyPathType) -> BodyPathSource {
+        let selected = |id: u32| self.selected.is_none_or(|ids| ids.contains(&id));
+        match self.resolve_body_path(path, ty) {
+            Some(col) if selected(col.column_id) => BodyPathSource::Column(col),
+            None if selected(COL_BODY) => BodyPathSource::Body,
+            _ => BodyPathSource::NotSelected,
+        }
     }
 
     /// Every FIELD_DIR column carrying attribute `key`, one per stored type.

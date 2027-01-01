@@ -63,9 +63,10 @@ use crate::logs_scan::{
     CountIndexSource, LogsKeyIndexRoute, LogsScanExec, RowFilters, ScanExecutions,
     SpeculativeBudget,
 };
-use crate::logs_schema::{logs_schema, logs_schema_with_declared};
+use crate::logs_schema::{checked_logs_schema, logs_schema, logs_schema_with_declared};
 use crate::logs_stats_prune::prune_segments_by_stats;
 use crate::scan_budget::ScanBudget;
+use crate::validate::ValidationError;
 
 /// The `logs` table provider for one tenant over one pinned `Signal::Logs`
 /// snapshot.
@@ -90,6 +91,8 @@ pub struct LogsTableProvider {
     /// exactly. The provider's advertised [`Self::schema`] and every
     /// `LogsScanExec` it builds are derived from this list.
     declared: Arc<Vec<DeclaredColumn>>,
+    /// Why [`Self::declared`] makes no table, if it does not.
+    declared_error: Option<ValidationError>,
     /// The fields the tenant's writers index in KEY_IDX, installed with
     /// [`LogsTableProvider::with_key_index`]. Only an equality on a field named
     /// here reaches the KEY_IDX probe; the default names none.
@@ -171,6 +174,7 @@ impl LogsTableProvider {
             phase_accounting,
             erasure,
             declared: Arc::new(Vec::new()),
+            declared_error: None,
             key_index: KeyIndexDeclaration::default(),
             column_stats: None,
             #[cfg(feature = "flight-sql")]
@@ -317,8 +321,12 @@ impl LogsTableProvider {
     /// A builder method rather than a `new` parameter so `LogsTableProvider::new`
     /// stays source-compatible with existing callers and tests: the
     /// zero-declaration default is exactly the base `logs` schema.
+    ///
+    /// A list that gives the table two columns of one name is kept as its
+    /// [`checked_logs_schema`] error, which every scan then returns.
     pub fn with_declared_columns(mut self, declared: Vec<DeclaredColumn>) -> Self {
         self.schema = logs_schema_with_declared(&declared);
+        self.declared_error = checked_logs_schema(&declared).err();
         self.declared = Arc::new(declared);
         self
     }
@@ -665,6 +673,9 @@ impl TableProvider for LogsTableProvider {
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if let Some(error) = &self.declared_error {
+            return Err(crate::SqlError::from(error.clone()).into());
+        }
         // Distributed coordinator path (ADR-0071; #326): fan out to worker slices
         // instead of scanning locally. The scan's `_limit` is honored as a
         // fetch-stop hint across the distributed partitions, with the exact limit

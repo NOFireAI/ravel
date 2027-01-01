@@ -3,7 +3,7 @@
 //! reader refuses.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use proptest::prelude::*;
 use ravel_logseg::body_path::{BODY_COLUMN_PREFIX, encode_body_path};
@@ -15,14 +15,15 @@ use ravel_logseg::footer::{
 };
 use ravel_logseg::key_index::{KeyType, key_index_fields, key8_i64, key8_str, probe_ranged};
 use ravel_logseg::postings::{PostingsSection, term_key};
-use ravel_logseg::record::{COL_BODY, ColumnValue, FIRST_DYNAMIC_COL};
+use ravel_logseg::record::{COL_BODY, COL_STREAM_REF, COL_TS, ColumnValue, FIRST_DYNAMIC_COL};
 use ravel_logseg::rlog_bloom::RlogBloomSection;
 use ravel_logseg::skip_index::SkipIndex;
 use ravel_logseg::writer::WriteStats;
 use ravel_logseg::{
-    AttrValue, BloomScope, BodyPathColumn, BodyPathType, ColumnSelection, ColumnarLogBatch,
-    DynCells, FieldSel, FieldType, LogRecord, LogSegError, LogStreamId, ObjectIdentity, Predicate,
-    RlogConfig, RlogReader, RlogWriter, RunColumn, RunLogBatch, read_section, stream_attrs_bytes,
+    AttrValue, BloomScope, BodyPathColumn, BodyPathSource, BodyPathType, ColumnSelection,
+    ColumnarLogBatch, DynCells, FieldSel, FieldType, LogRecord, LogSegError, LogStreamId,
+    ObjectIdentity, Predicate, RlogConfig, RlogReader, RlogWriter, RunColumn, RunLogBatch,
+    read_section, stream_attrs_bytes,
 };
 
 const T0: i64 = 1_700_000_000_000_000_000;
@@ -1172,5 +1173,81 @@ proptest! {
         }
 
         prop_assert!(is_refused(&object[..cut % object.len()]));
+    }
+}
+
+/// A selection naming a path with its body as the other source reads the
+/// body of an object that has no column of the path and type, and of no other
+/// object. The view says which of the two a block holds.
+#[test]
+fn a_path_or_body_selection_is_decided_by_the_object_and_the_type() {
+    const I64: BodyPathType = BodyPathType::I64;
+    let records: Vec<LogRecord> = [r#"{"n":1}"#, "text"]
+        .iter()
+        .enumerate()
+        .map(|(i, body)| rec(i, body, vec![("n".into(), AttrValue::I64(9))]))
+        .collect();
+    let n_i64 = [column(&["n"], BodyPathType::I64)];
+    let n_str = [column(&["n"], BodyPathType::Str)];
+    let or_body = ColumnSelection::fixed_only().with_body_path_or_body(path(&["n"]), I64);
+    let path_only = ColumnSelection::fixed_only().with_body_path(path(&["n"]), I64);
+    let keys = &["n"];
+    for (name, version, paths, has_column) in [
+        ("version 5", 5, &[][..], false),
+        ("version 6 without the path", VERSION_6, &[], false),
+        ("the path at another type", VERSION_6, &n_str, false),
+        ("the path", VERSION_6, &n_i64, true),
+    ] {
+        let object = write(Shape::Rows, version, paths, &records);
+        let dir = field_dir(&object);
+        let column = dir.body_path_column(keys, I64).map(|e| e.column_id);
+        assert_eq!(column.is_some(), has_column, "{name}");
+        let base = HashSet::from([COL_TS, COL_STREAM_REF]);
+        let with = |id: u32| {
+            let mut ids = base.clone();
+            ids.insert(id);
+            Some(ids)
+        };
+        assert_eq!(
+            or_body.resolve(&dir),
+            with(column.unwrap_or(COL_BODY)),
+            "{name}"
+        );
+        assert_eq!(
+            path_only.resolve(&dir),
+            column.map_or(Some(base.clone()), with),
+            "{name}"
+        );
+
+        let source = |columns: &ColumnSelection| {
+            let cfg = RlogConfig::default();
+            let reader = RlogReader::new(&object, &cfg).expect("reader");
+            let mut scan = reader
+                .scan_blocks(&Predicate::And(vec![]), &[], columns)
+                .expect("scan");
+            let view = scan
+                .next_block_columnar(&object)
+                .expect("block")
+                .expect("one block");
+            view.body_path_source(keys, I64)
+        };
+        let is_column = |s: &BodyPathSource| matches!(s, BodyPathSource::Column(c) if Some(c.column_id) == column);
+        for columns in [&or_body, &ColumnSelection::all()] {
+            match source(columns) {
+                BodyPathSource::Body => assert!(!has_column, "{name}"),
+                s => assert!(has_column && is_column(&s), "{name}: {s:?}"),
+            }
+        }
+        match source(&path_only) {
+            BodyPathSource::NotSelected => assert!(!has_column, "{name}"),
+            s => assert!(is_column(&s), "{name}: {s:?}"),
+        }
+        // `body` selected beside an extracted path that was not.
+        let s = source(&ColumnSelection::fixed_only().with_body());
+        assert_eq!(
+            matches!(s, BodyPathSource::NotSelected),
+            has_column,
+            "{name}: {s:?}"
+        );
     }
 }

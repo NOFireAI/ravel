@@ -728,23 +728,23 @@ impl Binder<'_> {
         }
         self.scope.reserved.insert("attrs".to_string());
         for declared in input.declared {
-            if self.scope.reserved.contains(&declared.key) {
+            if self.scope.reserved.contains(declared.name()) {
                 continue;
             }
             let (value, ty) = match declared.ty {
                 DeclaredType::Str => (
-                    column(&declared.key).cast(DataType::Utf8),
+                    column(declared.name()).cast(DataType::Utf8),
                     EsqlType::Keyword,
                 ),
-                DeclaredType::I64 => (column(&declared.key), EsqlType::Long),
-                DeclaredType::Bool => (column(&declared.key), EsqlType::Boolean),
-                DeclaredType::Bytes => (hex(column(&declared.key)), EsqlType::Keyword),
+                DeclaredType::I64 => (column(declared.name()), EsqlType::Long),
+                DeclaredType::Bool => (column(declared.name()), EsqlType::Boolean),
+                DeclaredType::Bytes => (hex(column(declared.name())), EsqlType::Keyword),
             };
             let internal = self.fresh();
-            self.scope.reserved.insert(declared.key.clone());
+            self.scope.reserved.insert(declared.name().to_string());
             columns.push((value, internal.clone()));
             self.scope.cols.push(Col {
-                name: declared.key.clone(),
+                name: declared.name().to_string(),
                 internal,
                 ty,
             });

@@ -178,6 +178,7 @@ use crate::ipcrypt_udf::{IpcryptDeployment, SessionPrincipal, SqlCapabilities};
 use crate::logs_provider::LogsTableProvider;
 use crate::logs_pushdown::{extract_logs, prune_is_rewrite_neutral};
 use crate::logs_scan::ScanExecutions;
+use crate::logs_schema::checked_logs_schema;
 use crate::memory::{
     BudgetShare, CeilingBreach, MemoryRefusal, TenantDelegatingPool, TenantMemoryAccountant,
     install_aggregate_profile,
@@ -1104,6 +1105,10 @@ pub struct SqlStats {
     /// counter and summed over every logs scan in the plan. Zero for a
     /// metrics query and for a statement with no pushed `Contains` arm.
     pub contains_cells_tested: u64,
+    /// What the successful attempt's declared body columns read from body text,
+    /// summed over every logs scan in the plan. Zero for a statement that reads
+    /// no body column, and when every object it reads extracted their paths.
+    pub body_path_fallback: BodyPathFallbackStats,
     /// String cells the successful attempt's logs scans UTF-8 validated, as
     /// two halves. The reader's half is every string dictionary entry it
     /// validated, once per validation, and every present cell of a plain-page
@@ -1431,6 +1436,31 @@ fn accumulate_scan_timing(metrics: &MetricsSet, timing: &mut ScanTiming) {
     }
 }
 
+/// What a statement's declared body columns (ADR-5699) read from body text, in
+/// the objects whose footers do not list their `(path, type)`. An object that
+/// lists it adds nothing, a block without a page for the column included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BodyPathFallbackStats {
+    /// Objects with at least one row read this way, each counted once per scan.
+    pub objects: u64,
+    /// Rows whose body was scanned: the rows a column was built for, after the
+    /// reader's predicates and a pending erasure. The columnar path builds
+    /// before the scan's own row filters run, so it counts rows they drop; the
+    /// row path does not.
+    pub rows: u64,
+    /// Body text bytes of those rows, decompressed. A body is scanned once
+    /// whatever the number of columns read from it.
+    pub body_bytes: u64,
+}
+
+impl BodyPathFallbackStats {
+    fn add(&mut self, other: &Self) {
+        self.objects += other.objects;
+        self.rows += other.rows;
+        self.body_bytes += other.body_bytes;
+    }
+}
+
 /// What a spans `trace_id` lookup's or a logs declared-key lookup's key
 /// indexes did (ADR-3692 decisions 4 and 7), rendered as `stats.keyIndex`
 /// and as the matching entry's `keyIndex` in `stats.signals`. All but
@@ -1544,6 +1574,7 @@ struct BlockCounts {
     blocks_predicate_dropped: u64,
     rows_predicate_evaluated: u64,
     contains_cells_tested: u64,
+    body_path_fallback: BodyPathFallbackStats,
     str_cells_validated: u64,
     str_dict_values_built: u64,
     rowpath_batches: u64,
@@ -1578,11 +1609,12 @@ struct BlockCounts {
 /// `unplanned_get_requests` / the five [`WantedReads`] names / the nine
 /// [`crate::WantedBytesStats`] names / `int_values_buffers` /
 /// `blocks_predicate_dropped` / `rows_predicate_evaluated` /
-/// `contains_cells_tested` / `str_cells_validated` /
+/// `contains_cells_tested` / the three [`BodyPathFallbackStats`] names /
+/// `str_cells_validated` /
 /// `str_dict_values_built` / `rowpath_batches` / `columnar_batches`
 /// DataFusion counters over `plan` and its descendants, plus the metrics
 /// scan's `histogram_series_skipped`. `LogsScanExec` (crate::logs_scan)
-/// publishes the first forty-nine names, alone but for `rowpath_batches` and
+/// publishes the first fifty-two names, alone but for `rowpath_batches` and
 /// `columnar_batches`, and only `RsegScanExec` the last (crate::scan), so each
 /// sum is its scans' total however the optimizer nested them, and a plan
 /// carrying none of them contributes nothing. The `rowpath_batches`,
@@ -1666,6 +1698,13 @@ fn accumulate_block_counts(plan: &Arc<dyn ExecutionPlan>, counts: &mut BlockCoun
         counts.blocks_predicate_dropped += sum("blocks_predicate_dropped");
         counts.rows_predicate_evaluated += sum("rows_predicate_evaluated");
         counts.contains_cells_tested += sum("contains_cells_tested");
+        counts
+            .body_path_fallback
+            .add(&crate::BodyPathFallbackStats {
+                objects: sum(crate::logs_scan::METRIC_BODY_PATH_FALLBACK_OBJECTS),
+                rows: sum(crate::logs_scan::METRIC_BODY_PATH_FALLBACK_ROWS),
+                body_bytes: sum(crate::logs_scan::METRIC_BODY_PATH_FALLBACK_BODY_BYTES),
+            });
         counts.str_cells_validated += sum("str_cells_validated");
         counts.str_dict_values_built += sum("str_dict_values_built");
         counts.rowpath_batches += sum("rowpath_batches");
@@ -3521,6 +3560,7 @@ impl SqlExecutor {
                     stats.blocks_predicate_dropped = blocks.blocks_predicate_dropped;
                     stats.rows_predicate_evaluated = blocks.rows_predicate_evaluated;
                     stats.contains_cells_tested = blocks.contains_cells_tested;
+                    stats.body_path_fallback = blocks.body_path_fallback;
                     stats.str_cells_validated = blocks.str_cells_validated;
                     stats.str_dict_values_built = blocks.str_dict_values_built;
                     stats.rowpath_batches = blocks.rowpath_batches;
@@ -4175,6 +4215,11 @@ impl SqlExecutor {
         phase_accounting: &StatementAccounting,
         extras: PlanExtras,
     ) -> Result<PinnedQuery, SqlError> {
+        // Before the classification sessions below, which would meet a
+        // duplicate column name as an untyped schema error.
+        if lanes.iter().any(|(s, _)| *s == TargetSignal::Logs) {
+            checked_logs_schema(&extras.declared)?;
+        }
         // Every read of the executor's configuration below goes through this
         // one binding, so a request's lowered budgets reach the memory pool,
         // the metrics provider's scan limits, and the session together. `None`

@@ -292,7 +292,7 @@ use ravel_logseg::key_index::{KeyType, TRACE_ID_FIELD, key8_bytes, key8_i64, key
 use ravel_logseg::{AttrValue, BodyMatch, FieldSel, FieldType, Predicate, WordTree};
 use ravel_query::{KeyEquals, KeyIn};
 
-use crate::declared::{DeclaredColumn, DeclaredType, KeyIndexDeclaration};
+use crate::declared::{DeclaredColumn, DeclaredType, KeyIndexDeclaration, attribute_named};
 use crate::like_udf::{pushable_contains, pushable_like};
 use crate::logs_udf::HAS_WORD_UDF;
 use crate::spans_pushdown::hex_trace_id_literal;
@@ -640,7 +640,7 @@ fn key_in_list(
         return KeyIn::new(TRACE_ID_FIELD, KeyType::Id16, keys).ok();
     }
     let dc = resolve_declared(&il.expr, declared)?;
-    if !key_index.columns.contains(&dc.key) {
+    if !key_index.columns.iter().any(|c| c == dc.name()) {
         return None;
     }
     let (key_type, keys) = match dc.ty {
@@ -670,7 +670,7 @@ fn key_in_list(
         ),
         DeclaredType::Bool => return None,
     };
-    KeyIn::new(dc.key.clone(), key_type, keys).ok()
+    KeyIn::new(dc.name().to_string(), key_type, keys).ok()
 }
 
 fn walk_conjunct(expr: &Expr, out: &mut LogsPushdown, declared: &[DeclaredColumn]) {
@@ -753,7 +753,7 @@ fn contains_predicate(expr: &Expr, declared: &[DeclaredColumn]) -> Option<Predic
     let like = pushable_contains(expr)?;
     let dc = resolve_declared(like.column, declared)?;
     (dc.ty == DeclaredType::Str).then(|| Predicate::Contains {
-        key: dc.key.clone(),
+        key: dc.name().to_string(),
         needle: like.needle,
         negated: like.negated,
     })
@@ -831,9 +831,14 @@ fn is_fixed_log_column(name: &str) -> bool {
     FIXED_LOG_COLUMNS.contains(&name)
 }
 
-/// The declared column a bare, non-fixed `Expr::Column` resolves to, or `None`
-/// for a fixed name, a non-column expression (including a `Cast`-wrapped
+/// The declared attribute a bare, non-fixed `Expr::Column` resolves to, or
+/// `None` for a fixed name, a non-column expression (including a `Cast`-wrapped
 /// column), or a name outside the tenant's declared vocabulary.
+///
+/// `None` for a body column too (ADR-5699): a [`Predicate`] names an attribute,
+/// so one built for a body column would prune and filter on the attribute of
+/// that name. Every pushdown of a declared column resolves it here, so a
+/// conjunct on a body column stays with the residual filter alone.
 fn resolve_declared<'a>(e: &Expr, declared: &'a [DeclaredColumn]) -> Option<&'a DeclaredColumn> {
     let Expr::Column(c) = e else {
         return None;
@@ -841,7 +846,7 @@ fn resolve_declared<'a>(e: &Expr, declared: &'a [DeclaredColumn]) -> Option<&'a 
     if is_fixed_log_column(&c.name) {
         return None;
     }
-    declared.iter().find(|d| d.key == c.name)
+    attribute_named(declared, &c.name)
 }
 
 /// A comparison (`<`, `<=`, `>`, `>=`, `=`, either operand order) against a
@@ -870,29 +875,29 @@ fn declared_comparison_predicate(
             let v = lit_i64(lit)?;
             if op == Operator::NotEq {
                 return Some(Predicate::NumNotEq {
-                    field: FieldSel::Attr(dc.key.clone()),
+                    field: FieldSel::Attr(dc.name().to_string()),
                     value: v,
                 });
             }
             let (min, max) = int_range_bounds(op, v)?;
-            Some(num_range(&dc.key, FieldType::I64, min, max))
+            Some(num_range(dc.name(), FieldType::I64, min, max))
         }
         DeclaredType::Bool => {
             let b = lit_bool(lit)?;
             let (min, max) = int_range_bounds(op, b as i64)?;
-            Some(num_range(&dc.key, FieldType::Bool, min, max))
+            Some(num_range(dc.name(), FieldType::Bool, min, max))
         }
         DeclaredType::Str => {
             let value = str_eq_value(op, lit)?;
             Some(Predicate::Equals {
-                field: FieldSel::Attr(dc.key.clone()),
+                field: FieldSel::Attr(dc.name().to_string()),
                 value,
             })
         }
         DeclaredType::Bytes => {
             let value = bytes_eq_value(op, lit)?;
             Some(Predicate::Equals {
-                field: FieldSel::Attr(dc.key.clone()),
+                field: FieldSel::Attr(dc.name().to_string()),
                 value,
             })
         }
@@ -933,7 +938,7 @@ fn key_equality(be: &BinaryExpr, declared: &[DeclaredColumn]) -> Option<KeyEqual
         DeclaredType::Bytes => (KeyType::Bytes, key8_bytes(&lit_bytes(lit)?)),
         DeclaredType::Bool => return None,
     };
-    Some(KeyEquals::new(dc.key.clone(), key_type, key8))
+    Some(KeyEquals::new(dc.name().to_string(), key_type, key8))
 }
 
 /// A 16-byte binary literal: the `FixedSizeBinary(16)` the `trace_id` column
@@ -964,7 +969,7 @@ fn declared_between_predicate(bt: &Between, declared: &[DeclaredColumn]) -> Opti
         ),
         DeclaredType::Str | DeclaredType::Bytes => return None,
     };
-    Some(num_range(&dc.key, ty, Some(lo), Some(hi)))
+    Some(num_range(dc.name(), ty, Some(lo), Some(hi)))
 }
 
 /// `col IN (v1, v2, ...)` (non-negated) against a declared I64 column -> ONE
@@ -985,7 +990,7 @@ fn declared_in_list_predicate(il: &InList, declared: &[DeclaredColumn]) -> Optio
         lo = lo.min(v);
         hi = hi.max(v);
     }
-    Some(num_range(&dc.key, FieldType::I64, Some(lo), Some(hi)))
+    Some(num_range(dc.name(), FieldType::I64, Some(lo), Some(hi)))
 }
 
 /// An `OR`-rooted conjunct recognized as `col = v1 OR col = v2 OR ...` on ONE
@@ -1010,8 +1015,8 @@ fn declared_i64_or_envelope(be: &BinaryExpr, declared: &[DeclaredColumn]) -> Opt
     for d in disjuncts {
         let (dc, v) = eq_i64_on_declared(d, declared)?;
         match name {
-            Some(n) if n != dc.key => return None,
-            _ => name = Some(&dc.key),
+            Some(n) if n != dc.name() => return None,
+            _ => name = Some(dc.name()),
         }
         lo = lo.min(v);
         hi = hi.max(v);

@@ -192,7 +192,8 @@ pub use ddl_cost::{
     DDL_COST_BYTES, DDL_PHASE_COUNT, DdlCost, DdlExecution, DdlPhase, DdlPhaseCost,
 };
 pub use declared::{
-    DeclaredColumn, DeclaredColumnSource, DeclaredType, KeyIndexDeclaration, StaticDeclaredColumns,
+    DeclaredColumn, DeclaredColumnSource, DeclaredSource, DeclaredType, KeyIndexDeclaration,
+    StaticDeclaredColumns,
 };
 #[cfg(feature = "flight-sql")]
 pub use distributed::{
@@ -214,11 +215,12 @@ pub use error::{
     MSG_SPILL_QUOTA_MARKER, MSG_SPILL_UNAVAILABLE, MSG_UNAVAILABLE, MSG_UNSATISFIABLE, SqlError,
 };
 pub use executor::{
-    AnalyzedRun, DecodedCacheStats, ExplainReport, HISTOGRAM_EXCLUDED_WARNING, KeyIndexStats,
-    LiveAccounting, LogsPlanRoute, ParquetPlan, PhaseCosts, PhaseWallTiming, PinnedLanes,
-    PinnedPlanInputs, PinnedQuery, PinnedResolve, PinnedStream, ScanTiming, ScanWireSplit,
-    SegmentTiming, SignalStats, SpillRetryReport, SqlExecutor, SqlOutcome, SqlRequest, SqlStats,
-    TargetSignal, refuse_several_tables, segment_set_keys,
+    AnalyzedRun, BodyPathFallbackStats, DecodedCacheStats, ExplainReport,
+    HISTOGRAM_EXCLUDED_WARNING, KeyIndexStats, LiveAccounting, LogsPlanRoute, ParquetPlan,
+    PhaseCosts, PhaseWallTiming, PinnedLanes, PinnedPlanInputs, PinnedQuery, PinnedResolve,
+    PinnedStream, ScanTiming, ScanWireSplit, SegmentTiming, SignalStats, SpillRetryReport,
+    SqlExecutor, SqlOutcome, SqlRequest, SqlStats, TargetSignal, refuse_several_tables,
+    segment_set_keys,
 };
 pub use exemplars_provider::ExemplarsTableProvider;
 pub use exemplars_scan::ExemplarsScanExec;
@@ -258,7 +260,7 @@ pub use logs_scan::{TsBound, topk_filter_bound};
 pub use logs_schema::{
     FIRST_DECLARED_COL, LOG_COL_ATTRS, LOG_COL_BODY, LOG_COL_FLAGS, LOG_COL_OBSERVED_TS,
     LOG_COL_SEVERITY_NUM, LOG_COL_SEVERITY_TEXT, LOG_COL_SPAN_ID, LOG_COL_TRACE_ID, LOG_COL_TS,
-    logs_schema, logs_schema_with_declared,
+    checked_logs_schema, logs_schema, logs_schema_with_declared,
 };
 pub use logs_udf::{HAS_WORD_UDF, has_word_udf};
 pub use memory::{

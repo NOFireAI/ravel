@@ -27,12 +27,14 @@
 //! [`crate::logs_scan`] for the mandatory post-fetch re-verification against
 //! each record's genuine resource/scope attributes.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 use crate::declared::{DeclaredColumn, DeclaredType};
 use crate::schema::label_map_type;
+use crate::validate::ValidationError;
 
 pub const LOG_COL_TS: usize = 0;
 pub const LOG_COL_OBSERVED_TS: usize = 1;
@@ -129,12 +131,32 @@ fn declared_arrow_type(ty: DeclaredType) -> DataType {
 ///
 /// With an empty `declared` this is exactly [`logs_schema`]: the zero-
 /// declaration base path is provably unchanged.
+///
+/// This does not check the names. A table is built from
+/// [`checked_logs_schema`].
 pub fn logs_schema_with_declared(declared: &[DeclaredColumn]) -> SchemaRef {
     let mut fields = logs_fields();
     for dc in declared {
-        fields.push(Field::new(dc.key.clone(), declared_arrow_type(dc.ty), true));
+        fields.push(Field::new(dc.name(), declared_arrow_type(dc.ty), true));
     }
     Arc::new(Schema::new(fields))
+}
+
+/// [`logs_schema_with_declared`], refused with
+/// [`ValidationError::DuplicateLogsColumn`] when two of its columns share a
+/// name. Which of the two a declaration should keep is the caller's decision.
+pub fn checked_logs_schema(declared: &[DeclaredColumn]) -> Result<SchemaRef, ValidationError> {
+    let schema = logs_schema_with_declared(declared);
+    let mut names = HashSet::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        if !names.insert(field.name()) {
+            return Err(ValidationError::DuplicateLogsColumn {
+                name: field.name().clone(),
+            });
+        }
+    }
+    drop(names);
+    Ok(schema)
 }
 
 #[cfg(test)]

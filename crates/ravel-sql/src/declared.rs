@@ -1,4 +1,5 @@
-//! Per-tenant typed attribute columns for the `logs` table (ADR-0090).
+//! Per-tenant typed columns for the `logs` table: attributes (ADR-0090) and log
+//! body paths (ADR-5699).
 //!
 //! The `logs` SQL table exposes every attribute through one merged
 //! `attrs: Map(Utf8, Utf8)` column ([`crate::logs_schema`]), so every numeric
@@ -31,6 +32,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ravel_logseg::body_path::BodyPathType;
 use ravel_types::TenantHash;
 
 /// One of the four logical types a declared attribute column can take
@@ -63,27 +65,105 @@ pub enum DeclaredType {
     Bytes,
 }
 
-/// One declared typed attribute column: the attribute key, verbatim, and the
-/// logical type it is projected as. The SQL column name *is* `key`, never
-/// mangled: a key containing `.` or uppercase characters requires
-/// double-quoting in SQL per DataFusion's identifier rules (ADR-0090
-/// decision 1).
+/// Where a declared column's values come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeclaredSource {
+    /// The attribute whose key is the column's SQL name.
+    Attribute,
+    /// The value at this path of object keys, outermost first, in the JSON log
+    /// body (ADR-5699).
+    BodyPath(Vec<String>),
+}
+
+/// One declared typed column: its SQL name, its logical type, and where its
+/// values come from. The SQL name is never mangled: a name containing `.` or
+/// uppercase characters requires double-quoting in SQL per DataFusion's
+/// identifier rules (ADR-0090 decision 1).
+///
+/// An attribute column's SQL name *is* its attribute key. A body column's name,
+/// path and type are three separate facts, and none of them names an attribute:
+/// an attribute of the same name is another column, and its stamps, `.cstat`
+/// entries, KEY_IDX field and POSTINGS say nothing about the body column. Look
+/// an attribute up with [`attribute_key`](Self::attribute_key), never with
+/// `key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredColumn {
-    /// The attribute key promoted into a typed column.
+    /// The SQL column name, which for an attribute column is also the
+    /// attribute key.
     pub key: String,
     /// The logical type the column carries.
     pub ty: DeclaredType,
+    source: DeclaredSource,
 }
 
 impl DeclaredColumn {
-    /// Build a declared column for `key` with type `ty`.
+    /// Build a declared column for the attribute `key` with type `ty`.
     pub fn new(key: impl Into<String>, ty: DeclaredType) -> Self {
         DeclaredColumn {
             key: key.into(),
             ty,
+            source: DeclaredSource::Attribute,
         }
     }
+
+    /// Build a column named `name` of the values of type `ty` at body path
+    /// `path`.
+    pub fn from_body_path(name: impl Into<String>, path: Vec<String>, ty: BodyPathType) -> Self {
+        DeclaredColumn {
+            key: name.into(),
+            ty: match ty {
+                BodyPathType::Str => DeclaredType::Str,
+                BodyPathType::I64 => DeclaredType::I64,
+                BodyPathType::Bool => DeclaredType::Bool,
+            },
+            source: DeclaredSource::BodyPath(path),
+        }
+    }
+
+    /// The column's SQL name.
+    pub fn name(&self) -> &str {
+        &self.key
+    }
+
+    pub fn source(&self) -> &DeclaredSource {
+        &self.source
+    }
+
+    /// The attribute this column reads, `None` for a body column.
+    pub fn attribute_key(&self) -> Option<&str> {
+        match self.source {
+            DeclaredSource::Attribute => Some(&self.key),
+            DeclaredSource::BodyPath(_) => None,
+        }
+    }
+
+    /// The body path this column reads, `None` for an attribute column.
+    pub fn body_path(&self) -> Option<&[String]> {
+        match &self.source {
+            DeclaredSource::Attribute => None,
+            DeclaredSource::BodyPath(path) => Some(path),
+        }
+    }
+}
+
+/// The type a body column of type `ty` is extracted at, `None` for `Bytes`,
+/// which no body path has.
+pub(crate) fn body_path_type(ty: DeclaredType) -> Option<BodyPathType> {
+    match ty {
+        DeclaredType::Str => Some(BodyPathType::Str),
+        DeclaredType::I64 => Some(BodyPathType::I64),
+        DeclaredType::Bool => Some(BodyPathType::Bool),
+        DeclaredType::Bytes => None,
+    }
+}
+
+/// The attribute column of `declared` whose key is `key`. A body column of that
+/// SQL name is not one.
+pub(crate) fn attribute_named<'a>(
+    declared: &'a [DeclaredColumn],
+    key: &str,
+) -> Option<&'a DeclaredColumn> {
+    declared.iter().find(|d| d.attribute_key() == Some(key))
 }
 
 /// Which `logs` fields a tenant's writers index in KEY_IDX: the declared
@@ -99,7 +179,7 @@ pub struct KeyIndexDeclaration {
     pub trace_id: bool,
 }
 
-/// Query-time source of a tenant's declared typed attribute columns (ADR-0090
+/// Query-time source of a tenant's declared typed columns (ADR-0090
 /// decision 2).
 ///
 /// Resolved **once per plan**, at the entry point that carries both the tenant
@@ -116,7 +196,7 @@ pub struct KeyIndexDeclaration {
 /// ticket rather than re-resolving at `DoGet`.
 #[async_trait]
 pub trait DeclaredColumnSource: Send + Sync {
-    /// The declared typed attribute columns for `tenant`, resolved as of
+    /// The declared typed columns for `tenant`, resolved as of
     /// `now_ns`. An empty vec means the `logs` table has its zero-declaration
     /// base schema for this tenant.
     async fn declared_columns(&self, tenant: TenantHash, now_ns: i64) -> Vec<DeclaredColumn>;

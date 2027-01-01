@@ -370,6 +370,7 @@ fn validation_variant(err: &ValidationError) -> &'static str {
         ValidationError::ExcludedScalar { .. } => "ValidationError::ExcludedScalar",
         ValidationError::ExcludedWindow { .. } => "ValidationError::ExcludedWindow",
         ValidationError::TooComplex(_) => "ValidationError::TooComplex",
+        ValidationError::DuplicateLogsColumn { .. } => "ValidationError::DuplicateLogsColumn",
     }
 }
 

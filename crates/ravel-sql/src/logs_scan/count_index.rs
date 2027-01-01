@@ -164,6 +164,7 @@ impl LogsScanExec {
         scan.segments_pruned_by_stats = self.segments_pruned_by_stats;
         scan.metrics = self.metrics.clone();
         scan.unit_tallies = Arc::clone(&self.unit_tallies);
+        scan.fallback_objects = Arc::clone(&self.fallback_objects);
         scan.wanted = Arc::clone(&self.wanted);
         Ok(scan)
     }

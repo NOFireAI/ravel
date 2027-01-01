@@ -75,7 +75,10 @@
 //!                   a ticket carrying segment groups (see below); 11 when
 //!                   the pushdown block is a logs block with exact-key
 //!                   equalities; 12 when the pushdown block carries a key
-//!                   set (a logs `IN` set or a spans trace-id list)
+//!                   set (a logs `IN` set or a spans trace-id list); 13 when a
+//!                   declared column is a body column
+//! [base]        1   version 13 only: 8 to 12, the version whose layout the
+//!                   rest has, named "version" everywhere below
 //! tenant       16   TenantHash bytes
 //! now_ns        8   i64
 //! deadline_ns   8   i64
@@ -122,11 +125,18 @@
 //!         value          N   matcher value (UTF-8)
 //!     window_start_ns    8   i64
 //!     window_end_ns      8   i64
-//! declared_count 4  u32   (declared typed attribute columns, ADR-0090)
+//! declared_count 4  u32   (declared typed columns, ADR-0090 and ADR-5699)
 //!   per column:
 //!     key_len        4   u32
-//!     key            N   attribute key (UTF-8)
+//!     key            N   SQL name, an attribute column's attribute key (UTF-8)
 //!     type_tag       1   1=Str 2=I64 3=Bool 4=Bytes
+//!     under a version 13 byte only:
+//!     source_tag     1   0 = attribute, 1 = body path
+//!       if body path:
+//!         key_count  4   u32 (>= 1)
+//!           per object key, outermost first:
+//!           key_len  4   u32
+//!           key      N   UTF-8
 //! parquet_count 4   u32   (Parquet tables pinned, <= MAX_STATEMENT_TABLE_NAMES)
 //!   per table:
 //!     name_len       4   u32
@@ -398,6 +408,16 @@
 //!   the fragment from the statement text, so the bump changes no rows: its
 //!   effect is that a worker on 11 refuses a version 12 ticket on its version
 //!   byte during a mixed-version rollout, an error rather than a read.
+//! - 13: the declared columns carry their source (ADR-5699, issue #5763). A
+//!   second version byte, 8 to 12, follows the 13 and names the layout of the
+//!   rest; each declared column then ends with its source, and a body column
+//!   with its path. Written exactly when a declared column is a body column,
+//!   on either surface, so a ticket without one keeps its version and its
+//!   bytes. The base byte is held to the surface's own set: a version 13
+//!   ticket over 10 is refused on the slice surface, and one over 11 or 12 on
+//!   the client surface. A decoder built before 13 refuses the ticket on its
+//!   version byte; under its own layout it would have read the attribute
+//!   named like the body column.
 //!
 //! Every layout change bumps the byte, even though a ticket is ephemeral,
 //! because the build that mints a ticket and the build that redeems it can
@@ -420,7 +440,7 @@ use ravel_query::{ByteLimit, KeyEquals, KeyIn, RequestBudgets, RequestLimit};
 use ravel_types::{CommitToken, TenantHash};
 use uuid::Uuid;
 
-use crate::declared::{DeclaredColumn, DeclaredType};
+use crate::declared::{DeclaredColumn, DeclaredType, body_path_type};
 #[cfg(any(feature = "flight-sql", test))]
 use crate::error::SqlError;
 use crate::executor::{SIGNAL_LANE_ORDER, TargetSignal};
@@ -453,21 +473,31 @@ pub(crate) const VERSION_KEY_EQUALS: u8 = 11;
 /// Version of a slice ticket whose pushdown block carries a key set: a logs
 /// block with an exact-key `IN` set, or a spans block with a `trace_id IN`
 /// list (ADR-3692 decision 6). Its layout is version 11's plus that section,
-/// and it is the newest the slice surface decodes; a client ticket is never
-/// this version.
+/// and it is the newest layout the slice surface decodes; a client ticket is
+/// never this version.
 pub(crate) const VERSION_KEY_SET: u8 = 12;
+/// Version byte of a ticket declaring a body column (ADR-5699). A second
+/// version byte follows it, the version the ticket would otherwise have, whose
+/// layout the rest keeps. Both surfaces decode it, each over its own versions.
+pub(crate) const VERSION_BODY_COLUMNS: u8 = 13;
 /// The most keys a version 12 key set or trace-id list carries (ADR-2983
 /// decision 5's k).
 const MAX_KEY_SET_KEYS: usize = ravel_query::key_index_route::KEY_SET_MAX_KEYS;
 
 /// The versions the client surface decodes.
-const CLIENT_VERSIONS: &[u8] = &[VERSION, VERSION_PUSHDOWN, VERSION_GROUPS];
+const CLIENT_VERSIONS: &[u8] = &[
+    VERSION,
+    VERSION_PUSHDOWN,
+    VERSION_GROUPS,
+    VERSION_BODY_COLUMNS,
+];
 /// The versions the slice surface decodes. Version 10 is a client ticket.
 const SLICE_VERSIONS: &[u8] = &[
     VERSION,
     VERSION_PUSHDOWN,
     VERSION_KEY_EQUALS,
     VERSION_KEY_SET,
+    VERSION_BODY_COLUMNS,
 ];
 
 /// The versions `surface` decodes, and so the versions it mints.
@@ -485,7 +515,12 @@ const ALL_VERSIONS: &[u8] = &[
     VERSION_GROUPS,
     VERSION_KEY_EQUALS,
     VERSION_KEY_SET,
+    VERSION_BODY_COLUMNS,
 ];
+
+/// Wire tag of a declared column's source under [`VERSION_BODY_COLUMNS`].
+const SOURCE_ATTRIBUTE: u8 = 0;
+const SOURCE_BODY_PATH: u8 = 1;
 
 /// Wire tag of each signal table's group in a version 10 ticket. Parquet
 /// tables have no segment set and so no tag.
@@ -1036,8 +1071,16 @@ impl FlightTicket {
         self.encode_with_pushdown(key, None)
     }
 
-    /// The version byte [`Self::encode_with_pushdown`] writes for this ticket
-    /// and `pushdown`.
+    /// Whether the ticket is encoded under [`VERSION_BODY_COLUMNS`].
+    fn declares_body_column(&self) -> bool {
+        self.declared_columns
+            .iter()
+            .any(|c| c.body_path().is_some())
+    }
+
+    /// The version of the layout [`Self::encode_with_pushdown`] writes for
+    /// this ticket and `pushdown`: its version byte, or its base version byte
+    /// when [`Self::declares_body_column`] holds.
     fn wire_version(&self, pushdown: Option<&SlicePushdown>) -> u8 {
         match pushdown {
             _ if !self.signal_groups.is_empty() => VERSION_GROUPS,
@@ -1110,6 +1153,10 @@ impl FlightTicket {
 
         let mut buf = Vec::with_capacity(MIN_ENCODED_LEN + self.statement.len());
         buf.extend_from_slice(&MAGIC);
+        let with_sources = self.declares_body_column();
+        if with_sources {
+            buf.push(VERSION_BODY_COLUMNS);
+        }
         buf.push(self.wire_version(pushdown));
         buf.extend_from_slice(&self.tenant.0);
         buf.extend_from_slice(&self.now_ns.to_le_bytes());
@@ -1134,8 +1181,11 @@ impl FlightTicket {
 
         write_u32(&mut buf, u32_len(self.declared_columns.len())?);
         for column in &self.declared_columns {
-            write_len_prefixed(&mut buf, column.key.as_bytes())?;
+            write_len_prefixed(&mut buf, column.name().as_bytes())?;
             buf.push(declared_type_tag(column.ty));
+            if with_sources {
+                write_column_source(&mut buf, column)?;
+            }
         }
 
         if self.parquet_tables.len() > MAX_STATEMENT_TABLE_NAMES {
@@ -1215,9 +1265,16 @@ impl FlightTicket {
         if cur.read_array::<4>()? != MAGIC {
             return Err(FlightTicketError::BadMagic);
         }
-        let version = cur.read_u8()?;
+        let mut version = cur.read_u8()?;
         if !accepted.contains(&version) {
             return Err(FlightTicketError::UnsupportedVersion(version));
+        }
+        let with_sources = version == VERSION_BODY_COLUMNS;
+        if with_sources {
+            version = cur.read_u8()?;
+            if version == VERSION_BODY_COLUMNS || !accepted.contains(&version) {
+                return Err(FlightTicketError::UnsupportedVersion(version));
+            }
         }
         let tenant = TenantHash(cur.read_array::<16>()?);
         let now_ns = i64::from_le_bytes(cur.read_array::<8>()?);
@@ -1270,7 +1327,14 @@ impl FlightTicket {
             let key = cur.read_len_prefixed()?;
             let key = std::str::from_utf8(key).map_err(|_| FlightTicketError::InvalidUtf8)?;
             let ty = declared_type_from_tag(cur.read_u8()?)?;
-            declared_columns.push(DeclaredColumn::new(key.to_owned(), ty));
+            declared_columns.push(if with_sources {
+                read_column_source(&mut cur, key, ty)?
+            } else {
+                DeclaredColumn::new(key, ty)
+            });
+        }
+        if with_sources && declared_columns.iter().all(|c| c.body_path().is_none()) {
+            return Err(FlightTicketError::NoBodyColumn);
         }
 
         let parquet_count = cur.read_u32()? as usize;
@@ -1590,6 +1654,18 @@ pub enum FlightTicketError {
     /// types (ADR-0090).
     #[error("ticket contains an invalid declared column type tag {0}")]
     InvalidDeclaredType(u8),
+    /// A declared column's source tag byte named neither an attribute nor a
+    /// body path.
+    #[error("ticket contains an invalid declared column source tag {0}")]
+    InvalidColumnSource(u8),
+    /// A body column had no path, or a type no body path has, at encode or
+    /// decode.
+    #[error("ticket contains a body column with no path or with a type no body path has")]
+    InvalidBodyColumn,
+    /// A version 13 ticket declared no body column; such a ticket is encoded
+    /// under its base version.
+    #[error("ticket version 13 declares no body column")]
+    NoBodyColumn,
     /// The ticket pins more Parquet tables than a statement may name
     /// ([`MAX_STATEMENT_TABLE_NAMES`]), at encode or decode.
     #[error("ticket pins {count} Parquet tables, more than the {max} a statement may name")]
@@ -1860,6 +1936,52 @@ fn declared_type_from_tag(tag: u8) -> Result<DeclaredType, FlightTicketError> {
         3 => Ok(DeclaredType::Bool),
         4 => Ok(DeclaredType::Bytes),
         other => Err(FlightTicketError::InvalidDeclaredType(other)),
+    }
+}
+
+/// The source section of a declared column in a [`VERSION_BODY_COLUMNS`]
+/// ticket.
+fn write_column_source(
+    buf: &mut Vec<u8>,
+    column: &DeclaredColumn,
+) -> Result<(), FlightTicketError> {
+    let Some(path) = column.body_path() else {
+        buf.push(SOURCE_ATTRIBUTE);
+        return Ok(());
+    };
+    if path.is_empty() || body_path_type(column.ty).is_none() {
+        return Err(FlightTicketError::InvalidBodyColumn);
+    }
+    buf.push(SOURCE_BODY_PATH);
+    write_u32(buf, u32_len(path.len())?);
+    for key in path {
+        write_len_prefixed(buf, key.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The column named `name` of type `ty` whose source section `cur` is at.
+fn read_column_source(
+    cur: &mut Cursor<'_>,
+    name: &str,
+    ty: DeclaredType,
+) -> Result<DeclaredColumn, FlightTicketError> {
+    match cur.read_u8()? {
+        SOURCE_ATTRIBUTE => Ok(DeclaredColumn::new(name, ty)),
+        SOURCE_BODY_PATH => {
+            let count = cur.read_u32()?;
+            let mut path = Vec::new();
+            for _ in 0..count {
+                let key = cur.read_len_prefixed()?;
+                let key = std::str::from_utf8(key).map_err(|_| FlightTicketError::InvalidUtf8)?;
+                path.push(key.to_owned());
+            }
+            match body_path_type(ty) {
+                Some(ty) if !path.is_empty() => Ok(DeclaredColumn::from_body_path(name, path, ty)),
+                _ => Err(FlightTicketError::InvalidBodyColumn),
+            }
+        }
+        other => Err(FlightTicketError::InvalidColumnSource(other)),
     }
 }
 
@@ -2278,6 +2400,7 @@ impl<'a> Cursor<'a> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use ravel_logseg::BodyPathType;
     use ravel_logseg::key_index::{TRACE_ID_FIELD, key8_bytes, key8_i64, key8_id16, key8_str};
     use uuid::Uuid;
 
@@ -2642,7 +2765,7 @@ mod tests {
         let key = test_key();
         let mut body = Vec::new();
         body.extend_from_slice(&MAGIC);
-        body.push(VERSION_KEY_SET.wrapping_add(1));
+        body.push(VERSION_BODY_COLUMNS.wrapping_add(1));
         body.extend_from_slice(&[0u8; 16]);
         body.extend_from_slice(&0i64.to_le_bytes());
         body.extend_from_slice(&0i64.to_le_bytes());
@@ -2690,6 +2813,237 @@ mod tests {
         assert_eq!(to_hex(&v8), V8_GOLDEN_HEX);
         assert_eq!(to_hex(&v9), V9_GOLDEN_HEX);
         assert_eq!(to_hex(&v10), V10_GOLDEN_HEX);
+    }
+
+    /// [`sample_ticket`] with two body columns among its declared columns: one
+    /// named like an attribute, and one with a path of two keys.
+    fn body_ticket() -> FlightTicket {
+        let mut ticket = sample_ticket();
+        ticket.declared_columns = vec![
+            DeclaredColumn::new("http.status_code", DeclaredType::I64),
+            DeclaredColumn::from_body_path("k8s.pod", vec!["pod".to_owned()], BodyPathType::Str),
+            DeclaredColumn::from_body_path(
+                "ok",
+                vec!["result".to_owned(), "a.b".to_owned()],
+                BodyPathType::Bool,
+            ),
+        ];
+        ticket
+    }
+
+    /// A ticket with a body column round-trips over every layout of each
+    /// surface, its source and path with it, as version 13 with the layout's
+    /// own version after it. The same ticket without one has the layout's
+    /// version byte first. A decoder from before version 13 refuses it on
+    /// that byte.
+    #[test]
+    fn a_body_column_round_trips_as_version_13() {
+        use TicketSurface::{Client, Slice};
+        let key = test_key();
+        let grouped = FlightTicket {
+            declared_columns: body_ticket().declared_columns,
+            ..grouped_ticket()
+        };
+        let spans_in = SlicePushdown::spans(&SpansPushdown {
+            trace_ids: sample_trace_ids(),
+            ..SpansPushdown::default()
+        });
+        for (surface, ticket, pushdown, base) in [
+            (Client, body_ticket(), None, VERSION),
+            (
+                Client,
+                body_ticket(),
+                Some(sample_logs_pushdown()),
+                VERSION_PUSHDOWN,
+            ),
+            (Client, grouped, None, VERSION_GROUPS),
+            (Slice, body_ticket(), None, VERSION),
+            (
+                Slice,
+                body_ticket(),
+                Some(sample_spans_pushdown()),
+                VERSION_PUSHDOWN,
+            ),
+            (
+                Slice,
+                body_ticket(),
+                Some(key_equals_pushdown()),
+                VERSION_KEY_EQUALS,
+            ),
+            (Slice, body_ticket(), Some(spans_in), VERSION_KEY_SET),
+        ] {
+            let case = format!("{surface:?} over {base}");
+            let bytes = ticket
+                .encode_for_surface(&key, surface, pushdown.as_ref())
+                .expect(&case);
+            assert_eq!(bytes[4..6], [13, base], "{case}");
+            let accepted = surface_versions(surface);
+            let (decoded, decoded_pushdown) =
+                FlightTicket::decode_accepting(&bytes, &key, accepted).expect(&case);
+            assert_eq!(decoded, ticket, "{case}");
+            assert_eq!(decoded_pushdown, pushdown, "{case}");
+            assert_eq!(
+                decoded.declared_columns[2].body_path(),
+                Some(&["result".to_owned(), "a.b".to_owned()][..]),
+                "{case}"
+            );
+
+            let before_13: Vec<u8> = accepted
+                .iter()
+                .copied()
+                .filter(|v| *v != VERSION_BODY_COLUMNS)
+                .collect();
+            assert_eq!(
+                FlightTicket::decode_accepting(&bytes, &key, &before_13),
+                Err(FlightTicketError::UnsupportedVersion(13)),
+                "{case}"
+            );
+
+            let without = FlightTicket {
+                declared_columns: sample_ticket().declared_columns,
+                ..ticket
+            };
+            let bytes = without
+                .encode_for_surface(&key, surface, pushdown.as_ref())
+                .expect(&case);
+            assert_eq!(bytes[4], base, "{case}");
+            assert_eq!(
+                FlightTicket::decode_accepting(&bytes, &key, &before_13),
+                Ok((without, pushdown)),
+                "{case}"
+            );
+        }
+    }
+
+    /// The bytes of the declared columns section of a version 13 ticket, and
+    /// its two version bytes. What surrounds them is the base version's own
+    /// golden.
+    #[test]
+    fn version_13_wire_bytes_are_pinned() {
+        let key = test_key();
+        let bytes = body_ticket().encode(&key).expect("encode");
+        let section: &[u8] = b"\x03\x00\x00\x00\
+            \x10\x00\x00\x00http.status_code\x02\x00\
+            \x07\x00\x00\x00k8s.pod\x01\x01\
+            \x01\x00\x00\x00\x03\x00\x00\x00pod\
+            \x02\x00\x00\x00ok\x03\x01\
+            \x02\x00\x00\x00\x06\x00\x00\x00result\x03\x00\x00\x00a.b";
+        let at = bytes
+            .windows(section.len())
+            .position(|w| w == section)
+            .expect("the declared columns section");
+
+        let none = FlightTicket {
+            declared_columns: Vec::new(),
+            ..sample_ticket()
+        };
+        let base = none.encode(&key).expect("encode");
+        let (body, _mac) = bytes.split_at(bytes.len() - MAC_LEN);
+        let (base, _mac) = base.split_at(base.len() - MAC_LEN);
+        assert_eq!(body[..4], MAGIC);
+        assert_eq!(body[4..6], [13, 8]);
+        assert_eq!(body[6..at], base[5..at - 1], "before the section");
+        assert_eq!(base[at - 1..at + 3], [0u8; 4], "no declared column");
+        assert_eq!(body[at + section.len()..], base[at + 3..], "after it");
+    }
+
+    /// Signed version 13 bytes that no encoder writes are typed errors, and
+    /// so is a body column the wire cannot carry.
+    #[test]
+    fn a_malformed_version_13_ticket_is_a_typed_error() {
+        let key = test_key();
+        // A version 13 ticket over `base` whose one declared column ends in
+        // `source`.
+        let signed = |base: u8, ty: u8, source: &[u8]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&MAGIC);
+            body.extend_from_slice(&[VERSION_BODY_COLUMNS, base]);
+            body.extend_from_slice(&[7u8; 16]);
+            body.extend_from_slice(&1i64.to_le_bytes());
+            body.extend_from_slice(&2i64.to_le_bytes());
+            write_u32(&mut body, 0); // slice_index
+            write_u32(&mut body, 1); // slice_count
+            write_u32(&mut body, 0); // token_count
+            write_u32(&mut body, 0); // segment_count
+            write_u32(&mut body, 0); // erasure_count
+            write_u32(&mut body, 1); // declared_count
+            write_len_prefixed(&mut body, b"num").expect("name");
+            body.push(ty);
+            body.extend_from_slice(source);
+            write_u32(&mut body, 0); // parquet_count
+            write_budgets(&mut body, None);
+            write_len_prefixed(&mut body, b"SELECT num FROM logs").expect("statement");
+            let tag = mac(&key, &body);
+            body.extend_from_slice(&tag);
+            body
+        };
+        let decode = |bytes: &[u8]| {
+            FlightTicket::decode_accepting(bytes, &key, SLICE_VERSIONS).map(|(ticket, _)| ticket)
+        };
+        let path: &[u8] = b"\x01\x01\x00\x00\x00\x01\x00\x00\x00n";
+
+        let good = decode(&signed(8, 2, path)).expect("well formed");
+        assert_eq!(
+            good.declared_columns,
+            vec![DeclaredColumn::from_body_path(
+                "num",
+                vec!["n".to_owned()],
+                BodyPathType::I64
+            )]
+        );
+        for (name, bytes, want) in [
+            (
+                "a version 13 base",
+                signed(13, 2, path),
+                FlightTicketError::UnsupportedVersion(13),
+            ),
+            (
+                "a base the surface does not decode",
+                signed(10, 2, path),
+                FlightTicketError::UnsupportedVersion(10),
+            ),
+            (
+                "an unknown source",
+                signed(8, 2, b"\x02"),
+                FlightTicketError::InvalidColumnSource(2),
+            ),
+            (
+                "an empty path",
+                signed(8, 2, b"\x01\x00\x00\x00\x00"),
+                FlightTicketError::InvalidBodyColumn,
+            ),
+            (
+                "a bytes body column",
+                signed(8, 4, path),
+                FlightTicketError::InvalidBodyColumn,
+            ),
+            (
+                "a path key that is not UTF-8",
+                signed(8, 2, b"\x01\x01\x00\x00\x00\x01\x00\x00\x00\xff"),
+                FlightTicketError::InvalidUtf8,
+            ),
+            (
+                "no body column",
+                signed(8, 2, b"\x00"),
+                FlightTicketError::NoBodyColumn,
+            ),
+        ] {
+            assert_eq!(decode(&bytes), Err(want), "{name}");
+        }
+        // A key count past the input ends at the input, whatever it claims.
+        assert!(decode(&signed(8, 2, b"\x01\xff\xff\xff\xff")).is_err());
+
+        let mut bytes_column = body_ticket();
+        bytes_column.declared_columns[1].ty = DeclaredType::Bytes;
+        let mut no_path = body_ticket();
+        no_path.declared_columns[1] =
+            DeclaredColumn::from_body_path("x", Vec::new(), BodyPathType::I64);
+        for ticket in [bytes_column, no_path] {
+            assert_eq!(
+                ticket.encode(&key),
+                Err(FlightTicketError::InvalidBodyColumn)
+            );
+        }
     }
 
     /// The spans block with a `trace_id IN` list of three ids.
@@ -3807,7 +4161,17 @@ mod tests {
     }
 
     fn declared_column_strategy() -> impl Strategy<Value = DeclaredColumn> {
-        (".{0,32}", declared_type_strategy()).prop_map(|(key, ty)| DeclaredColumn::new(key, ty))
+        let body_type = prop_oneof![
+            Just(BodyPathType::Str),
+            Just(BodyPathType::I64),
+            Just(BodyPathType::Bool),
+        ];
+        prop_oneof![
+            (".{0,32}", declared_type_strategy())
+                .prop_map(|(key, ty)| DeclaredColumn::new(key, ty)),
+            (".{0,32}", prop::collection::vec(".{0,8}", 1..4), body_type)
+                .prop_map(|(name, path, ty)| DeclaredColumn::from_body_path(name, path, ty)),
+        ]
     }
 
     fn parquet_pin_strategy() -> impl Strategy<Value = ParquetPin> {
