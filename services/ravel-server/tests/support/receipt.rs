@@ -17,7 +17,10 @@ use ravel_logseg::{
 };
 use ravel_maintain::QUERY_AUDIT_SHARD;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions, list_all};
-use ravel_segment::{IngestBounds, SegmentIdentity, SegmentWriter, SeriesInput};
+use ravel_segment::{
+    IngestBounds, SegmentIdentity, SegmentVersion, SegmentWriter, SeriesInputV3, SeriesValues,
+    ValueKind,
+};
 use ravel_server::config::{AuditModeArg, AuditTextArg, resolve_audit_policy};
 use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
 use ravel_types::logstream::log_stream_id;
@@ -44,27 +47,46 @@ pub async fn publish_segment(
     seq: u64,
     samples: &[(i64, f64)],
 ) -> String {
+    publish_segment_of_kind(store, seq, ValueKind::Scalar, samples).await
+}
+
+/// [`publish_segment`] with the samples stored as `kind`, a scalar one.
+pub async fn publish_segment_of_kind(
+    store: &dyn ObjectStoreBackend,
+    seq: u64,
+    kind: ValueKind,
+    samples: &[(i64, f64)],
+) -> String {
+    let version = if kind.is_delta() {
+        SegmentVersion::V8
+    } else {
+        SegmentVersion::CURRENT
+    };
     let tenant_id = TenantId::new(TENANT);
     let labels = LabelSet::new(vec![Label {
         name: "__name__".to_string(),
         value: "m".to_string(),
     }])
     .expect("labels");
-    let series = vec![SeriesInput {
+    let series = vec![SeriesInputV3 {
         series_id: SeriesId::compute(&tenant_id, "m", &labels).expect("series id"),
         labels,
-        samples: samples
-            .iter()
-            .map(|(ts_ns, value)| Sample {
-                ts_ns: *ts_ns,
-                value: *value,
-            })
-            .collect(),
+        value_kind: kind,
+        values: SeriesValues::Scalar(
+            samples
+                .iter()
+                .map(|(ts_ns, value)| Sample {
+                    ts_ns: *ts_ns,
+                    value: *value,
+                })
+                .collect(),
+        ),
     }];
     // The writer id falls as the sequence rises, so the order segments are
     // published in is not the order of their keys.
     let writer_id = Uuid::from_u128(u128::from(9_000 - seq));
-    let written = SegmentWriter::write(
+    let written = SegmentWriter::write_histograms_with_exemplars_at(
+        version,
         series,
         SegmentIdentity {
             tenant_hash: tenant().0,
@@ -77,6 +99,7 @@ pub async fn publish_segment(
             min_ingest_ts_ns: 0,
             max_ingest_ts_ns: 0,
         },
+        Vec::new(),
     )
     .expect("write segment");
     let rec = record::build(NewCommitRecord {

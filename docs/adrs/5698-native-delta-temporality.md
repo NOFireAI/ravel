@@ -180,7 +180,8 @@ flowchart LR
    A selector that matches some cumulative and some delta series evaluates
    each series by its own kind. (The answers for `absent_over_time`, for a
    staleness marker, for two kinds at one timestamp and for a subquery are in
-   the PromQL evaluation amendment below.)
+   the PromQL evaluation amendment below. What an alert rule does with such a
+   window is in the alert evaluation amendment.)
 
 8. **The kind travels with the run, not the series.** One series can hold
    both temporalities inside one window (decision 7), so a single field
@@ -395,7 +396,8 @@ Refs: #5718
 <!-- amendment-applies: sections="Decision|Amendment (2026-12-31, #5718): the PromQL read path as built" pointer="PromQL evaluation amendment" -->
 
 This is the PromQL evaluation amendment. #5719 replaced the evaluator's refusal
-with decision 7. PromQL queries and alert evaluation answer over a delta series;
+with decision 7. PromQL queries and alert evaluation answer over a delta series
+(a rule over a mixed window is refused, see the alert evaluation amendment);
 SQL `samples` and `ravel-cli export` still refuse it. Decision 7 left four points
 open, settled here.
 
@@ -439,3 +441,44 @@ whatever their temporality.
 No ingest path writes a delta series yet: #5717 and #5720 wire that.
 
 Refs: #5719
+
+## Amendment (2027-01-01, #5881): a mixed window refuses an alert rule
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-31, #5719): PromQL evaluation as built" pointer="alert evaluation amendment" -->
+
+This is the alert evaluation amendment. Decision 7 gives a series no value in a
+window that holds both temporalities, and says so in a warning. The alert
+evaluator dropped that warning. The rule then saw one series less: a firing alert
+resolved, and a `sum` was too low, with no trace of why.
+
+The evaluator now refuses the rule for that tick, as it refuses one whose
+federated coverage is partial (ADR-0071). The alerts of the rule keep their
+state, no transition is written, the failure counts on
+`ravel_alert_rules_failed_total`, and `lastError` names the first series and
+the number of the others. Other warnings and infos change nothing.
+
+The whole rule is refused, not the affected series alone. An aggregation has
+dropped the series before the evaluator sees the result, and the result does not
+show which values that changed.
+
+The cost: one series that switches holds back every alert of the rule, new ones
+included, until the last sample of the old kind leaves the window. For a range
+function that is at most the longest range in the expression after the switch,
+plus an `offset` and the range of an enclosing subquery where the expression has
+them. An instant selector is held back only while the most recent timestamp it
+picks holds a sample of each kind: until a newer sample arrives, or for the
+lookback. A series that two senders keep writing, one under each kind, holds the
+rule back for as long as its window holds samples of both, and a window that a
+fixed `@` timestamp pins over the switch does not move past it.
+
+The evaluator reads the fact by type (`Annotations::mixed_temporality`) and not
+from the text of a warning. The fact does not cross a process boundary. A worker
+and a federated cluster return samples with their temporality, a worker asked for
+a pushed-down count declines a delta series, and the alerting process runs the
+evaluation itself. The HTTP and JSON shapes are unchanged. The audit record of
+the query is the one an answered query has, since the query did answer.
+
+`/api/v1/analytics` and the `ravel_analyze_timeseries` MCP tool still drop the
+warning; that is not changed here.
+
+Refs: #5881

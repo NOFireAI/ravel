@@ -50,6 +50,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -320,9 +321,40 @@ impl Value {
 pub struct Annotations {
     warnings: Vec<String>,
     infos: Vec<String>,
+    /// How many series had no value at some step because both temporalities met
+    /// there.
+    mixed_series: usize,
+    /// Where `warnings` holds the warnings for those series.
+    mixed_warnings: Range<usize>,
+}
+
+/// The series an evaluation gave no value at some step because cumulative and
+/// delta samples met there (ADR-5698 decision 7). See
+/// [`Annotations::mixed_temporality`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixedTemporality<'a> {
+    /// How many series, at least 1. [`Self::warnings`] can name fewer.
+    pub series: usize,
+    /// The warnings raised for them, a part of [`Annotations::warnings`]. Each
+    /// names one series, in label order, except that past a fixed number of
+    /// named series one last warning counts the others.
+    pub warnings: &'a [String],
 }
 
 impl Annotations {
+    /// The series that had no value at some step because both temporalities met
+    /// there, or `None` when there was none. A caller that must not act on an
+    /// answer with such a gap asks here instead of matching warning text.
+    pub fn mixed_temporality(&self) -> Option<MixedTemporality<'_>> {
+        (self.mixed_series > 0).then(|| MixedTemporality {
+            series: self.mixed_series,
+            warnings: self
+                .warnings
+                .get(self.mixed_warnings.clone())
+                .unwrap_or_default(),
+        })
+    }
+
     /// The accumulated warning messages, in first-seen order.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -735,6 +767,7 @@ impl QueryWindow {
         let mut annotations = self.annotations.into_inner();
         let mut mixed: Vec<LabelSet> = self.mixed_series.into_inner().into_iter().collect();
         mixed.sort_unstable_by(|a, b| a.iter().cmp(b.iter()));
+        let first = annotations.warnings.len();
         for labels in mixed.iter().take(MAX_NAMED_MIXED_SERIES) {
             annotations.add_warning(mixed_temporality_warning(labels));
         }
@@ -742,6 +775,8 @@ impl QueryWindow {
         if unnamed > 0 {
             annotations.add_warning(more_mixed_temporality_warning(unnamed));
         }
+        annotations.mixed_series = mixed.len();
+        annotations.mixed_warnings = first..annotations.warnings.len();
         annotations
     }
 
