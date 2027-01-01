@@ -181,8 +181,8 @@ async fn an_otap_batch_is_refused_until_the_view_has_read() {
     let seed = batch(&[sum("seed", CUMULATIVE, &[(t, 1.0)])], &[]);
     assert_ok(&send(first.grpc_addr.expect("a gRPC listener"), "strict", seed).await);
     stop(first).await;
-    let seeded = (8, vec![(ValueKind::Scalar, 1)]);
-    assert_eq!(stored_series(store.as_ref()).await, [seeded.clone()]);
+    let seeded = [(8, vec![(ValueKind::Scalar, 1)])];
+    assert_eq!(stored_series(store.as_ref()).await, seeded);
 
     let running = start(&store, config(Mode::All)).await;
     let grpc = running.grpc_addr.expect("a gRPC listener");
@@ -190,7 +190,7 @@ async fn an_otap_batch_is_refused_until_the_view_has_read() {
     assert_view_stale(&send(grpc, "buffered", sent()).await);
     let mut status = send(grpc, "strict", sent()).await;
     assert_view_stale(&status);
-    assert_eq!(stored_series(store.as_ref()).await, [seeded.clone()]);
+    assert_eq!(stored_series(store.as_ref()).await, seeded);
     assert_eq!(structural(&running).await, 0);
 
     for _ in 0..200 {
@@ -207,7 +207,7 @@ async fn an_otap_batch_is_refused_until_the_view_has_read() {
     );
     let stored = stored_series(store.as_ref()).await;
     assert_eq!(stored.len(), 2, "one object more: {stored:?}");
-    assert!(stored.contains(&seeded), "{stored:?}");
+    assert!(stored.contains(&seeded[0]), "{stored:?}");
     assert!(stored.contains(&(8, vec![DELTA_PAIR])), "{stored:?}");
     stop(running).await;
 }
