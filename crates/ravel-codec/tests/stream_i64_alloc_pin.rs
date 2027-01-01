@@ -21,23 +21,25 @@ const VALUES: i64 = 100_000;
 /// Separately counted windows of each page.
 const WINDOWS: usize = 5;
 
+/// An input page's value at an index.
+type ValueAt = fn(i64) -> i64;
+
+fn mixed(i: i64) -> i64 {
+    i.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64)
+}
+
 #[test]
 fn streaming_an_i64_page_allocates_nothing() {
     // One input per encoding the writer picks, so each page is a real one.
-    let mixed = |i: i64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
-    let inputs: [(Enc, Box<dyn Fn(i64) -> i64>); 6] = [
-        (Enc::Constant, Box::new(|_| 7)),
-        (Enc::Rle, Box::new(move |i| mixed(i / 11))),
-        (Enc::ForBitpack, Box::new(|i| i % 11)),
-        (
-            Enc::Plain,
-            Box::new(move |i| if i % 50 == 0 { mixed(i) } else { mixed(i) & 63 }),
-        ),
-        (
-            Enc::DeltaZigzag,
-            Box::new(move |i| i * 32 + (mixed(i) & 31)),
-        ),
-        (Enc::DoubleDelta, Box::new(|i| i * 1_000_000_007)),
+    let inputs: [(Enc, ValueAt); 6] = [
+        (Enc::Constant, |_| 7),
+        (Enc::Rle, |i| mixed(i / 11)),
+        (Enc::ForBitpack, |i| i % 11),
+        (Enc::Plain, |i| {
+            if i % 50 == 0 { mixed(i) } else { mixed(i) & 63 }
+        }),
+        (Enc::DeltaZigzag, |i| i * 32 + (mixed(i) & 31)),
+        (Enc::DoubleDelta, |i| i * 1_000_000_007),
     ];
     for (want, value) in inputs {
         let values: Vec<i64> = (0..VALUES).map(value).collect();

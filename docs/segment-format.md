@@ -467,7 +467,7 @@ whole-section SERIES_META the decoder keeps the provenance of the matching
 series only; a run of another series is checked and not kept. Over
 SERIES_META_CHUNKS it builds the provenance of every flagged run of a frame.
 The live-footprint cap counts every flagged sample at 64 bytes in both forms,
-so which objects are readable does not depend on the selector.
+whichever series match.
 
 Both SERIES_META forms carry the columns. In the whole-section form (kind 6)
 they are the trailing blocks 17-21 above. In the sparse (chunked)

@@ -240,7 +240,7 @@ async fn sample_read_peak_adds_the_provenance_through_fetch_series() {
 
 /// On one part, the listing's peak is at most a twentieth of the sample
 /// read's, each found by the bench's own search. Measured: 311,537 B against
-/// 7,684,337 B, 24 times as much.
+/// 7,684,337 B, 24.7 times as much.
 ///
 /// FLIPS: reverting #4433 (`CatalogUse::Samples` in
 /// `list_series_phase_accounted`, or the cherry-picked commit as a whole)

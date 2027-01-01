@@ -27,8 +27,8 @@
 //!
 //! `peak_charge_bytes` is the peak of what the decoder admits to its
 //! `CatalogCharge`: 32 B for each sample of a series it returns, and 0 for a
-//! selector that matches nothing and for the listing. It leaves out the sections' inflated length, which the
-//! fetcher reserves before the decode.
+//! selector that matches nothing and for the listing. It leaves out the
+//! sections' inflated length, which the fetcher reserves before the decode.
 //!
 //! The split of the one-series case times two parts of it alone: inflating the
 //! three sections with `ravel_codec::zstd_frame::decompress`, and decoding the
@@ -1175,8 +1175,8 @@ impl Expected {
 /// once per case of [`CASES`]; those of [`SPLIT_FIGURES`] and
 /// [`VERDICT_FIGURES`] and the verdict appear once. The sample, flagged sample,
 /// series and matched counts and the peak charge equal `expected`, the charge
-/// per sample is that charge over the samples, and the verdict is the one the case medians give. Returns every
-/// violation.
+/// per sample is that charge over the samples, and the verdict is the one the
+/// case medians give. Returns every violation.
 pub fn check_report(text: &str, expected: &Expected) -> Result<(), Vec<String>> {
     let doc: Value = match serde_json::from_str(text) {
         Ok(doc) => doc,
