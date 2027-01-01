@@ -2545,17 +2545,18 @@ decodes depends on the form of the catalog:
   nothing. With any other matcher it builds the records of every series and the
   matchers run afterwards, so it admits 32 bytes for every flagged sample of the
   segment.
-- **Chunked SERIES_META_CHUNKS.** The decoder builds the provenance of every
-  flagged sample of each frame, whatever the matchers select, through arrays of
-  the four columns: 64 bytes of decoded columns per sample (16 per column, since
-  an RLE column's buffer grows by doubling) and one 32-byte record. It releases
-  both once the frame is done and holds one frame's beyond what its result
-  keeps.
+- **Chunked SERIES_META_CHUNKS.** When an equality names a label or a value the
+  segment's dictionary does not hold, the decoder returns before it reads a
+  frame. Otherwise it builds the provenance of every flagged sample of each
+  frame, whichever series match, through arrays of the four columns. It admits
+  64 bytes of decoded columns per sample (16 per column, since an RLE column's
+  buffer grows by doubling) and one 32-byte record, releases both once the frame
+  is done, and holds one frame's beyond what its result keeps.
 
 The CPU time of the whole-section decode still grows with the samples of the
-segment, since it reads the columns to their end. A
-budget that cannot hold what a decode admits refuses it with the same typed
-`FetchMemoryExhausted` before the columns are decoded
+segment, since it reads the columns to their end. A budget that cannot hold what
+a decode admits refuses it with the same typed `FetchMemoryExhausted` before the
+columns are decoded
 (`crates/ravel-query/tests/l1_read_memory.rs`).
 
 A series listing does not decode them. Its catalog decode
