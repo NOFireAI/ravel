@@ -531,7 +531,8 @@ async fn load_superseding_records(
                     .ok()
                     .map(|parsed| parsed.ingest_hour_bucket)
             });
-        if !hour.is_some_and(|hour| hours.contains(&hour)) {
+        let _ = hours;
+        if hour.is_none() {
             continue;
         }
         let got = store
