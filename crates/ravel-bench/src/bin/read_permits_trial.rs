@@ -53,7 +53,8 @@ struct Args {
     /// Writes a second. Calibrated to 0.3 cores of writes alone when not set.
     #[arg(long)]
     write_rate: Option<f64>,
-    /// No extra repetition starts that would end past this many minutes.
+    /// No extra repetition starts that is expected to end past this many
+    /// minutes.
     #[arg(long, default_value_t = 75.0)]
     budget_minutes: f64,
     /// Keeps the fixture here and uses it again when its shape matches. A
@@ -66,8 +67,8 @@ struct Args {
     /// again.
     #[arg(long, requires = "part_minutes")]
     progress_file: Option<PathBuf>,
-    /// Starts no cell, after the first, that would end past this many minutes,
-    /// and exits with 4 when cells are left. Repeat the command to go on.
+    /// Starts no cell, after the first, that is expected to end past this many
+    /// minutes, and exits with 4 when cells are left. Repeat the command to go on.
     #[arg(long, requires = "progress_file")]
     part_minutes: Option<f64>,
     /// Two short cells over a small fixture, on three cores or more.

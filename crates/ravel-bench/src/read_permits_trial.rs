@@ -153,7 +153,7 @@ pub struct TrialConfig {
     pub window: Duration,
     /// Writes a second; `None` calibrates one to [`WRITE_TARGET_CORES`].
     pub write_rate: Option<f64>,
-    /// No extra repetition starts that would end past this.
+    /// No extra repetition starts that is expected to end past this.
     pub budget: Duration,
     /// Runs the trial in parts, for a caller that cannot wait for all of it.
     pub parts: Option<Parts>,
@@ -166,8 +166,8 @@ pub struct TrialConfig {
 pub struct Parts {
     /// Keeps every sample taken so far between invocations.
     pub progress_file: PathBuf,
-    /// After its first cell, an invocation starts none that would end past
-    /// this.
+    /// After its first cell, an invocation starts none that is expected to end
+    /// past this. A wait for other work on the host to end is not expected.
     pub length: Duration,
 }
 

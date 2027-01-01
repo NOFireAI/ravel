@@ -238,7 +238,8 @@ impl Progress {
     }
 }
 
-/// How long a cell takes, its server's start and its drain included.
+/// Time to allow for a cell, its server's start and its drain included, on a
+/// quiet host.
 fn cell_time(config: &TrialConfig) -> Duration {
     config.warmup + config.window + Duration::from_secs(10)
 }

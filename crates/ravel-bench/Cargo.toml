@@ -269,8 +269,8 @@ sql-latency = ["ravel-server/sql", "dep:ravel-sql", "dep:datafusion", "dep:ravel
 # it talks to come from one arrow-flight instance.
 flight-lane = ["sql-latency", "dep:arrow-flight", "dep:futures"]
 # The ADR-1702 task 11 saturation bins (`liveness_under_decode`,
-# `heartbeat_under_query_load`, issue #2670). Off by default: they link
-# ravel-server and its SQL surface. Advisory lanes, run by hand.
+# `heartbeat_under_query_load`, issue #2670) and `read_permits_trial` (issue
+# #5966). Off by default: they link ravel-server and its SQL surface. Advisory lanes, run by hand.
 saturation = [
     "ravel-server/sql",
     "dep:ravel-cpu-gate",
@@ -598,7 +598,7 @@ path = "src/bin/ingest_query_latency_trial.rs"
 required-features = ["saturation"]
 bench = false
 
-# Issue #3779 item 1: how often a pinned ravel_query_sql walk expires, and why.
+# Issue #5966: one read CPU gate permit against two on a 2-core server.
 [[bin]]
 name = "read_permits_trial"
 path = "src/bin/read_permits_trial.rs"
@@ -611,6 +611,7 @@ path = "tests/read_permits_trial.rs"
 required-features = ["saturation"]
 bench = false
 
+# Issue #3779 item 1: how often a pinned ravel_query_sql walk expires, and why.
 [[bin]]
 name = "mcp_walk_expiry"
 path = "src/bin/mcp_walk_expiry.rs"
