@@ -306,6 +306,54 @@ async fn rewrite_raw_l0_inputs_swept_only_after_horizon() {
     }
 }
 
+/// A raw-L0 rewrite record outlives its inputs and keeps naming them. A sweep
+/// after the one that deleted them asks for none of their commit records
+/// (#5888).
+///
+/// Flip-line proof: passing `None` for `listed` at the rewrite arm's
+/// `gather_l0_inputs` call makes the last sweep GET both deleted inputs.
+#[tokio::test]
+async fn a_sweep_gets_no_input_of_a_rewrite_that_an_earlier_sweep_deleted() {
+    let store = CountingStore::new(MemoryStore::new());
+    let created = sealed_now_ns();
+    let clock = FixedClock::new(created);
+    for spec in metrics_specs() {
+        seed_input(&store, &spec).await;
+    }
+    let (inputs, _) = bucket_record_keys(&store, &bucket()).await;
+    assert_eq!(inputs.len(), 2, "two raw commit records seeded");
+    let outcome = run_rewrite(&store, &clock).await;
+    assert!(
+        matches!(outcome, ErasureRewriteOutcome::Rewritten { .. }),
+        "rewrite publishes a record, got {outcome:?}"
+    );
+    let rw_key = find_record_key(&store, true).await;
+    let input_gets = || -> Vec<u64> { inputs.iter().map(|k| store.gets(k)).collect() };
+
+    clock.set(past_horizon(created));
+    let before = input_gets();
+    assert_eq!(sweep(&store, &clock, &NoLeases).await, (2, 2));
+    let after_deleting = input_gets();
+    assert_eq!(
+        after_deleting,
+        before.iter().map(|n| n + 1).collect::<Vec<_>>(),
+        "the deleting sweep reads each present input once"
+    );
+
+    let record_gets = store.gets(&rw_key);
+    assert_eq!(sweep(&store, &clock, &NoLeases).await, (0, 0));
+    assert_eq!(
+        store.gets(&rw_key),
+        record_gets + 1,
+        "the later sweep still reads the record that names the inputs"
+    );
+    assert_eq!(
+        input_gets(),
+        after_deleting,
+        "the later sweep asks for no deleted input"
+    );
+}
+
 /// A legal hold over the shard's key prefixes blocks the rewrite-superseded
 /// sweep even past the horizon, where an unheld sweep would have deleted the
 /// inputs. Proven against a no-hold control that does delete them, and by

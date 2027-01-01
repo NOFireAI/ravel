@@ -1980,11 +1980,14 @@ pub(crate) async fn gather_superseded_groups(
     let entries = list_commit_entries_scoped(store, tenant, signal, shard, hours).await?;
     // The raw L0 commit records this pass's LIST saw. A record outlives the
     // inputs it names, so a deleting pass asks only for inputs still listed.
-    // That misses none it may delete: an input is committed before the record
-    // naming it, and a deleting pass reads the inputs of records past the
+    // That misses none the sweep may delete: an input is committed before the
+    // record naming it, and the sweep reads the inputs of records past the
     // protection horizon only, so each was there before the LIST began. An
     // input is in its record's ingest hour, so an hour-scoped LIST covers it.
-    // An observing pass has no horizon to rest that on, and asks for all.
+    // An observing pass has no horizon to rest that on, and asks for all. The
+    // other deleting-mode caller, [`read_superseded_units`], passes a horizon
+    // of its caller's choice: without a real one, its store has to answer LIST
+    // and GET from one listing.
     let listed_l0: Option<HashSet<&str>> = deleting.then(|| {
         entries
             .iter()
