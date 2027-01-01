@@ -1127,6 +1127,11 @@ def spec_mem_floor(spec, tier):
 
 # Epics opened before this instant predate the rule and are not asked.
 BOTTLENECK_RULE_SINCE = "2027-01-03T00:00:00Z"
+# A number with a unit, so that an issue number, a date or a version is not
+# taken for a figure.
+MEASURED_FIGURE = re.compile(
+    r"(?<![#\w.])\d[\d,.]*\s*(?:%|(?:percent|ns|us|µs|ms|s|sec|seconds|min|minutes|h|hours|cores?|"
+    r"B|[KMGT]i?B|bytes|requests|GETs|PUTs|LISTs|objects|allocations|x|times)\b)")
 
 
 def check_epic_bottleneck(epic):
@@ -1145,14 +1150,15 @@ def check_epic_bottleneck(epic):
         return
 
     def value(key):
-        m = re.search(rf"^[ \t>*-]*{key}:[ \t*]*(.*)$", body, re.MULTILINE)
+        m = re.search(rf"^[ \t>*-]*{key}\**:[ \t*]*(.*)$", body, re.MULTILINE)
         return m.group(1).strip() if m else ""
 
     measured = value("Measured bottleneck")
-    if re.match(r"none[,:;. ]+\w", measured):
+    # The comma is required: "none measured yet" is not an exemption.
+    if re.match(r"none,\s*\w", measured, re.IGNORECASE):
         return
     problems = []
-    if not re.search(r"\d", measured) or re.match(r"none\b", measured):
+    if not MEASURED_FIGURE.search(measured) or re.match(r"none\b", measured, re.IGNORECASE):
         problems.append('"Measured bottleneck: <phase, figure, where it was measured>"')
     if not value("Reduced by"):
         problems.append('"Reduced by: <how this work makes that cost smaller>"')
