@@ -899,10 +899,20 @@ fn permits_are_floored_at_one_and_defaults_follow_the_adr() {
         vec![
             (0, 1, 1),
             (1, 1, 1),
-            (2, 1, 1),
+            (2, 2, 1),
             (3, 2, 1),
             (4, 3, 2),
             (16, 15, 8),
         ]
+    );
+}
+
+/// The read default is 2 on 2 usable cores, otherwise `max(1, cores - 1)`.
+#[test]
+fn two_cores_default_to_two_read_permits() {
+    let permits = [0, 1, 2, 3, 4, 8, 16].map(|cores| (cores, default_read_permits(cores)));
+    assert_eq!(
+        permits,
+        [(0, 1), (1, 1), (2, 2), (3, 2), (4, 3), (8, 7), (16, 15)]
     );
 }

@@ -3348,8 +3348,13 @@ returns.
 
 | Gate | Serves | Sized by |
 |---|---|---|
-| Read | Query, catalog and maintenance decode. | `--cpu-gate-read-permits` (default `max(1, cores - 1)`<!-- pin-allow: derived: max(1, cores - 1) -->) |
+| Read | Query, catalog and maintenance decode. | `--cpu-gate-read-permits` (default 2 on a server with 2 usable cores, otherwise `max(1, cores - 1)`<!-- pin-allow: derived: 2 on a server with 2 usable cores, otherwise max(1, cores - 1) -->) |
 | Write | Flush encode and ingest payload decode. | `--cpu-gate-write-permits` (default `max(1, cores / 2)`<!-- pin-allow: derived: max(1, cores / 2) -->) |
+
+Without the flag, the read gate of a server with 2 usable cores runs up to
+two decodes at once. Measured against one permit, queries over compacted
+metrics are faster, and a buffered write acknowledgement can take a few ms
+longer at the p99. `--cpu-gate-read-permits 1` restores the earlier behaviour.
 
 A job below the gate's inline floor runs on the calling thread and takes no
 permit. On the write gate the floor is 1 MiB: an ingest payload decode sized

@@ -721,11 +721,11 @@ What the share does not bound:
   its two workers. A level-2 range worker with one builder still encodes
   one closed part while the next fills.
 - Part encodes run on the read CPU gate, whose permits
-  (`--cpu-gate-read-permits`, by default the usable cores less one) are
-  shared with queries and fixed at startup, and the workers themselves run
-  as tasks on the runtime ingest also uses. The share limits how much work a
-  unit starts, not which threads run it: holding the gate to the share
-  would hold queries to it too.
+  (`--cpu-gate-read-permits`; unset, 2 on a server with 2 usable cores,
+  otherwise `max(1, cores - 1)`) are shared with queries and fixed at
+  startup, and the workers themselves run as tasks on the runtime ingest also
+  uses. The share limits how much work a unit starts, not which threads run
+  it: holding the gate to the share would hold queries to it too.
 
 ### Keeping the old default
 
