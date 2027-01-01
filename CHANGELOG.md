@@ -6,6 +6,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The maintenance sweep no longer asks the object store for the commit records
+  of compacted L0 inputs that an earlier sweep deleted (#5888). A compaction
+  record keeps naming its inputs after they are gone, and every sweep over it
+  sent one GET per input and got a 404. The sweep now skips the inputs its own
+  listing does not show.
+
 ## [0.41.0] - 2026-12-31
 
 **Upgrade: `ravel-server` runs compaction on low-priority threads by default
