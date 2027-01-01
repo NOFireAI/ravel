@@ -157,6 +157,8 @@ pub struct TrialConfig {
     pub budget: Duration,
     /// Runs the trial in parts, for a caller that cannot wait for all of it.
     pub parts: Option<Parts>,
+    /// Longest wait for other work on the host to end before a cell.
+    pub patience: Duration,
     /// Fewest cores the host must offer.
     pub min_cores: usize,
 }

@@ -231,9 +231,16 @@ pub struct ServerProcess {
 
 impl ServerProcess {
     /// Starts `exe` as a server process on the [`SERVER_CPU_LIST`] cores and
-    /// waits until it serves.
+    /// waits until it serves. The server's flags also read `RAVEL_*` variables,
+    /// so the process does not inherit any.
     pub fn start(exe: &Path, read_permits: usize, fixture_dir: &Path) -> anyhow::Result<Self> {
-        let mut child = Command::new("taskset")
+        let mut command = Command::new("taskset");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("RAVEL_") {
+                command.env_remove(name);
+            }
+        }
+        let mut child = command
             .args(["-c", SERVER_CPU_LIST])
             .arg(exe)
             .args(["server", "--read-permits", &read_permits.to_string()])
