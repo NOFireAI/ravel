@@ -23740,72 +23740,11 @@ mod tests {
         );
     }
 
-    /// The `performance default resolved` line names the switch and the bytes
-    /// it deducted: 0 off; on, 160 MiB at concurrency 1 and 640 MiB at 4,
-    /// also where the target sits at its floor; and 0 for an explicit target,
-    /// which no deduction moves.
-    #[test]
-    fn count_index_build_is_named_on_the_resolved_line() {
-        const GIB: u64 = 1 << 30;
-        let line = |budget: u64, args: &[&str]| {
-            let (lines, guard) = capture_events(tracing::Level::INFO);
-            compactor_at_budget(budget, args);
-            drop(guard);
-            let lines = lines.lock().clone();
-            let resolved: Vec<String> = lines
-                .into_iter()
-                .filter(|l| {
-                    l.contains("performance default resolved")
-                        && l.contains("setting=\"rlog_l1_part_memory_target_bytes\"")
-                })
-                .collect();
-            assert_eq!(resolved.len(), 1, "exactly one resolved line: {resolved:?}");
-            resolved[0].clone()
-        };
-        let off = line(
-            30 * GIB,
-            &[
-                "--maintain-unit-concurrency",
-                "1",
-                "--count-index-build=false",
-            ],
-        );
-        assert!(off.contains(" count_index_build=false"), "{off}");
-        assert!(off.contains(" count_index_deduction_bytes=0"), "{off}");
-        let one = line(
-            30 * GIB,
-            &["--maintain-unit-concurrency", "1", "--count-index-build"],
-        );
-        assert!(one.contains(" count_index_build=true"), "{one}");
-        assert!(
-            one.contains(" count_index_deduction_bytes=167772160"),
-            "{one}"
-        );
-        assert!(one.contains(" value=1321205760"), "{one}");
-        let floor = line(
-            28 * GIB,
-            &["--maintain-unit-concurrency", "4", "--count-index-build"],
-        );
-        assert!(floor.contains(" count_index_build=true"), "{floor}");
-        assert!(
-            floor.contains(" count_index_deduction_bytes=671088640"),
-            "{floor}"
-        );
-        assert!(floor.contains(" value=268435456"), "{floor}");
-        let explicit = line(
-            28 * GIB,
-            &[
-                "--count-index-build",
-                "--maintain-l1-part-memory-target-bytes",
-                "16777216",
-            ],
-        );
-        assert!(explicit.contains(" count_index_build=true"), "{explicit}");
-        assert!(
-            explicit.contains(" count_index_deduction_bytes=0"),
-            "{explicit}"
-        );
-    }
+    // `count_index_build_is_named_on_the_resolved_line` moved to
+    // tests/count_index_build_resolved_line.rs (issue #5745): the test
+    // captures tracing events with a thread-local subscriber, but the
+    // callsite interest cache is process-global and neighbouring tests
+    // suppress its events non-deterministically.
 
     /// The available-memory `memory_budget_bytes` derivation sums
     /// `MemAvailable` with this process's own resident set before
