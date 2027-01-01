@@ -8,6 +8,9 @@ with the inputs of the table above it, and the 30-day amount, the sum and the
 amounts of the "To scale it" list must be what it gives. So must the amounts of
 "Rows per object".
 
+docs/guides/cost-measured-run.md, "Savings, ranked": the same for each formula
+with the same inputs, and the rows are in the order of their cost.
+
 docs/guides/cost-measured-run.md and README.md: the request table, the unit
 costs, the background share and the start of the server must be those of
 scripts/bench/cost-runs/<run id>.json, the economics.json of the run that the
@@ -163,7 +166,18 @@ def check_model(text, findings):
         want = dollars(2 * inputs["p"] * 10**9 / number(count))
         if amount != want:
             findings.append(f"{MODEL}: {count} rows per object give {want}, the page has {amount}")
-    return evaluate(formulas[queries], {**inputs, "Q": Fraction(1000)})
+    return evaluate(formulas[queries], {**inputs, "Q": Fraction(1000)}), inputs
+
+
+def check_savings(text, inputs, findings):
+    last = None
+    for name, formula, amount, *_ in table(text, MEASURED, "| Requests | Per day | 30 days |"):
+        cost = 30 * evaluate(formula.strip("`"), inputs)
+        if amount != dollars(cost):
+            findings.append(f"{MEASURED}: {name}: the formula gives {dollars(cost)}, the page has {amount}")
+        if last is not None and cost > last:
+            findings.append(f"{MEASURED}: {name}: costs more than the row above it")
+        last = cost
 
 
 def check_measured(root, text, model, readme, query_formula, findings):
@@ -251,12 +265,14 @@ def main(argv):
     findings = []
     try:
         model = read(root, MODEL)
-        query_formula = check_model(model, findings)
-        check_measured(root, read(root, MEASURED), model, read(root, README), query_formula, findings)
+        query_formula, inputs = check_model(model, findings)
+        measured = read(root, MEASURED)
+        check_savings(measured, inputs, findings)
+        check_measured(root, measured, model, read(root, README), query_formula, findings)
     except CannotCheck as e:
         print(f"check-cost-figures.py: could not check: {e}", file=sys.stderr)
         return 2
-    except (ArithmeticError, LookupError, TypeError, ValueError) as e:
+    except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError) as e:
         # A page or run file of a shape that no check above names.
         print(f"check-cost-figures.py: could not check: {e!r}", file=sys.stderr)
         return 2
