@@ -126,7 +126,8 @@ fn record(
         let total: f64 = queries.iter().map(|d| d.as_secs_f64() * 1000.0).sum();
         figs.record(name("query_mean_ms"), total / queries.len() as f64);
     }
-    let probes: [(&str, fn(&CellRun) -> ProbeTally); 3] = [
+    type TallyOf = fn(&CellRun) -> ProbeTally;
+    let probes: [(&str, TallyOf); 3] = [
         ("health_healthz", |r| r.health_healthz),
         ("health_readyz", |r| r.health_readyz),
         ("main_healthz", |r| r.main_healthz),

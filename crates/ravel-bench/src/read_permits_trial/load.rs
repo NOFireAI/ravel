@@ -35,7 +35,7 @@ pub const MAX_WRITES_IN_FLIGHT: usize = 4_096;
 /// Above the server's 10 s strict acknowledgement deadline, so a request it
 /// answers late is still answered.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// The server's query deadline, with room for the answer.
+/// A query not answered by then counts as failed.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(150);
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 /// Other work on the host above this many busy cores is reported, and waited
