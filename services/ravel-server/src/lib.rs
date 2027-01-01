@@ -6154,7 +6154,7 @@ mod shutdown_drain_tests {
         }
     }
 
-    /// The joins of the tasks that pick units end one stamp budget before the
+    /// The joins of the background tasks end one stamp budget before the
     /// drain does, so the drained stamp adds nothing to `--shutdown-timeout`,
     /// and later than the listener sub-budget. A listener abandoned at that
     /// sub-budget leaves them time when the flush before it took less than the
