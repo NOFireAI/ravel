@@ -40,8 +40,11 @@ fn a_tiny_trial_emits_every_figure_once() {
     }
     for cell in cells {
         let pooled = |metric: &str| cell[metric]["pooled"].as_f64().unwrap();
-        // 5 writes a second for 3 s, the edge of the window falling between two.
-        assert!((14.0..=16.0).contains(&pooled("write_count")), "{cell}");
+        // 5 writes a second over the measured window, which a busy host opens
+        // late. Counting the 0.5 s warm-up too would add 2 or 3. The window is
+        // read after it ends, so on a busy host it can read long by a write.
+        let extra = pooled("write_count") - 5.0 * pooled("window_s");
+        assert!((-2.0..=1.01).contains(&extra), "{extra} in {cell}");
         assert_eq!(pooled("write_failed") + pooled("write_refused"), 0.0);
         assert_eq!(pooled("query_failed"), 0.0);
         assert!(pooled("query_count") >= 1.0);
