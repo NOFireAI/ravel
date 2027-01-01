@@ -2658,10 +2658,10 @@ pub fn decode_catalog_matching_v4_charged(
 ///
 /// Every column and block is read and checked for every series, accepted or
 /// not, as in [`decode_catalog_matching_v4`]. A label set that does not build
-/// is an error for every series the pairs leave, and it is reported where
-/// [`decode_catalog_v4`] reports it, after the errors of SERIES_META. What is
-/// not checked for a series left out is the sum of its runs' sample counts,
-/// which only its entry holds.
+/// fails the decode whichever of the series the pairs leave it belongs to, and
+/// it is reported where [`decode_catalog_v4`] reports it, after the errors of
+/// SERIES_META. What is not checked for a series left out is the sum of its
+/// runs' sample counts, which only its entry holds.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_catalog_filtered_v4_charged(
     footer: &Footer,

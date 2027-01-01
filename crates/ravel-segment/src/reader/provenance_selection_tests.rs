@@ -637,8 +637,7 @@ fn a_corrupt_provenance_column_fails_whatever_matches() {
 /// column, whichever series the predicate accepts, none included.
 ///
 /// FLIP: a decoder that returns no entries without parsing the tail when the
-/// predicate accepts nothing accepts every damaged part here for the empty
-/// zone list.
+/// predicate accepts nothing accepts a damaged part for the empty zone list.
 #[test]
 fn a_corrupt_provenance_column_fails_a_mixed_selector() {
     let metric: &[(&str, &str)] = &[(METRIC_NAME_LABEL, "m")];

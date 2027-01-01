@@ -618,7 +618,7 @@ async fn a_one_series_read_charges_that_series_provenance_only() {
 /// with no equality in the selector.
 ///
 /// FLIPS: a decode that builds every series' records before it asks the
-/// matchers is refused under this budget for both selectors.
+/// matchers requests 9,216,000 B and is refused under this budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mixed_selector_reads_an_l1_part_under_a_small_budget() {
     const LISTING_PEAK: u64 = 324_364;

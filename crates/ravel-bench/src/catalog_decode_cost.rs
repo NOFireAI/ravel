@@ -22,8 +22,8 @@
 //! through `ravel_segment::decode_catalog_filtered_v4_charged` with the pairs
 //! and the predicate `ravel_query`'s fetcher passes it; the fetcher's own
 //! function that calls it is private. The timed region is the decoder call;
-//! dropping the entries it returned is outside it. A case's wall time, allocated bytes
-//! and `/proc/self/stat` deltas are taken around the same call.
+//! dropping the entries it returned is outside it. A case's wall time,
+//! allocated bytes and `/proc/self/stat` deltas are taken around the same call.
 //! `/proc/self/stat` counts CPU time in clock ticks and for the whole process,
 //! so a case's CPU figures are means over its repetitions with a resolution of
 //! about one tick divided by the repetitions.

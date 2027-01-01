@@ -7159,8 +7159,9 @@ mod tests {
     /// equalities written as regexes, which keeps the unpruned decode.
     ///
     /// FLIPS: pruning only when every matcher is an equality materializes
-    /// 4,096 label sets for all five selectors; returning the pruned decode
-    /// unfiltered gives one series instead of none for the third.
+    /// 4,096 label sets for the first selector instead of one; returning the
+    /// decode unfiltered gives every series of the part to a selector without
+    /// an equality.
     #[tokio::test]
     async fn a_mixed_selector_prunes_a_chunked_catalog_to_the_same_answer() {
         const JOB: (&str, &str) = ("job", "api");
