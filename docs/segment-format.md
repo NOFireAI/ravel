@@ -466,8 +466,9 @@ covers both reads.
 A decode that does materialize the extension enforces every rule above for
 every flagged run, whichever series its selector matches: a corrupt column
 fails a read of any series of the object with the same error. Over a
-whole-section SERIES_META the decoder keeps the provenance of the matching
-series only; a run of another series is checked and not kept. Over
+whole-section SERIES_META a decoder given a selector keeps the provenance of
+the matching series only, whether the selector is equalities, a predicate over
+the label set or both; a run of another series is checked and not kept. Over
 SERIES_META_CHUNKS it builds the provenance of every flagged run of a frame.
 The live-footprint cap counts every flagged sample at 64 bytes in both forms,
 whichever series match.

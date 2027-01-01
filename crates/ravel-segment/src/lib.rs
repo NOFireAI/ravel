@@ -43,10 +43,11 @@ pub use identity::{ExpectedIdentity, check_identity};
 pub use reader::{
     FooterLocation, FooterOutcome, PROVENANCE_LIVE_BYTES_PER_SAMPLE, PlannedRunRange, RunEntry,
     SampleProvenance, SeriesEntry, SeriesEntryV4, TrailerClass, ValPageKind, classify_trailer,
-    decode_catalog_matching_v4, decode_catalog_matching_v4_charged, decode_catalog_v4,
-    decode_catalog_v4_charged, decode_run_histogram_pages, decode_run_pages_soa, decode_series_ids,
-    hist_page_heap_bound, max_provenance_samples, max_run_total, open_from_full, open_from_suffix,
-    page_payload_len, parse_footer, plan_ranges_v4, validate_sections,
+    decode_catalog_filtered_v4_charged, decode_catalog_matching_v4,
+    decode_catalog_matching_v4_charged, decode_catalog_v4, decode_catalog_v4_charged,
+    decode_run_histogram_pages, decode_run_pages_soa, decode_series_ids, hist_page_heap_bound,
+    max_provenance_samples, max_run_total, open_from_full, open_from_suffix, page_payload_len,
+    parse_footer, plan_ranges_v4, validate_sections,
 };
 /// RSEG v5 catalog (docs/segment-format.md): `decode_catalog_v5` is the
 /// whole-catalog decode over the whole object (folding to the run-major

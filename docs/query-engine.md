@@ -1952,7 +1952,7 @@ and passes through bit-exactly.
 1. Segment level: commit-record event-time bounds vs padded range (already
    done by Catalog::resolve).
 2. Series level: SERIES_META entry ts bounds vs padded range, then matcher
-   evaluation against the LabelSet. Two paths, chosen by matcher shape and
+   evaluation against the LabelSet. The path depends on matcher shape and
    segment layout:
    - Ordinal equality path. When the segment carries the whole SERIES_META
      (below the 4096-series sparse threshold) and every matcher in the set is
@@ -1965,9 +1965,21 @@ and passes through bit-exactly.
      of per candidate, which dominates at low selectivity. A non-empty
      equality value that is absent from the dictionary resolves to nothing and
      yields zero series, the correct result, with no materialization.
+   - Predicate path. When the segment carries the whole SERIES_META and the
+     set holds any other matcher (a regex, a negated matcher, or an empty-value
+     equality `l=""`, which means "absent or empty", a series shape the
+     dictionary has no ordinal for), `decode_catalog_filtered_v4_charged`
+     narrows the series by the set's non-empty equalities on dictionary
+     ordinals, builds one LabelSet for each series they leave, and asks
+     `matches_series` about it with every matcher of the set. This happens
+     before the decode builds any per-sample provenance, and a series that
+     matches keeps the LabelSet it was asked about. Without a non-empty
+     equality in the set every series of the segment is asked about, which
+     costs one LabelSet per series.
    - Ordinal equality path, sparse objects. When an at-or-above-threshold
-     object takes the catalog-probe path (below) with the same matcher shape,
-     the fetcher decodes through `decode_catalog_v5_chunked_matching`. It
+     object takes the catalog-probe path (below) and the set holds at least one
+     non-empty positive equality, the fetcher decodes through
+     `decode_catalog_v5_chunked_matching` with those equalities. It
      resolves every equality name and value against
      LABEL_DICT first; when any of them is absent it returns zero series
      without reading SERIES_IDS, SERIES_IDX or SERIES_META_CHUNKS, so no
@@ -1976,14 +1988,14 @@ and passes through bit-exactly.
      and run vectors only for a series holding every pair. A non-matching
      series still has its ordinals resolved and its runs checked, so a
      corrupt section returns the same typed error as the unpruned decode.
-     The fetcher still filters the result with `matches_series`.
+     The fetcher then filters the result with `matches_series`, which applies
+     the matchers that are not equalities.
    - Materializing path. Every other case decodes the catalog and filters with
      `matches_series`, which reads each label's value as a string, costing one
-     materialization per candidate series. This path takes: any set containing
-     a regex or negated matcher; an empty-value equality (`l=""`, which means
-     "absent or empty", a series shape the dictionary has no ordinal for); and
-     every at-or-above-threshold (sparse) object that does not qualify for
-     the catalog-probe path, which reads its catalog through the
+     materialization per series of the segment. This path takes: an empty
+     matcher set; on the catalog-probe path, a set without a non-empty
+     equality; and every at-or-above-threshold (sparse) object that does not
+     qualify for the catalog-probe path, which reads its catalog through the
      whole-object path.
 3. Page level: v1 has one page pair per series; nothing further to prune.
 
@@ -2004,7 +2016,7 @@ shape (docs/segment-format.md, ADR-0026):
   sections. When the object qualifies for the **catalog-probe path**, the
   fetcher range-GETs only that catalog prefix (coalesced into as few GETs as
   the layout allows) and decodes via `decode_catalog_v5_chunked_matching`
-  when every matcher is a non-empty positive equality, else via
+  when at least one matcher is a non-empty positive equality, else via
   `decode_catalog_v5_chunked`, skipping the page bytes a whole-object GET
   would move. The matched series' pages are
   fetched selectively afterward, exactly as the below-threshold path already
@@ -2536,19 +2548,22 @@ they decode to. The catalog decode admits that to the budget through
 when it returns is the provenance of the entries it returns. How much it
 decodes depends on the form of the catalog:
 
-- **Whole SERIES_META** (a segment of fewer than 4,096 series). When every
-  matcher is a non-empty equality, the decoder finds the matching series before
-  it reads the columns. It then reads each column once, a few values at a time,
+- **Whole SERIES_META** (a segment of fewer than 4,096 series). The decoder
+  finds the matching series before it reads the columns, whatever matchers the
+  selector holds. It then reads each column once, a few values at a time,
   checks every value of every flagged run, and builds one 32-byte
   `SampleProvenance` for each sample of a matching series' flagged runs. That
   is all it admits: a selector that matches nothing in the segment admits
-  nothing. With any other matcher it builds the records of every series and the
-  matchers run afterwards, so it admits 32 bytes for every flagged sample of the
-  segment.
+  nothing. A selector with no matcher matches every series, so it admits 32
+  bytes for every flagged sample of the segment. The label sets built to ask a
+  regex, negated or empty-value matcher are not admitted
+  (`a_mixed_selector_charges_only_the_accepted_series`,
+  `a_regex_only_selector_charges_only_the_accepted_series`).
 - **Chunked SERIES_META_CHUNKS.** When an equality names a label or a value the
   segment's dictionary does not hold, the decoder returns before it reads a
-  frame. Otherwise it builds the provenance of every flagged sample of each
-  frame, whichever series match, through arrays of the four columns. It admits
+  frame. Otherwise, whatever the matchers, it builds the provenance of every
+  flagged sample of each frame, whichever series match, through arrays of the
+  four columns. It admits
   64 bytes of decoded columns per sample (16 per column, since an RLE column's
   buffer grows by doubling) and one 32-byte record, releases both once the frame
   is done, and holds one frame's beyond what its result keeps.
