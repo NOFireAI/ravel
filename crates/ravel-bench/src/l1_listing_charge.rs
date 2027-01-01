@@ -568,6 +568,7 @@ pub struct L0Bucket {
     pub series: usize,
 }
 
+#[cfg(any(feature = "saturation", test))]
 impl L0Bucket {
     /// The keys of the bucket's flushes: each one's data object and commit
     /// record, which the compaction record that names them supersedes.
