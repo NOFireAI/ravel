@@ -21,6 +21,7 @@ queue_deadline={queue_deadline} input_rejected={input_rejected}"
 pub mod allocator;
 pub mod bench_env;
 pub mod body_path_stage0;
+pub mod catalog_decode_cost;
 #[cfg(feature = "sql-latency")]
 pub mod clickbench_parquet;
 pub mod codecs;
