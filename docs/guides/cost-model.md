@@ -256,9 +256,9 @@ the worker record every 60 seconds.
 How to read it:
 
 - **It is an upper estimate of these rows.** Each loop waits a little longer
-  than its interval, so it runs up to about 5 percent less often. For the
-  measured runs, the listings row predicts 3 to 10 percent more than was
-  counted.
+  than its interval, so it runs up to about 5 percent less often. The
+  measured runs held one recent hour, not sealed. For that state the formula
+  of the listings row gives 3 to 10 percent more LISTs than they counted.
 - **The 37/12 is the recent hours, on average.** A pass lists an hour until
   125 minutes after it ends. That is three hours, and four in the first 5
   minutes of each hour. The oldest of them is sealed, and adds `G x S`.
