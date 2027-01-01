@@ -32,12 +32,14 @@ const MIB: usize = 1024 * 1024;
 /// Every byte quantity of the fixture (request, flush target, minimum flush,
 /// budget) is its full size divided by this, which leaves the counts as they
 /// are because the rules compare ratios.
-const SCALE: usize = 1;
+const SCALE: usize = 16;
 
 const BUDGET: usize = 512 * MIB / SCALE;
 const TARGET: usize = 8 * MIB / SCALE;
 const SHARDS: u32 = 4;
-const ROWS_PER_PIECE: usize = 8;
+/// At this many rows the budget's charge and the size trigger's estimate of a
+/// piece agree to within 16 bytes at any scale.
+const ROWS_PER_PIECE: usize = 22;
 
 const REQUEST_EVERY: Duration = Duration::from_micros(12_500);
 /// The first request is sent this long after the shard actors start, so no
@@ -304,8 +306,6 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
         longest_submit_ms: longest_ns / 1_000_000,
         lines_by_second,
     };
-    println!("{run:?}");
-
     assert_eq!(refusals, BTreeMap::new(), "only the byte budget refuses");
     assert_eq!(metrics.deferral_cap_refused, 0);
     assert_eq!(rig.budget.in_flight_bytes(), 0, "the gauge at the end");
@@ -320,6 +320,9 @@ async fn drive(config: IngestConfig, window: Duration, rules: Vec<HoldRule>) -> 
 const EIGHT_SECONDS: Duration = Duration::from_secs(8);
 const EIGHTEEN_SECONDS: Duration = Duration::from_secs(18);
 const FIVE_SECONDS: Duration = Duration::from_secs(5);
+
+/// The gauge after the last admission that fits under the ceiling.
+const FULL_GAUGE: u64 = 33_541_120;
 
 fn hold(hold: Hold, selects: fn(&FlushPut) -> bool) -> Vec<HoldRule> {
     vec![HoldRule { selects, hold }]
@@ -364,6 +367,7 @@ async fn a_put_is_held_by_the_time_it_arrives() {
     assert_eq!((counts.holds, counts.started_in_window), (1, 1));
 }
 
+/// One shard's commit PUT is held while the other three shards publish.
 #[tokio::test(start_paused = true)]
 async fn todays_gauge_holds_whole_requests_while_one_shard_is_held() {
     const REQUESTS: u64 = 20;
@@ -426,5 +430,186 @@ async fn no_fault_control() {
     );
 
     let run = drive(config(8), EIGHT_SECONDS, Vec::new()).await;
-    assert_eq!(run.figures.refused, 0);
+    let control = Figures {
+        refused: 0,
+        first_refusal_ms: None,
+        peak_bytes: 2_934_848,
+        deferred: 0,
+        holds: 0,
+        put_retries: 0,
+        flushes: 512,
+        data_puts: 512,
+        commit_puts: 512,
+        puts_in_window: 256,
+        most_open: 1,
+    };
+    assert_eq!(run.figures, control);
+}
+
+/// Every PUT of shard 2 is held. Its flushes hit the tenant's share of 7, and
+/// its rows keep the other three shards' bytes charged.
+#[tokio::test(start_paused = true)]
+async fn one_stalled_shard_refuses_requests_today() {
+    let shard_2 = || hold(Hold::ToWindowEndThenStore, |put| put.shard == 2);
+    let run = drive(config(8), EIGHT_SECONDS, shard_2()).await;
+    let again = drive(config(8), EIGHT_SECONDS, shard_2()).await;
+    assert_eq!(run, again, "two runs of one fixture agree");
+    let today = Run {
+        figures: Figures {
+            refused: 344,
+            first_refusal_ms: Some(3_750),
+            peak_bytes: FULL_GAUGE,
+            deferred: 156,
+            holds: 7,
+            put_retries: 0,
+            flushes: 438,
+            data_puts: 438,
+            commit_puts: 438,
+            puts_in_window: 100,
+            most_open: 7,
+        },
+        longest_submit_ms: 0,
+        lines_by_second: vec![7_040, 7_040, 7_040, 5_280, 0, 0, 0, 0],
+    };
+    assert_eq!(run, today);
+}
+
+/// Only the commit PUTs of shard 2 are held, with permits to spare.
+#[tokio::test(start_paused = true)]
+async fn held_commit_records_refuse_requests_today() {
+    let rules = hold(Hold::ToWindowEndThenStore, |put| {
+        put.class == PutClass::Commit && put.shard == 2
+    });
+    let run = drive(config(32), EIGHT_SECONDS, rules).await;
+    let today = Figures {
+        refused: 344,
+        first_refusal_ms: Some(3_750),
+        peak_bytes: FULL_GAUGE,
+        deferred: 0,
+        holds: 16,
+        put_retries: 0,
+        flushes: 444,
+        data_puts: 444,
+        commit_puts: 444,
+        puts_in_window: 124,
+        most_open: 16,
+    };
+    assert_eq!(run.figures, today);
+}
+
+/// On every shard one flush in eight, two apart between shards, has both PUTs
+/// held.
+#[tokio::test(start_paused = true)]
+async fn staggered_hangs_refuse_requests_today() {
+    let rules = hold(Hold::ThenStore(FIVE_SECONDS), |put| {
+        (put.flush + 2 * u64::from(put.shard)).is_multiple_of(8)
+    });
+    let run = drive(config(8), EIGHTEEN_SECONDS, rules).await;
+    let today = Figures {
+        refused: 236,
+        first_refusal_ms: Some(7_500),
+        peak_bytes: FULL_GAUGE,
+        deferred: 0,
+        holds: 50,
+        put_retries: 0,
+        flushes: 468,
+        data_puts: 468,
+        commit_puts: 468,
+        puts_in_window: 474,
+        most_open: 5,
+    };
+    assert_eq!(run.figures, today);
+}
+
+/// On every shard one flush in four has its first data PUT held and failed,
+/// and every second one of those its first retry too.
+#[tokio::test(start_paused = true)]
+async fn puts_held_five_seconds_then_failed_refuse_requests_today() {
+    let rules = hold(Hold::ThenTransient(FIVE_SECONDS), |put| {
+        let m = put.flush + u64::from(put.shard);
+        let held_calls = match m % 8 {
+            0 => 2,
+            4 => 1,
+            _ => 0,
+        };
+        put.class == PutClass::Data && put.call <= held_calls
+    });
+    let run = drive(config(8), EIGHTEEN_SECONDS, rules).await;
+    assert_eq!(run.figures.put_retries, run.figures.holds);
+    let today = Figures {
+        refused: 641,
+        first_refusal_ms: Some(4_000),
+        peak_bytes: FULL_GAUGE,
+        deferred: 0,
+        holds: 56,
+        put_retries: 56,
+        flushes: 384,
+        data_puts: 440,
+        commit_puts: 384,
+        puts_in_window: 356,
+        most_open: 6,
+    };
+    assert_eq!(run.figures, today);
+}
+
+/// On every shard one flush in four, one apart between shards, has both PUTs
+/// held.
+#[tokio::test(start_paused = true)]
+async fn a_quarter_of_flushes_hung_refuses_requests_today() {
+    let rules = hold(Hold::ThenStore(FIVE_SECONDS), |put| {
+        (put.flush + u64::from(put.shard)).is_multiple_of(4)
+    });
+    let run = drive(config(8), EIGHTEEN_SECONDS, rules).await;
+    let today = Figures {
+        refused: 816,
+        first_refusal_ms: Some(3_750),
+        peak_bytes: FULL_GAUGE,
+        deferred: 0,
+        holds: 59,
+        put_retries: 0,
+        flushes: 352,
+        data_puts: 352,
+        commit_puts: 352,
+        puts_in_window: 254,
+        most_open: 5,
+    };
+    assert_eq!(run.figures, today);
+}
+
+/// Every PUT is held, so the PUT calls started in the window are one for each
+/// flush the tenant's share lets through.
+#[tokio::test(start_paused = true)]
+async fn an_outage_sends_this_many_puts_today() {
+    let at_8 = Figures {
+        refused: 1_144,
+        first_refusal_ms: Some(3_750),
+        peak_bytes: FULL_GAUGE,
+        deferred: 824,
+        holds: 28,
+        put_retries: 0,
+        flushes: 260,
+        data_puts: 260,
+        commit_puts: 260,
+        puts_in_window: 28,
+        most_open: 7,
+    };
+    let at_16 = Figures {
+        refused: 1_144,
+        first_refusal_ms: Some(3_750),
+        peak_bytes: FULL_GAUGE,
+        deferred: 292,
+        holds: 60,
+        put_retries: 0,
+        flushes: 284,
+        data_puts: 284,
+        commit_puts: 284,
+        puts_in_window: 60,
+        most_open: 15,
+    };
+    for (permits, today) in [(8, at_8), (16, at_16)] {
+        let rules = hold(Hold::ToWindowEndThenStore, |_| true);
+        let run = drive(config(permits), EIGHTEEN_SECONDS, rules).await;
+        assert!(run.figures.most_open <= u64::from(permits));
+        assert_eq!(run.figures, today, "{permits} permits");
+    }
 }
