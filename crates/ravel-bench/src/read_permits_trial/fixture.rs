@@ -22,7 +22,7 @@ use ravel_types::{LabelSet, METRIC_NAME_LABEL, Signal, TenantId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::server::QUERY_TENANT;
+use super::server::{QUERY_TENANT, server_cli};
 use crate::l1_listing_charge::{
     BucketGrid, BucketPlace, NS_PER_HOUR, SECTION_LABEL_DICT, SECTION_SERIES_IDS,
     SECTION_SERIES_META, build_bucket_at, compact_window_at, series_labels,
@@ -199,7 +199,12 @@ async fn build(dir: &Path, config: &FixtureConfig) -> anyhow::Result<FixtureInde
         }
     }
     let backend: Arc<dyn ObjectStoreBackend> = store.clone();
-    let folded = Catalog::new(backend, CatalogConfig::default())?
+    // A server refuses a catalog folded for another shard count than its own.
+    let catalog_config = CatalogConfig {
+        shard_count: server_cli(1)?.shards,
+        ..CatalogConfig::default()
+    };
+    let folded = Catalog::new(backend, catalog_config)?
         .fold(
             &tenant.hash(),
             Signal::Metrics,

@@ -119,7 +119,7 @@ fn config(args: &Args, fixture_dir: PathBuf) -> anyhow::Result<TrialConfig> {
     Ok(TrialConfig {
         fixture: FixtureConfig {
             parts: 2,
-            series: 20,
+            series: 50,
             flushes_per_part: 400,
             ..FixtureConfig::PRODUCTION
         },

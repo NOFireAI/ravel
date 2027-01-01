@@ -542,7 +542,7 @@ fn decode_line(figs: &TrialFigures, cell: &Cell, parts: usize) -> RuleLine {
         Ok(v) => v,
         Err(e) => return RuleLine::undecided("decode_proof", cell.name(), parts, e.to_string()),
     };
-    let proven = queries >= 1.0
+    let proven = queries > failed
         && inline == 0.0
         && jobs <= queries * parts
         && jobs >= (queries - failed) * parts;

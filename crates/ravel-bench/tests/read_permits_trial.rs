@@ -64,7 +64,7 @@ fn a_tiny_trial_emits_every_figure_once() {
 fn small_fixture(dir: &Path) {
     let config = FixtureConfig {
         parts: 1,
-        series: 20,
+        series: 50,
         flushes_per_part: 400,
         ..FixtureConfig::PRODUCTION
     };

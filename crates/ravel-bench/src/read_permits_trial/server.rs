@@ -73,15 +73,8 @@ pub fn host_profile() -> HostProfile {
     )
 }
 
-/// Runs the server until its standard input closes, which it also does when
-/// the parent dies. Refuses to start unless the process reads exactly
-/// [`SERVER_CORES`] cores.
-pub fn serve(read_permits: usize, fixture_dir: &Path) -> anyhow::Result<()> {
-    let cores = std::thread::available_parallelism()?.get();
-    ensure!(
-        cores == SERVER_CORES,
-        "the server process reads {cores} cores, expected {SERVER_CORES}"
-    );
+/// The flags of the server process.
+pub(super) fn server_cli(read_permits: usize) -> anyhow::Result<Cli> {
     let permits = read_permits.to_string();
     let cli = Cli::try_parse_from([
         "ravel-server",
@@ -93,6 +86,19 @@ pub fn serve(read_permits: usize, fixture_dir: &Path) -> anyhow::Result<()> {
         permits.as_str(),
     ])?;
     cli.validate()?;
+    Ok(cli)
+}
+
+/// Runs the server until its standard input closes, which it also does when
+/// the parent dies. Refuses to start unless the process reads exactly
+/// [`SERVER_CORES`] cores.
+pub fn serve(read_permits: usize, fixture_dir: &Path) -> anyhow::Result<()> {
+    let cores = std::thread::available_parallelism()?.get();
+    ensure!(
+        cores == SERVER_CORES,
+        "the server process reads {cores} cores, expected {SERVER_CORES}"
+    );
+    let cli = server_cli(read_permits)?;
     let runtime = run::server_runtime()?;
     runtime.block_on(serve_cli(cli, cores, fixture_dir))
 }
