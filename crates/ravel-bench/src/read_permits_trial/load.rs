@@ -35,7 +35,7 @@ pub const MAX_WRITES_IN_FLIGHT: usize = 4_096;
 /// Above the server's 10 s strict acknowledgement deadline, so a request it
 /// answers late is still answered.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// The server's query deadline, with room for the answer.
+/// A query not answered by then counts as failed.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(150);
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 /// Other work on the host above this many busy cores is reported, and waited
@@ -594,61 +594,41 @@ mod tests {
         addr
     }
 
-    /// One slot in flight, so the writes due while the server stalls are sent
-    /// after it: only the due time shows that they were late.
+    /// The server stalls until every write is due. With one slot in flight the
+    /// writes after the first are sent once it answers again, so only the due
+    /// time shows that they were late.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn write_latency_counts_from_the_due_time() {
+        const LENGTH: Duration = Duration::from_millis(500);
         let stall = Arc::new(RwLock::new(()));
         let addr = stalling_server(Arc::clone(&stall)).await;
         let client = reqwest::Client::new();
-        let start = Instant::now();
-        let writer = tokio::spawn(open_loop(
-            start,
-            100.0,
-            Duration::from_secs(1),
-            1,
-            move |i| {
-                post_write(
-                    client.clone(),
-                    format!("http://{addr}/v1/metrics"),
-                    "strict",
-                    write_body(20, 1, i),
-                )
-            },
-        ));
-        tokio::time::sleep(Duration::from_millis(300)).await;
         let held = stall.write().await;
-        let stalled_from = start.elapsed();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let stalled_to = start.elapsed();
+        let start = Instant::now();
+        let writer = tokio::spawn(open_loop(start, 100.0, LENGTH, 1, move |i| {
+            post_write(
+                client.clone(),
+                format!("http://{addr}/v1/metrics"),
+                "strict",
+                write_body(20, 1, i),
+            )
+        }));
+        tokio::time::sleep_until((start + LENGTH).into()).await;
         drop(held);
 
         let records = writer.await.unwrap().unwrap();
-        assert_eq!(records.len(), 100);
-        assert!(
-            records
-                .iter()
-                .all(|r| r.outcome == WriteOutcome::Acknowledged)
-        );
-        // Due from one write after the stall began: no earlier one can still
-        // be on its way to an answer given before it.
-        let due_in_stall: Vec<_> = records
-            .iter()
-            .filter(|r| r.due > stalled_from && r.due < stalled_to)
-            .collect();
-        assert!(due_in_stall.len() >= 49, "{}", due_in_stall.len());
-        for r in &due_in_stall {
+        assert_eq!(records.len(), 50);
+        for r in &records {
+            assert_eq!(r.outcome, WriteOutcome::Acknowledged);
             assert!(
-                r.latency() >= stalled_to - r.due,
-                "due at {:?}, latency {:?}, the stall ended at {stalled_to:?}",
+                r.latency() >= LENGTH - r.due,
+                "due at {:?}, latency {:?}, the stall ended after {LENGTH:?}",
                 r.due,
                 r.latency()
             );
         }
-        assert!(
-            due_in_stall.iter().any(|r| r.sent >= stalled_to),
-            "no write was held back, so the send time would do as well"
-        );
+        let sent_late = records.iter().filter(|r| r.sent >= LENGTH).count();
+        assert_eq!(sent_late, 49, "every write but the one in flight waited");
     }
 
     #[test]
