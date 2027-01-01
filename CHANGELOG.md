@@ -12,7 +12,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of compacted L0 inputs that an earlier sweep deleted (#5888). A compaction
   record keeps naming its inputs after they are gone, and every sweep over it
   sent one GET per input and got a 404. The sweep now skips the inputs its own
-  listing does not show.
+  listing does not show. One case remains: when an erasure rewrite supersedes a
+  compaction record, the sweep still asks for that record's inputs until it
+  deletes the record.
 
 ## [0.42.0] - 2027-01-01
 
