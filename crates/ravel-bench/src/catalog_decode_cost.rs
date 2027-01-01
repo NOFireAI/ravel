@@ -653,13 +653,17 @@ fn tick_ns() -> Option<u64> {
     const WORD: usize = std::mem::size_of::<usize>();
     let auxv = std::fs::read("/proc/self/auxv").ok()?;
     let words: Vec<usize> = auxv
-        .chunks_exact(WORD)
-        .filter_map(|w| w.try_into().ok().map(usize::from_ne_bytes))
+        .as_chunks::<WORD>()
+        .0
+        .iter()
+        .map(|word| usize::from_ne_bytes(*word))
         .collect();
     let hz = words
-        .chunks_exact(2)
-        .find(|pair| pair[0] == AT_CLKTCK)
-        .map(|pair| pair[1] as u64)?;
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .find(|[key, _]| *key == AT_CLKTCK)
+        .map(|[_, value]| *value as u64)?;
     1_000_000_000u64.checked_div(hz)
 }
 
