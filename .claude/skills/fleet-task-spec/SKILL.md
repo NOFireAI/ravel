@@ -191,15 +191,15 @@ landed on a healthy Pi, the timing tripwire cleared it at 0.001s, and an
 arch stanza in the same spec killed it 24 seconds in, turning a slow build
 into a lost one and a redispatch.
 
-Name the fallback pool, whatever hosts the scheduler falls back to, as
-"will fail the floor": the spec cannot see which host it gets or how much
-of its disk is free, so plan for a task that lands there to end with the
-EXECUTOR BELOW FLOOR report below and a redispatch, not a result. A
-fallback host with room passes the guard and runs the task; the plan just
-does not count on it. That stays the rule until claude-fleet ships a hard
-`label_selector` with no fallback, or executor-published `disk_gb` and
-`mem_gb` labels the selector can bound on (ADR-4034 D2). The floor, not an
-arch stanza, is what stops a task on a host it cannot finish on.
+The floors are what keep a task off a host it cannot finish on, not an arch
+stanza. `bin/agent-cli dispatch` passes `disk_floor_gb` and a memory floor
+to the fleet as `min_disk_gb` and `min_mem_gb`. Only a host that last
+reported that much free claims the task, with no fallback, and the task
+stays queued until one does. The memory floor is 12 GiB for the executor
+and merge tiers and 0 for script-only; a spec that needs another value
+carries a `mem_floor_gb: <N>` line in its head. The headroom guard below
+stays, because another task can fill the disk between the host's report and
+the first build.
 
 Keep the DEGRADED-BOX tripwire, which tests a different proposition: it
 fires on a box where `git config` takes 30 seconds or more, the one that

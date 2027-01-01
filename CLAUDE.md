@@ -174,7 +174,9 @@ crate the lane covers; CI runs the dependents' tests and the lane suites.
 The merge gate is `--tier merge`, the default, which runs every lane
 this section names. A fleet spec declares `gate_tier:` and `disk_floor_gb:` lines
 in its head; `bin/agent-cli dispatch` refuses a spec without them and
-`bin/agent-cli spec-lint` checks the same. gates.sh also runs a
+`bin/agent-cli spec-lint` checks the same. Dispatch passes the disk floor and
+a memory floor to the fleet, so the task waits for a host with that much
+free. gates.sh also runs a
 ravel-bench lane (`--features sql-latency,profiling,flight-lane` clippy and
 tests, plus `--features stage-timing`) whenever ravel-bench, ravel-sql,
 ravel-query, or ravel-ingest is in scope, and a `-p ravel-logseg -p

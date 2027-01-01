@@ -716,6 +716,29 @@ esac
             self.assertIn(what, err, head)
         self.assertEqual((self.calls, self.mcp_calls), ([], []))
 
+    def test_dispatch_passes_both_floors_to_the_fleet(self):
+        for head, want in (("gate_tier: script-only\ndisk_floor_gb: 10\n", (10, 0)),
+                           ("gate_tier: executor\ndisk_floor_gb: 110\n", (110, 12)),
+                           ("gate_tier: merge\ndisk_floor_gb: 200\n", (200, 12)),
+                           ("gate_tier: executor\ndisk_floor_gb: 110\nmem_floor_gb: 20\n", (110, 20)),
+                           ("gate_tier: executor\ndisk_floor_gb: 40\nmem_floor_gb: 0\n", (40, 0))):
+            self.mcp_calls.clear()
+            rc, out, err = self.dispatch("Do the thing.\n" + head)
+            self.assertEqual(rc, 0, out + err)
+            arguments = self.mcp_calls[0][1]
+            # FLIP: arguments without the two keys raise here, and a memory
+            # floor that is the same for every tier fails the first case.
+            self.assertEqual((arguments["min_disk_gb"], arguments["min_mem_gb"]), want, head)
+
+    def test_dispatch_refuses_a_malformed_memory_floor(self):
+        for line in ("mem_floor_gb: 12GB\n", "mem_floor_gb:\n", "mem_floor_gb: 12\nmem_floor_gb: 20\n"):
+            rc, _, err = self.dispatch("Do the thing.\n" + SPEC_HEAD + line)
+            # FLIP: a reader that falls back to the default on a bad value
+            # dispatches each of these.
+            self.assertEqual(rc, 2, line)
+            self.assertIn("mem_floor_gb", err, line)
+        self.assertEqual((self.calls, self.mcp_calls), ([], []))
+
     def test_dispatch_records_tier_and_floor_in_the_ledger_line(self):
         rc, out, err = self.dispatch("Do the thing.\n" + SPEC_HEAD)
         self.assertEqual(rc, 0, out + err)
