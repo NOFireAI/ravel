@@ -364,23 +364,30 @@ than passing for "no pull request open".
   the branch's own edit rebases cleanly and breaks only in the queue. A
   call counts only when its argument count fits an old signature (one the
   branch removed, or any when it only added one; the receiver is not
-  counted for a `.name(` call), so
-  `Vec::new()` does not trip a changed `fn new(limit: u64)`; a call it
-  cannot count on one line (it wraps, or takes a closure) is reported marked
-  "(uncounted)". Exit 1 names each file, line and landing commit and says to
-  rebase and update the site; 0 prints one line saying how many structs and
-  functions it checked against how many post-fork files, split into those
-  searched in full and those searched on their added lines; 2 is could-not-answer (a git
-  failure, an unknown ref), never 0; 64 is usage. Both halves of this break
-  are green on their own base and it surfaces only when the merge queue
+  counted for a `.name(` call); a call it cannot count on one line (it
+  wraps, or takes a closure) is reported marked
+  "(uncounted)". A site counts only where it can reach the item: in the
+  item's package or one that depends on it, directly or through others, by
+  any kind of dependency (read from the Cargo.toml files of `[base]` and the
+  branch, without cargo); in another package only when the item is visible
+  there; and, where both sides give a type, only for that type or an alias
+  of it, so `Vec::new()` does not trip a changed `Pool::new`. Exit 1 names
+  each file, line and landing commit and the changed item with its package,
+  type and file, and says to rebase and update the site; 0 prints one line
+  saying how many structs and functions it checked against how many post-fork
+  files, split into those searched in full and those searched on their added
+  lines; 2 is could-not-answer (a git failure, an unknown ref, a Cargo.toml
+  that cannot be parsed, no python3), never 0; 64 is usage. Both halves of
+  this break are green on their own base and it surfaces only when the merge queue
   rebases, at the cost of a CI cycle and a review round. Two instances on
   2026-10-11: #2804 made `ServerConfig.audit_pipeline` an `Option` while
   #2809 landed a literal of the old shape (E0308), and #2842 gave
   `set_host_memory_gate` a third argument while #2841 landed six
-  two-argument calls (E0061). It is textual and over-approximates on
-  purpose: a pattern match on `Name {` or a different function sharing the
-  identifier and an old argument count is reported too, which costs one
-  grep, while a miss costs a queue cycle; renames, tuple structs, and tuple
+  two-argument calls (E0061). What it cannot classify it
+  reports, since a false hit costs one look and a miss costs a queue cycle:
+  a `.name(` call whose receiver is another type with an old argument count,
+  any type's path to a trait function, a pattern match on `Name {`, and the
+  other cases the script's header lists. Renames, tuple structs, and tuple
   or unit enum variants are out of scope. So is the body of an `impl Trait
   for Type` block: its methods follow the trait, and a change to a trait
   method's shape is read from the `trait` block, but only when the branch

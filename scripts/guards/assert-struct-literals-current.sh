@@ -20,18 +20,20 @@
 #     generics and a `where` clause allowed) whose set of fields differs: a
 #     field added, removed, or its type or visibility changed. Reordering
 #     fields is not a change. A braced enum variant (`Tick { .. }` inside
-#     `enum Ev`) is compared the same way, keyed `Ev::Tick`.
+#     `enum Ev`) is compared the same way.
 #   - a function or method (`fn name(`, any visibility) whose parameter count,
 #     `self` receiver, or any parameter's type differs. Renaming a parameter
-#     is not a change.
+#     is not a change, and neither is the function's own visibility.
+# An item is known by its file, inline modules, impl type (or trait, or enum)
+# and name, so another type's function of the same name is another item. One
+# that is gone from its place is compared with the new items of its name: the
+# same shape there is a move and no change, another shape is a change.
 # The body of an `impl Trait for Type` block is skipped, items declared inside
 # its methods included: a trait method's shape is read from its `trait` block,
 # which is only seen when the branch changes the file declaring it. A trait
 # from a dependency is not read at all.
 # Out of scope: renaming an item, a struct, variant or function that exists on
 # only one side, a tuple struct, and a tuple or unit enum variant.
-# Same-named items are pooled across the changed files, so moving an item
-# between files is not a change.
 #
 # Where a site is looked for: `.rs` files added or modified on <base> after
 # the merge base, searched on <base> for `Name {` (struct; `Variant {` for a
@@ -47,20 +49,48 @@
 # skipped in both kinds of file: `struct Name {`, `impl Name {`, `for Name {`,
 # `-> Name {` and `fn name(`.
 #
+# Which of those sites can reach the item:
+#   - the crate. A site counts in the item's package and in every package that
+#     depends on it, directly or through others, by any kind of dependency. The
+#     graph is the union of the tracked Cargo.toml files on <base> and on the
+#     branch; cargo is not run. A file belongs to the package of the nearest
+#     Cargo.toml above it, and also to one that names it as a target or
+#     compiles it by `#[path = "../.."]` or `include!`.
+#   - the visibility. In another package a private, `pub(..)`-restricted or
+#     `#[cfg(test)]` item has no sites, unless <base> made it visible since.
+#   - the type. `Type::name(` counts for a function in an impl of that type, or
+#     when Type is an alias of it (`type X = Type`, `use Type as X`) anywhere on
+#     <base>; `Self::name(` inside an impl of it. `name(` counts for a free
+#     function, and so does a path through a module. `.name(` counts for every
+#     method, since the receiver's type is unknown. `Other::Variant {` does not
+#     count for a variant of another enum.
+#
 # A call is reported only when its argument count is one a call written
 # against an old shape of the function carries: every parameter for a
 # `Type::name(` or bare `name(` call, the parameters less the receiver for a
-# `.name(` call (and none for a function without a receiver). The old shapes
-# are the ones the branch no longer has, or all of them when it only added
-# one. Arguments are counted at bracket depth on the call's own line, with
-# strings blanked and a turbofish `::<..>` nested; a call that does not close
-# on its line, or has a `|` (a closure) at the top level of its arguments, is
-# reported marked "(uncounted)".
+# `.name(` call. The old shapes are the ones the branch no longer has, or all
+# of them when it only added one. Arguments are counted at bracket depth on the
+# call's own line, with strings blanked and a turbofish `::<..>` nested.
 #
-# This is textual and over-approximates on purpose. A `Name {` that is a
-# pattern match, or a `name(` that is a different function with the same
-# identifier and an old argument count, costs the reader one grep; a miss
-# costs a queue cycle.
+# A site this cannot classify is reported, because a false hit costs the reader
+# one look and a miss costs a queue cycle:
+#   - a `.name(` call of another type's method with an old argument count;
+#   - a path through any type when the item is a trait's function;
+#   - a path whose type is a macro variable, an alias of something unreadable,
+#     or a different type that has the same name;
+#   - a path through any module when the item is a free function, and a bare
+#     call of a different function of the same name;
+#   - `Self::` outside every impl, or in a file whose braces do not balance;
+#   - a call that does not close on its line, or has a `|` (a closure) at the
+#     top level of its arguments, marked "(uncounted)";
+#   - a `Name {` that is a pattern match, or sits in a comment or a string;
+#   - a site or an item in no known package, or in one <base> renamed;
+#   - a `pub` item of a private module, a test or binary target, or a module
+#     whose `#[cfg(test)]` is in another file;
+#   - an item inside `macro_rules!`, whose visibility is taken as public.
+# Not seen at all: a function called under a renamed import or with a turbofish
+# (`name::<T>(`), a literal spelled `Self {` or with an alias, a call in a
+# comment (doctests included), and an alias that a macro generates.
 #
 # <base> of the form <remote>/<branch>, where <remote> is a configured remote,
 # is fetched in this invocation with an explicit destination refspec, so a
@@ -69,9 +99,14 @@
 #
 # Exit codes: 0 no shape change, or no post-fork site (one line says what was
 # checked, with how many post-fork files were searched in full and how many on
-# their added lines); 1 a post-fork site uses a changed shape (each is printed with the
-# base commit that brought it in, and the fix); 2 the question could not be
-# answered (git failed, an unknown ref); 64 usage.
+# their added lines); 1 a post-fork site uses a changed shape (each is printed
+# with the base commit that brought it in and the changed item's package, type
+# and file, then the fix); 2 the question could not be answered (git failed, an
+# unknown ref, a Cargo.toml that cannot be parsed or resolved, no python3); 64
+# usage.
+#
+# Needs git and python3, standard library only. tomllib is not used, because it
+# needs Python 3.11.
 set -u
 
 usage() {
@@ -197,7 +232,7 @@ def blobs(specs):
 
 
 # --- Cargo.toml -------------------------------------------------------------
-# tomllib needs Python 3.11 and macOS ships 3.9, so this reads TOML itself.
+# tomllib needs Python 3.11, so this reads TOML itself.
 # A value that is not a string, an array or a table is kept as its raw text.
 
 class TomlError(Exception):
