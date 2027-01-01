@@ -33,8 +33,8 @@ comments of 2026-12-30 on issue #5567 (8205447380, corrected by 8234207934).
 Marks in every table. **measured 2026-12-27** is a figure from run R2,
 sub-batch ssd 1 (issue #5329, comment 8118715794), recomputed from the five
 servers' logs and raw metric samples. **predicted** names a model or
-arithmetic; of these, only the fixture figures for today's code have been
-checked against a build (task 2, issue #5967).
+arithmetic; of these, only today's figures of the fixtures that task 2 names
+have been checked against a build (issue #5967).
 **predicted: chosen** is a threshold that was picked, with no measurement and
 no model behind it. **rebuilt** is a figure computed from the logs for a
 moment between two scrapes, which no sample shows. Where a model gives a
@@ -1652,8 +1652,9 @@ The other fixtures store the object after the hold.
 
 - The fixture figures for the refund by piece and for 16 permits. Only T1 was
   read once under a refund by piece, on a throwaway build: 0 refused, peak
-  294 MiB, as predicted. The figures for today's code are checked; the pull
-  request of issue #5967 has them beside the predicted ones.
+  294 MiB, as predicted. The figures for today's code are checked, except
+  those of C4 and T4; the pull request of issue #5967 has them beside the
+  predicted ones.
 
 ## Reported, not changed
 
