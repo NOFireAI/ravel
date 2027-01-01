@@ -146,7 +146,9 @@ rule on thread placement.
    and maintenance decode. It builds a separate write gate for flush encode
    and for ingest payload decode. A burst of wide scans then cannot delay
    the flushes that acknowledgements wait on. Default permits: read gate
-   `max(1, cores - 1)`, write gate `max(1, cores / 2)`. Both are set with
+   `max(1, cores - 1)`, write gate `max(1, cores / 2)`. (See the two-core
+   read permits amendment below: the read gate's is 2 on a server with 2
+   usable cores, otherwise `max(1, cores - 1)`.) Both are set with
    `--cpu-gate-read-permits` and `--cpu-gate-write-permits`.
 
 4. **Offload the unit the caller awaits.** The gate wraps a whole section,
@@ -299,7 +301,7 @@ flowchart LR
         FL[shard flush tasks]
     end
     subgraph gates [CPU gates: semaphore then spawn_blocking]
-        GR[read gate: max 1, cores - 1]
+        GR["read gate: max 1, cores - 1, and 2 on 2 cores (two-core read permits amendment)"]
         GW[write gate: max 1, cores / 2]
     end
     subgraph blocking [tokio blocking pool threads]
@@ -1238,3 +1240,67 @@ byte charge (Task 10), so leaving the gate drops no memory accounting.
 `a_low_priority_build_asks_the_read_gate_for_nothing`: the `compaction`
 site counts 0 jobs and 0 inline runs for a low-priority build and two jobs
 per part for the same build with no budget.
+
+## Amendment (2027-01-01): the two-core read permits amendment, a 2-core server defaults to two read permits
+
+<!-- amendment-applies: sections="Decision" pointer="two-core read permits amendment" -->
+<!-- amendment-supersedes: phrase="read gate `max(1, cores - 1)`" pointer="two-core read permits amendment" -->
+<!-- amendment-supersedes: phrase="read gate: max 1, cores - 1" pointer="two-core read permits amendment" -->
+
+**Decision.** The read gate's default is 2 on a server with 2 usable cores,
+otherwise `max(1, cores - 1)` (issue #5985). One usable core still gives one
+permit, and 3 and 4 still give 2 and 3. The write gate's default does not
+change, so a 2-core server has one write permit. An explicit
+`--cpu-gate-read-permits` is used as given, 1 included.
+
+**Measured.** Issue #5966, comment 8289968645, compared one read permit with
+two on a server limited to 2 cores of an AMD EPYC 9R14, with memory limits
+derived for an 8 GiB host, over 8 compacted metrics segments of 14,398,560
+samples, 3 repetitions of 40 s. Every figure in this table is from that
+comment; an empty cell is a figure or limit this amendment does not give.
+
+| Figure | One permit | Two permits | Ratio | Limit set before the run |
+|---|---|---|---|---|
+| Query p50, 1 client, no writes | 256.5 ms | 144.8 ms | 0.565 | |
+| Query p99, 16 clients, no writes | | | 0.576 | |
+| Query p99, 16 clients, strict writes | | | 0.869 | |
+| Query p99, 16 clients, buffered writes | | | 0.925 | |
+| Buffered write acknowledgement p99, 1 client | 6.2 ms | 9.0 ms | 1.436 | 1.25, failed |
+| Buffered write acknowledgement p99, 4 clients | 6.4 ms | 9.6 ms | 1.493 | 1.25, failed |
+| Buffered write acknowledgement p99, 16 clients | 6.4 ms | 9.8 ms | 1.527 | 1.25, failed |
+| Strict write acknowledgement p99 | | | 1.009 to 1.020 | |
+| Slowest `/healthz` or `/readyz` answer on the health listener | | 8.5 ms | | 250 ms, met |
+| Peak resident memory | 1,280 MiB | 1,835 MiB | | 6 GiB, met |
+
+Every health probe was answered, no query failed, and no write was refused or
+failed. The strict ratio says little, because a strict acknowledgement mostly
+waits for the 2 s flush timer.
+
+**Authority.** The limit of 1.25 on the buffered acknowledgement p99 was set
+before the run. It failed, and the trial's verdict was to keep one permit.
+The maintainer read these figures on 2027-01-01 and chose two permits,
+accepting about 3 ms on the buffered p99. The maintainer's choice is the
+authority for this change, not the trial.
+
+**What the trial did not cover.** The store was in memory, so no read waited
+on a network. It ran one PromQL query shape and one write rate. It read
+metrics only, although the gate also serves logs, traces and maintenance
+decodes. It measured no core count but 2.
+
+**How to go back.** `--cpu-gate-read-permits 1` restores the earlier
+behaviour. `ravel-operator` has no field that sets the flag, so a pod it
+renders runs the default.
+
+**Rejected alternatives.**
+
+- *Keep one permit and document the flag.* A 2-core server would keep the
+  slower query figures above unless its operator found the flag.
+- *Raise the default to `cores` at every size.* Nothing measured it: the trial
+  ran on 2 cores only.
+
+**Tests.** `two_cores_default_to_two_read_permits` in
+`crates/ravel-cpu-gate/src/tests.rs` pins the default for 0, 1, 2, 3, 4, 8 and
+16 cores.
+`a_two_core_server_resolves_two_read_permits_and_an_explicit_one_wins` in
+`services/ravel-server/tests/cpu_gate_two_core_default.rs` pins the resolved
+read and write permits on 2 cores, without the flag and with it at 1.

@@ -49,10 +49,14 @@ pub const DEFAULT_WRITE_INLINE_FLOOR_BYTES: u64 = 1024 * 1024;
 /// PromQL evaluations below this many samples run inline (decision 1).
 pub const DEFAULT_EVAL_FLOOR_SAMPLES: u64 = 100_000;
 
-/// Default read gate permits for a host with `cores` usable cores:
-/// `max(1, cores - 1)` (decision 3).
+/// Default read gate permits for a server with `cores` usable cores: 2 on a
+/// server with 2 usable cores, otherwise `max(1, cores - 1)` (decision 3, as
+/// changed by the two-core read permits amendment).
 pub fn default_read_permits(cores: usize) -> usize {
-    cores.saturating_sub(1).max(1)
+    match cores {
+        2 => 2,
+        _ => cores.saturating_sub(1).max(1),
+    }
 }
 
 /// Default write gate permits for a host with `cores` usable cores:
