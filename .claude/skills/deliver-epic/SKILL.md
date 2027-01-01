@@ -52,8 +52,9 @@ skip it, say so in the epic body and say why.
    crates the intent touches, plus their normative docs from the
    CLAUDE.md doc map. Never read vendored dependency sources. Search
    docs/adrs/ for an earlier decision on the same thing. If one says not
-   to build it, or to fix something else first, any question you ask about
-   scope offers "fix that first" as a choice and quotes its reason.
+   to build it, or to fix something else first, tell the user before any
+   design work: quote its reason and offer "fix that first" as a choice,
+   also when you had no question of your own to ask.
 2. Open the epic issue FIRST:
    `gh issue create --title "Epic: <feature>" --body-file <body>`
    Body: intent paragraph, Stage 0 numbers, empty `## Tasks` checklist,
@@ -75,8 +76,8 @@ skip it, say so in the epic body and say why.
    before writing the full ADR.
 4. STOP. Present ADR summary, rejected alternatives, and issue number.
    Put first a list of every goal the user stated, in their words, each
-   marked kept, changed or dropped, with one full sentence on what they
-   get instead. Write the list in plain sentences even when a terse style
+   marked kept, changed or dropped. A changed or dropped goal gets one
+   full sentence on what they get instead, or that they get nothing. Write the list in plain sentences even when a terse style
    is on: a dropped goal in a fragment gets approved unread.
    Nothing is committed yet: there is no stub to land, because the issue
    number already reserves the ADR number. This is the only mandatory
