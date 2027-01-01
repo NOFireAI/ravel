@@ -18,32 +18,16 @@ const DEADLINE: Duration = Duration::from_millis(500);
 /// Generous upper bound on a call that must stop at `DEADLINE`.
 const DEADLINE_BOUND: Duration = Duration::from_secs(2);
 
-/// One scripted response step: wait, then write bytes.
-struct Step {
-    delay: Duration,
-    bytes: Vec<u8>,
-}
-
-fn step(delay_ms: u64, bytes: impl Into<Vec<u8>>) -> Step {
-    Step {
-        delay: Duration::from_millis(delay_ms),
-        bytes: bytes.into(),
-    }
-}
-
-/// Serves one connection: reads the request head, plays `steps`, then either
-/// closes or (with `hold`) keeps the socket open without writing.
-async fn serve_once(steps: Vec<Step>, hold: bool) -> SocketAddr {
+/// Reads one request, writes the response, then closes or holds the socket open.
+async fn serve_once(response: impl Into<Vec<u8>>, hold: bool) -> SocketAddr {
+    let response = response.into();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.expect("accept");
         read_request_head(&mut sock).await;
-        for s in steps {
-            tokio::time::sleep(s.delay).await;
-            if sock.write_all(&s.bytes).await.is_err() {
-                return;
-            }
+        if sock.write_all(&response).await.is_err() {
+            return;
         }
         if hold {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -94,7 +78,7 @@ async fn readiness_probe_that_never_answers_is_not_ready_within_the_timeout() {
 
 #[tokio::test]
 async fn stalled_body_is_a_body_timeout_within_the_deadline() {
-    let addr = serve_once(vec![step(0, headers("200 OK", 100_000))], true).await;
+    let addr = serve_once(headers("200 OK", 100_000), true).await;
     let started = Instant::now();
     let outcome = client(addr)
         .instant_query_with_deadline("up", 0, DEADLINE)
@@ -122,7 +106,7 @@ async fn stalled_body_is_a_body_timeout_within_the_deadline() {
 
 #[tokio::test]
 async fn stalled_body_through_the_wrapper_is_the_timeout_error() {
-    let addr = serve_once(vec![step(0, headers("200 OK", 100_000))], true).await;
+    let addr = serve_once(headers("200 OK", 100_000), true).await;
     let result = client(addr).instant_query("up", 0).await;
     assert!(
         matches!(
@@ -164,7 +148,7 @@ async fn complete_body_in_time_is_an_envelope() {
     let body = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
     let mut response = headers("200 OK", body.len()).into_bytes();
     response.extend_from_slice(body.as_bytes());
-    let addr = serve_once(vec![step(0, response)], false).await;
+    let addr = serve_once(response, false).await;
     let outcome = client(addr)
         .range_query_with_deadline("up", 0, 60_000, 15_000, DEADLINE)
         .await;
@@ -192,7 +176,7 @@ async fn error_status_with_json_body_is_an_envelope() {
     let body = r#"{"status":"error","errorType":"bad_data","error":"parse error"}"#;
     let mut response = headers("400 Bad Request", body.len()).into_bytes();
     response.extend_from_slice(body.as_bytes());
-    let addr = serve_once(vec![step(0, response)], false).await;
+    let addr = serve_once(response, false).await;
     let outcome = client(addr)
         .instant_query_with_deadline("up{", 0, DEADLINE)
         .await;
@@ -211,7 +195,7 @@ async fn error_status_with_json_body_is_an_envelope() {
 async fn body_closed_short_is_transport_not_timeout() {
     let mut response = headers("200 OK", 10).into_bytes();
     response.extend_from_slice(b"{\"a\":");
-    let addr = serve_once(vec![step(0, response)], false).await;
+    let addr = serve_once(response, false).await;
     let outcome = client(addr)
         .instant_query_with_deadline("up", 0, DEADLINE)
         .await;
@@ -227,7 +211,7 @@ async fn body_closed_short_is_transport_not_timeout() {
 
 #[tokio::test]
 async fn declared_body_over_the_cap_is_body_too_large() {
-    let addr = serve_once(vec![step(0, headers("200 OK", 100_000))], true).await;
+    let addr = serve_once(headers("200 OK", 100_000), true).await;
     let outcome = client(addr)
         .with_max_body_bytes(1024)
         .instant_query_with_deadline("up", 0, DEADLINE)
@@ -250,7 +234,7 @@ async fn received_body_over_the_cap_is_body_too_large() {
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
             .to_vec();
     response.extend_from_slice(format!("{:x}\r\n{body}\r\n", body.len()).as_bytes());
-    let addr = serve_once(vec![step(0, response)], true).await;
+    let addr = serve_once(response, true).await;
     let outcome = client(addr)
         .with_max_body_bytes(CAP)
         .instant_query_with_deadline("up", 0, DEADLINE)
@@ -313,7 +297,7 @@ async fn non_json_body_is_a_decode_failure() {
         body.len()
     )
     .into_bytes();
-    let addr = serve_once(vec![step(0, response)], false).await;
+    let addr = serve_once(response, false).await;
     let outcome = client(addr)
         .instant_query_with_deadline("up", 0, DEADLINE)
         .await;

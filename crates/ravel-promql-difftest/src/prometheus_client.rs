@@ -401,10 +401,7 @@ impl PrometheusClient {
         client
     }
 
-    /// GETs `path` and runs every phase against one instant, `deadline`
-    /// after dispatch. Headers and each body chunk are awaited under
-    /// `timeout_at` that instant, and the parse under [`parse_within`], so
-    /// no phase gets a budget of its own.
+    /// GETs `path` under a single deadline for the whole query.
     async fn get_with_deadline(
         &self,
         path: &str,
@@ -421,6 +418,8 @@ impl PrometheusClient {
         self.read_response(send, start, deadline).await
     }
 
+    /// Use the dispatch instant `start` for every phase. Headers and each body
+    /// chunk share the same `timeout_at` deadline as [`parse_within`].
     async fn read_response(
         &self,
         send: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
