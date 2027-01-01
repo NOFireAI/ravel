@@ -734,7 +734,15 @@ They take over its units in the cycles that follow.
 Alert evaluation, the JWKS refresh, the store probe, the two admission
 reconciles and the lifecycle refresh are told to stop at the same moment and
 have the same time limit. The mark on the record does not wait for them. The
-final metadata flush and then the query-audit drain use the time that is left.
+query-audit drain comes after all of these tasks and uses the time that is left.
+
+The final metadata flush runs beside the tasks and the query-audit drain, so a
+slow flush takes no time from the audit drain. Only `--shutdown-timeout` limits
+it. A flush that still runs then makes the shutdown an overrun, and the metric
+metadata it did not write is missing until a process that receives the series
+writes it again.
+
+The limit on the tasks has these effects:
 
 - A cycle that runs longer is abandoned, and the log has the warning
   `background tasks had not stopped by their shutdown deadline` with the
