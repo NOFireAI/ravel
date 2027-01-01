@@ -654,9 +654,13 @@ esac
             self.calls.append(list(cmd))
             if cmd[0] == "scripts/epic-orchestrator.sh":
                 return real_run(cmd, cwd=cwd, env=env, stdin=stdin, check=check)
+            if cmd[:3] == ["gh", "issue", "view"]:
+                return self.epic_answer
             if cmd[:2] == ["scripts/fleet-dispatch-intent.sh", "intent"]:
                 return 0, "nonce-1\n", ""
             return 0, "", ""
+
+        self.epic("2026-09-01T00:00:00Z", "Epic body\n")
 
         def fake_mcp(tool, arguments, timeout=300):
             self.mcp_calls.append((tool, arguments))
@@ -664,7 +668,7 @@ esac
 
         saved = {"run": cli.run, "mcp_call": cli.mcp_call, "fresh_main": cli.fresh_main}
         cli.run, cli.mcp_call, cli.fresh_main = fake_run, fake_mcp, lambda: "a" * 40
-        env = {"PATH": f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        env ={"PATH": f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}",
                "STUB_DIR": str(self.dir), "RAVEL_EPIC_STATE_DIR": str(self.dir / "state")}
         saved_env = {k: os.environ.get(k) for k in list(env) + ["RAVEL_EPIC_NO_REMOTE"]}
         os.environ.update(env)
@@ -686,6 +690,51 @@ esac
         path = self.dir / "spec.txt"
         path.write_text(spec)
         return capture_main(["dispatch", "--epic", "4034", "--ticket", "4043", "--spec", str(path)])
+
+    def epic(self, created, body):
+        self.epic_answer = (0, json.dumps({"createdAt": created, "body": body}), "")
+
+    def test_dispatch_refuses_a_new_epic_without_a_measured_bottleneck(self):
+        new = "2027-01-03T00:00:00Z"
+        reduced = "Reduced by: decoding them in parallel\n"
+        for body, missing in (("Epic body\n", ("Measured bottleneck", "Reduced by")),
+                              ("Measured bottleneck: the catalog looks slow\n" + reduced,
+                               ("Measured bottleneck",)),
+                              ("Measured bottleneck: none\n", ("Measured bottleneck", "Reduced by")),
+                              ("Measured bottleneck: catalog decode, 99.7 % of 47.7 s (#4821)\n",
+                               ("Reduced by",)),
+                              ("Measured bottleneck: decode, 99.7 %\nReduced by:\n", ("Reduced by",))):
+            self.epic(new, body)
+            rc, _, err = self.dispatch("Do the thing.\n" + SPEC_HEAD)
+            # FLIP: a check for the first line's presence alone dispatches
+            # every case but the first.
+            self.assertEqual(rc, 2, body)
+            named = err.split("An epic with no")[0]
+            self.assertEqual(tuple(k for k in ("Measured bottleneck", "Reduced by") if k + ":" in named),
+                             missing, body)
+        self.assertEqual(self.mcp_calls, [])
+        self.assertEqual({c[0] for c in self.calls}, {"gh"}, "refused before any other step")
+
+    def test_dispatch_accepts_a_measured_an_exempt_and_an_older_epic(self):
+        for created, body in (
+                ("2027-01-03T00:00:00Z", "**Measured bottleneck:** decode, 99.7 % of 47.7 s (#4821)\n"
+                                         "- **Reduced by:** decoding them in parallel\n"),
+                ("2027-01-03T00:00:00Z", "Measured bottleneck: none, a documentation epic\n"),
+                ("2027-01-02T23:59:59Z", "Epic body\n")):
+            self.epic(created, body)
+            self.mcp_calls.clear()
+            rc, out, err = self.dispatch("Do the thing.\n" + SPEC_HEAD)
+            # FLIP: a check without the date, the exemption or the bold form
+            # refuses one of these.
+            self.assertEqual(rc, 0, out + err)
+            self.assertEqual(len(self.mcp_calls), 1)
+
+    def test_dispatch_refuses_when_the_epic_cannot_be_read(self):
+        for answer in ((1, "", "HTTP 502"), (0, "", "")):
+            self.epic_answer = answer
+            rc, _, err = self.dispatch("Do the thing.\n" + SPEC_HEAD)
+            self.assertEqual(rc, 69, err)
+        self.assertEqual(self.mcp_calls, [])
 
     def test_dispatch_refuses_spec_without_gate_tier(self):
         rc, _, err = self.dispatch("Do the thing.\ndisk_floor_gb: 10\n")
@@ -872,6 +921,8 @@ class DispatchRefResolution(unittest.TestCase):
                                            f"{(err or out).strip()}")
                     return rc, out, err
                 return self.real_run(cmd, cwd=self.clone_dir, env=env, stdin=stdin, check=check)
+            if cmd[:3] == ["gh", "issue", "view"]:
+                return 0, json.dumps({"createdAt": "2026-09-01T00:00:00Z", "body": ""}), ""
             if cmd[0] == "scripts/epic-orchestrator.sh":
                 return 0, "", ""
             if cmd[:2] == ["scripts/fleet-dispatch-intent.sh", "intent"]:
