@@ -378,6 +378,74 @@ async fn superseded_group_is_held_until_its_marker_ages() {
     );
 }
 
+/// A compaction record outlives its inputs and keeps naming them. A sweep GETs
+/// the input commit records still present, once each, and none that an earlier
+/// sweep deleted (#5888).
+#[tokio::test]
+async fn a_sweep_gets_no_input_record_an_earlier_sweep_deleted() {
+    let store = CountingStore::new(MemoryStore::new());
+    let config = cfg();
+    let b = seed_bucket(&store).await;
+    let inputs = bucket_commit_keys(&store, &b).await;
+    assert_eq!(inputs.len(), 2);
+    let compacted_at = sealed_now_ns();
+    let outcome = compact_bucket(&store, &FixedClock::new(compacted_at), &config, &b)
+        .await
+        .expect("compact");
+    assert!(matches!(outcome, CompactionOutcome::Compacted { .. }));
+    let record_key = bucket_commit_keys(&store, &b)
+        .await
+        .into_iter()
+        .find(|k| keys::parse_compaction_record_key(k).is_ok())
+        .expect("compaction record");
+
+    let input_gets = || -> Vec<u64> { inputs.iter().map(|k| store.gets(k)).collect() };
+    let sweep = |now: i64| superseded_at(&store, &config, &b, now);
+    let t1 = compacted_at + config.protection_horizon_ns + 1;
+    let t2 = t1 + window_ns(&config);
+
+    let before = input_gets();
+    let marked = sweep(t1).await;
+    assert_eq!((marked.records_deleted, marked.data_deleted), (0, 0));
+    let after_marking = input_gets();
+    assert_eq!(
+        after_marking,
+        before.iter().map(|n| n + 1).collect::<Vec<_>>(),
+        "the marking sweep reads each present input once"
+    );
+
+    // One input's record goes ahead of the pass, as a pass cut short between
+    // two deletes leaves it. Its sibling must still be swept.
+    let gone = inputs.first().expect("first input");
+    store.delete(gone).await.expect("delete one input record");
+    let cleared = sweep(t2).await;
+    assert_eq!((cleared.records_deleted, cleared.data_deleted), (1, 1));
+    let after_deleting = input_gets();
+    assert_eq!(
+        after_deleting,
+        vec![after_marking[0], after_marking[1] + 1],
+        "the deleting sweep reads only the input still present"
+    );
+    assert!(
+        bucket_commit_keys(&store, &b).await.is_disjoint(&inputs),
+        "no input record is left"
+    );
+
+    let record_gets = store.gets(&record_key);
+    let later = sweep(t2 + 1).await;
+    assert_eq!((later.records_deleted, later.data_deleted), (0, 0));
+    assert_eq!(
+        store.gets(&record_key),
+        record_gets + 1,
+        "the later sweep still reads the record that names the inputs"
+    );
+    assert_eq!(
+        input_gets(),
+        after_deleting,
+        "the later sweep asks for no deleted input"
+    );
+}
+
 // --- why it cannot stall, and why HEAD and part timestamps are not used ---
 
 /// Folds that rewrite HEAD and its one part every hour do not stall the
