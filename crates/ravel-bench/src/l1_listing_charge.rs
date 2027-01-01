@@ -729,13 +729,7 @@ pub(crate) async fn compact_window(
     let catalog =
         Catalog::new(backend, CatalogConfig::default()).map_err(|e| setup("catalog", e))?;
     let snapshot = catalog
-        .resolve(
-            &tenant_hash(),
-            Signal::Metrics,
-            window,
-            &[],
-            now_ns(),
-        )
+        .resolve(&tenant_hash(), Signal::Metrics, window, &[], now_ns())
         .await
         .map_err(|e| setup("resolve", e))?;
     let mut parts = Vec::new();

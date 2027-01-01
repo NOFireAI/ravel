@@ -41,7 +41,10 @@ fn rendered(fixture: &Fixture) -> String {
 async fn catalog_decode_cost_smoke() {
     let fixture = fixture().await;
     assert_eq!((fixture.full.samples, fixture.full.series), (10_560, 80));
-    assert_eq!((fixture.quarter.samples, fixture.quarter.series), (2_640, 80));
+    assert_eq!(
+        (fixture.quarter.samples, fixture.quarter.series),
+        (2_640, 80)
+    );
     assert_eq!(fixture.config.flushes(PartSize::Full), 12);
     assert_eq!(fixture.config.repetitions, MIN_REPETITIONS);
 
@@ -163,7 +166,10 @@ async fn the_control_case_builds_no_provenance() {
     let control = charge(CaseKind::ListingOneSeries);
     let sample_read = charge(CaseKind::OneSeries);
     assert!(control < 16.0, "case d charges {control} B a sample");
-    assert!(sample_read >= 96.0, "case b charges {sample_read} B a sample");
+    assert!(
+        sample_read >= 96.0,
+        "case b charges {sample_read} B a sample"
+    );
 }
 
 /// FLIPS: a `verdict` that leaves out the quarter part returns `Holds` for the

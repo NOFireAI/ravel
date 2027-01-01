@@ -344,10 +344,8 @@ fn inflate(footer: &Footer, kind: u32, stored: &[u8]) -> Result<Vec<u8>, Catalog
         .ok_or_else(|| CatalogCostError::Setup(format!("no section of kind {kind}")))?;
     match section.comp {
         COMP_NONE => Ok(stored.to_vec()),
-        COMP_ZSTD => {
-            ravel_codec::zstd_frame::decompress(stored, section.uncompressed_len as usize)
-                .map_err(|e| setup("inflate", e))
-        }
+        COMP_ZSTD => ravel_codec::zstd_frame::decompress(stored, section.uncompressed_len as usize)
+            .map_err(|e| setup("inflate", e)),
         other => Err(CatalogCostError::Setup(format!(
             "section kind {kind} has compression {other}, which the split does not time"
         ))),
@@ -1132,9 +1130,7 @@ impl Expected {
         let labels = series_labels(config.series)?;
         let cases = CASES
             .iter()
-            .map(|&(size, kind)| {
-                Ok((config.part_samples(size), selector(&labels, kind)?.matches))
-            })
+            .map(|&(size, kind)| Ok((config.part_samples(size), selector(&labels, kind)?.matches)))
             .collect::<Result<Vec<_>, CatalogCostError>>()?;
         Ok(Self {
             series: config.series as u64,
