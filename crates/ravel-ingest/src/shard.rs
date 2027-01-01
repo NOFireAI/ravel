@@ -202,8 +202,8 @@ impl SeriesAccumValues {
     }
 
     /// The writer's payload; [`Self::kind`] names the temporality it drops.
-    /// The one place a delta histogram's `reset_hint` is set: GAUGE, whatever
-    /// the point carried (ADR-5698 decision 2).
+    /// Sets every delta histogram's `reset_hint` to GAUGE, whatever the point
+    /// carried (ADR-5698 decision 2).
     fn into_series_values(self) -> SeriesValues {
         match self {
             SeriesAccumValues::Scalar(v) | SeriesAccumValues::DeltaScalar(v) => {
@@ -4104,6 +4104,7 @@ mod tests {
                 value: 1.0,
             },
             is_monotonic_sum: false,
+            temporality: ravel_otlp::Temporality::Cumulative,
         }
     }
 

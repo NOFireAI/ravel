@@ -158,6 +158,7 @@ fn point(tenant: &TenantId, host: &str) -> NormalizedPoint {
             value: 1.0,
         },
         is_monotonic_sum: false,
+        temporality: ravel_otlp::Temporality::Cumulative,
     }
 }
 

@@ -85,7 +85,8 @@ Exactness rules, the load-bearing details:
 - Cumulative temporality only; delta points are rejected with the
   existing `UnsupportedTemporality` (delta-to-cumulative conversion
   requires cross-request state, which stateless compute forbids). This
-  matches the existing Sum rule.
+  matches the existing Sum rule. (A delta point can be stored without that
+  conversion, see the ADR-5698 delta amendment below.)
 - Data-point flags: a `NoRecordedValue` point maps to Prometheus stale
   markers on the exploded series, matching the collector's mapping, so
   staleness semantics survive the protocol boundary.
@@ -146,3 +147,27 @@ bounds, both in `IngestLimits` and neither configurable:
 
 Series identity, label formatting and the exactness rules above are unchanged.
 ADR-2708 D2 is normative for the projection and its budget charge.
+
+## Amendment (2027-01-01, #5720): ADR-5698 explodes delta histograms too
+
+<!-- amendment-applies: sections="Decision" pointer="ADR-5698 delta amendment" -->
+
+This is the ADR-5698 delta amendment. The reason the Decision gives for
+"cumulative temporality only" rules out converting a delta point, not storing
+it. With the gate of ADR-5698 open, the OTLP and OTAP normalizers explode a
+delta `Histogram` data point by the rules above, and each exploded series is a
+delta scalar: `_bucket`, `_sum` and `_count` hold the change over the point's
+own interval, at `time_unix_nano`. Names, `le` values, staleness, exemplars,
+limits and the atomic rejection are those of a cumulative point.
+
+"Cumulative accumulation" in the Decision is the running sum across the buckets
+of one data point, and it applies to a delta point as well: `le` buckets are
+cumulative in `le`, not in time. Nothing is added from one data point to the
+next.
+
+The gate is closed by default, and no server opens it before #5721. While it is
+closed a delta point is rejected with `UnsupportedTemporality`, as the Decision
+says, and the rejection names the reason. Unspecified temporality is rejected
+with the gate open or closed. Summaries carry no temporality and do not change.
+
+Refs: #5720

@@ -2,7 +2,8 @@
 //! canonical metric point representation.
 //!
 //! This mirrors `ravel_otlp::normalize::normalize_metrics` point-for-point:
-//! same admission limits (`ravel_otlp::IngestLimits`), same sanitization,
+//! same admission limits (`ravel_otlp::IngestLimits`, its delta gate
+//! included), same sanitization,
 //! same [`Rejection`] classes, same `is_monotonic_sum` semantics, and the same
 //! ADR-0085 Decision 2 name-suffix pass, applied through the pub
 //! `ravel_otlp::normalize::prometheus_family_name` (called directly, like
@@ -121,7 +122,7 @@ use ravel_otlp::normalize::{
 use ravel_otlp::promcompat::format_float;
 use ravel_otlp::{
     IngestLimits, NormalizeOutput, NormalizedPoint, ProjectedLabelBytes, Rejection,
-    ResourceAttrValue, admit_resource_labels, resource_prefix_bytes,
+    ResourceAttrValue, Temporality, admit_resource_labels, resource_prefix_bytes,
 };
 use ravel_types::{
     Exemplar, ExemplarCap, Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, TenantId,
@@ -1150,6 +1151,7 @@ fn normalize_impl(
                         value,
                     },
                     is_monotonic_sum: decision.is_sum && decision.is_monotonic,
+                    temporality: decision.temporality,
                 });
                 if let Some(slot) = produced.get_mut(dp.parent_id as usize) {
                     *slot = true;
@@ -1199,6 +1201,7 @@ fn normalize_impl(
         match explode_histogram_point(
             tenant,
             &decision.name,
+            decision.temporality,
             prefix,
             dp,
             range,
@@ -2361,14 +2364,16 @@ struct MetricDecision {
     name: String,
     is_sum: bool,
     is_monotonic: bool,
+    temporality: Temporality,
 }
 
-/// A histogram metric's decision: only the sanitized name survives past
-/// decision-building, since the temporality check happens once here (see
-/// [`build_histogram_decisions`]), mirroring `ravel_otlp::normalize_metric`'s
-/// single up-front check per `Metric` rather than per point.
+/// A histogram metric's decision. The temporality is checked once per metric
+/// (see [`build_histogram_decisions`]), mirroring
+/// `ravel_otlp::normalize_metric`'s single up-front check per `Metric` rather
+/// than per point, and every exploded point carries it.
 struct HistogramDecision {
     name: String,
+    temporality: Temporality,
 }
 
 /// A summary metric's decision. Summaries carry no temporality field in
@@ -2984,6 +2989,7 @@ fn build_metric_decisions(
                             name,
                             is_sum: false,
                             is_monotonic: false,
+                            temporality: Temporality::Cumulative,
                         });
                     }
                 }
@@ -3002,10 +3008,13 @@ fn build_metric_decisions(
                     else {
                         continue;
                     };
-                    if *temporality != AGGREGATION_TEMPORALITY_CUMULATIVE {
-                        rejected.push(Rejection::UnsupportedTemporality { count });
-                        continue;
-                    }
+                    let temporality = match limits.admit_temporality(*temporality) {
+                        Ok(temporality) => temporality,
+                        Err(cause) => {
+                            rejected.push(Rejection::UnsupportedTemporality { count, cause });
+                            continue;
+                        }
+                    };
                     let kind = if *is_monotonic {
                         PromMetricKind::Counter
                     } else {
@@ -3016,6 +3025,7 @@ fn build_metric_decisions(
                         name,
                         is_sum: true,
                         is_monotonic: *is_monotonic,
+                        temporality,
                     });
                 }
                 // A NUMBER_DATA_POINTS row whose parent metric id is
@@ -3548,8 +3558,8 @@ fn fixed_size_id<const N: usize>(col: Option<&FixedSizeBinaryArray>, i: usize) -
 
 /// Per-metric total data-point count for Histogram roots, checked once per
 /// metric id: mirrors `ravel_otlp::normalize_metric`'s Histogram arm, which
-/// validates the (already up-front-checked) name then the cumulative-only
-/// temporality requirement, name first.
+/// validates the (already up-front-checked) name then the temporality
+/// ([`IngestLimits::admit_temporality`]), name first.
 fn build_histogram_decisions(
     root: &[Option<RootEntry>],
     flat_dp: &[FlatHistogramDp],
@@ -3583,17 +3593,20 @@ fn build_histogram_decisions(
                     else {
                         continue;
                     };
-                    if *temporality != AGGREGATION_TEMPORALITY_CUMULATIVE {
-                        rejected.push(Rejection::UnsupportedTemporality { count });
-                        continue;
-                    }
+                    let temporality = match limits.admit_temporality(*temporality) {
+                        Ok(temporality) => temporality,
+                        Err(cause) => {
+                            rejected.push(Rejection::UnsupportedTemporality { count, cause });
+                            continue;
+                        }
+                    };
                     let name = prometheus_family_name(
                         &name,
                         &entry.unit,
                         PromMetricKind::Histogram,
                         false,
                     );
-                    decisions[id] = Some(HistogramDecision { name });
+                    decisions[id] = Some(HistogramDecision { name, temporality });
                 }
                 _ => unknown_count += count,
             },
@@ -3725,6 +3738,7 @@ fn finish_exploded_point(
     extra_label: Option<(&'static str, String)>,
     ts_ns: i64,
     value: f64,
+    temporality: Temporality,
     limits: &IngestLimits,
     rules: &TenantRules,
     tally: &mut IpcryptTally,
@@ -3754,6 +3768,7 @@ fn finish_exploded_point(
         labels: Arc::new(label_set),
         sample: Sample { ts_ns, value },
         is_monotonic_sum: false,
+        temporality,
     })
 }
 
@@ -3774,6 +3789,7 @@ fn finish_exploded_point(
 fn explode_histogram_point(
     tenant: &TenantId,
     metric_name: &str,
+    temporality: Temporality,
     prefix: &[Label],
     dp: &FlatHistogramDp,
     range: &[u32],
@@ -3837,6 +3853,7 @@ fn explode_histogram_point(
             Some(("le", format_float(*bound))),
             event_ts_ns,
             value,
+            temporality,
             limits,
             rules,
             tally,
@@ -3855,6 +3872,7 @@ fn explode_histogram_point(
         Some(("le", "+Inf".to_string())),
         event_ts_ns,
         count_value,
+        temporality,
         limits,
         rules,
         tally,
@@ -3871,6 +3889,7 @@ fn explode_histogram_point(
             None,
             event_ts_ns,
             sum_value,
+            temporality,
             limits,
             rules,
             tally,
@@ -3886,6 +3905,7 @@ fn explode_histogram_point(
         None,
         event_ts_ns,
         count_value,
+        temporality,
         limits,
         rules,
         tally,
@@ -4161,6 +4181,7 @@ fn explode_summary_point(
             Some(("quantile", format_float(*quantile))),
             event_ts_ns,
             v,
+            Temporality::Cumulative,
             limits,
             rules,
             tally,
@@ -4177,6 +4198,7 @@ fn explode_summary_point(
         None,
         event_ts_ns,
         sum_value,
+        Temporality::Cumulative,
         limits,
         rules,
         tally,
@@ -4192,6 +4214,7 @@ fn explode_summary_point(
         None,
         event_ts_ns,
         count_value,
+        Temporality::Cumulative,
         limits,
         rules,
         tally,
@@ -4222,6 +4245,7 @@ mod tests {
             name: "m".to_string(),
             is_sum: false,
             is_monotonic: false,
+            temporality: Temporality::Cumulative,
         })];
         let meta = build_metadata(&root, &decisions, &[None], &[None], &[true]);
         meta.into_iter()
@@ -4335,16 +4359,19 @@ mod tests {
                 name: "requests_bytes_total".to_string(),
                 is_sum: true,
                 is_monotonic: true,
+                temporality: Temporality::Cumulative,
             }),
             Some(MetricDecision {
                 name: "requests_bytes_total".to_string(),
                 is_sum: true,
                 is_monotonic: true,
+                temporality: Temporality::Cumulative,
             }),
             Some(MetricDecision {
                 name: "silent".to_string(),
                 is_sum: false,
                 is_monotonic: false,
+                temporality: Temporality::Cumulative,
             }),
         ];
         let empty_hist: Vec<Option<HistogramDecision>> = vec![None, None, None];
@@ -4379,6 +4406,7 @@ mod tests {
     use arrow::array::{ArrayRef, Int64Builder, StringDictionaryBuilder};
     use arrow::datatypes::{DataType, Field, Schema};
     use proptest::prelude::*;
+    use ravel_otlp::DeltaGate;
 
     const TS: i64 = 1_700_000_000_000_000_000;
 
@@ -4842,6 +4870,46 @@ mod tests {
         );
     }
 
+    /// A delta sum and a delta histogram are charged what the cumulative ones
+    /// are with the gate open, and nothing with it closed.
+    #[test]
+    fn label_projection_charges_delta_metric_label_bytes() {
+        let shapes = |temporality| -> [MetricShape; 2] {
+            let points = || vec![vec![str_attr("k", "ab")]];
+            [
+                (points(), None, ShapeKind::Sum(temporality)),
+                (points(), None, ShapeKind::Histogram(1, temporality)),
+            ]
+        };
+        let project = |limits: &IngestLimits, shapes: &[MetricShape]| {
+            let batch = encode_shapes(&[], shapes);
+            project_resolved_label_bytes(&batch, limits, &TenantRules::none()).get()
+        };
+        let open = IngestLimits {
+            delta: DeltaGate::Accept,
+            ..IngestLimits::default()
+        };
+        let closed = IngestLimits::default();
+        let delta = shapes(AGGREGATION_TEMPORALITY_DELTA);
+        let cumulative = shapes(AGGREGATION_TEMPORALITY_CUMULATIVE);
+        // `__name__` is 8 bytes and `k="ab"` 3; each label costs 64 more.
+        let attr = 3 + 64;
+        // The point's own set, the group cache's set, and the cache key, which
+        // is charged as the one attribute.
+        let sum = 2 * ((8 + "m0_total".len() + 64) + attr) + attr;
+        // Four series, the `le` labels "0.25" and "+Inf", the two slots
+        // `_count` and `_sum` leave empty, and the memo's copy of one bucket.
+        let per_series = (8 + "m0_bucket".len() + 64) + attr;
+        let le = 2 + "+Inf".len() + 64;
+        let histogram = 4 * per_series + 2 * le + 2 * 64 + (per_series + le);
+        assert_eq!((sum, histogram), (361, 1078));
+        for (i, want) in [sum, histogram].into_iter().enumerate() {
+            assert_eq!(project(&open, &delta[i..=i]), want, "shape {i}");
+            assert_eq!(project(&open, &cumulative[i..=i]), want, "shape {i}");
+            assert_eq!(project(&closed, &delta[i..=i]), 0, "shape {i}");
+        }
+    }
+
     /// Heap bytes of every admitted point's own label set.
     fn output_label_bytes(out: &NormalizeOutput) -> usize {
         out.points
@@ -5259,12 +5327,14 @@ mod tests {
         )
     }
 
-    /// The kind of a generated metric: a gauge, or a classic histogram or
-    /// summary with this many bounds or quantiles per point.
+    /// The kind of a generated metric: a gauge, a sum of this temporality, or a
+    /// classic histogram (with its temporality) or summary with this many
+    /// bounds or quantiles per point.
     #[derive(Clone, Copy, Debug)]
     enum ShapeKind {
         Gauge,
-        Histogram(usize),
+        Sum(i32),
+        Histogram(usize, i32),
         Summary(usize),
     }
 
@@ -5276,9 +5346,13 @@ mod tests {
 
     fn metric_shapes() -> impl Strategy<Value = (Vec<Vec<AttrRow>>, Vec<MetricShape>)> {
         let point = proptest::collection::vec(attr_row(), 0..4);
+        let temporality =
+            || AGGREGATION_TEMPORALITY_UNSPECIFIED..=AGGREGATION_TEMPORALITY_CUMULATIVE;
         let kind = prop_oneof![
             Just(ShapeKind::Gauge),
-            (0..=SHAPE_BOUNDS.len()).prop_map(ShapeKind::Histogram),
+            temporality().prop_map(ShapeKind::Sum),
+            (0..=SHAPE_BOUNDS.len(), temporality())
+                .prop_map(|(bounds, temporality)| ShapeKind::Histogram(bounds, temporality)),
             (0..=SHAPE_QUANTILES.len()).prop_map(ShapeKind::Summary),
         ];
         let metric = (
@@ -5302,10 +5376,16 @@ mod tests {
         for (m, (points, resource, kind)) in shapes.iter().enumerate() {
             let name = format!("m{m}");
             match *kind {
-                ShapeKind::Gauge => {
+                ShapeKind::Gauge | ShapeKind::Sum(_) => {
                     metrics.push(MetricRow {
                         name,
-                        kind: MetricKind::Gauge,
+                        kind: match *kind {
+                            ShapeKind::Sum(temporality) => MetricKind::Sum {
+                                temporality,
+                                is_monotonic: true,
+                            },
+                            _ => MetricKind::Gauge,
+                        },
                         data_points: points
                             .iter()
                             .map(|attrs| DataPointRow {
@@ -5319,10 +5399,10 @@ mod tests {
                     });
                     metric_slots.push(*resource);
                 }
-                ShapeKind::Histogram(bounds) => {
+                ShapeKind::Histogram(bounds, temporality) => {
                     histograms.push(HistogramMetricRow {
                         name,
-                        temporality: AGGREGATION_TEMPORALITY_CUMULATIVE,
+                        temporality,
                         data_points: points
                             .iter()
                             .map(|attrs| HistogramPointRow {
@@ -5467,30 +5547,33 @@ mod tests {
         /// admitted points' label sets, plus the resource prefixes and
         /// whichever phase holds more, the group cache's keys and sets or the
         /// histogram and summary memos' copied sets, measured from their real
-        /// capacities.
+        /// capacities. Holds with the delta gate open and closed.
         #[test]
         fn projection_covers_held_and_output_label_bytes(
             (resources, shapes) in metric_shapes(),
         ) {
-            let limits = IngestLimits {
-                resource_attribute_allowlist: vec!["host.name".to_string()],
-                ..IngestLimits::default()
-            };
             let batch = encode_shapes(&resources, &shapes);
-
-            let projected =
-                project_resolved_label_bytes(&batch, &limits, &TenantRules::none()).get();
-            held::take();
-            let out = run(&batch, &limits);
-            let held = held::take();
-            let output = output_label_bytes(&out);
-            prop_assert!(
-                projected >= held + output,
-                "projected {} < held {} + output {}",
-                projected,
-                held,
-                output
-            );
+            for delta in [DeltaGate::Accept, IngestLimits::default().delta] {
+                let limits = IngestLimits {
+                    resource_attribute_allowlist: vec!["host.name".to_string()],
+                    delta,
+                    ..IngestLimits::default()
+                };
+                let projected =
+                    project_resolved_label_bytes(&batch, &limits, &TenantRules::none()).get();
+                held::take();
+                let out = run(&batch, &limits);
+                let held = held::take();
+                let output = output_label_bytes(&out);
+                prop_assert!(
+                    projected >= held + output,
+                    "projected {} < held {} + output {} with {:?}",
+                    projected,
+                    held,
+                    output,
+                    delta
+                );
+            }
         }
 
         /// The length-only plan rejects a resource exactly when the builder

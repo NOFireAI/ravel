@@ -1,10 +1,11 @@
 //! OTLP decode and normalization into Ravel canonical metric and log
 //! batches.
 //!
-//! Gauge and Sum `NumberDataPoint`s, plus cumulative Histogram and Summary
-//! data points exploded into Prometheus-convention scalar series (ADR-0016),
-//! and cumulative `ExponentialHistogram` data points admitted as native
-//! histogram samples (ADR-0017). Resource attributes flatten into labels per
+//! Gauge and Sum `NumberDataPoint`s, plus Histogram and Summary data points
+//! exploded into Prometheus-convention scalar series (ADR-0016), and
+//! `ExponentialHistogram` data points admitted as native histogram samples
+//! (ADR-0017). Delta temporality is refused unless [`DeltaGate`] is open
+//! (ADR-5698). Resource attributes flatten into labels per
 //! the standard Prometheus mapping; see ADR-0005 note.
 //!
 //! Logs take a parallel path: `logs_normalize` maps an
@@ -35,8 +36,9 @@ pub use label_projection::{
     project_resolved_label_bytes, project_span_resolved_label_bytes, resource_prefix_bytes,
 };
 pub use limits::{
-    AdmissionClass, DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST, IngestLimits,
-    NormalizeRejectCounts, Rejection, resource_attrs_dropped_from_rejections,
+    AdmissionClass, DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST, DeltaGate, DeltaRefusalCause,
+    IngestLimits, NormalizeRejectCounts, Rejection, TemporalityCause,
+    resource_attrs_dropped_from_rejections,
 };
 pub use logs_limits::{LogIngestLimits, LogRejection};
 pub use logs_normalize::{
@@ -49,6 +51,9 @@ pub use normalize::{
     build_resource_labels_from, normalize_metrics, normalize_metrics_with_exemplars,
     normalize_metrics_with_metadata, normalize_metrics_with_metadata_projected,
 };
+/// The temporality [`NormalizedPoint`] and [`NormalizedHistogramPoint`] carry,
+/// under this crate's name so a caller building one needs no segment import.
+pub use ravel_segment::merge::Temporality;
 pub use traces_limits::{SpanIngestLimits, SpanRejection};
 pub use traces_normalize::{
     NormalizedSpan, SpanNormalizeOutput, normalize_traces, normalize_traces_projected,

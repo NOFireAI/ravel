@@ -141,6 +141,7 @@ fn point(metric: &str, ts_ns: i64, value: f64) -> NormalizedPoint {
         labels: Arc::new(labels),
         sample: Sample { ts_ns, value },
         is_monotonic_sum: false,
+        temporality: ravel_otlp::Temporality::Cumulative,
     }
 }
 

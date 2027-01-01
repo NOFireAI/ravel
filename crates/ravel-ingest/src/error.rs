@@ -470,6 +470,7 @@ mod tests {
                 value: 1.0,
             },
             is_monotonic_sum: false,
+            temporality: ravel_otlp::Temporality::Cumulative,
         };
 
         let result = router

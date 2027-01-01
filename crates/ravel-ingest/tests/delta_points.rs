@@ -3,8 +3,9 @@
 //! their own value kinds from 8, kept apart from cumulative points of the same
 //! series inside one buffer, and counted when two values share a timestamp.
 //!
-//! Only direct callers of [`IngestRouter::write_values`] reach these paths: no
-//! wire protocol produces a delta point yet (#5720).
+//! Only direct callers of the router reach these paths: the OTLP and OTAP
+//! normalizers produce a delta point only with their gate open, which no server
+//! does yet (#5721).
 #![allow(clippy::expect_used)]
 
 mod common;
@@ -889,4 +890,138 @@ async fn delta_rows_granted_rseg_7_at_flush_are_counted_lost_and_store_nothing()
     assert_eq!(objects[0].version, 7);
     assert_eq!(objects[0].kinds(), [ValueKind::Scalar]);
     router.shutdown().await;
+}
+
+/// The conversion from the OTLP normalizer's points keeps the temporality:
+/// without it a delta point is stored as a cumulative one with no error.
+#[test]
+fn normalized_delta_points_become_delta_ingest_values() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge,
+        Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+        metric::Data, number_data_point::Value,
+    };
+    use ravel_ipcrypt::rules::TenantRules;
+    use ravel_otlp::{DeltaGate, IngestLimits, normalize_metrics};
+
+    let number = |value| NumberDataPoint {
+        time_unix_nano: BASE_NS as u64,
+        value: Some(Value::AsDouble(value)),
+        ..Default::default()
+    };
+    let metric = |name: String, data| Metric {
+        name,
+        data: Some(data),
+        ..Default::default()
+    };
+    let mut metrics = vec![metric(
+        "temperature".to_string(),
+        Data::Gauge(Gauge {
+            data_points: vec![number(1.5)],
+        }),
+    )];
+    for (prefix, temporality) in [
+        ("c", AggregationTemporality::Cumulative),
+        ("d", AggregationTemporality::Delta),
+    ] {
+        let aggregation_temporality = temporality as i32;
+        metrics.push(metric(
+            format!("{prefix}_sum"),
+            Data::Sum(Sum {
+                data_points: vec![number(2.5)],
+                aggregation_temporality,
+                is_monotonic: true,
+            }),
+        ));
+        metrics.push(metric(
+            format!("{prefix}_hist"),
+            Data::Histogram(Histogram {
+                data_points: vec![HistogramDataPoint {
+                    time_unix_nano: BASE_NS as u64,
+                    count: 3,
+                    sum: Some(4.5),
+                    explicit_bounds: vec![0.5],
+                    bucket_counts: vec![1, 2],
+                    ..Default::default()
+                }],
+                aggregation_temporality,
+            }),
+        ));
+        metrics.push(metric(
+            format!("{prefix}_exp"),
+            Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![ExponentialHistogramDataPoint {
+                    time_unix_nano: BASE_NS as u64,
+                    count: 1,
+                    sum: Some(7.5),
+                    zero_count: 1,
+                    ..Default::default()
+                }],
+                aggregation_temporality,
+            }),
+        ));
+    }
+    let out = normalize_metrics(
+        &tenant("acme"),
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        },
+        &IngestLimits {
+            delta: DeltaGate::Accept,
+            ..IngestLimits::default()
+        },
+        &TenantRules::none(),
+        BASE_NS,
+    );
+    assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+
+    // `(__name__, ingest value variant, value or histogram sum)`.
+    let view: Vec<(String, &str, f64)> = out
+        .points
+        .into_iter()
+        .map(IngestPoint::from)
+        .chain(out.histogram_points.into_iter().map(IngestPoint::from))
+        .map(|p| {
+            let (variant, ts_ns, value) = match &p.value {
+                IngestValue::Scalar(s) => ("Scalar", s.ts_ns, s.value),
+                IngestValue::DeltaScalar(s) => ("DeltaScalar", s.ts_ns, s.value),
+                IngestValue::Histogram(h) => {
+                    ("Histogram", h.ts_ns, h.value.sum.expect("a histogram sum"))
+                }
+                IngestValue::DeltaHistogram(h) => (
+                    "DeltaHistogram",
+                    h.ts_ns,
+                    h.value.sum.expect("a histogram sum"),
+                ),
+            };
+            assert_eq!(ts_ns, BASE_NS);
+            let name = p.labels.get(METRIC_NAME_LABEL).expect("a name label");
+            (name.to_string(), variant, value)
+        })
+        .collect();
+    let want: Vec<(String, &str, f64)> = [
+        ("temperature", "Scalar", 1.5),
+        ("c_sum_total", "Scalar", 2.5),
+        ("c_hist_bucket", "Scalar", 1.0),
+        ("c_hist_bucket", "Scalar", 3.0),
+        ("c_hist_sum", "Scalar", 4.5),
+        ("c_hist_count", "Scalar", 3.0),
+        ("d_sum_total", "DeltaScalar", 2.5),
+        ("d_hist_bucket", "DeltaScalar", 1.0),
+        ("d_hist_bucket", "DeltaScalar", 3.0),
+        ("d_hist_sum", "DeltaScalar", 4.5),
+        ("d_hist_count", "DeltaScalar", 3.0),
+        ("c_exp", "Histogram", 7.5),
+        ("d_exp", "DeltaHistogram", 7.5),
+    ]
+    .map(|(name, variant, value)| (name.to_string(), variant, value))
+    .to_vec();
+    assert_eq!(view, want);
 }

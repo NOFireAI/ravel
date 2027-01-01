@@ -29,6 +29,55 @@
 //! request-size check runs, so that check does not bound decode-time
 //! allocation; the transport body/message limit does.
 
+use opentelemetry_proto::tonic::metrics::v1::AggregationTemporality;
+use ravel_segment::VERSION_V8;
+use ravel_segment::merge::Temporality;
+
+/// Whether the OTLP and OTAP metric normalizers turn delta-temporality metrics
+/// into delta points (ADR-5698 decision 3). Closed by default.
+///
+/// The gate sits here and not in the ingest router because the router refuses
+/// a whole batch: a request that mixes cumulative and delta metrics must lose
+/// only the delta points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaGate {
+    /// The active `rseg` version stores delta series.
+    Accept,
+    Refuse(DeltaRefusalCause),
+}
+
+/// Why delta points are refused. The causes are separate because their
+/// remedies differ: only an activation cures the first, and none cures the
+/// second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeltaRefusalCause {
+    #[error(
+        "delta temporality needs rseg version {needed} to be activated; the active rseg version is {active}",
+        needed = VERSION_V8
+    )]
+    RsegNotActive { active: u16 },
+    /// An unkeyed deployment: it has no format activation policy, so no
+    /// activation reaches it.
+    #[error(
+        "delta temporality needs a keyed deployment; this process has no format activation policy"
+    )]
+    NoActivationPolicy,
+    /// The default of [`IngestLimits`]: the caller never opened the gate.
+    #[error("delta temporality is not enabled in this process")]
+    NotEnabled,
+}
+
+/// Why [`IngestLimits::admit_temporality`] refused a metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TemporalityCause {
+    /// Unspecified, or a value OTLP does not define. Refused whatever the
+    /// gate says.
+    #[error("aggregation temporality is unspecified")]
+    Unspecified,
+    #[error(transparent)]
+    Delta(#[from] DeltaRefusalCause),
+}
+
 /// Admission limits checked at OTLP ingest, before allocating per-point
 /// label structures.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +139,30 @@ pub struct IngestLimits {
     /// series per quantile plus `_sum`/`_count`, each carrying a copy of the
     /// base label set, so the quantile list needs its own cap. Default 64.
     pub max_summary_quantiles: usize,
+    /// Whether delta-temporality metrics are normalized or refused. Default
+    /// refuses with [`DeltaRefusalCause::NotEnabled`].
+    pub delta: DeltaGate,
+}
+
+impl IngestLimits {
+    /// The temporality of a metric whose wire `aggregation_temporality` is
+    /// `wire`, or why its points are refused.
+    ///
+    /// The OTLP normalizer, its label-byte projection and the OTAP normalizer
+    /// (whose projection reads that normalizer's decisions) all ask here, so a
+    /// projection cannot skip a metric its normalizer builds. For OTLP that
+    /// needs one value of the limits for both calls of a request. OTAP copies
+    /// OTLP's ordinals, so one function reads both.
+    pub fn admit_temporality(&self, wire: i32) -> Result<Temporality, TemporalityCause> {
+        match AggregationTemporality::try_from(wire) {
+            Ok(AggregationTemporality::Cumulative) => Ok(Temporality::Cumulative),
+            Ok(AggregationTemporality::Delta) => match self.delta {
+                DeltaGate::Accept => Ok(Temporality::Delta),
+                DeltaGate::Refuse(cause) => Err(TemporalityCause::Delta(cause)),
+            },
+            Ok(AggregationTemporality::Unspecified) | Err(_) => Err(TemporalityCause::Unspecified),
+        }
+    }
 }
 
 /// Default for [`IngestLimits::max_resolved_label_bytes_per_request`] and its
@@ -116,6 +189,7 @@ impl Default for IngestLimits {
             exemplar_cap_window_ns: ravel_types::ExemplarCap::DEFAULT_WINDOW_NS,
             max_resolved_label_bytes_per_request: DEFAULT_MAX_RESOLVED_LABEL_BYTES_PER_REQUEST,
             max_summary_quantiles: 64,
+            delta: DeltaGate::Refuse(DeltaRefusalCause::NotEnabled),
         }
     }
 }
@@ -215,8 +289,13 @@ pub enum Rejection {
         count: usize,
     },
 
-    #[error("only cumulative-temporality sums are supported; rejecting {count} data points")]
-    UnsupportedTemporality { count: usize },
+    /// A Sum, Histogram or ExponentialHistogram whose aggregation temporality
+    /// was refused; `cause` carries the text.
+    #[error("{cause}; rejecting {count} data points")]
+    UnsupportedTemporality {
+        count: usize,
+        cause: TemporalityCause,
+    },
 
     #[error("event timestamp is zero")]
     ZeroTimestamp,
@@ -539,7 +618,7 @@ impl Rejection {
             | Rejection::MetricNameTooLong { count, .. }
             | Rejection::EmptyMetricName { count }
             | Rejection::UnsupportedMetricType { count, .. }
-            | Rejection::UnsupportedTemporality { count }
+            | Rejection::UnsupportedTemporality { count, .. }
             | Rejection::Grouped { count, .. } => *count,
             Rejection::HistogramMinMaxDropped { .. }
             | Rejection::HistogramExemplarsDropped { .. }
@@ -582,6 +661,55 @@ mod tests {
         assert_eq!(limits.exemplar_cap_window_ns, 10_000_000_000);
         assert_eq!(limits.max_resolved_label_bytes_per_request, 268_435_456);
         assert_eq!(limits.max_summary_quantiles, 64);
+        assert_eq!(
+            limits.delta,
+            DeltaGate::Refuse(DeltaRefusalCause::NotEnabled)
+        );
+    }
+
+    #[test]
+    fn temporality_is_admitted_by_the_gate_alone() {
+        let accept = IngestLimits {
+            delta: DeltaGate::Accept,
+            ..IngestLimits::default()
+        };
+        let refuse = IngestLimits::default();
+        let refused = TemporalityCause::Delta(DeltaRefusalCause::NotEnabled);
+        // OTLP's ordinals: 0 unspecified, 1 delta, 2 cumulative.
+        assert_eq!(accept.admit_temporality(1), Ok(Temporality::Delta));
+        assert_eq!(refuse.admit_temporality(1), Err(refused));
+        for limits in [&accept, &refuse] {
+            assert_eq!(limits.admit_temporality(2), Ok(Temporality::Cumulative));
+            for wire in [0, 3, -1] {
+                assert_eq!(
+                    limits.admit_temporality(wire),
+                    Err(TemporalityCause::Unspecified)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_temporality_cause_has_its_own_text() {
+        let text = |cause| Rejection::UnsupportedTemporality { count: 4, cause }.to_string();
+        assert_eq!(
+            text(DeltaRefusalCause::RsegNotActive { active: 7 }.into()),
+            "delta temporality needs rseg version 8 to be activated; the active rseg version is \
+             7; rejecting 4 data points"
+        );
+        assert_eq!(
+            text(DeltaRefusalCause::NoActivationPolicy.into()),
+            "delta temporality needs a keyed deployment; this process has no format activation \
+             policy; rejecting 4 data points"
+        );
+        assert_eq!(
+            text(DeltaRefusalCause::NotEnabled.into()),
+            "delta temporality is not enabled in this process; rejecting 4 data points"
+        );
+        assert_eq!(
+            text(TemporalityCause::Unspecified),
+            "aggregation temporality is unspecified; rejecting 4 data points"
+        );
     }
 
     #[test]
@@ -737,7 +865,10 @@ mod tests {
                 metric_type: "histogram",
                 count: 1,
             },
-            Rejection::UnsupportedTemporality { count: 1 },
+            Rejection::UnsupportedTemporality {
+                count: 1,
+                cause: TemporalityCause::Unspecified,
+            },
             Rejection::ZeroTimestamp,
             Rejection::FutureSkew {
                 skew_ns: 1,

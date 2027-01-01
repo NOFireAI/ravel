@@ -550,6 +550,7 @@ fn metrics_point(
         labels: Arc::new(label_set),
         sample: Sample { ts_ns, value },
         is_monotonic_sum,
+        temporality: ravel_otlp::Temporality::Cumulative,
     })
 }
 

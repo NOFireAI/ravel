@@ -194,9 +194,8 @@ pub struct HistogramPointRow {
 }
 
 /// A Histogram metric and its data points. `temporality` uses the same
-/// ordinals as [`MetricKind::Sum`]; unlike Sum, only cumulative temporality
-/// is meaningful downstream (ADR-0016), but this encoder emits whatever the
-/// caller passes so tests can exercise the rejection path.
+/// ordinals as [`MetricKind::Sum`], and this encoder emits whatever the caller
+/// passes so tests can exercise the rejection path.
 pub struct HistogramMetricRow {
     pub name: String,
     pub temporality: i32,

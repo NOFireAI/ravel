@@ -48,7 +48,10 @@ use ravel_otap::normalize::{
 use ravel_otap::proto::experimental::arrow::v1::{ArrowPayloadType, BatchArrowRecords};
 use ravel_otap::stream::{DecodedBatch, StreamConfig, StreamState};
 use ravel_otlp::normalize::{normalize_metrics_with_exemplars, sanitize_label_name};
-use ravel_otlp::{IngestLimits, NormalizeOutput, Rejection, normalize_metrics};
+use ravel_otlp::{
+    DeltaGate, DeltaRefusalCause, IngestLimits, NormalizeOutput, Rejection, Temporality,
+    TemporalityCause, normalize_metrics,
+};
 use ravel_types::{ExemplarCap, SeriesId, TenantHash, TenantId};
 
 const INGEST_TS_NS: i64 = 1_700_000_000_000_000_000;
@@ -138,11 +141,11 @@ fn metric_name_strategy() -> impl Strategy<Value = String> {
 }
 
 fn sum_temporality_strategy() -> impl Strategy<Value = i32> {
-    // Only cumulative sums are supported; delta and unspecified must be
-    // classed UnsupportedTemporality on both paths.
+    // Unspecified must be classed UnsupportedTemporality on both paths, and
+    // delta too while the gate is closed.
     prop_oneof![
-        4 => Just(AGGREGATION_TEMPORALITY_CUMULATIVE),
-        1 => Just(AGGREGATION_TEMPORALITY_DELTA),
+        3 => Just(AGGREGATION_TEMPORALITY_CUMULATIVE),
+        2 => Just(AGGREGATION_TEMPORALITY_DELTA),
         1 => Just(AGGREGATION_TEMPORALITY_UNSPECIFIED),
     ]
 }
@@ -344,11 +347,31 @@ fn series_ids(out: &NormalizeOutput) -> BTreeSet<SeriesId> {
     out.points.iter().map(|p| p.series_id).collect()
 }
 
-fn samples(out: &NormalizeOutput) -> BTreeSet<(SeriesId, i64, u64)> {
+fn samples(out: &NormalizeOutput) -> BTreeSet<(SeriesId, i64, u64, Temporality)> {
     out.points
         .iter()
-        .map(|p| (p.series_id, p.sample.ts_ns, p.sample.value.to_bits()))
+        .map(|p| {
+            (
+                p.series_id,
+                p.sample.ts_ns,
+                p.sample.value.to_bits(),
+                p.temporality,
+            )
+        })
         .collect()
+}
+
+/// `limits` with the delta gate open, and with it closed for a cause that is
+/// not the default, so a path that ignores the gate or its cause disagrees.
+fn both_gates(limits: &IngestLimits) -> [IngestLimits; 2] {
+    [
+        DeltaGate::Accept,
+        DeltaGate::Refuse(DeltaRefusalCause::RsegNotActive { active: 7 }),
+    ]
+    .map(|delta| IngestLimits {
+        delta,
+        ..limits.clone()
+    })
 }
 
 fn rejection_multiset(rejected: &[Rejection]) -> BTreeMap<String, usize> {
@@ -359,20 +382,20 @@ fn rejection_multiset(rejected: &[Rejection]) -> BTreeMap<String, usize> {
     m
 }
 
-/// Run `workload` through the OTLP path and the OTAP path under `rules`,
-/// returning `(otlp, otap)`.
+/// Run `workload` through the OTLP path and the OTAP path under `limits` and
+/// `rules`, returning `(otlp, otap)`.
 #[allow(clippy::expect_used)]
 fn normalize_both(
     workload: &[WorkloadMetric],
+    limits: &IngestLimits,
     rules: &TenantRules,
 ) -> (NormalizeOutput, NormalizeOutput) {
     let tenant = TenantId::new("acme");
-    let limits = IngestLimits::default();
 
     let otlp_out = normalize_metrics(
         &tenant,
         build_otlp_request(workload),
-        &limits,
+        limits,
         rules,
         INGEST_TS_NS,
     );
@@ -381,25 +404,33 @@ fn normalize_both(
     let raw_batch = build_otap_batch(workload, &mut encoder, 0);
     let mut state = StreamState::new(StreamConfig::default());
     let decoded = state.decode(raw_batch).expect("decode otap batch");
-    let otap_out = normalize_decoded(&tenant, &decoded, &limits, rules, INGEST_TS_NS);
+    let otap_out = normalize_decoded(&tenant, &decoded, limits, rules, INGEST_TS_NS);
     (otlp_out, otap_out)
 }
 
-/// Run `workload` through both paths and assert they agree.
+/// Run `workload` through both paths, with the delta gate open and closed, and
+/// assert they agree.
 fn assert_paths_agree(workload: &[WorkloadMetric]) {
-    let (otlp_out, otap_out) = normalize_both(workload, &TenantRules::none());
+    for limits in both_gates(&IngestLimits::default()) {
+        let gate = limits.delta;
+        let (otlp_out, otap_out) = normalize_both(workload, &limits, &TenantRules::none());
 
-    assert_eq!(
-        series_ids(&otlp_out),
-        series_ids(&otap_out),
-        "series id sets differ"
-    );
-    assert_eq!(samples(&otlp_out), samples(&otap_out), "samples differ");
-    assert_eq!(
-        rejection_multiset(&otlp_out.rejected),
-        rejection_multiset(&otap_out.rejected),
-        "rejection classes differ"
-    );
+        assert_eq!(
+            series_ids(&otlp_out),
+            series_ids(&otap_out),
+            "series id sets differ with {gate:?}"
+        );
+        assert_eq!(
+            samples(&otlp_out),
+            samples(&otap_out),
+            "samples differ with {gate:?}"
+        );
+        assert_eq!(
+            rejection_multiset(&otlp_out.rejected),
+            rejection_multiset(&otap_out.rejected),
+            "rejection classes differ with {gate:?}"
+        );
+    }
 }
 
 proptest! {
@@ -606,7 +637,7 @@ fn ipcrypt_rules_store_the_same_labels_and_tally_on_both_paths() {
         ],
     }];
 
-    let (otlp_out, otap_out) = normalize_both(&workload, &rules);
+    let (otlp_out, otap_out) = normalize_both(&workload, &IngestLimits::default(), &rules);
     let stored = |out: &NormalizeOutput| -> BTreeSet<(SeriesId, Vec<(String, String)>)> {
         out.points
             .iter()
@@ -803,6 +834,162 @@ fn complex_attribute_type_slots_round_trip_rejected() {
     );
 }
 
+/// What the default gate answers for a delta metric of `count` points.
+fn delta_refused(count: usize) -> Rejection {
+    Rejection::UnsupportedTemporality {
+        count,
+        cause: TemporalityCause::Delta(DeltaRefusalCause::NotEnabled),
+    }
+}
+
+fn sum_workload(name: &str, temporality: i32, values: &[f64]) -> WorkloadMetric {
+    WorkloadMetric {
+        name: name.to_string(),
+        unit: String::new(),
+        kind: WorkloadKind::Sum {
+            temporality,
+            is_monotonic: true,
+        },
+        points: values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| WorkloadPoint {
+                ts_offset_ns: i as i64,
+                value: *value,
+                flags: 0,
+                attrs: vec![],
+            })
+            .collect(),
+    }
+}
+
+/// `(__name__, le, ts offset, value, temporality)` of every point.
+fn point_view(out: &NormalizeOutput) -> Vec<(String, Option<String>, i64, f64, Temporality)> {
+    out.points
+        .iter()
+        .map(|p| {
+            (
+                p.labels.get("__name__").expect("a name label").to_string(),
+                p.labels.get("le").map(str::to_string),
+                p.sample.ts_ns - INGEST_TS_NS,
+                p.sample.value,
+                p.temporality,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_closed_gate_rejects_only_the_delta_points() {
+    let mut gauge = sum_workload("temperature", AGGREGATION_TEMPORALITY_CUMULATIVE, &[1.0]);
+    gauge.kind = WorkloadKind::Gauge;
+    let workload = [
+        gauge,
+        sum_workload("requests", AGGREGATION_TEMPORALITY_CUMULATIVE, &[2.0]),
+        sum_workload("errors", AGGREGATION_TEMPORALITY_DELTA, &[3.0, 4.0, 5.0]),
+    ];
+    for cause in [
+        DeltaRefusalCause::NotEnabled,
+        DeltaRefusalCause::NoActivationPolicy,
+        DeltaRefusalCause::RsegNotActive { active: 7 },
+    ] {
+        let limits = IngestLimits {
+            delta: DeltaGate::Refuse(cause),
+            ..IngestLimits::default()
+        };
+        let (otlp, otap) = normalize_both(&workload, &limits, &TenantRules::none());
+        for out in [otlp, otap] {
+            let cumulative = Temporality::Cumulative;
+            assert_eq!(
+                point_view(&out),
+                vec![
+                    ("temperature".to_string(), None, 0, 1.0, cumulative),
+                    ("requests_total".to_string(), None, 0, 2.0, cumulative),
+                ]
+            );
+            assert_eq!(
+                out.rejected,
+                vec![Rejection::UnsupportedTemporality {
+                    count: 3,
+                    cause: TemporalityCause::Delta(cause),
+                }]
+            );
+        }
+    }
+}
+
+/// With the gate open both paths admit a delta Sum and a delta Histogram, as
+/// the same delta points, and still refuse an unspecified temporality.
+#[test]
+fn an_open_gate_accepts_delta_sum_and_histogram_on_both_paths() {
+    let open = IngestLimits {
+        delta: DeltaGate::Accept,
+        ..IngestLimits::default()
+    };
+    let delta = Temporality::Delta;
+    let sums = [
+        sum_workload("errors", AGGREGATION_TEMPORALITY_DELTA, &[3.0, 1.0]),
+        sum_workload("unknown", AGGREGATION_TEMPORALITY_UNSPECIFIED, &[9.0]),
+    ];
+    let (otlp, otap) = normalize_both(&sums, &open, &TenantRules::none());
+    for out in [otlp, otap] {
+        assert_eq!(
+            point_view(&out),
+            vec![
+                ("errors_total".to_string(), None, 0, 3.0, delta),
+                ("errors_total".to_string(), None, 1, 1.0, delta),
+            ]
+        );
+        assert_eq!(
+            out.rejected,
+            vec![Rejection::UnsupportedTemporality {
+                count: 1,
+                cause: TemporalityCause::Unspecified,
+            }]
+        );
+    }
+
+    let histograms = [WorkloadHistogramMetric {
+        name: "latency".to_string(),
+        temporality: AGGREGATION_TEMPORALITY_DELTA,
+        points: vec![WorkloadHistogramPoint {
+            ts_offset_ns: 0,
+            count: 3,
+            sum: Some(4.5),
+            bucket_counts: vec![1, 2],
+            explicit_bounds: vec![0.5],
+            flags: 0,
+            min: None,
+            max: None,
+            exemplar_count: 0,
+            attrs: vec![],
+        }],
+    }];
+    assert_histogram_paths_agree_with_limits(&histograms, &open);
+    let mut encoder = MetricsStreamEncoder::new("delta-histogram").expect("new encoder");
+    let decoded = StreamState::new(StreamConfig::default())
+        .decode(build_otap_histogram_batch(&histograms, &mut encoder, 0))
+        .expect("decode");
+    let out = normalize_decoded(
+        &TenantId::new("acme"),
+        &decoded,
+        &open,
+        &TenantRules::none(),
+        INGEST_TS_NS,
+    );
+    assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+    let bucket = |le: &str| ("latency_bucket".to_string(), Some(le.to_string()));
+    assert_eq!(
+        point_view(&out),
+        vec![
+            (bucket("0.5").0, bucket("0.5").1, 0, 1.0, delta),
+            (bucket("+Inf").0, bucket("+Inf").1, 0, 3.0, delta),
+            ("latency_sum".to_string(), None, 0, 4.5, delta),
+            ("latency_count".to_string(), None, 0, 3.0, delta),
+        ]
+    );
+}
+
 #[test]
 fn delta_sum_rejected_on_both_paths() {
     let tenant = TenantId::new("acme");
@@ -838,10 +1025,7 @@ fn delta_sum_rejected_on_both_paths() {
         INGEST_TS_NS,
     );
     assert!(otlp_out.points.is_empty());
-    assert_eq!(
-        otlp_out.rejected,
-        vec![Rejection::UnsupportedTemporality { count: 1 }]
-    );
+    assert_eq!(otlp_out.rejected, vec![delta_refused(1)]);
 
     let metrics = vec![MetricRow {
         name: "requests_total".to_string(),
@@ -869,10 +1053,7 @@ fn delta_sum_rejected_on_both_paths() {
         INGEST_TS_NS,
     );
     assert!(otap_out.points.is_empty());
-    assert_eq!(
-        otap_out.rejected,
-        vec![Rejection::UnsupportedTemporality { count: 1 }]
-    );
+    assert_eq!(otap_out.rejected, vec![delta_refused(1)]);
 }
 
 // --- histogram/summary workloads (ADR-0016 phase B2) -------------------
@@ -1240,7 +1421,9 @@ fn build_otap_summary_batch(
 
 #[allow(clippy::expect_used)]
 fn assert_histogram_paths_agree(workload: &[WorkloadHistogramMetric]) {
-    assert_histogram_paths_agree_with_limits(workload, &IngestLimits::default());
+    for limits in both_gates(&IngestLimits::default()) {
+        assert_histogram_paths_agree_with_limits(workload, &limits);
+    }
 }
 
 #[allow(clippy::expect_used)]

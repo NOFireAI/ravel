@@ -373,6 +373,7 @@ fn interleave(series: Vec<GeneratedSeries>) -> Vec<NormalizedPoint> {
                     labels: Arc::new(s.labels.clone()),
                     sample: *sample,
                     is_monotonic_sum: matches!(s.kind, MetricKind::Counter),
+                    temporality: ravel_otlp::Temporality::Cumulative,
                 });
             }
         }

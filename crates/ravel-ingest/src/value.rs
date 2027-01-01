@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use ravel_segment::merge::Temporality;
 use ravel_segment::{ExemplarInput, HistogramCounts, HistogramSample, HistogramValue, ValueKind};
 use ravel_types::{Exemplar, Label, LabelSet, Sample, SeriesId};
 
@@ -59,8 +60,9 @@ fn histogram_object_bytes(value: &HistogramValue) -> usize {
 /// One point's value: scalar or native histogram, cumulative (or a gauge) or
 /// delta temporality.
 ///
-/// No wire protocol produces a delta variant yet (#5720): only a direct caller
-/// of the router does. The router refuses a batch that holds one while the
+/// The OTLP and OTAP normalizers produce a delta variant only while
+/// `ravel_otlp::IngestLimits::delta` accepts delta, which is not its default.
+/// The router refuses a batch that holds one while the
 /// `rseg` version it would write is below 8 ([`crate::WriteError::DeltaRefused`]).
 #[derive(Debug, Clone)]
 pub enum IngestValue {
@@ -93,7 +95,10 @@ impl From<ravel_otlp::NormalizedPoint> for IngestPoint {
         IngestPoint {
             series_id: p.series_id,
             labels: p.labels,
-            value: IngestValue::Scalar(p.sample),
+            value: match p.temporality {
+                Temporality::Cumulative => IngestValue::Scalar(p.sample),
+                Temporality::Delta => IngestValue::DeltaScalar(p.sample),
+            },
         }
     }
 }
@@ -103,7 +108,10 @@ impl From<ravel_otlp::NormalizedHistogramPoint> for IngestPoint {
         IngestPoint {
             series_id: p.series_id,
             labels: p.labels,
-            value: IngestValue::Histogram(p.sample),
+            value: match p.temporality {
+                Temporality::Cumulative => IngestValue::Histogram(p.sample),
+                Temporality::Delta => IngestValue::DeltaHistogram(p.sample),
+            },
         }
     }
 }
