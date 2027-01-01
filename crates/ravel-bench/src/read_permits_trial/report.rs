@@ -1,11 +1,16 @@
 //! The figures of a trial run, the decision rule, and the report's own check.
 //!
-//! **The rule**, fixed before the first run. Ratios are two permits over one:
+//! **The rule**, fixed before the signal's first run: [`Rule::METRICS`] on
+//! issue #5966, [`Rule::LOGS`] on issue #5985. Ratios are two permits over one:
 //!
-//! - `query_p50`: 1 client, no writes, at most [`QUERY_P50_RATIO`];
+//! - `query_p50`: 1 client, no writes, at most [`QUERY_P50_RATIO`] for metrics
+//!   and [`LOGS_QUERY_P50_RATIO`] for logs;
 //! - `query_p99`: 16 clients, each write mode, at most [`QUERY_P99_RATIO`];
-//! - `write_ack_p99`: each write mode and client count, at most
-//!   [`WRITE_P99_RATIO`];
+//! - `write_ack_p99`: each client count. For metrics, each write mode, at most
+//!   [`WRITE_P99_RATIO`]. For logs, buffered writes only, at most
+//!   [`WRITE_P99_RATIO`] or the ratio that adds [`LOGS_WRITE_P99_SLACK_MS`],
+//!   whichever is larger; the strict figures are in the cells and decide
+//!   nothing;
 //! - `health_healthz`, `health_readyz`: with two permits, in every cell, every
 //!   probe answered 200 and the slowest under [`PROBE_LIMIT_MS`];
 //! - `query_failed`, `write_refused`, `write_failed`: in every cell no more
@@ -15,8 +20,8 @@
 //! The verdict is `flip` when every line holds and `keep` when one fails. It is
 //! `could_not_measure` when a line could not be decided: a figure is absent or
 //! recorded twice, a percentile rests on fewer than [`MIN_P99_SAMPLES`] or
-//! [`MIN_P50_SAMPLES`] samples, `decode_proof` (one read gate decode per part
-//! and query, none inline) does not hold in a cell, or a ratio lies closer to
+//! [`MIN_P50_SAMPLES`] samples, `decode_proof` (one read gate decode per query
+//! and part for metrics or block for logs, none inline) does not hold in a cell, or a ratio lies closer to
 //! its limit than the control's ratio lies to 1. Lines that failed are named
 //! under that verdict too.
 
@@ -27,12 +32,14 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 use super::load::{CellRun, ProbeTally};
-use super::{Arm, Cell, TrialConfig, Writes, load_name};
+use super::{Arm, Cell, TrialConfig, TrialSignal, Writes, load_name};
 use crate::ingest_query_trial::{TrialFigureError, TrialFigures};
 
 pub const QUERY_P50_RATIO: f64 = 0.70;
 pub const QUERY_P99_RATIO: f64 = 1.10;
 pub const WRITE_P99_RATIO: f64 = 1.25;
+pub const LOGS_QUERY_P50_RATIO: f64 = 1.05;
+pub const LOGS_WRITE_P99_SLACK_MS: f64 = 5.0;
 pub const PROBE_LIMIT_MS: f64 = 250.0;
 pub const PEAK_RSS_LIMIT_MIB: f64 = 6.0 * 1024.0;
 /// Fewest samples a p99 is read from.
@@ -44,6 +51,58 @@ pub const MIN_P50_SAMPLES: f64 = 20.0;
 pub const RULE_CLIENTS: [usize; 3] = [1, 4, 16];
 const RULE_P50_CLIENTS: usize = 1;
 const RULE_P99_CLIENTS: usize = 16;
+
+/// What the signals' rules differ in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rule {
+    query_p50: f64,
+    /// The write modes whose acknowledgements are judged.
+    judged_writes: &'static [Writes],
+    /// A write p99 this much above one permit's holds whatever the ratio.
+    write_p99_slack_ms: f64,
+}
+
+impl Rule {
+    pub const METRICS: Rule = Rule {
+        query_p50: QUERY_P50_RATIO,
+        judged_writes: &[Writes::Strict, Writes::Buffered],
+        write_p99_slack_ms: 0.0,
+    };
+    pub const LOGS: Rule = Rule {
+        query_p50: LOGS_QUERY_P50_RATIO,
+        judged_writes: &[Writes::Buffered],
+        write_p99_slack_ms: LOGS_WRITE_P99_SLACK_MS,
+    };
+
+    pub fn of(signal: TrialSignal) -> Rule {
+        match signal {
+            TrialSignal::Metrics => Rule::METRICS,
+            TrialSignal::Logs => Rule::LOGS,
+        }
+    }
+}
+
+/// The largest ratio of two permits to one that holds.
+#[derive(Debug, Clone, Copy)]
+struct Limit {
+    ratio: f64,
+    /// Two permits this much above one hold whatever `ratio` says.
+    slack_ms: f64,
+}
+
+impl Limit {
+    fn ratio(ratio: f64) -> Self {
+        Limit {
+            ratio,
+            slack_ms: 0.0,
+        }
+    }
+
+    /// The limit on the ratio when one permit measured `one` ms.
+    fn at(self, one: f64) -> f64 {
+        self.ratio.max((one + self.slack_ms) / one)
+    }
+}
 
 /// The figures of every cell.
 pub const METRICS: [&str; 29] = [
@@ -273,13 +332,25 @@ impl RuleLine {
     }
 }
 
-/// The rule's lines for a run whose fixture holds `parts` parts, whose control
-/// cells have `control_clients` clients, and whose cells are those of `plan`.
-/// Every line of the rule is present whatever the plan holds.
+/// [`evaluate_rule`] of [`Rule::METRICS`], for a fixture of `parts` parts.
 pub fn evaluate(
     figs: &TrialFigures,
     plan: &CellPlan,
     parts: usize,
+    control_clients: Option<usize>,
+) -> Vec<RuleLine> {
+    evaluate_rule(Rule::METRICS, figs, plan, parts, control_clients)
+}
+
+/// The lines of `rule` for a run whose queries each need `decodes` read gate
+/// decodes, whose control cells have `control_clients` clients, and whose cells
+/// are those of `plan`. Every line of the rule is present whatever the plan
+/// holds.
+pub fn evaluate_rule(
+    rule: Rule,
+    figs: &TrialFigures,
+    plan: &CellPlan,
+    decodes: usize,
     control_clients: Option<usize>,
 ) -> Vec<RuleLine> {
     let mut lines = vec![ratio_line(
@@ -287,7 +358,7 @@ pub fn evaluate(
         "query_p50",
         ("query_p50_ms", "query_count", MIN_P50_SAMPLES),
         (RULE_P50_CLIENTS, Writes::None),
-        QUERY_P50_RATIO,
+        Limit::ratio(rule.query_p50),
         control_clients,
     )];
     for writes in Writes::ALL {
@@ -296,7 +367,7 @@ pub fn evaluate(
             "query_p99",
             ("query_p99_ms", "query_count", MIN_P99_SAMPLES),
             (RULE_P99_CLIENTS, writes),
-            QUERY_P99_RATIO,
+            Limit::ratio(QUERY_P99_RATIO),
             control_clients,
         ));
     }
@@ -305,13 +376,16 @@ pub fn evaluate(
             .into_iter()
             .flat_map(|w| RULE_CLIENTS.map(|c| (c, w)))
     };
-    for (clients, writes) in loads().filter(|(_, w)| *w != Writes::None) {
+    for (clients, writes) in loads().filter(|(_, w)| rule.judged_writes.contains(w)) {
         lines.push(ratio_line(
             figs,
             "write_ack_p99",
             ("write_ack_p99_ms", "write_count", MIN_P99_SAMPLES),
             (clients, writes),
-            WRITE_P99_RATIO,
+            Limit {
+                ratio: WRITE_P99_RATIO,
+                slack_ms: rule.write_p99_slack_ms,
+            },
             control_clients,
         ));
     }
@@ -336,7 +410,7 @@ pub fn evaluate(
         lines.push(rss_line(figs, clients, writes));
     }
     for (cell, _) in plan {
-        lines.push(decode_line(figs, cell, parts));
+        lines.push(decode_line(figs, cell, decodes));
     }
     lines
 }
@@ -365,7 +439,7 @@ fn ratio_line(
     rule: &'static str,
     (metric, count, min_samples): (&str, &str, f64),
     load: (usize, Writes),
-    limit: f64,
+    limit: Limit,
     control_clients: Option<usize>,
 ) -> RuleLine {
     let name = load_name(load.0, load.1);
@@ -397,9 +471,10 @@ fn ratio_line(
     };
     let values = match read() {
         Ok(values) => values,
-        Err(note) => return RuleLine::undecided(rule, name, limit, note),
+        Err(note) => return RuleLine::undecided(rule, name, limit.ratio, note),
     };
     let (one, two) = (values[0], values[1]);
+    let limit = limit.at(one);
     let ratio = two / one;
     let noise = values.get(2).map(|control| (control / one - 1.0).abs());
     let margin = (ratio - limit).abs();
@@ -525,12 +600,12 @@ fn rss_line(figs: &TrialFigures, clients: usize, writes: Writes) -> RuleLine {
     }
 }
 
-/// One read gate decode per part for every query that succeeded, and for every
+/// `decodes` read gate decodes for every query that succeeded, and for every
 /// query when none failed; none inline. A failed query may stop part way, so
 /// with failures the jobs lie between the two. Proves nothing when no query
 /// succeeded.
-fn decode_line(figs: &TrialFigures, cell: &Cell, parts: usize) -> RuleLine {
-    let parts = parts as f64;
+fn decode_line(figs: &TrialFigures, cell: &Cell, decodes: usize) -> RuleLine {
+    let decodes = decodes as f64;
     let read = || -> Result<_, TrialFigureError> {
         let get = |metric| figs.get(&figure(cell, metric));
         Ok((
@@ -542,19 +617,19 @@ fn decode_line(figs: &TrialFigures, cell: &Cell, parts: usize) -> RuleLine {
     };
     let (queries, failed, jobs, inline) = match read() {
         Ok(v) => v,
-        Err(e) => return RuleLine::undecided("decode_proof", cell.name(), parts, e.to_string()),
+        Err(e) => return RuleLine::undecided("decode_proof", cell.name(), decodes, e.to_string()),
     };
     let proven = queries > failed
         && inline == 0.0
-        && jobs <= queries * parts
-        && jobs >= (queries - failed) * parts;
+        && jobs <= queries * decodes
+        && jobs >= (queries - failed) * decodes;
     RuleLine {
         rule: "decode_proof",
         load: cell.name(),
         one_permit: None,
         two_permits: None,
         value: (queries > 0.0).then(|| jobs / queries),
-        limit: parts,
+        limit: decodes,
         noise: None,
         outcome: if proven {
             Outcome::Holds
@@ -562,7 +637,9 @@ fn decode_line(figs: &TrialFigures, cell: &Cell, parts: usize) -> RuleLine {
             Outcome::CouldNotMeasure
         },
         note: (!proven).then(|| {
-            format!("{jobs} decode jobs and {inline} inline for {queries} queries of {parts} parts")
+            format!(
+                "{jobs} decode jobs and {inline} inline for {queries} queries of {decodes} decodes"
+            )
         }),
     }
 }
@@ -631,10 +708,11 @@ pub struct Report {
 impl Report {
     pub fn new(config: &TrialConfig, stamp: Value, runs: &[CellRun]) -> Self {
         let (figures, plan) = Figures::of(runs);
-        let lines = evaluate(
+        let lines = evaluate_rule(
+            Rule::of(config.fixture.signal()),
             &figures.pooled,
             &plan,
-            config.fixture.parts,
+            config.fixture.decodes_per_query(),
             config.control_clients,
         );
         let verdict = verdict(&lines);
@@ -952,7 +1030,7 @@ pub fn wants_more(report: &Report, control_clients: usize, writes: Writes) -> bo
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use super::*;
@@ -1159,6 +1237,113 @@ mod tests {
         assert_eq!(verdict(&[]).answer, Answer::CouldNotMeasure);
     }
 
+    /// The logs verdict keeps one permit for the lines in `failed`, or flips
+    /// when there is none, with every line decided.
+    fn logs_decide(edits: &[(&str, f64)], failed: &[&str]) {
+        let edited: Vec<_> = edits.iter().map(|(n, v)| (*n, Some(*v))).collect();
+        let figs = figures(&edited);
+        let v = verdict(&evaluate_rule(Rule::LOGS, &figs, &plan(), PARTS, CONTROL));
+        assert_eq!(v.undecided, Vec::<String>::new(), "{edits:?}");
+        assert_eq!(v.failed, failed, "{edits:?}");
+        let answer = match failed {
+            [] => Answer::Flip,
+            _ => Answer::Keep,
+        };
+        assert_eq!(v.answer, answer, "{edits:?}");
+    }
+
+    #[test]
+    fn the_logs_verdict_follows_its_rule() {
+        logs_decide(&[], &[]);
+
+        logs_decide(&[("p2/c1/none/query_p50_ms", 105.0)], &[]);
+        logs_decide(
+            &[("p2/c1/none/query_p50_ms", 105.1)],
+            &["query_p50@c1/none"],
+        );
+        for writes in Writes::ALL {
+            let load = load_name(16, writes);
+            let name = format!("p2/{load}/query_p99_ms");
+            logs_decide(&[(&name, 110.0)], &[]);
+            logs_decide(&[(&name, 110.1)], &[&format!("query_p99@{load}")]);
+        }
+
+        // One permit's p99, and the largest p99 of two that holds: 5 ms more
+        // below 20 ms, 1.25 times above it, and both at 20 ms.
+        for clients in RULE_CLIENTS {
+            let load = load_name(clients, Writes::Buffered);
+            let line = format!("write_ack_p99@{load}");
+            let p99 = |arm: Arm| format!("{}/{load}/write_ack_p99_ms", arm.name());
+            for (one, limit) in [
+                (2.0, 7.0),
+                (10.0, 15.0),
+                (20.0, 25.0),
+                (40.0, 50.0),
+                (100.0, 125.0),
+            ] {
+                let judge = |two: f64, failed: &[&str]| {
+                    let mut edits = vec![(p99(Arm::One), one), (p99(Arm::Two), two)];
+                    if CONTROL == Some(clients) {
+                        edits.push((p99(Arm::Control), one));
+                    }
+                    let edits: Vec<_> = edits.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+                    logs_decide(&edits, failed);
+                };
+                judge(limit, &[]);
+                judge(limit + 0.1, &[&line]);
+            }
+            // Strict acknowledgements decide nothing, however slow or few.
+            let strict = load_name(clients, Writes::Strict);
+            logs_decide(
+                &[
+                    (&format!("p2/{strict}/write_ack_p99_ms"), 9_000.0),
+                    (&format!("p2/{strict}/write_count"), 1.0),
+                ],
+                &[],
+            );
+        }
+
+        for writes in Writes::ALL {
+            for clients in RULE_CLIENTS {
+                let load = load_name(clients, writes);
+                for probe in ["health_healthz", "health_readyz"] {
+                    let line = format!("{probe}@{load}");
+                    let max = format!("p2/{load}/{probe}_max_ms");
+                    logs_decide(&[(&max, 249.9)], &[]);
+                    logs_decide(&[(&max, 250.0)], &[&line]);
+                    logs_decide(&[(&format!("p2/{load}/{probe}_answered"), 399.0)], &[&line]);
+                }
+                let rss = format!("p2/{load}/rss_peak_mib");
+                logs_decide(&[(&rss, 6143.9)], &[]);
+                logs_decide(&[(&rss, 6144.0)], &[&format!("peak_rss@{load}")]);
+                let counts: &[&str] = match writes {
+                    Writes::None => &["query_failed"],
+                    _ => &["query_failed", "write_refused", "write_failed"],
+                };
+                for count in counts {
+                    let (one, two) = (format!("p1/{load}/{count}"), format!("p2/{load}/{count}"));
+                    logs_decide(&[(&two, 1.0)], &[&format!("{count}@{load}")]);
+                    logs_decide(&[(&two, 1.0), (&one, 1.0)], &[]);
+                }
+            }
+        }
+
+        // The noise is held against the limit the slack gives: with 10 ms in
+        // both arms the margin is 0.5.
+        let with_control = |control: f64| {
+            let figs = figures(&[
+                ("p1/c16/buffered/write_ack_p99_ms", Some(10.0)),
+                ("p2/c16/buffered/write_ack_p99_ms", Some(10.0)),
+                ("p1_control/c16/buffered/write_ack_p99_ms", Some(control)),
+            ]);
+            verdict(&evaluate_rule(Rule::LOGS, &figs, &plan(), PARTS, CONTROL))
+        };
+        assert_eq!(with_control(14.9).answer, Answer::Flip);
+        let noisy = with_control(15.1);
+        assert_eq!(noisy.answer, Answer::CouldNotMeasure);
+        assert_eq!(noisy.undecided, ["write_ack_p99@c16/buffered"]);
+    }
+
     #[test]
     fn a_probe_limit_both_arms_miss_says_so() {
         let both = figures(&[
@@ -1179,7 +1364,8 @@ mod tests {
         );
     }
 
-    fn a_run(cell: Cell, latency_ms: u64) -> CellRun {
+    /// A run of `cell` in which every query and write took `latency_ms`.
+    pub(in crate::read_permits_trial) fn a_run(cell: Cell, latency_ms: u64) -> CellRun {
         let tally = ProbeTally {
             sent: 400,
             answered: 400,

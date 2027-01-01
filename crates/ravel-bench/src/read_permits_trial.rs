@@ -1,5 +1,7 @@
-//! Issue #5966 trial: what a second read CPU gate permit does to queries,
-//! write acknowledgements and health probes on a 2-core server.
+//! Issues #5966 (metrics) and #5985 (logs) trial: what a second read CPU gate
+//! permit does to queries, write acknowledgements and health probes on a 2-core
+//! server. [`TrialSignal`] names what a run stores, queries and writes; the
+//! rest is the same for both.
 //!
 //! The read gate's default is `max(1, cores - 1)` (ADR-1702 decision 3), one
 //! permit on 2 cores. The `read_permits_trial` bin (feature `saturation`)
@@ -11,19 +13,31 @@
 //! parent limits itself to the other cores and runs the load and the probes
 //! ([`load`]). Each cell of each repetition gets a fresh server process.
 //!
-//! **Fixture.** [`fixture`] writes L0 flushes of `l1_listing_charge`'s series
+//! **Metrics fixture.** [`fixture`] writes L0 flushes of `l1_listing_charge`'s series
 //! mix and compacts them with `ravel_maintain::compact_bucket`, one part to an
-//! ingest hour, the parts adjacent in event time. The flushes a compaction
-//! record names are left out, as garbage collection leaves them, and the
-//! catalog is folded. It is built once and written to files. Each server
-//! process loads it into its in-memory store, and then resets its peak
-//! resident size, so the store's bytes count in both resident figures.
+//! ingest hour, the parts adjacent in event time.
 //!
-//! **Query.** One PromQL instant query, `count_over_time` over the whole span
+//! **Logs fixture.** [`logs_fixture`] does the same with flushes of
+//! [`log_lines`]. For both signals the flushes a compaction record names are
+//! left out, as garbage collection leaves them, and the catalog is folded. The
+//! fixture is built once and written to files. Each server process loads it
+//! into its in-memory store, and then resets its peak resident size, so the
+//! store's bytes count in both resident figures.
+//!
+//! **Metrics query.** One PromQL instant query, `count_over_time` over the whole span
 //! of one series named by equality. An answer with any other count is a failed
 //! query. The server must run one `segment_section` job per part and query on
 //! its read gate and none inline ([`report`], `decode_proof`), which an answer
 //! from a result cache would not.
+//!
+//! **Logs query.** One SQL statement that counts the lines whose body holds a
+//! word, over the whole span. It must run one `log_block` job per block. An
+//! answer with any other count, or whose `stats` name another number of scanned
+//! blocks, a count index or a decoded-column cache, is a failed query
+//! (`scanned_every_block` in [`logs_fixture`]).
+//!
+//! **Writes.** OTLP requests of the same signal, to `/v1/metrics` or
+//! `/v1/logs`, at one rate set before the first cell.
 //!
 //! **Cells.** [`Arm`]s one permit and two permits, by query clients, by
 //! [`Writes`]. The cells with [`TrialConfig::control_clients`] clients also run
@@ -45,10 +59,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ravel_cpu_gate::ReadSite;
 use serde::{Deserialize, Serialize};
 
 pub mod fixture;
 pub mod load;
+pub mod log_lines;
+pub mod logs_fixture;
 pub mod report;
 pub mod run;
 pub mod server;
@@ -61,6 +78,30 @@ pub const SERVER_CORES: usize = 2;
 pub const MIN_HOST_CORES: usize = 6;
 /// CPU, in cores, writes alone should use at the calibrated rate.
 pub const WRITE_TARGET_CORES: f64 = 0.3;
+
+/// What a run stores, queries and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+pub enum TrialSignal {
+    Metrics,
+    Logs,
+}
+
+impl TrialSignal {
+    pub fn name(self) -> &'static str {
+        match self {
+            TrialSignal::Metrics => "metrics",
+            TrialSignal::Logs => "logs",
+        }
+    }
+
+    /// The read gate site of the decodes the signal's query runs.
+    pub fn decode_site(self) -> ReadSite {
+        match self {
+            TrialSignal::Metrics => ReadSite::SegmentSection,
+            TrialSignal::Logs => ReadSite::LogBlock,
+        }
+    }
+}
 
 /// The write load of a cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -137,7 +178,7 @@ pub fn load_name(clients: usize, writes: Writes) -> String {
 /// One run of the trial.
 #[derive(Debug, Clone)]
 pub struct TrialConfig {
-    pub fixture: fixture::FixtureConfig,
+    pub fixture: fixture::FixtureShape,
     /// Where the fixture's files go. A complete fixture of the same shape
     /// found there is used again.
     pub fixture_dir: PathBuf,

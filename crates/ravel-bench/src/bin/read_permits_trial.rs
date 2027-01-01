@@ -1,4 +1,5 @@
-//! Issue #5966 trial: one read CPU gate permit against two on a 2-core server.
+//! Issues #5966 and #5985 trial: one read CPU gate permit against two on a
+//! 2-core server, for metrics or, with `--signal logs`, for logs.
 //! `ravel_bench::read_permits_trial` documents the processes, the fixture, the
 //! cells and the figures, and `read_permits_trial::report` the decision rule.
 //!
@@ -25,20 +26,24 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use ravel_bench::read_permits_trial::fixture::FixtureConfig;
+use ravel_bench::read_permits_trial::fixture::{FixtureConfig, FixtureShape};
+use ravel_bench::read_permits_trial::logs_fixture::LogsFixtureConfig;
 use ravel_bench::read_permits_trial::report::{
     Answer, RULE_CLIENTS, RuleLine, check_report, report_json, report_table,
 };
 use ravel_bench::read_permits_trial::run::run_trial;
 use ravel_bench::read_permits_trial::server::{leave_server_cores, own_exe, serve};
-use ravel_bench::read_permits_trial::{MIN_HOST_CORES, Parts, TrialConfig, Writes};
+use ravel_bench::read_permits_trial::{MIN_HOST_CORES, Parts, TrialConfig, TrialSignal, Writes};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(about = "Issue #5966: one read CPU gate permit against two on a 2-core server")]
+#[command(about = "One read CPU gate permit against two on a 2-core server")]
 struct Args {
     #[command(subcommand)]
     command: Option<Role>,
+    /// What the server stores, answers queries over and takes writes of.
+    #[arg(long, value_enum, default_value_t = TrialSignal::Metrics)]
+    signal: TrialSignal,
     /// Load per cell after the warm-up, in seconds.
     #[arg(long, default_value_t = 40.0)]
     seconds: f64,
@@ -111,7 +116,10 @@ fn main() -> ExitCode {
 
 fn config(args: &Args, fixture_dir: PathBuf) -> anyhow::Result<TrialConfig> {
     let full = TrialConfig {
-        fixture: FixtureConfig::PRODUCTION,
+        fixture: match args.signal {
+            TrialSignal::Metrics => FixtureShape::Metrics(FixtureConfig::PRODUCTION),
+            TrialSignal::Logs => FixtureShape::Logs(LogsFixtureConfig::PRODUCTION),
+        },
         fixture_dir,
         clients: RULE_CLIENTS.to_vec(),
         writes: Writes::ALL.to_vec(),
@@ -140,11 +148,18 @@ fn config(args: &Args, fixture_dir: PathBuf) -> anyhow::Result<TrialConfig> {
         return Ok(full);
     }
     Ok(TrialConfig {
-        fixture: FixtureConfig {
-            parts: 2,
-            series: 50,
-            flushes_per_part: 400,
-            ..FixtureConfig::PRODUCTION
+        fixture: match args.signal {
+            TrialSignal::Metrics => FixtureShape::Metrics(FixtureConfig {
+                parts: 2,
+                series: 50,
+                flushes_per_part: 400,
+                ..FixtureConfig::PRODUCTION
+            }),
+            TrialSignal::Logs => FixtureShape::Logs(LogsFixtureConfig {
+                parts: 2,
+                flushes_per_part: 2,
+                ..LogsFixtureConfig::PRODUCTION
+            }),
         },
         clients: vec![1],
         writes: vec![Writes::Strict],

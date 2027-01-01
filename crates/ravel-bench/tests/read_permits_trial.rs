@@ -1,5 +1,5 @@
-//! The `read_permits_trial` bin as two processes (issue #5966). Linux only, as
-//! the bin is; both tests need cores 0 and 1 and one more.
+//! The `read_permits_trial` bin as two processes (issues #5966 and #5985).
+//! Linux only, as the bin is; its tests need cores 0 and 1 and one more.
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -61,6 +61,75 @@ fn a_tiny_trial_emits_every_figure_once() {
         }
     }
     assert_eq!(doc["stamp"]["server"]["cores"], 2);
+    assert_eq!(doc["verdict"]["answer"], "could_not_measure");
+}
+
+#[test]
+fn a_tiny_logs_trial_emits_every_figure_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(BIN)
+        .args(["--smoke", "--signal", "logs"])
+        .arg("--fixture-dir")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    );
+    // 3: every figure is there, and the rule's other cells are not.
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert_eq!(doc["stamp"]["signal"], "logs");
+    let fixture = &doc["stamp"]["fixture"];
+    assert_eq!(
+        (&fixture["rows"], &fixture["blocks"]),
+        (&16_384.into(), &2.into())
+    );
+    assert_eq!(fixture["blocks_at_or_above_the_inline_floor"], 2);
+    let bytes = |name: &str| fixture[name].as_u64().unwrap();
+    assert!(bytes("stored_bytes") < bytes("body_bytes"));
+    assert!(bytes("body_bytes") < bytes("uncompressed_bytes"));
+    let cells = doc["cells"].as_array().unwrap();
+    let names: Vec<_> = cells.iter().map(|c| c["cell"].as_str().unwrap()).collect();
+    assert_eq!(names, ["p1/c1/strict", "p2/c1/strict"]);
+    for metric in METRICS.iter().chain(&WRITE_METRICS) {
+        assert_eq!(
+            stdout.matches(&format!("\"{metric}\":{{")).count(),
+            2,
+            "{metric}: once in each of two cells"
+        );
+    }
+    for cell in cells {
+        let pooled = |metric: &str| cell[metric]["pooled"].as_f64().unwrap();
+        // The window the cell reports, not the 3 s asked for: see the metrics
+        // trial above.
+        let extra = pooled("write_count") - 5.0 * pooled("window_s");
+        assert!((-2.0..=1.01).contains(&extra), "{extra} in {cell}");
+        assert_eq!(pooled("write_failed") + pooled("write_refused"), 0.0);
+        assert_eq!(pooled("query_failed"), 0.0, "{stderr}");
+        assert!(pooled("query_count") >= 1.0);
+        // Two blocks: two gated decodes to a query, none inline.
+        assert_eq!(
+            pooled("read_gate_decode_jobs"),
+            2.0 * pooled("read_gate_queries")
+        );
+        assert_eq!(pooled("read_gate_decode_inline"), 0.0);
+        assert!(pooled("server_cpu_s") > 0.0);
+        assert!(pooled("rss_peak_mib") >= pooled("rss_at_start_mib"));
+        for probe in ["health_healthz", "health_readyz", "main_healthz"] {
+            assert!(pooled(&format!("{probe}_sent")) >= 1.0);
+        }
+    }
+    let lines: Vec<_> = doc["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["line"].as_str().unwrap())
+        .collect();
+    // The logs rule reads no strict acknowledgement.
+    assert!(lines.contains(&"write_ack_p99@c1/buffered"));
+    assert!(!lines.contains(&"write_ack_p99@c1/strict"));
     assert_eq!(doc["verdict"]["answer"], "could_not_measure");
 }
 

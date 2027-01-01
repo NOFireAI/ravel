@@ -94,6 +94,7 @@ use ravel_memory::MemoryBudget;
 use ravel_object_store::memory::MemoryStore;
 use ravel_object_store::{GetRange, ObjectStoreBackend, PutOptions};
 use ravel_promql::LabelMatcher;
+use ravel_proto::commit::v1::CommitRecord;
 use ravel_query::{
     DEFAULT_SUFFIX_LEN, DEFAULT_WHOLE_OBJECT_THRESHOLD, EngineConfig, FetchError, QueryEngine,
     QueryError, SegmentFetcher,
@@ -559,10 +560,24 @@ pub struct L0Object {
     commit: Bytes,
 }
 
+impl L0Object {
+    /// The object holding `data`, and the commit record `rec` of it.
+    pub(crate) fn of(rec: &CommitRecord, data: Bytes) -> Result<Self, ListingChargeError> {
+        Ok(L0Object {
+            data_key: rec.object_key.clone(),
+            data,
+            commit_key: commit_key_for_record(rec).map_err(|e| setup("commit key", e))?,
+            commit: record::encode(rec),
+        })
+    }
+}
+
 /// The L0 flushes of one shard bucket, kept so every cap compacts the same
 /// inputs from a fresh store.
 pub struct L0Bucket {
-    objects: Vec<L0Object>,
+    /// The signal of the flushes and of the bucket they are compacted in.
+    pub(crate) signal: Signal,
+    pub(crate) objects: Vec<L0Object>,
     pub l0_bytes: u64,
     pub samples: u64,
     pub series: usize,
@@ -707,17 +722,12 @@ pub(crate) fn build_bucket_at(
             ingest_hour_bucket: place.hour,
         })
         .map_err(|e| setup("commit record", e))?;
-        let commit_key = commit_key_for_record(&rec).map_err(|e| setup("commit key", e))?;
         l0_bytes += written.bytes.len() as u64;
         samples += written.summary.sample_count;
-        objects.push(L0Object {
-            data_key: rec.object_key.clone(),
-            data: written.bytes,
-            commit_key,
-            commit: record::encode(&rec),
-        });
+        objects.push(L0Object::of(&rec, written.bytes)?);
     }
     Ok(L0Bucket {
+        signal: Signal::Metrics,
         objects,
         l0_bytes,
         samples,
@@ -779,7 +789,7 @@ pub(crate) async fn compact_window_at(
         store.as_ref(),
         &FixedClock::new(place.now_ns()),
         &compactor,
-        &Bucket::new(tenant_hash, Signal::Metrics, 0, place.hour),
+        &Bucket::new(tenant_hash, bucket.signal, 0, place.hour),
     )
     .await
     .map_err(|e| setup("compact_bucket", e))?;
@@ -798,7 +808,7 @@ pub(crate) async fn compact_window_at(
     let catalog =
         Catalog::new(backend, CatalogConfig::default()).map_err(|e| setup("catalog", e))?;
     let snapshot = catalog
-        .resolve(&tenant_hash, Signal::Metrics, window, &[], place.now_ns())
+        .resolve(&tenant_hash, bucket.signal, window, &[], place.now_ns())
         .await
         .map_err(|e| setup("resolve", e))?;
     let mut parts = Vec::new();
