@@ -32,8 +32,8 @@ PromQL or SQL slices with a node on version 5.
 
 **Upgrade: overlapping listener addresses are refused at startup (#5673).** A
 `--listen-health`, `--mtls-listener` or `--fragment-listener` address on the
-same non-zero port as another listener is refused when either address is
-unspecified, for example `0.0.0.0:9000` beside `127.0.0.1:9000`. The error
+same non-zero port as another listener is refused when both addresses are of one
+family and either is unspecified, for example `0.0.0.0:9000` beside `127.0.0.1:9000`. The error
 names both flags. Give each listener its own port before you upgrade.
 
 **Upgrade: `exemplars` is a reserved SQL table name (#5713).** A statement that
@@ -63,6 +63,11 @@ undone.
 - **`catalog-head` 3 and `rollup` 1** bring nothing in this release, because no
   server path builds a rollup yet (#5790). Leave both off.
 
+**Upgrade: `ravel-cli body-path declare` also blocks a rollback, until you undo
+it (#5759).** It writes tenant config record version 5, which 0.41.0 refuses, so
+after a rollback that tenant's ingest and lifecycle stop. Run `ravel-cli
+body-path remove` for every declared path before you roll back.
+
 **Known issue: encoding slowed down for minutes on two servers with local SSD,
 cause open (#5674).** In a four-hour run at 160,000 log lines per second on
 local SSD, 123,328 lines were dropped. The same rate on pd-balanced dropped
@@ -71,8 +76,8 @@ none. That run was made before 0.41.0 and was not repeated.
 The known issue of 0.41.0 about writes that hang while the object store gives
 no answer is fixed (#5817).
 
-See the entries for #5673, #5713, #5718, #5760, #5790, #5817, #5835, #5840,
-#5841 and #5842.
+See the entries for #5673, #5713, #5718, #5759, #5760, #5790, #5817, #5835,
+#5840, #5841 and #5842.
 
 ### Fixed
 
@@ -316,6 +321,21 @@ See the entries for #5673, #5713, #5718, #5760, #5790, #5817, #5835, #5840,
   `sys/gateway/workers/*` to the Maintain role. Without the first a gateway logs a
   warning and serves as before; without the others the records are not deleted
   (ADR-5812, issue #5842).
+- **`ravel-cli cluster status` lists the gateway processes.** A new section
+  `gateways` shows each process that serves ingest and runs no maintenance loop
+  (`--mode gateway`, and `--mode all` with `--disable-maintenance`) as `live`,
+  `drained` or `stale`, with its release, mode, start time and
+  `--advertise-address`. Pass the bucket's deployment key with the top-level
+  `--tenant-hash-key-file`, before `cluster`, to have the records verified;
+  without it each row says `verified=false`. The command now reads that flag also
+  without `--tenant`, so a key file it cannot read, or the flag together with
+  `--tenant-hash-unkeyed`, is an error there too. It sends the LIST pages of
+  `sys/gateway/workers/` and one GET for each key written in the last 3 minutes on
+  top of its earlier requests. If that prefix cannot be read, the section is
+  `unavailable` and the exit code is 3. The Admin storage role already allows both
+  requests. `GET /api/v1/admin/cluster` has the section too, always `unavailable`
+  with the new reason `admin_role_only`, because no server reads the records
+  (ADR-5812, issue #5843).
 
 ### Changed
 
