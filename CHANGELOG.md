@@ -6,6 +6,374 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.42.0] - 2027-01-01
+
+**Upgrade: grant three IAM actions before the gateways are upgraded, if you
+maintain your own policies (#5840, #5842).** A process that serves ingest and
+runs no maintenance loop now writes a small record under
+`sys/gateway/workers/`. It needs `s3:PutObject` on `sys/gateway/workers/*` for
+the Gateway role, and `s3:ListBucket` with the `s3:prefix`
+`sys/gateway/workers/*` and `s3:DeleteObject` on `sys/gateway/workers/*` for the
+Maintain role. Without the first, a gateway logs a warning and serves as
+before. Without the others, old records are not deleted. The templates in
+`deploy/iam/` have all three.
+
+**Upgrade: upgrade federated clusters close together (#5718).** Distributed
+queries move to `queryfrag` protocol version 6, and a node does not exchange
+PromQL or SQL slices with a node on version 5.
+
+- **Inside one cluster** the slices run on the coordinator until the rolling
+  deploy ends. That costs parallelism and changes no result.
+- **Between clusters** there is no local fallback. Until both run this release,
+  a federated query fails with a retryable 503. For a remote with
+  `skip-unavailable=true` it returns a partial result with a warning.
+- **PromQL memory.** A read is charged 24 more bytes for each series in its
+  result. A query that was close to its memory budget can be refused.
+
+**Upgrade: overlapping listener addresses are refused at startup (#5673).** A
+`--listen-health`, `--mtls-listener` or `--fragment-listener` address on the
+same non-zero port as another listener is refused when either address is
+unspecified, for example `0.0.0.0:9000` beside `127.0.0.1:9000`. The error
+names both flags. Give each listener its own port before you upgrade.
+
+**Upgrade: `exemplars` is a reserved SQL table name (#5713).** A statement that
+names a tenant's Parquet table called `exemplars` is refused until the table is
+dropped with `DROP TABLE exemplars`. The name then reads the new signal table.
+
+**Upgrade: the cluster status answer has `schema` 2 (#5841).** In
+`GET /api/v1/admin/cluster` a maintain worker's row can now be `drained`, and
+such a row has no `age_ns`. Check a client that reads `age_ns` from every row.
+The answer also shows each worker's release and `--advertise-address`, to
+anyone who can reach the admin listener.
+
+**Upgrade: set an explicit `ravel-cli load --target-bytes` again if you tuned it
+on a release before 0.39.0 (#5835).** The same value now writes larger objects.
+Set it to the rows you want per object times the `est_bytes_per_row` that the
+load prints, and above about 312,500 rows raise `--pipeline-depth` with it. A
+load without the flag needs no new setting, but its logs objects can also be
+larger than before 0.39.0.
+
+**Upgrade: do not activate new format versions while you may still roll back.**
+This release can read RLOG 6 (#5760), and `ravel-cli compat activate` accepts
+`rlog` 6, `catalog-head` 3 and `rollup` 1. None is on by default and none can be
+undone.
+
+- **`rlog` 6** is needed only for declared log body paths, and no query reads
+  those columns yet. An earlier release cannot read an RLOG 6 object.
+- **`catalog-head` 3 and `rollup` 1** bring nothing in this release, because no
+  server path builds a rollup yet (#5790). Leave both off.
+
+**Known issue: encoding slowed down for minutes on two servers with local SSD,
+cause open (#5674).** In a four-hour run at 160,000 log lines per second on
+local SSD, 123,328 lines were dropped. The same rate on pd-balanced dropped
+none. That run was made before 0.41.0 and was not repeated.
+
+The known issue of 0.41.0 about writes that hang while the object store gives
+no answer is fixed (#5817).
+
+See the entries for #5673, #5713, #5718, #5760, #5790, #5817, #5835, #5840,
+#5841 and #5842.
+
+### Fixed
+
+- **A `--listen-health`, `--mtls-listener` or `--fragment-listener` address
+  that overlaps another listener is refused at startup (#5673).** These checks
+  compared addresses for equality, so `0.0.0.0:9000` beside `127.0.0.1:9000`
+  passed them and was left to the bind. Startup now also refuses the same
+  non-zero port when both addresses are of one family and either is
+  unspecified, and the error names both flags and both addresses. An overlap
+  with a `--listen-grpc` address that the process does not bind is still
+  accepted. Two equal addresses with port 0, which were refused, are now
+  accepted.
+- `ravel-cli sql explain` uses a per-query memory limit of at least 256 MiB
+  when `--sql-max-query-bytes` is not set. On a Linux host or container with
+  little memory the computed limit was lower, and could be 0 (#5673).
+- **A metrics erasure no longer completes while a stale rollup day is still
+  named.** The completion check asked the live rewrite record of a bucket which
+  requests to judge against the rollup manifest the catalog HEAD names. A second
+  rewrite can omit an earlier request, and a request for a subject already
+  erased has no record at all, so `.done` could be written while a named rollup
+  part held the value. The check now judges every pending metrics request, over
+  each stale day its window covers. A pass with a pending metrics request reads
+  the catalog HEAD once, also when no rewrite names the request. A logs or
+  spans request with no superseded input left reads none. No command or
+  server path creates a first manifest yet, so no completed erasure is affected (ADR-4747 correction
+  of 2026-12-31, issue #5798).
+- **A store that stops answering no longer holds writes whose shard-generation
+  view is due for a refresh (#5817).** Such a write waits for the provisioning
+  re-read until 250 ms after that read started and then routes on the cached
+  view, if that view is inside its grace window. Previously the grace window was
+  tried only after a read had failed, so every write that arrived while the store
+  did not answer waited for its own read to time out. Writes that find the view stale at
+  the same time now share one provisioning read, and a client that disconnects
+  does not cancel it. A write with no cached view, or one past the grace window,
+  still waits for the read to end.
+
+### Added
+
+- **Failed query worker heartbeats and registry reads are counted (#5673).**
+  `ravel_query_worker_heartbeat_write_failures_total` and
+  `ravel_query_worker_registry_read_failures_total` count the iterations of the
+  query-worker heartbeat loop whose heartbeat write or worker registry read
+  returned an error. Both render from zero on a process that serves queries with
+  `--distributed-query`, beside `ravel_query_worker_record_rejects_total`. No
+  shipped alert reads them.
+- **SQL can go from a metric to its traces (#5713).** `POST /api/v1/sql` and
+  Flight SQL serve a sixth signal table, `exemplars`, with one row per stored
+  exemplar: `ts`, `value`, `series_id`, `labels`, `trace_id`, `span_id` and
+  `exemplar_labels`. An absent trace or span id is NULL. The table reads what
+  `GET /api/v1/query_exemplars` reads, with the same erasure filter, and joins
+  `spans` on `trace_id`. Such a join reads every span in the window, so bound
+  it with a window and a selector. `exemplars` is now a reserved name:
+  `CREATE EXTERNAL TABLE exemplars` is refused. If a tenant already has a
+  Parquet table called `exemplars`, a statement that names it is refused with
+  an HTTP 400 (Flight SQL: `INVALID_ARGUMENT`) until the table is dropped with
+  `DROP TABLE exemplars`; the name then reads the signal table. On a rolling
+  upgrade, servers of the older version still serve the Parquet table. The
+  endpoint's segment decode now runs on the read CPU gate (#2768).
+- **Grafana's trace search builder works against Ravel (#5714).** Ravel serves
+  `GET /tempo/api/search`, `GET /tempo/api/v2/search/tags` and
+  `GET /tempo/api/v2/search/tag/{tag}/values` on both listeners, in a build
+  with the `sql` feature. Search takes the TraceQL that the builder writes with
+  `=` and the duration comparisons, or the legacy `tags`, `minDuration` and
+  `maxDuration`. Any other TraceQL is a 400 that names the construct and its
+  byte position. Ravel stores a span's resource, scope and span attributes as
+  one map of strings, so a scope prefix does not restrict what an attribute
+  condition matches; `docs/guides/traces.md` lists the differences from Tempo.
+  A search runs up to three SQL statements under one request and byte budget,
+  and one over a budget or over `--sql-max-query-bytes` is a 422.
+  The bodies hold only the members Tempo defines, because Grafana's decoder
+  refuses any other. Ravel's own fields (`attributeScopes`, `defaultWindow`,
+  `phases`, `truncated` and `note`) are in the response header
+  `x-ravel-tempo-metrics`, as JSON (#5864).
+- **New counter `ravel_ingest_delta_timestamp_collisions_total` (ADR-5698,
+  issue #5717).** It counts delta-temporality points written at a timestamp
+  where the same shard buffer already held a different value for the series. It
+  reads 0 for now: the metrics buffer and flush can store delta points once
+  `rseg` 8 is active, but no wire protocol sends them yet, and OTLP and OTAP
+  still reject delta metrics. The HELP text of `ravel_ingest_collisions_total`
+  now says "points of two value kinds" where it said "both scalar and histogram
+  points"; what it counts for existing data is unchanged.
+- **PromQL evaluates delta series (ADR-5698, issue #5719).** Over a window of
+  delta samples `increase` is their sum, `rate` is that sum divided by the
+  range, `irate` is the last sample divided by the seconds since the one before
+  it, and `resets` is 0, for floats and for native histograms. Other functions
+  and instant selectors read the stored values. A window that holds both
+  cumulative and delta samples of one series has no value for it and a warning
+  that names the series. `rate`, `increase`, `irate` and `resets` over a
+  subquery that reads delta samples return a 422. No ingest path writes delta
+  series yet, so no answer changes. SQL over `samples` and `ravel-cli export`
+  still refuse a delta series.
+- **A SQL response says whether a limited logs scan started with a wave of
+  small objects, and how wide the wave was.** `stats.pruning` gains
+  `firstWaveSegments`: the number of objects in the first wave each logs scan
+  chose, summed over the statement's logs scans. 0 means no scan had a wave: no
+  limit could end one early, or one of the smallest objects was over 4 MiB, or
+  the statement had an `ORDER BY ts LIMIT` or a plan pass. It is the width
+  chosen, not the number of objects opened, because a limit can fill before
+  every partition has opened its wave object. Which objects a scan opens, and in
+  what order, does not change (issue #5755).
+- **A tenant can declare a path inside a JSON log body.**
+  `ravel-cli body-path declare`, `list` and `remove` store a path, a type (`str`,
+  `i64` or `bool`) and a SQL column name in the tenant config record. No query
+  reads the column in this release. `declare` writes
+  tenant config record version 5 and needs `--readers-rolled-out`: a process on a
+  release that does not read version 5 refuses the record, and that tenant's
+  ingest and lifecycle fail closed. A record without a body path is written as
+  before. A typed attribute column stored with a key starting `__ravel_body:`
+  now resolves to no column and logs a warning (ADR-5699, issue #5759).
+- **A new log object version, RLOG 6, can hold typed columns copied out of JSON
+  log bodies.** This release reads log, alert and audit objects at RLOG 5 and 6
+  and writes 5 until 6 is activated. `ravel-cli compat activate --family rlog
+  --version 6` switches the writers of logs, alerts and audit to 6; it is
+  optional, and it changes no query answer in this release. Once an RLOG 6
+  object exists, an earlier release cannot read it, so do not activate before
+  rolling back is ruled out. `ravel-cli` prints an object's body paths and marks
+  the columns that hold them (ADR-5699, issue #5760).
+- **Ingest copies a tenant's declared log body paths into typed columns of the
+  log objects it writes.** It happens only when the tenant declares a path
+  (`ravel-cli body-path declare`) and `rlog` is active at version 6
+  (`ravel-cli compat activate --family rlog --version 6`). A changed declaration
+  applies about 60 seconds later. The body text is not changed, stored objects
+  are not rewritten, and no query reads the columns yet. Declaring a path that
+  holds personal data makes a second copy of it, which attribute erasure
+  predicates do not match; erasing the record removes both. The new counter
+  `ravel_ingest_body_json_parse_failures_total` counts records whose body starts
+  with `{` and is not one valid JSON object, or nests more than 128 deep
+  (ADR-5699, issue #5761).
+- **Compaction keeps declared log body path columns and fills them for older
+  rows (#5762).** While `rlog` is active at version 6, the server's compaction,
+  format migration and erasure rewrite write a column for every body path that
+  one of their input objects lists, up to 1,000 columns. Its values are read from the body text of
+  every row, so rows stored before the declaration, or in an RLOG 5 object, get
+  theirs. Log segments with such columns hold fewer rows, because the part memory
+  target now counts the values. When none of the objects lists the path, the
+  output has no column for it, and no query reads the columns yet. `ravel-cli
+  maintain compact-bucket`, `compact-tenant` and a plain `migrate` still write
+  RLOG 5, which has no such columns (ADR-5699).
+- **A library call builds metrics rollups and names them in the catalog HEAD;
+  no server path calls it yet.** `Catalog::build_rollups` picks the settled UTC
+  event days of a metrics tenant that have no current rollup, writes their
+  `.rday` parts and the `.rroot` manifest, and names them with a HEAD write of
+  its own. It leaves out a day with a listed erasure request over it, a source
+  bucket that compaction has still to reach, or a first instant past the
+  retention. The request bounds the days built and the bucket LISTs of a pass,
+  and the report names the day the next pass should start at. Nothing is
+  built unless `rollup` is active at 1 and `catalog-head` at 3 in `sys/compat`;
+  `ravel-cli compat activate` now accepts both, `catalog-head` first, and prints
+  what each of the two activations makes impossible. No server path, schedule or
+  command calls the builder and no query reads a rollup, so answers do not
+  change (ADR-0118, issue #5790).
+
+  Upgrade note: do not activate either one yet. No server path calls the
+  builder, so there is nothing to gain, and neither activation can be undone.
+  With `catalog-head` at 3 a build that reads only HEAD versions 1 and 2 refuses
+  every fold. Two things must hold before `rollup` is activated: every process
+  that folds runs a build with the manifest carry-forward (#5731), and every
+  process that runs maintenance (the erasure completion check and the catalog
+  sweep) runs a build with #5798, or an erasure can be reported done while a
+  rollup still holds the erased value. Release 0.41.0 is not enough: it reads
+  HEAD version 3 and has neither change.
+- The defaults manifests under `docs/reference/` now list the ipcrypt policy
+  epoch, the catalog's ingest lag and the top finite bucket of
+  `ravel_query_stage_seconds`, and the help of `ravel-cli maintain
+  compact-tenant --from-hour` states its default of 0 (ADR-5696, issue #5804).
+- **A maintain heartbeat that hangs is visible and alerted on.** `/metrics`
+  gains the gauge `ravel_maintain_heartbeat_write_age_seconds`: the whole
+  seconds since the heartbeat tick that last wrote this process's
+  `sys/maintain/workers/` record successfully, counted from the start of the
+  heartbeat task until the first success. It is computed at each scrape, so it
+  grows while a write is in flight against a store that hangs, a case the
+  failure counters do not see.
+  The shipped rule `RavelMaintainHeartbeatStale` (critical) fires when it stays
+  above 180 s, the liveness window, for one minute, and the standalone
+  dashboard graphs its maximum on the "Workers and units" panel.
+  `RavelMaintainWorkersNotLive` now names the runbook section
+  `#no-live-maintain-worker`.
+- **Turn on the cluster status listener from a `RavelCluster` (#5810).**
+  `spec.adminListener.port` renders `--admin-listener 127.0.0.1:<port>` on the
+  gateway, query and maintain pods, so `kubectl port-forward` to a pod reaches
+  `GET /api/v1/admin/cluster`. The listener takes no credential; the operator
+  binds it to loopback and adds no container port, Service port or
+  NetworkPolicy rule. Unset, nothing changes. The schema refuses a port below
+  1024. The operator refuses 4316, 4317, 4318 and 4319, which other server listeners
+  use: the cluster reports `Degraded` with reason `AdminListenerPortInvalid`
+  and its running pods stay as they are. Apply `crd.yaml`
+  and upgrade the operator first, then set the field on a `ravel-server` image
+  of v0.41.0 or newer; an older image refuses the flag and restart-loops.
+  Setting or changing the field rolls the pods of all three tiers.
+- **The IAM templates grant a registry prefix for gateway processes (#5840).**
+  Each process that serves ingest and runs no maintenance loop keeps a small
+  record at `sys/gateway/workers/<process_id>` (ADR-5812). Three grants are
+  new: `s3:PutObject` on `sys/gateway/workers/*` for the Gateway role
+  (`GatewayWrite`), `s3:ListBucket` with the `s3:prefix` `sys/gateway/workers/*`
+  for the Maintain role (`MaintainList`), and `s3:DeleteObject` on
+  `sys/gateway/workers/*` for the Maintain role (`MaintainDelete`). If you
+  maintain your own policies, add the three before you upgrade the gateways to
+  this release; `deploy/iam/README.md`, "Gateway process
+  records", says what is missing without each.
+- **The cluster status shows each worker's version and mode, the address it
+  advertises, and when a query worker started.** Maintain workers and query
+  workers now write these into their registry records, and
+  `GET /api/v1/admin/cluster` and `ravel-cli cluster status` show them. The new
+  flag `--advertise-address <HOST[:PORT]>`, accepted in every mode and unset by
+  default, sets the address; no Ravel process dials it. An admin listener takes
+  no credential, so whoever reaches it now also reads the release and the
+  advertised address of the processes it lists. The answer's `schema` is now 2:
+  a maintain worker's row can be `drained` and then has no `age_ns`, and the
+  `ownership` section says `cycle_panicked` after a maintenance discovery cycle
+  that panicked, where it used to keep its previous status. The text output
+  names every field of a worker row and prints `-` for one that is absent. A
+  record written by an earlier release is still read, and its row lacks the new
+  values (ADR-5812, issue #5841).
+- **A maintain worker that is stopped on purpose is dropped by the others on
+  their next registry read.** On SIGTERM a process that runs the maintenance loop now marks its
+  registry record as drained, after its fold, maintenance and scrub tasks have
+  stopped. The other maintaining processes, which read the registry every 60 s,
+  take over its units, where they used to wait for the 180 s liveness window,
+  and `GET /api/v1/admin/cluster` and `ravel-cli cluster status` show it as
+  `drained` until its key is older than that window. The three tasks now have
+  nine tenths of `--shutdown-timeout` from the start of the drain to finish their
+  cycle. A longer cycle is abandoned with a warning that names the tasks, where
+  it used to use up the whole drain and make the process exit with an error.
+  Processes of an earlier release drop the stopped worker on the same read and
+  count its record as `stale_stamp` in
+  `ravel_maintain_worker_record_rejects_total` until the key is older than the
+  window (ADR-5812, issue #5841).
+- **A gateway registers itself in the bucket.** A process that serves ingest and
+  runs no maintenance loop (`--mode gateway`, and `--mode all` with
+  `--disable-maintenance`) now writes a small record of its own to
+  `sys/gateway/workers/<process_id>` when it starts and every 60 s, with its
+  release, mode, start time and `--advertise-address`, and marks it as drained
+  on a planned stop. On a bucket with a deployment key the record is signed. One
+  maintaining process deletes a record once its last write is more than 6 minutes
+  old, which adds a LIST of the prefix to each pass that runs the per-interval
+  work. The record changes no maintenance ownership and no query routing.
+  **Upgrade step for hand-written IAM policies:** before you upgrade the
+  gateways, grant `s3:PutObject` on
+  `sys/gateway/workers/*` to the Gateway role, and `s3:ListBucket` with the
+  `s3:prefix` `sys/gateway/workers/*` and `s3:DeleteObject` on
+  `sys/gateway/workers/*` to the Maintain role. Without the first a gateway logs a
+  warning and serves as before; without the others the records are not deleted
+  (ADR-5812, issue #5842).
+
+### Changed
+
+- **Distributed queries move to `queryfrag` protocol version 6 (ADR-5698, issue
+  #5718).** A frame now says whether its samples are cumulative or delta, and a
+  read keeps a cumulative and a delta sample of one series at one timestamp
+  apart. No answer to a single-cluster query changes: nothing writes delta
+  samples yet. During the one rolling deploy onto this release, nodes on
+  version 5 and version 6 send each other no PromQL or SQL slices; those slices
+  run coordinator-local, which costs parallelism and changes no result.
+  **Cross-cluster federation has no local fallback.** Until a cluster and its
+  remote both run this release, a query federated between them fails with a
+  retryable 503, or, for a remote with `skip-unavailable=true`, returns a
+  partial result with the warning `remote cluster X unavailable; results are
+  partial`. Upgrade federated clusters close together. The memory a PromQL read
+  is charged grows by 24 bytes for each series in its result (48 to 72 bytes
+  per series), for cumulative data too. Each range-query selector cache entry
+  grows by the same 24 bytes per series it has room for, and each run a fetch
+  decodes by 8 bytes. A query close to its memory budget can be refused, or
+  read more selectors at every step, where it was not before.
+- **A catalog fold carries forward the rollup manifest its HEAD names.** A fold
+  that replaces a HEAD naming a manifest reads the manifest, lists the stored
+  rollup parts, and drops in the same HEAD write every day whose sources
+  changed, whose source hours retired or whose parts are gone. A manifest the
+  store lost, or that two reads find unusable, is unnamed; one a newer build
+  wrote fails the fold and nothing is written. Carrying a manifest needs
+  `catalog-head` active at 3 where a `sys/compat` policy is installed.
+  `FoldReport` counts the manifest GETs, verify GETs, LIST pages and manifest
+  PUTs. The fold and the erasure completion check now decide from one
+  definition which snapshot entries an event hour covers. No command or
+  server path creates a first manifest yet, so a running deployment sees no change
+  (ADR-0118 decision (d) rules 4 and 6 to 8, issue #5731).
+- **Upgrade: set an explicit `ravel-cli load --target-bytes` again if you tuned
+  it on a release before 0.39.0 (#5835).** Since 0.39.0 a logs buffer is charged
+  the bytes it holds (#5347), less than a third of the earlier charge on
+  ClickBench, so the same target writes larger objects. With `3700000000` there,
+  0.41.0 wrote 93 objects where 0.37.0 wrote 222, took about 1.5 times as long
+  and retried uploads that timed out. Set the target to the rows you want per
+  object times the `est_bytes_per_row` that the load prints, and above about
+  312,500 rows raise `--pipeline-depth` with it. A load without the flag needs no
+  new setting, but its logs objects can also be larger than before 0.39.0, up to
+  the documented 250,000 rows. The flag's help and the ingest guide now say this;
+  behaviour does not change in this release.
+- **SQL over logs plans its objects on several threads.** Before a logs scan
+  reads any rows it reads and decodes the directories of the objects it plans.
+  Those reads already overlapped, but one thread did most of the decoding. Each
+  object's read and decode now runs in a task of its own, so the decodes can use
+  several cores, both in the plan pass and in the pass that decides whether a
+  text search is served from the decoded cache. The number of reads in flight is
+  unchanged, and a cancelled or failed statement aborts them (issue #5851).
+- **A text search over logs plans with less work on one thread.** With the
+  decoded cache on, a `LIKE '%word%'` statement estimates how many decoded bytes
+  its scan needs, to decide whether the cache can serve it. The plan pass
+  computed that estimate for each object on one thread, on every run. It now
+  computes it in the task that reads the object, and keeps the figure of an
+  object it reads every block of, so a later run with the same columns can reuse
+  it. The estimate and the decision are unchanged (issue #5880).
+
 ## [0.41.0] - 2026-12-31
 
 **Upgrade: `ravel-server` runs compaction on low-priority threads by default
