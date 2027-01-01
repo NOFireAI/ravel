@@ -225,9 +225,10 @@ and the bill rows of the bucket for that hour hold 144 `PutObject`, 62,755
 ### Savings, ranked
 
 Requests that Ravel sends and could do without, in the order of what they cost
-the tenant of the [worked example](cost-model.md#worked-example) in 30 days,
-with the same symbols and prices. Each count is from the code and each amount is
-modeled. None is a promise of a fix: what an item can save depends on how it is
+in 30 days. The amounts use the symbols, inputs and prices of the
+[worked example](cost-model.md#worked-example). The last column says what a row
+needs: a row that is not for the example is no part of that tenant's sum. Each
+count is from the code and each amount is modeled. None is a promise of a fix: what an item can save depends on how it is
 built. Two items can count the same request, so do not add them up.
 
 | Requests | Per day | 30 days | For |
@@ -246,8 +247,9 @@ Two more do not fit the table:
 
 - **With a retention window,** the repeated look at expired hours is the largest
   of all for this tenant: up to $40 per 30 days, as the worked example says.
-- **Each start of the server** warms the cache from every tenant prefix. In this
-  run a start sent $0.005490800 of requests, nearly all of them the warmup.
+- **Each start of the server** warms the cache from every tenant prefix.
+  [What a start of the server costs](#what-a-start-of-the-server-costs) has the
+  amount for this run, nearly all of it the warmup.
 
 The server has no counter of maintenance passes yet, and its fold counter
 counts tenants folded and not ticks, so a ledger cannot give the cost per
