@@ -120,6 +120,16 @@
 //!
 //! A backend that reports no usable modification time (`<= 0`) gets neither
 //! treatment: its keys are read, as before, and never reaped.
+//!
+//! ## Idle tenants (ADR-0057, 2027-01-01 amendment)
+//!
+//! A tenant that was quiet in every cycle of the last hour (no active series or
+//! stream, no admitted byte, no created identity, every snapshot PUT
+//! succeeded) is idle on this process, and a cycle sends no request for it.
+//! Its siblings then drop this process from `N` once its last snapshot is
+//! stale. The first cycle after an admitted byte reconciles the tenant again.
+//! The decision is per tenant and not per signal, because `N` and the rate
+//! buckets are per tenant.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -402,7 +412,9 @@ pub struct ReconcileCycleStats {
     pub cycle_duration_ns: i64,
     /// `ravel_admission_reconciliation_siblings_observed` (gauge): distinct
     /// non-stale sibling processes seen across every (tenant, signal) this
-    /// cycle, which is the live fleet size this process reconciled against.
+    /// cycle reconciled. A sibling that is idle on all of those tenants is not
+    /// counted, so zero is normal when every tenant is idle or when each
+    /// tenant's traffic stays on one process.
     pub siblings_observed: u64,
     /// `ravel_admission_reconciliation_stale_keys_skipped` (gauge): listed keys
     /// whose GET was skipped because the LIST already showed them past the
@@ -420,7 +432,8 @@ pub struct ReconcileCycleStats {
 }
 
 /// Run exactly one reconciliation cycle for every (tenant, signal) the process
-/// currently tracks (ADR-0057 sections 1-3). This is the whole mechanism; the
+/// currently tracks, except for tenants that are idle on it (ADR-0057 sections
+/// 1-3 and the 2027-01-01 amendment). This is the whole mechanism; the
 /// server wraps it in a periodic loop with clean shutdown (like the fold and
 /// maintenance tasks), so the interval/lifecycle lives there and the cycle
 /// itself stays unit-testable.
@@ -450,8 +463,9 @@ pub async fn reconcile_once(
     let states = controller.snapshot_for_reconciliation(now_ns);
     for state in states {
         // 1. Write this process's own per-signal snapshots (Overwrite: single
-        //    writer, no CAS). A write failure is logged and self-corrects next
-        //    interval; it is NOT the counted read failure.
+        //    writer, no CAS). A write failure is logged, ends the tenant's run
+        //    of quiet cycles and self-corrects next interval; it is NOT the
+        //    counted read failure.
         for &signal in &state.signals {
             let snapshot = AdmissionUsageSnapshot {
                 format_version: SNAPSHOT_FORMAT_VERSION,
@@ -482,6 +496,7 @@ pub async fn reconcile_once(
                 )
                 .await
             {
+                controller.record_snapshot_write_failure(&state.tenant);
                 tracing::warn!(
                     key = %key,
                     error = %err,
