@@ -303,10 +303,24 @@ pub async fn start_server_with(
     tenants: usize,
     options: ServerOptions,
 ) -> anyhow::Result<StartedServer> {
+    let config = server_config(tenants, options)?;
+    let backend: Arc<dyn ObjectStoreBackend> = store;
+    start_configured(
+        config,
+        backend.clone(),
+        backend,
+        Arc::new(StoreMetrics::default()),
+        None,
+    )
+    .await
+}
+
+/// The [`ServerConfig`] [`start_server_with`] starts its server with.
+pub fn server_config(tenants: usize, options: ServerOptions) -> anyhow::Result<ServerConfig> {
     let tokens: HashMap<String, TenantId> = (0..tenants).map(|i| (token(i), tenant(i))).collect();
     let tenant_resolver = ravel_server::tenant::build_resolver(tokens, false);
     let loopback: SocketAddr = "127.0.0.1:0".parse()?;
-    let config = ServerConfig {
+    Ok(ServerConfig {
         emit_declared_stat_aggregates: true,
         strict_flush_policy: options.strict_flush_policy,
         default_ingest_mode: ravel_server::config::DefaultIngestMode::Buffered,
@@ -374,17 +388,27 @@ pub async fn start_server_with(
         ingest_concurrency_limit: ravel_server::ingest_concurrency::IngestConcurrencyLimit::Bounded(
             1024,
         ),
-    };
+    })
+}
+
+/// Starts a server on `config` in `main`'s call order, with its health
+/// listener on a loopback port. Must run on the server runtime.
+pub async fn start_configured(
+    config: ServerConfig,
+    store: Arc<dyn ObjectStoreBackend>,
+    store_background: Arc<dyn ObjectStoreBackend>,
+    store_metrics: Arc<StoreMetrics>,
+    cache: Option<ravel_query::ReadCache>,
+) -> anyhow::Result<StartedServer> {
     let heartbeat = Heartbeat::new(Arc::new(ravel_ingest::SystemClock));
     let heartbeat_task = heartbeat.spawn();
-    let health = HealthListener::bind(loopback, heartbeat.clone())?;
-    let backend: Arc<dyn ObjectStoreBackend> = store;
+    let health = HealthListener::bind("127.0.0.1:0".parse()?, heartbeat.clone())?;
     let running = ravel_server::start_with_heartbeat(
         config,
-        backend.clone(),
-        backend,
-        Arc::new(StoreMetrics::default()),
-        None,
+        store,
+        store_background,
+        store_metrics,
+        cache,
         heartbeat,
     )
     .await?;

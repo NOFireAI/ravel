@@ -112,6 +112,23 @@ impl CrossoverConfig {
     }
 }
 
+/// The CPU time (user + system, summed over every thread) in milliseconds a
+/// `/proc/<pid>/stat` body reports, or `None` when it does not parse.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn stat_cpu_ms(stat: &str) -> Option<f64> {
+    // `comm` may contain spaces and parens, so split after the final ')': the
+    // remaining whitespace tokens begin at field 3 (state). utime is field 14,
+    // stime field 15, i.e. offsets 11 and 12 in that post-')' token list.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    // USER_HZ is 100 on effectively every Linux target (10 ms per tick); the
+    // panel documents this granularity rather than linking libc for sysconf.
+    const USER_HZ: f64 = 100.0;
+    Some((utime + stime) as f64 * 1000.0 / USER_HZ)
+}
+
 /// Coarse process CPU time (user + system, summed over every thread in this
 /// process) in milliseconds, read from `/proc/self/stat`. The distributed
 /// coordinator, the local engine, and the in-process loopback workers all run
@@ -121,27 +138,10 @@ impl CrossoverConfig {
 /// loop can read back 0. Returns 0.0 off Linux (the reference host is Linux).
 #[cfg(target_os = "linux")]
 fn process_cpu_ms() -> f64 {
-    // /proc/self/stat: "pid (comm) state ...". `comm` may contain spaces and
-    // parens, so split after the final ')': the remaining whitespace tokens
-    // begin at field 3 (state). utime is field 14, stime field 15, i.e.
-    // offsets 11 and 12 in that post-')' token list.
-    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
-        return 0.0;
-    };
-    let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
-        return 0.0;
-    };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let (Some(utime), Some(stime)) = (
-        fields.get(11).and_then(|v| v.parse::<u64>().ok()),
-        fields.get(12).and_then(|v| v.parse::<u64>().ok()),
-    ) else {
-        return 0.0;
-    };
-    // USER_HZ is 100 on effectively every Linux target (10 ms per tick); the
-    // panel documents this granularity rather than linking libc for sysconf.
-    const USER_HZ: f64 = 100.0;
-    (utime + stime) as f64 * 1000.0 / USER_HZ
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| stat_cpu_ms(&stat))
+        .unwrap_or(0.0)
 }
 
 #[cfg(not(target_os = "linux"))]

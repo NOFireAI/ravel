@@ -69,6 +69,9 @@ pub mod query_latency;
 pub mod range_get_probe;
 #[cfg(feature = "parquet-baseline")]
 pub mod read_accounting;
+// Compiled in the default test build too, as `pending_ack_shed` is.
+#[cfg(any(feature = "saturation", test))]
+pub mod read_permits_trial;
 pub mod report;
 pub mod report_schema;
 pub mod run_census;
