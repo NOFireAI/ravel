@@ -185,6 +185,9 @@ pprof = { version = "0.15", optional = true, features = ["flamegraph"] }
 ravel-server = { path = "../../services/ravel-server", version = "0.42.0" }
 ravel-cpu-gate = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
+# The OTLP metrics requests `read_permits_trial` writes (issue #5966). A
+# workspace pin ravel-otlp already links. No new external crate.
+opentelemetry-proto = { workspace = true, optional = true }
 # Gated behind `walk-expiry`: the MCP budget clamp and segment-set digest.
 # Workspace path crate, a new dependency edge only.
 ravel-mcp = { workspace = true, optional = true }
@@ -268,7 +271,13 @@ flight-lane = ["sql-latency", "dep:arrow-flight", "dep:futures"]
 # The ADR-1702 task 11 saturation bins (`liveness_under_decode`,
 # `heartbeat_under_query_load`, issue #2670). Off by default: they link
 # ravel-server and its SQL surface. Advisory lanes, run by hand.
-saturation = ["ravel-server/sql", "dep:ravel-cpu-gate", "dep:anyhow", "dep:tikv-jemallocator"]
+saturation = [
+    "ravel-server/sql",
+    "dep:ravel-cpu-gate",
+    "dep:anyhow",
+    "dep:tikv-jemallocator",
+    "dep:opentelemetry-proto",
+]
 # The pinned-walk expiry probe (`mcp_walk_expiry`, issue #3779 item 1). Off by
 # default: it links ravel-server with its `mcp` feature (which implies `sql`),
 # so the probe calls the query service the MCP adapter calls and the
@@ -590,6 +599,18 @@ required-features = ["saturation"]
 bench = false
 
 # Issue #3779 item 1: how often a pinned ravel_query_sql walk expires, and why.
+[[bin]]
+name = "read_permits_trial"
+path = "src/bin/read_permits_trial.rs"
+required-features = ["saturation"]
+bench = false
+
+[[test]]
+name = "read_permits_trial"
+path = "tests/read_permits_trial.rs"
+required-features = ["saturation"]
+bench = false
+
 [[bin]]
 name = "mcp_walk_expiry"
 path = "src/bin/mcp_walk_expiry.rs"

@@ -1,0 +1,189 @@
+//! Issue #5966 trial: what a second read CPU gate permit does to queries,
+//! write acknowledgements and health probes on a 2-core server.
+//!
+//! The read gate's default is `max(1, cores - 1)` (ADR-1702 decision 3), one
+//! permit on 2 cores. The `read_permits_trial` bin (feature `saturation`)
+//! measures that default against two permits. It changes no default.
+//!
+//! **Processes.** The bin starts itself again under `taskset -c 0,1` as the
+//! server process ([`server`]), so the limit holds before that process has a
+//! runtime. The server refuses to start unless it reads exactly two cores. The
+//! parent limits itself to the other cores and runs the load and the probes
+//! ([`load`]). Each cell of each repetition gets a fresh server process.
+//!
+//! **Fixture.** [`fixture`] writes L0 flushes of `l1_listing_charge`'s series
+//! mix and compacts them with `ravel_maintain::compact_bucket`, one part to an
+//! ingest hour, the parts adjacent in event time. The flushes a compaction
+//! record names are left out, as garbage collection leaves them, and the
+//! catalog is folded. It is built once and written to files. Each server
+//! process loads it into its in-memory store, and then resets its peak
+//! resident size, so the store's bytes count in both resident figures.
+//!
+//! **Query.** One PromQL instant query, `count_over_time` over the whole span
+//! of one series named by equality. An answer with any other count is a failed
+//! query. The server must run one `segment_section` job per part and query on
+//! its read gate and none inline ([`report`], `decode_proof`), which an answer
+//! from a result cache would not.
+//!
+//! **Cells.** [`Arm`]s one permit and two permits, by query clients, by
+//! [`Writes`]. The cells with [`TrialConfig::control_clients`] clients also run
+//! a second one-permit arm, the control: its ratio to the first is the noise of
+//! the two-permit ratio. The order of the arms is reversed on every other
+//! repetition.
+//!
+//! **What counts.** Query latencies are those of queries that completed inside
+//! the window, which opens after the warm-up; the clients stop at its end. A
+//! write belongs to the window when it was due in it, and its latency runs from
+//! the time it was due ([`load::WriteRecord::latency`]). Failures and refusals
+//! count over the whole cell, warm-up and drain included, and so do the gate's
+//! jobs, wait and run time. CPU seconds, probes and heartbeat ages are the
+//! window's. Pooled percentiles are taken over the samples of every
+//! repetition.
+//!
+//! [`report`] holds the decision rule, fixed before the first run.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub mod fixture;
+pub mod load;
+pub mod report;
+pub mod run;
+pub mod server;
+
+/// The cores the server process is limited to.
+pub const SERVER_CPU_LIST: &str = "0,1";
+/// How many cores that is, and what the server process must read.
+pub const SERVER_CORES: usize = 2;
+/// Fewest cores a measuring run accepts.
+pub const MIN_HOST_CORES: usize = 6;
+/// CPU, in cores, writes alone should use at the calibrated rate.
+pub const WRITE_TARGET_CORES: f64 = 0.3;
+
+/// The write load of a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Writes {
+    None,
+    Strict,
+    Buffered,
+}
+
+impl Writes {
+    pub const ALL: [Writes; 3] = [Writes::None, Writes::Strict, Writes::Buffered];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Writes::None => "none",
+            Writes::Strict => "strict",
+            Writes::Buffered => "buffered",
+        }
+    }
+}
+
+/// What the server of a cell is started with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Arm {
+    /// One read permit, the default on two cores.
+    One,
+    /// Two read permits.
+    Two,
+    /// One read permit again.
+    Control,
+}
+
+impl Arm {
+    pub fn read_permits(self) -> usize {
+        match self {
+            Arm::One | Arm::Control => 1,
+            Arm::Two => 2,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Arm::One => "p1",
+            Arm::Two => "p2",
+            Arm::Control => "p1_control",
+        }
+    }
+}
+
+/// One cell of the trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cell {
+    pub arm: Arm,
+    pub clients: usize,
+    pub writes: Writes,
+}
+
+impl Cell {
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.arm.name(), self.load_name())
+    }
+
+    /// The cell without its arm: what two arms of one comparison share.
+    pub fn load_name(&self) -> String {
+        load_name(self.clients, self.writes)
+    }
+}
+
+/// `c<clients>/<writes>`.
+pub fn load_name(clients: usize, writes: Writes) -> String {
+    format!("c{clients}/{}", writes.name())
+}
+
+/// One run of the trial.
+#[derive(Debug, Clone)]
+pub struct TrialConfig {
+    pub fixture: fixture::FixtureConfig,
+    /// Where the fixture's files go. A complete fixture of the same shape
+    /// found there is used again.
+    pub fixture_dir: PathBuf,
+    pub clients: Vec<usize>,
+    pub writes: Vec<Writes>,
+    /// The client count whose cells also run the control arm, if any.
+    pub control_clients: Option<usize>,
+    pub repetitions: usize,
+    /// Most repetitions added to one write mode's control cells when their
+    /// noise, or their sample count, does not let a rule decide.
+    pub max_extra_repetitions: usize,
+    pub warmup: Duration,
+    pub window: Duration,
+    /// Writes a second; `None` calibrates one to [`WRITE_TARGET_CORES`].
+    pub write_rate: Option<f64>,
+    /// No extra repetition starts that would end past this.
+    pub budget: Duration,
+    /// Fewest cores the host must offer.
+    pub min_cores: usize,
+}
+
+impl TrialConfig {
+    /// The cells of repetition `repetition`, in running order.
+    pub fn cells(&self, repetition: usize) -> Vec<Cell> {
+        let mut out = Vec::new();
+        for &writes in &self.writes {
+            for &clients in &self.clients {
+                out.extend(self.arms(repetition, clients, writes));
+            }
+        }
+        out
+    }
+
+    /// The arms of one load in repetition `repetition`, in running order.
+    pub fn arms(&self, repetition: usize, clients: usize, writes: Writes) -> Vec<Cell> {
+        let mut arms = vec![Arm::One, Arm::Two];
+        if self.control_clients == Some(clients) {
+            arms.push(Arm::Control);
+        }
+        if !repetition.is_multiple_of(2) {
+            arms.reverse();
+        }
+        arms.into_iter()
+            .map(|arm| Cell {
+                arm,
+                clients,
+                writes,
+            })
+            .collect()
+    }
+}
