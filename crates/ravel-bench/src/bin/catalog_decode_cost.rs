@@ -66,8 +66,8 @@ struct Args {
     repetitions: usize,
 }
 
-/// Builds the fixture on a runtime that is gone before the first measurement,
-/// so no other thread's CPU time is counted.
+/// Builds the fixture on a runtime that is dropped before the first
+/// measurement, so its worker threads add no CPU time to the process figures.
 fn run(config: &RunConfig) -> Result<(RunReport, Expected), CatalogCostError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

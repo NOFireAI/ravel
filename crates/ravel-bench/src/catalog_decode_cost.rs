@@ -55,19 +55,21 @@ use crate::l1_listing_charge::{
     SECTION_SERIES_META, build_bucket_on, compact_window, series_labels,
 };
 
-/// Series in the part, about what one production part holds.
+/// Series in the part, the figure of issue #4861's production shape.
 pub const DEFAULT_SERIES: usize = 360;
 /// Samples in the full part, small enough for a laptop.
 pub const DEFAULT_SAMPLES: u64 = 2_000_000;
 pub const DEFAULT_SCRAPE_SECS: i64 = 15;
-/// Scrapes one L0 flush holds for a series, about what production flushes hold.
+/// Scrapes one L0 flush holds for a series, the figure of issue #4861's
+/// production shape.
 pub const DEFAULT_SCRAPES_PER_FLUSH: i64 = 11;
 /// Timed repetitions per case, the fewest a run accepts.
 pub const MIN_REPETITIONS: usize = 7;
 /// Untimed decodes before a case's first timed one.
 pub const WARMUPS: usize = 2;
-/// The fewest flushes in the full part: the quarter part then holds two, which
-/// the compactor needs to merge runs and write provenance.
+/// The fewest flushes in the full part: the quarter part then holds two, and a
+/// series found in only one input is copied by the compactor with no
+/// provenance.
 pub const MIN_FLUSHES: i64 = 8;
 
 /// The band, in bytes, for the peak charge per sample of a decode with
@@ -614,8 +616,7 @@ pub fn locate_provenance(meta: &[u8]) -> Result<ProvenanceBlocks, CatalogCostErr
 #[derive(Clone, Copy)]
 pub struct AllocProbe {
     pub allocator: &'static str,
-    /// Bytes allocated since the process started, a reallocation counted by
-    /// its growth; `None` when the allocator does not count.
+    /// Bytes allocated since the process started; `None` when the allocator does not count.
     pub allocated_bytes: Option<fn() -> u64>,
 }
 
