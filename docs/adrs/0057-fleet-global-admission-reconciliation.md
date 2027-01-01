@@ -475,7 +475,9 @@ Not built yet; #5890 tracks it.
 A process reconciles each (tenant, signal) it has ever served until it
 restarts, one PUT and one LIST per cycle. For a tenant that stopped sending,
 that is 8,640 of each a day per signal and process: $0.0864 a day at the
-reference prices of the cost guide, modeled and an upper bound. It buys
+reference prices of the cost guide, modeled, plus one GET per cycle for each
+live sibling. The interval is jittered upward, so the counts are upper bounds.
+It buys
 nothing for the count caps, where a zero snapshot and no snapshot are the same
 to a reader. For the rate caps it costs the active processes a share, because
 `N` counts the idle one.
@@ -489,16 +491,29 @@ cycle of the last hour:
 - no byte was admitted and no identity created since the cycle before;
 - the last snapshot PUT of each of its signals succeeded, and carried zeros.
 
-For such a tenant the cycle sends no PUT and no LIST, and leaves its
-thresholds as the last cycle that did run set them. The first cycle after an
+For such a tenant the cycle sends no PUT and no LIST. The first cycle after an
 admitted byte reconciles it again. The process keeps the tenant's state, so
 ADR-0069's exclusion from eviction stands.
+
+When a tenant becomes idle, its thresholds are set as follows:
+
+- **Rate caps** keep the share that the last cycle set.
+- **Count caps** go back to the configured caps, which is what a process that
+  starts enforces. The last cycle's value must not be kept: while the siblings
+  hold the tenant at its cap, the threshold of a process with no active series
+  is zero. Hours later the siblings' series have aged out, and the process
+  would still reject each new series until its next cycle. A client does not
+  send rejected items again, so those samples would be lost.
 
 The rule is per tenant and not per signal, because `N` and the rate buckets
 are per tenant. The hour is `ACTIVE_EPOCH_NS`. It is there for a tenant that
 sends only traces: spans have no count cap, so its only sign of life is
 admitted bytes, and without a hold each gap longer than one cycle would take
 the process out of `N` and put it back, and every sibling's share with it.
+
+For metrics and logs the requests stop 2 to 3 hours after the last sample: an
+identity stays active for 1 to 2 hours, and the idle hour follows. For a tenant
+that sends only traces they stop after one hour.
 
 ### What it gives up
 
@@ -507,20 +522,20 @@ siblings, so for a short time after it resumes the fleet can exceed a cap. The
 bounds below are on the sustained rate; burst tokens come on top, as they do
 today.
 
-- **One process resumes, its siblings are active.** The siblings already share
-  the whole cap, and the process starts with the threshold it kept, which is
-  at most the configured cap. So the fleet's rate is at most twice the cap
-  until the process's own next cycle, and then at most one `N`-th share over
-  it until each sibling's next cycle.
+- **Some processes resume, others are active.** The active ones already share
+  the whole cap, and each that resumes starts with the rate it kept, which is
+  at most the configured cap. So with `k` processes resuming the fleet's rate
+  is at most `1 + k` times the cap: twice the cap for one. It lasts until each
+  has seen the others' snapshots, two cycles at most.
 - **Every process resumes at once.** Each starts with the threshold it kept.
   When they went idle within the same `2 * R`, those are the equal shares and
   add up to the cap. When they went idle one after another, a later one kept
   a larger share, and the sum is at most `N` times the cap. It lasts until
   each has seen the others' snapshots, two cycles at most.
-- **Count caps.** The kept threshold can be as high as the configured cap
-  while the siblings have filled it since. What the process admits before its
-  next cycle is bounded by the series-creation rate and burst it holds, and
-  stays counted until the epochs rotate it out.
+- **Count caps.** The process enforces the configured cap, which the siblings
+  may have filled. What it admits before its next cycle is bounded by that cap
+  and by the series-creation rate and burst it holds, and stays counted until
+  the epochs rotate it out.
 
 None of these is a new worst case. A process that starts enforces the full
 configured caps until its first cycle, so a restart of the whole fleet has the
@@ -528,11 +543,13 @@ configured caps until its first cycle, so a restart of the whole fleet has the
 
 Three smaller effects:
 
-- `ravel_admission_reconciliation_siblings_observed` counts the siblings seen
-  for tenants that are not idle. It reads 0 on a fleet where every tenant is
-  idle, and is not the size of the fleet then. The observability guide tells
-  operators to read a fall to zero as a fault, so the implementation changes
-  that text in the same commit.
+- `ravel_admission_reconciliation_siblings_observed` counts the siblings that
+  are not idle on a tenant that this process reconciles. It can read 0 on a
+  healthy fleet: when every tenant is idle, and when each tenant's traffic
+  stays on one process. So zero alone is no longer a sign of a fault. The
+  observability guide tells operators to alert on it, and the implementation
+  changes that text in the same commit. It also adds the resume case to the
+  list in the admission guide of when a fleet can exceed a cap.
 - The snapshots of dead processes are reaped by a process that lists the
   prefix. Under an idle tenant they stay until the tenant resumes.
 - During a rolling upgrade an older process still sends its zero snapshots and
@@ -563,5 +580,7 @@ active tenants and the processes.
 Exact request counts per cycle on `MemoryStore`: an active tenant, one idle
 for less than an hour and one idle for longer, with and without siblings. A
 traces-only tenant with a request every 30 seconds stays in `N` throughout. A
-failed last PUT keeps the tenant reconciling. And the rate the fleet admits in
-the two resume cases above, with both numbers pinned.
+failed last PUT keeps the tenant reconciling. A process that became idle while
+its siblings held the tenant at its cap admits a new series on resume, before
+its next cycle. And the rate the fleet admits in the two resume cases above,
+with both numbers pinned.
