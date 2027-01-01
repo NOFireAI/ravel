@@ -151,6 +151,13 @@ async fn a_missing_or_doubled_figure_fails_the_check() {
             );
         }
     }
+
+    // A verdict the case medians do not give.
+    let mut edited = doc.clone();
+    edited["verdict"] = serde_json::json!("unstated");
+    let failures = check_report(&edited.to_string(), &expected).expect_err("wrong verdict");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].starts_with("verdict is "), "{failures:?}");
 }
 
 /// FLIPS: `CaseKind::decodes_provenance` returning `true` for the listing case

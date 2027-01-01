@@ -4,12 +4,13 @@
 //!
 //! ```text
 //! cargo run --release -p ravel-bench --bin catalog_decode_cost
-//! cargo run --release -p ravel-bench --bin catalog_decode_cost -- --samples 14000000
+//! cargo run --release -p ravel-bench --bin catalog_decode_cost -- \
+//!     --series 360 --samples 14400000 --scrape-secs 15 --scrapes-per-flush 11
 //! ```
 //!
-//! The second form is the production shape, about 14 million samples in one
-//! part of 360 series; its decode holds about 1.4 GB of provenance. With
-//! `--features compaction-jemalloc` the bin runs under jemalloc, the allocator
+//! The second form is the production shape, about 14.4 million samples in one
+//! part of 360 series; its decode admits about 1.4 GB of provenance to its
+//! charge. With `--features compaction-jemalloc` the bin runs under jemalloc, the allocator
 //! the `ravel-server` binary installs, and `allocated_bytes` is null.
 //!
 //! One JSON document goes to stdout, a table to stderr. Exit 1 when the
