@@ -600,9 +600,9 @@ async fn a_process_without_the_maintenance_loop_writes_no_maintain_record() {
     }
 }
 
-/// The steps after the joins still run: the metadata sink's last flush and the
-/// query-audit drain are durable when a cycle outlasts the joins, and do not
-/// wait for a stamp the store holds.
+/// The metadata sink's last flush, which runs beside the joins, and the
+/// query-audit drain after them are durable when a cycle outlasts the joins, and
+/// do not wait for a stamp the store holds.
 #[tokio::test]
 async fn the_metadata_flush_and_the_audit_drain_survive_a_long_cycle_and_a_held_stamp() {
     for cycle in [true, false] {
@@ -672,7 +672,7 @@ async fn the_metadata_flush_and_the_audit_drain_survive_a_long_cycle_and_a_held_
             // Both are durable while the stamp is still held.
             wait_held(&gate, "the stamp's PUT").await;
             for _ in 0..stepped_clock::MAX_POLLS {
-                if audit_objects().await == 2 {
+                if audit_objects().await == 2 && bucket.head(&metadata).await.is_ok() {
                     break;
                 }
                 tokio::time::sleep(POLL_PAUSE).await;

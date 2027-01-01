@@ -739,8 +739,8 @@ query-audit drain comes after all of these tasks and uses the time that is left.
 The final metadata flush runs beside the tasks and the query-audit drain, so a
 slow flush takes no time from the audit drain. Only `--shutdown-timeout` limits
 it. A flush that still runs then makes the shutdown an overrun, and the metric
-metadata it did not write is missing until a process that receives the series
-writes it again.
+metadata it did not write is missing or out of date until a process that
+receives the series writes it again.
 
 The limit on the tasks has these effects:
 
