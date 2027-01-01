@@ -8,7 +8,10 @@
 //! both the CLI (manual/ad-hoc use) and the scheduled scrubber
 //! (`ravel_server::scrub`, on the fold cadence) drive one implementation. It is
 //! metadata-cost: it reads commit records and the snapshot parts, never a data
-//! object. It detects and reports; it never repairs (ADR-0059 consequences).
+//! object. It does not read a commit record whose key names an input of a
+//! compaction or rewrite record, so it does not notice that such a record is
+//! unreadable, corrupt, or holds another identity than its key. It detects and
+//! reports; it never repairs (ADR-0059 consequences).
 //!
 //! The check reconstructs two maps keyed by the same entry identity
 //! ([`EntryIdentity`], the dedup key) and
@@ -317,12 +320,16 @@ pub async fn verify_seal_divergence(
             superseded.insert((input.writer_id, input.writer_epoch, input.writer_seq));
         }
 
-        // Pass two: every non-superseded sealed L0 commit record.
+        // Pass two: every non-superseded sealed L0 commit record. A record
+        // whose key names a superseded identity is skipped before its GET.
         for object in &objects {
             let Ok(parsed) = keys::parse_commit_key(&object.key) else {
                 continue;
             };
             if parsed.ingest_hour_bucket > head.watermark_hour {
+                continue;
+            }
+            if superseded.contains(&(parsed.writer_id.to_string(), parsed.epoch, parsed.seq)) {
                 continue;
             }
             let got = store
@@ -337,6 +344,8 @@ pub async fn verify_seal_divergence(
                     key: object.key.clone(),
                     source,
                 })?;
+            // The fold excludes by the identity inside the record, so a record
+            // stored under another identity's key is matched on that too.
             if superseded.contains(&(rec.writer_id.clone(), rec.writer_epoch, rec.writer_seq)) {
                 continue;
             }
@@ -1169,6 +1178,68 @@ mod tests {
         );
         assert!(report.missing.is_empty());
         assert!(report.mismatched.is_empty());
+    }
+
+    /// A commit record whose key names an input of a compaction or rewrite
+    /// record costs no GET, and its bytes are not looked at. Every other
+    /// sealed commit record still costs one and is still compared.
+    #[tokio::test]
+    async fn a_superseded_commit_record_is_skipped_without_a_get() {
+        use ravel_object_store::instrument::{InstrumentedStore, StoreOp};
+
+        let store = Arc::new(MemoryStore::new());
+        let tenant = "superseded-gets";
+        let now = 600_000 * NS_PER_HOUR;
+        let created = now - SEALED_AGE_NS;
+        let hour = u32::try_from(created / NS_PER_HOUR).expect("fits u32");
+
+        let compacted_a = publish_segment(store.as_ref(), tenant, 1, created).await;
+        let compacted_b = publish_segment(store.as_ref(), tenant, 2, created).await;
+        let rewritten = publish_segment(store.as_ref(), tenant, 3, created).await;
+        publish_segment(store.as_ref(), tenant, 4, created).await;
+        publish_compaction(
+            store.as_ref(),
+            tenant,
+            hour,
+            &[&compacted_a, &compacted_b],
+            created,
+        )
+        .await;
+        publish_rewrite(store.as_ref(), tenant, hour, &[&rewritten], created).await;
+        fold(store.clone(), tenant, now).await;
+        let unfolded = publish_segment(store.as_ref(), tenant, 5, created).await;
+        publish_segment(store.as_ref(), tenant, 6, now).await;
+        let compacted_key = keys::commit_key_for_record(&compacted_a).expect("commit key");
+        store
+            .put(
+                &compacted_key,
+                Bytes::from_static(b"not a commit record"),
+                PutOptions::default(),
+            )
+            .await
+            .expect("corrupt the superseded record");
+
+        let counted = InstrumentedStore::new(store.clone());
+        let report = verify_seal_divergence(
+            &counted,
+            &test_catalog(),
+            &TenantId::new(tenant).hash(),
+            Signal::Metrics,
+        )
+        .await
+        .expect("a corrupt superseded record is not read")
+        .expect("HEAD present after fold");
+
+        assert_eq!(report.missing, vec![identity(&unfolded)]);
+        assert!(report.mismatched.is_empty());
+        assert!(report.orphaned.is_empty());
+        assert_eq!(report.sealed_record_count, 2);
+        assert_eq!(
+            counted.metrics().snapshot().op(StoreOp::Get).calls,
+            6,
+            "HEAD, one part, the compaction record, the rewrite record, and the two commit \
+             records nothing supersedes"
+        );
     }
 
     #[tokio::test]
