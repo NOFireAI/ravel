@@ -679,9 +679,8 @@ if [[ "$(cat "$TMP/hour/server-start")" == 2026-12-30T00:0* ]] \
 else
   bad "its server starts in the next hour, which is of the next day: $(cat "$TMP/hour/server-start" "$TMP/hour/run/run.txt")"
 fi
-for text in "--maintain-interval-secs 300 --fold-interval-secs 300"; do
-  if grep -qF -- "$text" "$TMP/hour/server-args"; then ok "its server has $text"; else bad "its server has $text"; fi
-done
+text="--maintain-interval-secs 300 --fold-interval-secs 300"
+if grep -qF -- "$text" "$TMP/hour/server-args"; then ok "its server has $text"; else bad "its server has $text"; fi
 for text in "--requests 600 --records 2048 --services 1024 --series 8000 --interval-ms 1000" "--body-words 80 --pod-hex 64"; do
   if grep -qF -- "$text" "$TMP/hour/send-args"; then ok "its sending has $text"; else bad "its sending has $text"; fi
 done
