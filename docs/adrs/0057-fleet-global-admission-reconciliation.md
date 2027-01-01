@@ -468,7 +468,19 @@ ADR-0069 follow-up, not here.
 
 <!-- amendment-applies: sections="1. Per-process usage snapshot|2. Reconciliation read and the local soft threshold|4. The reconciliation interval `R` and the overshoot bound" pointer="2027-01-01 amendment" -->
 
-Not built yet; #5890 tracks it.
+Built in #5890. The tests are in `crates/ravel-ingest/src/reconcile.rs`:
+`an_idle_tenant_sends_no_request_with_and_without_a_sibling`,
+`the_idle_hour_ends_exactly_one_hour_after_the_first_quiet_cycle`,
+`a_clock_that_steps_back_does_not_make_a_tenant_idle_early`,
+`a_traces_only_tenant_with_gaps_stays_in_its_siblings_n`,
+`a_failed_last_put_restarts_the_idle_hour`,
+`a_failed_sibling_read_does_not_restart_the_idle_hour`,
+`a_quiet_signal_is_reconciled_while_its_tenant_sends_another`,
+`a_process_idle_under_a_full_fleet_admits_a_new_series_on_resume`,
+`one_process_that_resumes_beside_an_active_one_stays_within_twice_the_cap`,
+`two_processes_idle_since_the_same_cycle_resume_with_equal_shares`,
+`a_tenant_with_only_rejected_requests_becomes_idle` and
+`the_first_cycle_after_a_resume_reports_each_byte_once`.
 
 ### Why
 
@@ -477,10 +489,9 @@ restarts, one PUT and one LIST per cycle. For a tenant that stopped sending,
 that is 8,640 of each a day per signal and process: $0.0864 a day at the
 reference prices of the cost guide, modeled, plus one GET per cycle for each
 live sibling. The interval is jittered upward, so the counts are upper bounds.
-It buys
-nothing for the count caps, where a zero snapshot and no snapshot are the same
-to a reader. For the rate caps it costs the active processes a share, because
-`N` counts the idle one.
+It buys nothing for the count caps, where a zero snapshot and no snapshot are
+the same to a reader. For the rate caps it costs the active processes a share,
+because `N` counts the idle one.
 
 ### Decision
 
@@ -527,7 +538,7 @@ today.
   at most the configured cap. So with `k` processes resuming the fleet's rate
   is at most `1 + k` times the cap: twice the cap for one. It lasts until each
   has seen the others' snapshots, two cycles at most.
-- **Every process resumes at once.** Each starts with the threshold it kept.
+- **Every process resumes at once.** Each starts with the rate it kept.
   When they went idle within the same `2 * R`, those are the equal shares and
   add up to the cap. When they went idle one after another, a later one kept
   a larger share, and the sum is at most `N` times the cap. It lasts until
