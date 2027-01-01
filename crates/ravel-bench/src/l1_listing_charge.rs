@@ -186,7 +186,7 @@ pub const CAP_FIGURES: [&str; 16] = [
 pub const CAP_FLAGS: [&str; 2] = ["listing_charge_succeeds", "sample_read_bound_succeeds"];
 
 const NS_PER_SEC: i64 = 1_000_000_000;
-const NS_PER_HOUR: i64 = 3_600 * NS_PER_SEC;
+pub(crate) const NS_PER_HOUR: i64 = 3_600 * NS_PER_SEC;
 /// The ingest hour every L0 flush commits into; event time runs up to it.
 const HOUR: u32 = 500_000;
 const TENANT: &str = "l1-listing-charge";
@@ -194,9 +194,9 @@ const SEED: u64 = 4_393;
 
 /// Catalog section kinds (docs/segment-format.md), the ones
 /// `SegmentFetcher` reserves the decoded length of before a catalog decode.
-const SECTION_LABEL_DICT: u32 = 1;
-const SECTION_SERIES_IDS: u32 = 5;
-const SECTION_SERIES_META: u32 = 6;
+pub(crate) const SECTION_LABEL_DICT: u32 = 1;
+pub(crate) const SECTION_SERIES_IDS: u32 = 5;
+pub(crate) const SECTION_SERIES_META: u32 = 6;
 const SECTION_SERIES_IDX: u32 = 8;
 const SECTION_SERIES_META_CHUNKS: u32 = 9;
 
@@ -245,7 +245,46 @@ pub struct RunConfig {
     pub caps: Vec<u64>,
 }
 
+/// The scrape grid one bucket's L0 flushes are written on. [`RunConfig`] states
+/// it in whole hours; `catalog_decode_cost` states it in scrapes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BucketGrid {
+    pub(crate) series: usize,
+    pub(crate) scrape_secs: i64,
+    /// Scrapes every series carries.
+    pub(crate) steps: i64,
+    /// Scrapes one L0 flush holds for every series; the last flush holds what
+    /// is left. Must be positive.
+    pub(crate) steps_per_flush: i64,
+    /// Nanoseconds between the creation stamps of two consecutive flushes.
+    pub(crate) created_step_ns: i64,
+}
+
+impl BucketGrid {
+    fn interval_ns(&self) -> i64 {
+        self.scrape_secs * NS_PER_SEC
+    }
+
+    /// The event-time window that holds every sample of the grid.
+    pub(crate) fn window(&self) -> TimeRange {
+        TimeRange {
+            start_ns: hour_start() - self.steps * self.interval_ns(),
+            end_ns: hour_start(),
+        }
+    }
+}
+
 impl RunConfig {
+    fn grid(&self) -> BucketGrid {
+        BucketGrid {
+            series: self.series,
+            scrape_secs: self.scrape_secs,
+            steps: self.steps(),
+            steps_per_flush: self.steps_per_flush(),
+            created_step_ns: 1,
+        }
+    }
+
     fn steps(&self) -> i64 {
         self.history_hours * NS_PER_HOUR / (self.scrape_secs * NS_PER_SEC)
     }
@@ -508,7 +547,22 @@ pub fn build_bucket_of(
     keep: Option<&HashSet<SeriesId>>,
 ) -> Result<L0Bucket, ListingChargeError> {
     config.validate()?;
-    let mut specs = series_specs(config.series)?;
+    build_bucket_on(&config.grid(), keep)
+}
+
+/// The label set of every series [`build_bucket_on`] writes for a bucket of
+/// `count` series.
+pub(crate) fn series_labels(count: usize) -> Result<Vec<LabelSet>, ListingChargeError> {
+    Ok(series_specs(count)?.into_iter().map(|s| s.labels).collect())
+}
+
+/// Writes `grid`'s scrapes as L0 flushes, restricted to the series in `keep`
+/// when given.
+pub(crate) fn build_bucket_on(
+    grid: &BucketGrid,
+    keep: Option<&HashSet<SeriesId>>,
+) -> Result<L0Bucket, ListingChargeError> {
+    let mut specs = series_specs(grid.series)?;
     if let Some(keep) = keep {
         specs.retain(|spec| keep.contains(&spec.id));
     }
@@ -517,10 +571,10 @@ pub fn build_bucket_of(
             "the bucket keeps no series".to_string(),
         ));
     }
-    let steps = config.steps();
-    let per_flush = config.steps_per_flush();
-    let origin = hour_start() - steps * config.scrape_secs * NS_PER_SEC;
-    let interval = config.scrape_secs * NS_PER_SEC;
+    let steps = grid.steps;
+    let per_flush = grid.steps_per_flush;
+    let interval = grid.interval_ns();
+    let origin = hour_start() - steps * interval;
     let tenant_hash = tenant_hash();
     let mut objects = Vec::new();
     let mut l0_bytes = 0u64;
@@ -568,7 +622,7 @@ pub fn build_bucket_of(
             writer_epoch: 1,
             writer_seq: seq,
         };
-        let created = hour_start() + seq as i64;
+        let created = hour_start() + seq as i64 * grid.created_step_ns;
         let bounds = IngestBounds {
             min_ingest_ts_ns: hour_start(),
             max_ingest_ts_ns: created,
@@ -627,6 +681,15 @@ pub async fn compact_at(
     config: &RunConfig,
     cap: u64,
 ) -> Result<Compacted, ListingChargeError> {
+    compact_window(bucket, history_window(config), cap).await
+}
+
+/// [`compact_at`] over the event-time `window` the bucket's samples lie in.
+pub(crate) async fn compact_window(
+    bucket: &L0Bucket,
+    window: TimeRange,
+    cap: u64,
+) -> Result<Compacted, ListingChargeError> {
     let store = Arc::new(MemoryStore::new());
     for object in &bucket.objects {
         for (key, bytes) in [
@@ -666,13 +729,7 @@ pub async fn compact_at(
     let catalog =
         Catalog::new(backend, CatalogConfig::default()).map_err(|e| setup("catalog", e))?;
     let snapshot = catalog
-        .resolve(
-            &tenant_hash(),
-            Signal::Metrics,
-            history_window(config),
-            &[],
-            now_ns(),
-        )
+        .resolve(&tenant_hash(), Signal::Metrics, window, &[], now_ns())
         .await
         .map_err(|e| setup("resolve", e))?;
     let mut parts = Vec::new();

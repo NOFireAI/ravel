@@ -871,5 +871,12 @@ name = "l1_listing_charge"
 path = "src/bin/l1_listing_charge.rs"
 bench = false
 
+# CPU cost of one L1 metrics part's catalog decode, by selector and by part
+# size (issue #4861).
+[[bin]]
+name = "catalog_decode_cost"
+path = "src/bin/catalog_decode_cost.rs"
+bench = false
+
 [lints]
 workspace = true
