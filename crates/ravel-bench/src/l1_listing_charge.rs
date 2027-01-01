@@ -10,12 +10,11 @@
 //!   decoded length ([`listing_charge`]); what grows with samples is stored
 //!   bytes only.
 //! - **Sample read**: the catalog decode every sample path runs,
-//!   `SegmentFetcher::fetch_series`, which decodes and charges up to
-//!   [`PROVENANCE_COLUMN_BYTES_PER_SAMPLE`] of provenance columns plus a
-//!   [`SAMPLE_PROVENANCE_BYTES`] `SampleProvenance` for every sample in the
-//!   part, whatever the matchers select, on top of the listing's charge. That
-//!   grows with the samples a part holds, so the part cap
-//!   (`--max-l1-part-bytes`) sets the budget a sample read needs.
+//!   `SegmentFetcher::fetch_series`, which charges a
+//!   [`SAMPLE_PROVENANCE_BYTES`] `SampleProvenance` for every sample of the
+//!   series it returns, on top of the listing's charge. Here it selects every
+//!   series, so the charge grows with the samples a part holds, and the part
+//!   cap (`--max-l1-part-bytes`) sets the budget such a read needs.
 //!
 //! Per run it:
 //!
@@ -31,7 +30,7 @@
 //!    contiguous slice of event time for every series, as a replay writes
 //!    them, under its own writer sequence, so the compactor merges each
 //!    series' runs and writes the per-sample provenance extension (the smoke
-//!    test pins a sample-read peak above 96 bytes per sample, which only a
+//!    test pins a sample-read peak above 32 bytes per sample, which only a
 //!    part carrying provenance for every sample charges). The generator's
 //!    anomalies (missing, stale, reset, out-of-order) are not injected;
 //! 2. compacts the bucket with `ravel_maintain::compact_bucket` at each
@@ -61,10 +60,10 @@
 //! samples and series. For each path it carries the minimal succeeding budget
 //! (the peak, with the largest refused limit beside it) and that peak per
 //! sample. The listing's entry adds [`listing_charge`], held fetch bytes plus
-//! catalog decode length. The sample read's adds the upper bound issue #4393
-//! states, `(64 + 32) * samples + catalog decode length` ([`upper_bound`]),
-//! how far the peak lies above it, and [`sample_read_bound`], that formula
-//! plus the held fetch bytes it leaves out. A sample read under exactly
+//! catalog decode length. The sample read's adds what the decode charges,
+//! `32 * samples + catalog decode length` ([`upper_bound`]), how far the peak
+//! lies above it, and [`sample_read_bound`], that formula plus the held fetch
+//! bytes it leaves out. A sample read under exactly
 //! [`upper_bound`] is refused (the smoke test pins it).
 //!
 //! Each search starts at its path's bound, so the peak it reports is at or
@@ -100,9 +99,9 @@ use ravel_query::{
     QueryError, SegmentFetcher,
 };
 use ravel_segment::{
-    HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds,
-    PROVENANCE_COLUMN_BYTES_PER_SAMPLE, ReaderLimits, ResetHint, SAMPLE_PROVENANCE_BYTES,
-    SegmentIdentity, SegmentWriter, SeriesInputV3, SeriesValues, VERSION_V7, open_from_full,
+    HistogramCounts, HistogramSample, HistogramSpan, HistogramValue, IngestBounds, ReaderLimits,
+    ResetHint, SAMPLE_PROVENANCE_BYTES, SegmentIdentity, SegmentWriter, SeriesInputV3,
+    SeriesValues, VERSION_V7, open_from_full,
 };
 use ravel_types::{Label, LabelSet, Sample, SeriesId, Signal, TenantHash, TenantId, TimeRange};
 use serde_json::{Value, json};
@@ -137,29 +136,23 @@ pub const MIN_FULL_PARTS: usize = 2;
 /// whole and its page bytes are held too. The floor catches a listing that
 /// stops reserving the catalog decode: the held fetch bytes alone are 0.23,
 /// 0.04 and 0.01 B a sample at 4, 16 and 64 MiB. The ceiling catches any
-/// provenance decode charged again, 32 B a sample for the records alone and
-/// 96 B with the columns; 16 B clears the measured 11.98 B.
+/// provenance decode charged again, 32 B a sample for the records; 16 B clears
+/// the measured 11.98 B.
 pub const LISTING_PEAK_PER_SAMPLE_BAND: (f64, f64) = (1.0, 16.0);
 
 /// The band the sample read's peak charge per sample must fall in, in bytes.
 ///
-/// The sample read charges every sample's provenance in full:
-/// [`PROVENANCE_COLUMN_BYTES_PER_SAMPLE`] (64 B) of decoded columns plus a
-/// [`SAMPLE_PROVENANCE_BYTES`] (32 B) record, 96 B a sample, on top of the
-/// catalog decode and the wire bytes the GETs hold. A sample read under exactly
-/// [`upper_bound`] is refused, so with the provenance charged the peak is above
-/// 96 B a sample, and the floor is that 96 B. Measured 2026-11-17 with this
-/// bin: 98.30 B a sample at the
-/// 1 MiB cap and 97.25, 97.06 and 97.03 B at 4, 16 and 64 MiB (the default
-/// caps, 2,500 series over 72 h), and 107.98 and 104.91 B at the smoke test's
-/// 64 and 256 KiB caps (120 series over 8 h), where the catalog decode and the
-/// held fetch bytes amortise over fewer samples. Charging only the 32 B record
-/// would drop those by 64 B, to 33.0 to 44.0 B, under the floor; charging no
-/// provenance would leave the catalog and fetch bytes alone, at most 12 B. The
-/// ceiling catches the provenance charged twice, which would add 96 B, to
-/// 193.0 to 204.0 B; 130 B clears the measured 107.98 B and stays well below
-/// that.
-pub const SAMPLE_PEAK_PER_SAMPLE_BAND: (f64, f64) = (96.0, 130.0);
+/// The sample read selects every series, so it charges every sample's
+/// provenance: a [`SAMPLE_PROVENANCE_BYTES`] (32 B) record a sample, on top of
+/// the catalog decode and the wire bytes the GETs hold. A sample read under
+/// exactly [`upper_bound`] is refused, so with the provenance charged the peak
+/// is above 32 B a sample, and the floor is that 32 B. @@MEASURED@@
+/// Charging no provenance would leave the catalog and fetch bytes alone, at
+/// most 13 B, under the floor. The ceiling catches the records charged twice,
+/// which would add 32 B, to 65.0 B or more, and decoded columns charged beside
+/// them, which would add 64 B; 60 B clears the measured 44.29 B and stays
+/// below both.
+pub const SAMPLE_PEAK_PER_SAMPLE_BAND: (f64, f64) = (32.0, 60.0);
 
 /// The figures every cap entry of the report carries, each exactly once.
 pub const CAP_FIGURES: [&str; 16] = [
@@ -884,10 +877,10 @@ pub fn listing_charge(shape: &PartShape) -> u64 {
         .saturating_add(shape.catalog_decode_bytes)
 }
 
-/// The upper bound issue #4393 states for a sample read's charge over one
-/// part: `(64 + 32) * samples` of provenance plus the catalog decode length.
+/// What the decode of a sample read that selects every series charges over one
+/// part: `32 * samples` of provenance records plus the catalog decode length.
 pub fn upper_bound(shape: &PartShape) -> u64 {
-    (PROVENANCE_COLUMN_BYTES_PER_SAMPLE + SAMPLE_PROVENANCE_BYTES)
+    SAMPLE_PROVENANCE_BYTES
         .saturating_mul(shape.samples)
         .saturating_add(shape.catalog_decode_bytes)
 }
@@ -1274,7 +1267,7 @@ pub fn report_json(report: &RunReport) -> Value {
         "sample_read_call": "SegmentFetcher::fetch_series, matcher __name__=~\".+\"",
         "resolution": "1 % of the peak",
         "listing_charge_formula": "held_fetch_bytes + catalog_decode_bytes",
-        "sample_upper_bound_formula": "(64 + 32) * samples + catalog_decode_bytes",
+        "sample_upper_bound_formula": "32 * samples + catalog_decode_bytes",
         "sample_read_bound_formula": "sample_upper_bound_bytes + held_fetch_bytes",
         "bucket": {
             "bucket_series": report.series,

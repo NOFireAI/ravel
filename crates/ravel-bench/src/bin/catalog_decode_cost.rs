@@ -9,8 +9,8 @@
 //! ```
 //!
 //! The second form is the production shape, about 14.4 million samples in one
-//! part of 360 series; its decode admits about 1.4 GB of provenance to its
-//! charge. With `--features compaction-jemalloc` the bin runs under jemalloc,
+//! part of 360 series, 39,996 for each; a decode that matches one series admits
+//! 1,279,872 B of provenance to its charge. With `--features compaction-jemalloc` the bin runs under jemalloc,
 //! the allocator the `ravel-server` binary installs, and `allocated_bytes` is
 //! null.
 //!

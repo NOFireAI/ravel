@@ -1,9 +1,13 @@
 //! Where the CPU time of one L1 metrics part's catalog decode goes
 //! (issue #4861), for the `catalog_decode_cost` bin.
 //!
-//! The explanation under test: `decode_catalog_matching_v4_charged` decodes
-//! the per-sample provenance extension of the whole part before it matches a
-//! single series, so a selector for one series pays for every sample.
+//! The explanation the bench was written to test: a selector for one series
+//! pays for every sample of the part, because
+//! `decode_catalog_matching_v4_charged` decoded the per-sample provenance
+//! extension of the whole part before it matched a single series. The decoder
+//! now matches first. It still reads the four provenance columns to their end,
+//! a few values at a time, and builds and charges records for the samples of
+//! the matching series only.
 //!
 //! [`build_fixture`] writes the L0 flushes of `l1_listing_charge`'s series mix
 //! on a grid stated in scrapes per flush, compacts them with
@@ -22,19 +26,24 @@
 //! about one tick divided by the repetitions.
 //!
 //! `peak_charge_bytes` is the peak of what the decoder admits to its
-//! `CatalogCharge`. It leaves out the sections' inflated length, which the
+//! `CatalogCharge`: 32 B for each sample of a series it returns, and 0 for a
+//! selector that matches nothing and for the listing. It leaves out the sections' inflated length, which the
 //! fetcher reserves before the decode.
 //!
 //! The split of the one-series case times two parts of it alone: inflating the
 //! three sections with `ravel_codec::zstd_frame::decompress`, and decoding the
-//! four provenance columns with `ravel_codec::encoding::decode_i64`. Each
-//! includes freeing what it allocated, as the decoder does before it returns.
+//! four provenance columns into arrays with
+//! `ravel_codec::encoding::decode_i64`. Each includes freeing what it
+//! allocated. The reader streams the columns instead of decoding them into
+//! arrays, so the second time is what that decode would cost, not a part of the
+//! one-series case, and the two differences it is subtracted in are negative
+//! when it costs more than the whole case does.
 //! [`locate_provenance`] finds the columns by the SERIES_META layout in
 //! `docs/segment-format.md`. The remainder is a subtraction.
 //!
 //! [`verdict`] states the rule, fixed before the first measurement.
 //! [`check_report`] fails a report whose sample, series or matched counts or
-//! whose charge per sample are out of band, or in which a figure is missing or
+//! whose charge are not the expected ones, or in which a figure is missing or
 //! repeated. Times are reported and not banded.
 
 use std::hint::black_box;
@@ -43,7 +52,7 @@ use std::time::Instant;
 use ravel_codec::encoding::{Enc, decode_i64};
 use ravel_object_store::{GetRange, ObjectStoreBackend};
 use ravel_segment::{
-    CatalogCharge, Footer, ReaderLimits, SegmentError, SeriesEntryV4,
+    CatalogCharge, Footer, ReaderLimits, SAMPLE_PROVENANCE_BYTES, SegmentError, SeriesEntryV4,
     decode_catalog_matching_v4_charged, open_from_full,
 };
 use ravel_types::{LabelSet, METRIC_NAME_LABEL};
@@ -71,12 +80,6 @@ pub const WARMUPS: usize = 2;
 /// series found in only one input is copied by the compactor with no
 /// provenance.
 pub const MIN_FLUSHES: i64 = 8;
-
-/// The band, in bytes, for the peak charge per sample of a decode with
-/// provenance: 64 B of columns and a 32 B record for every sample.
-pub const SAMPLES_CHARGE_BAND: (f64, f64) = (96.0, 97.0);
-/// The same for the listing decode, which admits no per-sample bytes.
-pub const LISTING_CHARGE_BAND: (f64, f64) = (0.0, 16.0);
 
 /// The label value no series of the fixture carries.
 const ABSENT_INSTANCE: &str = "metricsbench-instance-absent";
@@ -217,13 +220,6 @@ impl CaseKind {
     /// What the case's charge returns from `decodes_provenance`.
     pub fn decodes_provenance(self) -> bool {
         !matches!(self, CaseKind::ListingOneSeries)
-    }
-
-    fn charge_band(self) -> (f64, f64) {
-        match self {
-            CaseKind::ListingOneSeries => LISTING_CHARGE_BAND,
-            _ => SAMPLES_CHARGE_BAND,
-        }
     }
 }
 
@@ -487,8 +483,8 @@ pub struct ProvenanceBlocks {
 }
 
 impl ProvenanceBlocks {
-    /// Decodes the four columns of the inflated section `meta`, in the order
-    /// and with the codec call the reader uses.
+    /// Decodes the four columns of the inflated section `meta` into arrays, in
+    /// the order the reader reads them.
     pub fn decode(&self, meta: &[u8]) -> Result<[Vec<i64>; 4], CatalogCostError> {
         let column = |i: usize| {
             let (enc, range) = &self.columns[i];
@@ -879,6 +875,13 @@ impl Verdict {
 ///   included;
 /// - fails: d is more than half of b;
 /// - partly: anything else.
+///
+/// The rule was fixed for the decoder that built a record for every sample,
+/// and is kept as it was. The decoder that replaced it was expected to give
+/// fails or partly. Over 14,398,560 samples it gives holds, at @@RATIO@@ times d
+/// instead of 70: its time still grows with the samples of the part and not
+/// with what matches, since it reads every column to its end. The verdict is
+/// about that shape; the size of the cost is `median_ns`.
 pub fn verdict(times: &VerdictTimes) -> Verdict {
     let b = u128::from(times.one_series);
     let d = u128::from(times.listing);
@@ -1036,9 +1039,9 @@ pub fn report_json(report: &RunReport) -> Value {
             "repetitions": report.config.repetitions,
         },
         "bands": {
-            "charge_per_sample_band_bytes": [SAMPLES_CHARGE_BAND.0, SAMPLES_CHARGE_BAND.1],
-            "listing_charge_per_sample_band_bytes":
-                [LISTING_CHARGE_BAND.0, LISTING_CHARGE_BAND.1],
+            "peak_charge": "exactly kept_record_bytes for each sample of a matched series, \
+                            0 for the listing",
+            "kept_record_bytes": SAMPLE_PROVENANCE_BYTES,
         },
         "cases": cases,
         "split_of_b_one_series": {
@@ -1046,7 +1049,7 @@ pub fn report_json(report: &RunReport) -> Value {
             "inflate_sections":
                 measured(inflate, "zstd inflation of LABEL_DICT, SERIES_IDS and SERIES_META"),
             "provenance_columns":
-                measured(columns, "decode_i64 of the four per-sample provenance columns"),
+                measured(columns, "decode_i64 of the four provenance columns into arrays"),
             "remainder": derived(b - inflate - columns, "b - inflate_sections - provenance_columns"),
             "provenance_total": derived(b - d, "b - d"),
             "provenance_records_and_frees": derived(b - d - columns, "b - d - provenance_columns"),
@@ -1126,8 +1129,16 @@ pub fn report_table(report: &RunReport) -> String {
 /// the configured grid and the fixture's label sets, not from a decode.
 pub struct Expected {
     series: u64,
-    /// Per entry of [`CASES`]: samples in the part and series matched.
-    cases: Vec<(u64, u64)>,
+    cases: Vec<ExpectedCase>,
+}
+
+/// One entry of [`CASES`].
+struct ExpectedCase {
+    /// Samples in the part.
+    samples: u64,
+    matched: u64,
+    /// The peak charge: a record for each sample of each matched series.
+    charge: u64,
 }
 
 impl Expected {
@@ -1135,7 +1146,21 @@ impl Expected {
         let labels = series_labels(config.series)?;
         let cases = CASES
             .iter()
-            .map(|&(size, kind)| Ok((config.part_samples(size), selector(&labels, kind)?.matches)))
+            .map(|&(size, kind)| {
+                let samples = config.part_samples(size);
+                let matched = selector(&labels, kind)?.matches;
+                // The grid gives every series the same number of samples.
+                let kept = if kind.decodes_provenance() {
+                    matched * (samples / config.series as u64)
+                } else {
+                    0
+                };
+                Ok(ExpectedCase {
+                    samples,
+                    matched,
+                    charge: kept * SAMPLE_PROVENANCE_BYTES,
+                })
+            })
             .collect::<Result<Vec<_>, CatalogCostError>>()?;
         Ok(Self {
             series: config.series as u64,
@@ -1147,8 +1172,8 @@ impl Expected {
 /// Checks the rendered report `text`. Every figure of [`CASE_FIGURES`] appears
 /// once per case of [`CASES`]; those of [`SPLIT_FIGURES`] and
 /// [`VERDICT_FIGURES`] and the verdict appear once. The sample, flagged sample,
-/// series and matched counts equal `expected`, the charge per sample is in its
-/// case's band, and the verdict is the one the case medians give. Returns every
+/// series and matched counts and the peak charge equal `expected`, the charge
+/// per sample is that charge over the samples, and the verdict is the one the case medians give. Returns every
 /// violation.
 pub fn check_report(text: &str, expected: &Expected) -> Result<(), Vec<String>> {
     let doc: Value = match serde_json::from_str(text) {
@@ -1189,7 +1214,7 @@ pub fn check_report(text: &str, expected: &Expected) -> Result<(), Vec<String>> 
     let entries = doc["cases"].as_array().unwrap_or(&none);
     let counts_allocations = doc["host"]["allocator"] != "jemalloc";
     let mut medians = Vec::with_capacity(CASES.len());
-    for (&(size, kind), &(samples, matched)) in CASES.iter().zip(&expected.cases) {
+    for (&(size, kind), case) in CASES.iter().zip(&expected.cases) {
         let at = format!("{} {}", size.name(), kind.name());
         let matching: Vec<&Value> = entries
             .iter()
@@ -1210,10 +1235,11 @@ pub fn check_report(text: &str, expected: &Expected) -> Result<(), Vec<String>> 
             }
         }
         for (figure, want) in [
-            ("samples", samples),
-            ("flagged_samples", samples),
+            ("samples", case.samples),
+            ("flagged_samples", case.samples),
             ("series", expected.series),
-            ("matched_series", matched),
+            ("matched_series", case.matched),
+            ("peak_charge_bytes", case.charge),
         ] {
             if entry[figure].as_u64() != Some(want) {
                 failures.push(format!(
@@ -1222,13 +1248,13 @@ pub fn check_report(text: &str, expected: &Expected) -> Result<(), Vec<String>> 
                 ));
             }
         }
-        let (lo, hi) = kind.charge_band();
         let per_sample = entry["peak_charge_per_sample_bytes"]
             .as_f64()
             .unwrap_or(f64::NAN);
-        if !(lo..=hi).contains(&per_sample) {
+        let want = case.charge as f64 / case.samples.max(1) as f64;
+        if (per_sample - want).abs().partial_cmp(&1e-9) != Some(std::cmp::Ordering::Less) {
             failures.push(format!(
-                "{at}: peak charge per sample {per_sample} B outside [{lo}, {hi}]"
+                "{at}: peak charge per sample is {per_sample} B, expected {want}"
             ));
         }
         medians.extend(entry["median_ns"].as_u64().map(|ns| ((size, kind), ns)));

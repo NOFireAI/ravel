@@ -27,15 +27,14 @@
 //!   sample, and the listing charge it is checked against, the held fetch
 //!   bytes plus the catalog decode length;
 //! - the sample read's peak charge and that peak per sample;
-//! - the upper bound issue #4393 states for the sample read, `(64 + 32) *
-//!   samples + catalog decode length`, how far the sample read's peak lies
-//!   above it, and the sample-read bound, that formula plus the held fetch
-//!   bytes it leaves out.
+//! - what the sample read's decode charges, `32 * samples + catalog decode
+//!   length`, how far the sample read's peak lies above it, and the
+//!   sample-read bound, that formula plus the held fetch bytes it leaves out.
 //!
 //! The bands are listing peak per sample in [1, 16] B (no per-sample decode
 //! charged; the held fetch bytes and inflated catalog sections are all of it),
-//! sample-read peak per sample in [96, 130] B (the full 96 B of per-sample
-//! provenance must be charged, and not doubled), each peak at or below its
+//! sample-read peak per sample in [32, 60] B (the 32 B provenance record of
+//! every sample must be charged, and not doubled), each peak at or below its
 //! path's bound, and each path's peak non-decreasing as samples per part grow.
 //! A cap that closes fewer than two full parts is refused; raise
 //! `--history-hours`.
