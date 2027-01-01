@@ -1,13 +1,16 @@
 //! Shared test support: a deterministic injected clock, point/label/span
-//! builders, a stalling store wrapper for backpressure tests, and a
-//! split-brain store double for shard-death tests. Not part of the crate's
+//! builders, a stalling store wrapper for backpressure tests, a split-brain
+//! store double for shard-death tests, and a clock on tokio time with a store
+//! double that faults PUTs inside a window of it. Not part of the crate's
 //! public API; used only by integration tests under `tests/`.
 #![allow(clippy::expect_used, dead_code)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,6 +34,7 @@ use ravel_types::{
     CommitToken, Label, LabelSet, METRIC_NAME_LABEL, Sample, SeriesId, Signal, TenantHash, TenantId,
 };
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// Clock whose reading is set explicitly by the test, so flush identity
@@ -716,6 +720,279 @@ impl ObjectStoreBackend for StallingStore {
     fn capabilities(&self) -> Capabilities {
         // multipart: false to match the refusing default `put_multipart` this
         // double inherits.
+        Capabilities {
+            multipart: false,
+            ..self.inner.capabilities()
+        }
+    }
+}
+
+/// Clock on tokio time: `base_ns` plus the tokio time since it was built. On a
+/// current-thread runtime with time paused, it moves only when every task is
+/// idle, to the next timer.
+pub struct TokioClock {
+    base_ns: i64,
+    built: Instant,
+}
+
+impl TokioClock {
+    pub fn new(base_ns: i64) -> Arc<Self> {
+        Arc::new(TokioClock {
+            base_ns,
+            built: Instant::now(),
+        })
+    }
+
+    /// Time since the clock was built.
+    pub fn elapsed(&self) -> Duration {
+        self.built.elapsed()
+    }
+
+    /// The reading of this clock `since_built` after it was built.
+    pub fn at(&self, since_built: Duration) -> i64 {
+        self.base_ns + i64::try_from(since_built.as_nanos()).expect("fits i64")
+    }
+}
+
+impl Clock for TokioClock {
+    fn now_ns(&self) -> i64 {
+        self.at(self.elapsed())
+    }
+
+    fn sleep(&self, dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep(dur))
+    }
+}
+
+/// The two PUTs of a flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PutClass {
+    Data,
+    Commit,
+}
+
+/// One PUT call of a flush, as its object key names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlushPut {
+    pub class: PutClass,
+    pub shard: u32,
+    /// The flush's `writer_seq`, which each shard counts up from 0.
+    pub flush: u64,
+    /// The call's ordinal for its key: 1 is the flush's first call, 2 is
+    /// ingest's first retry.
+    pub call: u64,
+}
+
+/// What a selected PUT meets. A PUT that is stored after its hold then takes
+/// the time of a PUT that was not held.
+#[derive(Clone, Copy, Debug)]
+pub enum Hold {
+    ToWindowEndThenStore,
+    ThenStore(Duration),
+    /// A retryable error, with nothing stored.
+    ThenTransient(Duration),
+    /// [`StoreError::Timeout`], with nothing stored.
+    ThenTimeout(Duration),
+}
+
+pub struct HoldRule {
+    pub selects: fn(&FlushPut) -> bool,
+    pub hold: Hold,
+}
+
+/// What a [`WindowFaultStore`] counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PutCounts {
+    /// PUT calls a rule held.
+    pub holds: u64,
+    pub started: BTreeMap<PutClass, u64>,
+    /// Calls that returned, with an error or without.
+    pub finished: BTreeMap<PutClass, u64>,
+    /// PUT calls that arrived inside the window.
+    pub started_in_window: u64,
+    /// The most calls open at once, by shard.
+    pub most_open: BTreeMap<u32, u64>,
+    open: BTreeMap<u32, u64>,
+    calls_by_key: HashMap<String, u64>,
+}
+
+/// Wraps a `MemoryStore` and holds the flush PUTs its rules select. The first
+/// rule that selects a call decides its outcome, once, when the call arrives:
+/// a call that arrives inside `window` (start included, end not) is held, and
+/// one that arrives outside is not, wherever the rest of it falls.
+///
+/// A PUT that is not held takes [`Self::DATA_PUT`] or [`Self::COMMIT_PUT`]. A
+/// PUT of a key that is neither a data object nor a commit record, and every
+/// other operation, goes straight to the inner store.
+pub struct WindowFaultStore {
+    inner: MemoryStore,
+    clock: Arc<dyn Clock>,
+    window: Range<i64>,
+    rules: Vec<HoldRule>,
+    counts: Mutex<PutCounts>,
+}
+
+/// Counts one call as open until it is dropped, so a cancelled call closes too.
+struct OpenPut<'a> {
+    counts: &'a Mutex<PutCounts>,
+    shard: u32,
+}
+
+impl Drop for OpenPut<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.counts.lock() {
+            *counts.open.entry(self.shard).or_insert(1) -= 1;
+        }
+    }
+}
+
+impl WindowFaultStore {
+    pub const DATA_PUT: Duration = Duration::from_millis(60);
+    pub const COMMIT_PUT: Duration = Duration::from_millis(50);
+
+    /// `window` is in readings of `clock`, in nanoseconds.
+    pub fn new(
+        inner: MemoryStore,
+        clock: Arc<dyn Clock>,
+        window: Range<i64>,
+        rules: Vec<HoldRule>,
+    ) -> Self {
+        WindowFaultStore {
+            inner,
+            clock,
+            window,
+            rules,
+            counts: Mutex::new(PutCounts::default()),
+        }
+    }
+
+    pub fn inner(&self) -> &MemoryStore {
+        &self.inner
+    }
+
+    pub fn counts(&self) -> PutCounts {
+        self.counts.lock().expect("counts").clone()
+    }
+
+    /// The class, shard and `writer_seq` in a flush's object key; `None` for
+    /// any other key.
+    fn flush_of(key: &str) -> Option<(PutClass, u32, u64)> {
+        if let Ok(data) = keys::parse_data_key(key) {
+            return Some((PutClass::Data, data.shard, data.seq));
+        }
+        let commit = keys::parse_commit_key(key).ok()?;
+        Some((PutClass::Commit, commit.shard, commit.seq))
+    }
+
+    /// Counts a call that arrives now and decides its hold.
+    fn arrive(
+        &self,
+        key: &str,
+        (class, shard, flush): (PutClass, u32, u64),
+    ) -> (Option<Hold>, OpenPut<'_>) {
+        let in_window = self.window.contains(&self.clock.now_ns());
+        let mut counts = self.counts.lock().expect("counts");
+        let calls = counts.calls_by_key.entry(key.to_string()).or_insert(0);
+        *calls += 1;
+        let put = FlushPut {
+            class,
+            shard,
+            flush,
+            call: *calls,
+        };
+        *counts.started.entry(class).or_insert(0) += 1;
+        let open = counts.open.entry(shard).or_insert(0);
+        *open += 1;
+        let open = *open;
+        let most = counts.most_open.entry(shard).or_insert(0);
+        *most = open.max(*most);
+        let rule = self.rules.iter().find(|rule| (rule.selects)(&put));
+        let hold = rule.filter(|_| in_window).map(|rule| rule.hold);
+        counts.started_in_window += u64::from(in_window);
+        counts.holds += u64::from(hold.is_some());
+        let open = OpenPut {
+            counts: &self.counts,
+            shard,
+        };
+        (hold, open)
+    }
+
+    async fn answer(
+        &self,
+        hold: Option<Hold>,
+        latency: Duration,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        match hold {
+            None => {}
+            Some(Hold::ToWindowEndThenStore) => {
+                let left_ns = self.window.end.saturating_sub(self.clock.now_ns());
+                let left = Duration::from_nanos(u64::try_from(left_ns).unwrap_or(0));
+                self.clock.sleep(left).await;
+            }
+            Some(Hold::ThenStore(held)) => self.clock.sleep(held).await,
+            Some(Hold::ThenTransient(held)) => {
+                self.clock.sleep(held).await;
+                return Err(StoreError::Transient("connection reset".into()));
+            }
+            Some(Hold::ThenTimeout(held)) => {
+                self.clock.sleep(held).await;
+                return Err(StoreError::Timeout);
+            }
+        }
+        self.clock.sleep(latency).await;
+        self.inner.put(key, data, opts).await
+    }
+}
+
+#[async_trait]
+impl ObjectStoreBackend for WindowFaultStore {
+    async fn put(
+        &self,
+        key: &str,
+        data: Bytes,
+        opts: PutOptions,
+    ) -> Result<PutOutcome, StoreError> {
+        let Some(flush) = Self::flush_of(key) else {
+            return self.inner.put(key, data, opts).await;
+        };
+        let class = flush.0;
+        let latency = match class {
+            PutClass::Data => Self::DATA_PUT,
+            PutClass::Commit => Self::COMMIT_PUT,
+        };
+        let (hold, _open) = self.arrive(key, flush);
+        let answer = self.answer(hold, latency, key, data, opts).await;
+        let mut counts = self.counts.lock().expect("counts");
+        *counts.finished.entry(class).or_insert(0) += 1;
+        drop(counts);
+        answer
+    }
+
+    async fn get(&self, key: &str, range: GetRange) -> Result<GetOutcome, StoreError> {
+        self.inner.get(key, range).await
+    }
+
+    async fn head(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn list(&self, prefix: &str, page: Option<PageToken>) -> Result<ListPage, StoreError> {
+        self.inner.list(prefix, page).await
+    }
+
+    async fn list_delimited(&self, prefix: &str) -> Result<DelimitedList, StoreError> {
+        self.inner.list_delimited(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        // multipart: false, so an object of any size arrives at `put`.
         Capabilities {
             multipart: false,
             ..self.inner.capabilities()
