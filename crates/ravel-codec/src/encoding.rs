@@ -643,8 +643,8 @@ fn decode_rle(
     let run_count = get_uvarint(bytes, &mut pos)?;
     let mut total: u64 = 0;
     for _ in 0..run_count {
-        let v = get_ivarint(bytes, &mut pos)?;
-        let run = get_uvarint(bytes, &mut pos)?;
+        let v = zigzag_decode(read_uvarint(bytes, &mut pos)?);
+        let run = read_uvarint(bytes, &mut pos)?;
         total = total
             .checked_add(run)
             .ok_or_else(|| CodecError::Corrupted("rle run overflow".into()))?;
@@ -660,6 +660,31 @@ fn decode_rle(
         return Err(CodecError::Corrupted("rle short of count".into()));
     }
     Ok(pos)
+}
+
+/// Reads one varint, decoding a canonical one of up to eight bytes from a
+/// single 8-byte load and leaving everything else, the last bytes of the page
+/// and errors included, to [`get_uvarint`].
+#[inline]
+fn read_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64, CodecError> {
+    if let Some(Ok(window)) = bytes.get(*pos..*pos + 8).map(<[u8; 8]>::try_from) {
+        let w = u64::from_le_bytes(window);
+        if w & 0x80 == 0 {
+            *pos += 1;
+            return Ok(w & 0x7f);
+        }
+        let stops = !w & STOP_BITS;
+        if stops != 0 {
+            let bits = stops.trailing_zeros() + 1;
+            let x = w & (u64::MAX >> (64 - bits));
+            // A zero last byte after the first is non-canonical.
+            if x >> (bits - 8) != 0 {
+                *pos += (bits / 8) as usize;
+                return Ok(compact_varint(x));
+            }
+        }
+    }
+    get_uvarint(bytes, pos)
 }
 
 /// Reads one zigzag varint, taking the one-byte form inline and leaving
@@ -863,6 +888,21 @@ fn unpack_for(buf: &[u8], bit_width: u32, min: i64, out: &mut [i64]) {
         (1u64 << bit_width) - 1
     };
     let mut i = 0usize;
+    if bit_width <= 8 {
+        // Eight values take `bit_width` bytes, so one 8-byte window holds them.
+        for group in out.as_chunks_mut::<8>().0 {
+            let byte = i / 8 * bit_width as usize;
+            let Some(Ok(window)) = buf.get(byte..byte + 8).map(<[u8; 8]>::try_from) else {
+                break;
+            };
+            let word = u64::from_le_bytes(window);
+            for (k, slot) in group.iter_mut().enumerate() {
+                let o = (word >> (k as u64 * w)) & mask;
+                *slot = base.wrapping_add(o) as i64;
+            }
+            i += 8;
+        }
+    }
     if bit_width <= 56 {
         // A value starts at most 7 bits into its first byte, so one
         // little-endian 8-byte window holds all of it.
