@@ -4,6 +4,10 @@
 # against a fake server on loopback. No store, no ravel binary.
 set -euo pipefail
 
+# The workflow sets the mode for its whole job. Each case names the mode it is
+# for, and a case of the short mode in the other one waits for the next hour.
+unset COST_LEDGER_MODE
+
 HERE=$(cd "$(dirname "$0")" && pwd)
 RUN="$HERE/cost-ledger-run.sh"
 CLIENT="$HERE/cost_ledger_run.py"

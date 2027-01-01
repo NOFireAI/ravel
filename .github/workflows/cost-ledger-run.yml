@@ -90,6 +90,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the script's own cases
+        timeout-minutes: 15
         run: bash scripts/bench/cost-ledger-run.test.sh
       - name: Check for the store
         id: store
