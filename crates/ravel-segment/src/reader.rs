@@ -718,6 +718,24 @@ impl<'a> DictResolver<'a> {
     }
 }
 
+/// The label set of a series of `schema` whose value ordinals are `vals`.
+fn resolve_label_set(
+    resolver: &mut DictResolver<'_>,
+    schema: &SchemaMetaV2,
+    vals: &[u64],
+) -> Result<LabelSet, SegmentError> {
+    let mut label_pairs = Vec::with_capacity(schema.name_ords.len());
+    for (&name_ord, &val_ord) in schema.name_ords.iter().zip(vals) {
+        let name = resolver.get(name_ord)?;
+        let value = resolver.get(val_ord)?;
+        label_pairs.push(Label {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+    Ok(LabelSet::new(label_pairs)?)
+}
+
 /// One SERIES_TABLE entry as scanned in place: label pairs live in a
 /// scratch buffer reused across entries.
 pub struct PlannedRunRange {
@@ -2524,16 +2542,7 @@ pub(crate) fn decode_catalog_v4_from_decoded(
         let n = schema.name_ords.len();
         let vals = &value_ord[voff..voff + n];
         voff += n;
-        let mut label_pairs = Vec::with_capacity(n);
-        for (&name_ord, &val_ord) in schema.name_ords.iter().zip(vals) {
-            let name = resolver.get(name_ord)?;
-            let value = resolver.get(val_ord)?;
-            label_pairs.push(Label {
-                name: name.to_string(),
-                value: value.to_string(),
-            });
-        }
-        let label_set = LabelSet::new(label_pairs)?;
+        let label_set = resolve_label_set(&mut resolver, schema, vals)?;
 
         let run_count = tail.run_count[i] as usize;
         let runs: Vec<RunEntry> = tail.runs[roff..roff + run_count].to_vec();
@@ -2619,6 +2628,95 @@ pub fn decode_catalog_matching_v4_charged(
     limits: ReaderLimits,
     charge: &mut dyn CatalogCharge,
 ) -> Result<Vec<SeriesEntryV4>, SegmentError> {
+    decode_catalog_selected_v4(
+        footer,
+        version,
+        label_dict_bytes,
+        series_ids_bytes,
+        series_meta_bytes,
+        equals,
+        None,
+        limits,
+        charge,
+    )
+    .map(|(entries, _)| entries)
+}
+
+/// Decodes only the series that hold every `(name, value)` pair of `equals`
+/// and whose label set `accepts` holds for, in the order
+/// [`decode_catalog_v4`] gives them, and returns with them how many label sets
+/// it built. `charge` is used as in [`decode_catalog_matching_v4_charged`]:
+/// the records of the returned series' samples are all it admits.
+///
+/// The pairs narrow the series by dictionary ordinal first. Each series they
+/// leave has its label set built once, before the rest of SERIES_META is
+/// parsed, and `accepts` is asked about it; the entry of an accepted series
+/// takes that label set. So the count is the number of series the pairs leave,
+/// and an empty `equals` leaves every series. The pairs are literal
+/// containment: PromQL's `a=""` is not the pair `("a", "")` and belongs in
+/// `accepts`.
+///
+/// Every column and block is read and checked for every series, accepted or
+/// not, as in [`decode_catalog_matching_v4`]. A label set that does not build
+/// is an error for every series the pairs leave, and it is reported where
+/// [`decode_catalog_v4`] reports it, after the errors of SERIES_META. What is
+/// not checked for a series left out is the sum of its runs' sample counts,
+/// which only its entry holds.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_catalog_filtered_v4_charged(
+    footer: &Footer,
+    version: u16,
+    label_dict_bytes: &[u8],
+    series_ids_bytes: &[u8],
+    series_meta_bytes: &[u8],
+    equals: &[(&str, &str)],
+    accepts: &dyn Fn(&LabelSet) -> bool,
+    limits: ReaderLimits,
+    charge: &mut dyn CatalogCharge,
+) -> Result<(Vec<SeriesEntryV4>, usize), SegmentError> {
+    decode_catalog_selected_v4(
+        footer,
+        version,
+        label_dict_bytes,
+        series_ids_bytes,
+        series_meta_bytes,
+        equals,
+        Some(accepts),
+        limits,
+        charge,
+    )
+}
+
+/// What a selective decode knows of one series before it parses the
+/// SERIES_META tail.
+enum Selected<'a> {
+    /// A pair or the predicate rules the series out.
+    No,
+    /// The pairs leave the series and there is no predicate: its value
+    /// ordinals, from which its label set is built with its entry.
+    ByPairs(&'a [u64]),
+    /// The predicate accepted this label set.
+    ByPredicate(LabelSet),
+    /// The label set did not build, so the predicate was not asked. The decode
+    /// returns the error once the tail has been checked.
+    Failed(SegmentError),
+}
+
+/// The one body of [`decode_catalog_matching_v4_charged`], which passes no
+/// predicate, and [`decode_catalog_filtered_v4_charged`]. Returns the entries
+/// and how many label sets were built.
+#[allow(clippy::too_many_arguments)]
+fn decode_catalog_selected_v4(
+    footer: &Footer,
+    version: u16,
+    label_dict_bytes: &[u8],
+    series_ids_bytes: &[u8],
+    series_meta_bytes: &[u8],
+    equals: &[(&str, &str)],
+    accepts: Option<&dyn Fn(&LabelSet) -> bool>,
+    limits: ReaderLimits,
+    charge: &mut dyn CatalogCharge,
+) -> Result<(Vec<SeriesEntryV4>, usize), SegmentError> {
     let version = admitted_version(version)?;
     let label_dict_section = find_section(footer, section_kind::LABEL_DICT)
         .ok_or(SegmentError::MissingSection("LABEL_DICT"))?;
@@ -2688,24 +2786,40 @@ pub fn decode_catalog_matching_v4_charged(
         &schemas,
         &schema_plausible,
     )?;
-    // Per series, its value ordinals when it matches.
-    let matched: Vec<Option<&[u64]>> = value_ord
-        .iter()
-        .zip(&schema_ref)
-        .map(|(vals, &sref)| {
-            let vals = vals.as_deref()?;
-            let name_ords = &schemas[sref as usize].name_ords;
-            matcher_ords
+    let holds_pairs = |schema: &SchemaMetaV2, vals: &[u64]| {
+        matcher_ords.iter().all(|(name_ord, wanted_val_ord)| {
+            schema
+                .name_ords
                 .iter()
-                .all(|(name_ord, wanted_val_ord)| {
-                    name_ords
-                        .iter()
-                        .position(|n| n == name_ord)
-                        .is_some_and(|j| vals[j] == *wanted_val_ord)
-                })
-                .then_some(vals)
+                .position(|n| n == name_ord)
+                .is_some_and(|j| vals[j] == *wanted_val_ord)
         })
-        .collect();
+    };
+    let mut resolver = DictResolver::new(&dict_bytes, &dict_index);
+    let mut label_sets_built = 0usize;
+    let mut failed = false;
+    let mut selected: Vec<Selected<'_>> = Vec::with_capacity(value_ord.len());
+    for (vals, &sref) in value_ord.iter().zip(&schema_ref) {
+        let schema = &schemas[sref as usize];
+        let vals = vals.as_deref().filter(|vals| holds_pairs(schema, vals));
+        selected.push(match (vals, accepts) {
+            (Some(vals), None) => Selected::ByPairs(vals),
+            // The decode ends in the first failure, so nothing after it is
+            // worth building.
+            (Some(vals), Some(accepts)) if !failed => {
+                label_sets_built += 1;
+                match resolve_label_set(&mut resolver, schema, vals) {
+                    Ok(labels) if accepts(&labels) => Selected::ByPredicate(labels),
+                    Ok(_) => Selected::No,
+                    Err(e) => {
+                        failed = true;
+                        Selected::Failed(e)
+                    }
+                }
+            }
+            _ => Selected::No,
+        });
+    }
     let mut tail = parse_series_meta_tail_v4(
         &meta_bytes,
         &mut pos,
@@ -2713,37 +2827,36 @@ pub fn decode_catalog_matching_v4_charged(
         version,
         meta_count,
         run_total,
-        &|series| matched[series].is_some(),
+        &|series| {
+            matches!(
+                selected[series],
+                Selected::ByPairs(_) | Selected::ByPredicate(_)
+            )
+        },
         limits,
         charge,
     )?;
     check_value_kind_pages_v4(footer, &tail.value_kind, &tail.run_count, &tail.runs)?;
 
-    let mut resolver = DictResolver::new(&dict_bytes, &dict_index);
     let mut entries = Vec::new();
     let mut roff = 0usize;
-    for i in 0..series_ids.len() {
+    for (i, selected) in selected.into_iter().enumerate() {
         let run_range = roff..roff + tail.run_count[i] as usize;
         roff = run_range.end;
-        let Some(vals) = matched[i] else {
-            continue;
+        let label_set = match selected {
+            Selected::No => continue,
+            Selected::Failed(e) => return Err(e),
+            Selected::ByPredicate(labels) => labels,
+            Selected::ByPairs(vals) => {
+                label_sets_built += 1;
+                resolve_label_set(&mut resolver, &schemas[schema_ref[i] as usize], vals)?
+            }
         };
         let run_slice = &tail.runs[run_range.clone()];
         let per_sample_provenance = match tail.per_sample_provenance.as_mut_slice() {
             [] => Vec::new(),
             provenance => take_series_provenance(&mut provenance[run_range])?,
         };
-        let schema = &schemas[schema_ref[i] as usize];
-        let mut label_pairs = Vec::with_capacity(schema.name_ords.len());
-        for (&name_ord, &val_ord) in schema.name_ords.iter().zip(vals) {
-            let name = resolver.get(name_ord)?;
-            let value = resolver.get(val_ord)?;
-            label_pairs.push(Label {
-                name: name.to_string(),
-                value: value.to_string(),
-            });
-        }
-        let label_set = LabelSet::new(label_pairs)?;
 
         let mut sample_count: u32 = 0;
         let mut min_ts_ns = i64::MAX;
@@ -2772,7 +2885,7 @@ pub fn decode_catalog_matching_v4_charged(
             per_sample_provenance,
         });
     }
-    Ok(entries)
+    Ok((entries, label_sets_built))
 }
 
 #[cfg(test)]
