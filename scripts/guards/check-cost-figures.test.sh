@@ -88,6 +88,10 @@ check "the cost of a start" 1 "\$0.005490800 at" \
   "${MEASURED}" '$0.005490800' '$0.005490000'
 check "the README's price of a query" 1 "README.md: the price of 1,000 queries" \
   README.md '| $0.026, measured |' '| $0.025, measured |'
+check "the README cites another run" 1 "does not cite the run of" \
+  README.md 'GitHub Actions run 52660548772' 'GitHub Actions run 52573695004'
+check "the run's cost per billion rows beside the table" 1 "the run's own \$2.44 includes" \
+  "${MODEL}" "the run's own \$2.44" "the run's own \$2.11"
 check "a run file that is not the page's" 1 "the row 'ingest'" \
   "${RUN}" '278600' '278601'
 
@@ -97,6 +101,14 @@ check "a page that names another run" 2 "52660548773.json: No such file" \
 check "no run file" 2 "${RUN}: No such file" "${RUN}" -
 check "a run file of another shape" 2 "not the economics.json of a run" \
   "${RUN}" '"unit_costs"' '"costs"'
+check "a run file without the total" 2 "could not check: KeyError('all')" \
+  "${RUN}" '"task": "all"' '"task": "sum"'
+check "a run file without the cost of a query" 2 "could not check: KeyError" \
+  "${RUN}" '"per_thousand_queries"' '"per_query"'
+check "an input row without a value" 2 "could not check: IndexError" \
+  "${MODEL}" '| Server processes | P | 1 |' '| Server processes | P |'
+check "no rows in an object" 2 "could not check: ZeroDivisionError" \
+  "${MODEL}" '| 4,750 | $2.11 |' '| 0 | $2.11 |'
 check "no worked example" 2 "0 tables start with" \
   "${MODEL}" '| Input | Symbol |' '| In | Symbol |'
 check "an input that is gone" 2 "the inputs are" \
