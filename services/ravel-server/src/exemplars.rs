@@ -1713,7 +1713,7 @@ mod tests {
     /// `read_segment_exemplars` decodes an L1 part's per-sample provenance
     /// (ADR-0092) that this surface never reads, so that decode is charged
     /// against the catalog memory budget before it allocates (issue #4194).
-    /// Under a budget smaller than the provenance columns the read is refused
+    /// Under a budget smaller than the provenance records the read is refused
     /// with the sample path's `FetchMemoryExhausted`, before the allocation;
     /// under an ample budget it returns the matched exemplar unchanged.
     ///
@@ -1724,7 +1724,7 @@ mod tests {
     #[tokio::test]
     async fn query_exemplars_charges_l1_provenance_before_it_allocates() {
         const METRIC: &str = "exemplar_provenance_total";
-        // 64 samples: 64 * 64 B = 4096 B of provenance columns, past a tiny
+        // 64 samples: 64 * 32 B = 2048 B of provenance records, past a tiny
         // budget.
         const SAMPLES: usize = 64;
         const KEY: &str = "test/l1-provenance-exemplar.rseg";
