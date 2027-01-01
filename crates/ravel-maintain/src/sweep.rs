@@ -2170,8 +2170,7 @@ pub(crate) async fn gather_superseded_groups(
                     // a compaction over the same inputs would supersede. With a
                     // dominated version 1 record they are one group with it.
                     let inputs =
-                        gather_l0_inputs(store, tenant, signal, shard, record, listed_l0.as_ref())
-                            .await?;
+                        gather_l0_inputs(store, tenant, signal, shard, record, None).await?;
                     match version_2
                         .version_1_by_rewrite
                         .get(key)
