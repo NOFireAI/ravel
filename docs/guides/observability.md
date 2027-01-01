@@ -2899,7 +2899,7 @@ Every read surface folds its per-query cost into the `ravel_query_*` family:
   `GET /api/v1/labels`, and `GET /api/v1/series`
 - Every Flight SQL request
 
-The [cost model guide](cost-model.md#per-query-cost-accounting) explains the
+[What a read costs](cost-read-path.md#per-query-cost-accounting) explains the
 accounting behind these numbers.
 
 | Metric | Meaning |
@@ -3631,7 +3631,7 @@ Three gaps limit what the per-query cost family can show:
 - A Flight SQL statement records two folds for one logical query.
 - An abandoned Flight fetch still records its partial cost.
 
-The [cost model guide](cost-model.md#per-query-cost-accounting) sets out each
+[What a read costs](cost-read-path.md#per-query-cost-accounting) sets out each
 gap in full.
 
 ## Background

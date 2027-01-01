@@ -22,7 +22,7 @@ _ROOT = os.path.dirname(_HERE)
 _TOOL = os.path.join(_HERE, "bench-s3-compare.py")
 _SUMMARISER = os.path.join(_HERE, "bench", "s3-envelope.py")
 _ENVELOPE = os.path.join(_ROOT, "bench", "baselines", "s3-envelope.json")
-_GUIDE = os.path.join(_ROOT, "docs", "guides", "cost-model.md")
+_GUIDE = os.path.join(_ROOT, "docs", "guides", "cost-measured-run.md")
 _WORKFLOW = os.path.join(_ROOT, ".github", "workflows", "bench-s3.yml")
 _REPORT_RS = os.path.join(_ROOT, "crates", "ravel-bench", "src", "report.rs")
 
@@ -387,7 +387,7 @@ class Compare(unittest.TestCase):
 
 
 class GuideQuotesTheEnvelope(unittest.TestCase):
-    """Every figure the cost-model guide's Measured envelope section quotes is
+    """Every figure the measured-run guide's Measured envelope section quotes is
     read from the committed envelope, so the two cannot drift apart."""
 
     QUOTED = (

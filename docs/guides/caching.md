@@ -64,10 +64,11 @@ Against a loopback `--s3-endpoint`, `--logs-fetch-policy` defaults to
 projection break-even applies there: the routing threshold,
 `--logs-block-range-threshold` (512 KiB by default), is the crossover, so an
 object above it takes the block-range shape. See
-[the cost model](cost-model.md#three-decisions-from-one-value) for the cases.
+[What a read costs](cost-read-path.md#three-decisions-from-one-value) for the
+cases.
 
 See the [flag table](#cli-flags), and
-[the cost model](cost-model.md#the-derived-value) for the derivation.
+[What a read costs](cost-read-path.md#the-derived-value) for the derivation.
 
 ### Alerts and audit records
 

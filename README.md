@@ -167,6 +167,27 @@ Know these limits before you send data:
 > [rolling a format bump](docs/guides/operations/maintenance.md#rolling-a-format-bump)
 > before you upgrade a deployment that holds data you keep.
 
+## What it costs to run
+
+Ravel's running cost is storage, object-store requests and compute. This
+table covers requests and storage. The query row is from one short run on real
+S3 (GitHub Actions run 52660548772 of 2026-12-30: 4 shards, 114,000 rows, 40
+queries). Requests are counted by the server and priced at the reference
+profile `s3-intra-region-2026`. They are not billed amounts.
+
+| Unit | Price | What it depends on |
+|---|---:|---|
+| 1 million data objects written | $10.00, modeled | two PUTs per object, whatever its size |
+| 1,000 queries, before they read data | $0.026, measured | one LIST per shard and one more, per query; these queries read no data object from the store |
+| 1 GiB stored for a month | $0.023, list price | compressed size |
+| Background work | a floor at any traffic | tenants, shards and processes |
+
+Cost per row follows from the rows in an object: the row rate per shard and
+replica, and the flush delay. The cost guide has the formula and a
+[worked example](docs/guides/cost-model.md#worked-example) with inputs that
+you can change. To price your own deployment from its counters, use
+[`ravel-cli cost ledger`](docs/guides/inspecting-data.md#cost-ledger).
+
 ## What works
 
 The published image is built with `--features sql,flight-sql,otap,agents,mcp`.

@@ -213,4 +213,4 @@ Give `--report` once per run and `--unexplained` once per open item.
 `--runs-on` is the `runs-on` value of `.github/workflows/bench-s3.yml`, verbatim;
 a test asserts the two agree. Restate every open `unexplained` item: nothing is
 carried over from the previous file. Then update the "Measured envelope" table
-in `docs/guides/cost-model.md`, whose figures a test checks against this file.
+in `docs/guides/cost-measured-run.md`, whose figures a test checks against this file.
