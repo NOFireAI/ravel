@@ -707,36 +707,8 @@ async fn load_catalog_noted(
     // final stretch covers freeing the raw sections too.
     let mut gets = CatalogGets::new(store, ledger);
 
-    // Locate the footer and section directory from a suffix probe: one
-    // ranged GET, growing to a second only if the probe missed the footer
-    // (the RLOG analogue of the RSEG read path).
-    let probe = gets
-        .get(
-            &object_key,
-            GetRange::Suffix(config.rlog_footer_probe_bytes),
-        )
-        .await?;
-    let total = probe.total_size;
-    let probe = CatalogProbe {
-        start: total.saturating_sub(probe.data.len() as u64),
-        bytes: probe.data,
-    };
-    let ftr = match footer::open_from_suffix(&probe.bytes, total)? {
-        SuffixOutcome::Ready(f) => f,
-        SuffixOutcome::NeedRange { offset, len } => {
-            let tail = gets
-                .get(&object_key, GetRange::Range(offset, offset + len))
-                .await?;
-            match footer::open_from_suffix(&tail.data, total)? {
-                SuffixOutcome::Ready(f) => f,
-                SuffixOutcome::NeedRange { .. } => {
-                    return Err(MaintainError::Invariant(
-                        "rlog footer not covered by ranged fetch".into(),
-                    ));
-                }
-            }
-        }
-    };
+    let (ftr, probe, total) =
+        open_object_footer(&mut gets, &object_key, config.rlog_footer_probe_bytes).await?;
     // The probe ends at the object's end and covers the trailer whenever the
     // footer opened, on both routes above.
     crate::compat_policy::refuse_unknown_sections(
@@ -879,6 +851,54 @@ async fn load_catalog_noted(
         key_index_fields,
         object_size: total,
     })
+}
+
+/// The footer and section directory of `object_key`, from a suffix probe of
+/// `probe_bytes`: one ranged GET, and a second only when the probe missed part
+/// of the footer (the RLOG analogue of the RSEG read path). Beside the footer
+/// come the probe and the object's size.
+async fn open_object_footer(
+    gets: &mut CatalogGets<'_>,
+    object_key: &str,
+    probe_bytes: u64,
+) -> Result<(footer::LogFooter, CatalogProbe, u64)> {
+    let probe = gets.get(object_key, GetRange::Suffix(probe_bytes)).await?;
+    let total = probe.total_size;
+    let probe = CatalogProbe {
+        start: total.saturating_sub(probe.data.len() as u64),
+        bytes: probe.data,
+    };
+    let ftr = match footer::open_from_suffix(&probe.bytes, total)? {
+        SuffixOutcome::Ready(f) => f,
+        SuffixOutcome::NeedRange { offset, len } => {
+            let tail = gets
+                .get(object_key, GetRange::Range(offset, offset + len))
+                .await?;
+            match footer::open_from_suffix(&tail.data, total)? {
+                SuffixOutcome::Ready(f) => f,
+                SuffixOutcome::NeedRange { .. } => {
+                    return Err(MaintainError::Invariant(
+                        "rlog footer not covered by ranged fetch".into(),
+                    ));
+                }
+            }
+        }
+    };
+    Ok((ftr, probe, total))
+}
+
+/// The `(path, type)` pairs `object_key`'s BODY_PATHS lists, read from its
+/// footer by range ([`open_object_footer`]), noted under `ledger`'s catalog
+/// reads. No section of the object is fetched for itself.
+pub(crate) async fn read_listed_body_paths(
+    store: &dyn ObjectStoreBackend,
+    object_key: &str,
+    probe_bytes: u64,
+    ledger: &RequestLedger,
+) -> Result<Vec<footer::BodyPath>> {
+    let mut gets = CatalogGets::new(store, Some(ledger));
+    let (ftr, _, _) = open_object_footer(&mut gets, object_key, probe_bytes).await?;
+    Ok(ftr.body_paths)
 }
 
 /// The suffix probe of one catalog load: the object's tail and the offset it
@@ -1633,7 +1653,11 @@ async fn merge_catalogs_with_geometry(
         sort_descriptor: clustering.sort_descriptor.clone(),
         clustering_generation: clustering.clustering_generation,
         bloom_scope,
-        body_paths: merged_body_paths(catalogs, write_version),
+        body_paths: merged_body_paths(
+            catalogs,
+            write_version,
+            config.body_path_backfill.declared(),
+        ),
         token_blooms: true,
         group_target_blocks: RlogConfig::default().group_target_blocks,
         block_target_records: part_block_target_records(),
@@ -9641,6 +9665,11 @@ fn merged_indexed_fields(catalogs: &[RlogInputCatalog]) -> Vec<String> {
 /// The writer fills each path for every row from the row's body, whether or not
 /// the row's input listed it.
 ///
+/// `declared` is empty for every rewrite but the one `maintain migrate
+/// --body-paths` runs ([`crate::migrate::BodyPathBackfill`]). Its pairs are
+/// listed too, and come first, in the order given: when the union passes the
+/// column cap, a path the inputs list gives way to a declared one.
+///
 /// A string path is indexed when an input indexed it. No path is key-indexed:
 /// see [`merged_key_index_fields`].
 ///
@@ -9651,12 +9680,13 @@ fn merged_indexed_fields(catalogs: &[RlogInputCatalog]) -> Vec<String> {
 fn merged_body_paths(
     catalogs: &[RlogInputCatalog],
     write_version: footer::WriteVersion,
+    declared: &[BodyPathColumn],
 ) -> Vec<BodyPathColumn> {
     if write_version.number() < footer::VERSION_6 {
         return Vec::new();
     }
     let mut merged: BTreeMap<(String, BodyPathType), BodyPathColumn> = BTreeMap::new();
-    for path in catalogs.iter().flat_map(|c| &c.body_paths) {
+    for path in catalogs.iter().flat_map(|c| &c.body_paths).chain(declared) {
         merged
             .entry((encode_body_path(&path.path), path.ty))
             .and_modify(|m| m.postings |= path.postings)
@@ -9669,10 +9699,16 @@ fn merged_body_paths(
             left_out = merged.len() - cap,
             cap,
             "merge inputs list more body paths than an object has dynamic columns; the \
-             output lists and extracts the first ones by encoded path and type"
+             output lists and extracts the first ones: those the run was given, in their order, \
+             then the inherited ones by encoded path and type"
         );
     }
-    merged.into_values().collect()
+    let mut paths: Vec<BodyPathColumn> = declared
+        .iter()
+        .filter_map(|d| merged.remove(&(encode_body_path(&d.path), d.ty)))
+        .collect();
+    paths.extend(merged.into_values());
+    paths
 }
 
 /// The fields and key types `object_key`'s KEY_IDX header names, read from the

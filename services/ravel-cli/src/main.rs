@@ -552,8 +552,8 @@ enum Command {
     /// inside a JSON log body, each with a type and a SQL column name, in field
     /// 16 of the tenant's config record at `t/<tenant_hash>/config`. The ingest
     /// log flush copies them into typed columns of the objects it writes once
-    /// `rlog` is active at version 6. Stored objects are not changed, and no
-    /// query reads the columns yet.
+    /// `rlog` is active at version 6. Objects already stored get the columns
+    /// from `maintain migrate --body-paths`. No query reads the columns yet.
     BodyPath {
         #[command(subcommand)]
         command: BodyPathCommand,
@@ -3323,6 +3323,27 @@ enum MaintainCommand {
             action = clap::ArgAction::Set,
         )]
         count_index_build: bool,
+        /// Give stored log objects a typed column for each body path the
+        /// tenant declares (`body-path declare`, ADR-5699 decision 7), instead
+        /// of raising a format version. The run reads the declaration once,
+        /// walks every logs bucket, reads the footer of each object the bucket
+        /// serves, and rewrites a bucket when one of them lacks a declared
+        /// path under its declared type. Logs only. Needs the global
+        /// `--tenant-hash-key-file`, and is refused with exit 5, before it
+        /// lists anything, unless `sys/compat` has `rlog` active at 6. Not
+        /// with `--target-version`, `--family` or `--count-index-build`. A
+        /// tenant that declares no path exits 0 with nothing done. A bucket
+        /// whose objects are already compacted is rewritten only with
+        /// `--reencode-compaction-parts`, which this flag does not turn on.
+        /// A bucket it leaves is a `skipped:` line with its reason; the run
+        /// exits 1 when one was left for an object this build cannot read or
+        /// rewrite. `--budget-records` counts the L0 records of the buckets it
+        /// rewrote. It keeps no cursor and raises no floor: after a budget
+        /// stop the next run starts from the first bucket and passes the
+        /// finished ones at the price of their footer reads. `--dry-run`
+        /// reports each bucket the run would rewrite and writes nothing.
+        #[arg(long)]
+        body_paths: bool,
         /// Withhold the declared-column stamp's sum and zero count (fields 6
         /// to 8, ADR-4628 decision 8) from the logs parts this run writes, a
         /// migration's or a re-encode's. The min, max and null count are still
@@ -4746,10 +4767,15 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                     dry_run,
                     reencode_compaction_parts,
                     count_index_build,
+                    body_paths,
                     emit_declared_stat_aggregates,
                     tenant_kms,
                 },
         } => {
+            let body_paths = ravel_cli::migrate_body_paths::BodyPathsSwitch::from_args(
+                body_paths,
+                cli.tenancy.tenant_hash_key_file.as_deref(),
+            )?;
             let count_index_build = ravel_cli::reencode_index::switch_keys(
                 count_index_build,
                 reencode_compaction_parts,
@@ -4781,6 +4807,7 @@ async fn run_logged(cli: Cli, log: &mut (dyn std::io::Write + Send)) -> anyhow::
                         emit_declared_stat_aggregates,
                     ),
                     count_index_build,
+                    body_paths,
                 },
                 &maintain::ClaimOptions::for_invocation(no_claim)
                     .with_late_commit_fence(late_commit_fence.mode()),
@@ -10107,6 +10134,36 @@ mod tests {
         }
         Cli::try_parse_from(base.iter().copied().chain(["--count-index-build", "false"]))
             .expect_err("a value needs `=`");
+    }
+
+    /// `--body-paths` is off by default and does not turn the re-encode on.
+    #[test]
+    fn migrate_body_paths_flag_leaves_the_reencode_off() {
+        for (tail, want) in [
+            (&[][..], (false, false)),
+            (&["--body-paths"][..], (true, false)),
+            (
+                &["--body-paths", "--reencode-compaction-parts"][..],
+                (true, true),
+            ),
+        ] {
+            let base = [
+                "ravel", "maintain", "migrate", "--tenant", "acme", "--signal", "logs",
+            ];
+            let cli = Cli::try_parse_from(base.iter().chain(tail)).expect("parses");
+            let Command::Maintain {
+                command:
+                    super::MaintainCommand::Migrate {
+                        body_paths,
+                        reencode_compaction_parts,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("expected the maintain migrate subcommand");
+            };
+            assert_eq!((body_paths, reencode_compaction_parts), want, "{tail:?}");
+        }
     }
 
     /// A zero part-split byte target is refused with its typed error, per each

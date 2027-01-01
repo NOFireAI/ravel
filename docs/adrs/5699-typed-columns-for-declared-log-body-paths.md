@@ -2,8 +2,8 @@
 
 Status: Accepted (2026-12-30); partly built (the tenant declaration of
 decision 9, the function of decision 3, the RLOG 6 object of decision 5,
-extraction at ingest flush and the backfill of decision 7 in every rewrite; not
-the SQL columns of decision 6 nor the operator job of decision 7). Epic #5699.
+extraction at ingest flush, and decision 7: the backfill in every rewrite and
+the operator job; not the SQL columns of decision 6). Epic #5699.
 The number is the epic issue number. It bumps the RLOG trailer to version 6
 (class A, family `rlog`) and adds a version-stamped member to the tenant
 configuration record.
@@ -218,7 +218,8 @@ flowchart LR
    them the column route still reads every block, at column cost.
 
 7. **Compaction backfills** (built for every rewrite, see the backfill
-   amendment below; the operator job is not built yet). Compaction still
+   amendment below, and for the job, see the operator job amendment
+   below). Compaction still
    reads no tenant
    configuration. Its output lists a body path when any input lists it,
    with that input's type. Rows from inputs that do not
@@ -561,10 +562,10 @@ The ingest log flush gives the writer the tenant's declared body paths when
 
 Decision 7 is built for every rewrite of a log object that writes version 6:
 compaction on each of its routes, the L0 migration, the re-encode of compacted
-parts, and the erasure rewrite. The operator job, `maintain migrate
---body-paths`, is still to come. Until it is built, a bucket in which no object
-lists a declared path stays on the fallback. Eight points the decision left open
-are settled.
+parts, and the erasure rewrite. A bucket in which no object lists a declared path
+stays on the fallback until an operator runs `maintain migrate --body-paths` (see
+the operator job amendment below). Eight points the decision left open are
+settled.
 
 1. **Order.** The output lists the union of the inputs' (path, type) pairs sorted
    by the encoded path's bytes, then by type (`str`, `i64`, `bool`). It is a
@@ -613,3 +614,67 @@ are settled.
    string body-path column that is not covered now rules out `BloomScope::All`,
    which an input whose string attributes are all covered, or that has none, would
    otherwise read as.
+
+## Amendment (2027-01-01): the operator job (issue #5762)
+
+<!-- amendment-applies: sections="Decision|Amendment (2026-12-31): the backfill in every rewrite (issue #5762)" pointer="operator job amendment" -->
+<!-- amendment-supersedes: phrase="the operator job is not built yet" pointer="operator job amendment" -->
+<!-- amendment-supersedes: phrase="Until it is built, a bucket in which no object" pointer="operator job amendment" -->
+
+`ravel-cli maintain migrate --body-paths` is built, which completes decision 7.
+The job is `ravel_maintain::backfill_body_paths`. Nine points the decision left
+open are settled.
+
+1. **Only the job can hand a rewrite a declaration.** The declared paths travel in
+   `CompactorConfig::body_path_backfill`. Its type has private fields, so only the
+   job's own module can build one that is not empty. Every other rewrite leaves it
+   empty, and a compaction's output stays a function of its inputs.
+2. **The whole stored list, in declaration order.** The output lists the declared
+   pairs first, in the order they are declared, then the rest of the union in the
+   order of the backfill amendment. The job does not cut a stored list to 64, as
+   the flush does. `body-path declare` refuses a longer one, so the two differ
+   only for a record that another writer made.
+3. **The column cap.** A declared pair past the 1,000th gets no column from a
+   rewrite either. An object that lacks only such pairs is reported and not
+   selected. Paths that the output inherits give way to declared ones, and their
+   values stay in the body text.
+4. **Selection reads footers.** BODY_PATHS is in no catalog record, so the job
+   asks for the last 16 KiB of each object that a bucket serves, and for the rest
+   of the footer when it is longer. A run with nothing to do pays that again,
+   with the bucket's listing and its records. The job keeps no cursor and
+   raises no floor: a floor states a format version, and a path can be declared
+   after any run.
+5. **The primitives do not decide by version for the job.** The L0 migration
+   returns early when no record is below the target version, and the re-encode
+   when no part is. With the job's paths in the config both go on. The re-encode
+   also stops for the job when the live record is not the one whose parts the job
+   read. The version walk keeps both returns and does not make that check.
+6. **A published record is never taken for the job's own.** A record key is
+   derived from the inputs, and for a re-encode also from the record it
+   supersedes, not from the path list. A part key holds the hash of the part's
+   bytes, so two path lists give two keys. The job plans an L0 migration only for
+   a bucket without a compaction record, and a re-encode from its newest record.
+   So it finds a record under its own key when another process publishes the same
+   inputs between the job's last listing and its record PUT, or when a store
+   client repeats a PUT whose first attempt landed. That PUT creates and
+   does not overwrite: the other record stays, and the job reports the bucket as
+   `converged_on_another_record` and not as rewritten. The next run reads what
+   that record serves.
+7. **The re-encode needs `compaction-record` active at 2 or 3.** The job runs under
+   the store's compat policy, which refuses a superseding record otherwise. That
+   ends the run at the bucket, as it does the version walk.
+8. **Skips the decision does not name.** A bucket that is not sealed, L0 records
+   past the late-commit cutoff, L0 records served beside a compaction record, a
+   claim that another process holds, records that change under the run, an input
+   the writer refuses, a part index refusal, and an object this build cannot
+   read. Each is reported with its reason. Only the objects that cannot be read or
+   rewritten make the run fail, after its report.
+9. **Indexes.** The job adds no POSTINGS for a path that no input indexes, and it
+   builds no count index for any output. A count-index re-encode does not add one
+   later, because it takes only parts below the version it writes.
+
+A re-encode adds a link to the bucket's chain of superseding records, and a
+`sweep` removes the superseded ones. The catalog refuses to resolve a chain of
+more than 64 records. Only a changed declaration makes the job re-encode a bucket
+again, so reaching that takes as many changes, each followed by a run, without a
+sweep in between.

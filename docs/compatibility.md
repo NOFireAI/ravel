@@ -261,13 +261,15 @@ Activating it changes no answer today: from then on the ingest log flush copies
 the body paths a tenant declares into columns
 ([ingest.md](ingest.md#declared-body-paths-adr-5699)), and no query of this
 build reads one. Compaction, `migrate` and the erasure rewrite carry the paths
-their inputs list ([log-segment-format.md](log-segment-format.md#rewrites)); the
-alert, audit and legal-hold writers are given none.
+their inputs list ([log-segment-format.md](log-segment-format.md#rewrites)), and
+`ravel-cli maintain migrate --body-paths` adds the declared ones to stored
+objects; the alert, audit and legal-hold writers are given none.
 
 An unkeyed deployment has no `sys/compat`, cannot activate, and stays at 5. The
 `ravel-cli` load and maintenance commands install no policy for logs, except a
-`maintain migrate --reencode-compaction-parts --count-index-build` run, so the
-others write 5 after an activation too. Unlike RSEG, a compaction that writes 5
+`maintain migrate` run with `--body-paths`, which is refused unless 6 is active,
+or with `--reencode-compaction-parts --count-index-build`, so the others write 5
+after an activation too. Unlike RSEG, a compaction that writes 5
 accepts an RLOG 6 input: every record and attribute survives, and the only loss
 is a body-path column, which copies what the body text still holds. A re-encode
 of compacted parts holds a bucket that has a part above its target, as for RSEG.

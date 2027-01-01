@@ -2613,6 +2613,11 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
 - A changed declaration applies to the log objects that a flush writes from
   about 60 seconds later, longer while the tenant's config record cannot be
   read. Objects already stored are not changed by the declaration.
+- **To give stored objects the columns**, run `ravel-cli maintain migrate
+  --body-paths`
+  ([adding declared body paths to stored logs](maintenance.md#adding-declared-body-paths-to-stored-logs)).
+  It is the one maintenance command that reads the declaration, and it reports
+  each bucket it has to leave.
 - While `rlog` is active at version 6, the server's compaction, format migration
   and erasure rewrite write each column that one of their input objects has,
   filled for every row from the body text, also for rows stored before the
@@ -2621,12 +2626,12 @@ ravel-cli body-path remove --tenant <tenant> --name user_id
   A removed path stays in the objects that have it and in what they are compacted
   into.
 - `ravel-cli maintain compact-bucket`, `compact-tenant` and `migrate` write logs
-  at version 5, which has no such columns, whatever version is active. The one
-  exception is the parts that `migrate --reencode-compaction-parts
-  --count-index-build` re-encodes, and only when the run prints
-  `count_index_build: on`; the uncompacted objects that the same run migrates are
-  written at version 5. Do not run these commands over objects whose columns you
-  want to keep.
+  at version 5, which has no such columns, whatever version is active. There are
+  two exceptions. `migrate --body-paths` writes version 6. `migrate
+  --reencode-compaction-parts --count-index-build` writes the active version for
+  the parts it re-encodes, and only when the run prints `count_index_build: on`;
+  the uncompacted objects that the same run migrates are written at version 5. Do
+  not run the others over objects whose columns you want to keep.
 - To index a `str` path for equality, add its reserved name to the tenant's
   [indexed fields](#indexed-fields): `__ravel_body:` followed by each key's
   length in bytes, a colon and the key, so `["http.route"]` is

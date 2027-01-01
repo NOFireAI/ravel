@@ -733,6 +733,30 @@ pub enum MaintainError {
         family: String,
         refusal: crate::compat_policy::CompatRunRefusal,
     },
+    /// `maintain migrate --body-paths` was started with no `sys/compat` write
+    /// policy installed, so nothing says which RLOG version the store accepts
+    /// (ADR-5699 decision 7). Nothing was listed or written.
+    #[error(
+        "the body path job writes RLOG only at the version sys/compat names, and no compat policy \
+         is installed"
+    )]
+    BodyPathsWithoutCompatPolicy,
+    /// The tenant's config record could not be read, so which body paths it
+    /// declares is not known. Nothing was listed or written.
+    #[error("the body path declaration of tenant {tenant_hash} could not be read: {source}")]
+    TenantConfigRead {
+        tenant_hash: String,
+        #[source]
+        source: Box<ravel_catalog::TenantConfigError>,
+    },
+    /// The tenant's config record holds a body path list that names no usable
+    /// columns. Nothing was listed or written.
+    #[error("the body path declaration of tenant {tenant_hash} is not usable: {source}")]
+    BodyPathDeclaration {
+        tenant_hash: String,
+        #[source]
+        source: ravel_catalog::BodyPathError,
+    },
     /// An input's directory names section kinds this build does not know, so
     /// re-encoding it would drop them (ADR-4233 hazard H6). The bucket is
     /// held; nothing was written.

@@ -76,6 +76,20 @@ pub struct CompatReadRefused {
     pub cause: CompatError,
 }
 
+/// A first read of `sys/compat` that failed for good.
+#[derive(Debug)]
+pub(crate) struct FailedRead {
+    pub(crate) attempts: u32,
+    /// The error of the last attempt that ended.
+    pub(crate) cause: CompatError,
+}
+
+impl From<FailedRead> for CompatReadRefused {
+    fn from(FailedRead { attempts, cause }: FailedRead) -> Self {
+        CompatReadRefused { attempts, cause }
+    }
+}
+
 /// How long after the first read of `sys/compat` starts another one may start;
 /// ravel-server's `--startup-store-deadline` default.
 const READ_DEADLINE: Duration = Duration::from_secs(15);
@@ -95,7 +109,7 @@ fn read_is_retried(err: &CompatError) -> bool {
 
 /// The run's first read of `sys/compat`, retried until [`READ_DEADLINE`]. Only
 /// a retry is cut off; the store's own timeouts end the first attempt.
-async fn first_read(view: &CompatView) -> Result<(), CompatReadRefused> {
+pub(crate) async fn first_read(view: &CompatView) -> Result<(), FailedRead> {
     let started = tokio::time::Instant::now();
     let mut attempts = 1;
     let mut backoff = INITIAL_BACKOFF;
@@ -106,7 +120,7 @@ async fn first_read(view: &CompatView) -> Result<(), CompatReadRefused> {
             Err(err) => err,
         };
         if !read_is_retried(&cause) || started.elapsed() + backoff >= READ_DEADLINE {
-            return Err(CompatReadRefused { attempts, cause });
+            return Err(FailedRead { attempts, cause });
         }
         tracing::warn!(
             attempt = attempts,
@@ -121,7 +135,7 @@ async fn first_read(view: &CompatView) -> Result<(), CompatReadRefused> {
             .max(MIN_RETRY);
         read = match tokio::time::timeout(bound, view.refresh()).await {
             Ok(read) => read,
-            Err(_) => return Err(CompatReadRefused { attempts, cause }),
+            Err(_) => return Err(FailedRead { attempts, cause }),
         };
     }
 }
@@ -156,7 +170,7 @@ impl std::fmt::Debug for CountIndexSwitch {
 /// The moving wall clock the view stamps its reads with and the policy ages
 /// them against.
 #[derive(Debug, Clone, Copy)]
-struct LiveCompatClock;
+pub(crate) struct LiveCompatClock;
 
 impl CompatClock for LiveCompatClock {
     fn now_unix_ns(&self) -> i64 {
@@ -272,7 +286,7 @@ impl ReencodeIndex {
 pub(crate) struct ViewRefresh(tokio::task::JoinHandle<()>);
 
 impl ViewRefresh {
-    fn spawn(view: CompatView, interval: Duration) -> Self {
+    pub(crate) fn spawn(view: CompatView, interval: Duration) -> Self {
         ViewRefresh(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;

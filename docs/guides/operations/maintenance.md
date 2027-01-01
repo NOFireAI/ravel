@@ -4168,10 +4168,12 @@ Enabling the scrubber requires no storage-policy change:
 loop (`--mode maintain`, and `--mode all` without `--disable-maintenance`)
 installs one on a keyed bucket (one started with `--tenant-hash-key-file`) and
 renders the counters below on `/metrics`. Of the `ravel-cli` maintenance
-commands only `maintain migrate --reencode-compaction-parts
---count-index-build` installs one, for the buckets it re-encodes and only
-where it builds their count index
+commands only two forms of `maintain migrate` install one.
+`--reencode-compaction-parts --count-index-build` does for the buckets it
+re-encodes, and only where it builds their count index
 ([Keeping the count index of re-encoded parts](#keeping-the-count-index-of-re-encoded-parts)).
+`--body-paths` does for every bucket it rewrites
+([Adding declared body paths to stored logs](#adding-declared-body-paths-to-stored-logs)).
 With no policy,
 every maintenance writer writes exactly the bytes it wrote before the policy
 existed, except that an input with unknown section kinds is held (see
@@ -4325,7 +4327,16 @@ ravel-cli maintain migrate --tenant <t> --signal <metrics|logs|spans> \
   [--shards <n>] [--target-version <n>] [--family <name>] [--budget-records <n>] \
   [--no-claim] [--dry-run] \
   [--reencode-compaction-parts [--count-index-build]]
+
+ravel-cli --tenant-hash-key-file <key> maintain migrate --tenant <t> \
+  --signal logs --body-paths \
+  [--shards <n>] [--budget-records <n>] [--no-claim] [--dry-run] \
+  [--reencode-compaction-parts]
 ```
+
+The second form is a job of its own, described under
+[Adding declared body paths to stored logs](#adding-declared-body-paths-to-stored-logs).
+The rest of this section is about the first form.
 
 `migrate` raises a `(tenant, signal, format family)`'s recorded format floor to a
 target on-object format version. One invocation:
@@ -4845,8 +4856,160 @@ until its lease runs out. A rerun before then reports that bucket as
 `claim_skipped` and retries it on a later run. The other refusals come
 before the claim.
 
-These refusals need `--count-index-build`: without it `ravel-cli maintain
-migrate` installs no compat policy, so none of them can happen.
+These refusals need `--count-index-build` or `--body-paths`: without either,
+`ravel-cli maintain migrate` installs no compat policy, so none of them can
+happen.
+
+### Adding declared body paths to stored logs
+
+`migrate --body-paths` gives log objects that are already stored a typed column
+for each [declared body path](configuration.md#declared-log-body-paths). Ingest
+fills the column only for what it writes after the declaration, and compaction
+adds it only when one of the objects it merges has it. Run the job after
+declaring a path over data you already hold. No query reads the columns yet, so
+today the job speeds up nothing.
+
+```sh
+ravel-cli --tenant-hash-key-file <key> maintain migrate --tenant <t> \
+  --signal logs --body-paths --reencode-compaction-parts --dry-run
+```
+
+Before you run it:
+
+- Declare the paths, and activate `rlog` at version 6. The run reads
+  `sys/compat` first and is refused with exit 5, before it lists anything,
+  while another version is active. `--dry-run` is refused the same way.
+- Decide on `--reencode-compaction-parts`. `--body-paths` does not turn it on,
+  and without it the job rewrites only buckets that hold no compaction record.
+  A maintenance loop compacts buckets after they seal, and the job reports a
+  compacted bucket as `reencode_off`. The switch has the conditions under
+  [Re-encoding compaction parts](#re-encoding-compaction-parts), and here it
+  also needs `compaction-record` active at 2 or 3: a run that reaches such a
+  bucket without that stops there with exit 5 and
+  `compaction_record_not_active`. A dry run does not check it.
+- The run writes under the store's compat policy, as a `--count-index-build`
+  run does, so its credential needs `s3:GetObject` on `sys/compat` and
+  `t/*/config`, and `s3:GetObject` and `s3:PutObject` on `t/*/l/prov`. The
+  shipped Maintain role grants all of them.
+
+The job reads the declaration once, when it starts. Then it walks every bucket
+of every shard. It reads the footer of each object that the bucket serves, and
+rewrites the bucket when one of them does not list a declared path under its
+declared type, whatever the object's format version. A path that an object holds
+under another type does not count as present: the rewrite keeps that column and
+adds one for the declared type. Every row's value is read from its body text, as
+ingest reads it. A tenant that declares no path gets one line that says so and
+exit 0. A declaration that cannot be read is an error.
+
+`--target-version`, `--family` and `--count-index-build` are refused with
+`--body-paths`. So is every signal but logs.
+
+**What a rewrite changes besides the columns:**
+
+- A bucket with no compaction record comes out compacted, as after a plain
+  `migrate`.
+- The job builds no count index, so counts over the buckets it rewrites are
+  scanned. The index of an output that a re-encode replaces does not cover the
+  new one. A later `--count-index-build` run does not add one either: it
+  re-encodes only parts below the version it writes, and the job's outputs are
+  at the newest version this build has.
+- The job adds no POSTINGS for a path that no input object indexes. It indexes a
+  `str` path only when one of the objects it rewrites already has POSTINGS for
+  that path. A bucket whose objects all predate the declaration gets the column
+  without them, also when the tenant's indexed-field list names the path.
+- An object has at most 1,000 dynamic columns. The declared paths take theirs
+  first. When a bucket's objects list so many other paths that they do not all
+  fit, the last of those lose their column, and their values stay in the body
+  text. Attributes that find no column go to `attrs_raw`. Only this job puts
+  the declaration first; compaction does not read it.
+- Segments hold fewer rows, as in a compaction of objects that list declared
+  paths ([L1 segment size](#l1-segment-size)).
+
+**Repeated runs.** The job keeps no cursor and raises no floor, and does not
+touch the ones the version walk keeps. `--budget-records` counts the L0 records
+of the buckets that the run rewrote; a skipped bucket spends none. After a
+budget stop the next run starts from the first bucket again and passes the
+finished ones at the price of their footer reads. For each run that price is:
+
+| What | Requests |
+|---|---|
+| The run | one GET each for `sys/tenancy`, `sys/compat`, the tenant's config record and its logs provisioning record, then one GET of `sys/compat` every 60 s |
+| A shard | one delimited LIST, which the report counts once however many pages it takes |
+| A finished bucket | one LIST, one GET for each compaction record it holds, one ranged GET for each part it serves |
+| A bucket with no compaction record | one LIST, and for each object one GET of its commit record and one ranged GET of its footer |
+
+A footer read asks for the last 16 KiB of the object. A footer that does not fit
+costs a second ranged GET, and an object shorter than that comes whole. After a
+re-encode the bucket holds two compaction records, and so costs two record GETs,
+until a `sweep` deletes the superseded one. A rewrite itself reads and writes the
+whole bucket, as a compaction does; those requests are not in the report.
+
+**The report** follows the header lines. A dry run, which writes nothing and
+takes no claim, prints the same report with `to_rewrite` in place of
+`rewritten`:
+
+```
+tenant: acme
+signal: Logs
+rlog_version: 6
+budget_records: 0
+body_paths_declared: 1
+body_path: type=i64 path=["user", "id"]
+buckets_examined: 3
+buckets_up_to_date: 1
+buckets_rewritten: 1
+rewritten: shard=0 hour=100 path=l0_migration objects=2 lacking=2 records=2 parts=1
+buckets_at_column_cap: 0
+skipped_lines: 1
+skipped: shard=0 hour=101 lacking=1 reason=reencode_off
+shard_list_requests: 1
+bucket_list_requests: 3
+record_get_requests: 4
+footer_get_requests: 4
+footer_get_bytes: <bytes>
+walk_complete: true
+```
+
+`path` is `l0_migration` or `reencode`. `lacking` counts the objects that lack a
+declared path, and `records` is what the rewrite spends of the budget. The
+request lines count the job's own reads, without the GETs of the first table row.
+
+An `at_column_cap` line names a bucket with objects that lack only declared paths
+past the 1,000th. A rewrite would leave those paths without a column again, so
+the job does not rewrite an object for them. `body-path declare` accepts 64
+paths, so a declaration it wrote has none.
+
+**What stays without the columns.** A `skipped` line names a bucket that the job
+left, or left in part, and why. The values of these rows stay in the body text.
+`lacking=unread` means that the job did not read every footer of the bucket.
+
+| `reason` | Why the job left it | What clears it |
+|---|---|---|
+| `reencode_off` | Its objects are compaction parts. | Run again with `--reencode-compaction-parts`. |
+| `not_sealed` | Its hour can still take writes. | Run again later. |
+| `claim` (`claim_reason=`), `cancelled` (`checkpoint=`) | Another process holds the bucket, or took it during the rewrite. The claim of a finished rewrite also lasts until its lease ends, 5 minutes after it was last renewed, so a run straight after another one meets it. | Run again later. |
+| `record_set_changed`, `converged_on_another_record` | Another process changed the bucket, or published its record first. The job does not assume that this output has the columns. | Run again. |
+| `publish_abandoned` | The rewrite passed its deadline before its publish. | Run again. |
+| `tombstone` | Retention is deleting it. | Nothing to do. |
+| `rewrite_record` | An erasure rewrote it, and no migration rewrites such a bucket ([Blocked buckets](#blocked-buckets)). | Retention. |
+| `contested_overlap` (`largest_component=`), `multiple_records` (`records=`) | It holds several compaction records, none of which supersedes the others, and a re-encode takes one. | Retention. |
+| `raw_beside_compaction` | It holds a compaction record and also serves L0 objects that record does not cover. Those objects are what `lacking` counts. No rewrite takes them. | Retention. |
+| `late_commit_records` | Those L0 records were stored after the bucket's late-commit cutoff, and no plan takes them. The job goes on with the rest of the bucket. | Retention. While the bucket holds no compaction record, also a run with `--late-commit-fence off`, under the procedure in [commit records that land after the seal](#commit-records-that-land-after-the-seal). |
+| `part_index_refusal` (`refusal=`) | The merged output does not fit the part index. | Retention. |
+| `unwritable_input` (`cause=`, `object_key=`) | The writer refuses one of its objects. | Retention. |
+| `held` (`cause=`) | This build cannot read one of its objects, or writes a lower version than it has. | A build that reads it, or retention for a damaged one. |
+
+**Exit codes.** 0 for a run that reached its end or its budget, whatever it
+skipped for a reason other than the last two, and for a tenant that declares no
+path. 1 after the whole report when a bucket was left as `unwritable_input` or
+`held`, and for a flag that is refused, a declaration or a `sys/compat` that
+cannot be read, a store error, and a damaged commit, compaction or rewrite
+record. Such a record stops every run at its bucket, so the buckets after it are
+not reached. 5 for a compat refusal: `compaction_record_not_active`,
+or a reason in the table
+[above](#keeping-the-count-index-of-re-encoded-parts). A run that stops
+part way prints the report of what it did and a `stopped_at: shard=<n> hour=<n>`
+line, and what it lists as rewritten is published.
 
 ### Auditing live versions
 
@@ -4930,8 +5093,9 @@ needs no other family first, and no data needs it yet: RSEG 8 adds the value
 kinds of delta-temporality metrics, which this release does not ingest. `rlog`
 at 6 needs no other family first either. RLOG 6 adds typed columns for
 [declared log body paths](configuration.md#declared-log-body-paths): once it is
-active, the ingest log flush writes them for a tenant that declares a path, and
-the server's compaction carries them over. No
+active, the ingest log flush writes them for a tenant that declares a path, the
+server's compaction carries them over, and `maintain migrate --body-paths` adds
+them to stored objects. No
 query reads them yet, so no data needs the activation. It covers the logs,
 alerts and audit signals together, and once one RLOG 6 object exists a release
 that reads only RLOG 5 cannot read it. `rspan` writes one version, so `compat

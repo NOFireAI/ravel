@@ -1033,9 +1033,12 @@ async fn migrate_bucket_format_scoped(
         ledger,
     )
     .await?;
-    let needs_migration = inputs
-        .iter()
-        .any(|i| i.record.segment_format_version < target_version);
+    // A body path backfill chose the bucket by its objects' footers, so the
+    // version does not decide for it (ADR-5699 decision 7).
+    let needs_migration = config.body_path_backfill.is_active()
+        || inputs
+            .iter()
+            .any(|i| i.record.segment_format_version < target_version);
     if !needs_migration {
         return Ok(MigrateOutcome::UpToDate);
     }
@@ -1534,7 +1537,18 @@ async fn reencode_compaction_parts_scoped(
             writable: target_version,
         });
     }
-    if !predecessor
+    // A body path backfill chose the record by its parts' footers, so the
+    // version does not decide for it (ADR-5699 decision 7). It read one record;
+    // another one in its place has parts it has not looked at.
+    if config.body_path_backfill.is_active() {
+        if config
+            .body_path_backfill
+            .record_key()
+            .is_some_and(|planned| planned != predecessor_key)
+        {
+            return Ok(ReencodeOutcome::RecordSetChanged);
+        }
+    } else if !predecessor
         .parts
         .iter()
         .any(|p| p.segment_format_version < target_version)

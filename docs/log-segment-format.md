@@ -90,7 +90,8 @@ ignores them, reads no body and writes the bytes it writes without them
 of production caller give a writer body paths**: the ingest log flush, the ones
 the tenant declares ([ingest.md](ingest.md#declared-body-paths-adr-5699)), and
 a rewrite of log objects (compaction, `migrate` and its part re-encode, the
-erasure rewrite), the ones its inputs list ([Rewrites](#rewrites)). The alert
+erasure rewrite), the ones its inputs list, and for `maintain migrate
+--body-paths` also the ones the tenant declares ([Rewrites](#rewrites)). The alert
 and audit writers give none, so their objects hold attribute columns only and
 list no body path.
 
@@ -1908,8 +1909,14 @@ list (ADR-5699 decision 7). The tests named here are in
   (`two_inputs_with_one_path_and_different_types_keep_two_entries`). It is
   sorted by the encoded path's bytes, then by type in the order `str`, `i64`,
   `bool`, so it and the column ids depend on the set and not on the order of the
-  inputs (`the_order_of_the_inputs_does_not_reach_the_list`). A rewrite reads no
-  tenant configuration: a path that no input lists is not added.
+  inputs (`the_order_of_the_inputs_does_not_reach_the_list`). These rewrites read
+  no tenant configuration: a path that no input lists is not added.
+- **`maintain migrate --body-paths`** is the one rewrite that adds paths. It puts
+  the (path, type) pairs the tenant declares first, in declaration order, and the
+  rest of the union after them in the order above. Everything else in this list
+  holds for it too (`a_declared_path_takes_its_column_before_an_inherited_one`
+  and `a_compaction_is_the_same_with_and_without_a_declaration_in_the_store`, in
+  `body_paths_job.rs` beside that file).
 - **The values** are read from the body text of every output row by the writer's
   own extraction, whether or not the row's input had the column. No cell is
   copied. A listed path's null therefore means the body has no such value, for

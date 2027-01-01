@@ -27,6 +27,7 @@ pub mod idem;
 pub mod ipcrypt;
 pub mod load;
 pub mod maintain;
+pub mod migrate_body_paths;
 pub mod parquet;
 pub mod parquet_grant;
 pub mod provision;
