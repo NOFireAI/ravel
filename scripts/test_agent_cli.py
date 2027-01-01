@@ -746,10 +746,10 @@ esac
         body = (self.dir / "body.txt").read_text()
         # FLIP: the record call without the tier and floor in its status value
         # writes "- #4043 task=<uuid> dispatched" and nothing after it.
-        self.assertIn(f"- #4043 task={TASK_ID} dispatched tier=script-only floor=10\n", body)
+        self.assertIn(f"- #4043 task={TASK_ID} dispatched tier=script-only floor=10 mem_floor=0\n", body)
         state = json.loads((self.dir / "state" / "4034.json").read_text())
-        self.assertEqual((state["tasks"][TASK_ID]["tier"], state["tasks"][TASK_ID]["floor"]),
-                         ("script-only", "10"))
+        self.assertEqual([state["tasks"][TASK_ID][k] for k in ("tier", "floor", "mem_floor")],
+                         ["script-only", "10", "0"])
 
     def test_dispatch_refuses_spec_with_unfilled_floor_placeholder(self):
         spec = ("Do the thing.\n" + SPEC_HEAD

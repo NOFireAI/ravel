@@ -261,9 +261,9 @@ for the closure: 70 when the merge `--dry-run` reaches no feature lane,
 200 when it reaches the sql, flight-sql, esql or ravel-bench lanes. For a
 script-only task whose gate builds nothing, 10. The executor's 40 and 60
 are the ADR's predicted floors, not a measurement.
-The floor is the hard stop because the spec does
-not choose the host, and a higher floor would turn a smaller healthy host
-into a lost dispatch. So the floor does not prove a feature-lane gate will fit,
+The floor picks the host, so a higher one costs waiting: the task stays
+queued until a host with that much free reports. Keep it at what the gate
+needs. It does not prove a feature-lane gate will fit,
 and short of the headroom the run needs, it dies mid-link with a fake
 compiler error. A spec whose `--dry-run` lists those lanes therefore tells
 the executor to run `df -h .` right after any link failure, before
